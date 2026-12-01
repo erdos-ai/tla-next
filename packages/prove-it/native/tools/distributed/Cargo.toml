@@ -1,0 +1,8 @@
+[package]
+name = "distributed"
+description = "A prototype of design/distributed.md's protocol: a coordinator, workers and fingerprint shards as processes on one machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true

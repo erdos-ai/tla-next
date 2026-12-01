@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "distributed"
+version = "0.1.0"
+
+[[package]]
 name = "prove-decide"
 version = "0.1.0"
 

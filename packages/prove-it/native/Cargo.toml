@@ -19,6 +19,7 @@ members = [
   "crates/tla-live",
   "crates/tla-trace",
   "crates/tla-values",
+  "tools/distributed",
   "tools/replay",
 ]
 resolver = "3"
