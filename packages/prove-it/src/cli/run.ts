@@ -6,10 +6,8 @@ import { EngineUnavailableError } from "../errors";
 import { EXIT_STATUS } from "../exit-codes";
 import { getMachine, readFileKey, reportErrors } from "./shared";
 
-// What the CLI exits with where the native check declines, as the binary does.
 const NOT_NATIVE_EXIT_CODE = 1;
 
-// Writes or appends a file the check wrote, and whether it could.
 const isWritten = (path: string, bytes: Uint8Array, isAppended: boolean) => {
   try {
     if (isAppended) appendFileSync(path, bytes);
@@ -20,9 +18,6 @@ const isWritten = (path: string, bytes: Uint8Array, isAppended: boolean) => {
   }
 };
 
-// The keys the check asks for first, which the command line names: the spec, last on TLC's
-// command line, and its configuration, and the directories the check runs in. Each round of the
-// check starts over, so answering them first saves the rounds that would ask only for them.
 const getSeededKeys = (args: string[]) => {
   const config = args.indexOf("-config");
   const files = [args.at(-1), config === -1 ? undefined : args[config + 1]].filter(
@@ -37,9 +32,6 @@ const getSeededKeys = (args: string[]) => {
   ];
 };
 
-// The command line the native binary runs, run in-process: TLC's or XMLExporter's, the Java launch
-// included, its files read and written as the binary reads and writes them. The files it wrote
-// are written before it prints, so that where one can't be, it declines without printing.
 const runNatively = async (args: string[]) => {
   await loadWasmEngine();
   const addon = getNativeAddon();
@@ -66,7 +58,6 @@ const run = async (args: string[]) => {
   return reportErrors(() => tlapm.runTlapm(args.slice(1)));
 };
 
-// Without a native engine, the CLI exits as TLC does on an internal error.
 export const runCli = async () => {
   process.exitCode = await run(process.argv.slice(2)).catch((error: unknown) => {
     if (!(error instanceof EngineUnavailableError)) throw error;

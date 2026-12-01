@@ -1,15 +1,4 @@
-//! Ported from Z3 (src/smt/smt_model_finder.cpp), MIT license, through `model-finder.ts`.
-//! Completes the model of the ground formulas so that it may satisfy the universal quantifiers,
-//! following "Complete instantiation for quantified SMT formulas": the quantifier analyzer collects
-//! how the variables occur, and the AUF solver gives each group of argument positions and variables
-//! a projection function onto its instantiation set.
-//!
-//! `ModelFinder` keeps the context, so (design/smt-core.md, "The context") its state is a struct
-//! held by the quantifier manager. Its methods that read the context take it as an argument: the
-//! `impl Context` methods `model_finder_<method>`, which the quantifier manager calls, move the
-//! finder (with the model checker) out of the quantifier manager's `mbqi` while they run and put it
-//! back after; nothing they reach in the context reads `mbqi` meanwhile (they internalize only
-//! ground terms, so no quantifier is registered).
+//! Ported from Z3 (src/smt/smt_model_finder.cpp), MIT license.
 
 use std::collections::HashMap;
 
@@ -26,19 +15,14 @@ use crate::util::error::SmtError;
 use crate::util::lbool::LBool;
 
 pub struct ModelFinder {
-    // Only looked up, never iterated.
     q2info: HashMap<Expr, QuantifierInfo>,
     quantifiers: Vec<Expr>,
     scopes: Vec<usize>,
-    // m_mutil of quantifier_analyzer: macro_util's rewriting, kept apart from the rewriter of the
-    // AUF solver so that its last result is never released early.
     macro_rewriter: Rewriter,
     pub auf_solver: AufSolver,
 }
 
 impl ModelFinder {
-    /// `new ModelFinder(manager, context)`: its rewriters and its AUF solver, whose constructor
-    /// takes one step.
     pub fn new(m: &mut AstManager) -> ModelFinder {
         let rewriter = Rewriter::new(m, TACTIC_REWRITER_OPTIONS, false);
         let macro_rewriter = Rewriter::new(m, TACTIC_REWRITER_OPTIONS, false);
@@ -226,8 +210,6 @@ impl ModelFinder {
                     _ => continue,
                 };
             let m = &mut context.m;
-            // eqs and new_cnstr hold their terms until the restriction is asserted.
-            // ast_manager::mk_or keeps a single disjunct in an or.
             let mut eqs = RefVector::new();
             for value in values {
                 if m.sorts[value as usize] == m.sorts[sk as usize] {
@@ -249,7 +231,6 @@ impl ModelFinder {
 }
 
 impl Context {
-    /// registerQuantifier: the quantifier's info, which the quantifier manager does not read.
     pub fn model_finder_register_quantifier(&mut self, quantifier: Expr) -> Result<(), SmtError> {
         match self.qmanager.mbqi.as_mut() {
             Some(mbqi) => mbqi.finder.register_quantifier(&mut self.m, quantifier),

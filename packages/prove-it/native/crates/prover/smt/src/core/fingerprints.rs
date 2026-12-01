@@ -1,6 +1,4 @@
-//! Ported from Z3 (src/smt/fingerprints.cpp), MIT license, see z3-license.txt, through
-//! `fingerprints.ts`. The set of quantifier instances already found, so a match on equal terms is
-//! not instantiated twice. Scopes undo the insertions.
+//! Ported from Z3 (src/smt/fingerprints.cpp), MIT license, see z3-license.txt.
 
 use crate::core::ast::{AstManager, Expr};
 use crate::core::enode::{EnodeId, Enodes};
@@ -8,16 +6,11 @@ use crate::util::hash::get_composite_hash;
 
 #[derive(Clone, Debug)]
 pub struct FingerprintSet {
-    // The quantifier, hash and roots of each fingerprint, in the order of insertion.
     quantifiers: Vec<Expr>,
     hashes: Vec<u32>,
     roots: Vec<Vec<EnodeId>>,
-    // Open addressing with linear probing over the indices of the fingerprints, -1 for an empty
-    // slot. Scopes remove the newest fingerprints first, and the table grows by inserting them in
-    // order, so emptying the slot of a removed fingerprint never cuts the probe of one that remains.
     slots: Vec<i32>,
     scopes: Vec<usize>,
-    // The hashes and the roots of the bindings of the instance being inserted.
     binding_hashes: Vec<u32>,
     binding_roots: Vec<EnodeId>,
 }
@@ -81,7 +74,6 @@ impl FingerprintSet {
         Some(roots)
     }
 
-    // The empty slot that ends the probe for the fingerprint, or None when the set has it.
     fn find(&self, quantifier: Expr, hash: u32, args: &[EnodeId]) -> Option<usize> {
         let mask = self.slots.len() - 1;
         let mut slot = hash as usize & mask;
@@ -186,8 +178,6 @@ mod tests {
             set.insert(&m, &enodes, quantifier, &[nodes[0], nodes[1]]),
             None
         );
-        // The hash is the bindings', so equal roots are found only under the same hash: Z3 keeps
-        // a second fingerprint with the roots of the first.
         enodes.get_mut(nodes[2]).root = nodes[0];
         assert_eq!(
             set.insert(&m, &enodes, quantifier, &[nodes[2], nodes[1]]),
@@ -198,7 +188,6 @@ mod tests {
             None
         );
         set.push();
-        // Past half of the 1024 slots, the table doubles.
         for node in &nodes[3..] {
             assert_eq!(
                 set.insert(&m, &enodes, quantifier, &[*node]),

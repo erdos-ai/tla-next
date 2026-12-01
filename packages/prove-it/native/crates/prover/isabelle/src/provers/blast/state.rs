@@ -1,11 +1,5 @@
 //! Ported from Isabelle2025's Provers/blast.ML. Copyright (c) 1986-2025 University of Cambridge,
 //! Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! The object logic's data for blast, and the state of one search: the names of its Skolem
-//! constants and the trail of variable assignments that backtracking undoes.
-//!
-//! (`provers/blast/state.ts`.) The TypeScript's Backtrack exception is `Error::Backtrack`, whose
-//! token, a fresh object compared by identity there, is a number unique within the search here.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -31,7 +25,6 @@ impl ConstType for ConstInfo {
     }
 }
 
-/// BLAST_DATA, with the two rules of other structures that blast uses.
 pub struct BlastData {
     pub trueprop: Name,
     pub equality_name: Name,
@@ -51,7 +44,6 @@ pub struct BlastData {
 /// with the theorem held so that the address is not reused).
 pub type Templates = RefCell<HashMap<usize, (Thm, Rc<RuleTemplate>)>>;
 
-/// The address of a theorem, which the TypeScript's WeakMap keys by identity.
 pub fn thm_address(thm: &Thm) -> usize {
     std::ptr::from_ref::<ThmNode>(thm) as usize
 }
@@ -99,7 +91,6 @@ pub struct Branch {
     pub lits: Vec<BlastTerm>,
     /// The variables occurring in the branch.
     pub vars: Vec<VarRef>,
-    /// The resource limit.
     pub lim: i32,
 }
 
@@ -118,12 +109,10 @@ pub struct BlastState {
     pub names: RefCell<NameContext>,
     /// The assigned variables, latest last, so that the trail's length is ntrail.
     pub trail: RefCell<Vec<VarRef>>,
-    /// The last token a choice point took.
     pub tokens: Cell<u64>,
 }
 
 impl BlastState {
-    /// A fresh token, the TypeScript's `{}`.
     pub fn new_token(&self) -> u64 {
         self.tokens.set(self.tokens.get() + 1);
         self.tokens.get()
@@ -181,7 +170,6 @@ fn includes(vars: &[VarRef], var_ref: &VarRef) -> bool {
 }
 
 /// First-order unification with bound variables. The variables of vars are local to a rule: their
-/// assignments are not trailed.
 fn update_var(state: &BlastState, vars: &[VarRef], variable: &BlastTerm, term: &BlastTerm) -> bool {
     let BlastTermNode::Var { var_ref } = &**variable else {
         unreachable!("update_var of a term that isn't a Var")

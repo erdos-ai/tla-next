@@ -2,8 +2,6 @@
 //! instantiate them (BSD licensed, see LICENSE-tlapm): the Hypsubst and Classical functor
 //! arguments, the claset with its nets as the reference heap orders them, and SetTheory's bspec
 //! wrapper.
-//!
-//! (`tla/classical-setup.ts`.)
 
 use std::rc::Rc;
 
@@ -77,7 +75,6 @@ pub fn get_classical_data(logic: &TlaLogic) -> Res<ClassicalData> {
 }
 
 /// Net.content lists a leaf's items newest first, so inserting them in reverse rebuilds the leaf.
-/// (context.ts's toNetPair is the same for the context rules.)
 pub(crate) fn to_net_pair<Item: Brl + Clone>(pair: &LogicNetPair<Item>) -> Res<NetPair<Item>> {
     let insert_all = |items: &[Item], netpair: NetPair<Item>| {
         items.iter().rev().try_fold(netpair, |result, item| {

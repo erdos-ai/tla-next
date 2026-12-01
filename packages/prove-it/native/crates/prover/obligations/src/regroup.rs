@@ -1,9 +1,3 @@
-//! Pco.resolve: tlapm's parser lets an operator take in every later infix or postfix operator
-//! that is not entirely below it, so SUBSET S \ T is SUBSET (S \ T) to tlapm though SANY reads
-//! (SUBSET S) \ T, and ENABLED x' is ENABLED (x'). This regroups an infix or a postfix
-//! application the way tlapm does. A port of `src/obligations/regroup.ts`, which took in the infix
-//! operators.
-
 use std::rc::Rc;
 
 use tla_front::ast::{Expr, Expression, ExpressionKind, Position};
@@ -15,7 +9,6 @@ enum Grouping {
     Reduced { is_final: bool },
 }
 
-/// The operator an expression leaves open on tlapm's parse stack, with the operand after it.
 struct OpenOperator {
     operator: Operator,
     is_infix: bool,
@@ -83,7 +76,6 @@ fn get_open_operator(expression: &Expression) -> Option<OpenOperator> {
     })
 }
 
-/// The open operator's node with its last operand replaced.
 fn replace_operand(expression: &Expression, operand: Expr) -> Expr {
     let mut changed = expression.clone();
     match &mut changed.kind {
@@ -105,17 +97,14 @@ fn is_below(left: &Operator, right: &Operator) -> bool {
     left.high < right.low
 }
 
-/// The infix or postfix application being regrouped.
 struct Regrouping<'a> {
     expression: &'a Expr,
     operator: Operator,
-    /// An infix application's right operand.
     right: Option<Expr>,
     end: Option<Position>,
 }
 
 impl Regrouping<'_> {
-    /// The application over the operand it takes in, which starts where the operand does.
     fn get_applied(&self, operand: Expr) -> Expr {
         let mut changed = (**self.expression).clone();
         let start = get_start(&operand);
@@ -213,8 +202,6 @@ pub fn regroup(expression: &Expr) -> Expr {
 
 #[cfg(test)]
 mod tests {
-    // Each case regroups the body of `X == <text>` as tla-front parses it, and expects what
-    // `regroup.ts` gives under Bun for the TypeScript parser's body.
     use super::*;
     use tla_front::ast::ModuleUnit;
     use tla_front::parser::parse_tlapm_module;

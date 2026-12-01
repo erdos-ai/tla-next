@@ -1,7 +1,3 @@
-//! `tla2tex.TokenizeSpec.Tokenize` in MODULE mode, with `tla2tex.CharReader`, and
-//! `Token.FindPfStepTokens`. A comment (where a PlusCal algorithm starts), or text before or after
-//! the module, needs TLATeX's comment formatter, which isn't ported, so the module declines.
-
 use crate::symbols::{self, SymbolType, is_letter};
 use crate::{Kind, NotYet, Token};
 
@@ -141,7 +137,6 @@ struct Tokenizer {
     state: State,
 }
 
-/// `Misc.IsSpace`.
 fn is_space(c: u8) -> bool {
     c == b' ' || c == 0x0c || c == b'\r'
 }
@@ -515,7 +510,6 @@ impl Tokenizer {
     }
 }
 
-/// Tokenizes a module as `TokenizeSpec.Tokenize(reader, MODULE)` and `FindPfStepTokens` do.
 pub fn tokenize(text: &str) -> Result<Vec<Vec<Token>>, NotYet> {
     if !text.is_ascii() {
         return Err(NotYet::new("a module with characters outside ASCII"));
@@ -548,8 +542,6 @@ pub fn tokenize(text: &str) -> Result<Vec<Vec<Token>>, NotYet> {
     Ok(spec)
 }
 
-/// `Token.FindPfStepTokens`: turns `<` NUMBER `>` [NUMBER | IDENT] [`.`], written without
-/// spaces, into one proof-step token.
 fn find_proof_steps(line: &mut Vec<Token>) {
     let input = std::mem::take(line);
     let mut index = 0;

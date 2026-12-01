@@ -1,25 +1,5 @@
 //! Ported from Z3 (src/ast/rewriter/th_rewriter.cpp, bool_rewriter.cpp, arith_rewriter.cpp), MIT
-//! license, through `rewriter.ts`. Only the rewrites that tlapm's encoding exercises are ported.
-//!
-//! # Design
-//!
-//! The TypeScript's `Rewriter extends RewriterTpl` is rewriter_tpl with th_rewriter_cfg: its
-//! hooks are [`ThRewriterCfg`]'s implementation of [`RewriterConfig`], and [`Rewriter`] owns the
-//! configuration beside the main loop, as `RewriterTpl<C>` does, with the TypeScript's public
-//! methods. Like every class of the core, neither keeps the manager.
-//!
-//! - `releaseResult`, which try_ite_value calls to write the m_r of the rewriter that applies this
-//!   one, is the [`LastResult`] the configuration's methods take: the main loop passes its own,
-//!   [`Rewriter`]'s methods pass the rewriter's, and [`Rewriter::reduce_app_core`] takes the one to
-//!   write, as the model evaluator, which sets `releaseResult` to its own `setLastResult(-1)`,
-//!   passes its m_r.
-//! - `setSubstitution` takes a map that its caller keeps extending between rewrites. Here the
-//!   rewriter owns the map, and [`Rewriter::get_substitution_mut`] extends it.
-//! - The rewrites of bool_rewriter call each other by recursion (mk_not, mk_eq, try_ite_value),
-//!   and so does apply_subst on the patterns: each stops past `MAX_RECURSION_DEPTH`
-//!   (design/smt-core.md, recursion).
-//! - The internal rewrites return [`Reduced`], whose `Failed` is the TypeScript's undefined or -1,
-//!   with no reference; only `reduce_app` returns its result with a reference.
+//! license.
 
 use std::collections::{HashMap, HashSet};
 
@@ -55,7 +35,6 @@ pub struct RewriterOptions {
     pub is_pulling_cheap_ite: bool,
 }
 
-/// The parameters that asserted_formulas gives the kernel's rewriters.
 pub const KERNEL_REWRITER_OPTIONS: RewriterOptions = RewriterOptions {
     is_eliminating_and: false,
     arith: KERNEL_ARITH_OPTIONS,
@@ -63,7 +42,6 @@ pub const KERNEL_REWRITER_OPTIONS: RewriterOptions = RewriterOptions {
     is_pulling_cheap_ite: false,
 };
 
-/// th_rewriter's defaults, which the tactics and the model use.
 pub const TACTIC_REWRITER_OPTIONS: RewriterOptions = RewriterOptions {
     is_eliminating_and: false,
     arith: TACTIC_ARITH_OPTIONS,
@@ -71,8 +49,6 @@ pub const TACTIC_REWRITER_OPTIONS: RewriterOptions = RewriterOptions {
     is_pulling_cheap_ite: false,
 };
 
-// A term that reduce_to is rewriting: the depth left for its arguments, its next argument, and
-// where its arguments' results start.
 struct ReduceFrame {
     expr: Expr,
     depth: u32,
@@ -84,8 +60,6 @@ fn mk_recursion_error() -> SmtError {
     SmtError::Unsupported("the rewriter nests too deeply".into())
 }
 
-/// th_rewriter_cfg: the hooks of [`Rewriter`] and the rewrites of bool_rewriter and
-/// arith_rewriter.
 #[derive(Clone, Debug)]
 pub struct ThRewriterCfg {
     pub options: RewriterOptions,
@@ -99,8 +73,6 @@ pub struct ThRewriterCfg {
 impl RewriterConfig for ThRewriterCfg {
     const IS_SUBSTITUTING: bool = true;
 
-    /// flat_assoc: th_rewriter flattens and, or and + into an enclosing application of the same
-    /// operator.
     fn is_flat_assoc(&self, m: &AstManager, decl: Decl) -> bool {
         let op = m.func_decls[decl as usize].op;
         op == OP_AND || op == OP_OR || op == OP_ADD
@@ -122,7 +94,6 @@ impl RewriterConfig for ThRewriterCfg {
         args: &[Expr],
         sort: Sort,
     ) -> Result<Reduced, SmtError> {
-        // An uninterpreted application only reduces by pull_ite, which needs two arguments.
         if m.func_decls[decl as usize].op == OP_UNINTERPRETED
             && (args.len() != 2 || !self.options.is_pulling_cheap_ite)
         {
@@ -147,7 +118,6 @@ impl RewriterConfig for ThRewriterCfg {
         m.with_temporaries(|m| self.reduce_quantifier_core(m, expr, body, patterns))
     }
 
-    /// ~imp: the members of th_rewriter_cfg go before the caches of rewriter_tpl.
     fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.unused_vars_eliminator.release(m)?;
         self.der.release(m)
@@ -166,7 +136,6 @@ impl ThRewriterCfg {
         }
     }
 
-    /// getSubst.
     pub fn get_subst_of(&self, expr: Expr) -> Option<Expr> {
         if self.substitution.is_empty() {
             None
@@ -175,9 +144,6 @@ impl ThRewriterCfg {
         }
     }
 
-    // Rewrites the top depth levels of a term, outside the main loop. Like rewriter_tpl, it keeps
-    // its frames on an explicit stack, so a deep term or a long chain of rewrites cannot overflow
-    // the call stack.
     fn reduce_to(
         &mut self,
         m: &mut AstManager,
@@ -197,7 +163,6 @@ impl ThRewriterCfg {
             } else {
                 frames.push(ReduceFrame {
                     expr: term,
-                    // Infinity - 1 is Infinity.
                     depth: if term_depth == UNBOUNDED_DEPTH {
                         term_depth
                     } else {
@@ -249,10 +214,6 @@ impl ThRewriterCfg {
         };
     }
 
-    // th_rewriter_cfg::reduce_quantifier: a bound Boolean variable among the conjuncts of a
-    // universal body or the disjuncts of an existential one decides the quantifier. Otherwise it
-    // merges a directly nested quantifier of the same kind when neither has patterns, eliminates
-    // unused variables, and applies der to pattern-free quantifiers.
     fn reduce_quantifier_core(
         &mut self,
         m: &mut AstManager,
@@ -290,7 +251,6 @@ impl ThRewriterCfg {
         } else {
             None
         };
-        // remove_duplicates.
         let mut patterns: Vec<Expr> = Vec::new();
         for pattern in new_patterns {
             if !patterns.contains(pattern) {
@@ -343,8 +303,6 @@ impl ThRewriterCfg {
         Ok(rewritten)
     }
 
-    // th_rewriter_cfg::apply_subst: the substitution replaces terms in the patterns without
-    // rewriting them, like expr_safe_replace.
     fn substitute_patterns(
         &self,
         m: &mut AstManager,
@@ -429,7 +387,6 @@ impl ThRewriterCfg {
         }
     }
 
-    // th_rewriter_cfg::reduce_app: reduce_app_core, then pull_ite with pull_cheap_ite.
     fn reduce_app_top(
         &mut self,
         m: &mut AstManager,
@@ -463,8 +420,6 @@ impl ThRewriterCfg {
         Ok(reduced)
     }
 
-    // pull_ite: (p (ite c a b) v) is (ite c (p a v) (p b v)) for a value v, and likewise for
-    // (p (ite c a b) (ite c a' b')) and a value first, for a p of two arguments.
     fn pull_ite(
         &mut self,
         m: &mut AstManager,
@@ -517,8 +472,6 @@ impl ThRewriterCfg {
         Ok(None)
     }
 
-    // pull_ite_core: the value comes first when is_swapped. An equality of a branch and the value
-    // is decided when the branch is a value.
     fn pull_ite_core(
         &mut self,
         m: &mut AstManager,
@@ -551,7 +504,6 @@ impl ThRewriterCfg {
         Ok(Rewrite { expr, depth: 2 })
     }
 
-    // is_ite_value_tree: an unshared ite whose leaves are values, through unshared ites.
     fn is_ite_value_tree(&self, m: &AstManager, expr: Expr) -> bool {
         if !self.is_ite(m, expr) || m.get_ref_count(expr) != 1 {
             return false;
@@ -569,8 +521,6 @@ impl ThRewriterCfg {
         true
     }
 
-    /// The reductions of the Boolean and arithmetic rewriters, which the model evaluator applies
-    /// too.
     pub fn reduce_app_core(
         &mut self,
         m: &mut AstManager,
@@ -629,7 +579,6 @@ impl ThRewriterCfg {
         }
     }
 
-    /// bool_rewriter::mk_not: (not (= a b)) of Booleans is (= (not a) b).
     pub fn mk_not(
         &mut self,
         m: &mut AstManager,
@@ -690,15 +639,12 @@ impl ThRewriterCfg {
                 break;
             }
         }
-        // Dropping false or a duplicate disjunct also sets mk_nflat_or_core's s.
         if is_nested || result.len() != flat_args.len() || is_out_of_order {
             result.sort_by_key(|arg| m.ids[*arg as usize]);
         }
         m.mk_or(&result)
     }
 
-    // bool_rewriter::mk_and_core: with elim_and, mk_and_as_or. Otherwise mk_flat_and_core lifts
-    // the conjuncts of nested conjunctions one level, and has the result rewritten again.
     fn mk_and_core(
         &mut self,
         m: &mut AstManager,
@@ -716,7 +662,6 @@ impl ThRewriterCfg {
         Ok(Reduced::Rewrite(Rewrite { expr, depth: 1 }))
     }
 
-    // The arguments with those that apply op replaced by their own arguments, one level deep.
     fn flatten_args(&self, m: &AstManager, args: &[Expr], op: i32) -> Vec<Expr> {
         let mut flat_args = Vec::new();
         for arg in args {
@@ -729,7 +674,6 @@ impl ThRewriterCfg {
         flat_args
     }
 
-    /// bool_rewriter::mk_and, which takes the result of mk_and_core as it is.
     pub fn mk_and(
         &mut self,
         m: &mut AstManager,
@@ -740,8 +684,6 @@ impl ThRewriterCfg {
         get_reduced_expr(result).ok_or_else(|| SmtError::Invariant("mk_and failed".into()))
     }
 
-    // bool_rewriter::mk_nflat_and_core: drops true and duplicates, and detects false or a
-    // complementary pair.
     fn mk_nflat_and(&self, m: &mut AstManager, args: &[Expr]) -> Result<Expr, SmtError> {
         m.flat_literals.clear();
         for arg in args.iter().copied() {
@@ -760,8 +702,6 @@ impl ThRewriterCfg {
         }
     }
 
-    // bool_rewriter::mk_and_as_or: the negation of the disjunction of the negated conjuncts. Each
-    // negation is built with its own temporaries, and the negations outlive the disjunction.
     fn mk_and_as_or(
         &mut self,
         m: &mut AstManager,
@@ -783,8 +723,6 @@ impl ThRewriterCfg {
         Ok(result)
     }
 
-    // try_ite_eq: (ite c t e) = t is c when e is a value distinct from t, and likewise for e. The
-    // main loop rewrites the result again.
     fn try_ite_eq(
         &self,
         m: &mut AstManager,
@@ -817,7 +755,6 @@ impl ThRewriterCfg {
         first != second && m.is_unique_value(first) && m.is_unique_value(second)
     }
 
-    // The ite_extra_rules of mk_eq_core: an ite against a value, or two ites of values.
     fn mk_ite_value_eq(
         &mut self,
         m: &mut AstManager,
@@ -863,8 +800,6 @@ impl ThRewriterCfg {
         }))
     }
 
-    // try_ite_value: (ite c t e) = v for a value v. It builds its results without rewriting them,
-    // and the main loop rewrites them again.
     fn try_ite_value(
         &mut self,
         m: &mut AstManager,
@@ -892,7 +827,6 @@ impl ThRewriterCfg {
                 last_result.set(m, -1)?;
                 Ok::<_, SmtError>(eq)
             };
-        // mk_eq_plain.
         let mk_plain_eq = |this: &Self, m: &mut AstManager, branch: Expr| {
             if branch == value {
                 Ok(m.true_expr)
@@ -954,7 +888,6 @@ impl ThRewriterCfg {
             let expr = m.mk_app(OP_ITE, &[condition, then_eq, else_eq], SORT_BOOL)?;
             return Ok(Reduced::Rewrite(Rewrite { expr, depth: 2 }));
         }
-        // simplify_eq_ite's result is written even when it is null.
         last_result.set(m, -1)?;
         Ok(if self.is_disjoint_from(m, ite, value) {
             Reduced::Done(m.false_expr)
@@ -963,7 +896,6 @@ impl ThRewriterCfg {
         })
     }
 
-    // simplify_eq_ite: whether every leaf of a tree of ites is a value distinct from the value.
     fn is_disjoint_from(&self, m: &AstManager, ite: Expr, value: Expr) -> bool {
         let mut visited: HashSet<Expr> = HashSet::new();
         let mut todo = vec![ite];
@@ -983,7 +915,6 @@ impl ThRewriterCfg {
         true
     }
 
-    /// bool_rewriter::mk_eq, which does not rewrite the result of mk_eq_core again.
     pub fn mk_eq(
         &mut self,
         m: &mut AstManager,
@@ -1009,7 +940,6 @@ impl ThRewriterCfg {
         }
     }
 
-    // bool_rewriter::mk_eq_core, after arith_rewriter::mk_eq_core folds numerals.
     fn mk_eq_core(
         &mut self,
         m: &mut AstManager,
@@ -1093,7 +1023,6 @@ impl ThRewriterCfg {
                 depth: 1,
             }));
         }
-        // (= (= a b) (= a (not b))) is false.
         if m.get_op(lhs) == OP_EQ && m.get_op(rhs) == OP_EQ {
             let is_negation_of =
                 |expr: Expr, other: Expr| m.is_not(expr) && m.get_arg(expr, 0) == other;
@@ -1133,9 +1062,6 @@ impl ThRewriterCfg {
         Ok(Reduced::Done(self.mk_and(m, last_result, &pairs)?))
     }
 
-    // bool_rewriter::mk_ite_core with elim_ite and ite_extra_rules. It applies the rules that
-    // change only the condition or a branch in sequence, and a result that it builds from new
-    // terms comes as a Rewrite for the main loop.
     fn mk_ite(
         &mut self,
         m: &mut AstManager,
@@ -1152,7 +1078,6 @@ impl ThRewriterCfg {
         };
         let else_candidate = if is_negated { input_then } else { input_else };
         let then_candidate = if is_negated { input_else } else { input_then };
-        // (ite c (ite c t1 t2) t3) is (ite c t1 t3).
         let then_expr =
             if self.is_ite(m, then_candidate) && m.get_arg(then_candidate, 0) == condition {
                 m.get_arg(then_candidate, 1)
@@ -1160,7 +1085,6 @@ impl ThRewriterCfg {
                 then_candidate
             };
         let sort = m.sorts[then_expr as usize];
-        // (ite c t1 (ite c2 t1 t2)) is (ite (or c c2) t1 t2).
         if self.is_ite(m, else_candidate) && m.get_arg(else_candidate, 1) == then_expr {
             let disjunction =
                 m.mk_app(OP_OR, &[condition, m.get_arg(else_candidate, 0)], SORT_BOOL)?;
@@ -1171,7 +1095,6 @@ impl ThRewriterCfg {
             )?;
             return Ok(Reduced::Rewrite(Rewrite { expr, depth: 3 }));
         }
-        // (ite c t1 (ite c t2 t3)) is (ite c t1 t3).
         let else_expr =
             if self.is_ite(m, else_candidate) && m.get_arg(else_candidate, 0) == condition {
                 m.get_arg(else_candidate, 2)
@@ -1214,7 +1137,6 @@ impl ThRewriterCfg {
             if then_expr == condition {
                 return Ok(Reduced::Done(self.mk_or(m, &[condition, else_expr])?));
             }
-            // is_complement_core: one branch is the negation of the other.
             if (m.is_not(then_expr) && m.get_arg(then_expr, 0) == else_expr)
                 || (m.is_not(else_expr) && m.get_arg(else_expr, 0) == then_expr)
             {
@@ -1228,7 +1150,6 @@ impl ThRewriterCfg {
         }
         let is_else_ite = self.is_ite(m, else_expr);
         if self.is_ite(m, then_expr) {
-            // (ite c1 (ite c2 t1 t2) t1) is (ite (and c1 (not c2)) t2 t1).
             if else_expr == m.get_arg(then_expr, 1) {
                 let negation = self.mk_not(m, last_result, m.get_arg(then_expr, 0))?;
                 let conjunction = self.mk_and(m, last_result, &[condition, negation])?;
@@ -1239,7 +1160,6 @@ impl ThRewriterCfg {
                 )?;
                 return Ok(Reduced::Rewrite(Rewrite { expr, depth: 2 }));
             }
-            // (ite c1 (ite c2 t1 t2) t2) is (ite (and c1 c2) t1 t2).
             if else_expr == m.get_arg(then_expr, 2) {
                 let conjunction =
                     self.mk_and(m, last_result, &[condition, m.get_arg(then_expr, 0)])?;
@@ -1250,9 +1170,6 @@ impl ThRewriterCfg {
                 )?;
                 return Ok(Reduced::Rewrite(Rewrite { expr, depth: 2 }));
             }
-            // (ite c1 (ite c2 t1 t2) (ite c3 t1 t2)) is
-            // (ite (or (and c1 c2) (and (not c1) c3)) t1 t2), and with (ite c3 t2 t1) the last
-            // conjunct is (not c3).
             let is_same_branches = is_else_ite
                 && m.get_arg(then_expr, 1) == m.get_arg(else_expr, 1)
                 && m.get_arg(then_expr, 2) == m.get_arg(else_expr, 2);
@@ -1282,7 +1199,6 @@ impl ThRewriterCfg {
             }
         }
         if is_else_ite {
-            // (ite c1 t1 (ite c2 t1 t2)) is (ite (or c1 c2) t1 t2).
             if then_expr == m.get_arg(else_expr, 1) {
                 let disjunction = self.mk_or(m, &[condition, m.get_arg(else_expr, 0)])?;
                 let expr = m.mk_app(
@@ -1292,7 +1208,6 @@ impl ThRewriterCfg {
                 )?;
                 return Ok(Reduced::Rewrite(Rewrite { expr, depth: 1 }));
             }
-            // (ite c1 t1 (ite c2 t2 t1)) is (ite (or c1 (not c2)) t1 t2).
             if then_expr == m.get_arg(else_expr, 2) {
                 let negation = self.mk_not(m, last_result, m.get_arg(else_expr, 0))?;
                 let disjunction = self.mk_or(m, &[condition, negation])?;
@@ -1311,8 +1226,6 @@ impl ThRewriterCfg {
         )?))
     }
 
-    /// poly_rewriter::mk_add and mk_sub with a result: arith_rewriter's sum or difference, which
-    /// is not rewritten again.
     pub fn mk_add(&mut self, m: &mut AstManager, args: &[Expr]) -> Result<Expr, SmtError> {
         match self.arith.mk_add(m, args)? {
             Some(result) => Ok(result),
@@ -1331,8 +1244,6 @@ impl ThRewriterCfg {
     }
 }
 
-/// rewriter_tpl with th_rewriter_cfg: `RewriterTpl<ThRewriterCfg>` with the TypeScript
-/// `Rewriter`'s methods.
 #[derive(Clone, Debug)]
 pub struct Rewriter {
     pub cfg: ThRewriterCfg,
@@ -1340,7 +1251,6 @@ pub struct Rewriter {
 }
 
 impl Rewriter {
-    /// `new Rewriter(manager, options, isNestedDer = false)`.
     pub fn new(m: &AstManager, options: RewriterOptions, is_nested_der: bool) -> Rewriter {
         Rewriter {
             cfg: ThRewriterCfg::new(m, options, is_nested_der),
@@ -1348,7 +1258,6 @@ impl Rewriter {
         }
     }
 
-    /// ~imp: the members of th_rewriter_cfg go before the caches of rewriter_tpl.
     pub fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.cfg.release(m)?;
         self.engine.release(m)
@@ -1377,8 +1286,6 @@ impl Rewriter {
             .rewrite_with_bindings(m, &mut self.cfg, expr, bindings)
     }
 
-    /// releaseResult: try_ite_value writes the result of reduce_app, which is the m_r of the
-    /// rewriter that applies this one, as it goes: the first write releases what m_r held.
     pub fn release_result(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.engine.set_last_result(m, -1)
     }
@@ -1401,8 +1308,6 @@ impl Rewriter {
         self.reset(m)
     }
 
-    /// The substitution, which the caller extends between rewrites as the TypeScript's caller
-    /// extends the map it passed.
     pub fn get_substitution_mut(&mut self) -> &mut OrderedMap<Expr, Expr> {
         &mut self.cfg.substitution
     }
@@ -1466,9 +1371,6 @@ impl Rewriter {
             .mk_app_core(m, self.engine.last_result_mut(), decl, args, sort)
     }
 
-    /// The reductions of the Boolean and arithmetic rewriters, which the model evaluator applies
-    /// too. last_result is the m_r that try_ite_value writes: the model evaluator's own, which its
-    /// `releaseResult` writes in the TypeScript.
     pub fn reduce_app_core(
         &mut self,
         m: &mut AstManager,

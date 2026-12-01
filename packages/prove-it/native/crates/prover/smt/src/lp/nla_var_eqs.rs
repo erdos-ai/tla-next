@@ -1,10 +1,4 @@
 // Ported from Z3 (src/math/lp/var_eqs.h, src/math/lp/nla_defs.h), MIT license, see z3-license.txt.
-// Equivalences between signed lp variables, x = y or x = -y, with the bounds that justify them. A
-// signed variable is the index 2 * var + sign.
-//
-// TS installs the merge handler once (`setMergeHandler`, which `Emonics` calls); here the methods
-// that merge or pop take it: `merge`, `merge_plus`, `merge_minus` and `pop` take
-// `&mut impl UnionFindHandler`, which nla passes as its `Emonics` (`&mut self.emons`).
 use crate::lp::dependency::Dependency;
 use crate::lp::explanation::Explanation;
 use crate::lp::union_find::{TrailStack, UnionFind, UnionFindHandler, UnionFindUndo};
@@ -25,7 +19,6 @@ pub fn negate_signed_var(signed_var: usize) -> usize {
     signed_var ^ 1
 }
 
-// VarEqs::find over its union-find, for the merge handlers, which run while the VarEqs is borrowed.
 pub fn find_in(union_find: &UnionFind, signed_var: usize) -> usize {
     if signed_var >= union_find.num_vars() {
         signed_var
@@ -34,7 +27,6 @@ pub fn find_in(union_find: &UnionFind, signed_var: usize) -> usize {
     }
 }
 
-// An eq_justification: its dependencies up to the first null.
 pub type EqJustification = Vec<Dependency>;
 
 struct EqEdge {
@@ -174,7 +166,6 @@ impl VarEqs {
         get_signed_var_var(self.find_var(lp_var)) == lp_var
     }
 
-    // explain_bfs: the justifications along a shortest path from v1 to v2.
     pub fn explain(&mut self, v1: usize, v2: usize, explanation: &mut Explanation) {
         if v1 == v2 {
             return;
@@ -225,7 +216,6 @@ impl VarEqs {
         self.explain(self.find(signed_var), signed_var, explanation);
     }
 
-    // The members of the class of a signed variable, from the variable around the union-find cycle.
     pub fn get_class(&self, signed_var: usize) -> Vec<usize> {
         if signed_var >= self.union_find.num_vars() {
             return vec![signed_var];
@@ -242,7 +232,6 @@ impl VarEqs {
     }
 }
 
-// isMarked is a sparse TS array whose holes read as false.
 fn set_marked(is_marked: &mut Vec<bool>, signed_var: usize) {
     if is_marked.len() <= signed_var {
         is_marked.resize(signed_var + 1, false);

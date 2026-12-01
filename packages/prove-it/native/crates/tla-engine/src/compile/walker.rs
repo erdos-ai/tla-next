@@ -1,14 +1,3 @@
-//! Walks the initial predicate and the next-state relation in the order TLC does, as `action.ts`
-//! (and `codegen.ts`, which writes the same walk out as code) does. It walks conjunctions,
-//! disjunctions, quantifiers and operators as TLC's Tool does, assigning a variable at its first
-//! conjunct of the form x' = e or x' \in S, and evaluating every other conjunct as a guard.
-//!
-//! A walk is a [`Step`]: it calls its continuation once for each state it completes. It is compiled
-//! path by path, as `codegen.ts` writes it out: a branch of a conjunction is compiled with the
-//! conjuncts after it as its rest, and each conjunct knows which variables its path has assigned,
-//! so it assigns or tests without checking, and only where a path can't know does it check at run
-//! time.
-
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -31,14 +20,10 @@ use super::{
 use crate::footprint::Footprint;
 use crate::machine::{Continue, Eval, Machine, Member, Printed, RuntimeWarning, Step, UNASSIGNED};
 
-/// What ENABLED's walk stops with at its first successor (`FOUND` in `action.ts`).
 const FOUND: &str = "ENABLED found a successor";
 
-/// What a walk or a quantifier stops with where TLC enumerates a set it can't.
 pub(crate) const INFINITE_BOUND: &str = "enumerated a set TLC can't enumerate";
 
-/// What a walk stops with where it streams a set TLC holds as built, which may stream an element
-/// twice or out of order where the engine holds its normalized set.
 const HELD_STREAMED: &str =
     "unsupported: streaming a lazy set a variable or a bound name holds as TLC built it";
 
@@ -46,19 +31,14 @@ fn is_found(bail: &Bail) -> bool {
     bail.0 == FOUND
 }
 
-/// How the walk treats a conjunction once every variable has a value.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WalkOptions {
-    /// Whether the walk is of the initial predicate, which assigns unprimed variables.
     pub is_init: bool,
     /// TLC evaluates the conjuncts left once every variable has a value, rather than walking
     /// them: for the initial predicate always, and for the next-state relation with warnings on.
     pub is_shortcut: bool,
 }
 
-/// How an action is walked: as the initial predicate, with TLC's shortcut once every variable is
-/// assigned, and whether what it prints is printed, which only a search that hands over no more
-/// than the state it was expanding allows.
 #[derive(Clone, Copy, Debug)]
 pub struct ActionOptions {
     pub is_init: bool,
@@ -66,15 +46,10 @@ pub struct ActionOptions {
     pub can_print: bool,
 }
 
-/// What a compile that may only be needed as the walk runs left: its value, or why it failed,
-/// which stops the walk only if the walk needs it.
 type Deferred = Result<Eval, Bail>;
 
-// The first element of a set enumeration TLC leaves as built, and its reference.
 type Unsorted = (Eval, Option<Reference>);
 
-// A compile error, as the reason a walk stops at run time. The reasons are few and kept for the
-// run, as the TypeScript engine throws them where it compiles lazily.
 fn deferred(compiled: Compiling<Compiled>) -> Deferred {
     compiled.map(|compiled| compiled.eval).map_err(|error| {
         let reason = match error {
@@ -97,7 +72,6 @@ fn step(
     Arc::new(walk)
 }
 
-// The variables a walk assigns: the current state's in the initial predicate, else the next's.
 fn target<'m>(machine: &'m mut Machine<'_>, is_init: bool) -> &'m mut Vec<Id> {
     if is_init {
         &mut machine.cur
@@ -106,7 +80,6 @@ fn target<'m>(machine: &'m mut Machine<'_>, is_init: bool) -> &'m mut Vec<Id> {
     }
 }
 
-// The element at a position of a set, or of the tuple a walk of a universal quantifier also takes.
 pub(super) fn element_at(machine: &Machine<'_>, id: Id, position: u32) -> Id {
     if machine.store.kind_of(id) == KIND_SET {
         machine.store.element_at(id, position)
@@ -115,7 +88,6 @@ pub(super) fn element_at(machine: &Machine<'_>, id: Id, position: u32) -> Id {
     }
 }
 
-/// The set an action enumerates: a set, or the tuple of a lazy set's elements in TLC's order.
 #[derive(Clone)]
 pub(super) struct Ordered {
     pub(super) eval: Eval,
@@ -123,8 +95,6 @@ pub(super) struct Ordered {
 }
 
 impl Ordered {
-    /// The enumeration of a bound, which fails where TLC's of the set fails
-    /// (`Compiled::check_enumerated`).
     pub(super) fn checked(self, set: Compiled) -> Ordered {
         let (inner, is_ordered) = (self.eval, self.is_ordered);
         Ordered {
@@ -149,9 +119,6 @@ impl Ordered {
     }
 }
 
-/// What a walk does once a conjunct is done: a step, or, for `None`, the walk's own continuation.
-/// The walk is compiled path by path, as `codegen.ts` writes it out: each conjunct knows the step
-/// after it, so nothing at run time builds a continuation or keeps an undo stack.
 type Rest = Option<Step>;
 
 #[inline(always)]
@@ -162,15 +129,10 @@ fn run_rest(rest: &Rest, machine: &mut Machine<'_>, on_complete: &mut Continue<'
     }
 }
 
-// Whether a variable is unassigned, assigned, or either, on the path being compiled (`UNASSIGNED`,
-// `ASSIGNED` and `UNKNOWN` in `codegen.ts`).
 const UNSET: u8 = 0;
 const SET: u8 = 1;
 const EITHER: u8 = 2;
 
-/// What the walk knows of each variable on a path, the variables past `states` being `beyond`,
-/// and, for a variable a Print or PrintT reads, how the assignment that gave it its value on the
-/// path built that value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Known {
     states: Vec<u8>,
@@ -198,7 +160,6 @@ enum Shortcut {
 }
 
 impl Known {
-    /// A walk starts with every variable unassigned.
     fn start() -> Known {
         Known {
             states: Vec::new(),
@@ -207,7 +168,6 @@ impl Known {
         }
     }
 
-    /// Nothing known, which is right on every path.
     fn unknown() -> Known {
         Known {
             states: Vec::new(),
@@ -234,7 +194,6 @@ impl Known {
         known
     }
 
-    /// The variable assigned on the path, by an assignment that built its value so.
     fn with_source(&self, variable: u32, source: Option<Assigned>) -> Known {
         let mut known = self.with(variable, SET);
         if let Some(source) = source {
@@ -243,7 +202,6 @@ impl Known {
         known
     }
 
-    /// How the assignment on the path built the variable's value, where the walk knows it.
     pub(crate) fn source(&self, variable: u32) -> Option<Assigned> {
         self.sources
             .iter()
@@ -251,7 +209,6 @@ impl Known {
             .map(|&(_, source)| source)
     }
 
-    /// After a walk the compiler doesn't follow: what was assigned still is, and the rest may be.
     fn opaque(&self) -> Known {
         Known {
             states: self
@@ -260,12 +217,10 @@ impl Known {
                 .map(|&state| if state == SET { SET } else { EITHER })
                 .collect(),
             beyond: EITHER,
-            // A variable assigned before stays as that assignment built it.
             sources: self.sources.clone(),
         }
     }
 
-    // How many variables are assigned at least, and how many more may be.
     fn shortcut(&self, width: u32) -> Shortcut {
         let assigned = self.states.iter().filter(|&&state| state == SET).count() as u64;
         let either = if self.beyond == EITHER {
@@ -288,19 +243,10 @@ impl Known {
     }
 }
 
-// The slots of the names a piece reads that its atom fixes, each with its value.
 type Pins = Box<[(u32, Id)]>;
 
-/// The continuation a compile of a walk takes: given what is known on a path, the rest of the walk
-/// after it. It may be asked for several paths, so callers that branch share it through
-/// [`Shared`].
 type Then<'t, 'a> = dyn FnMut(&mut Compiler<'a>, &Known) -> Compiling<Rest> + 't;
 
-/// A continuation compiled once for each thing known on the paths that reach it: a few, and past
-/// those once for nothing known, so a walk compiles in time linear in its size. Each compile of a
-/// branching conjunct shares its own continuation, so the walk as a whole also has a budget:
-/// independent branches would otherwise compile the rest of the walk once per combination of
-/// them.
 struct Shared<'s, 't, 'a> {
     then: &'s mut Then<'t, 'a>,
     compiled: Vec<(Known, Rest)>,
@@ -337,9 +283,6 @@ impl<'s, 't, 'a> Shared<'s, 't, 'a> {
     }
 }
 
-/// What an assignment assigns: an expression's value, or the variable's current value, as
-/// UNCHANGED assigns it. `Held` is the value of a set TLC keeps lazy, with its reference, and
-/// whether a walk streams the variable before TLC fingerprints the state (`Machine::held`).
 #[derive(Clone)]
 enum Source {
     Value(Eval),
@@ -347,16 +290,10 @@ enum Source {
     Current,
 }
 
-/// One conjunct, or one variable of an UNCHANGED, of a run of them the compiler knows the
-/// assignments of on its path.
 enum Op {
-    /// A guard, or one conjunct of the rest TLC's shortcut evaluates, failing with its reason.
     Check(Eval, &'static str),
-    /// A guard whose value is a fused predicate's, which is always a boolean.
     Holds(Test),
-    /// An assignment of a variable unassigned on the path.
     Assign(u32, Source),
-    /// An assignment of a variable assigned on the path: an equality test.
     Test(u32, Source),
     Unchanged(u32, NodeId),
     /// TLC's shortcut passes a conjunct it would walk (`shortcuts.isPastWalk`).
@@ -371,19 +308,14 @@ fn read_source(machine: &mut Machine<'_>, source: &Source, variable: u32) -> Out
     }
 }
 
-/// A run of conjuncts, then the rest of the walk. Its assignments are undone in reverse once the
-/// rest returns, or once a conjunct stops it, as each conjunction of `action.ts` unassigns its own.
 struct Segment<const IS_INIT: bool> {
     ops: Box<[Op]>,
-    // The variables the ops assign, in order, for the undo.
     assigns: Box<[u32]>,
-    // Whether an op assigns a set TLC keeps lazy, which the undo forgets (`Machine::held`).
     is_holding: bool,
     rest: Rest,
 }
 
 impl<const IS_INIT: bool> Segment<IS_INIT> {
-    // Applies one conjunct: whether the walk goes on past it.
     #[inline(always)]
     fn apply(&self, machine: &mut Machine<'_>, op: &Op) -> Outcome<bool> {
         match op {
@@ -465,7 +397,6 @@ impl<const IS_INIT: bool> Segment<IS_INIT> {
     }
 }
 
-// A guard, tested in place where it compiled to a fused predicate.
 fn guard(compiled: Compiled) -> Op {
     match &compiled.predicate {
         Some(predicate) => Op::Holds(predicate.build()),
@@ -473,7 +404,6 @@ fn guard(compiled: Compiled) -> Op {
     }
 }
 
-// A walk's first step, a guard `f[k] = c` of a variable and a bound name.
 #[derive(Clone, Copy)]
 pub(crate) struct Leading {
     variable: u32,
@@ -502,7 +432,6 @@ fn step_address(step: &Step) -> usize {
     Arc::as_ptr(step).cast::<()>() as usize
 }
 
-// A run of conjuncts before the rest, or the rest alone.
 fn segment(ops: Vec<Op>, rest: Rest, is_init: bool) -> Rest {
     if ops.is_empty() {
         return rest;
@@ -537,8 +466,6 @@ fn segment(ops: Vec<Op>, rest: Rest, is_init: bool) -> Rest {
     })
 }
 
-// An assignment of a variable that may or may not be assigned on the path: it assigns or tests,
-// as the run-time check decides.
 fn either_step(
     variable: u32,
     source: Source,
@@ -577,10 +504,6 @@ fn either_step(
     })
 }
 
-// Whether streaming a set TLC holds as built may yield other than the engine's normalized set,
-// in its order: the set itself where its stream yields an element twice or out of order, or
-// else, for a set built from it, where it is of a kind that may, or where the engine has no
-// reference of it.
 fn streams_unlike(
     machine: &mut Machine<'_>,
     lazy: Option<&Lazy>,
@@ -593,7 +516,6 @@ fn streams_unlike(
     }
 }
 
-// A deferred compile as an expression, which fails only once the walk evaluates it.
 fn deferred_eval(deferred: Deferred) -> Eval {
     match deferred {
         Ok(evaluate) => evaluate,
@@ -601,8 +523,6 @@ fn deferred_eval(deferred: Deferred) -> Eval {
     }
 }
 
-/// A conjunct of a conjunction, as the walk treats it: assigning, an UNCHANGED of variables, a
-/// guard, or walked.
 #[derive(Clone)]
 enum Shape {
     Assign(u32, NodeId),
@@ -617,31 +537,24 @@ struct Item {
     shape: Shape,
 }
 
-// A walk of a universal quantifier whose body assigns or branches, as TLC walks the conjunction of
-// its body over the bindings: the first binding, then the others in reverse.
 struct WalkedForall {
     levels: Vec<(Ordered, u32)>,
     body: Step,
-    // The body as a guard, for the shortcut of the initial predicate.
     guard: Option<Deferred>,
     is_init: bool,
     width: u32,
 }
 
-// A run of a walked universal quantifier: each level's set, its stride and the slot's value
-// before, and the number of bindings.
 struct ForallRun {
     sets: Vec<(Id, u64, Id)>,
     count: u64,
 }
 
 impl WalkedForall {
-    // Binds the names for binding `index`, numbered with the first name varying fastest.
     fn bind(&self, run: &ForallRun, machine: &mut Machine<'_>, index: u64) {
         let binding = if index == 0 { 0 } else { run.count - index };
         for (level, &(set, stride, _)) in run.sets.iter().enumerate() {
             let size = u64::from(machine.store.size_of(set));
-            // Below the set's size, so it fits the store's u32 positions.
             let position = ((binding / stride) % size) as u32;
             let element = element_at(machine, set, position);
             machine.locals[self.levels[level].1 as usize] = element;
@@ -681,8 +594,6 @@ impl WalkedForall {
             return on_complete(machine);
         }
         self.bind(run, machine, index);
-        // The rest of the conjunction rebinds the names for the next binding, so this binding's
-        // walk gets them back once the rest returns.
         (self.body)(machine, &mut |machine: &mut Machine<'_>| {
             self.visit(run, machine, index + 1, on_complete)?;
             self.bind(run, machine, index);
@@ -692,8 +603,6 @@ impl WalkedForall {
 
     fn run(&self, machine: &mut Machine<'_>, on_complete: &mut Continue<'_>) -> Outcome<()> {
         let mut sets = Vec::with_capacity(self.levels.len());
-        // The TS engine counts the bindings in a double, so they never wrap; a count past u64 can't
-        // be walked anyway, and hands over.
         let mut bindings = 1u64;
         for (set, slot) in &self.levels {
             let id = (set.eval)(machine)?;
@@ -711,12 +620,8 @@ impl WalkedForall {
     }
 }
 
-/// What a lazily kept function applied in an action walks: its body at the argument.
-/// The walk of a recursive function's body, compiled once for what the walk knows where an action
-/// applies the function, and the slots from its argument's to the last the walk binds.
 pub(crate) struct WalkedFunction {
     body: NodeId,
-    // The scope the function's body closes over, kept so its address isn't reused.
     scope: Option<Rc<Scope>>,
     is_primed: bool,
     can_print: bool,
@@ -727,12 +632,8 @@ pub(crate) struct WalkedFunction {
     walk: Arc<OnceLock<(Rest, u32)>>,
 }
 
-/// The walk of a RECURSIVE operator's body, compiled once for what the walk knows where an action
-/// applies the operator and the variables its arguments name, and the slots from its first
-/// parameter's to the last the walk binds.
 pub(crate) struct WalkedOperator {
     key: OperatorKey,
-    // The operator a LET defines, kept so its address isn't reused.
     _operator: Option<Rc<Operator>>,
     variables: Vec<Option<(u32, bool)>>,
     is_primed: bool,
@@ -760,7 +661,6 @@ struct LazyApplication<'a> {
     is_recursive: bool,
 }
 
-// The slots bound in a scope and the scopes its bindings close over, which ENABLED may read.
 fn get_bound_slots(scope: &Option<Rc<Scope>>, slots: &mut Vec<u32>, seen: &mut HashSet<usize>) {
     let mut current = scope.clone();
     while let Some(node) = current {
@@ -781,8 +681,6 @@ fn get_bound_slots(scope: &Option<Rc<Scope>>, slots: &mut Vec<u32>, seen: &mut H
     }
 }
 
-/// A guard the walk compiles, with what the walk knows on its path where the guard is a Print or
-/// PrintT (`Compiler::print_sources`).
 #[derive(Clone)]
 pub(crate) struct PrintSources {
     pub(crate) item: NodeId,
@@ -805,10 +703,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // --- what the walk needs to know about an expression ---
-
-    /// What an expression that may be an action names: a user-defined operator expanded with its
-    /// arguments, or a binding of an argument that is itself an action (`resolveAction`).
     pub(crate) fn resolve_action(
         &mut self,
         node: NodeId,
@@ -817,8 +711,6 @@ impl<'a> Compiler<'a> {
         self.resolve_operator(node, context, false)
     }
 
-    // The body of an operator an expression applies, with its arguments bound, where the walk
-    // goes into it: a recursive one only where `is_recursive_taken`.
     fn resolve_operator(
         &mut self,
         node: NodeId,
@@ -915,8 +807,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // For f[e] where TLC keeps f lazy, a LET's function or a function constructor: the body of f
-    // walked at e (`resolveLazyApplication`).
     fn resolve_lazy_application(
         &mut self,
         node: NodeId,
@@ -997,8 +887,6 @@ impl<'a> Compiler<'a> {
         }))
     }
 
-    // The variable an expression such as x' (or x in the initial predicate) assigns, following
-    // operator arguments and zero-arity definitions.
     fn get_assignable(
         &mut self,
         node: NodeId,
@@ -1092,15 +980,10 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // The engine follows names to what they're bound to as it compiles, so only a target under a
-    // LET may assign a variable it can't find. TLC finds such a target as it runs.
     fn is_possibly_assignable(&self, node: NodeId) -> bool {
         matches!(self.node(node).1, NodeKind::Let { .. })
     }
 
-    // Whether an expression is a guard, which TLC evaluates rather than walks.
-    // A guard of the walk, compiled with what the walk knows on its path, which a Print or PrintT
-    // that is the guard itself reads of the variables it prints (`print_sources`).
     fn compile_printing(
         &mut self,
         node: NodeId,
@@ -1119,8 +1002,6 @@ impl<'a> Compiler<'a> {
         compiled
     }
 
-    /// Whether a Print or PrintT reads the variable in its arguments, so that the walk notes how
-    /// its assignments build its value.
     pub(crate) fn is_printed_variable(&self, variable: u32) -> bool {
         self.printed_variables
             .get_or_init(|| {
@@ -1200,14 +1081,10 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // The expressions directly inside one, as `collectChildren` finds them.
     pub(super) fn children(&self, node: NodeId) -> Vec<NodeId> {
         self.node(node).1.children()
     }
 
-    // Whether an expression has a disjunction or an existential, for each of which TLC generates
-    // a successor when it walks the expression; or, with `is_assigning`, whether walking it may
-    // assign a variable.
     fn has_walk(
         &mut self,
         node: NodeId,
@@ -1228,7 +1105,6 @@ impl<'a> Compiler<'a> {
         if is_found {
             return Ok(true);
         }
-        // The initial predicate assigns a variable unprimed, by x = e or x \in S.
         if is_assigning
             && is_init
             && let NodeKind::Apply { name, args } = kind
@@ -1261,10 +1137,6 @@ impl<'a> Compiler<'a> {
         Ok(false)
     }
 
-    // TLC walks the body of a function it keeps lazy where an action applies it (getNextStates),
-    // the body of a recursive function too, which may apply the function again. The body's walk
-    // is compiled once for what the walk knows, and runs at each application with a continuation
-    // that goes on with the rest of the walk where the application is, the caller's slots back.
     fn walk_recursive_application(
         &mut self,
         lazy: &LazyApplication<'a>,
@@ -1368,8 +1240,6 @@ impl<'a> Compiler<'a> {
         })))
     }
 
-    // A RECURSIVE operator an expression applies: its parameters, its body and the context the
-    // body sees before they are bound.
     fn resolve_recursive_operator(
         &mut self,
         node: NodeId,
@@ -1413,7 +1283,6 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    // Whether an expression applies a RECURSIVE operator whose body TLC walks.
     fn is_recursive_walk(
         &mut self,
         node: NodeId,
@@ -1426,8 +1295,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // The variable an argument names, and whether primed: what an operator's body may assign
-    // through the parameter.
     fn get_named_variable(
         &mut self,
         node: NodeId,
@@ -1467,12 +1334,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // TLC walks a RECURSIVE operator's body where the initial predicate or an action applies it,
-    // as any operator's, which a walk compiled path by path can't unroll. The body's walk is
-    // compiled once for what the walk knows and the variables the arguments name, which decide
-    // what the body assigns, and each application runs it a level deeper with the other
-    // arguments' values in the parameters' slots. What the body assigns the compiler doesn't
-    // follow, so the rest of the walk knows only what was assigned before.
     fn walk_recursive_operator(
         &mut self,
         recursive: &RecursiveApplication,
@@ -1516,8 +1377,6 @@ impl<'a> Compiler<'a> {
                 && walked.is_shortcut == options.is_shortcut
                 && walked.known == *known
         };
-        // A body that assigns applies itself knowing more each level down, so past a few of
-        // what a walk may know the body compiles for nothing known.
         let body_known = if self
             .walked_operators
             .iter()
@@ -1653,16 +1512,6 @@ impl<'a> Compiler<'a> {
             || self.has_walk(node, context, false, is_init, 0)?)
     }
 
-    // The elements of a set in the order TLC enumerates them where an action assigns a variable
-    // from it, which streams it: the set itself when TLC normalizes it, else a tuple of its
-    // elements in the interpreter's order, cached like any other value. Where the set streams a
-    // variable the step assigned a set TLC keeps lazy, or a name bound to the first element of a
-    // set enumeration, TLC streams that set as it built it (`Machine::held`,
-    // `Compiled::unsorted_first`), which the walk follows only where that streams the normalized
-    // set: the variable or name itself where its set streams its elements once each and in
-    // order, and a set built of it where its set is of a kind that streams none twice. With it,
-    // the first element of a set enumeration, which TLC leaves as built (`ValueVec.sort`) and
-    // `x \in S` may assign.
     fn compile_streamed(
         &mut self,
         node: NodeId,
@@ -1673,7 +1522,6 @@ impl<'a> Compiler<'a> {
         let is_init = context.is_init;
         let mut streamed = Vec::new();
         let is_followed = self.stream_names(node, true, context, &mut streamed);
-        // Whether the set streams what a read names, and whether as itself.
         let streams = |is_read: &dyn Fn(NodeId) -> bool| {
             if !is_followed {
                 return Some(false);
@@ -1761,11 +1609,6 @@ impl<'a> Compiler<'a> {
         Ok((ordered, first))
     }
 
-    // The variable whose set a guard `Cardinality(v) < e`, or another comparison of it, sizes,
-    // in the step that assigns it. TLC evaluates both sides of the comparison, and Cardinality
-    // asks the set its size (`FiniteSets.Cardinality`), which a set TLC keeps lazy answers by
-    // caching itself as its normalized set (`UnionValue.size`, `SetCupValue.size`,
-    // `SetPredValue.size`, `SetCapValue.size`, `SetDiffValue.size`).
     fn sized_variable(&self, node: NodeId, is_init: bool) -> Option<u32> {
         let builtin = |node: NodeId| match self.node(node).1 {
             NodeKind::Apply { name, args } if !name.is_local => match name.resolution {
@@ -1801,13 +1644,6 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    // The reads of variables and bound names a set streams, each with whether it is the set
-    // itself, or else one it is built of: the set, a branch of an IF or CASE, an operand of a
-    // UNION, `\cup`, `\cap` or `\`, the set a filter filters, the range of a set of functions,
-    // or a set of records' or tuples' component, as TLC streams each of those it builds a set of
-    // (`UnionValue`, `SetCupValue`, `SetCapValue`, `SetDiffValue`, `SetPredValue`,
-    // `SetOfFcnsValue`, `SetOfRcdsValue`, `SetOfTuplesValue`). Whether the walk follows the set,
-    // which it doesn't through a name a LET, an argument or a definition binds.
     fn stream_names(
         &self,
         node: NodeId,
@@ -1892,7 +1728,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // A compiled set in the order TLC enumerates it, `node` naming it where TLC keeps it lazy.
     pub(super) fn order(
         &mut self,
         set: Compiled,
@@ -1900,8 +1735,6 @@ impl<'a> Compiler<'a> {
         context: &Context,
         is_streamed: bool,
     ) -> Compiling<Ordered> {
-        // TLC fails enumerating a set it only tests for membership, such as Nat, which the
-        // engine doesn't enumerate elsewhere without TLC doing so.
         if set.infinite.is_some() {
             return Ok(Ordered {
                 eval: eval(|_| Err(Bail(INFINITE_BOUND))),
@@ -2000,17 +1833,12 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // --- the walk ---
-
-    /// Compiles the walk of an action, or of the initial predicate, from a state with no variable
-    /// assigned.
     pub(crate) fn compile_step(
         &mut self,
         node: NodeId,
         context: &Context,
         options: WalkOptions,
     ) -> Compiling<Step> {
-        // ENABLED compiles a walk of its own inside another's.
         let outer = std::mem::replace(&mut self.specialisations, 0);
         let binders = std::mem::take(&mut self.binders);
         let step = self.compile_step_from(node, context, options, &Known::start());
@@ -2019,7 +1847,6 @@ impl<'a> Compiler<'a> {
         step
     }
 
-    // A walk with its own continuation, from a path where `known` holds.
     fn compile_step_from(
         &mut self,
         node: NodeId,
@@ -2031,7 +1858,6 @@ impl<'a> Compiler<'a> {
         Ok(rest.unwrap_or_else(|| step(|machine, on_complete| on_complete(machine))))
     }
 
-    // Compiles the walk of an expression on a path where `known` holds, followed by `then`.
     fn walk(
         &mut self,
         node: NodeId,
@@ -2045,14 +1871,10 @@ impl<'a> Compiler<'a> {
             .walk_depth()
             .and_then(|()| self.walk_kind(node, context, options, known, then));
         self.depth -= 1;
-        // The bits a walk through the node sets, and those it sets where the names it reads that
-        // the atoms fix have their values: each the slot the name reads here and the value.
         let mut bits = 0u64;
         let mut pinned: Vec<(u64, Pins)> = Vec::new();
         let mut pieces = std::mem::take(&mut self.pieces);
         for piece in pieces.iter_mut().filter(|piece| piece.node == node) {
-            // A name the walk doesn't read from a slot here, through arguments that are names,
-            // may be any value: the walk sets no bit through the node here.
             let found: Option<Vec<_>> = piece
                 .reads
                 .iter()
@@ -2068,8 +1890,6 @@ impl<'a> Compiler<'a> {
                     .find(|&&(exists, bound, _)| exists == pin.exists && bound == pin.bound)
                     .map(|&(_, _, slot)| slot)
             };
-            // The walk through the node here is the one the match read: inside each `\E` the
-            // atom fixes, with each name read through the same arguments from its `\E`.
             if piece.pins.iter().all(|pin| binder_slot(pin).is_some())
                 && piece
                     .reads
@@ -2097,7 +1917,6 @@ impl<'a> Compiler<'a> {
         if bits == 0 && pinned.is_empty() {
             return result;
         }
-        // A walk through a piece of an action atom marks the steps it takes as the action's.
         let rest = result?;
         let address = rest.as_ref().map(step_address);
         let wrapped = step(move |machine, on_complete| {
@@ -2116,7 +1935,6 @@ impl<'a> Compiler<'a> {
             machine.piece_bits = outer;
             result
         });
-        // The guard the walk starts with still leads it.
         if let Some(address) = address {
             if let Some(leading) = self.leading_guards.get(&address).map(|found| found.1) {
                 self.leading_guards
@@ -2130,9 +1948,6 @@ impl<'a> Compiler<'a> {
         Ok(Some(wrapped))
     }
 
-    // The slot a name reads where the walk compiles in `context`, through parameters whose arguments
-    // are names, and the nodes of those arguments, innermost first: none where it reads anything
-    // else, so that the walk may not know its value.
     fn get_read_slot(&self, context: &Context, name: TextId) -> Option<(u32, Vec<NodeId>)> {
         let mut arguments = Vec::new();
         let mut scope = context.scope.clone();
@@ -2250,8 +2065,6 @@ impl<'a> Compiler<'a> {
                     inner = binder.context;
                     levels.push((set, binder.slots[0]));
                 }
-                // Each binding's walk starts where the last left off, which the compiler doesn't
-                // follow, so it knows only what was assigned before.
                 let after = known.opaque();
                 let walk = self.compile_step_from(*body, &inner, options, &after)?;
                 let guard = is_init.then(|| deferred(self.compile(*body, &inner)));
@@ -2308,7 +2121,6 @@ impl<'a> Compiler<'a> {
                     None => None,
                 };
                 Ok(Some(step(move |machine, on_complete| {
-                    // TLC generating throws an UnsupportedOperationException at a CASE.
                     if machine.generate.is_some() {
                         return Err(Bail("unsupported: a CASE TLC fails to generate from"));
                     }
@@ -2434,8 +2246,6 @@ impl<'a> Compiler<'a> {
                 }
                 let walk = self.walk(lazy.body, &inner, options, known, then)?;
                 Ok(Some(step(move |machine, on_complete| {
-                    // Each argument once, as the interpreter evaluates it: a Print in it prints
-                    // once.
                     let at = machine.stack.len();
                     for (argument, ..) in &parameters {
                         match argument(machine) {
@@ -2474,7 +2284,6 @@ impl<'a> Compiler<'a> {
                     if let Some(variable) = self.get_assignable_index(args[0], context, is_init)? {
                         return match operator {
                             "=" => self.walk_conjunction(&[node], context, options, known, then),
-                            // TLC assigns x' each subset of S, as x' \in SUBSET S.
                             _ => self.walk_membership(
                                 variable,
                                 (args[1], operator == "\\subseteq"),
@@ -2532,8 +2341,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // The walk of an `\E`, its bound names each taking each value of its set, inside which the
-    // `\E` is one of `binders` to the pieces in its body but not to the walk after it.
     #[allow(clippy::too_many_arguments)]
     fn walk_exists(
         &mut self,
@@ -2620,8 +2427,6 @@ impl<'a> Compiler<'a> {
         })))
     }
 
-    // Notes a walk whose first step is a guard `f[k] = c` of a variable and a bound name, keeping
-    // the step alive so that its address names it alone.
     fn led(
         &mut self,
         rest: Rest,
@@ -2639,11 +2444,6 @@ impl<'a> Compiler<'a> {
         rest
     }
 
-    // A disjunction each of whose walks starts with a guard `f[k] = c` of the same variable and
-    // bound name, as PlusCal's `pc[self] = "label"` does: `f[k]` is read once, where the first
-    // walk would read it, and each walk is entered only where its constant equals that value, in
-    // order. Each walk still tests its own guard, so it finds and bails as it would have, and the
-    // reads it saves are of a variable and a bound name, which can't differ or have effects.
     fn switch(&self, branches: &[Rest]) -> Option<Step> {
         let leads = branches
             .iter()
@@ -2681,7 +2481,6 @@ impl<'a> Compiler<'a> {
         }))
     }
 
-    // UNCHANGED e as a step: an assignment or test of each variable of e, or a guard.
     fn walk_unchanged(
         &mut self,
         expression: NodeId,
@@ -2792,8 +2591,6 @@ impl<'a> Compiler<'a> {
         self.conjunction(&items, context, options, 0, 0, known.clone(), then)
     }
 
-    // The conjuncts of a conjunction from one on (and, within an UNCHANGED, from one of its
-    // variables on), as a segment of what the path knows, then the rest.
     #[allow(clippy::too_many_arguments)]
     fn conjunction(
         &mut self,
@@ -2968,8 +2765,6 @@ impl<'a> Compiler<'a> {
         Ok(self.led(segment(ops, rest, is_init), leading, &first_guard))
     }
 
-    // The walk of one conjunct that branches, or of the conjunction from it on, its rest the
-    // conjuncts after it.
     #[allow(clippy::too_many_arguments)]
     fn conjunct(
         &mut self,
@@ -3009,9 +2804,6 @@ impl<'a> Compiler<'a> {
         walked
     }
 
-    // The pruning of the enumeration of the conjunct at `index` where it is `x' \in [D -> T]`,
-    // x unassigned, and the conjuncts after it give one (`pruned`). What fails to compile for it
-    // leaves the walk as it is.
     fn get_conjunct_pruning(
         &mut self,
         items: &Rc<[Item]>,
@@ -3041,7 +2833,6 @@ impl<'a> Compiler<'a> {
         }
         let following: Vec<NodeId> = items[index + 1..].iter().map(|item| item.node).collect();
         let (length, keys) = self.get_pruned_prefix(variable, *set, &following, context)?;
-        // The conjuncts before the quantifier, walked to their end, as the pre-pass walks them.
         let prefix: Rc<[Item]> = items[index + 1..index + 1 + length].into();
         let after = known.with(variable, SET);
         let walk = self
@@ -3060,7 +2851,6 @@ impl<'a> Compiler<'a> {
         .flatten()
     }
 
-    // The conjunction from a conjunct on, past the shortcut's check, which its caller made.
     #[allow(clippy::too_many_arguments)]
     fn conjunction_from(
         &mut self,
@@ -3076,7 +2866,6 @@ impl<'a> Compiler<'a> {
             is_shortcut: false,
             ..options
         };
-        // The conjunct at `index` without the check, and the ones after it with it.
         let mut rest = |compiler: &mut Compiler<'a>, known: &Known| {
             compiler.conjunction(items, context, options, index + 1, 0, known.clone(), then)
         };
@@ -3092,7 +2881,6 @@ impl<'a> Compiler<'a> {
         )
     }
 
-    // The conjuncts from one on, as the guards TLC's shortcut evaluates them as.
     fn shortcut_guards(
         &mut self,
         items: &Rc<[Item]>,
@@ -3110,8 +2898,6 @@ impl<'a> Compiler<'a> {
             guards.push(Op::PastWalk);
         }
         for item in &items[index..] {
-            // A conjunct that fails to compile as the walk would compile it fails the walk's
-            // compile, even past the shortcut, as each conjunction compiles all of its conjuncts.
             match &item.shape {
                 Shape::Assign(_, value) => {
                     self.compile(*value, context)?;
@@ -3132,14 +2918,6 @@ impl<'a> Compiler<'a> {
         Ok(guards)
     }
 
-    // Whether TLC's membership of a value in a set, which it tests as it evaluates `x' \in S` as a
-    // predicate, can't fail for a value whose shape joins those the walk assigned from the set:
-    // the forms below, each from its `member` at d8fb231 (perf.md, "Plan (i), as built"), and
-    // nothing else. An enumerated set (`SetEnumValue.member`, `ValueVec.search`) compares the
-    // value with its elements by `compareTo` or `equals`, each of which the walk assigned; an
-    // integer interval (`IntervalValue.member`) fails only on a value that isn't an integer or an
-    // untyped model value where it isn't empty, and the walk assigned an integer from it. A
-    // definition with no arguments is the set its body is.
     fn is_membership_covered(&self, set: NodeId, seen: &mut HashSet<NodeId>) -> bool {
         if !seen.insert(set) {
             return false;
@@ -3163,7 +2941,6 @@ impl<'a> Compiler<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    // `x \in S`, or, where `is_power_set`, `x \subseteq S`, which assigns x each subset of S.
     fn walk_membership(
         &mut self,
         variable: u32,
@@ -3177,8 +2954,6 @@ impl<'a> Compiler<'a> {
         let is_init = options.is_init;
         let index = variable as usize;
         let state = known.get(variable);
-        // The guard only where the variable is assigned already, as the TypeScript engine compiles
-        // it only where it may be.
         if state == SET {
             let guard = deferred(self.compile(guard, context));
             let rest = then(self, known)?;
@@ -3190,7 +2965,6 @@ impl<'a> Compiler<'a> {
                 },
             )));
         }
-        // `x' \subseteq S` enumerates SUBSET S, which isn't empty where S is.
         let is_covered = !is_power_set && self.is_membership_covered(set, &mut HashSet::new());
         let set_node = set;
         let (set, unsorted) = if is_power_set {
@@ -3242,7 +3016,6 @@ impl<'a> Compiler<'a> {
             }
             let id = (set.eval)(machine)?;
             let size = set.size(machine, id)?;
-            // Only Next's walks reach TLC's predicate evaluation of Next.
             if !is_init && (size == 0 || !is_covered) {
                 machine.note_unsafe_membership();
             }
@@ -3318,11 +3091,6 @@ impl<'a> Compiler<'a> {
         })))
     }
 
-    // --- ENABLED ---
-
-    // Whether A has a successor depends only on what A reads of the current state and the names
-    // bound around it. The footprint of A as a predicate says what that is; if the engine can't
-    // compile it so, ENABLED reads everything.
     fn get_enabled_footprint(&mut self, action: NodeId, context: &Context) -> Compiling<Footprint> {
         match self.compile(action, &context.primed(false)) {
             Ok(compiled) => Ok(Footprint {
@@ -3410,7 +3178,6 @@ impl<'a> Compiler<'a> {
     }
 }
 
-// A bound of `\E`: its set, and the slots its name or tuple of names binds (`assign_bound`).
 type Level = (Ordered, Vec<u32>, bool);
 
 fn exists_step(levels: Vec<Level>, body: Rest, reject: Option<Reject>) -> Step {
@@ -3463,13 +3230,11 @@ fn generated_disjunction(
     Ok(())
 }
 
-// `(int) Math.floor(rng.nextDouble() * alen)` of the worker's generator.
 fn draw_disjunct(machine: &mut Machine<'_>, count: usize) -> Outcome<usize> {
     let generate = machine.generate.as_mut().ok_or(Bail(NOT_GENERATING))?;
     Ok(generate.random.next_index(count))
 }
 
-// `rng.nextPrime()` of the worker's generator.
 fn draw_stride(machine: &mut Machine<'_>) -> Outcome<usize> {
     let generate = machine.generate.as_mut().ok_or(Bail(NOT_GENERATING))?;
     Ok(tla_values::random::next_prime(&mut generate.random) as usize)
@@ -3550,8 +3315,6 @@ fn generated_exists(
     }
 }
 
-/// What a walk of an action TLC generates stops at where it draws from a set TLC keeps lazy,
-/// whose order the engine doesn't follow.
 const GENERATED_LAZY: &str = "unsupported: generating from a set TLC keeps lazy";
 
 fn enumerated_exists_step(levels: Vec<Level>, body: Rest, reject: Option<Reject>) -> Step {
@@ -3611,8 +3374,6 @@ fn enumerated_exists_step(levels: Vec<Level>, body: Rest, reject: Option<Reject>
 }
 
 impl<'a> Compiler<'a> {
-    /// The context an instance's scope stands for, or `None` for one that binds what the engine
-    /// can't translate, such as a builtin (`contextFromScope`).
     fn context_from_scope(&mut self, scope: Option<Index>) -> Compiling<Option<Context>> {
         let Some(index) = scope else {
             return Ok(Some(Context::ROOT));
@@ -3631,8 +3392,6 @@ impl<'a> Compiler<'a> {
         let Some(parent) = self.context_from_scope(scope.parent)? else {
             return Ok(None);
         };
-        // A closure or thunk in the reference may close over the scope that binds it, so a binding
-        // whose scope is its own node reaches the scope that binds it once that exists.
         let mut own_scope: Option<&RefCell<std::rc::Weak<Scope>>> = None;
         let binding = match &scope.binding {
             ScopeBinding::Value(Some(value)) => Binding::Value {

@@ -1,11 +1,3 @@
-//! Helpers for the provers' tests, whose expectations in `testdata/provers` are recorded from the
-//! TypeScript (classical.ts, intuitionistic.ts and blast) by a script that runs the same tactics on
-//! the same goals under the same step limit, apart from the intro and dest problems of a rule with
-//! meta-level premises, which the TypeScript refused and which hold what flat_rule gives.
-//!
-//! The rules are the logic's (`tla::logic`), set up as `tla::classical_setup` and `tla::context`
-//! set them up.
-
 use std::rc::Rc;
 
 use prove_decide::Limits;
@@ -30,7 +22,6 @@ use super::classical::{
     inst0_step_tac, instp_step_tac, safe_tac, unsafe_step_tac, with_claset,
 };
 
-/// The proof context of tla/context.ts, which the provers' tests run in.
 pub(crate) fn proof_context() -> Rc<ProofContext> {
     thread_local!(static CONTEXT: Rc<ProofContext> = Rc::new(get_proof_context(&load_logic()).unwrap()));
     CONTEXT.with(Rc::clone)
@@ -40,8 +31,6 @@ fn fact(name: &str) -> Thm {
     get_fact(&load_logic(), name).unwrap()
 }
 
-/// A goal by the name the script gives it: `thy:` a fixture theory's statement, `fact:` a fact of
-/// the logic, `rule:` a rule of the claset's lists.
 pub(crate) fn goal_of(name: &str) -> Term {
     if let Some(file) = name.strip_prefix("thy:") {
         return fixture_goal(file);
@@ -67,7 +56,6 @@ pub(crate) fn classical_context() -> ClassicalContext {
     proof_context().classical.clone()
 }
 
-/// An exception as the script prints it, with a stack overflow as `error Stack`.
 fn show_outcome(error: &Error) -> String {
     match error {
         Error::Stack => "error Stack".into(),
@@ -75,7 +63,6 @@ fn show_outcome(error: &Error) -> String {
     }
 }
 
-/// The first count results of a sequence, as the script prints them.
 fn many(lines: &mut Vec<String>, label: &str, count: usize, run: impl FnOnce() -> Res<Seq<Thm>>) {
     lines.push(label.into());
     let result = (|| {
@@ -130,7 +117,6 @@ fn run(kind: &str, goal: &Term) -> Res<Seq<Thm>> {
     }
 }
 
-/// add_unsafe_intro or add_unsafe_dest of a fact, then an unsafe step with the new claset.
 fn add_problem(kind: &str, name: &str, lines: &mut Vec<String>) -> Res<()> {
     let context = classical_context();
     let fact = fact(name.strip_prefix("fact:").unwrap());
@@ -162,7 +148,6 @@ fn add_problem(kind: &str, name: &str, lines: &mut Vec<String>) -> Res<()> {
     Ok(())
 }
 
-/// Solves a problem of the script: `kind<TAB>goal<TAB>step limit`.
 fn solve(kind: &str, fields: &[&str]) -> Vec<String> {
     let limits = Limits::new(f64::INFINITY, Some(fields[1].parse().unwrap()), None);
     let mut lines = Vec::new();
@@ -180,8 +165,6 @@ fn solve(kind: &str, fields: &[&str]) -> Vec<String> {
     lines
 }
 
-/// Checks the problems of a test file on a thread with the stack a decision runs on
-/// (prove-it-host's DECIDE_STACK_BYTES), since blast's search recurses at each choice point.
 pub(crate) fn check_provers(text: &'static str) {
     std::thread::Builder::new()
         .stack_size(256 * 1024 * 1024)

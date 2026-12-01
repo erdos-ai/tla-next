@@ -12,7 +12,6 @@ use crate::Unsupported;
 
 pub(crate) type Cm = u32;
 
-/// A node's location, as TLC's wrappers compare them.
 pub(crate) type Place = (u32, i32, i32, i32, i32);
 
 pub(crate) fn place(range: SourceRange) -> Place {
@@ -24,7 +23,6 @@ pub(crate) fn place(range: SourceRange) -> Place {
         range.end_column,
     )
 }
-/// `CostModel.DO_NOT_RECORD`.
 pub(crate) const NO_CM: Cm = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,7 +33,6 @@ pub(crate) enum Relation {
     Constraint,
 }
 
-/// What a root (`ActionWrapper`) reports itself as.
 pub(crate) struct Root {
     pub relation: Relation,
     /// `printLocation`: `<Name declaration>`, or with the action's place where its definition's
@@ -44,10 +41,8 @@ pub(crate) struct Root {
 }
 
 pub(crate) struct CmNode {
-    /// The wrapped node, none for a root.
     pub node: Option<SId>,
     pub root: Cm,
-    /// The children by their node, in the order added (`LinkedHashMap`).
     pub children: Vec<(SId, Cm)>,
     child_index: FastMap<SId, usize>,
     pub lets: Vec<(SId, Cm)>,
@@ -105,7 +100,6 @@ impl Model {
 
     fn child(&self, parent: Cm, key: SId) -> Option<Cm> {
         let node = &self.nodes[parent as usize];
-        // Most wrappers have a few children, which a scan finds sooner than a hash.
         if node.children.len() <= 8 {
             return node
                 .children
@@ -178,13 +172,11 @@ impl Model {
     }
 }
 
-/// `CostModelCreator`: builds the tree of a root, walking the semantic graph from `pred`.
 pub(crate) struct Creator<'m, 's, 'ir> {
     pub model: &'m mut Model,
     pub sem: &'s Sem<'ir>,
     /// The locations of the primed nodes (`getPrimedLocs`), which mark a wrapper primed.
     pub primed: &'s HashSet<Place>,
-    /// The nodes standing for a LET's definitions, which set the LET's body's lets.
     lets: HashMap<SId, SId>,
     stack: Vec<Cm>,
     root: Cm,
@@ -195,7 +187,6 @@ pub(crate) struct Creator<'m, 's, 'ir> {
 }
 
 impl<'m, 's, 'ir> Creator<'m, 's, 'ir> {
-    /// The tree of a root, with its label.
     pub fn create(
         model: &'m mut Model,
         sem: &'s Sem<'ir>,
@@ -324,7 +315,6 @@ impl<'m, 's, 'ir> Creator<'m, 's, 'ir> {
         let parent = *self.stack.last().expect("a parent");
         self.model.add_child(parent, id, wrapper);
         self.stack.push(wrapper);
-        // The operator, then the operands, then the bounds' sets.
         if let Op::Def(def) = op {
             self.walk_def(*def)?;
         }
@@ -362,7 +352,6 @@ fn hashtable_order(sem: &Sem, defs: &[DefId]) -> Vec<DefId> {
     let mut table: Vec<Vec<(i32, DefId)>> = vec![Vec::new(); capacity];
     for (count, &def) in defs.iter().enumerate() {
         let hash = java_hash(sem.text(sem.def(def).name));
-        // A name defined twice replaces the first, which SANY rejects anyway.
         if count as f64 >= capacity as f64 * 0.75 {
             let new_capacity = capacity * 2 + 1;
             let mut new_table: Vec<Vec<(i32, DefId)>> = vec![Vec::new(); new_capacity];
@@ -385,16 +374,12 @@ fn hashtable_order(sem: &Sem, defs: &[DefId]) -> Vec<DefId> {
         .collect()
 }
 
-/// `String.hashCode`.
 pub(crate) fn java_hash(text: &str) -> i32 {
     text.encode_utf16().fold(0i32, |hash, unit| {
         hash.wrapping_mul(31).wrapping_add(i32::from(unit))
     })
 }
 
-// --- the report ---
-
-/// A line of the report: its message code and text.
 pub(crate) type Line = (u32, String);
 
 pub(crate) fn describe(sem: &Sem, range: Option<SourceRange>) -> String {
@@ -422,7 +407,6 @@ impl Pair {
         self.primary == 0 && self.secondary == 0
     }
 
-    // `Objects.hash(primary, secondary)`.
     fn hash(self) -> i32 {
         let long = |value: u64| (value ^ (value >> 32)) as i32;
         31i32
@@ -493,12 +477,10 @@ pub(crate) struct Printer<'m, 's, 'ir> {
     pub model: &'m Model,
     pub sem: &'s Sem<'ir>,
     pub lines: Vec<Line>,
-    /// Whether a line names an expression the IR holds without a place, which SANY has.
     pub is_unplaced: bool,
 }
 
 impl Printer<'_, '_, '_> {
-    /// `ActionWrapper.report`.
     pub fn report_root(&mut self, root: Cm) {
         let node = &self.model.nodes[root as usize];
         let label = node.label.as_ref().expect("a root");
@@ -599,7 +581,6 @@ impl Printer<'_, '_, '_> {
         }
     }
 
-    /// `OpApplNodeWrapper.print`, and `UnchangedOpApplNodeWrapper.print`.
     fn print(&mut self, cm: Cm, level: usize) {
         let node = &self.model.nodes[cm as usize];
         let is_primed = node.is_primed || node.is_unchanged;

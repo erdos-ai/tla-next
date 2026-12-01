@@ -1,7 +1,3 @@
-//! SANY's level checks on the AST, as `src/levels.ts` and `src/substitution-levels.ts` make them:
-//! the levels, weights and Leibniz flags SANY computes for each operator, and the level errors it
-//! reports for a module's units and for the substitutions of its instances.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -20,12 +16,9 @@ pub const VARIABLE_LEVEL: u8 = 1;
 pub const ACTION_LEVEL: u8 = 2;
 pub const TEMPORAL_LEVEL: u8 = 3;
 
-/// An argument of an operator: the operator's name and the argument's index.
 type ArgumentKey = (Name, usize);
-/// A parameter that occurs in an argument of an operator.
 type ArgumentParamKey = (Name, usize, Name);
 
-/// A set that keeps the order of its insertions, as a JavaScript `Set` does.
 type OrderedSet<T> = OrderedMap<T, ()>;
 
 #[derive(Clone, Default, Debug)]
@@ -75,7 +68,6 @@ pub struct Formal {
     arity: usize,
 }
 
-/// What SANY computes for an operator besides the level data of its body.
 #[derive(Clone, Debug)]
 pub struct OperatorLevels {
     pub data: LevelData,
@@ -130,7 +122,6 @@ fn get_weight(operator: &OperatorLevels, index: usize) -> u8 {
     }
 }
 
-/// `CORE_SIGNATURES`: name, level, maximum levels and weights of SANY's builtins.
 const CORE_SIGNATURES: &[(&str, u8, &[u8], &[u8])] = &[
     ("=", 0, &[2, 2], &[1, 1]),
     ("#", 0, &[2, 2], &[1, 1]),
@@ -304,7 +295,6 @@ thread_local! {
                 non_leibniz: FastSet::default(),
             },
         );
-        // `CORE_SIGNATURES` wins over `STANDARD_LEVELS`.
         let mut signatures: FastMap<Name, Rc<OperatorLevels>> = FastMap::default();
         for signature in standard.chain(core) {
             signatures.insert(signature.name.clone(), Rc::new(signature));
@@ -336,15 +326,12 @@ fn signature(key: &'static std::thread::LocalKey<Rc<OperatorLevels>>) -> Rc<Oper
     key.with(Rc::clone)
 }
 
-/// A name a scope binds: a formal parameter, or a LET definition, whose scope is the frame that
-/// binds it.
 #[derive(Clone)]
 enum Entry {
     Formal(usize),
     Let(Rc<Definition>),
 }
 
-/// `Scope`: the names bound around an expression, nearest last.
 #[derive(Clone, Default)]
 pub struct Scope(Option<Rc<Frame>>);
 
@@ -400,7 +387,6 @@ impl Scope {
         )
     }
 
-    /// The entry of a name and the scope a LET definition is analyzed in.
     fn lookup(&self, name: &str) -> Option<(Entry, Scope)> {
         let mut current = self.clone();
         while let Some(frame) = current.0.clone() {
@@ -445,7 +431,6 @@ impl Operand {
     }
 }
 
-/// A level error before SANY places it at an expression, or an error SANY placed.
 fn plain_error(message: String) -> FrontError {
     FrontError::Syntax(SyntaxError {
         message,
@@ -454,7 +439,6 @@ fn plain_error(message: String) -> FrontError {
     })
 }
 
-/// `createLevelError`: SANY reports a level error at the range of the expression it rejects.
 fn create_level_error(message: &str, expression: &Expression) -> FrontError {
     match &expression.location.range {
         Some(range) => FrontError::Syntax(SyntaxError::sany(vec![SanyError {
@@ -484,7 +468,6 @@ pub type GetDefinition<'a> = Box<dyn Fn(&str) -> Option<Rc<Definition>> + 'a>;
 /// The qualified name, such as I!Foo, of an instance's copy of a definition.
 pub type GetQualifiedName<'a> = Box<dyn Fn(&str) -> Option<Name> + 'a>;
 
-/// What the analyzer reads of the module whose expressions it analyzes.
 pub struct LevelContext<'a> {
     /// The definitions of LETs within a definition of one of the module's recursive sections,
     /// by address, which SANY's generator makes part of that section (`get_section_lets`).
@@ -495,23 +478,15 @@ pub struct LevelContext<'a> {
     pub get_qualified_name: GetQualifiedName<'a>,
 }
 
-// A definition's levels, with the definition, kept so no other definition takes its address.
 type DefinitionLevels = (Rc<Definition>, Rc<OperatorLevels>);
 
-/// `createLevelAnalyzer`.
 pub struct LevelAnalyzer<'a> {
     context: LevelContext<'a>,
     tables: &'a Tables,
     definition_levels: RefCell<FastMap<usize, DefinitionLevels>>,
-    /// The definitions whose analysis is under way, whose levels so far are those assumed.
     analyzing: RefCell<FastSet<usize>>,
-    /// The definitions whose analysis can read the levels assumed of another definition, which
-    /// are analyzed only where they are named, since the order of the analyses decides them.
     entangled: RefCell<FastSet<usize>>,
-    /// The definitions analyzed, in the order their analyses started, so that a failed analysis
-    /// ahead of its caller takes back the levels of each definition it analyzed.
     started: RefCell<Vec<usize>>,
-    /// The definitions of LETs within a definition of a LET's recursive section, by address.
     let_section_lets: RefCell<FastSet<usize>>,
 }
 
@@ -564,7 +539,6 @@ impl<'a> LevelAnalyzer<'a> {
         }
         if let Some(definition) = (self.context.get_definition)(name) {
             let levels = self.analyze_definition(&definition, &Scope::default())?;
-            // SANY names a definition of an instance by its qualified name, as in I!Foo.
             return Ok(Resolved::Defined(
                 match (self.context.get_qualified_name)(name) {
                     Some(qualified) => Rc::new(OperatorLevels {
@@ -899,7 +873,6 @@ impl<'a> LevelAnalyzer<'a> {
                     arity: 0,
                 })
                 .collect();
-            // SANY names a builtin operator passed as an argument by its symbol.
             let name = operator.clone().unwrap_or_else(|| Rc::from("LAMBDA"));
             let operator = Rc::new(self.analyze_operator(&name, formals, body, scope)?);
             return Ok(Operand {
@@ -1109,7 +1082,6 @@ impl<'a> LevelAnalyzer<'a> {
                 .collect(),
             DefinitionKind::Function { .. } => Vec::new(),
         };
-        // The LET's definitions, and the LETs' within them, are analyzed afresh for the passes.
         let mut nested = Vec::new();
         for definition in definitions {
             collect_let_definitions(&definition.body, &mut nested);
@@ -1802,8 +1774,6 @@ impl<'a> LevelAnalyzer<'a> {
             .map(|cached| cached.1.clone())
     }
 
-    /// The module's definitions the body names, which the body's analysis would analyze as it
-    /// reaches them.
     fn get_named_definitions(&self, definition: &Definition, scope: &Scope) -> Vec<Rc<Definition>> {
         let mut names = FastSet::default();
         collect_names(&definition.body, &mut names);
@@ -1823,20 +1793,8 @@ impl<'a> LevelAnalyzer<'a> {
             .collect()
     }
 
-    /// Analyzes the module's definitions a body names before the definition, each after those
-    /// its own body names, so that a chain of definitions is analyzed one at a time rather than
-    /// each within the analysis of the one naming it. Only a definition whose analysis gives the
-    /// same levels whenever it runs is analyzed ahead: one that reaches no definition being
-    /// analyzed and no cycle but a definition naming itself, since a definition of a cycle, as of
-    /// a RECURSIVE section, reads the levels assumed of the one its analysis entered the cycle
-    /// at. The analysis of the definition then finds them analyzed, and analyzes the rest where
-    /// it reaches them, as do the definitions after one whose analysis fails, which is analyzed
-    /// again where it is named so that the error is the body's, as is each definition its
-    /// analysis analyzed, whose levels its failure leaves those assumed.
     fn analyze_named_definitions(&self, definition: &Rc<Definition>, scope: &Scope) {
         let mut entered: FastSet<usize> = [Rc::as_ptr(definition) as usize].into_iter().collect();
-        // Each definition entered, with the definitions its body names and whether it is
-        // entangled.
         let mut pending = vec![(
             definition.clone(),
             self.get_named_definitions(definition, scope),
@@ -1852,7 +1810,6 @@ impl<'a> LevelAnalyzer<'a> {
                     *is_entangled |= self.analyzing.borrow().contains(&address);
                     continue;
                 }
-                // Not analyzed: entangled before, or entered and still pending, so in a cycle.
                 if self.entangled.borrow().contains(&address) || !entered.insert(address) {
                     *is_entangled = true;
                     continue;
@@ -1877,8 +1834,6 @@ impl<'a> LevelAnalyzer<'a> {
                 .analyze_definition_alone(&next, &Scope::default())
                 .is_err()
             {
-                // The definition and those its analysis analyzed, as of its LETs, are analyzed
-                // again where they are named.
                 let mut levels = self.definition_levels.borrow_mut();
                 for address in self.started.borrow_mut().drain(started..) {
                     levels.remove(&address);
@@ -1904,7 +1859,6 @@ impl<'a> LevelAnalyzer<'a> {
                 .collect(),
             DefinitionKind::Function { .. } => Vec::new(),
         };
-        // A recursive reference reads the levels of a definition being analyzed as these.
         self.started.borrow_mut().push(address);
         self.definition_levels.borrow_mut().insert(
             address,
@@ -1942,7 +1896,6 @@ impl<'a> LevelAnalyzer<'a> {
         Ok(levels)
     }
 
-    /// `analyzeAssumeProve`.
     pub fn analyze_assume_prove(
         &self,
         assume_prove: &AssumeProve,
@@ -1955,7 +1908,6 @@ impl<'a> LevelAnalyzer<'a> {
                 Assumed::NewSymbol(symbol) => {
                     if let Some(set) = &symbol.set {
                         let data = self.analyze(set, &inner)?;
-                        // `NewSymbNode.levelCheck`, at the NEW.
                         if data.level == TEMPORAL_LEVEL {
                             let Some(range) = &symbol.location.range else {
                                 return Err(FrontError::NotYet(
@@ -2152,7 +2104,6 @@ pub fn get_level_units<'b>(
                 if data.level == CONSTANT_LEVEL {
                     return Ok(());
                 }
-                // `AssumeNode.levelCheck`, at the assumption.
                 let Some(range) = &assumption.location.range else {
                     return Err(FrontError::NotYet(
                         "an assumption without a range".to_owned(),
@@ -2187,7 +2138,6 @@ pub fn get_level_units<'b>(
     units
 }
 
-// The names of the operators an expression applies or names.
 fn collect_names(expression: &Expr, names: &mut FastSet<Name>) {
     match &expression.kind {
         ExpressionKind::Identifier { name, .. } => {
@@ -2266,7 +2216,6 @@ fn get_recursive_sections<'a>(
     sections
 }
 
-// The definitions of the LETs in an expression, outermost first.
 fn collect_let_definitions(expression: &Expr, definitions: &mut Vec<Rc<Definition>>) {
     if let ExpressionKind::Let {
         definitions: defined,
@@ -2287,12 +2236,9 @@ fn collect_let_definitions(expression: &Expr, definitions: &mut Vec<Rc<Definitio
 /// operator that applies another stays `NotYet` where it would be rejected, as do errors of both a
 /// module's and a LET's recursive operators, whose order isn't checked.
 fn check_recursive_arguments(module: &Module, analyzer: &LevelAnalyzer) -> Result<()> {
-    // Each recursive operator with the levels of its arguments, or none where it or its LET's
-    // definition fails to analyze, which its own unit reports.
     let mut recursive: Vec<(Rc<Definition>, Option<Rc<OperatorLevels>>, bool)> = Vec::new();
     for definition in &module.definitions {
         if definition.is_recursive {
-            // A level error is its own unit's to report.
             let levels = analyzer
                 .analyze_definition(definition, &Scope::default())
                 .ok();
@@ -2379,7 +2325,6 @@ fn check_recursive_arguments(module: &Module, analyzer: &LevelAnalyzer) -> Resul
     Err(FrontError::Syntax(SyntaxError::sany(errors)))
 }
 
-/// What the instance checker reads of a module: its declarations, definitions and facts.
 pub struct ModuleLevelContext<'a> {
     pub constants: Vec<Rc<Declaration>>,
     pub variables: Vec<Name>,
@@ -2389,7 +2334,6 @@ pub struct ModuleLevelContext<'a> {
     pub analyzer: LevelAnalyzer<'a>,
 }
 
-/// An instance SANY checks the substitutions of.
 pub struct InstanceCheck {
     pub module: Name,
     pub instancer: Name,

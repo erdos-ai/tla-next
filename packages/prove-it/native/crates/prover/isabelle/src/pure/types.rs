@@ -4,8 +4,6 @@
 //!
 //! Every type variable of Isabelle/TLA+ has the empty sort, so the order-sorted unification of
 //! Type.unify never meets a sort constraint and coincides with Type.raw_unify.
-//!
-//! (`pure/type.ts`; `type` is a Rust keyword.)
 
 use crate::error::{Res, type_exn};
 
@@ -25,7 +23,6 @@ pub fn lookup_ty_env<'env>(tyenv: &'env TyEnv, name: &IndexKey) -> Option<&'env 
     lookup_table(tyenv, name)
 }
 
-/// The key of a type variable: its name and index.
 fn tvar_key(name: &Name, index: i32) -> IndexKey {
     IndexKey {
         name: name.clone(),
@@ -112,7 +109,6 @@ pub fn unify_types(left: &Typ, right: &Typ, tyenv: &TyEnv) -> Res<Option<TyEnv>>
                 return Ok(None);
             }
             let mut result = tyenv.clone();
-            // The TypeScript reads the right argument at each left position, as here.
             for (index, arg) in args.iter().enumerate() {
                 match unify_types(arg, &other_args[index], &result)? {
                     Some(next) => result = next,
@@ -164,7 +160,6 @@ pub fn match_types(pattern: &Typ, object: &Typ, tyenv: &TyEnv) -> Res<Option<TyE
     }
 }
 
-/// Rebuilds a compound type from mapped arguments, keeping it when none changed.
 fn map_args(ty: &Typ, map: impl Fn(&Typ) -> Typ) -> Typ {
     let TypNode::Type { name, args, .. } = &**ty else {
         unreachable!("map_args on a type variable")
@@ -232,7 +227,6 @@ mod tests {
     use crate::pure::table::table_entries;
     use crate::pure::term::{empty_sort, fun_t, fun_ts, mk_tvar};
 
-    // Expected values from running type.ts with bun on the same types.
     #[test]
     fn unifies_and_normalizes() {
         let i = mk_type("i", Vec::new());

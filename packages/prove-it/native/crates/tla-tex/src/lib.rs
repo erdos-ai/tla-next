@@ -36,7 +36,6 @@ pub enum Kind {
     ProofStep,
 }
 
-/// A position in the token grid: (line, item).
 type Position = (usize, usize);
 
 #[derive(Clone, Debug)]
@@ -50,7 +49,6 @@ pub struct Token {
     subscript: bool,
     is_alignment_point: bool,
     dist_from_margin: f32,
-    /// A proof step's `needsSpace`.
     needs_space: bool,
 }
 
@@ -121,7 +119,6 @@ impl Default for Options {
     }
 }
 
-/// A tokenized module, with its alignments found.
 pub struct Module {
     spec: Vec<Vec<Token>>,
     options: Options,
@@ -136,7 +133,6 @@ pub fn parse(text: &str, options: Options) -> Result<Module, NotYet> {
     Ok(module)
 }
 
-/// `Misc.stringToFloat`, for a decimal of at most 18 digits.
 fn string_to_float(text: &str) -> f32 {
     parse_float(text).unwrap_or(0.0)
 }
@@ -194,7 +190,6 @@ pub fn float_to_string(value: f32, places: usize) -> String {
     text
 }
 
-/// `Misc.TeXify`.
 fn texify(text: &str) -> String {
     let mut result = String::new();
     for c in text.chars() {
@@ -235,7 +230,6 @@ fn texify_ident(text: &str) -> String {
     out
 }
 
-/// `LaTeXOutput.FixString`.
 fn fix_string(text: &str) -> String {
     let mut result = String::new();
     for c in texify(text).chars() {
@@ -248,7 +242,6 @@ fn fix_string(text: &str) -> String {
     result
 }
 
-/// `LaTeXOutput.PfStepString`.
 fn proof_step_string(text: &str) -> String {
     let angle = text.find('>').expect("a proof step's >");
     format!(
@@ -297,7 +290,6 @@ fn break_string_out(out: &mut String, text: &str) {
     }
 }
 
-/// `LaTeXOutput.StartLaTeXOutput`.
 fn start_output(options: &Options) -> String {
     let mut out = String::from("\\batchmode %% Suppresses most terminal output.\n");
     if options.pt_size == 10 {
@@ -351,7 +343,6 @@ fn start_output(options: &Options) -> String {
 }
 
 impl Module {
-    /// `Parameters.LaTeXLeftSpace`: the width of `columns` spaces.
     fn left_space(&self, columns: i64) -> f32 {
         string_to_float("4.1") * columns as f32 * self.options.pt_size as f32 / 10.0
     }
@@ -364,7 +355,6 @@ impl Module {
         &mut self.spec[line][item]
     }
 
-    /// The first line after the prolog, which holds only blank lines once a prolog declines.
     fn first_line(&self) -> usize {
         self.spec
             .iter()
@@ -372,7 +362,6 @@ impl Module {
             .unwrap_or(self.spec.len())
     }
 
-    /// `FindAlignments.setSubscriptField`: marks the tokens of a subscript or a superscript.
     fn set_subscripts(&mut self) {
         for line in &mut self.spec {
             let mut start: Option<usize> = None;
@@ -407,7 +396,6 @@ impl Module {
         }
     }
 
-    /// `FindAlignments.coveringPosition`: the token above `position` that covers its column.
     fn covering_position(&self, (line, item): Position) -> Option<Position> {
         let column = self.spec[line][item].column;
         let line = (0..line).rev().find(|&above| {
@@ -431,7 +419,6 @@ impl Module {
         (!dash_found).then_some((line, non_subscript))
     }
 
-    /// `FindAlignments.FindAlignments`, for a module without comments.
     fn find_alignments(&mut self) {
         self.set_subscripts();
         for line in self.first_line()..self.spec.len() {
@@ -443,7 +430,6 @@ impl Module {
                     continue;
                 }
                 if prev_infix_inner {
-                    // AfterInfixInner alignment.
                     let left_above = self.spec[line][item - 1]
                         .above_align
                         .expect("an infix-inner aligned token to the left");
@@ -470,7 +456,6 @@ impl Module {
                         && token_class != 0
                         && token_class == class(self.token(cover))
                     {
-                        // InfixInner alignment.
                         self.token_mut(cover).below_align = Some(position);
                         self.token_mut(position).above_align =
                             Some(self.token(cover).above_align.unwrap_or(cover));
@@ -483,7 +468,6 @@ impl Module {
                             .is_some_and(|symbol| symbol.symbol_type == SymbolType::Infix)
                         && self.spec[line][0].above_align.is_some()
                     {
-                        // InfixArg alignment.
                         let left_above = self.spec[line][0].above_align.expect("checked");
                         if left_above.0 == cover.0 && left_above.1 + 1 == cover.1 {
                             self.token_mut(position).above_align = Some(cover);
@@ -518,7 +502,6 @@ impl Module {
         }
     }
 
-    /// The TeX of a built-in token, opening a subscript or superscript when one follows.
     fn builtin_tex(&self, line: usize, item: usize, in_sub: &mut bool, out: &mut String) {
         let token = &self.spec[line][item];
         let symbol = token.symbol().expect("a built-in symbol");
@@ -543,8 +526,6 @@ impl Module {
         }
     }
 
-    /// `TotalIndent`: the space before the tokens of the line up to `position`, and its distance
-    /// from the margin.
     fn total_indent(&self, (line, item): Position) -> f32 {
         let mut value = 0.0_f32;
         for token in &self.spec[line][..=item] {
@@ -603,7 +584,6 @@ pub fn alignment_file(module: &Module) -> String {
     out
 }
 
-/// The rule a run of dashes draws: the left or right of a module's header, or a bar.
 fn dash_command(tokens: &[Token], item: usize, in_begin_module: &mut bool) -> &'static str {
     if *in_begin_module {
         *in_begin_module = false;
@@ -658,7 +638,6 @@ pub fn set_dimensions(module: &mut Module, log: &str) -> Result<(), NotYet> {
     for (line, item, _) in positions {
         let position = (line, item);
         if module.token(position).below_align.is_some() {
-            // The token begins an inner alignment.
             let own = module.total_indent(position);
             let mut max = own;
             let mut below = module.token(position).below_align;

@@ -1,8 +1,4 @@
-//! Ported from Z3 (src/smt/smt_model_generator.cpp), MIT license, through `model-generator.ts`.
-//! Builds a model from the current assignment: every relevant equivalence class gets a value,
-//! Booleans from the assignment, integers from the arithmetic theory and other sorts from fresh
-//! model values, and each congruence root of an uninterpreted function becomes an entry of its
-//! interpretation.
+//! Ported from Z3 (src/smt/smt_model_generator.cpp), MIT license.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -24,9 +20,6 @@ pub struct GeneratedModel {
     pub root2value: OrderedMap<EnodeId, Expr>,
 }
 
-// include_func_interp: the model interprets uninterpreted functions, theory_lra's divisions by
-// zero, and the decls of a family without a theory, such as model values, which stand for
-// themselves.
 fn is_included_func_interp(decl: &FuncDecl) -> bool {
     decl.family == FAMILY_USER
         || decl.family == FAMILY_MODEL_VALUE
@@ -43,7 +36,6 @@ fn get_bool_value(m: &AstManager, value: LBool) -> Expr {
     }
 }
 
-// The value of a node's class, or some value of its sort.
 fn get_value(
     context: &mut Context,
     model: &mut ProtoModel,
@@ -59,13 +51,11 @@ fn get_value(
     }
 }
 
-/// mkModel: the model of the context's current assignment.
 pub fn mk_model(context: &mut Context) -> Result<GeneratedModel, SmtError> {
     let mut model = ProtoModel::new(&context.m);
     if context.theory.is_some() {
         context.theory_init_model(&mut model)?;
     }
-    // register_existing_model_values.
     for index in 0..context.enodes.len() {
         let node = context.enodes[index];
         let owner = context.node(node).owner;
@@ -76,7 +66,6 @@ pub fn mk_model(context: &mut Context) -> Result<GeneratedModel, SmtError> {
             model.register_value(&mut context.m, owner);
         }
     }
-    // mk_bool_model.
     for bool_var in 0..context.num_bool_vars {
         let expr = context.bool_var2expr[bool_var as usize];
         if context.m.is_uninterpreted_const(expr) && context.is_relevant(expr) {
@@ -143,7 +132,6 @@ pub fn mk_model(context: &mut Context) -> Result<GeneratedModel, SmtError> {
             model.register_const(&mut context.m, decl, value)?;
         }
     }
-    // mk_func_interps.
     for index in 0..context.enodes.len() {
         let node = context.enodes[index];
         let (owner, decl, num_args, cg) = {
@@ -189,10 +177,6 @@ pub fn mk_model(context: &mut Context) -> Result<GeneratedModel, SmtError> {
 
 #[cfg(test)]
 mod tests {
-    //! The satisfiable ground problems of `scripts/smt-model-reference.ts`, built in the same
-    //! order, against the table it printed (`tests/tables/models.txt`): the model `get_model` makes,
-    //! the value of each root, the proto model, its validation and the value of terms under it,
-    //! with the TypeScript's ids and steps.
 
     use prove_decide::Limits;
 
@@ -252,7 +236,6 @@ mod tests {
         context.internalize_assertion(expr, 0).unwrap();
     }
 
-    // runProblem.
     fn run_problem(name: &str, context: &mut Context, sorts: &[Sort], terms: &[Expr]) {
         let mut out = Vec::new();
         let result = context.search().unwrap();

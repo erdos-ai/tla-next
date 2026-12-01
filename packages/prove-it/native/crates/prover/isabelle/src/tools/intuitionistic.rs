@@ -42,7 +42,6 @@ impl Brl for ContextRule {
 
 #[derive(Clone)]
 pub struct IntuitionisticContext {
-    /// Context_Rules.netpair_bang and Context_Rules.netpair.
     pub safe_rules: NetPair<ContextRule>,
     pub rules: NetPair<ContextRule>,
 }
@@ -171,8 +170,6 @@ pub fn prover_tac(context: &IntuitionisticContext) -> GoalTactic {
 mod tests {
     use crate::provers::testing::check_provers;
 
-    // The expectations are recorded from the TypeScript on the fixture theories' statements and on
-    // facts and rules of the logic, under a step limit.
     #[test]
     fn iprover_matches_the_typescript() {
         check_provers(include_str!("../../testdata/provers/iprover.txt"));

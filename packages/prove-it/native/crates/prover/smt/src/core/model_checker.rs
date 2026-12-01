@@ -1,24 +1,4 @@
-//! Ported from Z3 (src/smt/smt_model_checker.cpp), MIT license, through `model-checker.ts`.
-//! Checks whether the candidate model satisfies each relevant quantifier: the negated body, with
-//! the model's interpretations in place of the uninterpreted symbols, goes to an auxiliary context.
-//! A model of it is a counterexample that becomes an instance of the quantifier.
-//!
-//! # Design
-//!
-//! - `ModelChecker` keeps the context, its model finder and its quantifier manager, so
-//!   (design/smt-core.md, "The context") its state is a struct held by the quantifier manager with
-//!   the finder. The `impl Context` methods `model_checker_<method>` move both out of the context
-//!   while they run, as `model_finder.rs` does, and pass the context and the finder in.
-//! - The auxiliary context shares the main context's `AstManager` in the TypeScript, so the ids,
-//!   reference counts, fresh names and steps of both interleave in one manager. In Rust a
-//!   `Context` owns its manager (`m`), so the auxiliary context owns a placeholder manager, made
-//!   once with it and never used, and each of its operations swaps the main manager in for the
-//!   operation and back out after (`AuxContext::with_manager`, `std::mem::swap` of the two
-//!   `AstManager` values, which moves no expression). Every operation of the auxiliary context
-//!   therefore runs on the one manager at the same point as in the TypeScript, which keeps its
-//!   ids and steps. The models that the auxiliary context returns hold no manager, so the checker
-//!   reads them with the main manager.
-//! - The `root2value` that `check` gets is passed down to where the TypeScript reads its field.
+//! Ported from Z3 (src/smt/smt_model_checker.cpp), MIT license.
 
 use std::collections::HashMap;
 use std::mem;
@@ -39,11 +19,9 @@ use crate::util::lbool::LBool;
 use crate::util::ordered_map::OrderedMap;
 use crate::util::rlimit::ResourceLimit;
 
-// qi_params' mbqi_max_cexs and mbqi_max_iterations.
 const MBQI_MAX_CEXS: u32 = 1;
 const MBQI_MAX_ITERATIONS: u32 = 1000;
 
-/// An instance whose bindings start at offset in m_pinned_exprs.
 #[derive(Clone, Copy, Debug)]
 struct Instance {
     quantifier: Expr,
@@ -51,37 +29,24 @@ struct Instance {
     generation: u32,
 }
 
-/// What a check of the auxiliary context found: a model of the assertions, or that they are
-/// unsatisfiable or undecided.
 enum AuxResult {
     Sat(ProtoModelRef),
     Unsat,
     Unknown,
 }
 
-/// The auxiliary context: Z3 keeps one context for every check and pushes a scope per check, so
-/// the restricted checks continue from the complete check, with its phases and activities. It runs
-/// without MBQI and with relevancy level 0, and preprocesses the assertions of a check together.
-/// Its manager is a placeholder between its operations (module header).
 pub struct AuxContext {
     context: Context,
     asserted: AssertedFormulas,
-    // theory_polymorphism's m_qhead: the number of formulas when it last added an assumption. Its
-    // trail restores it when the scope is popped, and no formula is asserted outside the scopes.
     poly_qhead: usize,
-    // theory_polymorphism's m_assumption, which holds its last assumption.
     poly_assumption: Expr,
 }
 
 impl AuxContext {
-    /// The context makes its asserted formulas first. Its theories hold only constants that exist
-    /// by now, so setup_context can run at once. init_aux_context copies the kernel's smt_params,
-    /// so the context has a model finder too, though it never sees a quantifier.
     fn new(m: &mut AstManager) -> Result<AuxContext, SmtError> {
         let asserted = AssertedFormulas::new(m);
         let placeholder =
             AstManager::new(ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)));
-        // The context takes the manager while it is made; a failure here ends the decision.
         let manager = mem::replace(m, placeholder);
         let context = Context::new(
             manager,
@@ -101,7 +66,6 @@ impl AuxContext {
         Ok(aux)
     }
 
-    /// Runs body with the main manager in the auxiliary context, and takes it back after.
     fn with_manager<T>(
         &mut self,
         m: &mut AstManager,
@@ -130,7 +94,6 @@ impl AuxContext {
         })
     }
 
-    /// assert_expr_core: outside the search, the scopes of the last search are popped first.
     fn assert(&mut self, m: &mut AstManager, formula: Expr) -> Result<(), SmtError> {
         self.with_manager(m, |aux| {
             aux.context.pop_to_base_level()?;
@@ -179,17 +142,13 @@ pub struct ModelChecker {
     max_cexs: u32,
     iteration_index: u32,
     new_instances: Vec<Instance>,
-    // m_pinned_exprs: the bindings and quantifier of each new instance, held until they are
-    // asserted.
     pinned_exprs: RefVector,
-    // Only looked up, never iterated.
     value2expr: Option<HashMap<Expr, Expr>>,
     fresh_exprs: Vec<Expr>,
     aux: Option<Box<AuxContext>>,
 }
 
 impl ModelChecker {
-    /// `new ModelChecker(context, finder, qmanager)`.
     pub fn new(_m: &mut AstManager) -> ModelChecker {
         ModelChecker {
             max_cexs: MBQI_MAX_CEXS,
@@ -224,8 +183,6 @@ impl ModelChecker {
         })
     }
 
-    // enode::get_eq_enode_with_min_gen: the first node of the class with generation 0, or else
-    // the first with the least generation.
     fn get_eq_enode_with_min_gen(context: &Context, root: EnodeId) -> EnodeId {
         let mut result = root;
         let mut result_generation = context.get_generation(root);
@@ -246,8 +203,6 @@ impl ModelChecker {
         }
     }
 
-    // get_type_compatible_term: a term of the context that stands for a value, which may be a
-    // fresh constant.
     fn get_type_compatible_term(
         &mut self,
         context: &mut Context,
@@ -294,8 +249,6 @@ impl ModelChecker {
         Ok(fresh_term)
     }
 
-    // assert_neg_q_m: asserts the negated body under the model, with fresh constants for the
-    // variables, which sks holds.
     fn assert_neg_q_m(
         m: &mut AstManager,
         aux: &mut AuxContext,
@@ -312,8 +265,6 @@ impl ModelChecker {
             let sk = m.mk_fresh_const(None, sort)?;
             sks.set(m, num_decls - index - 1, sk)?;
             if model.borrow().is_finite(m, sort) {
-                // restrict_to_universe: ast_manager::mk_or, which keeps a single disjunct in an
-                // or.
                 let universe_values = model.borrow().get_known_universe(sort);
                 let mut universe = Vec::with_capacity(universe_values.len());
                 for value in universe_values {
@@ -327,7 +278,6 @@ impl ModelChecker {
         }
         let mut subst = VarSubst::new(m, true);
         let sk_body = subst.apply(m, body, &sks.items)?;
-        // m.mk_not, which makes (not true) of a true body too.
         let negated = m.mk_app(OP_NOT, &[sk_body], SORT_BOOL)?;
         m.inc_ref(negated);
         aux.assert(m, negated)?;
@@ -390,7 +340,6 @@ impl ModelChecker {
         Ok(true)
     }
 
-    // check(q): whether the model satisfies the quantifier. A counterexample becomes an instance.
     fn check_quantifier(
         &mut self,
         context: &mut Context,
@@ -404,8 +353,6 @@ impl ModelChecker {
             None => Box::new(AuxContext::new(&mut context.m)?),
         };
         aux.push(&mut context.m)?;
-        // sks: the fresh constants of the variables, which are released before the scope is
-        // popped.
         let mut sks = RefVector::new();
         let result = self.check_in_scope(
             context, finder, root2value, &mut aux, quantifier, model, &mut sks,
@@ -438,9 +385,7 @@ impl ModelChecker {
             AuxResult::Unknown => return Ok(false),
             AuxResult::Sat(model) => model,
         };
-        // complete_cex and cex hold their models.
         complete_cex.borrow_mut().inc_ref();
-        // Try to find instances from the instantiation sets first.
         finder.restrict_sks_to_inst_set(context, quantifier, &sks, &mut |m, expr| {
             aux.assert(m, expr)
         })?;
@@ -475,7 +420,6 @@ impl ModelChecker {
         Ok(false)
     }
 
-    // add_blocking_clause: diseqs and blocking_clause hold their terms until it is asserted.
     fn add_blocking_clause(
         m: &mut AstManager,
         aux: &mut AuxContext,
@@ -497,7 +441,6 @@ impl ModelChecker {
         diseqs.reset(m)
     }
 
-    // Whether a relevant quantifier was found, and the number of failures.
     fn check_quantifiers(
         &mut self,
         context: &mut Context,
@@ -509,7 +452,6 @@ impl ModelChecker {
         let mut num_failures = 0;
         let quantifiers = context.qmanager.quantifiers.clone();
         for quantifier in quantifiers {
-            // Z3's resource limit cancels the checks, and the search gives up.
             if context.check_canceled() {
                 return Ok((is_found_relevant, num_failures + 1));
             }
@@ -560,7 +502,6 @@ impl ModelChecker {
         Ok(num_failures == 0)
     }
 
-    /// restart_eh: assert_new_instances.
     pub fn restart_eh(&mut self, context: &mut Context) -> Result<(), SmtError> {
         for instance in mem::take(&mut self.new_instances) {
             if !context.is_b_internalized(instance.quantifier) {
@@ -581,7 +522,6 @@ impl ModelChecker {
             }
             context.qmanager_add_instance(instance.quantifier, &nodes, instance.generation)?;
         }
-        // reset_new_instances.
         self.pinned_exprs.reset(&mut context.m)
     }
 }
@@ -603,7 +543,6 @@ impl Context {
         result
     }
 
-    /// restart_eh: assert_new_instances.
     pub fn model_checker_restart_eh(&mut self) -> Result<(), SmtError> {
         let Some(mut mbqi) = self.qmanager.mbqi.take() else {
             return Ok(());
@@ -616,12 +555,6 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    //! Quantified EUF problems without patterns, which only model-based instantiation decides,
-    //! against the table `scripts/smt-mbqi-reference.ts` printed for the TypeScript kernel with
-    //! MBQI on the same expressions, made in the same order (`tests/tables/mbqi.txt`): the result,
-    //! the conflicts, the steps, the instances and the number of ASTs, and the model of a
-    //! satisfiable problem, with the arithmetic theory of every context, the model checker's
-    //! auxiliary contexts included.
 
     use prove_decide::Limits;
 
@@ -722,7 +655,6 @@ mod tests {
             self.context.internalize_assertion(expr, 0).unwrap();
         }
 
-        // report.
         fn report(mut self, name: &str) {
             let mut out = Vec::new();
             let result = self.context.search().unwrap();
@@ -756,7 +688,6 @@ mod tests {
 
     #[test]
     fn finds_a_model_of_a_disequality() {
-        // ∀x. f(x) ≠ a, f(b) = c, b ≠ c.
         let mut problem = Problem::new();
         let u = problem.u;
         let f = problem.func("f", &[u], u);
@@ -777,7 +708,6 @@ mod tests {
     }
 
     fn mk_or_problem(is_sat: bool) -> Problem {
-        // ∀x. p(x) ∨ q(x), ¬p(a), and ¬q(b) or ¬q(a).
         let mut problem = Problem::new();
         let u = problem.u;
         let p = problem.func("p", &[u], SORT_BOOL);
@@ -811,7 +741,6 @@ mod tests {
 
     #[test]
     fn refutes_a_macro() {
-        // ∀x. f(x) = a, f(b) ≠ a.
         let mut problem = Problem::new();
         let u = problem.u;
         let f = problem.func("f", &[u], u);
@@ -830,7 +759,6 @@ mod tests {
 
     #[test]
     fn interprets_a_function_by_a_macro() {
-        // ∀x. f(x) = h(x), f(a) = b, h(c) = d, a ≠ c.
         let mut problem = Problem::new();
         let u = problem.u;
         let f = problem.func("f", &[u], u);
@@ -857,7 +785,6 @@ mod tests {
     }
 
     fn mk_quasi_macro_problem(is_sat: bool) -> Problem {
-        // ∀x. f(x, a) = g(x), and f(b, a) = c and g(c) = b, or f(b, a) ≠ g(b).
         let mut problem = Problem::new();
         let u = problem.u;
         let f = problem.func("f", &[u, u], u);
@@ -898,7 +825,6 @@ mod tests {
 
     #[test]
     fn instantiates_over_several_rounds() {
-        // ∀x. ¬p(x) ∨ p(s(x)), p(a), ¬p(s(s(s(a)))).
         let mut problem = Problem::new();
         let u = problem.u;
         let p = problem.func("p", &[u], SORT_BOOL);
@@ -924,7 +850,6 @@ mod tests {
     }
 
     fn mk_two_vars_problem(is_sat: bool) -> Problem {
-        // ∀x y. x = y ∨ ¬r(x, y), and r(a, b) and a ≠ b, or r(a, a) and r(b, c) ∨ b = c.
         let mut problem = Problem::new();
         let u = problem.u;
         let r = problem.func("r", &[u, u], SORT_BOOL);
@@ -967,7 +892,6 @@ mod tests {
 
     #[test]
     fn refutes_injectivity() {
-        // ∀x y. f(x) ≠ f(y) ∨ x = y, f(a) = f(b), a ≠ b.
         let mut problem = Problem::new();
         let u = problem.u;
         let f = problem.func("f", &[u], u);
@@ -993,7 +917,6 @@ mod tests {
 
     #[test]
     fn refutes_chained_macros() {
-        // ∀x. f(x) = g(x), ∀x. g(x) = a, f(b) = c, c ≠ a.
         let mut problem = Problem::new();
         let u = problem.u;
         let f = problem.func("f", &[u], u);
@@ -1021,7 +944,6 @@ mod tests {
 
     #[test]
     fn avoids_the_exceptions_of_a_variable() {
-        // ∀x. x = a ∨ f(x) = b, f(a) = c, b ≠ c.
         let mut problem = Problem::new();
         let u = problem.u;
         let f = problem.func("f", &[u], u);

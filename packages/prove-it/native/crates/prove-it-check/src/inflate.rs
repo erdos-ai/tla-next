@@ -46,7 +46,6 @@ impl Bits<'_> {
     }
 }
 
-/// A canonical Huffman code: how many codes each length has, and the symbols in code order.
 struct Huffman {
     counts: [u16; MAX_BITS + 1],
     symbols: Vec<u16>,
@@ -83,7 +82,6 @@ impl Huffman {
     }
 
     fn decode(&self, bits: &mut Bits) -> Result<u16, String> {
-        // The first code of each length, and the index of its symbol.
         let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
         for &count in &self.counts[1..] {
             code |= bits.read(1)? as i32;
@@ -99,7 +97,6 @@ impl Huffman {
     }
 }
 
-/// The data the deflated `data` holds, which is `size` bytes long.
 pub fn inflate(data: &[u8], size: usize) -> Result<Vec<u8>, String> {
     let mut bits = Bits { data, position: 0 };
     let mut output = Vec::with_capacity(size);
@@ -142,7 +139,6 @@ pub fn inflate(data: &[u8], size: usize) -> Result<Vec<u8>, String> {
     }
 }
 
-/// The literal and length code and the distance code a dynamic block starts with.
 fn read_dynamic_codes(bits: &mut Bits) -> Result<(Huffman, Huffman), String> {
     let literal_count = bits.read(5)? as usize + 257;
     let distance_count = bits.read(5)? as usize + 1;
@@ -182,7 +178,6 @@ fn read_dynamic_codes(bits: &mut Bits) -> Result<(Huffman, Huffman), String> {
     ))
 }
 
-/// A block's literals and the earlier data its lengths and distances copy, up to its end.
 fn inflate_codes(
     bits: &mut Bits,
     output: &mut Vec<u8>,
@@ -228,8 +223,6 @@ fn inflate_codes(
 mod tests {
     use super::*;
 
-    // Raw deflate streams as zlib writes them. A jar's manifest is in a dynamic Huffman block
-    // (`zip::tests`).
     #[test]
     fn inflates_stored_and_fixed_huffman_blocks() {
         assert_eq!(

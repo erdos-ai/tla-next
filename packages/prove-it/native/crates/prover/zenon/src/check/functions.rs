@@ -1,13 +1,9 @@
-//! The checks of the TLA+ extension's rules for functions, after the lemmas in Zenon.thy that
-//! justify them.
-
 use super::terms::{
     Checked, Checker, RuleSpec, Term, TermKind, and, app, domain, equal, equiv, expect_app,
     expect_not, fapply, imply, member, not, spec,
 };
 use crate::proof::RuleName;
 
-// ~isAFcn(f) where f is built by a function constructor closes the branch.
 fn get_not_function_spec(formula: &Term, constructor: &str, arity: usize) -> Checked<RuleSpec> {
     expect_app(
         &expect_app(&expect_not(formula)?, "TLA.isAFcn", Some(1))?[0],
@@ -58,7 +54,6 @@ fn not_fun_equal(args: &[Term], checker: &mut Checker<'_>) -> Checked<RuleSpec> 
     spec(vec![args[0].clone()], vec![vec![result]])
 }
 
-/// `FUNCTION_RULES`.
 pub fn function_rules(
     name: RuleName,
     args: &[Term],

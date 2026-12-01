@@ -1,7 +1,3 @@
-//! The temporal formula the liveness checker solves (`toLiveExpression` in `liveness.ts`, joined
-//! as `createLivenessChecker` joins it): the fairness and the negated properties, their state,
-//! action and ENABLED parts as atoms, and the atoms in the order the checker asks about them.
-
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -20,8 +16,6 @@ use crate::spec::{
 };
 use crate::tlc_messages::is_eval_exception;
 
-/// How deep the translation nests expansions other than of recursive calls before it declines,
-/// which a formula's own nesting doesn't reach before SANY's parser gives out.
 const MAXIMUM_EXPANSION_DEPTH: usize = 2000;
 
 /// How many nested calls of recursive operators overflow TLC's stack whatever their shape, past
@@ -47,21 +41,14 @@ const MAXIMUM_STACK_COST: usize = 75_000;
 /// stack gives out.
 const OVERFLOWING_STACK_COST: usize = 240_000;
 
-/// An argument of a recursive call, as the translation compares calls to find one it is already in.
 #[derive(PartialEq)]
 enum Argument {
     /// An argument above constant level, which the translation can't decide on, so that TLC
     /// expands every branch of the call again whatever its value.
     Variable,
-    /// A constant argument: the expression it is and the scope it is read in, which a parameter
-    /// passed on as it is keeps (`bind_operator_arguments`), and none for one that names nothing a
-    /// scope binds.
     Constant(*const Expression, *const Scope),
 }
 
-/// Whether an expression may name what an operator's parameters or a LET bind, through a name
-/// resolved in a scope; a global definition it applies can't, but for its arguments. A LET counts
-/// as one that may.
 fn may_name_local(expression: &Expr) -> bool {
     match &expression.kind {
         ExpressionKind::Let { .. } => true,
@@ -76,9 +63,6 @@ fn may_name_local(expression: &Expr) -> bool {
     }
 }
 
-/// A call of a recursive operator the translation is in: the operator's body, the scope it closes
-/// over, its arguments with the node that binds each as a thunk, and how many constant
-/// expressions the translation had evaluated when it made the call.
 struct RecursiveCall {
     body: *const Expression,
     scope: *const Scope,
@@ -92,8 +76,6 @@ impl RecursiveCall {
         self.body == other.body && self.scope == other.scope
     }
 
-    /// Whether each argument is of the same kind in both calls, constant or above constant level,
-    /// so that what the translation can decide of one it can decide of the other.
     fn has_arguments_of_kinds(&self, other: &RecursiveCall) -> bool {
         self.arguments.len() == other.arguments.len()
             && self
@@ -149,7 +131,6 @@ fn not_yet(reason: &str) -> FrontError {
     FrontError::NotYet(reason.to_owned())
 }
 
-/// `createCannotHandleError`, without the message of an error TLC adds.
 fn cannot_handle(expression: &Expr) -> FrontError {
     FrontError::Evaluation(format!(
         "TLC cannot handle the temporal formula {}",
@@ -157,7 +138,6 @@ fn cannot_handle(expression: &Expr) -> FrontError {
     ))
 }
 
-/// `createJunction`: the operands, those of the same junction in their place.
 fn junction(is_and: bool, operands: Vec<Rc<Live>>) -> Rc<Live> {
     let mut flat = Vec::with_capacity(operands.len());
     for operand in operands {
@@ -182,7 +162,6 @@ fn pair(is_and: bool, left: Rc<Live>, right: Rc<Live>) -> Rc<Live> {
     })
 }
 
-/// `getLiveLevel`.
 fn live_level(live: &Live) -> Level {
     match live {
         Live::Boolean(_) => Level::Constant,
@@ -198,28 +177,17 @@ fn live_level(live: &Live) -> Level {
     }
 }
 
-/// `toLiveExpression`.
 struct Converter<'a> {
     environment: &'a Environment,
     facts: &'a DefinitionFacts,
     evaluator: Option<&'a Evaluator<'a>>,
     depth: usize,
-    /// The calls of recursive operators the translation is in.
     recursion: Vec<RecursiveCall>,
-    /// How many constant expressions that may name a parameter the translation has evaluated to
-    /// decide what it expands, which is what an argument's value can decide (`count_decision`).
     evaluations: std::cell::Cell<usize>,
-    /// The levels of the recursive calls' arguments, kept from one call to the next.
     thunk_levels: ThunkLevels,
-    /// How many conversions the walk is nested in.
     nesting: usize,
-    /// Whether the translation followed more nested recursive calls than TLC's stack surely
-    /// holds, so that TLC may have overflowed where it didn't.
     is_past_tlc_stack: bool,
-    /// Levels of pure, context-free global calls whose translation is non-temporal.
     call_levels: HashMap<*const Definition, Level>,
-    /// Whether the formula being translated is part of an expression an INSTANCE put in for a
-    /// declaration, or of what it calls.
     is_substituted: bool,
 }
 
@@ -234,20 +202,16 @@ impl Converter<'_> {
         )
     }
 
-    /// Counts a constant expression the translation evaluates to decide what it expands, where an
-    /// argument of a recursive call may decide it: one that may name a parameter.
     fn count_decision(&self, expression: &Expr) {
         if may_name_local(expression) {
             self.evaluations.set(self.evaluations.get() + 1);
         }
     }
 
-    /// The evaluator, whose failures TLC words in ways the front end doesn't follow yet.
     fn get_evaluator(&self, reason: &str) -> Result<&Evaluator<'_>> {
         self.evaluator.ok_or_else(|| not_yet(reason))
     }
 
-    /// A constant formula's value, or `None` where it isn't a boolean.
     fn evaluate_boolean(
         &self,
         expression: &Expr,
@@ -258,7 +222,6 @@ impl Converter<'_> {
         match self.get_evaluator(reason)?.evaluate(expression, scope) {
             Ok(ConfigValue::Boolean(value)) => Ok(Some(value)),
             Ok(_) => Ok(None),
-            // TLC's own failure, which `toAtom` and the IF's guard raise as it is.
             Err(error) => Err(error),
         }
     }
@@ -331,7 +294,6 @@ impl Converter<'_> {
         }
     }
 
-    /// `expand`: an operator's body, an atom of the application where it isn't temporal.
     fn expand(
         &mut self,
         body: &Expr,
@@ -350,7 +312,6 @@ impl Converter<'_> {
         self.whole(expression, scope, result?)
     }
 
-    /// Whether the operator resolves to a recursive global definition or local closure.
     fn is_recursive_call(&self, expression: &Expr, scope: Option<&Rc<Scope>>) -> bool {
         let name = expression.reference().unwrap_or_default();
         let global = get_definition(&name, self.environment);
@@ -370,7 +331,6 @@ impl Converter<'_> {
         }
     }
 
-    /// `convertCall`: a definition of a LET or an operator, expanded.
     fn call(&mut self, expression: &Expr, scope: Option<&Rc<Scope>>) -> Result<Rc<Live>> {
         let name = expression.reference().unwrap_or_default();
         let is_local = expression.is_locally_resolved();
@@ -485,10 +445,6 @@ impl Converter<'_> {
         )
     }
 
-    /// Whether a call has the arguments of one the translation is in: each the same expression in
-    /// the same scope, or above constant level in both, or of the same value where the bodies of
-    /// both calls already read it. Nothing is computed to compare them: TLC computes an argument
-    /// only where the body reads it.
     fn has_same_arguments(&self, entered: &RecursiveCall, call: &RecursiveCall) -> bool {
         entered.arguments.len() == call.arguments.len()
             && (0..call.arguments.len()).all(|position| {
@@ -512,8 +468,6 @@ impl Converter<'_> {
             })
     }
 
-    /// Whether the call the translation is in repeats one it was already in, by the arguments its
-    /// body has read since it was made.
     fn repeats_entered(&self) -> bool {
         let Some((last, entered)) = self.recursion.split_last() else {
             return false;
@@ -792,7 +746,6 @@ impl Converter<'_> {
     }
 }
 
-/// The fairness conditions, the properties' negations and the properties by name, translated.
 type Translated = (Vec<Rc<Live>>, Vec<Rc<Live>>, Vec<(Rc<str>, Rc<Live>)>);
 
 fn convert_all(
@@ -868,9 +821,6 @@ pub fn get_liveness(
     }))
 }
 
-/// The atoms in the order the checker asks about them, as `tla_live::atom_order` finds it from the
-/// solutions of the formula, each atom by its position among those of the formula, and how many
-/// solutions there are.
 fn order_atoms(formula: &Rc<Live>) -> Result<(Vec<Rc<Live>>, usize)> {
     let mut atoms: Vec<Rc<Live>> = Vec::new();
     let mut ids: HashMap<*const Live, u32> = HashMap::new();
@@ -886,7 +836,6 @@ fn order_atoms(formula: &Rc<Live>) -> Result<(Vec<Rc<Live>>, usize)> {
         ),
         _ => not_yet("a temporal formula the tableau declines"),
     })?;
-    // The tableau found the solutions as it ordered the atoms, so counting them again succeeds.
     let branches = tla_live::count_branches(&terms)
         .map_err(|declined| not_yet(&format!("the liveness branches: {}", declined.0)))?;
     let atoms = order

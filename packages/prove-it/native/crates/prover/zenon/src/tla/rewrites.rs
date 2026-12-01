@@ -1,6 +1,4 @@
 // Ported from Zenon's ext_tla.ml, as shipped in tlapm. Copyright 2008 INRIA, see LICENSE.
-//! Rewriting a subterm: unfolding a definition, evaluating a function application, IF, CASE or a
-//! formula used as a term, or replacing the subterm with an equal one from the branch.
 
 use crate::ZenonError;
 use crate::expr::{Expr, Expressions, Kind, efalse, etrue};
@@ -11,7 +9,6 @@ use crate::tla::terms::{
     Item, TlaContext, domain, equal, fapply, get_pairs, is_variable, make_natural, member,
 };
 
-/// The digits of an integer in `radix`, as a JavaScript number.
 fn parse_digits(digits: &str, radix: u32) -> f64 {
     if digits.is_empty() {
         return f64::NAN;
@@ -21,7 +18,6 @@ fn parse_digits(digits: &str, radix: u32) -> f64 {
     })
 }
 
-/// JavaScript's `Number` on a sign and decimal digits, where no digits read as 0 without a sign.
 fn parse_decimal(sign: &str, digits: &str) -> f64 {
     let value = match digits {
         "" if sign.is_empty() => 0.0,
@@ -153,7 +149,6 @@ fn get_rewrites(
             vec![vec![is_true, when_true], vec![is_false, when_false]],
         )
     };
-    // Rewrites the term with the equalities on the branch whose other side has one of these heads.
     let make_equality_rewrites =
         |wrapped: &Expr, heads: &[&str], subterm: &Expr| -> Result<Vec<Item>, ZenonError> {
             let has_good_head = |other: &Expr| {
@@ -331,7 +326,6 @@ fn get_rewrites(
             ));
         }
         if fcn.is_app("TLA.tuple") && is_in_one_to(argument, fcn.args.len()) {
-            // In range, so the constant is a whole number from 1 to the tuple's length.
             let position = get_natural_constant(argument).unwrap_or(0.0) as usize - 1;
             let component = &fcn.args[position];
             let replaced = fill(component);

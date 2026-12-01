@@ -67,25 +67,16 @@ pub const NEXT_LEVEL_SLOT: u32 = 1;
 pub const DISTINCT_SLOT: u32 = 2;
 const PRINT_SLOT: u32 = 3;
 
-/// A bound past `TLCGlobals.setBound` elements whose value TLC may keep lazy or hold built.
 pub(crate) const UNKNOWN_BOUND_PAST_SET_BOUND: &str =
     "unsupported: a bound of more than TLCGlobals.setBound elements TLC may hold lazy";
-/// Why the engine stops where a recursive function TLC keeps lazy as it starts would print after
-/// the startup, as it is applied or converted on a worker's thread.
 pub(crate) const KEPT_LAZY_AFTER_STARTUP: &str =
     "unsupported: a recursive function that prints, applied after TLC starts";
-/// Why the engine stops where such a function is a value TLC may not convert, or may convert
-/// after evaluating other parts (`Compiler::converting_operands`).
 const KEPT_LAZY_USED_AS_VALUE: &str =
     "a recursive function that prints, used as a value TLC may not convert";
 
-/// Why the engine stops at a constant definition it holds as a set TLC keeps lazy, built of a part
-/// with effects, which TLC has only as it first converts the set (`Compiler::kept_definition`).
 const KEPT_WITH_EFFECTS: &str =
     "a constant definition TLC keeps as a lazy set whose effects it has as it first converts it";
 
-/// The builtins whose evaluation has an effect: it prints, draws, sets a register, asserts or
-/// touches a file.
 // Builtins TLC evaluates every argument of with the control it evaluates the application with,
 // as an opcode of `Tool.evalAppl` or a Java method (`OpValue.eval`), never `KeepLazy` of its own.
 const EAGER_ARGUMENT_BUILTINS: &[&str] = &[
@@ -124,11 +115,9 @@ const EFFECT_BUILTINS: &[&str] = &[
     "ndJsonDeserialize",
 ];
 
-/// Where IOUtils's Serialize writes NDJSON or fails, which `Json.textSerialize` does.
 pub(crate) const TEXT_SERIALIZED: &str = "IOUtils's Serialize, which TLC writes or fails at";
 /// TLCGet("diameter"), which only the liveness checker's atoms read.
 pub const DIAMETER_SLOT: u32 = 4;
-/// What reads a TLC register, which nothing sets either, so nothing caches it.
 const REGISTER_SLOT: u32 = 5;
 const WARNING_SLOT: u32 = 6;
 pub(crate) const LAZY_FUNCTION_WARNING: &str =
@@ -158,12 +147,8 @@ const SEARCH_SLOTS: [u32; 10] = [
 ];
 
 const MAXIMUM_MEMO_WIDTH: usize = 6;
-/// How many nodes an expression is written with from which a read of a name bound to it finds
-/// the value kept rather than evaluate it again (`Compiler::bound_once`): `Head(network[q][p])`
-/// is, and `f[i]` or `m.clock` isn't, which costs less to evaluate than to keep.
 const WEIGHTY_NODES: u32 = 5;
 const MAXIMUM_EXPANSION: u32 = 2000;
-/// The builtins that write a value's text, or keep a value another may write.
 const TEXT_BUILTINS: [&str; 7] = [
     "Print",
     "PrintT",
@@ -174,7 +159,6 @@ const TEXT_BUILTINS: [&str; 7] = [
     "TLCSet",
 ];
 
-/// The builtins whose value is a boolean, a number or a string, whatever their arguments hold.
 const SCALAR_BUILTINS: [&str; 34] = [
     "Cardinality",
     "IsFiniteSet",
@@ -294,29 +278,23 @@ pub(crate) fn check_boolean(value: Id) -> Outcome<Id> {
     }
 }
 
-/// What a fused node may read of a compiled expression without calling it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shape {
     Other,
     Constant(Id),
-    /// An unprimed variable, which fails while unassigned.
     Current(u32),
     Slot(u32),
-    /// A bound name whose values are integers, as a name bound over an interval's are.
     IntSlot(u32),
-    /// `f[i]`, with `f` an unprimed variable and `i` a bound name.
     ApplyVar {
         variable: u32,
         slot: u32,
         is_int: bool,
     },
-    /// `f[i][j]`, with `f` an unprimed variable and `i` and `j` bound names.
     ApplyVar2 {
         variable: u32,
         slot: u32,
         second: u32,
     },
-    /// `r.f`, with `r` a bound name.
     Field {
         slot: u32,
         key: Id,
@@ -336,16 +314,13 @@ impl Shape {
     }
 }
 
-/// The bounds of `a..b`.
 #[derive(Clone)]
 pub(crate) struct Interval {
     pub low: Eval,
     pub high: Eval,
-    /// Both bounds, where they are integers the compiler holds.
     pub known: Option<(i32, i32)>,
 }
 
-/// A set filter's parts, for a Cardinality of it that counts without building it.
 pub(crate) struct Filter {
     pub set: Eval,
     pub stream: Option<lazy::Reference>,
@@ -366,12 +341,10 @@ impl Filter {
     }
 }
 
-/// A compiled expression, with what `compile.ts`'s `Compiled` and `LazySet` say of it.
 #[derive(Clone)]
 pub struct Compiled {
     pub(crate) eval: Eval,
     pub footprint: Footprint,
-    /// Whether evaluating it costs more than looking it up, so that caching it pays.
     pub(crate) is_costly: bool,
     /// For a set: whether TLC's value is a normalized set, enumerated in its order.
     pub(crate) is_normalized: bool,
@@ -385,29 +358,20 @@ pub struct Compiled {
     pub(crate) is_in_order: bool,
     pub(crate) are_elements_in_order: bool,
     pub(crate) are_elements_of_elements_in_order: bool,
-    /// Whether the value is always TRUE or FALSE.
     pub(crate) is_boolean: bool,
     pub(crate) is_constant: bool,
-    /// Nat, Int, STRING, Seq(S), or a union with one of them, which the engine only tests.
     pub(crate) infinite: Option<&'static str>,
-    /// For Nat, Int or STRING itself: the store's name of it, which a set that holds it as an
-    /// element takes as its value (`tla_values::store::NAT`).
     pub(crate) infinite_value: Option<i32>,
     /// For a set built from others, such as `SUBSET S` or `S \X T`: whether one of them may be
     /// one the engine only tests, which would make it one TLC can't enumerate either.
     pub(crate) has_infinite_part: bool,
-    /// Membership, when the engine can test it without building the set.
     pub(crate) member: Option<Member>,
-    /// The function a set is the domain of, where it is written `DOMAIN f`: a membership in it
-    /// reads the function's keys in place where they tell (`Store::find_in_domain`).
     pub(crate) domain_of: Option<Eval>,
     /// What TLC evaluates to make the set's value, its parts in TLC's order.
     pub(crate) parts: Option<Parts>,
     pub(crate) shape: Shape,
-    /// For `a..b`: its bounds, which a quantifier over it counts through without the set.
     pub(crate) interval: Option<Interval>,
     pub(crate) filter: Option<Arc<Filter>>,
-    /// For a boolean: the fused predicate a parent can walk in place of calling it.
     pub(crate) predicate: Option<Arc<predicate::Predicate>>,
     /// For a set TLC keeps lazy: the interpreter's value of it, which says the order TLC
     /// enumerates it in.
@@ -430,7 +394,6 @@ pub struct Compiled {
     /// its normalized set, as is a variable's that `x' \in S` binds to an element S holds as
     /// built, which only `Machine::held` follows.
     pub(crate) is_reference_exact: bool,
-    /// For `SUBSET S`: S, which `\subseteq` of two power sets compares in their place.
     pub(crate) subset_base: Option<Box<Compiled>>,
     /// For a set: whether TLC keeps it lazy, not as a set enumeration or an interval
     /// (`Reducible`), such as SUBSET S, [S -> T], [a : S], S \X T, or the union of one with
@@ -440,12 +403,10 @@ pub struct Compiled {
     /// compiled set isn't one, as a model's constant, or a union, intersection or difference TLC
     /// reduces.
     pub(crate) is_reducible: bool,
-    /// Whether evaluating it is a lookup in a memo table of two keys or more, which hashes them.
     pub(crate) is_hashed: bool,
 }
 
 impl Compiled {
-    /// Whether the set may be one TLC can't enumerate.
     pub(crate) fn may_be_infinite(&self) -> bool {
         self.infinite.is_some() || self.has_infinite_part
     }
@@ -585,7 +546,6 @@ impl Compiled {
         if self.is_in_order {
             return Ok(());
         }
-        // A set that may stream an element twice adds it to the ValueVec twice.
         let Some(reference) = &self.reference else {
             return Ok(());
         };
@@ -686,7 +646,6 @@ pub(crate) fn leaf(eval: Eval, footprint: Footprint) -> Compiled {
     }
 }
 
-// Where the definition cache keeps a definition compiled in a context.
 fn definition_index(context: &Context) -> usize {
     usize::from(context.is_primed) + 2 * usize::from(context.is_init)
 }
@@ -703,7 +662,6 @@ pub(crate) fn reference_of(set: &Compiled) -> Option<lazy::Reference> {
     }))
 }
 
-// A reference built from components, when every component has one.
 pub(crate) fn combine_references(
     components: &[&Compiled],
     build: impl Fn(&mut Machine<'_>, Vec<lazy::Lazy>) -> Outcome<lazy::Lazy> + Send + Sync + 'static,
@@ -721,7 +679,6 @@ pub(crate) fn combine_references(
     }))
 }
 
-// A memo table's lookup, with its keys in an array of their own length.
 fn memo_lookup(table: usize, keys: &[Key], inner: Eval) -> Eval {
     fn with<const WIDTH: usize>(table: usize, keys: &[Key], inner: Eval) -> Eval {
         let keys: [Key; WIDTH] = keys.try_into().expect("as many keys as the width");
@@ -737,7 +694,6 @@ fn memo_lookup(table: usize, keys: &[Key], inner: Eval) -> Eval {
     }
 }
 
-// `memo_lookup` of an expression that reads names bound once, keyed by their values.
 fn memo_lookup_through(table: usize, keys: &[ThroughKey], inner: Eval, plain: Eval) -> Eval {
     fn with<const WIDTH: usize>(
         table: usize,
@@ -758,7 +714,6 @@ fn memo_lookup_through(table: usize, keys: &[ThroughKey], inner: Eval, plain: Ev
     }
 }
 
-// A read of a name bound once, with its keys in an array of their own length.
 fn binding_read(index: usize, keys: &[Key], inner: Eval) -> Eval {
     fn with<const WIDTH: usize>(index: usize, keys: &[Key], inner: Eval) -> Eval {
         let keys: [Key; WIDTH] = keys.try_into().expect("as many keys as the width");
@@ -774,7 +729,6 @@ fn binding_read(index: usize, keys: &[Key], inner: Eval) -> Eval {
     }
 }
 
-// Where a memo table or a name bound once reads the keys of what reads `footprint`.
 fn footprint_keys(footprint: &Footprint) -> Vec<Key> {
     footprint
         .vars
@@ -785,7 +739,6 @@ fn footprint_keys(footprint: &Footprint) -> Vec<Key> {
         .collect()
 }
 
-// A boolean whose value is a fused predicate.
 pub(crate) fn predicate_node(predicate: predicate::Predicate, footprint: Footprint) -> Compiled {
     Compiled {
         is_boolean: true,
@@ -803,28 +756,18 @@ pub(crate) fn constant(id: Id) -> Compiled {
     }
 }
 
-// --- scopes ---
-
 #[derive(Clone)]
 pub(crate) struct Context {
     scope: Option<Rc<Scope>>,
     is_primed: bool,
-    /// Whether the expression is part of the initial predicate, where unprimed variables are
-    /// assigned.
     is_init: bool,
-    /// Whether the engine evaluates the expression exactly when TLC does, so that it may print.
     can_print: bool,
     /// Whether the expression is part of the initial predicate or an action the walk compiles,
     /// which TLC reads through `getInitStates` and `getNextStates` (`guard_retried_effects`).
     is_walked: bool,
-    /// The definitions whose bodies the expression is written in, innermost first. An argument
-    /// keeps its caller's, so a definition reached again through an argument isn't taken for
-    /// recursion.
     expanding: Option<Rc<Expansion>>,
 }
 
-// What `may_be_lazy_or_print_within` learned in one walk: the answer for each node it looked
-// through without meeting a node on its path again, and how many times it met one again.
 #[derive(Default)]
 struct LazyWalk {
     answers: HashMap<NodeId, bool>,
@@ -857,7 +800,6 @@ impl Context {
         false
     }
 
-    // The definitions the body of `node` is written in: the caller's and `node`.
     fn expanding_with(&self, node: NodeId) -> Option<Rc<Expansion>> {
         Some(Rc::new(Expansion {
             node,
@@ -886,7 +828,6 @@ impl Context {
         }
     }
 
-    // The context a definition's body compiles in: no scope, and the caller's levels.
     fn global(&self, can_print: bool) -> Context {
         Context {
             scope: None,
@@ -904,7 +845,6 @@ pub(crate) struct Scope {
 
 enum Binding {
     Slot(u32),
-    /// An operator's argument, which TLA+ substitutes for the parameter.
     Argument(Rc<Argument>),
     Operator(Rc<Operator>),
     /// A value, or a function a LET defines, which TLC keeps lazy, with the context it is defined
@@ -913,8 +853,6 @@ enum Binding {
         compiled: Box<Compiled>,
         lazy: Option<Rc<LazyFunction>>,
     },
-    /// A recursive function defined in a LET, whose body sees the LET's scope, itself included:
-    /// the scope that binds it.
     Recursive {
         definition: NodeId,
     },
@@ -929,11 +867,7 @@ struct Argument {
     /// register something writes between its uses, so this holds where it is used once or
     /// nothing where it is used may write one.
     is_each_use_alike: bool,
-    /// Whether it is named at most once, outside any binder, where it is used, so that the engine
-    /// evaluates it at most once where TLC's `LazyValue` computes it once.
     is_read_once: bool,
-    /// Whether, read more than once, it may reach a startup definition with effects, which may
-    /// have failed as TLC started (`may_reach_startup_definition`), known once it is compiled.
     reaches_startup: Cell<bool>,
     /// Whether TLC keeps its value for later uses that may cache it as its normalized set: an
     /// argument or a LET definition of an expression named more than once
@@ -941,8 +875,6 @@ struct Argument {
     /// each use (`Tool.getInitStates`, `Tool.getNextStates`).
     is_kept: bool,
     compiled: RefCell<[Option<Compiled>; 2]>,
-    /// For a binding of an instance's scope whose expression closes over that scope: the scope
-    /// that binds it, which its context reaches.
     own_scope: RefCell<Weak<Scope>>,
     /// For a LET definition, or an argument of a call, in a constant definition TLC computes as
     /// it starts: the slot that keeps its value from its first use to the LET's or the call's
@@ -967,15 +899,10 @@ struct Argument {
     /// `deepNormalize` of what Print and PrintT print leave the kept value as it was, and what
     /// normalizes it in place doesn't change its normalized text).
     is_built_alike: bool,
-    /// Whether what it is bound in names it more than once as written, or where a binder or an
-    /// operator of a LET evaluates it for each element or application: a read may then find the
-    /// value an earlier one computed (`Compiler::bound_once`).
     is_read_again: bool,
-    /// Whether it is bound once, known once it is compiled.
     is_bound: Cell<bool>,
 }
 
-// The context an argument's expression compiles in.
 fn argument_context(argument: &Argument) -> Context {
     match argument.own_scope.borrow().upgrade() {
         Some(scope) => argument.context.with_scope(Some(scope)),
@@ -992,7 +919,6 @@ struct LazyFunction {
 #[derive(Clone, Copy)]
 enum OperatorBody {
     Node(NodeId),
-    /// A builtin passed as an operator, applied to its parameters `$0`, `$1`, ...
     Builtin(Index),
 }
 
@@ -1000,8 +926,6 @@ struct Operator {
     params: Vec<Param>,
     body: OperatorBody,
     context: Context,
-    /// A RECURSIVE operator defined in a LET, whose context binds it: the scope that binds it,
-    /// which whoever reaches the operator holds.
     is_recursive: bool,
     own_scope: RefCell<Weak<Scope>>,
 }
@@ -1037,8 +961,6 @@ fn bind(scope: &Option<Rc<Scope>>, name: TextId, binding: Binding) -> Option<Rc<
     }))
 }
 
-// The context an operator binding's body sees: a RECURSIVE one's, or one of an instance's scope
-// that closes over that scope, binds the operator itself.
 fn operator_context(operator: &Operator) -> Context {
     if operator.is_recursive {
         return operator
@@ -1051,35 +973,23 @@ fn operator_context(operator: &Operator) -> Context {
     }
 }
 
-/// An operand of a builtin: an argument as written, or a parameter `$i` of a builtin passed as
-/// an operator, which looks like an identifier to what inspects the argument.
 #[derive(Clone)]
 pub(crate) struct Operand {
     node: NodeId,
     context: Context,
     is_param: bool,
-    /// For a builtin applied as an operator argument's body: the slot its parameter is bound to.
     slot: Option<u32>,
 }
 
-// --- fixed points ---
-
-// A recursive operator's or function's body compiles again until what it reads settles, and
-// meanwhile a call of it reads what it assumes so far. What else is cached as it compiles against
-// that assumption holds only while the assumption does: it's dropped when the assumption grows.
 struct FixedPoint {
     is_settled: Cell<bool>,
     dependents: RefCell<Vec<Dependent>>,
 }
 
-/// A recursive operator: a global one by its definition's node, or one a LET defines by the
-/// address of its binding, which the operator's entries keep alive so the address isn't reused.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum OperatorKey {
     Global(NodeId),
     Local(usize),
-    /// A global operator with operator parameters, by its position among the specializations
-    /// the compiler made of it for the operators its calls pass (`Compiler::specialized`).
     Specialized(usize),
 }
 
@@ -1122,9 +1032,7 @@ struct RecursiveOperator {
 pub(crate) struct RecursiveFunction {
     entry: u64,
     runtime: usize,
-    /// The slot of its argument: a tuple where it has several bounds.
     slot: u32,
-    /// How many bounds it has: TLC's domain is their product.
     arity: usize,
     domain: Compiled,
     /// Where its body is a function construction, which TLC keeps lazy (`FcnLambdaValue`), the
@@ -1149,9 +1057,7 @@ impl RecursiveFunction {
 }
 
 type Entries<T> = [Option<T>; 2];
-// A recursive operator's entries, with the LET operator its key names, kept alive.
 type OperatorEntries = (Option<Rc<Operator>>, Entries<Rc<RecursiveOperator>>);
-// A recursive function's entries, keyed by its definition and the scope that binds it.
 type FunctionEntries = (Option<Rc<Scope>>, Entries<Rc<RecursiveFunction>>);
 
 /// The compiler of one IR, interning its constants in a store.
@@ -1161,31 +1067,17 @@ pub struct Compiler<'a> {
     options: Options,
     program: Program,
     texts: Vec<Option<Vec<u16>>>,
-    // A definition compiled unprimed or primed, outside the initial predicate or in it, where a
-    // variable's value isn't yet known to stream in order (`is_in_order`).
     definition_cache: HashMap<NodeId, [Option<(u64, Compiled)>; 4]>,
     // The definitions TLC evaluates once at startup, each compiled to read the value it computed
     // then, once compiled.
     startup_definitions: HashMap<NodeId, Option<Compiled>>,
-    // The machine's slot each compiled startup definition keeps its value in.
     startup_onces: HashMap<NodeId, usize>,
     recursive_operators: HashMap<OperatorKey, OperatorEntries>,
-    /// Each recursive operator with operator parameters compiled for the operators a call
-    /// passes it, by its definition's node, which keeps them alive.
     specialized: Vec<(NodeId, Vec<Rc<Operator>>)>,
     recursive_functions: HashMap<(NodeId, usize), FunctionEntries>,
-    /// Whether each recursive function definition asked about is one TLC keeps lazy as it starts
-    /// and applies printing (`is_kept_lazy_at_startup`).
     kept_lazy: RefCell<HashMap<NodeId, bool>>,
-    /// For each definition asked about, whether each definition met names it
-    /// (`names_cached`): those on the way to where a walk found it do, and every one a
-    /// walk met that ended without finding it doesn't, so a long chain of dependents takes the
-    /// chain once in all.
     names_startup: RefCell<HashMap<NodeId, HashMap<NodeId, bool>>>,
-    /// The definitions whose bodies may evaluate a startup definition with effects, through the
-    /// definitions they name (`definition_reaches_startup`), found once for the whole program.
     reaching_startup: RefCell<Option<HashSet<NodeId>>>,
-    /// What `holds_written_records` found of each expression an argument binds.
     written_records: RefCell<HashMap<NodeId, bool>>,
     /// The machine's slot each such function keeps the function it converted to in, which every
     /// application reads from then on (`FcnLambdaValue.fcnRcd`).
@@ -1194,48 +1086,28 @@ pub struct Compiler<'a> {
     /// (`converting_operands`), and whether the node being compiled is one.
     converting_references: HashSet<NodeId>,
     is_converting: bool,
-    /// For each global recursive function, the scope that binds its name to it, so that a body
-    /// naming it locally, as an instance's copy of it does, reaches the same function.
     global_function_scopes: HashMap<NodeId, Rc<Scope>>,
-    /// The slots of names bound over intervals, whose values are integers.
     int_slots: HashSet<u32>,
     /// How many ENABLED actions the compiler is inside, whose private next state also holds the
     /// variables ENABLED's rewrite of an instance names (`x@ENABLED`), at slots past the state's.
     enabled_depth: u32,
-    /// How many of them are where the engine doesn't evaluate as TLC does, so don't print.
     silent_enabled_depth: u32,
     /// The fields of a record or tuple constructor that hold an INSTANCE fact literal TLC did
     /// not initialize, where what reads the constructor reads none of them: each compiles to a
     /// value nothing reads (`with_null_substituted`).
     null_substituted: Vec<NodeId>,
-    /// The variables an ENABLED's next state holds: the state's and those past it.
     variable_extent: usize,
-    /// The name EXCEPT binds `@` to: its text, or one no text has if the IR holds none.
     at: TextId,
     depth: u32,
-    // The unsettled fixed points the compiles under way have read, innermost first.
     reads: Option<Vec<Rc<FixedPoint>>>,
-    /// The walks whose first step is a guard `f[k] = c`, by the address of their step, each kept
-    /// alive so no other step takes its address (`walker::Leading`).
     leading_guards: HashMap<usize, (Step, walker::Leading)>,
-    /// The nodes of Next's walk that make up an action atom, each with the bit a walk through it
-    /// sets on the step it takes and the values it fixes (`pieces.rs`).
     pub(crate) pieces: Vec<pieces::Piece>,
-    /// The `\E`s of Next the walk being compiled is inside: each one's node, the position of a
-    /// bound and the slot its name takes.
     pub(crate) binders: Vec<(NodeId, usize, u32)>,
-    // The fused predicate of each walk whose first step is a guard, by the walk's address.
     first_guards: HashMap<usize, (Step, predicate::Predicate)>,
-    /// The bodies of recursive functions an action applies, each walked once for what the walk
-    /// knows where it applies it (`walker::WalkedFunction`).
     walked_functions: Vec<walker::WalkedFunction>,
-    /// The bodies of RECURSIVE operators an action applies, each walked once likewise
-    /// (`walker::WalkedOperator`).
     walked_operators: Vec<walker::WalkedOperator>,
-    // What cached compiles read of fixed points that hadn't settled when they compiled.
     provisional: HashMap<u64, Vec<Rc<FixedPoint>>>,
     entry_count: u64,
-    /// How many continuations the walk being compiled has compiled for what its paths know.
     specialisations: usize,
     /// Whether an expression reads TLCGet("distinct"), whose slot the search must then set.
     pub is_distinct_read: bool,
@@ -1259,15 +1131,12 @@ pub struct Compiler<'a> {
     /// The values computed once at startup whose bodies have such an effect: with each of them
     /// computed, no read of one has it again (`Machine::constant_once`).
     pub startup_effect_onces: Vec<usize>,
-    /// The body TLC evaluates at startup alone that is being compiled, if one is.
     startup_descent: Option<StartupDescent>,
     /// Ordered warning events may be produced during evaluation.
     pub is_warning: bool,
     /// Whether a walk compiled may warn that an UNCHANGED variable changed (2143), which TLC's
     /// ENABLED warns of (`enabledUnchangedImpl`) where its search may not.
     pub(crate) is_unchanged_warning: bool,
-    /// How many startup definitions' bodies are being compiled, where a print the engine can't
-    /// tell TLC prints declines rather than prints as the engine holds its value.
     startup_bodies: u32,
     pub is_ranking: bool,
     /// Whether a variable is assigned a set TLC keeps lazy, and whether a set read out of the
@@ -1275,12 +1144,7 @@ pub struct Compiler<'a> {
     /// second would come in an order the store doesn't keep.
     pub is_lazy_set_held: bool,
     pub is_held_set_enumerated: bool,
-    /// For each variable, whether a walk streams a set that reads its value in the step that
-    /// assigns it, which only then needs the set it is assigned as TLC built it
-    /// (`Machine::held`).
     held_streams: Vec<Arc<AtomicBool>>,
-    /// The pruning of the enumeration of `x' \in [D -> T]` for the walk of the membership at a
-    /// node, which its conjunction sets as it walks it (`pruned`).
     pruning: Option<(NodeId, pruned::Pruning)>,
     /// The slots of names a walk binds over a set enumeration whose first element TLC keeps lazy,
     /// with that element's value and reference (`Compiled::unsorted_first`).
@@ -1297,8 +1161,6 @@ pub struct Compiler<'a> {
     /// The caller's computation of a constant definition TLC computes as it starts, where the
     /// engine fails on it (`Settings::adopter`).
     pub adopter: Option<crate::search::Adopter>,
-    /// The constant definitions each use of which reads the value TLC keeps
-    /// (`Compiler::adopted_definition`), which a walk evaluates rather than walks.
     pub(crate) adopted: HashSet<NodeId>,
     /// The simulation TLC runs (`-simulate`) rather than a search: its actions then print as they
     /// run, TLCGet("config") reads its settings, and TLCGet reads no other key of the search.
@@ -1318,8 +1180,6 @@ pub struct Compiler<'a> {
     /// set it reduces it builds at once (OPCODE_fc's `toFcnRcd`), evaluating its body at each key.
     /// The engine applies none of them at the key only (`is_applied_lazily`).
     pub(crate) init_predicates: HashSet<NodeId>,
-    /// The filter an equality being compiled compares, which TLC enumerates whole as it compares
-    /// it (`compile_filter_compared`).
     pub(crate) converted_filter: Option<NodeId>,
     /// Whether TLCCache caches anything compiled whose value depends on what TLC evaluates first.
     pub is_cached: bool,
@@ -1328,25 +1188,14 @@ pub struct Compiler<'a> {
     /// Whether anything compiled applies TLCCache, whose cache is the machine's own, where TLC
     /// keeps one for every worker.
     pub is_tlc_cache_used: bool,
-    // The contexts of the instance scopes translated so far.
     scope_contexts: HashMap<Index, Option<Context>>,
     // The definitions the spec names where TLC may cache the value it keeps for a constant
     // definition as its normalized set (`Compiler::normalized_definitions`).
     normalized_definitions: OnceCell<HashMap<NodeId, bool>>,
-    /// The variables a Print or PrintT reads as its argument, or within it, whose assignments the
-    /// walk notes how they built the value (`walker::Assigned`).
     printed_variables: OnceCell<HashSet<u32>>,
-    /// The conjunct the walk is compiling as a guard, with what the walk knows on its path, for a
-    /// Print or PrintT that is the conjunct itself to print a variable as its assignment built it.
     print_sources: Option<walker::PrintSources>,
 }
 
-// The compilation of a body TLC evaluates as it starts and never again: a constant definition's
-// (`processConstantDefns`) or an assumption's. An effect compiled along `path`, the nodes being
-// compiled from the body down, each written in the one before, is in a closure only that body's
-// evaluation runs. One compiled past a `stray`, a node written elsewhere, such as the body of an
-// operator the body applies, may be in a closure the compiler keeps and uses again where the
-// search evaluates it.
 struct StartupDescent {
     path: Vec<NodeId>,
     strays: u32,
@@ -1363,21 +1212,16 @@ fn add_read(reads: &mut Vec<Rc<FixedPoint>>, fixed_point: &Rc<FixedPoint>) {
 /// requires to be function records (`FcnRcdValue`), as far as the expression tells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymmetryElements {
-    /// A set written with no elements.
     None,
-    /// Each element is a `FcnRcdValue`.
     FunctionRecords,
     /// Each element is a `FcnRcdValue` that holds its domain as an array of values, never as an
     /// interval: `Permutations`'s, `:>`'s and `@@`'s.
     DomainArrays,
-    /// No element is: a tuple, a record, a lazy function, or a value that isn't a function.
     Other,
-    /// Elements TLC may hold either way, or some each way.
     Unknown,
 }
 
 impl SymmetryElements {
-    /// The elements of two sets together.
     fn and(self, other: SymmetryElements) -> SymmetryElements {
         match (self, other) {
             (SymmetryElements::None, elements) | (elements, SymmetryElements::None) => elements,
@@ -1502,7 +1346,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// The program the compiled closures run with.
     pub fn finish(self) -> Program {
         Program {
             workers: self.workers,
@@ -1510,7 +1353,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Compiles a root of the model, as `createEngineContext` compiles it, with no scope.
     pub fn compile_root(&mut self, root: Root) -> Result<Compiled, CompileError> {
         self.compile_root_printing(root, false)
     }
@@ -1587,7 +1429,6 @@ impl<'a> Compiler<'a> {
         is_enumerated
     }
 
-    // Whether a name is the builtin of this name, as TLC's own module defines it.
     fn is_plain_builtin(&self, name: &Name, builtin: &str) -> bool {
         !name.is_local
             && matches!(name.resolution, Resolution::Builtin(index)
@@ -1597,8 +1438,6 @@ impl<'a> Compiler<'a> {
                         == 0)
     }
 
-    // The body of an operator a name resolves to, which TLC evaluates in its place, with its
-    // arguments bound to its parameters where it has any.
     fn named_body(&self, name: &Name) -> Option<NodeId> {
         if name.is_local {
             return None;
@@ -1654,7 +1493,6 @@ impl<'a> Compiler<'a> {
                 self.symmetry_elements(args[0], seen)
                     .and(self.symmetry_elements(args[1], seen))
             }
-            // A parameter's argument the body names is a name the engine doesn't follow.
             NodeKind::Identifier(name) | NodeKind::Apply { name, .. } => self
                 .named_body(name)
                 .map_or(SymmetryElements::Unknown, |body| {
@@ -1703,7 +1541,6 @@ impl<'a> Compiler<'a> {
             {
                 SymmetryElements::DomainArrays
             }
-            // A number, a string or a boolean a builtin of TLC's own computes.
             NodeKind::Apply { name, .. }
                 if self.is_scalar_valued(kind)
                     && matches!(name.resolution, Resolution::Builtin(index)
@@ -1744,8 +1581,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // The bounds of the function definition a name resolves to, and whether it is recursive,
-    // naming itself; none for one the configuration substitutes for.
     fn function_definition(&self, name: &Name) -> Option<(&'a [Bound], bool)> {
         if name.is_local {
             return None;
@@ -1824,8 +1659,6 @@ impl<'a> Compiler<'a> {
     ) -> Result<Compiled, CompileError> {
         self.compile_scoped(root, None, can_print)
     }
-
-    // --- the IR ---
 
     fn node(&self, node: NodeId) -> (NodeId, &'a NodeKind) {
         let mut id = node;
@@ -1975,8 +1808,6 @@ impl<'a> Compiler<'a> {
         self.intern(&ir.values.list[index as usize])
     }
 
-    // --- registers and caches ---
-
     fn allocate_slot(&mut self) -> u32 {
         let slot = self.program.slot_count as u32;
         self.program.slot_count += 1;
@@ -2033,8 +1864,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // While one state is expanded, an expression that reads no primed variable has one value for
-    // each value of the bound names it reads, however many variables it reads.
     fn cached_in_epoch(&mut self, compiled: Compiled) -> Compiled {
         let key_footprint = compiled.footprint.without_slots(&[WARNING_SLOT]);
         let footprint = &key_footprint;
@@ -2053,7 +1882,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Whether `cached` gives the expression a memo table, the next the program numbers.
     pub(crate) fn takes_table(&self, compiled: &Compiled) -> bool {
         let width = compiled.footprint.without_slots(&[WARNING_SLOT]).width();
         !matches!(compiled.shape, Shape::Constant(_))
@@ -2064,9 +1892,6 @@ impl<'a> Compiler<'a> {
             && (1..=MAXIMUM_MEMO_WIDTH).contains(&width)
     }
 
-    /// How many memo tables `cached` gives an expression that `takes_table`, numbered from the
-    /// program's next: the one keyed by what it reads, then one keyed by the values of the names
-    /// bound once it reads through.
     pub(crate) fn tables_taken(&self, compiled: &Compiled) -> usize {
         let key_footprint = compiled.footprint.without_slots(&[WARNING_SLOT]);
         1 + usize::from(Self::through_keys(&key_footprint).is_some())
@@ -2080,10 +1905,6 @@ impl<'a> Compiler<'a> {
             .filter(|through| through.width() <= width.min(MAXIMUM_MEMO_WIDTH))
     }
 
-    /// An operator whose operands are values the compiler holds, evaluated as it compiles, so
-    /// that a fused node above it reads the value in place (`Shape::Constant`). The operator
-    /// reads nothing else and has no effect, so its value is the same wherever it is evaluated;
-    /// one that fails stays as compiled, to fail where it is evaluated.
     pub(crate) fn folded(&mut self, compiled: Compiled, operands: &[&Compiled]) -> Compiled {
         if !operands
             .iter()
@@ -2115,8 +1936,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // Caches a costly expression by the ids it reads, and evaluates one that reads nothing only
-    // once.
     fn cached(&mut self, compiled: Compiled) -> Compiled {
         if matches!(compiled.shape, Shape::Constant(_)) {
             return compiled;
@@ -2136,9 +1955,6 @@ impl<'a> Compiler<'a> {
             let is_constant = compiled.is_constant;
             return self.once(compiled, is_constant);
         }
-        // What reads names bound once is keyed by their values where that takes no more keys:
-        // their expressions read at least what the keys left out name, and often take fewer
-        // values than what they read does.
         let through = Self::through_keys(&key_footprint);
         let plain = if width > MAXIMUM_MEMO_WIDTH {
             self.cached_in_epoch(compiled.clone())
@@ -2190,16 +2006,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // A LET definition or an operator's argument that what it is bound in may read again, bound
-    // once: its value is kept by what its expression reads (`Machine::binding`), as TLC's
-    // `LazyValue` keeps it for the reads of one evaluation. What reads the name may then be
-    // keyed by that value (`Footprint::through`), unless the value says what the expression
-    // read: it then takes as many values as that does, and a table keyed by it would hit no
-    // more often. And a read of the name finds the value kept where the expression would look
-    // it up in a table by a hash, or where it keys a table and is written with WEIGHTY_NODES
-    // nodes or more; a cheaper expression is evaluated again, which costs less than keeping
-    // it. Only an expression whose evaluation is all it is, with no effect or warning, and
-    // whose value isn't read in place.
     fn bound_once(&mut self, argument: &Argument, compiled: Compiled) -> Compiled {
         let key_footprint = compiled.footprint.direct();
         let width = key_footprint.width();
@@ -2256,7 +2062,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // How many nodes an expression is written with, up to `most`.
     fn count_nodes(&self, node: NodeId, most: u32) -> u32 {
         let mut count = 1;
         for child in self.node(node).1.children() {
@@ -2268,7 +2073,6 @@ impl<'a> Compiler<'a> {
         count
     }
 
-    // Whether an expression is another name bound once, written as that name alone.
     fn names_bound_once(&self, argument: &Argument) -> bool {
         let NodeKind::Identifier(name) = self.node(argument.expression).1 else {
             return false;
@@ -2279,8 +2083,6 @@ impl<'a> Compiler<'a> {
             )
     }
 
-    // Whether an expression's value says what each thing it reads is: a variable, a bound name,
-    // a tuple or a record of such, or a definition or a name that stands for one.
     fn tells_its_reads(&self, node: NodeId, scope: &Option<Rc<Scope>>, depth: u32) -> bool {
         if depth > 8 {
             return false;
@@ -2322,16 +2124,11 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // Whether the expressions name a local name more than once as written, or once where it is
-    // evaluated again and again: in what a binder evaluates for each element, or in an operator
-    // or a function of a LET.
     fn is_named_again(&self, definitions: &[NodeId], body: NodeId, name: TextId) -> bool {
         let (once, each) = self.read_once_and_again(definitions, body);
         self.count_reads_of(0, once, each, name, false) > 1
     }
 
-    // The expressions of a LET evaluated at most once each time it is, its body and its
-    // definitions without parameters, and those of its operators and functions.
     fn read_once_and_again(
         &self,
         definitions: &[NodeId],
@@ -2352,8 +2149,6 @@ impl<'a> Compiler<'a> {
         (once, each)
     }
 
-    // `is_named_again`'s count, up to 2, of the expressions evaluated once and of those
-    // evaluated again and again, after `count`.
     fn count_reads_of(
         &self,
         count: u32,
@@ -2412,8 +2207,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // --- fixed points ---
-
     fn note_read(&mut self, fixed_point: &Rc<FixedPoint>) {
         if let Some(reads) = &mut self.reads
             && !fixed_point.is_settled.get()
@@ -2430,8 +2223,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // Compiles with `run`, adding what it reads of unsettled fixed points to `into` and to what
-    // the compile around it reads.
     fn tracking<T>(
         &mut self,
         into: &mut Vec<Rc<FixedPoint>>,
@@ -2449,8 +2240,6 @@ impl<'a> Compiler<'a> {
         result
     }
 
-    // Keeps an entry, which compiled reading `read`, until a fixed point it read that hasn't
-    // settled grows, when `drop` takes it out of its cache.
     fn remember_reads(&mut self, entry: u64, read: &[Rc<FixedPoint>], drop: Dependent) {
         let unsettled: Vec<Rc<FixedPoint>> = read
             .iter()
@@ -2499,8 +2288,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // --- compile ---
-
     fn wrap_compile(
         &mut self,
         run: impl FnOnce(&mut Self) -> Compiling<Compiled>,
@@ -2544,8 +2331,6 @@ impl<'a> Compiler<'a> {
             let compiled = self.compile_node(node, &inner);
             self.is_converting = was_converting;
             compiled.and_then(|compiled| {
-                // A definition compiled where it may print may be cached, then named where it
-                // may not.
                 if !context.can_print && compiled.is_printing() {
                     return self.decline_print("Print where TLC evaluates it otherwise");
                 }
@@ -2561,8 +2346,6 @@ impl<'a> Compiler<'a> {
         result
     }
 
-    // Notes an effect being compiled: a print, a draw, a register or a file written. Only one in
-    // a body TLC evaluates at startup alone, compiled as part of that body, never happens again.
     pub(crate) fn note_effect(&mut self) {
         self.is_printing = true;
         match &mut self.startup_descent {
@@ -2571,8 +2354,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // Enters a node of a body TLC evaluates at startup alone: whether it is written in the node
-    // being compiled, and so part of the body, or `None` outside such a body.
     fn descend(&mut self, node: NodeId) -> Option<bool> {
         let descent = self.startup_descent.as_ref()?;
         let node = self.node(node).0;
@@ -2601,8 +2382,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // Whether a node is another or written in it, outside the definitions a LET in it makes:
-    // the compiler keeps what it compiles of a definition by the definition.
     fn is_written_in(&self, parent: NodeId, node: NodeId) -> bool {
         let mut pending = vec![parent];
         let mut seen = HashSet::new();
@@ -2672,8 +2451,6 @@ impl<'a> Compiler<'a> {
         matches!(self.node(args[0]).1, NodeKind::Apply { name, .. } if !name.is_local && matches!(name.resolution, Resolution::Builtin(index) if self.builtin_name(index) == "RandomSetOfSubsets"))
     }
 
-    // Whether the engine evaluates the operands of an expression exactly when TLC does, as long
-    // as it so evaluates the expression.
     fn is_evaluated_as_tlc(&self, node: NodeId, context: &Context) -> bool {
         match self.node(node).1 {
             NodeKind::And(_)
@@ -2829,8 +2606,6 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    // Whether an expression may read TLC's registers, through the definitions and the arguments
-    // it names.
     fn may_read_register(
         &self,
         node: NodeId,
@@ -2920,7 +2695,6 @@ impl<'a> Compiler<'a> {
         self.applied_lazily(function, context).is_some()
     }
 
-    // The constructor `is_applied_lazily` applies.
     pub(super) fn applied_lazily(&self, function: NodeId, context: &Context) -> Option<NodeId> {
         match self.node(function).1 {
             NodeKind::FunctionConstruction { .. } => {
@@ -2978,8 +2752,6 @@ impl<'a> Compiler<'a> {
             && uses > 0
     }
 
-    // Whether an expression names a local name only as the function of applications, counting
-    // them.
     fn is_only_function_applied(&self, node: NodeId, name: TextId, uses: &mut u32) -> bool {
         let is_name = |named: &Name| named.is_local && named.text == name;
         match self.node(node).1 {
@@ -3034,7 +2806,6 @@ impl<'a> Compiler<'a> {
             {
                 return true;
             }
-            // A subexpression selector, which names what it reaches by text, may reach anything.
             NodeKind::Subexpression(_) => return true,
             // A LET's function definition, a constructor TLC keeps lazy likewise.
             NodeKind::Definition(definition)
@@ -3106,12 +2877,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // Whether evaluating an expression may print, draw, set a TLC register, or write or read a
-    // file, itself or through the definitions it names. An operator bound locally may do
-    // anything.
-    /// Whether evaluating an expression may have an effect, as `may_have_effect` says, in the
-    /// scope it is written in: a name the scope binds to an expression, as a LET definition or an
-    /// operator's argument is bound, may have what its expression may.
     pub(crate) fn may_have_effect_in(
         &self,
         node: NodeId,
@@ -3149,12 +2914,6 @@ impl<'a> Compiler<'a> {
         false
     }
 
-    // Whether evaluating an expression may evaluate a startup definition with effects
-    // (`startup_definitions`), as written, through the definitions it names, or through the
-    // LET definitions, arguments and substitutes of `context` it names. A local name it
-    // doesn't find there, other than within a definition's body, may be anything, but for a
-    // bound variable of a quantifier, CHOOSE, set constructor or function constructor within
-    // the expression, which holds a value.
     fn may_reach_startup_definition(
         &self,
         node: NodeId,
@@ -3234,16 +2993,10 @@ impl<'a> Compiler<'a> {
         reaches
     }
 
-    // Whether a definition is a startup definition with effects or its body, read as written,
-    // may evaluate one through the definitions it names (`may_reach_startup_definition` without
-    // a context). The answer for every definition is found at the first question, from the
-    // definitions each body names, so that asking it at each binding costs nothing more.
     fn definition_reaches_startup(&self, definition: NodeId) -> bool {
         if let Some(reaching) = &*self.reaching_startup.borrow() {
             return reaching.contains(&definition);
         }
-        // Each definition's body, read without entering the definitions it names: whether it
-        // has a subexpression reference, which may name anything, and which definitions it names.
         let mut named_by: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         let mut reaching: HashSet<NodeId> = HashSet::new();
         let mut pending: Vec<NodeId> = Vec::new();
@@ -3356,8 +3109,6 @@ impl<'a> Compiler<'a> {
                 .any(|child| self.may_have_effect(child, seen))
     }
 
-    // The expressions directly inside one that evaluating it may evaluate: its `children`, and a
-    // filter's set, which those leave out.
     fn evaluated_children(&self, node: NodeId) -> Vec<NodeId> {
         let mut children = self.children(node);
         if let NodeKind::SetFilter { bound, .. } = self.node(node).1 {
@@ -3419,14 +3170,11 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// `names_definition` from a fresh walk, keeping what it learns of the definitions it met
-    /// for the next walk for `target`.
     fn names_cached(&self, body: NodeId, target: NodeId) -> bool {
         let mut cache = self.names_startup.borrow_mut();
         let known = cache.entry(target).or_default();
         let mut met = Vec::new();
         let names = self.names_definition(body, target, &mut HashSet::new(), known, &mut met);
-        // A walk that found it may have passed a definition by only as it met it again.
         if !names {
             for definition in met {
                 known.insert(definition, false);
@@ -3435,11 +3183,6 @@ impl<'a> Compiler<'a> {
         names
     }
 
-    // Whether an expression names a definition, as written or through the definitions it names;
-    // a subexpression, which the walk doesn't follow, may.
-    /// Whether an expression names `target`, as written or through the definitions it names,
-    /// with what `known` holds of the definitions met; those on the way to where it found it go
-    /// in `known` as naming it, and every other one met goes in `met`.
     fn names_definition(
         &self,
         node: NodeId,
@@ -3497,8 +3240,6 @@ impl<'a> Compiler<'a> {
                 .any(|child| self.names_definition(child, target, seen, known, met))
     }
 
-    /// The machine's slot a compiled startup definition keeps the value it computed in, which every
-    /// use of it reads.
     pub(crate) fn startup_once(&self, index: Index) -> Option<usize> {
         self.startup_onces
             .get(&self.ir.definitions[index as usize])
@@ -3576,10 +3317,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Whether the expression's value is no set wherever it evaluates: a value written so (as
-    /// `is_non_enumerable_value`), a model's constant whose value isn't a set, an integer of
-    /// arithmetic, a sequence of Append, Tail or `\o`, or a boolean, so that a function over it
-    /// is one TLC keeps lazy (OPCODE_fc builds the function only over Reducible domains).
     pub(crate) fn is_non_set_value(&self, node: NodeId) -> bool {
         if self.is_non_enumerable_value(node) {
             return true;
@@ -3755,8 +3492,6 @@ impl<'a> Compiler<'a> {
         }
         use Requirement::{Argument, Set};
 
-        // IR nodes form an arena, so syntax depth must not consume the Rust call stack. A shared
-        // node can need both proofs: a tuple is an argument, but cannot be a set operand.
         let mut pending = vec![(node, Argument)];
         let mut checked = HashSet::new();
         while let Some((node, requirement)) = pending.pop() {
@@ -3792,7 +3527,6 @@ impl<'a> Compiler<'a> {
                 NodeKind::Record(fields) if requirement == Argument => {
                     pending.extend(fields.iter().map(|&(_, field)| (field, Argument)));
                 }
-                // An empty single domain proves that no body is evaluated in either phase.
                 NodeKind::FunctionConstruction { bounds, .. } if requirement == Argument => {
                     if !matches!(bounds.as_slice(), [bound]
                         if matches!(self.node(bound.set).1, NodeKind::SetEnumeration(elements)
@@ -3863,9 +3597,6 @@ impl<'a> Compiler<'a> {
             if elements.len() <= 1 && elements.iter().all(|&element| self.is_scalar_literal(element)))
     }
 
-    // Whether an expression, through the definitions it names, its LET definitions and the bound
-    // sets of its filters, has a node `is_found` accepts, given its kind and the builtin it names.
-    // A subexpression selector, which names what it reaches by text, may reach anything.
     fn may_reach_kind(
         &self,
         node: NodeId,
@@ -3905,22 +3636,17 @@ impl<'a> Compiler<'a> {
                 .any(|child| self.may_reach_kind(child, seen, is_found))
     }
 
-    // Whether an expression is an application of TestRandomSetOfSubsets.
     pub(crate) fn is_test_draws(&self, node: NodeId) -> bool {
         matches!(self.node(node).1, NodeKind::Apply { name, .. }
             if !name.is_local && matches!(name.resolution, Resolution::Builtin(index)
                 if self.builtin_name(index) == "TestRandomSetOfSubsets"))
     }
 
-    // Whether an expression applies TestRandomSetOfSubsets's function to one key.
     pub(crate) fn is_applied_test_draws(&self, node: NodeId) -> bool {
         matches!(self.node(node).1, NodeKind::FunctionApplication { function, args }
             if args.len() == 1 && self.is_test_draws(*function))
     }
 
-    // Whether an argument's expression reads no state: no variable, prime, UNCHANGED or ENABLED
-    // in it or in the definitions it names (`may_read_state`), and no local name but a bound
-    // value or another argument that reads none.
     fn is_stateless_argument(&self, argument: &Argument, depth: u32) -> bool {
         if depth > 16 || self.may_read_state(argument.expression, &mut HashSet::new()) {
             return false;
@@ -3947,7 +3673,6 @@ impl<'a> Compiler<'a> {
                             }
                             _ => false,
                         },
-                        // A name of the expression's own binders, which `lookup` doesn't find.
                         None => !matches!(kind, NodeKind::Apply { .. }),
                     };
                     if !is_stateless {
@@ -3961,8 +3686,6 @@ impl<'a> Compiler<'a> {
         true
     }
 
-    // Whether an argument's expression may reach a startup definition
-    // (`may_reach_startup_definition`).
     fn reaches_startup_definition(&self, argument: &Argument) -> bool {
         !self.startup_definitions.is_empty()
             && self.may_reach_startup_definition(
@@ -3972,9 +3695,6 @@ impl<'a> Compiler<'a> {
             )
     }
 
-    // Whether an expression may read the state: a variable, a prime, UNCHANGED or ENABLED in it or
-    // in a definition it names, or a definition of an instance something is substituted into,
-    // whose substitutes may. A subexpression, which the walk doesn't follow, may.
     fn may_read_state(&self, node: NodeId, seen: &mut HashSet<NodeId>) -> bool {
         let (node, kind) = self.node(node);
         if !seen.insert(node) {
@@ -4018,8 +3738,6 @@ impl<'a> Compiler<'a> {
         self.is_repeatable(node, seen, false)
     }
 
-    // `is_walk_repeatable`, but for Print, PrintT, AssertEq, RandomElement, RandomSubset and
-    // TLCSet where `is_effect_seen`.
     fn is_repeatable(
         &self,
         node: NodeId,
@@ -4135,12 +3853,6 @@ impl<'a> Compiler<'a> {
         self.may_be_lazy_or_print_within(node, seen, is_print_seen, &mut LazyWalk::default())
     }
 
-    // `may_be_lazy_or_print`, keeping the answer for each node looked through without meeting a
-    // node being looked through (`walk`): an operator a chain of definitions applies twice at
-    // each step is looked through once, not once for each path to it. Such an answer is the one
-    // any other path gives: meeting a node again only answers true, so a true answer stays true,
-    // and a false one looked through everything the node reaches, which a path that met one of
-    // them again would have reached it from, meeting it again.
     fn may_be_lazy_or_print_within(
         &self,
         node: NodeId,
@@ -4164,7 +3876,6 @@ impl<'a> Compiler<'a> {
         is_lazy
     }
 
-    // `may_be_lazy_or_print_within`'s answer for a node it hasn't met on its path.
     fn is_lazy_or_print(
         &self,
         node: NodeId,
@@ -4260,8 +3971,6 @@ impl<'a> Compiler<'a> {
         ) && !self.may_have_effect(node, &mut HashSet::new())
     }
 
-    // `is_print_checked`, with no part that may hold a set TLC may fail to print, which the check
-    // doesn't follow, itself or as a name bound around it holds (`scope`).
     fn is_print_settled(&self, node: NodeId, scope: &mut Vec<(TextId, bool)>) -> bool {
         self.is_print_checked(node)
             && self
@@ -4283,8 +3992,6 @@ impl<'a> Compiler<'a> {
         self.may_hold_unsized_in(node, seen, &mut Vec::new())
     }
 
-    // `may_hold_unsized`, with the LET definitions around the expression (`lets`), each with how
-    // many of them its own body sees, which a name bound there names.
     fn may_hold_unsized_in(
         &self,
         node: NodeId,
@@ -4350,7 +4057,6 @@ impl<'a> Compiler<'a> {
                 matches!(name.resolution, Resolution::Definition(index)
                     if self.may_hold_unsized_in(self.ir.definitions[index as usize], seen, &mut Vec::new()))
             }
-            // A LET's definition, evaluated where it is written.
             NodeKind::Identifier(name)
             | NodeKind::OperatorReference(name)
             | NodeKind::Apply { name, .. } => {
@@ -4372,9 +4078,6 @@ impl<'a> Compiler<'a> {
                 .any(|child| self.may_hold_unsized_in(child, seen, lets))
     }
 
-    // Whether the elements of a set may hold a set `may_hold_unsized` finds: those of a set of
-    // functions, records or tuples written there are built of its parts' elements, and those of
-    // SUBSET S are sets of S's elements.
     fn elements_may_hold_unsized(
         &self,
         node: NodeId,
@@ -4399,9 +4102,6 @@ impl<'a> Compiler<'a> {
             .any(|part| self.elements_may_hold_unsized(part, seen, lets))
     }
 
-    // Whether an expression's value is a boolean, a number or a string, whatever sets it reads:
-    // a literal, a quantifier, a conjunction or disjunction, or a builtin that gives one, such as
-    // Cardinality, a membership, a comparison or arithmetic.
     fn is_scalar_valued(&self, kind: &NodeKind) -> bool {
         match kind {
             NodeKind::Number(_)
@@ -4548,8 +4248,6 @@ impl<'a> Compiler<'a> {
         is_written
     }
 
-    // Whether every use of a name a LET defines in an expression applies it to `arity` arguments,
-    // rather than passing it as an operator or reaching it through a subexpression selector.
     fn is_only_applied(&self, node: NodeId, operator: TextId, arity: usize) -> bool {
         let is_applied = match self.node(node).1 {
             NodeKind::Subexpression(_) => false,
@@ -4578,9 +4276,6 @@ impl<'a> Compiler<'a> {
             && self.reads_unsized(node, &mut Vec::new(), &mut HashSet::new())
     }
 
-    // Whether the value of an expression may hold a set `may_hold_unsized` finds: one it builds,
-    // through the definitions it names, or one a name bound around it holds (`scope`), or TLC's
-    // registers. A name `scope` doesn't hold is bound where the walk didn't see.
     fn reads_unsized(
         &self,
         node: NodeId,
@@ -4616,8 +4311,6 @@ impl<'a> Compiler<'a> {
                 } else {
                     match name.resolution {
                         Resolution::Builtin(index) => self.builtin_name(index) == "TLCGet",
-                        // A definition met again within its own walk is a recursion, whose
-                        // value may hold anything.
                         Resolution::Definition(index) => {
                             let (body, mut bound) =
                                 self.applied_definition(index, kind, scope, seen);
@@ -4641,8 +4334,6 @@ impl<'a> Compiler<'a> {
             NodeKind::Subexpression(_) => return true,
             _ => {}
         }
-        // A function written there and applied holds its body's value, with the names its
-        // constructor binds bound.
         if let NodeKind::FunctionApplication { function, .. } = kind
             && let constructor @ NodeKind::FunctionConstruction { body, .. } =
                 self.node(*function).1
@@ -4654,8 +4345,6 @@ impl<'a> Compiler<'a> {
             scope.truncate(depth);
             return is_read;
         }
-        // Only an operand whose value the expression's value may hold, which, where the expression
-        // binds no names, may be one an operand holds (`carried_children`).
         let carried = self.carried_children(kind);
         let (mut before, bound, after) = self.binders(kind);
         if bound.is_empty() && after.is_empty() {
@@ -4678,12 +4367,6 @@ impl<'a> Compiler<'a> {
         is_read
     }
 
-    // What a definition an expression names evaluates, and its parameters, each with whether its
-    // value may hold a set `may_hold_unsized` finds: the argument's, where the expression applies
-    // the definition to arguments in `scope`. A definition passed by name may be applied to
-    // anything.
-    // `walking` holds the definitions being walked for names, each with its parameters', which
-    // classifying an argument walks within.
     fn applied_definition(
         &self,
         index: Index,
@@ -4713,9 +4396,6 @@ impl<'a> Compiler<'a> {
         (definition.body, bound)
     }
 
-    // The expressions an expression holds: those evaluated before the names it binds, the names,
-    // each with whether its value may hold a set `may_hold_unsized` finds (a parameter's may hold
-    // anything), and those evaluated where the names are bound.
     fn binders(&self, kind: &NodeKind) -> (Vec<NodeId>, Vec<(TextId, bool)>, Vec<NodeId>) {
         let names = |pattern: &Pattern, set: Option<NodeId>| {
             let may_hold = set.is_none_or(|set| self.may_hold_unsized(set, &mut HashSet::new()));
@@ -4790,14 +4470,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // The expressions an expression holds whose value may be held in its value, so that a set one
-    // of them holds may be printed with it. Each kind and builtin says which of its operands its
-    // value may contain: none where its value is a boolean, a number or a string
-    // (`is_scalar_valued`); the branches of an IF or a CASE, not their conditions; the set CHOOSE
-    // picks from and a filter keeps elements of; the domain of a function a constructor writes,
-    // not its range, under DOMAIN; the function, not the argument, of an application; one field
-    // of a record written there; the second argument of Print. Any operand not known otherwise
-    // may be.
     fn carried_children(&self, kind: &NodeKind) -> Vec<NodeId> {
         let bound_sets =
             |bounds: &[Bound]| bounds.iter().map(|bound| bound.set).collect::<Vec<_>>();
@@ -4830,7 +4502,6 @@ impl<'a> Compiler<'a> {
             NodeKind::FunctionApplication { function, args } => {
                 match (self.node(*function).1, args.as_slice()) {
                     (NodeKind::FunctionConstruction { body, .. }, _) => vec![*body],
-                    // A tuple written there, at a position written there, holds that element.
                     (NodeKind::Tuple(elements), &[position]) => match self.node(position).1 {
                         NodeKind::Number(position) => usize::try_from(*position - 1)
                             .ok()
@@ -4843,7 +4514,6 @@ impl<'a> Compiler<'a> {
                     _ => vec![*function],
                 }
             }
-            // A LET's value is its body's, which holds a definition's value only where it names it.
             NodeKind::Let { body, .. } => vec![*body],
             NodeKind::FieldAccess { record, field } => match self.node(*record).1 {
                 NodeKind::Record(fields) => fields
@@ -4899,7 +4569,6 @@ impl<'a> Compiler<'a> {
         if !seen.insert(node) {
             return false;
         }
-        // The sets it is sized by sizing, or none where it isn't sized.
         let parts = match kind {
             NodeKind::SetEnumeration(_) => Some(Vec::new()),
             NodeKind::Label { body, .. } => Some(vec![*body]),
@@ -4913,7 +4582,6 @@ impl<'a> Compiler<'a> {
             NodeKind::RecordSet(fields) => Some(fields.iter().map(|&(_, field)| field).collect()),
             NodeKind::SetFilter { bound, .. } => Some(vec![bound.set]),
             NodeKind::SetMap { bounds, .. } => Some(bounds.iter().map(|bound| bound.set).collect()),
-            // A name the body binds isn't sized here.
             NodeKind::Let { body, .. } => Some(vec![*body]),
             NodeKind::Identifier(name) if !name.is_local => match name.resolution {
                 Resolution::Builtin(index) => {
@@ -4930,7 +4598,6 @@ impl<'a> Compiler<'a> {
                 Resolution::Builtin(index) => match (self.builtin_name(index), args.as_slice()) {
                     ("..", [_, _]) => Some(Vec::new()),
                     ("SUBSET", [_]) | ("\\cup" | "\\cap" | "\\", [_, _]) => Some(args.clone()),
-                    // The domain of a function, tuple or record written there.
                     ("DOMAIN", &[function]) => match self.node(function).1 {
                         NodeKind::Record(_) | NodeKind::Tuple(_) => Some(Vec::new()),
                         NodeKind::FunctionConstruction { bounds, .. } => {
@@ -4961,7 +4628,6 @@ impl<'a> Compiler<'a> {
         is_sized
     }
 
-    // Whether a set is empty as written: `{}`, or an interval of numerals down.
     fn is_empty_as_written(&self, node: NodeId) -> bool {
         match self.node(node).1 {
             NodeKind::SetEnumeration(elements) => elements.is_empty(),
@@ -5027,7 +4693,6 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    // A variable past the state's is one ENABLED's rewrite names, which only its next state holds.
     fn note_variable(&mut self, index: u32) -> Compiling<()> {
         if (index as usize) < self.ir.variables.len() {
             return Ok(());
@@ -5053,9 +4718,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // Whether the compiled value is its evaluation alone, but for its predicate and an interval's
-    // bounds, which a kept value drops: nothing else a parent may evaluate in its place, which
-    // would pass by the slot a LET definition or an argument is kept in.
     fn is_eval_only(compiled: &Compiled) -> bool {
         compiled.member.is_none()
             && compiled.parts.is_none()
@@ -5121,9 +4783,6 @@ impl<'a> Compiler<'a> {
             );
         }
         let inner = body.eval.clone();
-        // The body reads the slots only as it fills them, each evaluation anew, so what it
-        // reads leaves them out: a recursive operator's body that calls the operator in such
-        // an argument would otherwise read a new slot at each compile, and never settle.
         let footprint = body.footprint.without_slots(&slots);
         Ok(Compiled {
             footprint,
@@ -5183,7 +4842,6 @@ impl<'a> Compiler<'a> {
         Compiled {
             shape,
             ..compiled.with_eval(eval(move |machine| {
-                // What the evaluation may change, counted cheaply: any output, a warning too.
                 let effects = |machine: &Machine<'_>| {
                     (
                         machine.output.len(),
@@ -5411,8 +5069,6 @@ impl<'a> Compiler<'a> {
         )
     }
 
-    // Whether a builtin's value is the same wherever TLC evaluates it, without an effect: not
-    // one that reads TLC's registers, its statistics, the clock or a file.
     fn is_adoptable_builtin(&self, builtin: &str) -> bool {
         !EFFECT_BUILTINS.contains(&builtin)
             && !matches!(
@@ -5475,7 +5131,6 @@ impl<'a> Compiler<'a> {
                     )
                     && self.has_rebuilt_effect(
                         self.definition(node).body,
-                        // Without parameters, every name local to the body is bound within it.
                         matches!(&self.definition(node).form,
                             DefinitionForm::Operator(params) if params.is_empty()),
                         &mut HashSet::new(),
@@ -5566,7 +5221,6 @@ impl<'a> Compiler<'a> {
             | NodeKind::Case { .. }
             | NodeKind::And(_)
             | NodeKind::Or(_) => recurse(self.children(node), seen),
-            // A name of a LET definition or an argument TLC evaluates here, as it builds the value.
             NodeKind::Identifier(name) if name.is_local => false,
             NodeKind::Identifier(name) | NodeKind::Apply { name, .. } if !name.is_local => {
                 let args = match self.node(node).1 {
@@ -5608,8 +5262,6 @@ impl<'a> Compiler<'a> {
                             }
                             inner.push(param.name);
                         }
-                        // A definition's body, reached again with the same arguments with
-                        // effects, was found to defer none the first time.
                         if !seen.insert((definition.body, inner.clone())) {
                             return false;
                         }
@@ -5680,10 +5332,6 @@ impl<'a> Compiler<'a> {
             )
     }
 
-    // `may_have_effect` of an expression of a definition without parameters, where an operator
-    // applied by a name local to a definition stands for an argument of an application, a LET's
-    // definition or a LAMBDA, which the walk meets as it walks the expression, the arguments of
-    // the applications in it and the bodies they name, rather than for anything.
     fn may_have_effect_past_arguments(&self, node: NodeId, seen: &mut HashSet<NodeId>) -> bool {
         if !seen.insert(node) {
             return false;
@@ -5691,7 +5339,6 @@ impl<'a> Compiler<'a> {
         let named = match self.node(node).1 {
             NodeKind::Identifier(name) | NodeKind::Apply { name, .. } if !name.is_local => {
                 match name.resolution {
-                    // Reading a JSON file again reads what it read before, which shows nowhere.
                     Resolution::Builtin(index) => {
                         let builtin = self.builtin_name(index);
                         EFFECT_BUILTINS.contains(&builtin)
@@ -5816,7 +5463,6 @@ impl<'a> Compiler<'a> {
             _ => None,
         };
         let named: HashSet<NodeId> = names.iter().map(|&(named, _)| named).collect();
-        // Each `v = C`, by C's name: the equality and v.
         let mut candidates = HashMap::new();
         for (node, entry) in self.ir.nodes.arena.iter().enumerate() {
             if let NodeKind::Apply { args, .. } = &entry.kind
@@ -5839,8 +5485,6 @@ impl<'a> Compiler<'a> {
         if candidates.is_empty() || self.ir.model.scope.is_some() {
             return HashSet::new();
         }
-        // How often the initial predicate walks each equality, and names each variable, on a
-        // path, counting one under a binder or an operator's argument or body twice.
         let mut walked: HashMap<NodeId, u32> = HashMap::new();
         let mut variables: HashMap<u32, u32> = HashMap::new();
         let mut pending = vec![(self.ir.model.init, false)];
@@ -5943,7 +5587,6 @@ impl<'a> Compiler<'a> {
         if !is_computed {
             return unsupported("a value TLC computed at startup with effects");
         }
-        // A function definition binds its bounds' names around its body.
         let written = match definition.form {
             DefinitionForm::Function(_) => node,
             DefinitionForm::Operator(_) => definition.body,
@@ -5961,14 +5604,11 @@ impl<'a> Compiler<'a> {
         if context.is_expanding(node) {
             return self.compile_recursive_reference(node, context);
         }
-        // TLC evaluates it where it starts, which may print and draw, and from then on reading
-        // it prints, draws and reads nothing.
         let body_context = Context {
             expanding: context.expanding_with(node),
             ..context.global(true)
         };
         self.startup_bodies += 1;
-        // Only an operator's body is compiled whole, as itself.
         let body = matches!(&definition.form, DefinitionForm::Operator(_))
             .then_some(definition.body)
             .filter(|_| !warning_only);
@@ -5992,8 +5632,6 @@ impl<'a> Compiler<'a> {
             && matches!(&definition.form,
                 DefinitionForm::Operator(params) if params.is_empty())
             && self.may_have_effect_past_arguments(definition.body, &mut HashSet::new());
-        // The effects happen once where every read is of the value computed once; a part of
-        // the value evaluated in its place would have them again.
         if effects > 0 {
             if is_value_read_once {
                 self.startup_effect_onces.push(once);
@@ -6133,7 +5771,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // The definition a global name of a recursive function TLC keeps lazy as it starts is.
     fn kept_lazy_reference(&self, node: NodeId) -> Option<NodeId> {
         let NodeKind::Identifier(name) = self.node(node).1 else {
             return None;
@@ -6175,8 +5812,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// The startup definitions a dependent of them (`tla_ir::Startup::dependents`) names, as
-    /// written or through the definitions it names, by position.
     pub(crate) fn get_startup_names(&self, index: Index) -> Vec<usize> {
         let body = self.definition(self.ir.definitions[index as usize]).body;
         self.ir
@@ -6207,8 +5842,6 @@ impl<'a> Compiler<'a> {
             })
     }
 
-    /// A definition that reaches TLCSet, compiled as TLC computes it as it starts
-    /// (`tla_ir::Startup::register_probes`), or why the engine can't.
     pub(crate) fn compile_register_probe(&mut self, index: Index) -> Result<Eval, String> {
         let definition = self.definition(self.ir.definitions[index as usize]);
         if !matches!(&definition.form, DefinitionForm::Operator(params) if params.is_empty()) {
@@ -6330,11 +5963,6 @@ impl<'a> Compiler<'a> {
         unsupported(format!("the name {}", self.text(name.text)))
     }
 
-    // --- LET ---
-
-    // How many times an expression names a local name, or `None` where it may evaluate a name
-    // more than once each time it is evaluated, under a binder, or where it isn't known.
-    // `users` names the operators that may use the name in their bodies.
     fn count_uses(&self, node: NodeId, name: TextId, users: &[TextId]) -> Option<u32> {
         match self.node(node).1 {
             NodeKind::Number(_)
@@ -6348,7 +5976,6 @@ impl<'a> Compiler<'a> {
                 name: applied,
                 args,
             } => {
-                // A later definition of the LET may use the name, as often as it is applied.
                 if applied.is_local && users.contains(&applied.text) {
                     return None;
                 }
@@ -6401,8 +6028,6 @@ impl<'a> Compiler<'a> {
                 .any(|root| self.may_normalize_name(root, name))
     }
 
-    // How many times an expression names a local name as written, up to 2, each name under a
-    // binder or in a LET's operator once.
     fn count_names(&self, node: NodeId, name: TextId) -> u32 {
         let kind = self.node(node).1;
         let own = match kind {
@@ -6468,10 +6093,6 @@ impl<'a> Compiler<'a> {
             .any(|child| self.may_normalize_name(child, name))
     }
 
-    // `count_uses`, where an expression that is itself a LET counts the uses in its definitions'
-    // bodies and its own: a definition without parameters is evaluated at most once
-    // (`LazyValue`), and one with parameters or a function that names the name may evaluate it
-    // more than once.
     fn count_uses_through_let(&self, node: NodeId, name: TextId, users: &[TextId]) -> Option<u32> {
         let NodeKind::Let {
             instances: 0,
@@ -6600,9 +6221,6 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    // Whether evaluating an expression may write a TLC register: it applies TLCSet or
-    // TLCGetAndSet, a definition or a name of `scope` that may, or an operator it can't see the
-    // body of.
     fn may_write_register(
         &self,
         node: NodeId,
@@ -6617,8 +6235,6 @@ impl<'a> Compiler<'a> {
             NodeKind::Apply { name, .. } | NodeKind::Identifier(name) if !name.is_local => {
                 Some(name.resolution)
             }
-            // A name the scope doesn't bind is a definition of the LET being bound, which is
-            // scanned itself.
             NodeKind::Identifier(name) => {
                 return lookup(scope, name.text)
                     .map(|found| match &found.binding {
@@ -6656,8 +6272,6 @@ impl<'a> Compiler<'a> {
                 .any(|child| self.may_write_register(child, scope, seen))
     }
 
-    // A LET's definitions, those an INSTANCE in it copies in among them, of an expression or,
-    // where not `is_expression`, of an action or the initial predicate.
     fn bind_let_definitions(
         &mut self,
         definitions: &[NodeId],
@@ -6862,10 +6476,6 @@ impl<'a> Compiler<'a> {
         Ok((context.with_scope(scope), kept_once))
     }
 
-    // --- operator application ---
-
-    // Binds the parameters of an operator to its arguments.
-    // `body` is the operator's body, which says how often it uses each parameter.
     fn bind_arguments(
         &mut self,
         params: &[Param],
@@ -7138,7 +6748,6 @@ impl<'a> Compiler<'a> {
         let compiled = match operator.body {
             OperatorBody::Node(body) => Self::keep_once(&kept_once, self.compile(body, &callee)?)?,
             OperatorBody::Builtin(index) => {
-                // The builtin applied to its parameters, each the argument it is bound to.
                 let operands: Vec<Operand> = args
                     .iter()
                     .map(|&argument| Operand {
@@ -7156,10 +6765,6 @@ impl<'a> Compiler<'a> {
         Ok(self.cached(compiled))
     }
 
-    // --- recursion ---
-
-    // A call of a RECURSIVE operator: a global one, or one a LET defines, whose body sees the
-    // LET's scope.
     // IOUtils's Serialize, which TLC but 1.7.4 overrides with `Json.textSerialize`, an
     // @Evaluation method.
     pub(crate) fn is_text_serialized(&self, node: NodeId, arity: usize) -> bool {
@@ -7264,7 +6869,6 @@ impl<'a> Compiler<'a> {
         ))
     }
 
-    // Whether the model has IOUtils's Serialize, whose NDJSON the engine may write.
     pub(crate) fn writes_text_files(&self) -> bool {
         self.ir.definitions.iter().any(|&node| {
             matches!(&self.definition(node).form, DefinitionForm::Operator(params)
@@ -7423,7 +7027,6 @@ impl<'a> Compiler<'a> {
         } else {
             (key, local_context)
         };
-        // A primed call reads the primed variables where the body names variables.
         let is_primed =
             context.is_primed || local_context.as_ref().is_some_and(|local| local.is_primed);
         let index = usize::from(is_primed);
@@ -7474,7 +7077,6 @@ impl<'a> Compiler<'a> {
             .collect();
         let slots = recursive.slots.clone();
         let runtime = recursive.runtime;
-        // While the body compiles, a call inside it reads what the operator assumes it does.
         let read = match &*recursive.body_footprint.borrow() {
             Some(body) => body.without_slots(&recursive.slots).direct(),
             None => recursive.assumed.borrow().clone(),
@@ -7576,7 +7178,6 @@ impl<'a> Compiler<'a> {
             (None, local) => local.as_ref().and_then(|local| local.expanding.clone()),
         };
         let mut scope = local_context.and_then(|local| local.scope);
-        // An operator parameter is bound in the specialization's scope.
         for (param, &slot) in params.iter().zip(&slots) {
             if param.arity == 0 {
                 scope = bind(&scope, param.name, Binding::Slot(slot));
@@ -7597,7 +7198,6 @@ impl<'a> Compiler<'a> {
         let (compiled_body, slot_start, slot_end) = match settled {
             Ok(settled) => settled,
             Err(error) => {
-                // Nothing keeps what compiled against an operator whose body didn't.
                 self.forget_operator(key, index, created.entry);
                 self.drop_dependents(&created.fixed_point);
                 return Err(error);
@@ -7605,8 +7205,6 @@ impl<'a> Compiler<'a> {
         };
         created.fixed_point.is_settled.set(true);
         created.fixed_point.dependents.borrow_mut().clear();
-        // An operator whose body called another one that hadn't settled, as mutually recursive
-        // operators do, compiles again when that one's assumption grows.
         self.remember_reads(
             created.entry,
             &read,
@@ -7641,8 +7239,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // Compiles a recursive operator's body until what it reads settles. Each compile can only
-    // take away what the last one claimed, and add to what the body reads, so this settles.
     fn settle_operator(
         &mut self,
         created: &Rc<RecursiveOperator>,
@@ -7819,9 +7415,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // A function defined in terms of itself, such as f[n \in Nat] == IF n = 0 THEN 1 ELSE n *
-    // f[n-1]. Applying it evaluates its body with the argument bound, cached by the argument and
-    // whatever else the body reads.
     fn get_recursive_function(
         &mut self,
         node: NodeId,
@@ -7990,8 +7583,6 @@ impl<'a> Compiler<'a> {
         Ok(record)
     }
 
-    // A call inside the body reads what the last compile of the body read, until it reads no
-    // more.
     fn settle_function(
         &mut self,
         record: &Rc<RecursiveFunction>,
@@ -8072,8 +7663,6 @@ impl<'a> Compiler<'a> {
             .map(Some)
     }
 
-    // An instance copies a recursive function with its body naming it as the module did, which
-    // the interpreter binds when it builds the function, as LET binds its own.
     fn global_function_scope(&mut self, node: NodeId) -> Rc<Scope> {
         if let Some(scope) = self.global_function_scopes.get(&node) {
             return Rc::clone(scope);
@@ -8148,8 +7737,6 @@ impl Compiler<'_> {
         true
     }
 
-    // Whether an expression may name a text anywhere within it, a subexpression selector counting
-    // as one that may.
     fn may_name(&self, root: NodeId, text: TextId) -> bool {
         let mut seen = HashSet::new();
         let mut pending = vec![root];
@@ -8229,8 +7816,6 @@ fn names_of(bounds: &[Bound]) -> Option<Vec<TextId>> {
         .collect()
 }
 
-// The scope binding a function's parameters to the argument in a slot, each where
-// `parameter_paths` places it.
 fn bind_parameters(
     base: &Option<Rc<Scope>>,
     params: &[(TextId, Vec<u32>)],
@@ -8271,8 +7856,6 @@ enum RecursiveTarget {
     Local(Rc<Operator>),
 }
 
-/// A call of a recursive operator of a few parameters, whose arguments are read as a fused node
-/// reads its operands and held in place while the body runs.
 #[derive(Clone, Copy)]
 struct RecursiveCall {
     runtime: usize,
@@ -8389,7 +7972,6 @@ impl TextWrite {
         let Ok(text) = String::from_utf16(&text) else {
             return Err(Bail(TEXT_SERIALIZED));
         };
-        // A run that declines puts the file back as it was (`tla_values::written::restore`).
         let path = std::path::Path::new(&path);
         if tla_values::written::keep_file(path).is_err() {
             return Err(Bail(
@@ -8439,7 +8021,6 @@ mod tests {
                     });
                     argument = push(NodeKind::Tuple(vec![argument, set]));
                 }
-                // The same DAG node is admissible as an argument but not as a set.
                 let invalid_set = push(NodeKind::FunctionSet {
                     domain: argument,
                     range: empty,

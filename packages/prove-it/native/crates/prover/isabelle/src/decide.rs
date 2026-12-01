@@ -1,8 +1,3 @@
-//! Decides a theory tlapm writes for Isabelle, as tlapm's Isabelle backend runs it: use_thy on the
-//! heap of Isabelle/TLA+ succeeds or fails.
-//!
-//! (`decide.ts`.) The statistics are what stopped a proof that gave up, `stop`, and the steps.
-
 use prove_decide::{DecideError, Decision, Limits, Statistic, Verdict};
 
 use crate::error::{Error, Res};
@@ -17,7 +12,6 @@ use crate::pure::term::aconv;
 use crate::tla::context::load_proof_context;
 use crate::tla::logic::load_logic;
 
-/// Whether the proof proves the statement.
 fn is_proved(text: &str) -> Res<bool> {
     let theory = parse_theory(text)?;
     let logic = load_logic();
@@ -35,7 +29,6 @@ fn is_proved(text: &str) -> Res<bool> {
         &facts,
         init_goal(&statement)?,
     )?)?;
-    // Proof.conclude_goal: the theorem must be the statement, from its assumptions only.
     Ok(result.is_some_and(|result| {
         result.tpairs.is_empty()
             && aconv(&result.prop, &protect(statement.conclusion.clone()))
@@ -72,8 +65,6 @@ pub fn decide(text: &str, limits: &Limits) -> Result<Decision, DecideError> {
                 "Isabelle's proof recursed deeper than WebAssembly's stack allows".into(),
             ));
         }
-        // Only a local exception that escaped its handler can be anything else, which is a bug
-        // of the port and a failure, as an Isabelle that breaks down is to tlapm.
         Err(error) => {
             return Err(DecideError::Prover(format!(
                 "Isabelle's port let an internal exception escape: {error:?}"
@@ -106,8 +97,6 @@ mod tests {
         };
     }
 
-    /// Theories tlapm wrote for Isabelle, named after their module and obligation
-    /// (`tests/fixtures/isabelle`).
     const FIXTURES: [(&str, &str); 13] = fixtures!(
         "AllocatorImplementation_proof-127",
         "AllocatorImplementation_proof-33",
@@ -132,7 +121,6 @@ mod tests {
             .1
     }
 
-    /// `text.replace(/^shows ".*?"/m, replacement)`.
     fn replace_shows(text: &str, replacement: &str) -> String {
         let start = text.find("\nshows \"").unwrap() + 1;
         let end = start + "shows \"".len();
@@ -140,7 +128,6 @@ mod tests {
         format!("{}{replacement}{}", &text[..start], &text[close..])
     }
 
-    /// `text.replace(/^assumes .*\n/m, "")`.
     fn remove_assumes(text: &str) -> String {
         let start = text.find("\nassumes ").unwrap() + 1;
         let end = start + text[start..].find('\n').unwrap() + 1;
@@ -151,9 +138,6 @@ mod tests {
         remove_assumes(read_theory("function_except_tuple_soundness_gh201_test-1"))
     }
 
-    /// A case of the unit test and the differential by name: `thy:` a fixture, `and:` a fixture
-    /// with a symbol that never closes, `noassms:` a fixture without its assumptions, `false:` FALSE
-    /// by a method.
     fn case_text(name: &str) -> String {
         let (kind, argument) = name.split_once(':').unwrap();
         match kind {
@@ -165,7 +149,6 @@ mod tests {
         }
     }
 
-    /// Runs decide as prove-it-host does, on a thread with DECIDE_STACK_BYTES of stack.
     fn decide_on_stack(text: String, time_limit: f64, step_limit: Option<u64>) -> Decision {
         std::thread::Builder::new()
             .stack_size(256 * 1024 * 1024)
@@ -178,7 +161,6 @@ mod tests {
             .unwrap()
     }
 
-    /// The unit test's decide: a time limit of 30 seconds.
     fn decide_text(text: String) -> Decision {
         decide_on_stack(text, 30_000.0, None)
     }
@@ -193,7 +175,6 @@ mod tests {
             })
     }
 
-    // decideIsabelle gives Isabelle's verdict on tlapm's theories.
     #[test]
     fn gives_isabelles_verdict_on_tlapms_theories() {
         let cases = [
@@ -235,10 +216,6 @@ mod tests {
         }
     }
 
-    /// The port reads the goal theory Isabelle.thy_temp writes, one lemma proved by a method,
-    /// and declines the rest: the checking theory Isabelle.thy_header and thy_write write for a
-    /// module, which marks each obligation with ML_command and proves Zenon's with a structured
-    /// Isar proof, and a theory of Isabelle/TLA+'s own sources.
     #[test]
     fn declines_the_theories_it_doesnt_read() {
         let goal = read_theory("TLAPS-2");
@@ -294,8 +271,6 @@ mod tests {
         assert_eq!(get_stop(&decision), Some("ERROR"));
     }
 
-    // tla-ts's encoder wrote this one, since tlapm proved the obligation with SMT. The simplifier
-    // keeps growing the goal, and Isabelle breaks down after two minutes.
     #[test]
     fn answers_unknown_when_the_simplifier_runs_out_of_stack() {
         assert_eq!(
@@ -304,7 +279,6 @@ mod tests {
         );
     }
 
-    // decideIsabelle doesn't prove what doesn't follow. Isabelle fails on each of these too.
     #[test]
     fn doesnt_prove_a_theory_without_its_assumptions() {
         for name in [
@@ -334,7 +308,6 @@ mod tests {
         }
     }
 
-    // tlapm counts an Isabelle that stops on its input as a failure.
     #[test]
     fn fails_on_a_theory_that_is_not_ascii() {
         let limits = Limits::new(f64::INFINITY, None, None);
@@ -346,11 +319,6 @@ mod tests {
         );
     }
 
-    /// The decider differential on the fixtures: the TypeScript's verdict and statistics under a
-    /// step limit (`testdata/decide.txt`), which the port must give step for step. Where the
-    /// TypeScript overflowed JavaScript's stack (`stop` stack, Paxos-109 under its natural steps),
-    /// the steps depend on the runtime, so the port must only answer unknown, having given up on
-    /// its own depth bound or the step limit.
     #[test]
     fn matches_the_typescript_under_a_step_limit() {
         let mut differences = Vec::new();

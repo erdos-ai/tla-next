@@ -2,12 +2,9 @@ import type { SourceRange } from "./ast";
 import { EXIT_STATUS } from "./exit-codes";
 import type { PcalNode } from "./pcal/ast";
 
-// The start of TLC's message for an exception of a Java class it didn't expect.
 export const getUnexpectedException = (exceptionClass: string) =>
   `TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a ${exceptionClass}\n: `;
 
-// How TLC reports a RuntimeException it did not expect, such as one raised while computing next
-// states.
 export const UNEXPECTED_EXCEPTION = getUnexpectedException("java.lang.RuntimeException");
 
 export const UNEXPECTED_EVAL_EXCEPTION = getUnexpectedException("tlc2.tool.EvalException");
@@ -31,15 +28,11 @@ export interface SyntaxFailure {
   isEnd: boolean;
 }
 
-// An error SANY reports at a location, such as "In module M" or a range in a module.
 export interface SanyError {
   location: string;
   message: string;
 }
 
-// The errors SANY reports for a spec, and the warnings it prints before them. A fatal error stops it
-// before semantic analysis. SANY's parser prints its message for a module it rejects before the
-// report.
 interface SanyReport {
   errors: SanyError[];
   warnings: SanyError[];
@@ -59,10 +52,6 @@ export class TlaSyntaxError extends TlaError {
   }
 }
 
-// A fatal error of SANY's parsing phase: a module SANY can't find or parse, a file whose name
-// doesn't match its module's, or a circular dependency. SANY reports it in the module that imports
-// or holds the failed one, or without a location, after its JavaCC parser's report of a module it
-// failed to parse. It keeps the name TlaSyntaxError, and index.ts doesn't export it.
 export class TlaSanyFatalError extends TlaSyntaxError {
   location: string | undefined;
   parseError: string | undefined;
@@ -74,8 +63,6 @@ export class TlaSanyFatalError extends TlaSyntaxError {
   }
 }
 
-// A module that another imports and SANY can't find, which SANY reports in the importer, except
-// TLC 1.7.4's SANY, which gives it no location.
 export class TlaMissingModuleError extends TlaSanyFatalError {
   constructor(name: string, importer: string | undefined, isLocated = true) {
     super(
@@ -109,7 +96,6 @@ export const createMissingModuleError = (name: string, importer: string | undefi
     true,
   );
 
-// How SANY prints the warnings it reports, which do not stop TLC.
 export const formatSanyWarnings = (warnings: SanyError[]) =>
   `*** Warnings: ${warnings.length}\n\n${warnings.map((warning) => `${warning.location}\n\n${warning.message}\n\n\n`).join("\n")}`;
 
@@ -143,8 +129,6 @@ export class TlaStackOverflowError extends TlaEvaluationError {
   }
 }
 
-// An evaluation error that TLC raises as an EvalException from a standard module's Java code. It
-// keeps the name TlaEvaluationError, and index.ts doesn't export it.
 export class TlaModuleError extends TlaEvaluationError {
   exitCode: number;
 
@@ -172,8 +156,6 @@ export class TlaProofError extends TlaError {
   }
 }
 
-// tlapm fails one of its own assertions, which it reports as a bug in itself. It keeps the name
-// TlaProofError, and index.ts doesn't export it.
 export class TlapmBugError extends TlaProofError {
   constructor(exception = "Assert_failure") {
     super("Oops, this seems to be a bug in TLAPM.", { exception });
@@ -181,7 +163,6 @@ export class TlapmBugError extends TlaProofError {
   }
 }
 
-// A backend can't take an obligation, which tlapm reports as not tried.
 export class TlaProverError extends TlaError {
   constructor(message: string, cause?: unknown) {
     super(message, cause);
@@ -196,9 +177,6 @@ export class TlaUnsupportedError extends TlaError {
   }
 }
 
-// The engine broke one of its own invariants, or one of its self-checks (PROVE_IT_EPOCH_CHECK,
-// PROVE_IT_LIVE_CHECK, PROVE_IT_FINGERPRINT=check) found two ways of computing one answer that
-// disagree: a bug in the engine rather than in the spec. index.ts doesn't export it.
 export class EngineInvariantError extends TlaError {
   constructor(message: string) {
     super(message);
@@ -206,8 +184,6 @@ export class EngineInvariantError extends TlaError {
   }
 }
 
-// No native engine loads: no platform package for this system is installed, its addon fails to
-// load, or, where there is no process.dlopen, the WebAssembly engine doesn't.
 export class EngineUnavailableError extends Error {
   constructor(reason: string) {
     super(
@@ -217,9 +193,6 @@ export class EngineUnavailableError extends Error {
   }
 }
 
-// The engine as WebAssembly runs on the host's call stack, so it stops a recursion deeper than that
-// stack holds (MAXIMUM_RECURSION in machine.rs), or traps where a deeper frame exhausts it. check
-// doesn't search again with another engine: the addon and the binary recurse further.
 export class WebAssemblyStackError extends Error {
   constructor() {
     super(
@@ -229,9 +202,6 @@ export class WebAssemblyStackError extends Error {
   }
 }
 
-// A file the build puts beside the bundle, such as a worker's entry, isn't there: the build left it
-// out, or put it where the bundle doesn't look.
-// index.ts doesn't export it.
 export class MissingBuildFileError extends TlaError {
   constructor(url: URL) {
     super(`Cannot find ${url.href}, which the build puts beside the bundle.`);
@@ -248,8 +218,6 @@ export const getErrorExitCode = (error: TlaError) =>
         ? EXIT_STATUS.specEvaluationFailure
         : EXIT_STATUS.error;
 
-// pcal.UnrecoverableException and its subclasses: an error the PlusCal translator reports as
-// "Unrecoverable error". UnrecoverablePositionedException adds the statement the error is at.
 export class PcalError extends TlaError {
   node: PcalNode | undefined;
 
@@ -260,8 +228,6 @@ export class PcalError extends TlaError {
   }
 }
 
-// A RuntimeException the translator's Java code throws, such as an index out of bounds, which
-// ParseAlgorithm.getAlgorithm turns into a parsing error.
 export class PcalRuntimeError extends TlaError {
   constructor(message: string) {
     super(message);
@@ -269,8 +235,6 @@ export class PcalRuntimeError extends TlaError {
   }
 }
 
-// PcalDebug.ReportBug: the translator found itself in a state it considers a bug, and throws a
-// java.lang.Error that nothing in SANY catches.
 export class PcalBugError extends TlaError {
   constructor(message: string) {
     super(

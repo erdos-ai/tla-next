@@ -1,10 +1,5 @@
 // Ported from Z3 (src/math/lp/nla_tangent_lemmas.h, src/math/lp/nla_tangent_lemmas.cpp), MIT
-// license, see z3-license.txt. The tangent lemmas of nla: for a binary product whose value is
-// wrong, the lines through the point of its factors' values and two planes tangent to z = xy that
-// cut the point off.
-//
-// Monics are monic indices (see nla_core.rs). Tangents has no state; its functions take the view,
-// and TangentImp's methods take it too.
+// license, see z3-license.txt.
 use std::cmp::Ordering;
 
 use prove_num::Rational;
@@ -26,18 +21,14 @@ fn mk_point(x: Rational, y: Rational) -> Point {
     Point { x, y }
 }
 
-// tangent_imp: the lemmas for one monic and its binary factorization.
 struct TangentImp {
     a: Point,
     b: Point,
     xy: Point,
     value: Rational,
-    // The monic index.
     monic: usize,
     correct_value: Rational,
-    // Whether the wrong value is below the correct one.
     is_below: bool,
-    // Whether the tangent points are strictly inside the bound box.
     is_pl_strict_interior: bool,
     monic_var: usize,
     x: Factor,
@@ -168,7 +159,6 @@ impl TangentImp {
         self.explain(nla, &lemma);
     }
 
-    // get_initial_points: two planes tangent to z = xy, at a and at b, that make a cut.
     fn get_initial_points(&mut self) {
         let x = &self.xy.x;
         let y = &self.xy.y;
@@ -188,7 +178,6 @@ impl TangentImp {
         self.b = mk_point(x.add(&delta), y.add(&delta));
     }
 
-    // push_point: the point moved away from xy, doubling the distance, while the plane still cuts.
     fn push_point(&self, nla: &Nla<'_, '_>, point: Point) -> Point {
         let two = Rational::from(2);
         let mut difference = mk_point(point.x.sub(&self.xy.x), point.y.sub(&self.xy.y));
@@ -215,7 +204,6 @@ impl TangentImp {
             .sub(&point.x.mul(&point.y))
     }
 
-    // set_box_corners: McCormick points at the corners of the factors' bound box.
     fn set_box_corners(&mut self, nla: &Nla<'_, '_>) -> bool {
         let x_var = self.x_var;
         let y_var = self.y_var;
@@ -297,9 +285,6 @@ mod tests {
     use super::*;
     use crate::lp::nla_core::tests::{NlaFixture, show_lemmas};
 
-    // The expected states and lemmas are the TS oracle's on the same setups.
-
-    // m = x*y = 1 with x >= 2 and y >= 3: below. The second call is throttled.
     #[test]
     fn cuts_a_value_below_the_product() {
         let (mut fixture, _) = NlaFixture::mk_scenario(
@@ -323,7 +308,6 @@ mod tests {
         );
     }
 
-    // m = x*y >= 10 with x >= 2 and y >= 3: above.
     #[test]
     fn cuts_a_value_above_the_product() {
         let (mut fixture, _) = NlaFixture::mk_scenario(
@@ -343,7 +327,6 @@ mod tests {
         );
     }
 
-    // m = x*y*z and n = y*z: the monic to refine drawn first is the binomial n.
     #[test]
     fn cuts_the_monic_drawn_to_refine() {
         let (mut fixture, _) = NlaFixture::mk_scenario(

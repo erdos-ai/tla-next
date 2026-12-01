@@ -1,10 +1,4 @@
-//! Ported from Z3 (src/smt/smt_conflict_resolution.cpp), MIT license, see z3-license.txt, through
-//! `conflict-resolution.ts`. First-UIP conflict resolution with lemma minimization. Equalities in
-//! a conflict are explained by walking the transitivity branches of the E-graph down to literals.
-//!
-//! `ConflictResolution` keeps the context, so its own fields are this struct, held by the context
-//! as `conflict_resolution`, and its methods are `impl Context` methods here. A justification
-//! explains itself through `Antecedents`, which `Explainer` implements over the context's fields.
+//! Ported from Z3 (src/smt/smt_conflict_resolution.cpp), MIT license, see z3-license.txt.
 
 use std::collections::HashSet;
 use std::mem;
@@ -26,14 +20,11 @@ pub struct ConflictResolution {
     todo_eqs: Vec<EnodeId>,
     processed_eqs: HashSet<(Expr, Expr)>,
     pub lemma: Vec<Literal>,
-    /// m_lemma_atoms: the atoms of the lemma, which it holds until the lemma is a clause.
     pub lemma_atoms: RefVector,
     conflict_level: u32,
     pub new_scope_level: u32,
     pub lemma_iscope_level: u32,
     unmark: Vec<BoolVar>,
-    /// m_lvl_set: a level_approx_set, whose bit level mod 32 stands for each level of the lemma,
-    /// so other levels can pass for them.
     level_set: u32,
     minimization_stack: Vec<BoolVar>,
 }
@@ -44,8 +35,6 @@ impl ConflictResolution {
     }
 }
 
-/// The conflict resolution's marking, over the context's fields that a justification reads while
-/// the justifications' marks are written.
 struct Explainer<'a> {
     resolution: &'a mut ConflictResolution,
     marks: &'a mut [bool],
@@ -104,8 +93,6 @@ impl Antecedents for Explainer<'_> {
         self.resolution.antecedents.push(literal);
     }
 
-    /// mark_eq: the pair starts with the node whose owner has the smaller id, which fixes the
-    /// order in which eq2literals walks the two branches.
     fn mark_eq(&mut self, first: EnodeId, second: EnodeId) {
         if first == second {
             return;
@@ -375,7 +362,6 @@ impl Context {
         {
             index -= 1;
         }
-        // The first slot holds the negated first unique implication point, found below.
         self.conflict_resolution.lemma.push(FALSE_LITERAL);
         self.conflict_resolution.lemma_atoms.push(&mut self.m, -1);
         let mut marks = 0;

@@ -1,9 +1,6 @@
 //! Ported from Isabelle2025's Pure/raw_simplifier.ML, the bottom-up rewriting of terms, and the
 //! goal conversions of Pure/conv.ML. Copyright (c) 1986-2025 University of Cambridge, Technische
 //! Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! (`pure/rewriter.ts`.) The traversal recurses as deep as the term and its premises, so its
-//! recursive functions enter a level of `check_stack`.
 
 use std::rc::Rc;
 
@@ -67,7 +64,6 @@ fn beta_eta_conversion(term: &Term) -> Res<Thm> {
     transitive(&beta, &eta_conversion(&rhs_of(&beta)?)?)
 }
 
-/// Thm.match and Thm.instantiate: instantiates rule so that pattern becomes object.
 fn instantiate_match(env: &MatchEnv, rule: &Thm) -> Res<Thm> {
     let typed = instantiate_types(&env.tyenv, rule);
     let insts: Vec<Instantiation> = table_entries(&env.tenv)
@@ -87,7 +83,6 @@ fn rename_boundvars(pattern: &Term, object: &Term, thm: &Thm) -> Res<Thm> {
     }
 }
 
-/// check_conv: joins thm and next, allowing for beta and eta differences in the middle term.
 fn check_conv(thm: &Thm, next: &Thm) -> Res<Option<Thm>> {
     match transitive(thm, next) {
         Ok(joined) => return Ok(Some(joined)),
@@ -190,14 +185,12 @@ fn is_simple(rrule: &Rrule) -> bool {
         .is_some_and(|(head, _)| head.is_const_named("Pure.eq"))
 }
 
-/// The unconditional rules first, each kind in the reverse of the net's order.
 fn sort_rrules(rrules: Vec<Rrule>) -> Vec<Rrule> {
     let (simple, conditional): (Vec<Rrule>, Vec<Rrule>) =
         rrules.into_iter().rev().partition(is_simple);
     simple.into_iter().chain(conditional).collect()
 }
 
-/// rewritec's rew: rewrites the eta-contracted term with one rule.
 fn rew(
     prover: &Prover,
     maxt: i32,
@@ -259,7 +252,6 @@ fn rew(
     }))
 }
 
-/// rewritec's rews: the first rule that rewrites the term.
 fn rews(
     prover: &Prover,
     maxt: i32,
@@ -275,7 +267,6 @@ fn rews(
     Ok(None)
 }
 
-/// rewritec: one rewrite step at the root of a term.
 fn rewritec(
     prover: &Prover,
     maxt: i32,
@@ -317,7 +308,6 @@ fn rewritec(
     Ok(None)
 }
 
-/// congc: applies a congruence rule to a term. Raises MatchFailure where the rule doesn't match.
 fn congc(
     prover: &dyn Fn(&Thm) -> Res<Option<Thm>>,
     maxt: i32,
@@ -397,7 +387,6 @@ fn reversed<Item: Clone>(items: &[Item]) -> Vec<Item> {
     items.iter().rev().cloned().collect()
 }
 
-/// bottomc: bottom-up rewriting with the simpset of the context.
 struct Bottom {
     mode: RewriteMode,
     prover: Prover,
@@ -797,7 +786,6 @@ impl Bottom {
     }
 }
 
-/// Drule.flexflex_unique
 fn flexflex_unique(thm: &Thm) -> Res<Thm> {
     if thm.tpairs.is_empty() {
         return Ok(thm.clone());
@@ -844,7 +832,6 @@ pub fn rewrite_cterm(
     .try_botc(&inner, term)
 }
 
-/// rewrite_cterm as a conversion.
 pub(crate) fn rewrite_conv(mode: RewriteMode, prover: Prover, context: SimpContext) -> Conversion {
     Rc::new(move |term| rewrite_cterm(mode, prover.clone(), &context, term))
 }
@@ -873,8 +860,6 @@ mod tests {
     use crate::pure::term::{fun_t, mk_app, mk_type};
     use prove_decide::Limits;
 
-    /// Rewrites f (f (... a)) nested depth times with the empty simpset: the steps it took, or
-    /// the error.
     fn rewrite_nested(depth: usize) -> Result<u64, Error> {
         let c = mk_type("PredicateLogic.c", Vec::new());
         let f = mk_free("f", fun_t(c.clone(), c.clone()));
@@ -895,9 +880,6 @@ mod tests {
         Ok(limits.steps())
     }
 
-    // The TypeScript (under Node 22) takes 12001 steps at depth 6000, and overflows JavaScript's
-    // stack at depth 12000, where this gives up with Error::Stack. The thread has the stack that
-    // prove-it-host gives a decision.
     #[test]
     fn gives_up_on_a_term_too_deep_to_rewrite() {
         let results = std::thread::Builder::new()

@@ -1,5 +1,3 @@
-//! tlapm's proof IR (P_t). A port of `src/obligations/proof.ts`.
-
 use std::cell::Cell;
 
 use crate::expression::{Bound, Defn, Expr, Locus, Sequent};
@@ -58,7 +56,6 @@ pub struct Obligation {
     pub location: Option<Locus>,
     pub kind: ObligationKind,
     pub method: Option<OldMethod>,
-    /// Module.Elab's `enabledaxioms` property, from the leaf proof: see ProofProps.
     pub is_enabled_axioms_sound: Option<bool>,
 }
 

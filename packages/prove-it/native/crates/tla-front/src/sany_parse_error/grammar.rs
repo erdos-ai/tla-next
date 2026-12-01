@@ -12,7 +12,6 @@ use super::{
     State, UNBOUNDED_AMOUNT, Unit, create_node, is_looser, reduce_postfix, reduce_stack,
 };
 
-/// A token kind in angle brackets, a production's name, or a unit.
 enum Part {
     Name(&'static str),
     Unit(usize),
@@ -54,7 +53,6 @@ macro_rules! optional {
     ($builder:expr; $($part:expr),* $(,)?) => {{ let parts = parts![$($part),*]; $builder.repeat(Repeat::Optional, parts) }};
 }
 
-/// A LOOKAHEAD whose expansion is the parts given.
 macro_rules! lookahead_of {
     ($builder:expr; [$($part:expr),* $(,)?]) => {{ let parts = parts![$($part),*]; $builder.lookahead(None, Some(parts), None) }};
     ($builder:expr; [$($part:expr),* $(,)?], $semantic:expr) => {{ let parts = parts![$($part),*]; $builder.lookahead(None, Some(parts), Some(predicate($semantic))) }};
@@ -173,7 +171,6 @@ fn get_kind_range(first: &str, last: &str) -> std::ops::RangeInclusive<usize> {
     get_kind(first)..=get_kind(last)
 }
 
-/// TLAplusParser.isOp, isInfixOp, isPostfixOp, and isFieldNameToken.
 fn is_operator_kind(kind: usize) -> bool {
     get_kind_range("op_57", "op_119").contains(&kind)
 }
@@ -196,7 +193,6 @@ fn is_field_name_kind(kind: usize) -> bool {
         || get_kind_range("op_112", "op_116").contains(&kind)
 }
 
-/// The Java code that lets a keyword name a module or a record field.
 fn set_field_name(state: &mut State) {
     let token = state.get_token(1);
     if is_field_name_kind(state.kind(token)) {
@@ -300,8 +296,6 @@ fn belch_def(state: &mut State) {
     state.tokens[current].next = Some(next);
 }
 
-/// TLAplusParser.matchFcnConst: whether the next tokens are "<< ... >> \in" or a list of
-/// identifiers followed by \in.
 fn match_fcn_const(state: &mut State) -> bool {
     let mut token = state.get_token(1);
     if state.kind(token) == get_kind("LAB") {
@@ -335,7 +329,6 @@ fn match_fcn_const(state: &mut State) -> bool {
     state.kind(token) == get_kind("IN")
 }
 
-/// The UTF-16 code unit at index of a token's image.
 fn get_image_unit(state: &State, token: usize, index: usize) -> Option<u16> {
     state.tokens[token].image.encode_utf16().nth(index)
 }
@@ -413,8 +406,6 @@ fn is_correct_level(state: &mut State, token: usize) -> bool {
     }
 }
 
-/// The OpArgs node that a PrimitiveExp's heirs end with, directly or in their last "!"
-/// extension.
 fn get_arguments(heirs: &[Rc<Node>]) -> Option<Rc<Node>> {
     let last = heirs.last()?;
     let node = if last.kind == "BangExt" {
@@ -425,8 +416,6 @@ fn get_arguments(heirs: &[Rc<Node>]) -> Option<Rc<Node>> {
     (node.kind == "OpArgs").then_some(node)
 }
 
-/// TLAplusParser.isLabel: whether a node is an identifier, or an operator applied to
-/// identifiers.
 fn is_label(node: &Node) -> bool {
     if node.kind == "GeneralId" {
         return true;
@@ -463,8 +452,6 @@ fn get_misindented_node(state: &mut State, node: &Node) -> Option<Rc<Node>> {
     None
 }
 
-/// OperatorStack.pushOnStack for the node of the production just parsed: an operand, or, if
-/// is_operator holds of it, an operator, which reduce_stack reduces with what is below it.
 fn push_on_stack(builder: &mut Builder, is_operator: fn(&Node) -> bool) -> usize {
     builder.action(move |state| {
         let node = state.get_heir(1)?;
@@ -502,7 +489,6 @@ fn push_operator(builder: &mut Builder) -> usize {
     push_on_stack(builder, |_| true)
 }
 
-/// TLAplusParser's lastOp, which the productions of operators set.
 fn set_last_operator(builder: &mut Builder) -> usize {
     builder.action(|state| {
         let image = state.tokens[state.token].image.clone();
@@ -625,7 +611,6 @@ fn get_junction_list(b: &mut Builder) -> Vec<Part> {
     parts!["JuncItem", rest]
 }
 
-/// An alternative of OperatorOrFunctionDefinition: a left-hand side, then "==", then a body.
 fn definition(b: &mut Builder, expecting: &'static str, mut parts: Vec<Part>) -> usize {
     let body = parts.pop();
     let expect = b.expect("==");
@@ -650,7 +635,6 @@ fn exit(run: impl Fn(&mut Frame, &mut State) -> Option<String> + 'static) -> Opt
     Some(Rc::new(run))
 }
 
-/// The productions.
 pub(super) fn create_grammar() -> Grammar {
     let mut builder = Builder {
         units: Vec::new(),
@@ -1030,7 +1014,6 @@ pub(super) fn create_grammar() -> Grammar {
         None,
     );
 
-    // A label returns from AssumeProve after the labeled AssumeProve, which a choice expresses.
     let labeled = seq!(b; "Identifier", "<COLONCOLON>", "AssumeProve");
     let assume = choice!(b; "<ASSUME>", "<BOXASSUME>");
     let e1 = b.expect("Expression, Declaration, or AssumeProve");
@@ -1780,7 +1763,6 @@ pub(super) fn create_grammar() -> Grammar {
         "JuncItem",
         Some("Junction Item"),
         parts![bullet, "Expression"],
-        // TLAplusParser.checkIndentation.
         exit(|frame, state| {
             let item = get_misindented_node(state, frame.heirs.get(1)?)?;
             let bullet = frame.heirs.first()?.first;
@@ -1855,7 +1837,6 @@ pub(super) fn create_grammar() -> Grammar {
 
     let junctions = {
         let start = choice!(b; "<AND>", "<OR>");
-        // OperatorStack.preInEmptyTop.
         let l1 = lookahead_of!(b; [start], |state: &mut State| {
             state
                 .operator_stacks
@@ -1908,7 +1889,6 @@ pub(super) fn create_grammar() -> Grammar {
     let application = {
         let l1 = lookahead_of!(b; ["<LSB>"], above_current);
         let e1 = b.expect("function argument");
-        // TLAplusParser.isGenOp, which holds of a function application.
         let push = push_on_stack(b, |node| node.kind == "FcnAppl");
         seq!(b; l1, e1, "SBracketCases", push)
     };

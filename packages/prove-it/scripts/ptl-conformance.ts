@@ -12,11 +12,8 @@ import {
   readProofRecords,
 } from "./proof-records";
 
-// Formulas that LS4 finds satisfiable, which the corpora never send it, with the reference LS4's
-// output next to each.
 const FIXTURES_DIRECTORY = join(CONFORMANCE_DIRECTORY, "ptl");
 
-// tlapm gives LS4 ten seconds.
 const TIME_LIMIT_MS = 10_000;
 
 const listLs4Files = (directory: string): string[] =>
@@ -33,9 +30,6 @@ if (typeof addon === "string") throw new Error(`no native engine: ${addon}`);
 const isVerbose = process.argv.includes("--verbose");
 const filter = getOption("--filter");
 
-// The abstraction: the LS4 inputs tla-ts prints for each module's LS4 obligations are the ones
-// tlapm sent. Where .proofs holds the inputs they must match byte for byte, and elsewhere as a
-// multiset of digests, which rename atoms.
 const abstraction = { match: 0, mismatch: 0, unsupported: 0, reused: 0, error: 0 };
 readProofRecords()
   .filter((record) => record.ls4.length > 0)
@@ -114,7 +108,6 @@ readProofRecords()
     matching.unprinted.forEach((key) => console.log(`  tlapm:\n${key}`));
   });
 
-// The decision: tla-ts answers each recorded LS4 input as LS4 did.
 const decision = { agree: 0, disagree: 0, unknown: 0, timeout: 0, worstMs: 0, worst: "" };
 [
   ...listLs4Files(PROOF_INPUTS_DIRECTORY).filter(

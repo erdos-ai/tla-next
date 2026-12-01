@@ -1,8 +1,4 @@
 // Ported from Zenon's index.ml, as shipped in tlapm. Copyright 2004 INRIA, see LICENSE.
-//! The formulas on the current branch, indexed by head symbol, by the sides of equalities and
-//! transitive relations, and the cache of proved lemmas. Formulas are added and removed in LIFO
-//! order as the search descends and backtracks. Lists keep Zenon's order, latest first. No table
-//! here is iterated, so std hash maps keep the TypeScript's behaviour.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -75,7 +71,6 @@ fn get_head_key(head: &Head) -> Rc<str> {
     }
 }
 
-/// Zenon's add_element: `pushValue`.
 fn add_element<K: Eq + Hash, V>(table: &mut HashMap<K, Vec<V>>, key: K, value: V) {
     push_value(table, key, value);
 }
@@ -98,10 +93,8 @@ fn remove_element<K: Eq + Hash, V: PartialEq>(
     true
 }
 
-/// Formulas by the key of their head.
 type HeadTable = HashMap<Rc<str>, Vec<Expr>>;
 
-/// Keys pair a relation with a head. Heads that are expressions are told apart by identity.
 type RelationKey = (Rc<str>, Head);
 
 struct StringEquality {

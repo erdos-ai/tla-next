@@ -1,11 +1,3 @@
-//! What Prove It's native engine hands its host, whichever binding loads it: the N-API addon
-//! that `src/engine/native.ts` loads, or the WebAssembly module its loader instantiates where
-//! there is no `process.dlopen`. It decodes the engine IR, compiles the model and searches it, or
-//! declines a model it can't search before producing any state, so that the TypeScript engine
-//! checks it. It also writes SANY's report as tla-front does (`sany`), decides the prover's
-//! obligations (`prover`), proves them (`prove`), and prints them for the scripts and tests that
-//! compare them (`obligations`). The bindings marshal what these build.
-
 pub mod check;
 pub mod files;
 pub mod hooks;
@@ -26,8 +18,6 @@ use tla_values::transfer::{EncodedStates, StateEncoder};
 /// and the engine IR. The loader uses the TypeScript engine when it expects another.
 pub const ABI_VERSION: i32 = 27;
 
-/// How deep the search thread's stack may grow: compiled closures recurse with the expressions
-/// and the values they evaluate. It is reserved, not committed.
 #[cfg(not(target_arch = "wasm32"))]
 const SEARCH_STACK_BYTES: usize = if cfg!(debug_assertions) {
     1024 * 1024 * 1024
@@ -35,7 +25,6 @@ const SEARCH_STACK_BYTES: usize = if cfg!(debug_assertions) {
     256 * 1024 * 1024
 };
 
-/// Checks the model the engine IR describes, on this thread.
 pub fn check(ir: &[u8], settings: &Settings, reporter: &mut dyn Reporter) -> SearchOutcome {
     match tla_ir::decode(ir) {
         Err(error) => SearchOutcome::Declined(format!("the engine IR doesn't decode: {error}")),
@@ -92,8 +81,6 @@ impl Reporter for Relay {
         let _ = self.0.send(Event::LivenessFinished);
     }
 
-    // The values go to JavaScript in `transfer.ts`'s encoding, as one state of their count, for
-    // the interpreter's printer.
     fn print(&mut self, store: &Store, prints: &Prints) {
         let mut encoder = StateEncoder::new();
         encoder
@@ -105,7 +92,6 @@ impl Reporter for Relay {
     }
 }
 
-/// Hands each event to a callback as it comes, on the search's own thread.
 #[cfg(target_arch = "wasm32")]
 struct Direct<'a>(&'a mut dyn FnMut(Event));
 

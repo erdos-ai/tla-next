@@ -1,7 +1,3 @@
-//! `sort.ts`. `Array.prototype.sort` copies its array before sorting, which makes most of the
-//! garbage of short clauses and disjunctions. Insertion sort is stable like it and sorts a short
-//! array in place, so both give the same order.
-
 const MAX_INSERTION_SORT_LENGTH: usize = 16;
 
 pub fn sort_by_key(values: &mut [u32], mut get_key: impl FnMut(u32) -> u32) {
@@ -21,8 +17,6 @@ pub fn sort_by_key(values: &mut [u32], mut get_key: impl FnMut(u32) -> u32) {
     }
 }
 
-/// std::sort of literals: `sort_by_key` with the number as its key, which a call site of its own
-/// keeps cheap.
 pub fn sort_numbers(values: &mut [u32]) {
     if values.len() > MAX_INSERTION_SORT_LENGTH {
         values.sort();
@@ -43,8 +37,6 @@ pub fn sort_numbers(values: &mut [u32]) {
 mod tests {
     use super::*;
 
-    // The values are distinct and their key is the value divided by 10, so a stable sort keeps the
-    // values of one key in the order they came.
     fn check_stable(values: &[u32]) {
         let mut sorted = values.to_vec();
         sort_by_key(&mut sorted, |value| value / 10);
@@ -65,7 +57,6 @@ mod tests {
         sort_by_key(&mut sorted, |value| value / 10);
         assert_eq!(sorted, [3, 1, 12, 10, 17, 15, 31, 39, 35, 30]);
         check_stable(&values);
-        // The longest array insertion sort takes.
         let longest = [
             95, 14, 52, 13, 91, 58, 17, 50, 12, 99, 56, 11, 93, 55, 10, 92,
         ];

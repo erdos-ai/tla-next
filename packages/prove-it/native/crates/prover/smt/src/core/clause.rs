@@ -1,6 +1,5 @@
 //! Ported from Z3 (src/smt/smt_clause.h, src/smt/smt_b_justification.h,
-//! src/util/small_object_allocator.cpp), MIT license, see z3-license.txt, through `clause.ts`.
-//! Disjunctions of literals, and the reasons a literal is assigned.
+//! src/util/small_object_allocator.cpp), MIT license, see z3-license.txt.
 
 use super::enode::JustificationId;
 use super::literal::Literal;
@@ -14,30 +13,20 @@ pub const CLS_LEARNED: u32 = 1;
 pub const CLS_TH_AXIOM: u32 = 2;
 pub const CLS_TH_LEMMA: u32 = 3;
 
-/// b_justification: a clause, a binary clause, a theory justification, an axiom, or a decision
-/// (the TypeScript's `null`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BJustification {
     Clause(Clause),
-    /// `BinJustification`: b_justification(l) of BIN_CLAUSE kind, a binary clause propagated
-    /// because the literal l became true.
     BinClause(Literal),
     Justification(JustificationId),
     Axiom,
     Decision,
 }
 
-/// The deletion handlers a clause keeps, the closures the TypeScript passes to `mkClause`, with
-/// what they capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelEh {
-    /// dyn-ack.ts's `() => this.instantiated.delete(pair.key)`: the pair of applications whose
-    /// congruence lemma the clause is, so that it can be instantiated again.
     DynAckInstantiated { first: u32, second: u32 },
 }
 
-/// The second header word packs Z3's bit fields: m_capacity:24, m_kind:2, m_reinit,
-/// m_reinternalize_atoms, m_has_atoms, m_has_del_eh, m_has_justification and m_deleted.
 const CAPACITY_MASK: u32 = 0xff_ffff;
 const KIND_SHIFT: u32 = 24;
 const IS_REINIT: u32 = 1 << 26;
@@ -46,16 +35,13 @@ const HAS_ATOMS: u32 = 1 << 28;
 const HAS_DEL_EH: u32 = 1 << 29;
 const HAS_JUSTIFICATION: u32 = 1 << 30;
 const IS_DELETED: u32 = 1 << 31;
-/// The words before the literals: m_num_literals and the bit fields.
 pub const HEADER_SIZE: u32 = 2;
-/// An atom word of a clause whose atoms were released.
 const NO_ATOM: i32 = -1;
 
 fn is_lemma_kind(kind: u32) -> bool {
     kind == CLS_LEARNED || kind == CLS_TH_LEMMA
 }
 
-/// mk_slot: the value in the last freed slot, or in a new one.
 fn mk_slot<T>(values: &mut Vec<Option<T>>, free_slots: &mut Vec<i32>, value: T) -> i32 {
     let slot = free_slots.pop().unwrap_or(values.len() as i32);
     if slot as usize >= values.len() {
@@ -65,20 +51,11 @@ fn mk_slot<T>(values: &mut Vec<Option<T>>, free_slots: &mut Vec<i32>, value: T) 
     slot
 }
 
-/// The clauses live in one `Vec<i32>`, and a clause is the offset of its block, as a clause is the
-/// address of its memory in Z3. A block holds the header, the literals, then the activity of a
-/// lemma, the slots of the deletion handler and the justification, and the atoms with their signs,
-/// each present only when used. Like small_object_allocator, a freed block goes on the free list of
-/// its size for the next clause of that size, and the array never shrinks. A freed block keeps the
-/// next free block in its first word and 0 in its second, which no clause has.
 #[derive(Clone, Debug)]
 pub struct ClauseStore {
-    /// Literal i of clause c is `data[c + 2 + i]`.
     pub data: Vec<i32>,
     top: usize,
-    /// The first free block of each size, or -1.
     free_lists: Vec<i32>,
-    /// The deletion handlers and justifications, which a block refers to by slot.
     del_ehs: Vec<Option<DelEh>>,
     free_del_eh_slots: Vec<i32>,
     justifications: Vec<Option<JustificationId>>,
@@ -108,7 +85,6 @@ impl ClauseStore {
         self.data[clause as usize + 1] as u32
     }
 
-    /// get_obj_size, in words.
     fn get_size(flags: u32) -> usize {
         let capacity = (flags & CAPACITY_MASK) as usize;
         HEADER_SIZE as usize
@@ -212,7 +188,6 @@ impl ClauseStore {
         self.free_lists[size] = clause as i32;
     }
 
-    /// The first word after the literals, where the activity of a lemma is.
     fn get_extra(&self, clause: Clause) -> usize {
         clause as usize + HEADER_SIZE as usize + (self.get_flags(clause) & CAPACITY_MASK) as usize
     }
@@ -328,7 +303,6 @@ impl ClauseStore {
         )
     }
 
-    /// The atoms the clause still holds, or none once they are released.
     pub fn get_atoms(&self, clause: Clause) -> Vec<u32> {
         let Some(address) = self.get_atoms_address(clause) else {
             return Vec::new();
@@ -362,9 +336,9 @@ mod tests {
     use super::super::literal::mk_literal;
     use super::*;
 
-    const FIRST: Literal = 10; // mk_literal(5, false)
-    const SECOND: Literal = 13; // mk_literal(6, true)
-    const THIRD: Literal = 14; // mk_literal(7, false)
+    const FIRST: Literal = 10;
+    const SECOND: Literal = 13;
+    const THIRD: Literal = 14;
 
     fn mk_del_eh(first: u32) -> DelEh {
         DelEh::DynAckInstantiated { first, second: 0 }

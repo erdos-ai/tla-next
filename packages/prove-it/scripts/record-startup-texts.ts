@@ -1,13 +1,3 @@
-// Records what TLC prints for the cells the binary's test `startup_texts` runs: models whose
-// constant definitions TLC computes as it starts, one of them a CHOOSE that takes TLC seconds
-// and makes no string, as the ring of nodes of tlaplus/Examples' EWD998ChanID does, beside ones
-// that make strings TLC orders by when it made them, and one whose invariant fails a few steps
-// in, whose trace reads the ring TLC computed as it started. Each cell runs at -workers 1 and 4 and
-// writes TLC's exit code and its output without the lines that differ from run to run, which the
-// test drops from the binary's too.
-// Usage: TLA2TOOLS_JAR=path bun scripts/record-startup-texts.ts
-// TLA2TOOLS_JAR is a classpath for java -cp: a tla2tools.jar, or a build's classes and libraries.
-
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,8 +14,6 @@ const OUTPUT_PATH = join(
   "../native/crates/prove-it-cli/tests/startup-texts.txt",
 );
 
-// The lines that differ from run to run or between TLC and the binary: the banner, the files
-// parsed, the times.
 const VARYING = [
   "TLC2 Version",
   "Running ",
@@ -51,7 +39,6 @@ interface Behavior {
   config: string[];
 }
 
-// EWD998ChanID's RingOfNodes, with Utils' IsSimpleCycle and Functions' Range, over six nodes.
 const RING = [
   "Range(f) == {f[x] : x \\in DOMAIN f}",
   "IsSimpleCycle(S, r) ==",
@@ -64,19 +51,15 @@ const RING = [
   "RingOfNodes == CHOOSE r \\in [Node -> Node] : IsSimpleCycle(Node, r)",
 ];
 
-// The strings TLC makes as it computes a definition before the ring and one after it, which it
-// orders by when it made them.
 const BEFORE = 'Before == {"b" \\o "x", "a" \\o "x"}';
 const AFTER = 'After == {"d" \\o "x", "c" \\o "x"}';
 
-// The ring, kept from the initial state on.
 const KEPT: Behavior = {
   variables: "ring",
   definitions: ["Init == ring = RingOfNodes", "Next == ring' = ring"],
   config: [],
 };
 
-// The ring beside a counter whose invariant fails at the third state.
 const COUNTED: Behavior = {
   variables: "count, ring",
   definitions: [
@@ -87,9 +70,6 @@ const COUNTED: Behavior = {
   config: ["INVARIANT Inv"],
 };
 
-// A CHOOSE whose predicate enumerates the permutations of nine numbers, more than the trace
-// evaluator builds, beside a counter whose invariant fails at the third state: the rebuild takes
-// the element the search chose.
 const PERMUTED = [
   "Picked == CHOOSE n \\in 1..9 : \\E p \\in Permutations(1..9) : p[1] = n /\\ p[9] = 1",
 ];

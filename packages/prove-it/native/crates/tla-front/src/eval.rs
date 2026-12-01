@@ -1,10 +1,3 @@
-//! A small evaluator of the constant expressions the front end needs values of before the
-//! search, as `evaluate` in `src/evaluate.ts` computes them: the sets TLC unrolls a property's or
-//! a temporal formula's quantifier over, the constant parts of a temporal formula, and the
-//! substitutes for constants TLC evaluates at startup, whose failures it reports. It knows
-//! booleans, integers, strings, model values, records and finite sets of them, and returns `NotYet`
-//! for anything else, which TLC's own evaluation at startup handles.
-
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -20,13 +13,10 @@ use crate::spec::{Binding, Scope, ScopeOf, bind_definitions, get_definition, loo
 use crate::tlc_data::SANY_OPERATOR_SYNONYMS;
 use crate::values::{ValueOrder, get_model_value_type};
 
-/// The most elements the evaluator lists of a set, past which TLC's run is the engine's.
 const MAXIMUM_ELEMENTS: i64 = 100_000;
 
-/// The deepest the evaluator nests, past which a recursion is the engine's.
 const MAXIMUM_DEPTH: usize = 400;
 
-/// The keys of TLCGet that TLC's model checker holds.
 const CHECKER_KEYS: [&str; 6] = [
     "diameter",
     "generated",
@@ -46,30 +36,18 @@ fn not_yet(reason: &str) -> FrontError {
 
 const TOO_DEEP: &str = "a recursion too deep";
 
-// Whether the evaluation stopped at a recursion too deep, which evaluating the same expression
-// again only repeats: a recursive definition whose evaluation asks itself through each of these
-// retries would double its work at each level, and never finish.
 fn is_too_deep(reason: &str) -> bool {
     reason.starts_with(TOO_DEEP)
 }
 
 thread_local! {
-    /// Whether a membership or a bound inside a filter's predicate stopped at a recursion too
-    /// deep, as `1 \in A(1500)` with
-    /// `A(n) == IF n = 0 THEN {1} ELSE {x \in {1, 2} : 1 \in A(n - 1)}`: TLC filters the set
-    /// enumeration at once at each level, so it evaluates `A(n - 1)` twice there, and either
-    /// overflows its stack or doesn't finish, where the engine, which keeps a recursive
-    /// operator's values, would answer (`take_membership_too_deep`).
     static MEMBERSHIP_TOO_DEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether a membership or a bound inside a filter's predicate stopped at a recursion too deep
-/// since the last call.
 pub(crate) fn take_membership_too_deep() -> bool {
     MEMBERSHIP_TOO_DEEP.with(|flag| flag.replace(false))
 }
 
-// Whether `reason` is a recursion too deep, noting one met inside a filter's predicate.
 fn note_too_deep(reason: &str, filtering: usize) -> bool {
     let is_too_deep = is_too_deep(reason);
     if is_too_deep && filtering > 0 {
@@ -78,7 +56,6 @@ fn note_too_deep(reason: &str, filtering: usize) -> bool {
     is_too_deep
 }
 
-/// The name an operator's synonyms share, as `SANY_OPERATOR_SYNONYMS` lists them first.
 fn get_canonical_name(name: &str) -> &str {
     SANY_OPERATOR_SYNONYMS
         .iter()
@@ -114,14 +91,12 @@ fn get_elements(value: ConfigValue) -> Result<Vec<ConfigValue>> {
     }
 }
 
-/// The most elements of a set whose subsets the evaluator draws from, one at a time.
 const MAXIMUM_DRAWN_BASE: usize = 12;
 
 /// The longest text of a value the evaluator prints, which TLC's pretty-printer, 80 columns wide,
 /// leaves on one line.
 const MAXIMUM_PLAIN_TEXT: usize = 60;
 
-/// The text TLC prints of a natural number, a string of letters, digits and spaces, or a boolean.
 fn format_scalar(value: &ConfigValue) -> Option<String> {
     match value {
         ConfigValue::Number(number) if *number >= 0.0 => Some(format!("{number}")),
@@ -137,7 +112,6 @@ fn format_scalar(value: &ConfigValue) -> Option<String> {
     }
 }
 
-/// The sets of numbers and strings TLC knows by name, which have no elements to list.
 enum Infinite {
     Nat,
     Int,
@@ -154,8 +128,6 @@ pub struct Draws {
     pub sizes: Vec<usize>,
 }
 
-/// Whether a name is the builtin that draws, of the standard module that defines it: the draws
-/// an evaluator given `Draws` follows.
 pub(crate) fn is_builtin_draw(environment: &Environment, name: &str, module: &str) -> bool {
     environment
         .builtins
@@ -170,14 +142,8 @@ pub(crate) fn is_builtin_draw(environment: &Environment, name: &str, module: &st
         })
 }
 
-/// How many combinations of the elements its draws may take `for_every_draw` evaluates an
-/// expression for, at most.
 const DRAW_COMBINATIONS: usize = 4096;
 
-/// Whether `accepts` takes what an expression gives for each combination of the elements its
-/// draws may take, in turn, up to `DRAW_COMBINATIONS`, with the sizes of the sets it drew from:
-/// a probe evaluator in `environment`, of `evaluator`'s order and version, computes it once for
-/// each.
 pub(crate) fn for_every_draw(
     environment: &Environment,
     evaluator: &Evaluator,
@@ -226,12 +192,8 @@ pub(crate) fn for_every_draw(
 pub struct Bindings {
     names: Vec<Name>,
     sets: Vec<Vec<ConfigValue>>,
-    /// The element each bound takes next, or none once every binding is made.
     positions: Option<Vec<usize>>,
-    /// The scope each bound binds over those after it, the outer scope last: the nodes of the
-    /// bounds that didn't change are kept from one binding to the next.
     nodes: Vec<Option<Rc<Scope>>>,
-    /// How many of the first bounds changed since their nodes were made.
     changed: usize,
 }
 
@@ -249,7 +211,6 @@ impl Bindings {
         }
     }
 
-    /// No binding, as of a bound over an empty set.
     fn none() -> Bindings {
         Bindings {
             names: Vec::new(),
@@ -260,7 +221,6 @@ impl Bindings {
         }
     }
 
-    /// Whether no binding is left to make.
     pub fn is_empty(&self) -> bool {
         self.positions.is_none()
     }
@@ -312,32 +272,18 @@ pub struct Evaluator<'a> {
     /// position of the draw (`Draws`); otherwise it leaves RandomElement uncomputed.
     pub draws: RefCell<Option<Draws>>,
     depth: Cell<usize>,
-    /// How many filters' predicates it is evaluating, one inside another.
     filtering: Cell<usize>,
-    /// Whether a value it couldn't compute was left to the engine's startup.
     is_deferring: Cell<bool>,
-    /// The constant conjuncts of the specification, by name, whose values it left to the
-    /// engine's startup.
     deferred_conjuncts: RefCell<Vec<Name>>,
     /// The value of each thunk it computed, by the node that binds it, which it keeps alive: TLC
     /// computes an operator's argument where the body first uses it, and keeps the value
     /// (`LazyValue`).
     thunks: RefCell<HashMap<usize, (Rc<Scope>, ConfigValue)>>,
-    /// The value of each definition without parameters it computed without effect, by the
-    /// definition, which it keeps alive, with how much deeper than the definition the computation
-    /// nested and whether it computed TLCSet: TLC computes a constant definition once as it starts
-    /// (`processConstantDefns`), so a chain of definitions that each name the one before twice
-    /// takes a step a definition, not one for each path to it.
     definitions: RefCell<HashMap<usize, KeptDefinition>>,
-    /// The value of each application of a definition with parameters it computed without effect,
-    /// by the definition and the values of its arguments, which it knew without computing anything:
-    /// as `definitions`, for a chain of operators that each apply the one before twice.
     applications: RefCell<HashMap<(usize, String), KeptDefinition>>,
-    /// The deepest it nested since the definition it is computing began.
     deepest: Cell<usize>,
 }
 
-/// A definition's value as `Evaluator::definitions` keeps it.
 struct KeptDefinition {
     _definition: Rc<Definition>,
     value: ConfigValue,
@@ -466,7 +412,6 @@ impl Evaluator<'_> {
         let Some((check, other)) = failure else {
             return self.equals(&left, &right);
         };
-        // The values' texts, which TLC pretty-prints, the right one's as its class prints it.
         let left_text = format_scalar(&left).ok_or_else(|| not_yet("values TLC can't compare"))?;
         let right_text = match (&right, &args[1].kind) {
             (ConfigValue::Set(elements), ExpressionKind::SetEnumeration(_)) => elements
@@ -483,7 +428,6 @@ impl Evaluator<'_> {
         )))
     }
 
-    /// The element of `elements` the next draw takes (`Draws`), counting how many it drew from.
     fn take_draw(&self, elements: Vec<ConfigValue>) -> Result<ConfigValue> {
         let mut draws = self.draws.borrow_mut();
         let draws = draws.as_mut().expect("draws");
@@ -495,7 +439,6 @@ impl Evaluator<'_> {
             .ok_or_else(|| not_yet("RandomElement of a set without the element drawn"))
     }
 
-    /// The subsets of a set's elements, or those of `size` elements.
     fn get_subsets(&self, base: &[ConfigValue], size: Option<usize>) -> Result<Vec<ConfigValue>> {
         let mut subsets = Vec::new();
         for mask in 0..(1usize << base.len()) {
@@ -515,8 +458,6 @@ impl Evaluator<'_> {
         self.order.normalize(&ConfigValue::Set(elements))
     }
 
-    /// A record's or a set of records' fields in TLC's order of their names, as `getSortedFields`
-    /// sorts them.
     fn get_sorted_fields<'b>(&self, fields: &'b [RecordField]) -> Result<Vec<&'b RecordField>> {
         let mut sorted: Vec<&RecordField> = fields.iter().collect();
         crate::values::try_sort_by(&mut sorted, &mut |left, right| {
@@ -597,13 +538,10 @@ impl Evaluator<'_> {
         get_elements(self.evaluate(expression, scope)?)
     }
 
-    /// Whether a constant formula holds.
     pub fn is_true(&self, expression: &Expr, scope: Option<&Rc<Scope>>) -> Result<bool> {
         get_boolean(&self.evaluate(expression, scope)?)
     }
 
-    /// The value a name has where nothing binds it locally: a configuration's value, a
-    /// definition's, or a builtin's.
     fn evaluate_global(&self, name: &str) -> Result<ConfigValue> {
         let environment = self.environment;
         if environment.variable_index.contains_key(name) {
@@ -631,12 +569,6 @@ impl Evaluator<'_> {
         }
     }
 
-    /// The value of a definition without parameters, computed once where its computation has no
-    /// effect the evaluator counts or notes: a value it computed (never a failure), without
-    /// TLCSet, and without meeting a recursion too deep in a filter. Computing it again would
-    /// nest as deep below the use as it did, which counts that depth as reached, so a use gets
-    /// the kept value only where that stays short of `MAXIMUM_DEPTH`, as it did where it was
-    /// computed, and computes it again elsewhere, as without it.
     fn evaluate_definition(&self, definition: &Rc<Definition>) -> Result<ConfigValue> {
         let key = Rc::as_ptr(definition) as usize;
         self.evaluate_kept(&self.definitions, key, definition, || {
@@ -644,8 +576,6 @@ impl Evaluator<'_> {
         })
     }
 
-    /// `evaluate_definition`'s keeping, of the values `kept` holds by `key`, which `compute`
-    /// computes.
     fn evaluate_kept<K: std::hash::Hash + Eq>(
         &self,
         kept: &RefCell<HashMap<K, KeptDefinition>>,
@@ -714,8 +644,6 @@ impl Evaluator<'_> {
         self.evaluate(body, bound.as_ref())
     }
 
-    /// The value of an argument known without computing anything: a literal, or a name bound to
-    /// a value, to a thunk computed already or to a thunk of an argument so known.
     fn get_known_argument(
         &self,
         expression: &Expr,
@@ -747,7 +675,6 @@ impl Evaluator<'_> {
         }
     }
 
-    /// A named set TLC can't list, which `\in` still tests.
     fn get_infinite(&self, expression: &Expr) -> Option<Infinite> {
         let ExpressionKind::Identifier { .. } = &expression.kind else {
             return None;
@@ -769,7 +696,6 @@ impl Evaluator<'_> {
         }
     }
 
-    /// The builtin a name stands for, which the configuration may replace with another.
     fn get_builtin_name<'b>(&'b self, name: &'b str) -> &'b str {
         if self.environment.operator_objects.is_admitted
             && let Some(method) = self.environment.operator_objects.method_aliases.get(name)
@@ -946,7 +872,6 @@ impl Evaluator<'_> {
                 elements => elements?,
             });
         }
-        // A bound over an empty set binds nothing, whatever its pattern.
         if sets.iter().any(Vec::is_empty) {
             return Ok(Bindings::none());
         }
@@ -1056,7 +981,6 @@ impl Evaluator<'_> {
             ("\\div", 2) => {
                 let (left, right) = integers()?;
                 if right == 0 {
-                    // Naturals.Divide's EvalException.
                     return Err(FrontError::Evaluation(
                         "The second argument of \\div is 0.".to_owned(),
                     ));
@@ -1174,7 +1098,6 @@ impl Evaluator<'_> {
         })
     }
 
-    /// `evaluate` of a constant expression read in a scope.
     /// The value of the thunk `node` binds, computed where it is first read and kept, as TLC's
     /// `LazyValue` keeps an operator's argument.
     pub fn evaluate_thunk(&self, node: &Rc<Scope>) -> Result<ConfigValue> {
@@ -1200,8 +1123,6 @@ impl Evaluator<'_> {
     }
 
     pub fn evaluate(&self, expression: &Expr, scope: Option<&Rc<Scope>>) -> Result<ConfigValue> {
-        // A definition that recurses without end overflows TLC's stack, which TLC words in ways
-        // the front end doesn't follow.
         if self.depth.get() >= MAXIMUM_DEPTH {
             return Err(not_yet(TOO_DEEP));
         }
@@ -1234,7 +1155,6 @@ impl Evaluator<'_> {
                     };
                 }
                 if self.environment.variable_index.contains_key(&name) {
-                    // TLC's Tool#evalAppl fails to look up a variable no state assigns.
                     return Err(FrontError::Evaluation(format!(
                         "In evaluation, the identifier {name} is either undefined or not an operator.\n{}",
                         describe_range(expression)
@@ -1329,9 +1249,6 @@ impl Evaluator<'_> {
                 let Some((params, body, closure_scope)) = closure else {
                     return self.apply_operator(self.get_builtin_name(&name), args, scope);
                 };
-                // A definition applied to arguments whose values are known, again: its value
-                // is the same, where computing it had no effect (`evaluate_kept`). The draws a
-                // computation makes are its effects.
                 if !expression.is_locally_resolved()
                     && self.draws.borrow().is_none()
                     && params.len() == args.len()

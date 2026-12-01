@@ -1,12 +1,5 @@
 // Ported from Z3 (src/util/rlimit.{h,cpp}, the checkpoints of src/math/polynomial and
-// src/nlsat/nlsat_solver.cpp), MIT license, see z3-license.txt. m_limit: the resource limit that
-// the nlsat solver shares with its polynomial, upolynomial and algebraic number managers. Every
-// step counts against the resource limit and against the budget of the check, which Z3 sets with
-// a scoped_rlimit on a child limit. A manager made without a solver has its own limit, which
-// never stops.
-//
-// The TypeScript managers share one object; here a clone shares the state behind an `Rc`, and
-// keeps a clone of the resource limit, whose clones share its count and stop reason.
+// src/nlsat/nlsat_solver.cpp), MIT license, see z3-license.txt.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;

@@ -1,22 +1,14 @@
 //! Ported from Z3 (src/smt/smt_case_split_queue.cpp, src/util/heap.h), MIT license, see
-//! z3-license.txt, through `case-split-queue.ts`. Z3's default CS_ACTIVITY_DELAY_NEW queue: Boolean
-//! variables ordered by activity, where variables created during the search wait in a delayed queue
-//! until the main one runs dry. Without the delay, it is the CS_ACTIVITY queue of the model
-//! checker's auxiliary context.
+//! z3-license.txt.
 
 use super::literal::BoolVar;
 
-/// heap<bool_var_act_lt>: a binary min-heap over activities negated, so the most active is first.
-/// The activities are the context's, passed to each call that compares.
 #[derive(Clone, Debug)]
 struct ActivityHeap {
-    /// The heap is 1-based, so the first slot is unused.
     values: Vec<BoolVar>,
-    /// The position of each variable, or 0.
     indices: Vec<u32>,
 }
 
-/// A variable without an activity compares as JavaScript's `undefined` does: never greater.
 fn is_less(activity: &[f64], first: BoolVar, second: BoolVar) -> bool {
     match (activity.get(first as usize), activity.get(second as usize)) {
         (Some(first), Some(second)) => first > second,
@@ -54,7 +46,6 @@ impl ActivityHeap {
         self.move_up(activity, self.values.len() - 1);
     }
 
-    /// The caller checks the heap is not empty.
     fn erase_min(&mut self, activity: &[f64]) -> BoolVar {
         let result = self.values[1];
         let last = self.values[self.values.len() - 1];
@@ -68,7 +59,6 @@ impl ActivityHeap {
         result
     }
 
-    /// The caller checks the heap contains value.
     fn erase(&mut self, activity: &[f64], value: BoolVar) {
         let index = self.indices[value as usize] as usize;
         if index == self.values.len() - 1 {
@@ -137,7 +127,6 @@ impl ActivityHeap {
     }
 }
 
-/// What the queue reads of the context.
 pub trait CaseSplitContext {
     fn activity(&self) -> &[f64];
     fn get_is_searching(&self) -> bool;
@@ -203,7 +192,6 @@ impl CaseSplitQueue {
             < (RANDOM_VAR_FREQ * f64::from(RANDOM_MAX_VALUE)).trunc()
         {
             let random = context.get_random_value();
-            // With no variables, JavaScript's `% 0` is NaN, which is never unassigned.
             if let Some(next) = random.checked_rem(context.get_num_bool_vars())
                 && context.is_unassigned(next)
             {
@@ -235,7 +223,6 @@ mod tests {
         activity: Vec<f64>,
         is_searching: bool,
         assigned: Vec<bool>,
-        // Above the random frequency, so no split is random.
         random_value: u32,
     }
 
@@ -298,7 +285,6 @@ mod tests {
         for bool_var in 0..3 {
             queue.mk_var(&context, bool_var);
         }
-        // 5 is below 0.01 * 0x7fff, and 5 % 3 is 2.
         assert_eq!(queue.next_case_split(&mut context), Some(2));
     }
 }

@@ -1,7 +1,3 @@
-//! A port of `src/sany/selectors.ts`: SANY's `Generator.selectorToNode`, which turns a name such
-//! as `Op(a)!lab(b)!:!2` into the semantic node it names, following the Subexpression algorithm of
-//! SANY's Subexpression.tla.
-
 use crate::ast::{Expr, ExpressionKind, Operand, Selector};
 use crate::sany::Result;
 use crate::sany::nodes::{
@@ -24,7 +20,6 @@ pub trait SelectorGenerator {
         argument: &Expr,
         location: &SanyLocation,
     ) -> Result<NodeId>;
-    /// `createOpAppl`, followed by `matchArguments` as the generator's resolver does.
     fn create_op_appl(
         &mut self,
         operator: NodeId,
@@ -46,17 +41,13 @@ pub trait SelectorGenerator {
     ) -> NodeId;
     fn copy_subst_in(&mut self, prefix: NodeId, body: NodeId) -> NodeId;
     fn get_builtin(&self, name: &str) -> NodeId;
-    /// `Errors.addMessage` for an error SANY recovers from, and the null node SANY returns after
-    /// one.
     fn add_error(&mut self, location: &SanyLocation, text: String) -> NodeId;
     /// `Generator.illegalLabelRef`: whether the node being generated lies outside the scope of a
     /// declaration that the label lies in.
     fn is_out_of_label_scope(&self, label: NodeId) -> bool;
-    /// `Generator.illegalAPPosRef`, for the clause at `position` of an ASSUME/PROVE.
     fn is_out_of_clause_scope(&self, assume_prove: NodeId, position: usize) -> bool;
 }
 
-/// `PROOF_STEP_OPERATORS`: the proof steps a theorem's body may be, with SANY's names for them.
 const PROOF_STEP_OPERATORS: [(&str, &str); 7] = [
     ("$Qed", "QED step"),
     ("$Pfcase", "CASE"),
@@ -102,7 +93,6 @@ impl SelectorItem {
         }
     }
 
-    /// `getArgs`.
     fn get_args(&self) -> &[Expr] {
         self.args.as_deref().unwrap_or(&[])
     }
@@ -116,7 +106,6 @@ impl SelectorItem {
         }
     }
 
-    /// `sel.opNames[idx]`: the kind of SANY's syntax node for a numbered selector or arguments.
     fn get_node_name(&self) -> String {
         match self.op {
             SelectorOp::Operand(_) => "N_StructOp".to_owned(),
@@ -144,7 +133,6 @@ fn get_name_parts(name: &Name) -> Vec<Name> {
     name.split('!').map(Name::from).collect()
 }
 
-/// `getSelectorItems`.
 pub fn get_selector_items(expression: &Expr) -> Option<Vec<SelectorItem>> {
     match &expression.kind {
         ExpressionKind::Identifier { name, .. } => Some(
@@ -245,8 +233,6 @@ enum Mode {
     FindingSubExpr,
 }
 
-/// `SelectorWalk`: the state of Generator.selectorToNode as it walks the items. `let_in` is the
-/// LET/IN whose context names are looked up in (`letInContext`).
 struct SelectorWalk {
     name: Option<Name>,
     name_location: Option<SanyLocation>,
@@ -260,7 +246,6 @@ struct SelectorWalk {
     is_in_suffices: bool,
 }
 
-/// `isDeclarationLike`.
 fn is_declaration_like(graph: &Graph, symbol: NodeId) -> bool {
     match graph.kind(symbol) {
         NodeKind::OpDecl(_) | NodeKind::FormalParam(_) => true,
@@ -284,7 +269,6 @@ fn is_named(graph: &Graph, id: NodeId, name: &str) -> bool {
         .is_some_and(|symbol| &**symbol == name)
 }
 
-/// `getQuantifierSymbols`.
 fn get_quantifier_symbols(node: &OpAppl) -> Vec<NodeId> {
     match &node.bounded {
         Some(bounded) if !bounded.is_empty() => bounded.concat(),
@@ -304,7 +288,6 @@ fn extend_location(name: Option<SanyLocation>, part: &SanyLocation) -> SanyLocat
     }
 }
 
-/// The parameters of a definition: an OpDef's or a ThmOrAssumpDef's.
 fn get_definition_params(graph: &Graph, definition: NodeId) -> Vec<NodeId> {
     match graph.kind(definition) {
         NodeKind::OpDef(node) => node.params.clone().unwrap_or_default(),
@@ -571,8 +554,6 @@ pub fn selector_to_node<G: SelectorGenerator>(
                         ));
                     }
                 } else {
-                    // An absent node is the null SANY's generator returns for an expression it
-                    // reported an error in.
                     let Some(node) = walk
                         .node
                         .filter(|&node| !generator.graph().node(node).is_absent())
@@ -1116,8 +1097,6 @@ mod tests {
     use crate::TlcVersion;
     use crate::parser::parse_sany_module;
 
-    /// The selector items of `body`, the body of a definition in a module that defines `Op` with
-    /// a label and an instance `I`.
     fn get_items(body: &str) -> Vec<SelectorItem> {
         let source = format!(
             "---- MODULE M ----\nOp(a) == lab(b) :: a + b\nI(x) == INSTANCE Naturals\nA == {body}\n===="

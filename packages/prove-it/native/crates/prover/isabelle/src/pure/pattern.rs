@@ -1,10 +1,5 @@
 //! Ported from Isabelle2025's Pure/pattern.ML and Pure/more_pattern.ML. Copyright (c) 1986-2025
 //! University of Cambridge, Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! Unification and matching of higher-order patterns (`pure/pattern.ts`). Isabelle signals
-//! failure with the exceptions Unif, Pattern and MATCH; here they are `Error::Unif`,
-//! `Error::NotPattern` and `Error::Match`, which stay inside this module: the public functions
-//! return `None` or a `PatternUnify` instead.
 
 use std::cmp::Ordering;
 
@@ -172,7 +167,6 @@ fn mk_new_hnf(
     update(variable, mk_hnf(binders, indexes, fresh, args), &updated)
 }
 
-/// downto0 (is, n): whether is is [n, n - 1, ..., 0].
 fn is_downto0(indexes: &[i32], count: i32) -> bool {
     indexes.len() as i32 == count + 1
         && indexes
@@ -559,13 +553,10 @@ fn flex_rigid(
     update(variable, mk_abs_over(binders, indexes, projected), &updated)
 }
 
-/// The outcome of Pattern.unify.
 #[derive(Clone)]
 pub enum PatternUnify {
     Unified(Envir),
-    /// Isabelle's Unif.
     Clash,
-    /// Isabelle's Pattern: the terms are outside the pattern fragment.
     NotAPattern,
 }
 
@@ -866,7 +857,6 @@ pub fn match_pattern(pattern: &Term, object: &Term, env: &MatchEnv) -> Res<Optio
     catch_match(higher_order_match(pattern, object, env))
 }
 
-/// Pattern.first_order_match
 pub fn first_order_match_pattern(
     pattern: &Term,
     object: &Term,
@@ -875,7 +865,6 @@ pub fn first_order_match_pattern(
     catch_match(first_order_match(pattern, object, env))
 }
 
-/// Pattern.matches
 pub fn matches(pattern: &Term, object: &Term, tyenv: &TyEnv, tenv: &TEnv) -> Res<bool> {
     Ok(match_pattern(
         pattern,
@@ -888,7 +877,6 @@ pub fn matches(pattern: &Term, object: &Term, tyenv: &TyEnv, tenv: &TEnv) -> Res
     .is_some())
 }
 
-/// Pattern.pattern
 pub fn is_pattern(term: &Term) -> bool {
     if let TermNode::Abs { body, .. } = &**term {
         return is_pattern(body);
@@ -903,7 +891,6 @@ pub fn is_pattern(term: &Term) -> bool {
     args.iter().all(is_pattern)
 }
 
-/// Pattern.first_order
 pub fn is_first_order(term: &Term) -> bool {
     match &**term {
         TermNode::Abs { body, .. } => is_first_order(body),
@@ -922,7 +909,6 @@ mod tests {
         attempt, check_problems, parse_term, show, show_envir, show_tables,
     };
 
-    // The expectations are recorded from pattern.ts (see pure/testing.rs).
     #[test]
     fn matches_the_typescript() {
         check_problems(

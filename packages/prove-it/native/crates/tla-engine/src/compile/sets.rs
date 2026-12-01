@@ -1,6 +1,3 @@
-//! Sets the engine tests for membership without building them, and the sets of functions, records
-//! and tuples, which it builds only when it must, as `compileLazySet` and `memberTest` do.
-
 use std::sync::atomic::Ordering;
 
 use tla_ir::{NodeId, NodeKind};
@@ -19,7 +16,6 @@ use super::{
 use crate::footprint::Footprint;
 use crate::machine::{Eval, Machine, Member, Parts};
 
-// Past this many functions the interpreter builds the set instead, before memory runs short.
 const MAXIMUM_FUNCTIONS: f64 = (1u64 << 24) as f64;
 
 /// TLC fails to test a value other than a model value for membership in a set of another kind:
@@ -81,7 +77,6 @@ fn enumerate_function_set(machine: &mut Machine<'_>, domain: Id, range: Id) -> O
     let mut functions = Vec::new();
     let mut values = vec![0; keys.len()];
     let mut positions = vec![0usize; keys.len()];
-    // An odometer whose last key turns fastest, as the recursion over the keys in compile.ts.
     if keys.is_empty() || !choices.is_empty() {
         loop {
             for (index, &position) in positions.iter().enumerate() {
@@ -104,9 +99,7 @@ fn enumerate_function_set(machine: &mut Machine<'_>, domain: Id, range: Id) -> O
     machine.store.set_of(&functions)
 }
 
-// Every combination of one element from each set, the first set's turning slowest.
 fn combinations(machine: &Machine<'_>, sets: &[Id]) -> Outcome<Vec<Vec<Id>>> {
-    // An empty set empties the whole, however large the others are.
     if sets.iter().any(|&set| machine.store.size_of(set) == 0) {
         return Ok(Vec::new());
     }
@@ -135,12 +128,10 @@ fn combinations(machine: &Machine<'_>, sets: &[Id]) -> Outcome<Vec<Vec<Id>>> {
 const NO_PARTS: fn(&mut Machine<'_>) -> Outcome<()> = |_| Ok(());
 
 impl Compiler<'_> {
-    /// A membership test for a compiled set, which builds the set only when it must.
     pub(crate) fn member_test(&self, set: &Compiled) -> Member {
         if let Some(test) = &set.member {
             return test.clone();
         }
-        // IntervalValue.member compares an integer with the bounds, building nothing.
         if let Some(interval) = set.interval.clone() {
             return member(move |machine, element| {
                 let (low, high) = match interval.known {
@@ -184,8 +175,6 @@ impl Compiler<'_> {
         }
     }
 
-    // The parts of a set TLC evaluates to make its value: a lazy set's own, none for a set such
-    // as Nat, and otherwise the set itself.
     pub(crate) fn parts_of(set: &Compiled) -> Parts {
         if let Some(own) = &set.parts {
             return own.clone();
@@ -197,12 +186,6 @@ impl Compiler<'_> {
         parts(move |machine| evaluate(machine).map(|_| ()))
     }
 
-    // A membership test evaluates its set's parts in a round of its own, in which each lazy set's
-    // parts run once: definitions can share a set, as Sn == [a : Sm, b : Sm] does, and bindings
-    // don't change within a round. Parts of sets that read nothing, neither the state nor a bound
-    // name nor TLC's registers, and print, draw or warn nothing (`components`), do the same each
-    // time they run, so once a run of them has made no recursive call on a machine
-    // (`Machine::run_settled`), they run no more there.
     pub(crate) fn once_a_round(&mut self, inner: Vec<Parts>, components: &[&Compiled]) -> Parts {
         let round = self.allocate_round();
         let is_settled = components
@@ -265,8 +248,6 @@ impl Compiler<'_> {
         Ok(Self::enumerated_lazily(set, is_lazy))
     }
 
-    // A set of functions, records or tuples whose value is TLC's enumeration of it where
-    // `is_lazy`, which asks nothing of a part it doesn't need.
     fn enumerated_lazily(set: Compiled, is_lazy: bool) -> Compiled {
         let Some(reference) = set.reference.clone().filter(|_| is_lazy) else {
             return set;
@@ -307,9 +288,6 @@ impl Compiler<'_> {
         value.with_eval(eval(move |machine| reference(machine)?.value(machine)))
     }
 
-    /// The set as an operation that only enumerates it takes it, such as a quantifier over it:
-    /// TLC's enumeration of a set it keeps lazy, which may be empty where the set's own value is
-    /// one the engine doesn't hold.
     pub(crate) fn listed(set: &Compiled) -> Compiled {
         let Some(reference) = set
             .reference
@@ -355,7 +333,6 @@ impl Compiler<'_> {
         let is_part_lazy = !domain.is_normalized || !range.is_normalized;
         let set = Compiled {
             is_costly: true,
-            // TLC enumerates [S -> T] in its own order, which the reference gives.
             is_normalized: false,
             is_in_order: range.is_in_order,
             has_infinite_part: domain.may_be_infinite() || range.may_be_infinite(),
@@ -441,8 +418,6 @@ impl Compiler<'_> {
             .collect();
         let sets: Vec<Eval> = sorted.iter().map(|field| field.1.eval.clone()).collect();
         let footprint = Footprint::merge_all(sorted.iter().map(|field| &field.1.footprint));
-        // Where a field prints, the fields' places in TLC's order, in the order written, which
-        // TLC evaluates them in.
         let written_places: Option<Vec<usize>> =
             footprint.slots.contains(&super::PRINT_SLOT).then(|| {
                 (0..sorted.len())
@@ -534,7 +509,6 @@ impl Compiler<'_> {
         Ok(self.product_of(&factors))
     }
 
-    // The product of compiled sets, `\X`'s value and a function's domain of several bounds.
     pub(crate) fn product_of(&mut self, factors: &[Compiled]) -> Compiled {
         let members: Vec<Member> = factors
             .iter()
@@ -584,8 +558,6 @@ impl Compiler<'_> {
             })),
             ..leaf(
                 eval(move |machine| {
-                    // Each factor is evaluated and checked before the next, as the loop over
-                    // them in compile.ts does.
                     let mut values = Vec::with_capacity(sets.len());
                     for set in &sets {
                         let set = set(machine)?;

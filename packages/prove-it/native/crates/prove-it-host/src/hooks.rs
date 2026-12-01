@@ -38,8 +38,6 @@ mod owner {
 
     type Job = Box<dyn FnOnce(&mut Store, &mut Fingerprints) + Send>;
 
-    // The thread that owns the store and runs every call's work on it, with a stack for deeply
-    // nested values. A thread spawned per call would map that stack each time.
     static STORE_THREAD: Mutex<Option<Sender<Job>>> = Mutex::new(None);
 
     fn start_store_thread() -> Sender<Job> {
@@ -135,7 +133,6 @@ pub fn get_argument(value: &HostValue) -> Result<Argument, String> {
     }
 }
 
-/// `storePerform(name, args)`.
 pub fn store_perform(name: String, arguments: Vec<Argument>) -> HookResult {
     match with_store(move |store, _| perform(store, &name, &arguments)) {
         Ok(Answer::Null) => Ok(HostValue::Null),
@@ -161,7 +158,6 @@ pub fn store_decode(encoded: EncodedStates, width: usize, ids_length: usize) -> 
     }
 }
 
-/// The states of a call, checked to be ids of the store's values.
 fn get_states(store: &Store, words: &[i32], width: usize) -> Result<Vec<Id>, String> {
     if width == 0 || !words.len().is_multiple_of(width) {
         return Err("states must be whole states of a width above 0".into());
@@ -175,7 +171,6 @@ fn get_states(store: &Store, words: &[i32], width: usize) -> Result<Vec<Id>, Str
         .collect()
 }
 
-/// `storeEncode(states, width)`.
 pub fn store_encode(words: Vec<i32>, width: usize) -> HookResult {
     let encoded = with_store(move |store, _| {
         let states = get_states(store, &words, width)?;
@@ -236,7 +231,6 @@ pub fn store_fingerprints(
     ))
 }
 
-/// `storeResetFingerprints()`.
 pub fn store_reset_fingerprints() {
     with_store(|_, fingerprints| fingerprints.reset());
 }

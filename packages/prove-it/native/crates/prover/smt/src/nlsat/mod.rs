@@ -1,8 +1,3 @@
-//! nlsat, Z3's solver for nonlinear real arithmetic, ported from `src/prover/smt/solver/nlsat`
-//! (design/prover.md, track P3b-nlsat): binary rationals, univariate and multivariate integer
-//! polynomials with their factorization, real algebraic numbers, and the solver with its levelwise
-//! projection and explanations.
-
 pub mod algebraic;
 pub mod atoms;
 #[cfg(test)]
@@ -28,7 +23,6 @@ pub use crate::util::random_gen::RandomGen;
 pub use crate::util::rlimit::ResourceLimit;
 pub use prove_num::{Int, Rational, get_gcd, get_lcm};
 
-/// `lbool.ts`'s names for the three truth values.
 pub const L_TRUE: LBool = LBool::True;
 pub const L_FALSE: LBool = LBool::False;
 pub const L_UNDEF: LBool = LBool::Undef;

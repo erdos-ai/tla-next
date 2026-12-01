@@ -12,7 +12,6 @@ type TokenKind =
   | "ModuleEnd"
   | "End";
 
-// spelling holds the text of an operator written as a synonym, such as (+) for \oplus.
 export interface Token {
   kind: TokenKind;
   text: string;
@@ -352,7 +351,6 @@ const IDENTIFIER = DIGIT | LETTER | UNDERSCORE;
 
 const LOWERCASE = "abcdefghijklmnopqrstuvwxyz";
 
-// The classes each ASCII character belongs to, as a bit each.
 const CHARACTER_CLASSES = new Uint8Array(128);
 new Map([
   ["0123456789", DIGIT | HEX_DIGIT],
@@ -382,8 +380,6 @@ interface OperatorMatch {
   length: number;
 }
 
-// The symbol operators that start with each character, in the order of SYMBOL_OPERATORS, which
-// lists a longer operator before the operators it starts with.
 const SYMBOL_OPERATORS_BY_START = new Map<number, string[]>();
 SYMBOL_OPERATORS.forEach((symbol) => {
   const start = symbol.charCodeAt(0);
@@ -480,7 +476,6 @@ const BASED_NUMBER_DIGITS = new Map([
   ["h", HEX_DIGIT],
 ]);
 
-// The length of a based numeral such as \b01 or \hFF at index, or 0.
 const matchBasedNumber = (source: string, index: number) => {
   if (source.charCodeAt(index) !== CODE_BACKSLASH) return 0;
   const digits = BASED_NUMBER_DIGITS.get(source.charAt(index + 1).toLowerCase());
@@ -494,7 +489,6 @@ export const tokenize = (source: string): Token[] => {
   if (!headerMatch)
     throw new TlaSyntaxError("Expected a module header such as ---- MODULE Name ----");
   const tokens: Token[] = [];
-  // Each name is one string object, so looking a name up in a scope compares pointers.
   const names = new Map<string, string>();
   const prefixLines = source.slice(0, headerMatch.index).split("\n");
   const cursor = {

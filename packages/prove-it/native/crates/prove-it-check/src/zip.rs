@@ -1,7 +1,3 @@
-//! One entry of a zip archive, such as the manifest of a jar, read from its central directory as
-//! `readZipEntry` in `src/tlc/zip.ts` reads it. What it can't read with certainty, it declines:
-//! zip64, encryption, methods other than stored and deflated, and data whose CRC-32 doesn't match.
-
 use crate::inflate::inflate;
 
 const END_SIGNATURE: u32 = 0x0605_4b50;
@@ -18,7 +14,6 @@ const ENCRYPTED_FLAGS: u16 = 1 | 1 << 6;
 const STORED: u16 = 0;
 const DEFLATED: u16 = 8;
 
-/// The archive's bytes, read little-endian at an offset, where a read past the end is an error.
 struct Archive<'a>(&'a [u8]);
 
 impl Archive<'_> {
@@ -39,7 +34,6 @@ impl Archive<'_> {
     }
 }
 
-/// The entry named `name` of the archive, None where it has none, or why it can't be read.
 pub fn read_entry(archive: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
     let archive = Archive(archive);
     // The end of central directory record sits last, before a comment of up to 64 KiB.
@@ -78,7 +72,6 @@ pub fn read_entry(archive: &[u8], name: &str) -> Result<Option<Vec<u8>>, String>
     Ok(None)
 }
 
-/// The data of the entry whose central directory header is at `header`.
 fn read_data(archive: &Archive, header: usize, name: &str) -> Result<Vec<u8>, String> {
     let flags = archive.u16(header + 8)?;
     let method = archive.u16(header + 10)?;
@@ -117,7 +110,6 @@ fn read_data(archive: &Archive, header: usize, name: &str) -> Result<Vec<u8>, St
     Ok(data)
 }
 
-/// The CRC-32 a zip archive checks its entries' data with.
 fn get_crc(data: &[u8]) -> u32 {
     !data.iter().fold(!0u32, |crc, &byte| {
         (0..8).fold(crc ^ u32::from(byte), |crc, _| {
@@ -143,7 +135,6 @@ mod tests {
         .into_bytes()
     }
 
-    // Where the central directory header of the manifest starts: its name is the last in the jar.
     fn find_manifest_header(archive: &[u8]) -> usize {
         archive
             .windows(MANIFEST.len())

@@ -1,10 +1,4 @@
-//! Ported from Z3 (src/smt/theory_lra.cpp), MIT license, see z3-license.txt, through
-//! `theory-lra-final-check.ts`. The final check of theory_lra: the integer solver and its branches
-//! and cuts, then nla on nonlinear terms, whose lemmas become clauses.
-//!
-//! nla's lemmas, literals and equalities are read one at a time by index, as making their literals
-//! internalizes atoms, which reaches the theory (and nla) again; nothing that runs then replaces
-//! them, as only nla's own entry points do.
+//! Ported from Z3 (src/smt/theory_lra.cpp), MIT license, see z3-license.txt.
 
 use prove_num::{Int, Rational, get_gcd, get_lcm};
 
@@ -62,7 +56,6 @@ impl Context {
         if nla_status == FC_CONTINUE {
             return Ok(FC_CONTINUE);
         }
-        // Nonlinear bound optimization may invalidate integer feasibility.
         let is_using_nra_model = self
             .lra()
             .nla
@@ -80,7 +73,6 @@ impl Context {
         if !self.lra().unsupported_terms.is_empty() {
             self.lra_init_variable_values();
         }
-        // eval_unsupported gives up on every term but powers, which are not supported here.
         let is_unsupported = self
             .lra()
             .unsupported_terms
@@ -89,8 +81,6 @@ impl Context {
         Ok(if is_unsupported { FC_GIVEUP } else { result })
     }
 
-    /// check_nla: whether the values of the monomials agree with their factors', or the lemmas
-    /// that refine them.
     fn lra_check_nla(&mut self, level: u32) -> Result<u8, SmtError> {
         if self.check_canceled() {
             return Ok(FC_GIVEUP);
@@ -115,7 +105,6 @@ impl Context {
         })
     }
 
-    /// check_idiv_bounds: the lemmas of the bounded divisions.
     fn lra_check_idiv_bounds(&mut self) -> Result<bool, SmtError> {
         if self
             .lra_with_nla(|nla| nla.check_bounded_divisions())
@@ -131,7 +120,6 @@ impl Context {
             .is_none_or(|nla| nla.lemmas.is_empty()))
     }
 
-    /// propagate_nla and incremental_propagate_nla: the bounds nla derives for monomials.
     pub(crate) fn lra_propagate_nla(&mut self, is_incremental: bool) -> Result<(), SmtError> {
         if self.lra().nla.is_none() {
             return Ok(());
@@ -200,15 +188,12 @@ impl Context {
         Ok(())
     }
 
-    /// An item of nla's lists, which the theory made.
     fn lra_nla_item<T>(&self, get: impl FnOnce(&NlaCore) -> Option<T>) -> Option<T> {
         self.lra().nla.as_ref().and_then(get)
     }
 
-    /// add_equality: a column fixed to a value, equal to the variable of the value's numeral.
     fn lra_add_equality(&mut self, column: usize, value: &Rational, explanation: &Explanation) {
         let theory = self.lra();
-        // The TypeScript reads the columns of the constants 1 and 0 as theory variables.
         let th_var = if *value == Rational::one() {
             Some(theory.one_var as i32)
         } else if value.is_zero() {
@@ -231,9 +216,7 @@ impl Context {
         view.add_eq(solver, other, column, explanation, true);
     }
 
-    /// mk_literal: the literal of an inequality of nla, over a bound or equality atom.
     fn lra_mk_nla_literal(&mut self, ineq: &Ineq) -> Result<Literal, SmtError> {
-        // scoped_auxiliary: the bounds of the atom are auxiliary constraints.
         self.lra_mut().solver.constraints.is_auxiliary_mode = true;
         let literal = self.lra_mk_nla_literal_core(ineq)?;
         self.lra_mut().solver.constraints.is_auxiliary_mode = false;
@@ -261,7 +244,6 @@ impl Context {
         })
     }
 
-    /// mk_eq: the atom term = offset.
     fn lra_mk_term_eq(&mut self, term: &LarTerm, offset: &Rational) -> Result<Expr, SmtError> {
         let coeffs = get_term_coeffs(&self.lra().solver, term)?;
         let is_int = offset.is_int()
@@ -281,8 +263,6 @@ impl Context {
         Ok(atom)
     }
 
-    /// false_case_of_check_nla and set_conflict_or_lemma: the lemma as a theory axiom, unless one
-    /// of its literals is already true.
     fn lra_false_case_of_check_nla(&mut self, lemma: &Lemma) -> Result<(), SmtError> {
         let mut literals = Vec::new();
         for ineq in &lemma.ineqs {
@@ -296,8 +276,6 @@ impl Context {
             self.lra_set_evidence(constraint);
         }
         let mut clause: Vec<Literal> = Vec::new();
-        // The literals as they are now: marking one relevant may make the theory reset its
-        // evidence.
         let core_literals = self.lra().core_literals.clone();
         for literal in core_literals {
             let negated = negate(literal);
@@ -310,7 +288,6 @@ impl Context {
         self.mk_th_axiom(&mut clause)
     }
 
-    /// check_lia: whether the integer solver found the integer columns integral.
     fn lra_is_lia_sat(&mut self) -> Result<bool, SmtError> {
         if self.check_canceled() {
             return Ok(false);
@@ -352,7 +329,6 @@ impl Context {
         Ok(lia_move == LiaMove::Sat)
     }
 
-    /// mk_bound: the atom of a bound on an lp term, over the theory variables of its columns.
     fn lra_mk_bound(
         &mut self,
         lp_term: &LarTerm,
@@ -414,8 +390,6 @@ impl Context {
         Ok(atom)
     }
 
-    /// coeffs2app: the sum of the expressions of theory variables times coefficients, with Int
-    /// expressions of a Real sum coerced to Real.
     fn lra_coeffs_to_app(
         &mut self,
         coeffs: &[(i32, Rational)],

@@ -1,6 +1,3 @@
-//! ctx.ml and backend/smtlib.ml's naming: each name is salted past the names in scope. A port of
-//! `src/prover/smt/context.ts`.
-
 use std::collections::{HashMap, HashSet};
 
 use crate::errors::{ObligationError, Result};
@@ -22,7 +19,6 @@ fn get_salted_name(base: &str, salt: usize) -> String {
     }
 }
 
-/// How to take an identifier out of scope again: the closure `enter` returns in the TypeScript.
 #[derive(Clone, Debug)]
 pub struct ContextExit {
     name: String,
@@ -30,7 +26,6 @@ pub struct ContextExit {
     previous: Option<usize>,
 }
 
-/// The context `createContext` returns. `names` is looked up only, never iterated.
 #[derive(Debug, Default)]
 pub struct Context {
     salts: HashMap<String, usize>,
@@ -54,7 +49,6 @@ impl Context {
         Identifier { base, salt, name }
     }
 
-    // Brings an identifier into scope and returns how to take it out again.
     pub fn enter(&mut self, identifier: &Identifier) -> ContextExit {
         let previous = self.salts.insert(identifier.base.clone(), identifier.salt);
         self.names.insert(identifier.name.clone());
@@ -74,19 +68,16 @@ impl Context {
     }
 }
 
-/// One of a quantifier scope's exits: an identifier's, or restoring a raw name's renames.
 enum Exit {
     Context(ContextExit),
     Renames { raw: String, stack: Vec<String> },
 }
 
-// A quantifier's variables, in scope until the quantifier's closing parenthesis.
 struct QuantifierScope {
     depth: i64,
     exits: Vec<Exit>,
 }
 
-/// The printer `createPrinter` returns.
 pub struct Printer<'declared> {
     declared: &'declared HashMap<String, Identifier>,
     context: Context,
@@ -101,7 +92,6 @@ pub fn create_printer(declared: &HashMap<String, Identifier>) -> Printer<'_> {
     }
 }
 
-/// `/\|[^|]*\||[()]|[^\s()|]+/g`: each token's offset and text.
 fn get_tokens(line: &str) -> Vec<(usize, &str)> {
     let mut tokens = Vec::new();
     let mut index = 0;
@@ -130,7 +120,6 @@ fn get_tokens(line: &str) -> Vec<(usize, &str)> {
     tokens
 }
 
-/// `raw.replace(/#\d+$/, "")`.
 fn remove_depth(raw: &str) -> &str {
     let digits = raw.len()
         - raw
@@ -179,7 +168,6 @@ impl Printer<'_> {
                 };
                 index += 3;
                 while token_at(index) == Some("(") {
-                    // The TypeScript reads a binder's name past the end of the line as a TypeError.
                     let raw = token_at(index + 1).ok_or_else(ObligationError::assert_failure)?;
                     let identifier = self.context.adjoin(remove_depth(raw));
                     let stack = renames.get(raw).cloned().unwrap_or_default();
@@ -233,7 +221,6 @@ impl Printer<'_> {
     }
 }
 
-// Expected values from running the TypeScript.
 #[cfg(test)]
 mod tests {
     use super::*;

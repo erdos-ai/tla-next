@@ -1,10 +1,5 @@
 //! A port of `src/sany/generator.ts`: the semantic graph SANY builds for a specification and its
 //! modules, in the order SANY analyzes them, with SANY's UIDs.
-//!
-//! `generateSanySpecification`'s loader is `Loader`, its state across modules `SpecGenerator`, and
-//! the closures of `generateModule` are the methods of `ModuleGenerator`: those of the first part
-//! of `generateModule` here, its expressions in `expressions.rs`, its definitions, instances and
-//! units in `definitions.rs`, and its proofs in `proofs.rs`.
 
 mod definitions;
 mod expressions;
@@ -81,13 +76,9 @@ struct AssumeProveScope {
     is_in_proof: bool,
 }
 
-/// An `AssumeProveScope` in `ModuleGenerator::scopes`, which the TypeScript shares by reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScopeId(usize);
 
-/// `AssumeProveState`: Generator.assumeProveDepth, inScopeOfAPDecl, currentGoal and
-/// currentGoalClause, where the generator is among nested ASSUME/PROVEs: the depth, whether each
-/// level declares a symbol, and the goal and clause a label lies in.
 #[derive(Clone, Debug, Default)]
 struct AssumeProveState {
     depth: usize,
@@ -96,14 +87,12 @@ struct AssumeProveState {
     goal_clause: usize,
 }
 
-/// `LabelGoal`.
 #[derive(Clone, Copy, Debug)]
 struct LabelGoal {
     scope: ScopeId,
     clause: usize,
 }
 
-/// `NEW_SYMBOL_KINDS`: the declaration kind and level of a NEW symbol of each level.
 fn get_new_symbol_kind(level: SymbolLevel) -> (u32, u8) {
     match level {
         SymbolLevel::Constant => (NEW_CONSTANT_KIND, 0),
@@ -146,19 +135,14 @@ pub struct GenerationOptions<'a> {
 /// messages so far.
 pub type ModuleHook<'a> = dyn Fn(&mut Graph, NodeId, &mut Vec<SanyMessage>) + 'a;
 
-/// `ModuleDependencies`: the modules a file extends and instantiates, as SANY's ParseUnit collects
-/// them, and the module of that file which first names each.
 #[derive(Default)]
 pub(crate) struct ModuleDependencies {
     pub(crate) extendees: Vec<Name>,
     pub(crate) instancees: Vec<Name>,
     pub(crate) importers: FastMap<Name, Name>,
-    /// The module's own EXTENDS and INSTANCEs and its inner modules', module by module.
     pub(crate) scope: DependencyScope,
 }
 
-/// The modules a module or one of its inner modules names outside the file, and its inner
-/// modules' in order (`ModulePointer.getDirectInnerModules`).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DependencyScope {
     pub(crate) name: Name,
@@ -167,9 +151,6 @@ pub(crate) struct DependencyScope {
     pub(crate) inners: Vec<DependencyScope>,
 }
 
-/// A context of the symbol table: a module's, which the module's node holds, or one of the
-/// generator's own. `is_assume` marks the contexts in which SANY's $$InAssume marks the scope of
-/// an ordinary ASSUME's assumptions (`assumeContexts`), and travels with the context.
 #[derive(Clone, Debug)]
 enum ContextSlot {
     Module(NodeId),
@@ -182,13 +163,11 @@ struct LocalContext {
     is_assume: bool,
 }
 
-/// `SymbolTable`.
 #[derive(Clone, Debug, Default)]
 struct SymbolTable {
     contexts: Vec<ContextSlot>,
 }
 
-/// `BoundSymbols`.
 #[derive(Clone, Debug, Default)]
 struct BoundSymbols {
     bounded: Vec<Vec<NodeId>>,
@@ -196,7 +175,6 @@ struct BoundSymbols {
     ranges: Vec<NodeId>,
 }
 
-/// `OpApplBinding`.
 #[derive(Clone, Debug, Default)]
 struct OpApplBinding {
     unbounded: Option<Vec<NodeId>>,
@@ -216,15 +194,12 @@ impl From<BoundSymbols> for OpApplBinding {
     }
 }
 
-/// `UnresolvedName`: a module name that SpecObj.loadSpec has yet to resolve, with the module that
-/// imports it and the module of that file whose EXTENDS or INSTANCE names it.
 struct UnresolvedName {
     name: Name,
     importer: Name,
     naming_module: Name,
 }
 
-/// `resolveSymbol` over a context of the symbol table.
 fn get_slot_context<'g>(graph: &'g Graph, slot: &'g ContextSlot) -> &'g Context {
     match slot {
         ContextSlot::Module(module) => &graph.module(*module).expect("a module").context,
@@ -232,7 +207,6 @@ fn get_slot_context<'g>(graph: &'g Graph, slot: &'g ContextSlot) -> &'g Context 
     }
 }
 
-/// `addToContext`.
 fn add_to_context(graph: &Graph, context: &mut Context, symbol: NodeId) {
     let (key, hash_key) = get_symbol_key(graph.node(symbol));
     context.add(key, &hash_key, symbol);
@@ -251,7 +225,6 @@ fn get_symbol_arity(graph: &Graph, symbol: NodeId) -> i32 {
     }
 }
 
-/// `getSymbolKind`: SANY's kind of a symbol, which a symbol that takes another's name must share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SymbolKind {
     FormalParam,
@@ -273,7 +246,6 @@ fn get_symbol_kind(symbol: &Node) -> SymbolKind {
     }
 }
 
-/// `getKindName`: Context.kindOfNode.
 fn get_kind_name(symbol: &Node) -> &'static str {
     match &symbol.kind {
         NodeKind::OpDef(_) | NodeKind::FormalParam(_) => "definition",
@@ -307,7 +279,6 @@ fn is_same_origin(graph: &Graph, symbol: NodeId, other: NodeId) -> bool {
     }
 }
 
-/// `isParameterFree`.
 fn is_parameter_free(graph: &Graph, module: NodeId) -> bool {
     let context = &graph.module(module).expect("a module").context;
     !context.get_hashtable_values().into_iter().any(|symbol| {
@@ -361,7 +332,6 @@ fn get_let_instances(expression: &Expr, found: &mut Vec<Name>) {
         .for_each(|child| get_let_instances(child, found));
 }
 
-/// Those of an INSTANCE: its module, then the expressions it substitutes.
 fn get_instance_instances(instance: &crate::ast::Instance, found: &mut Vec<Name>) {
     found.push(instance.module.clone());
     for substitution in &instance.substitutions {
@@ -369,7 +339,6 @@ fn get_instance_instances(instance: &crate::ast::Instance, found: &mut Vec<Name>
     }
 }
 
-/// Those of a definition: a function's bounds, then its body.
 fn get_definition_instances(definition: &Definition, found: &mut Vec<Name>) {
     if let DefinitionKind::Function { bounds } = &definition.kind {
         bounds
@@ -386,8 +355,6 @@ fn get_definition_unit_instances(unit: &DefinitionUnit, found: &mut Vec<Name>) {
     }
 }
 
-/// `getStatementInstances`: those of a theorem or assumption's statement, the set of a NEW
-/// symbol's bound among them.
 fn get_assumed_instances(assumed: &Assumed, found: &mut Vec<Name>) {
     match assumed {
         Assumed::Expression(expression) => get_let_instances(expression, found),
@@ -418,7 +385,6 @@ fn get_statement_instances(statement: &Statement, found: &mut Vec<Name>) {
     }
 }
 
-/// The modules the expressions of facts instantiate in LETs.
 fn get_fact_instances(facts: &[Fact], found: &mut Vec<Name>) {
     for fact in facts {
         if let Fact::Expression(expression) = fact {
@@ -427,7 +393,6 @@ fn get_fact_instances(facts: &[Fact], found: &mut Vec<Name>) {
     }
 }
 
-/// The modules a proof instantiates, in the order ParseUnit.getInstances walks its tree.
 fn get_instances(proof: &Proof, found: &mut Vec<Name>) {
     match &proof.kind {
         ProofKind::Obvious { .. } | ProofKind::Omitted { .. } => {}
@@ -472,8 +437,6 @@ fn get_instances(proof: &Proof, found: &mut Vec<Name>) {
     }
 }
 
-/// The modules the proofs of the theorems of the module and of the modules within it instantiate:
-/// ParseUnit.getInstances finds them, which SANY loads and analyzes, as `getDependencies` does.
 pub(crate) fn get_proof_instances(module: &Module) -> Vec<Name> {
     let mut found = Vec::new();
     for unit in &module.units {
@@ -640,7 +603,6 @@ fn get_numeral_digits(text: &str) -> String {
         }
         None => (10, text),
     };
-    // Little-endian limbs of nine decimal digits.
     let mut limbs: Vec<u64> = vec![0];
     for digit in digits.chars() {
         let mut carry = u64::from(digit.to_digit(radix).unwrap_or(0));
@@ -660,8 +622,6 @@ fn get_numeral_digits(text: &str) -> String {
     decimal
 }
 
-/// `LabelScope`: an entry of SANY's LS stack, the labels of a definition, theorem or label and the
-/// parameters bound within it around the expression being generated.
 #[derive(Clone, Debug, Default)]
 struct LabelScope {
     labels: OrderedMap<Name, NodeId>,
@@ -721,7 +681,6 @@ pub(crate) fn get_dependencies(module: &Rc<Module>) -> ModuleDependencies {
                 }
                 ModuleUnit::Theorem(theorem) => {
                     get_statement_instances(&theorem.statement, &mut instances);
-                    // ParseUnit.getInstances walks the theorem's proof after its statement.
                     if let Some(proof) = &theorem.proof {
                         get_instances(proof, &mut instances);
                     }
@@ -746,7 +705,6 @@ pub(crate) fn get_dependencies(module: &Rc<Module>) -> ModuleDependencies {
         let mut peers = context.clone();
         for inner in &current.modules {
             let mut inner_context = peers.clone();
-            // ParseUnit.handleExtensions.
             let mut extenders: Vec<*const Module> = Vec::new();
             fn add_extended_inner_modules(
                 extender: &Rc<Module>,
@@ -807,7 +765,6 @@ struct DefEntryParts {
     last_kind: Option<String>,
 }
 
-/// `SYNTAX_KINDS`: the kind of the syntax node SANY's parser builds for an expression of each kind.
 fn get_syntax_kind_of(expression: &Expression) -> Option<&'static str> {
     Some(match &expression.kind {
         ExpressionKind::Identifier { .. } | ExpressionKind::Subexpression { .. } => "N_GeneralId",
@@ -869,8 +826,6 @@ fn get_operator_node_kind(expression: &Expression, text: &str) -> &'static str {
     }
 }
 
-/// `getBoundGroups`: the bound groups of a quantifier, set filter, set map or function. The parser
-/// expands \A x, y \in S into a bound per name that shares the set, and SANY keeps one group.
 fn get_bound_groups(bounds: &[Bound]) -> Vec<Vec<&Bound>> {
     let mut groups: Vec<Vec<&Bound>> = Vec::new();
     for bound in bounds {
@@ -887,14 +842,11 @@ fn get_bound_groups(bounds: &[Bound]) -> Vec<Vec<&Bound>> {
     groups
 }
 
-/// A module's file and its syntax tree.
 struct LoadedSource {
     file: Rc<SourceFile>,
     module: Rc<Module>,
 }
 
-/// The loader of `generateSanySpecification`: `parseSource`, `loadSource`,
-/// `calculateDependencies`, SpecObj.loadSpec and `getModuleDependencies`.
 struct Loader<'a> {
     options: &'a GenerationOptions<'a>,
     load_module: &'a dyn Fn(&str) -> Option<String>,
@@ -909,8 +861,6 @@ struct Loader<'a> {
 }
 
 impl Loader<'_> {
-    /// `parseSource`: the parser's errors are not SANY's, so a module that fails to parse gets the
-    /// report of SANY's parser, and the parser's own report where SANY's parser would accept it.
     fn parse_source(&mut self, name: &str, text: &str) -> Result<(Rc<SanyReading>, Rc<Module>)> {
         let file = match (&self.options.root_file_name, &self.options.root_file_path) {
             (Some(root), Some(path)) if &**root == name && !path.is_empty() => path.clone(),
@@ -932,7 +882,6 @@ impl Loader<'_> {
         }
     }
 
-    /// `parseFile`.
     fn parse_file(&mut self, name: &Name, text: &str) -> Result<Rc<LoadedSource>> {
         let (reading, module) = self.parse_source(name, text)?;
         if module.name != *name {
@@ -957,7 +906,6 @@ impl Loader<'_> {
         self.sources.contains_key(name)
     }
 
-    /// `loadSource`.
     fn load_source(
         &mut self,
         name: &Name,
@@ -977,7 +925,6 @@ impl Loader<'_> {
         Ok(())
     }
 
-    /// `getSource`.
     fn get_source(&mut self, name: &Name) -> Result<Rc<LoadedSource>> {
         match self.sources.get(name) {
             Some(entry) => Ok(entry.clone()),
@@ -1018,15 +965,12 @@ impl Loader<'_> {
         Ok(dependencies)
     }
 
-    /// `calculateDependencies`: SANY analyzes a module after the modules it extends and
-    /// instantiates.
     fn calculate_dependencies(
         &mut self,
         name: &Name,
         text: Option<&str>,
         importer: Option<&Name>,
     ) -> Result<()> {
-        // SpecObj.nonCircularityTest.
         if let Some(cycle_start) = self.path.iter().position(|entry| entry == name) {
             let cycle: Vec<String> = self.path[cycle_start..]
                 .iter()
@@ -1115,7 +1059,6 @@ impl Loader<'_> {
         }
     }
 
-    /// `loadSpecification`: SpecObj.loadSpec.
     fn load_specification(&mut self, root_source: &str) -> Result<()> {
         let root = self.root_name.clone();
         self.load_source(&root, Some(root_source), None)?;
@@ -1130,9 +1073,6 @@ impl Loader<'_> {
     }
 }
 
-/// The state of `generateSanySpecification` that the generation of every module shares: the
-/// graph, SANY's messages, the counter of SANY's UIDs, the UID of the nullOAN of the Generator of
-/// the module being generated (`nullApplication`), the builtins and the external modules.
 struct SpecGenerator {
     graph: Graph,
     messages: Vec<SanyMessage>,
@@ -1175,13 +1115,11 @@ impl SpecGenerator {
         }
     }
 
-    /// `getId`.
     fn get_uid(&mut self) -> u32 {
         self.uid += 1;
         self.uid
     }
 
-    /// `addError` and `addWarning`.
     fn add_message(&mut self, location: MessageLocation, text: String, is_warning: bool) {
         add_sany_message(
             &mut self.messages,
@@ -1225,7 +1163,6 @@ pub fn generate_sany_specification(
     loader.calculate_dependencies(&root, Some(root_source), None)?;
     let mut modules = Vec::new();
     for name in loader.order.clone() {
-        // Each module's Generator creates its nullODN, nullOAN, nullOpArg and nullLabelNode.
         let null_uids: Vec<u32> = (0..4).map(|_| spec.get_uid()).collect();
         spec.null_application_uid = null_uids[1];
         let entry = loader.get_source(&name)?;
@@ -1259,14 +1196,12 @@ pub fn generate_sany_specification(
     })
 }
 
-/// A function definition being generated, whose application in its body makes it recursive.
 #[derive(Clone, Debug)]
 struct RecursiveFunction {
     name: Name,
     node: NodeId,
 }
 
-/// `state` of `generateModule`: the LET/IN level and the RECURSIVE declarations not yet defined.
 #[derive(Clone, Debug)]
 struct RecursionState {
     cur_level: u32,
@@ -1286,9 +1221,6 @@ impl Default for RecursionState {
     }
 }
 
-/// `generateModule`'s closures and state. `module` is `currentModule`; `scopes` holds the
-/// `AssumeProveScope`s, which `assume_prove_scopes` (keyed by AssumeProve nodes), `label_goals`
-/// (keyed by Label nodes) and `assume_prove_state.goal` share.
 struct ModuleGenerator<'a> {
     spec: &'a mut SpecGenerator,
     ast: Rc<Module>,
@@ -1307,10 +1239,6 @@ struct ModuleGenerator<'a> {
     recursive_declarations: Vec<NodeId>,
 }
 
-/// `generateModule`: the module `ast` of `file`, inner to `parent` if any, whose symbol table is
-/// `outer` and the module's own `context`.
-/// `generateModule` with the recursion state `state` it starts from, which it returns as it
-/// ends.
 fn generate_module(
     spec: &mut SpecGenerator,
     ast: &Rc<Module>,
@@ -1328,7 +1256,6 @@ fn generate_module(
 }
 
 impl<'a> ModuleGenerator<'a> {
-    /// The start of `generateModule`: `currentModule`, which joins its parent's definitions.
     fn new(
         spec: &'a mut SpecGenerator,
         ast: &Rc<Module>,
@@ -1399,13 +1326,11 @@ impl<'a> ModuleGenerator<'a> {
         Ok(module)
     }
 
-    /// `addError` at a location.
     fn add_error(&mut self, location: &SanyLocation, text: impl Into<String>) {
         self.spec
             .add_message(MessageLocation::At(location.clone()), text.into(), false);
     }
 
-    /// `addError` and `addWarning` at the location of a symbol, which may have none.
     fn add_symbol_message(&mut self, symbol: NodeId, text: String, is_warning: bool) {
         let location = self
             .spec
@@ -1417,7 +1342,6 @@ impl<'a> ModuleGenerator<'a> {
         self.spec.add_message(location, text, is_warning);
     }
 
-    /// `formatSanyLocation` of a symbol's location.
     fn format_symbol_location(&self, symbol: NodeId) -> String {
         format_sany_location(
             &self
@@ -1430,12 +1354,10 @@ impl<'a> ModuleGenerator<'a> {
         )
     }
 
-    /// `pushLabelScope`.
     fn push_label_scope(&mut self) {
         self.label_scopes.push(LabelScope::default());
     }
 
-    /// `popLabels`.
     fn pop_labels(&mut self) -> OrderedMap<Name, NodeId> {
         self.label_scopes
             .pop()
@@ -1443,24 +1365,20 @@ impl<'a> ModuleGenerator<'a> {
             .unwrap_or_default()
     }
 
-    /// `endProof`.
     fn end_proof(&mut self, statement: NodeId) {
         if let Some(&scope) = self.assume_prove_scopes.get(&statement) {
             self.scopes[scope.0].is_in_proof = false;
         }
     }
 
-    /// `getLocation`.
     fn get_location(&self, expression: &Expression) -> SanyLocation {
         get_span_location(&self.file, get_expression_span(&self.file, expression))
     }
 
-    /// `getUnitSpan`.
     fn get_unit_span(&self, location: &Location) -> TokenSpan {
         get_unit_span(&self.file, location)
     }
 
-    /// `resolveModule`.
     fn resolve_module(&self, name: &str) -> Option<NodeId> {
         self.symbol_table
             .contexts
@@ -1471,7 +1389,6 @@ impl<'a> ModuleGenerator<'a> {
             .or_else(|| self.spec.external_modules.get(name).copied())
     }
 
-    /// `getModule`.
     fn get_module(&self, name: &str) -> Result<NodeId> {
         match self.resolve_module(name) {
             Some(module) => Ok(module),
@@ -1479,7 +1396,6 @@ impl<'a> ModuleGenerator<'a> {
         }
     }
 
-    /// `withContext`, which gives the context back.
     fn with_context<T>(
         &mut self,
         context: LocalContext,
@@ -1490,7 +1406,6 @@ impl<'a> ModuleGenerator<'a> {
         Ok((result, self.pop_local_context()?))
     }
 
-    /// `symbolTable.contexts.pop()` of a context of the generator's own.
     fn pop_local_context(&mut self) -> Result<LocalContext> {
         match self.symbol_table.contexts.pop() {
             Some(ContextSlot::Local(context)) => Ok(context),
@@ -1498,7 +1413,6 @@ impl<'a> ModuleGenerator<'a> {
         }
     }
 
-    /// `resolveSymbol`.
     fn resolve_symbol(&self, name: &str) -> Option<NodeId> {
         self.symbol_table
             .contexts
@@ -1507,7 +1421,6 @@ impl<'a> ModuleGenerator<'a> {
             .find_map(|slot| get_slot_context(&self.spec.graph, slot).get_symbol(name))
     }
 
-    /// `addToContext(getTopContext(symbolTable), symbol)`.
     fn add_to_top_context(&mut self, symbol: NodeId) {
         match self.symbol_table.contexts.last_mut() {
             Some(ContextSlot::Module(module)) => {
@@ -1562,7 +1475,6 @@ impl<'a> ModuleGenerator<'a> {
         }
     }
 
-    /// `createFormalParam`.
     fn create_formal_param(
         &mut self,
         name: Name,
@@ -1585,8 +1497,6 @@ impl<'a> ModuleGenerator<'a> {
         param
     }
 
-    /// The fields `createOpDef` gives a definition of `name` with `params` at `location`, which a
-    /// caller overrides as `createOpDef`'s `fields` do.
     fn new_op_def(&self, name: Name, params: Vec<NodeId>, location: SanyLocation) -> OpDef {
         let count = params.len();
         OpDef {
@@ -1616,7 +1526,6 @@ impl<'a> ModuleGenerator<'a> {
         }
     }
 
-    /// `createOpDef`, given its fields (`new_op_def` and the caller's).
     fn create_op_def(&mut self, definition: OpDef) -> NodeId {
         let uid = self.spec.get_uid();
         self.spec
@@ -1624,7 +1533,6 @@ impl<'a> ModuleGenerator<'a> {
             .add(uid, NodeKind::OpDef(Box::new(definition)))
     }
 
-    /// `setRecursionFields`.
     fn set_recursion_fields(&mut self, definition: NodeId) {
         let state = &self.state;
         let is_in_section = state.unresolved_sum > 0;
@@ -1650,7 +1558,6 @@ impl<'a> ModuleGenerator<'a> {
         }
     }
 
-    /// `createOpAppl`.
     fn create_op_appl<O: Into<Option<NodeId>>>(
         &mut self,
         operator: NodeId,
@@ -1662,7 +1569,6 @@ impl<'a> ModuleGenerator<'a> {
         self.add_op_appl(uid, operator, operands, location, binding)
     }
 
-    /// `createOpAppl` with the UID `uid`.
     fn add_op_appl<O: Into<Option<NodeId>>>(
         &mut self,
         uid: u32,
@@ -1705,7 +1611,6 @@ impl<'a> ModuleGenerator<'a> {
         node
     }
 
-    /// `getBuiltin`, which the generator calls only with the names of builtins.
     fn get_builtin(&self, name: &str) -> NodeId {
         *self
             .spec
@@ -1714,7 +1619,6 @@ impl<'a> ModuleGenerator<'a> {
             .unwrap_or_else(|| panic!("SANY has no builtin operator {name}"))
     }
 
-    /// `applyBuiltin`.
     fn apply_builtin<O: Into<Option<NodeId>>>(
         &mut self,
         name: &str,
@@ -1726,7 +1630,6 @@ impl<'a> ModuleGenerator<'a> {
         self.create_op_appl(operator, operands, location, binding)
     }
 
-    /// `createString`.
     fn create_string(&mut self, value: &str, location: SanyLocation) -> NodeId {
         let uid = self.spec.get_uid();
         self.spec.graph.add(
@@ -1738,13 +1641,11 @@ impl<'a> ModuleGenerator<'a> {
         )
     }
 
-    /// `createOpArg`.
     fn create_op_arg(&mut self, op: NodeId, location: SanyLocation) -> NodeId {
         let uid = self.spec.get_uid();
         self.spec.graph.add(uid, NodeKind::OpArg { op, location })
     }
 
-    /// `resolveName`.
     fn resolve_name(&self, name: &str, location: &SanyLocation) -> Result<NodeId> {
         match self.resolve_symbol(&resolve_synonym(name)) {
             Some(symbol) if !matches!(self.spec.graph.kind(symbol), NodeKind::Module(_)) => {
@@ -1872,7 +1773,6 @@ impl<'a> ModuleGenerator<'a> {
             .collect()
     }
 
-    /// `generateSelector`.
     fn generate_selector(
         &mut self,
         expression: &Expr,
@@ -1888,7 +1788,6 @@ impl<'a> ModuleGenerator<'a> {
         selector_to_node(self, &items, expected_arity, is_fact, is_def, &location)
     }
 
-    /// `generateSelectorExpression`.
     fn generate_selector_expression(&mut self, expression: &Expr) -> Result<NodeId> {
         let node = self.generate_selector(expression, 0, false, false)?;
         if !matches!(self.spec.graph.kind(node), NodeKind::OpAppl(_)) {
@@ -1897,7 +1796,6 @@ impl<'a> ModuleGenerator<'a> {
         Ok(node)
     }
 
-    /// `checkRecursion`.
     fn check_recursion(&mut self, node: NodeId) {
         let NodeKind::OpAppl(application) = self.spec.graph.kind(node) else {
             return;
@@ -1942,7 +1840,6 @@ impl<'a> ModuleGenerator<'a> {
         Ok(node)
     }
 
-    /// `generateLambda`.
     fn generate_lambda(&mut self, expression: &Expr) -> Result<NodeId> {
         let ExpressionKind::Lambda { params, body, .. } = &expression.kind else {
             return not_yet("Expected a LAMBDA");
@@ -1970,7 +1867,6 @@ impl<'a> ModuleGenerator<'a> {
         Ok(lambda)
     }
 
-    /// The operator a name resolves to, as `resolveName` finds it.
     fn resolve_operator(&self, name: &str) -> Option<NodeId> {
         self.resolve_symbol(&resolve_synonym(name))
             .filter(|&op| !matches!(self.spec.graph.kind(op), NodeKind::Module(_)))
@@ -2018,14 +1914,11 @@ impl<'a> ModuleGenerator<'a> {
         }
     }
 
-    /// `generateOperatorArgument`: Generator.generateOpArg, after an error SANY gives its
-    /// nullOpArg.
     fn generate_operator_argument(&mut self, argument: &Expr, target: NodeId) -> Result<NodeId> {
         let mut location = self.get_location(argument);
         let file = self.file.clone();
         let span = get_expression_span(&file, argument);
         let substituted_span = get_parenthesized_span(&file, span);
-        // A parenthesized expression is no operator.
         let is_parenthesized = substituted_span != span;
         if is_parenthesized {
             location = get_span_location(&file, substituted_span);
@@ -2059,8 +1952,6 @@ impl<'a> ModuleGenerator<'a> {
             return Ok(self.create_null_node());
         }
         if let ExpressionKind::OperatorReference { operator, .. } = &argument.kind {
-            // generateGenID reports an operator it doesn't find, and generateOpArg gives its
-            // nullOpArg.
             let Some(op) = self.resolve_operator(operator) else {
                 return Ok(self.report_unknown_symbol(argument, &location));
             };
@@ -2129,7 +2020,6 @@ impl<'a> ModuleGenerator<'a> {
                 | ExpressionKind::Subexpression { .. }
                 | ExpressionKind::Apply { .. }
         ) {
-            // The selector names the operator, or reports why not and gives SANY's nullOAN.
             let node = self.generate_selector(argument, expected_arity, false, false)?;
             return match self.spec.graph.kind(node) {
                 NodeKind::OpArg { .. } | NodeKind::OpAppl(_) => Ok(node),
@@ -2185,7 +2075,6 @@ impl<'a> ModuleGenerator<'a> {
     }
 }
 
-/// `getUnitSpan`.
 fn get_unit_span(file: &SourceFile, location: &Location) -> TokenSpan {
     match &location.range {
         Some(range) => get_range_span(file, range),

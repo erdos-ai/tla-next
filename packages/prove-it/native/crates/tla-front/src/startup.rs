@@ -1,10 +1,3 @@
-//! Which definitions TLC computes as it starts (`SpecProcessor.processConstantDefns`), and what a
-//! read of each then gives, as `design/startup.md` lays out. TLC attempts a 0-ary definition the
-//! configuration substitutes for a declared constant whatever its level, and a 0-ary definition
-//! of a module it processes where `getLevelBound` finds its body of constant level. A literal body
-//! TLC holds without computing it (`processConstants`). Whether an attempt succeeds only the run
-//! knows: one that fails leaves the definition an operator.
-
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -14,13 +7,10 @@ use crate::environment::Environment;
 use crate::hash::{FastMap, FastSet};
 use crate::spec::get_definition;
 
-/// TLC's Java overrides of TLA+ operators, by module: each operator with its level (`minLevel`).
 const TLC_OVERRIDES: &str = include_str!("tlc_overrides.tsv");
 
-/// The overrides as (module, operator, level), read from the table once.
 static OVERRIDES: OnceLock<Vec<(&'static str, &'static str, u8)>> = OnceLock::new();
 
-// TLC's overrides as (module, operator, level).
 pub(crate) fn get_overrides() -> impl Iterator<Item = (&'static str, &'static str, u8)> {
     OVERRIDES
         .get_or_init(|| {
@@ -105,7 +95,6 @@ impl StartupModel {
             .unwrap_or(Read::Operator)
     }
 
-    /// Whether `defns` holds the computed value of the definition, where its attempt succeeds.
     pub fn is_held_in_defns(&self, definition: &Rc<Definition>) -> bool {
         self.held_in_defns.contains(&key(definition))
     }
@@ -156,8 +145,6 @@ pub fn get_startup_model(environment: &Environment) -> StartupModel {
         reads: FastMap::default(),
         held_in_defns: FastSet::default(),
     };
-    // The definitions the configuration substitutes for another definition's name, which TLC
-    // reaches through that name's tool object and computes.
     let definition_substitutes: FastSet<usize> = environment
         .substitutions
         .iter()
@@ -171,7 +158,6 @@ pub fn get_startup_model(environment: &Environment) -> StartupModel {
         .filter_map(|(_, target)| environment.definitions.get(target).map(key))
         .collect();
     for constant in &environment.root_constants {
-        // A definition the configuration gives a value substitutes that value, which TLC holds.
         let Some(target) = environment
             .substitutions
             .get(&constant.name)
@@ -192,15 +178,12 @@ pub fn get_startup_model(environment: &Environment) -> StartupModel {
         if !is_nullary(written) || environment.constants.contains_key(&written.name) {
             continue;
         }
-        // TLC finds the definition the configuration substitutes for the name, which holds a
-        // value once TLC computed it.
         let Some(definition) = get_definition(&written.name, environment)
             .filter(|_| environment.substitutions.contains_key(&written.name))
             .or(Some(written))
         else {
             continue;
         };
-        // The configuration's value for the definition it substitutes is what the name holds.
         if !Rc::ptr_eq(definition, written) && environment.constants.contains_key(&definition.name)
         {
             continue;
@@ -271,8 +254,6 @@ pub struct LevelBoundCache {
     definition_levels: RefCell<FastMap<usize, u8>>,
 }
 
-/// The definitions and bindings a walk is expanding, by key and depth, with the lowest depth a
-/// reference reached in the frame being computed.
 struct Expanding {
     depths: FastMap<usize, usize>,
     lowest_reached: usize,
@@ -288,7 +269,6 @@ impl Default for Expanding {
 }
 
 impl Expanding {
-    /// Whether the key is being expanded, which the reference then reads as level 0.
     fn reaches(&mut self, key: usize) -> bool {
         let Some(&depth) = self.depths.get(&key) else {
             return false;
@@ -297,7 +277,6 @@ impl Expanding {
         true
     }
 
-    /// Computes a frame's level, and whether the frame reached nothing below it.
     fn frame(&mut self, key: usize, compute: impl FnOnce(&mut Expanding) -> u8) -> (u8, bool) {
         let depth = self.depths.len();
         self.depths.insert(key, depth);
@@ -314,7 +293,6 @@ impl Expanding {
     }
 }
 
-/// `SymbolNodeValueLookupProvider.getLevelBound` over the AST.
 struct LevelBound<'a> {
     environment: &'a Environment,
     overridden: &'a FastMap<usize, u8>,
@@ -343,7 +321,6 @@ impl<'a> LevelBound<'a> {
         self.expand_definition(definition, &mut Expanding::default())
     }
 
-    /// The level of a definition's body, from the cache where the walk closed over it.
     fn expand_definition(&self, definition: &Rc<Definition>, expanding: &mut Expanding) -> u8 {
         if let Some(&level) = self.definition_levels.borrow().get(&key(definition)) {
             return level;
@@ -522,7 +499,6 @@ impl<'a> LevelBound<'a> {
             .unwrap_or(0)
     }
 
-    // `getLevelBound` over a standard module's definition, whose names resolve in the module.
     fn get_standard_level(
         &self,
         module: &Module,
@@ -608,8 +584,6 @@ impl<'a> LevelBound<'a> {
             .unwrap_or(0)
     }
 
-    // An argument SANY makes an `OpArgNode` of: a LAMBDA, an operator symbol, or the name of an
-    // operator with parameters.
     fn is_operator_argument(&self, argument: &Expr) -> bool {
         match &argument.kind {
             ExpressionKind::Lambda { .. } | ExpressionKind::OperatorReference { .. } => true,

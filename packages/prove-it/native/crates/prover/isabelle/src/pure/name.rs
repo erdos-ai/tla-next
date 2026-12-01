@@ -77,8 +77,6 @@ pub fn bump_string(text: &str) -> String {
     let bumped = if is_symbolic_end(&reversed) {
         [vec!["'"], reversed].concat()
     } else {
-        // bump: each leading z becomes a, then the next letter below z goes up by one, or an a goes
-        // in front of the next symbol.
         let zs = reversed.iter().take_while(|symbol| **symbol == "z").count();
         let mut bumped = vec!["a"; zs];
         match reversed.get(zs) {
@@ -203,7 +201,6 @@ mod tests {
         texts.iter().map(|text| (*text).into()).collect()
     }
 
-    // Expected values from running name.ts with bun.
     #[test]
     fn explodes_symbols() {
         assert_eq!(

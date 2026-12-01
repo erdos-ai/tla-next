@@ -1,6 +1,3 @@
-//! `exportXml` in `src/cli/xml-exporter.ts` after its arguments: what SANY's XMLExporter prints for
-//! a spec, given the root module's text.
-
 use std::rc::Rc;
 
 use crate::parser::extract_module;
@@ -55,7 +52,6 @@ pub fn export_xml(
             exit_code: XML_EXPORT_SPEC_PARSING_FAILURE,
         });
     }
-    // SANY.frontEndSemanticAnalysis: SANY level-checks each module while there are no errors.
     let check_levels = |graph: &mut _, module, messages: &mut Vec<_>| {
         if messages
             .iter()

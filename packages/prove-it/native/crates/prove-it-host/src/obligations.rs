@@ -41,7 +41,6 @@ use crate::value::HostValue;
 #[cfg(not(target_arch = "wasm32"))]
 const OBLIGATIONS_STACK_BYTES: usize = 256 * 1024 * 1024;
 
-/// `obligations(file, source, known, encode)`.
 pub fn obligations(arguments: &[HostValue]) -> HookResult {
     let [file, source, known, encode, ..] = arguments else {
         return Err(
@@ -90,7 +89,6 @@ pub fn obligations(arguments: &[HostValue]) -> HookResult {
     })
 }
 
-/// `fingerprint(file, source, known)`.
 pub fn fingerprint(arguments: &[HostValue]) -> HookResult {
     let [file, source, known, ..] = arguments else {
         return Err("fingerprint takes a file name, a source and what is known".into());
@@ -123,7 +121,6 @@ pub fn fingerprint(arguments: &[HostValue]) -> HookResult {
     })
 }
 
-// The `[index, prover]` pairs to encode.
 fn get_requests(encode: &HostValue) -> Result<Vec<(usize, String)>, String> {
     let wrong = || "what to encode must be an array of [id, prover] pairs".to_owned();
     let HostValue::Array(pairs) = encode else {
@@ -148,8 +145,6 @@ fn on_deep_stack(run: impl FnOnce() -> HookResult + Send) -> HookResult {
     run()
 }
 
-/// On a thread of its own with a deep stack, since the obligations recurse as deep as the proofs
-/// nest, and with Prep's caches of its own, which no run of `prove` shares.
 #[cfg(not(target_arch = "wasm32"))]
 fn on_deep_stack(run: impl FnOnce() -> HookResult + Send) -> HookResult {
     std::thread::scope(|scope| {
@@ -163,14 +158,11 @@ fn on_deep_stack(run: impl FnOnce() -> HookResult + Send) -> HookResult {
     })
 }
 
-// Every result, or what to return in its place: the modules it needs, or the error
-// getObligations throws.
 fn load(
     file: String,
     source: String,
     sources: &Sources,
 ) -> Result<Vec<ModuleObligations>, HostValue> {
-    // As a fresh process gives, whatever ran on this thread before.
     reset_caches();
     let mut reads: HashMap<String, usize> = HashMap::new();
     let modules = get_obligations(
@@ -198,7 +190,6 @@ fn load(
     modules.map_err(|error| get_error(&error))
 }
 
-// Every result's obligations, in order.
 fn get_printed(modules: Vec<ModuleObligations>) -> Vec<PrintedObligation> {
     modules
         .into_iter()

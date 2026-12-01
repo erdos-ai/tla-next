@@ -1,15 +1,3 @@
-//! Prove's driver, `proveObligations` and `proveWithBackends` of `src/prover/prove.ts`: each
-//! obligation's methods in tlapm's order, Prep.already_processed's reuse by fingerprint, the
-//! trivial obligations, and the SMT encoder's CASE numbering across the run.
-//!
-//! The driver doesn't decide. It asks for each decision by its key, with the text and the time
-//! limit, and the caller answers. A run starts again from the beginning with the answers it has,
-//! and since it is deterministic it settles the same obligations the same way and goes on where
-//! the new answers let it. An obligation waits while a decision it needs is unanswered, and so does
-//! every later obligation that depends on it: one with the same fingerprint, which reuses its
-//! results, and one whose SMT encoding numbers a CASE, which starts from the count it leaves. The
-//! others go on, so each round asks for every decision that is ready.
-
 use std::collections::HashMap;
 
 use prove_decide::Verdict;
@@ -29,7 +17,6 @@ use prove_obligations::smt::rewrite::EncodingSession;
 
 use crate::tlapm_cache::{KnownAttempt, KnownAttempts, KnownResults};
 
-/// A decision the driver needs, under the key it is answered by.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     pub key: String,
@@ -64,7 +51,6 @@ pub enum Status {
     Unsupported { reason: String },
 }
 
-/// What one method concluded, as tlapm's toolbox messages report it.
 #[derive(Clone, Debug)]
 pub struct Attempt {
     pub attempt: ProofAttempt,
@@ -120,14 +106,12 @@ impl Default for Settings {
     }
 }
 
-// Why a method left an obligation unproved: a prover decided so, or Prove It couldn't try it.
 #[derive(Debug)]
 struct MethodFailure {
     reason: String,
     is_decided: bool,
 }
 
-// The backends ENCODERS has.
 const ENCODED: [&str; 9] = [
     "smt", "z3", "cvc3", "yices", "verit", "zenon", "isabelle", "ls4", "spass",
 ];
@@ -141,7 +125,6 @@ pub const COOPER_WARNING: &str = "Cooper's method is not available any more.";
 /// deadlines, from Prep's mk_timec), so a back end gets that long whatever the limit.
 const SCHEDULER_WAIT_MS: f64 = 3_000.0;
 
-/// How long a back end runs for the method before tlapm kills it.
 fn get_deadline_ms(method: &Method) -> f64 {
     method.time_limit_ms.max(SCHEDULER_WAIT_MS)
 }
@@ -178,15 +161,12 @@ fn is_case_numbered(prover: &str, sequent: &Sequent) -> Result<bool> {
     Ok(has_incomplete_case(&sequent.active))
 }
 
-// Fpfile.get_timeout.
 fn get_budget(method: &Method) -> f64 {
     method
         .rlimit
         .map_or(method.time_limit_ms / 1000.0, |rlimit| rlimit as f64)
 }
 
-/// FNV-1a over the text, 64 bits, in hex: the key only names a request, and a run checks that no
-/// two texts share one.
 fn get_digest(text: &str) -> String {
     let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
@@ -203,10 +183,7 @@ fn get_digest(text: &str) -> String {
 pub struct Cache {
     heads: HashMap<usize, (FoundMethods, String)>,
     sequents: HashMap<usize, (Sequent, bool)>,
-    /// The soundness check's message where a frontend refused the obligation.
     refusals: HashMap<usize, String>,
-    /// What the frontends printed for an obligation whose task hasn't reached them: a probe of
-    /// its numbering normalizes it before tlapm's thunk would, and tlapm prints nothing then.
     notes: HashMap<usize, Vec<ObligationWarning>>,
     texts: HashMap<(usize, usize, usize), (Result<String>, usize)>,
 }
@@ -220,36 +197,24 @@ const FAILING_FRONTENDS: [&str; 5] = [
     "levelcomparison",
 ];
 
-// What tlapm keeps across one run's obligations. A round (`prove_obligations_with`) answers the
-// decisions from `answers`; a `Prover` hands each to its caller.
 struct Run<'a> {
     obligations: &'a [PrintedObligation],
     answers: &'a dyn Fn(&str) -> Option<Answer>,
     cache: &'a mut Cache,
     settings: &'a Settings,
     results: KnownResults,
-    // The CASE errors the SMT encoder has standardized so far.
     case_errors: usize,
-    // What the frontends printed as they ran, for the caller to print in turn.
     warnings: Vec<ObligationWarning>,
-    // Whether an earlier obligation waits, so that later reports wait for its.
     is_waiting: bool,
-    // Whether an earlier obligation that waits may still number CASE errors: one that waits before
-    // its methods, or for a decision with a method after it whose SMT encoding numbers one. An
-    // obligation whose encoding numbers one waits for it, as it starts from the count it leaves.
     is_count_open: bool,
     waiting_fingerprints: Vec<String>,
     texts: HashMap<String, String>,
     requests: Vec<Request>,
-    // Whether a prover's results for a fingerprint merge as tlapm's table merges them, as the
-    // scheduler's do, or the last replaces the one held, as the TypeScript's rounds do.
     is_merged: bool,
 }
 
-// What proving an obligation came to this round.
 enum Proving {
     Settled(Report),
-    // It needs these decisions first.
     Waiting,
 }
 
@@ -277,7 +242,6 @@ impl Task {
         }
     }
 
-    /// What its methods concluded so far, in order.
     pub fn attempts(&self) -> &[Attempt] {
         &self.attempts
     }
@@ -305,10 +269,6 @@ impl Run<'_> {
         Ok(head)
     }
 
-    // Prep.normalize_expand, once per obligation: what its frontends print is kept for the caller
-    // where the obligation's task reaches it (`is_reached`, as Prep.ship forces its lazy
-    // normalization), else until it does; and a frontend's refusal is a TlaProverError, kept as
-    // well.
     fn get_prepared(
         &mut self,
         position: usize,
@@ -456,9 +416,6 @@ impl Run<'_> {
         )))
     }
 
-    // The request for a decision, by a key that names it.
-    // A decision is the obligation's, as the TypeScript decides each obligation's texts anew, even
-    // one an earlier obligation sent the same backend.
     fn get_request(
         &mut self,
         position: usize,
@@ -472,7 +429,6 @@ impl Run<'_> {
             get_digest(&text)
         );
         match self.texts.get(&key) {
-            // Two texts that share a key would share an answer.
             Some(known) if *known != text => return Err(ObligationError::assert_failure()),
             Some(_) => {}
             None => {
@@ -744,8 +700,6 @@ impl Run<'_> {
         )))
     }
 
-    // The answer to the task's decision, as Prep's result continuation takes it: it saves what the
-    // method concluded, and settles the task where it proved it.
     fn answer(&mut self, task: &mut Task, answer: Answer) -> Result<Option<Report>> {
         let index = task
             .pending
@@ -856,8 +810,6 @@ impl Run<'_> {
         }
     }
 
-    // An obligation in a round: its thunks in turn, each decision answered from `answers`. It
-    // waits for an earlier obligation with the same fingerprint, whose results it may reuse.
     fn prove(&mut self, position: usize) -> Result<Proving> {
         if !matches!(self.obligations[position].kind, ObligationKind::Error(_)) {
             let (_, fingerprint) = self.get_head(position)?;
@@ -897,7 +849,6 @@ impl Run<'_> {
     }
 }
 
-// A method Prove It couldn't try: it has no backend for it, or can't encode the obligation for it.
 fn skip(task: &mut Task, method: &Method, reason: String) {
     task.attempts.push(Attempt {
         attempt: ProofAttempt {
@@ -971,8 +922,6 @@ impl<'a> Prover<'a> {
         }
     }
 
-    // What Prove It can't handle is unsupported, and what tlapm refuses, as a frontend's soundness
-    // check, fails.
     fn settle_error(&self, task: &Task, error: ObligationError) -> Result<Report> {
         let status = match error {
             ObligationError::Unsupported(reason) => Status::Unsupported { reason },
@@ -1060,8 +1009,6 @@ pub fn prove_obligations_with(
     };
     let mut round = Round::default();
     for (position, obligation) in obligations.iter().enumerate() {
-        // An error that escapes proveWithBackends: what Prove It can't handle is unsupported, and
-        // what tlapm refuses, as a frontend's soundness check, fails.
         let proving = match run.prove(position) {
             Ok(proving) => proving,
             Err(ObligationError::Unsupported(reason)) => Proving::Settled(Report {
@@ -1083,8 +1030,6 @@ pub fn prove_obligations_with(
                 status: Status::Failed { reason },
                 attempts: Vec::new(),
             }),
-            // It surfaces once every earlier obligation is settled, as the TypeScript reports in
-            // order.
             Err(_) if run.is_waiting => break,
             Err(error) => {
                 round.error = Some(error);

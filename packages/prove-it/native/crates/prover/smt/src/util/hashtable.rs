@@ -1,10 +1,4 @@
-//! Ported from Z3 (src/util/hashtable.h, src/util/obj_hashtable.h), MIT license, through
-//! `hashtable.ts`. Z3's open-addressing table with linear probing. Its iteration order is the slot
-//! order, which the model finder depends on, so the AST maps that Z3 iterates use this table.
-//!
-//! The TypeScript table takes a hash function when it is made; here every call that looks up a key
-//! takes the key's hash, which the table keeps beside the key, as Z3's hash entries do, to place it
-//! again when it grows. The hash of a key must not change while the key is in the table.
+//! Ported from Z3 (src/util/hashtable.h, src/util/obj_hashtable.h), MIT license
 
 const INITIAL_CAPACITY: usize = 8;
 const SMALL_TABLE_CAPACITY: usize = 64;
@@ -16,12 +10,10 @@ enum State {
     Used,
 }
 
-/// u_hash: an unsigned key is its own hash.
 pub fn get_identity_hash(key: u32) -> u32 {
     key
 }
 
-/// obj_map from AST ids (or any `u32` key) to values.
 #[derive(Clone)]
 pub struct ObjMap<V> {
     states: Vec<State>,
@@ -78,7 +70,6 @@ impl<V> ObjMap<V> {
         None
     }
 
-    /// move_table: reinserts the used slots, in slot order, into a table of the new capacity.
     fn move_table(&mut self, capacity: usize) {
         let states = std::mem::replace(&mut self.states, vec![State::Free; capacity]);
         let slots = std::mem::replace(&mut self.slots, (0..capacity).map(|_| None).collect());
@@ -119,7 +110,6 @@ impl<V> ObjMap<V> {
         }
     }
 
-    /// `set`: inserts or overwrites, growing the table first when it is three quarters full.
     pub fn insert(&mut self, key: u32, hash: u32, value: V) {
         if (self.size + self.num_deleted) << 2 > self.capacity() * 3 {
             self.move_table(self.capacity() << 1);
@@ -151,11 +141,9 @@ impl<V> ObjMap<V> {
                 State::Deleted => deleted_slot = Some(slot),
             }
         }
-        // The growth above leaves a free slot, so the probe always ends at one.
         unreachable!("the hash table is full");
     }
 
-    /// `delete`.
     pub fn remove(&mut self, key: u32, hash: u32) {
         let Some(slot) = self.find_slot(key, hash) else {
             return;
@@ -173,7 +161,6 @@ impl<V> ObjMap<V> {
         }
     }
 
-    /// reset: empties the table, halving it when most slots were free.
     pub fn clear(&mut self) {
         if self.size == 0 && self.num_deleted == 0 {
             return;

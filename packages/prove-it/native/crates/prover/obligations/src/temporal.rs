@@ -1,7 +1,3 @@
-//! tlapm's expansions of temporal operators (Expr.Tla_norm), constant detection (Expr.Constness), and
-//! the time of a fact (Expr.Temporal_props): a fact holds always when it is closed under [].
-//! A port of `src/obligations/temporal.ts`.
-
 use std::cell::RefCell;
 
 use crate::errors::{ObligationError, Result};
@@ -11,7 +7,6 @@ use crate::expression::{
     get_fresh, get_local_defn, get_scope_at, map_children,
 };
 
-/// `isApplied`: the arguments when the expression applies one of the builtins.
 fn is_applied<'a>(expression: &'a ExprNode, builtins: &[Builtin]) -> Option<&'a [Expr]> {
     match &expression.core {
         ExprCore::Apply { operator, args } => match operator.core {
@@ -76,7 +71,6 @@ pub fn rewrite_unchanged(expression: &Expr) -> Expr {
 
 type Recurse<'a> = &'a dyn Fn(&Expr) -> Result<Expr>;
 
-/// Each visitor rewrites the outermost match and leaves the rest of the tree as it is.
 fn rewrite(
     expression: &Expr,
     matcher: &dyn Fn(&Expr, Recurse) -> Result<Option<Expr>>,
@@ -88,8 +82,6 @@ fn rewrite(
     }
 }
 
-/// The TypeScript reads `args[0]` and `args[1]` of an application whatever its arity, and throws a
-/// `TypeError` on a missing one; an application of the wrong arity is a bug in tlapm's terms.
 fn get_arg(args: &[Expr], index: usize) -> Result<&Expr> {
     args.get(index).ok_or_else(ObligationError::assert_failure)
 }
@@ -211,7 +203,6 @@ pub fn expand_action(expression: &Expr) -> Result<Expr> {
     })
 }
 
-/// Only `get_time` uses this, so the locations `rewrite_unchanged` gives do not matter.
 fn expand_unchanged(expression: &Expr) -> Result<Expr> {
     rewrite(expression, &|expression, _recurse| {
         let Some(args) = is_applied(expression, &[Builtin::UNCHANGED]) else {
@@ -235,13 +226,10 @@ const TEMPORAL_BUILTINS: [Builtin; 10] = [
 ];
 
 thread_local! {
-    // Keyed by the body alone, as the TypeScript's is: the first scope a body is judged in decides
-    // it for every later one, so the cache lives as long as the thread, as the TypeScript's module.
     static CONSTANT_BODIES: RefCell<IdentityCache<ExprNode, bool>> =
         RefCell::new(IdentityCache::new());
 }
 
-/// Forgets which bodies are constant.
 pub(crate) fn reset_caches() {
     CONSTANT_BODIES.with(|cache| *cache.borrow_mut() = IdentityCache::new());
 }
@@ -394,8 +382,6 @@ pub fn is_constant(scope: &ScopeRef, expression: &Expr) -> bool {
     }
 }
 
-/// Temporal_props.box_closure: whether the formula is equivalent to [] of itself, judged by its
-/// shape. Under a negation or on the left of =>, <> takes the place of [].
 fn is_closed(scope: &ScopeRef, expression: &Expr, is_box: bool) -> bool {
     if is_constant(scope, expression) {
         return true;
@@ -503,8 +489,6 @@ mod tests {
         Bound, CaseArm, Defn, ExceptSpec, Field, Locus, Param, Quantifier, Sequent, Visibility,
         WhereDefined, expr, hyp,
     };
-
-    // The expected values come from running `temporal.ts` under Bun on the same inputs.
 
     fn located(expression: Expr, line: u32) -> Expr {
         Rc::new(ExprNode {
@@ -625,7 +609,6 @@ mod tests {
         adjoin_all(&None, hyps)
     }
 
-    /// #1 F, #2 t, #3 x, #4 c.
     fn standard_scope() -> ScopeRef {
         scope_of(&[
             get_fresh("c", Level::Constant, 0),
@@ -635,7 +618,6 @@ mod tests {
         ])
     }
 
-    /// The shape of an expression, with `@line` after each located node.
     fn show(expression: &Expr) -> String {
         let shown = match &expression.core {
             ExprCore::Ix { index } => format!("#{index}"),
@@ -1007,7 +989,6 @@ mod tests {
 
     #[test]
     fn caches_constant_bodies_by_identity() {
-        // The first scope a shared body is judged in decides it, as in the TypeScript.
         let shared = ix(1);
         let constant_scope = scope_of(&[
             get_fresh("c", Level::Constant, 0),

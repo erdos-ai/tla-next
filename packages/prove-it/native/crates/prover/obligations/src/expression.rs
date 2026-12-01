@@ -1,9 +1,3 @@
-//! tlapm's expression IR (E_t) with de Bruijn indices, and the visitors that map over it (Visit).
-//! A port of `src/obligations/expression.ts`.
-//!
-//! Expressions and hypotheses are `Rc`-shared and immutable, as the TypeScript objects are; where
-//! the TypeScript keys a cache by an object's identity, the Rust keys it by the `Rc`'s pointer.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -34,7 +28,6 @@ pub struct ObligationWarning {
     pub channel: Channel,
 }
 
-/// `Warn`: where the obligations report a warning.
 pub type Warn<'a> = dyn FnMut(ObligationWarning) + 'a;
 
 pub fn get_locus_position(locus: &Locus) -> String {
@@ -194,8 +187,6 @@ builtins!(
     Irregular,
 );
 
-/// A count as a de Bruijn index or shift. A count is a length, which Rust bounds by `isize::MAX`,
-/// so the conversion is exact.
 pub fn to_index(count: usize) -> isize {
     count as isize
 }
@@ -339,7 +330,6 @@ pub struct ExprNode {
     pub is_atomic: bool,
 }
 
-/// `ExprProps`: the properties `at` carries from one node to another.
 #[derive(Clone, Debug, Default)]
 pub struct ExprProps {
     pub location: Option<Locus>,
@@ -492,7 +482,6 @@ impl ExprNode {
         }
     }
 
-    /// The same properties on another core: `{...expression, ...changes}` in the TypeScript.
     pub fn with_core(&self, core: ExprCore) -> Expr {
         Rc::new(Self {
             core,
@@ -502,7 +491,6 @@ impl ExprNode {
     }
 }
 
-/// A node with no properties.
 pub fn expr(core: ExprCore) -> Expr {
     Rc::new(ExprNode {
         core,
@@ -511,7 +499,6 @@ pub fn expr(core: ExprCore) -> Expr {
     })
 }
 
-/// A node with a location and nothing else.
 pub fn located(core: ExprCore, location: Option<Locus>) -> Expr {
     Rc::new(ExprNode {
         core,
@@ -632,7 +619,6 @@ pub enum HypCore {
 }
 
 impl HypNode {
-    /// The same location on another core.
     pub fn with_core(&self, core: HypCore) -> Hyp {
         Rc::new(Self {
             core,
@@ -676,7 +662,6 @@ pub fn at(core: ExprCore, from: &ExprNode) -> Expr {
     from.with_core(core)
 }
 
-/// `at` from bare properties.
 pub fn at_props(core: ExprCore, from: &ExprProps) -> Expr {
     Rc::new(ExprNode {
         core,
@@ -693,7 +678,6 @@ pub fn get_hyp_name(hyp: &HypNode) -> Option<&str> {
     }
 }
 
-/// `isBuiltinApply`: the arguments when the expression applies the builtin.
 pub fn is_builtin_apply(expression: &ExprNode, builtin: Builtin) -> Option<&[Expr]> {
     match &expression.core {
         ExprCore::Apply { operator, args } => match operator.core {
@@ -786,7 +770,6 @@ pub fn get_scope_at(scope: &ScopeRef, depth: isize) -> ScopeRef {
     current
 }
 
-/// `mapAccumulate`: a fold that keeps each step's result.
 pub fn map_accumulate<State, Item, Output>(
     state: State,
     items: &[Item],
@@ -802,9 +785,6 @@ pub fn map_accumulate<State, Item, Output>(
     Ok((current, results))
 }
 
-/// A prefix's children by the key hypothesis's pointer. The key is held weakly, as a `WeakMap`
-/// holds it: the `Weak` keeps the allocation, so the pointer cannot name another hypothesis while
-/// the entry exists, and an entry whose key has been dropped is pruned as the table grows.
 struct PrefixTable<State> {
     entries: HashMap<*const HypNode, (Weak<HypNode>, Rc<MappedPrefix<State>>)>,
     prune_at: usize,
@@ -840,12 +820,9 @@ impl<State> PrefixTable<State> {
     }
 }
 
-/// A mapped context prefix: the hypothesis its last key maps to, if any, and the state after it.
 struct MappedPrefix<State> {
     state: State,
     hyp: Option<Hyp>,
-    /// Weak, since the parent's `next` holds this prefix: the map owns its prefixes from the empty
-    /// one down, so a parent outlives its children and dropping the map frees them all.
     parent: Option<Weak<MappedPrefix<State>>>,
     next: RefCell<PrefixTable<State>>,
 }
@@ -878,7 +855,6 @@ impl<State: Clone, Step: FnMut(&State, &Hyp, &Hyp) -> Result<(State, Option<Hyp>
         }
     }
 
-    /// Forgets every mapped prefix.
     pub fn clear(&mut self) {
         self.empty.next.replace(PrefixTable::new());
     }
@@ -939,8 +915,6 @@ pub fn get_bounded_fresh(name: &str, domain: Expr) -> Hyp {
     })
 }
 
-/// `getFact`. The TypeScript names the property `location`, which a `Fact` hypothesis reads as
-/// its own location.
 pub fn get_fact(
     expression: Expr,
     visibility: Visibility,
@@ -958,17 +932,14 @@ pub fn get_fact(
     })
 }
 
-/// What a quantifier binds each name as, as Visit.map does.
 pub fn get_bound_fresh(bound: &Bound) -> Hyp {
     get_fresh(&bound.name, bound.level, 0)
 }
 
-/// What a LAMBDA binds each parameter as.
 pub fn get_param_fresh(param: &Param) -> Hyp {
     get_fresh(&param.name, Level::Unknown, param.shape)
 }
 
-/// What a LET binds each definition as.
 pub fn get_local_defn(definition: Defn) -> Hyp {
     hyp(HypCore::Defn {
         definition,
@@ -979,7 +950,6 @@ pub fn get_local_defn(definition: Defn) -> Hyp {
     })
 }
 
-/// The node without its properties, as tlapm's `e.core`.
 pub fn strip_props(expression: &Expr) -> Expr {
     if expression.location.is_none() && !expression.is_atomic {
         return expression.clone();
@@ -1441,7 +1411,6 @@ pub fn map_children(expression: &Expr, map: &mut dyn FnMut(&Expr) -> Result<Expr
 
 pub fn get_children(expression: &Expr) -> Vec<Expr> {
     let mut children = Vec::new();
-    // The visitor here cannot fail.
     let _ = map_children(expression, &mut |inner| {
         children.push(inner.clone());
         Ok(inner.clone())
@@ -1449,9 +1418,6 @@ pub fn get_children(expression: &Expr) -> Vec<Expr> {
     children
 }
 
-/// A cache keyed by the identity of an `Rc`, as a `WeakMap` is. Each entry keeps a `Weak` to its
-/// key, which keeps the allocation, so its pointer cannot be reused while the entry exists, but not
-/// the value; an entry whose key has been dropped can never be found again, as in a `WeakMap`.
 pub struct IdentityCache<Key, Value> {
     entries: HashMap<*const Key, (Weak<Key>, Value)>,
     prune_at: usize,

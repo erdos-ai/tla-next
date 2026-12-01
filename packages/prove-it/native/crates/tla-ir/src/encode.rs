@@ -1,6 +1,3 @@
-//! Writes an [`Ir`] as `src/engine/ir.ts` does, so that decoding a blob and encoding it again gives
-//! the same bytes.
-
 use crate::{
     AtomKind, Bound, Builtin, ConfigName, DefinitionForm, EnabledActions, EvaluatedDefinition,
     IR_VERSION, IR_VERSION_WITHOUT_DEPENDENTS, Ir, Junction, LiveTerm, MAGIC, Name, NodeId,
@@ -8,10 +5,8 @@ use crate::{
     code, tag,
 };
 
-/// The bit of a startup predicate's form word that holds `StartupPredicate::is_state_level`.
 pub(crate) const STATE_LEVEL_PREDICATE: i32 = 1 << 8;
 
-/// Encodes an IR.
 pub fn encode(ir: &Ir) -> Vec<u8> {
     crate::on_nesting_stack(|| encode_here(ir))
 }
@@ -212,9 +207,6 @@ fn encode_here(ir: &Ir) -> Vec<u8> {
     }
     words.extend(range_words(model.specification));
     let startup = &model.startup;
-    // The substitutes of constant level that may recurse, where there are any, come before the
-    // substitutes as their count below -1, which that count never is, so a blob without them
-    // reads as before.
     if !startup.recursive_substitutes.is_empty() {
         words.push(-2 - startup.recursive_substitutes.len() as i32);
         words.extend(
@@ -241,9 +233,6 @@ fn encode_here(ir: &Ir) -> Vec<u8> {
             words.extend([position as i32, definition as i32]);
         }
     }
-    // The register probes, where there are any, come before the predicates as their count below
-    // -1, which the predicates' count never is, so a blob without them reads as before. A probe
-    // the first assumption reads once (`is_probe_assumed_once`) is written as -1 - its index.
     if !startup.register_probes.is_empty() {
         words.push(-2 - startup.register_probes.len() as i32);
         words.extend(startup.register_probes.iter().map(|&definition| {
@@ -268,8 +257,6 @@ fn encode_here(ir: &Ir) -> Vec<u8> {
             predicate.definition as i32,
         ]);
     }
-    // A next-state relation TLC fails splitting at a substituted constant comes before the
-    // symmetry as -2, which that word never is, so a blob without it reads as before.
     if startup.is_next_constant_cast {
         words.push(-2);
     }
@@ -299,8 +286,6 @@ fn encode_here(ir: &Ir) -> Vec<u8> {
     for &(definition, name) in &model.instance_names {
         words.extend([definition as i32, name as i32]);
     }
-    // TLCEvalDefinition's lookups, where there are any, come before TLCGet("spec") as their
-    // count below -1, which that word never is, so a blob without them reads as before.
     if !model.evaluated_definitions.is_empty() {
         words.push(-2 - model.evaluated_definitions.len() as i32);
         for &(name, found) in &model.evaluated_definitions {
@@ -328,7 +313,6 @@ fn encode_here(ir: &Ir) -> Vec<u8> {
     bytes
 }
 
-// A source range: its module's text and its positions, or -1 and zeros for none.
 fn range_words(range: Option<SourceRange>) -> [i32; 5] {
     match range {
         Some(range) => [
@@ -383,7 +367,6 @@ fn write_value(words: &mut Vec<i32>, value: &Value) {
 struct NodeWriter<'a> {
     ir: &'a Ir,
     words: Vec<i32>,
-    // The offset each node was written at, or -1 until it is.
     offsets: Vec<i32>,
 }
 
@@ -393,8 +376,6 @@ impl<'a> NodeWriter<'a> {
         self.offsets[id as usize] = self.words.len() as i32;
         if let NodeKind::Reference(target) = node.kind {
             let target = self.offsets[target as usize];
-            // A reference placed where it is written, as a use of an INSTANCE's substitute is,
-            // carries its place after its target.
             match node.range {
                 None => self.words.extend([tag::REFERENCE, target]),
                 Some(_) => {
@@ -407,8 +388,6 @@ impl<'a> NodeWriter<'a> {
         }
         let flag = |is_set: bool| if is_set { tag::FLAG } else { 0 };
         let tag_word = match &node.kind {
-            // A numeral written otherwise than its value in decimal sets the flag's next bit, and
-            // its image follows its value.
             NodeKind::Number(_) if self.ir.nodes.numerals.contains_key(&id) => {
                 tag::NUMBER | tag::FLAG << 1
             }
@@ -430,8 +409,6 @@ impl<'a> NodeWriter<'a> {
             NodeKind::Let { .. } => tag::LET,
             NodeKind::Forall { .. } => tag::FORALL,
             NodeKind::Exists { .. } => tag::EXISTS,
-            // A temporal quantifier sets the flag's next bit, which IR files written before it
-            // leave clear.
             NodeKind::UnboundedQuantifier {
                 is_forall,
                 is_temporal,

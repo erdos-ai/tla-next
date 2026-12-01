@@ -1,6 +1,4 @@
-// Ported from Z3 (src/math/lp/gomory.cpp), MIT license, see z3-license.txt. Gomory cuts: from the
-// row of a fractional basic column whose non-basic columns sit at bounds, the inequality that every
-// integer solution meets and the current solution violates.
+// Ported from Z3 (src/math/lp/gomory.cpp), MIT license, see z3-license.txt.
 use std::collections::HashMap;
 
 use prove_num::Rational;
@@ -32,7 +30,6 @@ struct Cut {
     dep: Dependency,
 }
 
-// The "undef", "conflict" and "cut" that TypeScript's create_cut returns.
 #[derive(PartialEq, Eq)]
 enum CutResult {
     Undef,
@@ -40,7 +37,6 @@ enum CutResult {
     Cut,
 }
 
-// create_cut: the cut of one row, in the term and the offset of the integer solver.
 struct CutBuilder {
     polarity: u8,
     offset: Rational,
@@ -50,7 +46,6 @@ struct CutBuilder {
     big_number: Rational,
     is_big_found: bool,
     inf_column: usize,
-    // The row of the tableau, which nothing pivots while the cut is built.
     row: Vec<RowCell>,
 }
 
@@ -114,7 +109,6 @@ impl CutBuilder {
         }
     }
 
-    // int_case_in_gomory_cut, with fj the fractional part of the negated coefficient.
     fn add_int_case(&mut self, lia: &mut Lia<'_, '_>, column: usize, fj: &Rational) {
         let one_minus_fj = Rational::one().sub(fj);
         if lia.at_lower(column) {
@@ -147,7 +141,6 @@ impl CutBuilder {
         self.add_monomial(lia, &new_a, column);
     }
 
-    // real_case_in_gomory_cut, with a the negated coefficient.
     fn add_real_case(&mut self, lia: &mut Lia<'_, '_>, a: &Rational, column: usize) {
         let is_lower = lia.at_lower(column);
         let is_growing = a.is_positive() == is_lower;
@@ -225,7 +218,6 @@ impl CutBuilder {
     }
 }
 
-// get_gomory_score: the distance of the value of the column to the nearest integer.
 fn get_gomory_score(lia: &Lia<'_, '_>, column: usize) -> Rational {
     let value = &lia.lra.get_value(column).x;
     let fraction = get_fractional_part(value);
@@ -236,8 +228,6 @@ fn get_gomory_score(lia: &Lia<'_, '_>, column: usize) -> Rational {
     }
 }
 
-// is_gomory_cut_target: every other column of the row is integral with an integral coefficient,
-// or sits at a bound without an infinitesimal.
 fn is_gomory_cut_target(lia: &Lia<'_, '_>, column: usize) -> bool {
     let solver = &*lia.lra;
     for cell in solver.get_row(solver.core.heading[column] as usize) {
@@ -255,10 +245,7 @@ fn is_gomory_cut_target(lia: &Lia<'_, '_>, column: usize) -> bool {
     true
 }
 
-// gomory_select_int_infeasible_vars: up to the given number of target columns, drawn with a bias
-// toward the values closest to integers.
 fn select_columns(lia: &mut Lia<'_, '_>, cut_count: usize) -> Vec<usize> {
-    // Only looked up, never iterated.
     let mut scores = HashMap::new();
     let mut sorted = Vec::new();
     for index in 0..lia.lra.core.basis.len() {
@@ -297,8 +284,6 @@ fn select_columns(lia: &mut Lia<'_, '_>, cut_count: usize) -> Vec<usize> {
     selected
 }
 
-// add_deps: the bounds of the integer columns with integral coefficients, which the cut leaves
-// out of its explanation.
 fn add_deps(lia: &Lia<'_, '_>, dep: &Dependency, row: &[RowCell], basic: usize) -> Dependency {
     let solver = &*lia.lra;
     let mut result = dep.clone();
@@ -340,8 +325,6 @@ fn is_feasible(lia: &mut Lia<'_, '_>) -> bool {
     false
 }
 
-// get_gomory_cuts: cuts for the selected rows. Cuts with big coefficients stay out unless the
-// small ones alone leave the problem feasible.
 pub fn get_gomory_cuts(lia: &mut Lia<'_, '_>, cut_count: usize) -> LiaMove {
     let mut big_cuts = Vec::new();
     let mut has_small_cut = false;

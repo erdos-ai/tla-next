@@ -4,7 +4,6 @@ import { join } from "node:path";
 
 import { CORPORA_DIRECTORY, getAllCorpora, getOption } from "./corpora";
 
-// Usage: bun scripts/fetch-corpora.ts [--only examples,tlc,...]
 const only = getOption("--only")?.split(",");
 const known = new Set(getAllCorpora().map((corpus) => corpus.name));
 const unknown = (only ?? []).filter((name) => !known.has(name));

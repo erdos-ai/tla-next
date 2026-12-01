@@ -1,7 +1,5 @@
 //! Ported from Z3 (src/smt/smt_cg_table.h, src/smt/smt_cg_table.cpp), MIT license, see
-//! z3-license.txt, through `cg-table.ts`. The congruence table maps a declaration and the roots of
-//! its arguments to the congruence root, so f(a) and f(b) meet when a and b are merged. Equalities
-//! are commutative.
+//! z3-license.txt.
 
 use super::enode::{CONGRUENCE_JUSTIFICATIONS, EnodeId, Enodes, EqJustification};
 use crate::core::ast::{Decl, Expr};
@@ -9,7 +7,6 @@ use crate::core::ast::{Decl, Expr};
 const GOLDEN: i32 = 0x9e37_79b1_u32 as i32;
 const MIX: i32 = 0x85eb_ca6b_u32 as i32;
 
-/// The hash of an equality between the classes of first and second, in either order.
 fn get_eq_hash(decl: Decl, first: Expr, second: Expr) -> i32 {
     let (lower, upper) = if first < second {
         (first, second)
@@ -61,8 +58,6 @@ fn get_node_hash(enodes: &Enodes, node: EnodeId) -> i32 {
     hash
 }
 
-/// Whether node is decl applied to nodes equal to first and second, in either order for an
-/// equality.
 fn is_pair_congruent_to(
     enodes: &Enodes,
     node: EnodeId,
@@ -140,8 +135,6 @@ const EMPTY: u8 = 0;
 const FULL: u8 = 1;
 const DELETED: u8 = 2;
 
-/// Open addressing with linear probing. An erased node leaves a deleted slot, which probes pass
-/// over, until the table is rebuilt.
 #[derive(Clone, Debug)]
 pub struct CgTable {
     nodes: Vec<Option<EnodeId>>,
@@ -239,7 +232,6 @@ impl CgTable {
         self.num_full += 1;
     }
 
-    /// Drops the deleted slots, and doubles the table when it is more than a quarter full.
     fn rebuild(&mut self) {
         let size = if 4 * self.num_full > self.states.len() {
             2 * self.states.len()
@@ -282,7 +274,6 @@ impl CgTable {
         )
     }
 
-    /// The congruence root of a node congruent to node.
     pub fn find_congruent(&self, enodes: &Enodes, node: EnodeId) -> Option<EnodeId> {
         self.find_node(enodes, node, get_node_hash(enodes, node))
     }
@@ -355,7 +346,6 @@ mod tests {
         )
     }
 
-    // Merges the class of node into the class of root, as far as the table reads it.
     fn set_root(enodes: &mut Enodes, node: EnodeId, root: EnodeId) {
         enodes.get_mut(node).root = root;
     }
@@ -372,7 +362,6 @@ mod tests {
         assert_eq!(table.insert(&enodes, fb), fb);
         assert!(table.contains(&enodes, fa) && table.contains(&enodes, fb));
         assert_eq!(table.find_for(&enodes, F, &[b], false), Some(fb));
-        // Merging b into a moves f(b)'s hash, so the context erases f(b) first and reinserts it.
         table.erase(&enodes, fb);
         assert!(!table.contains(&enodes, fb));
         set_root(&mut enodes, b, a);

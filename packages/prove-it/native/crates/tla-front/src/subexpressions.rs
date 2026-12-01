@@ -193,8 +193,6 @@ fn get_argument_ranges(expression: &Expression) -> Option<&[Option<Range>]> {
     }
 }
 
-/// What the parts of a name select: the definition, its name, the arguments, and how many of
-/// them the parts before its own give.
 type Selected = (Rc<Definition>, Name, Vec<Expr>, usize);
 
 struct Found {
@@ -239,9 +237,6 @@ impl Selector<'_> {
         Ok(())
     }
 
-    /// The definition the next parts of the name select. While collecting SANY's messages, a
-    /// name that selects nothing is SANY's error at the parts that are names, which
-    /// `Generator.selectorToNode` reports after it skips the parts that aren't.
     fn find_definition(&mut self, local: Option<&[Rc<Definition>]>) -> Result<Option<Selected>> {
         let mut names: Vec<Name> = Vec::new();
         let mut args: Vec<Expr> = Vec::new();
@@ -560,7 +555,6 @@ fn get_qualified_selectors(
     is_selected.then(|| get_name_selectors(name, args, counts))
 }
 
-/// `containsReference`: a name that may select a subexpression.
 pub fn contains_reference(expression: &Expression) -> bool {
     match &expression.kind {
         ExpressionKind::Subexpression { .. } => true,
@@ -578,9 +572,6 @@ pub fn contains_reference(expression: &Expression) -> bool {
     }
 }
 
-/// A reference that starts with a name `is_goal` holds for, such as a theorem whose statement is
-/// an ASSUME/PROVE, stays for name resolution to check. `is_operator` holds where an operator may
-/// be given, as the argument of an operator that may take one.
 fn resolve_subexpressions(
     expression: &Expr,
     lookup: &Lookup,
@@ -736,7 +727,6 @@ fn resolve_instance(
     }))
 }
 
-/// `createLookup`: the definitions by name, the last of a name winning.
 fn create_lookup(definitions: &[Rc<Definition>]) -> FastMap<Name, Rc<Definition>> {
     definitions
         .iter()
@@ -781,8 +771,6 @@ pub fn resolve_module_subexpressions(
         })
         .collect();
     let is_goal = |name: &str| goals.contains(name);
-    // A name in a theorem, a proof, or a fact may also start with a step, a theorem, or a symbol
-    // that no definition names.
     let is_proof_goal = |name: &str| is_goal(name) || lookup(name).is_none();
     let context = ProofContext {
         lookup: &lookup,

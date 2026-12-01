@@ -16,7 +16,6 @@
 //!   PROOF = by METHOD [METHOD] | . | sorry | proof ... qed
 //! ```
 //!
-//! A method stays outer tokens, which `method::parse_proof_text` reads.
 //!
 //! ```text
 //!   theory NAME imports ... begin
@@ -48,7 +47,6 @@ pub struct FactRef {
     pub attributes: Vec<OuterToken>,
 }
 
-/// How a claim is proved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Proof {
     /// `by METHOD [METHOD]`: the initial method, then the terminal one if there is one.
@@ -120,9 +118,7 @@ pub struct CheckingTheory {
     pub lemmas: Vec<CheckingLemma>,
 }
 
-/// The words that start or end a step: never a fact's name or a method of their own.
 const PROOF_KEYWORDS: [&str; 18] = [
-    // The outer lexer reads `.` as a word, for names such as `Nat.induct`.
     ".",
     "proof",
     "qed",
@@ -155,7 +151,6 @@ fn is_proof_keyword(parser: &OuterParser) -> bool {
     })
 }
 
-/// A fact's or a step's name: a word that is no keyword.
 fn is_fact_name(parser: &OuterParser) -> bool {
     parser
         .peek()
@@ -171,7 +166,6 @@ fn fact_name(parser: &mut OuterParser) -> Res<String> {
     Ok(parser.tokens[parser.position - 1].text.clone())
 }
 
-/// A fact's name, then its attributes if `[` follows.
 fn fact_ref(parser: &mut OuterParser) -> Res<FactRef> {
     let name = fact_name(parser)?;
     let mut attributes = Vec::new();
@@ -199,7 +193,6 @@ fn fact_ref(parser: &mut OuterParser) -> Res<FactRef> {
     Ok(FactRef { name, attributes })
 }
 
-/// Method.parse: a name, or a parenthesized method text, then its modifiers `?`, `+` and `[n]`.
 fn method(parser: &mut OuterParser) -> Res<Vec<OuterToken>> {
     let start = parser.position;
     if is_symbol(parser, "(") {
@@ -241,7 +234,6 @@ fn is_method_start(parser: &OuterParser) -> bool {
     is_symbol(parser, "(") || is_fact_name(parser)
 }
 
-/// `(is "pat" ...)`, when it follows.
 fn patterns(parser: &mut OuterParser) -> Res<Vec<String>> {
     let is_patterns = is_symbol(parser, "(")
         && parser
@@ -263,7 +255,6 @@ fn patterns(parser: &mut OuterParser) -> Res<Vec<String>> {
 fn stated_props(parser: &mut OuterParser) -> Res<Vec<StatedProp>> {
     let mut props = Vec::new();
     loop {
-        // A proposition that is one name needs no quotes, as `show FALSE`.
         let prop = if is_fact_name(parser) {
             fact_name(parser)?
         } else {
@@ -281,7 +272,6 @@ fn stated_props(parser: &mut OuterParser) -> Res<Vec<StatedProp>> {
     }
 }
 
-/// `NAME:`, when it follows.
 fn binding(parser: &mut OuterParser) -> Res<Option<String>> {
     let is_named = is_fact_name(parser)
         && parser
@@ -319,7 +309,6 @@ fn proof(parser: &mut OuterParser) -> Res<Proof> {
     }
 }
 
-/// `proof [METHOD] STEP ... [next STEP ...] qed`, from its `proof`.
 pub(crate) fn proof_block(parser: &mut OuterParser) -> Res<ProofBlock> {
     parser.expect_word("proof")?;
     let initial = if is_symbol(parser, "-") {
@@ -431,7 +420,6 @@ pub fn parse_proof(text: &str) -> Res<ProofBlock> {
     Ok(block)
 }
 
-/// The statement of a lemma, from its `lemma`, as `Isabelle.thy_write` writes it.
 fn lemma(parser: &mut OuterParser) -> Res<CheckingLemma> {
     parser.expect_word("lemma")?;
     let name = parser.name()?;
@@ -538,8 +526,6 @@ mod tests {
         };
     }
 
-    /// Proofs Zenon found for TLAPS obligations, as tlapm hands them to Isabelle
-    /// (`tests/fixtures/zenon/proved`).
     const PROOFS: [(&str, &str); 20] = proofs!(
         "AtomicBakeryWithoutSMT-116",
         "AtomicBakeryWithoutSMT-414",
@@ -566,7 +552,6 @@ mod tests {
     const SETEQUAL: &str =
         include_str!("../../../../../../tests/fixtures/isabelle/setequal-zenon.thy");
 
-    /// How many of each command a proof holds.
     #[derive(Debug, Default, PartialEq, Eq)]
     struct Counts {
         proof: usize,
@@ -605,7 +590,6 @@ mod tests {
         }
     }
 
-    /// The commands of a proof as its words count them, outside its strings and comments.
     fn count_words(text: &str) -> Counts {
         let mut counts = Counts::default();
         let tokens = tokenize(text).unwrap();
@@ -618,7 +602,6 @@ mod tests {
                 (OuterTokenKind::Word, "by") => counts.by += 1,
                 (OuterTokenKind::Word, "sorry") => counts.sorry += 1,
                 (OuterTokenKind::Word, "let") => counts.let_ += 1,
-                // `.` ends a claim only after its proposition, never inside a method.
                 (OuterTokenKind::Word, ".") if tokens[index - 1].kind == OuterTokenKind::String => {
                     counts.immediate += 1
                 }
@@ -886,7 +869,6 @@ mod tests {
         assert_eq!((read, with_minus), (2054, 9));
     }
 
-    /// Zenon's `\\cup` and `\\cap` are abbreviations of Zenon.thy, which checking unfolds.
     #[test]
     fn unfolds_zenons_abbreviations() {
         let logic = load_logic();

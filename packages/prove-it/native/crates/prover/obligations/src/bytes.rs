@@ -10,7 +10,6 @@ use std::collections::HashMap;
 
 const MARKER_BASE: u32 = 0x10_FF00;
 
-/// The marker a byte that isn't UTF-8 reads as.
 pub fn get_marker(byte: u8) -> char {
     char::from_u32(MARKER_BASE + u32::from(byte)).expect("a code point")
 }
@@ -51,7 +50,6 @@ pub fn find_marker_held(bytes: &[u8]) -> Option<char> {
         .find(|character| get_marked_byte(*character).is_some())
 }
 
-/// The bytes that aren't UTF-8 in the file, in order.
 pub fn get_bytes_not_utf8(bytes: &[u8]) -> Vec<u8> {
     bytes
         .utf8_chunks()
@@ -101,7 +99,6 @@ pub fn find_marker_in(value: &dyn std::fmt::Debug) -> Option<char> {
 }
 
 thread_local! {
-    // The lines of each file registered that holds more than ASCII, by its name.
     static LINES: RefCell<HashMap<String, Vec<String>>> = RefCell::default();
 }
 
@@ -157,7 +154,6 @@ mod tests {
     #[test]
     fn reads_each_byte_that_isnt_utf8_as_its_marker() {
         assert_eq!(decode(b"a\xffb"), "a\u{10ffff}b");
-        // E2 82 starts a sequence it doesn't finish; ED A0 80 encodes a surrogate.
         assert_eq!(decode(b"\xe2\x82*"), "\u{10ffe2}\u{10ff82}*");
         assert_eq!(decode(b"\xed\xa0\x80"), "\u{10ffed}\u{10ffa0}\u{10ff80}");
         assert_eq!(decode("é😀".as_bytes()), "é😀");
@@ -186,7 +182,6 @@ mod tests {
     fn counts_the_columns_of_a_registered_file_in_bytes() {
         let text = decode(b"ab\n(* \xe2\x82 \xc3\xa9 \xf0\x9f\x98\x80 *) X\n");
         register_byte_columns("M.tla", &text);
-        // A marker is two UTF-16 units: `X` is the 17th unit and the 18th byte.
         assert_eq!(get_byte_column("M.tla", 2, 16), 17);
         assert_eq!(get_byte_column("M.tla", 2, 17), 18);
         assert_eq!(get_byte_column("M.tla", 2, 30), 31);

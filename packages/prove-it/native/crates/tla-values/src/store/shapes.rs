@@ -1,36 +1,3 @@
-//! Classes of values that TLC compares without failing, so that membership in a set can be
-//! answered by id.
-//!
-//! TLC tests membership with `compareTo` (`SetEnumValue.member`, `ValueVec.search`) or `equals`,
-//! which fail for values of different kinds, typed model values of different types, a record and
-//! a function, and so on. The store reproduces those failures by comparing as TLC does. But equal
-//! values have equal ids, so where no comparison on the search's path can fail, membership is an
-//! id lookup. A shape is a class of values any two of which compare without failing in
-//! `Store::compare` and pass `Store::check_comparable`: the store gives each value its shape, and
-//! the join of two shapes is a class holding both, or [`NONE`] where there is none.
-//!
-//! Why each class compares without failing (`Store::compare`, TLC's `compareTo`):
-//! - Booleans with booleans, integers with integers: always.
-//! - Strings with strings: unless one was ranked after the order froze, which is no shape.
-//! - Model values: an untyped one compares with anything, a typed one with model values of its
-//!   type or untyped ones. Ones ranked after the order froze are no shape.
-//! - Sets: by size, then element by element in order; the elements share a class.
-//! - Tuples: by length, then position by position. Tuples of one length compare their values at
-//!   each position, which share a class; ones of different lengths compare no values.
-//! - Records: by size, then by keys, which are ordered strings, then by values, only if the keys
-//!   are equal: then the values of each key share a class.
-//! - Functions that aren't records: by size, then key by key, then value by value; the keys
-//!   share a class, as do the values. A function is no record if one key isn't a string.
-//! - The empty tuple, the empty function, compares by size alone with any tuple, record or
-//!   function, and so is in each of their classes.
-//!
-//! A tuple, record or function compared with one of another of these families may fail (a record
-//! with a tuple of its size compares a string with an integer), so their joins are [`NONE`]. So
-//! are a function TLC keeps lazy and Nat, Int and STRING, which the store doesn't classify, a tuple
-//! longer than the small integers, whose keys the store interns as it compares, and a function
-//! whose keys mix untyped model values with others, which TLC compares with a function over an
-//! interval only where the keys are integers (`FcnRcdValue.compareOtherInterval`).
-
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -41,49 +8,34 @@ use super::{
 
 pub(super) type Shape = u32;
 
-/// No class: values that may fail to compare.
 pub(super) const NONE: Shape = 0;
-// The class of no value, the elements of the empty set and the empty tuple.
 const BOTTOM: Shape = 1;
 const BOOL: Shape = 2;
 const INT: Shape = 3;
 const STRING: Shape = 4;
 const FIRST_TERM: Shape = 5;
-// A value whose shape the store hasn't found yet.
 const UNKNOWN: Shape = Shape::MAX;
-// The most fields a class of records holds: records of many other keys join to a class of all
-// their keys, which would take time and memory in their square, so past this they have none and
-// compare as before.
 const MAXIMUM_FIELDS: usize = 64;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Term {
-    // Model values of a type, by its character.
     Model(u16),
-    // The class's values and untyped model values.
     WithUntyped(Shape),
     Set(Shape),
-    // Tuples of any length whose values are of a class.
     Sequence(Shape),
-    // Tuples of one length, by position, and the empty tuple.
     Tuple(Box<[Shape]>),
-    // Records by their keys, ascending by id, and the empty tuple.
     Record(Box<[(Id, Shape)]>),
-    // Functions that aren't records, by their keys' and values' classes, and the empty tuple.
     Function(Shape, Shape),
 }
 
-/// The store's shapes: each value's, by id, and the terms they name.
 #[derive(Default)]
 pub(super) struct Shapes {
     of_value: Vec<Shape>,
     terms: Vec<Term>,
     ids: HashMap<Term, Shape>,
-    // By the two shapes, the lesser in the low half.
     joins: HashMap<u64, Shape, BuildHasherDefault<PairHasher>>,
 }
 
-/// Hashes the word of a pair of shapes with one multiply.
 #[derive(Default)]
 struct PairHasher(u64);
 
@@ -104,12 +56,10 @@ impl Hasher for PairHasher {
 }
 
 impl Shapes {
-    /// Forgets every value's shape, as when the store's ids or its order of strings change.
     pub(super) fn forget(&mut self) {
         self.of_value.clear();
     }
 
-    /// Forgets the shapes of the values from `id` on, which an overlay numbers anew.
     pub(super) fn forget_from(&mut self, id: Id) {
         self.of_value.truncate(id as usize);
     }
@@ -130,7 +80,6 @@ impl Shapes {
         shape
     }
 
-    // A term over one class, which is no class if that one isn't.
     fn name_over(&mut self, inner: Shape, term: impl FnOnce(Shape) -> Term) -> Shape {
         if inner == NONE {
             return NONE;
@@ -161,7 +110,6 @@ impl Shapes {
         )
     }
 
-    /// The least class holding both classes' values, or [`NONE`].
     #[inline]
     pub(super) fn join(&mut self, left: Shape, right: Shape) -> Shape {
         if left == right {
@@ -200,7 +148,6 @@ impl Shapes {
             return left;
         }
         let (Some(left_term), Some(right_term)) = (self.term(left), self.term(right)) else {
-            // Scalars of two kinds, or a scalar and a composite value.
             return match (self.term(left), self.term(right)) {
                 (Some(Term::WithUntyped(inner)), None) => {
                     let inner = *inner;
@@ -273,8 +220,6 @@ impl Shapes {
             .fold(start, |joined, &shape| self.join(joined, shape))
     }
 
-    // Records of other keys compare no values, so the fields of both, with the classes of the
-    // keys they share joined.
     fn join_records(&mut self, left: &[(Id, Shape)], right: &[(Id, Shape)]) -> Shape {
         let mut fields = Vec::with_capacity(left.len().max(right.len()));
         let (mut left_index, mut right_index) = (0, 0);
@@ -343,25 +288,19 @@ impl ShapeJoin {
 }
 
 impl Store {
-    /// Whether TLC's test of `element`'s membership in `set`, a set of the store's own, compares
-    /// values that may fail: if not, its answer is whether the set holds the element's id.
     pub(super) fn is_member_by_id(&mut self, element: Id, set: Id) -> bool {
         self.joined_element_shape(element, set).is_some()
     }
 
-    /// The class of the element and the set's elements, where there is one.
     pub(super) fn joined_element_shape(&mut self, element: Id, set: Id) -> Option<Shape> {
         let set_shape = self.shape_of(set);
         let Some(&Term::Set(elements)) = self.shapes.term(set_shape) else {
-            // A set of values that may fail to compare.
             return None;
         };
         let element = self.shape_of(element);
         Some(self.shapes.join(element, elements)).filter(|&joined| joined != NONE)
     }
 
-    /// Notes the shape of a set whose elements are of a class, which the store would otherwise find
-    /// from each of them.
     pub(super) fn note_set_shape(&mut self, set: Id, elements: Shape) {
         let index = set as usize;
         if self.shapes.of_value.len() <= index {
@@ -372,8 +311,6 @@ impl Store {
         }
     }
 
-    /// Whether no comparison of `key` with the keys of `block`, a set's elements or a function's
-    /// domain, can fail, as TLC searches them for it.
     pub(super) fn is_key_comparable(&mut self, block: Id, key: Id) -> bool {
         let block = self.shape_of(block);
         let keys = match self.shapes.term(block) {
@@ -450,7 +387,6 @@ impl Store {
                 }
                 self.shapes.name(Term::Set(joined))
             }
-            // The store interns a tuple's keys past the small integers as it compares the tuple.
             KIND_TUPLE if meta.size > SMALL_INT_MAX as u32 => NONE,
             KIND_TUPLE => {
                 let offset = meta.payload as usize;

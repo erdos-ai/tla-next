@@ -90,7 +90,6 @@ fn write_module(out: &mut String, parsed: Parsed<Module>) {
     }
 }
 
-/// A module's text from the spec's directory, or else the library's.
 fn load(path: &Path, library: Option<&Path>, name: &str) -> Option<String> {
     let directory = path.parent().unwrap_or(Path::new("."));
     let file = format!("{name}.tla");
@@ -99,7 +98,6 @@ fn load(path: &Path, library: Option<&Path>, name: &str) -> Option<String> {
         .or_else(|| library.and_then(|library| std::fs::read_to_string(library.join(&file)).ok()))
 }
 
-/// Links the spec at `path` with the configuration `config`, or as SANY does without one.
 fn link(
     source: &str,
     path: &Path,
@@ -109,7 +107,6 @@ fn link(
     link_checked(source, path, library, config, false)
 }
 
-/// Links the spec at `path`, checking its levels when `is_level_checked`.
 fn link_checked(
     source: &str,
     path: &Path,
@@ -149,8 +146,6 @@ fn write_environment(
     dump::environment(&link(source, path, library, config)).write(out);
 }
 
-/// The IR of a model whose Init and Next are a placeholder and whose configuration names each
-/// definition of the environment, by key, as an invariant, so it holds every definition.
 fn lower_definitions(
     environment: &Environment,
     ranked: RankedTexts,
@@ -243,8 +238,6 @@ fn write_ir(out: &mut String, lowered: Result<Vec<u8>, FrontError>) {
     }
 }
 
-/// The IR of a model's environment, with the texts ranked in TLC's string order, as `ir` writes a
-/// module's.
 fn write_model_ir(out: &mut String, config: &str, spec_path: &Path, library: Option<&Path>) {
     let source = std::fs::read_to_string(spec_path).unwrap_or_default();
     let load_module = |name: &str| load(spec_path, library, name);
@@ -282,7 +275,6 @@ fn write_model_ir(out: &mut String, config: &str, spec_path: &Path, library: Opt
     write_ir(out, lowered);
 }
 
-/// The IR of a model as `check.ts` lowers it, without TLC's actions, which the engine splits.
 fn write_model_full(out: &mut String, config: &str, spec_path: &Path, library: Option<&Path>) {
     let options = ModelOptions {
         libraries: library.as_slice(),
@@ -295,8 +287,6 @@ fn write_model_full(out: &mut String, config: &str, spec_path: &Path, library: O
     write_ir(out, lower_model(spec_path, config, &options));
 }
 
-/// TLC's orders of a model: its string order, the root module's variables and constants, and the
-/// root module's definitions in the order TLC computes them.
 fn write_order(out: &mut String, config: &str, spec_path: &Path, library: Option<&Path>) {
     let source = std::fs::read_to_string(spec_path).unwrap_or_default();
     let load_module = |name: &str| load(spec_path, library, name);
@@ -375,9 +365,6 @@ fn write_pcal_validation(out: &mut String, source: &str, version: TlcVersion) {
     out.push('}');
 }
 
-/// TLC's startup decision for a model (`tla_front::startup`), against the definitions the front
-/// end marks normalized: each definition TLC attempts, by rule, and each one whose decision
-/// differs from the mark.
 fn write_startup(
     out: &mut String,
     source: &str,
@@ -581,7 +568,6 @@ fn main() -> ExitCode {
             });
             dump::specification(&specification).write(&mut line);
         } else if mode == "startup" {
-            // The line names the configuration and then, after a tab, the spec.
             let spec = std::fs::read_to_string(spec_path).unwrap_or_default();
             write_startup(
                 &mut line,
@@ -591,7 +577,6 @@ fn main() -> ExitCode {
                 &source,
             );
         } else if mode == "model" {
-            // The line names the configuration and then, after a tab, the spec.
             let spec = std::fs::read_to_string(spec_path).unwrap_or_default();
             write_environment(
                 &mut line,

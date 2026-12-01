@@ -1,10 +1,3 @@
-//! What Backend.Prep does to an obligation before a backend's frontend: normalize_expand, which
-//! expands definitions, runs Expr.Elab.normalize and the frontend methods the obligation cites, then
-//! trivial and flatten. A port of `src/prover/prep/normalize.ts`.
-//!
-//! The TypeScript's module-level `createContextMap`s live in thread-locals here, so they share each
-//! mapped prefix of a context across obligations as the TypeScript's do.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -69,7 +62,6 @@ thread_local! {
             expand_definition(false, current, hyp)
         }));
 
-    // let_normalize on each hypothesis, and whether the context so far is non_temporal.
     static NORMALIZE_LET_CONTEXT: SharedContextMap<bool> =
         RefCell::new(ContextMap::new(true, |is_context_non_temporal, hyp, _| {
             Ok((
@@ -84,7 +76,6 @@ thread_local! {
         }));
 }
 
-/// Forgets the mapped contexts.
 pub(crate) fn reset_caches() {
     for context_map in [&EXPAND_DEFINITIONS_AND_PRAGMAS, &EXPAND_DEFINITIONS] {
         context_map.with(|shared| shared.borrow_mut().clear());
@@ -119,7 +110,6 @@ const TEMPORAL_BUILTINS: [Builtin; 6] = [
     Builtin::Cdot,
 ];
 
-// The expressions of a hypothesis that Visit.iter visits, none for a hidden one.
 fn get_visited_exprs(hyp: &Hyp) -> Vec<Expr> {
     match &hyp.core {
         HypCore::Fresh { domain, .. } => domain.iter().cloned().collect(),
@@ -150,7 +140,6 @@ fn get_visited_exprs(hyp: &Hyp) -> Vec<Expr> {
     }
 }
 
-// Elab.non_temporal: no temporal operator, but in hidden hypotheses.
 fn is_non_temporal(expression: &Expr) -> bool {
     match &expression.core {
         ExprCore::Tsub { .. } | ExprCore::Fair { .. } => false,
@@ -169,7 +158,6 @@ fn is_non_temporal(expression: &Expr) -> bool {
     }
 }
 
-// Elab.let_normalize: each LET definition is substituted into the rest of the LET.
 fn normalize_let(expression: &Expr) -> Result<Expr> {
     let ExprCore::Let { definitions, body } = &expression.core else {
         return map_children(expression, &mut normalize_let);
@@ -228,7 +216,6 @@ fn is_same_head(left: &ExceptPoint, right: &ExceptPoint) -> bool {
     }
 }
 
-// The field of a record constructor that a point names, as a field or as a string argument.
 fn get_record_field<'record>(record: &'record Expr, point: &ExceptPoint) -> Option<&'record Field> {
     let name = match point {
         ExceptPoint::Dot(field) => Some(field),
@@ -245,8 +232,6 @@ fn get_record_field<'record>(record: &'record Expr, point: &ExceptPoint) -> Opti
     }
 }
 
-// Elab.except_normalize: [f EXCEPT p1 = b1, ...] folds left to right into f, sharing each prefix of
-// adjacent updates and updating a record constructor in place on a field it has.
 fn normalize_except(expression: &Expr) -> Result<Expr> {
     let ExprCore::Except { function, specs } = &expression.core else {
         return map_children(expression, &mut normalize_except);
@@ -347,9 +332,6 @@ pub fn normalize_sequent(sequent: &Sequent) -> Result<Sequent> {
     })
 }
 
-/// The anonymizer's instance expander and warning sink: Expr.Anon's anon, which only meets the names
-/// that lambdification binds, so it never expands an instance, and warns of nothing the frontend
-/// doesn't; what it would warn of is kept for the frontend's sink.
 #[derive(Default)]
 struct LambdifyHost {
     warnings: Vec<ObligationWarning>,
@@ -370,9 +352,6 @@ impl AnonymizerHost for LambdifyHost {
     }
 }
 
-// expand_enabled_cdot: the first frontend the methods cite, in tlapm's order, transforms the
-// obligation. Its soundness checks throw a TlaProverError, as tlapm then runs no backend. What a
-// frontend prints as it runs goes to `warn`.
 fn expand_enabled_cdot(
     sequent: Sequent,
     frontends: &[String],
@@ -390,8 +369,6 @@ fn expand_enabled_cdot(
             return check_level_change(&sequent);
         }
         if has("enabledaxioms") {
-            // The property is on each leaf of a theorem that cites the directive (Module.Elab's
-            // check), and false where the leaf depends on an assumption of level above 1.
             if let Some(is_sound) = is_enabled_axioms_sound {
                 warn(ObligationWarning {
                     text: "expr has ENABLEDaxioms property ===".to_owned(),
@@ -407,7 +384,6 @@ fn expand_enabled_cdot(
         }
         return Ok(sequent);
     }
-    // Expr.Anon's anon, which only meets the names that lambdification binds.
     let mut anonymizer = create_anonymizer(Rc::new(Counter {
         value: Cell::new(0),
     }));
@@ -522,7 +498,6 @@ fn is_unbounded(bound: &Bound) -> bool {
     matches!(bound.domain, BoundDomain::NoDomain)
 }
 
-// extract_equalities: the equalities in a conjunction, apart from the rest of it.
 fn extract_equalities(expression: &Expr) -> (Vec<Expr>, Option<Expr>) {
     match &expression.core {
         ExprCore::List {
@@ -652,7 +627,6 @@ mod tests {
     use super::*;
     use crate::prep::fingerprint::tests::{describe, parse_sequent};
 
-    /// An outcome as the TypeScript script prints it: the result, or `!` and the error, on one line.
     fn print_outcome<Value>(result: Result<Value>, print: impl Fn(Value) -> String) -> String {
         match result {
             Ok(value) => print(value),
@@ -683,16 +657,6 @@ mod tests {
         }
     }
 
-    /// Checks one case: the obligation's method (`-` for none), the sequent, then a line per
-    /// outcome, `key value`, where a value `=other` repeats the input's (`in`) or an earlier
-    /// outcome's. `fm` is the frontends `findMethods` finds; `ed` is `expandDefs` without pragmas;
-    /// `ns` `normalizeSequent` after `expandDefs`; `ne` `normalizeExpand`, and `tr` and `fl`
-    /// `isTrivial` and `flatten` of it; `xe`, `xc` and `xl` `normalizeExpand` with the frontends
-    /// ExpandENABLED and AutoUSE, ExpandCdot, and Lambdify. A sequent compares as the sequent its
-    /// JSON reads back to.
-    ///
-    /// The JSON reader leaves out a pragma's methods, so for an obligation without a method of its
-    /// own, `fm` stands for what `find_methods` would find; one with a method takes the default path.
     fn check_case(case: &str, failures: &mut Vec<String>) {
         let mut lines = case.lines();
         let header = lines.next().unwrap_or_default();
@@ -797,9 +761,6 @@ mod tests {
         cases.len()
     }
 
-    /// Obligations of the tlapm corpus, one for each kind of outcome, without the hypotheses
-    /// nothing refers to, then synthetic ones for the EXCEPT, LET, trivial and flatten edge cases.
-    /// The outcomes come from running `normalize.ts` under Bun on these sequents.
     const CASES: &str = r##"
 = isabelle|(auto intro: inIrrefl)|
 {"context":[],"active":{"kind":"Quant","quantifier":"Forall","bounds":[{"name":"S","level":"Constant","domain":{"kind":"NoDomain"}}],"body":{"kind":"Quant","quantifier":"Exists","bounds":[{"name":"x","level":"Constant","domain":{"kind":"NoDomain"}}],"body":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Notmem"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":2}]}}}}

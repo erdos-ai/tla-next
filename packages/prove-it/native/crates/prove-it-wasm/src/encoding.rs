@@ -30,7 +30,6 @@ fn put_units(out: &mut Vec<u8>, units: impl ExactSizeIterator<Item = u16>) {
     }
 }
 
-/// Appends a value to `out`.
 pub fn encode(value: &HostValue, out: &mut Vec<u8>) {
     macro_rules! elements {
         ($tag:expr, $values:expr) => {{

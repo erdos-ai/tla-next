@@ -1,9 +1,5 @@
 // Ported from Z3 (src/math/grobner/pdd_simplifier.h, src/math/grobner/pdd_simplifier.cpp), MIT
-// license, see z3-license.txt. The passes that dd::solver::simplify runs before saturation: solve
-// linear equations for their top variable, retire equations whose top variable occurs nowhere
-// else, subtract equations that share a lo part, and eliminate variables that occur as leaves.
-// The extended linear pass works only modulo 2 and the dual elimination is disabled in Z3, so
-// neither is ported. No pass makes a value outside an operation, so none can run out of nodes.
+// license, see z3-license.txt.
 use std::collections::HashMap;
 
 use crate::lp::dependency::mk_join;
@@ -48,8 +44,6 @@ impl<'a> PddSimplifier<'a> {
         self.simplify_linear(linear)
     }
 
-    // simplify_linear_step: solves each linear equation for its top variable, which it eliminates
-    // from the others, and moves it to the solved equations.
     fn simplify_linear(&mut self, mut linear: Vec<usize>) -> bool {
         let mut use_list = self.get_use_list();
         let solver = &mut *self.solver;
@@ -72,7 +66,6 @@ impl<'a> PddSimplifier<'a> {
             let source_poly = self.solver.arena[source].poly;
             let variable = self.solver.manager.var(source_poly);
             let mut is_all_reduced = true;
-            // Equations added to the uses of the variable during the walk are not walked.
             let length = use_list[variable].len();
             for index in 0..length {
                 let target = use_list[variable][index];
@@ -118,7 +111,6 @@ impl<'a> PddSimplifier<'a> {
         kept > 0 || has_conflict
     }
 
-    // simplify_cc_step: replaces p*x + q and r*y + q by p*x + q and p*x - r*y, when p or r is a value.
     fn simplify_cc_step(&mut self) -> bool {
         let solver = &mut *self.solver;
         let mut los = HashMap::new();
@@ -154,7 +146,6 @@ impl<'a> PddSimplifier<'a> {
         is_reduced
     }
 
-    // simplify_leaf_step: removes a*x + b from the equations where x occurs as a leaf, for a value a.
     fn simplify_leaf_step(&mut self) -> bool {
         let mut use_list = self.get_use_list();
         let mut index = 0;
@@ -198,8 +189,6 @@ impl<'a> PddSimplifier<'a> {
         false
     }
 
-    // simplify_elim_pure_step: an equation linear in its top variable, which occurs nowhere else, is
-    // solved.
     fn simplify_elim_pure_step(&mut self) -> bool {
         let use_list = self.get_use_list();
         let solver = &mut *self.solver;

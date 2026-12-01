@@ -1,9 +1,3 @@
-//! Prep.find_meth and Prep.compute_meth: the methods the pragmas an obligation cites select, each a
-//! prover with its time limit, or a frontend that rewrites the obligation first. A malformed method
-//! is a located `ObligationError::Method`: tlapm warns where it is and Prep.ship catches
-//! compute_meth's failure, leaving only that obligation untreated. A port of
-//! `src/prover/prep/methods.ts`.
-
 use crate::errors::{ObligationError, Result, quote_ocaml};
 use crate::expression::{DefnCore, Expr, ExprCore, HypCore, Locus, Sequent, Visibility, to_index};
 use crate::pragma::{OldMethod, PragmaSetting, PragmaSpan, PragmaValue};
@@ -26,7 +20,6 @@ pub struct FoundMethods {
     pub provers: Vec<Method>,
 }
 
-// The methods that rewrite an obligation in Prep.expand_enabled_cdot instead of proving it.
 const FRONTENDS: [&str; 6] = [
     "expandenabled",
     "expandcdot",
@@ -46,12 +39,10 @@ const LS4_SECONDS: f64 = 10.0;
 const RLIMIT_BASE: f64 = 3_000_000.0;
 const MAX_RLIMIT: f64 = 4_294_967_295.0;
 
-/// Whether the method rewrites an obligation rather than proving it.
 pub fn is_frontend(prover: &str) -> bool {
     FRONTENDS.contains(&prover)
 }
 
-// Params.default_method: what tlapm tries when a step cites no prover.
 fn get_default_methods() -> Vec<Method> {
     let method = |prover: &str, seconds: f64, tactic: Option<&str>| Method {
         prover: prover.to_owned(),
@@ -72,8 +63,6 @@ struct KnownProver {
     is_budgeted: bool,
 }
 
-// compute_meth's names for each prover, and the Method.t constructor and default time each
-// selects. The SMT solvers take a resource budget.
 fn get_known_prover(name: &str) -> Option<KnownProver> {
     let (prover, seconds, is_budgeted) = match name {
         "zenon" => ("zenon", ZENON_SECONDS, false),
@@ -126,8 +115,6 @@ fn get_prover_method(
     }
 }
 
-// Errors.err ~at: where compute_meth's error points, the setting's hint, the pragma's use or an
-// argument, which Prep.ship then fails on.
 fn method_error(message: impl Into<String>, at: Option<&Locus>) -> ObligationError {
     ObligationError::Method {
         message: message.into(),
@@ -135,8 +122,6 @@ fn method_error(message: impl Into<String>, at: Option<&Locus>) -> ObligationErr
     }
 }
 
-/// A hint's locus in the pragma's file: the span's line and columns, each counted from 1, as the
-/// loci of the file's expressions are.
 fn get_span_locus(pragma: &Locus, span: PragmaSpan) -> Locus {
     let line = u32::try_from(span.line + 1).unwrap_or(u32::MAX);
     Locus {
@@ -234,7 +219,6 @@ fn ldexp(value: f64, exponent: i32) -> f64 {
     f64::from_bits(sign | result)
 }
 
-// A C99 decimal float: `\d+\.?\d*|\.\d+` with an optional `e[+-]?\d+`.
 fn is_decimal_float(text: &str) -> bool {
     let (mantissa, exponent) = match text.find(['e', 'E']) {
         Some(at) => (&text[..at], Some(&text[at + 1..])),
@@ -305,13 +289,9 @@ fn get_rlimit(budget: &str, at: Option<&Locus>) -> Result<u64> {
             at,
         ));
     };
-    // The product is at most MAX_RLIMIT, a whole number below 2^32.
     Ok((count * RLIMIT_BASE).min(MAX_RLIMIT).trunc().max(1.0) as u64)
 }
 
-// compute_meth: a group of a pragma's settings, read in order, where each @ takes the next
-// argument the pragma is applied to at `use_locus`; `pragma` is where the definition carrying the
-// pragma is, which names the file its hints are in.
 fn compute_method(
     settings: &[PragmaSetting],
     args: &[Expr],
@@ -325,7 +305,6 @@ fn compute_method(
     let mut rlimit = None;
     let mut tactic = None;
     let mut rest = args;
-    // The next argument the pragma is applied to, for an @.
     fn take<'a>(rest: &mut &'a [Expr], use_locus: Option<&Locus>) -> Result<&'a Expr> {
         match rest.split_first() {
             Some((argument, remaining)) => {
@@ -381,7 +360,6 @@ fn compute_method(
                     let argument = take(&mut rest, use_locus)?;
                     match &argument.core {
                         ExprCore::Num { integer, fraction } => {
-                            // float_of_string (Printf.sprintf "%s.%s" s1 s2).
                             timeout = Some(
                                 parse_ocaml_float(&format!("{integer}.{fraction}"))
                                     .unwrap_or(f64::NAN),
@@ -433,7 +411,6 @@ fn compute_method(
     Ok(get_prover_method(&known, timeout, rlimit, tactic))
 }
 
-// An old-style method, as Method_prs reads it, with its default time unless it names one.
 fn get_old_method(method: &OldMethod) -> Result<Method> {
     let Some(known) = get_known_prover(&method.name) else {
         return Err(ObligationError::prover(format!(
@@ -454,16 +431,9 @@ enum Cited<'a> {
     Meth(&'a OldMethod),
 }
 
-// find_meth: an obligation whose proof names a method keeps it. Otherwise each visible fact that
-// cites a pragma, alone or applied to arguments, adds the methods its groups compute, and each that
-// cites a theorem or carries an old-style method adds that method. A pragma that a fact from
-// another BY or USE cites drops the methods found so far: tlapm compares the USE locations
-// physically, as tla-ts compares the objects. Here they are compared by value: each BY or USE
-// has its own place in the source.
 fn get_cited_methods(sequent: &Sequent) -> Result<Vec<Method>> {
     let mut cited: Vec<Option<Cited>> = Vec::with_capacity(sequent.context.len());
     let mut methods = Vec::new();
-    // `null` before any pragma is cited, which no fact's location equals.
     let mut use_location: Option<Option<&Locus>> = None;
     for (index, hyp) in sequent.context.iter().enumerate() {
         let fact = match &hyp.core {
@@ -704,7 +674,6 @@ mod tests {
         ]]
     }
 
-    /// A JavaScript number as a template literal prints it.
     fn show_number(number: f64) -> String {
         if number.is_infinite() {
             "Infinity".to_owned()
@@ -713,7 +682,6 @@ mod tests {
         }
     }
 
-    /// The scratch script's rendering of findMethods' result.
     fn show(context: Vec<Hyp>, method: Option<OldMethod>) -> String {
         let sequent = Sequent {
             context,
@@ -752,7 +720,6 @@ mod tests {
     const DEFAULTS: &str =
         "frontends=[] provers=[smt:5000:-:-,zenon:10000:-:-,isabelle:30000:-:auto]";
 
-    // The expected values below come from Bun, running the TypeScript.
     #[test]
     fn keeps_the_obligation_method() {
         assert_eq!(show(vec![], None), DEFAULTS);
@@ -840,7 +807,6 @@ mod tests {
         )
     }
 
-    // A budget is "r" and what OCaml's float_of_string_opt reads whole, C's way.
     #[test]
     fn parses_budgets() {
         let cases = [
@@ -1036,7 +1002,6 @@ mod tests {
         crate::expression::located(expression.core.clone(), location)
     }
 
-    // Where each error points: the setting's hint (defpt), the use (usept), or the argument.
     #[test]
     fn places_its_errors() {
         let hint = |hint: &str, value: PragmaValue, start: usize, end: usize| PragmaSetting {

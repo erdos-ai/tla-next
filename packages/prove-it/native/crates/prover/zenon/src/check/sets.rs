@@ -1,6 +1,3 @@
-//! The checks of the TLA+ extension's rules for set membership, set equality and subsets, after the
-//! lemmas in Zenon.thy that justify them.
-
 use super::terms::{
     Checked, Checker, RuleSpec, Term, TermKind, and, app, domain, ensure, equal, equiv, expect_app,
     expect_not, fapply, imply, instantiate, is_app, is_variable, member, not, spec,
@@ -339,7 +336,6 @@ fn except_notin_funcset(args: &[Term]) -> Checked<RuleSpec> {
     )
 }
 
-// x = {} or {} = x, where `empty` is the side of the empty set.
 fn set_equal_empty(args: &[Term], empty: usize, checker: &mut Checker<'_>) -> Checked<RuleSpec> {
     let sides = expect_app(&args[0], "=", Some(2))?;
     ensure(is_variable(&sides[empty], "TLA.emptyset"))?;
@@ -394,7 +390,6 @@ fn subseteq_cap(args: &[Term], is_negated: bool) -> Checked<RuleSpec> {
     )
 }
 
-/// `SET_RULES`.
 pub fn set_rules(
     name: RuleName,
     args: &[Term],

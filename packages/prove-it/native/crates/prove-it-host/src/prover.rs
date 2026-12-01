@@ -18,7 +18,6 @@ use crate::hooks::HookResult;
 use crate::sources::get_text;
 use crate::value::HostValue;
 
-/// What `decide` was asked, read from its arguments.
 struct Request {
     prover: String,
     text: String,
@@ -29,7 +28,6 @@ struct Request {
 
 type Answer = Result<Decision, DecideError>;
 
-/// `decide(prover, text, timeLimitMs, stepLimit)`.
 pub fn decide(arguments: &[HostValue], cancel: Option<Cancel>) -> HookResult {
     let [prover, text, time_limit, step_limit, ..] = arguments else {
         return Err("decide takes a prover, a text, a time limit and a step limit".into());
@@ -98,7 +96,6 @@ fn decide_request(request: Request) -> Answer {
             .name("prove-it decide".into())
             .stack_size(DECIDE_STACK_BYTES)
             .spawn(move || {
-                // It ends when its calling thread does, which drops the sender.
                 for request in received {
                     let answer = catch_unwind(AssertUnwindSafe(|| decide_here(request)));
                     if answered.send(answer).is_err() {
@@ -117,7 +114,6 @@ fn decide_request(request: Request) -> Answer {
         let thread = decide_thread.get_or_insert_with(spawn);
         thread.requests.send(request).expect("the decide thread");
         let answer = thread.answers.recv().expect("the decide thread's answer");
-        // A panic may leave the thread's caches half built, so the next decision gets a new one.
         if answer.is_err() {
             *decide_thread = None;
         }
@@ -182,7 +178,6 @@ mod tests {
         assert_eq!(get_kind(&result), HostValue::text("declined"));
     }
 
-    // Each decision of a calling thread runs on the same decide thread, after the last.
     #[test]
     fn a_thread_decides_again() {
         let arguments = [
@@ -197,7 +192,6 @@ mod tests {
         }
     }
 
-    // Each string is a lone surrogate, which U+FFFD would make the same name.
     #[test]
     fn declines_a_text_that_holds_a_lone_surrogate() {
         let mut text: Vec<u16> = "(assert (= smt__TLA__StrLit_".encode_utf16().collect();

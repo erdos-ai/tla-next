@@ -96,7 +96,6 @@ fn is_written_as_held(store: &Store, id: Id, is_normalized: bool) -> bool {
 pub const AMBIGUOUS_EMPTY: Bail =
     Bail("unsupported: writing an empty sequence that may be TLC's empty record");
 
-// Whether the value is the empty sequence where the store may hold TLC's empty record as it.
 fn is_ambiguous_empty(store: &Store, id: Id) -> bool {
     store.is_empty_tuple_ambiguous() && store.kind_of(id) == KIND_TUPLE && store.size_of(id) == 0
 }
@@ -175,7 +174,6 @@ pub fn write_value(store: &Store, id: Id, out: &mut Vec<u16>) -> Outcome<()> {
             write_value(store, store.get_range_value(id, index), out)
         })?,
         KIND_FUNCTION => {
-            // A function's keys are interned; only a tuple's may not be.
             let keys: Vec<Id> = (0..size)
                 .filter_map(|index| store.peek_key(id, index))
                 .collect();
@@ -319,7 +317,6 @@ fn write_normalized(
     let write = |out: &mut Vec<u16>, id: Id, construction: &Construction| {
         write_normalized(store, id, construction, normalized, out)
     };
-    // The elements of a set of two or more written, which TLC sorted.
     let written = match construction {
         Construction::Set(_, Some(written)) => *written,
         _ => size,
@@ -454,7 +451,6 @@ fn write_normalized(
                     out.extend_from_slice(store.text_of(key_id));
                     push(out, " |-> ");
                 } else {
-                    // The keys of a domain of two or more, which TLC sorted.
                     if !write_element(out, key_id, key) {
                         return false;
                     }
@@ -632,7 +628,6 @@ mod tests {
     use super::*;
     use crate::store::{EMPTY_SET, FALSE};
 
-    // A string of the spec's, which TLC interned as it started.
     fn text(store: &mut Store, text: &str) -> Id {
         let units: Vec<u16> = text.encode_utf16().collect();
         store.get_string_rank(&units);
@@ -685,8 +680,6 @@ mod tests {
         }
     }
 
-    // TLC prints an interval, a SUBSET, a large set of functions and a record as it built them,
-    // which the store forgets.
     #[test]
     fn knows_where_the_text_depends_on_how_tlc_built_the_value() {
         let mut store = new_store();
@@ -731,7 +724,6 @@ mod tests {
                 format_value(&store, id).unwrap()
             );
         }
-        // Normalized, a record's fields are sorted, which is the order the store keeps.
         assert!(is_printable_normalized(&store, record));
         for id in [interval, spaced, power_set, functions, nested] {
             assert!(
@@ -776,10 +768,7 @@ mod tests {
             write(&store, nested, &set(Construction::Interval), false).as_deref(),
             Some("{1..3}")
         );
-        // Held, a set of consecutive integers may be an interval.
         assert_eq!(write(&store, nested, &set(Construction::Held), false), None);
-        // A record prints its fields as written until TLC normalizes it, and as an element of a
-        // set TLC sorted only where both orders agree.
         let record = store
             .function_of(&[a, b], &[integers[1], interval])
             .expect("a record");
@@ -800,7 +789,6 @@ mod tests {
             .expect("a record");
         let records = store.set_of(&[record, other]).expect("a set");
         assert_eq!(write(&store, records, &set(written), false), None);
-        // A function over strings that aren't field names prints with :>.
         let function = store.function_of(&[spaced], &[pair]).expect("a function");
         let keyed = Construction::Function(
             Box::new(Construction::Held),
@@ -811,7 +799,6 @@ mod tests {
             Some("(\"a b\" :> 1..2)")
         );
         assert_eq!(write(&store, function, &Construction::Held, true), None);
-        // A power set enumerates its subsets below a base of 7 elements.
         let subsets: Vec<Id> = [&[][..], &[integers[1]], &[integers[2]], &integers[1..3]]
             .iter()
             .map(|subset| store.set_of(subset).expect("a set"))

@@ -1,5 +1,3 @@
-//! Sets: what TLC keeps lazily, enumerated and tested for membership, and the set operators.
-
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -11,9 +9,7 @@ use crate::value::{
     set_of, unnormalized, unsorted_failure,
 };
 
-/// The reason for a union of a value that isn't a set, which TLC fails to enumerate.
 pub(crate) const UNION_NON_SET: &str = "enumerated the union of a value that isn't a set";
-/// The reason for a union whose first set TLC doesn't enumerate, which TLC fails to enumerate.
 pub(crate) const UNION_FIRST_NON_SET: &str = "enumerated a union with a set TLC doesn't enumerate";
 
 /// Whether `UnionValue.elements` fails at once on a value: a union of a value that isn't
@@ -29,8 +25,6 @@ pub(crate) fn is_failing_union(value: &Value) -> bool {
         || elements(sets).is_ok_and(|sets| sets.first().is_some_and(|set| !is_enumerable(set)))
 }
 
-/// How many elements the evaluator enumerates of a lazy set before it gives up, as the engine
-/// refuses a power set past 2^20.
 const MAXIMUM_ENUMERATION: usize = 1 << 20;
 
 fn checked_size(size: usize, factor: usize) -> Evaluated<usize> {
@@ -66,13 +60,10 @@ pub(crate) fn unordered<T>(print: impl FnOnce() -> T) -> T {
     text
 }
 
-/// How many times the evaluator failed to sort what a lazy intersection, union or difference
-/// enumerates (`sorted_combination`).
 pub(crate) fn combination_sort_failures() -> usize {
     COMBINATION_SORT_FAILURES.with(std::cell::Cell::get)
 }
 
-/// The elements of a lazy set in TLC's order.
 pub fn enumerate(lazy: &Lazy) -> Evaluated<Vec<Value>> {
     let elements = enumerate_lazy(lazy)?;
     if matches!(lazy, Lazy::Subset(_)) {
@@ -268,8 +259,6 @@ pub(crate) fn stream(set: &Value) -> Evaluated<Rc<Vec<Value>>> {
     Ok(Rc::new(all))
 }
 
-// Whether TLC streams a set otherwise than the set enumeration it normalizes it into: a lazy
-// intersection, union, difference or UNION, or a filter the evaluator filtered ahead.
 fn is_streamed(set: &Value) -> bool {
     let Value::Lazy(lazy) = set else {
         return false;
@@ -323,7 +312,6 @@ fn stream_streamed(
     stream_lazy(lazy, visit)
 }
 
-// `stream_until` of a lazy set TLC isn't sure to find empty by its parts.
 fn stream_lazy(lazy: &Lazy, visit: &mut dyn FnMut(&Value) -> Evaluated<bool>) -> Evaluated<bool> {
     start_lazy(lazy)?;
     match lazy {
@@ -622,7 +610,6 @@ fn streamed(set: &Value) -> Option<Streamed> {
         let (mut size, mut is_exact) = (1u128, true);
         for part in parts {
             match part? {
-                // An empty part empties the set before TLC enumerates any (`isEmpty`).
                 Exact(0) => return Some(Exact(0)),
                 Exact(part) => size = size.saturating_mul(part),
                 AtMost(part) => {
@@ -690,7 +677,6 @@ fn streamed(set: &Value) -> Option<Streamed> {
                 Some(AtMost(bound(streamed(enumerated)?)))
             }
             Lazy::Diff(left, _) => Some(AtMost(bound(streamed(left)?))),
-            // `SubsetValue.Enumerator` of a base it normalizes first.
             Lazy::Subset(base) => match base {
                 Value::Set(_) | Value::Interval(..) => match streamed(base)? {
                     Exact(size) if size < 127 => Some(Exact(1 << size)),
@@ -762,8 +748,6 @@ fn check_counted_parts(set: &Value) -> Evaluated<()> {
     start_part(set)
 }
 
-/// Whether a set is, or is built of, a set of functions, records or tuples with an interval part
-/// of more than 2^31 - 1 elements, which TLC fails to count as it asks whether the set is empty.
 pub(crate) fn holds_uncounted_part(set: &Value) -> bool {
     let is_uncounted = |part: &Value| {
         matches!(part, Value::Interval(low, high, _)
@@ -923,7 +907,6 @@ fn count_tested(lazy: &Lazy) -> Evaluated<()> {
     Ok(())
 }
 
-// The sets TLC overrides with Java classes it can't enumerate: Nat, Int, Real and STRING.
 /// The set of functions TLC fails to enumerate (`SetOfFcnsValue.Enumerator`), its domain, or its
 /// range where its domain isn't empty, infinite, that a set is or that a lazy filter filters.
 pub(crate) fn unenumerable_function_set(set: &Value) -> Option<Value> {
@@ -1045,12 +1028,10 @@ pub(crate) fn enumeration_chain(set: &Value) -> Result<Option<Vec<Value>>, ()> {
                 Err(())
             }
         }
-        // The enumerator takes the first set, which it enumerates as it is built.
         Lazy::Union(sets) => {
             if !is_enumerable(sets) {
                 return fails(Some(Vec::new()));
             }
-            // A power set the enumerator enumerates fails as it sizes its base.
             if let Some(chain) = failing_power_set(sets)? {
                 return fails(Some(chain));
             }
@@ -1091,7 +1072,6 @@ fn base_size_chain(base: &Value) -> Result<Option<Vec<Value>>, ()> {
             Lazy::Nat | Lazy::Int | Lazy::Real | Lazy::Strings | Lazy::Seq(_) => {
                 Ok(Some(vec![base.clone()]))
             }
-            // `SubsetValue.size` sizes its own base.
             Lazy::Subset(inner) => Ok(base_size_chain(inner)?
                 .map(|chain| std::iter::once(base.clone()).chain(chain).collect())),
             _ => Err(()),
@@ -1130,8 +1110,6 @@ pub(crate) fn power_set_sizing_chain(set: &Value) -> Option<Vec<Value>> {
     }
 }
 
-/// Whether a set is, or is built of, a power set TLC keeps lazy (`SubsetValue`), which a failure
-/// to count its base may pass through.
 pub(crate) fn holds_power_set(set: &Value) -> bool {
     match set {
         Value::Set(elements) => elements.iter().any(holds_power_set),
@@ -1218,7 +1196,6 @@ fn sorted(values: Vec<Value>) -> Evaluated<Vec<Value>> {
     }
 }
 
-// Every choice of one element from each set, the last set varying fastest.
 fn product(sets: &[Rc<Vec<Value>>]) -> Evaluated<Vec<Vec<Value>>> {
     let mut size = 1;
     for set in sets {
@@ -1318,7 +1295,6 @@ pub fn failing_sets(value: &Value, set: &Value) -> Option<(Vec<Value>, Value, Va
         is_member(value, base).err()?;
         return nested_failure(value, base);
     }
-    // Each element a nested set tests, in the order `is_member` tests them.
     let tested: Vec<(Value, &Value)> = match (&***lazy, value) {
         (Lazy::FunctionSet(domain, range), Value::Function(function)) => {
             // `SetOfFcnsValue.member` compares its domain with the function's, which fails in the
@@ -1343,7 +1319,6 @@ pub fn failing_sets(value: &Value, set: &Value) -> Option<(Vec<Value>, Value, Va
                 .iter()
                 .map(|(name, _)| find_key(function, &Value::Str(Rc::clone(name))).ok()?)
                 .collect();
-            // A function without the fields fails the set's own test: a value that isn't a record.
             let Some(positions) = positions else {
                 return own();
             };
@@ -1371,7 +1346,6 @@ pub fn failing_sets(value: &Value, set: &Value) -> Option<(Vec<Value>, Value, Va
             .iter()
             .map(|element| (element.clone(), base))
             .collect(),
-        // The failure is in the set's own test: a mistyped value.
         (
             Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::FunctionSet(..) | Lazy::RecordSet(..),
             _,
@@ -1388,7 +1362,6 @@ pub fn failing_sets(value: &Value, set: &Value) -> Option<(Vec<Value>, Value, Va
     None
 }
 
-// `failing_sets` of a nested set whose test of `value` fails, after the nested set.
 fn nested_failure(value: &Value, nested: &Value) -> Option<(Vec<Value>, Value, Value)> {
     // A nested product or Seq(S) fails in its own test on a value that isn't a tuple.
     let is_own = matches!(nested, Value::Lazy(lazy) if matches!(***lazy, Lazy::Product(_) | Lazy::Seq(_)))
@@ -1630,13 +1603,11 @@ pub(crate) fn member_filtered(
                 _ => mistyped(value, "Int"),
             },
             Lazy::Real => fail("a membership in Real"),
-            // `AnySet.member`.
             Lazy::Any => Ok(true),
             Lazy::Strings => match value {
                 Value::Str(_) => Ok(true),
                 _ => mistyped(value, "STRING"),
             },
-            // `SubsetValue.member`.
             Lazy::Subset(base) => {
                 if !is_enumerable(value) {
                     prepare_member_error_display(value, set, closed)?;
@@ -1760,7 +1731,6 @@ pub(crate) fn member_filtered(
                 }
                 Ok(true)
             }
-            // `Sequences.member`.
             Lazy::Seq(base) => {
                 // TLC takes a function it keeps lazy as a tuple (`toTuple`).
                 if let Value::Lambda(lambda) = value {
@@ -1777,7 +1747,6 @@ pub(crate) fn member_filtered(
                 Ok(true)
             }
             Lazy::Filter(base, predicate) => test_filter(value, base, predicate),
-            // `UnionValue.member`: in an element of an enumerable set of sets.
             Lazy::Union(sets) => {
                 if !is_enumerable(sets) {
                     return fail("a membership in the union of a set TLC doesn't enumerate");
@@ -1797,7 +1766,6 @@ pub(crate) fn member_filtered(
             Lazy::Diff(left, right) => Ok(member_filtered(value, left, test_filter, closed)?
                 && !member_filtered(value, right, test_filter, closed)?),
         },
-        // The `member` of each class of value that isn't a set.
         _ => {
             let kind = match set {
                 Value::Bool(_) => "boolean",
@@ -1869,7 +1837,6 @@ fn domain_size_fails(domain: &Value) -> bool {
     }
 }
 
-// A diagnostic observes only these captured values, never a predicate or body.
 fn captured_display_tree(value: &Value) -> bool {
     match value {
         Value::Set(values) | Value::Unsorted(values) => {
@@ -1963,8 +1930,6 @@ fn prepare_member_error_display(value: &Value, set: &Value, closed: bool) -> Eva
     if closed && captured_display_tree(value) && captured_display_tree(set) {
         return checked;
     }
-    // Where the evaluator doesn't hold the classes TLC prints, a message whose text may fail to
-    // print is one it can't word.
     if checked.is_err() {
         return fail("a membership's message whose values TLC may fail to print");
     }
@@ -2001,7 +1966,6 @@ fn non_tuple(value: &Value, set: &Value, closed: bool) -> Evaluated<bool> {
     )
 }
 
-/// The elements of a function whose domain is 1..n, in order.
 pub fn as_tuple(value: &Value) -> Option<&[Value]> {
     let Value::Function(function) = value else {
         return None;
@@ -2118,7 +2082,6 @@ fn union_contents(left: &Value, right: &Value) -> Evaluated<Value> {
                     }
                     _ => is_member(element, left)?,
                 };
-                // Each element the receiver lacks is collected, up to TLC's bound.
                 if !is_held {
                     crate::value::push_set_element(&mut all, element.clone())?;
                 }
@@ -2222,7 +2185,6 @@ fn walked_integers(left: &Value, tested: &Value, is_kept_in: bool) -> Evaluated<
     };
     points.sort_unstable();
     points.dedup();
-    // The stretches of the interval kept, in order.
     let stretches: Vec<(i64, i64)> = match (tested, is_kept_in) {
         (Value::Interval(other_low, other_high, _), true) => {
             vec![(
@@ -2339,7 +2301,6 @@ fn filter(
             error.is_set_reduction = is_physical_reduction;
             error
         })? {
-            // `cap` and `diff` add each element they keep to a ValueVec.
             crate::value::push_set_element(&mut kept, element)?;
         }
     }
@@ -2366,7 +2327,6 @@ pub(crate) fn is_empty_by_argument(set: &Value) -> bool {
     };
     let is_nonempty = |value: &Value| match value {
         Value::Set(elements) => !elements.is_empty(),
-        // `IntervalValue.size`, which fails past 2^31 - 1 elements.
         Value::Interval(low, high, _) => {
             low <= high && crate::value::interval_size(*low, *high).is_ok()
         }
@@ -2380,7 +2340,6 @@ pub(crate) fn is_empty_by_argument(set: &Value) -> bool {
             Lazy::FunctionSet(..) | Lazy::RecordSet(..) | Lazy::Product(_) => {
                 !is_empty_by_argument(value)
             }
-            // TLC can't tell without enumerating it.
             Lazy::Cap(..) | Lazy::Cup(..) | Lazy::Diff(..) | Lazy::Union(_) | Lazy::Filter(..) => {
                 false
             }
@@ -2411,13 +2370,11 @@ pub(crate) fn is_empty_by_argument(set: &Value) -> bool {
     }
 }
 
-/// The number of elements of a set TLC can count (`size` of its values).
 pub fn cardinality(set: &Value) -> Evaluated<usize> {
     match set {
         Value::Interval(low, high, _) => crate::value::interval_size(*low, *high),
         Value::Lazy(lazy) => match &***lazy {
             Lazy::FunctionSet(domain, range) => function_set_size(set, domain, range),
-            // `UserValue.size`.
             lazy if lazy.is_overridden() => fail_runtime(
                 "sized a set TLC doesn't enumerate",
                 format!(
@@ -2474,7 +2431,6 @@ pub fn cardinality(set: &Value) -> Evaluated<usize> {
     }
 }
 
-/// `EC.TLC_MODULE_OVERFLOW`.
 const OVERFLOW: u32 = 2178;
 
 fn parts_size<'v>(
@@ -2525,8 +2481,6 @@ fn parts_size<'v>(
     Ok(size as usize)
 }
 
-// Whether a set is empty, as TLC's `isEmpty` finds without enumerating it: an enumeration or an
-// interval by itself, a set of functions, records or tuples by its parts.
 fn is_empty(set: &Value) -> bool {
     match set {
         Value::Set(elements) => elements.is_empty(),
@@ -2583,13 +2537,10 @@ mod tests {
     fn keeps_a_set_operation_lazy_as_tlc_does() {
         let nat = || Value::lazy(Lazy::Nat);
         let set = |ints: &[i32]| Value::set(ints.iter().map(|&int| Value::Int(int)).collect());
-        // A reducible operand is filtered by the other, whichever side it is on.
         let unfiltered =
             &mut |_: &Value, _: &Value, _: &crate::eval::Predicate| fail("a lazy filter");
         let cap = intersection(&nat(), &set(&[-1, 1, 2]), unfiltered).expect("an intersection");
         assert!(equals(&cap, &set(&[1, 2])).expect("comparable"));
-        // \cup with an enumerable operand and Nat stays lazy, which TLC tests for membership
-        // but can't enumerate.
         let cup = union(&set(&[-1]), &nat()).expect("a union");
         assert!(is_member(&Value::Int(-1), &cup).expect("a member"));
         assert!(is_member(&Value::Int(7), &cup).expect("a member"));
@@ -2677,8 +2628,6 @@ mod tests {
                 .text,
             "Overflow when computing the number of elements in:\n[0..2 -> 1..2000]"
         );
-        // An empty part decides before TLC asks anything of Nat, and a range of one element
-        // makes one function whatever the domain.
         let nat = || Value::lazy(Lazy::Nat);
         let count = |domain, range| cardinality(&set(domain, range)).expect("a count");
         assert_eq!(count(nat(), Value::empty_set()), 0);
@@ -2687,7 +2636,6 @@ mod tests {
         let large = Value::lazy(Lazy::Subset(Value::interval(1, 40)));
         assert_eq!(count(large, Value::interval(1, 1)), 1);
         assert!(cardinality(&set(nat(), Value::interval(1, 2))).is_err());
-        // A set its parts empty enumerates to nothing, and an empty domain to one function.
         let emptied = set(nat(), Value::empty_set());
         assert!(elements(&emptied).expect("no elements").is_empty());
         let unit = set(emptied, Value::interval(1, 2));
@@ -2701,7 +2649,6 @@ mod tests {
             message(is_member(&empty, &Value::interval(1, 4))),
             "Attempted to check if the value:\n{}\nis in the integer interval 1..4"
         );
-        // An empty interval holds nothing, whatever is checked against it.
         assert!(!is_member(&empty, &Value::interval(4, 1)).expect("no failure"));
         let string = Value::Str(Rc::new(Text {
             units: "a".encode_utf16().collect(),

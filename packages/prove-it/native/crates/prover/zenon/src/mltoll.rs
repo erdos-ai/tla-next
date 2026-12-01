@@ -1,6 +1,4 @@
 // Ported from Zenon's mltoll.ml, as shipped in tlapm. Copyright 2004 INRIA, see LICENSE.
-//! Translates the proof that the search finds into a low-level proof: the derived rules expand into
-//! core rules, and each proof that the search reused becomes a lemma.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -13,14 +11,11 @@ use crate::parse::{Definition, Phrase};
 use crate::proof::{Proof, ProofKey, Rule, RuleName};
 use crate::tla::llproof::get_tla_ll_proof;
 
-/// A translated proof, with the hypotheses it uses that aren't conclusions of the node.
 pub type Translated = (Rc<LlProof>, Vec<Expr>);
 
 pub struct TranslateContext<'a> {
     pub exprs: &'a Expressions,
-    /// Zenon's Index.get_number, which also names the formulas in the Isar output.
     pub get_number: &'a dyn Fn(&Expr) -> usize,
-    /// The proofs that the search reused, which Zenon counts in mlrefc.
     pub shared_proofs: &'a HashSet<ProofKey>,
     pub relations: &'a Relations,
 }
@@ -60,7 +55,6 @@ struct DerivedOrigins {
     transitive_symmetric: Origin,
 }
 
-/// A recomposed disjunction tree, with the translated subproofs it didn't consume.
 type Disjunction<'s> = (Rc<LlProof>, Vec<Expr>, &'s [Translated]);
 
 const LEMMA_PREFIX: &str = "zenon_L";
@@ -70,7 +64,6 @@ pub fn is_meta_name(name: &str) -> bool {
     name.starts_with(META_PREFIX)
 }
 
-/// Zenon's type_to_ident.
 fn to_identifier(type_name: &str) -> String {
     type_name
         .chars()
@@ -116,7 +109,6 @@ fn get_definition(rule: &Rule) -> Result<&Definition, ZenonError> {
         .ok_or_else(|| ZenonError::new("Zenon: a definition rule without its definition"))
 }
 
-/// Zenon's Mlproof.make_node: the node's conclusions and those its subproofs leave open.
 fn make_node(
     conclusions: Vec<Expr>,
     rule: Rule,
@@ -227,7 +219,6 @@ fn get_params(
     }
 }
 
-/// A node of recomp_conj, with the formulas it removes from its subproof's conclusions.
 fn recompose(
     conclusion: Expr,
     rule: LlRule,
@@ -245,7 +236,6 @@ fn recompose(
     )
 }
 
-/// A node of recomp_disj on two recomposed subtrees.
 #[expect(
     clippy::too_many_arguments,
     reason = "a literal port of recomp_disj's node"
@@ -300,8 +290,6 @@ fn take_sub(subs: &[Translated]) -> Result<Disjunction<'_>, ZenonError> {
     };
     Ok((first.0.clone(), first.1.clone(), rest))
 }
-
-// The constructors of Zenon's Mlproof, for the proofs that the translation builds.
 
 fn equal(exprs: &Expressions, left: &Expr, right: &Expr) -> Expr {
     exprs.eapp("=", &[left.clone(), right.clone()])
@@ -424,7 +412,6 @@ fn make_alls(
     make_all(exprs, quantified, term, inner)
 }
 
-/// Zenon's make_impls: the implications from `hypotheses` to `conclusion`, and their proof.
 fn make_implies(
     exprs: &Expressions,
     hypotheses: &[Expr],
@@ -494,7 +481,6 @@ fn make_cut(exprs: &Expressions, formula: &Expr, first: Rc<Proof>, second: Rc<Pr
     )
 }
 
-/// Zenon's inst_nall: the instance of a negated universal at its counterexample.
 fn instantiate_negation(exprs: &Expressions, negation: &Expr) -> Result<(Expr, Expr), ZenonError> {
     if negation.kind != Kind::Not {
         return Err(ZenonError::new("Zenon: inst_nall without a negation"));
@@ -508,7 +494,6 @@ fn instantiate_negation(exprs: &Expressions, negation: &Expr) -> Result<(Expr, E
     ))
 }
 
-/// Zenon's decompose_disj: closes each literal of a disjunction with one of `forms`.
 fn decompose_disjunction(
     exprs: &Expressions,
     formula: &Expr,
@@ -810,7 +795,6 @@ fn get_three(proof: &Proof) -> Result<[Rc<Proof>; 3], ZenonError> {
     }
 }
 
-/// Zenon's make_direct_sym_neq: a != b / b != a / (proof).
 fn make_symmetric_disequality(
     exprs: &Expressions,
     a: &Expr,
@@ -828,7 +812,6 @@ fn make_symmetric_disequality(
     Ok(make_cut(exprs, &reflexive, swapped, refuted))
 }
 
-/// Zenon's make_direct_sym_eq: a = b / b = a / (proof).
 fn make_symmetric_equality(
     exprs: &Expressions,
     a: &Expr,
@@ -857,7 +840,6 @@ fn expand_trans_equal(
     )
 }
 
-/// Zenon's make_ex.
 fn make_existential(
     exprs: &Expressions,
     existential: &Expr,
@@ -874,7 +856,6 @@ fn make_existential(
     ))
 }
 
-/// Zenon's find_diff: the context in which two formulas differ, and the two subterms.
 fn find_diff(
     exprs: &Expressions,
     variable: &Expr,
@@ -944,15 +925,12 @@ fn defines_symbol(side: &Expr, symbol: &str) -> bool {
     matches!(side.kind, Kind::App | Kind::Var) && &*side.symbol == symbol
 }
 
-/// The state of Zenon's Mltoll.translate.
 struct Translator<'a, 'c> {
     context: &'c TranslateContext<'a>,
     translated_exprs: HashMap<Expr, Expr>,
     lemma_numbers: HashMap<ProofKey, usize>,
     lemma_table: HashMap<String, (Lemma, Vec<Expr>)>,
     lemmas: Vec<Lemma>,
-    // Zenon's Eqrel.get_refl_hyp, get_sym_hyp and get_trans_hyp: the hypothesis that states a
-    // property of a relation, which the translation proves from the hypotheses that implied it.
     relation_hypotheses: HashMap<String, Expr>,
     hypothesis_kinds: HashMap<Expr, HypothesisKind>,
 }
@@ -1403,7 +1381,6 @@ impl<'a> Translator<'a, '_> {
         }
     }
 
-    /// Zenon's recomp_disj: consumes the translated subproofs, one for each disjunct.
     fn recomp_disj<'s>(
         &mut self,
         subs: &'s [Translated],
@@ -1802,7 +1779,6 @@ impl<'a> Translator<'a, '_> {
         Ok((proof, origins))
     }
 
-    /// Zenon's make_direct_trans: r(a, b), r(b, c) / r(a, c) / (proof).
     fn make_direct_trans(
         &mut self,
         relation: &str,
@@ -1824,7 +1800,6 @@ impl<'a> Translator<'a, '_> {
         )
     }
 
-    /// Zenon's make_direct_nsym: -r(a, b) / -r(b, a) / (proof).
     fn make_direct_not_sym(
         &mut self,
         relation: &str,
@@ -1956,7 +1931,6 @@ impl<'a> Translator<'a, '_> {
         ))
     }
 
-    /// A derived rule's expansion, with the hypotheses it relies on that no phrase may state.
     fn translate_with(
         &mut self,
         expanded: &Rc<Proof>,
@@ -2173,7 +2147,6 @@ impl<'a> Translator<'a, '_> {
         }
     }
 
-    /// Zenon's translate_pseudo_def: instantiates the defining hypothesis, then rewrites with it.
     fn translate_pseudo_definition(
         &mut self,
         proof: &Proof,
@@ -2365,8 +2338,6 @@ pub fn translate_proof(
             |phrase| matches!(phrase, Phrase::Hyp { formula: stated, .. } if stated == formula),
         )
     };
-    // Zenon's discharge_extra: cuts each hypothesis about a relation that the phrases don't state,
-    // and proves it from the hypotheses that do.
     let charged: Vec<Expr> = translated
         .1
         .iter()

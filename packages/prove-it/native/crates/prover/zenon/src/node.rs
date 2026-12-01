@@ -1,7 +1,5 @@
 // Ported from Zenon's node.ml and heap.ml, as shipped in tlapm. Copyright 2001-2004 INRIA, see
 // LICENSE.
-//! Tableau nodes and the queue that orders them. The search keeps the queue of every open branch,
-//! so the queue is persistent: inserting or removing returns a new queue and shares the rest.
 
 use std::rc::Rc;
 
@@ -25,7 +23,6 @@ pub struct Node {
     pub branches: Vec<Vec<Expr>>,
 }
 
-/// `makeNode`.
 pub fn make_node(
     conclusions: Vec<Expr>,
     rule: Rule,
@@ -47,7 +44,6 @@ struct Cons<T> {
     tail: List<T>,
 }
 
-/// A persistent list, as OCaml's.
 pub struct List<T>(Option<Rc<Cons<T>>>);
 
 impl<T> Clone for List<T> {
@@ -56,7 +52,6 @@ impl<T> Clone for List<T> {
     }
 }
 
-/// Drops the cells one by one, since a branch's queue can hold millions of them.
 impl<T> Drop for List<T> {
     fn drop(&mut self) {
         let mut cell = self.0.take();
@@ -113,7 +108,6 @@ impl<T: Clone> List<T> {
     }
 }
 
-/// A node in the instance heap, with the size of the term that instantiates its formula.
 #[derive(Clone)]
 struct Entry {
     node: Rc<Node>,
@@ -239,7 +233,6 @@ const MAX_INSTANCES: u64 = SMALL_INSTANCES + OLD_INSTANCES;
 const EQUALITY_COUNT: i64 = 10;
 
 impl Default for Queue {
-    /// `EMPTY_QUEUE`.
     fn default() -> Self {
         Queue {
             prop1: List::default(),
@@ -290,7 +283,6 @@ fn can_instantiate(meta: &Expr, expression: &Expr) -> bool {
     }
 }
 
-/// `insertNode`.
 pub fn insert_node(previous: &Queue, node: Rc<Node>) -> Queue {
     let mut queue = previous.clone();
     queue.inserted_count += 1;

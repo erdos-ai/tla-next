@@ -5,15 +5,10 @@ import { getNativeAddon } from "../src/engine/native";
 import { CONFORMANCE_DIRECTORY, getOption, writeResults } from "./corpora";
 import { type BackendVerdict, getSmtVerdict, PROOF_INPUTS_DIRECTORY } from "./proof-records";
 
-// "unsound" is an answer Z3 contradicts, "extra" a proof of an obligation Z3 gave up on.
 type Outcome = "proved" | "missed" | "extra" | "unsound" | "unproved";
 
 const RESULTS_PATH = join(CONFORMANCE_DIRECTORY, ".smt-results.json");
 
-// tlapm gives Z3 5 s of wall-clock time per obligation. On a loaded machine wall-clock time
-// overstates the time on an idle core, so the solver runs with ten times that wall-clock limit, and
-// an answer counts as within the limit by its CPU time, which decides parity, or by its wall-clock
-// time.
 const TIME_LIMIT_MS = 5000;
 const WALL_LIMIT_MS = 10 * TIME_LIMIT_MS;
 
@@ -29,16 +24,12 @@ const listInputs = (directory: string): string[] =>
 const addon = getNativeAddon();
 if (typeof addon === "string") throw new Error(`no native engine: ${addon}`);
 
-// The native SMT decider's verdict. Z3 rejects malformed input with an error, which counts as
-// unknown.
 const decide = (text: string) => {
   const decision = addon.decide("smt", text, WALL_LIMIT_MS, undefined, undefined);
   if (decision.kind === "declined") throw new Error(`smt declined: ${decision.reason}`);
   return decision.kind === "decided" ? decision.verdict : "unknown";
 };
 
-// An answer that contradicts Z3 is unsound whenever it comes, and other answers count only within
-// the time limit.
 const getOutcome = (z3: BackendVerdict, ours: BackendVerdict, isInTime: boolean): Outcome => {
   if ((ours === "unsat" && z3 === "sat") || (ours === "sat" && z3 === "unsat")) return "unsound";
   if (ours === "unsat" && isInTime) return z3 === "unsat" ? "proved" : "extra";

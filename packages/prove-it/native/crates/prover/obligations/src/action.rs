@@ -1,10 +1,6 @@
 //! A port of tlapm's Expr.Action. Lambdifying gives each ENABLED and \cdot a LAMBDA over the
 //! variables it binds, after expanding the definitions soundness needs expanded. The ExpandENABLED
 //! and ExpandCdot frontends then replace each LAMBDA with an existential quantifier.
-//! A port of `src/obligations/action.ts`.
-//!
-//! The TypeScript's `Anonymizer` closes over its instance expander and warning sink; the Rust
-//! passes them beside it as an `AnonymizerHost`, which each function here takes with the anonymizer.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -49,7 +45,6 @@ fn get_nested_cdot_spaced() -> String {
     format!("{NESTED_CDOT} For example, writing `BY ExpandCdot`.")
 }
 
-// Visit.map_visible_hyp with no state.
 fn map_visible_children(
     expression: &Expr,
     map: &mut dyn FnMut(&Expr) -> Result<Expr>,
@@ -69,7 +64,6 @@ fn get_hyp(scope: &ScopeRef, index: isize) -> Result<Hyp> {
         .ok_or_else(ObligationError::assert_failure)
 }
 
-/// `isActionOperator`: the builtin when the expression is ENABLED or \cdot.
 fn is_action_operator(expression: &Expr) -> Option<Builtin> {
     match expression.core {
         ExprCore::Internal {
@@ -102,16 +96,12 @@ fn get_decremented_level(level: Option<usize>) -> Option<usize> {
     level.map(|level| level.saturating_sub(1).max(1))
 }
 
-/// The options and the warning sink every pass of this module threads through.
 struct Pass<'sink, 'warn> {
     options: ActionOptions,
     on_warning: &'sink mut Warn<'warn>,
 }
 
 impl Pass<'_, '_> {
-    // auto_expansion_of_defs. ENABLED and the first argument of \cdot need every definition of
-    // action level expanded, a prime lowers that bound to 1, and so does the second argument of
-    // \cdot.
     fn expand_definitions(
         &mut self,
         scope: &ScopeRef,
@@ -317,9 +307,6 @@ impl Pass<'_, '_> {
         self.expand_definitions(scope, &expanded, Some(level))
     }
 
-    // lambdify_action_operators. A variable met directly binds into current, and one met under a
-    // prime into primed. ENABLED A binds the primes of A, and A \cdot B binds those of A and the
-    // unprimed variables of B, each as an opaque name such as x#enabled#prime1.
     fn bind_variables(
         &mut self,
         current: Option<&RefCell<FreshNames>>,
@@ -462,8 +449,6 @@ impl Pass<'_, '_> {
         ))
     }
 
-    // replace_action_operators_with_quantifiers: each lambdified ENABLED or \cdot that the frontend
-    // expands becomes \E over the parameters of its LAMBDA.
     fn replace_with_quantifiers(
         &mut self,
         scope: &ScopeRef,
@@ -549,7 +534,6 @@ impl Pass<'_, '_> {
     }
 }
 
-// expand_propositional_action_operators: UNCHANGED v, [A]_v and <<A>>_v in terms of primes.
 fn expand_propositional(expression: &Expr) -> Result<Expr> {
     if let ExprCore::Apply { args, .. } = &expression.core
         && args.len() == 1
@@ -611,7 +595,6 @@ fn get_hash(text: &str) -> u32 {
                 .fold(0, |word, byte| (word << 8) | u32::from(*byte)),
         );
     }
-    // JavaScript's `^` takes the length modulo 2^32.
     hash ^= bytes.len() as u32;
     hash = (hash ^ (hash >> 16)).wrapping_mul(0x85eb_ca6b);
     hash = (hash ^ (hash >> 13)).wrapping_mul(0xc2b2_ae35);
@@ -640,8 +623,6 @@ fn get_hashtbl_keys(names: &[String]) -> Vec<String> {
     buckets.concat()
 }
 
-// shift_indices_after_lambdify, a Subst.map_visible_hyp that makes room in each new LAMBDA body
-// for its parameters and drops the placeholder parameter.
 fn shift_indices(substitution: &Substitution, expression: &Expr) -> Result<Expr> {
     if let ExprCore::Apply { operator, args } = &expression.core
         && is_action_operator(operator).is_some()
@@ -651,8 +632,6 @@ fn shift_indices(substitution: &Substitution, expression: &Expr) -> Result<Expr>
         else {
             return Err(ObligationError::assert_failure());
         };
-        // The TypeScript fails with a TypeError on a LAMBDA without parameters, which the parser
-        // never builds; the Rust reports an assertion.
         let Some((placeholder, params)) = params.split_first() else {
             return Err(ObligationError::assert_failure());
         };
@@ -694,13 +673,10 @@ fn shift_indices(substitution: &Substitution, expression: &Expr) -> Result<Expr>
     }
 }
 
-// normalize_lambda_param_names.
 fn rename_params(is_keeping_names: bool, expression: &Expr) -> Result<Expr> {
     if let ExprCore::Apply { operator, args } = &expression.core
         && let Some(builtin) = is_action_operator(operator)
     {
-        // The TypeScript fails with a TypeError on a LAMBDA without parameters, which only a
-        // LAMBDA whose sole parameter is named `_` becomes; the Rust reports an assertion.
         let (1, Some(ExprCore::Lambda { params, body })) =
             (args.len(), args.first().map(|lambda| &lambda.core))
         else {
@@ -744,7 +720,6 @@ fn rename_params(is_keeping_names: bool, expression: &Expr) -> Result<Expr> {
     })
 }
 
-// check_arity.
 fn check_arity(expression: &Expr) -> Result<Expr> {
     if let Some(args) = is_builtin_apply(expression, Builtin::Cdot)
         && args.len() == 1
@@ -755,7 +730,6 @@ fn check_arity(expression: &Expr) -> Result<Expr> {
     map_visible_children(expression, &mut check_arity)
 }
 
-// lambdify_action_operators#expand.
 fn lambdify_operators(
     anonymizer: &mut Anonymizer,
     host: &mut dyn AnonymizerHost,
@@ -775,8 +749,6 @@ const LAMBDIFY_ALL: ActionOptions = ActionOptions {
     is_auto_use: true,
 };
 
-/// `lambdify`. `anonymizer` with `host` is the TypeScript's anonymizer; `options` defaults to
-/// every operator with AutoUSE.
 pub fn lambdify(
     anonymizer: &mut Anonymizer,
     host: &mut dyn AnonymizerHost,
@@ -803,7 +775,6 @@ pub fn lambdify(
     )?)
 }
 
-// commute_exists_disjunction: \E x : A \/ B as (\E x : A) \/ (\E x : B), everywhere.
 fn commute_exists_disjunction(expression: &Expr) -> Result<Expr> {
     if let ExprCore::Quant {
         quantifier: Quantifier::Exists,
@@ -843,7 +814,6 @@ fn commute_exists_disjunction(expression: &Expr) -> Result<Expr> {
     map_visible_children(expression, &mut commute_exists_disjunction)
 }
 
-/// `expandActionOperators`: the ExpandENABLED and ExpandCdot frontends (expand_action_operators).
 pub fn expand_action_operators(
     anonymizer: &mut Anonymizer,
     host: &mut dyn AnonymizerHost,
@@ -863,8 +833,6 @@ pub fn expand_action_operators(
 
 #[cfg(test)]
 mod tests {
-    // The expected values come from running `action.ts` under Bun on the same inputs, written and
-    // printed in the compact syntax below by a TypeScript twin of this parser and printer.
     use super::*;
     use crate::anonymize::create_anonymizer;
     use crate::expression::{
@@ -1223,8 +1191,6 @@ mod tests {
         format!("{prefix}{channel}: {}", warning.text)
     }
 
-    /// The anonymizer's host: the test's `createAnonymizer` has no instance expander, and its
-    /// warnings go to the shared list with an `anon ` prefix.
     struct TestHost {
         warnings: Rc<RefCell<Vec<String>>>,
     }

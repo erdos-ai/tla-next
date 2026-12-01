@@ -1,6 +1,3 @@
-//! The translator's tokenizer, as `src/pcal/tokenize.ts` ports `pcal.PcalCharReader` and
-//! `pcal.Tokenize`.
-
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -97,7 +94,6 @@ impl Reader {
     }
 }
 
-/// Symbol.LEFT_PAREN and RIGHT_PAREN of PcalBuiltInSymbols' table.
 const LEFT_PARENS: [&str; 5] = ["(", "[", "{", "<<", "⟨"];
 const RIGHT_PARENS: [&str; 8] = [">>_", "⟩_", "]_", ")", "}", "]", ">>", "⟩"];
 
@@ -115,8 +111,6 @@ struct BuiltIns {
     prefixes: HashSet<String>,
 }
 
-/// PcalBuiltInSymbols.buildHashTable, and buildPrefixHashTable: the prefixes of the symbols that
-/// are not words.
 fn get_built_ins() -> &'static BuiltIns {
     static BUILT_INS: OnceLock<BuiltIns> = OnceLock::new();
     BUILT_INS.get_or_init(|| {
@@ -157,12 +151,10 @@ fn is_space(char: char) -> bool {
     char == ' ' || char == '\u{c}' || char == '\r'
 }
 
-/// PcalBuiltInSymbols.buildStringCharTable.
 fn is_string_char(char: char) -> bool {
     char.is_ascii_alphanumeric() || " ~!@#$%^&*()_-+={}[]|:;<,>.?/`'".contains(char)
 }
 
-/// Tokenize.IsDelimiter: the words and symbols that end an expression of the algorithm.
 const DELIMITERS: &[&str] = &[
     ";",
     "do",
@@ -198,7 +190,6 @@ fn is_delimiter(token: &str) -> bool {
     DELIMITERS.contains(&token)
 }
 
-/// tla2tex.Token's types beyond those TLAToken shares.
 const DASHES: u8 = 6;
 const END_MODULE: u8 = 7;
 
@@ -300,7 +291,6 @@ impl Scan<'_> {
         self.state_.delimiter_line = self.reader.line as i64 - i64::from(self.next_char == '\n');
     }
 
-    /// Tokenize.TokenOut.
     fn token_out(&mut self, kind: u8) -> Result<(), PcalError> {
         if !self.is_expr {
             self.end_expression();
@@ -378,7 +368,6 @@ impl Scan<'_> {
         self.state = state;
     }
 
-    /// One transition of the state machine on the next character.
     fn step(&mut self, next: char) -> Result<(), PcalError> {
         let built_ins = get_built_ins();
         match self.state {
@@ -740,7 +729,6 @@ fn tokenize(
     Ok(create_normalized_expr(scan.lines))
 }
 
-/// Tokenize.TokenizeExpr and TokenizeDefineBlock.
 pub fn tokenize_expr(
     state: &mut TokenizerState,
     reader: &mut Reader,
@@ -749,7 +737,6 @@ pub fn tokenize_expr(
     tokenize(state, reader, true, is_in_define_block)
 }
 
-/// Tokenize.GetAlgorithmToken.
 pub fn get_algorithm_token(
     state: &mut TokenizerState,
     reader: &mut Reader,

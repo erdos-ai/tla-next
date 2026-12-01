@@ -1,9 +1,4 @@
-//! Ported from Z3 (src/qe/lite/qe_lite_tactic.cpp), MIT license, through `qe-lite-fm.ts`. The fm
-//! of qe-lite: Fourier-Motzkin elimination of the integer variables of a quantifier that only occur
-//! in clauses with one linear inequality.
-//!
-//! The TypeScript's constraints are objects that several lists share, compared by identity; here
-//! they live in an arena of the `Fm`, cleared by each run, and the lists hold their indices.
+//! Ported from Z3 (src/qe/lite/qe_lite_tactic.cpp), MIT license.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,14 +11,11 @@ use crate::core::ast::{
 use crate::core::ref_vector::RefVector;
 use crate::util::error::SmtError;
 
-// fm's parameters.
 const FM_LIMIT: u64 = 5_000_000;
 const FM_CUTOFF1: usize = 8;
 const FM_CUTOFF2: usize = 256;
 const FM_EXTRA: usize = 0;
 
-// A clause of Boolean literals and one linear inequality, a1*x1 + ... + an*xn <= c, or < c when
-// strict. A literal is the index of a Boolean constant, negative when negated.
 #[derive(Clone, Debug)]
 struct Constraint {
     lits: Vec<i32>,
@@ -34,7 +26,6 @@ struct Constraint {
     is_dead: bool,
 }
 
-// A constraint's index in the arena.
 type ConstraintId = usize;
 
 fn get_lit_index(lit: i32) -> usize {
@@ -65,7 +56,6 @@ pub struct Fm {
     new_fmls: RefVector,
     counter: u64,
     is_inconsistent: bool,
-    // m_sub_todo: the constraints to check for backward subsumption.
     sub_todo: Vec<ConstraintId>,
     pub num_vars: i32,
 }
@@ -75,7 +65,6 @@ impl Fm {
         Fm::default()
     }
 
-    /// ~fm.
     pub fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.reset_constraints();
         self.new_fmls.reset(m)?;
@@ -127,8 +116,6 @@ impl Fm {
         Ok(())
     }
 
-    // Z3 keeps m_expr2bvar from the previous run, whose indices then point into the new, shorter
-    // m_bvar2expr. This port clears it.
     fn init(&mut self, m: &mut AstManager, fmls: &[Expr]) -> Result<(), SmtError> {
         self.sub_todo.clear();
         self.reset_constraints();
@@ -159,7 +146,6 @@ impl Fm {
             || (m.is_not(expr) && m.is_uninterpreted_const(m.get_arg(expr, 0)))
     }
 
-    // is_linear_mon_core: the variable of x or c*x, or -1.
     fn get_monomial_var(&self, m: &AstManager, expr: Expr) -> Expr {
         if m.get_op(expr) == OP_MUL && m.get_num_args(expr) == 2 {
             let coefficient = m.get_arg(expr, 0);
@@ -201,12 +187,9 @@ impl Fm {
         }
         let lhs = m.get_arg(atom, 0);
         let rhs = m.get_arg(atom, 1);
-        // Z3's fm also eliminates Real variables, whose rational coefficients the port does not
-        // keep.
         m.is_int(lhs) && m.is_numeral(rhs) && self.is_linear_pol(m, lhs)
     }
 
-    // is_occ: a clause of literals with one linear inequality.
     fn is_occ(&self, m: &AstManager, expr: Expr) -> bool {
         if m.get_op(expr) != OP_OR {
             return self.is_linear_ineq(m, expr);
@@ -225,8 +208,6 @@ impl Fm {
         is_found
     }
 
-    // init_forbidden_set: the integer variables that occur outside the clauses are not
-    // eliminated.
     fn init_forbidden_set(&mut self, m: &AstManager, fmls: &[Expr]) -> Result<(), SmtError> {
         self.forbidden_set.clear();
         let mut visited = HashSet::new();
@@ -270,7 +251,6 @@ impl Fm {
         Ok(())
     }
 
-    // toVar.
     fn get_var(&mut self, m: &mut AstManager, expr: Expr) -> usize {
         if let Some(existing) = self.expr2var.get(&expr) {
             return *existing;
@@ -287,7 +267,6 @@ impl Fm {
         variable
     }
 
-    // toLiteral.
     fn get_literal(&mut self, m: &mut AstManager, expr: Expr) -> i32 {
         let is_negated = m.is_not(expr);
         let atom = if is_negated { m.get_arg(expr, 0) } else { expr };
@@ -387,7 +366,6 @@ impl Fm {
         self.arena.len() - 1
     }
 
-    // normalize_coeffs: divides by the gcd of the coefficients and the constant.
     fn normalize_coeffs(&mut self, id: ConstraintId) -> Result<(), SmtError> {
         let constraint = &mut self.arena[id];
         if constraint.xs.is_empty() {
@@ -403,7 +381,6 @@ impl Fm {
         if divisor == 1 {
             return Ok(());
         }
-        // The TypeScript throws a RangeError when every coefficient and the constant are 0.
         if divisor.is_zero() {
             return Err(SmtError::Invariant(
                 "fm divides a constraint by zero".into(),
@@ -472,7 +449,6 @@ impl Fm {
         }
     }
 
-    // to_expr: the constraint as a formula, with a raw reference like Z3's.
     fn to_expr(&self, m: &mut AstManager, id: ConstraintId) -> Result<Expr, SmtError> {
         let constraint = &self.arena[id];
         let mut ineq = -1;
@@ -527,8 +503,6 @@ impl Fm {
         }
     }
 
-    // subsumes: c1's literals are among c2's, the polynomials are the same, and c1's bound is at
-    // most c2's.
     fn is_subsuming(&mut self, first_id: ConstraintId, second_id: ConstraintId) -> bool {
         if first_id == second_id {
             return false;
@@ -632,8 +606,6 @@ impl Fm {
         }
     }
 
-    // sort_candidates: the variables without a lower or upper bound first, then by the number of
-    // constraints they would create.
     fn sort_candidates(&self) -> Vec<usize> {
         let mut costs: Vec<(usize, usize)> = Vec::new();
         for (variable, is_forbidden) in self.forbidden.iter().enumerate() {
@@ -668,8 +640,6 @@ impl Fm {
         costs.into_iter().map(|cost| cost.0).collect()
     }
 
-    // analyze: whether every variable is an integer, and whether x's coefficients are all 1 or
-    // -1.
     fn analyze(&self, constraints: &[ConstraintId], variable: usize) -> (bool, bool) {
         let mut is_unit = true;
         for id in constraints {
@@ -708,8 +678,6 @@ impl Fm {
         }
     }
 
-    // resolve: the combination of a lower and an upper bound of x without x, or None when it
-    // holds.
     fn resolve(
         &mut self,
         lower_id: ConstraintId,
@@ -858,7 +826,6 @@ impl Fm {
         Ok(())
     }
 
-    // copy_remaining: the live constraints of the upper bounds, then of the lower bounds.
     fn copy_remaining(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         let uppers = std::mem::take(&mut self.uppers);
         let lowers = std::mem::take(&mut self.lowers);

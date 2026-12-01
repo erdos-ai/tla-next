@@ -1,7 +1,3 @@
-//! Whether the hypotheses make a relation reflexive, symmetric or transitive, which Zenon's rules
-//! for relations other than = rely on. The property holds when no way for the relation to hold
-//! among three elements satisfies the ground instances of the hypotheses and breaks the property.
-
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -17,9 +13,6 @@ enum Polarity {
 
 const ELEMENTS: [usize; 3] = [0, 1, 2];
 
-// A hypothesis as a test on how a relation holds among three elements: `values` gives the bound
-// variables their elements and bit 3 * i + j of `holds` says whether the relation holds from
-// element i to element j.
 enum GroundTest {
     Constant(bool),
     Not(Box<GroundTest>),
@@ -52,10 +45,6 @@ impl GroundTest {
     }
 }
 
-// The ground instances of a hypothesis over three elements. A universal quantifier where the
-// hypothesis asserts it, or an existential where it denies it, becomes a test over the three
-// elements, which the hypothesis implies. None when the hypothesis says anything but how the
-// relation holds between bound variables, so that it's left out.
 fn get_ground_test(
     formula: &Expr,
     symbol: &str,
@@ -136,8 +125,6 @@ fn get_ground_test(
     }
 }
 
-/// = has every property. Another relation has the ones the hypotheses give it:
-/// `createRelationProperties`.
 pub struct RelationProperties<'a> {
     context: &'a CheckContext,
     cache: HashMap<String, bool>,

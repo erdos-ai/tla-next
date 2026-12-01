@@ -1,8 +1,3 @@
-//! TLC's solutions of a temporal formula (`tableau.ts`): the negated properties and the fairness
-//! in disjunctive normal form, each disjunct split into the checks TLC makes on a behavior graph
-//! and a formula it builds a tableau of. Terms are hash-consed, so two terms are equal just when
-//! their ids are, as `getTermKey` makes them equal by structure with each atom standing for itself.
-
 use std::collections::HashMap;
 
 use crate::Declined;
@@ -19,14 +14,9 @@ pub type TermId = u32;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Boolean(bool),
-    /// A state predicate, by the position of its atom.
     State(u32),
     Enabled(u32),
-    /// An action predicate, with the atom of its fairness's ENABLED.
-    Action {
-        atom: u32,
-        enabled: Option<u32>,
-    },
+    Action { atom: u32, enabled: Option<u32> },
     Not,
     Always,
     Eventually,
@@ -66,7 +56,6 @@ pub struct Model {
 
 pub struct Solution {
     pub tableau: Option<Tableau>,
-    /// The promises, each an Eventually term.
     pub promises: Vec<TermId>,
     pub state_checks: Vec<TermId>,
     pub action_checks: Vec<TermId>,
@@ -91,7 +80,6 @@ fn is_member(items: &[TermId], term: TermId) -> bool {
     items.contains(&term)
 }
 
-// A particle is a set of terms, so its key ignores order and repeats.
 fn particle_key(particle: &[TermId]) -> Vec<TermId> {
     let mut key = particle.to_vec();
     key.sort_unstable();
@@ -135,7 +123,6 @@ impl Terms {
         self.create(kind, vec![left, right])
     }
 
-    /// A conjunction or disjunction, with each operand of the same kind flattened into it.
     pub fn junction(&mut self, kind: Kind, operands: &[TermId]) -> TermId {
         let mut flattened = Vec::with_capacity(operands.len());
         self.flatten_into(kind, operands, &mut flattened);
@@ -179,7 +166,6 @@ impl Terms {
         self.contains(term, |kind| matches!(kind, Kind::Action { .. }))
     }
 
-    /// Whether an Always is anywhere in the term.
     pub fn contains_always(&self, term: TermId) -> bool {
         self.contains(term, |kind| kind == Kind::Always)
     }
@@ -727,8 +713,6 @@ impl Terms {
         Ok(())
     }
 
-    /// The solutions of the formula, as `getSolutions` finds them, or why there are none TLC
-    /// checks: an error TLC reports before the search, which the interpreter reports.
     pub fn solutions(&mut self, formula: TermId) -> Result<Vec<Solution>, Declined> {
         let negated = self.push_negation(formula, false);
         let simplified = self.simplify(negated);

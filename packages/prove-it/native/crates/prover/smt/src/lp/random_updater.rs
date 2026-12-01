@@ -1,8 +1,6 @@
 // Ported from Z3 (src/math/lp/random_updater_def.h, and shift_var and
 // get_freedom_interval_for_column in src/math/lp/int_solver.cpp), MIT license, see
-// z3-license.txt. Moves non-basic columns to random values inside the interval that keeps every
-// row feasible, so that columns with equal values, which theory combination would assume equal,
-// become different.
+// z3-license.txt.
 use std::cmp::Ordering;
 
 use prove_num::{Int, Rational, get_lcm};
@@ -47,8 +45,6 @@ fn set_upper(upper: &mut Option<Impq>, candidate: Impq) {
     }
 }
 
-// get_freedom_interval_for_column: the values of a non-basic column that keep the basic columns
-// that depend on it within their bounds.
 fn get_freedom_interval(solver: &LarSolver<'_>, column: usize) -> Option<FreedomInterval> {
     let core = &solver.core;
     if core.is_base(column) || solver.is_fixed(column) {
@@ -118,7 +114,6 @@ fn get_freedom_interval(solver: &LarSolver<'_>, column: usize) -> Option<Freedom
     })
 }
 
-// int_solver::shift_var.
 fn shift_var(solver: &mut LarSolver<'_>, column: usize) -> bool {
     if solver.is_fixed(column) || solver.is_base(column) || solver.settings().is_canceled() {
         return false;
@@ -188,7 +183,6 @@ fn shift_var(solver: &mut LarSolver<'_>, column: usize) -> bool {
     true
 }
 
-// random_updater::update over the given columns.
 pub fn random_update(solver: &mut LarSolver<'_>, columns: &[usize]) {
     let mut var_set = IndexedUintSet::new();
     for column in columns {

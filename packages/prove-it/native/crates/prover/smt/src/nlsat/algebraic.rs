@@ -1,11 +1,5 @@
 //! Ported from Z3 (src/math/polynomial/algebraic_numbers.cpp, src/util/basic_interval.h,
-//! src/util/mpbq.cpp), MIT license, see z3-license.txt. Real algebraic numbers: a rational, or the
-//! root of a square-free integer polynomial in an open isolating interval of binary rationals whose
-//! ends the polynomial has opposite signs at. Comparing and evaluating refine these intervals in
-//! place, and may find a number rational, as Z3 does, so later operations see Z3's intervals.
-//!
-//! An `Anum` is a shared mutable handle, as the TypeScript object is: refining it through one
-//! handle shows through every other, and the same number may be passed twice (`a + a`).
+//! src/util/mpbq.cpp), MIT license, see z3-license.txt.
 
 use std::cell::{Ref, RefCell, RefMut};
 use std::cmp::Ordering;
@@ -18,17 +12,13 @@ use super::upolynomial::{Upolynomial, UpolynomialManager};
 use super::upolynomial_factorization::{FactorParams, UpolynomialFactors, factor_upolynomial};
 use super::{Int, Rational, SmtError};
 
-// algebraic.factor_max_prime, factor_num_primes and factor_search_size.
 const FACTOR_PARAMS: FactorParams = FactorParams {
     max_prime: 31,
     prime_trials: 1,
     max_search_size: 5000,
 };
-// -algebraic.min_mag: a refined interval narrower than about 1/2^16 is not kept.
 const MIN_MAGNITUDE: i64 = -16;
-// DEFAULT_PRECISION: how far isolate_roots with signs refines each root first.
 const SIGN_PRECISION: u32 = 2;
-// The variables of the polynomials the binary operations build, m_x and m_y.
 const X: Var = 0;
 const Y: Var = 1;
 
@@ -81,7 +71,6 @@ impl Anum {
         *self.0.borrow_mut() = value;
     }
 
-    /// The TypeScript `===` on numbers.
     pub fn ptr_eq(first: &Anum, second: &Anum) -> bool {
         Rc::ptr_eq(&first.0, &second.0)
     }
@@ -120,14 +109,11 @@ struct BqInterval {
     upper: Mpbq,
 }
 
-// One end of the interval select_small picks from: a binary rational end is closed, a rational one
-// open.
 struct SelectEnd {
     value: Rational,
     is_open: bool,
 }
 
-// save_intervals: an interval to restore when refining it made it too narrow to keep.
 struct SavedInterval {
     anum: Anum,
     lower: Mpbq,
@@ -135,14 +121,12 @@ struct SavedInterval {
     is_restored: bool,
 }
 
-// The factor whose Sturm sequence counts the one root in an interval.
 struct IsolatingFactor {
     factor: Upolynomial,
     sequence: Vec<Upolynomial>,
     lower_variations: i64,
 }
 
-// What rational_root_in_interval finds: the rational root, or the refined interval.
 enum RootOrInterval {
     Root(Rational),
     Interval(BqInterval),
@@ -200,7 +184,6 @@ fn mul_intervals(first: &BqInterval, second: &BqInterval) -> BqInterval {
     }
 }
 
-// mpbqi_manager over open intervals, as t_eval uses it.
 struct IntervalOps;
 
 impl ValueOps<BqInterval> for IntervalOps {
@@ -253,7 +236,6 @@ fn get_interval(cell: &AlgebraicCell) -> BqInterval {
     }
 }
 
-// mpz log2 and mlog2: 0 outside the sign they expect.
 fn get_positive_log2(value: &Int) -> i64 {
     if !value.is_positive() {
         0
@@ -270,7 +252,6 @@ fn get_negative_log2(value: &Int) -> i64 {
     }
 }
 
-// magnitude_ub
 fn get_magnitude_upper_bound(value: &Mpbq) -> i64 {
     if value.is_zero() {
         0
@@ -281,7 +262,6 @@ fn get_magnitude_upper_bound(value: &Mpbq) -> i64 {
     }
 }
 
-// magnitude: about log2 of the width of (l, u).
 fn get_magnitude(lower: &Mpbq, upper: &Mpbq) -> i64 {
     if lower.k == upper.k {
         return get_magnitude_upper_bound(lower);
@@ -295,7 +275,6 @@ fn get_magnitude(lower: &Mpbq, upper: &Mpbq) -> i64 {
         - i64::from(upper.k)
 }
 
-// select_integer: the integer select_small takes from scaled ends, preferring a closed end.
 fn select_integer(
     lower: &SelectEnd,
     upper: &SelectEnd,
@@ -321,8 +300,6 @@ fn select_integer(
     (ceil_lower <= floor_upper).then_some(ceil_lower)
 }
 
-// select_small_core: the binary rational between two ends with the smallest power of two as its
-// denominator.
 fn select_small(lower: &SelectEnd, upper: &SelectEnd) -> Mpbq {
     let mut k: u32 = 0;
     loop {
@@ -345,7 +322,6 @@ fn get_cell(anum: Option<&Anum>) -> Result<Ref<'_, AlgebraicCell>, SmtError> {
     anum.ok_or_else(get_error)?.cell().ok_or_else(get_error)
 }
 
-// values[variable], undefined past the end as in a sparse JavaScript array.
 fn get_value(values: &[Option<Anum>], variable: Var) -> Option<&Anum> {
     usize::try_from(variable)
         .ok()
@@ -372,7 +348,6 @@ fn get_extended(values: &[Option<Anum>], variable: Var, anum: &Anum) -> Vec<Opti
     extended
 }
 
-// values[variable] = anum, growing the array as JavaScript does.
 fn set_value(values: &mut Vec<Option<Anum>>, variable: Var, anum: &Anum) {
     let index = variable as usize;
     if values.len() <= index {
@@ -381,8 +356,6 @@ fn set_value(values: &mut Vec<Option<Anum>>, variable: Var, anum: &Anum) {
     values[index] = Some(anum.clone());
 }
 
-// The cell compare_core holds on to: refining a number into a rational detaches it, and it keeps
-// the interval it had then, as the TypeScript's reference to the old cell object does.
 fn update_detached_cell(anum: &Anum, cell: &mut AlgebraicCell) {
     if let Some(current) = anum.cell() {
         cell.lower = current.lower.clone();
@@ -390,8 +363,6 @@ fn update_detached_cell(anum: &Anum, cell: &mut AlgebraicCell) {
     }
 }
 
-// convert: p in the local manager, without its monomials of degree above maxDegree in x. With no
-// source manager, p already is in the local one.
 fn convert(
     local: &mut PolynomialManager,
     source: Option<&PolynomialManager>,
@@ -421,7 +392,6 @@ fn convert(
     local.mk_polynomial(&as_, &ms)
 }
 
-// The evaluation of the binary operations' anumOps: algebraic number arithmetic.
 struct AnumOps<'a> {
     am: &'a mut AlgebraicManager,
 }
@@ -445,7 +415,6 @@ impl ValueOps<Anum> for AnumOps<'_> {
 }
 
 pub struct AlgebraicManager {
-    /// m_limit: the solver's, once set_limit shares it, as with the managers it owns.
     limit: NlsatLimit,
     um: UpolynomialManager,
     pm: PolynomialManager,
@@ -472,8 +441,6 @@ impl AlgebraicManager {
         self.pm.set_limit(limit);
     }
 
-    // Queries.
-
     pub fn is_zero(&self, anum: &Anum) -> bool {
         matches!(&*anum.value(), AnumValue::Rational(value) if value.is_zero())
     }
@@ -492,7 +459,6 @@ impl AlgebraicManager {
         Anum(Rc::new(RefCell::new(anum.value().clone())))
     }
 
-    // is_int: refines the interval until it holds at most one integer, then tests it.
     pub fn is_int(&mut self, anum: &Anum) -> Result<bool, SmtError> {
         match &*anum.value() {
             AnumValue::Rational(value) => return Ok(value.is_int()),
@@ -516,8 +482,6 @@ impl AlgebraicManager {
         Ok(true)
     }
 
-    // is_rational: by the rational root theorem, the only candidate in an interval narrower than
-    // 1/|a_n| is floor(u*|a_n|)/|a_n|.
     pub fn is_rational(&mut self, anum: &Anum) -> Result<bool, SmtError> {
         match &*anum.value() {
             AnumValue::Rational(_) => return Ok(true),
@@ -553,7 +517,6 @@ impl AlgebraicManager {
         Ok(is_root)
     }
 
-    // get_i: which root of its polynomial the number is.
     pub fn get_root_index(&mut self, anum: &Anum) -> u32 {
         let mut value = anum.value_mut();
         match &mut *value {
@@ -567,9 +530,6 @@ impl AlgebraicManager {
         }
     }
 
-    // Cells.
-
-    // mk_algebraic_cell: the coefficients made primitive with a positive leading coefficient.
     fn mk_cell(
         &mut self,
         p: Upolynomial,
@@ -599,7 +559,6 @@ impl AlgebraicManager {
         cell.is_sign_lower_neg = self.um.eval_sign_at_bq(&cell.p, &cell.lower) < 0;
     }
 
-    // set(a, p, l, u, minimal): the root of p in (l, u), a rational when p is linear.
     fn mk_anum(&mut self, p: Upolynomial, lower: Mpbq, upper: Mpbq, is_minimal: bool) -> Anum {
         if p.len() == 2 {
             return Anum::new(
@@ -611,7 +570,6 @@ impl AlgebraicManager {
         Anum::from_cell(self.mk_cell(p, lower, upper, is_minimal))
     }
 
-    // normalize: an interval around zero shrunk to the side of zero holding the root.
     fn normalize(&mut self, anum: &Anum) -> Result<(), SmtError> {
         let interval = {
             let Some(cell) = anum.cell() else {
@@ -630,9 +588,6 @@ impl AlgebraicManager {
         Ok(())
     }
 
-    // Refinement.
-
-    // refine: halves the interval, or finds the number rational and returns false.
     fn refine(&mut self, anum: &Anum) -> Result<bool, SmtError> {
         let refined = {
             let Some(cell) = anum.cell() else {
@@ -660,7 +615,6 @@ impl AlgebraicManager {
         Ok(true)
     }
 
-    // refine_until_prec: refines until the interval is narrower than 1/2^precision.
     fn refine_until_precision(&mut self, anum: &Anum, precision: u32) -> Result<bool, SmtError> {
         let refined = {
             let Some(cell) = anum.cell() else {
@@ -693,7 +647,6 @@ impl AlgebraicManager {
         })
     }
 
-    // restore_if_too_small: swaps the saved interval back in when the current one is too narrow.
     fn restore_if_too_small(&self, saved: &mut SavedInterval) {
         saved.is_restored = true;
         let Some(mut cell) = saved.anum.cell_mut() else {
@@ -706,20 +659,16 @@ impl AlgebraicManager {
         std::mem::swap(&mut cell.upper, &mut saved.upper);
     }
 
-    // ~save_intervals
     fn release_interval(&self, saved: &mut SavedInterval) {
         if !saved.is_restored {
             self.restore_if_too_small(saved);
         }
     }
 
-    // Root isolation.
-
     fn factor(&mut self, p: &[Int]) -> Result<(bool, UpolynomialFactors), SmtError> {
         factor_upolynomial(&mut self.um, p, &FACTOR_PARAMS)
     }
 
-    // isolate_roots(up): the real roots of a univariate polynomial, factor by factor, sorted.
     fn isolate_univariate_roots(&mut self, up: &[Int]) -> Result<Vec<Anum>, SmtError> {
         let mut roots = Vec::new();
         if up.is_empty() {
@@ -736,7 +685,6 @@ impl AlgebraicManager {
         };
         let (is_complete, factors) = self.factor(&nonzero)?;
         for factor in &factors.factors {
-            // The degree is factor.len() - 1.
             if factor.len() <= 1 {
                 continue;
             }
@@ -796,7 +744,6 @@ impl AlgebraicManager {
                 let mut right = middle;
                 let mut next = low;
                 while left < middle && right < high {
-                    // isLess(source[right], source[left])
                     let sign = self.compare(&roots[source[right]], &roots[source[left]])?;
                     let is_less = if sign != 0 {
                         sign < 0
@@ -851,8 +798,6 @@ impl AlgebraicManager {
         count
     }
 
-    // isolate_kth_root: the i-th real root of a square-free p, by bisecting with its Sturm
-    // sequence.
     fn isolate_kth_root(
         &mut self,
         p: &[Int],
@@ -928,8 +873,6 @@ impl AlgebraicManager {
         )
     }
 
-    // rational_root_in_interval: the root of p in (l, u) when it is rational, else the interval
-    // refined below 1/|a_n|.
     fn get_rational_root_in(
         &self,
         p: &[Int],
@@ -958,7 +901,6 @@ impl AlgebraicManager {
         }))
     }
 
-    // isolate_roots_closest_univariate: the roots next to s, s itself when it is a root.
     fn isolate_univariate_closest(
         &mut self,
         pm: &mut PolynomialManager,
@@ -1009,9 +951,6 @@ impl AlgebraicManager {
         Ok(result)
     }
 
-    // isolate_roots(p, x2v): the roots of p in its one unassigned variable at the values of the
-    // others. Resultants eliminate the irrational values, and the roots of the result that are not
-    // roots of p are filtered out.
     pub fn isolate_roots(
         &mut self,
         pm: &mut PolynomialManager,
@@ -1021,8 +960,6 @@ impl AlgebraicManager {
         self.isolate_roots_core(pm, polynomial, values, false)
     }
 
-    // The nested call passes the manager's own polynomial manager as pm, taken out of self.pm for
-    // the call, so is_nested also tells that pm is this.pm.
     fn isolate_roots_core(
         &mut self,
         pm: &mut PolynomialManager,
@@ -1076,7 +1013,6 @@ impl AlgebraicManager {
         self.isolate_vanished_roots(pm, &reduced, values, &xs, x)
     }
 
-    // t_eval with anumOps at the values.
     fn evaluate_anum(
         &mut self,
         pm: &mut PolynomialManager,
@@ -1088,8 +1024,6 @@ impl AlgebraicManager {
         })
     }
 
-    // The resultant vanished, perhaps at another root of a value's polynomial: p's leading
-    // coefficient at the values decides.
     fn isolate_vanished_roots(
         &mut self,
         pm: &mut PolynomialManager,
@@ -1124,7 +1058,6 @@ impl AlgebraicManager {
         if power == 0 {
             return Ok(Vec::new());
         }
-        // z*x^i + c_{i-1}*x^{i-1} + ... + c_0, with z the value of the leading coefficient.
         let z = xs.iter().copied().fold(NULL_VAR, Var::max) + 1;
         let var_z = self.pm.mk_var(z, 1);
         let var_x = self.pm.mk_var(x, power);
@@ -1138,7 +1071,6 @@ impl AlgebraicManager {
         roots
     }
 
-    // std::stable_sort with var_degree_lt: by the degree of each value, unassigned last.
     fn sort_by_degree(&self, xs: &[Var], values: &[Option<Anum>]) -> Vec<Var> {
         let get_degree =
             |variable: Var| get_value(values, variable).map(|value| self.degree(value));
@@ -1154,7 +1086,6 @@ impl AlgebraicManager {
         sorted
     }
 
-    // filter_roots: the roots at which p vanishes.
     fn filter_roots(
         &mut self,
         pm: &mut PolynomialManager,
@@ -1175,7 +1106,6 @@ impl AlgebraicManager {
         Ok(filtered)
     }
 
-    // isolate_roots_closest: the roots of p next to the rational s, with their indices from 1.
     pub fn isolate_roots_closest(
         &mut self,
         pm: &mut PolynomialManager,
@@ -1234,8 +1164,6 @@ impl AlgebraicManager {
         Ok(result)
     }
 
-    // isolate_roots(p, x2v, roots, signs): the roots, and the sign of p below, between and above
-    // them, at a sample the unassigned variables share.
     pub fn isolate_roots_with_signs(
         &mut self,
         pm: &mut PolynomialManager,
@@ -1265,7 +1193,6 @@ impl AlgebraicManager {
         Ok(SignedRoots { roots, signs })
     }
 
-    // getSign of isolate_roots with signs: p's sign with every unassigned variable at sample.
     fn get_sign_at_sample(
         &mut self,
         pm: &mut PolynomialManager,
@@ -1282,11 +1209,6 @@ impl AlgebraicManager {
         self.eval_sign_at(pm, polynomial, &extended)
     }
 
-    // Signs.
-
-    // eval_sign_at: the sign of p at the values. Rational values are substituted, interval
-    // arithmetic on the irrational ones decides most signs, and otherwise a lower bound on the
-    // nonzero roots of the resultant with their polynomials tells zero apart.
     pub fn eval_sign_at(
         &mut self,
         pm: &mut PolynomialManager,
@@ -1296,7 +1218,6 @@ impl AlgebraicManager {
         self.eval_sign_at_core(pm, polynomial, values, false)
     }
 
-    // is_local_pm: pm is this.pm, taken out of self.pm by a nested isolate_roots.
     fn eval_sign_at_core(
         &mut self,
         pm: &mut PolynomialManager,
@@ -1364,7 +1285,6 @@ impl AlgebraicManager {
         }
     }
 
-    // The resultant step of eval_sign_at, or None when a value turned rational and it restarts.
     fn eval_sign_by_resultant(
         &mut self,
         pm: &mut PolynomialManager,
@@ -1431,8 +1351,6 @@ impl AlgebraicManager {
         Ok(sign)
     }
 
-    // Arithmetic.
-
     pub fn add(&mut self, first: &Anum, second: &Anum) -> Result<Anum, SmtError> {
         if self.is_zero(first) {
             return Ok(self.copy(second));
@@ -1459,7 +1377,6 @@ impl AlgebraicManager {
         self.mk_binary(first, second, true)
     }
 
-    // add(cell, basic): p(x - b), with the interval shifted by b.
     fn add_rational(&mut self, cell: &AlgebraicCell, value: &Rational) -> Result<Anum, SmtError> {
         let p = self.um.translate_q(&cell.p, &value.neg())?;
         let (shift, is_exact) = Mpbq::from_rational(value);
@@ -1501,7 +1418,6 @@ impl AlgebraicManager {
         self.mk_binary(first, second, false)
     }
 
-    // mul(cell, basic): b^n * p(x/b), with the interval scaled by b.
     fn mul_rational(&mut self, cell: &AlgebraicCell, value: &Rational) -> Result<Anum, SmtError> {
         let p = self.um.compose_p_q_x(&cell.p, &Rational::one().div(value));
         let (scale, is_exact) = Mpbq::from_rational(value);
@@ -1532,7 +1448,6 @@ impl AlgebraicManager {
         Ok(result)
     }
 
-    // neg: p(-x) with the interval mirrored, in place.
     pub fn neg(&mut self, anum: &Anum) {
         let mut value = anum.value_mut();
         match &mut *value {
@@ -1548,7 +1463,6 @@ impl AlgebraicManager {
         }
     }
 
-    // refine_nz_bound: moves an interval end off zero, halving it until its sign is right.
     fn refine_nonzero_bound(&mut self, anum: &Anum) {
         let mut value = anum.value_mut();
         let AnumValue::Cell(cell) = &mut *value else {
@@ -1586,7 +1500,6 @@ impl AlgebraicManager {
         }
     }
 
-    // inv: x^n * p(1/x), with the interval (1/u, 1/l), in place.
     pub fn inv(&mut self, anum: &Anum) -> Result<(), SmtError> {
         if self.is_zero(anum) {
             return Err(SmtError::Invariant("division by zero".to_string()));
@@ -1642,7 +1555,6 @@ impl AlgebraicManager {
         self.mk_power(anum, exponent)
     }
 
-    // mk_add_polynomial: Res_y(pa(x - y), pb(y)), which has a + b as a root.
     fn get_sum_polynomial(
         &mut self,
         first: &AlgebraicCell,
@@ -1655,7 +1567,6 @@ impl AlgebraicManager {
         Ok(self.pm.to_coeffs(&resultant))
     }
 
-    // mk_mul_polynomial: Res_y(y^n * pa(x/y), pb(y)), which has a*b as a root.
     fn get_product_polynomial(
         &mut self,
         first: &AlgebraicCell,
@@ -1668,8 +1579,6 @@ impl AlgebraicManager {
         Ok(self.pm.to_coeffs(&resultant))
     }
 
-    // The factors of p whose Sturm sequence counts exactly one root in an interval, until only one
-    // factor is left.
     fn find_isolating_factor(
         &self,
         factors: &[Upolynomial],
@@ -1707,8 +1616,6 @@ impl AlgebraicManager {
         })
     }
 
-    // mk_binary: a + b or a*b for irrational a and b, refining both until the interval of the
-    // result isolates a root of one factor of the resultant.
     fn mk_binary(&mut self, first: &Anum, second: &Anum, is_add: bool) -> Result<Anum, SmtError> {
         let polynomial = {
             let cell_a = get_cell(Some(first))?;
@@ -1730,7 +1637,6 @@ impl AlgebraicManager {
         loop {
             self.limit.checkpoint()?;
             let interval = {
-                // Both cells are read after both refinements, so a + a sees its one interval.
                 let cell_a = get_cell(Some(first))?;
                 let cell_b = get_cell(Some(second))?;
                 debug_assert!(!Anum::ptr_eq(first, second) || cell_a.lower == cell_b.lower);
@@ -1746,7 +1652,6 @@ impl AlgebraicManager {
                 return self.set_core(&found, &interval, is_complete);
             }
             if !self.refine(first)? || !self.refine(second)? {
-                // Z3 restores a twice here, and b only once the operation is done.
                 self.restore_if_too_small(&mut saved_a);
                 self.restore_if_too_small(&mut saved_a);
                 let result = if is_add {
@@ -1760,7 +1665,6 @@ impl AlgebraicManager {
         }
     }
 
-    // mk_power_polynomial: Res_y(x - y^k, pa(y)), which has a^k as a root.
     fn get_power_polynomial(
         &mut self,
         cell: &AlgebraicCell,
@@ -1774,7 +1678,6 @@ impl AlgebraicManager {
         Ok(self.pm.to_coeffs(&resultant))
     }
 
-    // mk_unary with mk_power_polynomial: a^k for an irrational a.
     fn mk_power(&mut self, anum: &Anum, exponent: u32) -> Result<Anum, SmtError> {
         let polynomial = {
             let cell = get_cell(Some(anum))?;
@@ -1801,7 +1704,6 @@ impl AlgebraicManager {
         }
     }
 
-    // set_core: the root of p in an isolating interval that may contain zero.
     fn set_core(
         &mut self,
         found: &IsolatingFactor,
@@ -1834,9 +1736,6 @@ impl AlgebraicManager {
         Ok(self.mk_anum(nonzero, refined.lower, refined.upper, is_minimal))
     }
 
-    // Comparison.
-
-    // compare(cell, b): by the interval, or by the sign of p at b.
     fn compare_rational(&self, cell: &AlgebraicCell, value: &Rational) -> i32 {
         if cell.upper.compare_rational(value) <= 0 {
             return -1;
@@ -1871,8 +1770,6 @@ impl AlgebraicManager {
         self.compare_core(first, second)
     }
 
-    // compare_core: refines both intervals to a common magnitude, then tries a wider separation,
-    // and last the sign of pb at a by a Sturm-Tarski sequence.
     fn compare_core(&mut self, first: &Anum, second: &Anum) -> Result<i32, SmtError> {
         let mut cell_a = get_cell(Some(first))?.clone();
         let mut cell_b = get_cell(Some(second))?.clone();
@@ -1892,7 +1789,6 @@ impl AlgebraicManager {
         if cell_a.p == cell_b.p {
             return Ok(0);
         }
-        // The same number has the same polynomial, so the two are distinct from here on.
         debug_assert!(!Anum::ptr_eq(first, second));
         if cell_a.is_minimal && cell_b.is_minimal {
             while self.limit.inc() {
@@ -1941,7 +1837,6 @@ impl AlgebraicManager {
                 return Ok(sign);
             }
         }
-        // get_interval at precision 10: copies of the intervals refined below 1/2^40.
         let interval_a =
             self.um
                 .refine_to_precision(&cell_a.p, &cell_a.lower, &cell_a.upper, 40)?;
@@ -1981,9 +1876,6 @@ impl AlgebraicManager {
         })
     }
 
-    // Sample points.
-
-    // int_lt: an integer below a.
     pub fn int_lt(&mut self, anum: &Anum) -> Result<Anum, SmtError> {
         self.refine_until_precision(anum, 1)?;
         let integer = match &*anum.value() {
@@ -1993,7 +1885,6 @@ impl AlgebraicManager {
         Ok(Anum::new(Rational::from_int(integer)))
     }
 
-    // int_gt: an integer above a.
     pub fn int_gt(&mut self, anum: &Anum) -> Result<Anum, SmtError> {
         self.refine_until_precision(anum, 1)?;
         let integer = match &*anum.value() {
@@ -2003,9 +1894,7 @@ impl AlgebraicManager {
         Ok(Anum::new(Rational::from_int(integer)))
     }
 
-    // separate: refines until the intervals of prev and curr do not touch.
     fn separate(&mut self, previous: &Anum, current: &Anum) -> Result<(), SmtError> {
-        // prev < curr: the same number would never separate from itself.
         debug_assert!(!Anum::ptr_eq(previous, current));
         if let Some(value) = previous.rational() {
             while current
@@ -2037,7 +1926,6 @@ impl AlgebraicManager {
         Ok(())
     }
 
-    // select: a binary rational between prev < curr with the smallest denominator.
     pub fn select(&mut self, previous: &Anum, current: &Anum) -> Result<Anum, SmtError> {
         self.separate(previous, current)?;
         let lower = match &*previous.value() {
@@ -2064,7 +1952,6 @@ impl AlgebraicManager {
     }
 }
 
-// t_eval with INTERVAL_OPS: p's interval at the values' isolating intervals.
 fn evaluate_interval(
     pm: &mut PolynomialManager,
     reduced: &Polynomial,
@@ -2082,8 +1969,6 @@ mod tests {
     use super::super::test_util::{parse_polynomial, parse_rational, read_fixture, show_anum};
     use super::{AlgebraicManager, Anum, AnumValue};
 
-    // The harness commands: select a b, and closest x s n v0 ... v(n-1) poly, which leaves x
-    // unassigned.
     fn run_algebraic_command(input: &str) -> String {
         let words: Vec<&str> = input.split(' ').collect();
         let mut am = AlgebraicManager::new();
@@ -2117,7 +2002,6 @@ mod tests {
         format!("closest{}", shown.concat())
     }
 
-    // `${anum.value}` for a rational, "irrational" otherwise.
     fn show_value(anum: &Anum) -> String {
         match &*anum.value() {
             AnumValue::Rational(value) => value.to_string(),
@@ -2125,7 +2009,6 @@ mod tests {
         }
     }
 
-    // getRegister: the register, after filling the registers up to it with zeros.
     fn get_register(registers: &mut Vec<Option<Anum>>, index: usize) -> Anum {
         while registers.len() <= index {
             registers.push(Some(Anum::new(Rational::zero())));
@@ -2133,7 +2016,6 @@ mod tests {
         registers[index].clone().expect("a register that was set")
     }
 
-    // registers[index] = anum, leaving holes below it as JavaScript does.
     fn set_register(registers: &mut Vec<Option<Anum>>, index: usize, anum: Anum) {
         if registers.len() <= index {
             registers.resize(index + 1, None);
@@ -2248,7 +2130,6 @@ mod tests {
         }
     }
 
-    // sign, iso, closest and isosig: a polynomial and the registers its variables take.
     fn run_values_command(
         am: &mut AlgebraicManager,
         pm: &mut PolynomialManager,
@@ -2323,7 +2204,6 @@ mod tests {
             let output = format!(" roots{} signs{}", shown.concat(), signs.concat());
             (output, signed.roots)
         };
-        // The roots go to registers 8 and up, for later commands.
         for (index, root) in roots.iter().enumerate() {
             get_register(registers, 8 + index);
             set_register(registers, 8 + index, am.copy(root));
@@ -2338,8 +2218,6 @@ mod tests {
         output
     }
 
-    // The harness's an programs: registers of real algebraic numbers, one command per line, each
-    // printing its result, the numbers it refined, and roots as polynomial, index and interval.
     fn run_anum_program(program: &str) -> String {
         let mut am = AlgebraicManager::new();
         let mut pm = PolynomialManager::new();
@@ -2372,17 +2250,11 @@ mod tests {
         );
     }
 
-    // nlsat real algebraic numbers: random programs over roots of univariate polynomials and
-    // rationals: arithmetic, comparison, integrality, sample selection, and the roots and signs of
-    // polynomials at algebraic points. Each line prints Z3's result and the intervals its
-    // refinements left behind.
     #[test]
     fn runs_the_real_algebraic_number_programs() {
         check_fixture("algebraic-numbers.json", run_anum_program);
     }
 
-    // nlsat algebraic numbers: random rational intervals and polynomials of degree 1 in the root
-    // variable, with the numbers that Z3's algebraic number manager selects and isolates for them.
     #[test]
     fn selects_and_isolates_algebraic_numbers() {
         check_fixture("algebraic.json", run_algebraic_command);

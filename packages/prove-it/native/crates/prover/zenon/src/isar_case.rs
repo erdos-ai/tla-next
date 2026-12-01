@@ -3,19 +3,15 @@
 //! The lemmas for CASE expressions and record sets with more arms or fields than Zenon.thy covers.
 //! Each one is a template that Zenon's Enum expands for the arity: the text between @@@ and ...
 //! repeats counting up, the text between ... and @@@ repeats counting down.
-//!
-//! The templates are ASCII, so the byte offsets here are the TypeScript's UTF-16 offsets.
 
 use crate::ZenonError;
 
-/// A run of digits or of other characters.
 #[derive(Clone, Copy)]
 struct Lexeme<'a> {
     is_number: bool,
     text: &'a str,
 }
 
-/// A piece of a pattern: text, or a number that grows by its step at each repetition.
 #[derive(Clone, Copy)]
 enum Piece<'a> {
     Text(&'a str),
@@ -46,14 +42,12 @@ fn lex(text: &str) -> Vec<Lexeme<'_>> {
     lexemes
 }
 
-/// JavaScript's `Number` of a run of digits.
 fn to_number(digits: &str) -> i64 {
     digits.bytes().fold(0, |value: i64, digit| {
         value.wrapping_mul(10).wrapping_add(i64::from(digit - b'0'))
     })
 }
 
-/// The repeated text and the separator of a pattern without numbers: its two equal halves.
 fn split_text(text: &str) -> Pattern<'_> {
     let half = text.len() / 2;
     let odd = text.len() % 2;
@@ -240,7 +234,6 @@ fn get_instance(pieces: &[Piece], value: impl Fn(i64, i64) -> i64) -> String {
         .collect()
 }
 
-/// Zenon's expand_string and expand_string_rev: the pattern repeated count times.
 fn expand_pattern(count: i64, text: &str, is_reversed: bool) -> Result<Option<String>, ZenonError> {
     let Some(pattern) = parse_pattern(text)? else {
         return Ok(None);
@@ -311,7 +304,6 @@ fn find(template: &str, needle: &str, from: usize) -> Option<usize> {
         .map(|offset| from + offset)
 }
 
-/// Zenon's Enum.expand_text.
 fn expand_template(count: i64, template: &str) -> Result<String, ZenonError> {
     let mut parts = String::new();
     let mut position = 0;
@@ -685,7 +677,6 @@ qed
 mod tests {
     use super::{print_case_lemma, print_record_lemma};
 
-    /// `getTextDigest`: the length and FNV-1a hash of a text's UTF-16 code units.
     fn get_text_digest(text: &str) -> String {
         let units: Vec<u16> = text.encode_utf16().collect();
         let hash = units.iter().fold(0x811c_9dc5_u32, |state, unit| {
@@ -696,8 +687,6 @@ mod tests {
 
     #[test]
     fn expands_the_templates_as_the_typescript_does() {
-        // The digests of printCaseLemma(arity, false), printCaseLemma(arity, true) and
-        // printRecordLemma(arity), from the TypeScript.
         let expected = [
             ["2427:9490e2ad", "3938:a41c31b1", "1433:9b118bd2"],
             ["2736:fee0ea0f", "4247:970560ff", "2321:205b8cf4"],

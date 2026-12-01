@@ -1,11 +1,5 @@
 // Ported from Z3 (src/math/lp/nla_basics_lemmas.h, src/math/lp/nla_basics_lemmas.cpp), MIT
-// license, see z3-license.txt. The basic lemmas of nla on monomials whose values are wrong: signs
-// (-ab = (-a)b), zeros (xy = 0 iff x = 0 or y = 0), neutral factors (|xa| = |x| and x != 0 imply
-// |a| = 1) and proportions (|xy| >= |y| when x != 0). Only the model-based lemmas are ported: with
-// derived = true, basic_lemma returns after the sign lemma, so Z3 never reaches its derived
-// zero and neutral lemmas.
-//
-// Monics are monic indices (see nla_core.rs). Basics has no state; its functions take the view.
+// license, see z3-license.txt.
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -23,7 +17,6 @@ struct FactorValue {
     value: Rational,
 }
 
-// can_create_lemma_for_mon_neutral_from_factors_to_monic_model_based's result.
 struct Neutral {
     not_one: usize,
     sign: Rational,
@@ -49,8 +42,6 @@ impl Basics {
             Basics::basic_lemma_for_mon_model_based(nla, monic);
         }
     }
-
-    // Signs.
 
     fn basic_sign_lemma_on_two_monics(nla: &mut Nla<'_, '_>, first: usize, second: usize) -> bool {
         let sign = sign_to_rat(nla.emons.monics[first].rsign != nla.emons.monics[second].rsign);
@@ -89,8 +80,6 @@ impl Basics {
         }
     }
 
-    // try_get_non_strict_sign_from_bounds and get_non_strict_sign: the sign times the sign of the
-    // variable, from its value or else its bounds, or 0.
     fn get_non_strict_sign(nla: &Nla<'_, '_>, lp_var: usize, sign: i32) -> i32 {
         let value = nla.val(lp_var);
         if !value.is_zero() {
@@ -189,10 +178,6 @@ impl Basics {
         lemma.explain_monic(nla, second);
     }
 
-    // Zeros.
-
-    // find_best_zero: a variable of value 0, preferably with 0 inside its bounds, and the variables
-    // fixed to 0.
     fn find_best_zero(nla: &Nla<'_, '_>, monic: usize, fixed_zeros: &mut Vec<usize>) -> usize {
         let mut zero_var = NULL_LPVAR;
         for lp_var in &nla.emons.monics[monic].vars {
@@ -262,8 +247,6 @@ impl Basics {
         lemma.add_ineq(nla, mk_ineq(lp_var, KIND_LT, Rational::zero()));
     }
 
-    // Model-based lemmas on the factorizations of a monic.
-
     fn basic_lemma_for_mon_model_based(nla: &mut Nla<'_, '_>, rooted: usize) {
         let is_zero = nla.var_val(rooted).is_zero();
         let mut factorizations = nla.get_factorizations(rooted);
@@ -282,7 +265,6 @@ impl Basics {
         }
     }
 
-    // x != 0 or y = 0 => |xy| >= |y|
     fn proportion_lemma_model_based(
         nla: &mut Nla<'_, '_>,
         rooted: usize,
@@ -303,7 +285,6 @@ impl Basics {
         }
     }
 
-    // sign_m*m < 0 or \/_{i != k} f_i = 0 or sign_m*m >= sign_k*f_k
     fn generate_pl_on_mon(nla: &mut Nla<'_, '_>, monic: usize, factor_index: usize) {
         let lemma = LemmaBuilder::new(nla);
         let monic_var = nla.emons.monics[monic].variable;
@@ -360,7 +341,6 @@ impl Basics {
         })
     }
 
-    // xy = 0 -> x = 0 or y = 0
     fn basic_lemma_for_mon_zero_model_based(
         nla: &mut Nla<'_, '_>,
         rooted: usize,
@@ -381,8 +361,6 @@ impl Basics {
         lemma.explain_factorization(nla, factorization);
     }
 
-    // /\_{j != i} f_j = val(f_j) => m = sign * f_i, or /\_j f_j = val(f_j) => m = sign, over the
-    // variables of a monic.
     fn basic_lemma_for_mon_neutral_from_factors_to_monic_model_based_fm(
         nla: &mut Nla<'_, '_>,
         monic: usize,
@@ -427,9 +405,6 @@ impl Basics {
         lemma.add_ineq(nla, mk_term_ineq(term, KIND_EQ, Rational::zero()));
     }
 
-    // basic_lemma_for_mon_neutral_monic_to_factor_model_based tests `j == null_lpvar` for the factor
-    // equal to the monic in absolute value, which no factor's variable is, so it never makes a
-    // lemma (nla_basics_lemmas.cpp, the loop over f).
     fn basic_lemma_for_mon_neutral_model_based(
         nla: &mut Nla<'_, '_>,
         rooted: usize,
@@ -447,9 +422,6 @@ impl Basics {
         }
     }
 
-    // can_create_lemma_for_mon_neutral_from_factors_to_monic_model_based: the one factor whose
-    // value is not +-1, or none, and the product of the other values, when the monic's value
-    // disagrees with them.
     fn get_neutral_not_one(
         nla: &Nla<'_, '_>,
         monic: usize,
@@ -513,7 +485,6 @@ impl Basics {
         lemma.explain_factorization(nla, factorization);
     }
 
-    // x = 0 or y = 0 -> xy = 0
     fn basic_lemma_for_mon_non_zero_model_based(
         nla: &mut Nla<'_, '_>,
         factorization: &Factorization,
@@ -542,8 +513,6 @@ mod tests {
     use crate::lp::constraints::ConstraintKind;
     use crate::lp::nla_core::tests::{NlaFixture, show_lemmas};
 
-    // Runs basic_lemma on the TS oracle's scenario and gives the state and the lemmas, which the
-    // expectations below are the TS's output for.
     fn run_basic_lemma(
         num_vars: usize,
         monics: &[(usize, &[usize])],
@@ -555,8 +524,6 @@ mod tests {
         (fixture.show_state(), show_lemmas(&fixture.core))
     }
 
-    // x fixed to 0 and x*y >= 1: the zero lemma, whose x != 0 the bounds explain away, and the
-    // fixed-zero lemma.
     #[test]
     fn makes_the_zero_lemmas_of_a_factor_fixed_to_zero() {
         let result = run_basic_lemma(
@@ -569,7 +536,6 @@ mod tests {
         assert_eq!(result.1, ["[1*v1 1 0] {0,1,2}", "[] {0,1,2}"]);
     }
 
-    // x in [0, 5] and y <= 0 at 0, x*y*y >= 1: the strict case of the zero lemma.
     #[test]
     fn makes_the_strict_zero_lemma_from_the_bounds() {
         let result = run_basic_lemma(
@@ -587,7 +553,6 @@ mod tests {
         assert_eq!(result.1, ["[1*v0 1 0 | 1*v1 -1 0 | 1*v1 -1 0] {2,3}"]);
     }
 
-    // x >= 2, y <= -3 and x*y >= 1: the sign lemma, a conflict of the bounds.
     #[test]
     fn makes_the_sign_lemma_of_a_monic() {
         let result = run_basic_lemma(
@@ -600,7 +565,6 @@ mod tests {
         assert_eq!(result.1, ["[] {0,1,2}"]);
     }
 
-    // x*y >= 1 and y*x >= 2 are one monic up to sign: the derived sign lemma on each.
     #[test]
     fn makes_the_derived_sign_lemmas_of_equal_monics() {
         let result = run_basic_lemma(
@@ -613,7 +577,6 @@ mod tests {
         assert_eq!(result.1, ["[1*v2+-1*v3 0 0] {}", "[-1*v2+1*v3 0 0] {}"]);
     }
 
-    // x = 1, y = 3 and x*y = 5: the neutral lemma x != 1 or x*y = y.
     #[test]
     fn makes_the_neutral_lemma() {
         let result = run_basic_lemma(
@@ -631,7 +594,6 @@ mod tests {
         assert_eq!(result.1, ["[-1*v1+1*v2 0 0] {0,1}"]);
     }
 
-    // x >= 2, y >= 3 and x*y = 1: the proportion lemma |xy| >= |y|, a conflict of the bounds.
     #[test]
     fn makes_the_proportion_lemma() {
         let result = run_basic_lemma(
@@ -649,7 +611,6 @@ mod tests {
         assert_eq!(result.1, ["[] {0,1,2,3}"]);
     }
 
-    // x*y*z = 1 and y*z = 1 with x = 2, y = 3, z = -1: the lemmas stop at the first conflict.
     #[test]
     fn stops_at_the_first_conflict_over_the_binary_factorizations() {
         let result = run_basic_lemma(

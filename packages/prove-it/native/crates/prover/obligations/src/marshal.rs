@@ -1,10 +1,4 @@
 //! Ported from OCaml: LGPL-2.1 with OCaml's linking exception, not MIT (THIRD_PARTY_NOTICES.md).
-//! OCaml's Marshal format, ported from runtime/intern.c and runtime/extern.c, for the values in
-//! tlapm's fingerprints file. It writes no sharing, which OCaml reads the same. A port of
-//! `src/prover/tlapm/ocaml-marshal.ts`.
-//!
-//! A shared value read back is the same block, by `Rc`, as the TypeScript hands out the same object:
-//! a small input that shares a block many times stays small once read.
 
 use std::rc::Rc;
 
@@ -44,19 +38,8 @@ const PREFIX_SMALL_BLOCK: u8 = 0x80;
 
 const HEADER_SIZE: usize = 20;
 
-// How high a value may be: the longest path down its blocks, through shared references too, which
-// bounds the reader's recursion and the recursion of dropping, comparing and writing the value.
-// intern.c reads with its own stack and has no bound; the TypeScript recurses until JavaScript's
-// stack runs out. A higher value is corrupt here rather than a stack overflow, which in Rust aborts
-// the process; 256 levels drop and compare within a 2 MB thread's stack in a debug build. The deepest nesting in tlapm's files is a hash bucket's
-// chain, a few fingerprints long.
 const MAX_DEPTH: usize = 256;
 
-// How many bytes a value may take written out, which `write_marshaled` does without sharing: a
-// block shared many times is written as often as it is referenced, so a few bytes of shared
-// references can stand for gigabytes, which writing, comparing or dropping it would then walk. A
-// fingerprints file tlapm writes grows by a tenth or so, as it shares only strings, small blocks
-// and versions; above this it is corrupt here. The TypeScript has no bound and runs out of memory.
 const MAX_WRITTEN_SIZE: usize = 1 << 28;
 
 pub fn block(tag: u8, fields: Vec<MarshalValue>) -> MarshalValue {
@@ -67,8 +50,6 @@ fn corrupted() -> ObligationError {
     ObligationError::proof("corrupted fingerprint file")
 }
 
-/// A value read, with its height (the longest path down its blocks, shared ones included) and the
-/// bytes it takes written without sharing.
 #[derive(Clone)]
 struct Measured {
     value: MarshalValue,
@@ -103,7 +84,6 @@ impl Reader<'_> {
             Some(position) if position <= self.end => position,
             _ => return Err(corrupted()),
         };
-        // The header's length can claim more than the file holds.
         self.bytes.get(start..self.position).ok_or_else(corrupted)
     }
 
@@ -145,7 +125,6 @@ impl Reader<'_> {
             height = height.max(field.height + 1);
             written_size = written_size.saturating_add(field.size);
         }
-        // Shared references can stack blocks higher, and repeat them more, than the encoding does.
         if height > MAX_DEPTH || written_size > MAX_WRITTEN_SIZE {
             return Err(corrupted());
         }
@@ -247,7 +226,6 @@ fn get_int(integer: i64) -> Measured {
     Measured::new(MarshalValue::Int(integer), get_int_size(integer))
 }
 
-// The bytes `write` takes for each kind of value: an int, a string's header and a block's header.
 fn get_int_size(integer: i64) -> usize {
     match integer {
         0..0x40 => 1,
@@ -276,8 +254,6 @@ struct Sizes {
     words64: u32,
 }
 
-// The bytes of `integer`'s low `length` bytes, most significant first, as `>>>` takes them from a
-// 32-bit integer.
 fn push_integer(bytes: &mut Vec<u8>, integer: i64, length: u32) {
     let word = integer as u32;
     for shift in (0..length).rev() {

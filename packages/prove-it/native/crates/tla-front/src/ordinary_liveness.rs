@@ -1,4 +1,3 @@
-//! Conservative positive proof that a call graph contains no operator-valued binding.
 use crate::ast::{Definition, DefinitionKind, Expr, ExpressionKind, Name};
 use crate::environment::Environment;
 use crate::spec::get_definition;
@@ -11,7 +10,6 @@ enum Work {
     LeaveExpression(*const crate::ast::Expression, Vec<Name>),
 }
 
-/// Unknown lexical, substitution, instance, selector and recursive paths return true.
 pub(crate) fn may_use_operator_values(expression: &Expr, environment: &Environment) -> bool {
     let mut pending = vec![Work::Expression(expression.clone(), Vec::new())];
     let mut active = HashSet::new();

@@ -1,6 +1,4 @@
-//! Ported from Z3 (src/ast/ast_util.cpp), MIT license, through `ast-util.ts`. Flattening of
-//! conjunctions and disjunctions in Z3's worklist order, and negation that strips a negation
-//! instead of nesting one.
+//! Ported from Z3 (src/ast/ast_util.cpp), MIT license.
 
 use std::collections::HashSet;
 
@@ -9,7 +7,6 @@ use crate::core::ref_vector::RefVector;
 use crate::core::rewriter_tpl::MAX_RECURSION_DEPTH;
 use crate::util::error::SmtError;
 
-/// mk_not.
 pub fn mk_not(m: &mut AstManager, expr: Expr) -> Result<Expr, SmtError> {
     if m.is_not(expr) {
         Ok(m.get_arg(expr, 0))
@@ -22,7 +19,6 @@ pub fn mk_not(m: &mut AstManager, expr: Expr) -> Result<Expr, SmtError> {
     }
 }
 
-// result.set(index, the last item), then result.pop().
 fn replace_by_last(
     m: &mut AstManager,
     result: &mut RefVector,
@@ -33,9 +29,6 @@ fn replace_by_last(
     result.pop(m)
 }
 
-// flatten_and and flatten_or on an expr_ref_vector, with Z3's references: the vector holds its
-// expressions, and pin holds each visited one until the end. An index that the TypeScript
-// decrements to visit again is kept.
 fn flatten_vector(
     m: &mut AstManager,
     result: &mut RefVector,

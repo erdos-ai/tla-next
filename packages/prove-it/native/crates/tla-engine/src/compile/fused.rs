@@ -1,7 +1,3 @@
-//! Fused nodes: closures chosen by the shapes of their operands that do the work of several
-//! nodes in one call (native/DESIGN.md 3.1). Each evaluates what the nodes it replaces evaluate,
-//! in the same order, and stops where they stop, so it differs from them only in speed.
-
 use std::sync::Arc;
 
 use tla_values::store::{EMPTY_SET, KIND_INT, Outcome, is_tested_set_kind};
@@ -24,7 +20,6 @@ fn expect_int(machine: &Machine<'_>, id: Id) -> Outcome<i32> {
     }
 }
 
-/// The bounds of `a..b`, as the interval's own node checks them, or None for an empty one.
 pub(crate) fn interval_bounds(
     machine: &mut Machine<'_>,
     low: &Eval,
@@ -47,7 +42,6 @@ fn checked_bounds(low: i32, high: i32) -> Outcome<Option<(i32, i32)>> {
     Ok(Some((low, high)))
 }
 
-/// `interval_bounds` of an interval, read in place where the compiler holds its bounds.
 fn bounds_of(machine: &mut Machine<'_>, interval: &Interval) -> Outcome<Option<(i32, i32)>> {
     match interval.known {
         Some((low, high)) => checked_bounds(low, high),
@@ -70,7 +64,6 @@ pub(crate) fn interval_size(
     Ok((size <= i64::from(i32::MAX)).then_some(size))
 }
 
-/// `a..b`, built.
 pub(crate) fn interval(machine: &mut Machine<'_>, low: &Eval, high: &Eval) -> Outcome<Id> {
     let Some((low, high)) = interval_bounds(machine, low, high)? else {
         return Ok(EMPTY_SET);
@@ -82,8 +75,6 @@ pub(crate) fn interval(machine: &mut Machine<'_>, low: &Eval, high: &Eval) -> Ou
     Ok(machine.store.set_of_sorted(&elements))
 }
 
-/// ForallInterval and ExistsInterval: `\A x \in a..b : P`, a name over an interval at each level,
-/// counted through without building the interval, its body's predicate walked in the loop.
 pub(crate) fn quantify_intervals(
     levels: Vec<(u32, Interval, bool)>,
     body: Predicate,
@@ -157,7 +148,6 @@ fn quantify_levels(
 
 const INLINE_LEVELS: usize = 4;
 
-/// A level of a quantifier over intervals: its bounds and the value it is at.
 #[derive(Clone, Copy, Default)]
 struct Counter {
     low: i32,
@@ -165,8 +155,6 @@ struct Counter {
     value: i32,
 }
 
-/// `f[e]`, and ApplyVar: `f[i]` with `f` a variable and `i` a bound name, read straight from the
-/// registers, or `f[c]` with `c` a constant.
 pub(crate) fn apply(function: &Compiled, argument: &Compiled, footprint: Footprint) -> Compiled {
     if let (Shape::Current(variable), Some((slot, is_int))) =
         (function.shape, argument.shape.slot())
@@ -242,7 +230,6 @@ pub(crate) fn apply(function: &Compiled, argument: &Compiled, footprint: Footpri
     )
 }
 
-/// ExceptVarAt: `[x EXCEPT ![k] = v]` of a variable x.
 pub(crate) fn except_var_at(
     variable: u32,
     key: Eval,
@@ -261,8 +248,6 @@ pub(crate) fn except_var_at(
     })
 }
 
-/// MemberConst: `i \in S` of a bound name and a set the engine builds, such as a constant one,
-/// the element read from its slot and the set tested in place.
 pub(crate) fn member_const(element: &Compiled, set: &Compiled, is_in: bool) -> Option<Eval> {
     let (slot, _) = element.shape.slot()?;
     if set.member.is_some() || set.infinite.is_some() {
@@ -279,7 +264,6 @@ pub(crate) fn member_const(element: &Compiled, set: &Compiled, is_in: bool) -> O
     }))
 }
 
-/// CardinalityFilter: `Cardinality({x \in S : P})`, counted directly for a materialized input.
 pub(crate) fn cardinality_filter(filter: Arc<Filter>) -> Eval {
     eval(move |machine| {
         let (input, elements) = filter.elements(machine)?;

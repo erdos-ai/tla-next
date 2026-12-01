@@ -1,5 +1,3 @@
-//! RandomElement and RandomSubset over the engine's values, as `tlc/random.ts` draws them.
-
 use tla_values::random::{get_large_subset_indices, get_subset_indices};
 use tla_values::store::{KIND_SET, Outcome, is_function_kind};
 use tla_values::{Bail, Id};
@@ -7,7 +5,6 @@ use tla_values::{Bail, Id};
 use super::lazy::Lazy;
 use crate::machine::Machine;
 
-/// The elements of a set in its normalized order (`toFiniteSet`).
 fn normalized(machine: &mut Machine<'_>, set: &Lazy) -> Outcome<Vec<Id>> {
     let set = match set {
         Lazy::Set(set) => *set,
@@ -85,7 +82,6 @@ pub(crate) fn random_element(
     }
 }
 
-/// RandomElement of `low..high`, without the interval.
 pub(crate) fn random_offset(machine: &mut Machine<'_>, low: i64, high: i64) -> Outcome<i64> {
     let size = (high - low + 1).max(0);
     let offset = machine.random.next_index(size as usize) as i64;
@@ -95,7 +91,6 @@ pub(crate) fn random_offset(machine: &mut Machine<'_>, low: i64, high: i64) -> O
     Ok(low + offset)
 }
 
-/// What RandomSubset draws from: an interval by its bounds, or a set.
 pub(crate) enum Source {
     Interval(i64, i64),
     Set(Lazy),
@@ -104,7 +99,6 @@ pub(crate) enum Source {
 // TLCGlobals.setBound: TLC 1.7.4's ValueVec holds at most this many elements of a set.
 const SET_BOUND_174: u128 = 1_000_000;
 
-/// Enumerable#getRandomSubset, which Randomization's RandomSubset calls.
 pub(crate) fn random_subset(
     machine: &mut Machine<'_>,
     count: u64,

@@ -1,7 +1,3 @@
-// The native engine: the N-API addon that native/crates/prove-it-napi builds. The npm package finds
-// it in the optional package for its platform, and the executables embed it; where there is no
-// process.dlopen it runs as WebAssembly (wasm.ts).
-
 import type { CheckStatus } from "../check-result";
 import type { SanyError } from "../errors";
 import type { ProofObligation } from "../prover/prove";
@@ -9,8 +5,6 @@ import type { Statistics, Verdict } from "../prover/verdict";
 import { getEngineAddon, getEngineWasm } from "./settings";
 import { instantiateBrowserEngine, instantiateEngine } from "./wasm";
 
-// An operation on the files that a check writes, as tlapm's command line writes its cache, which
-// JavaScript applies in order (prove-it-host's files.rs).
 export type NativeFileOperation =
   | [kind: "mkdir", path: string]
   | [kind: "write", path: string, bytes: Uint8Array]
@@ -18,8 +12,6 @@ export type NativeFileOperation =
   | [kind: "rename", from: string, to: string]
   | [kind: "copy", from: string, to: string];
 
-// What the native binary prints for a TLC command line, its exit code and what it found, the keys
-// of what the check still reads, or why the binary declines the model (prove-it-host's check.rs).
 export type NativeCheckSources =
   | {
       kind: "checked";
@@ -28,18 +20,12 @@ export type NativeCheckSources =
       err: string;
       thrown: NativeThrown | undefined;
       outcome: NativeCheckOutcome | undefined;
-      // Each file the check wrote, in order, which the caller writes.
       writes: { path: string; bytes: Uint8Array; isAppended: boolean }[];
-      // The operations on the files tlapm's command line held back until its run ended, in the
-      // order the CLI applies them.
       files: NativeFileOperation[];
     }
   | { kind: "needed"; keys: string[] }
   | { kind: "declined"; reason: string };
 
-// Where the check stops before it searches, the error the library throws: the report of a
-// TlaSyntaxError, the message of a TlaConfigError or a TlaEvaluationError, or a
-// TlaStackOverflowError; with what the spec printed before it, which the library prints first.
 export type NativeThrown = { prints: string[] } & (
   | {
       kind: "syntax";
@@ -55,8 +41,6 @@ export type NativeThrown = { prints: string[] } & (
   | { kind: "stack-overflow" }
 );
 
-// What the check found, where it searched (prove-it-check's outcome.rs): each variable of a state
-// as its name, TLC's text of its value, and the value as plain data in JSON.
 export interface NativeCheckOutcome {
   status: CheckStatus;
   generatedStates: number;
@@ -64,11 +48,7 @@ export interface NativeCheckOutcome {
   queuedStates: number;
   depth: number;
   prints: string[];
-  // SANY's warnings, which the library prints before the prints (`formatSanyWarnings`).
   sanyWarnings: string[];
-  // TLC's messages as the check printed them: each one's code, level and text, how many of
-  // `prints` came before it, and the search's counts (generated, distinct, queued, depth) where
-  // TLC checks the temporal properties part way through the search.
   messages: [
     code: number,
     level: number,
@@ -84,9 +64,6 @@ export interface NativeCheckOutcome {
   }[];
 }
 
-// Runs checkSources to the end: each round, `read` answers the keys it asks for.
-// Each round runs the check from the start, so the keys the caller can answer before it asks,
-// `seeded`, are answered first: a key it never asks costs its answer and nothing more.
 export const checkAllSources = (
   addon: NativeAddon,
   args: string[],
@@ -106,10 +83,6 @@ export const checkAllSources = (
   return check();
 };
 
-// What the check prints of the machine it runs on and of the time: `now` in milliseconds since the
-// epoch, `zone` a POSIX TZ rule, and the environment variables it reads; and whether the library's
-// check runs it, which answers for files itself and reads each printed state's plain data. A tuple,
-// since neither binding reads an object.
 export type NativeMachine = [
   system: string,
   release: string,
@@ -123,15 +96,11 @@ export type NativeMachine = [
   isLibrary: boolean,
 ];
 
-// A prover backend's answer, malformed input, or why the Rust backend doesn't decide the input
-// (prove-it-host's prover.rs).
 export type NativeDecision =
   | { kind: "decided"; verdict: Verdict; statistics: Statistics }
   | { kind: "error"; message: string }
   | { kind: "declined"; reason: string };
 
-// What the Rust prover driver asks JavaScript to decide, by the key it answers under
-// (prove-it-host's prove.rs).
 export interface NativeDecideRequest {
   key: string;
   prover: string;
@@ -140,7 +109,6 @@ export interface NativeDecideRequest {
   priority: number;
 }
 
-// The obligations proved so far, and the modules and decisions the driver needs, or why it failed.
 export type NativeProve =
   | {
       kind: "needed";
@@ -163,7 +131,6 @@ export type NativeProve =
       reports?: ProofObligation[];
     };
 
-// An error the obligations throw, by the name of its class in errors.ts (prove-it-host's prove.rs).
 export interface NativeObligationError {
   kind: "error";
   name: string;
@@ -177,8 +144,6 @@ export interface NativeMethod {
   timeLimitMs: number;
 }
 
-// An obligation as tlapm prints it, with the methods Prep tries on it (prove-it-host's
-// obligations.rs).
 export interface NativeObligation {
   id: number;
   location: string;
@@ -187,7 +152,6 @@ export interface NativeObligation {
   methods: NativeMethod[] | NativeObligationError;
 }
 
-// A module's obligations and the text each backend asked for receives, or the modules they need.
 export type NativeObligations =
   | { kind: "needed"; keys: string[] }
   | {
@@ -199,7 +163,6 @@ export type NativeObligations =
     }
   | NativeObligationError;
 
-// Each obligation's fingerprint as tlapm makes it, or the modules they need.
 export type NativeFingerprints =
   | { kind: "needed"; keys: string[] }
   | {
@@ -208,7 +171,6 @@ export type NativeFingerprints =
     }
   | NativeObligationError;
 
-// The addon's hooks into its store, which scripts/value-oracle.ts asks (binding/store.rs).
 interface NativeStoreHooks {
   storePerform: (name: string, args: unknown[]) => number | boolean | null | string;
   storeFingerprints: (
@@ -250,14 +212,11 @@ export interface NativeAddon extends NativeStoreHooks {
   ) => NativeCheckSources;
 }
 
-// The contract between this loader and the addon, ABI_VERSION in its lib.rs.
 const ABI_VERSION = 27;
 
 export const ADDON_FILE = "prove-it-engine.node";
 export const WASM_FILE = "prove-it-engine.wasm";
 
-// The executables build-binary.ts compiles define PROVE_IT_BINARY, and embed beside the CLI the
-// addon when their build had one, or else the engine as WebAssembly when it had that.
 declare const PROVE_IT_BINARY: boolean | undefined;
 const isBinary = typeof PROVE_IT_BINARY === "boolean" && PROVE_IT_BINARY;
 
@@ -316,7 +275,6 @@ const loadAddon = (): NativeAddon | string => {
   return getChecked(module.exports as NativeAddon, addonPath);
 };
 
-// The engine compiled to WebAssembly that PROVE_IT_ENGINE_WASM names.
 const loadWasm = (wasmPath: string): NativeAddon | string => {
   const fs = process.getBuiltinModule("node:fs");
   try {
@@ -336,8 +294,6 @@ const setBrowserLoad = (ready: Promise<void>) =>
     loaded.browserWasm = undefined;
   }));
 
-// A caller that was waiting for the first load can resume after a sibling has trapped.
-// Enter the engine on the same turn that found it ready.
 export const withReadyEngine = async <T>(run: () => T): Promise<T> => {
   while (loaded.browserWasm !== undefined) await loaded.browserWasm;
   return run();
@@ -345,9 +301,6 @@ export const withReadyEngine = async <T>(run: () => T): Promise<T> => {
 
 const isDlopen = () => typeof globalThis.process?.dlopen === "function";
 
-// The addon for this platform, or else the engine as WebAssembly the package ships beside its
-// modules, as on a platform no package is built for; an executable embeds one or the other. An
-// addon PROVE_IT_ENGINE_ADDON names is the only one tried.
 const loadAddonOrWasm = () => {
   const addon = loadAddon();
   if (typeof addon !== "string" || getEngineAddon() !== undefined) return addon;
@@ -355,7 +308,6 @@ const loadAddonOrWasm = () => {
   return process.getBuiltinModule("node:fs").existsSync(wasmPath) ? loadWasm(wasmPath) : addon;
 };
 
-// The addon, or the engine compiled to WebAssembly, loaded on first use, or why it can't be loaded.
 export const getNativeAddon = () => {
   const wasmPath = getEngineWasm();
   loaded.addon ??=

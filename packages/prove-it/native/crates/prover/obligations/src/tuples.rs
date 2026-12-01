@@ -1,6 +1,3 @@
-//! tlapm's E_tuply_declarations: declarations such as <<x, y>> \in S become declarations of names.
-//! A port of `src/obligations/tuples.ts`.
-
 use crate::expression::{
     Bound, BoundDomain, Builtin, Bullet, Defn, DefnCore, Expr, ExprCore, Level, Quantifier, expr,
     located,
@@ -12,7 +9,6 @@ pub enum TuplyBound {
     Tuple { names: Vec<String>, domain: Expr },
 }
 
-/// The binder `expandChoose` expands: a CHOOSE, whose domain is optional, or a set filter.
 #[derive(Clone, Debug)]
 pub enum TuplyBinder {
     Choose { domain: Option<Expr> },
@@ -40,7 +36,6 @@ fn get_equality(left: Expr, right: Expr) -> Expr {
     })
 }
 
-/// The first name as a JavaScript template literal shows `names[0]`.
 fn get_first_name(names: &[String]) -> &str {
     names.first().map_or("undefined", String::as_str)
 }
@@ -63,7 +58,6 @@ fn get_factors<'a>(domain: Option<&'a Expr>, names: &[String]) -> Option<&'a [Ex
     }
 }
 
-/// Each name is the matching item of the tuple: x == t[1], y == t[2].
 fn get_item_definitions(tuple: &str, names: &[String]) -> Vec<Defn> {
     names
         .iter()
@@ -211,8 +205,6 @@ pub fn expand_choose(binder: TuplyBinder, names: &[String], body: Expr) -> Expr 
     })
 }
 
-/// A set or function constructor binds each tuple as fcn#x, with its names defined in a LET around
-/// the value. A set constructor over a matching product binds the names to its factors instead.
 fn expand_constructor_bounds(
     bounds: &[TuplyBound],
     value: Expr,
@@ -306,7 +298,6 @@ mod tests {
         bounds.iter().map(show_bound).collect::<Vec<_>>().join(", ")
     }
 
-    /// The same rendering as the scratch script that printed the TypeScript's results.
     fn show(expression: &Expr) -> String {
         let location = expression
             .location

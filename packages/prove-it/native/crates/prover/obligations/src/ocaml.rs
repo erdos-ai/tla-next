@@ -1,7 +1,3 @@
-//! The parts of OCaml's standard library whose exact order steers what tlapm prints. A port of
-//! `src/prover/ocaml.ts`.
-
-/// `OcamlValue`: an int, a string, or a list of values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OcamlValue {
     Int(i64),
@@ -39,7 +35,6 @@ pub fn compare_values(left: &OcamlValue, right: &OcamlValue) -> i64 {
     }
 }
 
-// Expected values from running the TypeScript.
 #[cfg(test)]
 mod tests {
     use super::*;

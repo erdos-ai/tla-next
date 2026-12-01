@@ -1,8 +1,5 @@
 // Ported from Z3 (src/math/lp/nex_creator.h, src/math/lp/nex_creator.cpp), MIT license, see
-// z3-license.txt. Builds, orders, and simplifies nex expressions. The order compares variables by
-// weight, then by index, and simplification sorts products and sums by it and merges like terms.
-// Z3 keeps every expression it allocates so that it can free them; here the arena `nexes` does,
-// until `clear`.
+// z3-license.txt.
 use std::cmp::Ordering;
 
 use prove_num::Rational;
@@ -12,7 +9,6 @@ use crate::lp::nex::{
     get_vars_of_expr, is_elementary, is_zero_scalar,
 };
 
-// occ: how many summands a variable divides, and its smallest power among them.
 #[derive(Clone, Copy, Debug)]
 pub struct Occ {
     pub occs: usize,
@@ -27,11 +23,8 @@ pub enum NexFactor {
 
 #[derive(Default)]
 pub struct NexCreator {
-    /// The arena of every expression this creator made (nex.rs).
     pub nexes: Vec<Nex>,
-    /// The TypeScript's insertion-ordered Map from a variable to its occurrences.
     pub occurences_map: Vec<(usize, Occ)>,
-    /// The TypeScript's insertion-ordered Map from a variable to its power.
     pub powers: Vec<(usize, u32)>,
     active_vars_weights: Vec<u32>,
 }
@@ -41,7 +34,6 @@ impl NexCreator {
         NexCreator::default()
     }
 
-    // Z3's nex_creator::clear: drops every expression, so no id made before stays valid.
     pub fn clear(&mut self) {
         self.nexes.clear();
     }
@@ -79,7 +71,6 @@ impl NexCreator {
         self.nexes.len() - 1
     }
 
-    // Assumes every variable is below k. Growing keeps the weights already set.
     pub fn set_number_of_vars(&mut self, count: usize) {
         self.active_vars_weights.resize(count, 0);
     }
@@ -102,7 +93,6 @@ impl NexCreator {
         }))
     }
 
-    // mk_mul(e, es...): a rational multiplies the coefficient, an expression is a factor.
     pub fn mk_mul(&mut self, factors: &[NexFactor]) -> NexId {
         let mut children = Vec::new();
         let mut coeff = Rational::one();
@@ -122,7 +112,6 @@ impl NexCreator {
         self.push(Nex::Mul(NexMul { coeff, children }))
     }
 
-    // mul_factory::mk_reduced.
     fn mk_reduced_mul(&mut self, coeff: Rational, children: Vec<NexPow>) -> NexId {
         if children.is_empty() {
             return self.mk_scalar(coeff);
@@ -133,7 +122,6 @@ impl NexCreator {
         self.mk_mul_with_powers(coeff, children)
     }
 
-    // A weight past the weights set is the TypeScript's undefined, which no comparison favors.
     pub fn gt_var(&self, first: usize, second: usize) -> bool {
         let first_weight = self.active_vars_weights.get(first);
         let second_weight = self.active_vars_weights.get(second);
@@ -146,8 +134,6 @@ impl NexCreator {
         first > second
     }
 
-    // Scalars are the smallest, and the coefficient of a product does not count. Z3's
-    // gt_for_sort_join_sum is the same order.
     pub fn gt(&self, first: NexId, second: NexId) -> bool {
         if first == second {
             return false;
@@ -261,8 +247,6 @@ impl NexCreator {
         first.children.len() > size
     }
 
-    // A std::map ordered by gt, greatest first: the index of the key and whether it was there,
-    // inserting it when absent.
     fn find_or_insert<Value>(
         &self,
         entries: &mut Vec<(NexId, Value)>,
@@ -294,8 +278,6 @@ impl NexCreator {
         }
     }
 
-    // eat_scalar_pow: the coefficient times the factor raised to power when the factor is a
-    // constant, else None.
     fn eat_scalar_pow(&self, coeff: &Rational, child: NexPow, power: u32) -> Option<Rational> {
         match &self.nexes[child.expr] {
             Nex::Mul(mul) if mul.children.is_empty() => Some(if mul.coeff == Rational::one() {
@@ -312,8 +294,6 @@ impl NexCreator {
         }
     }
 
-    // simplify_mul with simplify_children_of_mul: folds the constant factors into the
-    // coefficient, flattens the product factors, and merges equal factors into powers.
     pub fn simplify_mul(&mut self, mul: NexId) -> NexId {
         let mut children = Vec::new();
         let mut to_promote = Vec::new();
@@ -365,7 +345,6 @@ impl NexCreator {
         mul
     }
 
-    // The map already orders the factors by gt, so Z3's sort that follows changes nothing.
     fn mul_to_powers(&self, children: Vec<NexPow>) -> Vec<NexPow> {
         let mut entries: Vec<(NexId, u32)> = Vec::new();
         for child in children {
@@ -418,9 +397,6 @@ impl NexCreator {
         self.sort_join_sum(sum);
     }
 
-    // sort_join_sum: merges the summands that differ only in their coefficient, a + 3bc + 2bc into
-    // a + 5bc, sorts them by gt, and puts the sum of the scalars last. Like Z3, a merged product
-    // takes the new coefficient in place.
     fn sort_join_sum(&mut self, sum: NexId) {
         let mut entries: Vec<(NexId, Rational)> = Vec::new();
         let mut common_scalar = Rational::zero();
@@ -484,7 +460,6 @@ impl NexCreator {
         }
     }
 
-    // mk_div(a, j): a, a product or the variable itself, divided by the variable once.
     pub fn mk_div_by_var(&mut self, expr: NexId, variable: usize) -> NexId {
         let Nex::Mul(mul) = self.nexes[expr].clone() else {
             return self.mk_scalar(Rational::one());
@@ -516,7 +491,6 @@ impl NexCreator {
         self.mk_reduced_mul(mul.coeff, children)
     }
 
-    // mk_div_by_mul: each summand, a product or a variable, divided by the product of powers.
     pub fn mk_div(&mut self, expr: NexId, divisor: NexId) -> NexId {
         let mul = match self.nexes[expr].clone() {
             Nex::Sum(sum) => {
@@ -561,15 +535,12 @@ impl NexCreator {
             } else if child.power == divisor_power {
                 self.powers.remove(position);
             } else {
-                // The factor is eaten by the divisor, whose variable keeps the rest of its power.
                 self.powers[position].1 = divisor_power - child.power;
             }
         }
         self.mk_reduced_mul(mul.coeff.div(&divisor_coeff), children)
     }
 
-    // canonize: a simplified copy with every product of a sum multiplied out. Z3's canonize_mul
-    // drops the coefficient of the product; here the summands keep it.
     pub fn canonize(&mut self, expr: NexId) -> NexId {
         if is_elementary(&self.nexes, expr) {
             return self.clone(expr);
@@ -634,9 +605,6 @@ impl NexCreator {
         self.canonize(sum)
     }
 
-    // equal: whether the canonical forms agree when each variable weighs its index. The
-    // TypeScript canonizes in a new creator; here the canonical forms go in this creator's arena,
-    // under the index weights, and its own weights come back after.
     pub fn equal(&mut self, first: NexId, second: NexId) -> bool {
         let count = get_vars_of_expr(&self.nexes, first)
             .into_iter()

@@ -1,13 +1,5 @@
 //! Ported from Isabelle2025's Provers/blast.ML. Copyright (c) 1986-2025 University of Cambridge,
 //! Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! Blast's prototerms: untyped terms whose variables are mutable references, so that unification
-//! updates them in place and backtracking resets them from the trail. Constants carry their type
-//! arguments as terms, so that overloading is tracked faithfully.
-//!
-//! A variable's assignment is a `VarRef`, a shared mutable cell compared by identity, as the
-//! TypeScript's `{ value }` object and blast.ML's `term option Unsynchronized.ref` are. Terms are
-//! `Rc` handles compared by `BlastTerm::ptr_eq` where the TypeScript compares them with `===`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -27,22 +19,18 @@ use crate::pure::term::{
 pub struct VarRef(Rc<RefCell<Option<BlastTerm>>>);
 
 impl VarRef {
-    /// A fresh variable, `{ value }`.
     pub fn new(value: Option<BlastTerm>) -> VarRef {
         VarRef(Rc::new(RefCell::new(value)))
     }
 
-    /// `ref.value`.
     pub fn value(&self) -> Option<BlastTerm> {
         self.0.borrow().clone()
     }
 
-    /// `ref.value = value`.
     pub fn set_value(&self, value: Option<BlastTerm>) {
         *self.0.borrow_mut() = value;
     }
 
-    /// The TypeScript's `===` on variables.
     pub fn ptr_eq(left: &VarRef, right: &VarRef) -> bool {
         Rc::ptr_eq(&left.0, &right.0)
     }
@@ -69,7 +57,6 @@ impl Deref for BlastTerm {
 }
 
 impl BlastTerm {
-    /// The TypeScript's `===` on prototerms.
     pub fn ptr_eq(left: &BlastTerm, right: &BlastTerm) -> bool {
         Rc::ptr_eq(&left.0, &right.0)
     }
@@ -438,7 +425,6 @@ pub fn wk_norm(term: &BlastTerm) -> BlastTerm {
     }
 }
 
-/// Does variable ref occur in term? Dangling bound variables count as occurrences too.
 fn occurs(var_ref: &VarRef, level: i32, term: &BlastTerm) -> bool {
     match &**term {
         BlastTermNode::Var { var_ref: term_ref } => {
@@ -473,7 +459,6 @@ pub struct VarEntry {
     pub term: BlastTerm,
 }
 
-/// AList.lookup, adding a fresh variable for a new one.
 fn lookup_var(entries: &mut Vec<VarEntry>, name: &Name, index: i32) -> BlastTerm {
     if let Some(known) = entries
         .iter()
@@ -689,7 +674,6 @@ fn strip_trueprop<'a>(trueprop: &str, term: &'a BlastTerm) -> &'a BlastTerm {
     dest_const_app(term, trueprop).unwrap_or(term)
 }
 
-/// The premise and conclusion of A ==> B.
 fn dest_blast_imp(term: &BlastTerm) -> Option<(&BlastTerm, &BlastTerm)> {
     let BlastTermNode::App { fun, arg } = &**term else {
         return None;
@@ -731,7 +715,6 @@ mod tests {
     use crate::pure::logic::tests::show;
     use crate::tla::logic::load_logic;
 
-    /// Labels variables in the order a rule's lines first show them.
     struct Printer {
         labels: Vec<VarRef>,
     }
@@ -802,9 +785,6 @@ mod tests {
         }
     }
 
-    // Expected values from running term.ts with bun on the same rules and operations: every third
-    // classical rule of Isabelle/TLA+ converted, stripped, templated, instantiated, normalized,
-    // Skolemized and beta and eta reduced.
     #[test]
     fn matches_the_typescript_on_the_classical_rules() {
         const TRUEPROP: &str = "PredicateLogic.Trueprop";
@@ -884,7 +864,6 @@ mod tests {
                 .collect();
             out("occurs", format!("{term_occurs} {instance_occurs}"));
 
-            // Instantiates each fresh variable with a Skolem term over the later ones.
             for (index, var_ref) in fresh_refs.iter().enumerate() {
                 if index % 2 == 0 {
                     var_ref.set_value(Some(mk_blast_skolem(

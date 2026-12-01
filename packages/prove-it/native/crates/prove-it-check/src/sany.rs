@@ -1,7 +1,3 @@
-//! `prove-it tla2sany.SANY ...`: SANY's own command line (`tla2sany.drivers.SANY.SANYmain`), which
-//! parses, analyzes and level-checks each module it names, and lints the user's modules, printing
-//! what SANY prints and exiting as it exits.
-
 use std::path::{Path, PathBuf};
 
 use tla_front::TlcVersion;
@@ -18,12 +14,10 @@ use crate::host_path::get_stem;
 use crate::messages::{Output, get_sany_code};
 use crate::resolve::get_missing_spec_message;
 
-/// What `SANY.printUsage` prints, for -help and for no arguments, through `UsageGenerator`.
 const USAGE: &str = include_str!("sany_usage.txt");
 
 /// `SanyExitCode.ERROR`, -1, as the JVM's exit status.
 const ERROR: i32 = 255;
-/// `SanyExitCode.SEMANTIC_ANALYSIS_OR_LEVEL_CHECKING_FAILURE`.
 const SEMANTIC_FAILURE: i32 = 4;
 
 const VERSION: &str = "Version 2.2 created 08 July 2020";
@@ -43,7 +37,6 @@ struct Switches {
 
 enum Parsed {
     Run(Switches, usize),
-    /// What SANY prints and its exit status, where the command line ends the run.
     Exit(String, i32),
 }
 
@@ -58,8 +51,6 @@ fn split_java(text: &str) -> Vec<&str> {
     parts
 }
 
-/// `ErrorCode.fromStandardValue` of each comma-separated token, as -suppressMessages and
-/// -messagesAsErrors read them.
 fn read_codes(
     option: &str,
     list: &str,
@@ -163,7 +154,6 @@ fn parse_switches(args: &[String]) -> Result<Parsed, String> {
     }
 }
 
-/// Runs SANY with the arguments after its class name, or returns why the binary doesn't.
 pub fn run_sany(args: &[String], java: &Java, output: &mut Output<'_>) -> Result<i32, String> {
     let (switches, first) = match parse_switches(args)? {
         Parsed::Exit(text, status) => {
@@ -207,8 +197,6 @@ pub fn run_sany(args: &[String], java: &Java, output: &mut Output<'_>) -> Result
         is_suppressed: !switches.suppressed.is_empty(),
         is_elevated: !switches.as_errors.is_empty(),
     };
-    // SANY prints a module's report as it goes, and stops at the first that fails; a decline of a
-    // later module must not follow what it printed of the earlier ones.
     let mut out = String::new();
     let mut err = String::new();
     let mut status = 0;
@@ -235,15 +223,10 @@ pub fn run_sany(args: &[String], java: &Java, output: &mut Output<'_>) -> Result
 }
 
 enum Checked {
-    /// What SANY's resolver prints on stderr of a file it doesn't find.
     Missing(String),
-    /// What SANY prints of the spec, and the exit status it ends with, 0 to go on to the next.
     Report(String, i32),
 }
 
-/// SANY's `parse` of the spec whose root module the file `name` holds: SANY looks for it, and for
-/// each module it reads, in the working directory, then in TLA-Library's directories, then among
-/// its standard modules (`SimpleFilenameToStream`).
 fn check_file(
     name: &str,
     java: &Java,
@@ -364,7 +347,6 @@ fn check_file(
                 .to_owned(),
         );
     }
-    // SANYmain0 prints the stack trace of an exception of SANY's semantic analysis.
     if sany.exception.is_some() {
         return Err("the stack trace SANY prints of its generator's exception".to_owned());
     }

@@ -1,18 +1,5 @@
 // Ported from Z3 (src/math/grobner/pdd_solver.h, src/math/grobner/pdd_solver.cpp), MIT license,
-// see z3-license.txt. dd::solver, the Grobner basis completion that nla runs on polynomials as
-// pdds. Each step picks the simplest equation whose leading variable is highest, simplifies it by
-// the processed equations and them by it, and adds its S-polynomials with them to be simplified.
-// Equations move between the solved, processed and to-simplify sets, each in an array where an
-// equation knows its index. Z3's solver::simplify runs the simplifier, which here is PddSimplifier
-// in pdd-simplifier, run by its caller.
-//
-// The equations live in the solver's arena, and the sets hold their indices there, which stand for
-// the TypeScript's object identity.
-//
-// The TypeScript gives the constructor the isCanceled closure, which nla's grobner makes from the
-// lar_solver's settings. Grobner's state holds the solver while it also changes the lar_solver,
-// so here the functions that check it (is_done, add_subst, saturate) take it as an argument, and
-// call it exactly where the TypeScript does.
+// see z3-license.txt.
 use crate::lp::dependency::{Dependency, mk_join};
 use crate::lp::pdd::{Pdd, PddManager};
 use crate::util::error::SmtError;
@@ -83,9 +70,6 @@ impl Equation {
     }
 }
 
-// scoped_update: walks a set with i and keeps the equations that nextj moves to j. finish keeps
-// those not walked and drops the rest, as Z3's destructor does. The set is the solver's set of the
-// state.
 pub struct SetUpdate {
     pub i: usize,
     j: usize,
@@ -123,8 +107,6 @@ impl SetUpdate {
     }
 }
 
-// The simplifiers that simplify_using(set, simplifier) applies: the substitution of add_subst, or
-// try_simplify_using by the source equation.
 enum Simplifier {
     Subst {
         variable: usize,
@@ -147,7 +129,6 @@ pub struct PddSolver {
     level2var: Vec<usize>,
     var2level: Vec<usize>,
     pub manager: PddManager,
-    // Every equation made since the last reset, indexed by the sets and the conflict.
     pub arena: Vec<Equation>,
 }
 
@@ -222,7 +203,6 @@ impl PddSolver {
         self.update_stats(equation);
     }
 
-    // simplify: applies the substitutions to p, and returns it with its dependency.
     pub fn simplify(&mut self, poly: Pdd, dep: Dependency) -> Result<(Pdd, Dependency), SmtError> {
         let mut result = poly;
         let mut result_dep = dep;
@@ -299,7 +279,6 @@ impl PddSolver {
         let Some(equation) = self.pick_next() else {
             return Ok(false);
         };
-        // scoped_process: the equation goes back to processed unless the step settles it.
         let mut pending = Some(equation);
         let result = 'step: {
             self.simplify_using_all(equation, PROCESSED, is_canceled);
@@ -407,7 +386,6 @@ impl PddSolver {
         Ok(())
     }
 
-    // simplify_using(eq, eqs): reduces eq by the set until no reduction applies.
     fn simplify_using_all(&mut self, equation: usize, state: u8, is_canceled: &dyn Fn() -> bool) {
         loop {
             let mut is_simplified = false;
@@ -432,8 +410,6 @@ impl PddSolver {
         }
     }
 
-    // simplify_using(set, simplifier): the simplifier returns None when it leaves the target, and
-    // otherwise whether the leading term changed.
     fn simplify_set_using(
         &mut self,
         state: u8,
@@ -451,7 +427,6 @@ impl PddSolver {
             let is_dropped = is_leading_term_changed.is_some()
                 && (self.is_trivial(target) || self.check_conflict(target));
             if is_dropped {
-                // The set drops a trivial equation, and check_conflict moved a conflict to solved.
             } else if is_leading_term_changed == Some(true) {
                 if state == TO_SIMPLIFY {
                     update.nextj(self);
@@ -503,8 +478,6 @@ impl PddSolver {
         }
     }
 
-    // try_simplify_using: None when the target stays, and otherwise whether its leading term
-    // changed while it was processed.
     fn try_simplify_using(&mut self, target: usize, source: usize) -> Option<bool> {
         if source == target {
             return None;
@@ -527,8 +500,6 @@ impl PddSolver {
         Some(is_leading_term_changed)
     }
 
-    // simplify_using(dst, src): reduces dst by src whatever the result, and returns whether its
-    // leading term changed while it was processed.
     pub fn simplify_using(&mut self, target: usize, source: usize) -> bool {
         if source == target {
             return false;
@@ -637,7 +608,7 @@ impl PddSolver {
     }
 }
 
-// Ported from Z3's src/test/pdd_solver.cpp, which prints the results.
+// Ported from Z3's src/test/pdd_solver.cpp
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -715,8 +686,6 @@ mod tests {
         assert!(polys.iter().any(|poly| poly == "v2"));
     }
 
-    // Linear equations are solved and solved equations simplify nothing, so the triangular form
-    // stays.
     #[test]
     fn keeps_triangular_linear_equations() {
         let solver = solve(|vars| {

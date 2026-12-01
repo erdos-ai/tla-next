@@ -1,6 +1,4 @@
 // Ported from Zenon's ext_tla.ml, as shipped in tlapm. Copyright 2008 INRIA, see LICENSE.
-//! The TLA+ extension: rules for set theory, functions, records, tuples, CHOOSE, IF and CASE, and
-//! rewriting a subterm with an equality on the branch.
 
 pub mod functions;
 pub mod llproof;
@@ -87,7 +85,6 @@ fn definition(
     }))
 }
 
-/// Zenon's built_in_defs. Expressions belong to one run of the prover, so each run builds them.
 pub fn get_built_in_definitions(exprs: &Expressions) -> Vec<Phrase> {
     let bound = exprs.evar("x");
     let is_in_set = exprs.eapp("TLA.in", &[bound.clone(), exprs.evar("S")]);
@@ -144,7 +141,6 @@ pub fn get_built_in_definitions(exprs: &Expressions) -> Vec<Phrase> {
     ]
 }
 
-/// The elements of a set given by enumeration, and whether it may hold more.
 fn get_set_values(set: &Expr) -> (Vec<Expr>, bool) {
     if is_variable(set, "TLA.emptyset") {
         return (vec![], false);
@@ -466,8 +462,6 @@ fn get_prop_nodes(
         .unwrap_or_default())
 }
 
-/// Zenon's newnodes_inst_bounded: instantiates \A x \in S : P and ~\E x \in S : P with the terms
-/// known to be in S.
 fn get_bounded_instances(
     context: TlaContext,
     formula: &Expr,

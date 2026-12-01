@@ -1,7 +1,3 @@
-//! The values a binding hands its host and reads from it: what JavaScript gets back from the
-//! engine, built once here, which the N-API binding turns into JavaScript values and the
-//! WebAssembly binding writes into its memory for its loader.
-
 /// A JavaScript value of the kinds the engine's exports take and give.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostValue {
@@ -29,7 +25,6 @@ impl HostValue {
         HostValue::Array(texts.iter().cloned().map(HostValue::Text).collect())
     }
 
-    /// Counts as JavaScript numbers.
     pub fn counts(values: &[u64]) -> HostValue {
         HostValue::Float64s(values.iter().map(|&value| value as f64).collect())
     }

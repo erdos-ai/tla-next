@@ -1,6 +1,4 @@
 // Ported from Zenon's llproof.ml, as shipped in tlapm. Copyright 2004 INRIA, see LICENSE.
-//! The low-level proofs that Zenon prints: each node's conclusions are the formulas its subproofs
-//! leave open, and the proof is a list of lemmas, the theorem last.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -8,7 +6,6 @@ use std::rc::Rc;
 use crate::ZenonError;
 use crate::expr::{Expr, Expressions, Kind, efalse, etrue};
 
-/// A binary connective: and, or, imply or equiv.
 pub type Connective = Kind;
 
 #[derive(Clone, Debug)]
@@ -86,7 +83,6 @@ pub enum LlRule {
 }
 
 impl LlRule {
-    /// The TypeScript's `kind` of the rule.
     pub fn kind(&self) -> &'static str {
         match self {
             LlRule::False => "false",
@@ -128,7 +124,6 @@ pub struct Lemma {
     pub proof: Rc<LlProof>,
 }
 
-/// The formula of `connective` on two operands.
 pub fn connect(exprs: &Expressions, connective: Connective, left: &Expr, right: &Expr) -> Expr {
     exprs.binary(connective, left, right)
 }
@@ -184,7 +179,6 @@ fn get_direct_close(exprs: &Expressions, conclusions: &[Expr]) -> Option<Rc<LlPr
     None
 }
 
-/// The formulas that a rule takes from its conclusions.
 fn get_eliminated(
     exprs: &Expressions,
     lemmas: &HashMap<String, Lemma>,

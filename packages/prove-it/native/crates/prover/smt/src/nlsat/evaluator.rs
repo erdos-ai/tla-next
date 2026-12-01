@@ -1,10 +1,4 @@
-// Ported from Z3 (src/nlsat/nlsat_evaluator.cpp), MIT license, see z3-license.txt. Evaluates atoms
-// at the assignment, and computes the intervals of the maximal variable of an atom that falsify a
-// literal at the values of the variables below it. The assignment is the solver's, shared and
-// refined in place.
-//
-// The evaluator holds neither the managers nor the assignment: its methods take them, the
-// assignment as the solver's `(Anum | undefined)[]`.
+// Ported from Z3 (src/nlsat/nlsat_evaluator.cpp), MIT license, see z3-license.txt.
 use super::algebraic::{AlgebraicManager, Anum};
 use super::atoms::AtomTable;
 use super::interval_set::{IntervalSet, IntervalSetManager};
@@ -12,7 +6,6 @@ use super::polynomial::{Polynomial, PolynomialManager, Var};
 use super::types::{Atom, AtomKind, ClauseRef, IneqAtom, IneqKind, RootAtom, RootKind};
 use super::{L_FALSE, L_TRUE, L_UNDEF, LBool, SmtError};
 
-// Z3's LINEAR_SEARCH_THRESHOLD.
 const LINEAR_SEARCH_THRESHOLD: usize = 8;
 
 struct Section {
@@ -26,8 +19,6 @@ struct PolynomialInfo {
     first_sign: usize,
 }
 
-// sign_table: the roots of the factors of an atom merged into one sorted list of sections. Cell 2i
-// is the sector below sorted section i, cell 2i + 1 the section itself.
 #[derive(Default)]
 struct SignTable {
     sections: Vec<Section>,
@@ -134,7 +125,6 @@ impl SignTable {
         self.polynomial_signs[info.first_sign + index]
     }
 
-    // sign_at: the sign of the infoId-th polynomial in the cell.
     fn sign_at(&self, info_id: usize, cell: usize) -> i32 {
         let info = &self.infos[info_id];
         let root_count = info.root_count;
@@ -219,7 +209,6 @@ fn get_values_without(assignment: &[Option<Anum>], variable: Var) -> Vec<Option<
         .collect()
 }
 
-// The TS `assignment[variable]`, undefined out of range.
 fn get_assigned(assignment: &[Option<Anum>], variable: Var) -> Option<&Anum> {
     usize::try_from(variable)
         .ok()
@@ -227,7 +216,6 @@ fn get_assigned(assignment: &[Option<Anum>], variable: Var) -> Option<&Anum> {
         .and_then(Option::as_ref)
 }
 
-// The TS `roots[atom.index - 1]`, with the root index from 1.
 fn get_indexed_root(roots: &[Anum], index: u32) -> Result<&Anum, SmtError> {
     (index as usize)
         .checked_sub(1)
@@ -343,7 +331,6 @@ impl Evaluator {
         table.add(am, &signed.roots, &signed.signs)
     }
 
-    // The maximal runs of cells where the literal is false, as a union of intervals.
     fn get_ineq_infeasible_intervals(
         &self,
         pm: &mut PolynomialManager,
@@ -535,15 +522,11 @@ impl Evaluator {
     }
 }
 
-// The solver's getAssignedValue: the value of the literal's Boolean variable, negated for a
-// negative literal.
 pub fn get_assigned_value(bvalues: &[LBool], literal: u32) -> LBool {
     let value = bvalues[(literal >> 1) as usize];
     if literal & 1 == 1 { !value } else { value }
 }
 
-// The solver's value: the assigned value, else the atom's value once its maximal variable is
-// assigned. Explain's getValue is this too.
 pub fn get_literal_value(
     evaluator: &Evaluator,
     pm: &mut PolynomialManager,
@@ -645,10 +628,6 @@ mod tests {
         format!(" after{}", values.join(""))
     }
 
-    // The harness's ev programs: an assignment of real algebraic numbers, atoms over it, the
-    // infeasible intervals of their literals, unions of those, and samples picked outside them.
-    // Each line prints the sets with their exact bounds and the assignment its refinements left
-    // behind.
     fn run_evaluator_program(program: &str, expected: &str) -> Result<String, SmtError> {
         let mut am = AlgebraicManager::new();
         let mut pm = PolynomialManager::new();
@@ -702,7 +681,6 @@ mod tests {
                     output
                 }
                 "set" => {
-                    // An unset register, such as 7 when every pick met a full set, is zero.
                     let value = get_at(&registers, number(1))
                         .cloned()
                         .unwrap_or_else(|| Anum::new(Rational::zero()));
@@ -792,7 +770,6 @@ mod tests {
                     if evaluator.ism.is_full(set) {
                         " fullset".to_string()
                     } else {
-                        // The picked number goes to register 7, for a later set.
                         let picked =
                             evaluator
                                 .ism
@@ -833,8 +810,6 @@ mod tests {
         Ok(lines.join("\n"))
     }
 
-    // Random programs with two or three variables, the top one unassigned until the end, as when
-    // nlsat decides it. Unions drop the clauses of the intervals they copy, as Z3's do.
     #[test]
     fn nlsat_evaluator() {
         let mut failures = Vec::new();

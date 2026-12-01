@@ -1,10 +1,5 @@
 // Ported from Z3 (src/math/lp/nla_throttle.h, src/math/lp/nla_throttle.cpp), MIT license, see
-// z3-license.txt. The signatures of the lemmas nla has generated in the current scope, so that a
-// pass does not generate the same lemma twice.
-//
-// TS's NlaThrottle holds the lar_solver, whose trail undoes its set of signatures, and the stats.
-// Here the set is the lar_solver's (`LarSolver::insert_nla_throttle_seen`, keyed by the 8 values
-// that TS joins into a string), so NlaThrottle has no state and its functions take the solver.
+// z3-license.txt.
 use prove_num::Rational;
 
 use crate::lp::lar_solver::LarSolver;
@@ -28,8 +23,6 @@ fn normalize_sign(sign: i32) -> u32 {
     sign.wrapping_add(127) as u32
 }
 
-// An lp variable as a value of a signature: TS's -1 (NULL_LPVAR) becomes u32::MAX, a key no
-// variable has, so equal TS keys stay equal keys here.
 fn get_var_key(lp_var: usize) -> u32 {
     lp_var as u32
 }
@@ -37,8 +30,6 @@ fn get_var_key(lp_var: usize) -> u32 {
 pub struct NlaThrottle;
 
 impl NlaThrottle {
-    // insert_new: whether the signature, its values padded with zeros to 8, was seen, recording it
-    // when not.
     fn insert_new(lra: &mut LarSolver<'_>, values: &[u32]) -> bool {
         let mut key = [0; 8];
         key[..values.len()].copy_from_slice(values);
@@ -134,7 +125,6 @@ impl NlaThrottle {
         )
     }
 
-    // The simplified tangent signature, without the plane type.
     pub fn insert_simplified_tangent(
         lra: &mut LarSolver<'_>,
         kind: u32,
@@ -160,7 +150,6 @@ impl NlaThrottle {
 mod tests {
     use super::*;
 
-    // As the TS: a signature is new once per scope, and its repeat counts a throttled lemma.
     #[test]
     fn throttles_a_repeated_signature_until_the_scope_is_popped() {
         let mut lra = LarSolver::new(Box::new(|| false));

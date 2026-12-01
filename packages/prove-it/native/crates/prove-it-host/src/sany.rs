@@ -35,13 +35,11 @@ fn declined(reason: &str) -> HostValue {
     ])
 }
 
-/// Runs `write` on this thread: wasm's stack is the one it links.
 #[cfg(target_arch = "wasm32")]
 fn on_deep_stack(write: impl FnOnce() -> HookResult + Send) -> HookResult {
     write()
 }
 
-/// Runs `write` on a thread with a deep stack.
 #[cfg(not(target_arch = "wasm32"))]
 fn on_deep_stack(write: impl FnOnce() -> HookResult + Send) -> HookResult {
     std::thread::scope(|scope| {
@@ -54,7 +52,6 @@ fn on_deep_stack(write: impl FnOnce() -> HookResult + Send) -> HookResult {
     })
 }
 
-/// `sanyText(root, source, fileName, version, rootExtendees, known)`.
 pub fn sany_text(arguments: &[HostValue]) -> HookResult {
     on_deep_stack(|| write_sany_text(arguments))
 }
@@ -106,7 +103,6 @@ fn write_sany_text(arguments: &[HostValue]) -> HookResult {
         .flatten();
     let result = match &source {
         Some(source) => get_sany_text_of(&root, source, &options),
-        // SANY reads a root module no file holds from its standard modules.
         None if standard.is_some() => standard.expect("a standard root"),
         // SANY names a root module no file holds by the spec's name as TLC was given it.
         None if version == TlcVersion::Master => Ok(get_missing_root_text(name, name)),

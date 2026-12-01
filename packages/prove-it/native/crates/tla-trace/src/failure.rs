@@ -1,8 +1,3 @@
-//! Where the search stopped on an error, evaluated again as TLC's `CallStackTool` evaluates it:
-//! TLC's message for the error, and the nested expressions it was in, as `tlc/replay.ts` and the
-//! tracing evaluator of `evaluate.ts` record them and `getFailureMessage` and `formatCallStack` in
-//! TypeScript print them.
-
 use tla_ir::{AtomKind, DefinitionForm, NodeId, NodeKind, SourceRange, TextId};
 use tla_values::fingerprint::{Fingerprints, Polynomial};
 use tla_values::{Id, Store};
@@ -42,7 +37,6 @@ fn live_non_boolean<T>(code: u32) -> Evaluated<T> {
     )
 }
 
-// `LNStateAST.eval`: the state predicate's value, which fails where it isn't a boolean.
 fn live_state_predicate(
     evaluator: &mut Evaluator<'_>,
     node: NodeId,
@@ -256,7 +250,6 @@ pub(crate) fn nested(message: &TlcMessage) -> String {
     format!("@!@!@STARTMSG {code}:0 @!@!@\n{text}\n@!@!@ENDMSG {code} @!@!@")
 }
 
-// The text of a coded message, with the messages it holds marked as -tool output marks them.
 fn nested_body(message: &TlcMessage) -> String {
     match &message.inner {
         Some(inner) if message.text.ends_with(&inner.text) => format!(
@@ -570,8 +563,6 @@ impl<'ir> Rebuilder<'ir> {
         })
     }
 
-    // TLC interns what the startup and the assumptions make as it makes them, which the
-    // evaluator follows in TLC's order there, unlike in the search.
     fn ranking_made_texts<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> T {
         self.evaluator().start_ranking();
         let result = check(self);
@@ -605,7 +596,6 @@ impl<'ir> Rebuilder<'ir> {
         assumed
     }
 
-    // The assumption at `position` as TLC checks it, after those before it.
     fn check_assumption_after(
         evaluator: &mut Evaluator<'_>,
         position: u32,
@@ -667,7 +657,6 @@ impl<'ir> Rebuilder<'ir> {
         let ir = evaluator.ir;
         evaluator.level = 0;
         run(evaluator.compute_startup_drawing())?;
-        // A constant definition TLC evaluated already keeps its value.
         let startup = &ir.model.startup;
         for predicate in &startup.predicates {
             if startup.definitions.contains(&predicate.definition) {
@@ -748,17 +737,14 @@ impl<'ir> Rebuilder<'ir> {
         let body = evaluator.definition(ir.definitions[index as usize]).body;
         let printed = evaluator.printed.len();
         let unfollowed = evaluator.unfollowed_print_normalizations;
-        // TLC evaluates it as it starts (`processConstantDefns`).
         let is_starting = std::mem::replace(&mut evaluator.is_starting, true);
         let computed = evaluator.evaluate(body, &Context::default());
         evaluator.is_starting = is_starting;
-        // A print whose deep normalization the evaluator didn't follow may fail in TLC there.
         if evaluator.unfollowed_print_normalizations != unfollowed
             || !matches!(computed, Ok(Value::Bool(true)))
         {
             return None;
         }
-        // Its print, last, after the warnings TLC prints as it computes the argument.
         let [warned @ .., crate::OutputEvent::Print(_)] = &evaluator.printed[printed..] else {
             return None;
         };
@@ -813,7 +799,6 @@ impl<'ir> Rebuilder<'ir> {
         failure
     }
 
-    // TLC's report of the assumption at `position` that failed, after those before it.
     fn evaluate_assumption_after(
         evaluator: &mut Evaluator<'_>,
         position: u32,
@@ -845,9 +830,6 @@ impl<'ir> Rebuilder<'ir> {
         let call_stack = evaluator.call_stack.take().unwrap_or_default();
         let printed = std::mem::take(&mut evaluator.printed);
         let message = match result {
-            // The search failed on a value TLC keeps lazy, or on a set it streams without sorting,
-            // where TLC computes the assumption, as the evaluator, which holds and streams those
-            // as TLC does, followed: TLC reports it false (`checkAssumptions`).
             Ok(Value::Bool(false)) if call_stack.unfollowed.is_none() => {
                 let message = format!("Assumption {} is false.", ir.texts[name as usize]);
                 return Ok(Failure {
@@ -1081,7 +1063,6 @@ impl<'ir> Rebuilder<'ir> {
                 "evaluating the failure again: TLC 1.7.4".into(),
             ));
         }
-        // TLC reports an invariant that fails on an initial state otherwise, which isn't ported.
         if matches!(
             site,
             Site::Invariant(_)
@@ -1094,7 +1075,6 @@ impl<'ir> Rebuilder<'ir> {
                 "evaluating the failure again: an invariant of an initial state".into(),
             ));
         }
-        // The state an atom reads past the path, which TLC rebuilds no trace to.
         let (states, actions, extra) = match site {
             Site::Atom { is_extra: true, .. } | Site::DeadlockAtom { is_extra: true, .. } => {
                 let (extra, path) = states.split_last().ok_or_else(|| {
@@ -1108,7 +1088,6 @@ impl<'ir> Rebuilder<'ir> {
             }
             _ => (states, actions, None),
         };
-        // The initial state TLC's replay fails at again isn't on the path.
         let (states, replayed) = match site {
             Site::InitialAtom {
                 replayed: Some(atom),
@@ -1171,13 +1150,9 @@ impl<'ir> Rebuilder<'ir> {
             .cloned()
             .map(|values| values.into_iter().map(Some).collect())
             .unwrap_or_else(|| vec![None; width]);
-        // The initial state TLC failed to check, as the replay found it.
         let mut checked: Option<Vec<Value>> = None;
-        // The initial states the replay of the initial predicate found.
         let mut initial_states = 0;
-        // Whether TLC's replay of the initial predicate went on past the check that failed.
         let mut is_initial_check_continued = false;
-        // What of TLC's replay of the initial states, outside the failure, isn't followed.
         let mut unfollowed: Option<&'static str> = None;
         let result = match site {
             Site::NextAtom { .. } => {
@@ -1209,7 +1184,6 @@ impl<'ir> Rebuilder<'ir> {
                     ),
                     _ => unreachable!("an initial check"),
                 };
-                // The VIEW TLC's state evaluates as it fingerprints itself (`TLCStateMut.fingerPrint`).
                 let view = match site {
                     Site::InitialView => match ir.model.view.as_ref().and_then(body) {
                         Some(view) => Some(view),
@@ -1222,8 +1196,6 @@ impl<'ir> Rebuilder<'ir> {
                     },
                     _ => None,
                 };
-                // The invariants as TLC checks them: the model's, then its properties checked as
-                // invariants, which the engine counts past them.
                 let mut invariants = evaluator.tlc_invariants()?;
                 invariants.truncate(invariant_count);
                 if invariants.iter().any(|&(_, scope, _)| scope.is_some()) {
@@ -2372,7 +2344,6 @@ fn replay_initial_atom(
     evaluator.next = vec![None; width];
     evaluator.level = 0;
     let context = evaluator.scope_context(ir.model.scope);
-    // What of the replay outside the atom isn't followed.
     let mut unfollowed: Option<&'static str> = None;
     let result = context.and_then(|context| {
         evaluator.walk_action(ir.model.init, &context, true, &mut |evaluator| {
@@ -2444,9 +2415,6 @@ fn replay_initial_atom(
     Ok(ranges(evaluator, &call_stack))
 }
 
-// TLC's report of a failure, which declines where the evaluator wrote the text of a null as it
-// found it (`print::null_prints`), or the operation of a lazy set that fails to expand
-// (`print::unexpanded_prints`): TLC fails printing it otherwise.
 fn without_null_prints<T>(
     what: &str,
     report: impl FnOnce() -> Result<T, Unsupported>,
@@ -2468,7 +2436,6 @@ fn without_null_prints<T>(
     Ok(failure)
 }
 
-// A state TLC fails to print, normalizing a set it can't sort as it writes it.
 const UNPRINTABLE_STATE: &str = "a state that holds a set TLC fails to sort as it prints it";
 
 // The texts of a state's values as TLC prints them, where it prints them without normalizing a set
@@ -2496,8 +2463,6 @@ fn fingerprint_ranges(evaluator: &Evaluator<'_>, call_stack: &CallStack) -> Vec<
     sources
 }
 
-// What TLC's replay of an expansion found, and how it failed where it did: as a
-// FingerprintException, or with the nested expressions and the status TLC exits with.
 struct Replayed {
     replay: Replay,
     failure: Option<ReplayFailure>,
@@ -2508,7 +2473,6 @@ enum ReplayFailure {
     Nested(Vec<SourceRange>, i32),
 }
 
-// What TLC's replay of the expansion reports where a check fails again within its call stack.
 fn replay_failed(
     evaluator: &mut Evaluator<'_>,
     error: EvalError,
@@ -2576,8 +2540,6 @@ fn action_property_holds(
         nodes[property.action as usize].range,
         nodes[property.subscript as usize].range,
     );
-    // The front keeps the box action's node, of the same source as the property's action and
-    // subscript, for its range alone.
     let mut wrappers = nodes
         .iter()
         .enumerate()
@@ -2746,15 +2708,6 @@ fn replay_expansion(
     })
 }
 
-// TLC's replay of the expansion of the state before the path's last, after an action constraint
-// failed to evaluate on the step to the last (`ModelChecker.doNext` with the `CallStackTool`):
-// each action's successors in turn, checked as `doNext` checks them, until the step to the last,
-// where the action constraint at `position` fails again within the call stack. Each successor in
-// the model before it is one TLC's worker added to its set of fingerprints, so it checks nothing
-// more of it, and the invariants hold of each outside the model, or TLC's worker would have
-// stopped there.
-/// The check of a successor that failed to evaluate: a constraint or an action constraint, by
-/// its position among the model's.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SuccessorCheck {
     State(u32),
@@ -2955,8 +2908,6 @@ fn node_range(evaluator: &Evaluator<'_>, node: NodeId) -> Option<SourceRange> {
     })
 }
 
-// The range of SANY's node of the first `count` operands of an infix chain: from the chain's
-// start to the end of its last operand there, as `getPrefix` in `tlc/replay.ts` takes it.
 fn prefix_range(evaluator: &Evaluator<'_>, node: NodeId, count: usize) -> Option<SourceRange> {
     let range = node_range(evaluator, node)?;
     let junction = evaluator.ir.nodes.junctions.get(&node)?;
@@ -3142,10 +3093,8 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    // TLC's actions, which the IR holds.
     fn tlc_actions(&mut self) -> Evaluated<Vec<(NodeId, Context)>> {
         let actions = &self.ir.model.actions;
-        // `add_actions` splits the relation as TLC does; a model it couldn't split has none.
         if actions.is_empty() {
             return fail("a next-state relation the IR holds no actions of");
         }
@@ -3399,7 +3348,6 @@ fn is_filter(value: &Value) -> bool {
     matches!(value, Value::Lazy(lazy) if matches!(***lazy, Lazy::Filter(..)))
 }
 
-// Whether a value holds a set TLC can't normalize, or may: the replay doesn't look into a lazy set.
 fn contains_unsorted(value: &Value) -> bool {
     match value {
         Value::Unsorted(_) | Value::Lazy(_) => true,
@@ -3413,7 +3361,6 @@ fn contains_unsorted(value: &Value) -> bool {
     }
 }
 
-// Whether a state satisfies a constraint, which TLC fails where it isn't a boolean (`isInModel`).
 // Whether a constraint holds, evaluated within the call stack TLC's `CallStackTool` keeps. A
 // constraint that isn't a boolean fails once evaluated (`Tool.isInModel`, `Tool.isInActions`),
 // outside the frames of its evaluation.
@@ -3443,7 +3390,6 @@ fn constraint_holds(evaluator: &mut Evaluator<'_>, body: NodeId) -> Evaluated<bo
     constraint_value_holds(evaluator, body, value)
 }
 
-// Whether a constraint's value says it holds, or TLC's failure where it isn't a boolean.
 fn constraint_value_holds(
     evaluator: &mut Evaluator<'_>,
     body: NodeId,
@@ -3532,7 +3478,6 @@ impl<'ir> Rebuilder<'ir> {
             _ if is_successor && states.len() > 1 => {}
             _ => return unsupported("a site the simulator doesn't fail at"),
         }
-        // The path's states as TLC built them, the last as the action gave it.
         let path: Vec<Vec<Value>> = if matches!(site, Site::Init) || is_initial {
             Vec::new()
         } else {

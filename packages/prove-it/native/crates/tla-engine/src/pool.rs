@@ -1,14 +1,3 @@
-//! A pool of threads the search keeps alive from the first level it shares to its end, so that a
-//! level's rounds of work, its expansion, the state table's fill and the copy of its new states,
-//! don't each start and join their threads: starting a thread costs tens of microseconds, and a
-//! level makes six or seven rounds of them.
-//!
-//! A round gives each thread one job, or a few, and waits for every job to finish, as
-//! `std::thread::scope` would, so a job may borrow what the round's caller holds: the jobs are
-//! posted within a [`Pool::scope`], which joins every job before it returns, and a pool runs one
-//! scope, and one round of it, at a time. Between rounds a thread spins briefly, since the rounds
-//! of one level follow each other closely, and then parks until the next.
-
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -16,28 +5,21 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// How long a thread spins for the next round before it parks: the rounds of one level follow
-/// each other within this, and a thread that spins longer takes a core from the search's own
-/// thread, which does the level's serial work between rounds.
 const SPIN: Duration = Duration::from_micros(50);
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
-/// Where a job leaves what it gave, or its panic.
 type Slot<R> = Arc<Mutex<Option<std::thread::Result<R>>>>;
 
 #[derive(Default)]
 struct Posted {
-    /// The jobs of the round, job `i` taken by thread `i % threads`; `None` once taken.
     jobs: Vec<Option<Job>>,
     is_stopping: bool,
 }
 
 struct Shared {
     posted: Mutex<Posted>,
-    /// Which round `posted` holds, so a thread knows one it hasn't seen without the lock.
     number: AtomicU64,
     is_posted: Condvar,
-    /// How many jobs of the current round are done; the caller waits for all of them.
     done: AtomicUsize,
     finished: Condvar,
     finished_lock: Mutex<()>,
@@ -46,12 +28,10 @@ struct Shared {
 pub struct Pool {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
-    /// Held by the scope that uses the pool, so that no two overlap.
     scoped: Mutex<()>,
 }
 
 impl Pool {
-    /// Starts `threads` threads, each with a stack of `stack_bytes`.
     pub fn new(threads: usize, stack_bytes: usize) -> Self {
         let shared = Arc::new(Shared {
             posted: Mutex::new(Posted::default()),
@@ -112,7 +92,6 @@ impl Pool {
             _scoped: scoped,
             scope: PhantomData,
         };
-        // The jobs are joined whether `f` returns or panics.
         let _joining = Joining(&scope);
         f(&scope)
     }
@@ -121,15 +100,12 @@ impl Pool {
 /// A scope that posts rounds of jobs to a pool ([`Pool::scope`]).
 pub struct Scope<'scope, 'env: 'scope> {
     pool: &'scope Pool,
-    /// How many jobs the round that was posted last has, which `done` counts to.
     posted: Cell<usize>,
-    /// Whether a round is being installed, between the wait for the one before and the count.
     is_posting: Cell<bool>,
     _scoped: MutexGuard<'scope, ()>,
     scope: PhantomData<&'scope mut &'env ()>,
 }
 
-/// Joins a scope's round as the scope ends, on a return or a panic of its closure.
 struct Joining<'s, 'scope, 'env>(&'s Scope<'scope, 'env>);
 
 impl Drop for Joining<'_, '_, '_> {
@@ -172,16 +148,10 @@ impl<'scope, 'env> Scope<'scope, 'env> {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
                 });
-                // SAFETY: the job borrows only what lives for `'env`, which outlives the scope
-                // (`Pool::scope`), and the scope waits for every job it posted before it ends,
-                // on a return or a panic (`Joining`), so nothing a job borrows is dropped while
-                // the job can run.
                 Some(unsafe { erase(job) })
             })
             .collect();
         let count = posted.len();
-        // From here to the round's installation no code of the caller's runs: the round before
-        // is joined, and then the queue and the count are this round's.
         assert!(
             !self.is_posting.replace(true),
             "a round posted while another is installed"
@@ -210,9 +180,7 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         self.pool.shared.done.load(Ordering::Acquire) >= self.posted.get()
     }
 
-    /// Waits for the round posted last, if any.
     fn wait(&self) {
-        // The caller parks rather than spins: a round's jobs run for milliseconds on every core.
         let shared = &self.pool.shared;
         while !self.is_done() {
             let guard = shared
@@ -255,7 +223,6 @@ impl<R> Round<'_, '_, R> {
     }
 }
 
-/// Forgets a job's lifetime, for the queue the threads take jobs from; see `Scope::post`.
 unsafe fn erase<'b>(job: Box<dyn FnOnce() + Send + 'b>) -> Job {
     unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'b>, Job>(job) }
 }
@@ -363,7 +330,6 @@ mod tests {
             })),
             vec![20, 40, 60]
         );
-        // Rounds of fewer jobs than threads, and many rounds, each borrowing anew.
         for round in 0..200u64 {
             let value = round;
             assert_eq!(
@@ -399,8 +365,6 @@ mod tests {
         assert_eq!(counts, vec![5, 5]);
     }
 
-    /// `cargo test -p tla-engine pool::tests::times -- --ignored --nocapture`: a round of the
-    /// pool against a round of scoped threads, on this machine.
     #[test]
     #[ignore]
     fn times_a_round_against_scoped_threads() {
@@ -459,8 +423,6 @@ mod tests {
         for scope_number in 0..3u64 {
             let base = scope_number * 100;
             let total = pool.scope(|scope| {
-                // A round posted while the one before runs waits for it: every job of the first
-                // is counted, and every result of the second is its own.
                 let first = scope.post((0..4u64).map(|i| {
                     move || {
                         std::thread::sleep(Duration::from_millis(2));
@@ -485,8 +447,6 @@ mod tests {
         let (inner_ran, outer_ran) = (AtomicUsize::new(0), AtomicUsize::new(0));
         pool.scope(|scope| {
             let (inner_ran, outer_ran) = (&inner_ran, &outer_ran);
-            // The iterator of the outer round's jobs posts a round of its own, whose job is still
-            // running when the iterator yields: the outer round waits for it.
             let jobs = std::iter::once(()).map(|()| {
                 let inner = scope.post([()].map(|()| {
                     move || {
@@ -529,7 +489,6 @@ mod tests {
             pool.run((0..2u32).map(|i| move || if i == 1 { panic!("a job's panic") } else { i }))
         }));
         assert!(result.is_err());
-        // The pool still serves the next round.
         assert_eq!(pool.run([3u32].map(|i| move || i)), vec![3]);
     }
 }

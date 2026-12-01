@@ -1,11 +1,4 @@
-//! Ported from Z3 (src/ast/rewriter/poly_rewriter.h, poly_rewriter_def.h), MIT license, through
-//! `poly-rewriter.ts`. The rewrites of sums and products of monomials, which arith_rewriter extends.
-//! Powers are not ported, as tlapm's encoding does not produce them.
-//!
-//! The TypeScript's rewrites return `number | Rewrite | undefined`, with undefined for BR_FAILED:
-//! here [`Reduced`], whose `Failed` is undefined. Unlike what `reduce_app` returns, these results
-//! come with no reference. The TypeScript's `PolyRewriter` keeps its manager; here each method
-//! takes it.
+//! Ported from Z3 (src/ast/rewriter/poly_rewriter.h, poly_rewriter_def.h), MIT license.
 
 use std::collections::HashMap;
 
@@ -30,7 +23,6 @@ pub struct ArithRewriterOptions {
     pub is_gcd_rounding: bool,
 }
 
-// ARITH_OPS.
 fn is_arith_op(op: i32) -> bool {
     matches!(
         op,
@@ -53,7 +45,6 @@ fn is_arith_op(op: i32) -> bool {
     )
 }
 
-/// The value of a rewrite as the TypeScript's `number | Rewrite`.
 pub(crate) fn get_reduced_expr(reduced: Reduced) -> Option<Expr> {
     match reduced {
         Reduced::Failed => None,
@@ -63,10 +54,7 @@ pub(crate) fn get_reduced_expr(reduced: Reduced) -> Option<Expr> {
 
 #[derive(Clone, Debug)]
 pub struct PolyRewriter {
-    /// m_curr_sort: the sort of the numerals and terms that the current rewrite makes.
     pub curr_sort: Sort,
-    // The expr_fast_mark1 and expr_fast_mark2 of mk_nflat_add_core: Z3 marks the power products in
-    // their nodes, and a stamp per expression marks them here for one call.
     visited_stamps: Vec<i32>,
     multiple_stamps: Vec<i32>,
     stamp: i32,
@@ -92,7 +80,6 @@ impl PolyRewriter {
         m.is_numeral(expr) && self.get_value(m, expr).is_zero()
     }
 
-    /// The value of a numeral of either sort.
     pub(crate) fn get_value(&self, m: &AstManager, expr: Expr) -> Rational {
         m.get_rational_value(expr).clone()
     }
@@ -113,7 +100,6 @@ impl PolyRewriter {
         m.kinds[expr as usize] == KIND_APP && is_arith_op(m.get_op(expr))
     }
 
-    /// get_monomials: the summands of a sum, and otherwise the term itself.
     pub(crate) fn get_num_monomials(&self, m: &AstManager, expr: Expr) -> usize {
         if self.is_add(m, expr) {
             m.get_num_args(expr)
@@ -130,7 +116,6 @@ impl PolyRewriter {
         }
     }
 
-    /// get_power_product: the monomial without its coefficient.
     pub(crate) fn get_power_product(&self, m: &AstManager, expr: Expr) -> Expr {
         if self.is_mul(m, expr) && m.get_num_args(expr) == 2 && m.is_numeral(m.get_arg(expr, 0)) {
             m.get_arg(expr, 1)
@@ -147,7 +132,6 @@ impl PolyRewriter {
         }
     }
 
-    /// mon_lt::ordinal, without powers.
     pub(crate) fn get_ordinal(&self, m: &AstManager, expr: Expr) -> i32 {
         if m.kinds[expr as usize] != KIND_APP || !is_arith_op(m.get_op(expr)) {
             return m.ids[expr as usize];
@@ -167,8 +151,6 @@ impl PolyRewriter {
         }
     }
 
-    /// std::sort with mon_lt, of the monomials from start, in place. Insertion sort is stable, as
-    /// Array.prototype.sort is, and allocates nothing for the short sums that are the common case.
     pub(crate) fn sort_monomials(&self, m: &AstManager, monomials: &mut [Expr], start: usize) {
         for index in start + 1..monomials.len() {
             let monomial = monomials[index];
@@ -190,8 +172,6 @@ impl PolyRewriter {
         }
     }
 
-    /// mkMulApp: a product of more than two factors whose first is a numeral is that numeral times
-    /// the product of the rest, which the TypeScript makes by recursion, innermost first.
     pub fn mk_mul_app(&self, m: &mut AstManager, args: &[Expr]) -> Result<Expr, SmtError> {
         match args {
             [] => return Ok(self.mk_numeral(m, &Rational::one())),
@@ -302,7 +282,6 @@ impl PolyRewriter {
             } else {
                 vec![self.mk_numeral(m, &constant)]
             };
-            // visited.reset(): a new stamp marks the power products already copied.
             self.stamp = self.stamp.wrapping_add(1);
             let copied_stamp = self.stamp;
             for arg in args.iter().copied() {
@@ -370,7 +349,6 @@ impl PolyRewriter {
         if is_flat_monomial || !args.iter().any(|arg| self.is_mul(m, *arg)) {
             return self.mk_nflat_mul(m, args);
         }
-        // collect: the factors of the nested products, in order, on a stack of the terms to visit.
         let mut flat: Vec<Expr> = Vec::new();
         let mut todo: Vec<Expr> = args.iter().rev().copied().collect();
         while let Some(arg) = todo.pop() {
@@ -487,7 +465,6 @@ impl PolyRewriter {
                 }
             })
             .collect();
-        // Like som's expr_ref_buffer, the products are released in order when it returns.
         let (is_blown_up, products) = m.with_temporaries_keeping(
             |m| {
                 let mut positions = vec![0; sums.len()];
@@ -557,7 +534,6 @@ impl PolyRewriter {
         Ok(Reduced::Rewrite(self.reduce(result, 1)))
     }
 
-    /// poly_rewriter::cancel_monomials. The stamps stand for its visited, multiple and copied marks.
     pub(crate) fn cancel_monomials(
         &mut self,
         m: &mut AstManager,

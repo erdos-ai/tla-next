@@ -7,7 +7,6 @@ use tla_values::fingerprint::Fingerprints;
 use crate::print::format_pretty;
 use crate::value::{Lazy, TlcMessage, Value, elements};
 
-/// `EC.TLC_MODULE_OVERFLOW`.
 const OVERFLOW: u32 = 2178;
 
 /// Whether a fingerprint of a value fails, and if so the values it fails in, outermost first,
@@ -45,7 +44,6 @@ pub fn fingerprint_failure(value: &Value) -> Result<Option<(Vec<Value>, TlcMessa
                         };
                         return Ok(Some((vec![value.clone()], message)));
                     }
-                    // Each subset holds elements of the base, which fingerprint.
                     return Ok(None);
                 }
                 // TLC enumerates it to fingerprint it (`SetCupValue.fingerPrint`,
@@ -84,7 +82,6 @@ pub fn fingerprint_failure(value: &Value) -> Result<Option<(Vec<Value>, TlcMessa
     Ok(None)
 }
 
-// The number of elements of a set the evaluator sizes, as TLC's `size` gives it.
 fn size(set: &Value) -> Result<u64, ()> {
     match set {
         Value::Set(elements) => Ok(elements.len() as u64),
@@ -111,7 +108,6 @@ pub fn state_fingerprint(fingerprints: &mut Fingerprints, values: &[&Value]) -> 
     Some(fingerprints.of_state(&values?))
 }
 
-// F and length of a value (`Fingerprints::get_value` of the store's).
 fn value_fingerprint(fingerprints: &mut Fingerprints, value: &Value) -> Option<(u64, u64)> {
     let polynomial = fingerprints.polynomial();
     match value {
@@ -140,7 +136,6 @@ fn value_fingerprint(fingerprints: &mut Fingerprints, value: &Value) -> Option<(
     }
 }
 
-// Whether a value is or holds, as a part TLC prints, a union TLC fails to enumerate.
 fn holds_failing_union(value: &Value) -> bool {
     match value {
         Value::Set(elements) | Value::Unsorted(elements) => {

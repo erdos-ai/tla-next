@@ -162,7 +162,6 @@ fn new_net<Item>(node: NetNode<Item>) -> Net<Item> {
     }
 }
 
-/// Net.delete: `None` where Isabelle raises DELETE.
 fn delete_net<Item: Clone>(
     is_equal: &impl Fn(&Item, &Item) -> bool,
     keys: &[NetKey],
@@ -224,7 +223,6 @@ pub fn delete_term_safe<Item: Clone>(
     delete_net(&is_equal, &key_of_term(term), item, net).unwrap_or_else(|| net.clone())
 }
 
-/// The lists of nets that matching conses up, as Isabelle's lists.
 type Nets<Item> = List<Net<Item>>;
 
 fn to_array<Item>(nets: &Nets<Item>) -> Vec<Net<Item>> {
@@ -312,7 +310,6 @@ mod tests {
     use super::*;
     use crate::pure::term_ord::tests::sample_terms;
 
-    // Expected values from running net.ts with bun on the same terms.
     #[test]
     fn matches_and_unifies() {
         let terms = sample_terms();

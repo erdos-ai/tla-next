@@ -1,10 +1,4 @@
-//! Ported from Z3 (src/ast/rewriter/arith_rewriter.cpp), MIT license, through `arith-rewriter.ts`.
-//! Only linear arithmetic and nonlinear factoring are ported, without powers, algebraic numbers or
-//! hoisting, which tlapm's encoding does not produce.
-//!
-//! `ArithRewriter extends PolyRewriter` in the TypeScript: here it holds its `PolyRewriter` and
-//! dereferences to it. As in `poly_rewriter.rs`, `Reduced::Failed` is the TypeScript's undefined,
-//! and the results come with no reference.
+//! Ported from Z3 (src/ast/rewriter/arith_rewriter.cpp), MIT license.
 
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
@@ -19,8 +13,6 @@ use crate::core::poly_rewriter::{ArithRewriterOptions, PolyRewriter};
 use crate::core::rewriter_tpl::{Reduced, UNBOUNDED_DEPTH};
 use crate::util::error::SmtError;
 
-/// The parameters that asserted_formulas gives the kernel's rewriter, which also simplifies
-/// instances.
 pub const KERNEL_ARITH_OPTIONS: ArithRewriterOptions = ArithRewriterOptions {
     is_som: true,
     is_sort_sums: true,
@@ -28,7 +20,6 @@ pub const KERNEL_ARITH_OPTIONS: ArithRewriterOptions = ArithRewriterOptions {
     is_gcd_rounding: true,
 };
 
-/// The defaults, which the simplify tactic uses.
 pub const TACTIC_ARITH_OPTIONS: ArithRewriterOptions = ArithRewriterOptions {
     is_som: false,
     is_sort_sums: false,
@@ -36,7 +27,6 @@ pub const TACTIC_ARITH_OPTIONS: ArithRewriterOptions = ArithRewriterOptions {
     is_gcd_rounding: false,
 };
 
-// bigint division, which throws a RangeError on a zero divisor in the TypeScript.
 fn check_divisor(divisor: &Int) -> Result<(), SmtError> {
     if divisor.is_zero() {
         return Err(SmtError::Invariant("Division by zero".into()));
@@ -44,12 +34,10 @@ fn check_divisor(divisor: &Int) -> Result<(), SmtError> {
     Ok(())
 }
 
-// The ceiling of the quotient by a positive divisor.
 fn get_ceil_div(dividend: &Int, divisor: &Int) -> Int {
     -get_euclidean_div(&-dividend, divisor)
 }
 
-// symmod: the remainder closest to zero, for a positive modulus.
 fn get_symmetric_mod(value: &Int, modulus: &Int) -> Int {
     let remainder = get_euclidean_mod(value, modulus);
     if &Int::from(2) * &remainder > *modulus {
@@ -59,7 +47,6 @@ fn get_symmetric_mod(value: &Int, modulus: &Int) -> Int {
     }
 }
 
-// The running gcd of the coefficients of an atom's sides, and the number of their constants.
 struct GcdState {
     gcd: Int,
     is_first: bool,
@@ -80,7 +67,6 @@ fn get_inverse(kind: u8) -> u8 {
     }
 }
 
-// The rounding of div_polynomial.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rounding {
     Floor,
@@ -91,7 +77,6 @@ enum Rounding {
 #[derive(Clone, Debug)]
 pub struct ArithRewriter {
     poly: PolyRewriter,
-    // The buffer of is_non_negative's factors.
     factors: Vec<Expr>,
 }
 
@@ -178,7 +163,6 @@ impl ArithRewriter {
         m.mk_app(OP_MOD, &[left, right], SORT_INT)
     }
 
-    // arith_util's mk_mul, which makes no product of one factor.
     fn mk_flat_mul_app(&self, m: &mut AstManager, args: &[Expr]) -> Result<Expr, SmtError> {
         if args.len() == 1 {
             Ok(args[0])
@@ -197,7 +181,6 @@ impl ArithRewriter {
         m.mk_app(OP_ITE, &[condition, then_expr, else_expr], SORT_INT)
     }
 
-    // flat_mul: the factors of nested products, in Z3's order.
     fn get_flat_mul(&self, m: &AstManager, expr: Expr) -> Vec<Expr> {
         let mut args = vec![expr];
         let mut index = 0;
@@ -215,7 +198,6 @@ impl ArithRewriter {
     }
 
     fn remove_factor(&self, factor: Expr, args: &mut Vec<Expr>) {
-        // indexOf: -1 when absent, where the TypeScript's write to args[-1] changes no item.
         if let Some(index) = args.iter().position(|arg| *arg == factor) {
             let last = args.len() - 1;
             args[index] = args[last];
@@ -223,7 +205,6 @@ impl ArithRewriter {
         args.pop();
     }
 
-    // remove_divisor: div ab ac is div b c when a is positive, and div -b -c when it is negative.
     fn remove_divisor(
         &self,
         m: &mut AstManager,
@@ -257,7 +238,6 @@ impl ArithRewriter {
         self.mk_int_ite(m, is_zero, zero_div, inner)
     }
 
-    // get_divides: div ab ac is div b c, and common numeral factors cancel.
     fn get_divides(
         &self,
         m: &mut AstManager,
@@ -281,8 +261,6 @@ impl ArithRewriter {
         for arg in divisor_args.iter().copied() {
             let value = m.get_numeral(arg).cloned();
             let is_minus_one = value.as_ref().is_some_and(|value| *value == -1);
-            // A common factor of -1 stays, or the rewriting of (div (* -1 x) (* -1 y)) diverges.
-            // Z3's check stores the -1 as the dividend's value.
             if marked.contains(&arg) && !is_minus_one {
                 return Ok(Some(self.remove_divisor(m, arg, dividend, divisor)?));
             }
@@ -316,7 +294,6 @@ impl ArithRewriter {
         Ok(Some(self.mk_idiv_app(m, new_dividend, new_divisor)?))
     }
 
-    /// mk_idiv_core.
     pub fn mk_idiv(
         &mut self,
         m: &mut AstManager,
@@ -389,7 +366,6 @@ impl ArithRewriter {
         Ok(Reduced::Rewrite(self.reduce(ite, UNBOUNDED_DEPTH)))
     }
 
-    /// mk_mod_core.
     pub fn mk_mod(
         &mut self,
         m: &mut AstManager,
@@ -418,7 +394,6 @@ impl ArithRewriter {
             let zero_mod = self.mk_mod_app(m, zero, zero)?;
             return Ok(Reduced::Done(self.mk_int_ite(m, is_zero, zero_mod, zero)?));
         }
-        // mod is idempotent on a nonzero modulus.
         if m.get_op(left) == OP_MOD && m.get_arg(left, 1) == right {
             if divisor.as_ref().is_some_and(|divisor| !divisor.is_zero()) {
                 return Ok(Reduced::Done(left));
@@ -431,7 +406,6 @@ impl ArithRewriter {
                 return Ok(Reduced::Rewrite(self.reduce(ite, 2)));
             }
         }
-        // Propagates mod inside a sum or product only if there is something to reduce.
         if let Some(divisor) = &divisor
             && divisor.is_positive()
             && (self.is_add(m, left) || self.is_mul(m, left))
@@ -473,7 +447,6 @@ impl ArithRewriter {
                 return Ok(Reduced::Rewrite(self.reduce(result, 3)));
             }
         }
-        // For a symbolic modulus, the summands that are multiples of it go: mod (a + k*y) y = mod a y.
         if divisor.is_none() && self.is_add(m, left) {
             let mut args = Vec::new();
             for index in 0..m.get_num_args(left) {
@@ -512,7 +485,6 @@ impl ArithRewriter {
             let product = m.mk_app(OP_MUL, &[numeral, inner], SORT_INT)?;
             return Ok(Reduced::Rewrite(self.reduce(product, 1)));
         }
-        // mod x -y = mod x y.
         if self.is_mul(m, right)
             && m.get_num_args(right) == 2
             && m.get_numeral(m.get_arg(right, 0))
@@ -589,7 +561,6 @@ impl ArithRewriter {
                 real_args.push(child);
             }
         }
-        // Z3 makes a sum of one argument, which the manager leaves out.
         let mk_sum = |m: &mut AstManager, args: &[Expr], sort: Sort| {
             if args.len() == 1 {
                 Ok(args[0])
@@ -688,7 +659,6 @@ impl ArithRewriter {
         m.mk_app(op, &[left, right], SORT_BOOL)
     }
 
-    // The factors of nested products, in order, on a stack of the terms to visit.
     fn flatten_mul(&self, m: &AstManager, expr: Expr, result: &mut Vec<Expr>) {
         let mut todo = vec![expr];
         while let Some(current) = todo.pop() {
@@ -702,8 +672,6 @@ impl ArithRewriter {
         }
     }
 
-    // is_non_negative, without powers and sequences. It counts each factor's occurrences by
-    // scanning the factors, which are few, rather than by sorting them.
     fn is_non_negative(&mut self, m: &AstManager, expr: Expr) -> bool {
         if !self.is_mul(m, expr) {
             return false;
@@ -762,15 +730,12 @@ impl ArithRewriter {
         if num_odd == 0 {
             return true;
         }
-        // x * (x + 1) >= 0 holds for an integer x, as no integer lies strictly between -1 and 0,
-        // but not for a real one.
         if num_odd != 2 || !m.is_int(expr) {
             return false;
         }
         self.is_successor(m, first_odd, second_odd) || self.is_successor(m, second_odd, first_odd)
     }
 
-    // Whether sum is base plus or minus one.
     fn is_successor(&self, m: &AstManager, base: Expr, sum: Expr) -> bool {
         if !self.is_add(m, sum) {
             return false;
@@ -844,7 +809,6 @@ impl ArithRewriter {
         Ok(Some(m.mk_app(OP_ADD, &args, self.curr_sort)?))
     }
 
-    // is_separated. Like narg, the last negated polynomial lives until is_separated returns.
     fn get_separated(
         &mut self,
         m: &mut AstManager,
@@ -949,7 +913,6 @@ impl ArithRewriter {
         Ok(Reduced::Rewrite(self.reduce(conjunction, 2)))
     }
 
-    // is_bound.
     fn get_bound(
         &self,
         m: &mut AstManager,
@@ -1087,8 +1050,6 @@ impl ArithRewriter {
         Ok(quotient)
     }
 
-    // get_coeffs_gcd: the gcd of the coefficients, or 0 when there is no monomial, and the number
-    // of non-zero constants.
     fn get_coeffs_gcd(&self, m: &AstManager, expr: Expr, state: &mut GcdState) {
         for index in 0..self.get_num_monomials(m, expr) {
             let arg = self.get_monomial(m, expr, index);
@@ -1121,7 +1082,6 @@ impl ArithRewriter {
         }
     }
 
-    // mk_le_ge_eq_core. Z3 holds the rewritten sides, new_arg1 and new_arg2, until it returns.
     fn mk_le_ge_eq(
         &mut self,
         m: &mut AstManager,
@@ -1332,7 +1292,6 @@ impl ArithRewriter {
         self.factor_le_ge_eq(m, left, right, kind)
     }
 
-    // factor_le_ge_eq: a sum with a nonlinear factor f, fg >= 0, splits on the signs of f and g.
     fn factor_le_ge_eq(
         &self,
         m: &mut AstManager,
@@ -1366,8 +1325,6 @@ impl ArithRewriter {
         Ok(Reduced::Rewrite(self.reduce(result, 3)))
     }
 
-    // arith_util::mk_eq: a numeral goes right, and otherwise the side with the smaller id goes
-    // left.
     fn mk_arith_eq(&self, m: &mut AstManager, left: Expr, right: Expr) -> Result<Expr, SmtError> {
         let is_swapped = m.is_numeral(left)
             || (!m.is_numeral(right) && m.ids[left as usize] > m.ids[right as usize]);
@@ -1382,8 +1339,6 @@ impl ArithRewriter {
         m.mk_eq(lhs, rhs)
     }
 
-    // find_nl_factor: a factor of the first nonlinear product of a sum that divides every
-    // monomial.
     fn find_nl_factor(&self, m: &AstManager, expr: Expr) -> Option<Expr> {
         let mut sum = vec![expr];
         let mut index = 0;
@@ -1409,7 +1364,6 @@ impl ArithRewriter {
         None
     }
 
-    // get_nl_muls: the factors of a product that are not numerals, in order.
     fn get_nl_muls(&self, m: &AstManager, expr: Expr, muls: &mut Vec<Expr>) {
         let mut todo = vec![expr];
         while let Some(current) = todo.pop() {
@@ -1423,7 +1377,6 @@ impl ArithRewriter {
         }
     }
 
-    // isMulFactor: some factor of the nested products is factor.
     fn is_mul_factor(&self, m: &AstManager, factor: Expr, expr: Expr) -> bool {
         let mut todo = vec![expr];
         while let Some(current) = todo.pop() {
@@ -1438,7 +1391,6 @@ impl ArithRewriter {
         false
     }
 
-    // isAddFactor: factor is a factor of every summand of the nested sums.
     fn is_add_factor(&self, m: &AstManager, factor: Expr, expr: Expr) -> bool {
         let mut todo = vec![expr];
         while let Some(current) = todo.pop() {
@@ -1453,7 +1405,6 @@ impl ArithRewriter {
         true
     }
 
-    // remove_factor: the sum or product without one occurrence of the factor in each monomial.
     fn remove_nl_factor(
         &self,
         m: &mut AstManager,
@@ -1502,7 +1453,6 @@ impl ArithRewriter {
                     sum.pop();
                     continue;
                 }
-                // A summand is a product or a term, whose removal does not recurse further.
                 sum[index] = self.remove_nl_factor(m, factor, arg)?;
                 index += 1;
             }

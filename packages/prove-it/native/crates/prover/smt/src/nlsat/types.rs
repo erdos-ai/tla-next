@@ -1,6 +1,5 @@
 // Ported from Z3 (src/nlsat/nlsat_types.h, src/nlsat/nlsat_clause.h), MIT license, see
-// z3-license.txt. The atoms and clauses of nlsat. A literal is 2 * boolVar + sign, where sign 1
-// negates the atom.
+// z3-license.txt.
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -23,15 +22,12 @@ pub enum RootKind {
     RootGe,
 }
 
-/// TS `Atom["kind"]`: the kind of either sort of atom.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AtomKind {
     Ineq(IneqKind),
     Root(RootKind),
 }
 
-// p1 * ... * pn kind 0, where isEven[i] marks a factor of even degree, which only its zeros
-// matter for. maxVar is the largest maximal variable of the factors.
 pub struct IneqAtom {
     pub kind: IneqKind,
     pub bool_var: u32,
@@ -40,8 +36,6 @@ pub struct IneqAtom {
     pub is_even: Vec<bool>,
 }
 
-// x kind root[index](p): the index-th real root of p, from 1, as a polynomial in x at the values of
-// the variables below x. maxVar is x.
 pub struct RootAtom {
     pub kind: RootKind,
     pub bool_var: u32,
@@ -81,8 +75,6 @@ impl Atom {
     }
 }
 
-// A clause, with the assumptions it depends on. isActive marks a learned clause that took part in
-// a conflict since the last garbage collection.
 pub struct Clause {
     pub id: u32,
     pub literals: Vec<u32>,

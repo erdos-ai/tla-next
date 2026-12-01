@@ -1,8 +1,3 @@
-//! The enumeration oracle's native side (DESIGN.md 6.8): answers the requests of
-//! `native/oracle/ValueOracle.java` that build values, the sets TLC keeps lazy among them, and
-//! enumerate a set, as the native engine builds and enumerates them, so `replay enumerate` can
-//! answer each line as TLC does. A set's elements are answered as their TLC fingerprints.
-
 use tla_values::fingerprint::{Fingerprints, Polynomial};
 use tla_values::store::Outcome;
 use tla_values::{Bail, Id, Store};
@@ -47,8 +42,6 @@ impl<'a> Reader<'a> {
         (0..count).map(|_| self.value(machine)).collect()
     }
 
-    // A value, or a lazy set as Tool builds it. A value that isn't a set stands as Lazy::Set,
-    // which enumerating fails on, as TLC does.
     fn lazy(&mut self, machine: &mut Machine<'_>) -> Outcome<Lazy> {
         let token = self.token()?;
         let (kind, rest) = token.split_at(1);

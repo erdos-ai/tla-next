@@ -23,7 +23,6 @@ fn not_yet(reason: &str) -> FrontError {
 const SET_OPERATORS: &[(&str, &str)] =
     &[("Integers", "Int"), ("Naturals", "Nat"), ("Reals", "Reals")];
 
-/// The names an operator is written by, as SANY's synonyms give them.
 fn get_spellings(name: &str) -> Vec<&str> {
     SANY_OPERATOR_SYNONYMS
         .iter()
@@ -31,12 +30,9 @@ fn get_spellings(name: &str) -> Vec<&str> {
         .map_or_else(|| vec![name], |synonyms| synonyms.to_vec())
 }
 
-/// What a module name means where an expression names it.
 #[derive(Clone)]
 enum Meaning {
-    /// A CONSTANT or VARIABLE, or a NEW symbol, which SANY's linter takes as a declaration.
     Declared,
-    /// A definition, the module that defines it, and the INSTANCE that brought it, if any.
     Defined {
         definition: Rc<Definition>,
         owner: Rc<Module>,
@@ -44,7 +40,6 @@ enum Meaning {
     },
 }
 
-/// The modules a spec loads, by name, with their inner modules.
 pub struct Linter<'a> {
     modules: &'a FastMap<Rc<str>, Rc<Module>>,
     inner: FastMap<Rc<str>, Rc<Module>>,
@@ -75,7 +70,6 @@ fn bind_formals<'n>(locals: &Locals, names: impl IntoIterator<Item = &'n Name>) 
     inner
 }
 
-/// The names in a LET's definitions and body: the names around it and its definitions.
 fn bind_lets(locals: &Locals, definitions: &[Rc<Definition>]) -> Locals {
     let outer = Rc::new(locals.clone());
     let siblings: Rc<[Rc<Definition>]> = Rc::from(definitions);
@@ -122,7 +116,6 @@ impl<'a> Linter<'a> {
             .ok_or_else(|| not_yet("a module the report doesn't load"))
     }
 
-    /// `ModuleNode.getExtendedModuleSet(true)`: the modules a module extends, directly or not.
     fn get_extended(&self, module: &Rc<Module>, found: &mut Vec<Rc<Module>>) -> Result<()> {
         for name in &module.extends {
             let extended = self.get_module(name)?;
@@ -135,8 +128,6 @@ impl<'a> Linter<'a> {
         Ok(())
     }
 
-    /// What a module exports by `name` to a module that extends or instantiates it, or, when
-    /// `is_own`, what the module itself sees by it.
     fn lookup(&self, module: &Rc<Module>, name: &str, is_own: bool) -> Result<Option<Meaning>> {
         let spellings = get_spellings(name);
         let is_named = |candidate: &str| spellings.contains(&candidate);
@@ -180,7 +171,6 @@ impl<'a> Linter<'a> {
             }
             let instancee = self.get_module(&instance.module)?;
             match self.lookup(&instancee, rest, false)? {
-                // SANY substitutes for the declarations of the module an INSTANCE names.
                 None | Some(Meaning::Declared) => {}
                 Some(Meaning::Defined {
                     definition, owner, ..
@@ -196,7 +186,6 @@ impl<'a> Linter<'a> {
         Ok(None)
     }
 
-    /// Whether the declarations of a module, or of the modules it extends, include any.
     fn has_declarations(&self, module: &Rc<Module>) -> Result<bool> {
         let mut extended = Vec::new();
         self.get_extended(module, &mut extended)?;
@@ -205,8 +194,6 @@ impl<'a> Linter<'a> {
             .any(|item| !item.constants.is_empty() || !item.variables.is_empty()))
     }
 
-    /// The declarations an INSTANCE of `instancee` substitutes for, with its own and those of the
-    /// modules `instancee` extends.
     fn get_declarations(&self, instancee: &Rc<Module>) -> Result<Vec<Rc<Declaration>>> {
         let mut extended = Vec::new();
         self.get_extended(instancee, &mut extended)?;
@@ -217,12 +204,9 @@ impl<'a> Linter<'a> {
     }
 }
 
-/// `Linter.isBuiltFromDeclarations`: whether an expression applies a declared or bound symbol,
-/// BOOLEAN or a standard set of numbers, directly or through the definitions it applies.
 struct Visit<'b, 'a> {
     linter: &'b Linter<'a>,
     visited: FastSet<usize>,
-    /// The definitions the walk is within, which it walks into again through a recursive one.
     walking: Vec<usize>,
 }
 
@@ -267,8 +251,6 @@ impl Visit<'_, '_> {
         self.definition(&definition, &owner, &Vec::new())
     }
 
-    /// `SubstInNode.getChildren`: the substitutions an INSTANCE makes, explicit or not, for the
-    /// declarations of a module that has any.
     fn substitutions(&mut self, instance: &Rc<Instance>, instancer: &Rc<Module>) -> Result<bool> {
         let instancee = self.linter.get_module(&instance.module)?;
         if !self.linter.has_declarations(&instancee)? {
@@ -391,22 +373,18 @@ impl Visit<'_, '_> {
     }
 }
 
-/// A record or set of records SANY generates for a module, with its fields in order and the
-/// names bound around it.
 struct RecordNode {
     expression: Expr,
     fields: Vec<RecordField>,
     locals: Locals,
 }
 
-/// Collects the records of the module's units, in the order SANY generates them.
 struct Collector<'t> {
     tables: &'t Tables,
     records: Vec<RecordNode>,
 }
 
 impl Collector<'_> {
-    /// A record joins after the records in its fields.
     fn expression(&mut self, expression: &Expr, locals: &Locals) -> Result<()> {
         if let ExpressionKind::Let {
             definitions, body, ..
@@ -468,7 +446,6 @@ impl Collector<'_> {
         Ok(())
     }
 
-    /// The records of a statement, and the names its NEW symbols bind.
     fn assumed(&mut self, assumed: &Assumed, locals: &mut Locals) -> Result<()> {
         match assumed {
             Assumed::Expression(expression) => self.expression(expression, locals),
@@ -476,7 +453,6 @@ impl Collector<'_> {
                 if let Some(set) = &symbol.set {
                     self.expression(set, locals)?;
                 }
-                // SANY's linter takes a NEW symbol, an OpDeclNode, as a declaration.
                 locals.push((symbol.name.clone(), Binding::Formal));
                 Ok(())
             }
@@ -521,7 +497,6 @@ impl Collector<'_> {
                             self.facts(&use_or_hide.defs, &inner)?;
                         }
                         StepBody::Instance(instance) => self.instance(instance, &inner)?,
-                        // A DEFINE step's definitions are in scope for the steps after it.
                         StepBody::Define { definitions, .. } => {
                             let defined: Vec<Rc<Definition>> = definitions
                                 .iter()
@@ -590,8 +565,6 @@ impl Collector<'_> {
     }
 }
 
-/// `ModuleNode.getRecords`: the records SANY generates for a module, without its inner modules',
-/// in the order of the units, a record after the records in its fields.
 fn get_records(module: &Module, tables: &Tables) -> Result<Vec<RecordNode>> {
     let mut collector = Collector {
         tables,
@@ -624,7 +597,6 @@ fn get_records(module: &Module, tables: &Tables) -> Result<Vec<RecordNode>> {
     Ok(collector.records)
 }
 
-/// `Records.sameDomain`.
 fn is_same_domain(record: &RecordNode, other: &RecordNode) -> bool {
     Rc::ptr_eq(&record.expression, &other.expression)
         || (record.fields.len() == other.fields.len()
@@ -637,8 +609,6 @@ fn is_same_domain(record: &RecordNode, other: &RecordNode) -> bool {
 }
 
 impl Linter<'_> {
-    /// Where SANY's context of a top-level module has a symbol of a name, as the linter prints
-    /// it, or none.
     fn get_symbol_location(&self, module: &Rc<Module>, name: &str) -> Result<Option<String>> {
         let found = module
             .constants

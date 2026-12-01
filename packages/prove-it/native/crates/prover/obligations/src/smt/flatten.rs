@@ -1,7 +1,3 @@
-//! encode/n_flatten.ml: each application of a second-order construct becomes a fresh first-order
-//! symbol, declared with its axioms before the fact that uses it. A port of
-//! `src/prover/smt/flatten.ts`.
-
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -12,14 +8,10 @@ use crate::smt::table::Axiom;
 /// The axioms of a flattened symbol: given its name and the keys of the axioms collected so far.
 pub type GetAxioms = Rc<dyn Fn(&str, &HashSet<String>) -> Vec<Axiom>>;
 
-// A symbol that Flatten introduces, with the text tlapm's collect pass visits for its
-// higher-order arguments.
 pub struct Flattened {
     pub symbol: String,
     pub kind: String,
     pub visit: String,
-    /// What `getLines` needs: the raw name, the arity and the axioms, which an omitted symbol
-    /// doesn't have.
     lines: Option<(String, usize, GetAxioms)>,
 }
 
@@ -40,7 +32,6 @@ impl Flattened {
     }
 }
 
-// A fact that tlapm encodes, so its symbols bring their axioms, but leaves out of the text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OmittedFact {
     pub omitted: String,
@@ -52,13 +43,10 @@ pub enum Entry {
     Omitted(OmittedFact),
 }
 
-// A bound variable's placeholder: its name and its depth, which the printer names in scope.
 pub fn get_variable(name: &str, depth: usize) -> String {
     format!("{name}#{depth}")
 }
 
-/// `getDepth`: the number after the last `#`. The placeholders `getVariable` makes end in digits;
-/// for any other text, where `Number` would give `NaN`, this gives 0.
 pub fn get_depth(variable: &str) -> usize {
     let start = variable.rfind('#').map_or(0, |index| index + 1);
     let digits = &variable[start..];
@@ -97,8 +85,6 @@ fn get_flat_key(text: &str, depth: usize) -> Option<String> {
     {
         return None;
     }
-    // `/[^\s()]+#(\d+)/g`: in each run of other characters, the longest prefix that a `#` and
-    // digits follow, through all the digits.
     let mut key = String::with_capacity(text.len());
     let mut index = 0;
     while let Some(tail) = text.get(index..).filter(|tail| !tail.is_empty()) {
@@ -175,14 +161,11 @@ impl FlattenedSymbols {
     }
 }
 
-// The state of Flatten.main over one obligation: its blueprint count, which init_bp_count resets
-// for each obligation, and the symbols it introduced.
 #[derive(Default)]
 pub struct Flattener {
     pub flattened: FlattenedSymbols,
     flat_keys: HashMap<String, Rc<Flattened>>,
     blueprints: usize,
-    // The symbols that the fact being encoded introduces, declared before it.
     introduced: Vec<Rc<Flattened>>,
 }
 
@@ -191,7 +174,6 @@ pub fn create_flattener() -> Flattener {
 }
 
 impl Flattener {
-    /// `flatten`; `name` defaults to `TLA__<kind>`.
     pub fn flatten(
         &mut self,
         kind: &str,
@@ -241,7 +223,6 @@ impl Flattener {
     }
 }
 
-// Expected values from running the TypeScript.
 #[cfg(test)]
 mod tests {
     use super::*;

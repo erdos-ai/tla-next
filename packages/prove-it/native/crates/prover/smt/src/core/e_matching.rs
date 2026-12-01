@@ -1,19 +1,4 @@
-//! Ported from Z3 (src/smt/mam.cpp), MIT license, see z3-license.txt, through `e-matching.ts`.
-//! Matching of quantifier patterns against the E-graph with Z3's matching abstract machine: the
-//! patterns are compiled into code trees, new relevant terms become candidates of the tree for
-//! their label, and the inverted path index with approximate label sets finds the candidates that
-//! a merge creates.
-//!
-//! `Mam` keeps the context, so (design/smt-core.md, "The context") its state is a struct held by
-//! the quantifier manager, which has two (`mam` and `lazy_mam`), and its methods that reach the
-//! context are `impl Context` methods named `mam_<method>`, which take the `MamKind` of the
-//! matcher. The path trees are an arena of the matcher, as the code trees are (`mam_compiler.rs`).
-//! The closures the matcher pushes on its own trail are the enum `MamTrail`, and those it and its
-//! compiler push on the context's trail are `MamClosure`.
-//!
-//! The TypeScript's `onMatch` is the quantifier manager's `addInstance`, the only one it makes, and
-//! the interpreter calls `qmanager_add_instance` on each match. `mam_execute`/`mam_execute_core`
-//! lend it the matcher's code trees for the run, which `addInstance` never reads.
+//! Ported from Z3 (src/smt/mam.cpp), MIT license, see z3-license.txt.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -42,44 +27,43 @@ pub enum MamKind {
 /// A path tree node: its index in `Mam::path_trees`.
 pub type PathTreeId = u32;
 
-/// The closures the matcher and its compiler push on the context's trail, undone by
-/// `mam_undo_closure`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MamClosure {
-    /// mam-compiler.ts setNext: `() => { instr.next = old; }`.
     Next {
         mam: MamKind,
         instr: InstrId,
         old: Option<InstrId>,
     },
-    /// mam-compiler.ts insert_new_lbl_hash: `() => { filter.lblLow = low; filter.lblHigh = high; }`.
     Filter {
         mam: MamKind,
         instr: InstrId,
         low: u32,
         high: u32,
     },
-    /// mam-compiler.ts insert: `() => { tree.numRegs = numRegs; }`.
     NumRegs {
         mam: MamKind,
         tree: TreeId,
         num_regs: u32,
     },
-    /// mam-compiler.ts insert: `() => { tree.numChoices = numChoices; }`.
     NumChoices {
         mam: MamKind,
         tree: TreeId,
         num_choices: u32,
     },
-    /// setLblHash: `() => { node.lblHash = -1; }`.
-    LblHash { node: EnodeId },
-    /// setLblHash: `() => { root.lbls = low; root.lblsHigh = high; }`.
-    Lbls { root: EnodeId, low: u32, high: u32 },
-    /// addSharedEnode: `() => this.sharedEnodes.delete(node)`.
-    SharedEnode { mam: MamKind, node: EnodeId },
+    LblHash {
+        node: EnodeId,
+    },
+    Lbls {
+        root: EnodeId,
+        low: u32,
+        high: u32,
+    },
+    SharedEnode {
+        mam: MamKind,
+        node: EnodeId,
+    },
 }
 
-/// The closures of the matcher's own trail (m_trail_stack).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MamTrail {
     Lbls {
@@ -118,9 +102,6 @@ enum MamTrail {
     },
 }
 
-/// A step from a term to its parent: the parent's label, the position of the term in it, and an
-/// optional ground argument the parent must also have. The child is an index in the paths of the
-/// pattern being added.
 #[derive(Clone, Copy, Debug)]
 struct Path {
     label: Decl,
@@ -131,8 +112,6 @@ struct Path {
     child: Option<usize>,
 }
 
-/// The inverted path index shares the prefixes of paths. Siblings are alternatives for the same
-/// step, the first child is the next step, and a code receives the terms where a path ends.
 #[derive(Clone, Debug)]
 struct PathTree {
     label: Decl,
@@ -144,7 +123,6 @@ struct PathTree {
     code: Option<TreeId>,
     first_child: Option<PathTreeId>,
     sibling: Option<PathTreeId>,
-    // The roots that collect_parents visits at this node, while it walks the tree.
     todo: Option<Vec<EnodeId>>,
 }
 
@@ -169,7 +147,6 @@ fn is_equal_path(paths: &[Path], first: usize, second: usize) -> bool {
     }
 }
 
-/// A multi-pattern of a quantifier: the terms of one of its patterns.
 #[derive(Clone, Debug)]
 struct MultiPattern {
     quantifier: Expr,
@@ -179,7 +156,6 @@ struct MultiPattern {
 #[derive(Clone, Debug, Default)]
 pub struct Mam {
     trees: OrderedMap<Decl, TreeId>,
-    // m_shared_enodes: the ground terms of the patterns.
     shared_enodes: HashSet<EnodeId>,
     to_match: Vec<TreeId>,
     new_patterns: Vec<MultiPattern>,
@@ -189,12 +165,9 @@ pub struct Mam {
     clbls: HashSet<Decl>,
     r1: Option<EnodeId>,
     r2: Option<EnodeId>,
-    // The nodes that collect_parents marks, to unmark at the end of each level.
     visited_parents: Vec<EnodeId>,
     queued_roots: Vec<EnodeId>,
     label_hashes: Vec<i32>,
-    // m_trail_stack: the matcher undoes its changes with a trail of its own, which the quantifier
-    // manager pops before the context pops its trail.
     trail: Vec<MamTrail>,
     trail_scopes: Vec<usize>,
     pub(crate) compiler: Compiler,
@@ -246,7 +219,6 @@ impl Mam {
 }
 
 impl LabelHasher for Context {
-    /// label_hasher: Bob Jenkins' mix of the small id of a declaration, in [0, 64).
     fn get_label_hash(&mut self, mam: MamKind, decl: Decl) -> u32 {
         if let Some(cached) = self.qmanager.mam(mam).label_hashes.get(decl as usize)
             && *cached != -1
@@ -464,7 +436,6 @@ impl Context {
         }
     }
 
-    /// mk_code: the code tree of a path, which runs each candidate once.
     fn mam_mk_code(
         &mut self,
         mam: MamKind,
@@ -474,7 +445,6 @@ impl Context {
         self.compiler_mk_tree(mam, mp.quantifier, &mp.patterns, pattern_index, true)
     }
 
-    /// mk_path_tree: a chain of path tree nodes whose last one has a code for the path's pattern.
     fn mam_mk_path_tree(
         &mut self,
         mam: MamKind,
@@ -499,7 +469,6 @@ impl Context {
         Ok(tree)
     }
 
-    /// compiler::insert for path trees.
     fn mam_insert_path(
         &mut self,
         mam: MamKind,
@@ -765,8 +734,6 @@ impl Context {
         {
             return Ok(());
         }
-        // The compiler and the path index recurse on the patterns, which the TypeScript answers
-        // unknown on when the stack overflows.
         if patterns
             .iter()
             .any(|pattern| self.m.depths[*pattern as usize] as usize >= MAX_RECURSION_DEPTH)
@@ -778,8 +745,6 @@ impl Context {
             patterns: patterns.to_vec(),
         };
         let num_decls = self.m.get_quantifier(quantifier)?.sorts.len();
-        // The compiler indexes its variables by de Bruijn index, which the TypeScript reads past
-        // the quantifier's variables as undefined. A pattern only has the quantifier's own.
         if patterns
             .iter()
             .any(|pattern| self.m.free_var_bounds[*pattern as usize] as usize > num_decls)
@@ -795,7 +760,6 @@ impl Context {
         }
         self.mam_collect_ground_exprs(mam, quantifier, patterns)?;
         self.qmanager.mam_mut(mam).new_patterns.push(mp);
-        // code_tree_map::add_pattern for each pattern as the first one.
         for (first_index, pattern) in patterns.iter().enumerate() {
             if self.m.is_ground(*pattern) {
                 continue;
@@ -817,8 +781,6 @@ impl Context {
         Ok(())
     }
 
-    /// collect_ground_exprs: the ground patterns become relevant enodes, and the ground subterms of
-    /// the other patterns become enodes that theory combination treats as shared.
     fn mam_collect_ground_exprs(
         &mut self,
         mam: MamKind,
@@ -861,8 +823,6 @@ impl Context {
         self.push_trail(TrailClosure::Mam(MamClosure::SharedEnode { mam, node }));
     }
 
-    /// add_candidate, with compress_candidates, which keeps the first of each candidate once there
-    /// are many, as match does.
     fn mam_add_candidate_to(&mut self, mam: MamKind, tree: TreeId, node: EnodeId) {
         let matcher = self.qmanager.mam_mut(mam);
         let code = matcher.code.tree_mut(tree);
@@ -912,10 +872,6 @@ impl Context {
             || (Some(first_root) == matcher.r2 && Some(second_root) == matcher.r1)
     }
 
-    /// collect_parents: walks the path tree level by level from the merged class, visiting each
-    /// parent once per level, and hands the terms where a path ends to that path's code. The mark
-    /// of a parent says it was visited at this level, and the second mark of a root says it is
-    /// queued for the next.
     fn mam_collect_parents(&mut self, mam: MamKind, start: EnodeId, head: Option<PathTreeId>) {
         let Some(head) = head else {
             return;
@@ -1086,7 +1042,6 @@ impl Context {
         }
     }
 
-    /// add_eq_eh: r2's labels take r1's after the paths are followed.
     pub fn mam_add_eq_eh(&mut self, mam: MamKind, r1: EnodeId, r2: EnodeId) {
         self.qmanager.mam_mut(mam).r1 = Some(r1);
         self.qmanager.mam_mut(mam).r2 = Some(r2);
@@ -1114,7 +1069,6 @@ impl Context {
         second.plbls_high |= plbls_high;
     }
 
-    /// The interpreter's execute, with the matcher's interpreter and code trees.
     fn mam_execute(&mut self, mam: MamKind, tree: TreeId) -> Result<bool, SmtError> {
         let mut interpreter = mem::take(&mut self.qmanager.mam_mut(mam).interpreter);
         let code = mem::take(&mut self.qmanager.mam_mut(mam).code);
@@ -1124,7 +1078,6 @@ impl Context {
         result
     }
 
-    /// The interpreter's execute_core, with the matcher's interpreter and code trees.
     fn mam_execute_core(
         &mut self,
         mam: MamKind,
@@ -1154,8 +1107,6 @@ impl Context {
         Ok(())
     }
 
-    /// match_new_patterns: one temporary tree per label, in the order the labels first appear, run
-    /// against the relevant terms with the label.
     fn mam_match_new_patterns(&mut self, mam: MamKind) -> Result<(), SmtError> {
         let mut tmp_trees: OrderedMap<Decl, TreeId> = OrderedMap::new();
         let new_patterns = self.qmanager.mam(mam).new_patterns.clone();
@@ -1195,8 +1146,6 @@ impl Context {
         Ok(())
     }
 
-    /// rematch: every code tree, in the order of their labels' small ids, against every relevant
-    /// term.
     pub fn mam_rematch(&mut self, mam: MamKind) -> Result<(), SmtError> {
         let mut entries: Vec<(Decl, TreeId)> = self
             .qmanager

@@ -1,6 +1,4 @@
-// Ported from Z3 (src/math/lp/explanation.h), MIT license, see z3-license.txt. The constraints
-// behind a conflict or a propagation: weighted pairs, or a set of constraint indices whose
-// iteration order is the slot order of Z3's hashtable.
+// Ported from Z3 (src/math/lp/explanation.h), MIT license, see z3-license.txt.
 use crate::lp::dependency::{Dependency, linearize};
 use crate::util::hashtable::ObjMap;
 use prove_num::Rational;
@@ -39,7 +37,6 @@ impl Explanation {
             .insert(constraint as u32, constraint as u32, ());
     }
 
-    // push_explanation: the constraints behind a dependency.
     pub fn push_dependency(&mut self, dep: &Dependency) {
         for constraint in linearize(std::slice::from_ref(dep)) {
             self.push(constraint as usize);
@@ -50,7 +47,6 @@ impl Explanation {
         self.pairs.is_empty() && self.indices.is_empty()
     }
 
-    // add_expl: the pairs of the other explanation, or its indices when it has no pairs.
     pub fn add_explanation(&mut self, other: &Explanation) {
         if other.pairs.is_empty() {
             for constraint in other.indices.keys() {
@@ -63,7 +59,6 @@ impl Explanation {
         }
     }
 
-    // The constraints, from the pairs when there are any and from the indices otherwise.
     pub fn iter(&self) -> Box<dyn Iterator<Item = usize> + '_> {
         if self.pairs.is_empty() {
             Box::new(self.indices.keys().map(|key| key as usize))

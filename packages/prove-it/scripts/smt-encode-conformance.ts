@@ -1,8 +1,3 @@
-// Compares tla-ts's SMT-LIB encoding of each obligation with the file tlapm sent to its SMT
-// solver, as conformance:record-proofs recorded it. An encoding that differs only in the names of
-// bound variables and fresh symbols counts as "names", when the recorded input is available. A
-// difference where tlapm is wrong counts as a deviation.
-
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -81,8 +76,6 @@ const parse = (text: string): Sexp[] => {
 const print = (sexp: Sexp): string =>
   typeof sexp === "string" ? sexp : `(${sexp.map(print).join(" ")})`;
 
-// Renames bound variables by their depth and the other fresh names by first use, and orders the
-// declarations, which tlapm and tla-ts may interleave differently.
 const canonicalize = (commands: Sexp[]) => {
   const names = new Map<string, string>();
   const state = { isNaming: true };
@@ -126,7 +119,6 @@ interface Result {
   actual?: string;
 }
 
-// The first command that differs once names are canonical.
 const findDifference = (expected: string, actual: string) => {
   const left = canonicalize(parse(expected));
   const right = canonicalize(parse(actual));

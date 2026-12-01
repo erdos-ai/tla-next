@@ -1,11 +1,3 @@
-//! The functions TLC keeps lazy (`FcnLambdaValue`): a function construction over a domain TLC
-//! can't enumerate, such as `[i \in Nat |-> e]`, which TLC builds only as its body, its domain and
-//! the EXCEPTs applied to it since. The store holds one as an id of its own kind, which numbers it
-//! among those the machine keeps; applying it checks the key against the EXCEPTs, latest first,
-//! then against the domain, and evaluates the body with the key bound. The store can't compare,
-//! fingerprint or print one, as TLC can't without enumerating its domain, so the engine stops
-//! there.
-
 use std::sync::Arc;
 
 use tla_values::store::{
@@ -17,15 +9,12 @@ use super::lazy::Lazy;
 use super::nodes::assign_converted;
 use crate::machine::{Eval, Machine};
 
-/// What a construction TLC keeps lazy compiles to: each bound's slots, and whether it is a tuple
-/// pattern, the body, and what the body reads besides them, which the function captures.
 pub(crate) struct LambdaDefinition {
     pub(crate) levels: Vec<(Vec<u32>, bool)>,
     pub(crate) body: Eval,
     pub(crate) captured: Vec<u32>,
     pub(crate) vars: Vec<u32>,
     pub(crate) primes: Vec<u32>,
-    /// Whether the body may print, draw or set a register.
     pub(crate) has_effect: bool,
 }
 
@@ -36,21 +25,15 @@ const OUTSIDE_WITH_EFFECTS: Bail = Bail(
     "unsupported: a function TLC keeps lazy whose body has effects, applied outside its domain",
 );
 
-/// A function TLC keeps lazy, as the machine keeps it.
 pub(crate) struct Lambda {
     definition: Arc<LambdaDefinition>,
-    /// Each bound's set, as TLC evaluated it when it built the function.
     domains: Arc<Vec<Lazy>>,
-    /// The values of what the body reads besides its bounds: the captured slots', then the
-    /// variables' and the primed variables'.
     captured: Arc<Vec<Id>>,
     state: Arc<Vec<Id>>,
-    /// `[f EXCEPT ![k] = v]`'s keys and values, oldest first.
     excepts: Vec<(Id, Id)>,
 }
 
 const OTHER_STATE: Bail = Bail("unsupported: a function TLC keeps lazy applied in another state");
-/// DOMAIN of a function TLC keeps lazy, which TLC can't build: the engine stops.
 pub(crate) const DOMAIN: Bail = Bail("unsupported: DOMAIN of a function TLC keeps lazy");
 
 /// Whether a set TLC evaluated is one it can't enumerate (it isn't `Reducible`), which keeps a
@@ -59,7 +42,6 @@ pub(crate) fn is_lazy_domain(domain: &Lazy) -> bool {
     domain.is_infinite()
 }
 
-/// The function, built by the machine.
 pub(crate) fn build(
     machine: &mut Machine<'_>,
     definition: &Arc<LambdaDefinition>,
@@ -107,7 +89,6 @@ fn add(machine: &mut Machine<'_>, function: Lambda) -> Id {
     }
 }
 
-/// `f[k]`, of any function.
 #[inline(always)]
 pub(crate) fn apply(machine: &mut Machine<'_>, function: Id, key: Id) -> Outcome<Id> {
     if machine.store.kind_of(function) == KIND_LAZY_FUNCTION {
@@ -116,12 +97,10 @@ pub(crate) fn apply(machine: &mut Machine<'_>, function: Id, key: Id) -> Outcome
     machine.store.apply(function, key)
 }
 
-/// `[f EXCEPT ![k] = v]`, of any function.
 pub(crate) fn except(machine: &mut Machine<'_>, function: Id, key: Id, value: Id) -> Outcome<Id> {
     if machine.store.kind_of(function) != KIND_LAZY_FUNCTION {
         return machine.store.except(function, key, value);
     }
-    // The EXCEPT evaluator selected the path before evaluating the right-hand side.
     let lazy = &machine.lazy_functions[machine.store.lazy_index_of(function) as usize];
     let mut excepts = lazy.excepts.clone();
     excepts.push((key, value));
@@ -170,7 +149,6 @@ pub(crate) fn is_in_domain(machine: &mut Machine<'_>, function: Id, element: Id)
     })
 }
 
-/// Whether a value is a function TLC keeps lazy.
 pub(crate) fn is_lazy(machine: &Machine<'_>, value: Id) -> bool {
     machine.store.kind_of(value) == KIND_LAZY_FUNCTION
 }
@@ -228,8 +206,6 @@ fn apply_lazy(machine: &mut Machine<'_>, function: Id, key: Id) -> Outcome<Id> {
     })
 }
 
-// Runs `run` in the context TLC built the function in, which its domains and body read: its state,
-// and the captured slots' values. The slots it sets, its bounds' among them, are restored after.
 fn in_built_context<T>(
     machine: &mut Machine<'_>,
     index: usize,

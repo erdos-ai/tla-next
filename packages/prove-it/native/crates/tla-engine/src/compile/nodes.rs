@@ -1,5 +1,3 @@
-//! The expression kinds of `compileNode`, each as `compile.ts` compiles it.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -23,7 +21,6 @@ use super::{
 use crate::footprint::Footprint;
 use crate::machine::{Eval, Machine, Printed, RuntimeWarning, UNASSIGNED};
 
-/// A bound's names, at fresh slots: one name, or a tuple pattern's.
 pub(crate) struct Binder {
     pub context: Context,
     pub slots: Vec<u32>,
@@ -88,8 +85,6 @@ pub(crate) fn assign_converted(
     Ok(())
 }
 
-// Evaluates each of the evaluators onto the stack, which holds them from `at`, or pops what it
-// pushed and fails.
 pub(crate) fn push_all(machine: &mut Machine<'_>, evaluators: &[Eval]) -> Outcome<usize> {
     let at = machine.stack.len();
     for evaluate in evaluators {
@@ -104,7 +99,6 @@ pub(crate) fn push_all(machine: &mut Machine<'_>, evaluators: &[Eval]) -> Outcom
     Ok(at)
 }
 
-// The tuple of what the evaluators give.
 pub(crate) fn evaluate_tuple(machine: &mut Machine<'_>, evaluators: &[Eval]) -> Outcome<Id> {
     let at = push_all(machine, evaluators)?;
     let tuple = machine.store.tuple_of(&machine.stack[at..]);
@@ -129,12 +123,8 @@ pub(crate) fn evaluate_set(
     expect_set(machine, id, reason)
 }
 
-// The ids a level of nested bounds binds, and the set each draws from.
-// A function built over the sets of its bounds.
 type Construct = Arc<dyn Fn(&mut Machine<'_>, &[Id]) -> Outcome<Id> + Send + Sync>;
 
-// Where an expression the compiler looks through is: the context its names are looked up in, or,
-// in a body it reaches through an application, the names bound to values there.
 struct Within<'c> {
     context: Option<&'c Context>,
     bound: Vec<TextId>,
@@ -154,7 +144,6 @@ struct Level {
     set: Compiled,
     slots: Vec<u32>,
     tuple: bool,
-    /// Whether it shares the set of the bound before it, as `a, b \in S` does.
     is_shared: bool,
 }
 
@@ -253,7 +242,6 @@ impl Compiler<'_> {
                     is_boolean: consequent.is_boolean && alternative.is_boolean,
                     has_infinite_part: consequent.may_be_infinite()
                         || alternative.may_be_infinite(),
-                    // The reference evaluates the condition again, which mustn't print twice.
                     reference: if [&condition, &consequent, &alternative]
                         .iter()
                         .any(|part| part.is_printing())
@@ -315,7 +303,6 @@ impl Compiler<'_> {
                         && other
                             .as_ref()
                             .is_none_or(|other| other.are_elements_enumerated);
-                // A CASE whose every arm is a boolean is one, as an IF is.
                 let is_boolean = bodies.iter().all(|body| body.is_boolean)
                     && other.as_ref().is_none_or(|other| other.is_boolean);
                 let tests: Vec<Eval> = conditions
@@ -361,7 +348,6 @@ impl Compiler<'_> {
                 self.compile_quantifier(bounds, *body, false, context)
             }
             NodeKind::Choose { pattern, set, body } => {
-                // TLC fails to evaluate a CHOOSE without a bound, only where it evaluates one.
                 let Some(set) = set else {
                     return Ok(leaf(
                         eval(|_| Err(Bail("an unbounded CHOOSE"))),
@@ -370,9 +356,6 @@ impl Compiler<'_> {
                 };
                 self.compile_choose(pattern, *set, *body, context)
             }
-            // TLC fails to evaluate a quantifier without a bound (`Tool`'s OPCODE_ue and
-            // OPCODE_uf), and a temporal one in a state (OPCODE_te and OPCODE_tf), only where it
-            // evaluates one.
             NodeKind::UnboundedQuantifier { is_temporal, .. } => Ok(leaf(
                 if *is_temporal {
                     eval(|_| Err(Bail("a temporal formula in a state")))
@@ -386,8 +369,6 @@ impl Compiler<'_> {
                     .iter()
                     .map(|&element| self.compile(element, context).map(Compiled::held))
                     .collect::<Compiling<Vec<Compiled>>>()?;
-                // A state can't hold Nat, Int or STRING, which TLC can't fingerprint: the search
-                // looks for one as it does for a function TLC keeps lazy.
                 self.is_lambda_built |= elements
                     .iter()
                     .any(|element| element.infinite_value.is_some());
@@ -440,7 +421,6 @@ impl Compiler<'_> {
                 }
                 let keys: Vec<Id> = order.iter().map(|&field| compiled[field].0).collect();
                 let shape = self.store.create_record_shape(&keys);
-                // Each field as written, with its place among the fields in TLC's order.
                 let mut evaluators: Vec<(Eval, usize)> = compiled
                     .iter()
                     .map(|field| (field.1.eval.clone(), 0))
@@ -533,8 +513,6 @@ impl Compiler<'_> {
                 let units = self.units(*field);
                 let key = self.store.str(&units);
                 let hint = Arc::new(AtomicU32::new(0));
-                // A field of a simulation's statistics or of its behavior that holds no empty
-                // record reads the value as TLC holds it; the behavior is one too.
                 let name = String::from_utf16_lossy(&units);
                 let record = match record.shape {
                     Shape::SimulationRun(SimulationRun::Stats) if name == "behavior" => {
@@ -550,7 +528,6 @@ impl Compiler<'_> {
                     }
                     _ => record,
                 };
-                // FieldOfVar: r.f of a variable r, read straight from the register.
                 if let Shape::Current(variable) = record.shape {
                     return Ok(leaf(
                         eval(move |machine| {
@@ -560,7 +537,6 @@ impl Compiler<'_> {
                         record.footprint,
                     ));
                 }
-                // FieldOfSlot: r.f of a bound name r.
                 if let Shape::Slot(slot) = record.shape {
                     return Ok(Compiled {
                         shape: Shape::Field { slot, key },
@@ -633,9 +609,6 @@ impl Compiler<'_> {
             }
             NodeKind::Enabled(action) => self.compile_enabled(*action, context),
             NodeKind::Label { body, .. } => self.compile(*body, context),
-            // TLC can't evaluate a temporal formula in a state, but a predicate may hold one in a
-            // branch it never takes, such as a recursive operator's: the interpreter reports where
-            // a run reaches one.
             NodeKind::Always(_)
             | NodeKind::Eventually(_)
             | NodeKind::WeakFairness { .. }
@@ -662,10 +635,6 @@ impl Compiler<'_> {
             let next = next(machine)?;
             Ok(bool_id(machine.store.equals(now, next)?))
         };
-        // Where the expression is a tuple of state variables, or of such tuples, its two values
-        // are equal just where each variable's two values are, which TLC compares in order
-        // (`TupleValue.equals`): the tuples are built only where a variable isn't assigned or a
-        // pair doesn't compare as unequal, for whatever TLC does then.
         let variables = self
             .get_unchanged_indices(expression, &context.primed(false), 0)
             .ok()
@@ -719,8 +688,6 @@ impl Compiler<'_> {
         Ok(Self::junction(&operands, is_and))
     }
 
-    // AndAll and OrAny: the operands in one predicate, each checked to be a boolean as
-    // compileBoolean checks it.
     pub(crate) fn junction(operands: &[Compiled], is_and: bool) -> Compiled {
         let predicates = operands.iter().map(Predicate::of).collect();
         Compiled {
@@ -736,9 +703,6 @@ impl Compiler<'_> {
         }
     }
 
-    // --- quantifiers and bindings ---
-
-    // Binds the names of a bound to fresh slots.
     pub(crate) fn bind_bound(&mut self, pattern: &Pattern, context: &Context) -> Binder {
         match pattern {
             Pattern::Name(name) => {
@@ -817,7 +781,6 @@ impl Compiler<'_> {
         context: &Context,
     ) -> Compiling<Compiled> {
         let (mut levels, bound, inner) = self.compile_levels(bounds, context, true)?;
-        // TLC enumerates each bound's set (`Tool.contexts`).
         for level in &mut levels {
             level.set = Self::listed(&level.set);
         }
@@ -905,8 +868,6 @@ impl Compiler<'_> {
             });
         }
         let predicate = Predicate::of(&body);
-        // ForallInterval and ExistsInterval: a name over a..b at each level counts through the
-        // interval without building it.
         let evaluate = if levels
             .iter()
             .all(|level| !level.tuple && level.set.interval.is_some())
@@ -1039,7 +1000,6 @@ impl Compiler<'_> {
         // Whether TLC's set is Reducible, a set enumeration or an interval, which it filters at
         // once (`Tool`'s OPCODE_sso).
         let is_reduced = set.is_enumerated || set.interval.is_some() || set.is_reducible;
-        // TLC filters a set it can't enumerate, such as SUBSET S, lazily, in the order of the set.
         let reference = if set.is_normalized {
             None
         } else {
@@ -1068,8 +1028,6 @@ impl Compiler<'_> {
             parts: tested_parts,
             reference,
             is_enumerated: set.is_enumerated,
-            // TLC filters a Reducible set at once, into a set enumeration, and keeps the filter
-            // of any other set lazy (`Tool`'s OPCODE_sso).
             is_reducible: set.is_reducible || set.interval.is_some(),
             is_irreducible: set.is_irreducible,
             are_elements_enumerated: set.are_elements_enumerated,
@@ -1129,8 +1087,6 @@ impl Compiler<'_> {
         context: &Context,
     ) -> Compiling<Compiled> {
         let (mut levels, bound, inner) = self.compile_levels(bounds, context, true)?;
-        // TLC enumerates each bound's set into the set it builds (`Tool.evalImpl`'s
-        // OPCODE_soa).
         for level in &mut levels {
             level.set = Self::listed(&level.set);
         }
@@ -1178,7 +1134,6 @@ impl Compiler<'_> {
         // A function over a set TLC doesn't reduce, such as S \X T or SUBSET S, TLC keeps lazy
         // wherever it evaluates it (OPCODE_fc).
         let is_kept_lazy = levels.iter().any(|level| level.set.is_irreducible);
-        // TLC enumerates each bound's set (`Tool.contexts`).
         for level in &mut levels {
             level.set = Self::listed(&level.set);
         }
@@ -1196,10 +1151,7 @@ impl Compiler<'_> {
             .map(|level| (level.set.clone(), level.slots.clone(), level.tuple))
             .collect();
         let levels = Arc::new(levels);
-        // The function over the bounds' sets, evaluated once each (`Tool.contexts`).
         let construct: Construct = if let [level] = &levels[..] {
-            // A function of one bound, a tuple pattern included, takes each element of its
-            // set.
             let (slots, tuple) = (level.slots.clone(), level.tuple);
             Arc::new(move |machine, sets| {
                 let set = sets[0];
@@ -1245,22 +1197,13 @@ impl Compiler<'_> {
             || levels_for_lambda
                 .iter()
                 .any(|(set, ..)| set.may_be_infinite());
-        // Whether the body may have an effect, which a key outside the domain shows
-        // (`OUTSIDE_WITH_EFFECTS`): known of the constructor an application keeps lazy for its
-        // effects, and looked for only where TLC may keep the function lazy otherwise, as the
-        // walk through the definitions the body names costs.
         let has_effect = is_effect_kept_lazy
             || (is_kept_lazy || is_lambda_possible)
                 && self.may_have_effect_in(body_id, &inner, &mut HashSet::new());
-        // A domain TLC only tests, such as `{n \in Nat : n < k}` or `Seq(S)`, is tested as the
-        // engine tests membership in it.
         let domains: Vec<Reference> = levels_for_lambda
             .iter()
             .map(|(set, ..)| -> Reference {
                 let domain: Reference = match (set.infinite, &set.member, &set.reference) {
-                    // The test evaluates the operands again as it applies the function, so where
-                    // they read a register, TLC's search, or draw (below), what they read may
-                    // have changed by then.
                     (Some(_), Some(member), _) => {
                         let member = Arc::clone(member);
                         Arc::new(move |_| Ok(Lazy::Tested(Arc::clone(&member))))
@@ -1388,7 +1331,6 @@ impl Compiler<'_> {
                         return lazy_function::build(machine, &definition, lazy);
                     }
                 }
-                // A function TLC builds at once (`toFcnRcd`), over the sets just evaluated.
                 let mut sets = Vec::with_capacity(lazy.len());
                 for set in &lazy {
                     sets.push(match set {
@@ -1415,8 +1357,6 @@ impl Compiler<'_> {
             ..leaf(evaluate, footprint)
         })
     }
-
-    // --- functions ---
 
     // The bodies of the function constructors whose value an application's function may be,
     // which TLC evaluates there with KeepLazy (`Tool`'s OPCODE_fa): the constructor itself, a
@@ -1497,8 +1437,6 @@ impl Compiler<'_> {
             {
                 self.collect_applied_constructions(*function, within, constructions, depth)
             }
-            // The value at a key of a constructor applied to values: its body's, where its bound
-            // names are values and other names global.
             NodeKind::FunctionApplication { function, args }
                 if args.iter().all(|&argument| self.is_plain(argument, within)) =>
             {
@@ -1592,7 +1530,6 @@ impl Compiler<'_> {
             tla_ir::DefinitionForm::Function(_) if args.is_empty() => {
                 self.collect_function_definition(node, constructions)
             }
-            // Its body's names are its parameters, bound to values, or global.
             tla_ir::DefinitionForm::Operator(params) if params.len() == args.len() => {
                 let within = Within {
                     context: None,
@@ -1608,7 +1545,6 @@ impl Compiler<'_> {
         }
     }
 
-    // A literal, or a name bound to a value: a variable, a constant, a builtin's, or a bound name.
     fn is_value(&self, node: NodeId, within: &Within<'_>) -> bool {
         match self.node(node).1 {
             NodeKind::Number(_) | NodeKind::String(_) => true,
@@ -1627,8 +1563,6 @@ impl Compiler<'_> {
         }
     }
 
-    // A domain that evaluates no definition, no constructor and no name but a value, and reads
-    // no register, the time or a draw: the same set however often it is evaluated.
     pub(super) fn is_fixed_domain(&self, node: NodeId, context: &Context) -> bool {
         let within = Within {
             context: Some(context),
@@ -1667,7 +1601,6 @@ impl Compiler<'_> {
             .all(|child| self.reads_nothing_changing(child))
     }
 
-    // An expression that evaluates no definition, no constructor, and no name but a value.
     fn is_plain(&self, node: NodeId, within: &Within<'_>) -> bool {
         match self.node(node).1 {
             NodeKind::Number(_) | NodeKind::String(_) => true,
@@ -1748,7 +1681,6 @@ impl Compiler<'_> {
         if let Some(recursive) = self.get_applied_recursive_function(function, context)?
             && (args.len() == 1 || args.len() == recursive.arity)
         {
-            // f[a, b] applies f to the tuple <<a, b>>.
             let args = args
                 .iter()
                 .map(|&argument| self.compile(argument, context))
@@ -1808,15 +1740,9 @@ impl Compiler<'_> {
         self.applied_construction = outer;
         let mut function = function?;
         let evaluate_function = function.eval.clone();
-        // An argument or a LET definition holding a function constructor whose records TLC may
-        // print as written, read here with KeepLazy: the value read is noted, which a later print
-        // of it declines (`push_prints`).
         let notes_records = matches!(self.node(function_node).1,
             NodeKind::Identifier(name) if name.is_local)
             && self.names_argument_with_written_records(function_node, context, 0);
-        // A bound name or a constant is read, not evaluated, so KeepLazy changes nothing there:
-        // what is left of `function_value` is dropping the mark of an outer application where
-        // the arguments aren't values. A read that keeps its shape is applied as a read.
         let is_read = matches!(
             function.shape,
             Shape::Slot(_) | Shape::IntSlot(_) | Shape::Constant(_)
@@ -1948,7 +1874,6 @@ impl Compiler<'_> {
         };
         let base = function.eval.clone();
         let evaluate = if compiled.iter().all(|(path, ..)| path.len() == 1) {
-            // Each update names one key, as [f EXCEPT ![k] = v] and [r EXCEPT !.a = v] do.
             let flat: Vec<(Eval, Eval, Option<u32>)> = compiled
                 .iter()
                 .map(|(path, at_slot, value, uses_at)| {
@@ -1997,7 +1922,6 @@ impl Compiler<'_> {
         })
     }
 
-    // {e1, ..., en} of elements already compiled.
     pub(crate) fn compile_set_enumeration(elements: &[Compiled]) -> Compiled {
         if elements.is_empty() {
             return Compiled {
@@ -2009,7 +1933,6 @@ impl Compiler<'_> {
                 ..constant(EMPTY_SET)
             };
         }
-        // TLC holds Nat, Int or STRING as an element, where the engine otherwise only tests it.
         let evaluators: Vec<Eval> = elements
             .iter()
             .map(|element| match element.infinite_value {
@@ -2030,12 +1953,9 @@ impl Compiler<'_> {
             }
         });
         let are_elements_in_order = elements.iter().all(|element| element.is_in_order);
-        // TLC holds an element it keeps lazy as built, which a UNION of the set streams.
         let element_references = (!are_elements_in_order
             && !elements.iter().any(Compiled::may_be_infinite))
         .then(|| {
-            // An element not known to stream in order streams as its reference says where that is
-            // exact, which a variable's the initial predicate assigned isn't.
             elements
                 .iter()
                 .map(|element| {
@@ -2194,9 +2114,6 @@ fn check_applied(machine: &mut Machine<'_>, function: Id, is_several: bool) -> O
     Ok(())
 }
 
-// A quantifier's bound, checked that TLC enumerates it: its set or, where the bound is `DOMAIN f`
-// of a function TLC builds, f, whose keys are the domain's elements in its normalized order, and
-// whether it is f.
 fn bound_elements(machine: &mut Machine<'_>, set: &Compiled) -> Outcome<(Id, bool)> {
     let reason = "quantified over a non-set";
     let Some(function) = &set.domain_of else {
@@ -2259,7 +2176,6 @@ fn quantify(
     Ok(if is_undecided { is_forall } else { !is_forall })
 }
 
-// Pushes the images on the stack, above whatever evaluating them pushes and pops.
 fn map_images(machine: &mut Machine<'_>, levels: &[Level], body: &Eval) -> Outcome<()> {
     let sets = evaluate_bound_sets(machine, levels, "mapped a non-set", true)?;
     let at = machine.stack.len();
@@ -2272,7 +2188,6 @@ fn map_images(machine: &mut Machine<'_>, levels: &[Level], body: &Eval) -> Outco
     Ok(())
 }
 
-// Whether an element passes a filter's predicate, its names bound to it and then restored.
 fn test_element(machine: &mut Machine<'_>, filter: &Filter, element: Id) -> Outcome<bool> {
     let saved: Vec<Id> = filter
         .slots
@@ -2287,8 +2202,6 @@ fn test_element(machine: &mut Machine<'_>, filter: &Filter, element: Id) -> Outc
     kept
 }
 
-// Several updates write one new function: each key's position is the same in every intermediate
-// function, and @ reads the value an earlier update gave the key, if any.
 fn except_many(
     base: Eval,
     updates: Vec<(Eval, Eval, Option<u32>)>,
@@ -2389,8 +2302,6 @@ pub(super) fn select_except(
     }
 }
 
-/// What an EXCEPT stops with at a key of a class the record's or the tuple's keys can't be, which
-/// TLC's `select` fails on (or warns of, in `takeExcept`), for the evaluator of failures to word.
 pub(crate) const EXCEPT_INCOMPATIBLE_KEY: &str = "EXCEPT with an incompatible key";
 
 // A missing id does not prove `select` returned null: TLC first checks the key's class,
@@ -2424,9 +2335,6 @@ pub(super) fn except_warning(machine: &mut Machine<'_>, warning: Option<NodeId>)
     Ok(())
 }
 
-// Each update walks its path down, keeping each key and the function it indexes, then writes the
-// new values back up.
-// The depth of an EXCEPT path whose keys and functions an update keeps on the stack.
 const INLINE_PATH: usize = 8;
 
 fn except_nested(

@@ -1,7 +1,3 @@
-//! Z3's `math/lp`: `src/prover/smt/solver/lp` (design/prover.md, stage P3b-lp): the LAR solver,
-//! the simplex core, bound propagation, the integer solver with cuts and the Diophantine
-//! equations, and the NLA solver. `dependency` is stage P3a's, since `nlsat` uses it too.
-
 pub mod bound_propagator;
 pub mod constraints;
 pub mod containers;

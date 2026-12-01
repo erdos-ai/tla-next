@@ -1,10 +1,5 @@
 //! Ported from Isabelle2025's Provers/hypsubst.ML. Copyright (c) 1986-2025 University of
 //! Cambridge, Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! Substitution using an equality assumption x = t: eliminates x from the subgoal.
-//!
-//! (`provers/hypsubst.ts`.) The TypeScript's context, the limits and the data, is the data alone,
-//! since the limits are installed for the thread.
 
 use std::rc::Rc;
 
@@ -47,7 +42,6 @@ pub struct HypsubstData {
     pub thin_refl: Thm,
 }
 
-/// The simplifier turns bound variables into special free variables; any bound variable will do.
 fn inspect_contract(term: &Term) -> Term {
     let contracted = eta_contract(term);
     if matches!(&*contracted, TermNode::Free { name, .. } if is_bound_name(name)) {
@@ -64,8 +58,6 @@ fn has_tvars(term: &Term) -> bool {
     exists_type(&mut |ty| maxidx_of_typ(ty, -1) >= 0, term)
 }
 
-/// inspect_pair: true to use the equality as it is, false to reorient it first, with the variable
-/// to substitute.
 fn inspect_pair(is_bound: bool, is_no_vars: bool, left: &Term, right: &Term) -> Res<(bool, Term)> {
     if is_no_vars && (has_tvars(left) || has_tvars(right)) {
         return Err(Error::NoMatch);
@@ -103,8 +95,6 @@ fn is_term_or_no_match(error: &Error) -> bool {
     error.is(Exception::Term) || matches!(error, Error::NoMatch)
 }
 
-/// eq_var: the number of assumptions before a substitutable equality, its orientation, and whether
-/// it eliminates a free variable. (The TypeScript's recursion over the premises is a loop.)
 fn eq_var(
     data: &HypsubstData,
     is_bound: bool,
@@ -165,7 +155,6 @@ fn with_eq_var(build: impl Fn(&Term, i32) -> Res<Tactic> + 'static) -> GoalTacti
     })
 }
 
-/// mk_eqs: the equality as a rewrite rule that eliminates its variable.
 fn mk_eqs(data: &HypsubstData, is_bound: bool, thm: &Thm) -> Res<Vec<Thm>> {
     let result = (|| {
         let (left, right) = (data.dest_eq)(&(data.dest_trueprop)(&thm.prop)?)?;
@@ -436,8 +425,6 @@ fn reverse_n_tac(data: &HypsubstData, count: usize, index: i32) -> Tactic {
     }
 }
 
-/// all_imp_intr_tac: reintroduces the hypotheses, leaving the changed ones at the end. (The
-/// TypeScript's recursion over the hypotheses, which pulls each step at once, is a loop.)
 fn all_imp_intr_tac(data: &Rc<HypsubstData>, hyps: Vec<Term>, index: i32) -> Tactic {
     let data = data.clone();
     Rc::new(move |state| {
@@ -522,7 +509,6 @@ mod tests {
     use crate::tla::classical_setup::get_hypsubst_data;
     use crate::tla::logic::load_logic;
 
-    /// A term's text, or `@name`: the statement of a fixture.
     fn read_goal(field: &str) -> Term {
         match field.strip_prefix('@') {
             Some(name) => fixture_goal(name),
@@ -530,7 +516,6 @@ mod tests {
         }
     }
 
-    /// `tactic<TAB>name<TAB>step limit<TAB>goal`: the first two results of the tactic on the goal.
     fn solve(data: &Rc<HypsubstData>, kind: &str, fields: &[&str]) -> Vec<String> {
         assert_eq!(kind, "tactic");
         let tactic = match fields[0] {
@@ -550,8 +535,6 @@ mod tests {
         lines
     }
 
-    // The expectations are recorded from hypsubst.ts, with classical-setup.ts's data, on synthetic
-    // goals, the fixtures' statements, the subgoals safe_tac leaves, and the logic's facts.
     #[test]
     fn hypsubst_matches_the_typescript() {
         std::thread::Builder::new()

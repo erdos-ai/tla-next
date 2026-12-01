@@ -1,6 +1,5 @@
 // Ported from Z3 (src/math/lp/lp_settings.h, src/math/lp/lp_settings.cpp), MIT license, see
-// z3-license.txt. The settings that theory_lra's UFNIA configuration gives the lp solver, its
-// random generator and its statistics.
+// z3-license.txt.
 use crate::util::random_gen::RandomGen;
 
 #[derive(Default, Clone, Debug)]
@@ -39,20 +38,15 @@ pub struct LpSettings<'l> {
     pub max_iterations_with_no_improvements: u64,
     pub is_propagating_eqs: bool,
     pub int_find_cube_period: u64,
-    // lp.lcube_flips: the most flips that repair a rounded cube center.
     pub lcube_flips: u64,
     pub hnf_cut_period: u64,
     pub limit_on_rows_for_hnf_cutter: usize,
     pub limit_on_columns_for_hnf_cutter: usize,
     pub int_gomory_cut_period: u64,
-    // lp.dio_calls_period, which the Diophantine solver's results move, its decrease, and
-    // lp.dio_gomory_enable_period.
     pub dio_calls_period: u64,
     pub dio_calls_period_decrease: u64,
     pub dio_gomory_enable_period: u64,
-    // m_run_gomory_with_dio: Gomory cuts run once the Diophantine solver keeps failing.
     pub is_running_gomory_with_dio: bool,
-    // lp.dio_ignore_big_nums and lp.dio_undo_max_work.
     pub is_dio_ignoring_big_nums: bool,
     pub dio_undo_max_work: u64,
     is_canceled: Box<dyn Fn() -> bool + 'l>,
@@ -82,18 +76,14 @@ impl<'l> LpSettings<'l> {
         }
     }
 
-    // In TypeScript a closure the LarSolver's creator passes; the theory's counts a step of the
-    // resource limit, so this is not a pure query.
     pub fn is_canceled(&self) -> bool {
         (self.is_canceled)()
     }
 
-    // random_next: random_gen's next value.
     pub fn get_random_next(&mut self) -> u32 {
         self.random.next()
     }
 
-    // random_next with a bound: that value modulo the bound.
     pub fn get_random_next_below(&mut self, bound: u32) -> u32 {
         self.random.next() % bound
     }

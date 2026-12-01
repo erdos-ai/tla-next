@@ -80,7 +80,6 @@ const INFIX_4: &[&str] = &[
 
 const INFIX_SYMBOLS: &str = "≈≔≍◯⩴●∩⋅∘≅∪÷≐‥…≡‼≥≫⇔⇒⫤↝≤≪⊣≠∉⊙⊖⊕⊘⊗⇸≺⪯∝⁇⊨⊢∼≃⊓⊔⊏⊑⊐⊒⋆⊂⊆≻⪰⊃⊇×⊎‖≀";
 
-/// The token kinds before the infix operators, each with the literal images that produce it.
 const KINDS_HEAD: &[(&str, &[&str])] = &[
     ("EOF", &[]),
     ("BEGIN_PRAGMA", &["--->"]),
@@ -266,8 +265,6 @@ fn get_tables() -> &'static Tables {
     })
 }
 
-/// The kind of a name. The anonymous infix operators share the name "infix", which no caller
-/// looks up.
 pub fn get_kind(name: &str) -> usize {
     get_tables().indexes[name]
 }
@@ -309,7 +306,6 @@ fn starts_with(source: &[u16], offset: usize, text: &str) -> bool {
 
 type Pattern = fn(&[u16], usize) -> usize;
 
-/// `----+ *MODULE`.
 fn begin_module(source: &[u16], offset: usize) -> usize {
     let dashes = count_while(source, offset, |source, at| unit(source, at) == Some(0x2d));
     if dashes < 4 {
@@ -340,7 +336,6 @@ fn end_module(source: &[u16], offset: usize) -> usize {
     repeated(source, offset, u16::from(b'='))
 }
 
-/// `[0-9]+|\\[oO][0-7]+|\\[bB][01]+|\\[hH][0-9a-fA-F]+`.
 fn number_literal(source: &[u16], offset: usize) -> usize {
     let digits = count_while(source, offset, |source, at| {
         is_unit(source, at, |byte| byte.is_ascii_digit())
@@ -364,8 +359,6 @@ fn number_literal(source: &[u16], offset: usize) -> usize {
     if count > 0 { count + 2 } else { 0 }
 }
 
-/// The length of `"(?:[^"\n\r\\]|\\[ntrf\\"])*` at offset, and whether a backslash that starts
-/// no escape follows it.
 fn scan_string(source: &[u16], offset: usize) -> Option<(usize, bool)> {
     if unit(source, offset) != Some(u16::from(b'"')) {
         return None;
@@ -386,7 +379,6 @@ fn scan_string(source: &[u16], offset: usize) -> Option<(usize, bool)> {
     }
 }
 
-/// `"(?:[^"\n\r\\]|\\[ntrf\\"])*"`.
 fn string_literal(source: &[u16], offset: usize) -> usize {
     match scan_string(source, offset) {
         Some((length, false)) if unit(source, offset + length) == Some(0x22) => length + 1,
@@ -394,8 +386,6 @@ fn string_literal(source: &[u16], offset: usize) -> usize {
     }
 }
 
-/// `"(?:[^"\n\r\\]|\\[ntrf\\"])*\\?`: the characters of a string literal that a string literal
-/// could still continue.
 fn string_prefix(source: &[u16], offset: usize) -> usize {
     match scan_string(source, offset) {
         Some((length, has_backslash)) => length + usize::from(has_backslash),
@@ -453,7 +443,6 @@ fn word_run(source: &[u16], offset: usize) -> usize {
     count_while(source, offset, is_word)
 }
 
-/// The identifier patterns, the longest of them.
 fn identifier(source: &[u16], offset: usize) -> usize {
     let Some(first) = unit(source, offset) else {
         return 0;
@@ -469,17 +458,14 @@ fn identifier(source: &[u16], offset: usize) -> usize {
     let has_letter = (offset + 1..offset + 1 + run)
         .any(|at| is_unit(source, at, |byte| byte.is_ascii_alphabetic()));
     let mut best = 0;
-    // `_\w*[A-Za-z]\w*` and `[0-9]\w*[A-Za-z]\w*`.
     if (first == b'_' || first.is_ascii_digit()) && has_letter {
         best = best.max(1 + run);
     }
     if first == b'W' || first == b'S' {
-        // `[WS](?:[a-zA-EG-Z_0-9]\w*)?`.
         let is_continued = is_unit(source, offset + 1, |byte| {
             (byte.is_ascii_alphanumeric() || byte == b'_') && byte != b'F'
         });
         best = best.max(if is_continued { 1 + run } else { 1 });
-        // `[WS]F(?:[A-Za-z0-9]\w*)?`.
         if unit(source, offset + 1) == Some(u16::from(b'F')) {
             let is_continued = is_unit(source, offset + 2, |byte| byte.is_ascii_alphanumeric());
             best = best.max(if is_continued {
@@ -489,14 +475,12 @@ fn identifier(source: &[u16], offset: usize) -> usize {
             });
         }
     }
-    // `[a-zA-RT-VX-Z]\w*`.
     if first.is_ascii_alphabetic() && first != b'S' && first != b'W' {
         best = best.max(1 + run);
     }
     best
 }
 
-/// `<(?:[0-9]+|\+|\*)>`.
 fn step(source: &[u16], offset: usize) -> usize {
     if unit(source, offset) != Some(u16::from(b'<')) {
         return 0;
@@ -518,7 +502,6 @@ fn step(source: &[u16], offset: usize) -> usize {
     }
 }
 
-/// `<[0-9]+>\w+`.
 fn proof_step(source: &[u16], offset: usize) -> usize {
     let length = step(source, offset);
     if length < 3 || !is_unit(source, offset + 1, |byte| byte.is_ascii_digit()) {
@@ -528,7 +511,6 @@ fn proof_step(source: &[u16], offset: usize) -> usize {
     if run > 0 { length + run } else { 0 }
 }
 
-/// `<[+*]>[A-Za-z0-9]+`.
 fn proof_implicit_step(source: &[u16], offset: usize) -> usize {
     let length = step(source, offset);
     if length != 3 || !is_unit(source, offset + 1, |byte| byte == b'+' || byte == b'*') {
@@ -544,7 +526,6 @@ fn dots(source: &[u16], offset: usize) -> usize {
     })
 }
 
-/// `<step>\w+\.+`.
 fn proof_step_dot(source: &[u16], offset: usize) -> usize {
     let length = step(source, offset);
     if length == 0 {
@@ -559,7 +540,6 @@ fn proof_step_dot(source: &[u16], offset: usize) -> usize {
     }
 }
 
-/// `<step>(?:\*\.*|-\.*|\.+)`.
 fn unnumbered_step(source: &[u16], offset: usize) -> usize {
     let length = step(source, offset);
     if length == 0 {
@@ -629,7 +609,6 @@ fn get_patterns(mode: Mode) -> Vec<(usize, Vec<Pattern>)> {
     }
 }
 
-/// The longest match at offset, the earliest kind among matches of that length.
 fn match_patterns(
     patterns: &[(usize, Vec<Pattern>)],
     source: &[u16],
@@ -873,11 +852,9 @@ impl Lexer {
         self.get_end_of_file()
     }
 
-    /// The longest literal or pattern at offset, the earliest kind among those of that length.
     fn match_spec_token(&self, offset: usize) -> (usize, usize) {
         let tables = get_tables();
         let source = &self.source;
-        // A slice past the end of the source is cut short, as JavaScript's slice is.
         let literal_length = (1..=tables.longest_literal).rev().find(|length| {
             tables
                 .literals

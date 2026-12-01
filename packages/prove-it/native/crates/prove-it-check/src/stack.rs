@@ -1,7 +1,3 @@
-//! Where the check runs what recurses deeply: the search, and the evaluator that rebuilds traces,
-//! failures and the startup. Each runs on a thread with the search's stack. WebAssembly has no
-//! threads, so there each runs in place, on the stack the module links.
-
 #[cfg(not(target_arch = "wasm32"))]
 use std::panic::resume_unwind;
 
@@ -13,21 +9,15 @@ use std::panic::resume_unwind;
 /// not committed, as the search's is.
 pub const RUN_STACK_BYTES: usize = 256 * 1024 * 1024;
 
-/// How deep the search's thread's stack may grow: the evaluator recurses with the expressions and
-/// the values it evaluates. It is reserved, not committed.
 #[cfg(not(target_arch = "wasm32"))]
 const SEARCH_STACK_BYTES: usize = 256 * 1024 * 1024;
 
-/// Runs `work` with the search's stack.
 pub fn on_search_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     alongside(work, || {})
 }
 
-/// Runs `work` with the search's stack while `consume` runs on this thread, and returns what
-/// `work` returns. In WebAssembly, `work` runs first and `consume` after it.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn alongside<T: Send>(work: impl FnOnce() -> T + Send, consume: impl FnOnce()) -> T {
-    // The thread writes files for the check this one runs ([`tla_values::written`]).
     let journal = tla_values::written::current();
     std::thread::scope(|scope| {
         let working = std::thread::Builder::new()
@@ -48,7 +38,6 @@ pub fn alongside<T: Send>(work: impl FnOnce() -> T + Send, consume: impl FnOnce(
     result
 }
 
-/// `map` of each item, on a thread of its own where there are threads.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn map_on_threads<T: Send, U: Send>(
     items: impl Iterator<Item = T>,

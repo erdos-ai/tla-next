@@ -14,11 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 enum Before {
-    /// A file there, with its bytes, or none.
     File(PathBuf, Option<Vec<u8>>),
-    /// A directory the run made.
     Directory(PathBuf),
-    /// Where a scope starts ([`mark`]).
     Mark,
 }
 
@@ -36,7 +33,6 @@ struct Kept {
 }
 
 thread_local! {
-    /// The journal of the check this thread runs for.
     static CURRENT: RefCell<Option<Journal>> = const { RefCell::new(None) };
 }
 
@@ -104,7 +100,6 @@ pub fn keep_file(path: &Path) -> std::io::Result<()> {
     let Some(journal) = current() else {
         return Err(std::io::Error::other("a write outside a check's journal"));
     };
-    // The file as the scope found it is kept once.
     if journal
         .lock()
         .iter()
@@ -117,7 +112,6 @@ pub fn keep_file(path: &Path) -> std::io::Result<()> {
     // Only a regular file has bytes to keep: a read of a pipe or a device may never end, and a
     // write to one nothing puts back.
     if let Ok(metadata) = std::fs::metadata(path) {
-        // A directory there no write of a file changes: the write fails, as TLC's does.
         if metadata.is_dir() {
             return Ok(());
         }
@@ -138,8 +132,6 @@ pub fn keep_file(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Where a write to `path`, which isn't there, makes a file: `path`, or where the links there lead
-/// where the last of them names what isn't there.
 fn get_destination(path: &Path) -> std::io::Result<PathBuf> {
     // As many links as Linux follows (`MAXSYMLINKS`).
     const MOST_LINKS: usize = 40;
@@ -155,7 +147,6 @@ fn get_destination(path: &Path) -> std::io::Result<PathBuf> {
                     _ => target,
                 };
             }
-            // `read` found nothing, and yet something is there now.
             Ok(_) => return Err(std::io::Error::other("a file that came as it was read")),
         }
     }
@@ -192,7 +183,6 @@ pub fn create_dir_all(path: &Path) -> std::io::Result<()> {
 pub struct Mark {
     journal: Journal,
     at: usize,
-    // Dropped after the rest: the thread's journal as it was before.
     entered: Option<Entered>,
 }
 
@@ -236,12 +226,9 @@ pub fn restore(mark: Mark) -> Vec<Unrestored> {
                 (path, result)
             }
             Some(Before::File(path, None)) => {
-                let result = std::fs::remove_file(&path).or_else(|error| {
-                    // What the run never made there is as it was.
-                    match error.kind() {
-                        std::io::ErrorKind::NotFound => Ok(()),
-                        _ => Err(error),
-                    }
+                let result = std::fs::remove_file(&path).or_else(|error| match error.kind() {
+                    std::io::ErrorKind::NotFound => Ok(()),
+                    _ => Err(error),
                 });
                 (path, result)
             }
@@ -289,8 +276,6 @@ mod tests {
         journal.lock().len()
     }
 
-    // Check A's scope opens, check B writes a file and succeeds, then A declines: A puts back only
-    // what A wrote, and B's file stays as B wrote it.
     #[test]
     fn a_check_that_declines_puts_back_only_its_own_writes() {
         let root = directory("interleaved");
@@ -325,8 +310,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // A device has no bytes to keep, and a read of one may never end: the journal refuses it
-    // without reading it.
     #[cfg(unix)]
     #[test]
     fn a_file_that_is_not_regular_is_not_kept() {
@@ -337,7 +320,6 @@ mod tests {
         release(mark);
     }
 
-    // A thread the check starts takes its journal, and a decline puts back what that thread wrote.
     #[test]
     fn a_thread_a_check_starts_writes_into_its_journal() {
         let root = directory("worker");
@@ -361,7 +343,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // A directory where the run would write a file is left to the write, which fails.
     #[test]
     fn a_directory_is_left_to_the_write() {
         let root = directory("is-directory");
@@ -379,8 +360,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // The outermost scope that ends without a decline lets go of the bytes it kept; an inner one
-    // leaves them for its parent, which may still put back what the inner one wrote.
     #[test]
     fn a_successful_check_lets_go_of_what_it_kept() {
         let root = directory("release");
@@ -410,8 +389,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // A link to a file that isn't there leads the write to its target, which a decline removes,
-    // and the link stays as it was.
     #[cfg(unix)]
     #[test]
     fn a_dangling_link_stays_and_its_target_goes() {
@@ -430,7 +407,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // A link that leads to itself is refused before the run writes through it.
     #[cfg(unix)]
     #[test]
     fn a_looping_link_is_refused() {
@@ -444,8 +420,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // A link to a file that is there keeps the target's bytes, which a decline writes back through
-    // the link, which stays.
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_file_is_put_back_through_it() {
@@ -467,7 +441,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // What restore can't put back, it reports.
     #[cfg(unix)]
     #[test]
     fn a_failure_to_put_back_is_reported() {
@@ -475,7 +448,6 @@ mod tests {
         let file = root.join("out");
         let mark = mark();
         keep_file(&file).unwrap();
-        // The run made a directory where the file wasn't, which `remove_file` can't take.
         std::fs::create_dir(&file).unwrap();
         let unrestored = restore(mark);
         assert_eq!(unrestored.len(), 1);

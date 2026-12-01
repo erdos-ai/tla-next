@@ -67,7 +67,6 @@ pub(crate) enum Code {
     Unchanged,
 }
 
-/// The operator of an application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
     Code(Code),
@@ -80,7 +79,6 @@ pub(crate) enum Op {
     /// A declared constant the configuration replaces with a definition (`N <- Def`), which TLC
     /// evaluates afresh each time.
     Substituted(DefId),
-    /// A bound name: an operator's parameter, a quantified or a function's variable.
     Sym(Sym),
 }
 
@@ -96,14 +94,11 @@ pub(crate) struct SBound {
 pub(crate) enum SKind {
     Num(i32),
     Str(TextId),
-    /// The `@` of an EXCEPT.
     At,
     Appl {
         op: Op,
-        /// `None` for the missing condition of an OTHER arm.
         args: Vec<Option<SId>>,
         bounds: Vec<SBound>,
-        /// The name a recursive function's body applies it by.
         recursive: Option<Sym>,
     },
     Let {
@@ -124,21 +119,18 @@ impl SNode {
     }
 }
 
-/// A definition: the module's, or one a LET makes.
 #[derive(Clone, Debug)]
 pub(crate) struct SDef {
     pub name: TextId,
     pub params: Vec<Sym>,
     /// The body, or `None` while it is translated.
     pub body: Option<SId>,
-    /// The IR's definition node.
     pub node: NodeId,
     /// Whether TLC computes the definition as it starts (`processConstantDefns`).
     pub is_constant: bool,
     pub is_recursive: bool,
 }
 
-/// A name in the scope of an expression.
 #[derive(Clone, Copy)]
 enum Scoped {
     Sym(Sym),
@@ -150,7 +142,6 @@ pub(crate) struct Sem<'ir> {
     pub nodes: Vec<SNode>,
     pub defs: Vec<SDef>,
     pub sym_count: u32,
-    /// The name of each bound symbol, by its number.
     pub sym_names: Vec<TextId>,
     translated: HashMap<NodeId, SId>,
     globals: HashMap<Index, DefId>,
@@ -167,7 +158,6 @@ type Translated<T> = Result<T, Unsupported>;
 
 impl<'ir> Sem<'ir> {
     pub fn new(ir: &'ir Ir, sources: &dyn Fn(&str) -> Option<String>) -> Sem<'ir> {
-        // The sources of the modules the IR's places name.
         let mut texts = HashMap::new();
         for node in &ir.nodes.arena {
             if let Some(range) = node.range
@@ -227,7 +217,6 @@ impl<'ir> Sem<'ir> {
         self.sym_count - 1
     }
 
-    /// The module's definition at `index`, translated once.
     pub fn global(&mut self, index: Index) -> Translated<DefId> {
         if let Some(&def) = self.globals.get(&index) {
             return Ok(def);
@@ -239,7 +228,6 @@ impl<'ir> Sem<'ir> {
         result
     }
 
-    // Translates a definition in the current scope, its body seeing its parameters.
     fn definition(&mut self, node: NodeId, index: Option<Index>) -> Translated<DefId> {
         let node = self.resolve(node);
         let NodeKind::Definition(definition) = &self.ir.nodes.arena[node as usize].kind else {
@@ -376,7 +364,6 @@ impl<'ir> Sem<'ir> {
             .map(|(_, scoped)| *scoped)
     }
 
-    // The operator a name applies.
     fn operator(&mut self, name: &Name, arity: usize) -> Translated<Op> {
         if name.is_local {
             return match self.lookup(name.text) {
@@ -408,7 +395,6 @@ impl<'ir> Sem<'ir> {
                     return unsupported("a definition an INSTANCE copies");
                 }
                 let def = self.global(index)?;
-                // The IR names a definition of an extended module by a key, `name@module`.
                 let unkeyed = |text: &str| {
                     text.rsplit_once('@')
                         .filter(|(name, _)| !name.is_empty())
@@ -448,7 +434,6 @@ impl<'ir> Sem<'ir> {
         nodes.iter().map(|&node| self.expression(node)).collect()
     }
 
-    /// Translates an expression in the current scope, once.
     pub fn expression(&mut self, node: NodeId) -> Translated<SId> {
         let node = self.resolve(node);
         if let Some(&id) = self.translated.get(&node) {
@@ -799,8 +784,6 @@ impl<'ir> Sem<'ir> {
                     _ => Code::AngleAct,
                 };
                 let args = self.all(&[*action, *subscript])?;
-                // The IR keeps a tuple subscript's start but not its place, which ends the
-                // action's.
                 let held = &self.ir.nodes.arena[self.resolve(*subscript) as usize];
                 if self.nodes[args[1] as usize].range.is_none()
                     && let Some(range) = range
@@ -941,7 +924,6 @@ impl<'ir> Sem<'ir> {
 
     /// The definition `Name == ` written right before an expression, with where its name is.
     pub fn definition_before(&self, range: SourceRange) -> Option<(String, SourceRange)> {
-        // Scans only as far as the name, since what comes before it may be a comment.
         let found = self.before_until(range, |found| match found {
             [first, second, ..] if (first.2, second.2) != ('=', '=') => true,
             [.., previous, last] if found.len() > 3 => {
@@ -968,7 +950,6 @@ impl<'ir> Sem<'ir> {
             .rev()
             .map(|&(_, _, character)| character)
             .collect();
-        // The name starts its line, or follows white space, as a definition's does.
         let lines = self.lines(range.module)?;
         let column = found[start].1;
         if column > 1 && !lines[line as usize - 1][column as usize - 2].is_ascii_whitespace() {
@@ -996,8 +977,6 @@ impl<'ir> Sem<'ir> {
         ))
     }
 
-    /// Whether an expression ends a definition: what follows it is the end of the module or
-    /// what starts a unit of the module; none where the port can't tell.
     pub fn ends_definition(&self, range: SourceRange) -> Option<bool> {
         let lines = self.lines(range.module)?;
         let mut line = range.end_line as usize - 1;
@@ -1087,8 +1066,6 @@ impl<'ir> Sem<'ir> {
         )
     }
 
-    /// Where each variable is declared, in the IR's order: the name in its VARIABLE declaration,
-    /// found in the modules the IR's places name.
     pub fn variable_places(&self) -> Translated<Vec<SourceRange>> {
         let mut modules: Vec<TextId> = self.texts.keys().copied().collect();
         modules.sort_unstable();
@@ -1121,20 +1098,14 @@ impl<'ir> Sem<'ir> {
         Ok(places)
     }
 
-    // --- the source, for the places of the nodes SANY makes of parts of the IR's ---
-
     fn lines(&self, module: TextId) -> Option<std::rc::Rc<Vec<Vec<char>>>> {
         self.texts.get(&module).cloned()
     }
 
-    // The characters before a place, back to the start of the module, nearest first, past white
-    // space, as (line, column, character); `None` at a comment or a character that isn't ASCII.
     fn before(&self, range: SourceRange, count: usize) -> Option<Vec<(i32, i32, char)>> {
         self.before_until(range, |found| found.len() >= count)
     }
 
-    // The characters before a place, nearest first, past white space and comments, until
-    // `is_done` says so or the module starts; `None` at a tab or a character that isn't ASCII.
     fn before_until(
         &self,
         range: SourceRange,
@@ -1165,7 +1136,6 @@ impl<'ir> Sem<'ir> {
         Some(found)
     }
 
-    // Checks that one of the tokens comes right before a place, past white space.
     fn expect_before(&self, range: SourceRange, tokens: &[&str]) -> Translated<()> {
         let longest = tokens.iter().map(|token| token.len()).max().unwrap_or(0);
         let found = self.before(range, longest).unwrap_or_default();
@@ -1239,7 +1209,6 @@ impl<'ir> Sem<'ir> {
     // Where an update `!... = e` of an EXCEPT starts: at its `!`, which the scan finds back from
     // e past `=` and the path, written with no comment or nested brackets.
     fn start_of_update(&self, path: &[PathStep], value: SourceRange) -> Translated<SourceRange> {
-        // Back to a `!` at no depth of brackets.
         let found = self
             .before_until(value, |found| {
                 let mut depth = 0;
@@ -1257,7 +1226,6 @@ impl<'ir> Sem<'ir> {
         if found.first().map(|&(_, _, character)| character) != Some('=') {
             return unsupported("an EXCEPT the port can't place");
         }
-        // Back to the `!` that starts the path: brackets balance, and the path has as many steps.
         let mut depth = 0;
         let mut steps = 0;
         for &(line, column, character) in &found[1..] {
@@ -1290,10 +1258,7 @@ impl<'ir> Sem<'ir> {
     }
 }
 
-/// The names a module's VARIABLE declarations declare, each with its line and column, past
-/// comments and strings.
 fn declared_variables(lines: &[Vec<char>]) -> Translated<Vec<(String, i32, i32)>> {
-    // The tokens: identifiers and keywords with their places, and other characters alone.
     let mut tokens: Vec<(String, i32, i32)> = Vec::new();
     let mut depth = 0;
     let mut modules = 0;

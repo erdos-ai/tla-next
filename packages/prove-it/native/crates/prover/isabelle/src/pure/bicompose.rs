@@ -1,8 +1,5 @@
 //! Ported from Isabelle2025's Pure/thm.ML. Copyright (c) 1986-2025 University of Cambridge,
 //! Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! The term operations behind Thm.bicompose, which builds the theorem itself in thm.rs
-//! (`pure/bicompose.ts`).
 
 use crate::error::{Res, error_exn};
 
@@ -16,7 +13,6 @@ use super::thm::Thm;
 use super::types::norm_type;
 use super::unify::Tpair;
 
-/// The head, premise and conclusion of `Pure.imp $ A $ B`.
 fn dest_imp_app(term: &Term) -> Option<(&Term, &Term, &Term)> {
     let (fun, conclusion) = term.dest_app()?;
     let (head, premise) = fun.dest_app()?;
@@ -24,7 +20,6 @@ fn dest_imp_app(term: &Term) -> Option<(&Term, &Term, &Term)> {
         .then_some((head, premise, conclusion))
 }
 
-/// The head, bound name, type and body of `Pure.all $ Abs …`.
 fn dest_all_app(term: &Term) -> Option<(&Term, &Name, &Typ, &Term)> {
     let (fun, arg) = term.dest_app()?;
     if !fun.is_const_named("Pure.all") {
@@ -74,7 +69,6 @@ fn strip_lifted<'term>(lifted: &Term, term: &'term Term) -> &'term Term {
     term
 }
 
-/// Adds the names of the schematic variables of a term to an insertion-ordered set.
 fn add_var_names(term: &Term, names: Vec<Name>) -> Vec<Name> {
     fold_vars(
         &mut |atom, mut result: Vec<Name>| {
@@ -89,7 +83,6 @@ fn add_var_names(term: &Term, names: Vec<Name>) -> Vec<Name> {
     )
 }
 
-/// The first pair for each name, in order.
 fn make_distinct(pairs: &[(Name, Name)]) -> Vec<(Name, Name)> {
     let mut table: Vec<(Name, Name)> = Vec::new();
     for pair in pairs {
@@ -159,8 +152,6 @@ pub fn rename_bvars(
             set.push(name.clone());
         }
     };
-    // del_clashing: `kept` lists the pairs kept so far, latest first, as the TypeScript's array;
-    // `pushed` holds them in the order they were kept.
     let mut is_clash = false;
     let mut xs = unchanged.clone();
     let mut ys = unchanged;
@@ -254,7 +245,6 @@ pub fn norm_term_skip(envir: &Envir, count: i32, term: &Term) -> Res<Term> {
 
 /// `None` where the TypeScript returns undefined: the types of some variable don't unify.
 pub fn unify_var_types(first: &Thm, second: &Thm, envir: &Envir) -> Res<Option<Envir>> {
-    // The TypeScript's Map from `index:name`, in insertion order.
     let mut vars: Vec<((i32, Name), Vec<Typ>)> = Vec::new();
     let mut add = |term: &Term| {
         vars = fold_vars(

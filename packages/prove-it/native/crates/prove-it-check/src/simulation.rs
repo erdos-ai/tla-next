@@ -1,7 +1,3 @@
-//! `prove-it -simulate`: TLC's random simulation (`Simulator`), which the engine runs as TLC's
-//! one worker does, and its report: the banner, the initial states, a violation's trace, the
-//! statistics and the progress, as TLC prints them.
-
 use std::sync::mpsc;
 
 use tla_engine::clock::Instant;
@@ -86,8 +82,6 @@ pub fn get_simulation(args: &Parsed) -> Option<Simulation> {
     })
 }
 
-/// The initial predicate's name and place the front end found, as texts of the IR, which TLC's
-/// simulator records as an initial state's action.
 pub fn get_initial_action(
     ir: &tla_ir::Ir,
     initial_action: Option<&(String, String, [i32; 4])>,
@@ -111,7 +105,6 @@ pub fn get_initial_action(
     ))
 }
 
-/// TLC.printStartupBanner of a simulation, with what runs Prove It in place of the JVM.
 pub fn print_banner(printer: &mut Printer, seed: i64, workers: usize) {
     let machine = printer.host.machine();
     let (system, release, arch) = (&machine.system, &machine.release, &machine.arch);
@@ -129,22 +122,17 @@ pub fn print_banner(printer: &mut Printer, seed: i64, workers: usize) {
     );
 }
 
-/// What the simulation of a model needs besides the IR.
 pub struct Simulating<'s> {
     pub simulation: Simulation,
     pub config: &'s ModelConfig,
-    /// What -dumpTrace writes, a postcondition TLC's simulator checks too.
     pub dumps: &'s TraceDumps,
     pub startup_messages: Vec<StartupMessage>,
-    /// How TLC labels an initial state of a trace, where the front end knows.
     pub initial_label: Option<String>,
     pub workers: usize,
-    /// Whether `-continue` asks TLC's simulator to go on past a violation.
     pub is_continued: bool,
     pub start: Instant,
 }
 
-/// Simulates the model as TLC does and reports it, returning TLC's exit code.
 pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simulating) -> i32 {
     let model = &ir.model;
     let why = if simulating.workers > 1 && cfg!(target_arch = "wasm32") {
@@ -219,7 +207,6 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
         workers,
         ..Settings::default()
     };
-    // The trace evaluator reads TLCGet as the model checker does.
     let is_reading = ir
         .builtins
         .iter()
@@ -482,8 +469,6 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
     // TLC checks the initial states before it simulates, and reports one that violates an
     // invariant as the model checker does.
     if let ViolationKind::InitialInvariant(_) = violation.kind {
-        // The postconditions TLC checks of the state are checked first, as the report isn't
-        // undone.
         let checked = match check_postconditions_of(ir, Some((violation, Ending::Violation))) {
             Ok(checked) => checked,
             Err(why) => {
@@ -705,7 +690,6 @@ fn print_simulated_lasso(
             label.ok_or("a step whose action the trace lacks")?,
         )?);
     }
-    // The ALIAS, which may print, declined above.
     let texts = get_state_texts(
         ir,
         failing.config,
@@ -716,7 +700,6 @@ fn print_simulated_lasso(
     .and_then(without_alias_output)?;
     let headline =
         crate::check::properties_headline(ir, violated).ok_or("a property the IR doesn't name")?;
-    // All that may fail is found before anything is printed.
     let back = back.map(label_of).transpose()?;
     printer.outcome.status = Some("liveness-violation");
     printer.report(code::TEMPORAL_PROPERTY_VIOLATED, &headline);
@@ -807,7 +790,6 @@ fn is_trace_read_past_actions(ir: &tla_ir::Ir) -> bool {
         matches!(resolution, Resolution::Builtin(index)
             if ir.builtins.get(index as usize).is_some_and(|builtin| &*ir.texts[builtin.name as usize] == name))
     };
-    // A definition without parameters by its node, of a global definition.
     let definition = |index: usize| {
         let node = *ir.definitions.get(index)? as usize;
         match &arena.get(node)?.kind {
@@ -817,12 +799,9 @@ fn is_trace_read_past_actions(ir: &tla_ir::Ir) -> bool {
             _ => None,
         }
     };
-    // Whether a node is Trace: the builtin, a global definition without parameters that is
-    // Trace, or a name bound locally that a LET defines so somewhere (`lets`).
     let is_trace_in = |node: usize, lets: &[tla_ir::TextId]| {
         let mut node = node;
         for _ in 0..64 {
-            // A node met again stands where it is written for the node it names.
             if let NodeKind::Reference(again) = arena[node].kind {
                 node = again as usize;
                 continue;
@@ -844,8 +823,6 @@ fn is_trace_read_past_actions(ir: &tla_ir::Ir) -> bool {
         }
         false
     };
-    // The names of the LET definitions without parameters that are Trace, which stand for it
-    // wherever a name bound locally is written so.
     let mut lets: Vec<tla_ir::TextId> = Vec::new();
     let let_definitions: Vec<(tla_ir::TextId, usize, usize)> = arena
         .iter()
@@ -879,7 +856,6 @@ fn is_trace_read_past_actions(ir: &tla_ir::Ir) -> bool {
         matches!(&arena[node].kind, NodeKind::Apply { name, args }
             if args.len() == 1 && is_builtin(name.resolution, "Tail") && is_trace(args[0] as usize))
     };
-    // `Len(Trace)` or `Len(Tail(Trace))`.
     let is_length = |node: usize| {
         matches!(&arena[node].kind, NodeKind::Apply { name, args }
             if args.len() == 1
@@ -913,8 +889,6 @@ fn is_trace_read_past_actions(ir: &tla_ir::Ir) -> bool {
         let Some(above) = parent(node) else {
             return false;
         };
-        // The body of a definition without parameters that is just Trace, whose uses are
-        // checked themselves.
         if global_bodies.contains(&above) {
             return true;
         }
@@ -1063,8 +1037,6 @@ fn check_postconditions_of(
     .map_err(|Unsupported(why)| why)
 }
 
-// What TLC's simulator finds of its postconditions: what they printed and the first that doesn't
-// hold, or the configuration's error that rejects one.
 enum Checking {
     Checked(Postconditions),
     Rejected(String),
@@ -1081,8 +1053,6 @@ struct Reported {
     is_rejected: bool,
 }
 
-/// Prints what the postconditions printed and the first that doesn't hold, and returns the
-/// status TLC exits with for them.
 fn report_postconditions(
     printer: &mut Printer,
     ir: &tla_ir::Ir,
@@ -1131,7 +1101,6 @@ fn print_postconditions(
     report_postconditions(printer, ir, checking.as_ref()).map_err(String::from)
 }
 
-// What the report of a simulation's failure reads.
 struct Failing<'a> {
     ir: &'a tla_ir::Ir,
     config: &'a ModelConfig,
@@ -1170,8 +1139,6 @@ fn print_simulated_failure(
     if violation.store.is_empty_tuple_ambiguous() {
         return Err("a model that reads the statistics or registers of the run".into());
     }
-    // The model sets registers or draws at random as the search did, which evaluating the failure
-    // again doesn't follow.
     if is_effectful(ir) {
         return Err("a model that sets registers or draws at random".into());
     }
@@ -1196,8 +1163,6 @@ fn print_simulated_failure(
         ErrorSite::ActionProperty(position) => Site::ActionProperty(position),
         _ => return Err("a site TLC's simulator doesn't fail at".into()),
     };
-    // The states TLC holds, whose texts can't depend on how TLC built them, which it built
-    // without fingerprinting them.
     let store = &violation.store;
     if violation.holds_collapsed
         || violation
@@ -1440,8 +1405,6 @@ fn exit_status(code: u32) -> Option<i32> {
     (!MAPPED.contains(&code)).then_some(ERROR)
 }
 
-// The name TLC gives the invariant at this position of the model's, then of its properties
-// checked as invariants.
 fn invariant_name(ir: &tla_ir::Ir, owner: usize) -> Option<&str> {
     let model = &ir.model;
     let name = match owner.checked_sub(model.invariants.len()) {
@@ -1503,9 +1466,6 @@ fn without_alias_output(
     Ok(texts)
 }
 
-// Each state of the trace as TLC prints it: as the store holds it where its text can't depend on
-// how TLC built it, and otherwise as the trace evaluator rebuilds it; with what the ALIAS prints
-// as TLC evaluates it on each.
 fn get_state_texts(
     ir: &tla_ir::Ir,
     config: &ModelConfig,
@@ -1564,8 +1524,6 @@ fn get_state_texts(
         .unzip())
 }
 
-// Whether a value holds a record of more than one field, whose fields TLC prints in the order
-// it holds them.
 fn holds_record(store: &Store, value: Id) -> bool {
     let size = store.size_of(value);
     match store.kind_of(value) {

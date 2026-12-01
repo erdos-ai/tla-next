@@ -1,10 +1,5 @@
 //! Ported from Z3 (src/tactic/core/propagate_values_tactic.cpp, src/ast/shared_occs.cpp), MIT
-//! license, through `propagate-values.ts`. The propagate-values tactic: a formula that is an atom, a
-//! negated atom or an equality with a value rewrites the other formulas, when its atom or term
-//! occurs more than once in the goal.
-//!
-//! The TypeScript passes the rewriter a map that it keeps extending; here the rewriter owns the
-//! map, which `get_substitution_mut` extends.
+//! license.
 
 use std::collections::HashSet;
 
@@ -14,11 +9,8 @@ use crate::core::rewriter::{Rewriter, TACTIC_REWRITER_OPTIONS};
 use crate::util::error::SmtError;
 use crate::util::ordered_map::OrderedMap;
 
-// The max_rounds parameter's default.
 const MAX_ROUNDS: usize = 4;
 
-// goal_shared_occs with atoms tracked: the terms that the goal's formulas reach more than once,
-// quantifier bodies included and patterns excluded.
 fn get_shared_occs(m: &AstManager, forms: &[Expr]) -> Result<HashSet<Expr>, SmtError> {
     let mut visited = HashSet::new();
     let mut shared = HashSet::new();
@@ -39,7 +31,6 @@ fn get_shared_occs(m: &AstManager, forms: &[Expr]) -> Result<HashSet<Expr>, SmtE
     Ok(shared)
 }
 
-// The state of the tactic's passes.
 struct PropagateValues {
     rewriter: Rewriter,
     occs: HashSet<Expr>,
@@ -47,7 +38,6 @@ struct PropagateValues {
 }
 
 impl PropagateValues {
-    // process_current and push_result.
     fn process(
         &mut self,
         m: &mut AstManager,
@@ -90,7 +80,6 @@ impl PropagateValues {
     }
 }
 
-/// The propagate-values tactic on the goal. Like the TypeScript, its rewriter is not released.
 pub fn propagate_values(m: &mut AstManager, goal: &mut Goal) -> Result<(), SmtError> {
     if goal.is_inconsistent {
         return Ok(());
@@ -103,8 +92,6 @@ pub fn propagate_values(m: &mut AstManager, goal: &mut Goal) -> Result<(), SmtEr
         occs,
         is_modified: false,
     };
-    // Each pass is a round: a forward pass, which stops when it found nothing, then a backward
-    // pass, which stops when it changed nothing.
     let mut round = 0;
     while round < MAX_ROUNDS {
         let size = goal.forms.len();

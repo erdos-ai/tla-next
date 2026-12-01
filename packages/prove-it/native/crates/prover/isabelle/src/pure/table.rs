@@ -10,7 +10,6 @@ use std::rc::Rc;
 
 use super::term::Name;
 
-/// The TypeScript's `Compare`, whose callers only look at the sign of the result.
 pub type Compare<Key> = fn(&Key, &Key) -> Ordering;
 
 struct Node<Key, Value> {
@@ -187,7 +186,6 @@ pub fn update_table<Key: Clone, Value: Clone>(
     }
 }
 
-/// The least node of a tree and the rest of it.
 fn remove_min<Key: Clone, Value: Clone>(
     node: &Rc<Node<Key, Value>>,
 ) -> (Rc<Node<Key, Value>>, Link<Key, Value>) {
@@ -339,7 +337,6 @@ mod tests {
             .collect()
     }
 
-    // Expected values from running table.ts with bun.
     #[test]
     fn orders_by_fast_string_ord_and_deletes() {
         let words = ["b", "aa", "a", "ccc", "ab", "c", "ba", "a", "zz", "d"];

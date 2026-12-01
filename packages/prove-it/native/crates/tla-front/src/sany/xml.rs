@@ -20,7 +20,6 @@ pub const XML_EXPORT_ARGS_PARSING_FAILURE: i32 = 1;
 pub const XML_EXPORT_SPEC_PARSING_FAILURE: i32 = 2;
 pub const XML_EXPORT_UNREPRESENTABLE_CHARACTER: i32 = 7;
 
-/// `XmlExportOptions`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct XmlExportOptions {
     /// -r: only the root module, and only the declarations and definitions a module makes itself.
@@ -55,8 +54,6 @@ impl From<FrontError> for Thrown {
 
 type Exported = std::result::Result<Element, Thrown>;
 
-/// The content of an element: none, text, or character data, which a comment's processing may
-/// leave with a lone surrogate.
 enum Data {
     None,
     Text(String),
@@ -85,7 +82,6 @@ fn create_text(tag: &'static str, text: impl ToString) -> Element {
     }
 }
 
-/// The exception that SANY's XMLExporter throws for a node of a kind it can't export.
 fn get_unsupported_kind(kind: u32) -> String {
     format!("java.lang.IllegalArgumentException: unsupported kind: {kind} in xml export")
 }
@@ -113,7 +109,6 @@ fn is_unrepresentable(code_point: u32) -> bool {
     !matches!(code_point, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
 }
 
-/// The first code point XML 1.0 cannot represent in an element's own content.
 fn find_unrepresentable_in(data: &Data) -> Option<u32> {
     match data {
         Data::None => None,
@@ -129,15 +124,12 @@ fn find_unrepresentable_in(data: &Data) -> Option<u32> {
     }
 }
 
-/// `findUnrepresentable`: XMLExporter.findUnrepresentableCharacterData, the first element, in
-/// document order, whose character data XML 1.0 cannot represent, with the character.
 fn find_unrepresentable(element: &Element) -> Option<(&'static str, u32)> {
     find_unrepresentable_in(&element.data)
         .map(|code_point| (element.tag, code_point))
         .or_else(|| element.children.iter().find_map(find_unrepresentable))
 }
 
-/// The message of the error for a character XML 1.0 cannot represent in the element `tag`.
 fn get_unrepresentable_message(tag: &str, code_point: u32) -> String {
     format!(
         "The spec contains the character U+{code_point:04X} in the {tag} element. XML 1.0 cannot represent that character in character data, not even as a numeric character reference, so the spec cannot be exported until the character is removed from it."
@@ -192,7 +184,6 @@ fn get_location_element(location: &SanyLocation) -> Element {
     )
 }
 
-/// `getReferenceTag`, for the nodes a context holds: symbols, theorems and assumptions.
 fn get_reference_tag(kind: &NodeKind) -> Option<&'static str> {
     match kind {
         NodeKind::FormalParam(_) => Some("FormalParamNodeRef"),
@@ -320,8 +311,6 @@ fn trim_end_javascript(text: &str) -> &str {
     })
 }
 
-/// `unboxComment`: SyntaxTreeNode.unboxComment, the lines of a comment boxed in (** and **),
-/// without the box.
 fn unbox_comment(text: &[u16]) -> Vec<u16> {
     let (Some(start), Some(end)) = (index_of(text, "(**"), last_index_of(text, "**)")) else {
         return text.to_vec();
@@ -386,7 +375,6 @@ fn unbox_backslash_star_comment(text: &[u16]) -> Vec<u16> {
     join_lines(&unboxed)
 }
 
-/// `withLevel`: the element with the node's location and, once it is level-checked, its level.
 fn with_level(
     graph: &Graph,
     element: Element,
@@ -474,7 +462,6 @@ impl<'a> Exporter<'a> {
         })
     }
 
-    /// `exportDefinition`: the definition of a node a context holds.
     fn export_definition(&mut self, id: NodeId) -> Exported {
         let graph = self.graph;
         match graph.kind(id) {
@@ -648,7 +635,6 @@ impl<'a> Exporter<'a> {
         }
     }
 
-    /// XMLExporter's filter for -r: a declaration or definition that the module makes itself.
     fn is_exported(&self, id: NodeId, module: NodeId) -> bool {
         !self.options.is_restricted
             || match self.graph.kind(id) {
@@ -800,7 +786,6 @@ impl<'a> Exporter<'a> {
             .collect()
     }
 
-    /// `exportExpression` and `exportLevelNode`.
     fn export_expression(&mut self, id: NodeId) -> Exported {
         let graph = self.graph;
         let location = graph.node(id).location();
@@ -978,8 +963,6 @@ impl<'a> Exporter<'a> {
     }
 }
 
-/// `exportSpecification`: the XML of SANY's XMLExporter, every module of the specification, and a
-/// context with an entry for each symbol, theorem and assumption that the modules refer to.
 fn export_specification(specification: &SanySpecification, options: &XmlExportOptions) -> Exported {
     let mut exporter = Exporter {
         graph: &specification.graph,
@@ -1064,7 +1047,6 @@ mod tests {
         String::from_utf16(units).expect("no lone surrogate")
     }
 
-    // The expected outputs are those of the helpers of `xml.ts`, run with Bun.
     #[test]
     fn unboxes_comments_by_utf16_index() {
         let cases = [

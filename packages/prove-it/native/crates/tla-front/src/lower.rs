@@ -1,8 +1,3 @@
-//! The lowering of a linked environment to the engine IR, as `lowerToIr` in `src/engine/ir.ts`
-//! writes it: the nodes and definitions the model reaches, in the order `ir.ts` meets them, the
-//! texts in the order it first uses them, and the builtins and constants the names resolve to.
-//! `tla_ir::encode` writes the blob.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -36,7 +31,6 @@ fn get_expression_image(expression: &Expression) -> Option<String> {
     match &expression.kind {
         ExpressionKind::Identifier { .. } => Some(name.to_string()),
         ExpressionKind::Number { text, .. } => Some(text.to_string()),
-        // A string's token is written with its quotes; one with an escape isn't kept as written.
         ExpressionKind::String { value }
             if !value
                 .chars()
@@ -64,7 +58,6 @@ fn get_expression_image(expression: &Expression) -> Option<String> {
                 None
             }
         }
-        // The braces and commas are tokens of the enumeration's node.
         ExpressionKind::SetEnumeration(elements) => {
             let elements = elements
                 .iter()
@@ -72,8 +65,6 @@ fn get_expression_image(expression: &Expression) -> Option<String> {
                 .collect::<Option<Vec<String>>>()?;
             Some(format!("{{{}}}", elements.join(",")))
         }
-        // The angle brackets, the brackets, `|->`, `:`, `\in` and CHOOSE are tokens of their
-        // nodes, as the commas between their parts are.
         ExpressionKind::Tuple(elements) => {
             let elements = elements
                 .iter()
@@ -127,7 +118,6 @@ fn get_symmetry_name<'c>(config: &'c crate::config::ModelConfig, name: &'c str) 
         .map_or(name, |substitution| substitution.target.as_str())
 }
 
-/// The image of a bound: its name or its tuple of names, and `\in` its set where it has one.
 fn get_bound_image(pattern: &BoundPattern, set: Option<&Expr>) -> Option<String> {
     let names = match pattern {
         BoundPattern::Name { name, .. } => name.to_string(),
@@ -166,8 +156,6 @@ fn get_tlc_get_alias(definition: &Definition, environment: &Environment) -> Opti
     (params[position].arity == 0).then_some(position)
 }
 
-/// The argument a call of `TLCGet`, or of a definition that passes its argument to it (`aliases`
-/// holds the LET ones), gives `TLCGet`.
 fn get_tlc_get_index<'a>(
     expression: &'a Expression,
     environment: &Environment,
@@ -194,8 +182,6 @@ fn get_tlc_get_index<'a>(
     (args.len() == arity).then(|| &args[position])
 }
 
-/// The builtin an operator or a name stands for where nothing replaces it: no definition of the
-/// spec's, no substitution and no Java method a configuration binds.
 fn get_plain_builtin<'a>(expression: &Expression, environment: &'a Environment) -> Option<&'a str> {
     let key = expression.reference()?;
     if environment.definitions.contains_key(&key)
@@ -211,8 +197,6 @@ fn get_plain_builtin<'a>(expression: &Expression, environment: &'a Environment) 
     builtin.intrinsic.is_none().then_some(&*builtin.name)
 }
 
-/// A set enumeration of naturals, of which `is_duration` tells reads of the duration apart, and
-/// number literals that isn't empty, or of literals alone.
 fn is_filled_set(operand: &Expression, is_duration: &impl Fn(&Expression) -> bool) -> bool {
     let is_number = |operand: &Expression| matches!(&operand.kind, ExpressionKind::Number { value, .. } if *value >= 0.0);
     let is_literal = |operand: &Expression| {
@@ -308,20 +292,14 @@ fn get_value_for_any_duration(
     decided.then_some(matches!(operator, ">=" | "\\geq" | "<=" | "\\leq" | "\\in"))
 }
 
-/// The longest run, in seconds, for which a read of the duration counts as a natural no larger
-/// than this: TLC reports `(int) ((System.currentTimeMillis() - startTime) / 1000L)`, and a run of
-/// 2^24 seconds (194 days) is assumed never to happen.
 const DURATION_BOUND: u64 = 1 << 24;
 
-/// The bound a LET operator's parameters stand for where the operator counts as a natural of
-/// naturals: its applications check that each argument is no larger.
 const PARAMETER_BOUND: u64 = 1 << 26;
 
 /// TLC's `int` values end at `Integer.MAX_VALUE`, past which `+` and `*` fail with
 /// `TLC_MODULE_OVERFLOW` (`Naturals.Plus` and `Naturals.Times`).
 const INT_BOUND: u64 = i32::MAX as u64;
 
-/// Whether an expression reads the duration and nothing else (`get_duration_bound`).
 fn is_duration_read(
     expression: &Expression,
     environment: &Environment,
@@ -333,10 +311,6 @@ fn is_duration_read(
     get_duration_bound(expression, environment, stats, durations, aliases, depth).is_some()
 }
 
-/// Where an expression reads the duration and nothing else, the largest value it may have for a
-/// run shorter than `DURATION_BOUND`, which TLC computes without failing: `TLCGet("stats").duration`
-/// or `TLCGet("duration")` of `TLCGet` or of a name that passes its one argument to it, or a name
-/// of the spec's or a LET's (`stats`, `durations`, each with its bound) for one of them.
 fn get_duration_bound(
     expression: &Expression,
     environment: &Environment,
@@ -365,9 +339,6 @@ fn get_duration_bound(
                 _ => is_tlc_get_of(record, "stats"),
             })
         .then_some(DURATION_BOUND),
-        // A sum or a product of naturals, one of them a read of the duration, and an operator of
-        // a LET's whose body is one for any naturals (`durations`) applied to naturals, are
-        // naturals too, which a comparison decides alike, where they can't pass `INT_BOUND`.
         ExpressionKind::Apply { operator, args, .. } => {
             if is_tlc_get_of(expression, "duration") {
                 return Some(DURATION_BOUND);
@@ -406,7 +377,6 @@ fn get_duration_bound(
             .then_some(bound)
         }
         ExpressionKind::Identifier { name, .. } if get_bound(name).is_some() => get_bound(name),
-        // A definition of the spec's without parameters that reads the duration.
         ExpressionKind::Identifier { .. } if depth < 16 => {
             let key = expression.reference()?;
             let key = environment.substitutions.get(&key).cloned().unwrap_or(key);
@@ -421,8 +391,6 @@ fn get_duration_bound(
     }
 }
 
-/// Whether a LET's later definitions or body may name one of its definitions: TLC evaluates a
-/// LET's definition only where it is named (`OpApplNode` of its `OpDefNode`).
 fn may_name(expressions: &[&Expression], name: &Name) -> bool {
     expressions.iter().any(|expression| {
         let named = match &expression.kind {
@@ -443,18 +411,6 @@ fn may_name(expressions: &[&Expression], name: &Name) -> bool {
     })
 }
 
-/// Whether evaluating an expression may read `TLCGet("stats").duration` or `TLCGet("duration")`
-/// (`TLCGetSet.TLCGetStringValue`, `AbstractChecker.getStatistics`): a `TLCGet` of a string other
-/// than those, or of a number, and a field other than `duration` of `TLCGet("stats")` or of a LET's
-/// name for it, read no time, nor does a comparison whose result is the same for every duration
-/// (`get_value_for_any_duration`), what follows it where it decides a junction or an IF, or a LET definition nothing names. `stats` holds the LET names
-/// that stand for `TLCGet("stats")` in scope, `durations` those that stand for a read of the
-/// duration, `aliases` the LET operators that pass their argument to `TLCGet` (a LET INSTANCE of
-/// TLC) with that argument's position, `seen` the definitions already walked. Where `is_final`,
-/// the expression is a postcondition's, which TLC evaluates once the search is done, and also an
-/// argument of a parameter an operator the spec defines never names, two reads of
-/// `TLCGet("stats")` compared and the DOMAIN of a LET function over durations compared with `{}`
-/// (`functions`) read no time.
 #[allow(clippy::too_many_arguments)]
 fn may_read_duration(
     expression: &Expression,
@@ -475,7 +431,6 @@ fn may_read_duration(
         _ => false,
     }
     };
-    // `TLCGet` or a name for it, given as an operator's argument, may be applied to anything.
     let is_tlc_get_name = |expression: &Expression, aliases: &[(Name, usize, usize)]| {
         let (ExpressionKind::Identifier { name, .. }
         | ExpressionKind::OperatorReference { operator: name, .. }) = &expression.kind
@@ -515,11 +470,6 @@ fn may_read_duration(
         }
         // TLC evaluates a junction's operands in order and stops at the first that decides it
         // (`Tool.evalAppl` of `OPCODE_cl` and `OPCODE_dl`).
-        //
-        // A comparison of a natural that reads the duration with a number never fails, so where
-        // a later operand decides the junction, its value is that operand's either way: TLC
-        // stops at the comparison, or goes on to operands that each go on for any duration, or
-        // to the one that decides it.
         ExpressionKind::Junction {
             is_and, operands, ..
         } => {
@@ -548,7 +498,6 @@ fn may_read_duration(
                 if value == Some(!*is_and) {
                     return false;
                 }
-                // An operand whose value is the same for every duration lets it go on.
                 let is_compared = is_compared && value.is_none();
                 if is_undecided && value != Some(*is_and) && !is_compared {
                     return true;
@@ -572,8 +521,6 @@ fn may_read_duration(
             }
             is_undecided
         }
-        // A quantifier over set enumerations of reads of the duration binds its names to them,
-        // each as large as the largest of them.
         ExpressionKind::Quantified { bounds, body, .. }
             if let Some(names) = bounds
                 .iter()
@@ -631,9 +578,6 @@ fn may_read_duration(
         {
             false
         }
-        // Two reads of `TLCGet("stats")` (or LET names for them) compared hold the same record:
-        // a postcondition reads the final counts, and the same duration but where a second ends
-        // between the two reads, a few microseconds apart, which is assumed never to happen.
         ExpressionKind::Apply { args, .. }
             if is_final
                 && matches!(
@@ -654,7 +598,6 @@ fn may_read_duration(
                 ExpressionKind::Number { .. } => false,
                 _ => true,
             };
-            // An INSTANCE's own parameters are evaluated as its other arguments are.
             reads
                 || args.iter().any(|arg| {
                     !std::ptr::eq(arg, index)
@@ -692,7 +635,6 @@ fn may_read_duration(
             let outer_functions = functions.clone();
             let mut reads = false;
             for (position, definition) in definitions.iter().enumerate() {
-                // A later definition of the name hides an earlier one.
                 stats.retain(|name| *name != definition.name);
                 durations.retain(|(name, _)| *name != definition.name);
                 aliases.retain(|(name, ..)| *name != definition.name);
@@ -715,8 +657,6 @@ fn may_read_duration(
                     && !params.is_empty()
                     && params.iter().all(|param| param.arity == 0)
                     && let Some(bound) = {
-                        // Its parameters stand for naturals up to `PARAMETER_BOUND`, which its
-                        // applications check.
                         let outer = durations.len();
                         durations.extend(
                             params
@@ -742,8 +682,6 @@ fn may_read_duration(
                         is_duration_read(operand, environment, stats, durations, aliases, 0)
                     })
                 {
-                    // A function whose domain TLC builds alike for every duration: its DOMAIN
-                    // compared with `{}` reads nothing, and any other use of it does.
                     functions.push(definition.name.clone());
                 } else if !may_name(
                     &(definitions[position + 1..].iter())
@@ -760,11 +698,9 @@ fn may_read_duration(
                         .collect::<Vec<_>>(),
                     &definition.name,
                 ) {
-                    // TLC never evaluates it.
                 } else if let DefinitionKind::Operator { params, .. } = &definition.kind
                     && let Some(position) = get_tlc_get_alias(definition, environment)
                 {
-                    // A call of it is walked as one of `TLCGet`.
                     aliases.push((definition.name.clone(), position, params.len()));
                 } else {
                     if let DefinitionKind::Function { bounds } = &definition.kind {
@@ -874,9 +810,6 @@ fn may_read_duration(
     }
 }
 
-/// Whether evaluating an expression may read a value of `TLCGet("revision")` (`TLCGetSet`'s
-/// REVISION, the build of TLC's jar): a `TLCGet` of it other than as the operand of DOMAIN, of a
-/// key that isn't a literal, or `TLCGet` given as an operator's argument.
 fn may_read_revision(expression: &Expression, environment: &Environment) -> bool {
     let is_revision = |expression: &Expression| {
         get_tlc_get_index(expression, environment, &[]).is_some_and(
@@ -914,10 +847,6 @@ fn may_read_revision(expression: &Expression, environment: &Environment) -> bool
     }
 }
 
-/// Whether nothing the spec writes may read what of TLC's run only TLC knows: the time it has run,
-/// through `TLCGet("stats")` and `TLCGet("duration")` (`may_read_duration`), and its build,
-/// through `TLCGet("revision")` (`may_read_revision`). Every definition counts, named or not, and
-/// every assumption.
 fn are_run_unknowns_unread(environment: &Environment) -> bool {
     let mut seen = FastSet::default();
     let mut reads = |expression: &Expression| {
@@ -946,7 +875,6 @@ fn are_run_unknowns_unread(environment: &Environment) -> bool {
             .any(|assumption| reads(&assumption.expression))
 }
 
-/// An image without the parentheses outside its strings, where they are balanced.
 fn remove_parentheses(image: &str) -> Option<String> {
     let mut depth = 0usize;
     let mut in_string = false;
@@ -964,7 +892,6 @@ fn remove_parentheses(image: &str) -> Option<String> {
     (depth == 0).then_some(removed)
 }
 
-/// A prefix operator written as a word, which takes its operand without parentheses.
 fn is_prefix_word(name: &str) -> bool {
     matches!(
         name,
@@ -972,8 +899,6 @@ fn is_prefix_word(name: &str) -> bool {
     )
 }
 
-/// The byte offset in `text` of a node's 1-based line and column, on a line of ASCII only, where
-/// a column counts characters.
 fn get_text_offset(text: &str, line: u32, column: u32) -> Option<usize> {
     let mut offset = 0;
     for (index, written) in text.split('\n').enumerate() {
@@ -1001,7 +926,6 @@ pub struct RankedTexts<'a> {
     pub wide: &'a FastMap<Rc<str>, Box<[u16]>>,
 }
 
-// Lookup uses the receiver's keys, then peeks once at the returned OpDef's body.
 fn startup_receiver_body(
     definition: &Rc<Definition>,
     environment: &Environment,
@@ -1069,10 +993,6 @@ fn reaches_missing_operator_body(definition: &Rc<Definition>, environment: &Envi
     false
 }
 
-/// `isStartupDefinition`: a constant definition without parameters the configuration doesn't
-/// replace.
-/// Why the front end stops at a constant definition or predicate that names a name spelled as a
-/// variable (`Lowering::write_startup`).
 const VARIABLE_SPELLING: &str =
     "a constant definition TLC takes for a variable's, naming a name spelled as a variable";
 
@@ -1126,8 +1046,6 @@ pub(crate) const SHOWN_EFFECTS: [&str; 10] = [
     "TestRandomSetOfSubsets",
 ];
 
-/// Whether evaluating the definition again can show, as by printing twice, other than through
-/// `cached`, whose value TLC keeps.
 fn reaches_shown_effect(
     definition: &Rc<Definition>,
     environment: &Environment,
@@ -1274,7 +1192,6 @@ fn get_reached_children(
                 {
                     is_read_param[position] = true;
                 }
-                // An application within keeps its arguments, so a recursive operator ends.
                 pending.extend(match &inner.kind {
                     ExpressionKind::Apply { .. } => inner.children(),
                     _ => get_reached_children(&inner, environment, evaluator),
@@ -1290,8 +1207,6 @@ fn get_reached_children(
     }
 }
 
-/// The builtins that made a definition impure before the engine checked TLCExt's
-/// (`IMPURE_BUILTINS` in `dependencies.rs`).
 const EARLIER_IMPURE_BUILTINS: [&str; 7] = [
     "Print",
     "PrintT",
@@ -1302,7 +1217,6 @@ const EARLIER_IMPURE_BUILTINS: [&str; 7] = [
     "TLCSet",
 ];
 
-/// The TLCExt builtins the engine checks, which it declined before.
 const NEW_BUILTINS: [&str; 4] = [
     "AssertEq",
     "TLCGetOrDefault",
@@ -1327,31 +1241,20 @@ pub(crate) fn reaches_effect(
     Reach::effects(environment, cached, effects, is_past_kept).definition(definition)
 }
 
-/// What a walk of `Reach` does at an expression: it finds there what it looks for, passes the
-/// expression by with its parts, or follows the definition the expression names and then these
-/// parts.
 enum Visit {
     Found,
     Skip,
     Follow(Vec<Expr>),
 }
 
-/// A walk for whether an expression reaches something, through the definitions it names, where
-/// what the walk does at an expression depends on the expression alone, so that a definition
-/// reaches it or doesn't wherever a walk meets it. It keeps what each walk learns of the
-/// definitions it met: those on the way to where it found it reach it, and every one a walk met
-/// that ended without finding it doesn't. So walks from each definition of a long chain of them
-/// take the chain once in all, not once each.
 pub(crate) struct Reach<'a> {
     environment: &'a Environment,
     visit: Box<dyn Fn(&Expr) -> Visit + 'a>,
-    /// The definition the walk doesn't enter, as `reaches_effect`'s `cached`.
     excluded: Option<usize>,
     reaches: RefCell<FastMap<usize, bool>>,
 }
 
 impl<'a> Reach<'a> {
-    /// `reaches_in`'s walk, for these builtins.
     fn builtins(
         environment: &'a Environment,
         builtins: &'a [&'a str],
@@ -1369,7 +1272,6 @@ impl<'a> Reach<'a> {
         })
     }
 
-    /// `reaches_effect`'s walk, for these builtins.
     pub(crate) fn effects(
         environment: &'a Environment,
         cached: Option<&Rc<Definition>>,
@@ -1415,8 +1317,6 @@ impl<'a> Reach<'a> {
         })
     }
 
-    /// The walk for whether an expression may apply IOUtils's Serialize, however its arguments
-    /// are written (`may_write_text`).
     fn serialize(
         environment: &'a Environment,
         evaluator: Option<&'a crate::eval::Evaluator>,
@@ -1455,10 +1355,7 @@ impl<'a> Reach<'a> {
     fn expression(&self, expression: &Expr) -> bool {
         let mut reaches = self.reaches.borrow_mut();
         let mut seen: FastSet<usize> = self.excluded.into_iter().collect();
-        // The definition the walk met each definition in, or None for the expression it started
-        // from: a path from there to every definition it met.
         let mut met_in: FastMap<usize, Option<usize>> = FastMap::default();
-        // Every definition on the path to where the walk found it reaches it.
         fn found(
             reaches: &mut FastMap<usize, bool>,
             met_in: &FastMap<usize, Option<usize>>,
@@ -1506,8 +1403,6 @@ impl<'a> Reach<'a> {
     }
 }
 
-/// Whether evaluating a definition may recurse, through a RECURSIVE operator or a recursive
-/// function, its own or one it reaches, as a recursion without end overflows TLC's stack.
 fn reaches_recursion(definition: &Rc<Definition>, environment: &Environment) -> bool {
     let is_recursive = |definition: &Definition| {
         definition.is_recursive || definition.is_self_referential.get() == Some(true)
@@ -1555,7 +1450,6 @@ fn reaches_recursion(definition: &Rc<Definition>, environment: &Environment) -> 
     false
 }
 
-/// Whether the configuration names a definition one of its roles reads.
 pub(crate) fn is_read_by_config(
     config: &crate::config::ModelConfig,
     is_named: &dyn Fn(&str) -> bool,
@@ -1587,8 +1481,6 @@ pub(crate) fn is_read_by_config(
     .any(|named| is_named(named))
 }
 
-/// Whether the model reads a definition by its name: the configuration names it, or a
-/// definition or an assumption refers to it where its evaluation may reach.
 fn is_read(
     name: &str,
     config: &crate::config::ModelConfig,
@@ -1598,8 +1490,6 @@ fn is_read(
     is_read_but(name, config, environment, evaluator, &|_| false)
 }
 
-/// The names the definitions and assumptions refer to where their evaluation may reach, which
-/// `is_read` walks the spec for: one walk for every name it asks of.
 fn get_referred_names(
     environment: &Environment,
     evaluator: Option<&crate::eval::Evaluator>,
@@ -1627,7 +1517,6 @@ fn get_referred_names(
     referred
 }
 
-/// `is_read`, leaving out the bodies of the definitions `is_skipped` names.
 fn is_read_but(
     name: &str,
     config: &crate::config::ModelConfig,
@@ -1705,7 +1594,6 @@ fn reached_property_keys(
     let mut keys = Vec::new();
     let mut seen = FastSet::default();
     let mut pending = roots;
-    // One walk for every operand it asks of, which keeps what it learns of the definitions.
     let reaches_shown = Reach::builtins(environment, &SHOWN_EFFECTS, None);
     while let Some(expression) = pending.pop() {
         if let Some(name) = expression.reference()
@@ -1725,7 +1613,6 @@ fn reached_property_keys(
                         Some(ExpressionKind::Number { .. }) => {}
                         _ => return None,
                     },
-                    // The builtin passed as an argument may be applied to any key.
                     _ => return None,
                 }
             }
@@ -1742,8 +1629,6 @@ fn reached_property_keys(
             && let Some(evaluator) = evaluator
             && let Some(failing) = children.iter().position(|operand| {
                 !reaches_shown.expression(operand)
-                    // Not a name the evaluator has no value for here, as an operator's
-                    // parameter, which is no failure of TLC's.
                     && matches!(
                         evaluator.evaluate(operand, None),
                         Err(FrontError::Evaluation(message))
@@ -1758,7 +1643,6 @@ fn reached_property_keys(
     Some(keys)
 }
 
-/// Whether an expression reaches one of these builtins, through the definitions it applies.
 pub(crate) fn reaches_in(
     expression: &Expr,
     environment: &Environment,
@@ -1793,17 +1677,12 @@ impl TextScope {
     }
 }
 
-/// Whether an expression, through the definitions it names and the parts TLC may evaluate
-/// (`get_reached_children`), may apply IOUtils's Serialize where `Json.textSerialize` may write
-/// its file, or pass the operator on: anywhere but where the arguments as written fail, or name a
-/// format other than NDJSON, before the file opens.
 fn may_write_text(
     expression: &Expr,
     environment: &Environment,
     evaluator: Option<&crate::eval::Evaluator>,
     reaches_serialize: &Reach,
 ) -> bool {
-    // Only where it may apply Serialize at all, which a walk that keeps what it learns tells.
     if !reaches_serialize.expression(expression) {
         return false;
     }
@@ -1814,7 +1693,6 @@ fn may_write_text(
             && !expression.is_locally_resolved()
         {
             let target = environment.substitutions.get(&name).unwrap_or(&name);
-            // The key of a definition names its module after an `@`.
             let operator = target.split('@').next().unwrap_or_default();
             if (operator == "Serialize" || operator.ends_with("!Serialize"))
                 && !matches!(&expression.kind, ExpressionKind::Apply { args, .. }
@@ -1823,8 +1701,6 @@ fn may_write_text(
                 return true;
             }
             if let Some(callee) = environment.definitions.get(target) {
-                // An operator's body reads its parameters as the arguments of an application,
-                // which it is walked once for.
                 let args = match &expression.kind {
                     ExpressionKind::Apply { args, .. } => args.as_slice(),
                     _ => &[],
@@ -1870,9 +1746,6 @@ fn may_write_text(
     false
 }
 
-/// The expression a name stands for, through the names local to a definition and the constant
-/// definitions without parameters, or the expression: a name the configuration doesn't give a
-/// value or substitute.
 fn get_constant_body(expression: &Expr, scope: &TextScope, environment: &Environment) -> Expr {
     let mut expression = expression.clone();
     let mut scope = scope.clone();
@@ -2031,9 +1904,6 @@ fn fails_before_text_write(
                 && !path.exists()))
 }
 
-/// Whether an expression is a value written out of literals, which TLC computes without any
-/// effect or failure: a number, a negated number, a string, a boolean, or a set or a tuple of
-/// such values.
 fn is_plain_literal(expression: &Expr, environment: &Environment) -> bool {
     match &expression.kind {
         ExpressionKind::Number { .. } | ExpressionKind::String { .. } => true,
@@ -2079,7 +1949,6 @@ pub(crate) fn check_constant_through_tlc_set(
     order: ValueOrder<'_>,
     version: crate::TlcVersion,
 ) -> Result<()> {
-    // A fresh evaluator, as the values it keeps with TLCSet computed are TLC's only as it starts.
     let mut evaluator = crate::eval::Evaluator::new(environment, order, version, false);
     evaluator.computes_tlc_set = true;
     // TLCGet's Java method has a minimum level of 1, so a predicate that reaches it isn't
@@ -2145,28 +2014,14 @@ fn fails_first_at_startup(expression: &Expr, environment: &Environment) -> bool 
     fails_first_evaluated(expression, environment, None, 0, &StartupWalks::default())
 }
 
-/// How deep the startup walks below go, through definitions and the parts of expressions, before
-/// they give up (answering that the expression may have an effect, which declines or computes it
-/// as before). Each definition a walk meets at a depth it takes once (`StartupWalks`), so the
-/// bound keeps the walk off a recursion without end and bounds its stack, not its time: a chain
-/// of definitions that each name the one before twice, which TLC computes once each as it starts,
-/// takes two levels a definition, and one of 127 definitions or fewer is walked to its end.
 const STARTUP_WALK_DEPTH: u32 = 256;
 
-/// What the startup walks below learned of each expression they met, at each depth, for one
-/// evaluator (or none): a definition that a chain of definitions names twice at each step
-/// (`D2 == D1 /\ D1`) is walked once at each depth, not once for each path to it, as TLC's
-/// `processConstantDefns` computes each definition once. The depth is part of the key, as each
-/// walk gives up past `STARTUP_WALK_DEPTH` levels, so the walks answer as they would without it. Each entry holds
-/// its expression, so no other expression takes its address while the walks last.
 #[derive(Default)]
 struct StartupWalks {
     sets_nothing: WalkMemo,
     fails_first: WalkMemo,
 }
 
-/// A walk's answer for each expression's address and depth, and whether a function application
-/// around it keeps a function constructor lazy (`KEPT_LAZY`), with the expression it holds.
 type WalkMemo = RefCell<FastMap<(usize, u32, bool), (Expr, bool)>>;
 
 impl StartupWalks {
@@ -2188,15 +2043,6 @@ impl StartupWalks {
 /// Whether TLC's computing an expression as it starts fails before any effect or completes
 /// with none. `processConstantDefns` swallows the failure and computes the definition at each
 /// use, and keeps a value computed without effect, which the engine computes at each use alike.
-///
-/// An expression sets nothing where it fails first (`fails_first_at_startup`, with the
-/// evaluator's help), has no effect at all, or is built of parts that each set nothing by an
-/// operator without effect of its own: each part TLC evaluates then fails before any effect,
-/// which ends the whole, or completes with none. A junction sets nothing up to an operand that
-/// fails first, as `(1 \div 0 = 1) /\ TLCSet(1, 2) /\ PrintT(3)` and
-/// `TRUE /\ TLCSet(1, 2) /\ PrintT(3)` do, as TLC evaluates its operands in order. An Assert
-/// of arguments without effect has none either: it holds or fails. A definition's body sets
-/// nothing for any arguments where it sets nothing with its parameters unknown.
 fn sets_nothing_at_startup(
     expression: &Expr,
     environment: &Environment,
@@ -2267,8 +2113,6 @@ fn sets_nothing_walked(
             }
             true
         }
-        // The definitions of a LET have no effect where their names in its body have none,
-        // which TLC evaluates where the body names them.
         ExpressionKind::Let {
             definitions,
             instances: None,
@@ -2320,21 +2164,12 @@ fn sets_nothing_walked(
             KEPT_LAZY.with(|kept| kept.set(kept.get() - 1));
             sets_nothing_in_function && args.iter().all(sets_nothing)
         }
-        // A name TLC looks up without effect of its own.
         ExpressionKind::Identifier { .. } => false,
         ExpressionKind::Apply { .. } | ExpressionKind::OperatorReference { .. } => false,
         _ => expression.children().iter().all(sets_nothing),
     }
 }
 
-/// Whether an operand of a junction whose only effects are draws written in it of RandomElement,
-/// also of a power set, or of RandomSubset, where nothing else in the spec draws, decides the junction for every element each draw may
-/// take: FALSE for a conjunction, TRUE for a disjunction, as `(RandomElement({0, 2}) = 1) /\
-/// TLCSet(1, 2)`. TLC evaluates no operand past it as it starts, whatever it draws, and keeps the
-/// value, where the engine, counting TLCSet state-level, evaluates the definition at each use,
-/// drawing there too: as nothing else draws, the generator's state that leaves shows nowhere.
-/// `skipped` counts the draws written in the junction's operands after it, which neither reaches
-/// (`TLCSet(1, RandomElement(1..5))`).
 fn decides_for_every_draw(
     operand: &Expr,
     is_and: bool,
@@ -2345,8 +2180,6 @@ fn decides_for_every_draw(
     let Some(evaluator) = evaluator else {
         return false;
     };
-    // The draws the evaluator follows: TLC's RandomElement, also of a power set, and
-    // Randomization's RandomSubset.
     let followed = [("RandomElement", "TLC"), ("RandomSubset", "Randomization")];
     let other_effects: Vec<&str> = STARTUP_VALUE_EFFECTS
         .iter()
@@ -2378,7 +2211,6 @@ const DRAWS: [&str; 5] = [
     "TestRandomSetOfSubsets",
 ];
 
-/// How many applications of a builtin that draws an expression writes.
 pub(crate) fn count_draws(expression: &Expr) -> usize {
     let mut count = 0;
     let mut pending = vec![expression.clone()];
@@ -2395,9 +2227,6 @@ pub(crate) fn count_draws(expression: &Expr) -> usize {
     count
 }
 
-/// How many applications of a builtin that draws the spec writes where TLC may evaluate them:
-/// in its definitions without parameters, which TLC computes as it starts, read or not, in those
-/// with parameters something names, and in its assumptions.
 fn count_spec_draws(environment: &Environment) -> usize {
     let referred = get_referred_names(environment, None);
     let mut seen = FastSet::default();
@@ -2427,11 +2256,6 @@ fn count_spec_draws(environment: &Environment) -> usize {
         .sum()
 }
 
-// `nullary_body`, through each definition without parameters whose body only names another
-// (`D2 == D1`, `D1 == D0`), up to `STARTUP_ALIAS_STEPS` of them: the body the walks above go on
-// with, a level deeper, however long the chain, as each such definition has the value of the
-// one it names. A longer chain, which only a recursion makes, leaves the walk at the definition
-// it reached, a level deeper, which bounds the walk.
 fn aliased_body(expression: &Expr, environment: &Environment) -> Option<Expr> {
     let mut body = nullary_body(expression, environment)?;
     for _ in 0..STARTUP_ALIAS_STEPS {
@@ -2443,10 +2267,8 @@ fn aliased_body(expression: &Expr, environment: &Environment) -> Option<Expr> {
     Some(body)
 }
 
-/// How many definitions that each only name another `aliased_body` goes through at once.
 const STARTUP_ALIAS_STEPS: usize = 4096;
 
-// The body of the definition without parameters an expression names without arguments.
 fn nullary_body(expression: &Expr, environment: &Environment) -> Option<Expr> {
     if expression.is_locally_resolved() {
         return None;
@@ -2472,7 +2294,6 @@ fn nullary_body(expression: &Expr, environment: &Environment) -> Option<Expr> {
     }
 }
 
-// The builtins a value TLCSet takes must not reach to fail or set nothing before any effect.
 pub(crate) const STARTUP_VALUE_EFFECTS: [&str; 16] = [
     "Print",
     "PrintT",
@@ -2492,11 +2313,6 @@ pub(crate) const STARTUP_VALUE_EFFECTS: [&str; 16] = [
     "PickSuccessor",
 ];
 
-/// The builtins with an effect, or an evaluation of their own, that the engine's computing a
-/// definition as TLC starts (`tla_ir::Startup::register_probes`) doesn't count as TLC has them
-/// there: all but the prints, `Assert`, `TLCSet` and the draws, whose prints and draws the engine
-/// counts, whose TLCSet it stops at, and whose failure TLC swallows. TLCGet reads a register TLC
-/// hasn't made; TLCExt's builtins evaluate their arguments their own way; IOUtils's touch files.
 const UNPROBED_EFFECTS: [&str; 27] = [
     "JavaTime",
     "TLCGet",
@@ -2616,7 +2432,6 @@ fn reaches_deferred_tlc_set(
     }
 }
 
-/// Whether a value the evaluator computed is a set with an element.
 fn is_nonempty_set(value: Option<ConfigValue>) -> bool {
     matches!(value, Some(ConfigValue::Set(elements)) if !elements.is_empty())
 }
@@ -2654,8 +2469,6 @@ fn is_failing_lazy_filter(expression: &Expr, environment: &Environment, depth: u
 }
 
 thread_local! {
-    // How many function applications deep `fails_first_evaluated` looks, within the function
-    // TLC evaluates there with `EvalControl.KeepLazy`, which keeps a function constructor lazy.
     static KEPT_LAZY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -2742,7 +2555,6 @@ fn is_failing_lazy_union(expression: &Expr, environment: &Environment, depth: u3
                     .iter()
                     .any(|arg| is_failing_lazy_union(arg, environment, depth + 1))
         }
-        // Which bounds its own depth.
         _ => is_failing_lazy_filter(expression, environment, 0),
     }
 }
@@ -2774,8 +2586,6 @@ const STRICT_JAVA_METHODS: [&str; 22] = [
     "-.",
 ];
 
-/// `fails_first_at_startup`'s walk, which also takes an expression without effect the evaluator
-/// fails on as TLC does (`fails_as_built`) for one that fails first, where an evaluator is given.
 fn fails_first_evaluated(
     expression: &Expr,
     environment: &Environment,
@@ -2798,8 +2608,6 @@ fn fails_first_walked(
     if depth > STARTUP_WALK_DEPTH {
         return false;
     }
-    // A definition without parameters named, which fails at startup before any effect too, so
-    // TLC kept no value of it.
     if let Some(body) = aliased_body(expression, environment) {
         return fails_first_evaluated(&body, environment, evaluator, depth + 1, walks);
     }
@@ -2859,14 +2667,12 @@ fn fails_first_walked(
         {
             is_pure(expression)
         }
-        // A negative number, a boolean, a set or a tuple, which TLC fails on too.
         _ => is_plain_literal(expression, environment),
     };
     let enumerating_fails_first = |set: &Expr| {
         is_failing_lazy_filter(set, environment, depth)
             || fails_first_evaluated(set, environment, evaluator, depth + 1, walks)
     };
-    // The value the evaluator computes of an expression without effect, which TLC computes alike.
     let evaluated = |expression: &Expr| {
         let evaluator = evaluator?;
         if !is_pure(expression) {
@@ -2874,9 +2680,6 @@ fn fails_first_walked(
         }
         evaluator.evaluate(expression, None).ok()
     };
-    // Where an evaluator is given, operands TLC evaluates in order, of which one fails first
-    // after those before it have no effect and evaluate as `goes_on` allows. Without `goes_on`,
-    // TLC goes on after any value, so an operand without effect fails first or goes on.
     let in_order_fails_first =
         |operands: &[Expr], goes_on: Option<&dyn Fn(&ConfigValue) -> bool>| {
             for operand in operands {
@@ -2937,8 +2740,6 @@ fn fails_first_walked(
         {
             true
         }
-        // A LET whose body TLC first evaluates a definition of the LET without parameters in,
-        // where an evaluator is given.
         ExpressionKind::Let {
             definitions,
             instances: None,
@@ -2965,8 +2766,6 @@ fn fails_first_walked(
                         && fails_first_evaluated(&definition.body, environment, evaluator, depth + 1, walks)
                 })
         }
-        // TLC evaluates an IF's condition first, and then the branch it takes, where an
-        // evaluator is given.
         ExpressionKind::If {
             condition,
             consequent,
@@ -3008,7 +2807,6 @@ fn fails_first_walked(
         ExpressionKind::SetMap { bounds, .. } | ExpressionKind::Quantified { bounds, .. } => bounds
             .first()
             .is_some_and(|bound| enumerating_fails_first(&bound.set)),
-        // TLC evaluates a filter's set first (OPCODE_sso).
         ExpressionKind::SetFilter { bound, .. } => {
             fails_first_evaluated(&bound.set, environment, evaluator, depth + 1, walks)
         }
@@ -3076,8 +2874,6 @@ fn fails_first_walked(
         // it reduces, here a set enumeration or an interval, and no application keeps it lazy,
         // builds it at once (OPCODE_fc's `toFcnRcd`): the body first at the first element of the
         // normalized domain, which a body that fails first for any element fails at.
-        // Only where an evaluator is given, as the walk that tells whether TLC keeps the
-        // constructor lazy is then the whole of the definition's.
         ExpressionKind::FunctionConstruction { bounds, body }
             if evaluator.is_some() && KEPT_LAZY.with(|kept| kept.get()) == 0 =>
         {
@@ -3168,8 +2964,6 @@ fn fails_first_walked(
                                         | ExpressionKind::String { .. }
                                 ))
                 }
-                // TLC evaluates an implication's and an equivalence's left side first, and a
-                // negation's operand before it negates it.
                 ("=>" | "<=>", [left, _]) | ("~", [left]) => {
                     fails_first_evaluated(left, environment, evaluator, depth + 1, walks)
                 }
@@ -3188,8 +2982,6 @@ fn fails_first_walked(
                             && evaluated(condition)
                                 .is_some_and(|value| value != ConfigValue::Boolean(true))
                 }
-                // A Java method of the standard modules, whose arguments TLC computes in order
-                // before it calls it.
                 (name, _) if STRICT_JAVA_METHODS.contains(&name) => {
                     in_order_fails_first(args, None)
                 }
@@ -3248,7 +3040,6 @@ fn is_key_failing_as_built(
     environment: &Environment,
     evaluator: Option<&crate::eval::Evaluator>,
 ) -> bool {
-    // TLC evaluates the first operand of a conjunction or a disjunction first.
     let mut expression = expression.clone();
     for _ in 0..64 {
         let next = match &expression.kind {
@@ -3277,9 +3068,6 @@ fn is_key_failing_as_built(
         && fails_as_built(key, evaluator, 0)
 }
 
-// Whether the evaluator finds an expression fails as TLC builds it: a tuple or a set enumeration
-// TLC builds element by element, in order (`OPCODE_tup`, `OPCODE_se`), one of whose elements
-// fails after those before it are built, or an expression the evaluator fails on as TLC does.
 fn fails_as_built(expression: &Expr, evaluator: &crate::eval::Evaluator, depth: u32) -> bool {
     if depth > 64 {
         return false;
@@ -3296,7 +3084,6 @@ fn fails_as_built(expression: &Expr, evaluator: &crate::eval::Evaluator, depth: 
             }
             false
         }
-        // Not a name the evaluator has no value for here, which is no failure of TLC's.
         _ => matches!(
             evaluator.evaluate(expression, None),
             Err(FrontError::Evaluation(message))
@@ -3305,10 +3092,6 @@ fn fails_as_built(expression: &Expr, evaluator: &crate::eval::Evaluator, depth: 
     }
 }
 
-/// The walk for whether TLC's computing an expression as it starts may have an effect but in
-/// definitions it names without arguments that fail there first, before any effect. A
-/// definition it doesn't reach fails there before any effect or keeps a value it computed
-/// without any, which the engine computes at each use alike.
 fn reaches_effect_past_failing_first(environment: &Environment) -> Reach<'_> {
     Reach::new(environment, None, move |expression| {
         if let Some(body) = nullary_body(expression, environment)
@@ -3326,13 +3109,6 @@ fn reaches_effect_past_failing_first(environment: &Environment) -> Reach<'_> {
     })
 }
 
-/// Whether a constant definition is `PrintT(AssertError(s, e))` of a string written out, which
-/// never fails, or a conjunction of such prints and of `AssertError(s, e)` compared with TRUE or
-/// FALSE, a comparison of two booleans, which never fails either, that only the first assumption
-/// reads, as that assumption itself, where no other constant definition TLC computes as it starts
-/// has an effect: TLC computes it once as it starts, with its effects, stopping where the
-/// conjunction does, and keeps the boolean the assumption reads, and the engine computes it once
-/// there, which shows the same in the same order.
 fn is_assumed_print_once(
     definition: &Rc<Definition>,
     config: &crate::config::ModelConfig,
@@ -3403,7 +3179,6 @@ fn is_assumed_print_once(
     {
         return false;
     }
-    // No other reference to it, anywhere.
     let mut pending: Vec<Expr> = environment
         .definitions
         .values()
@@ -3429,12 +3204,6 @@ fn is_assumed_print_once(
     })
 }
 
-/// The definitions the first assumption reads once, where it is a definition's name alone that
-/// nothing else names (no definition, no other assumption, no configuration entry), followed
-/// through bodies that are only the name of another definition without parameters named nowhere
-/// else: TLC computes each as it starts, with its effects, and keeps the value the assumption
-/// reads, and the engine computes them once at the assumption, after a startup with no other
-/// effect, which shows the same in the same order. Empty where it isn't so.
 fn get_assumed_once(
     config: &crate::config::ModelConfig,
     environment: &Environment,
@@ -3442,7 +3211,6 @@ fn get_assumed_once(
     let Some(first) = environment.assumptions.first() else {
         return Vec::new();
     };
-    // How many times each name is written outside the first assumption.
     let mut written: FastMap<Name, usize> = FastMap::default();
     let mut pending: Vec<Expr> = environment
         .definitions
@@ -3508,12 +3276,7 @@ fn get_assumed_once(
     chain
 }
 
-/// Whether an assumption passes an operator with parameters an argument that reaches one of
-/// these builtins: the engine evaluates the argument where the operator reads it, which TLC
-/// evaluates once.
 fn passes_effect(expression: &Expr, environment: &Environment, builtins: &[&str]) -> bool {
-    // Every path explored below consists of the supplied expression and definition bodies.
-    // If none writes a target name, no argument can reach it through those paths.
     let mut candidates: Vec<Expr> = environment
         .definitions
         .values()
@@ -3609,7 +3372,6 @@ pub struct Lowering<'a> {
     environment: &'a Environment,
     /// How many branches TLC's liveness checker has, once the model is written with one.
     pub branches: Option<usize>,
-    /// The seed TLC seeds its generator with.
     pub random_seed: u64,
     /// Whether the engine declines the TLCExt builtins it checks where it computes them
     /// (`Builtin::DECLINED`), and leaves out of its startup the constant definitions that apply
@@ -3621,10 +3383,7 @@ pub struct Lowering<'a> {
     /// Why a trace printed through the ALIAS declines: the ALIAS reads a name a configuration
     /// substitute with effects replaces, which TLC computes again as it prints each state.
     pub alias_decline: Option<String>,
-    /// The constant definitions TLC computes and deep-normalizes at startup, by address.
     normalized: FastSet<usize>,
-    /// For each of those that a configuration substitutes for a name, by its address, the copy
-    /// that name reads (`IrDefinition::CONFIGURED_SUBSTITUTE`).
     substitute_copies: FastMap<usize, Rc<Definition>>,
     facts: DefinitionFacts,
     ranked: RankedTexts<'a>,
@@ -3634,14 +3393,11 @@ pub struct Lowering<'a> {
     top: Vec<NodeId>,
     junctions: HashMap<NodeId, Junction>,
     numerals: HashMap<NodeId, TextId>,
-    /// The id of each node written, by address, with the node kept so no other takes it.
     node_ids: FastMap<usize, (Expr, NodeId)>,
     definition_ids: FastMap<usize, Index>,
     definition_queue: Vec<Rc<Definition>>,
     builtins: Vec<IrBuiltin>,
     builtin_ids: FastMap<Name, Index>,
-    /// Where the specification reaches the next-state relation through an INSTANCE with
-    /// substitutions, which `finish` writes after the definitions, as `lowerToIr` does.
     next_substitution: Option<Location>,
     constants: Vec<Constant>,
     constant_ids: FastMap<Name, Index>,
@@ -3654,7 +3410,6 @@ pub struct Lowering<'a> {
     value_string_ids: FastMap<Name, u32>,
     names: FastMap<Name, (TextId, Resolution)>,
     operators: FastMap<Name, (TextId, Resolution)>,
-    /// What TLCEvalDefinition finds for each name it is written with (`Model::evaluated_definitions`).
     evaluated_definitions: Vec<(TextId, EvaluatedDefinition)>,
 }
 
@@ -3858,8 +3613,6 @@ impl<'a> Lowering<'a> {
                         let signature = self.get_text(&format!("{name}({})", params.join(", ")));
                         Some(EvaluatedDefinition::Signature(signature))
                     }
-                    // A function's body is its constructor, which the IR holds as the
-                    // definition's bounds and body apart.
                     DefinitionKind::Function { .. } => None,
                     _ if self.facts.is_impure_definition(&definition, environment)
                         || self.facts.may_warn_definition(&definition, environment) =>
@@ -3903,7 +3656,6 @@ impl<'a> Lowering<'a> {
         Ok(index)
     }
 
-    /// TLC's order of the configuration's values, by the texts' ranks.
     fn order(&self) -> ValueOrder<'_> {
         ValueOrder {
             ranks: &self.ranked.ranks,
@@ -3914,8 +3666,6 @@ impl<'a> Lowering<'a> {
         self.order().normalize(value)
     }
 
-    /// `createStateEncoder`'s `encode` of one value, whose strings and model values name their
-    /// texts by their position among the encoder's strings.
     fn encode_value(&mut self, value: &ConfigValue) -> u32 {
         let encoded = self.write_value(value);
         self.push_value(encoded)
@@ -3990,7 +3740,6 @@ impl<'a> Lowering<'a> {
         })
         .to_owned();
         let text = self.get_text(&builtin_name);
-        // `getValue` of each row's arguments as a tuple, and of its value.
         let table = builtin.table.as_ref().map(|rows| {
             rows.iter()
                 .map(|(args, value)| {
@@ -4056,8 +3805,6 @@ impl<'a> Lowering<'a> {
         Some(index)
     }
 
-    /// What `compileIdentifier` finds for a name nothing binds: a variable, a constant, a
-    /// definition, or a builtin, through the model's substitutions.
     fn resolve_name(&mut self, name: &Name) -> Result<Resolution> {
         if let Some(variable) = self.environment.variable_index.get(name) {
             return Ok(Resolution::Variable(*variable as u32));
@@ -4092,7 +3839,6 @@ impl<'a> Lowering<'a> {
         Ok(self.resolve_operator(name))
     }
 
-    /// What `compileApply` finds for an operator nothing binds: a definition, else a builtin.
     fn resolve_operator(&mut self, name: &Name) -> Resolution {
         let target = self
             .environment
@@ -4102,9 +3848,6 @@ impl<'a> Lowering<'a> {
             .unwrap_or_else(|| name.clone());
         if let Some(definition) = self.environment.definitions.get(&target).cloned() {
             let address = Rc::as_ptr(&definition) as usize;
-            // Only where the body is pure, whose value a read computes again alike but for how
-            // TLC holds it: the engine keeps a body with effects, draws or TLC's registers to the
-            // startup value it follows otherwise.
             let definition = if target != *name
                 && self.normalized.contains(&address)
                 && !self
@@ -4163,8 +3906,6 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// A name nothing global resolves is one a scope binds, as a definition an INSTANCE in a LET
-    /// copies in under a key the resolver leaves alone, so `ir.ts` writes it as local.
     fn write_bound_name(
         &mut self,
         name: &Name,
@@ -4220,7 +3961,6 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// Adds a node to the arena before its children, as the blob holds it, and returns its id.
     fn open(&mut self, location: &Location) -> NodeId {
         let id = self.arena.len() as NodeId;
         self.arena.push(Node {
@@ -4366,7 +4106,6 @@ impl<'a> Lowering<'a> {
         if let Some((location, substitute)) = self.environment.tables.substitute_use(expression)
             && location.range.is_some()
         {
-            // The substitute is written once, outside the nodes that use it, which refer to it.
             let mut target = self.write_root(&substitute)?;
             while let NodeKind::Reference(known) = self.arena[target as usize].kind {
                 target = known;
@@ -4539,7 +4278,6 @@ impl<'a> Lowering<'a> {
                 body,
                 ..
             } => {
-                // The compiler refuses an INSTANCE in a LET, so only how many there are is kept.
                 let definitions = definitions
                     .iter()
                     .map(|definition| self.write_definition(definition))
@@ -4881,7 +4619,6 @@ impl<'a> Lowering<'a> {
             return None;
         }
         let module = &expression.location.range.as_ref()?.module;
-        // The modules as linking resolved them, an inner one among them.
         let mut found = self
             .environment
             .modules
@@ -5013,9 +4750,6 @@ impl<'a> Lowering<'a> {
                 crate::TlcVersion::Master
             },
         )
-        // Where a property's \A was unrolled with substitutions TLC leaves unbound, its constant
-        // parts may differ from TLC's; and TLC computes the constant definitions as it starts,
-        // printing before it fails here, which the front end doesn't follow.
         .map_err(|error| match error {
             FrontError::Evaluation(message)
                 if message.starts_with("TLC expected a boolean value")
@@ -5227,7 +4961,6 @@ impl<'a> Lowering<'a> {
             is_warning_enabled,
             is_recording_graph: liveness.is_some(),
             version,
-            // TLC's default seed.
             random_seed: self.random_seed,
             fingerprint_index: 0,
             root_module_name: None,
@@ -5244,9 +4977,6 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// `getIrStartup`: what TLC evaluates when it starts. The substitutes it checks, the constant
-    /// definitions with effects (one without computes the same wherever it is first used), and
-    /// the assumptions that aren't axioms. SYMMETRY is `NotYet` before this.
     fn write_startup(
         &mut self,
         config: &crate::config::ModelConfig,
@@ -5276,7 +5006,6 @@ impl<'a> Lowering<'a> {
         // binding it, doesn't follow: one the spec names declines.
         let is_read_alike = |kind: &str| matches!(kind, "invariant" | "property" | "constraint");
         let is_named_only_by_configuration = |definition: &Rc<Definition>| {
-            // Whether an expression names the definition, through the definitions it names.
             let reaches_definition = Reach::new(environment, None, |expression| {
                 if let Some(name) = expression.reference()
                     && !expression.is_locally_resolved()
@@ -5319,8 +5048,6 @@ impl<'a> Lowering<'a> {
         }) {
             return Err(FrontError::NotYet(VARIABLE_SPELLING.to_owned()));
         }
-        // Of those the engine computes as it starts, a predicate whose effects, such as an
-        // Assert's, may not run: the engine stops where one does, as TLC has it only in a state.
         let is_read_alike_predicate = |definition: &Rc<Definition>| {
             predicates.iter().any(|(_, kind, _, predicate)| {
                 Rc::ptr_eq(predicate, definition) && is_read_alike(kind)
@@ -5357,9 +5084,6 @@ impl<'a> Lowering<'a> {
         {
             non_constant.push("TLCGet");
         }
-        // A constant definition TLC computes as it starts the engine computes there too where it
-        // has effects, in TLC's order, which reads the registers as TLC does then, and else where
-        // it is first used, which reads them only through those it computed there.
         let startup_addresses: FastSet<usize> = environment
             .startup_definitions
             .iter()
@@ -5369,12 +5093,9 @@ impl<'a> Lowering<'a> {
             is_startup_definition(definition, environment, &self.facts)
                 && startup_addresses.contains(&(Rc::as_ptr(definition) as usize))
         };
-        // The walks over every definition below each keep what they learn of the definitions
-        // they meet, so a long chain of definitions takes each once.
         let reaches_non_constant = Reach::builtins(environment, &non_constant, None);
         let reaches_value_effects = Reach::builtins(environment, &STARTUP_VALUE_EFFECTS, None);
         let reaches_registers = Reach::builtins(environment, &registers, self.evaluator);
-        // `is_read` of each definition, from one walk of the spec.
         let referred = std::cell::OnceCell::new();
         let is_read_here = |name: &str| {
             is_read_by_config(config, &|named| named == name)
@@ -5469,7 +5190,6 @@ impl<'a> Lowering<'a> {
         let reaches_tlc_set = Reach::builtins(environment, &["TLCSet", "_Track"], self.evaluator);
         let reaches_any_tlc_set = Reach::builtins(environment, &["TLCSet", "_Track"], None);
         let reaches_startup_effects = Reach::builtins(environment, &startup_effects, None);
-        // The effects TLC reaches, not those past a part that decides the whole first.
         let reaches_taken_startup_effects =
             Reach::builtins(environment, &startup_effects, self.evaluator);
         let reaches_effect_past_failing_first = reaches_effect_past_failing_first(environment);
@@ -5481,7 +5201,6 @@ impl<'a> Lowering<'a> {
                     .get_or_init(|| get_referred_names(environment, None))
                     .contains(name)
         };
-        // The constant evaluator computing TLCSet as TLC does as it starts (`computes_tlc_set`).
         let probe = self.evaluator.map(|evaluator| {
             let mut probe = crate::eval::Evaluator::new(
                 environment,
@@ -5494,16 +5213,10 @@ impl<'a> Lowering<'a> {
             probe.computes_tlc_set = true;
             probe
         });
-        // A root definition without other effects that the constant evaluator, computing it as
-        // TLC does as it starts, computes without reaching TLCSet or fails on: TLC swallows the failure, before which nothing was
-        // set (TLCSet of a numbered register fails there, as `TLCSet(Len(<<1>>), 2)` or
-        // `S(1)` with `S(k) == TLCSet(k, 2)`, and "exit", "pause" and a named register set
-        // nothing), and computes the definition at each use, as the engine does.
         let fails_without_effect = |definition: &Rc<Definition>| {
             let Some(evaluator) = self.evaluator else {
                 return false;
             };
-            // A fresh one, which has computed no argument TLCSet is in before.
             let mut probe = crate::eval::Evaluator::new(
                 environment,
                 ValueOrder {
@@ -5520,8 +5233,6 @@ impl<'a> Lowering<'a> {
                     .is_some_and(|root| Rc::ptr_eq(root, definition))
                 && {
                     match probe.evaluate(&definition.body, None) {
-                        // A value computed without reaching TLCSet, as where a junction's
-                        // operand decides it first, which the engine computes alike at each use.
                         Ok(_) => probe.tlc_sets.get() == 0,
                         Err(FrontError::Evaluation(message)) => {
                             !message.starts_with("In evaluation, the identifier")
@@ -5538,20 +5249,14 @@ impl<'a> Lowering<'a> {
                 && matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
                 && !environment.constants.contains_key(&definition.name)
                 && !environment.substitutions.contains_key(&definition.name)
-                // A branch TLC doesn't take, of a condition the evaluator computes, as
-                // `IF FALSE THEN TLCSet(1, 2) ELSE e`, sets nothing (`get_reached_children`).
-                // But a definition nothing reads that has other effects TLC shows as it starts,
-                // as `PrintT(0) /\ FALSE /\ TLCSet("-Dbar", 3)`, which the engine, counting
-                // TLCSet state-level, computes nowhere: one whose effect TLC reaches, not one
-                // after a part that decides the whole first, as in `FALSE /\ PrintT(0)`,
-                // `TRUE \/ PrintT(0)` or `\E x \in {} : PrintT(x)`.
                 && (reaches_tlc_set.definition(definition)
                     || reaches_any_tlc_set.definition(definition)
                         && reaches_taken_startup_effects.definition(definition)
                         && !is_read(&definition.name, config, environment, None)
-                        && !environment.substitutions.values().any(|target| *target == definition.name))
-                // An expression that reaches none of these is one that sets nothing, without
-                // walking it again (`sets_nothing_at_startup`'s first test).
+                        && !environment
+                            .substitutions
+                            .values()
+                            .any(|target| *target == definition.name))
                 && reaches_value_effects.definition(definition)
                 && !sets_nothing_at_startup(&definition.body, environment, self.evaluator)
                 && !fails_without_effect(definition)
@@ -5565,10 +5270,6 @@ impl<'a> Lowering<'a> {
                                 *target == definition.name && is_read_anywhere(name)
                             })))
         };
-        // Where the front end can't tell whether TLC, computing such a definition as it starts,
-        // fails or completes before any effect, the engine tells as it starts
-        // (`tla_ir::Startup::register_probes`), but for one that reaches an effect the engine
-        // doesn't count there (`UNPROBED_EFFECTS`).
         let mut register_probes = Vec::new();
         for definition in &environment.startup_definitions {
             if !sets_register_at_startup(definition) {
@@ -5604,11 +5305,6 @@ impl<'a> Lowering<'a> {
             .collect();
         let reaches_written_tlc_set = Reach::builtins(environment, &["TLCSet"], None);
         let reaches_taken_effects = Reach::builtins(environment, &taken_effects, self.evaluator);
-        // But where the first assumption reads it once, by name, and no other definition TLC
-        // computes as it starts has a taken effect, TLC shows its effects once, as it starts,
-        // and the engine once, at the assumption, as nothing comes between (`get_assumed_once`):
-        // `D == [y \in {} |-> TLCSet(1, y)]` and `Test == PrintT(D)` print `<<>>` once either way.
-        // Not where it reads TLC's registers or a clock, which differ there.
         let assumed_once = get_assumed_once(config, environment);
         let is_assumed_once = |definition: &Rc<Definition>| {
             assumed_once.iter().any(|once| Rc::ptr_eq(once, definition))
@@ -5642,15 +5338,10 @@ impl<'a> Lowering<'a> {
         // `processConstantDefns` computes every constant definition as TLC starts, read or not,
         // so a TLCSet("-D<name>", v) there sets the system property, which TLCGet("-D<name>")
         // then reads, where the engine computes a definition only where it is used.
-        // A root definition without other effects that the constant evaluator computes as TLC
-        // does as it starts, with TLCSet (`computes_tlc_set`), to a value or a failure, never
-        // reached a TLCSet of a system property, which the evaluator leaves uncomputed: TLC evaluates it no further
-        // either, as where `S(k) == (k \div 1 = 1) /\ TLCSet("-Dbar", k)` and `D == S(4)`.
         let sets_no_property = |definition: &Rc<Definition>| {
             let Some(probe) = &probe else {
                 return false;
             };
-            // Not one whose other effects TLC shows as it starts, which the engine may not.
             !reaches_in(&definition.body, environment, &startup_effects, None)
                 && environment
                     .definitions
@@ -5677,8 +5368,6 @@ impl<'a> Lowering<'a> {
                     && !environment.substitutions.contains_key(&definition.name)
                     && !reaches_non_constant.definition(definition)
                     && !(reaches_written_tlc_set_anywhere.definition(definition)
-                        // An expression that reaches none of these sets nothing, without walking
-                        // it again (`sets_nothing_at_startup`'s first test).
                         && (!reaches_value_effects.definition(definition)
                             || sets_nothing_at_startup(&definition.body, environment, self.evaluator)
                             || sets_no_property(definition)))
@@ -5896,9 +5585,6 @@ impl<'a> Lowering<'a> {
                     )
                 });
             }
-            // TLC computes a substitute again at each read, which the engine computes once: the
-            // engine declines the TLCExt builtins it checks where it computes them, as it did
-            // before it checked them.
             self.is_tlcext_declined |=
                 reaches_effect(definition, environment, None, &NEW_BUILTINS, false);
             let is_checked = is_constant
@@ -5937,12 +5623,7 @@ impl<'a> Lowering<'a> {
         // `processConstantDefns` computes a definition whose body `getLevelBound` finds of
         // constant level, a Json operator's Java method having no minimum level (`Json.toJson`),
         // and keeps its value, or swallows its failure and evaluates it again, with its effects,
-        // at each use. The front end takes the Json operators as of state level, so the engine
-        // computes such a definition only where it is used, each time: where it prints, draws or
-        // sets a register, those show other than TLC's, before a conversion that fails as TLC
-        // starts or where it is used more than once. A definition that only reads or writes a
-        // JSON file the engine evaluates at each use, as it did before, which matches where it
-        // is used once (fallback.md, "Known wrong outputs").
+        // at each use.
         let reaches_json = Reach::effects(
             environment,
             None,
@@ -5977,8 +5658,6 @@ impl<'a> Lowering<'a> {
             })
             .cloned()
             .collect();
-        // A definition only a TLCExt builtin the engine checks, but AssertEq, makes impure stays
-        // where the engine computes it, which declines those builtins, as before it checked them.
         let reaches_earlier_impure =
             Reach::effects(environment, None, &EARLIER_IMPURE_BUILTINS, false);
         let reaches_startup_declined =
@@ -5997,7 +5676,6 @@ impl<'a> Lowering<'a> {
             .iter()
             .map(|definition| Rc::as_ptr(definition) as usize)
             .collect();
-        // Whether a definition names one of them, through the definitions it names.
         let reaches_listed = Reach::new(environment, None, |expression| {
             if let Some(name) = expression.reference()
                 && !expression.is_locally_resolved()
@@ -6101,8 +5779,6 @@ impl<'a> Lowering<'a> {
                 "a constant definition TLC computes as it starts that sets a register".into(),
             ));
         }
-        // The one probe the first assumption reads once by its name (`get_assumed_once`), where
-        // nothing else TLC computes as it starts has an effect, checked below.
         let is_probe_read_once = matches!(register_probes.as_slice(), [probe]
             if environment.assumptions.first().is_some_and(|first| !first.is_axiom)
                 && get_assumed_once(config, environment)
@@ -6168,7 +5844,6 @@ impl<'a> Lowering<'a> {
             is_probe_assumed_once,
             predicates,
             symmetry,
-            // `write_model` sets it from the specification.
             is_next_constant_cast: false,
             assumptions,
         })
@@ -6182,9 +5857,6 @@ impl<'a> Lowering<'a> {
         config: &crate::config::ModelConfig,
         name: &str,
     ) -> Result<Symmetry> {
-        // A configuration that substitutes for the SYMMETRY definition gives TLC the definition
-        // it substitutes, whose body TLC evaluates and takes the arguments of (`unprocessedDefns`
-        // holds the overriding `OpDefNode`).
         let name = get_symmetry_name(config, name);
         let Some(definition) = self.environment.definitions.get(name).cloned() else {
             return Err(FrontError::NotYet(
@@ -6242,8 +5914,6 @@ impl<'a> Lowering<'a> {
                 }
                 _ => None,
             };
-            // An empty name stands for an image the AST can't give, which the checker declines
-            // to warn of.
             // `addToSubTwoSizedSymmetrySetList` takes the image of the argument, without the
             // first 13 characters and the last where it starts with `Permutations`.
             let image = self
@@ -6275,8 +5945,6 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// Whether a definition without parameters, which TLC may compute as it starts
-    /// (`processConstantDefns`), can print, assert, read the clock or choose at random.
     fn has_impure_constant_definition(&self) -> bool {
         self.environment.definitions.values().any(|definition| {
             matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
@@ -6306,8 +5974,6 @@ impl<'a> Lowering<'a> {
         {
             return false;
         }
-        // TLC computes the symmetry with the operators the names resolve to: one the model
-        // substitutes or the spec defines may compute anything.
         let is_builtin = |name: &str| {
             !self.environment.substitutions.contains_key(name)
                 && !self.environment.definitions.contains_key(name)
@@ -6356,10 +6022,6 @@ impl<'a> Lowering<'a> {
                 .all(|(index, element)| !elements[..index].contains(element))
     }
 
-    /// The liveness checker's atoms, formula and properties, as `lowerToIr` writes them: each atom
-    /// in the checker's order, then the terms, which take a position past them for an atom the
-    /// checker asks nothing of. TLC's actions aren't split here, so ENABLED's are unknown until
-    /// `tla_trace::add_actions` splits them.
     fn write_liveness(
         &mut self,
         liveness: &Liveness,
@@ -6434,7 +6096,6 @@ impl<'a> Lowering<'a> {
         Some(index)
     }
 
-    /// `writeScope`.
     fn write_scope(&mut self, scope: &Rc<crate::spec::Scope>) -> Result<IrScope> {
         use crate::spec::Binding;
         let parent = self.get_scope_index(scope.parent.as_ref());
@@ -6512,9 +6173,6 @@ impl<'a> Lowering<'a> {
                 break;
             }
         }
-        // Where the specification reaches the next-state relation through an INSTANCE, and what TLC
-        // names the actions of the definitions INSTANCEs copy, of the definitions the IR holds, by
-        // index.
         if let Some(index) = self.builtin_ids.get("TLCGet")
             && are_run_unknowns_unread(self.environment)
         {
@@ -6543,7 +6201,6 @@ impl<'a> Lowering<'a> {
                     Some((*index, key.clone()))
                 })
                 .collect();
-            // As a JavaScript Map of them, the last key of a definition named by several.
             indexed.sort_by_key(|(index, _)| *index);
             indexed.reverse();
             indexed.dedup_by_key(|(index, _)| *index);
@@ -6699,8 +6356,6 @@ impl<'a> Lowering<'a> {
     }
 }
 
-/// The builtins whose evaluation has an effect a second evaluation repeats, other than a draw:
-/// they print, set a register or record a value.
 const EFFECTS_OTHER_THAN_DRAWS: [&str; 6] = [
     "Print",
     "PrintT",
@@ -6710,7 +6365,6 @@ const EFFECTS_OTHER_THAN_DRAWS: [&str; 6] = [
     "_Track",
 ];
 
-/// A formula's terms in prefix order, each atom by its position, a new one past the others.
 fn write_live(formula: &Rc<Live>, positions: &mut HashMap<*const Live, Index>) -> Vec<LiveTerm> {
     fn write(
         live: &Rc<Live>,
@@ -6958,17 +6612,12 @@ mod configuration_table_phase_producer_tests {
     }
 }
 
-/// What a walk of `reads_drawing_substitute_twice` reads: the definitions it takes as given,
-/// which it doesn't follow, and what it found of each node before.
 struct CallReach<'a> {
     arena: &'a [Node],
     definitions: &'a [NodeId],
     builtins: &'a FastSet<Index>,
     given: FastSet<NodeId>,
     known: FastMap<NodeId, bool>,
-    // The nodes the walk is inside, with their depth, and those it finished as `false` only
-    // because they reach one of those, whose answer isn't known until it is finished, with
-    // the least depth of an open node they rest on.
     open: FastMap<NodeId, usize>,
     pending: Vec<NodeId>,
     waiting: FastMap<NodeId, usize>,
@@ -6992,16 +6641,9 @@ impl<'a> CallReach<'a> {
         }
     }
 
-    // Whether evaluating a node may call one of `builtins`, through the definitions and
-    // substitutes it names but those given.
     fn calls(&mut self, node: NodeId) -> bool {
         self.visit(node).0
     }
-    // `calls`, with the least depth of an open node the answer rests on (`usize::MAX` for
-    // none). A node on a cycle reads `false` for the open node it comes back to; that
-    // `false` is final only once every node it rests on is finished `false`, so a node is
-    // remembered as `false` only then, with the others of its cycle, and forgotten where
-    // a node it rests on turns out `true`.
     fn visit(&mut self, node: NodeId) -> (bool, usize) {
         if let Some(&known) = self.known.get(&node) {
             return (known, usize::MAX);
@@ -7052,15 +6694,12 @@ impl<'a> CallReach<'a> {
                 .any(|child| follow(self, child));
         self.open.remove(&node);
         if result {
-            // Final: those finished below that rest on an open node may now be `true`, and
-            // are walked again where they are read.
             for unknown in self.pending.drain(mark..) {
                 self.waiting.remove(&unknown);
             }
             self.known.insert(node, true);
             (true, usize::MAX)
         } else if low >= depth {
-            // Every node this rests on is finished `false`, this one last.
             for finished in self.pending.drain(mark..) {
                 self.waiting.remove(&finished);
                 self.known.insert(finished, false);
@@ -7068,8 +6707,6 @@ impl<'a> CallReach<'a> {
             self.known.insert(node, false);
             (false, usize::MAX)
         } else {
-            // Those finished below rest on this one or on what it rests on, so they now wait
-            // on the open node `low` names, as it does.
             self.pending.push(node);
             for &waiting in &self.pending[mark..] {
                 self.waiting.insert(waiting, low);
@@ -7077,7 +6714,6 @@ impl<'a> CallReach<'a> {
             (false, low)
         }
     }
-    // The given definitions a node names, as written or through the definitions it names.
     fn given_named(&self, node: NodeId, seen: &mut FastSet<NodeId>, found: &mut FastSet<NodeId>) {
         if !seen.insert(node) {
             return;
@@ -7136,8 +6772,6 @@ fn reads_drawing_substitute_twice(
     reading: &FastSet<Index>,
     recomputed: &mut FastSet<NodeId>,
 ) -> bool {
-    // The walk of the definitions' bodies: which draws it follows, those it follows through kept
-    // definitions too, and how many reads of each substitute it counted.
     struct Count<'a> {
         arena: &'a [Node],
         definitions: &'a [NodeId],
@@ -7147,9 +6781,6 @@ fn reads_drawing_substitute_twice(
         budget: u32,
     }
     impl Count<'_> {
-        // A read of a substitute, `target` its expression or the definition it names: a
-        // draw this side of the kept definitions read twice declines; one only through them
-        // read twice puts those in `recomputed`.
         fn read(
             &mut self,
             target: NodeId,
@@ -7174,7 +6805,6 @@ fn reads_drawing_substitute_twice(
             self.recomputed.extend(found);
             false
         }
-        // Counts the reads of each drawing substitute in a node, each read under a binder twice.
         fn count(
             &mut self,
             node: NodeId,
@@ -7297,8 +6927,6 @@ fn reads_drawing_substitute_twice(
 mod call_reach_tests {
     use super::*;
 
-    // `G == F` and `F == IF G THEN G ELSE draw` as an arena: 0 G, 1 its body, 2 F, 3 its body,
-    // 4 and 5 its reads of G, 6 the draw. Definitions 0 and 1 are G and F; builtin 0 draws.
     fn cycle() -> Vec<Node> {
         let node = |kind| Node {
             line: 0,
@@ -7334,8 +6962,6 @@ mod call_reach_tests {
         ]
     }
 
-    // A node on a cycle that a walk reached while the cycle's first node was still open holds
-    // what the whole cycle reaches, whichever node a walk asks about first.
     #[test]
     fn a_cycle_reaches_alike_from_each_node() {
         let arena = cycle();
@@ -7353,7 +6979,6 @@ mod call_reach_tests {
             }
             assert!(reach.open.is_empty() && reach.pending.is_empty() && reach.waiting.is_empty());
         }
-        // Taking F as given, G reaches no draw, and F's own body still does.
         let mut reach = CallReach::new(&arena, &definitions, &drawing, [2].into_iter().collect());
         assert!(reach.calls(3));
         assert!(!reach.calls(0));

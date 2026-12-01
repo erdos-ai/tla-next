@@ -1,11 +1,4 @@
-//! Ported from Z3 (src/qe/lite/qe_lite_tactic.cpp, src/qe/mbp/mbp_solve_plugin.cpp), MIT license,
-//! through `qe-lite-der.ts`. The eq_der of qe-lite: destructive equality resolution, which removes
-//! the variables of a quantifier that its body defines by an equality, with the solve plugins for
-//! Booleans and integer arithmetic.
-//!
-//! The TypeScript's sparse arrays indexed by variable (`map`, `inx2var`, `var2pos`) are vectors
-//! that grow to the largest index set, so their lengths are the arrays'. The recursions of the
-//! solve plugins stop past `MAX_RECURSION_DEPTH` (design/smt-core.md, recursion).
+//! Ported from Z3 (src/qe/lite/qe_lite_tactic.cpp, src/qe/mbp/mbp_solve_plugin.cpp), MIT license.
 
 use std::collections::HashSet;
 
@@ -27,7 +20,6 @@ fn mk_recursion_error() -> SmtError {
     SmtError::Unsupported("qe-lite's solver nests too deeply".into())
 }
 
-// A summand of a linear equation and whether it is on the left-hand side.
 #[derive(Clone, Copy, Debug)]
 struct SignedExpr {
     is_left: bool,
@@ -36,23 +28,19 @@ struct SignedExpr {
 
 struct SolvedVar {
     variable: Expr,
-    // Held by a reference that the receiver releases.
     term: Expr,
 }
 
-// A variable times an invertible coefficient.
 struct InvertibleMul {
     variable: Expr,
     coefficient: Int,
 }
 
-// The definitions find_definitions found.
 struct FoundDefinitions {
     num_defs: usize,
     largest_index: usize,
 }
 
-// The slot of a sparse array, which grows to hold it.
 fn set_at(items: &mut Vec<Expr>, index: usize, value: Expr) {
     if items.len() <= index {
         items.resize(index + 1, -1);
@@ -64,7 +52,6 @@ fn get_at(items: &[Expr], index: usize) -> Expr {
     items.get(index).copied().unwrap_or(-1)
 }
 
-/// eq_der: destructive equality resolution on a conjunction.
 #[derive(Clone, Debug)]
 pub struct EqDer {
     subst: BetaReducer,
@@ -100,13 +87,11 @@ impl EqDer {
         m.kinds[expr as usize] == KIND_VAR && m.values[expr as usize] < self.num_vars
     }
 
-    /// operator(): reduce_var_set until nothing changes.
     pub fn apply(&mut self, m: &mut AstManager, conjs: &mut RefVector) -> Result<(), SmtError> {
         while self.reduce_var_set(m, conjs)? {}
         self.new_exprs.reset(m)
     }
 
-    /// ~eq_der.
     pub fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.rewriter.release(m)?;
         self.new_exprs.reset(m)?;
@@ -119,7 +104,6 @@ impl EqDer {
         m: &mut AstManager,
         conjs: &mut RefVector,
     ) -> Result<bool, SmtError> {
-        // flatten_definitions: a false conjunct is the whole conjunction.
         if let Some(false_conj) = conjs.items.iter().copied().find(|conj| m.is_false(*conj)) {
             conjs.set(m, 0, false_conj)?;
             conjs.shrink(m, 1)?;
@@ -149,8 +133,6 @@ impl EqDer {
         Ok(self.remove_unconstrained(m, conjs)? || is_reduced)
     }
 
-    // find_definitions: one definition per variable, preferring values, then ground terms, then
-    // constants.
     fn find_definitions(
         &mut self,
         m: &mut AstManager,
@@ -210,8 +192,6 @@ impl EqDer {
         })
     }
 
-    // is_var_eq: a variable and its definition from a literal, through the solve plugin of the
-    // sort.
     fn get_var_eq(
         &mut self,
         m: &mut AstManager,
@@ -238,7 +218,6 @@ impl EqDer {
         if sort != SORT_BOOL && sort != SORT_INT {
             return Ok(false);
         }
-        // solve_plugin::operator(): the arithmetic plugin only sees positive equalities.
         let is_negated = m.is_not(expr);
         let solved = if sort == SORT_INT {
             self.solve_arith_eq(m, expr)?
@@ -257,7 +236,6 @@ impl EqDer {
         Ok(is_found)
     }
 
-    // arith_solve_plugin::is_invertible_const: a numeral that a variable's coefficient may be.
     fn get_invertible_const(
         &self,
         m: &AstManager,
@@ -276,7 +254,6 @@ impl EqDer {
             .cloned())
     }
 
-    // arith_solve_plugin::is_invertible_mul: a variable times an invertible coefficient.
     fn get_invertible_mul(
         &self,
         m: &AstManager,
@@ -310,7 +287,6 @@ impl EqDer {
         Ok(None)
     }
 
-    // arith_solve_plugin::solve: lhs = rhs as variable = term.
     fn solve_linear(
         &self,
         m: &mut AstManager,
@@ -362,8 +338,6 @@ impl EqDer {
                     continue;
                 };
                 done.extend(todo.iter().copied());
-                // mk_term: the other summands times the inverse of the coefficient, negated on the
-                // variable's side.
                 let coefficient = Int::from(1) / &mul.coefficient;
                 let is_left = item.is_left;
                 let mut terms = RefVector::new();
@@ -399,7 +373,6 @@ impl EqDer {
         Ok(None)
     }
 
-    // arith_solve_plugin::mk_eq_core.
     fn mk_arith_eq_core(
         &self,
         m: &mut AstManager,
@@ -447,8 +420,6 @@ impl EqDer {
         Ok(result)
     }
 
-    // arith_solve_plugin::try_int_mul_solve: k*y = x becomes y = x div k and x mod k = 0, or x = 0
-    // when k is zero.
     fn try_int_mul_solve(&self, m: &mut AstManager, atom: Expr) -> Result<Expr, SmtError> {
         if m.sorts[m.get_arg(atom, 0) as usize] != SORT_INT {
             return Ok(-1);
@@ -491,7 +462,6 @@ impl EqDer {
         Ok(result)
     }
 
-    // arith_solve_plugin::solve on a positive equality.
     fn solve_arith_eq(&self, m: &mut AstManager, atom: Expr) -> Result<Expr, SmtError> {
         let mul_solved = self.try_int_mul_solve(m, atom)?;
         if mul_solved != -1 {
@@ -511,7 +481,6 @@ impl EqDer {
         Ok(result)
     }
 
-    // basic_solve_plugin::solve.
     fn solve_basic(
         &self,
         m: &mut AstManager,
@@ -580,8 +549,6 @@ impl EqDer {
         Ok(negated)
     }
 
-    // der_sort_vars: the definitions in an order where each only uses the ones before it, dropping
-    // the definitions on a cycle.
     fn sort_vars(&mut self, m: &AstManager) -> Result<(), SmtError> {
         self.order = Vec::new();
         let mut is_found = false;
@@ -673,7 +640,6 @@ impl EqDer {
         Ok(())
     }
 
-    // is_unconstrained: an integer variable that no other conjunct mentions.
     fn is_unconstrained(
         &self,
         m: &AstManager,
@@ -694,7 +660,6 @@ impl EqDer {
         Ok(true)
     }
 
-    // remove_unconstrained: a disequality on an unconstrained integer variable holds.
     fn remove_unconstrained(
         &self,
         m: &mut AstManager,

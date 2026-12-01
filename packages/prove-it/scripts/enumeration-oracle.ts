@@ -1,12 +1,3 @@
-// The enumeration oracle (native/DESIGN.md 6.8): seeded small sets TLC keeps lazy, each
-// enumerated in the order a quantifier binds its elements and the order x' \in S assigns them, by
-// TLC's own classes (native/oracle/ValueOracle.java) and by the native engine (replay enumerate).
-// Where both answer, they must list the same elements in the same order. --record freezes a sample of the cases, with TLC's
-// answers, into tests/conformance/enumeration, which cargo test (replay's tests) and
-// tests/unit/enumeration-oracle.test.ts check without Java.
-// Usage: TLA2TOOLS_JAR=... bun scripts/run.ts enumeration-oracle [--cases 100000] [--seed 1]
-//        [--record 400]
-
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -52,20 +43,17 @@ const next = (bound: number) => {
 
 interface Generated {
   tokens: string;
-  // At most how many elements the set has.
   size: number;
 }
 
 const LIMIT = 300;
 
-// The atoms of a case: integers or strings, mostly one kind a case, so most of its sets compare.
 const atom = { isText: false };
 const generateAtom = () =>
   (next(20) === 0 ? next(2) === 0 : atom.isText)
     ? `s${encodeText(CASE_STRINGS[next(CASE_STRINGS.length)])}`
     : `i${next(5)}`;
 
-// A set enumeration of a few atoms, or of sets of them.
 const generateSet = (depth: number): Generated => {
   const size = next(4);
   const isNested = depth > 0 && next(4) === 0;
@@ -80,7 +68,6 @@ const combine = (prefix: string, parts: Generated[], size: number): Generated =>
   size,
 });
 
-// A lazy set of at most LIMIT elements, over set enumerations and lazy sets.
 const generate = (depth: number): Generated => {
   if (depth === 0) return generateSet(1);
   const generated = generateLazy(depth);
@@ -123,7 +110,6 @@ const generateLazy = (depth: number): Generated => {
     default: {
       const operator = "uuid"[next(4)];
       const left = generate(depth - 1);
-      // Half the time a set of the left one's shape with other atoms, whose elements compare.
       const right =
         next(2) === 0
           ? { tokens: left.tokens.replace(/\bi\d+/g, () => generateAtom()), size: left.size }
@@ -137,9 +123,6 @@ const isFailure = (answer: string) => answer.startsWith("!");
 const isAgreed = (left: string, right: string) =>
   left === right || (isFailure(left) && isFailure(right));
 
-// How an answer compares with the answer it's checked against: the same, a stop where the other
-// answers (which costs a hand-over), an answer where the other fails (which skips a failure TLC
-// reports), or other elements or another order.
 const classify = (answer: string, expected: string) =>
   isAgreed(answer, expected)
     ? "same"
@@ -197,7 +180,6 @@ for (let start = 0; start < caseCount; start += BATCH) {
       if ([fromTlc, fromNative].every(isFailure)) count("allFail");
       else if (fromTlc === fromNative) count("allAnswer");
     }
-    // A sample of the cases, each shape once, where both agree.
     const shape = tokens.replace(/[is][0-9a-f]+/g, "v").replace(/S\d+/g, "S");
     const answers: [string, string] = [tlcAnswers[index * 2], tlcAnswers[index * 2 + 1]];
     if (
@@ -226,8 +208,6 @@ if (recordCount !== undefined) {
   );
   console.log(`Froze ${recorded.length} cases in ${RECORD_DIRECTORY}.`);
 }
-// Where the native engine and TLC both answer, the engine must enumerate as TLC does; it may stop
-// where TLC doesn't.
 const isExact = Object.keys(tally).every(
   (name) => !name.startsWith("native") || name.endsWith("stopsAlone"),
 );

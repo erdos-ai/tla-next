@@ -1,15 +1,5 @@
 // Ported from Z3 (src/math/lp/dioph_eq.cpp, src/math/lp/var_register.h), MIT license, see
-// z3-license.txt. The Diophantine solver of Griggio's "A Practical Approach to Satisfiability
-// Modulo Linear Integer Arithmetic": every integer term t with column j gives the equation
-// t - j = 0 over the columns that are not fixed. The equations are normalized by the gcd of their
-// coefficients, which finds a conflict when the gcd does not divide the constant, and solved for a
-// column with a unit coefficient, or rewritten with a fresh column until one appears. The bounds of
-// the term columns are then tightened modulo the gcd of their terms after the substitutions.
-//
-// The state that lar_solver's callbacks and the undo of an added term touch lives in
-// `LarSolver::dio_hooks` (lar_solver.rs); the methods on `DioHooks` here are the parts of
-// undoAddTerm that lar_solver's pop runs. `DiophantineSolver` keeps the rest, m_c and the gcd of a
-// conflict.
+// z3-license.txt.
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use prove_num::{Int, Rational, get_gcd, get_lcm};
@@ -47,10 +37,8 @@ pub(crate) struct FreshDefinition {
 }
 
 pub(crate) const NO_VAR: usize = usize::MAX;
-// m_tighten_size_max: a longer term likely has gcd one.
 const TIGHTEN_SIZE_MAX: usize = 10;
 
-// join of lia_move, for the moves the Diophantine solver makes.
 fn join_moves(first: DioMove, second: DioMove) -> DioMove {
     if first == second || second == DioMove::Undef {
         return first;
@@ -74,7 +62,6 @@ fn get_term_monomials(term: &LarTerm) -> Vec<Monomial> {
         .collect()
 }
 
-// ext_coeffs: the monomials of the term and then the term column with coefficient -1.
 fn get_extended_monomials(term: &LarTerm) -> Vec<Monomial> {
     let mut monomials = get_term_monomials(term);
     monomials.push(Monomial {
@@ -88,7 +75,6 @@ fn is_unit(value: &Rational) -> bool {
     *value == Rational::one() || *value == Rational::minus_one()
 }
 
-// rem and machine_div_rem of integers: truncating, so the remainder has the sign of the dividend.
 fn get_remainder(left: &Rational, right: &Rational) -> Rational {
     Rational::from_int(left.num() % right.num())
 }
@@ -97,7 +83,6 @@ fn get_truncated_quotient(left: &Rational, right: &Rational) -> Rational {
     Rational::from_int(left.num() / right.num())
 }
 
-// bitsize of an mpq: the bits of the numerator, and of the denominator when it is not one.
 fn get_bitsize(value: &Rational) -> u64 {
     let get_int_bitsize = |part: &Int| {
         if part.is_zero() { 1 } else { part.bit_length() }
@@ -109,7 +94,6 @@ fn get_bitsize(value: &Rational) -> u64 {
     }
 }
 
-// gcd_of_coeffs: one as soon as a unit coefficient shows up when asked to look for one.
 fn get_gcd_of_coeffs<'r>(
     coeffs: impl Iterator<Item = &'r Rational> + Clone,
     is_checking_for_one: bool,
@@ -135,12 +119,9 @@ fn get_gcd_of_coeffs<'r>(
     gcd
 }
 
-// term_with_index: the monomials in a vector with the position of every column, and a removal
-// that moves the last monomial into the gap.
 #[derive(Default)]
 pub(crate) struct TermWithIndex {
     pub(crate) data: Vec<Monomial>,
-    // NO_VAR where TypeScript's array has a hole or -1.
     positions: Vec<usize>,
 }
 
@@ -207,11 +188,9 @@ impl TermWithIndex {
     }
 }
 
-// protected_queue: a queue of distinct columns that can also lose a column in the middle.
 #[derive(Default)]
 pub(crate) struct ProtectedQueue {
     items: VecDeque<usize>,
-    // Only looked up, never iterated.
     members: HashSet<usize>,
 }
 
@@ -252,12 +231,9 @@ impl ProtectedQueue {
     }
 }
 
-// var_register: the local columns of the equations, and the lar_solver column of each, or none
-// for a fresh column.
 #[derive(Default)]
 pub(crate) struct VarRegister {
     local_to_external: Vec<usize>,
-    // Only looked up, never iterated.
     external_to_local: HashMap<usize, usize>,
 }
 
@@ -291,7 +267,6 @@ impl VarRegister {
         self.external_to_local.contains_key(&external)
     }
 
-    // external_to_local, which Z3 asserts finds the column.
     fn get_local(&self, external: usize) -> Result<usize, SmtError> {
         self.external_to_local
             .get(&external)
@@ -318,12 +293,9 @@ impl VarRegister {
     }
 }
 
-// m_fresh_k2xt_terms: the definition of a substituted column k by a fresh column xt, reachable
-// from both. The map from k to xt is an unordered_map whose order Z3 iterates.
 #[derive(Default)]
 pub(crate) struct FreshDefinitions {
     key_to_fresh: UnorderedUintMap<usize>,
-    // Only looked up, never iterated.
     fresh_to_key: HashMap<usize, usize>,
     definitions: HashMap<usize, FreshDefinition>,
 }
@@ -385,7 +357,6 @@ fn pop_empty_columns(matrix: &mut StaticMatrix) {
     }
 }
 
-// Swaps the cell of the pivot row to the head of the column, as the pivots of Z3 do.
 fn move_cell_to_front(matrix: &mut StaticMatrix, column: usize, index: usize) {
     let cells = &mut matrix.columns[column];
     let first = cells[0];
@@ -405,7 +376,6 @@ fn get_row_monomials(matrix: &StaticMatrix, row: usize) -> Vec<Monomial> {
         .collect()
 }
 
-// The parts of the Diophantine solver that the undo of an added term runs, inside lar_solver's pop.
 impl DioHooks {
     pub(crate) fn deregister_columns_of_term(&mut self, term: &LarTerm) {
         for monomial in get_extended_monomials(term) {
@@ -419,8 +389,6 @@ impl DioHooks {
         }
     }
 
-    // elimination_work_estimate: the words that eliminating the column of the retired term from
-    // m_l_matrix touches.
     pub(crate) fn get_elimination_work_estimate(&self) -> u64 {
         let l_matrix = &self.l_matrix;
         if l_matrix.get_column_count() == 0 || l_matrix.get_row_count() == 0 {
@@ -437,8 +405,6 @@ impl DioHooks {
         (column_size - 1) * words
     }
 
-    // reset_state: drops what was derived, and puts the active terms back to be added again in the
-    // order of their columns.
     pub(crate) fn reset_state<'t>(
         &mut self,
         get_term: impl Fn(usize) -> &'t LarTerm,
@@ -472,7 +438,6 @@ impl DioHooks {
         stats.dio_state_resets += 1;
     }
 
-    // shrink_matrices: removes the equation of the retired term, the last one.
     pub(crate) fn shrink_matrices(&mut self) {
         let last_row = self.l_matrix.get_row_count() - 1;
         self.eliminate_last_term_column();
@@ -501,8 +466,6 @@ impl DioHooks {
         self.sum_of_fixed.pop();
     }
 
-    // eliminate_last_term_column: pivots the last column of m_l_matrix into its last row, and marks
-    // the rows that change, whose equations are recalculated later.
     fn eliminate_last_term_column(&mut self) {
         let l_matrix = &mut self.l_matrix;
         let term_column = l_matrix.get_column_count() - 1;
@@ -539,7 +502,6 @@ impl DioHooks {
         }
     }
 
-    // collect_dependent_fresh_vars: the fresh columns whose definitions use a removed one.
     fn collect_dependent_fresh_vars(&self, removed: usize, to_remove: &mut Vec<usize>) {
         let mut newly_found = Vec::new();
         for entry in self.fresh_definitions.key_to_fresh.iter() {
@@ -564,8 +526,6 @@ impl DioHooks {
         }
     }
 
-    // deep_remove_fresh_var: removes the fresh column and those that depend on it, and marks the
-    // rows that use them.
     fn deep_remove_fresh_var(&mut self, removed: usize) {
         if !self.fresh_definitions.has_fresh(removed) {
             return;
@@ -663,13 +623,11 @@ impl DioHooks {
 }
 
 pub struct DiophantineSolver {
-    // m_c, the constant of m_espace.
     constant: Rational,
     conflict_gcd: Rational,
 }
 
 impl DiophantineSolver {
-    // The constructor: installs lar_solver's callbacks.
     pub fn new(lra: &mut LarSolver<'_>) -> DiophantineSolver {
         lra.dio_hooks = Some(DioHooks::default());
         DiophantineSolver {
@@ -687,11 +645,8 @@ impl DiophantineSolver {
     }
 }
 
-// The solver at work: its own state, lar_solver's hooks and lar_solver.
 struct Dio<'a, 'l> {
     dio: &'a mut DiophantineSolver,
-    // HACK: lar_solver's hooks, moved out of it while the solver runs so that both can be borrowed,
-    // moved back around the one call that fires a callback and when the view drops.
     hooks: DioHooks,
     lra: &'a mut LarSolver<'l>,
 }
@@ -737,8 +692,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Ok(())
     }
 
-    // Filling the equations.
-
     fn init(&mut self, f_vector: &mut Vec<usize>, term: &mut LarTerm) -> Result<(), SmtError> {
         self.hooks.infeas_explanation.clear();
         term.clear();
@@ -770,7 +723,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Ok(())
     }
 
-    // fill_entry: the equation t - j = 0 with the fixed columns in the constant, explained by j.
     fn fill_entry(&mut self, column: usize) -> Result<(), SmtError> {
         let hooks = &mut self.hooks;
         let row = hooks.e_matrix.get_row_count();
@@ -796,7 +748,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         self.subs_entry(row)
     }
 
-    // subs_entry: substitutes the solved and the freshly defined columns in the equation.
     fn subs_entry(&mut self, row: usize) -> Result<(), SmtError> {
         let hooks = &mut self.hooks;
         if row >= hooks.e_matrix.get_row_count() {
@@ -830,7 +781,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Ok(())
     }
 
-    // recalculate_entry: the equation again from its explanation, scaled to integers.
     fn recalculate_entry(&mut self, row: usize) -> Result<(), SmtError> {
         let mut fixed_sum = self.open_l_term_to_espace(row)?;
         let hooks = &mut self.hooks;
@@ -860,8 +810,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Ok(())
     }
 
-    // open_l_term_to_espace: the combination of term definitions of the row, over lar_solver
-    // columns, with the fixed ones in the returned constant.
     fn open_l_term_to_espace(&mut self, row: usize) -> Result<Rational, SmtError> {
         let hooks = &mut self.hooks;
         let solver = &*self.lra;
@@ -880,8 +828,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Ok(constant)
     }
 
-    // process_m_changed_f_columns: recalculates the equations that the columns that became fixed or
-    // stopped being fixed, and the changed terms, touch.
     fn process_changed_fixed_columns(&mut self, f_vector: &mut Vec<usize>) -> Result<(), SmtError> {
         for column in self.hooks.changed_fixed_columns.elems.clone() {
             let hooks = &mut self.hooks;
@@ -962,7 +908,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Ok(())
     }
 
-    // is_big_term_or_no_term: also marks the terms ignored for their big numbers.
     fn is_big_term_or_no_term(&mut self, column: usize) -> Result<bool, SmtError> {
         let solver = &*self.lra;
         if column >= solver.get_column_count() || !solver.has_term(column) {
@@ -983,10 +928,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Ok(false)
     }
 
-    // Fresh definitions.
-
-    // fresh_var_step: step 7 of the paper. With the smallest coefficient a of k in row h, the fresh
-    // column xt = k + sum (a_i div a) x_i replaces k in the equations of F.
     fn fresh_var_step(&mut self, row: usize, key: usize, ahk: &Rational) {
         let hooks = &mut self.hooks;
         let fresh = hooks.var_register.add_var(NO_VAR);
@@ -1005,8 +946,6 @@ impl<'a, 'l> Dio<'a, 'l> {
                 fresh_term.add_monomial(&quotient, cell.column);
             }
         }
-        // std::make_pair copies the term with lar_term's copy constructor, and the bij_map assigns
-        // it, so the stored term is reinserted twice in iteration order.
         let copied = LarTerm::from_entries(fresh_term.iter());
         let stored = LarTerm::from_entries(copied.iter());
         hooks
@@ -1028,8 +967,6 @@ impl<'a, 'l> Dio<'a, 'l> {
                 .pivot_term_to_row_given_cell(&fresh_term, cell, key, 1);
         }
     }
-
-    // Solving F.
 
     fn process_f_and_tighten_terms(
         &mut self,
@@ -1073,8 +1010,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         self.lra.settings_mut().stats.dio_rewrite_conflicts += 1;
     }
 
-    // rewrite_eqs: steps 6 and 7 of the paper on the equation of F with the smallest coefficient,
-    // and of those the one whose substitution fills the fewest cells.
     fn rewrite_eqs(&mut self, f_vector: &mut Vec<usize>) -> DioMove {
         if f_vector.is_empty() {
             return DioMove::Undef;
@@ -1135,7 +1070,6 @@ impl<'a, 'l> Dio<'a, 'l> {
             self.hooks.key_to_row.insert(chosen_key, chosen_row);
             self.hooks.row_to_key.insert(chosen_row, chosen_key);
             self.eliminate_var_in_f(chosen_row, chosen_key, chosen_sign);
-            // TypeScript moves the last row into the gap.
             f_vector.swap_remove(chosen_index);
         } else {
             self.fresh_var_step(
@@ -1147,8 +1081,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         DioMove::Continue
     }
 
-    // find_minimal_abs_coeff: the first column with the smallest coefficient, its sign, and the
-    // Markowitz number of the pivot.
     fn find_minimal_abs_coeff(&self, row: usize) -> MinimalCoeff {
         let e_matrix = &self.hooks.e_matrix;
         let mut ahk = Rational::zero();
@@ -1175,8 +1107,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         }
     }
 
-    // normalize_e_by_gcd: the gcd of the coefficients after dividing the equation by it, or None
-    // on the conflict of a gcd that does not divide the constant.
     fn normalize_e_by_gcd(&mut self, row: usize) -> Option<Rational> {
         let gcd = get_gcd_of_coeffs(
             self.hooks.e_matrix.rows[row].iter().map(|cell| &cell.coeff),
@@ -1197,7 +1127,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Some(gcd)
     }
 
-    // eliminate_var_in_f: substitutes the column solved by the row in the other equations of F.
     fn eliminate_var_in_f(&mut self, row: usize, key: usize, sign: i64) {
         let hooks = &mut self.hooks;
         let constant = hooks.sum_of_fixed[row].clone();
@@ -1228,9 +1157,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         }
     }
 
-    // Tightening the bounds of term columns.
-
-    // tighten_terms_with_S: the terms whose bounds changed, the most shared first.
     fn tighten_terms_with_s(&mut self) -> Result<DioMove, SmtError> {
         let mut sorted_terms = Vec::new();
         let mut processed_terms = Vec::new();
@@ -1301,8 +1227,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         self.tighten_on_espace(column)
     }
 
-    // init_substitutions: m_espace is the term over local columns with its fixed part in m_c, and
-    // m_lspace explains it. False on a big number.
     fn init_substitutions(
         &mut self,
         column: usize,
@@ -1376,8 +1300,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Ok(join_moves(dio_move, tightened))
     }
 
-    // find_var_to_substitute_on_espace: the queued column whose substitution adds the fewest new
-    // columns, drawn at random among ties, and the queued columns no longer in m_espace dropped.
     fn find_var_to_substitute_on_espace(
         &mut self,
         queue: &mut ProtectedQueue,
@@ -1432,7 +1354,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Ok(best)
     }
 
-    // subs_qfront_by_fresh: replaces k by its fresh definition, which leaves m_lspace as it is.
     fn subs_by_fresh(
         &mut self,
         key: usize,
@@ -1461,8 +1382,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         self.tighten_on_espace(column)
     }
 
-    // subs_qfront_by_S: replaces k by the equation solved for it, and adds that equation's
-    // explanation to m_lspace.
     fn subs_by_s(
         &mut self,
         key: usize,
@@ -1498,7 +1417,6 @@ impl<'a, 'l> Dio<'a, 'l> {
     fn process_fixed_in_espace(&mut self) {
         let solver = &*self.lra;
         let hooks = &mut self.hooks;
-        // TypeScript's isFixed of a column out of range, as of a fresh column's -1, is false.
         let is_fixed =
             |external: usize| external < solver.get_column_count() && solver.is_fixed(external);
         let mut fixed = Vec::new();
@@ -1518,8 +1436,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         }
     }
 
-    // tighten_on_espace: with g the gcd of m_espace, the bounds of the term column move to the
-    // nearest values congruent to m_c modulo g, and a constant m_espace is checked against them.
     fn tighten_on_espace(&mut self, column: usize) -> Result<DioMove, SmtError> {
         let gcd = get_gcd_of_coeffs(
             self.hooks
@@ -1588,7 +1504,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Ok(())
     }
 
-    // tighten_bounds_for_non_trivial_gcd: whether tightening the bound found a conflict.
     fn tighten_bounds_for_non_trivial_gcd(
         &mut self,
         gcd: &Rational,
@@ -1606,8 +1521,6 @@ impl<'a, 'l> Dio<'a, 'l> {
             && self.tighten_bound_kind(gcd, column, &bound.value, &remainder, is_upper)?)
     }
 
-    // tighten_bound_kind: t = g*t' + m_c <= rs gives t <= rs - (rs - m_c) mod g, and a lower bound
-    // likewise. The fixed columns whose coefficients g divides do not explain the new bound.
     fn tighten_bound_kind(
         &mut self,
         gcd: &Rational,
@@ -1661,7 +1574,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Ok(true)
     }
 
-    // open_fixed_from_ml: the fixed columns of a combination of term definitions.
     fn open_fixed_from_ml(&self, monomials: &[Monomial]) -> Result<TermWithIndex, SmtError> {
         let solver = &*self.lra;
         let mut result = TermWithIndex::default();
@@ -1683,8 +1595,6 @@ impl<'a, 'l> Dio<'a, 'l> {
         Ok(self.explain_fixed(&self.open_fixed_from_ml(monomials)?.data, gcd))
     }
 
-    // explain_fixed: the bounds of the fixed columns, but those whose coefficients a nonzero gcd
-    // divides.
     fn explain_fixed(&self, monomials: &[Monomial], gcd: &Rational) -> Dependency {
         let solver = &*self.lra;
         let mut dep = None;
@@ -1701,7 +1611,6 @@ impl<'a, 'l> Dio<'a, 'l> {
     }
 }
 
-// The result of find_minimal_abs_coeff.
 struct MinimalCoeff {
     ahk: Rational,
     column: usize,
@@ -1710,7 +1619,6 @@ struct MinimalCoeff {
 }
 
 impl DioHooks {
-    // The columns of the row that a solved or a fresh definition substitutes, queued.
     fn push_substitutable_columns_of_row(&mut self, row: usize) {
         let columns: Vec<usize> = self.e_matrix.rows[row]
             .iter()
@@ -1722,7 +1630,6 @@ impl DioHooks {
         }
     }
 
-    // add_two_entries: adds an equation times coeff to another.
     fn add_two_entries(&mut self, coeff: &Rational, from: usize, to: usize) {
         self.e_matrix.add_rows(coeff, from, to);
         self.l_matrix.add_rows(coeff, from, to);

@@ -1,7 +1,3 @@
-//! Prep.ship's encoding: the text each backend receives for an obligation, after Prep.normalize_expand
-//! and the backend's frontend, and the theory of the proofs Isabelle found. The encoding slice of
-//! `src/prover/prove.ts`; deciding, threads and reuse are stage P6.
-
 use crate::errors::{ObligationError, Result};
 use crate::expression::Sequent;
 use crate::index::PrintedObligation;
@@ -17,17 +13,12 @@ use crate::smt::encode::encode_smt;
 use crate::smt::rewrite::EncodingSession;
 use crate::zenon::encode::encode_zenon;
 
-// The text Prep.ship sends a backend after Prep.normalize_expand. It fails with an unsupported
-// error for what Prove It can't encode.
 type Encoder = fn(usize, &Sequent, &Method, &mut EncodingSession) -> Result<String>;
 
-// Action.process_obligation, the frontend for every backend but LS4, Isabelle included, then
-// Prep.flatten.
 fn ship_first_order(sequent: &Sequent) -> Result<Sequent> {
     flatten(&process_obligation(sequent)?)
 }
 
-// Params.smt_logic.
 const SMT_LOGIC: &str = "UFNIA";
 
 /// Whether `prover` receives Smtlib.pp_print_obligation's text, as the methods of Prep's
@@ -38,7 +29,6 @@ pub fn is_smt_lib(prover: &str) -> bool {
     matches!(prover, "smt" | "z3" | "cvc3" | "yices" | "verit")
 }
 
-// Prep.gen_smt_solve writes the resource budget before the encoding.
 fn encode_smt_problem(
     _id: usize,
     sequent: &Sequent,
@@ -82,7 +72,6 @@ fn encode_zenon_problem(
     encode_zenon(id, &ship_first_order(sequent)?)
 }
 
-// tlapm names the theory after its temporary file, and Prove It after the obligation.
 fn encode_isabelle_problem(
     id: usize,
     sequent: &Sequent,
@@ -126,7 +115,6 @@ fn encode_spass_problem(
     Ok(text)
 }
 
-// Pltl.process_obligation is LS4's frontend.
 fn encode_ls4_problem(
     _id: usize,
     sequent: &Sequent,
@@ -136,7 +124,6 @@ fn encode_ls4_problem(
     encode_ptl(sequent)
 }
 
-// The ENCODERS table.
 fn get_encoder(prover: &str) -> Result<Encoder> {
     match prover {
         "smt" | "z3" => Ok(encode_smt_problem),
@@ -196,7 +183,6 @@ pub fn encode_for_backend(
     encode_normalized(prover, obligation.id, &sequent, &method, session)
 }
 
-/// What one method concluded about an obligation, as far as the theory needs it.
 #[derive(Clone, Debug)]
 pub struct ProofAttempt {
     pub method: Method,
@@ -204,11 +190,6 @@ pub struct ProofAttempt {
     pub is_reused: bool,
 }
 
-/// The theory of the proofs Isabelle found, from each obligation's attempts (its report's) in
-/// order. tlapm also writes Zenon's proofs there. The TypeScript makes every proof's sequent
-/// before it writes any; this writes each as it makes it and keeps only its lines, which fails
-/// the same way, since a sequent's error comes first and writing depends on the proof alone, but
-/// holds no sequent: a module's thousands of them can take gigabytes.
 pub fn encode_proof_theory(
     name: &str,
     attempts: &[Vec<ProofAttempt>],

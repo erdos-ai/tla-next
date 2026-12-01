@@ -1,12 +1,4 @@
-//! Ported from Z3 (src/smt/dyn_ack.cpp), MIT license, see z3-license.txt, through `dyn-ack.ts`.
-//! Dynamic Ackermann reduction with Z3's default DACK_ROOT strategy: a pair of applications whose
-//! congruence is the root of conflicts often enough gets the clause f(a) = f(b) or some a_i !=
-//! b_i, so the search can learn from it without the E-graph. dack.eq is off by default, so
-//! equalities are not tracked.
-//!
-//! `DynAckManager` keeps the context, so its own fields are this struct, held by the context as
-//! `dyn_ack`, and its methods that reach the context are `impl Context` methods named
-//! `dyn_ack_<method>`.
+//! Ported from Z3 (src/smt/dyn_ack.cpp), MIT license, see z3-license.txt.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -17,13 +9,11 @@ use crate::core::context::Context;
 use crate::core::literal::{Literal, negate};
 use crate::util::error::SmtError;
 
-// dyn_ack_params defaults: dack.threshold, dack.factor, dack.gc and dack.gc_inv_decay.
 const DACK_THRESHOLD: u32 = 10;
 const DACK_FACTOR: f64 = 0.1;
 const DACK_GC: u32 = 2000;
 const DACK_GC_INV_DECAY: f64 = 0.8;
 
-/// A pair of applications; the TypeScript's key `${first},${second}` is the pair itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct AppPair {
     first: Expr,
@@ -33,7 +23,6 @@ struct AppPair {
 #[derive(Clone, Debug, Default)]
 pub struct DynAckManager {
     app_pair2num_occs: HashMap<AppPair, u32>,
-    /// The pairs that hold references to their applications. A pair can appear more than once.
     app_pairs: Vec<AppPair>,
     to_instantiate: Vec<AppPair>,
     qhead: usize,
@@ -47,13 +36,10 @@ impl DynAckManager {
         Self::default()
     }
 
-    /// The Ackermann lemmas of the search so far.
     pub fn get_num_instances(&self) -> u32 {
         self.num_instances
     }
 
-    /// The deletion handler of an instance's clause, `() => this.instantiated.delete(pair.key)`:
-    /// the pair can be instantiated again.
     pub(crate) fn remove_instantiated(&mut self, first: Expr, second: Expr) {
         self.instantiated.remove(&AppPair { first, second });
     }
@@ -79,8 +65,6 @@ impl Context {
         Ok(())
     }
 
-    /// cg_conflict_eh, which DACK_ROOT turns into cg_eh: the congruence of the two applications is
-    /// the root of a conflict.
     pub fn dyn_ack_cg_conflict_eh(&mut self, input_first: Expr, input_second: Expr) {
         if self.m.decls[input_first as usize] == OP_EQ {
             return;
@@ -113,8 +97,6 @@ impl Context {
         }
     }
 
-    /// gc: decays every count, drops the pairs that fall to 1 or below, and queues the frequent
-    /// ones, most frequent first.
     fn dyn_ack_gc(&mut self) -> Result<(), SmtError> {
         self.dyn_ack.to_instantiate = Vec::new();
         self.dyn_ack.qhead = 0;
@@ -150,7 +132,6 @@ impl Context {
         let dyn_ack = &mut self.dyn_ack;
         dyn_ack.app_pairs.truncate(kept);
         let num_occs = &dyn_ack.app_pair2num_occs;
-        // `(left, right) => getNumOccs(right) - getNumOccs(left)`, a stable sort.
         dyn_ack
             .to_instantiate
             .sort_by_key(|pair| Reverse(num_occs.get(pair).copied().unwrap_or(0)));
@@ -191,7 +172,6 @@ impl Context {
             }
         }
         self.dyn_ack.app_pair2num_occs.remove(&pair);
-        // The pair stays in app_pairs, which still holds its references.
         self.dyn_ack.instantiated.insert(pair);
         literals.push(self.dyn_ack_mk_eq(pair.first, pair.second)?);
         for literal in &literals {

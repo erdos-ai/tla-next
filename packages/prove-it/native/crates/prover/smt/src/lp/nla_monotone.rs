@@ -1,8 +1,5 @@
 // Ported from Z3 (src/math/lp/nla_monotone_lemmas.h, src/math/lp/nla_monotone_lemmas.cpp), MIT
-// license, see z3-license.txt. The monotonicity lemmas of nla: the absolute value of a monomial is
-// at most, or at least, the product of its factors' absolute values when they are.
-//
-// Monics are monic indices (see nla_core.rs). Monotone has no state; its functions take the view.
+// license, see z3-license.txt.
 use std::cmp::Ordering;
 
 use prove_num::Rational;
@@ -48,7 +45,6 @@ impl Monotone {
         }
     }
 
-    // /\_i |m[i]| <= |val(m[i])| => |m| <= |product_i val(m[i])|
     fn monotonicity_lemma_gt(nla: &mut Nla<'_, '_>, monic: usize) {
         let lemma = LemmaBuilder::new(nla);
         let mut product = Rational::one();
@@ -78,7 +74,6 @@ impl Monotone {
         lemma.add_ineq(nla, mk_ineq(variable, cmp, product));
     }
 
-    // /\_i |m[i]| >= |val(m[i])| => |m| >= |product_i val(m[i])|
     fn monotonicity_lemma_lt(nla: &mut Nla<'_, '_>, monic: usize) {
         let lemma = LemmaBuilder::new(nla);
         let mut product = Rational::one();
@@ -108,10 +103,6 @@ mod tests {
     use super::*;
     use crate::lp::nla_core::tests::{NlaFixture, show_lemmas};
 
-    // The expected states and lemmas are the TS oracle's on the same setups.
-
-    // |x*y| = 1 below |2 * 3|: the bounds explain the lemma away, and the second call is
-    // throttled.
     #[test]
     fn bounds_a_monic_below_its_product() {
         let (mut fixture, _) = NlaFixture::mk_scenario(
@@ -132,7 +123,6 @@ mod tests {
         assert_eq!(show_lemmas(&fixture.core), ["[] {0,1,3}"]);
     }
 
-    // |x*y| = 10 above |-2 * 3|.
     #[test]
     fn bounds_a_monic_above_its_product() {
         let (mut fixture, _) = NlaFixture::mk_scenario(

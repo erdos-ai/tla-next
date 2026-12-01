@@ -11,7 +11,6 @@ use crate::llproof::{Lemma, LlProof, LlRule, connect};
 use crate::mltoll::Translated;
 use crate::proof::{Proof, RuleName};
 
-/// The lemma's name, the terms it's instantiated with, the conclusions it uses and its branches.
 type LlArgs = (String, Vec<Expr>, Vec<Expr>, Vec<Vec<Expr>>);
 
 type Shape = fn(&str, &[Expr]) -> Result<LlArgs, ZenonError>;
@@ -20,7 +19,6 @@ fn get_shape_error(name: &str) -> ZenonError {
     ZenonError::new(format!("Zenon: the rule {name} has too few arguments"))
 }
 
-/// The first `count` arguments, or the error that the rule has too few.
 fn split_args<'a>(
     name: &str,
     args: &'a [Expr],
@@ -118,7 +116,6 @@ fn binbeta(name: &str, args: &[Expr]) -> Result<LlArgs, ZenonError> {
     ))
 }
 
-/// The hypotheses in one branch, or one branch each.
 fn get_hypothesis_branches(is_split: bool, hypotheses: &[Expr]) -> Vec<Vec<Expr>> {
     if is_split {
         hypotheses
@@ -130,7 +127,6 @@ fn get_hypothesis_branches(is_split: bool, hypotheses: &[Expr]) -> Vec<Vec<Expr>
     }
 }
 
-/// A conclusion, two terms and then the hypotheses, in one branch or one branch each.
 fn with_terms(is_split: bool, name: &str, args: &[Expr]) -> Result<LlArgs, ZenonError> {
     let (head, hypotheses) = split_args(name, args, 3)?;
     Ok((
@@ -141,7 +137,6 @@ fn with_terms(is_split: bool, name: &str, args: &[Expr]) -> Result<LlArgs, Zenon
     ))
 }
 
-/// A conclusion and then the hypotheses, in one branch or one branch each.
 fn without_terms(is_split: bool, name: &str, args: &[Expr]) -> Result<LlArgs, ZenonError> {
     let (head, hypotheses) = split_args(name, args, 1)?;
     Ok((
@@ -270,7 +265,6 @@ fn get_shape(name: &str) -> Option<Shape> {
     Some(shape)
 }
 
-/// The pieces of an enumerated set: its first element and the set of the others.
 fn get_split(exprs: &Expressions, set: &Expr, is_set_of: bool) -> Option<(Expr, Expr)> {
     let is_split = set.kind == Kind::App
         && *set.symbol == *(if is_set_of { "TLA.set" } else { "TLA.addElt" })
@@ -336,7 +330,6 @@ impl TlaTranslation<'_, '_> {
         }))
     }
 
-    /// The membership in an enumerated set, one element at a time.
     fn get_membership(
         &mut self,
         element: &Expr,
@@ -401,7 +394,6 @@ impl TlaTranslation<'_, '_> {
         ))
     }
 
-    /// The non-membership in an enumerated set, one element at a time.
     fn get_non_membership(
         &mut self,
         element: &Expr,

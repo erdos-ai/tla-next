@@ -1,11 +1,5 @@
 //! Ported from Isabelle2025's Provers/blast.ML. Copyright (c) 1986-2025 University of Cambridge,
 //! Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! Conversion of the classical rules to tableau operations, each with the Isabelle tactic that
-//! replays it during proof reconstruction.
-//!
-//! (`provers/blast/rules.ts`.) The TypeScript's goal tactics for replay may raise when given their
-//! goal index (rev_dup_elim and dup_intr run then), so a replay tactic returns a `Res`.
 
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
@@ -49,8 +43,6 @@ pub struct RuleTemplate {
     pub prems: Vec<Vec<Template>>,
 }
 
-/// The conclusion becomes the goal or the negated assumption *False*: delete it. A premise without
-/// it is ill-formed and could make reconstruction fail.
 fn delete_concl(state: &BlastState, prems: Vec<BlastTerm>) -> Option<Vec<BlastTerm>> {
     let position = prems.iter().position(|prem| {
         let BlastTermNode::App { fun, arg } = &**prem else {
@@ -71,8 +63,6 @@ fn delete_concl(state: &BlastState, prems: Vec<BlastTerm>) -> Option<Vec<BlastTe
     Some(prems)
 }
 
-/// Skolemizes a premise with placeholder Skolem terms, adding them to skolems in the order that
-/// blast names them.
 fn sko_prem(skolems: &mut Vec<BlastTerm>, prem: &BlastTerm) -> BlastTerm {
     let Some(body) = dest_const_app(prem, "Pure.all") else {
         return prem.clone();
@@ -95,15 +85,12 @@ fn ill_formed(skolems: usize) -> RuleTemplate {
     }
 }
 
-/// The goal and the assumptions of a skolemized premise.
 fn goal_and_prems(trueprop: &str, skolemized: &BlastTerm) -> Vec<BlastTerm> {
     let mut items = vec![mk_goal(strip_blast_imp_concl(trueprop, skolemized))];
     items.extend(strip_blast_imp_prems(trueprop, skolemized));
     items
 }
 
-/// fromRule's convertRule, which expects an elimination rule to have a formula variable as its
-/// conclusion.
 fn make_elim_template(state: &BlastState, rule: &Thm) -> Res<RuleTemplate> {
     let trueprop = &*state.context.data.trueprop;
     let term = from_term(&state.context.logic.consts, &rule.prop)?;
@@ -149,7 +136,6 @@ fn make_elim_template(state: &BlastState, rule: &Thm) -> Res<RuleTemplate> {
     })
 }
 
-/// fromIntrRule's conversion.
 fn make_intro_template(state: &BlastState, rule: &Thm) -> Res<RuleTemplate> {
     let trueprop = &*state.context.data.trueprop;
     let term = from_term(&state.context.logic.consts, &rule.prop)?;
@@ -186,7 +172,6 @@ fn make_intro_template(state: &BlastState, rule: &Thm) -> Res<RuleTemplate> {
     })
 }
 
-/// Like dup_elim, but puts the duplicated major premise first.
 fn rev_dup_elim(rule: &Thm) -> Res<Thm> {
     let result = without_limits(|| seq_head(&assumption(2, &rsn(rule, 2, &revcut_rl())?)?))?;
     result.ok_or_else(|| error_exn("rev_dup_elim: Seq.hd"))
@@ -198,7 +183,6 @@ fn count_new_hyps(prem: &[BlastTerm]) -> usize {
         .count()
 }
 
-/// Rotates the assumptions in all new subgoals for the LIFO discipline.
 fn rot_subgoals_tac(is_rotated: bool, prems: Rc<Vec<Vec<BlastTerm>>>, index: i32) -> Tactic {
     Rc::new(move |state| {
         let counts: Vec<usize> = if is_rotated {
@@ -216,8 +200,6 @@ fn rot_subgoals_tac(is_rotated: bool, prems: Rc<Vec<Vec<BlastTerm>>>, index: i32
     })
 }
 
-/// Resolution or matching: if the inference updated the branch, the proof state may be updated.
-/// Matching keeps the tactics more deterministic in the presence of variables.
 fn emtac(is_updated: bool, rule: Thm) -> GoalTactic {
     if is_updated {
         eresolve_tac(&[rule])
@@ -278,11 +260,6 @@ fn intr_rule_tactic(
 /// A tableau rule: the formula it applies to, the formulae of each new branch, and the tactic
 /// for the flags upd (the inference updated the branch), dup (duplicate the formula) and rot
 /// (rotate the new hypotheses).
-///
-/// The TypeScript's InstantiatedRule, its only kind: a tableau rule from a rule's template. Blast
-/// tries the rules in order until one's major premise unifies, and often only checks that a rule
-/// exists, so this instantiates the template with fresh variables only when the major premise is
-/// used, and the premises only when they are.
 pub struct TableauRule {
     classical: Thm,
     rule: Thm,
@@ -295,7 +272,6 @@ pub struct TableauRule {
 }
 
 impl TableauRule {
-    /// Fresh variables for the template's, with the conclusion's set to *False*.
     fn get_vars(&self) -> &[BlastTerm] {
         self.vars.get_or_init(|| {
             (0..self.template.count)
@@ -368,7 +344,6 @@ impl TableauRule {
 }
 
 /// fromRule or fromIntrRule: None for an ill-formed rule. Its Skolem terms take their names now,
-/// as blast converts all the rules it looks up at once.
 fn instantiate_rule(
     state: &BlastState,
     vars: &[VarRef],
@@ -418,7 +393,6 @@ fn instantiate_rule(
     }))
 }
 
-/// Too flexible assertions or goals, such as those of (!!P. ~P) ==> 0 == 1.
 fn is_var_form(state: &BlastState, term: &BlastTerm) -> bool {
     matches!(&**term, BlastTermNode::Var { .. })
         || dest_const_app(term, &state.context.data.not_name)

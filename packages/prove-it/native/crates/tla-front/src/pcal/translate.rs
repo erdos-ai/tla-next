@@ -1,6 +1,3 @@
-//! What the translation does to the AST and the errors it reports, as `src/pcal/translate.ts`
-//! ports `pcal.PcalSymTab`, `PcalFixIDs`, `PcalTranslate.Explode` and the checks of `PcalTLAGen`.
-
 use std::cmp::Ordering;
 
 use super::ast::{
@@ -11,7 +8,6 @@ use super::ast::{
 };
 use super::{PcalError, bug, error, error_at};
 
-/// PcalSymTab's symbol types, which index TYPE_NAMES.
 const GLOBAL: usize = 0;
 const LABEL: usize = 1;
 const PROCEDURE: usize = 2;
@@ -148,8 +144,6 @@ impl SymbolTable {
                 lab_else,
                 ..
             } => {
-                // The Java extracts the then clause's statements and labeled statements before
-                // the else clause's.
                 for inner in unlab_then {
                     self.extract_stmt(inner, context)?;
                 }
@@ -254,8 +248,6 @@ impl SymbolTable {
         self.extract_body(&process.body, &process.name)
     }
 
-    /// The PcalSymTab constructor: collects the algorithm's variables, labels, procedures and
-    /// processes, reporting every redefinition at once.
     fn create(ast: &Algorithm) -> Result<SymbolTable, PcalError> {
         let mut table = SymbolTable::default();
         table.insert_symbol(GLOBAL, "pc", "");
@@ -282,9 +274,6 @@ impl SymbolTable {
         Ok(table)
     }
 
-    /// PcalSymTab.Disambiguate: renames each symbol whose name another symbol already uses, by
-    /// appending "_", then the letters of its context, then its type. Returns whether it renamed
-    /// any.
     fn disambiguate(&mut self) -> bool {
         let mut is_any = false;
         for kind in 0..=TYPE_COUNT {
@@ -323,7 +312,6 @@ impl SymbolTable {
         is_any
     }
 
-    /// PcalSymTab.CheckForDefaultInitValue.
     fn check_for_default_init_value(&self) -> Result<(), PcalError> {
         let uses: Vec<String> = self
             .symbols
@@ -341,7 +329,6 @@ impl SymbolTable {
     }
 }
 
-/// PcalTranslate's token constructors, which leave the column 0.
 fn string_token(string: &str) -> Token {
     create_token(string, 0, STRING)
 }
@@ -358,8 +345,6 @@ fn ident_token(string: &str) -> Token {
     create_token(string, 0, IDENT)
 }
 
-/// PcalFixIDs.Fix: replaces every identifier with the name PcalSymTab.Disambiguate chose for it,
-/// and closes each process's set of called procedures over the procedures they call.
 struct Fixer<'a> {
     table: &'a mut SymbolTable,
     log: &'a mut Vec<String>,
@@ -635,7 +620,6 @@ impl Fixer<'_> {
     }
 }
 
-/// PcalTranslate.TokVectorToExpr: copies the tokens onto one line, spaces columns apart.
 fn tokens_to_expr(tokens: &[Token], spaces: i64) -> Expr {
     let mut line: Vec<Token> = Vec::new();
     for token in tokens {
@@ -649,8 +633,6 @@ fn tokens_to_expr(tokens: &[Token], spaces: i64) -> Expr {
     create_normalized_expr(vec![line])
 }
 
-/// PcalTranslate.MakeNewStackTopExprPretty: lays out a pushed stack frame one field per line
-/// with the "|->" aligned.
 fn prettify_stack_top_expr(expr: &Expr) {
     let count = expr.tokens.len();
     for (line_index, line) in expr.tokens.iter().enumerate() {
@@ -753,7 +735,6 @@ fn update_pc(next: Option<&str>) -> StmtRef {
     )
 }
 
-/// `Head(stack).field`.
 fn get_stack_head_tokens(field: &str) -> Vec<Token> {
     vec![
         ident_token("Head"),
@@ -765,7 +746,6 @@ fn get_stack_head_tokens(field: &str) -> Vec<Token> {
     ]
 }
 
-/// `Tail(stack)`.
 fn get_stack_tail_tokens() -> Vec<Token> {
     vec![
         ident_token("Tail"),
@@ -779,8 +759,6 @@ fn create_stack_head_expr(field: &str) -> Expr {
     create_normalized_expr(vec![get_stack_head_tokens(field)])
 }
 
-/// The `<< [ procedure |-> "name", pc |-> ..., var |-> var ] >> \o ...` that ExplodeCall and
-/// ExplodeCallReturn push onto the stack.
 fn create_stack_push_expr(
     procedure: &str,
     pc_tokens: Vec<Token>,
@@ -819,16 +797,12 @@ fn create_stack_push_expr(
     expr
 }
 
-/// CopyAndExplodeLastStmt's triple: the statements with their last one exploded, which are the
-/// statements given unless they were empty, the labeled statements the explosion split off, and
-/// whether control falls off the end needing a pc update.
 struct Exploded {
     stmts: Option<Vec<StmtRef>>,
     labeled: Vec<StmtRef>,
     needs_goto: bool,
 }
 
-/// A statement list of a node that the explosion changes in place.
 #[derive(Clone, Copy)]
 enum Field {
     Then,
@@ -867,14 +841,10 @@ fn push_field(node: &StmtRef, field: Field, stmt: StmtRef) {
     }
 }
 
-/// PcalTranslate.Explode: turns each labeled statement into an atomic action that checks and
-/// sets pc, and calls, returns and gotos into stack and pc assignments. Statement lists nested in
-/// the original AST are exploded in place, as the Java does, so the original AST changes too.
 struct Exploder<'a> {
     table: &'a SymbolTable,
     ast: &'a Algorithm,
     omit_pc: bool,
-    /// The procedure being exploded, which a return comes from.
     procedure: Option<String>,
 }
 
@@ -884,8 +854,6 @@ impl Exploder<'_> {
         (entry, &self.ast.prcds[entry.index])
     }
 
-    /// The statements a call explodes into after its stack push: the parameters' and the
-    /// procedure variables' initial values and the jump to the procedure's first label.
     fn create_call_stmts(
         &self,
         assign: StmtRef,
@@ -1054,7 +1022,6 @@ impl Exploder<'_> {
         self.create_call_stmts(assign, to_index, pos, to, args)
     }
 
-    /// Explodes a statement list of node in place, as the Java passes the node's own list.
     fn explode_field(
         &mut self,
         node: &StmtRef,
@@ -1079,8 +1046,6 @@ impl Exploder<'_> {
         ))
     }
 
-    /// PcalTranslate.CopyAndExplodeLastStmt: explodes the last statement of stmts in place,
-    /// recursing into the branches of a trailing if, either or with.
     fn copy_and_explode_last_stmt(
         &mut self,
         stmts: &mut Vec<StmtRef>,
@@ -1219,7 +1184,6 @@ impl Exploder<'_> {
         Ok(exploded)
     }
 
-    /// Explodes a copy of the statements, whose last statement it changes in place.
     fn explode_copy(
         &mut self,
         stmts: &[StmtRef],
@@ -1277,8 +1241,6 @@ impl Exploder<'_> {
         Ok(result)
     }
 
-    /// PcalTranslate.ExplodeWhile: the loop's label tests the condition, running the unlabeled
-    /// body or the statements after the loop.
     fn explode_while(
         &mut self,
         labeled: &StmtRef,
@@ -1412,10 +1374,6 @@ impl Exploder<'_> {
     }
 }
 
-/// The parts of PcalTLAGen.generate that change the AST or throw: GenVarsAndDefs's check that
-/// there are variables, and GenAssign's sorting of multiple assignments and its checks that each
-/// variable is declared and assigned at most once per step. Changed counts the assignments to
-/// each variable along the paths through a labeled statement.
 struct Generator {
     vars: Vec<String>,
 }
@@ -1528,17 +1486,11 @@ impl Generator {
     }
 }
 
-/// The exploded algorithm: the labeled statements of the algorithm's body or of each process's,
-/// and whether the symbol table renamed symbols, whose report comments
-/// PCalTLAGenerator puts before the translation.
 pub struct ExplodedAlgorithm {
     pub bodies: Vec<Vec<StmtRef>>,
     pub is_renamed: bool,
 }
 
-/// PCalTLAGenerator.removeNameConflicts followed by translate, for what they do to the AST and
-/// the errors they report: the symbol table's renaming, PcalFixIDs, PcalTranslate.Explode and the
-/// checks PcalTLAGen makes while generating the TLA+ translation, which SANY discards.
 pub fn translate_algorithm(
     ast: &mut Algorithm,
     omit_pc: bool,

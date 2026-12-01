@@ -38,7 +38,6 @@ struct Sized {
     thm: Thm,
 }
 
-/// Thm_Heap's order: by size, then by proposition.
 fn compare_sized(left: &Sized, right: &Sized) -> Ordering {
     left.size
         .cmp(&right.size)

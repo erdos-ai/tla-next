@@ -1,18 +1,4 @@
-//! Ported from Z3 (src/qe/lite/qe_lite_tactic.cpp, src/qe/mbp/mbp_solve_plugin.cpp), MIT license,
-//! through `qe-lite.ts`. The qe-lite tactic of Z3's ufnia strategy: each quantifier, innermost
-//! first, loses the variables that its body defines by an equality, Fourier-Motzkin elimination
-//! removes integer variables that only occur in bounds, and a quantifier over a small integer range
-//! becomes a finite disjunction. Like Z3, the port counts references, so that expressions are
-//! created and deleted in Z3's order. Arrays, bit-vectors and datatypes are not ported, as tlapm's
-//! encoding does not produce them.
-//!
-//! # Design
-//!
-//! The TypeScript's `ElimStar` is a rewriter whose `reduceQuantifier` calls back into `QeLite`,
-//! which owns it. Here qe_lite::impl's state (eq_der, fm and the rewriter) is the configuration
-//! [`ElimCfg`] of the rewriter `QeLite` owns, so the hook reaches it as `self`. The recursions of
-//! `reduce_formula` and `collect_negative_equalities` stop past `MAX_RECURSION_DEPTH`
-//! (design/smt-core.md, recursion).
+//! Ported from Z3 (src/qe/lite/qe_lite_tactic.cpp, src/qe/mbp/mbp_solve_plugin.cpp), MIT license.
 
 use prove_num::Int;
 
@@ -34,20 +20,17 @@ use crate::core::var_subst::{VarSubst, collect_used_vars};
 use crate::util::error::SmtError;
 use crate::util::hashtable::ObjHashtable;
 
-// qe_lite's EXPAND_BOUND_LIMIT: the largest integer range that is expanded.
 const EXPAND_BOUND_LIMIT: i64 = 10000;
 
 fn mk_recursion_error() -> SmtError {
     SmtError::Unsupported("qe-lite nests too deeply".into())
 }
 
-// An inclusive integer bound of a variable.
 struct Bound {
     is_lower: bool,
     value: Int,
 }
 
-/// elim_cfg with qe_lite::impl's state: rewrites the quantifiers bottom-up.
 #[derive(Clone, Debug)]
 pub struct ElimCfg {
     der: EqDer,
@@ -68,7 +51,6 @@ impl RewriterConfig for ElimCfg {
 }
 
 impl ElimCfg {
-    // bool_rewriter's mk_and and mk_or, with a reference to the result.
     fn mk_and(&mut self, m: &mut AstManager, args: &[Expr]) -> Result<Expr, SmtError> {
         let rewriter = &mut self.rewriter;
         m.with_temporaries(|m| rewriter.mk_and(m, args))
@@ -79,7 +61,6 @@ impl ElimCfg {
         m.with_temporaries(|m| rewriter.mk_or(m, args))
     }
 
-    // elim_cfg::reduce_quantifier.
     fn reduce_quantifier_core(
         &mut self,
         m: &mut AstManager,
@@ -121,8 +102,6 @@ impl ElimCfg {
         Ok(result)
     }
 
-    // operator()(index_set, index_of_bound, expr_ref&): each disjunct is a conjunction to reduce.
-    // The formula comes with a reference, and so does the result.
     fn reduce_formula(
         &mut self,
         m: &mut AstManager,
@@ -155,8 +134,6 @@ impl ElimCfg {
         Ok(result)
     }
 
-    // operator()(index_set, index_of_bound, expr_ref_vector&): a single non-ground conjunct is
-    // reduced as a disjunction, and otherwise eq_der and fm run.
     fn reduce_conjs(
         &mut self,
         m: &mut AstManager,
@@ -184,16 +161,12 @@ impl ElimCfg {
         self.fm.num_vars = num_vars;
         self.der.apply(m, fmls)?;
         self.fm.apply(m, fmls)?;
-        // ar_der checks the limit for each formula. tlapm's formulas have no arrays for it to
-        // solve.
         for _ in 0..fmls.len() {
             m.limit.checkpoint()?;
         }
         Ok(())
     }
 
-    // collect_negative_equalities: whether every occurrence of the variable is in a negative
-    // equality with a term without it, or outside any equality.
     fn collect_negative_equalities(
         &self,
         m: &AstManager,
@@ -263,9 +236,6 @@ impl ElimCfg {
         Ok(!is_occurring(m, index, expr)?)
     }
 
-    // eliminate_diseq_vars: an integer variable that occurs only in negative equalities can avoid
-    // every value they name, so those equalities are false. The body comes with a reference, and
-    // so does the result.
     fn eliminate_diseq_vars(
         &mut self,
         m: &mut AstManager,
@@ -299,7 +269,6 @@ impl ElimCfg {
         Ok(result)
     }
 
-    // extract_var_bound: an inclusive integer bound of the variable that a conjunct states.
     fn get_bound(&self, m: &AstManager, expr: Expr, index: usize) -> Option<Bound> {
         let is_negated = m.is_not(expr);
         let atom = if is_negated { m.get_arg(expr, 0) } else { expr };
@@ -346,8 +315,6 @@ impl ElimCfg {
         })
     }
 
-    // try_expand_bounded_quantifier: the disjunction of the body over every value of the integer
-    // variables when their ranges are small, with a reference, or -1.
     fn try_expand_bounded_quantifier(
         &mut self,
         m: &mut AstManager,
@@ -368,8 +335,6 @@ impl ElimCfg {
         if remaining.is_empty() {
             return Ok(-1);
         }
-        // Z3 checks the declaration at position i for the variable with de Bruijn index i, which
-        // is another variable's sort. This port checks the variable's own sort.
         if remaining
             .iter()
             .any(|index| sorts[num_decls - 1 - index] != SORT_INT)
@@ -436,7 +401,6 @@ impl ElimCfg {
         }
         let mut subst_map = RefVector::new();
         subst_map.resize(m, num_decls)?;
-        // Like Z3, an unused variable keeps the sort of the declaration at its index.
         for (index, is_used) in used.iter().copied().enumerate() {
             if !is_used {
                 let variable = m.mk_var(index as i32, sorts[index]);
@@ -470,7 +434,6 @@ impl ElimCfg {
             disjuncts.push(m, inst_body);
             m.dec_ref(inst_body)?;
             inst_conjs.reset(m)?;
-            // The rightmost variable moves first.
             let mut is_done = true;
             for position in (0..remaining.len()).rev() {
                 values[position] += Int::from(1);
@@ -495,7 +458,6 @@ impl ElimCfg {
     }
 }
 
-// qe_lite::impl.
 struct QeLite {
     elim_star: RewriterTpl<ElimCfg>,
 }
@@ -514,13 +476,10 @@ impl QeLite {
         }
     }
 
-    // operator()(expr_ref&): the result comes with a reference, which the caller releases.
     fn apply(&mut self, m: &mut AstManager, formula: Expr) -> Result<Expr, SmtError> {
         self.elim_star.rewrite(m, formula)
     }
 
-    // ~impl. elim_cfg releases nothing of its own, so the rewriter's caches go after the
-    // rewriter's, as the TypeScript releases them.
     fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.elim_star.cfg.rewriter.release(m)?;
         self.elim_star.engine.release(m)?;
@@ -529,8 +488,6 @@ impl QeLite {
     }
 }
 
-/// qe_lite_simplifier::reduce in a dependent_expr_state_tactic, on each formula with a
-/// quantifier. The tactic's m_dep holds the formula it read last, until the tactic is done.
 pub fn apply_qe_lite(m: &mut AstManager, goal: &mut Goal) -> Result<(), SmtError> {
     let mut qe = QeLite::new(m);
     let mut dep = -1;
@@ -557,7 +514,6 @@ pub fn apply_qe_lite(m: &mut AstManager, goal: &mut Goal) -> Result<(), SmtError
                     goal.update(m, index, formula)?;
                 }
             }
-            // The iterator of the simplifier's indices counts a step after each formula.
             m.limit.checkpoint()?;
             index += 1;
         }

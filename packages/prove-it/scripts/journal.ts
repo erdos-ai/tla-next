@@ -1,8 +1,3 @@
-// A journal of JSON entries, one to a line, that a long script appends to as it finishes each piece
-// of work, so that a run stopped part way can go on from it. A stop can leave the last line
-// unfinished: readers take only the lines a newline ends, and the run that goes on cuts the
-// unfinished line before appending, so that no entry is written onto its fragment.
-
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
 export const readJournal = <Entry>(path: string): Entry[] =>
@@ -13,7 +8,6 @@ export const readJournal = <Entry>(path: string): Entry[] =>
         .map((line): Entry => JSON.parse(line))
     : [];
 
-// Cuts the line a stop left unfinished. Call it once, before anything appends.
 export const repairJournal = (path: string) => {
   if (!existsSync(path)) return;
   const text = readFileSync(path, "utf8");

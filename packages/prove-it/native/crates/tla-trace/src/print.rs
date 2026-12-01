@@ -121,7 +121,6 @@ pub(crate) fn unsorted_prints() -> usize {
     UNSORTED_PRINTS.with(|prints| prints.get())
 }
 
-/// Clears the count of `unsorted_prints`.
 pub(crate) fn clear_unsorted_prints() {
     UNSORTED_PRINTS.with(|prints| prints.set(0));
 }
@@ -393,13 +392,11 @@ fn write_function(function: &Function, is_strict: bool, is_normalized: bool, out
 /// function, unless `is_sorted`.
 pub(crate) fn print_order(function: &Function, is_sorted: bool) -> Vec<usize> {
     match (&*function.written.borrow(), is_sorted) {
-        // `written[i]` is where the i-th key written sits in the domain.
         (Some(written), false) => written.iter().map(|&position| position as usize).collect(),
         _ => (0..function.domain.len()).collect(),
     }
 }
 
-/// A text's units as a string.
 pub(crate) fn text_string(units: &[u16]) -> String {
     java_text(units)
 }
@@ -446,14 +443,11 @@ pub fn holds_any_expansion(value: &Value) -> bool {
             && !matches!(expansion_size(lazy), Some(0 | 1))
 }
 
-// Whether a value is or holds ANY.
 fn holds_any(value: &Value) -> bool {
     matches!(value, Value::Lazy(lazy) if matches!(&***lazy, Lazy::Any))
         || held_values(value).iter().any(holds_any)
 }
 
-// The values a value holds: a set's elements, a function's keys and values, a lambda's domain
-// and a lazy set's operands.
 fn held_values(value: &Value) -> Vec<Value> {
     match value {
         Value::Set(_) | Value::Unsorted(_) => value.set_items().expect("an enumeration").to_vec(),
@@ -480,7 +474,6 @@ fn held_values(value: &Value) -> Vec<Value> {
     }
 }
 
-// How many elements a set of functions, of records or of tuples has, where it is known.
 fn expansion_size(lazy: &Lazy) -> Option<usize> {
     match lazy {
         Lazy::FunctionSet(domain, range) => {

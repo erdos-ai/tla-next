@@ -1,10 +1,5 @@
 //! Ported from Z3 (src/tactic/core/ctx_simplify_tactic.cpp, src/ast/num_occurs.cpp,
-//! src/tactic/goal_num_occurs.cpp), MIT license, through `ctx-simplify.ts`. The ctx-simplify
-//! tactic with ctx_propagate_assertions: in the context of a formula or a branch, a shared term
-//! that the context asserts becomes true, false or the value it equals.
-//!
-//! The recursion of `simplify` stops at `MAX_DEPTH`, as in Z3, so it needs no depth counter of the
-//! port's own.
+//! src/tactic/goal_num_occurs.cpp), MIT license.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,7 +9,6 @@ use crate::core::ref_vector::RefVector;
 use crate::core::rewriter::{Rewriter, TACTIC_REWRITER_OPTIONS};
 use crate::util::error::SmtError;
 
-// The max_depth and max_steps that mk_quant_preprocessor gives ctx-simplify.
 const MAX_DEPTH: u32 = 30;
 const MAX_STEPS: u64 = 5_000_000;
 
@@ -25,22 +19,15 @@ struct CachedResult {
 }
 
 struct CtxSimplifier {
-    // goal_num_occurs: how often each term with more than one reference occurs outside
-    // quantifiers. m_pinned holds the formulas it counted.
     occs: HashMap<Expr, u64>,
     pinned: RefVector,
-    // ctx_propagate_assertions: the value of each shared term in the current context, and the
-    // terms given one, which the trail holds.
     assertions: HashMap<Expr, Expr>,
     trail: RefVector,
     scopes: Vec<usize>,
-    // m_cache: the results of a shared term, the innermost level last, and the terms cached at
-    // each level. A cached term and its results are held.
     cache: HashMap<Expr, Vec<CachedResult>>,
     cache_undo: Vec<Vec<Expr>>,
     depth: u32,
     num_steps: u64,
-    // m_mk_app: mk_simplified_app, one reduction of the theory rewriters.
     rewriter: Rewriter,
 }
 
@@ -60,8 +47,6 @@ impl CtxSimplifier {
         }
     }
 
-    // operator(): a forward pass over the formulas, then a backward pass that also counts the
-    // occurrences of the forward pass's results.
     fn apply(&mut self, m: &mut AstManager, goal: &mut Goal) -> Result<(), SmtError> {
         if goal.is_inconsistent {
             return Ok(());
@@ -95,13 +80,11 @@ impl CtxSimplifier {
         self.pop(m, self.scopes.len())
     }
 
-    // cleanup: ~imp releases the cache, and then goal_num_occurs its formulas.
     fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.restore_cache(m, 0)?;
         self.pinned.reset(m)
     }
 
-    // goal_num_occurs::operator() with ignore_ref_count1 and ignore_quantifiers.
     fn count_occurrences(&mut self, m: &mut AstManager, goal: &Goal) {
         let mut visited = HashSet::new();
         let mut stack: Vec<Expr> = Vec::new();
@@ -134,8 +117,6 @@ impl CtxSimplifier {
         m.get_ref_count(expr) > 1 && self.occs.get(&expr).copied().unwrap_or(0) > 1
     }
 
-    // ctx_propagate_assertions::assert_expr: a shared atom gets its truth value, and a shared term
-    // that a positive equality equates with a value gets the value.
     fn assert_expr(&mut self, m: &mut AstManager, expr: Expr, is_negated: bool) {
         let mut atom = expr;
         let mut is_false = is_negated;
@@ -177,8 +158,6 @@ impl CtxSimplifier {
         self.trail.push(m, term);
     }
 
-    // pop: the assertions of the scopes, and then the results cached in them, the innermost
-    // first.
     fn pop(&mut self, m: &mut AstManager, num_scopes: usize) -> Result<(), SmtError> {
         if num_scopes == 0 {
             return Ok(());
@@ -250,7 +229,6 @@ impl CtxSimplifier {
             .map(|top| top.to)
     }
 
-    // m_mk_app, with a reference to the result.
     fn mk_app(
         &mut self,
         m: &mut AstManager,
@@ -262,7 +240,6 @@ impl CtxSimplifier {
         m.with_temporaries(|m| rewriter.mk_app(m, decl, args, sort))
     }
 
-    // The result comes with a reference, which the caller releases.
     fn simplify(&mut self, m: &mut AstManager, expr: Expr) -> Result<Expr, SmtError> {
         if self.depth >= MAX_DEPTH
             || self.num_steps >= MAX_STEPS
@@ -271,7 +248,6 @@ impl CtxSimplifier {
             m.inc_ref(expr);
             return Ok(expr);
         }
-        // tactic::checkpoint.
         m.limit.checkpoint()?;
         let known = self
             .get_cached(expr)
@@ -294,8 +270,6 @@ impl CtxSimplifier {
         Ok(result)
     }
 
-    // simplify_or_and: each argument is simplified in the context of the others before it, then of
-    // those after it. A disjunct is asserted false and a conjunct true.
     fn simplify_or_and(
         &mut self,
         m: &mut AstManager,
@@ -376,7 +350,6 @@ impl CtxSimplifier {
         Ok(simplified)
     }
 
-    // simplify_ite: the branches are simplified in the context of the condition and its negation.
     fn simplify_ite(&mut self, m: &mut AstManager, expr: Expr) -> Result<Expr, SmtError> {
         let condition = m.get_arg(expr, 0);
         let then_branch = m.get_arg(expr, 1);
@@ -442,7 +415,6 @@ impl CtxSimplifier {
     }
 }
 
-/// The ctx-simplify tactic, which the clean tactical resets when it is done.
 pub fn ctx_simplify(m: &mut AstManager, goal: &mut Goal) -> Result<(), SmtError> {
     let mut simplifier = CtxSimplifier::new(m);
     simplifier.apply(m, goal)?;

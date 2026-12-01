@@ -1,20 +1,5 @@
 // Ported from Z3 (src/math/lp/lar_solver.h, src/math/lp/lar_solver.cpp, src/math/lp/column.h,
-// src/math/lp/var_register.h), MIT license, see z3-license.txt. Columns for theory variables and
-// for terms, whose rows the tableau keeps, bounds with dependencies on the constraints that set
-// them, and the push and pop of all of it.
-//
-// How the TypeScript's shared objects and callbacks are held here:
-// - `core` owns the settings and the touched rows, which TypeScript shares between the two.
-// - The trail of closures is a Vec of `LarUndo`, applied in the same LIFO order by `pop`.
-// - A column's term is an index into `terms` (both grow and shrink together), not a shared object.
-// - `onChangedBounds` (nla's) is `is_reporting_changed_bounds`: findFeasibleSolution appends the
-//   columns it would pass to `changed_bounds_pending`, which nla drains.
-// - The Diophantine solver's `onAddTerm`/`onColumnBoundUpdate` are `dio_hooks`: the state its two
-//   callbacks touch, with the callbacks as LarSolver methods called where TypeScript calls them
-//   and their trail closures as `LarUndo` variants. Terms are referenced by their column, which
-//   identifies a live term as the object does. int-cube's save, clear and restore of onAddTerm is
-//   `is_add_term_hook_suspended`.
-// - nla_throttle's set of lemma signatures, whose undo is this trail, lives here.
+// src/math/lp/var_register.h), MIT license, see z3-license.txt.
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -45,7 +30,6 @@ struct AdjustedBound {
     bound: Rational,
 }
 
-// The column of a term, under its normalized term, with the first coefficient it was divided by.
 pub struct NormalizedTermColumn {
     pub coeff: Rational,
     pub column: usize,
@@ -54,24 +38,17 @@ pub struct NormalizedTermColumn {
 pub struct Column {
     pub lower_witness: Dependency,
     pub upper_witness: Dependency,
-    // The index of the column's term in `terms`.
     pub term: Option<usize>,
 }
 
-// has_lower_bound and has_upper_bound: the witness, value and strictness of a bound.
 pub struct BoundInfo {
     pub dep: Dependency,
     pub value: Rational,
     pub is_strict: bool,
 }
 
-// The state of the Diophantine solver that lar_solver's callbacks and the undo of an added term
-// touch: all of it but m_c and the gcd of a conflict.
 pub struct DioHooks {
-    // m_some_terms_are_ignored: a term was not integral or had a big number, so the GCD test and
-    // Gomory cuts run.
     pub has_ignored_terms: bool,
-    // The columns of the terms added since the last check, and of those in the equations.
     pub added_terms: Vec<usize>,
     pub active_terms: OrderedSet<usize>,
     pub changed_terms: IndexedUintSet,
@@ -79,21 +56,16 @@ pub struct DioHooks {
     pub changed_fixed_columns: IndexedUintSet,
     pub(crate) sum_of_fixed: Vec<Rational>,
     pub(crate) var_register: VarRegister,
-    // m_e_matrix: the equations over local columns. m_l_matrix: each as a combination of the term
-    // definitions, which explains it.
     pub(crate) e_matrix: StaticMatrix,
     pub(crate) l_matrix: StaticMatrix,
     pub(crate) infeas_explanation: Explanation,
     pub(crate) lspace: TermWithIndex,
     pub(crate) espace: TermWithIndex,
-    // m_k2s: the column each equation of S is solved for, and back. Only looked up.
     pub(crate) key_to_row: HashMap<usize, usize>,
     pub(crate) row_to_key: HashMap<usize, usize>,
     pub(crate) fresh_definitions: FreshDefinitions,
-    // Only looked up.
     pub(crate) row_to_fresh_defs: HashMap<usize, Vec<usize>>,
     pub(crate) changed_rows: IndexedUintSet,
-    // The outer map is only looked up.
     pub(crate) columns_to_terms: HashMap<usize, OrderedSet<usize>>,
     pub(crate) conflict_row: usize,
     pub(crate) undo_work: u64,
@@ -129,7 +101,6 @@ impl Default for DioHooks {
     }
 }
 
-// The closures of TypeScript's trail.
 enum LarUndo {
     AddColumn,
     UpperBound {
@@ -142,11 +113,8 @@ enum LarUndo {
         bound: Impq,
         witness: Dependency,
     },
-    // The Diophantine solver's undoAddTerm of the term of the column.
     DioAddTerm(usize),
-    // The Diophantine solver's changedFixedColumns.add(column).
     DioChangedFixedColumn(usize),
-    // nla_throttle's seen.delete(key).
     NlaThrottleSeen([u32; 8]),
 }
 
@@ -155,7 +123,6 @@ fn get_term_key(term: &LarTerm) -> String {
         .iter()
         .map(|entry| format!("{}:{}", entry.0, entry.1))
         .collect();
-    // TypeScript's comparator-less sort compares UTF-16 units, byte order for ASCII.
     debug_assert!(entries.iter().all(|entry| entry.is_ascii()));
     entries.sort();
     entries.join(",")
@@ -182,15 +149,11 @@ pub struct LarSolver<'l> {
     fixed_base_var_set: IndexedUintSet,
     normalized_terms_to_columns: HashMap<String, NormalizedTermColumn>,
     is_registering_terms: bool,
-    // m_delta: zero until init_model sets it.
     delta: Rational,
-    // The callback of nla for the columns whose bounds changed.
     pub is_reporting_changed_bounds: bool,
     pub changed_bounds_pending: Vec<usize>,
-    // m_add_term_callback and m_update_column_bound_callback, which the Diophantine solver sets.
     pub dio_hooks: Option<DioHooks>,
     pub is_add_term_hook_suspended: bool,
-    // nla_throttle's m_seen: the lemma signatures of the current scope.
     pub nla_throttle_seen: HashSet<[u32; 8]>,
 }
 
@@ -310,8 +273,6 @@ impl<'l> LarSolver<'l> {
         }
     }
 
-    // Columns.
-
     fn register_external(&mut self, external: usize, is_int: bool) {
         let local = self.local_to_external.len();
         self.local_to_external.push(external);
@@ -370,7 +331,6 @@ impl<'l> LarSolver<'l> {
             .all(|entry| self.is_int(entry.0) && entry.1.is_int())
     }
 
-    // subst_known_terms: replaces term columns by their terms, the smallest column first.
     fn subst_known_terms(&self, term: &mut LarTerm) {
         let mut seen = BTreeSet::new();
         for entry in term.iter() {
@@ -465,8 +425,6 @@ impl<'l> LarSolver<'l> {
         self.normalized_terms_to_columns.get(&get_term_key(term))
     }
 
-    // Removing the last column on pop.
-
     fn remove_last_column_from_tableau(&mut self) {
         let column = self.core.matrix.get_column_count() - 1;
         if self.columns[column].term.is_some() {
@@ -503,8 +461,6 @@ impl<'l> LarSolver<'l> {
         }
         self.core.remove_last_column(column);
     }
-
-    // Bounds.
 
     fn set_upper_bound_witness(&mut self, column: usize, dep: Dependency, bound: Impq) {
         let saved_bound = std::mem::replace(&mut self.core.upper_bounds[column], bound);
@@ -543,7 +499,6 @@ impl<'l> LarSolver<'l> {
         self.crossed_bounds_deps = mk_join(witness, dep);
     }
 
-    // adjust_bound_for_int: a strict or fractional bound on an integer column, rounded.
     fn adjust_bound_for_int(
         &self,
         column: usize,
@@ -580,7 +535,6 @@ impl<'l> LarSolver<'l> {
             .add(column, adjusted.kind, Impq::from_x(adjusted.bound))
     }
 
-    // constraint_is_redundant: the current bound of the column is at least as strong.
     pub fn constraint_is_redundant(&self, index: usize) -> bool {
         let constraint = &self.constraints.constraints[index];
         let column = constraint.column;
@@ -632,7 +586,6 @@ impl<'l> LarSolver<'l> {
         self.update_column_type_and_bound(column, kind, &rhs, dep);
     }
 
-    // activate_check_on_equal: also the other column fixed to the same value, if there is one.
     pub fn activate_check_on_equal(&mut self, index: usize) -> usize {
         self.activate(index);
         let column = self.constraints.constraints[index].column;
@@ -767,8 +720,6 @@ impl<'l> LarSolver<'l> {
         }
     }
 
-    // Solving.
-
     fn change_basic_columns_depending_on(&mut self, column: usize, delta: &Impq) {
         let core = &mut self.core;
         for index in 0..core.matrix.columns[column].len() {
@@ -821,7 +772,6 @@ impl<'l> LarSolver<'l> {
         self.status
     }
 
-    // get_infeasibility_explanation: the crossed bounds, or the bounds of the infeasible row.
     pub fn get_infeasibility_explanation(&self, explanation: &mut Explanation) {
         explanation.clear();
         if self.crossed_bounds_column != NULL_LPVAR {
@@ -848,7 +798,6 @@ impl<'l> LarSolver<'l> {
         }
     }
 
-    // remove_fixed_vars_from_base: pivots fixed basic columns out of the basis.
     pub fn remove_fixed_vars_from_base(&mut self) {
         let column_count = self.get_column_count();
         let to_remove = CoreSolver::without_touched_rows(
@@ -881,7 +830,6 @@ impl<'l> LarSolver<'l> {
         }
     }
 
-    // remove_from_basis: pivots a basic column with the first non-fixed column of its row.
     pub fn remove_from_basis(&mut self, column: usize) -> bool {
         let row_index = self.core.heading[column] as usize;
         let entering = self.core.matrix.rows[row_index]
@@ -906,9 +854,6 @@ impl<'l> LarSolver<'l> {
             && value.compare(&core.lower_bounds[column]) == Ordering::Less)
     }
 
-    // try_to_patch: sets a column to a value unless the column or a basic column it moves is blocked,
-    // reporting each changed column. The callbacks get the solver, which TypeScript's closures
-    // reach through their own back-pointers.
     pub fn try_to_patch(
         &mut self,
         column: usize,
@@ -1000,9 +945,6 @@ impl<'l> LarSolver<'l> {
             .any(|column| self.is_int(column) && !self.core.x[column].is_int())
     }
 
-    // The model.
-
-    // init_model: a δ that keeps strict bounds strict and distinct values distinct.
     pub fn init_model(&mut self) -> bool {
         if self.status != LP_OPTIMAL && self.status != LP_FEASIBLE {
             return false;
@@ -1020,8 +962,6 @@ impl<'l> LarSolver<'l> {
                 update_delta(&mut delta, &core.x[column], &core.upper_bounds[column]);
             }
         }
-        // TypeScript's map from the printed values to the values: only its size is compared, so
-        // the distinct values in any order.
         let mut printed = HashSet::new();
         let mut pairs = Vec::new();
         for value in &core.x {
@@ -1048,7 +988,6 @@ impl<'l> LarSolver<'l> {
         value.x.add(&self.delta.mul(&value.y))
     }
 
-    // has_value: the value of a column, or of the term of a column, when δ does not occur in it.
     pub fn get_exact_value(&self, column: usize) -> Option<Rational> {
         let Some(index) = self.columns[column].term else {
             let value = &self.core.x[column];
@@ -1065,7 +1004,6 @@ impl<'l> LarSolver<'l> {
         Some(result)
     }
 
-    // has_lower_bound and has_upper_bound: the witness, value and strictness of a bound.
     pub fn get_bound(&self, column: usize, is_upper: bool) -> Option<BoundInfo> {
         if column >= self.columns.len() {
             return None;
@@ -1093,7 +1031,6 @@ impl<'l> LarSolver<'l> {
         })
     }
 
-    // get_rid_of_inf_eps: the values with δ instantiated small enough to keep strict bounds strict.
     pub fn get_rid_of_inf_eps(&mut self) {
         let column_count = self.get_column_count();
         let core = &mut self.core;
@@ -1118,7 +1055,6 @@ impl<'l> LarSolver<'l> {
         }
     }
 
-    // get_bound_constraint_witnesses_for_column: the witnesses of both bounds.
     pub fn get_bound_witnesses(&self, column: usize) -> Dependency {
         mk_join(
             &self.columns[column].lower_witness,
@@ -1126,7 +1062,6 @@ impl<'l> LarSolver<'l> {
         )
     }
 
-    // collect_more_rows_for_lp_propagation: the rows of the columns whose bounds nla changed.
     pub fn collect_more_rows_for_lp_propagation(&mut self) {
         for index in 0..self.columns_with_changed_bounds.elems.len() {
             let column = self.columns_with_changed_bounds.elems[index];
@@ -1146,9 +1081,6 @@ impl<'l> LarSolver<'l> {
         &self.columns[column].upper_witness
     }
 
-    // The callbacks of the Diophantine solver.
-
-    // addTermCallback.
     fn add_term_callback(&mut self, column: usize) {
         let is_int = self.is_int(column);
         let hooks = self
@@ -1164,7 +1096,6 @@ impl<'l> LarSolver<'l> {
         self.trail.push(LarUndo::DioAddTerm(column));
     }
 
-    // updateColumnBoundCallback.
     fn update_column_bound_callback(&mut self, column: usize) {
         if !self.is_int(column) {
             return;
@@ -1185,8 +1116,6 @@ impl<'l> LarSolver<'l> {
         self.trail.push(LarUndo::DioChangedFixedColumn(column));
     }
 
-    // undoAddTerm: a term the equations do not hold yet leaves the added terms; one they hold
-    // leaves the equations, or all derived state goes once undoing has cost too much.
     fn undo_add_term(&mut self, column: usize) {
         let hooks = self
             .dio_hooks
@@ -1218,7 +1147,6 @@ impl<'l> LarSolver<'l> {
         hooks.shrink_matrices();
     }
 
-    // nla_throttle's insert_new without the stats: whether the signature is new, recording it.
     pub fn insert_nla_throttle_seen(&mut self, key: [u32; 8]) -> bool {
         if !self.nla_throttle_seen.insert(key) {
             return false;
@@ -1226,8 +1154,6 @@ impl<'l> LarSolver<'l> {
         self.trail.push(LarUndo::NlaThrottleSeen(key));
         true
     }
-
-    // Scopes.
 
     pub fn push(&mut self) {
         self.trail_scopes.push(self.trail.len());
@@ -1359,7 +1285,6 @@ impl<'l> LarSolver<'l> {
         }
     }
 
-    // add_equality: the term j - k bounded above and below by 0.
     pub fn add_equality(&mut self, first: usize, second: usize) -> [usize; 2] {
         let column = self.add_term(
             &[(first, Rational::one()), (second, Rational::minus_one())],
@@ -1376,13 +1301,11 @@ impl<'l> LarSolver<'l> {
     }
 }
 
-// The key of the normalized term, and the coefficient the term was divided by.
 fn get_normalized_term_key(term: &LarTerm) -> (String, Rational) {
     let (normalized, coeff) = term.get_normalized();
     (get_term_key(normalized.as_ref().unwrap_or(term)), coeff)
 }
 
-// updateDelta of init_model and get_rid_of_inf_eps.
 fn update_delta(delta: &mut Rational, low: &Impq, high: &Impq) {
     if low.x.compare(&high.x) == Ordering::Less && low.y.compare(&high.y) == Ordering::Greater {
         let candidate = high.x.sub(&low.x).div(&low.y.sub(&high.y));
@@ -1396,8 +1319,6 @@ fn update_delta(delta: &mut Rational, low: &Impq, high: &Impq) {
 mod tests {
     use super::*;
     use crate::lp::maximize_term::maximize_term;
-
-    // The expected values come from running the same steps through the TypeScript LarSolver.
 
     fn get_rational(num: i64, den: i64) -> Rational {
         Rational::from_i64(num).div(&Rational::from_i64(den))

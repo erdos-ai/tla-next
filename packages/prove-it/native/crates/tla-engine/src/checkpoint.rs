@@ -4,11 +4,6 @@
 //! own, not TLC's: TLC writes its queue and fingerprint set as Java's `DataOutputStream` of its
 //! `TLCState`s, which a run of TLC reads, so a checkpoint TLC wrote isn't one this reads.
 //!
-//! A checkpoint holds every state found, in the order found, each with its parent and
-//! fingerprint, and the first state not yet expanded: the states before it are those expanded,
-//! the states from it on are the queue. The fingerprint set is rebuilt from the fingerprints. Its
-//! states are the store's ids written as [`SharedStates`], which reading interns in a new store.
-//!
 //! The file is written beside itself and renamed over the last one, so that a run stopped while
 //! it writes leaves the last checkpoint whole.
 
@@ -20,13 +15,11 @@ use tla_values::transfer::{EncodedStates, SharedStates};
 
 use crate::search::OUT_DEGREE_BUCKETS;
 
-/// The file in the checkpoint directory the search writes and reads.
 pub const FILE_NAME: &str = "prove-it.chkpt";
 
 const MAGIC: &[u8; 8] = b"PVITCHK\0";
 const VERSION: u32 = 2;
 
-/// Where the search writes its checkpoints, and how often.
 #[derive(Clone, Debug)]
 pub struct CheckpointTo {
     /// The directory the checkpoint file is written in, which must exist.
@@ -36,7 +29,6 @@ pub struct CheckpointTo {
     pub every: Duration,
 }
 
-/// The search as a level starts, as written to and read from a checkpoint.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Saved {
     /// What the search was of ([`identify`]): a checkpoint of another model, configuration or
@@ -65,7 +57,6 @@ pub struct Saved {
 }
 
 impl Saved {
-    /// The number of states found.
     pub fn count(&self) -> usize {
         self.parents.len()
     }
@@ -81,7 +72,6 @@ pub fn identify(ir: &tla_ir::Ir) -> u64 {
         })
 }
 
-/// The path of the checkpoint file in a directory.
 pub fn file_in(directory: &Path) -> PathBuf {
     directory.join(FILE_NAME)
 }
@@ -99,7 +89,6 @@ pub fn write(directory: &Path, saved: &Saved) -> io::Result<()> {
     std::fs::rename(&partial, &path)
 }
 
-/// Reads the checkpoint in a directory.
 pub fn read(directory: &Path) -> io::Result<Saved> {
     let mut input = io::BufReader::new(std::fs::File::open(file_in(directory))?);
     read_from(&mut input)
@@ -264,8 +253,6 @@ fn read_i32(input: &mut impl Read) -> io::Result<i32> {
     Ok(i32::from_le_bytes(bytes))
 }
 
-// A length, which a truncated or corrupt file can't make the reader allocate past what it holds:
-// each element read fails at the file's end first.
 fn read_length(input: &mut impl Read) -> io::Result<usize> {
     usize::try_from(read_u64(input)?).map_err(|_| malformed("a length past memory"))
 }
@@ -310,7 +297,6 @@ mod tests {
             read_from(&mut bytes.as_slice()).expect("a checkpoint"),
             saved
         );
-        // Cut short anywhere, it reads as no checkpoint.
         for length in [0, 8, 20, bytes.len() - 1] {
             assert!(read_from(&mut &bytes[..length]).is_err(), "{length}");
         }

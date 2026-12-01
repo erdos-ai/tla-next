@@ -7,7 +7,6 @@ use std::sync::OnceLock;
 const MULTIPLIER: u64 = 0x5_deec_e66d;
 const MASK: u64 = (1 << 48) - 1;
 
-/// java.util.Random.
 #[derive(Clone, Copy)]
 pub struct JavaRandom {
     state: u64,

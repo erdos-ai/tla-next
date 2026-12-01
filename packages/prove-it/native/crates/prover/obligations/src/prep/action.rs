@@ -1,11 +1,3 @@
-//! A port of tlapm's action frontend (Action.process_obligation), which makes an obligation first
-//! order for the backends: [A]_v, <<A>>_v and UNCHANGED become primes (Expr.Tla_norm), primes move
-//! down to the variables (Symbol_commute), and what remains modal becomes opaque (Coalesce).
-//! A port of `src/prover/prep/action.ts`.
-//!
-//! The TypeScript's module-level `createContextMap`s live in thread-locals here, so they share each
-//! mapped prefix of a context across obligations as the TypeScript's do.
-
 use std::cell::RefCell;
 use std::thread::LocalKey;
 
@@ -35,7 +27,6 @@ fn get_level(scope: &ScopeRef, expression: &Expr) -> Result<usize> {
     Ok(get_level_info(scope, expression)?.level)
 }
 
-/// The arguments when the expression applies one of the builtins.
 fn is_builtin<'a>(expression: &'a Expr, builtins: &[Builtin]) -> Option<&'a [Expr]> {
     match &expression.core {
         ExprCore::Apply { operator, args } => match operator.core {
@@ -46,7 +37,6 @@ fn is_builtin<'a>(expression: &'a Expr, builtins: &[Builtin]) -> Option<&'a [Exp
     }
 }
 
-/// `mapScoped` with the scope as its state.
 fn map_in_scope(scope: &ScopeRef, expression: &Expr, rewrite: Rewrite, hyps: Hyps) -> Result<Expr> {
     map_scoped(
         scope,
@@ -61,8 +51,6 @@ type Step<State> = fn(&State, &Hyp, &Hyp) -> Result<(State, Option<Hyp>)>;
 
 type SharedContextMap<State> = RefCell<ContextMap<State, Step<State>>>;
 
-// A step of a sequent map: the hypothesis maps in the scope before it, hidden ones too if hyps is
-// "all".
 fn map_context_hyp(
     map: Rewrite,
     hyps: Hyps,
@@ -73,8 +61,6 @@ fn map_context_hyp(
     Ok((adjoin(scope, &mapped), Some(mapped)))
 }
 
-// Visit.map over a sequent: each hypothesis maps in the scope before it. The context maps by the
-// obligation's own hypotheses, from which it derives.
 fn map_sequent(
     context_map: &'static LocalKey<SharedContextMap<ScopeRef>>,
     map: Rewrite,
@@ -89,7 +75,6 @@ fn map_sequent(
     })
 }
 
-// Expr.Tla_norm.expand_action, then expand_unchanged.
 fn expand_action(scope: &ScopeRef, expression: &Expr) -> Result<Expr> {
     let (ExprCore::Sub {
         modal,
@@ -139,7 +124,6 @@ fn apply_modal(builtin: Builtin, expression: &Expr) -> Expr {
     apply_builtin(builtin, vec![expression.clone()], &expression.props())
 }
 
-// prime_commuter: a prime distributes down to the declarations that are not constant.
 fn commute_prime(scope: &ScopeRef, expression: &Expr) -> Result<Expr> {
     if let ExprCore::Ix { index } = expression.core {
         let hyp = get_hyp(scope, index)?;
@@ -196,8 +180,6 @@ fn commute_prime(scope: &ScopeRef, expression: &Expr) -> Result<Expr> {
     map_in_scope(scope, expression, commute_prime, Hyps::Visible)
 }
 
-// box_commuter and dia_commuter: [] distributes over /\ and \A, and <> over \/ and \E, and both
-// vanish on a constant.
 fn commute_modal(builtin: Builtin, scope: &ScopeRef, expression: &Expr) -> Result<Expr> {
     let (connective, quantifier) = if builtin == Builtin::BoxTrue {
         (Builtin::Conj, Quantifier::Forall)
@@ -231,7 +213,6 @@ fn commute_diamond(scope: &ScopeRef, expression: &Expr) -> Result<Expr> {
     commute_modal(Builtin::Diamond, scope, expression)
 }
 
-/// `COMMUTERS`.
 fn get_commuter(builtin: Builtin) -> Option<Rewrite> {
     match builtin {
         Builtin::Prime => Some(commute_prime),
@@ -241,7 +222,6 @@ fn get_commuter(builtin: Builtin) -> Option<Rewrite> {
     }
 }
 
-// symbol_commute: each prime, [] and <> commutes down its operand.
 fn commute_symbols(scope: &ScopeRef, expression: &Expr) -> Result<Expr> {
     if let ExprCore::Apply { operator, args } = &expression.core
         && let ExprCore::Internal { builtin } = operator.core
@@ -279,8 +259,6 @@ struct RenameState {
     original: ScopeRef,
 }
 
-// rename_with_loc: each declaration's name tells its level, as in CONSTANT_x_ or VARIABLE_x_. A
-// definition's level is the one its body had before the commuters ran, unless given.
 fn rename_defn(scope: &ScopeRef, definition: &Defn, level: Option<usize>) -> Result<Defn> {
     let core = match &definition.core {
         DefnCore::Operator { name, body } => {
@@ -393,7 +371,6 @@ fn get_original_level(scope: &ScopeRef, hyp: &Hyp) -> Result<Option<usize>> {
                 _ => items.push(inner.clone()),
             }
         }
-        // The TypeScript reads args[0] whatever the arity, and throws a TypeError without one.
         let tuple = args.first().ok_or_else(ObligationError::assert_failure)?;
         let mut items = Vec::new();
         flatten(tuple, &mut items);
@@ -409,7 +386,6 @@ fn get_original_level(scope: &ScopeRef, hyp: &Hyp) -> Result<Option<usize>> {
     get_node_level(commuted).map(Some)
 }
 
-// renameSequent on the obligation, with the levels of its definitions from before commuting.
 fn rename_context(
     current: &RenameState,
     hyp: &Hyp,
@@ -571,14 +547,10 @@ fn rename(scope: &ScopeRef, expression: &Expr) -> Result<Expr> {
 }
 
 thread_local! {
-    // E_substitutive.make_array's results, keyed by the hypothesis that holds the definition, as
-    // the TypeScript keys them by the definition: one is never shared between hypotheses there.
     static SUBSTITUTIVE_ARGS: RefCell<IdentityCache<HypNode, Vec<bool>>> =
         RefCell::new(IdentityCache::new());
 }
 
-// E_substitutive.make_array: for each parameter of an operator, counting from the last, whether
-// the body uses it only outside primes and the other modal operators.
 fn get_substitutive_args(scope: &ScopeRef, hyp: &Hyp) -> Result<Vec<bool>> {
     if let Some(cached) = SUBSTITUTIVE_ARGS.with(|cache| cache.borrow().get(hyp)) {
         return Ok(cached);
@@ -622,7 +594,6 @@ const UNARY_MODALS: [Builtin; 7] = [
 
 const BINARY_MODALS: [Builtin; 3] = [Builtin::Leadsto, Builtin::Actplus, Builtin::Cdot];
 
-// compute_substitutivity_array: whether the parameter at index occurs only where scope holds.
 fn is_substitutive(
     scope: &ScopeRef,
     expression: &Expr,
@@ -688,7 +659,6 @@ fn is_substitutive(
     Ok(is_found)
 }
 
-/// `Array.prototype.every`, which stops at the first false.
 fn every(items: &[Expr], mut test: impl FnMut(&Expr) -> Result<bool>) -> Result<bool> {
     for item in items {
         if !test(item)? {
@@ -714,7 +684,6 @@ fn coalesce(scope: &ScopeRef, expression: &Expr) -> Result<Expr> {
     ))
 }
 
-/// `substitutive[args.length - position - 1]`, which is undefined, so false, past its end.
 fn is_substitutive_at(substitutive: &[bool], count: usize, position: usize) -> bool {
     substitutive
         .get(count - position - 1)
@@ -722,8 +691,6 @@ fn is_substitutive_at(substitutive: &[bool], count: usize, position: usize) -> b
         .unwrap_or(false)
 }
 
-// coalesce_operator: an operator applied to arguments that are not all substitutive is opaque,
-// hiding the arguments that are constant or substitutive.
 fn coalesce_operator(
     scope: &ScopeRef,
     name: &str,
@@ -902,7 +869,6 @@ thread_local! {
     ));
 }
 
-/// Forgets the mapped contexts and the operators' substitutive arguments.
 pub(crate) fn reset_caches() {
     for context_map in [
         &EXPAND_ACTION_SEQUENT,
@@ -916,7 +882,6 @@ pub(crate) fn reset_caches() {
     SUBSTITUTIVE_ARGS.with(|cache| *cache.borrow_mut() = IdentityCache::new());
 }
 
-/// process_eob, on an obligation's sequent.
 pub fn process_obligation(sequent: &Sequent) -> Result<Sequent> {
     let keys = &sequent.context;
     let expanded = map_sequent(
@@ -937,9 +902,6 @@ pub fn process_obligation(sequent: &Sequent) -> Result<Sequent> {
 #[cfg(test)]
 pub(crate) mod tests {
 
-    // The expected values come from running `action.ts` and `encode.ts` under Bun on the same
-    // sequents, serialized as JSON.
-
     use std::rc::Rc;
 
     use super::{LEVEL_NUMBER_PREFIXES, get_hash_name, level_prefix, process_obligation};
@@ -952,7 +914,6 @@ pub(crate) mod tests {
     };
     use crate::pragma::{OldMethod, PragmaSetting, PragmaSpan, PragmaValue};
 
-    /// The JSON the TypeScript serializes its inputs and results to.
     #[derive(Clone, Debug)]
     pub(crate) enum Json {
         Null,
@@ -1654,8 +1615,6 @@ pub(crate) mod tests {
         })
     }
 
-    /// `${name}: ${message}`, and a proof error's exception in brackets, as the TypeScript's errors
-    /// were described.
     pub(crate) fn describe(error: &ObligationError) -> String {
         match error {
             ObligationError::Proof { exception, .. } => {
@@ -1665,8 +1624,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A module of cases: its hypotheses, shared by identity as the TypeScript's were, and each
-    /// case's input sequent and expected results, as `{"output": ...}` or `{"error": ...}`.
     pub(crate) struct Fixture {
         pub(crate) hyps: Vec<Hyp>,
         pub(crate) cases: Vec<Json>,
@@ -1701,7 +1658,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Whether a text result is the one expected, reporting a difference.
     pub(crate) fn is_expected_text(actual: Result<String>, expected: &Json) -> bool {
         let actual = actual.map_err(|error| describe(&error));
         let expected = match expected.get("error") {
@@ -1716,7 +1672,6 @@ pub(crate) mod tests {
 
     pub(crate) const FIXTURES: [&str; 3] = [FIXTURE, TAME, RANDOM];
 
-    /// The obligations of small modules with actions and temporal operators, without locations.
     const FIXTURE: &str = r##"{"id":"fixture","hyps":[
 {"kind":"Flex","name":"x"},
 {"kind":"Flex","name":"y"},
@@ -2029,7 +1984,6 @@ pub(crate) mod tests {
 {"input":{"context":[112,113,114,150,151,168,169,170,171,172,173,174,175,176,268,269,284],"active":{"kind":"Internal","builtin":"TRUE"}},"process":{"context":[125,126,127,159,160,178,179,180,181,182,183,184,185,186,272,273,285],"active":{"kind":"Internal","builtin":"TRUE"}},"ptl":{"output":"not ((cc | ~ cc))"},"hash":{"output":"hc0d83"}}
 ]}"##;
 
-    /// Random sequents whose operators take as many arguments as they are defined with.
     const TAME: &str = r##"{"id":"random-53","hyps":[
 {"kind":"Fresh","name":"y","shape":0,"level":"Temporal","domainVisibility":"Visible"},
 {"kind":"Defn","definition":{"kind":"Operator","name":"y","body":{"kind":"Quant","quantifier":"Forall","bounds":[{"name":"f","level":"Action","domain":{"kind":"NoDomain"}}],"body":{"kind":"Fcn","bounds":[{"name":"i","level":"Constant","domain":{"kind":"Domain","expression":{"kind":"Sequent","sequent":{"context":[{"kind":"Defn","definition":{"kind":"Recursive","name":"f","shape":0},"whereDefined":{"kind":"Proof","time":"Now"},"visibility":"Visible","isLocal":true}],"active":{"kind":"Internal","builtin":"Nat","location":{"file":"R.tla","startLine":11912,"startColumn":1,"endLine":11912,"endColumn":9}}},"location":{"file":"R.tla","startLine":11910,"startColumn":1,"endLine":11910,"endColumn":9}}}}],"body":{"kind":"If","condition":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Implies"},"args":[{"kind":"Ix","index":2,"location":{"file":"R.tla","startLine":11915,"startColumn":1,"endLine":11915,"endColumn":9}},{"kind":"Ix","index":3}],"location":{"file":"R.tla","startLine":11914,"startColumn":1,"endLine":11914,"endColumn":9}},"consequent":{"kind":"SetOf","bounds":[{"name":"e","level":"Temporal","domain":{"kind":"Domain","expression":{"kind":"Ix","index":3}}}],"element":{"kind":"Fcn","bounds":[{"name":"i","level":"Constant","domain":{"kind":"Domain","expression":{"kind":"Ix","index":2}}}],"body":{"kind":"Ix","index":2}}},"alternative":{"kind":"Ix","index":3,"location":{"file":"R.tla","startLine":11922,"startColumn":1,"endLine":11922,"endColumn":9}}}},"location":{"file":"R.tla","startLine":11908,"startColumn":1,"endLine":11908,"endColumn":9}}},"whereDefined":"User","visibility":"Visible","isLocal":false,"location":{"file":"R.tla","startLine":11907,"startColumn":1,"endLine":11907,"endColumn":9}},
@@ -2048,7 +2002,6 @@ pub(crate) mod tests {
 {"input":{"context":[0,1,2,3,7,8],"active":{"kind":"Tquant","quantifier":"Exists","names":["v"],"body":{"kind":"Apply","operator":{"kind":"Internal","builtin":"StrongPrime"},"args":[{"kind":"Lambda","params":[{"name":"a","shape":0}],"body":{"kind":"Ix","index":6}}]}}},"process":{"error":"TlaProofError: Oops, this seems to be a bug in TLAPM. [Assert_failure]"},"ptl":{"error":"TlaProofError: Oops, this seems to be a bug in TLAPM. [Assert_failure]"},"hash":{"output":"h1f33f"}}
 ]}"##;
 
-    /// Random sequents with indices and arities that are often wrong.
     const RANDOM: &str = r##"{"id":"random-95","hyps":[
 {"kind":"Fresh","name":"vars","shape":0,"level":"Constant","domainVisibility":"Visible"},
 {"kind":"Fresh","name":"y","shape":0,"level":"Constant","domainVisibility":"Visible"},
@@ -2079,8 +2032,6 @@ pub(crate) mod tests {
 {"input":{"context":[],"active":{"kind":"Lambda","params":[{"name":"a","shape":0}],"body":{"kind":"Choose","name":"Next","body":{"kind":"Apply","operator":{"kind":"Internal","builtin":"UNCHANGED"},"args":[{"kind":"Let","definitions":[{"kind":"Operator","name":"f","body":{"kind":"Choose","name":"Next","body":{"kind":"Ix","index":2,"location":{"file":"R.tla","startLine":36218,"startColumn":1,"endLine":36218,"endColumn":9}},"isAtomic":true}},{"kind":"Operator","name":"f","body":{"kind":"Lambda","params":[{"name":"p0","shape":0},{"name":"p1","shape":0}],"body":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Prime"},"args":[{"kind":"Choose","name":"Next","domain":{"kind":"Ix","index":2},"body":{"kind":"Num","integer":"4","fraction":""},"location":{"file":"R.tla","startLine":36220,"startColumn":1,"endLine":36220,"endColumn":9}}]}}}],"body":{"kind":"Ix","index":2}}]}}}},"process":{"context":[],"active":{"kind":"Lambda","params":[{"name":"Unknown_a_","shape":0}],"body":{"kind":"Choose","name":"CONSTANT_Next_","body":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Opaque","name":"hf51b4"},{"kind":"Let","definitions":[{"kind":"Operator","name":"CONSTANT_f_","body":{"kind":"Choose","name":"CONSTANT_Next_","body":{"kind":"Ix","index":2,"location":{"file":"R.tla","startLine":36218,"startColumn":1,"endLine":36218,"endColumn":9}},"isAtomic":true}},{"kind":"Operator","name":"ACTION_f_","body":{"kind":"Lambda","params":[{"name":"Unknown_p0_","shape":0},{"name":"Unknown_p1_","shape":0}],"body":{"kind":"Choose","name":"CONSTANT_Next_","domain":{"kind":"Opaque","name":"Unknown_p0_#prime"},"body":{"kind":"Num","integer":"4","fraction":""},"location":{"file":"R.tla","startLine":36220,"startColumn":1,"endLine":36220,"endColumn":9}}}}],"body":{"kind":"Ix","index":2}}]}}}},"ptl":{"output":"not (hf3bed)"},"hash":{"output":"h881c3"}}
 ]}"##;
 
-    /// Every sequent processed as the TypeScript processed it, as a whole: each hypothesis and the
-    /// goal, with their locations, or the same error.
     #[test]
     fn processes_obligations_as_the_typescript_does() {
         let mut failures = 0;

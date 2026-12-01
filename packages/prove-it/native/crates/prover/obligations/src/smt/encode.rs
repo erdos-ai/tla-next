@@ -1,7 +1,6 @@
 //! Encodes a prepared proof obligation in SMT-LIB as tlapm's SMT backend does (encode/ and
 //! backend/smtlib.ml): TLA+ values share one sort Idv, set membership is the predicate TLA__Mem,
 //! and each symbol the obligation uses brings the symbols and axioms encode/n_data.ml lists for it.
-//! A port of `src/prover/smt/encode.ts`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -30,7 +29,6 @@ fn is_same_field_set(left: &[Field], right: &[Field]) -> bool {
             .all(|field| left.iter().any(|other| other.name == field.name))
 }
 
-// mk_conj: e1 /\ (e2 /\ ...).
 fn conjoin_right(items: &[Expr]) -> Expr {
     match items {
         [item] => item.clone(),
@@ -39,7 +37,6 @@ fn conjoin_right(items: &[Expr]) -> Expr {
             vec![first.clone(), conjoin_right(rest)],
             &first.props(),
         ),
-        // The TypeScript never conjoins no items: a record has a field.
         [] => expr(ExprCore::Internal {
             builtin: Builtin::TRUE,
         }),
@@ -83,8 +80,6 @@ fn decompose(left: &Expr, right: &Expr, from: &Expr) -> Expr {
     )
 }
 
-// N_rewrite.simpl_receq, before Type.Synthesize: an equality of two record constructors with the
-// same fields is the conjunction of the equalities of their fields, paired by name.
 fn simplify_record_equalities(expression: &Expr) -> Result<Expr> {
     let inner = map_children(expression, &mut simplify_record_equalities)?;
     let ExprCore::Apply { operator, args } = &inner.core else {
@@ -126,7 +121,6 @@ fn sort_record_fields(expression: &Expr) -> Result<Expr> {
     }
 }
 
-/// `/[()]|[^\s()]+/g`.
 fn get_tokens(text: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut run_start: Option<usize> = None;
@@ -150,8 +144,6 @@ fn get_tokens(text: &str) -> Vec<&str> {
     tokens
 }
 
-// N_axiomatize.collect's state: the symbols and the axioms collected so far, each in the order
-// it was first set.
 struct Collector<'encoder> {
     encoder: &'encoder Encoder<'encoder>,
     state: CollectState<'encoder>,
@@ -277,7 +269,6 @@ fn hypothesis() -> Mode {
     }
 }
 
-// Prep.expand_defs substitutes visible definitions and pragmas, so they declare nothing.
 fn is_expanded(definition: &DefnCore, visibility: Visibility) -> bool {
     matches!(definition, DefnCore::Bpragma { .. })
         || (matches!(definition, DefnCore::Operator { .. }) && visibility == Visibility::Visible)
@@ -305,7 +296,6 @@ fn unsupported(reason: &str) -> Binding {
     }
 }
 
-// Declares each hypothesis's names and asserts its facts, in order, as Smtlib.pp_print_obligation.
 fn encode_context(context: &[Hyp], encoder: &mut Encoder) -> Result<EncodedContext> {
     let mut state = EncodedContext {
         env: None,
@@ -334,7 +324,6 @@ fn encode_context(context: &[Hyp], encoder: &mut Encoder) -> Result<EncodedConte
                 };
                 match domain {
                     Some(domain) if *domain_visibility != Visibility::Hidden => {
-                        // Rewrite.elim_bounds: NEW x \in S is NEW x and the fact x \in S.
                         let fact = format!(
                             "(assert ({MEM} {symbol} {}))",
                             encoder.encode_idv(domain, &state.env, &hypothesis())?
@@ -346,7 +335,6 @@ fn encode_context(context: &[Hyp], encoder: &mut Encoder) -> Result<EncodedConte
                     _ => (binding, vec![Entry::Text(declaration)]),
                 }
             }
-            // Rewrite.elim_flex: a variable is two constants, the second for its primed value.
             HypCore::Flex { name } => {
                 let symbol = encoder.get_unique_name(name);
                 let primed = encoder.get_unique_name(&format!("{name}_prime"));
@@ -450,7 +438,6 @@ fn encode_context(context: &[Hyp], encoder: &mut Encoder) -> Result<EncodedConte
     Ok(state)
 }
 
-/// `/\bIdv\b/`: Idv between characters that aren't word characters.
 fn has_idv_word(line: &str) -> bool {
     let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let bytes = line.as_bytes();
@@ -552,8 +539,6 @@ pub fn encode_smt(
     Ok(printed.join("\n"))
 }
 
-// Expected values from running the TypeScript: each case is the session's count before, a sequent
-// as the TypeScript's JSON without locations, the count after, and the text or the error.
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
@@ -964,7 +949,6 @@ mod tests {
                 operator: to_expr(json.field("operator")),
                 args: to_exprs(json.field("args")),
             },
-            // The encoding never reads the method.
             "With" => ExprCore::With {
                 expression: to_expr(json.field("expression")),
                 method: OldMethod {
@@ -1095,7 +1079,6 @@ mod tests {
                 expression: to_expr(json.field("expression")),
                 form: to_paren_form(json.field("form")),
             },
-            // The cases have neither definitions nor selectors here.
             "Let" => ExprCore::Let {
                 definitions: Vec::new(),
                 body: to_expr(json.field("body")),
@@ -1139,7 +1122,6 @@ mod tests {
                         name,
                         shape: definition.field("shape").number() as usize,
                     },
-                    // The encoding never reads the methods.
                     "Bpragma" => DefnCore::Bpragma {
                         name,
                         body: to_expr(definition.field("body")),
@@ -1179,13 +1161,11 @@ mod tests {
         }
     }
 
-    // One case: [before, sequent, after, the text or the error].
     fn check(case: &Json) {
         let items = case.items();
         let mut session = EncodingSession {
             case_errors: items[0].number() as usize,
         };
-        // The TypeScript's own errors, such as BigInt's SyntaxError, are bugs here.
         let encoded =
             encode_smt(&to_sequent(&items[1]), "UFNIA", &mut session).unwrap_or_else(|error| {
                 match error {
@@ -1197,7 +1177,6 @@ mod tests {
         assert_eq!(session.case_errors, items[2].number() as usize);
     }
 
-    // Obligations of tlapm's tests, examples and library after Prep, as the TypeScript prepares them.
     const TLAPM_CASES: &str = r###"[
 [0,{"context":[],"active":{"kind":"Internal","builtin":"TRUE"}},0,"(set-logic UFNIA)\n(assert (! (not true) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[],"active":{"kind":"Internal","builtin":"FALSE"}},0,"(set-logic UFNIA)\n(assert (! (not false) :named |Goal|))\n(check-sat)\n(exit)"],
@@ -1226,7 +1205,6 @@ mod tests {
 [0,{"context":[{"kind":"Fact","expression":{"kind":"Quant","quantifier":"Forall","bounds":[{"name":"CONSTANT_S_","level":"Constant","domain":{"kind":"NoDomain"}},{"name":"CONSTANT_T_","level":"Constant","domain":{"kind":"NoDomain"}}],"body":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Implies"},"args":[{"kind":"Quant","quantifier":"Forall","bounds":[{"name":"CONSTANT_x_","level":"Constant","domain":{"kind":"NoDomain"}}],"body":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Equiv"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"Mem"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":3}]},{"kind":"Apply","operator":{"kind":"Internal","builtin":"Mem"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":2}]}]}},{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":2},{"kind":"Ix","index":1}]}]}},"visibility":"Hidden","time":"Always"},{"kind":"Fact","expression":{"kind":"Quant","quantifier":"Forall","bounds":[{"name":"CONSTANT_S_","level":"Constant","domain":{"kind":"NoDomain"}}],"body":{"kind":"Quant","quantifier":"Exists","bounds":[{"name":"CONSTANT_x_","level":"Constant","domain":{"kind":"NoDomain"}}],"body":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Notmem"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":2}]}}},"visibility":"Hidden","time":"Always"},{"kind":"Defn","definition":{"kind":"Operator","name":"CONSTANT_EnabledWrapper_","body":{"kind":"Lambda","params":[{"name":"Unknown_Op_","shape":1}],"body":{"kind":"Internal","builtin":"FALSE"}}},"whereDefined":"User","visibility":"Hidden","isLocal":false},{"kind":"Defn","definition":{"kind":"Operator","name":"CONSTANT_CdotWrapper_","body":{"kind":"Lambda","params":[{"name":"Unknown_Op_","shape":1}],"body":{"kind":"Internal","builtin":"FALSE"}}},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Neq"},"args":[{"kind":"String","value":"foo"},{"kind":"String","value":"bar"}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(declare-fun smt__TLA____StrLit__bar () Idv)\n(declare-fun smt__TLA____StrLit__foo () Idv)\n(declare-fun smt__TLA____StrSet () Idv)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (smt__TLA____Mem smt__TLA____StrLit__bar smt__TLA____StrSet) :named |StrLitIsstr bar|))\n(assert (! (smt__TLA____Mem smt__TLA____StrLit__foo smt__TLA____StrSet) :named |StrLitIsstr foo|))\n(assert (! (distinct smt__TLA____StrLit__bar smt__TLA____StrLit__foo) :named |StrLitDistinct bar foo|))\n(assert (! (not (distinct smt__TLA____StrLit__foo smt__TLA____StrLit__bar)) :named |Goal|))\n(check-sat)\n(exit)"]
 ]"###;
 
-    // Sequents built to reach each path of the encoding.
     const CONSTRUCTED_CASES: &str = r###"[
 [0,{"context":[{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Fresh","name":"x","shape":0,"level":"Constant","domainVisibility":"Visible","domain":{"kind":"Internal","builtin":"Nat"}}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Mem"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":2}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____IntLteq (Idv Idv) Bool)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____NatSet () Idv)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Idv)) (! (= (smt__TLA____Mem smt__x smt__TLA____NatSet) (and (smt__TLA____Mem smt__x smt__TLA____IntSet) (smt__TLA____IntLteq (smt__TLA____Cast__Int 0) smt__x))) :pattern ((smt__TLA____Mem smt__x smt__TLA____NatSet)))) :named |NatSetDef|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(assert (! (forall ((smt__x1 Int) (smt__x2 Int)) (! (= (smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2)) (<= smt__x1 smt__x2)) :pattern ((smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2))))) :named |Typing TIntLteq|))\n(declare-fun smt__S () Idv)\n(declare-fun smt__x () Idv)\n(assert (smt__TLA____Mem smt__x smt__TLA____NatSet))\n(assert (! (not (smt__TLA____Mem smt__x smt__S)) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"a","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Fresh","name":"b","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Gt"},"args":[{"kind":"Ix","index":2},{"kind":"Ix","index":1}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____IntLteq (Idv Idv) Bool)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(assert (! (forall ((smt__x1 Int) (smt__x2 Int)) (! (= (smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2)) (<= smt__x1 smt__x2)) :pattern ((smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2))))) :named |Typing TIntLteq|))\n(declare-fun smt__a () Idv)\n(declare-fun smt__b () Idv)\n(assert (! (not (and (smt__TLA____IntLteq smt__b smt__a) (distinct smt__b smt__a))) :named |Goal|))\n(check-sat)\n(exit)"],

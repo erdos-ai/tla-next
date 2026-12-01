@@ -1,10 +1,8 @@
-//! Ported from Z3 (src/util/hash.h, src/util/hash.cpp), MIT license, through `hash.ts`. Bob
-//! Jenkins' hash functions, on unsigned 32-bit integers. Z3 hashes every AST with them, and its
-//! hash tables iterate in hash order, so matching the hashes matches Z3's iteration order.
+//! Ported from Z3 (src/util/hash.h, src/util/hash.cpp), MIT license. Bob
+//! Jenkins' hash functions, on unsigned 32-bit integers.
 
 const GOLDEN_RATIO: u32 = 0x9e37_79b9;
 
-/// The a, b and c of Z3's mix, which wrap like its unsigned integers.
 struct State {
     a: u32,
     b: u32,
@@ -31,14 +29,12 @@ impl State {
     }
 }
 
-/// `mkMix`: the c of mixing a, b and c.
 pub fn mk_mix(a: u32, b: u32, c: u32) -> u32 {
     let mut state = State::new(a, b, c);
     state.mix();
     state.c
 }
 
-/// `hashU`.
 pub fn hash_u(value: u32) -> u32 {
     let mut a = value;
     a = a.wrapping_add(0x7ed5_5d16).wrapping_add(a << 12);
@@ -49,7 +45,6 @@ pub fn hash_u(value: u32) -> u32 {
     a ^ 0xb55a_4f09 ^ (a >> 16)
 }
 
-/// `combineHash`.
 pub fn combine_hash(first: u32, second: u32) -> u32 {
     hash_u(
         first
@@ -60,7 +55,6 @@ pub fn combine_hash(first: u32, second: u32) -> u32 {
     )
 }
 
-/// string_hash, over bytes: `bytesHash`.
 pub fn bytes_hash(data: &[u8], init_value: u32) -> u32 {
     let read_unsigned = |offset: usize| {
         u32::from_le_bytes([
@@ -102,7 +96,6 @@ pub fn string_hash(text: &str, init_value: u32) -> u32 {
     bytes_hash(text.as_bytes(), init_value)
 }
 
-/// get_composite_hash over child hashes; Z3's default kind hash is 17.
 pub fn get_composite_hash(child_hashes: &[u32], kind_hash: u32) -> u32 {
     let mut state = State::new(GOLDEN_RATIO, GOLDEN_RATIO, 11);
     match child_hashes.len() {
@@ -151,8 +144,6 @@ pub fn get_composite_hash(child_hashes: &[u32], kind_hash: u32) -> u32 {
     }
 }
 
-/// ast_array_hash: the hash of an AST from the hashes of its children, `get_hash(item)` as Z3's
-/// get_hash looks each up.
 pub fn ast_array_hash(items: &[u32], get_hash: impl Fn(u32) -> u32, init_value: u32) -> u32 {
     match items.len() {
         0 => init_value,

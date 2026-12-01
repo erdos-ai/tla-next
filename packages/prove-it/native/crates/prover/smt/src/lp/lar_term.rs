@@ -1,5 +1,4 @@
-// Ported from Z3 (src/math/lp/lar_term.h), MIT license, see z3-license.txt. A linear combination of
-// columns, kept in a u_map so that its iteration order is Z3's.
+// Ported from Z3 (src/math/lp/lar_term.h), MIT license, see z3-license.txt.
 use crate::lp::numeric_pair::Impq;
 use crate::util::hashtable::ObjMap;
 use prove_num::Rational;
@@ -7,7 +6,6 @@ use prove_num::Rational;
 #[derive(Clone)]
 pub struct LarTerm {
     pub coeffs: ObjMap<Rational>,
-    // -1 in TypeScript until the term has a column.
     pub column: usize,
 }
 
@@ -39,7 +37,6 @@ impl LarTerm {
         self.coeffs.len()
     }
 
-    // The (column, coefficient) entries in Z3's slot order.
     pub fn iter(&self) -> impl Iterator<Item = (usize, &Rational)> + '_ {
         self.coeffs.iter().map(|entry| (entry.0 as usize, entry.1))
     }
@@ -69,7 +66,6 @@ impl LarTerm {
         }
     }
 
-    // apply: the value of the term at the column values.
     pub fn apply(&self, values: &[Impq]) -> Impq {
         let mut value = Impq::zero();
         for (column, coeff) in self.iter() {
@@ -78,7 +74,6 @@ impl LarTerm {
         value
     }
 
-    // subst_by_term: replaces the term column by its definition.
     pub fn subst_by_term(&mut self, term: &LarTerm, term_column: usize) {
         let Some(coeff) = self
             .coeffs
@@ -93,8 +88,6 @@ impl LarTerm {
         }
     }
 
-    // get_normalized_by_min_var: the term divided by its first coefficient, and that coefficient.
-    // None stands for the term itself, which TypeScript returns unchanged.
     pub fn get_normalized(&self) -> (Option<LarTerm>, Rational) {
         let entries: Vec<(usize, Rational)> = self
             .iter()

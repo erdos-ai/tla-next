@@ -1,6 +1,3 @@
-//! Configuration table objects and the global `Defns` entries which substitutions copy.
-//! A receiver's attached value is distinct from the global entry after Java overrides.
-
 use std::rc::Rc;
 
 use crate::ast::{Declaration, Definition, Name};
@@ -12,8 +9,6 @@ use crate::ordered_map::OrderedMap;
 use crate::resolve::{Result, SymbolKind, Symbols};
 use crate::values::ValueOrder;
 
-/// Created when the linker installs a method from the packaged class's method registry under
-/// a closed resolver namespace. Neither a builtin name nor its flags creates this object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CallableClass {
     Method,
@@ -71,7 +66,6 @@ impl PackagedMethod {
     }
 }
 
-/// The actual object a configuration phase puts in `Defns` or on a declared receiver.
 #[derive(Clone, Debug)]
 pub(crate) enum Object {
     Value(ConfigValue),
@@ -84,8 +78,6 @@ pub(crate) enum Object {
     Unknown,
 }
 
-/// Only explicit constructor and write events populate this model. Missing information is
-/// unknown; it does not establish an empty ToolObject cell or a successfully initialized value.
 #[derive(Default)]
 pub(crate) struct TableObjects {
     pub defns: OrderedMap<Name, Object>,
@@ -178,8 +170,6 @@ impl TableObjects {
         self.defns.insert(global_name.clone(), object);
     }
 
-    /// The module participation decision is made from the actual linked modules, before an
-    /// initializer event is recorded for a declared semantic receiver.
     pub fn initialize_declaration(&mut self, declaration: &Rc<Declaration>) {
         match self.receivers.get(&(Rc::as_ptr(declaration) as usize)) {
             Some(Object::Table(rows)) => {
@@ -213,8 +203,6 @@ impl TableObjects {
         }
     }
 
-    /// Before any startup effects, prove that every value of every initialized table can be
-    /// normalized. An unsupported initializer is a global decline, including an unused table.
     pub fn admit(&mut self, order: &ValueOrder<'_>, closed: bool) -> Result<()> {
         if !closed || !self.is_complete || self.attachments.is_empty() {
             return Ok(());
@@ -271,7 +259,6 @@ impl TableObjects {
 mod table_tests {
     use crate::java_parent::tests::sha256;
 
-    /// The value the table's header gives a key, which it names once.
     fn get_recorded(table: &'static str, key: &str) -> &'static str {
         let prefix = format!("# {key}: ");
         let mut values = table
@@ -282,9 +269,6 @@ mod table_tests {
         value
     }
 
-    /// `tlc_callable_classes.tsv` is the output of `scripts/tlc-overrides/TlcCallableClasses.java`
-    /// run on the pinned jar (its header says how), and records the SHA-256 of that generator and
-    /// of its rows: a change to either that isn't the other regenerated fails here.
     #[test]
     fn callable_classes_record_the_hashes_of_their_generator_and_rows() {
         let table = include_str!("tlc_callable_classes.tsv");

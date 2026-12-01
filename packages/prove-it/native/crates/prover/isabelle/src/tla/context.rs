@@ -1,8 +1,3 @@
-//! The proof context of a theory tlapm writes, as the Isabelle/TLA+ heap sets it up: its simpset,
-//! claset, context rules and atomize rules, and Blast instantiated as PredicateLogic.thy does.
-//!
-//! (`tla/context.ts`.)
-
 use std::rc::Rc;
 
 use crate::error::{Res, error_exn};
@@ -19,7 +14,6 @@ use super::classical_setup::{
 use super::logic::{TlaLogic, load_logic};
 use super::simpdata::get_simpset;
 
-/// The atomize rules, newest first as Object_Logic keeps them.
 pub(crate) const ATOMIZE_RULES: [&str; 7] = [
     "Zenon.atomize_object_bAll",
     "Zenon.atomize_meta_bAll",
@@ -30,9 +24,6 @@ pub(crate) const ATOMIZE_RULES: [&str; 7] = [
     "PredicateLogic.atomize_all",
 ];
 
-/// The TypeScript's toBlastContext reads the logic's facts for blast's data each time it is
-/// called; they are the same theorems each time, so this reads them once. Each call still makes a
-/// blast context of its own, with no rule converted yet.
 pub fn get_proof_context(logic: &Rc<TlaLogic>) -> Res<ProofContext> {
     let atomize_rules = ATOMIZE_RULES
         .iter()
@@ -93,8 +84,6 @@ thread_local! {
 }
 
 /// The proof context of the logic `load_logic` gives, built once per thread like the logic itself.
-/// Building it takes no step and nothing in it changes, so a decision can't tell a context built
-/// for it from one built for an earlier decision on the thread.
 pub fn load_proof_context() -> Res<Rc<ProofContext>> {
     if let Some(context) = PROOF_CONTEXT.with(|cell| cell.get().cloned()) {
         return Ok(context);

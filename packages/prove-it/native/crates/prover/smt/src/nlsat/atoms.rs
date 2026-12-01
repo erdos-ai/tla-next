@@ -1,10 +1,5 @@
 // Ported from Z3 (src/nlsat/nlsat_solver.cpp, src/nlsat/nlsat_scoped_literal_vector.h,
-// src/util/id_gen.h), MIT license, see z3-license.txt. The atoms of nlsat, hash-consed, with
-// reference counts. An atom whose count drops to zero is deleted and its Boolean variable reused,
-// last freed first, so literals are numbered as in Z3. Boolean variable 0 is true and has no atom.
-//
-// The table holds neither the polynomial manager nor the cache nor the solver's hooks: the
-// methods that use them take them.
+// src/util/id_gen.h), MIT license, see z3-license.txt.
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -24,8 +19,6 @@ pub fn flip_kind(kind: IneqKind) -> IneqKind {
     }
 }
 
-// What the solver keeps per Boolean variable, reset when a variable is made or deleted. Explain
-// reads the live Boolean values through it, since deleting an atom resets its variable's value.
 pub trait BoolVarHooks {
     fn on_mk(&mut self, bool_var: u32);
     fn on_delete(&mut self, bool_var: u32);
@@ -38,8 +31,6 @@ pub struct AtomTable {
     next_bool_var: u32,
     free_bool_vars: Vec<u32>,
     ineq_atoms: HashMap<String, AtomRef>,
-    // Keyed by the variable at creation: like Z3's root atom table, renaming the variables leaves the
-    // key alone.
     root_atoms: HashMap<String, AtomRef>,
     root_keys: HashMap<u32, String>,
 }
@@ -59,7 +50,6 @@ impl AtomTable {
         table
     }
 
-    // mk_bool_var_core with id_gen: the last freed variable first.
     pub fn mk_bool_var(&mut self, hooks: Option<&mut dyn BoolVarHooks>) -> u32 {
         let bool_var = self.free_bool_vars.pop().unwrap_or_else(|| {
             self.next_bool_var += 1;
@@ -79,7 +69,6 @@ impl AtomTable {
         bool_var
     }
 
-    // degree: the degree of the atom's maximal variable.
     pub fn get_degree(&self, pm: &PolynomialManager, atom: &Atom) -> u32 {
         let atom = match atom {
             Atom::Root(atom) => return pm.degree(&atom.polynomial, atom.max_var.get()),
@@ -92,8 +81,6 @@ impl AtomTable {
         max
     }
 
-    // reinit_cache: each polynomial back in the cache after a reset, and the maximal variables after
-    // a renaming.
     pub fn reinit_cache(&self, pm: &mut PolynomialManager, cache: &mut PolynomialCache) {
         for atom in &self.atoms {
             let Some(atom) = atom else { continue };
@@ -158,8 +145,6 @@ impl AtomTable {
         self.free_bool_vars.push(bool_var);
     }
 
-    // mk_ineq_atom: each factor sign-normalized and hash-consed, the kind flipped when an odd
-    // factor changed sign.
     pub fn mk_ineq_atom(
         &mut self,
         pm: &mut PolynomialManager,
@@ -204,7 +189,6 @@ impl AtomTable {
         bool_var
     }
 
-    // mk_ineq_literal: true or false for a product of constants.
     pub fn mk_ineq_literal(
         &mut self,
         pm: &mut PolynomialManager,
@@ -241,7 +225,6 @@ impl AtomTable {
         2 * self.mk_ineq_atom(pm, cache, hooks, kind, polynomials, is_even)
     }
 
-    // mk_root_atom: p sign-normalized, which keeps its roots, and hash-consed.
     #[expect(
         clippy::too_many_arguments,
         reason = "the TS signature, and the manager, cache and hooks"
@@ -296,7 +279,6 @@ fn get_root_key(kind: RootKind, max_var: Var, index: u32, polynomial: &Polynomia
     format!("{kind:?},{max_var},{index},{}", polynomial.id())
 }
 
-// scoped_literal_vector: literals that hold a reference to their atoms.
 #[derive(Default)]
 pub struct ScopedLiterals {
     pub literals: Vec<u32>,
@@ -345,7 +327,6 @@ impl ScopedLiterals {
     }
 }
 
-// scoped_literal: a literal that holds a reference to its atom.
 #[derive(Default)]
 pub struct ScopedLiteral {
     pub literal: u32,

@@ -1,6 +1,3 @@
-//! Standardize.set_extensionality_visitor: an equality of sets where it may need proving triggers
-//! the set extensionality axiom, through TrigEq. A port of `src/prover/smt/extensionality.ts`.
-
 use crate::expression::is_js_space;
 use crate::smt::format::{
     CAP, CUP, FUN_SET, INT_RANGE, SEQ, SET_MINUS, SUBSET, TRIG_EQ, UNION, get_closing, slice,
@@ -14,13 +11,10 @@ pub enum Polarity {
     Neither,
 }
 
-// The head of a set equality whose polarity keeps it from triggering set extensionality unless a
-// cast encloses it: (?trigger triggered kept).
 const UNRESOLVED_TRIGGER: &str = "?trigger";
 
 const SET_HEADS: [&str; 8] = [UNION, SUBSET, CUP, CAP, SET_MINUS, INT_RANGE, FUN_SET, SEQ];
 
-/// Where `prefix\d+` ends when it matches at the start of `text`.
 fn has_numbered(text: &str, prefix: &str) -> Option<usize> {
     let rest = text.strip_prefix(prefix)?;
     let digits = rest.len()
@@ -38,7 +32,6 @@ fn is_set_term(text: &str) -> bool {
     let head_length = unparenthesized
         .find(is_head_end)
         .unwrap_or(unparenthesized.len());
-    // `^\(?([^\s()]+)`: without a head after the parenthesis, the parenthesis can't be the head.
     let head = if head_length > 0 {
         &unparenthesized[..head_length]
     } else {
@@ -97,7 +90,6 @@ pub fn get_equality(left: &str, right: &str, polarity: Polarity, is_negated: boo
     } else {
         triggered
     };
-    // A cast around the equality may still trigger it, so both forms wait for resolveTriggers.
     let unresolved = if is_negated {
         Polarity::Positive
     } else {
@@ -110,7 +102,6 @@ pub fn get_equality(left: &str, right: &str, polarity: Polarity, is_negated: boo
     }
 }
 
-// Expected values from running the TypeScript.
 #[cfg(test)]
 mod tests {
     use super::*;

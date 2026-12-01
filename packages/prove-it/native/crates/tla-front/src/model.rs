@@ -1,6 +1,3 @@
-//! A model's IR from its spec and configuration, as the native binary reads it in place of the
-//! TypeScript front end's.
-
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
@@ -103,12 +100,9 @@ pub struct LoweredModel {
     /// `Lowering::is_tlcext_declined`: the engine computes fewer constant definitions as it
     /// starts than TLC, which may print.
     pub is_tlcext_declined: bool,
-    /// `Lowering::alias_decline`.
     pub alias_decline: Option<String>,
 }
 
-/// The encoded IR of the model the configuration describes, without TLC's actions, which the
-/// engine splits, or `NotYet` for what the front end doesn't lower yet.
 pub fn lower_model(
     spec_path: &Path,
     config_text: &str,
@@ -188,12 +182,9 @@ pub struct ModelOrigin<'a> {
     pub resolved_class: Option<&'a ClassLoader<'a>>,
     /// Passive results of module reads already performed by the source resolver.
     pub module_source_reads: Option<&'a crate::source_reads::ModuleSourceReads>,
-    /// Preserve the byte-based metadata used before class-origin tracking.
     pub(crate) legacy_metadata: bool,
     pub java_profile: JavaProfile,
     pub class_origin: &'a dyn Fn(&str) -> ClassOrigin,
-    /// `is_closed_for` of no module but the standard ones, which the linker asks for each
-    /// operator of each standard module.
     pub(crate) closed_standard: std::cell::OnceCell<bool>,
 }
 
@@ -276,7 +267,6 @@ fn has_closed_java_context(
     origin.is_closed_for(names)
 }
 
-// The runtime linker does not establish the complete footprint of these contexts.
 pub(crate) fn has_unlinked_instances(module: &crate::ast::Module) -> bool {
     use crate::ast::{
         AssumeProve, Assumed, DefinitionUnit, Expr, ExpressionKind, Fact, Proof, ProofKind,
@@ -364,8 +354,6 @@ pub(crate) fn has_unlinked_instances(module: &crate::ast::Module) -> bool {
             .any(|inner| has_unlinked_instances(inner))
 }
 
-/// The model's sources from the file system: the spec's file, the modules beside it or in the
-/// libraries, and the classes beside it.
 fn with_files<T>(
     spec_path: &Path,
     options: &ModelOptions,
@@ -415,8 +403,6 @@ fn with_files<T>(
             load_class: &load_class,
         },
         &ModelOrigin {
-            // File APIs model this supported reference runtime; these library paths are
-            // child resolver paths, not additions to its parent JVM classpath.
             parent_runtime: ParentRuntime::ModeledTlcMasterJdk21.in_profile(
                 options.version.unwrap_or(TlcVersion::Master),
                 JavaProfile::Default,
@@ -456,7 +442,6 @@ pub fn lower_front_ranking(
     })
 }
 
-/// `lower_front_ranking` of the model's sources as the caller holds them.
 pub fn lower_front_ranking_of(
     sources: &ModelSources,
     config_text: &str,
@@ -492,7 +477,6 @@ pub fn probe_legacy_error(
     origin: &ModelOrigin<'_>,
 ) -> Option<FrontError> {
     let legacy = ModelOrigin {
-        // An error-only legacy probe cannot establish a consumer execution phase.
         parent_runtime: ParentRuntime::Unknown,
         resolved_class: origin.resolved_class,
         module_source_reads: None,
@@ -535,13 +519,6 @@ pub fn may_print_constant_definitions(sources: &ModelSources, config_text: &str)
             .any(|definition| prints.may_print(definition))
 }
 
-/// Which of the definitions TLC computes as it starts (`processConstantDefns`) may print there:
-/// those that apply Print, PrintT or AssertEq, of constant level to the definition facts or
-/// register probes. TLCSet has no minimum level in Java (`TLCGetSet.TLCSet`), so `getLevelBound`
-/// counts a definition that reaches it constant and TLC computes it, printing until TLCSet fails
-/// on no checker, which it swallows: `D == PrintT(8) /\ TLCSet(1, 2)` prints `8` before a
-/// configuration error. The definition facts count TLCSet of state level, so such a definition
-/// isn't a startup definition to them.
 pub(crate) struct StartupPrints<'a> {
     environment: &'a crate::environment::Environment,
     facts: &'a crate::dependencies::DefinitionFacts,
@@ -620,9 +597,6 @@ const STARTUP_SHOWN_EFFECTS: [&str; 7] = [
     "TestRandomSetOfSubsets",
 ];
 
-/// The name of the first module `is_checked` picks that holds a constant definition with no
-/// parameters that prints or draws, which TLC computes for each module whose definitions hold it
-/// (`SpecProcessor.processConstantDefns`).
 fn get_effect_module(
     environment: &crate::environment::Environment,
     is_checked: impl Fn(&crate::ast::Module) -> bool,
@@ -761,7 +735,6 @@ fn get_linked_scope_leak(
             });
         find_inner(&root, name).or_else(|| parse(&text?))
     };
-    // The modules a module brings into scope: those it extends and those it instantiates.
     let get_closure = |starts: Vec<Name>, seen: &mut FastSet<Name>| {
         let mut stack = starts;
         let mut found: Vec<Option<Rc<crate::ast::Module>>> = Vec::new();
@@ -884,8 +857,6 @@ fn lower_ranked(
         Some(reason) => FrontError::NotYet(reason.to_owned()),
         None => FrontError::Config(error.message),
     })?;
-    // The modules of the command line's postconditions join the root's EXTENDS; the trace
-    // modules of -dumpTrace and the trace exploration spec are written by the checker itself.
     let linked_extendees: Vec<&str> = options
         .root_extendees
         .iter()
@@ -909,7 +880,6 @@ fn lower_ranked(
                 })
         })
     };
-    // SANY's errors come from linking, before TLC's orders parse the modules again.
     let link = |allow_native_aliases| {
         let linking = EnvironmentOptions {
             linked_extendees: &linked_extendees,
@@ -973,8 +943,6 @@ fn lower_ranked(
         environment = link(false)?;
     }
     if !is_java_origin_closed && !origin.is_some_and(|origin| origin.legacy_metadata) {
-        // Literal user definitions carry no builtin flags. Their new empty-domain
-        // certificates need the same context witness as builtin-based certificates.
         environment.has_java_override_index = true;
         for builtin in environment.builtins.values_mut() {
             builtin.flags |= tla_ir::Builtin::EXTERNAL_CLASS as u32;
@@ -1053,15 +1021,11 @@ fn lower_ranked(
         }
     }
     let order = TlcOrder::new(source, load, version)?.with_root_extendees(options.root_extendees);
-    // TLC computes the constant definitions after SANY and before it builds its checker.
     let sany = order.get_sany_string_order(&config)?;
     let decoded: Vec<Option<String>> = startup_texts
         .iter()
         .map(|units| String::from_utf16(units).ok())
         .collect();
-    // A text with a lone surrogate, which a `str` can't hold, as `Tail("😀a")` makes, ranks by a
-    // name of its own and keeps its units for the IR's wide texts. The name is U+FFFF, as many
-    // times as it takes to be no text the front ranks, then the units in hex.
     let taken: FastSet<&str> = sany
         .iter()
         .chain(decoded.iter().flatten())
@@ -1173,7 +1137,6 @@ fn lower_ranked(
             options.is_warning_enabled,
         )
         .map_err(printed_first)?;
-        // TLC reads the specification after it warns about the invariants.
         let mut read_subscripts = Vec::new();
         let specification = read_specification(
             &config,
@@ -1311,7 +1274,6 @@ fn lower_ranked(
                 });
             }
         }
-        // `getTlcOrder`: the variables in TLC's order of declarations.
         let position = |index: &i32| {
             let variable = &environment.variables[*index as usize];
             variable_order
@@ -1527,8 +1489,6 @@ fn lower_ranked(
                     version_text,
                     tlc_order,
                 )
-                // TLC warns about the invariants and the properties as it processes the spec,
-                // before it starts the liveness checker.
                 .map_err(|error| match error {
                     FrontError::Warned(warnings, error) if options.is_warning_enabled => {
                         FrontError::Warned(
@@ -1554,8 +1514,6 @@ fn lower_ranked(
         let is_tlcext_declined = lowering.is_tlcext_declined;
         let alias_decline = lowering.alias_decline.clone();
         let (ir, startup) = lowering.finish_indexing(model)?;
-        // TLCGet("spec"), where an expression reads it; where the front end can't describe the
-        // specification, the engine stops where TLC would read it.
         let description = describe(&config, &environment, &facts, &evaluator).ok();
         // TLC places a definition an INSTANCE with substitutions copies at the INSTANCE.
         let initial_label = description.as_ref().and_then(|description| {
@@ -1611,7 +1569,6 @@ fn lower_ranked(
             }
             _ => ir,
         };
-        // Under -nowarning TLC prints none of its warnings.
         let (constant_invariants, state_level) = if options.is_warning_enabled {
             (
                 get_constant_invariants(&config, &environment, &facts),
@@ -1757,8 +1714,6 @@ fn check_constant_values(
         {
             continue;
         }
-        // A value the order can't follow, or whose failure `Values.ppr` would break, may fail
-        // where the front end can't spell it out.
         if let Some(message) = order.get_initialize_failure(&assignment.value)? {
             failures.push(message);
         }
@@ -1820,7 +1775,6 @@ fn get_override_messages(
                     path
                 });
             let path = path.to_str().unwrap_or_default();
-            // `pathToFileURL` escapes what a URL can't hold, which the front end doesn't follow.
             let is_plain = !path.is_empty()
                 && path.chars().all(|character| {
                     character.is_ascii_alphanumeric() || "/._-".contains(character)
@@ -1851,10 +1805,6 @@ fn get_override_messages(
         .collect()
 }
 
-// What TLC prints as it starts after the constant definitions: `createSearch`'s warnings, in the
-// order it makes them, then `createLivenessChecker`'s (`printCheckProgress`). The printer adds
-// the hint after TLC's first warning, drops a warning it printed already, and, under -nowarning,
-// every warning (`createMessagePrinter`); the front end gives no warnings under -nowarning.
 fn get_startup_messages(
     config: &crate::config::ModelConfig,
     constant_invariants: &[(Rc<str>, Option<usize>)],
@@ -1898,8 +1848,6 @@ fn get_constant_invariants(
     environment: &crate::environment::Environment,
     facts: &crate::dependencies::DefinitionFacts,
 ) -> Vec<(Rc<str>, Option<usize>)> {
-    // The invariants come first among the startup predicates, before the conjuncts of the
-    // specification.
     let predicates = crate::spec::get_constant_predicates(config, environment, facts, &[]);
     config
         .invariants
@@ -1919,7 +1867,6 @@ fn get_constant_invariants(
         .collect()
 }
 
-/// TLC's warnings about invariants that are TRUE constants, by name.
 // `processConfigSpec`'s warnings about the subscript of each `[][Next]_v`.
 fn get_subscript_warnings(
     subscripts: &[SubscriptCheck],
@@ -1956,7 +1903,6 @@ pub(crate) fn get_constant_invariant_warnings(names: &[Rc<str>]) -> Vec<StartupM
     get_search_warnings(&names, &[], &[])
 }
 
-// `createSearch`'s warnings about the invariants and the properties.
 pub(crate) fn get_search_warnings(
     constant_invariants: &[(Rc<str>, Option<usize>)],
     subscript_warnings: &[StartupMessage],
@@ -1987,7 +1933,6 @@ pub fn get_liveness_symmetry_warning() -> StartupMessage {
     }
 }
 
-// Whether an expression of the IR applies TLC's TLCGet to "spec".
 fn reads_spec(ir: &tla_ir::Ir) -> bool {
     ir.nodes.arena.iter().any(|node| match &node.kind {
         tla_ir::NodeKind::Apply { name, args } => {
@@ -2003,7 +1948,6 @@ fn reads_spec(ir: &tla_ir::Ir) -> bool {
     })
 }
 
-// The description with each part's range in the IR's texts.
 fn to_spec_description(ir: &tla_ir::Ir, description: Description) -> tla_trace::SpecDescription {
     let range = |range: Option<&SourceRange>| {
         let range = range?;

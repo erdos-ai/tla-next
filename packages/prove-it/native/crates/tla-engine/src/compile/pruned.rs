@@ -1,21 +1,3 @@
-//! `x' \in [D -> T]` followed in its conjunction by guards and then `\A j \in E : x'[j] = e`, as
-//! CCF's `ExtendAxiom` writes it: TLC binds x' to each function of [D -> T] in turn and abandons
-//! it at the first guard that is FALSE (`Tool.getNextStates`, OPCODE_in), so only the functions
-//! with `f[j] = e` at every j of E reach past the quantifier. The walk enumerates only those, where
-//! it can show that every other function would have been abandoned before then without an error
-//! or an effect, so that the successors, their order and every failure are TLC's.
-//!
-//! What shows it, each time the membership is reached (`Pruning::survivors`):
-//! - The guards have no effect, and read x' only as `x'[k]`, with k read of names bound outside
-//!   the conjunction (checked as compiled). Each such k is a key outside E, so a guard holds of a
-//!   function as it holds of any other with its values at the keys outside E.
-//! - The quantifier's body, `x'[j] = e`, with e not reading x', is evaluated for each j of E and
-//!   each value of T, without an error, and holds for exactly one value of each j.
-//! - The guards are evaluated for each assignment of values to the keys outside E, with the keys
-//!   in E at the values the body holds for, without an error.
-//!
-//! Any failure, effect or surprise in these leaves the enumeration whole, as it was.
-
 use std::collections::HashSet;
 
 use tla_ir::{Bound, NodeId, NodeKind, Pattern, Resolution};
@@ -29,25 +11,14 @@ use super::{
 use crate::footprint::Footprint;
 use crate::machine::{Eval, Machine, Step, UNASSIGNED};
 
-/// What the walk of `x' \in [D -> T]` evaluates to find the functions that reach past the guards
-/// and the quantifier after it.
 pub(super) struct Pruning {
-    /// The walk of the conjuncts between the membership and the quantifier, which reaches its
-    /// end once for each way through them.
     prefix: Step,
-    /// The keys at which the guards read x'.
     keys: Vec<Eval>,
-    /// The quantifier's set, E, and the slot its name is bound to.
     bound: Ordered,
     slot: u32,
-    /// The quantifier's body, `x'[j] = e`.
     body: Eval,
 }
 
-/// Whether a builtin's value is the same wherever the walk evaluates it with the same arguments:
-/// not `\cdot`, an action, and none that reads or changes what TLC keeps beside the state, which
-/// can change between two functions of the enumeration (TLC's registers and caches, its counts
-/// and level, files, the environment, random draws, the trace, the successor's history).
 pub(super) fn is_steady_builtin(name: &str) -> bool {
     const PREFIXES: [&str; 9] = [
         "TLC",
@@ -76,8 +47,6 @@ pub(super) fn is_steady_builtin(name: &str) -> bool {
     !NAMES.contains(&name) && !PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
-/// Whether a compiled expression reads nothing of TLC's search and keeps no slot for a print or
-/// a warning, so that it has one value for the state and the names it reads.
 fn is_steady(footprint: &Footprint) -> bool {
     footprint
         .slots
@@ -85,7 +54,6 @@ fn is_steady(footprint: &Footprint) -> bool {
         .all(|slot| !SEARCH_SLOTS.contains(slot) && *slot != WARNING_SLOT)
 }
 
-/// The integer r with r to the power `width` equal to `size`, if there is one.
 fn root(size: u32, width: u32) -> Option<u32> {
     let estimate = f64::from(size).powf(1.0 / f64::from(width)).round() as u32;
     [estimate.saturating_sub(1), estimate, estimate + 1]
@@ -94,9 +62,6 @@ fn root(size: u32, width: u32) -> Option<u32> {
 }
 
 impl<'a> Compiler<'a> {
-    /// The position, among the conjuncts after `variable' \\in set` in its conjunction, of the
-    /// quantifier its pruning stops at, and the keys at which the conjuncts before it read x';
-    /// none where they don't have the shape the module describes.
     pub(super) fn get_pruned_prefix(
         &self,
         variable: u32,
@@ -122,9 +87,6 @@ impl<'a> Compiler<'a> {
         None
     }
 
-    /// The pruning whose conjuncts before the quantifier `constraint`, `prefix_nodes`, walk as
-    /// `prefix`, reading x' at `keys`; none where any of them, the quantifier's set or its body
-    /// reads what TLC keeps beside the state.
     pub(super) fn compile_pruning(
         &mut self,
         prefix: Step,
@@ -172,7 +134,6 @@ impl<'a> Compiler<'a> {
         }))
     }
 
-    // `\A j \in E : x'[j] = e`, with E and e not reading the next state: its bound and its body.
     fn constraint_of(
         &self,
         node: NodeId,
@@ -215,17 +176,12 @@ impl<'a> Compiler<'a> {
         .then_some((bound, *body))
     }
 
-    // `x'`, the variable primed.
     fn is_next_variable(&self, node: NodeId, variable: u32) -> bool {
         matches!(self.node(node).1, NodeKind::Prime(inner)
             if matches!(self.node(*inner).1, NodeKind::Identifier(name)
                 if !name.is_local && name.resolution == Resolution::Variable(variable)))
     }
 
-    // Whether evaluating an expression in `context` reads the next state only as `x'[k]`, x the
-    // variable and k an expression of names bound outside it, each k pushed to `keys`; or, where
-    // `keys` is none, not at all. Anything it can't tell, such as an operator passed as an
-    // argument, reads it.
     fn reads_next_at_keys(
         &self,
         node: NodeId,
@@ -265,7 +221,6 @@ impl<'a> Compiler<'a> {
                 let is_clear = if name.is_local {
                     let scope = lookup(&context.scope, name.text);
                     match scope.as_ref().map(|scope| &scope.binding) {
-                        // A name bound inside the expression, by a quantifier or a LET it holds.
                         None | Some(Binding::Slot(_)) => true,
                         Some(Binding::Argument(argument)) => self.reads_next_at_keys(
                             argument.expression,
@@ -302,8 +257,6 @@ impl<'a> Compiler<'a> {
             .all(|child| self.reads_next_at_keys(child, context, variable, keys))
     }
 
-    // Whether a definition's body, and those it names, read nothing of the next state: no prime,
-    // no action and no temporal operator, and no operator it doesn't know.
     fn is_next_free(&self, node: NodeId, seen: &mut HashSet<NodeId>) -> bool {
         if !seen.insert(node) {
             return true;
@@ -347,8 +300,6 @@ impl<'a> Compiler<'a> {
                 .all(|child| self.is_next_free(child, seen))
     }
 
-    // Whether an expression reads nothing of the next state and only names bound around
-    // `context`, so that its value is the same wherever the conjunction evaluates it.
     fn is_outer(&self, node: NodeId, context: &Context) -> bool {
         if !self.reads_next_at_keys(node, context, u32::MAX, &mut None) {
             return false;
@@ -380,9 +331,6 @@ impl<'a> Compiler<'a> {
 }
 
 impl Pruning {
-    /// The positions in `set`, the `size` functions of [D -> T] in the order the walk takes them,
-    /// of those that reach past the guards and the quantifier, in that order; none where the
-    /// module's conditions don't hold, so that the walk takes them all. x' is unassigned.
     pub(super) fn survivors(
         &self,
         machine: &mut Machine<'_>,
@@ -440,8 +388,6 @@ impl Pruning {
         if distinct.len() != choices.len() {
             return Ok(None);
         }
-        // The function whose value at each key is the choice its digit names, checked to be the
-        // one at that position of the set.
         let function_at = |machine: &mut Machine<'_>, digits: &[u32]| -> Option<(u32, Id)> {
             let position = digits
                 .iter()
@@ -456,7 +402,6 @@ impl Pruning {
                 });
             is_it.then_some((position, function))
         };
-        // The value the body holds for at each key of E.
         let mut fixed: Vec<Option<u32>> = vec![None; width];
         let bound = (self.bound.eval)(machine)?;
         for position in 0..self.bound.size(machine, bound)? {
@@ -494,8 +439,6 @@ impl Pruning {
                 _ => return Ok(None),
             }
         }
-        // Each assignment of the keys outside E, in the order the walk takes them, with the keys
-        // in E at their values.
         let free: Vec<usize> = (0..width).filter(|&key| fixed[key].is_none()).collect();
         let mut digits: Vec<u32> = fixed.iter().map(|choice| choice.unwrap_or(0)).collect();
         let mut survivors = Vec::new();

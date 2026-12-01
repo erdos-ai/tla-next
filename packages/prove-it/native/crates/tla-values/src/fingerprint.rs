@@ -219,23 +219,19 @@ impl Polynomial {
             })
     }
 
-    // F of an integer.
     fn get_int(&self, value: i32) -> u64 {
         self.extend_int(self.extend_byte(0, INT_VALUE), value)
     }
 
-    /// F and length of a boolean, as of a store's.
     pub fn of_bool(&self, value: bool) -> (u64, u64) {
         let byte = if value { b't' } else { b'f' };
         (self.extend_byte(self.extend_byte(0, BOOL_VALUE), byte), 2)
     }
 
-    /// F and length of an integer.
     pub fn of_int(&self, value: i32) -> (u64, u64) {
         (self.get_int(value), 5)
     }
 
-    /// F and length of a string.
     pub fn of_string(&self, text: &[u16]) -> (u64, u64) {
         let start = self.extend_int(self.extend_byte(0, STRING_VALUE), text.len() as i32);
         let fingerprint = text.iter().fold(start, |fingerprint, &unit| {
@@ -253,13 +249,9 @@ impl Polynomial {
     }
 }
 
-// A table that shifts a fingerprint by a fixed number of zero bytes: entry [k][b] holds the shift
-// of the fingerprint whose byte k is b and whose other bytes are zero.
 struct ShiftTable([[u64; 256]; 8]);
 
 impl ShiftTable {
-    // Shifting is linear, so the table needs only the shifts of the 64 single bits: every other
-    // entry is the xor of the entry without its lowest bit and the entry of that bit.
     fn build(shift: impl Fn(u64) -> u64) -> Box<ShiftTable> {
         let mut table = Box::new(ShiftTable([[0; 256]; 8]));
         for (position, row) in table.0.iter_mut().enumerate() {
@@ -287,11 +279,8 @@ impl ShiftTable {
     }
 }
 
-// Tables for the lengths of values and of the tails of states, as far as the cap allows.
 const MAXIMUM_LENGTH_TABLES: usize = 1024;
-// A value's length table, before it is looked up.
 const UNKNOWN_TABLE: i32 = 0;
-// A length past the cap, shifted by powers of two.
 const NO_TABLE: i32 = -1;
 
 /// A value's F and length, with the number of the table that shifts by its length, in a cache.
@@ -299,7 +288,6 @@ const NO_TABLE: i32 = -1;
 pub struct ValueFingerprint {
     fingerprint: u64,
     length: u64,
-    // The number of the value's length table, from 1, or UNKNOWN_TABLE or NO_TABLE.
     table: i32,
     is_computed: bool,
 }
@@ -311,7 +299,6 @@ pub struct ValueFingerprint {
 #[derive(Default)]
 pub struct Parent {
     fingerprint: u64,
-    // The position of each of the state's values in the order.
     positions: Vec<usize>,
     tails: Vec<(u64, i32)>,
     prefixes: Vec<u64>,
@@ -394,7 +381,6 @@ impl Entries for Overlaid {
         self.entry(id).is_computed
     }
 
-    // An id below the thread's own wraps past the end of its entries.
     #[inline(always)]
     fn entry(&self, id: Id) -> ValueFingerprint {
         match self.values.get(id.wrapping_sub(self.bound) as usize) {
@@ -402,7 +388,6 @@ impl Entries for Overlaid {
             None if id < self.bound => {
                 let base = self.base.as_ref().and_then(|base| base.get(id as usize));
                 match base.filter(|entry| entry.is_computed) {
-                    // A length table's number is the search's cache's own.
                     Some(entry) => ValueFingerprint {
                         table: UNKNOWN_TABLE,
                         ..*entry
@@ -452,21 +437,16 @@ pub struct Fingerprints<E = Dense> {
     polynomial: &'static Polynomial,
     generation: Option<u32>,
     values: E,
-    // Shifts by 2^j zero bytes.
     powers: Vec<Box<ShiftTable>>,
     lengths: Vec<Box<ShiftTable>>,
-    // The number of each length's table, or UNKNOWN_TABLE: by length up to SHORT_LENGTHS, which a
-    // state's tails are found by once per state, and in a map past it.
     short_numbers: Vec<i32>,
     length_numbers: HashMap<u64, i32>,
-    // The stack `compute_new` walks a new value's parts on, kept between values.
     pending: Vec<(Id, bool)>,
 }
 
 const SHORT_LENGTHS: usize = 1 << 12;
 
 impl Fingerprints {
-    /// Fingerprints with the polynomial.
     pub fn new(polynomial: &'static Polynomial) -> Fingerprints {
         Fingerprints::with_entries(polynomial)
     }
@@ -497,7 +477,6 @@ impl Fingerprints {
             if !entry.is_computed || self.values.is_computed(id) {
                 continue;
             }
-            // A length table's number is the thread's cache's own.
             self.values.set(
                 id,
                 ValueFingerprint {
@@ -525,7 +504,6 @@ impl Fingerprints<Overlaid> {
 }
 
 impl<E: Entries> Fingerprints<E> {
-    /// Fingerprints with the polynomial, which keep the entries of values in `E`.
     pub fn with_entries(polynomial: &'static Polynomial) -> Fingerprints<E> {
         Fingerprints {
             polynomial,
@@ -580,13 +558,10 @@ impl<E: Entries> Fingerprints<E> {
         fingerprint
     }
 
-    // The number of the table that shifts by a length, or NO_TABLE past the cap.
     fn get_length_table(&mut self, length: u64) -> i32 {
         self.get_table_under(length, MAXIMUM_LENGTH_TABLES)
     }
 
-    // The number of the table that shifts by a length, made only while fewer than `cap` tables
-    // exist, or NO_TABLE.
     fn get_table_under(&mut self, length: u64, cap: usize) -> i32 {
         let is_short = length < SHORT_LENGTHS as u64;
         let known = if is_short {
@@ -600,7 +575,6 @@ impl<E: Entries> Fingerprints<E> {
         if self.lengths.len() >= cap {
             return NO_TABLE;
         }
-        // The powers it is built from, made before the closure borrows them.
         let exponents = u64::BITS - length.leading_zeros();
         if exponents > 0 {
             self.get_power(exponents as usize - 1);
@@ -633,7 +607,6 @@ impl<E: Entries> Fingerprints<E> {
         }
     }
 
-    /// Extends a fingerprint by `length` zero bytes.
     pub fn shift(&mut self, fingerprint: u64, length: u64) -> u64 {
         let number = self.get_length_table(length);
         self.shift_by_table(number, fingerprint, length)
@@ -646,7 +619,6 @@ impl<E: Entries> Fingerprints<E> {
         }
     }
 
-    // Extends a fingerprint by a value whose F and length are known, with its table found once.
     fn extend_known(&mut self, fingerprint: u64, id: Id) -> u64 {
         let entry = self.values.entry(id);
         let number = if entry.table == UNKNOWN_TABLE {
@@ -659,8 +631,6 @@ impl<E: Entries> Fingerprints<E> {
         self.shift_by_table(number, fingerprint, entry.length) ^ entry.fingerprint
     }
 
-    // The ids a value's fingerprint reads: a set's elements, a function's keys and values. A
-    // tuple's keys are integers that are fingerprinted without interning them.
     fn for_each_part(store: &Store, id: Id, mut visit: impl FnMut(Option<Id>, u32)) {
         let kind = store.kind_of(id);
         if kind < KIND_SET {
@@ -676,7 +646,6 @@ impl<E: Entries> Fingerprints<E> {
         }
     }
 
-    /// F(v) and |v| of a value.
     pub fn get_value(&mut self, store: &Store, id: Id) -> Outcome<(u64, u64)> {
         self.check_generation(store);
         self.compute(store, id)?;
@@ -684,11 +653,8 @@ impl<E: Entries> Fingerprints<E> {
         Ok((entry.fingerprint, entry.length))
     }
 
-    // Computes a value's F and length, its parts' first, without recursing: a value is computed
-    // when it comes off the stack the second time, after the parts pushed above it.
     #[inline(always)]
     fn compute(&mut self, store: &Store, id: Id) -> Outcome<()> {
-        // A value met before is known, as nearly every value of a generated state is.
         if self.values.is_computed(id) {
             return Ok(());
         }
@@ -830,7 +796,6 @@ impl<E: Entries> Fingerprints<E> {
         self.check_generation(store);
         let count = states.len().checked_div(width).unwrap_or(0);
         let mut fingerprints = Vec::with_capacity(count);
-        // The tail length each position last had and its table, since it seldom changes.
         let mut tails = vec![(u64::MAX, NO_TABLE); order.len()];
         for state in 0..count {
             let row = &states[state * width..(state + 1) * width];
@@ -863,8 +828,6 @@ impl<E: Entries> Fingerprints<E> {
         Ok(fingerprints)
     }
 
-    // A state's fingerprint from that of an earlier one, if the values that differ keep their
-    // lengths. Values are computed as they first appear.
     fn get_from_earlier(
         &mut self,
         store: &Store,
@@ -916,12 +879,6 @@ impl<E: Entries> Fingerprints<E> {
         let mut tail = 0;
         for (position, &index) in order.iter().enumerate().rev() {
             parent.positions[index] = position;
-            // A tail seldom changes from one parent to the next, so its table is looked up again
-            // only when it does.
-            // Tails can take any length, and a model whose values grow can meet a new one at nearly
-            // every state: they make tables only up to half the cap, so the values' own lengths
-            // keep theirs, and a successor that needs a tail without one is fingerprinted from
-            // the parent's prefix.
             if parent.tails[position].0 != tail {
                 let table = self.get_table_under(tail, MAXIMUM_LENGTH_TABLES / 2);
                 parent.tails[position] = (tail, table);

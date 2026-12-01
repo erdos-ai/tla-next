@@ -1,7 +1,3 @@
-//! The definitions, instances and units of `generateModule` (`generator.ts` lines 1816–2334 and
-//! 2999–3139): operators, functions, RECURSIVE, substitutions, instances, declarations, the
-//! EXTENDS list and the loop over the module's units.
-
 use std::mem::discriminant;
 use std::rc::Rc;
 
@@ -23,7 +19,6 @@ use super::{
 };
 
 impl ModuleGenerator<'_> {
-    /// Whether a symbol is an OpDefNode declared RECURSIVE and not yet defined.
     fn is_pending_recursive(&self, symbol: NodeId) -> bool {
         self.spec
             .graph
@@ -31,7 +26,6 @@ impl ModuleGenerator<'_> {
             .is_some_and(|definition| definition.in_recursive && !definition.is_defined)
     }
 
-    /// `currentModule.definitions.push(node)` and `definitions?.push(node)`.
     fn add_definition(&mut self, node: NodeId, definitions: Option<&mut Vec<NodeId>>) {
         self.spec
             .graph
@@ -44,7 +38,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `(definitions ?? currentModule.definitions).push(node)`.
     fn push_definition(&mut self, node: NodeId, definitions: Option<&mut Vec<NodeId>>) {
         match definitions {
             Some(definitions) => definitions.push(node),
@@ -58,8 +51,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `processOperator` (generator.ts 1816–1880). `definition` is an operator definition, and
-    /// `definitions` the definitions of the LET or DEFINE step that holds it, if any.
     pub(super) fn process_operator(
         &mut self,
         definition: &Rc<Definition>,
@@ -112,7 +103,6 @@ impl ModuleGenerator<'_> {
                                     ),
                                 );
                             }
-                            // Generator sets the parameter nodes before generating recursive calls.
                             generator
                                 .spec
                                 .graph
@@ -167,7 +157,6 @@ impl ModuleGenerator<'_> {
         Ok(())
     }
 
-    /// `endOpDefNode` (generator.ts 1882–1896).
     pub(super) fn end_op_def_node(
         &mut self,
         node: NodeId,
@@ -192,7 +181,6 @@ impl ModuleGenerator<'_> {
         Ok(())
     }
 
-    /// `processFunction` (generator.ts 1898–1969). `definition` is a function definition.
     pub(super) fn process_function(
         &mut self,
         definition: &Rc<Definition>,
@@ -346,7 +334,6 @@ impl ModuleGenerator<'_> {
         Ok(())
     }
 
-    /// `processRecursive` (generator.ts 1971–1996).
     pub(super) fn process_recursive(&mut self, declarations: &[Rc<Declaration>]) {
         if self.state.unresolved_sum == 0 {
             self.state.recursive_section_count += 1;
@@ -356,7 +343,6 @@ impl ModuleGenerator<'_> {
         self.state.unresolved_sum += count;
         for declaration in declarations {
             let span = self.get_declaration_span(declaration);
-            // The OpDeclNode buildParameter makes of the declaration to read its name and arity.
             self.spec.get_uid();
             let params = (0..declaration.arity)
                 .map(|_| self.create_formal_param(Rc::from(""), 0, None, false))
@@ -384,7 +370,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `checkForUndefinedRecursiveOps` (generator.ts 1998–2010).
     pub(super) fn check_for_undefined_recursive_ops(&mut self) {
         let level = self.state.cur_level as usize;
         if self.state.unresolved_count[level] == 0 {
@@ -411,19 +396,12 @@ impl ModuleGenerator<'_> {
         self.state.unresolved_sum -= self.state.unresolved_count[level];
     }
 
-    /// `processSubstitutions` (generator.ts 2014–2099): SubstInNode's constructor and
-    /// processSubst, for an instance of `instancee`, the module whose context the TypeScript
-    /// passes. An implicit substitution for each declaration of the instantiated module whose name
-    /// the instantiating module can resolve, in the order of the instantiated module's Hashtable,
-    /// then the explicit WITH substitutions.
     pub(super) fn process_substitutions(
         &mut self,
         instance: &Instance,
         instancee: NodeId,
         location: &SanyLocation,
     ) -> Result<Vec<Subst>> {
-        // The SubstInNode processSubst creates to hold the substitutions, which only their
-        // templates use.
         self.spec.get_uid();
         let declarations: Vec<(NodeId, OpDecl)> = self
             .spec
@@ -550,7 +528,6 @@ impl ModuleGenerator<'_> {
         for subst in substs.iter().filter(|subst| subst.is_implicit) {
             self.check_arity(subst.op, subst.expr);
         }
-        // SubstInNode.matchAll.
         let module_name = self
             .spec
             .graph
@@ -605,8 +582,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `createSubstIn` (generator.ts 2101–2126): a SubstIn, or an APSubstIn when
-    /// `is_assume_prove`. The TypeScript's default `instantiatingModule` is `self.module`.
     pub(super) fn create_subst_in(
         &mut self,
         is_assume_prove: bool,
@@ -640,8 +615,6 @@ impl ModuleGenerator<'_> {
         )
     }
 
-    /// `processModuleDefinition` (generator.ts 2128–2235): a named instance, `I == INSTANCE M`.
-    /// `None` for `definitions` and `instances` is the TypeScript's `undefined`.
     pub(super) fn process_module_definition(
         &mut self,
         instance: &Rc<Instance>,
@@ -817,9 +790,6 @@ impl ModuleGenerator<'_> {
         Ok(())
     }
 
-    /// `generateInstance` (generator.ts 2237–2332): an unnamed INSTANCE, at the top level or as a
-    /// proof step located at `step_location`, which adds no theorem definitions or instance to the
-    /// module. The TypeScript's default `isTopLevel` is true.
     pub(super) fn generate_instance(
         &mut self,
         instance: &Rc<Instance>,
@@ -1008,7 +978,6 @@ impl ModuleGenerator<'_> {
         TokenSpan { start, end }
     }
 
-    /// `getDeclarationSpan` (generator.ts 3008–3009).
     pub(super) fn get_declaration_span(&self, declaration: &Declaration) -> TokenSpan {
         self.get_operator_span(
             self.get_unit_span(&declaration.location).start,
@@ -1016,7 +985,6 @@ impl ModuleGenerator<'_> {
         )
     }
 
-    /// `createDeclaration` (generator.ts 3011–3035).
     pub(super) fn create_declaration(
         &mut self,
         declaration: &Declaration,
@@ -1149,8 +1117,6 @@ impl ModuleGenerator<'_> {
         );
     }
 
-    /// `ast.units.forEach` and the `checkForUndefinedRecursiveOps` after it (generator.ts
-    /// 3083–3138), over `self.ast`. An inner module is `generate_inner_module`.
     pub(super) fn process_units(&mut self) -> Result<()> {
         let ast = self.ast.clone();
         for unit in &ast.units {
@@ -1206,8 +1172,6 @@ impl ModuleGenerator<'_> {
                 ModuleUnit::Module(module) => {
                     self.check_recursive_section(&module.location, "A MODULE ");
                     let inner = self.generate_inner_module(module)?;
-                    // SymbolTable.addModule: an inner module's name must not be taken by another
-                    // module, inner or external.
                     let inner_module = self.spec.graph.module(inner).expect("a module");
                     let inner_name = inner_module.name.clone();
                     let inner_location = inner_module.location.clone();

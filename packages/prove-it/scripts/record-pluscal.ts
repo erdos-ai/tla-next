@@ -1,8 +1,3 @@
-// Records what pcal.trans makes of each PlusCal fixture in native/fixtures/pluscal: the translated
-// module, the .cfg file it writes, what it prints and its exit status.
-//
-// TLA2TOOLS_JAR is a classpath for java -cp: a tla2tools.jar, or a build's classes and libraries.
-// Usage: bun scripts/record-pluscal.ts [<case> ...]
 import { spawnSync } from "node:child_process";
 import {
   cpSync,
@@ -24,13 +19,11 @@ if (!jarPath) {
   console.error("Set TLA2TOOLS_JAR to the path of tla2tools.jar");
   process.exit(1);
 }
-// The translator runs in a directory of its own, where a relative entry would name nothing.
 const classpath = jarPath
   .split(delimiter)
   .map((entry) => resolve(entry))
   .join(delimiter);
 
-// pcal.trans exits with 0, or with 255 after an error of the algorithm's.
 const TRANSLATOR_STATUSES = new Set([0, 255]);
 
 // The JVM names the options its environment gives it, which differ between machines.

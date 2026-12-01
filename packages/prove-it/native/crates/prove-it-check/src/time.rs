@@ -1,10 +1,7 @@
-//! TLC's dates and durations, as `src/tlc/messages.ts` formats them.
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::zone::Zone;
 
-/// TLC's convertRuntimeToHumanReadable: a duration in its two largest units.
 pub fn format_duration(milliseconds: u128) -> String {
     let seconds = milliseconds / 1000 % 60;
     let minutes = milliseconds / 60_000 % 60;
@@ -20,7 +17,6 @@ pub fn format_duration(milliseconds: u128) -> String {
     }
 }
 
-/// TLC's SimpleDateFormat("yyyy-MM-dd HH:mm:ss"), in the zone.
 pub fn format_date(time: SystemTime, zone: &Zone) -> String {
     let utc = time
         .duration_since(UNIX_EPOCH)
@@ -59,7 +55,6 @@ pub fn format_logged_date(time: SystemTime, zone: &Zone) -> String {
     )
 }
 
-/// `java.util.Date.toString` in UTC: `EEE MMM dd HH:mm:ss zzz yyyy`.
 pub fn format_java_date(time: SystemTime) -> String {
     const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     const MONTHS: [&str; 12] = [
@@ -107,7 +102,6 @@ mod tests {
 
     #[test]
     fn formats_a_date_as_java_in_utc() {
-        // The date TLC wrote at the end of a trace exploration spec.
         let time = UNIX_EPOCH + Duration::from_secs(1_794_362_816);
         assert_eq!(format_java_date(time), "Wed Nov 11 02:06:56 UTC 2026");
     }

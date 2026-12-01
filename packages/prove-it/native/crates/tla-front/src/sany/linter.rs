@@ -6,7 +6,6 @@ use crate::hash::FastSet;
 use crate::sany::nodes::{Graph, MessageLocation, NodeId, NodeKind, format_sany_location};
 use crate::sany::{Result, not_yet};
 
-/// `SemanticNode.getListOfChildren`.
 fn get_children(graph: &Graph, node: NodeId) -> Vec<NodeId> {
     match &graph.node(node).kind {
         NodeKind::OpAppl(node) => node
@@ -54,24 +53,18 @@ fn get_children(graph: &Graph, node: NodeId) -> Vec<NodeId> {
     }
 }
 
-/// The definitions whose application counts as built from declarations: `BOOLEAN`, and the sets of
-/// numbers by the module that defines them.
 const SET_OPERATORS: &[(&str, &str)] =
     &[("Integers", "Int"), ("Naturals", "Nat"), ("Reals", "Reals")];
 
-/// `Linter.isBuiltFromDeclarations`'s walk: whether an expression applies a declared or bound
-/// symbol, BOOLEAN or a standard set of numbers, directly or through the definitions it applies.
 struct Walk<'a> {
     graph: &'a Graph,
     found: bool,
     /// The definitions being walked: SANY's walk of a definition that applies itself never ends.
     walking: Vec<NodeId>,
-    /// The definitions walked without finding one: walking one again finds nothing again.
     unfound: FastSet<NodeId>,
 }
 
 impl Walk<'_> {
-    /// `SemanticNode.walkChildren`.
     fn walk(&mut self, node: NodeId) -> Result<()> {
         self.pre_visit(node)?;
         for child in get_children(self.graph, node) {
@@ -134,7 +127,6 @@ fn is_built_from_declarations(graph: &Graph, expression: NodeId) -> Result<bool>
     Ok(walk.found)
 }
 
-/// `Linter.getFieldPairs`: the `name |-> value` pairs of a record constructor.
 fn get_field_pairs(graph: &Graph, record: NodeId) -> Vec<NodeId> {
     match &graph.node(record).kind {
         NodeKind::OpAppl(record) => record
@@ -171,7 +163,6 @@ fn get_string(graph: &Graph, node: Option<NodeId>) -> Option<&str> {
     }
 }
 
-/// `Records.sameDomain`.
 fn is_same_domain(graph: &Graph, record: NodeId, other: NodeId) -> bool {
     if record == other {
         return true;
@@ -189,7 +180,6 @@ fn is_same_domain(graph: &Graph, record: NodeId, other: NodeId) -> bool {
     })
 }
 
-/// `ModuleNode.getExtendedModuleSet(true)`.
 fn get_extended_modules(graph: &Graph, module: NodeId, found: &mut Vec<NodeId>) {
     let NodeKind::Module(node) = &graph.node(module).kind else {
         return;

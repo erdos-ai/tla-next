@@ -146,7 +146,6 @@ pub(super) unsafe fn get_text(env: napi_env, value: napi_value) -> Result<Vec<u1
     Ok(units)
 }
 
-// The elements of an array, or None if the value isn't one.
 unsafe fn get_elements(
     env: napi_env,
     value: napi_value,
@@ -168,7 +167,6 @@ unsafe fn get_elements(
         .map(Some)
 }
 
-// A typed array's elements in place, if the value is one of that kind.
 pub(super) unsafe fn get_typed<'a, T>(
     env: napi_env,
     value: napi_value,
@@ -250,8 +248,6 @@ pub(super) unsafe fn create_int32s(env: napi_env, words: &[i32]) -> Result<napi_
     Ok(result)
 }
 
-// A value for an export's arguments: a boolean, a number, a string, an Int32Array, a Uint8Array or
-// an array of them.
 pub(super) unsafe fn get_host(env: napi_env, value: napi_value) -> Result<HostValue, Thrown> {
     match unsafe { type_of(env, value) }? {
         NAPI_BOOLEAN => {
@@ -294,7 +290,6 @@ unsafe fn create_typed<T: Copy>(
     Ok(result)
 }
 
-/// The JavaScript value for what the engine hands its host.
 pub(super) unsafe fn create_host(env: napi_env, value: &HostValue) -> Result<napi_value, Thrown> {
     let mut result = null_mut();
     unsafe {
@@ -338,7 +333,6 @@ pub(super) unsafe fn create_result(
     unsafe { create_host(env, &result.map_err(wrong)?) }
 }
 
-// storePerform(name: string, args: unknown[]): number | boolean | null | string
 unsafe extern "C" fn store_perform(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -358,8 +352,6 @@ unsafe extern "C" fn store_perform(env: napi_env, info: napi_callback_info) -> n
     }
 }
 
-// storeDecode(words: Int32Array, strings: string[], width: number, count: number,
-// ids: Int32Array): null | string
 unsafe extern "C" fn store_decode(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -382,7 +374,6 @@ unsafe extern "C" fn store_decode(env: napi_env, info: napi_callback_info) -> na
     }
 }
 
-// storeEncode(states: Int32Array, width: number): { words: Int32Array, strings: string[], count }
 unsafe extern "C" fn store_encode(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -394,8 +385,6 @@ unsafe extern "C" fn store_encode(env: napi_env, info: napi_callback_info) -> na
     }
 }
 
-// storeFingerprints(states: Int32Array, width: number, order: Int32Array,
-// parents: Int32Array | undefined, isReference: boolean, fingerprints: BigInt64Array): undefined
 unsafe extern "C" fn store_fingerprints(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -432,7 +421,6 @@ unsafe extern "C" fn store_fingerprints(env: napi_env, info: napi_callback_info)
     }
 }
 
-// storeResetFingerprints(): undefined
 unsafe extern "C" fn store_reset_fingerprints(
     env: napi_env,
     _info: napi_callback_info,

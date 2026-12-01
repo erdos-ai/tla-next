@@ -1,7 +1,3 @@
-// The lines one text drops ("-line") and the other adds ("+line"), in order, by Myers' shortest
-// edit script after the common start and end. Past MAXIMUM_EDITS edits it gives up on the middle
-// and reports all of it as changed, which still names every differing line.
-
 const MAXIMUM_EDITS = 2000;
 
 const getMiddleDiff = (left: string[], right: string[]): string[] => {
@@ -34,7 +30,6 @@ const getMiddleDiff = (left: string[], right: string[]): string[] => {
   return [...left.map((line) => `-${line}`), ...right.map((line) => `+${line}`)];
 };
 
-// Walks the snakes back from the end, from the furthest point of each round before it.
 const getEditScript = (
   left: string[],
   right: string[],
@@ -54,7 +49,6 @@ const getEditScript = (
     const previous = isDown ? position.diagonal + 1 : position.diagonal - 1;
     const previousX = before[offset + previous];
     const startX = isDown ? previousX : previousX + 1;
-    // The snake: equal lines from (startX, startX - diagonal) to the position.
     position.x = startX;
     position.y = startX - position.diagonal;
     script.push(isDown ? `+${right[position.y - 1]}` : `-${left[position.x - 1]}`);

@@ -34,9 +34,6 @@ impl std::ops::Deref for Aliases {
     }
 }
 
-// TLC's messages of a configuration naming a definition that takes arguments, what the spec
-// doesn't define, and a definition TLC computed as it started (`EC.TLC_CONFIG_ID_REQUIRES_NO_ARG`,
-// `EC.TLC_CONFIG_SPECIFIED_NOT_DEFINED`, `EC.TLC_CONFIG_ID_MUST_NOT_BE_CONSTANT`).
 const REQUIRES_NO_ARGUMENT: u32 = 2228;
 const SPECIFIED_NOT_DEFINED: u32 = 2229;
 const MUST_NOT_BE_CONSTANT: u32 = 2233;
@@ -222,8 +219,6 @@ impl Rebuilder<'_> {
             evaluator.current = state(position);
             evaluator.next = state(next);
             evaluator.level = position as i32 + 1;
-            // The next state is at its own position's level, one past the state's but for the
-            // last state's, which is the state itself or the one its cycle starts at.
             evaluator.next_level = Some(next as i32 + 1);
             evaluator.printed.clear();
             evaluator.trace = contexts.map(|contexts| TracePrefix {
@@ -231,8 +226,6 @@ impl Rebuilder<'_> {
                 context: contexts[position],
             });
             let lazy_body_effects = evaluator.lazy_body_effects();
-            // TLC prints an alias that fails with its message as a field of the state
-            // (`_ALIASEvalError`, `Tool.evalAlias`).
             let result = match &body {
                 Ok(body) => evaluator.evaluate(*body, &context),
                 Err(message) => Err(EvalError {
@@ -285,9 +278,6 @@ impl Rebuilder<'_> {
                 }
                 value => run(value)?,
             };
-            // TLC prints the alias as it holds it, unnormalized: a function `@@` built holds its
-            // keys in the order of the arguments' (`CombineFcn`), which the evaluator doesn't
-            // keep. Main printed it sorted too, but declined an alias that prints.
             if (evaluator.lazy_body_effects() != lazy_body_effects
                 || output.last().is_some_and(|printed| {
                     printed
@@ -402,7 +392,6 @@ impl Rebuilder<'_> {
     }
 }
 
-// Whether TLC holds a function as a `FcnRcdValue`: one it built, rather than kept lazy.
 fn is_fcn_rcd(function: &crate::value::Function) -> bool {
     function.class.get() == Class::Plain
         || function.class.get() == Class::Lambda && function.java_class.get() == Some(Class::Plain)
@@ -415,8 +404,6 @@ fn may_fail_fingerprint(value: &Value) -> bool {
     !is_countable(value) || matches!(crate::fingerprint::fingerprint_failure(value), Ok(Some(_)))
 }
 
-// Whether a value is built of finite sets and functions only, by the sets it is built from, and
-// of no union TLC keeps lazy.
 fn is_countable(value: &Value) -> bool {
     use crate::value::Lazy;
     match value {
@@ -451,7 +438,6 @@ fn is_countable(value: &Value) -> bool {
     }
 }
 
-// Whether a value holds a set enumeration whose elements TLC can't sort.
 fn holds_unsorted(value: &Value) -> bool {
     match value {
         Value::Unsorted(_) => true,

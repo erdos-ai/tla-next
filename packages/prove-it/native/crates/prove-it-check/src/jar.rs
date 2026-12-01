@@ -1,7 +1,3 @@
-//! The tla2tools.jar a Java launch names on its class path: which TLC it is, as `getTlcVersion` in
-//! `src/tlc/version.ts` reads it, and the URL of its standard modules, which TLC names the files it
-//! copies from it by (`getStandardModulesUrl` in `src/cli/shared.ts`).
-
 use std::path::Path;
 
 use crate::host::{FileKind, Host};
@@ -122,9 +118,7 @@ mod tests {
         let host = SystemHost::new(None);
         let fixture = |name: &str| format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         assert_eq!(is_174(&host, &fixture("tla2tools.jar")), Ok(false));
-        // The fixture's manifest is a master build's with TLC 1.7.4's tag, the one entry read.
         assert_eq!(is_174(&host, &fixture("tla2tools-1.7.4.jar")), Ok(true));
-        // getTlcVersion takes a path without a jar for the master build.
         assert_eq!(is_174(&host, &fixture("missing.jar")), Ok(false));
         assert_eq!(
             is_174(&host, &format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"))),
@@ -147,12 +141,10 @@ mod tests {
             get_standard_modules_url(Path::new("/lib/tla2tools.jar")),
             "jar:file:/lib/tla2tools.jar!/tla2sany/StandardModules/"
         );
-        // What Node's pathToFileURL encodes of a Unix path, and what it leaves.
         assert_eq!(
             get_url_path("/a b/%#?[]^|~\"<>`{}\\\u{e9}/x!$&'()*+,-.:;=@_.jar", false),
             "/a%20b/%25%23%3F%5B%5D%5E%7C%7E%22%3C%3E%60%7B%7D%5C%C3%A9/x!$&'()*+,-.:;=@_.jar"
         );
-        // What it writes of a Windows path.
         assert_eq!(
             get_url_path(r"C:\work dir\tla2tools.jar", true),
             "/C:/work%20dir/tla2tools.jar"

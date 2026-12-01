@@ -178,7 +178,6 @@ mod tests {
 
     #[test]
     fn hashes_strings_as_ocaml_does() {
-        // Hashtbl.hash "" and Hashtbl.hash "abc" in OCaml 4.14.
         assert_eq!(hash_string(""), 0);
         assert_eq!(hash_string("abc"), 767_105_082);
     }

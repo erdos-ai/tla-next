@@ -1,13 +1,5 @@
 //! Ported from Z3 (src/smt/theory_lra.cpp, src/smt/arith_eq_adapter.cpp, src/math/lp/lp_api.h),
-//! MIT license, see z3-license.txt, through `theory-lra.ts`. Linear integer and real arithmetic,
-//! as the theory_lra solver that Z3's default configuration uses for UFNIA. Terms become columns of
-//! the lp solver, integer or not by their sort, atoms become bounds on them, propagation makes the
-//! tableau feasible and propagates implied bounds and equalities, and the final check runs the
-//! integer solver and assumes equalities between shared terms with equal values. Nonlinear
-//! products and divisions go to nla (src/math/lp/nla_core.cpp), which refines the model with
-//! lemmas, and runs nlsat on what they leave open. This module adds the scopes to the parts that
-//! theory_lra_state.rs starts (design/smt-core.md, "The context": the theory's state is
-//! `TheoryLra`, held by the context as `theory`, and its methods are `impl Context` methods).
+//! MIT license, see z3-license.txt.
 
 pub use crate::core::theory_lra_state::TheoryLra;
 
@@ -84,12 +76,6 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    //! The arithmetic problems and the fixtures of `scripts/smt-lra-reference.ts`, against the
-    //! table it printed (`tests/tables/lra.txt`): the TypeScript kernel with its arithmetic theory
-    //! on each problem (whose text the table gives), handed to the kernel as solver.ts hands it a
-    //! goal, and solver.ts's checkSmt on each script of `tests/fixtures/smt`, run here the same
-    //! way: the result, the conflicts, the steps, the instances and the number of ASTs, the model
-    //! of a satisfiable problem, and why a run stopped early.
 
     use std::fs;
     use std::path::Path;
@@ -114,7 +100,6 @@ mod tests {
         relevancy_level: 2,
     };
 
-    /// The sections of the table, by name, in order.
     fn get_sections() -> Vec<(String, Vec<String>)> {
         let mut sections: Vec<(String, Vec<String>)> = Vec::new();
         for line in TABLE.lines() {
@@ -146,7 +131,6 @@ mod tests {
         }
     }
 
-    /// The kernel on the assertions as they are parsed, as solver.ts hands it a goal.
     fn run_problem(text: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut m = mk_manager(PROBLEM_STEP_LIMIT);
@@ -191,7 +175,6 @@ mod tests {
         out
     }
 
-    /// The part of checkSmt before the kernel, which keeps the manager.
     enum Prepared {
         Done(String),
         Kernel(Vec<crate::core::ast::Expr>),
@@ -221,7 +204,6 @@ mod tests {
         Ok(Prepared::Kernel(goal.forms.items.clone()))
     }
 
-    /// solver.ts's checkSmt.
     fn run_fixture(text: &str) -> Vec<String> {
         let mut m = mk_manager(FIXTURE_STEP_LIMIT);
         let forms = match prepare_fixture(&mut m, text) {

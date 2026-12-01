@@ -1,9 +1,3 @@
-//! The evaluator's values: trees that keep what TLC's `Value` classes keep and the store forgets,
-//! as the TypeScript `Value` of `values.ts` does: a record's written order until TLC sorts it, the
-//! function classes, intervals, and the lazy sets TLC keeps. Values are ordered as the store
-//! orders them, rule for rule, so a set's elements are in TLC's order and a value matches the
-//! store's id of it ([`matches`]).
-
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -91,7 +85,6 @@ pub fn fail<T>(reason: impl Into<String>) -> Evaluated<T> {
     })
 }
 
-/// A failure TLC raises as a RuntimeException with a message of no code.
 pub fn fail_runtime<T>(reason: impl Into<String>, text: String) -> Evaluated<T> {
     Err(EvalError {
         reason: reason.into(),
@@ -109,7 +102,6 @@ pub fn fail_runtime<T>(reason: impl Into<String>, text: String) -> Evaluated<T> 
     })
 }
 
-/// A failure with TLC's message for it.
 pub fn fail_with<T>(reason: impl Into<String>, message: TlcMessage) -> Evaluated<T> {
     Err(EvalError {
         reason: reason.into(),
@@ -122,7 +114,6 @@ pub fn fail_with<T>(reason: impl Into<String>, message: TlcMessage) -> Evaluated
     })
 }
 
-/// A failure TLC raises as an EvalException with the message of this code.
 pub fn fail_coded<T>(reason: impl Into<String>, code: u32, text: String) -> Evaluated<T> {
     Err(EvalError {
         reason: reason.into(),
@@ -140,7 +131,6 @@ pub fn fail_coded<T>(reason: impl Into<String>, code: u32, text: String) -> Eval
     })
 }
 
-/// Java's ArrayIndexOutOfBoundsException of an index into an array of a length.
 pub fn index_out_of_bounds<T>(
     reason: impl Into<String>,
     index: usize,
@@ -417,7 +407,6 @@ pub(crate) fn has_java_set_representation(value: &Value) -> bool {
     }
 }
 
-// A scalar or function is certainly not Reducible, even when its concrete subtype is unknown.
 pub(crate) fn set_dispatch_is_known(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -464,7 +453,6 @@ pub enum Value {
     Lambda(Rc<crate::eval::Lambda>),
 }
 
-/// Whether an initialized value carries an unavailable literal in its observable data.
 pub(crate) fn contains_uninitialized(value: &Value) -> bool {
     let mut pending = vec![value];
     let mut seen = std::collections::HashSet::new();
@@ -528,7 +516,6 @@ fn new_class(class: Class) -> Cell<Class> {
     Cell::new(class)
 }
 
-/// Whether the evaluator has built a record since the last call.
 pub(crate) fn take_is_record_built() -> bool {
     IS_RECORD_BUILT.replace(false)
 }
@@ -744,7 +731,6 @@ pub fn written_function(keys: Vec<Value>, values: Vec<Value>, class: Class) -> E
         .iter()
         .enumerate()
         .all(|(at, &index)| at as u32 == index);
-    // The written order, as positions in the sorted domain.
     let written = (!is_sorted).then(|| {
         let mut positions = vec![0; order.len()];
         for (at, &index) in order.iter().enumerate() {
@@ -785,8 +771,6 @@ pub fn sorted_function(keys: Vec<Value>, values: Vec<Value>, class: Class) -> Ev
     Ok(function)
 }
 
-// --- TLC's order, as the store's `compare` ---
-
 // TLC interns a text it makes after it starts as it makes it, after every text it interned as it
 // started: two such texts the evaluator didn't rank compare in an order it can't know.
 fn compare_texts(left: &Text, right: &Text) -> Evaluated<Ordering> {
@@ -813,8 +797,6 @@ fn check_model_types(left: &Value, right: &Value, is_equality: bool) -> Evaluate
     Ok(())
 }
 
-// TLC's error for a typed model value compared with a value of another type, as
-// `checkModelValueTypes` in `src/values.ts` words it.
 fn typed_model_failure<T>(left: &Value, right: &Value, is_equality: bool) -> Evaluated<T> {
     let action = if is_equality {
         "check equality of"
@@ -852,20 +834,10 @@ fn typed_model_failure<T>(left: &Value, right: &Value, is_equality: bool) -> Eva
 }
 
 thread_local! {
-    // Which replay's sets TLC holds unnormalized: a set holds its elements in the order TLC
-    // built it (`Set::written`) for the replay that built it, and `clear_unnormalized` starts
-    // another.
     static REPLAY: Cell<u64> = const { Cell::new(0) };
-    // How many times a set built before others TLC held unnormalized again, which may change how
-    // the elements of those others sort (`Hold::sorting`).
     static REHELD: Cell<u64> = const { Cell::new(0) };
 }
 
-// A set TLC holds unnormalized: the replay that built it, its elements as TLC built it, and how
-// those sort (`sorts_without_effects`) as TLC built it, with `REHELD` then. That holds while no
-// set within them is held unnormalized again, as only a set built before them can be; one that
-// TLC normalized since sorts no worse (`Sorting::Nested` normalizes nothing more of sets
-// normalized already).
 #[derive(Debug)]
 struct Hold {
     replay: u64,
@@ -873,18 +845,14 @@ struct Hold {
     sorting: Option<(u64, Sorting)>,
 }
 
-// The elements as TLC built a set it holds unnormalized.
 #[derive(Debug)]
 enum Written {
-    // The set's own elements, in their order: TLC built it in order, each element once.
     Held,
     Values(Vec<Value>),
 }
 
-// A set TLC held unnormalized, with its elements as TLC built it.
 type Unnormalized = (Weak<Set>, Written);
 
-// The elements as TLC built a set it holds unnormalized in this replay, borrowed.
 enum WrittenRef<'a> {
     Held(&'a [Value]),
     Values(std::cell::Ref<'a, Vec<Value>>),
@@ -901,7 +869,6 @@ impl std::ops::Deref for WrittenRef<'_> {
     }
 }
 
-// The elements as TLC built them of a set TLC holds unnormalized in this replay.
 fn written_of(set: &Set) -> Option<WrittenRef<'_>> {
     let hold = set.written.borrow();
     match &*hold {
@@ -927,13 +894,11 @@ fn written_of(set: &Set) -> Option<WrittenRef<'_>> {
     }
 }
 
-// Puts back the elements as TLC built them of a set TLC holds unnormalized again.
 fn hold_unnormalized(set: &Set, written: Written) {
     REHELD.set(REHELD.get() + 1);
     hold_built(set, written, None);
 }
 
-// Holds a set TLC built unnormalized, with how its elements as written sort, where known.
 fn hold_built(set: &Set, written: Written, sorting: Option<Sorting>) {
     *set.written.borrow_mut() = Some(Hold {
         replay: REPLAY.get(),
@@ -942,8 +907,6 @@ fn hold_built(set: &Set, written: Written, sorting: Option<Sorting>) {
     });
 }
 
-// Takes out the elements as TLC built them of a set TLC holds unnormalized, as it normalizes it,
-// with how they sort where that is known still.
 fn take_unnormalized(set: &Set) -> Option<(Written, Option<Sorting>)> {
     let hold = set.written.borrow_mut().take()?;
     (hold.replay == REPLAY.get()).then(|| {
@@ -959,7 +922,6 @@ fn take_unnormalized(set: &Set) -> Option<(Written, Option<Sorting>)> {
 /// false), with its elements as TLC built it.
 pub(crate) fn mark_unnormalized(set: &Value, written: Vec<Value>) {
     if let Value::Set(elements) = set {
-        // A set nothing else holds yet is within no other.
         if Rc::strong_count(elements) == 1 {
             hold_built(elements, Written::Values(written), None);
         } else {
@@ -1009,7 +971,6 @@ pub(crate) fn held_set_of(elements: Vec<Value>) -> Result<Value, (EvalError, Vec
     }
 }
 
-/// The elements of a set TLC holds unnormalized, as TLC built it.
 pub(crate) fn unnormalized(set: &Value) -> Option<Vec<Value>> {
     let Value::Set(elements) = set else {
         return None;
@@ -1019,8 +980,6 @@ pub(crate) fn unnormalized(set: &Value) -> Option<Vec<Value>> {
 
 thread_local! {
     static NORMALIZATION_JOURNALS: RefCell<Vec<Vec<Unnormalized>>> = const { RefCell::new(Vec::new()) };
-    // Whether a `preserving_set_normalization` is in progress, which spares each normalization
-    // outside one a look at the journals.
     static IS_JOURNALING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -1047,7 +1006,6 @@ pub(crate) fn preserving_set_normalization<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
-// Notes a set TLC normalized, which a `preserving_set_normalization` in progress puts back.
 fn journal_normalized(set: &Rc<Set>, written: Written) {
     if IS_JOURNALING.get() {
         NORMALIZATION_JOURNALS.with(|journals| {
@@ -1058,7 +1016,6 @@ fn journal_normalized(set: &Rc<Set>, written: Written) {
     }
 }
 
-/// Forgets the sets the last replay built.
 pub(crate) fn clear_unnormalized() {
     REPLAY.set(REPLAY.get() + 1);
 }
@@ -1145,7 +1102,6 @@ fn print_normalize_inner(
                     if !all(&mut in_order.into_iter(), seen)? {
                         return Ok(false);
                     }
-                    // `normalize` sorts the domain, which fails only on keys TLC can't compare.
                     let is_comparable = function.domain.len() <= 1
                         || function
                             .domain
@@ -1204,20 +1160,14 @@ pub fn interval_size(low: i32, high: i32) -> Evaluated<usize> {
     Ok(size as usize)
 }
 
-/// The most elements of an interval the evaluator builds.
 pub(crate) const MAXIMUM_INTERVAL: usize = 1 << 24;
 
-/// The most elements of an interval the evaluator walks without building it, as TLC's
-/// `IntervalValue.Enumerator` does, where TLC collects what it keeps of them, up to its bound
-/// (`ValueVec.addElement`), or may walk billions.
 pub(crate) const MAXIMUM_WALK: usize = 4 * tla_values::SET_BOUND;
 
 fn normalize_enumeration(value: &Value) -> Evaluated<()> {
     let Value::Set(set) = value else {
         return Ok(());
     };
-    // The set's elements as written, taken out while they sort (which compares only them), and
-    // put back where they fail to, which leaves the set unnormalized.
     let Some((written, sorting)) = take_unnormalized(set) else {
         return Ok(());
     };
@@ -1303,7 +1253,6 @@ pub fn holds_record_out_of_order(value: &Value) -> bool {
     }
 }
 
-/// Forgets the written order of a function TLC sorts to compare it.
 fn sort(function: &Function) {
     function.written.borrow_mut().take();
 }
@@ -1316,7 +1265,6 @@ thread_local! {
     static COMPARING: RefCell<Option<Vec<Value>>> = const { RefCell::new(None) };
 }
 
-// Runs a comparison of `left`, which a failure leaves among those in progress.
 pub(crate) fn comparing<T>(left: &Value, run: impl FnOnce() -> Evaluated<T>) -> Evaluated<T> {
     COMPARING.with_borrow_mut(|comparing| {
         if let Some(comparing) = comparing {
@@ -1439,7 +1387,6 @@ fn compare_values(left: &Value, right: &Value) -> Evaluated<Ordering> {
         (Value::Function(function), Value::Lambda(lambda)) => lambda_as_operand(function, lambda),
         (Value::Lambda(lambda), _) => lambda_as_function(lambda),
         (Value::Lazy(lazy), _) if lazy.is_overridden() => compare_overridden(left, lazy, right),
-        // `SubsetValue.compareTo`: by the sets.
         (Value::Lazy(left_lazy), Value::Lazy(right_lazy))
             if matches!(
                 (&***left_lazy, &***right_lazy),
@@ -1557,7 +1504,6 @@ fn compare_function_records(left: &Function, right: &Function) -> Evaluated<Orde
     }
 }
 
-// The first of the comparisons of two lists of values, element by element, that isn't equal.
 fn compare_all(left: &[Value], right: &[Value]) -> Evaluated<Ordering> {
     for (left, right) in left.iter().zip(right) {
         let comparison = compare(left, right)?;
@@ -2059,10 +2005,6 @@ thread_local! {
     static WALKS_DECLINED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The reason for an interval too large to build that the evaluator enumerates where it
-/// declines to say whether TLC counts it: `IntervalValue.elements` walks an interval without
-/// counting it, and many of TLC's methods enumerate a set so (`isSubsetEq`, `member` of a power
-/// set, a filter, a union), where others count it first (`toSetEnum`).
 pub(crate) const WALKED_INTERVAL: &str = "an interval too large to build that TLC may walk";
 
 /// Where the evaluator walks an interval too large to build as TLC's `IntervalValue.Enumerator`
@@ -2075,20 +2017,13 @@ pub(crate) fn check_walk(low: i32, high: i32) -> Evaluated<()> {
     Ok(())
 }
 
-/// Makes the enumeration of an interval too large to build decline (`WALKED_INTERVAL`), rather
-/// than fail as TLC's `IntervalValue.size` does, as it must where the search stopped at a value
-/// TLC can't enumerate or count: TLC may walk the interval and answer, or fail otherwise.
 pub(crate) fn decline_walked_intervals(is_declined: bool) {
     WALKS_DECLINED.with(|declined| declined.set(is_declined));
 }
 
-/// The reason for a failure the evaluator doesn't place: comparing the sets a lazy set is built
-/// of, or the ranges of two Seq(S).
 pub(crate) const UNPLACED_COMPONENT_FAILURE: &str =
     "a failure comparing the sets a set TLC keeps lazy is built of";
 
-// Notes a failure comparing the sets a lazy set is built of, in their own methods, where a set
-// with a source heads TLC's FingerprintException, which the evaluator doesn't place.
 fn unplaced<T>(result: Evaluated<T>) -> Evaluated<T> {
     if result.is_err() {
         UNPLACED_COMPONENT.with(|is_unplaced| is_unplaced.set(true));
@@ -2096,14 +2031,10 @@ fn unplaced<T>(result: Evaluated<T>) -> Evaluated<T> {
     result
 }
 
-/// Whether a failure since the last call was a filter's own, in a comparison of two sets built
-/// of parts no value with a source wraps (`has_unsourced_parts`).
 pub(crate) fn take_compared_filter() -> bool {
     COMPARED_FILTER.with(|is_compared| is_compared.replace(false))
 }
 
-/// Whether a failure since the last call compared the sets a lazy set is built of, which the
-/// evaluator doesn't place among the values with sources TLC's methods throw it through.
 pub(crate) fn take_unplaced_component() -> bool {
     UNPLACED_COMPONENT.with(|is_unplaced| is_unplaced.replace(false))
 }
@@ -2179,9 +2110,6 @@ impl Drop for FunctionDiagnosticScope {
     }
 }
 
-// The kind of the elements of a set enumeration TLC sorts without failing whatever pairs it
-// compares: `None` where it may fail or the evaluator doesn't keep the class TLC prints, and
-// `Some(None)` for the empty set, which compares with a set of any kind by its size first.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortedKind {
     Int,
@@ -2208,7 +2136,6 @@ fn sorted_text_kind(value: &Value) -> Option<Option<SortedKind>> {
                 Some(SortedKind::Int) => Some(&SortedKind::Int),
                 Some(SortedKind::Bool) => Some(&SortedKind::Bool),
                 Some(SortedKind::Str) => Some(&SortedKind::Str),
-                // Sets of sets of sets are left to the evaluator's limit.
                 Some(SortedKind::Set(_)) => return None,
             }),
             _ => return None,
@@ -2281,13 +2208,10 @@ pub(crate) fn is_known_cup_print(value: &Value) -> bool {
         && comparison_text_is_known(right, &mut HashMap::new())
 }
 
-/// Whether TLC prints the value as the evaluator does (`toString`), as a failure's message does.
 pub(crate) fn is_text_known(value: &Value) -> bool {
     comparison_text_is_known(value, &mut HashMap::new())
 }
 
-// A new function diagnostic may only use default formatting whose evaluation and retained
-// representation are known. A pending entry also guards recursive or shared value graphs.
 fn comparison_text_is_known(value: &Value, known: &mut HashMap<usize, bool>) -> bool {
     match value {
         Value::Null => false,
@@ -2391,12 +2315,9 @@ fn comparison_text_is_known(value: &Value, known: &mut HashMap<usize, bool>) -> 
 }
 
 thread_local! {
-    // Whether a comparison failed as its message printed a set TLC holds unnormalized, since the
-    // frame of the call stack that last took it.
     static UNSORTED_PRINT_FAILURE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether a comparison failed printing a set TLC holds unnormalized since the last call.
 pub(crate) fn take_unsorted_print_failure() -> bool {
     UNSORTED_PRINT_FAILURE.replace(false)
 }
@@ -2565,7 +2486,6 @@ pub(crate) fn may_hold_values_out_of_order(function: &Function) -> bool {
             > 1
 }
 
-/// Whether a value holds, anywhere, a function [`may_hold_values_out_of_order`].
 pub(crate) fn holds_values_out_of_order(value: &Value) -> bool {
     let mut pending = vec![value];
     let mut seen = std::collections::HashSet::new();
@@ -2604,7 +2524,6 @@ pub(crate) fn holds_values_out_of_order(value: &Value) -> bool {
     false
 }
 
-/// Whether a value, or a part of a lazy set it is, holds a set enumeration TLC can't normalize.
 pub(crate) fn holds_unnormalizable_part(value: &Value) -> bool {
     let mut pending = vec![value];
     let mut seen = std::collections::HashSet::new();
@@ -2654,8 +2573,6 @@ fn named_text(value: &Value, reason: &str) -> Evaluated<String> {
     Ok(format_pretty(value))
 }
 
-// Whether a value holds a set enumeration TLC fails to normalize below its top level: an element
-// of a set, a part of a function or an operand of a lazy set.
 fn holds_unsorted_part(value: &Value) -> bool {
     let mut pending: Vec<&Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -2697,7 +2614,6 @@ fn holds_unsorted_part(value: &Value) -> bool {
     false
 }
 
-// Whether elements `sorts_without_effects` accepts are in TLC's order already, none twice.
 fn is_strictly_sorted<'a>(elements: impl Iterator<Item = &'a Value> + Clone) -> bool {
     elements
         .clone()
@@ -2705,9 +2621,6 @@ fn is_strictly_sorted<'a>(elements: impl Iterator<Item = &'a Value> + Clone) -> 
         .all(|(left, right)| compare_without_effects(left, right) == Ordering::Less)
 }
 
-// Whether elements sort without effects (`sorts_without_effects`), and if so whether they are in
-// TLC's order already, none twice, in one walk of them: each element's kinds are checked before
-// it is compared with the one before it.
 fn is_sorted_without_effects(elements: &[Value]) -> Option<(Sorting, bool)> {
     if elements.len() < 2 {
         return Some((Sorting::Plain, true));
@@ -2729,7 +2642,6 @@ fn is_sorted_without_effects(elements: &[Value]) -> Option<(Sorting, bool)> {
 /// A set of elements in any order and with duplicates, sorted into TLC's order.
 pub fn set_of(elements: Vec<Value>) -> Evaluated<Value> {
     let distinct = normalized_unique(&elements)?;
-    // Elements in order already, none twice, make the set as they are.
     if distinct.len() == elements.len()
         && distinct
             .iter()
@@ -2833,7 +2745,6 @@ pub(crate) fn normalize_unsorted_failure_twice(elements: &Set) -> Option<EvalErr
     None
 }
 
-/// A normalization consumer, with the physical enumeration and default formats proved.
 pub(crate) fn normalize_unsorted_failure(elements: &Set) -> Option<EvalError> {
     let known = normalization_arguments_are_known(elements);
     normalize_failure(elements).map(|mut error| {
@@ -2900,7 +2811,6 @@ fn normalization_arguments_are_known(elements: &Set) -> bool {
 /// normalizes its elements as TLC built them, which are then such elements too.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Sorting {
-    /// The sort changes nothing but normalize each element.
     Plain,
     /// Some set within an element is one TLC holds unnormalized, and normalizes only where a
     /// comparison reaches it: the sets within each element are then all such sets of integers,
@@ -2909,8 +2819,6 @@ enum Sorting {
     Nested,
 }
 
-/// How the elements sort without effects but those of `Sorting`, or `None` where a comparison
-/// can fail or normalize a set deeper within an element (or nests sets too deeply to follow).
 fn sorts_without_effects(elements: &[Value]) -> Option<Sorting> {
     if let Some(is_atoms) = are_atoms(elements) {
         return is_atoms.then_some(Sorting::Plain);
@@ -2922,8 +2830,6 @@ fn sorts_without_effects(elements: &[Value]) -> Option<Sorting> {
     Some(walk.sorting)
 }
 
-// Where the first element isn't a set, whether all are integers, all booleans or all ranked
-// strings, as `sorts_without_effects` asks, in one pass.
 fn are_atoms(elements: &[Value]) -> Option<bool> {
     Some(match elements.first()? {
         Value::Int(_) => elements.iter().all(|value| matches!(value, Value::Int(_))),
@@ -2935,8 +2841,6 @@ fn are_atoms(elements: &[Value]) -> Option<bool> {
     })
 }
 
-// The kind of the values at a depth, all of one kind: integers, booleans, ranked strings or
-// sets, where a set's values one deeper are its elements and those it was built with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Int,
@@ -2945,11 +2849,8 @@ enum Kind {
     Set,
 }
 
-// As deep as `sorts_without_effects` follows sets, which bounds the kinds it keeps without
-// allocating.
 const SORT_DEPTHS: usize = 8;
 
-// The walk of `sorts_without_effects`: the kind at each depth, and how the elements sort.
 struct SortWalk {
     kinds: [Option<Kind>; SORT_DEPTHS],
     sorting: Sorting,
@@ -2988,7 +2889,6 @@ impl SortWalk {
                 for value in written.iter() {
                     self.walk(value, depth + 1)?;
                 }
-                // Elements written in their order, without duplicates, are the same values.
                 if matches!(written, WrittenRef::Held(_)) || is_same_values(&written, set) {
                     return Some(());
                 }
@@ -3001,8 +2901,6 @@ impl SortWalk {
     }
 }
 
-// Whether two lists hold the same values in the same order: the same sets, by address, and
-// equal integers, booleans and strings.
 fn is_same_values(left: &[Value], right: &[Value]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|pair| match pair {
@@ -3068,7 +2966,6 @@ fn reached_between(left: &Value, right: &Value, is_distinct: bool) -> Option<usi
     Some((shared + 1).min(left.len()))
 }
 
-/// `compare_values` on elements `sorts_without_effects` accepts, without its bookkeeping.
 fn compare_without_effects(left: &Value, right: &Value) -> Ordering {
     match (left, right) {
         (Value::Int(left), Value::Int(right)) => left.cmp(right),
@@ -3089,7 +2986,6 @@ fn compare_without_effects(left: &Value, right: &Value) -> Ordering {
 /// `SetEnumValue.normalize` of a set's elements as written, for its failure and what it
 /// normalizes, without the order it finds, which is the set's own (`held`).
 fn normalize_written(held: &[Value], written: &[Value], sorting: Option<Sorting>) -> Evaluated<()> {
-    // One element or none sorts without a comparison.
     if written.len() < 2 {
         return Ok(());
     }
@@ -3128,7 +3024,6 @@ fn normalize_written(held: &[Value], written: &[Value], sorting: Option<Sorting>
     normalized_unique(written).map(drop)
 }
 
-// Whether two lists hold the same sets, by address, as many times each.
 fn is_same_sets(left: &[Value], right: &[Value]) -> bool {
     let is_same = |left: &Value, right: &Value| matches!((left, right), (Value::Set(left), Value::Set(right)) if Rc::ptr_eq(left, right));
     if left.len() == right.len()
@@ -3171,8 +3066,6 @@ fn normalized_unique(elements: &[Value]) -> Evaluated<Vec<&Value>> {
     inserted_unique(elements)
 }
 
-// The elements `sorts_without_effects` accepts in TLC's order, without duplicates, having
-// normalized the sets within them that TLC's sort reaches where `is_nested`.
 fn sorted_unique(elements: &[Value], is_nested: bool) -> Evaluated<Vec<&Value>> {
     let mut sorted: Vec<&Value> = elements.iter().collect();
     let is_sorted = is_strictly_sorted(elements.iter());
@@ -3298,7 +3191,6 @@ pub fn find_key(function: &Function, key: &Value) -> Evaluated<Option<usize>> {
 /// (`SpecProcessor.evalConstantDefn`): each function in it that the evaluator holds sorted too.
 pub fn note_sorted(value: &Value) {
     match value {
-        // TLC normalizes what it computes at startup, as it fingerprints it.
         Value::Set(elements) => {
             normalize(value);
             elements.iter().for_each(note_sorted);
@@ -3674,8 +3566,6 @@ mod tests {
         );
     }
 
-    // A comparison that fails outside `failing_comparisons`, as sorting a set's elements does,
-    // keeps none of its operands, while `failing_comparisons` gives the operand that failed.
     #[test]
     fn keeps_comparisons_only_while_finding_a_failing_one() {
         let set = Value::set(vec![Value::Int(1)]);
@@ -3688,8 +3578,6 @@ mod tests {
 
     #[test]
     fn sorts_comparable_sets_as_tlcs_insertion_does() {
-        // Sets of sets of integers, strings and booleans, with duplicates, some held
-        // unnormalized with their elements written out of order, in a scrambled order.
         let mut state = 7_u64;
         let mut next = |bound: u64| {
             state = state
@@ -3767,8 +3655,6 @@ mod tests {
 
     #[test]
     fn reaches_the_sets_within_elements_as_tlcs_insertion_does() {
-        // Sets of sets of integers, with duplicates at both levels, some sets at either level
-        // held unnormalized with their elements written out of order.
         let mut state = 11_u64;
         let mut next = |bound: u64| {
             state = state
@@ -3851,7 +3737,6 @@ mod tests {
                 .map(|(set, _)| unnormalized(set).is_none())
                 .collect();
             assert_eq!(normalized, normalized_by_insertion, "{sorting:?}");
-            // A set built of them, which TLC normalizes by sorting them as written.
             clear_unnormalized();
             mark(&held);
             let set = Value::set(expected.iter().map(|value| (*value).clone()).collect());
@@ -3868,8 +3753,6 @@ mod tests {
 
     #[test]
     fn normalizes_built_sets_as_tlcs_insertion_does() {
-        // Sets of sets of sets of integers a replay builds, with duplicates at each level, which
-        // keep how their elements sort from when they were built.
         let mut state = 5_u64;
         let mut next = |bound: u64| {
             state = state
@@ -3977,7 +3860,6 @@ mod tests {
         assert_eq!(java_set_class(&lazy), None);
     }
 
-    // A set a replay built unnormalized is gone once nothing else holds it.
     #[test]
     fn keeps_no_set_built_unnormalized_once_dropped() {
         let Value::Set(elements) = Value::set(vec![Value::Int(2), Value::Int(1)]) else {

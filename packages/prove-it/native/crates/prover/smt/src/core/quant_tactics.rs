@@ -1,8 +1,5 @@
 //! Ported from Z3 (src/tactic/smtlogics/quant_tactics.cpp, src/tactic/core/simplify_tactic.cpp),
-//! MIT license, through `quant-tactics.ts`. With (set-logic UFNIA), Z3's strategic solver runs the
-//! ufnia tactic: a preprocessor, then qe-lite, then the SMT kernel. Of the preprocessor,
-//! elim-uncnstr's elimination and the simplifier's local_ctx option are not ported, as they change
-//! almost none of tlapm's obligations.
+//! MIT license.
 
 use std::collections::HashSet;
 
@@ -15,7 +12,6 @@ use crate::core::rewriter::{Rewriter, RewriterOptions, TACTIC_REWRITER_OPTIONS};
 use crate::core::rewriter_tpl::{DefaultRewriterConfig, RewriterTpl};
 use crate::util::error::SmtError;
 
-// The simplify tactic, with pull_cheap_ite where the preprocessor sets it.
 fn simplify(
     m: &mut AstManager,
     goal: &mut Goal,
@@ -51,8 +47,6 @@ fn simplify(
     rewriter.release(m)
 }
 
-// collect_occs: whether an uninterpreted constant occurs only once, where a term is visited once
-// and a quantifier's patterns are not visited.
 fn has_unconstrained_const(m: &AstManager, goal: &Goal) -> Result<bool, SmtError> {
     let mut visited = HashSet::new();
     let mut consts: Vec<Expr> = Vec::new();
@@ -78,9 +72,6 @@ fn has_unconstrained_const(m: &AstManager, goal: &Goal) -> Result<bool, SmtError
     Ok(consts.iter().any(|expr| !repeated.contains(expr)))
 }
 
-// elim_uncnstr_tactic::run without the elimination. Its rewriter still runs over the formulas when
-// some constant is unconstrained, and counts its steps. The rewriter starts as if the formulas had
-// changed, so it makes a second round.
 fn elim_uncnstr(m: &mut AstManager, goal: &Goal) -> Result<(), SmtError> {
     let is_rewriting = has_unconstrained_const(m, goal)?;
     pin_quantifier_bodies(m, goal)?;
@@ -98,8 +89,6 @@ fn elim_uncnstr(m: &mut AstManager, goal: &Goal) -> Result<(), SmtError> {
     rewriter.release(m)
 }
 
-// elim_uncnstr_tactic::disable_quantified: the tactic holds the body of each quantifier until it
-// is destroyed after the search.
 fn pin_quantifier_bodies(m: &mut AstManager, goal: &Goal) -> Result<(), SmtError> {
     let mut visited = HashSet::new();
     let mut disabled = HashSet::new();
@@ -111,7 +100,6 @@ fn pin_quantifier_bodies(m: &mut AstManager, goal: &Goal) -> Result<(), SmtError
         visited.insert(expr);
         if m.kinds[expr as usize] == KIND_QUANTIFIER {
             let body = m.get_quantifier(expr)?.body;
-            // disable: the body is held, and its subterms marked.
             if !disabled.contains(&body) {
                 m.inc_ref(body);
                 let mut body_todo = vec![body];
@@ -141,8 +129,6 @@ pub fn apply_ufnia_tactic(m: &mut AstManager, assertions: &[Expr]) -> Result<Goa
         goal.assert(m, assertion)?;
     }
     simplify(m, &mut goal, false)?;
-    // and_then runs the next tactic only on a goal that is not decided: one that is consistent and
-    // has formulas left.
     for step in 0..6 {
         if goal.is_inconsistent || goal.forms.is_empty() {
             break;

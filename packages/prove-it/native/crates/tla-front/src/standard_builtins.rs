@@ -1,6 +1,3 @@
-//! The operators that tla-ts implements natively for each TLC version, with the arities of their
-//! parameters and their ranges.
-
 /// A builtin's flags: state-level, level-constant, lazy, Naturals' >=, a method of Naturals, as
 /// the IR writes them.
 pub struct StandardOperator {

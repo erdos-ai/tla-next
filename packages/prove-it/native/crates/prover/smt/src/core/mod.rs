@@ -1,6 +1,3 @@
-//! The SMT core, `src/prover/smt/solver/*.ts` (design/smt-core.md): one module per TypeScript
-//! file.
-
 pub mod act_cache;
 pub mod arith_rewriter;
 pub mod asserted_formulas;

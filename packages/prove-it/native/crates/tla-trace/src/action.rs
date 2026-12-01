@@ -16,7 +16,6 @@ use crate::eval::{
 };
 use crate::print::format_value;
 
-/// `EC.TLC_ENABLED_WRONG_FORMULA`.
 const ENABLED_WRONG_FORMULA: u32 = 2260;
 use crate::sets::is_member;
 use crate::value::{
@@ -84,7 +83,6 @@ impl<'ir> Evaluator<'ir> {
         walked
     }
 
-    // Whether an expression names a startup definition that failed as TLC started.
     fn is_failed_startup_named(&self, node: NodeId) -> bool {
         match self.kind(node) {
             NodeKind::Identifier(name) if !name.is_local => matches!(name.resolution,
@@ -95,7 +93,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    // Assigns a variable for the rest of the walk, or tests the value it has.
     fn assign(
         &mut self,
         variable: u32,
@@ -122,8 +119,6 @@ impl<'ir> Evaluator<'ir> {
         result
     }
 
-    // The variable an expression such as x' (or x in the initial predicate) assigns, following
-    // operator arguments and zero-arity definitions.
     fn assignable(
         &mut self,
         node: NodeId,
@@ -185,7 +180,6 @@ impl<'ir> Evaluator<'ir> {
         then(self)
     }
 
-    // A function's value the walk tests, which `OPCODE_fa` words apart from a guard's.
     fn applied(
         &mut self,
         node: NodeId,
@@ -220,9 +214,6 @@ impl<'ir> Evaluator<'ir> {
         )
     }
 
-    // Whether a name is of a definition without parameters that TLC computes as it starts and
-    // keeps as its value: one of constant level whose evaluation succeeds without effects, which
-    // the evaluator gives from that value too (`definition_value`).
     fn is_computed_constant(&mut self, name: &Name) -> bool {
         if name.is_local {
             return false;
@@ -240,8 +231,6 @@ impl<'ir> Evaluator<'ir> {
             && self.is_precomputed(node)
     }
 
-    // Whether TLC keeps the value of the definition a name of a computed constant names
-    // (`is_kept_at_startup`).
     fn is_kept_name(&mut self, name: &Name, context: &Context) -> Evaluated<bool> {
         let Resolution::Definition(index) = name.resolution else {
             return Ok(false);
@@ -249,7 +238,6 @@ impl<'ir> Evaluator<'ir> {
         self.is_kept_at_startup(self.ir.definitions[index as usize], context)
     }
 
-    /// Whether an expression may read the state or apply one of these builtins.
     pub(crate) fn may_reach(&mut self, node: NodeId, builtins: &'static [&'static str]) -> bool {
         self.state_builtins = builtins;
         let reads = self.can_read(node, &Context::default());
@@ -274,7 +262,6 @@ impl<'ir> Evaluator<'ir> {
         reads
     }
 
-    /// Whether an expression may read the state, as `getLevel` finds it above constant level.
     pub(crate) fn can_read(&self, node: NodeId, context: &Context) -> bool {
         self.can_read_state(node, context, &mut HashSet::new())
     }
@@ -385,7 +372,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    // Whether a name names an operator with parameters: a definition or a builtin.
     fn is_operator(&self, name: &Name, context: &Context) -> bool {
         if name.is_local {
             return bound_expression(context, name.text).is_some_and(|(node, _)| {
@@ -406,8 +392,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    // Whether a name may read the state: a variable, a definition whose body may, or a LET
-    // definition or operator argument whose expression may in the scope that binds it.
     fn can_name_read_state(
         &self,
         name: &Name,
@@ -416,7 +400,6 @@ impl<'ir> Evaluator<'ir> {
     ) -> bool {
         if name.is_local {
             return bound_expression(context, name.text).is_some_and(|(node, inner)| {
-                // A definition checks its own visit, in the Definition arm.
                 (matches!(self.kind(node), NodeKind::Definition(_)) || visited.insert(node))
                     && self.can_read_state(node, &inner, visited)
             });
@@ -450,7 +433,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    // Walks a node in its frame of the call stack, as `visit` in `tlc/replay.ts` does.
     pub(crate) fn walk(
         &mut self,
         node: NodeId,
@@ -506,7 +488,6 @@ impl<'ir> Evaluator<'ir> {
         })
     }
 
-    // The first `count` operands of an infix disjunction, as `conjunction_prefix` nests them.
     fn disjunction_prefix(
         &mut self,
         node: NodeId,
@@ -776,8 +757,6 @@ impl<'ir> Evaluator<'ir> {
                 let frame = StackFrame::Node(self.resolved(*function));
                 let set =
                     self.in_frame(frame, &mut |evaluator| evaluator.evaluate(bound.set, &base));
-                // A function a LET or a definition defines is built in the frame of its
-                // definition too, which the replay doesn't record.
                 if set.is_err()
                     && matches!(self.kind(*function), NodeKind::Identifier(_))
                     && let Some(stack) = &mut self.call_stack
@@ -853,8 +832,6 @@ impl<'ir> Evaluator<'ir> {
                     None
                 };
                 if let Some(variable) = variable {
-                    // A variable assigned already is tested: against the value of x' = e, as
-                    // `proceedWithValue` does, and otherwise as the conjunct's value.
                     if operator != "=" && self.targets(is_init)[variable as usize].is_some() {
                         return self.guard(node, context, is_init, then);
                     }
@@ -914,7 +891,6 @@ impl<'ir> Evaluator<'ir> {
                                 );
                             }
                             let elements = elements(&set)?;
-                            // A set of one element at most streams in every order alike.
                             let is_in_order = elements.len() <= 1
                                 || self.is_in_normalized_order(args[1], context, 0)?;
                             let effects = self.effects();
@@ -1069,7 +1045,6 @@ impl<'ir> Evaluator<'ir> {
         })
     }
 
-    // What tells whether the walk printed, drew or read or set a register.
     fn effects(&self) -> (usize, usize, usize, Option<u64>) {
         (
             self.printed.len(),
@@ -1079,8 +1054,6 @@ impl<'ir> Evaluator<'ir> {
         )
     }
 
-    // Walks on with a choice made, at a position in TLC's order or, `!is_in_order`, in this
-    // evaluator's.
     fn choose(
         &mut self,
         position: u32,

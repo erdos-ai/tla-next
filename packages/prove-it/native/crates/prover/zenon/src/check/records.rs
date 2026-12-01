@@ -1,6 +1,3 @@
-//! The checks of the TLA+ extension's rules for tuples and records, after the lemmas in Zenon.thy
-//! that justify them.
-
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -10,7 +7,6 @@ use super::terms::{
 };
 use crate::proof::RuleName;
 
-/// The fields of a record or a set of records, whose labels must be distinct string literals.
 pub fn get_fields(record: &Term, constructor: &str) -> Checked<Vec<(Term, Term)>> {
     let fields = get_pairs(&expect_app(record, constructor, None)?)?;
     let labels = fields
@@ -55,7 +51,6 @@ fn get_record_inequality_spec(formula: &Term, is_record_right: bool) -> Checked<
     spec(vec![formula.clone()], branches)
 }
 
-// Checks that the formulas list exactly the expected ones, and returns them as branches.
 fn expect_same_set(
     checker: &mut Checker<'_>,
     given: &[Term],
@@ -264,7 +259,6 @@ fn record_notisafcn(args: &[Term]) -> Checked<RuleSpec> {
     spec(vec![args[0].clone()], vec![])
 }
 
-/// `RECORD_RULES`.
 pub fn record_rules(
     name: RuleName,
     args: &[Term],

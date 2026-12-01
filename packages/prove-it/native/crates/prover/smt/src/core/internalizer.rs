@@ -1,8 +1,5 @@
 //! Ported from Z3 (src/smt/smt_context.h, src/smt/smt_internalizer.cpp), MIT license, see
-//! z3-license.txt, through `internalizer.ts`. The state of the SMT kernel and the translation of
-//! formulas into it: Boolean variables, enodes, clauses and relevancy watches. The search lives in
-//! `context.rs`, whose `Context` holds the fields of both TypeScript classes; this module is the
-//! internalizer's methods.
+//! z3-license.txt.
 
 use std::collections::HashMap;
 use std::mem;
@@ -27,15 +24,11 @@ use crate::core::sort::sort_numbers;
 use crate::util::error::SmtError;
 use crate::util::lbool::LBool;
 
-/// DEEP_EXPR_THRESHOLD: the depth above which internalize_deep sorts an expression's subterms.
 const DEEP_EXPR_THRESHOLD: i32 = 1024;
 const WHITE: u8 = 0;
 const GREY: u8 = 1;
 const BLACK: u8 = 2;
 
-// The kinds of undo trail entries. Z3 allocates its trail objects in a region. Here an entry is
-// its kind on trail_kinds, with its operands on trail_nodes and trail_ints, so recording one
-// allocates nothing. push_trail's closures are one more kind.
 const UNDO_CLOSURE: u8 = 0;
 const UNDO_MK_BOOL_VAR: u8 = 1;
 const UNDO_MK_ENODE: u8 = 2;
@@ -47,9 +40,6 @@ const UNDO_ENODE_FLAG: u8 = 7;
 pub const UNDO_ADD_EQ: u8 = 8;
 pub const UNDO_TH_VAR: u8 = 9;
 
-// The first word of bool_var_data: the level of the assignment in the low 24 bits, then m_mark,
-// m_phase_available, m_phase, m_eq, m_true_first, m_enode, m_quantifier and whether a theory is
-// notified.
 const LEVEL_MASK: u32 = 0xff_ffff;
 const BV_MARK: u32 = 1 << 24;
 pub const BV_PHASE_AVAILABLE: u32 = 1 << 25;
@@ -60,7 +50,6 @@ pub const BV_ENODE: u32 = 1 << 29;
 pub const BV_QUANTIFIER: u32 = 1 << 30;
 pub const BV_THEORY: u32 = 1 << 31;
 
-/// `array[index] = value` on a JavaScript array whose index is at most its length.
 fn set_at<T: Clone>(values: &mut Vec<T>, index: usize, value: T, fill: T) {
     if index >= values.len() {
         values.resize(index + 1, fill);
@@ -68,8 +57,6 @@ fn set_at<T: Clone>(values: &mut Vec<T>, index: usize, value: T, fill: T) {
     values[index] = value;
 }
 
-/// get_cg_root: a node's cg can be stale, so a node that is not a congruence root looks the root
-/// up.
 fn get_cg_root(enodes: &Enodes, cg_table: &CgTable, node: EnodeId) -> EnodeId {
     if !enodes.uses_cg_table(node) || enodes.is_cgr(node) {
         return node;
@@ -107,7 +94,6 @@ impl Context {
         });
     }
 
-    /// random_gen from Z3's util/util.h with the default seed 0.
     pub fn get_random_value(&mut self) -> u32 {
         next_random_value(&mut self.random_seed)
     }
@@ -169,7 +155,6 @@ impl Context {
                 let bool_var = self.pop_trail_int()?;
                 self.set_bool_var_flag(bool_var, BV_ENODE, false);
             }
-            // context.ts's undoTrailEntry.
             UNDO_ADD_EQ => {
                 let n1 = self.pop_trail_node()?;
                 let r1 = self.pop_trail_node()?;
@@ -189,8 +174,6 @@ impl Context {
         }
         Ok(())
     }
-
-    // Assignment queries.
 
     pub fn get_assignment(&self, literal: Literal) -> LBool {
         self.assignment[literal as usize]
@@ -317,8 +300,6 @@ impl Context {
             }
             return LBool::Undef;
         }
-        // get_assignment(expr) answers false for false before it reads the Boolean variable that
-        // false shares with true (smt_context.cpp:1646-1648).
         if expr == m.false_expr {
             return LBool::False;
         }
@@ -386,9 +367,6 @@ impl Context {
             second,
             second_generation,
         );
-        // apply_sticky_updates: a lowered generation outlives the merge that it was made under.
-        // Only the updates of the two nodes' declarations can be congruent to them, and a node
-        // with an update uses the congruence table, so it has arguments and is no equality.
         self.apply_sticky_updates(first, first_generation, Some(second), second_generation);
         if self.node(second).decl != self.node(first).decl {
             self.apply_sticky_updates(second, second_generation, None, 0);
@@ -431,8 +409,6 @@ impl Context {
             }
         }
     }
-
-    // Boolean variables and enodes.
 
     /// mk_bool_var: m_b_internalized_stack holds a reference to the expression until the variable
     /// is deleted.
@@ -481,7 +457,6 @@ impl Context {
         bool_var
     }
 
-    /// The arrays keep the deleted variable's entries, which mk_bool_var overwrites.
     fn undo_mk_bool_var(&mut self) -> Result<(), SmtError> {
         self.num_bool_vars -= 1;
         let bool_var = self.num_bool_vars;
@@ -496,7 +471,6 @@ impl Context {
         self.m.dec_ref(expr)
     }
 
-    /// The level of the variable's assignment.
     pub fn get_level(&self, bool_var: BoolVar) -> u32 {
         self.bool_var_data[2 * bool_var as usize] & LEVEL_MASK
     }
@@ -532,7 +506,6 @@ impl Context {
         self.set_bool_var_flag(bool_var, BV_MARK, value);
     }
 
-    /// watch_list::reset: a new variable's lists keep the room of a deleted one's.
     fn reset_watches(&mut self, literal: Literal) {
         let index = literal as usize;
         if index >= self.watches.len() {
@@ -621,7 +594,6 @@ impl Context {
             self.node_mut(node).set_is_interpreted(true);
         }
         set_at(&mut self.expr_to_enode, expr as usize, Some(node), None);
-        // m_e_internalized_stack holds a reference to the expression until the enode is deleted.
         self.m.inc_ref(expr);
         self.trail_kinds.push(UNDO_MK_ENODE);
         self.enodes.push(node);
@@ -654,7 +626,6 @@ impl Context {
         Ok(node)
     }
 
-    /// The enode of an argument of expr, which is internalized before expr.
     fn get_arg_enode(&self, expr: Expr, index: usize) -> Result<EnodeId, SmtError> {
         self.get_enode(self.m.get_arg(expr, index))
             .ok_or_else(|| SmtError::Invariant("an argument was not internalized".into()))
@@ -741,8 +712,6 @@ impl Context {
         self.set_bool_var_flag(bool_var, BV_ENODE, true);
     }
 
-    /// update_generation: a node of a congruence class records its lower generation as sticky, so
-    /// undoing a merge of the class keeps it.
     fn update_generation(&mut self, node: EnodeId) {
         if self.node(node).is_eq() {
             return;
@@ -756,8 +725,6 @@ impl Context {
         }
     }
 
-    // Internalization.
-
     fn is_gate(&self, expr: Expr) -> bool {
         let op = self.m.get_op(expr);
         if op == OP_AND || op == OP_OR || op == OP_ITE {
@@ -766,8 +733,6 @@ impl Context {
         op == OP_EQ && self.m.is_bool(self.m.get_arg(expr, 0))
     }
 
-    /// should_internalize_rec: a term, or a Boolean application of the basic family or an
-    /// uninterpreted declaration.
     fn should_internalize_rec(&self, expr: Expr) -> bool {
         if self.m.kinds[expr as usize] != KIND_APP || self.m.sorts[expr as usize] != SORT_BOOL {
             return true;
@@ -776,8 +741,6 @@ impl Context {
         family == FAMILY_BASIC || family == FAMILY_USER
     }
 
-    /// internalize_deep: internalizes the subterms of a deep expression bottom up, in the order of
-    /// a topological sort, so the recursion of internalize_rec stays shallow.
     fn internalize_deep(&mut self, expr: Expr) -> Result<(), SmtError> {
         if self.is_e_internalized(expr)
             || self.m.depths[expr as usize] <= DEEP_EXPR_THRESHOLD
@@ -785,8 +748,6 @@ impl Context {
         {
             return Ok(());
         }
-        // The color of each expression in a gate context and outside one: white while unvisited,
-        // grey while its children are visited, and black once it is sorted.
         let mut colors: HashMap<(Expr, bool), u8> = HashMap::new();
         let mut todo = vec![(expr, true)];
         let mut sorted = Vec::new();
@@ -810,7 +771,6 @@ impl Context {
         Ok(())
     }
 
-    /// ts_visit_children, which Z3 calls again on grey expressions only in its assertions.
     fn visit_children(
         &mut self,
         current: Expr,
@@ -917,7 +877,6 @@ impl Context {
         Ok(())
     }
 
-    /// internalize with the context's generation.
     pub fn internalize(&mut self, expr: Expr, is_gate_context: bool) -> Result<(), SmtError> {
         self.internalize_with_generation(expr, is_gate_context, self.generation)
     }
@@ -1129,7 +1088,6 @@ impl Context {
         Ok(())
     }
 
-    /// The clauses of mk_and_cnstr, with the literal_buffer the context reuses.
     fn mk_and_cnstr(
         &mut self,
         expr: Expr,
@@ -1146,7 +1104,6 @@ impl Context {
         Ok(())
     }
 
-    /// The clauses of mk_or_cnstr, with the literal_buffer the context reuses.
     fn mk_or_cnstr(
         &mut self,
         expr: Expr,
@@ -1163,7 +1120,6 @@ impl Context {
         Ok(())
     }
 
-    /// mk_gate_clause with two or three literals.
     fn mk_gate_clause(
         &mut self,
         first: Literal,
@@ -1185,8 +1141,6 @@ impl Context {
     pub fn internalize_term(&mut self, expr: Expr) -> Result<(), SmtError> {
         if let Some(existing) = self.get_enode(expr) {
             self.update_generation(existing);
-            // The theory may have made a nested term, such as the 2 of (* 2 x), without a
-            // variable, which it needs once the term occurs elsewhere.
             if self.m.get_family(expr) == FAMILY_ARITH && !self.theory_is_attached_to_var(existing)
             {
                 self.theory_internalize_term(expr)?;
@@ -1241,8 +1195,6 @@ impl Context {
             CLS_AUX,
             None,
         )?;
-        // ite_term_relevancy_eh: it marks the terms for the propagator, which propagates them
-        // later.
         let handler = RelevancyHandler::IteTerm {
             expr,
             then_eq,
@@ -1294,8 +1246,6 @@ impl Context {
         self.add_rel_watch(negate(literal), handler)
     }
 
-    // Clauses.
-
     pub fn mk_th_axiom(&mut self, literals: &mut Vec<Literal>) -> Result<(), SmtError> {
         self.mk_clause(literals, None, CLS_TH_AXIOM, None)?;
         Ok(())
@@ -1334,8 +1284,6 @@ impl Context {
         true
     }
 
-    /// simplify_aux_lemma_literals: unlike an aux clause, a theory lemma keeps its false literals,
-    /// so it needs no unit resolution justification.
     fn simplify_aux_lemma_literals(&self, literals: &mut Vec<Literal>) -> bool {
         sort_numbers(literals);
         let mut previous: Option<Literal> = None;
@@ -1421,20 +1369,15 @@ impl Context {
         let Some(list) = self.watches.get_mut(literal as usize) else {
             return;
         };
-        // A clause is deleted when its scope is popped, so it is most often near the end.
         if let Some(position) = list.iter().rposition(|watched| *watched == clause) {
             list.remove(position);
         }
     }
 
-    /// A binary justification holds only its literal.
     pub(crate) fn get_bin_justification(&self, literal: Literal) -> BJustification {
         BJustification::BinClause(literal)
     }
 
-    /// use_binary_clause_opt: a clause of two literals at the base level of the first scope, over
-    /// variables created there, becomes a pair of binary watches. With relevancy, lemmas stay
-    /// clauses so their propagations can mark literals as relevant.
     fn is_using_binary_clause_opt(&self, first: Literal, second: Literal, is_lemma: bool) -> bool {
         if is_lemma && self.relevancy.is_enabled {
             return false;
@@ -1556,8 +1499,6 @@ impl Context {
             self.add_watch_literal(clause, 1);
             let first = self.clauses.get_literal(clause, 0);
             let second = self.clauses.get_literal(clause, 1);
-            // A theory lemma that conflicts or propagates above the base level is checked again
-            // when the level is backtracked.
             let is_propagating = self.assignment[first as usize] == LBool::False
                 || self.assignment[second as usize] == LBool::False;
             if self.assignment[first as usize] == LBool::False {
@@ -1588,7 +1529,6 @@ impl Context {
         Ok(Some(clause))
     }
 
-    /// The deletion handlers a clause keeps, applied where the TypeScript calls them.
     fn apply_del_eh(&mut self, del_eh: DelEh) {
         match del_eh {
             DelEh::DynAckInstantiated { first, second } => self
@@ -1597,8 +1537,6 @@ impl Context {
         }
     }
 
-    /// del_clause. A clause in the reinit stack is only marked deleted, and reinit_clauses frees
-    /// it.
     pub(crate) fn delete_clause(&mut self, clause: Clause) -> Result<(), SmtError> {
         if self.clauses.is_deleted(clause) {
             return Ok(());
@@ -1618,7 +1556,6 @@ impl Context {
         Ok(())
     }
 
-    /// release_atoms: the clause no longer holds its atoms.
     pub(crate) fn release_atoms(&mut self, clause: Clause) -> Result<(), SmtError> {
         for atom in self.clauses.get_atoms(clause) {
             self.m.dec_ref(atom as Expr)?;
@@ -1627,8 +1564,6 @@ impl Context {
         Ok(())
     }
 
-    /// del_clauses: past 1,000 clauses, mark each deleted, filter each of their watch lists once,
-    /// then release their atoms, instead of searching a watch list per clause.
     pub(crate) fn delete_clauses(
         &mut self,
         clauses: &mut Vec<Clause>,

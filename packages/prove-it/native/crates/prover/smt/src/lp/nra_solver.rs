@@ -1,29 +1,5 @@
 // Ported from Z3 (src/math/lp/nra_solver.cpp, src/math/lp/nla_coi.cpp), MIT license, see
-// z3-license.txt. nla's bridge to nlsat. The constraints in the cone of influence of the monomials
-// to refine go to nlsat, with every monomial and term column replaced by its polynomial. check runs
-// nlsat's search on them: a model becomes nla's, and a refutation a lemma over the constraints of
-// its core. check_assignment instead hands nlsat the current values, and when they violate a
-// constraint, nlsat's linear cell around them becomes a lemma.
-// Deviations from Z3:
-// - nlsat input it does not implement (NlsatUnsupported) answers unknown. That is a linear cell
-//   around an irrational section, where Z3 exits the process (levelwise.cpp,
-//   add_linear_approximations).
-// - nlsat's check(rvalues) never answers satisfied, because its solver starts with the clause
-//   [true], whose literal is unassigned outside search. So the satisfied branch of
-//   check_assignment, which switches nla to nlsat's model, is left out.
-// - A lemma literal of check_assignment is always linear, because the cell bounds are, so
-//   add_mul_def, which defines a fresh monomial column, is left out. A nonlinear literal would
-//   answer unknown.
-// - nlsat's polynomial and algebraic number managers count their steps in the calls that the port
-//   shares with Z3, but where the port computes the same result along other calls, such as
-//   eval_sign_at's first evaluation, it can take other steps, so a long search stops at a
-//   different point than Z3's. Like Z3's, it then throws, which ends the whole check as unknown.
-// - Transcendental functions are not supported, so none are registered with nlsat.
-//
-// Like the other helpers of nla (see the top of nla_core.rs), the solver's state is a field of
-// `NlaCore` and the functions that TS runs on the core take the view: `this.core.nra.check(…)`
-// reads `NraSolver::check(nla, …)`. The ones that read only the monomials and the lar_solver take
-// them as arguments, so a caller can hold the constraint they check.
+// z3-license.txt.
 use std::collections::{HashMap, HashSet};
 
 use prove_num::{Int, Rational, get_lcm};
@@ -56,7 +32,6 @@ struct Cone {
     monics: HashSet<usize>,
 }
 
-// lar_base_constraint::coeffs: the term of a term column, else the column itself.
 fn get_constraint_coeffs(
     lra: &LarSolver<'_>,
     constraint: &LarConstraint,
@@ -70,8 +45,6 @@ fn get_constraint_coeffs(
     }
 }
 
-// coi::init: the constraints reachable from the monomials to refine through shared variables,
-// monomials and terms, in the order the search reaches them.
 fn get_cone_of_influence(nla: &Nla<'_, '_>) -> Result<Cone, SmtError> {
     let lra = &*nla.lra;
     let mut occurrences: Vec<Occurrences> = Vec::new();
@@ -135,15 +108,11 @@ fn get_cone_of_influence(nla: &Nla<'_, '_>) -> Result<Cone, SmtError> {
     Ok(cone)
 }
 
-// has_large_dyadic_denominator: a denominator 2^k with k >= 24.
 fn has_large_dyadic_denominator(value: &Rational) -> bool {
     let den = value.den();
     *den >= (Int::one() << 24) && (den & &(den - &Int::one())) == 0
 }
 
-// is_dyadic_artifact: a constraint of an nla lemma's atom with a constant whose denominator is a
-// large power of two, the value of a column at an LP vertex. nlsat leaves it out, since clearing
-// such denominators blows up its resultants.
 fn is_dyadic_artifact(lra: &LarSolver<'_>, constraint: &LarConstraint) -> bool {
     constraint.is_auxiliary
         && (has_large_dyadic_denominator(&constraint.rhs.x)
@@ -152,24 +121,19 @@ fn is_dyadic_artifact(lra: &LarSolver<'_>, constraint: &LarConstraint) -> bool {
                 .any(|entry| has_large_dyadic_denominator(&entry.1)))
 }
 
-// mk_definition's result: each column's polynomial, None for an excluded column, and the integer
-// denominator it is scaled by (0 for an excluded column).
 struct Definitions {
     definitions: Vec<Option<Polynomial>>,
     denominators: Vec<Int>,
 }
 
-// The lemma clause of check_assignment, with the constraint each literal came from.
 struct AssignmentClause {
     clause: Vec<u32>,
     literal_constraints: HashMap<u32, usize>,
 }
 
 pub struct NraSolver {
-    // m_nlsat and m_values: the solver of the last check, and the values of its model.
     solver: NlsatSolver,
     values: Vec<Anum>,
-    // m_lp2nl: the nlsat variable of each column the solver has.
     lp2nl: HashMap<usize, Var>,
 }
 
@@ -188,14 +152,10 @@ impl NraSolver {
         &mut self.solver.am
     }
 
-    // The steps of the last check.
     pub fn steps(&self) -> u64 {
         self.solver.steps()
     }
 
-    // mk_definition: each included column as a polynomial in the included columns that are neither
-    // monomials nor terms, scaled by an integer denominator to keep the coefficients integral.
-    // Excluded columns have no definition.
     fn mk_definitions(
         &mut self,
         emons: &Emonics,
@@ -278,8 +238,6 @@ impl NraSolver {
         })
     }
 
-    // add_constraint: the constraint sum(coeff * v) kind rhs as den * (sum(coeff / den[v] * def[v]) -
-    // rhs) kind 0, where den clears every denominator, in a unit clause that assumes the constraint.
     fn add_constraint(
         &mut self,
         lra: &LarSolver<'_>,
@@ -337,20 +295,12 @@ impl NraSolver {
         Ok(literal)
     }
 
-    // check: nlsat's search on the constraints in the cone of influence, with every included column
-    // replaced by its polynomial, giving up after max_conflicts conflicts or budget steps (None for
-    // TS's Infinity). A model becomes nla's, when it satisfies every constraint and monomial, and a
-    // refutation becomes the lemma that the constraints of its core are inconsistent.
     pub fn check(
         nla: &mut Nla<'_, '_>,
         max_conflicts: Option<u64>,
         budget: Option<u64>,
     ) -> Result<LBool, SmtError> {
         let result = NraSolver::check_in_scope(nla, max_conflicts, budget)?;
-        // nla's check runs m_nra.check() inside scoped_limits, which pushes m_nra_lim as a child
-        // of its limit, and scoped_rlimit, which sets the budget (z3-5.3.3,
-        // src/math/lp/nla_core.cpp:1098-1103 and 1139-1145, src/util/rlimit.h:94-129). Both end
-        // with the check, so the model's arithmetic later counts against neither.
         nla.core.nra.solver.limit.detach();
         Ok(result)
     }
@@ -392,7 +342,6 @@ impl NraSolver {
             nla.lra.init_model();
             let core = &mut *nla.core;
             let lra = &*nla.lra;
-            // A violated constraint or monomial that nlsat saw would be a bug.
             for (constraint_index, constraint) in lra.constraints.constraints.iter().enumerate() {
                 if !constraint.is_active
                     || core
@@ -437,8 +386,6 @@ impl NraSolver {
         Ok(result)
     }
 
-    // value: the model's value of a column. A monomial or term gets the value of its definition, a
-    // column outside the cone of influence its value in lar_solver.
     pub fn value(nla: &mut Nla<'_, '_>, lp_var: usize) -> Result<Anum, SmtError> {
         let core = &mut *nla.core;
         core.nra.get_value(&core.emons, nla.lra, lp_var)
@@ -478,7 +425,6 @@ impl NraSolver {
         Ok(self.values[lp_var].clone())
     }
 
-    // check_monic
     fn is_monic_satisfied(
         &mut self,
         emons: &Emonics,
@@ -495,7 +441,6 @@ impl NraSolver {
         Ok(self.solver.am.compare(&value, &product)? == 0)
     }
 
-    // check_constraint: the value of the left side against the right side, without δ.
     fn is_constraint_satisfied(
         &mut self,
         emons: &Emonics,
@@ -524,8 +469,6 @@ impl NraSolver {
         })
     }
 
-    // setup_assignment_solver and nlsat's check(rvalues, clause): the lemma clause, with the
-    // constraint each literal came from, or None when nlsat finds no violated constraint.
     fn get_clause(nla: &mut Nla<'_, '_>) -> Result<Option<AssignmentClause>, SmtError> {
         let cone = {
             let nra = &mut nla.core.nra;
@@ -558,8 +501,6 @@ impl NraSolver {
         }))
     }
 
-    // check_assignment, which nla runs inside scoped_limits (z3-5.3.3,
-    // src/math/lp/nla_core.cpp:1052-1054, src/util/rlimit.h:122-129).
     pub fn check_assignment(nla: &mut Nla<'_, '_>) -> Result<LBool, SmtError> {
         let result = NraSolver::check_assignment_in_scope(nla)?;
         nla.core.nra.solver.limit.detach();
@@ -577,9 +518,6 @@ impl NraSolver {
         NraSolver::add_lemma(nla, &clause.clause, &clause.literal_constraints)
     }
 
-    // add_lemma: a literal whose negation is a constraint's literal becomes that constraint in the
-    // explanation, and any other literal an inequality over the columns. Unknown, without the lemma,
-    // when such an inequality already holds.
     fn add_lemma(
         nla: &mut Nla<'_, '_>,
         clause: &[u32],
@@ -598,7 +536,6 @@ impl NraSolver {
                     "nlsat literal {literal} has no atom"
                 )));
             };
-            // A root atom or a product of factors is unknown, and so is a nonlinear polynomial.
             let Atom::Ineq(atom) = &*atom else {
                 nla.lemmas.pop();
                 return Ok(LBool::Undef);
@@ -609,7 +546,6 @@ impl NraSolver {
                 nla.lemmas.pop();
                 return Ok(LBool::Undef);
             }
-            // process_polynomial_check_assignment, for a linear polynomial.
             let polynomial = &atom.polynomials[0];
             let mut term = LarTerm::new();
             let mut bound = Rational::zero();
@@ -649,8 +585,6 @@ mod tests {
     use crate::lp::nla_core::tests::{NlaFixture, show_lemmas};
     use crate::nlsat::algebraic::AnumValue;
 
-    // Activates the bounds once all are made, as the TS tests do, then finds a feasible solution and
-    // the monomials to refine.
     fn activate_bounds(
         fixture: &mut NlaFixture<'_>,
         bounds: &[(usize, ConstraintKind, i64)],
@@ -671,11 +605,6 @@ mod tests {
         constraints
     }
 
-    // The cases of smt-nlsat.test.ts's nra groups, with the same expectations. The exact lemmas and
-    // step counts are what the TS printed on the same setups.
-
-    // nra check_assignment: the monic m = x*y with x and y fixed by their bounds, and one more
-    // bound on m.
     fn get_core(
         is_square: bool,
         kind: ConstraintKind,
@@ -752,7 +681,6 @@ mod tests {
         );
     }
 
-    // nra check: the monic m = x*x with the bounds x >= 1 and m kind bound.
     fn get_square(
         kind: ConstraintKind,
         bound: i64,
@@ -776,7 +704,6 @@ mod tests {
         assert_eq!(show_lemmas(&fixture.core), ["[] {0,1}"]);
         assert_eq!(fixture.core.nra.steps(), 32);
         assert!(fixture.core.lemmas[0].ineqs.is_empty());
-        // TS sorts the indices as strings.
         let mut expl: Vec<usize> = fixture.core.lemmas[0].expl.iter().collect();
         expl.sort_by_key(usize::to_string);
         assert_eq!(expl, constraints);

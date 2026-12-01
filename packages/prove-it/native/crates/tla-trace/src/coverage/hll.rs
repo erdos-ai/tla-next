@@ -67,7 +67,6 @@ pub(crate) fn value_bytes(value: &Value, bytes: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-// The fingerprints of the IR's encoding agree with these bytes; this keeps the tables honest.
 #[cfg(test)]
 fn store_length(value: &Value) -> u64 {
     let polynomial = Polynomial::get(0);
@@ -80,7 +79,6 @@ fn store_length(value: &Value) -> u64 {
     }
 }
 
-/// `HyperLogLog(10)`.
 struct HyperLogLog {
     registers: Vec<i32>,
 }
@@ -138,8 +136,6 @@ pub(crate) struct Distinct {
 }
 
 impl Distinct {
-    /// The values fingerprinted with the polynomial at `polynomial`, or, where TLC draws it, with
-    /// the first, their bytes kept to estimate with each.
     pub fn new(width: usize, polynomial: Option<usize>) -> Distinct {
         Distinct {
             estimates: (0..width).map(|_| HyperLogLog::new()).collect(),
@@ -149,7 +145,6 @@ impl Distinct {
         }
     }
 
-    /// Records a queued state's values; none where one has no fingerprint the port computes.
     pub fn add(&mut self, state: &[Option<Value>]) -> Option<()> {
         for (position, (estimate, value)) in self.estimates.iter_mut().zip(state).enumerate() {
             self.bytes.clear();
@@ -199,7 +194,6 @@ mod tests {
 
     #[test]
     fn extends_by_the_bytes_the_store_fingerprints() {
-        // The store's integers take five bytes.
         let mut bytes = Vec::new();
         value_bytes(&Value::Int(7), &mut bytes).expect("an integer");
         assert_eq!(bytes.len() as u64, store_length(&Value::Int(7)));

@@ -1,25 +1,5 @@
 // Ported from Z3 (src/math/lp/monic.h, src/math/lp/emonics.h, src/math/lp/emonics.cpp), MIT
-// license, see z3-license.txt. The monomials v := v1 * ... * vn of nla, canonized over the
-// variable equivalences, with the cyclic use lists of their variables and the congruence classes
-// of monomials equal up to sign.
-//
-// Rust API notes:
-// - A monic is handed out as its index in `Emonics::monics` (a `usize`, "monic index"), never as a
-//   reference that outlives the call: `get_use_list`, `get_products_of`, `get_sign_equiv_monics`
-//   and `find_canonical` give monic indices, the methods that take a TS `Monic` to change it
-//   (`set_propagated`, `set_bound_propagated`, `get_products_of_monic`, `get_sign_equiv_monics`)
-//   take a monic index, and `get(lp_var)`/`monics[index]` read one. A monic index stays valid
-//   until the scope that added the monic is popped, as the TS `Monic` object does.
-// - TS `Emonics` holds its `VarEqs`; here nla owns both, and the methods that use the variable
-//   equivalences take them as an argument. `Emonics` is the merge handler of `VarEqs`: pass
-//   `&mut emons` to `VarEqs::merge_plus`/`merge_minus`/`merge`.
-// - The TS generators are cursors whose `next` takes the `Emonics`, so that a caller can change
-//   nla between steps: `let mut list = emons.get_use_list(column, &var_eqs); while let Some(index)
-//   = list.next(&emons) { … }`. As in TS, each step reads the cells or the class cycle when it is
-//   taken. The setup (the root lookup, reserving the use lists, a new visited stamp) runs when the
-//   cursor is made, where TS runs it at the first step; every TS caller iterates at once.
-// - Other nla files push undo closures on `emons.trail`; here they push a `CoreUndo` with
-//   `push_core_undo`, and `pop` returns those it pops, in LIFO order, for nla to apply.
+// license, see z3-license.txt.
 use std::collections::HashMap;
 
 use crate::lp::nla_var_eqs::{
@@ -27,14 +7,12 @@ use crate::lp::nla_var_eqs::{
 };
 use crate::lp::union_find::{TrailStack, UnionFind, UnionFindHandler, UnionFindUndo};
 
-// The var2index entry of a variable that is not a monic's (TS -1).
 const NULL_INDEX: usize = usize::MAX;
 
 #[derive(Clone, Debug)]
 pub struct Monic {
     pub variable: usize,
     pub vars: Vec<usize>,
-    // The roots of the variables, sorted, and the parity of their signs.
     pub rvars: Vec<usize>,
     pub rsign: bool,
     pub visited: u64,
@@ -66,7 +44,6 @@ impl Monic {
     }
 }
 
-// A cell of a cyclic use list: the index of a monic, and the next cell (an index in `cells`).
 struct Cell {
     index: usize,
     next: usize,
@@ -78,21 +55,14 @@ struct HeadTail {
     tail: Option<usize>,
 }
 
-// The undos of nla's other parts that TS pushes as closures on `emons.trail` (nla-core.ts
-// setUseNraModel, nla-divisions.ts pushDivision). They touch nla's state, not the monics, so nla
-// applying them after `Emonics::pop` returns, in the order it returns them, is equivalent to the
-// TS applying them interleaved with the monics' undos.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CoreUndo {
-    // isUsingNraModel = !isUsing, carrying the isUsing that setUseNraModel was called with.
     SetUseNraModel(bool),
-    // divisions.pop() of Divisions' idivisions, boundedDivisions and divisibility.
     PopIdivision,
     PopBoundedDivision,
     PopDivisibility,
 }
 
-// What the closures on the trail captured.
 pub enum EmonicsUndo {
     UnionFind(UnionFindUndo),
     PopMonic,
@@ -114,9 +84,7 @@ pub struct Emonics {
     var2index: Vec<usize>,
     visited_stamp: u64,
     use_lists: Vec<HeadTail>,
-    // The cells of the use lists. TS allocates a cell per insertion and drops none; nor does this.
     cells: Vec<Cell>,
-    // The congruence table: the monics of each rooted variable list, the first its representative.
     cg_table: HashMap<Vec<usize>, Vec<usize>>,
 }
 
@@ -126,7 +94,6 @@ impl Default for Emonics {
     }
 }
 
-// The handlers of var_eqs' union-find, over signed variables.
 impl UnionFindHandler for Emonics {
     fn after_merge_eh(
         &mut self,
@@ -181,7 +148,6 @@ impl Emonics {
         &self.monics[self.get_index(lp_var)]
     }
 
-    // The monic index of a monic variable, what TS `get` returns as an object.
     pub fn get_index(&self, lp_var: usize) -> usize {
         self.var2index[lp_var]
     }
@@ -197,7 +163,6 @@ impl Emonics {
         var_eqs.push();
     }
 
-    // Returns the popped undos of nla's other parts, in LIFO order, for nla to apply.
     pub fn pop(&mut self, count: usize, var_eqs: &mut VarEqs) -> Vec<CoreUndo> {
         let mut core_undos = Vec::new();
         for _ in 0..count {
@@ -379,7 +344,6 @@ impl Emonics {
         self.use_lists[root].head
     }
 
-    // The monics in the use list of a variable's root, around the cycle from its head.
     pub fn get_use_list(&mut self, lp_var: usize, var_eqs: &VarEqs) -> UseList {
         UseList {
             head: self.get_head(lp_var, var_eqs),
@@ -397,8 +361,6 @@ impl Emonics {
     }
 
     pub fn is_canonical_monic(&self, lp_var: usize) -> bool {
-        // A TS var2index hole (undefined) reads as canonical and -1 as not, by the way JS compares
-        // them.
         match self.var2index.get(lp_var) {
             None => true,
             Some(&NULL_INDEX) => false,
@@ -436,7 +398,6 @@ impl Emonics {
             self.cg_table.remove(&self.monics[monic].rvars);
             return;
         }
-        // HACK: TS splices at indexOf, which removes the last entry when the variable is absent.
         let position = table
             .iter()
             .position(|entry| *entry == variable)
@@ -509,7 +470,6 @@ impl Emonics {
         }
     }
 
-    // canonize_divides: whether the rooted variables of the first are a sub-multiset of the second's.
     pub fn canonize_divides(&self, divisor: &Monic, product: &Monic) -> bool {
         if divisor.size() > product.size() {
             return false;
@@ -536,7 +496,6 @@ impl Emonics {
         }
     }
 
-    // get_products_of: every monic using the variable, each once.
     pub fn get_products_of(&mut self, lp_var: usize, var_eqs: &VarEqs) -> ProductsOf {
         self.inc_visited();
         ProductsOf {
@@ -545,7 +504,6 @@ impl Emonics {
         }
     }
 
-    // get_products_of: the monics, other than the given one, that it divides, each once.
     pub fn get_products_of_monic(&mut self, factor: usize, var_eqs: &VarEqs) -> ProductsOf {
         self.inc_visited();
         ProductsOf {
@@ -554,7 +512,6 @@ impl Emonics {
         }
     }
 
-    // enum_sign_equiv_monics: the monics equal to this one up to sign, around its class's cycle.
     pub fn get_sign_equiv_monics(&self, monic: usize) -> SignEquivMonics {
         SignEquivMonics {
             start: self.var2index[self.monics[monic].variable],
@@ -563,10 +520,8 @@ impl Emonics {
     }
 }
 
-// The cursor of `Emonics::get_use_list`: monic indices.
 pub struct UseList {
     head: Option<usize>,
-    // The cell last given, none before the first step.
     cell: Option<usize>,
 }
 
@@ -586,7 +541,6 @@ impl UseList {
     }
 }
 
-// The cursor of `Emonics::get_products_of` and `get_products_of_monic`: monic indices.
 pub struct ProductsOf {
     factor: Option<usize>,
     use_list: UseList,
@@ -611,10 +565,8 @@ impl ProductsOf {
     }
 }
 
-// The cursor of `Emonics::get_sign_equiv_monics`: monic indices.
 pub struct SignEquivMonics {
     start: usize,
-    // The index last given, none before the first step.
     index: Option<usize>,
 }
 
@@ -651,9 +603,6 @@ mod tests {
         variables.join(",")
     }
 
-    // What the TS printed for the same state: the canonized monics, the use lists of 1..5, the
-    // canonical monic of [4, 2], is_canonical_monic of 10..13 and 20, the sign-equivalent monics of
-    // 11, the products of the variable 2 and those of the monic 12.
     fn show(emons: &mut Emonics, var_eqs: &VarEqs) -> String {
         let monics: Vec<String> = emons
             .monics
@@ -712,7 +661,6 @@ mod tests {
         indices.join(",")
     }
 
-    // Expected values from running nla-var-eqs.ts and nla-emonics.ts on the same steps.
     #[test]
     fn canonizes_monics_over_variable_equalities_and_pops() {
         let mut var_eqs = VarEqs::new();

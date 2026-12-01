@@ -1,9 +1,6 @@
 //! Ported from Isabelle2025's Pure/unify.ML, Huet's higher-order unification with the search
 //! bound of 60. Copyright (c) 1986-2025 University of Cambridge, Technische Universitaet Muenchen,
 //! and contributors, see LICENSE.
-//!
-//! (`pure/unify.ts`.) The search is lazy: each unifier is computed when its cell is pulled, and
-//! each step of the search checks for an interrupt.
 
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -252,7 +249,6 @@ fn unify_types(left: &Typ, right: &Typ, envir: &Envir) -> Res<Envir> {
     unify_types_envir(left, right, envir)?.ok_or(Error::CantUnify)
 }
 
-/// get_eta_var: the variable a term eta-contracts to over the binders, or `None` for ASSIGN.
 fn get_eta_var(binders: &[Binder], level: i32, term: &Term) -> Option<Var> {
     if binders.is_empty() {
         return term.is_var().then(|| term.clone());
@@ -548,7 +544,6 @@ struct Prefix {
     dpairs: Vec<Dpair>,
 }
 
-/// matchcopy's copy, with the name of the variable it copies for.
 fn copy(
     name: &Name,
     binders: &Rc<[Binder]>,
@@ -745,7 +740,6 @@ fn copy(
     }
 }
 
-/// match: the ways to assign the head of a flex-rigid pair.
 fn match_dpair(envir: &Envir, dpair: &Dpair, dpairs: &[Dpair]) -> Res<Seq<(Envir, Vec<Dpair>)>> {
     let (head, targs) = strip_comb(&dpair.left);
     let TermNode::Var { name, ty, .. } = &*head else {
@@ -1060,8 +1054,6 @@ pub struct Unifier {
 }
 
 fn hounifiers(binders: Rc<[Binder]>, envir: &Envir, pairs: &[Tpair]) -> Seq<Unifier> {
-    // Isabelle pulls the alternatives inside its handler for CANTUNIFY, but each alternative
-    // handles its own, so handing them over to the caller's loop changes nothing.
     fn add_unify(
         depth: usize,
         envir_in: Envir,
@@ -1185,7 +1177,6 @@ mod tests {
     use crate::pure::interrupt::with_limits;
     use crate::pure::testing::{attempt, check_problems, parse_term, show, show_envir};
 
-    /// Pulls up to count unifiers, printing each, and then the interrupt checks the search made.
     fn solve(is_smash: bool, fields: &[&str]) -> Vec<String> {
         let count: usize = fields[0].parse().unwrap();
         let envir = empty_envir(fields[1].parse().unwrap());
@@ -1240,7 +1231,6 @@ mod tests {
         lines
     }
 
-    // The expectations are recorded from unify.ts (see pure/testing.rs).
     #[test]
     fn matches_the_typescript() {
         check_problems(

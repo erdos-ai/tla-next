@@ -1,6 +1,3 @@
-//! TLC's coverage report (`-coverage`): what `tla-trace`'s coverage pass counts once the search is
-//! over, printed where TLC's `printSummary` prints it, before the statistics.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
@@ -14,9 +11,6 @@ use crate::host::Host;
 use crate::messages::{Level, Printer};
 use crate::stack::on_search_stack;
 
-/// The longest native run whose report is native: the binary with coverage took at least 3.45
-/// times as long as TLC on the perf suite, so TLC's run took well under the 5 minutes past which
-/// it ends its report with 2777 (design/cli.md, "-coverage").
 pub(crate) const CUT: Duration = Duration::from_secs(60);
 
 /// With -coverage, how many progress reports TLC prints before the one it follows with a
@@ -37,7 +31,6 @@ pub(crate) fn get_first_report(args: &Parsed) -> Duration {
     }
 }
 
-/// TLC's report of a run, none where TLC prints none, or why the binary can't print it.
 pub(crate) fn compute(
     ir: &Ir,
     outcome: &SearchOutcome,
@@ -64,7 +57,6 @@ pub(crate) fn compute(
         }
         _ => return Err("coverage of a run that ends other than at a violation or its end".into()),
     };
-    // The sources of the modules the IR places nodes in, which place the nodes SANY makes.
     let mut sources = HashMap::new();
     for node in &ir.nodes.arena {
         if let Some(range) = node.range {
@@ -91,7 +83,6 @@ pub(crate) fn compute(
     Ok(report.messages)
 }
 
-/// The report as TLC prints it, between its 2201 and 2202 messages.
 pub(crate) fn print(printer: &mut Printer, messages: &[CoverageMessage]) {
     if messages.is_empty() {
         return;
@@ -124,7 +115,6 @@ mod tests {
 
     #[test]
     fn counts_down_the_progress_reports_before_tlc_reports_coverage() {
-        // At the first progress report for -coverage 0, the (N + 1)-th for -coverage N.
         assert_eq!(get_countdown_of("0"), Some(0));
         assert_eq!(get_countdown_of("1"), Some(1));
         assert_eq!(get_countdown_of("+3"), Some(3));
@@ -136,7 +126,6 @@ mod tests {
 
     #[test]
     fn times_tlcs_first_report_part_way_through() {
-        // 3 s after TLC's workers start for -coverage 0, then every 60 s.
         let first = |minutes: &str| {
             let args = ["-coverage", minutes, "Spec"].map(String::from);
             get_first_report(&Parsed::parse(&args, true).expect("options"))

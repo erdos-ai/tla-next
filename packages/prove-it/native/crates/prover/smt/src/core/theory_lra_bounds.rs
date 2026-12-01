@@ -1,6 +1,5 @@
 //! Ported from Z3 (src/smt/theory_lra.cpp, src/math/lp/lp_api.h), MIT license, see
-//! z3-license.txt, through `theory-lra-bounds.ts`. The atoms of theory_lra: each is a bound on a
-//! column, with axioms between the bounds of the same column.
+//! z3-license.txt.
 
 use std::collections::HashSet;
 
@@ -17,7 +16,6 @@ pub(crate) fn get_atom_literal(bound: &ApiBound) -> Literal {
     mk_literal(bound.bool_var, false)
 }
 
-/// bound2constraint_kind: the kind of the bound when its atom is true or false.
 pub(crate) fn get_bound_kind(bound: &ApiBound, is_true: bool) -> ConstraintKind {
     if bound.is_lower {
         return if is_true {
@@ -37,7 +35,6 @@ pub(crate) fn get_bound_kind(bound: &ApiBound, is_true: bool) -> ConstraintKind 
     }
 }
 
-/// next_inf and next_sup's result: the position, and whether a bound of the side was met.
 struct Neighbor {
     result: usize,
     is_found: bool,
@@ -112,7 +109,6 @@ impl Context {
         self.lra_mut().unassigned_bounds[th_var] = saved + increment;
     }
 
-    /// The handle of a new bound in the arena.
     fn lra_mk_var_bound(
         &mut self,
         bool_var: BoolVar,
@@ -166,8 +162,6 @@ impl Context {
         Ok(theory.api_bounds.len() - 1)
     }
 
-    /// mk_bound_axioms: implications between a new bound and its closest neighbors on the
-    /// variable.
     fn lra_mk_bound_axioms(&mut self, bound: usize) -> Result<(), SmtError> {
         if !self.is_searching {
             self.lra_mut().new_bounds.push(bound);
@@ -259,7 +253,6 @@ impl Context {
         Ok(())
     }
 
-    /// flush_bound_axioms: the axioms of the bounds created before the search, per variable.
     pub(crate) fn lra_flush_bound_axioms(&mut self) -> Result<(), SmtError> {
         while !self.lra().new_bounds.is_empty() {
             let theory = self.lra_mut();
@@ -380,8 +373,6 @@ impl Context {
                         }
                     }
                 }
-                // The axioms only add clauses, which change neither the bounds nor the order, so
-                // they are made after the walk that the TypeScript interleaves them with.
                 for (atom, other) in axioms {
                     self.lra_mk_bound_axiom(atom, other)?;
                 }

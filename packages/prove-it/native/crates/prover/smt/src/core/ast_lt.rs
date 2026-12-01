@@ -1,10 +1,4 @@
-//! Ported from Z3 (src/ast/ast_lt.cpp, src/util/symbol.cpp), MIT license, through `ast-lt.ts`. A
-//! total order on expressions that does not depend on their ids. The rewriter sorts a disjunction
-//! only when its arguments are out of this order.
-//!
-//! The TypeScript's `compareAsts` recurses on the children of the two expressions. It returns the
-//! first difference in a preorder walk of both, so here it walks them with a stack of its own, and
-//! a deep term cannot exhaust the call stack.
+//! Ported from Z3 (src/ast/ast_lt.cpp, src/util/symbol.cpp), MIT license.
 
 use std::cmp::Ordering;
 
@@ -16,21 +10,18 @@ use crate::core::ast::{
 };
 use crate::util::error::SmtError;
 
-// A parameter of a declaration: Z3's PARAM_INT and the kinds in it, or PARAM_RATIONAL.
 #[derive(Clone, Debug)]
 enum Parameter {
     Int(i64),
     Rational(Rational),
 }
 
-// The name of a declaration: a symbol, or the name of a builtin.
 #[derive(Clone, Debug)]
 enum DeclName<'a> {
     Symbol(&'a SmtSymbol),
     Builtin(&'static str),
 }
 
-// The parts of a func_decl that lt compares: its name, parameters, domain and range.
 struct DeclKey<'a> {
     name: DeclName<'a>,
     parameters: Vec<Parameter>,
@@ -54,12 +45,10 @@ fn compare_parameters(first: &Parameter, second: &Parameter) -> Ordering {
     }
 }
 
-// JavaScript's < on strings: by UTF-16 code units.
 fn compare_strings(first: &str, second: &str) -> Ordering {
     first.encode_utf16().cmp(second.encode_utf16())
 }
 
-// lt on symbols: numerical symbols come first, by number, and other names compare by their bytes.
 fn compare_names(first: &DeclName, second: &DeclName) -> Ordering {
     let get_text = |name: &DeclName| -> Result<u64, String> {
         match name {
@@ -91,8 +80,6 @@ fn get_decl_key(m: &AstManager, expr: Expr) -> Result<DeclKey<'_>, SmtError> {
             range,
         });
     }
-    // A numeral's declaration has the parameters (value, is_int), and a model value's (index,
-    // sort).
     if decl.op == OP_NUM {
         let is_int = range == SORT_INT;
         return Ok(DeclKey {
@@ -137,9 +124,6 @@ fn compare_sorts(m: &AstManager, first: Sort, second: Sort) -> Ordering {
     )
 }
 
-// Whether two applications of the same declaration have the same key: a user declaration's is its
-// own, and a builtin's other than a numeral, model value or pattern follows from the sort of the
-// argument that get_builtin_signature reads and the range.
 fn is_same_decl_key(m: &AstManager, first: Expr, second: Expr) -> bool {
     let decl = &m.func_decls[m.decls[first as usize] as usize];
     if decl.family == FAMILY_USER {
@@ -188,8 +172,6 @@ fn compare_decls(m: &AstManager, first: Expr, second: Expr) -> Result<Ordering, 
     Ok(compare_sorts(m, first_key.range, second_key.range))
 }
 
-// compareAsts on one pair: the order of their headers, and the pairs of children to compare next,
-// in order, when the headers are equal.
 fn compare_header(
     m: &AstManager,
     first: Expr,
@@ -255,7 +237,6 @@ fn compare_header(
 }
 
 fn compare_asts(m: &AstManager, first: Expr, second: Expr) -> Result<Ordering, SmtError> {
-    // The pairs still to compare, the next one last.
     let mut stack = vec![(first, second)];
     let mut children = Vec::new();
     while let Some((first, second)) = stack.pop() {
@@ -269,7 +250,6 @@ fn compare_asts(m: &AstManager, first: Expr, second: Expr) -> Result<Ordering, S
     Ok(Ordering::Equal)
 }
 
-/// lt: whether the first expression comes before the second.
 pub fn is_ast_less(m: &AstManager, first: Expr, second: Expr) -> Result<bool, SmtError> {
     Ok(compare_asts(m, first, second)? == Ordering::Less)
 }

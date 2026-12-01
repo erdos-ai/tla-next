@@ -1,8 +1,4 @@
 //! Generates the proof obligations tlapm prints for a module, in tlapm's order and layout.
-//! A port of `src/obligations/index.ts`.
-//!
-//! The TypeScript's maps of modules are iterated, so `modules` is an `OrderedMap`; the others are
-//! only looked up. Offsets into a source are JavaScript's UTF-16 offsets, as `findTab` takes them.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -67,7 +63,6 @@ const SPACE: u16 = b' ' as u16;
 const TAB: u16 = b'\t' as u16;
 const NEWLINE: u16 = b'\n' as u16;
 
-/// `source.search(/-{4,} *MODULE/)`: the leftmost match, in UTF-16 units.
 fn search_module_header(units: &[u16]) -> Option<usize> {
     let module: Vec<u16> = "MODULE".encode_utf16().collect();
     let mut index = 0;
@@ -86,7 +81,6 @@ fn search_module_header(units: &[u16]) -> Option<usize> {
                 .iter()
                 .take_while(|unit| **unit == SPACE)
                 .count();
-        // A later start in the same run of dashes is followed by the same text.
         if dashes_end - index >= 4 && units[spaces_end..].starts_with(&module) {
             return Some(index);
         }
@@ -118,7 +112,6 @@ struct Tab {
     end: SyntaxFailure,
 }
 
-/// `catchSyntaxFailure`: a syntax error with a failure becomes the failure.
 fn catch_syntax_failure<Value>(
     read: std::result::Result<Value, SyntaxError>,
 ) -> Result<std::result::Result<Value, SyntaxFailure>> {
@@ -188,7 +181,6 @@ fn find_tab(source: &str) -> std::result::Result<Option<Tab>, SyntaxError> {
     }))
 }
 
-/// The byte offset of a UTF-16 offset that falls on a character's start.
 fn get_byte_offset(source: &str, offset: usize) -> usize {
     let mut units = 0;
     for (index, character) in source.char_indices() {
@@ -200,7 +192,6 @@ fn get_byte_offset(source: &str, offset: usize) -> usize {
     source.len()
 }
 
-/// The module, or the failures tlapm reports.
 fn parse_source(source: &str) -> Result<std::result::Result<Module, Vec<SyntaxFailure>>> {
     let tab = match catch_syntax_failure(find_tab(source))? {
         Ok(tab) => tab,
@@ -230,7 +221,6 @@ fn parse_source(source: &str) -> Result<std::result::Result<Module, Vec<SyntaxFa
     Ok(parsed.map_err(|failure| vec![failure]))
 }
 
-// Module.Save.parse_file warns when a module's name differs from its file's, then renames it.
 fn load_mule(
     input: &ObligationSource,
     counter: &Rc<Counter>,
@@ -295,7 +285,6 @@ fn load_mule(
     })
 }
 
-// Module.Dep.schedule: dependencies first, visiting modules and their dependencies by name.
 fn schedule(modules: &OrderedMap<String, Rc<Mule>>) -> Result<Vec<Rc<Mule>>> {
     let dependencies: HashMap<&str, Vec<String>> = modules
         .iter()
@@ -508,7 +497,6 @@ pub fn get_obligations(
         on_warning: RefCell::new(on_warning),
     };
     let generator = create_generator(mains.iter().map(|main| main.file.clone()).collect(), lines);
-    // Instances see each module as flattened, and as normalized once its turn has come.
     let mut normalized: HashMap<String, Rc<Mule>> = order
         .iter()
         .map(|module| (module.name.clone(), module.clone()))
@@ -567,8 +555,6 @@ pub fn get_obligations(
 mod tests {
     use super::*;
 
-    // The expected values come from running the TypeScript.
-
     struct Run {
         results: Result<Vec<ModuleObligations>>,
         warnings: Vec<(Channel, String)>,
@@ -596,7 +582,6 @@ mod tests {
         Run { results, warnings }
     }
 
-    /// Each obligation's id, location, kind and text.
     fn get_printed(run: &Run) -> Vec<(usize, String, ObligationKind, String)> {
         let results = run.results.as_ref().expect("obligations");
         assert_eq!(results.len(), 1);
@@ -878,8 +863,6 @@ mod tests {
         assert_eq!(search_module_header(&get_units("é------MODULE")), Some(1));
     }
 
-    // tlapm recurses until its stack overflows on an INSTANCE that instantiates, inside a LET or
-    // a DEFINE, a module whose instantiation it is in.
     #[test]
     fn fails_an_instance_inside_its_own_instantiation_as_a_stack_overflow() {
         let sources = [
@@ -898,7 +881,6 @@ mod tests {
         }
     }
 
-    // Instantiating the same module twice, one after the other, is no recursion.
     #[test]
     fn instantiates_a_module_again_after_its_instantiation() {
         let result = run(
@@ -916,7 +898,6 @@ mod tests {
         assert_eq!(counts, [0, 2]);
     }
 
-    // An INSTANCE of a module inside a substitute for its parameter expands once, as tlapm does.
     #[test]
     fn instantiates_a_module_inside_a_substitute_for_its_own_parameter() {
         let cases = [

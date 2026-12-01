@@ -1,15 +1,4 @@
-// Ported from Z3 (src/math/lp/cross_nested.h), MIT license, see z3-license.txt. Enumerates the
-// cross-nested forms of a sum, such as x*(y + z) + w for x*y + x*z + w, and calls back on each
-// until the callback returns true or 100 forms are reported. A form is built by rewriting the
-// expression in place: the front holds the slots of the subsums still to split.
-//
-// The occurrence map is a Map in insertion order, where Z3 has an unordered_map. So when several
-// variables divide every summand, the extracted common factor may list them in another order.
-//
-// The TypeScript takes two closures, the callback on a form and var_is_fixed, and the limit whose
-// inc it calls, which all reach nla's core; here they are the three methods of one
-// `CrossNestedCallbacks`, so that one value can hold the core mutably. The callback reads the
-// form from the creator it is given.
+// Ported from Z3 (src/math/lp/cross_nested.h), MIT license, see z3-license.txt.
 use prove_num::Rational;
 
 use crate::lp::nex::{
@@ -19,10 +8,8 @@ use crate::lp::nex_creator::{NexCreator, NexFactor, Occ};
 use crate::util::random_gen::RandomGen;
 
 pub trait CrossNestedCallbacks {
-    // call_on_result: whether to stop at this form.
     fn call_on_result(&mut self, nex_creator: &NexCreator, expr: NexId) -> bool;
     fn var_is_fixed(&self, variable: usize) -> bool;
-    // The limit's inc: false when the search must stop.
     fn inc(&mut self) -> bool;
 }
 
@@ -45,8 +32,6 @@ where
     }
 }
 
-// A place that holds an expression, where Z3 has a nex**: the root, or a child of a product or of
-// a sum.
 #[derive(Clone, Copy)]
 enum NexSlot {
     Root,
@@ -62,8 +47,6 @@ fn is_divisible_by_var(nexes: &[Nex], expr: NexId, variable: usize) -> bool {
     }
 }
 
-// has_common_factor: whether a variable of the first summand divides the rest. A sum that
-// simplified to one term counts as a sum of that term.
 fn has_common_factor(nexes: &[Nex], expr: NexId) -> bool {
     let children = match &nexes[expr] {
         Nex::Sum(sum) => sum.children.clone(),
@@ -275,8 +258,6 @@ impl<'a, Callbacks: CrossNestedCallbacks> CrossNested<'a, Callbacks> {
         creator.occurences_map.retain(|entry| entry.1.occs > 1);
     }
 
-    // The variables to factor out, by occurrences, then by power, then by index in the direction
-    // of a random bit.
     fn get_vars_from_occurences_map(&mut self) -> Vec<usize> {
         self.is_random_bit = self.random.next() % 2 == 1;
         let mut entries = self.nex_creator.occurences_map.clone();
@@ -306,10 +287,8 @@ impl<'a, Callbacks: CrossNestedCallbacks> CrossNested<'a, Callbacks> {
             return;
         }
         let expr = self.get_slot(slot);
-        // A front element is a sum, unlike in Z3, which would misread anything else as one.
         if matches!(self.nex_creator.nexes[expr], Nex::Sum(_)) {
             self.calc_occurences(expr);
-            // Z3 passes a copy of the front here.
             if self.proceed_with_common_factor(slot, expr, &mut front.clone()) {
                 return;
             }
@@ -346,8 +325,6 @@ impl<'a, Callbacks: CrossNestedCallbacks> CrossNested<'a, Callbacks> {
         self.explore_expr_on_front_elem(next, &mut front);
     }
 
-    // split_with_var: e = j*a + b, where a sums the summands divisible by j, divided by it, and b
-    // sums the rest. It is enough to split on the variables where a has no common factor.
     fn split_with_var(&mut self, slot: NexSlot, variable: usize, front: &mut Vec<NexSlot>) -> bool {
         let expr = self.get_slot(slot);
         let Nex::Sum(sum) = &self.nex_creator.nexes[expr] else {

@@ -3,14 +3,12 @@
 
 use std::io::Write;
 
-/// A writer of the file at `path`, which it creates, or `None` where it can't.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn create(path: &str) -> Option<impl Write> {
     let file = std::fs::File::create(path).ok()?;
     Some(std::io::BufWriter::with_capacity(1 << 20, file))
 }
 
-/// A writer of the file at `path`, which the host creates as it takes the first bytes.
 #[cfg(target_arch = "wasm32")]
 pub fn create(path: &str) -> Option<impl Write> {
     Some(HostFile {

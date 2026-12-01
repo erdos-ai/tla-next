@@ -1,9 +1,3 @@
-// The native engine as WebAssembly, which native/crates/prove-it-wasm builds, for where there is
-// no process.dlopen to load the addon. It offers the addon's functions over the module's ABI: each
-// call's arguments go into the module's memory as one array in the format encoding.rs describes,
-// and its result comes back in it. Where the addon writes into an array it is given, the module
-// returns the new elements, which this copies in.
-//
 // A trap leaves the instance's stack pointer and borrows where they were, so it is replaced with
 // a new one. The engine runs on the host's call stack, which is shallower than the addon's search
 // thread's, so a check that exhausts it declines.
@@ -121,8 +115,6 @@ const getText = (units: Uint16Array) => {
   return parts.join("");
 };
 
-// Reads the value at an offset of the memory, with the offset after it. Typed arrays are copied
-// out, since the module frees what they were read from.
 const read = (memory: Uint8Array, view: DataView, offset: number): [unknown, number] => {
   const tag = view.getUint8(offset);
   if (tag === UNDEFINED) return [undefined, offset + 1];
@@ -158,7 +150,6 @@ const read = (memory: Uint8Array, view: DataView, offset: number): [unknown, num
 const getMemory = (exports: Exports) =>
   [new Uint8Array(exports.memory.buffer), new DataView(exports.memory.buffer)] as const;
 
-// Calls an export with its arguments, and returns its result or throws its TypeError.
 const callExport = (exports: Exports, call: Call, args: Argument[]) => {
   const size = getSize(args);
   const pointer = exports.prove_it_alloc(size);
@@ -174,14 +165,12 @@ const callExport = (exports: Exports, call: Call, args: Argument[]) => {
   return value;
 };
 
-// The addon's functions over a compiled module of the engine.
 const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
   let current: Exports;
   let trap: unknown;
   const imports = {
     env: {
       prove_it_now: () => performance.now(),
-      // The state log, which goes nowhere without a file system.
       prove_it_write: (
         pathPointer: number,
         pathLength: number,
@@ -196,7 +185,6 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
           memory.subarray(pathPointer, pathPointer + pathLength),
         );
         const bytes = memory.slice(pointer, pointer + length);
-        // The addon writes no log where it can't create or write the file, and the check goes on.
         try {
           if (isAppended === 1) fs.appendFileSync(path, bytes);
           else fs.writeFileSync(path, bytes);
@@ -204,7 +192,6 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
           return;
         }
       },
-      // The IR check's callbacks, which the module imports but nothing here calls.
       prove_it_report: () => undefined,
       prove_it_print: () => undefined,
     },
@@ -227,8 +214,6 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
   };
   const addon: NativeAddon = {
     abiVersion: () => current.prove_it_abi_version(),
-    // A check that runs out of the host's stack declines, which the library's check throws as
-    // WebAssemblyStackError.
     checkSources: (args, known, machine) => {
       try {
         return callCurrent("prove_it_check_sources", [args, known, machine]) as ReturnType<
@@ -239,7 +224,6 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
         return { kind: "declined", reason: "WebAssembly ran out of stack" };
       }
     },
-    // A decision runs on this thread, so nothing can set a cancel cell while it runs.
     decide: (prover, text, timeLimitMs, stepLimit) =>
       callCurrent("prove_it_decide", [prover, text, timeLimitMs, stepLimit]) as ReturnType<
         NativeAddon["decide"]

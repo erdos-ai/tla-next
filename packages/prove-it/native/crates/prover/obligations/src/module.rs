@@ -1,6 +1,5 @@
 //! tlapm's module units, with the standard modules, flattening EXTENDS (Module.Flatten), the
 //! modules a module depends on (Module.Dep), and substitution in units (Module.Subst).
-//! A port of `src/obligations/module.ts`.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -78,7 +77,6 @@ pub enum ModuleUnitCore {
 }
 
 impl ModuleUnit {
-    /// The same location on another core: `{...unit, ...changes}` in the TypeScript.
     fn with_core(&self, core: ModuleUnitCore) -> Self {
         Self {
             core,
@@ -385,8 +383,6 @@ fn get_named_fact(name: &str, expression: Expr, location: &Option<Locus>) -> Vec
     ]
 }
 
-/// Module.Flatten.exports: what an extending module sees, with local definitions inlined like
-/// builtins and proofs omitted.
 fn get_exports(module: &Mule) -> Vec<ModuleUnit> {
     module
         .body
@@ -501,7 +497,6 @@ pub fn get_dependencies(module: &Mule) -> Dependencies {
     let mut dependencies = Vec::new();
     let mut locals = Vec::new();
     let mut submodules: Vec<(String, Mule)> = Vec::new();
-    // Leaves out the proofs of theorems.
     fn visit(
         unit: &ModuleUnit,
         dependencies: &mut Vec<(String, Option<Locus>)>,
@@ -558,10 +553,6 @@ fn add_extendees(dependencies: &mut Vec<(String, Option<Locus>)>, extending: &Mu
         add_dependency(dependencies, name, location);
     }
 }
-
-// Every INSTANCE definition inside a value, such as one in a LET. The TypeScript walks the
-// object's values reflectively; this visits the fields that can hold one in the order the
-// TypeScript types declare them.
 
 fn add_unit_instances(dependencies: &mut Vec<(String, Option<Locus>)>, unit: &ModuleUnit) {
     match &unit.core {
@@ -787,8 +778,6 @@ fn substitute_usable(substitution: &Substitution, usable: &Usable) -> Result<Usa
     })
 }
 
-/// Module.Subst.app_modunit. Instantiated theorems carry omitted proofs, which a substitution
-/// leaves alone.
 fn substitute_unit(
     substitution: &Substitution,
     unit: &ModuleUnit,
@@ -930,9 +919,6 @@ mod tests {
     use crate::expression::ExprNode;
     use crate::expression::{Substitution as Entry, hyp};
     use crate::substitution::cons_substitution;
-
-    // The expected text is what `src/obligations/module.ts` gives under Bun for the same inputs,
-    // printed by the same printer. `{NAT}` stands for the exported units of Naturals.
 
     fn locus_at(line: u32) -> Locus {
         Locus {

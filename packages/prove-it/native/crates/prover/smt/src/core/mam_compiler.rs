@@ -1,15 +1,4 @@
-//! Ported from Z3 (src/smt/mam.cpp), MIT license, see z3-license.txt, through `mam-compiler.ts`.
-//! The code trees of Z3's matching abstract machine and the compiler that builds them: each pattern
-//! becomes a sequence of instructions, and the patterns that start with the same label share the
-//! instructions they have in common, so a term is matched against all of them at once and the
-//! matches come in Z3's order.
-//!
-//! The instructions and the code trees are objects linked to each other and named by the trail's
-//! closures, so (design/smt-core.md, "Objects with identity") they live in a `CodeTrees` arena
-//! owned by their matcher (`Mam::code`), named by `InstrId` and `TreeId` handles. The compiler keeps
-//! the context and its matcher (`LabelHasher`), so its state is the struct `Compiler`, held by the
-//! matcher, and its methods are `impl Context` methods named `compiler_<method>`, which take the
-//! matcher they compile for.
+//! Ported from Z3 (src/smt/mam.cpp), MIT license, see z3-license.txt.
 
 use std::collections::HashMap;
 use std::mem;
@@ -87,7 +76,6 @@ pub struct Instruction {
 }
 
 impl Instruction {
-    /// mkInstruction.
     fn new(op: u8) -> Instruction {
         Instruction {
             op,
@@ -117,13 +105,9 @@ pub struct CodeTree {
     pub num_choices: u32,
     pub root: InstrId,
     pub candidates: Vec<EnodeId>,
-    /// code_tree::m_candidate_gc_threshold: the number of candidates at which duplicates are
-    /// dropped.
     pub candidate_gc_threshold: usize,
 }
 
-/// The instructions and code trees of a matcher. Slots are never reused, so a closure on the trail
-/// that names one never names a newer object.
 #[derive(Clone, Debug, Default)]
 pub struct CodeTrees {
     pub instrs: Vec<Instruction>,
@@ -153,10 +137,7 @@ impl CodeTrees {
     }
 }
 
-/// What the compiler needs from the matching abstract machine, implemented by the context for the
-/// matcher it names (`e_matching.rs`).
 pub trait LabelHasher {
-    /// label_hasher.
     fn get_label_hash(&mut self, mam: MamKind, decl: Decl) -> u32;
     /// mk_enode: the enode of a ground term, internalized at the quantifier's generation if needed.
     fn get_ground_enode(
@@ -173,17 +154,13 @@ const NOT_CHECKED: u8 = 0;
 const CHECK_SET: u8 = 1;
 const CHECK_SINGLETON: u8 = 2;
 
-// FIND_BEST_CHILD_THRESHOLD and SIMPLE_SEQ_THRESHOLD.
 const FIND_BEST_CHILD_THRESHOLD: u32 = 64;
 const SIMPLE_SEQ_THRESHOLD: u32 = 4;
 
-/// approx_set over 64 bits, in two words. A hash of -1 (a ground pattern without an enode) tests
-/// bit 31 of the low word, as JavaScript's `1 << -1` does.
 pub fn has_hash(low: u32, high: u32, hash: i32) -> bool {
     (if hash < 32 { low } else { high }) & (1u32 << (hash & 31)) != 0
 }
 
-/// `1 << hash` into the word of approx_set that holds it.
 pub fn set_hash(low: &mut u32, high: &mut u32, hash: i32) {
     if hash < 32 {
         *low |= 1u32 << (hash & 31);
@@ -192,7 +169,6 @@ pub fn set_hash(low: &mut u32, high: &mut u32, hash: i32) {
     }
 }
 
-/// `array[index] = value` on a JavaScript array, whose holes read as `fill`.
 pub(crate) fn set_at<T: Clone>(values: &mut Vec<T>, index: usize, value: T, fill: T) {
     if index >= values.len() {
         values.resize(index + 1, fill);
@@ -240,7 +216,6 @@ fn mk_init(num_args: u32) -> Instruction {
     instr
 }
 
-/// The size of a pattern and its number of unbound variables (get_stats).
 fn get_stats(m: &AstManager, vars: &[i32], expr: Expr) -> (u32, u32) {
     let mut size = 0;
     let mut num_unbound_vars = 0;
@@ -265,8 +240,6 @@ fn get_stats(m: &AstManager, vars: &[i32], expr: Expr) -> (u32, u32) {
     (size, num_unbound_vars)
 }
 
-/// get_num_bound_vars: the number of bound variables in a pattern, and whether it has unbound
-/// ones.
 fn get_num_bound_vars(m: &AstManager, vars: &[i32], expr: Expr) -> (u32, bool) {
     let mut count = 0;
     let mut has_unbound_vars = false;
@@ -293,12 +266,9 @@ fn get_num_bound_vars(m: &AstManager, vars: &[i32], expr: Expr) -> (u32, bool) {
 /// with.
 #[derive(Clone, Debug)]
 pub struct Compiler {
-    // The pattern each register holds, -1 for none.
     registers: Vec<Expr>,
-    // m_todo: the registers whose patterns are still to be processed.
     todo: Vec<u32>,
     aux: Vec<u32>,
-    // The register of each variable by de Bruijn index, -1 while it is unbound.
     vars: Vec<i32>,
     quantifier: Expr,
     patterns: Vec<Expr>,
@@ -421,7 +391,6 @@ impl Context {
         Ok(())
     }
 
-    /// all_args_are_bound_vars.
     fn compiler_is_all_args_bound_vars(&self, mam: MamKind, expr: Expr) -> bool {
         let m = &self.m;
         let vars = &self.compiler_ref(mam).vars;
@@ -430,8 +399,6 @@ impl Context {
         })
     }
 
-    /// linearise_core: the registers in m_todo that do not need a BIND are processed first, then a
-    /// single BIND or IS_CGR is produced, and the registers left and the new ones become m_todo.
     fn compiler_linearise_core(&mut self, mam: MamKind) -> Result<(), SmtError> {
         let todo = mem::take(&mut self.compiler(mam).todo);
         self.compiler(mam).aux.clear();
@@ -536,8 +503,6 @@ impl Context {
         Ok(())
     }
 
-    /// gen_mp_filter: compiles a pattern whose variables are all bound, and returns the register
-    /// that gets the enode congruent to it.
     fn compiler_gen_mp_filter(&mut self, mam: MamKind, expr: Expr) -> Result<u32, SmtError> {
         let tree = self.compiler_ref(mam).tree;
         if self.m.is_ground(expr) {
@@ -572,8 +537,6 @@ impl Context {
         Ok(oreg)
     }
 
-    /// linearise_multi_pattern: the other patterns of a multi-pattern, the one with the most bound
-    /// variables first.
     fn compiler_linearise_multi_pattern(&mut self, mam: MamKind) -> Result<(), SmtError> {
         let patterns = self.compiler_ref(mam).patterns.clone();
         let quantifier = self.compiler_ref(mam).quantifier;
@@ -696,7 +659,6 @@ impl Context {
         Ok(())
     }
 
-    /// linearise: the instructions for the registers in m_todo, appended after head.
     fn compiler_linearise(
         &mut self,
         mam: MamKind,
@@ -808,7 +770,6 @@ impl Context {
         })
     }
 
-    /// get_pat_lbl_hash: a ground pattern is a constant, hashed by its enode.
     fn compiler_get_pat_lbl_hash(&mut self, mam: MamKind, reg: u32) -> Result<i32, SmtError> {
         let expr = self.compiler_ref(mam).registers[reg as usize];
         if self.m.is_ground(expr) {
@@ -874,8 +835,6 @@ impl Context {
         compiler.get_mark(reg) == NOT_CHECKED && is_app(&self.m, expr) && !self.m.is_ground(expr)
     }
 
-    /// get_compatibility_measure: how many instructions of the branch at child are compatible
-    /// with the patterns in the registers, and whether the branch is too simple to look at.
     fn compiler_get_compatibility_measure(
         &mut self,
         mam: MamKind,
@@ -945,8 +904,6 @@ impl Context {
         Ok((weight, is_simple))
     }
 
-    /// compiler::insert: follows the instructions compatible with the new pattern, then branches
-    /// off with a CHOOSE where they stop.
     fn compiler_insert_at(
         &mut self,
         mam: MamKind,
@@ -1061,7 +1018,6 @@ impl Context {
                             let hash = self.compiler_get_pat_lbl_hash(mam, reg)?;
                             self.compiler(mam).set_mark(reg, CHECK_SET);
                             if low.count_ones() + high.count_ones() > 1 {
-                                // insert_new_lbl_hash.
                                 self.push_trail(TrailClosure::Mam(MamClosure::Filter {
                                     mam,
                                     instr: current,
@@ -1093,7 +1049,6 @@ impl Context {
                     return Ok(());
                 };
                 let Some(best_child) = self.compiler_find_best_child(mam, current)? else {
-                    // head -> ... -> last -> new_child: CHOOSE(first_child) -> linearise.
                     let new_child = self.code(mam).mk(mk_choose(Some(current)));
                     self.compiler(mam).num_choices += 1;
                     self.compiler_set_next(mam, last, Some(new_child));
@@ -1102,8 +1057,6 @@ impl Context {
                 head = best_child;
                 continue;
             }
-            // head -> compatible -> new_child_head1: CHOOSE(new_child_head2) -> incompatible ->
-            // curr, and new_child_head2: NOOP -> linearise.
             let first_child_head = curr;
             let new_child_head2 = self.code(mam).mk(Instruction::new(OP_NOOP));
             let new_child_head1 = self.code(mam).mk(mk_choose(Some(new_child_head2)));
@@ -1132,7 +1085,6 @@ impl Context {
         }
     }
 
-    /// mk_tree: a new code tree for a quantifier, which starts with the pattern at first_index.
     pub fn compiler_mk_tree(
         &mut self,
         mam: MamKind,
@@ -1211,9 +1163,6 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    //! The code trees the compiler makes and grows, against those that
-    //! `scripts/smt-ematching-reference.ts` printed for the TypeScript compiler on the same
-    //! patterns, made in the same order.
 
     use std::collections::HashMap;
     use std::fmt::Write;
@@ -1295,7 +1244,6 @@ tree regs=5 choices=1
   4 YIELD reg=0 reg2=0 oreg=0 n=2 label=-1 enode=-1 lbl=0,0 q=33 regs=[3,1] joints=[] next=- alt=-
 ";
 
-    /// Each instruction, numbered in the order a walk of next before alt reaches it.
     fn dump_tree(context: &Context, code: &CodeTrees, tree: TreeId, out: &mut String) {
         let tree = code.tree(tree);
         let mut numbers: HashMap<InstrId, usize> = HashMap::new();
@@ -1433,7 +1381,6 @@ tree regs=5 choices=1
                 .unwrap();
             dump_tree(&context, &context.qmanager.mam(mam).code, tree, &mut out);
         }
-        // A multi-pattern: r(x, y), r(y, x) and g(x).
         let m = &mut context.m;
         let rxy = m.mk_app(r, &[x, y], SORT_BOOL).unwrap();
         let ryx = m.mk_app(r, &[y, x], SORT_BOOL).unwrap();

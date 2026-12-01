@@ -1,44 +1,22 @@
-//! The pieces of the next-state relation an action is made of, so that a step's answer to the
-//! action is whether the walk that took it passed through one of them (perf.md, "Plan (ii)").
-//!
-//! An action matches pieces P of Next's walk where it is the disjunction of the pieces each taken
-//! in its full context in Next: so the two are read side by side only through what adds no
-//! context, a conjunction of one item, an `\E` over the same constant set (whose bound names then
-//! stand for each other), a disjunction of which the action takes some disjuncts, a global
-//! definition with no arguments, and on Next's side alone, a global operator whose arguments are
-//! names, and an `\E` that the action fixes to one value of its own scope, as the liveness checker
-//! binds `self` of `\A self \in S : WF_v(p(self))` (perf.md, "Plan (ii) under one value"). A
-//! disjunct matches only where it is the same expression, up to those bound names. Anything else
-//! matches nothing, and the action is evaluated.
-
 use tla_ir::{Bound, DefinitionForm, NodeId, NodeKind, Param, Pattern, Resolution, TextId, Value};
 use tla_values::Id;
 
 use super::Compiler;
 
-/// A node of Next's walk an action atom is made of, with the position of the bit a walk through
-/// it sets on the step it takes, the bounds of the `\E`s around it the action fixes, and the
-/// names it reads as the values those stand for.
 pub(crate) struct Piece {
     pub(crate) node: NodeId,
     pub(crate) bit: u32,
     pub(crate) pins: Vec<Pin>,
     pub(crate) reads: Vec<Read>,
-    /// Whether the compiled walk of Next goes through the node inside each of those `\E`s, by
-    /// the calls the match went through.
     pub(crate) is_walked: bool,
 }
 
-/// A name a piece reads that stands for a bound of an `\E` the action fixes, with the value it
-/// must have, and the arguments the match read it through from the `\E`, innermost first: each
-/// the name of a parameter's argument at the call into the operator around the piece.
 pub(crate) struct Read {
     pub(crate) name: TextId,
     pub(crate) arguments: Vec<NodeId>,
     pub(crate) pin: Pin,
 }
 
-/// A bound of an `\E` of Next, by the `\E`'s node and the bound's position, fixed to one value.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Pin {
     pub(crate) exists: NodeId,
@@ -46,12 +24,9 @@ pub(crate) struct Pin {
     pub(crate) value: Id,
 }
 
-// A bound name of Next's, as the match reads it.
 #[derive(Clone)]
 enum Binder {
-    /// One of the action's `\E` stands for it, over the same constant set.
     Paired,
-    /// The action fixes it to a value of its scope, once it reads it as the name of that value.
     Pinned {
         exists: NodeId,
         bound: usize,
@@ -60,14 +35,12 @@ enum Binder {
     },
 }
 
-// What a name of the action's stands for: a binder, or a value its scope binds it to.
 #[derive(Clone, Copy)]
 enum Named {
     Binder(usize),
     Value(u32),
 }
 
-// A value TLC tells apart from others by kind and content alone.
 #[derive(PartialEq)]
 enum Scalar {
     Int(i64),
@@ -75,8 +48,6 @@ enum Scalar {
     Model(Vec<u16>),
 }
 
-// A name of Next's where the match is: the binder it stands for, and the arguments it was passed
-// through from the binder's `\E`, innermost first.
 #[derive(Clone)]
 struct NextName {
     name: TextId,
@@ -84,7 +55,6 @@ struct NextName {
     arguments: Vec<NodeId>,
 }
 
-// A pinned name a piece read, as `NextName`.
 #[derive(Clone, PartialEq)]
 struct Reading {
     name: TextId,
@@ -94,12 +64,9 @@ struct Reading {
 
 struct Matching {
     binders: Vec<Binder>,
-    // The names each side reads where the match is, innermost last.
     action: Vec<(TextId, Named)>,
     next: Vec<NextName>,
-    // The pinned binders of the `\E`s of Next around where the match is.
     pinned: Vec<usize>,
-    // The pinned names the expressions `is_same` has read so far, for the piece they make.
     reads: Vec<Reading>,
     pieces: Vec<(NodeId, Vec<usize>, Vec<Reading>)>,
 }
@@ -114,9 +81,6 @@ impl Matching {
 }
 
 impl Compiler<'_> {
-    /// Adds the nodes of Next's walk the action is the disjunction of, each taken in its full
-    /// context, with the bit at `bit`, or adds none and is false where it isn't so made. `values`
-    /// are what the action's scope binds its names to, innermost first.
     pub(crate) fn add_pieces(
         &mut self,
         action: NodeId,
@@ -143,8 +107,6 @@ impl Compiler<'_> {
         for (node, pinned, readings) in matching.pieces {
             let mut pins = Vec::with_capacity(pinned.len());
             for binder in pinned {
-                // A piece under an `\E` the action never read the name of would hold under
-                // every value of it.
                 let Some(pin) = self.get_pin(&matching.binders[binder]) else {
                     return false;
                 };
@@ -173,7 +135,6 @@ impl Compiler<'_> {
         true
     }
 
-    // The bound a pinned binder fixes and its value, interned.
     fn get_pin(&mut self, binder: &Binder) -> Option<Pin> {
         let Binder::Pinned {
             exists,
@@ -192,8 +153,6 @@ impl Compiler<'_> {
         })
     }
 
-    /// Whether the compiled walk went through every piece of the atom with the bit at `bit`
-    /// inside the `\E`s it fixes, so that every step it takes through them has the bit.
     pub(crate) fn is_piece_walked(&self, bit: u32) -> bool {
         self.pieces
             .iter()
@@ -214,7 +173,6 @@ impl Compiler<'_> {
             (NodeKind::And(items), _) if items.len() == 1 => {
                 self.match_into(items[0], next, matching)
             }
-            // A disjunct of Next the action is as it stands, before either is unwrapped.
             (_, NodeKind::Or(next_disjuncts))
                 if let Some(&next_disjunct) = next_disjuncts
                     .iter()
@@ -223,7 +181,6 @@ impl Compiler<'_> {
                 matching.add_piece(next_disjunct);
                 true
             }
-            // A global definition's body reads none of the names around it.
             (_, NodeKind::Identifier(name)) if let Some(body) = self.definition_body(name) => {
                 let outer = std::mem::take(&mut matching.next);
                 let is_matched = self.match_into(action, body, matching);
@@ -262,13 +219,9 @@ impl Compiler<'_> {
                 matching.next.truncate(next_depth);
                 is_matched
             }
-            // Each disjunct of the action is the disjunction of pieces of its own.
             (NodeKind::Or(disjuncts), _) => disjuncts
                 .iter()
                 .all(|&disjunct| self.match_into(disjunct, next, matching)),
-            // The walk goes into the operator's body with each parameter standing for its
-            // argument; a parameter whose argument is a name the action fixes stands for that
-            // name, and any other matches nothing.
             (_, NodeKind::Apply { name, args })
                 if let Some((params, body)) = self.operator_body(name)
                     && params.len() == args.len() =>
@@ -328,7 +281,6 @@ impl Compiler<'_> {
                 matching.pinned.truncate(pinned_depth);
                 is_matched
             }
-            // The action is made of pieces of one disjunct of Next.
             (_, NodeKind::Or(next_disjuncts)) => next_disjuncts
                 .iter()
                 .any(|&next_disjunct| self.try_match(action, next_disjunct, matching)),
@@ -336,8 +288,6 @@ impl Compiler<'_> {
         }
     }
 
-    // Whether the action is made of pieces of Next's node, as `match_into` reads it, undoing what
-    // it fixed and found where it isn't.
     fn try_match(&self, action: NodeId, next: NodeId, matching: &mut Matching) -> bool {
         let (binders, pieces) = (matching.binders.clone(), matching.pieces.len());
         let is_matched = self.match_into(action, next, matching);
@@ -348,7 +298,6 @@ impl Compiler<'_> {
         is_matched
     }
 
-    // The body of a global definition with no arguments that a name applies.
     fn definition_body(&self, name: &tla_ir::Name) -> Option<NodeId> {
         let Resolution::Definition(index) = name.resolution else {
             return None;
@@ -361,7 +310,6 @@ impl Compiler<'_> {
             .then_some(definition.body)
     }
 
-    // The parameters and body of a global operator with parameters that isn't recursive.
     fn operator_body(&self, name: &tla_ir::Name) -> Option<(&[Param], NodeId)> {
         let Resolution::Definition(index) = name.resolution else {
             return None;
@@ -380,7 +328,6 @@ impl Compiler<'_> {
         }
     }
 
-    // The bound names of two lists of bounds, each one name over the same constant set.
     fn same_bounds(&self, action: &[Bound], next: &[Bound]) -> Option<Vec<(TextId, TextId)>> {
         if action.len() != next.len() {
             return None;
@@ -399,8 +346,6 @@ impl Compiler<'_> {
             .collect()
     }
 
-    // Whether two expressions name the same constant: a declared constant, or a constant
-    // definition TLC computes as it starts.
     fn is_same_constant(&self, action: NodeId, next: NodeId) -> bool {
         match (self.node(action).1, self.node(next).1) {
             (NodeKind::Identifier(action), NodeKind::Identifier(next)) => {
@@ -421,8 +366,6 @@ impl Compiler<'_> {
         }
     }
 
-    // Whether two expressions are the same, as `is_same` reads them, undoing what it fixed where
-    // they aren't.
     fn try_same(&self, action: NodeId, next: NodeId, matching: &mut Matching) -> bool {
         let (binders, reads) = (matching.binders.clone(), matching.reads.len());
         let is_same = self.is_same(action, next, matching);
@@ -433,10 +376,6 @@ impl Compiler<'_> {
         is_same
     }
 
-    // Whether two expressions are the same, up to the names the match pairs or fixes: the same
-    // node outside any of them, the same number or string, or the same global operator, builtin
-    // or variable applied to arguments that are the same. A name of Next's the action reads as a
-    // value of its scope is fixed to that value from then on.
     fn is_same(&self, action: NodeId, next: NodeId, matching: &mut Matching) -> bool {
         let (action_id, action_kind) = self.node(action);
         let (next_id, next_kind) = self.node(next);
@@ -528,22 +467,18 @@ impl Compiler<'_> {
         };
         let is_same = match *fixed {
             Some(fixed) => self.scalar(&self.ir.values.list[fixed as usize]) == Some(scalar),
-            // The walk takes the value only where it is in the `\E`'s set.
             None if self.holds_scalar(*set, &scalar) == Some(true) => {
                 *fixed = Some(value);
                 true
             }
             None => false,
         };
-        // The piece's walk is under the value only where the name it reads has it, whatever
-        // way the walk reached the piece.
         if is_same && !matching.reads.contains(&reading) {
             matching.reads.push(reading);
         }
         is_same
     }
 
-    // A value that is an integer, string or model value.
     fn scalar(&self, value: &Value) -> Option<Scalar> {
         Some(match value {
             Value::Int(value) => Scalar::Int(i64::from(*value)),
@@ -559,8 +494,6 @@ impl Compiler<'_> {
         })
     }
 
-    // The scalar a constant expression is, where it is a number, a string, a constant or a
-    // definition of one.
     fn constant_scalar(&self, node: NodeId) -> Option<Scalar> {
         match self.node(node).1 {
             NodeKind::Number(value) => Some(Scalar::Int(i64::from(*value))),
@@ -576,8 +509,6 @@ impl Compiler<'_> {
         }
     }
 
-    // Whether a constant set holds a scalar, where the set is a constant, an interval, a set
-    // enumeration, a union of those, or a definition of one; none where it is anything else.
     fn holds_scalar(&self, set: NodeId, value: &Scalar) -> Option<bool> {
         match self.node(set).1 {
             NodeKind::Identifier(name) if !name.is_local => match name.resolution {
@@ -629,7 +560,6 @@ impl Compiler<'_> {
         }
     }
 
-    // The body of a global definition with no arguments that TLC computes without effects.
     fn constant_body(&self, name: &tla_ir::Name) -> Option<NodeId> {
         let Resolution::Definition(index) = name.resolution else {
             return None;

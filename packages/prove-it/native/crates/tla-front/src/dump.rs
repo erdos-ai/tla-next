@@ -1,7 +1,3 @@
-//! The front end's results as canonical JSON, for `scripts/front-differential.ts` to compare with
-//! the TypeScript front end's: each object's fields in key order, a field TypeScript leaves
-//! `undefined` left out, as `JSON.stringify` does.
-
 use std::rc::Rc;
 
 use crate::ast::*;
@@ -72,7 +68,6 @@ fn names(items: &[Name]) -> Json {
     list(items, name)
 }
 
-/// An object, leaving out the fields whose value is `None`.
 fn object(fields: Vec<(&'static str, Option<Json>)>) -> Json {
     Json::Object(
         fields
@@ -134,7 +129,6 @@ fn pattern(value: &BoundPattern) -> Json {
     }
 }
 
-/// A pattern the front end makes, such as an instance copy's, has no ranges.
 fn pattern_ranges(values: &[Range]) -> Option<Json> {
     (!values.is_empty()).then(|| ranges(values))
 }
@@ -177,8 +171,6 @@ fn selector(value: &Selector) -> Json {
     }
 }
 
-/// The fields of a node, with what resolution wrote on it: a name's key in place of its name, as
-/// `resolve.ts` writes it, and `resolution`.
 fn with_kind(kind: &str, value: &Expression, fields: Vec<(&'static str, Option<Json>)>) -> Json {
     let key = value.resolved.key.borrow().clone();
     let mut all = vec![
@@ -1006,8 +998,6 @@ pub fn syntax_error(value: &SyntaxError) -> Json {
     ])
 }
 
-/// A failure: its error, or `notYet` with what the Rust front end doesn't cover yet. TypeScript's
-/// errors carry no warnings, which TLC prints as it goes.
 fn front_error(value: &crate::errors::FrontError) -> Json {
     use crate::errors::FrontError;
     match value {
@@ -1110,7 +1100,6 @@ pub fn config(value: &Result<crate::config::ModelConfig, crate::config::ConfigEr
     ])
 }
 
-/// The facts of the environment's definitions, as `createDefinitionFacts` writes their rows.
 fn facts(environment: &crate::environment::Environment) -> Json {
     let facts = crate::dependencies::create_definition_facts(environment);
     object(vec![
@@ -1238,7 +1227,6 @@ pub fn environment(
     ])
 }
 
-/// Each operator without parameters by its first key, with its body's level (`getLevel`).
 fn levels(
     environment: &crate::environment::Environment,
     keys: &crate::hash::FastMap<*const Definition, Name>,

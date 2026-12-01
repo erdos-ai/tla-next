@@ -1,15 +1,5 @@
 // Ported from Z3 (src/nlsat/nlsat_solver.cpp, src/nlsat/nlsat_justification.h), MIT license, see
-// z3-license.txt. The nlsat search of Jovanovic and de Moura: Boolean variables first, then the
-// arithmetic variables in order, each a stage. A stage assigns its variable outside the intervals
-// that the clauses watching it exclude, and a conflict learns the explanation of the excluded
-// line. Only Z3's default nlsat parameters are ported: lazy 0, simplify_conflicts, reorder and
-// randomize on, shuffle_vars, inline_vars, minimize_conflicts and check_lemmas off, seed 0. So
-// nlsat_simplify and the bounds of eliminated variables, which only inline_vars makes, are not
-// ported. Neither are what nra never uses: Boolean variables beyond true, transcendental
-// constraints, check(assumptions), check_limit, retract, and set_max_var, without which
-// select_witness never picks the maximal value. The search and the polynomial and algebraic number
-// managers count their steps against the resource limit, but not the memory, which Z3 also bounds
-// by max_memory.
+// z3-license.txt.
 
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -29,13 +19,10 @@ use super::{
     linearize, mk_join, mk_leaf,
 };
 
-// null_bool_var: past every Boolean variable.
 const NULL_BOOL_VAR: u32 = u32::MAX;
 
-// The level of an unassigned Boolean variable, past every level.
 const NULL_LEVEL: i64 = i64::MAX;
 
-// m_restart_threshold: the conflicts between two reorderings of the variables.
 const RESTART_THRESHOLD: u64 = 10000;
 
 #[derive(Clone)]
@@ -56,8 +43,6 @@ enum Trail {
     Eq(Option<AtomRef>),
 }
 
-// What learn gives for one conflict: the empty lemma, the conflict clause itself as the lemma,
-// which now propagates, or the learned clause.
 enum Learned {
     Empty,
     Conflict,
@@ -74,8 +59,6 @@ pub struct NlsatStats {
     pub irrational_assignments: u64,
 }
 
-// What the solver keeps per Boolean variable, which the atom table resets when it makes or
-// deletes a variable.
 #[derive(Default)]
 struct BoolVars {
     bvalues: Vec<LBool>,
@@ -113,7 +96,6 @@ impl BoolVarHooks for BoolVars {
     }
 }
 
-// values[index] = value, as JavaScript sets an array element: past the end, the array grows.
 fn set_value(values: &mut Vec<Option<Anum>>, index: usize, value: Option<Anum>) {
     if index >= values.len() {
         values.resize(index + 1, None);
@@ -140,7 +122,6 @@ pub struct NlsatSolver {
     watches: Vec<Vec<ClauseRef>>,
     infeasible: Vec<Option<IntervalSet>>,
     var2eq: Vec<Option<AtomRef>>,
-    // perm: internal to external variables. inv_perm: external to internal.
     perm: Vec<Var>,
     inv_perm: Vec<Var>,
     explain: Explain,
@@ -155,10 +136,8 @@ pub struct NlsatSolver {
     lemma_assumptions: Dependency,
     random_seed: u32,
     is_reordered: bool,
-    // max_conflicts: nra sets it before each check; None is no bound.
     pub max_conflicts: Option<u64>,
     pub stats: NlsatStats,
-    // m_rlimit, which the managers share.
     pub limit: NlsatLimit,
 }
 
@@ -205,7 +184,6 @@ impl NlsatSolver {
             stats: NlsatStats::default(),
             limit,
         };
-        // mk_true_bvar: the clause [true], whose literal the first Boolean stage assigns.
         solver.mk_clause(&[TRUE_LITERAL], false, None);
         solver
     }
@@ -245,12 +223,10 @@ impl NlsatSolver {
         self.atoms.get_atom(literal).cloned()
     }
 
-    // mk_external_clause: an input clause, which depends on assumption when it is not None.
     pub fn mk_external_clause(&mut self, literals: &[u32], assumption: Option<u32>) {
         self.mk_clause(literals, false, assumption.and_then(mk_leaf));
     }
 
-    // value(x): the model's value of x, zero when unassigned.
     pub fn get_value(&self, variable: Var) -> Anum {
         self.assignment
             .get(variable as usize)
@@ -259,7 +235,6 @@ impl NlsatSolver {
             .unwrap_or_else(|| Anum::new(Rational::zero()))
     }
 
-    // get_core: the assumptions of the input clauses the last conflict depends on.
     pub fn get_core(&self) -> Vec<u32> {
         linearize(std::slice::from_ref(&self.lemma_assumptions))
     }
@@ -289,8 +264,6 @@ impl NlsatSolver {
         max
     }
 
-    // lit_lt: Boolean literals first, then by maximal variable, degree, inequalities before
-    // equations, and index.
     fn compare_literals(&self, first: u32, second: u32) -> Ordering {
         let first_atom = self.atoms.get_atom(first);
         let second_atom = self.atoms.get_atom(second);
@@ -363,7 +336,6 @@ impl NlsatSolver {
             self.watches[variable as usize].push(clause.clone());
             return;
         }
-        // Math.max over the Boolean variables: mk_clause never makes a clause without literals.
         let bool_var = clause
             .literals
             .iter()
@@ -389,8 +361,6 @@ impl NlsatSolver {
             self.atoms.dec_ref(Some(&mut self.bool_vars), literal);
         }
     }
-
-    // Search.
 
     fn unassign_bool_var(&mut self, bool_var: u32) {
         let index = bool_var as usize;
@@ -464,7 +434,6 @@ impl NlsatSolver {
         self.bool_vars.bvalues[index] = if literal & 1 == 1 { L_FALSE } else { L_TRUE };
         self.bool_vars.levels[index] = self.scope_level;
         self.trail.push(Trail::Assignment(bool_var));
-        // update_eq does not read the justifications, so storing it after is the same.
         self.update_eq(bool_var, &justification)?;
         self.bool_vars.justifications[index] = Some(justification);
         Ok(())
@@ -475,7 +444,6 @@ impl NlsatSolver {
         self.set_literal_to_true(literal, Justification::Decision)
     }
 
-    // value: the assigned value, else the atom's value once its maximal variable is assigned.
     fn value(&mut self, literal: u32) -> Result<LBool, SmtError> {
         get_literal_value(
             &self.evaluator,
@@ -523,7 +491,6 @@ impl NlsatSolver {
         Ok(true)
     }
 
-    // R_propagate: literal is true, because with the justifications of set it is infeasible.
     fn propagate(
         &mut self,
         literal: u32,
@@ -555,8 +522,6 @@ impl NlsatSolver {
         Ok(())
     }
 
-    // updt_eq: the equation of least degree that holds for the current variable, for the
-    // explanation to simplify with.
     fn update_eq(&mut self, bool_var: u32, justification: &Justification) -> Result<(), SmtError> {
         if self.bool_vars.bvalues[bool_var as usize] != L_TRUE {
             return Ok(());
@@ -676,8 +641,6 @@ impl NlsatSolver {
         }
     }
 
-    // The clauses watching the current Boolean variable, or the current stage's variable: the
-    // first that is false, read from the live watch list as the TypeScript's for-of does.
     fn process_clauses(&mut self) -> Result<Option<ClauseRef>, SmtError> {
         let is_boolean = self.xk == NULL_VAR;
         let bk = self.bk as usize;
@@ -719,7 +682,6 @@ impl NlsatSolver {
         self.xk = if self.xk == NULL_VAR { 0 } else { self.xk + 1 };
     }
 
-    // select_witness: a value outside the infeasible intervals, at random among the candidates.
     fn select_witness(&mut self) -> Result<(), SmtError> {
         let xk = self.xk as usize;
         let witness = self.evaluator.ism.pick_in_complement(
@@ -778,8 +740,6 @@ impl NlsatSolver {
         }
     }
 
-    // gc: drops the learned clauses that took no part in a conflict since the last collection,
-    // once they outnumber the input clauses four to one.
     fn gc(&mut self) {
         if self.learned.len() <= 4 * self.clauses.len() {
             return;
@@ -812,7 +772,6 @@ impl NlsatSolver {
         self.xk = NULL_VAR;
     }
 
-    // do_reorder
     fn reorder_at_restart(&mut self) {
         self.undo_to_base();
         self.stats.restarts += 1;
@@ -823,7 +782,6 @@ impl NlsatSolver {
         self.apply_reorder();
     }
 
-    // try_reorder
     fn try_reorder(&mut self) {
         self.gc();
         if !self.stats.restarts.is_multiple_of(10) {
@@ -835,9 +793,6 @@ impl NlsatSolver {
         self.apply_reorder();
     }
 
-    // search_check: the search, again after each model that gives an integer variable a fraction,
-    // with the lemma that the variable lies outside the open interval between the integers around
-    // its value.
     fn search_check(&mut self) -> Result<LBool, SmtError> {
         self.stats.conflicts = 0;
         self.stats.restarts = 0;
@@ -905,8 +860,6 @@ impl NlsatSolver {
         self.assignment.clear();
     }
 
-    // check: satisfiable, unsatisfiable or unknown once max_conflicts conflicts passed. The
-    // variables are reordered for the search and restored after it.
     pub fn check(&mut self) -> Result<LBool, SmtError> {
         self.init_search();
         self.explain.is_full_dimensional = self.clauses.iter().all(|clause| {
@@ -948,7 +901,6 @@ impl NlsatSolver {
         }
     }
 
-    // sort_clauses_by_degree, on the clauses watching variable.
     fn sort_clauses_by_degree(&mut self, variable: usize) {
         let clauses = &self.watches[variable];
         if clauses.len() <= 1 {
@@ -968,10 +920,6 @@ impl NlsatSolver {
         self.watches[variable] = sorted;
     }
 
-    // check(rvalues, clause): the assignment's verdict on the clauses. A falsified clause gives
-    // the literal of least degree among the falsified clauses, and the lemma of the linear cell
-    // around the assignment in which that literal stays false. Like Z3, only that case restores
-    // the assignment.
     pub fn check_assignment(
         &mut self,
         values: &[Option<Anum>],
@@ -1035,7 +983,6 @@ impl NlsatSolver {
         Ok((L_FALSE, clause))
     }
 
-    // The TS getAtom(literal)! of a literal of a falsified clause.
     fn get_falsified_atom(&self, literal: u32) -> Result<AtomRef, SmtError> {
         self.atoms.get_atom(literal).cloned().ok_or_else(|| {
             SmtError::Invariant(format!("the falsified literal {literal} has no atom"))
@@ -1048,8 +995,6 @@ impl NlsatSolver {
             .map(|value| value.as_ref().map(|value| self.am.copy(value)))
             .collect();
     }
-
-    // Conflict resolution.
 
     fn is_marked(&self, bool_var: u32) -> bool {
         self.marks.get(bool_var as usize).copied().unwrap_or(false)
@@ -1088,7 +1033,6 @@ impl NlsatSolver {
         Ok(())
     }
 
-    // bool_var is None for the conflict clause, which resolves every literal.
     fn resolve_literals(
         &mut self,
         bool_var: Option<u32>,
@@ -1113,8 +1057,6 @@ impl NlsatSolver {
         Ok(())
     }
 
-    // resolve_lazy_justification: the explanation of the excluded line, with the negations of the
-    // literals that excluded it, as the clause to resolve with.
     fn resolve_lazy_justification(
         &mut self,
         bool_var: u32,
@@ -1153,7 +1095,6 @@ impl NlsatSolver {
         }
     }
 
-    // scoped_reset_marks
     fn release_marks(&mut self) {
         if self.mark_count > 0 {
             self.mark_count = 0;
@@ -1163,7 +1104,6 @@ impl NlsatSolver {
         }
     }
 
-    // resolve: learns a lemma from the conflict and backjumps. False when the lemma is empty.
     fn resolve(&mut self, conflict: ClauseRef) -> Result<bool, SmtError> {
         let mut conflict_clause = conflict;
         loop {
@@ -1183,7 +1123,6 @@ impl NlsatSolver {
                     None
                 }),
             };
-            // The TypeScript's finally.
             self.release_marks();
             if let Some(is_resolved) = outcome? {
                 return Ok(is_resolved);
@@ -1191,8 +1130,6 @@ impl NlsatSolver {
         }
     }
 
-    // The body of resolve for one conflict: Empty for the empty lemma, Conflict when the conflict
-    // clause itself is the lemma and now propagates, else the learned clause.
     fn learn(&mut self, conflict: &ClauseRef) -> Result<Learned, SmtError> {
         self.resolve_clause(None, conflict)?;
         let mut top = self.trail.len();
@@ -1252,7 +1189,6 @@ impl NlsatSolver {
                     max_level = max_level.max(self.bool_vars.levels[(literal >> 1) as usize]);
                 }
             }
-            // remove_literals_from_lvl
             let mut kept = 0;
             for index in 0..self.lemma.literals.len() {
                 let literal = self.lemma.literals[index];
@@ -1314,8 +1250,6 @@ impl NlsatSolver {
         )))
     }
 
-    // find_new_level_arith_lemma: the highest level of a literal of the current stage other than
-    // the last, else the level below the current one.
     fn find_new_level(&self, literals: &[u32]) -> i64 {
         let mut level = -1;
         for &literal in &literals[..literals.len() - 1] {
@@ -1330,8 +1264,6 @@ impl NlsatSolver {
         }
     }
 
-    // Variable order.
-
     fn can_reorder(&self) -> bool {
         self.learned.iter().chain(&self.clauses).all(|clause| {
             clause.literals.iter().all(|&literal| {
@@ -1343,7 +1275,6 @@ impl NlsatSolver {
         })
     }
 
-    // apply_reorder
     fn apply_reorder(&mut self) {
         self.is_reordered = false;
         if !self.can_reorder() {
@@ -1353,7 +1284,6 @@ impl NlsatSolver {
         self.is_reordered = true;
     }
 
-    // heuristic_reorder: higher maximal degree first, then more occurrences, then a random order.
     fn reorder_heuristically(&mut self) {
         let count = self.is_int.len();
         let mut max_degrees = vec![0; count];
@@ -1385,7 +1315,6 @@ impl NlsatSolver {
                 }
             }
         }
-        // init_shuffle
         let mut shuffle: Vec<usize> = (0..count).collect();
         self.random_seed += 1;
         let mut random = RandomGen::new(self.random_seed);
@@ -1407,8 +1336,6 @@ impl NlsatSolver {
         self.reorder(&permutation);
     }
 
-    // reorder: renames each variable x to permutation[x], in the polynomials, the assignment and
-    // the watches.
     fn reorder(&mut self, permutation: &[Var]) {
         let learned = std::mem::take(&mut self.learned);
         let mut kept = Vec::new();
@@ -1473,7 +1400,6 @@ impl NlsatSolver {
         self.reattach_arith_clauses(&learned);
     }
 
-    // restore_order
     pub fn restore_order(&mut self) {
         let perm = self.perm.clone();
         self.reorder(&perm);
@@ -1523,7 +1449,6 @@ mod tests {
         }
     }
 
-    // The harness's constraint kinds: LE and GE as negated GT and LT.
     fn mk_harness_literal(solver: &mut NlsatSolver, kind: &str, text: &str) -> u32 {
         let polynomial = parse_polynomial(&mut solver.pm, text);
         match kind {
@@ -1541,8 +1466,6 @@ mod tests {
         }
     }
 
-    // The harness command: ca n, then int flags, one c KIND poly line per constraint, v x num den
-    // per variable, and end. It prints each constraint's literal, then undef or the lemma.
     fn run_check_assignment(input: &str) -> String {
         let mut solver = NlsatSolver::new(None, None);
         let mut values: Vec<Option<Anum>> = Vec::new();
@@ -1599,9 +1522,6 @@ mod tests {
         output.join("\n")
     }
 
-    // The harness command: search n max_conflicts, then int flags, one a KIND poly line per atom,
-    // and cl assumption refs per clause, a ref being a signed 1-based atom number. It prints each
-    // clause's literals, the verdict, the nonzero statistics, and the model or the core.
     fn run_search(input: &str) -> String {
         let mut solver = NlsatSolver::new(None, None);
         let mut atoms: Vec<u32> = Vec::new();
@@ -1707,8 +1627,6 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    // Random constraints of degree 2 or less, with the lemmas that Z3's nlsat solver returns for
-    // an assignment that violates them, literal numbering and monomial order included.
     #[test]
     fn check_assignment_matches_z3() {
         check_cases("check-assignment.json", run_check_assignment);
@@ -1738,8 +1656,6 @@ mod tests {
         );
     }
 
-    // Random clauses over atoms of degree 4 or less, with the verdict, statistics, model and core
-    // of Z3's nlsat check.
     #[test]
     fn search_matches_z3() {
         check_cases("search.json", run_search);

@@ -1,22 +1,3 @@
-// The optional npm packages that carry the native engine, one per platform, each holding only
-// prove-it-engine.node and the native prove-it binary (native/DESIGN.md 13), bin/prove-it: no
-// JavaScript and no install scripts. Each has the os, cpu and libc fields that make a package
-// manager install only the one for its platform, and the main package's version.
-// src/engine/native.ts finds the installed one. The package declares no bin, so it never shadows
-// the main package's.
-// The engine as WebAssembly, for hosts without process.dlopen such as a browser, and for Node or Bun
-// where no platform package loads, ships in the main package instead: build --target
-// wasm32-unknown-unknown writes it to dist/prove-it-engine.wasm, after bun run build, beside the
-// modules that name it.
-// Usage: bun scripts/platform-packages.ts build [--target <Rust target>]
-//        bun scripts/platform-packages.ts pack <destination>
-//        bun scripts/platform-packages.ts install-test
-// build compiles the addon and the binary with cargo, for the host or a Rust target whose standard library and
-// linker are installed, and writes its package to native/npm/<platform>. pack packs every package
-// built there into the destination. install-test packs the main package, built first, and the
-// package built for this system, installs both with npm into an empty project, and checks that the
-// installed CLI searches a model natively under Node and under Bun.
-
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
@@ -112,14 +93,11 @@ export const PLATFORMS: Platform[] = [
   },
 ];
 
-// The addon `build` built for this system, if it did, which the tests and the conformance scripts
-// check with unless PROVE_IT_ENGINE_ADDON or PROVE_IT_ENGINE_WASM names an engine.
 export const getBuiltAddon = () =>
   PLATFORMS.filter((platform) => platform.os === process.platform && platform.cpu === process.arch)
     .map((platform) => join(NPM_DIRECTORY, platform.name, ADDON_FILE))
     .find(existsSync);
 
-// Sets PROVE_IT_ENGINE_ADDON to the addon built for this system, where no engine is named.
 export const useBuiltAddon = () => {
   const addon = getBuiltAddon();
   if (
@@ -272,7 +250,6 @@ const installTest = () => {
   run("npm", ["install", "--no-audit", "--no-fund", "--ignore-scripts", ...tarballs], project);
   const cli = join(project, "node_modules/@atemp/prove-it/dist/cli.js");
   const failures = ["node", "bun"].flatMap((runtime) => {
-    // The CLI checks with the addon the platform package installed.
     const result = spawnSync(runtime, [cli, "Commit.tla"], {
       cwd: join(PACKAGE_DIRECTORY, "tests/fixtures/commit"),
       env: { ...process.env, PROVE_IT_ENGINE_ADDON: undefined },
@@ -284,8 +261,6 @@ const installTest = () => {
       ? []
       : [`${runtime} exited ${result.status}:\n${result.stdout}\n${result.stderr}`];
   });
-  // The native CLI checks few models yet and stops on the others, but it starts and prints TLC's
-  // banner first.
   const binary = join(
     project,
     `node_modules/@atemp/prove-it-${built[0].name}/bin/prove-it${process.platform === "win32" ? ".exe" : ""}`,

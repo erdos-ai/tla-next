@@ -1,32 +1,3 @@
-//! The RECURSIVE declarations whose SANY report the front end writes, and nothing else.
-//!
-//! `Generator.processRecursive` binds each declared operator at the current LET/IN level,
-//! `processOperator` and `processFunction` define it, `checkForUndefinedRecursiveOps` reports it if
-//! nothing does by the end of its LET or module, and `SymbolTable.addSymbol` decides what any other
-//! binding of its name means. The front end follows these only for the shapes below, and declines
-//! any other module with a RECURSIVE declaration (native/design/front.md, and the grid in
-//! crates/tla-front/tests/recursive-shapes).
-//!
-//! A declaration of N with k arguments, at module level or in a LET, is analyzed only if:
-//!
-//! - N is no built-in, and nothing before it in its module or LET names N or binds it;
-//! - nothing after it in its scope binds N other than one definition of N in the same module or LET,
-//!   or, for a LET's declaration, one LET definition of N within a later definition of that LET;
-//! - its definition, if any, is an operator definition with k parameters that take no arguments,
-//!   or a function definition when k is 0; at module level it may instead be an operator
-//!   definition with another number of such parameters, or a function definition when k isn't 0;
-//! - nothing in its scope names N if that definition isn't of the first shape, or if N is left
-//!   undefined or defined at a deeper LET;
-//! - a LET with RECURSIVE declarations has no INSTANCE and no other LET with RECURSIVE declarations
-//!   within it;
-//! - after a module-level declaration, an INSTANCE without a name instances only a module nested
-//!   before the declaration that extends nothing, instances nothing without a name and mentions N
-//!   nowhere;
-//! - a definition whose parameters take arguments has k parameters, the last taking none, and
-//!   nothing between the declaration and the definition names N.
-//!
-//! The resolver checks the rest: that N isn't bound where the declaration appears.
-
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -41,8 +12,6 @@ use crate::standard_builtins::CORE_OPERATORS;
 
 type Result<T> = std::result::Result<T, FrontError>;
 
-/// How a part of a module mentions a name: as a reference, as a binding other than a definition,
-/// and in how many LET definitions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Mentions {
     is_referenced: bool,
@@ -159,7 +128,6 @@ fn get_mentions(expression: &Expression, name: &str) -> Mentions {
     .add(get_expressions_mentions(&expression.children(), name))
 }
 
-/// The parameters of an operator definition, or the bound names of a function definition.
 fn get_bound_names(definition: &Definition) -> Vec<Name> {
     match &definition.kind {
         DefinitionKind::Operator { params, .. } => {
@@ -172,7 +140,6 @@ fn get_bound_names(definition: &Definition) -> Vec<Name> {
     }
 }
 
-/// The names a part of a module binds, and the expressions it holds, those of its proofs included.
 #[derive(Default)]
 struct Parts {
     names: Vec<Name>,
@@ -222,7 +189,6 @@ impl Parts {
         parts
     }
 
-    /// A definition's parameters or bound names, its body and its bounds, without its name.
     fn add_definition(&mut self, definition: &Definition) {
         self.names.extend(get_bound_names(definition));
         if let DefinitionKind::Function { bounds } = &definition.kind {
@@ -347,16 +313,12 @@ impl Parts {
     }
 }
 
-/// What a definition mentions apart from the name it defines.
 fn get_definition_mentions(definition: &Definition, name: &str) -> Mentions {
     let mut parts = Parts::default();
     parts.add_definition(definition);
     parts.get_mentions(name)
 }
 
-// Index exactly the mentions counted by `get_mentions`, once per module unit.  In particular,
-// a reference to A!B counts as a reference to both A and A!B; a subexpression's first
-// selector counts only by its exact name.
 #[derive(Default)]
 struct MentionIndex(HashMap<String, Mentions>);
 
@@ -484,10 +446,6 @@ fn has_higher_order_params(definition: &Definition) -> bool {
     matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.iter().any(|param| param.arity != 0))
 }
 
-/// Whether an INSTANCE without a name after the declaration at `index` may add a symbol named
-/// `name` to the module. The front end follows only an INSTANCE of a module nested before the
-/// declaration that extends nothing, instances nothing without a name, and mentions the name
-/// nowhere: `Generator.generateInstance` adds only the instanced module's own non-LOCAL symbols.
 fn is_instancing_unsure(units: &[ModuleUnit], index: usize, name: &str) -> bool {
     units[index + 1..].iter().any(|unit| {
         let ModuleUnit::Instance(instance) = unit else {
@@ -513,13 +471,6 @@ fn is_instancing_unsure(units: &[ModuleUnit], index: usize, name: &str) -> bool 
     })
 }
 
-/// Whether a module-level declaration's definition takes operator arguments in a shape the front
-/// end doesn't follow. `processOperator` compares only the arity of the definition's last
-/// parameter with the declaration's (its loop overwrites `paramsMatch` each round), and then gives
-/// the declared node the definition's parameters, so a definition with as many parameters whose
-/// last takes no arguments completes the declaration with its own operator parameters. Before the
-/// definition, the declared node still has the declaration's parameters, so any mention of the
-/// name before it stays declined.
 fn is_higher_order_unsure(
     after: &[ModuleUnit],
     definitions: &[&Definition],

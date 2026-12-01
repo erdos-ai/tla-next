@@ -38,8 +38,6 @@ pub fn not_yet<T>(reason: impl Into<String>) -> Result<T> {
     Err(crate::errors::FrontError::NotYet(reason.into()))
 }
 
-/// What starts the reason of a `NotYet` for a shape where linking would report otherwise than
-/// SANY too, so SANY's report declines rather than taking linking's messages.
 /// tla2sany.semantic.StandardModules: SANY lints the modules other than these.
 pub const UNLINTED_MODULES: &[&str] = &[
     "FiniteSets",

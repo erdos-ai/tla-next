@@ -1,6 +1,3 @@
-//! tlapm's Optable: each operator's precedence range and fixity, by every spelling it has.
-//! A port of `src/obligations/operators.ts`.
-
 use crate::expression::Builtin;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +18,6 @@ pub struct Operator {
     pub fixity: Fixity,
 }
 
-/// A row of the table: the name, the precedence range, the fixity and the other spellings.
 type OperatorRow = (&'static str, i32, i32, Fixity, &'static [&'static str]);
 
 const OPERATORS: &[OperatorRow] = &[

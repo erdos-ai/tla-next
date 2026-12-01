@@ -151,7 +151,6 @@ pub(crate) mod tests {
         ] {
             assert_eq!(modeled(name), ClassOrigin::Unknown, "{name}");
         }
-        // A name merely beginning similarly is an ordinary absent package, not a prefix guess.
         assert_eq!(modeled("jdk.proxyfiction.Provider"), ClassOrigin::Absent);
         assert_eq!(modeled("jdk.proxy1.extra.Provider"), ClassOrigin::Absent);
     }
@@ -187,8 +186,6 @@ pub(crate) mod tests {
         assert!(bytes < 160 * 1024, "{bytes} bytes of static tables");
     }
 
-    /// FIPS 180-4's SHA-256 of these bytes, in lowercase hexadecimal, as `scripts/java-parent.ts`
-    /// records the files it writes in `provenance.json`.
     pub(crate) fn sha256(bytes: &[u8]) -> String {
         const K: [u32; 64] = [
             0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -255,7 +252,6 @@ pub(crate) mod tests {
         state.iter().map(|word| format!("{word:08x}")).collect()
     }
 
-    /// The string `provenance.json` gives a key, which it names once.
     fn get_recorded(key: &str) -> &'static str {
         let provenance = include_str!("java_parent/provenance.json");
         let pattern = format!("\"{key}\": \"");

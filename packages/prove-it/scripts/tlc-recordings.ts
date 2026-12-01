@@ -1,8 +1,3 @@
-// TLC's full output on the corpus models, which record-tlc.ts --stdout records and differential.ts
-// compares with Prove It's. Each recording is a file named by a hash of what TLC's output depends
-// on: the commit TLC was built from, the output mode, the model, the files beside it, and the
-// library modules, so a recording goes stale, and is recorded again, when any of them changes.
-
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -22,20 +17,15 @@ export interface TlcRecording {
   exitCode: number;
   stdout: string;
   stderr: string;
-  // The trace exploration files the run wrote, by name: a .tla as its text, a .bin in base64.
   files?: Record<string, string>;
 }
 
-// "te" is TLC's own default, which records the trace for its trace exploration spec: at a
-// counterexample TLC writes <Spec>_TTrace_<epoch>.bin, and for a trace of two states or more
-// <Spec>_TTrace_<epoch>.tla, beside the spec. Only the native binary is compared in it.
 export type OutputMode = "default" | "tool" | "te";
 
 export const OUTPUT_MODES: OutputMode[] = ["default", "tool"];
 
 export const RECORDED_MODES: OutputMode[] = [...OUTPUT_MODES, "te"];
 
-// The tlaplus/tlaplus commit TLC is built from, as .depot/workflows/benchmark.yml pins it.
 export const TLC_COMMIT = "d8fb231de4e4b5d02c1b2ed1ac759c086f694021";
 
 export const TLC_STDOUT_DIRECTORY = join(CONFORMANCE_DIRECTORY, "tlc-stdout");
@@ -74,8 +64,6 @@ export const runTakingTraceFiles = <T>(
   return turn;
 };
 
-// The command line after `java ... tlc2.TLC` that the recordings, and Prove It in the
-// differential, run a model with.
 export const getTlcArguments = (
   model: CorpusModel,
   mode: OutputMode,
@@ -101,7 +89,6 @@ export const getTlcArguments = (
 
 export const LIBRARY_OPTION = `-DTLA-Library=${LIBRARY_PATH}`;
 
-// The library modules come from the corpora tlapm and community, which their commits pin.
 const LIBRARY_CORPORA = new Set(["tlapm", "community"]);
 
 export const getRecordingPath = (model: CorpusModel, mode: OutputMode) => {
@@ -110,7 +97,6 @@ export const getRecordingPath = (model: CorpusModel, mode: OutputMode) => {
   for (const corpus of getCorpora()) {
     if (LIBRARY_CORPORA.has(corpus.name)) hash.update(`${corpus.name} ${corpus.commit}\n`);
   }
-  // A run in another mode may have written trace exploration files it hasn't taken yet.
   for (const name of readdirSync(model.directory).sort()) {
     const path = join(model.directory, name);
     if (!statSync(path).isFile() || TRACE_FILE.test(name)) continue;

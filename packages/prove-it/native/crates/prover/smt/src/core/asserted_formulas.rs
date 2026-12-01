@@ -1,18 +1,4 @@
-//! Ported from Z3 (src/solver/assertions/asserted_formulas.cpp), MIT license, through
-//! `asserted-formulas.ts`. The preprocessing that the SMT kernel runs on its assertions before
-//! search.
-//!
-//! # Design
-//!
-//! - The TypeScript's `Substitution` keeps a map that it shares with the kernel's rewriter, which
-//!   `flushCache` passes to `setSubstitution`. Here the rewriter owns the map (rewriter.rs), so
-//!   [`Substitution`] keeps the trail and its scopes, and its methods take the map, the
-//!   rewriter's `get_substitution_mut`; `flush_cache` resets the rewriter, as `setSubstitution`
-//!   with the same map does.
-//! - `PatternInferenceRw extends RewriterTpl` is the configuration [`PatternInferenceRwCfg`].
-//! - `simplifyFormulas` takes a closure over one of the rewriters, here a [`Simplifier`].
-//! - The recursions of `pushAssertion` and `isGreater` stop past `MAX_RECURSION_DEPTH`
-//!   (design/smt-core.md, recursion).
+//! Ported from Z3 (src/solver/assertions/asserted_formulas.cpp), MIT license.
 
 use crate::core::ast::{
     AstManager, Expr, KIND_APP, OP_AND, OP_EQ, OP_ITE, OP_NOT, OP_OR, SORT_BOOL,
@@ -32,8 +18,6 @@ fn mk_recursion_error() -> SmtError {
     SmtError::Unsupported("the asserted formulas nest too deeply".into())
 }
 
-/// pattern_inference_rw: infers the patterns of each universal quantifier without patterns. Its
-/// cache lives as long as the assertions, like Z3's.
 #[derive(Clone, Debug)]
 pub struct PatternInferenceRwCfg {
     inference: PatternInference,
@@ -70,9 +54,6 @@ impl RewriterConfig for PatternInferenceRwCfg {
         if !m.get_quantifier(quantifier)?.patterns.is_empty() {
             return Ok(quantifier);
         }
-        // pi_pull_quantifiers: pulling the nested quantifiers out may give the body a pattern.
-        // The quantifier with the new patterns replaces new_q at once, and the pulled quantifier
-        // and pull_quant's cache go when reduce_quantifier returns.
         let mut pull = PullQuant::new(m, PullQuantConfig::new(m));
         let pulled = pull.rewrite(m, quantifier)?;
         let result = if pulled == quantifier {
@@ -108,8 +89,6 @@ impl RewriterConfig for PatternInferenceRwCfg {
     }
 }
 
-// Z3's Knuth-Bendix style order for propagate_values: values are smallest, then deeper terms are
-// greater.
 fn is_greater(m: &AstManager, left: Expr, right: Expr, depth: usize) -> Result<bool, SmtError> {
     if left == right {
         return Ok(false);
@@ -241,14 +220,12 @@ impl Substitution {
     }
 }
 
-// A pushed scope: the number of formulas when it began, and m_inconsistent_old.
 #[derive(Clone, Copy, Debug)]
 struct AssertedScope {
     num_formulas: usize,
     is_inconsistent: bool,
 }
 
-// The rewriter that simplify_fmls applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Simplifier {
     Rewriter,
@@ -275,7 +252,6 @@ pub struct AssertedFormulas {
     /// m_inconsistent: whether a formula is false, after which no formula is added or
     /// preprocessed.
     pub is_inconsistent: bool,
-    // The scopes that are pushed only when a formula is asserted, and the pushed scopes.
     num_lazy_scopes: usize,
     scopes: Vec<AssertedScope>,
 }
@@ -304,7 +280,6 @@ impl AssertedFormulas {
         }
     }
 
-    /// push_scope: the scope is pushed when a formula is asserted in it.
     pub fn push(&mut self) {
         self.num_lazy_scopes += 1;
     }
@@ -330,7 +305,6 @@ impl AssertedFormulas {
         self.flush_cache(m)
     }
 
-    // force_push: the pushed formulas are already reduced and committed.
     fn force_push(&mut self) {
         while self.num_lazy_scopes > 0 {
             self.substitution.push();
@@ -389,8 +363,6 @@ impl AssertedFormulas {
         Ok(result)
     }
 
-    // asserted_formulas::reduce: each step but the last stops the preprocessing when a formula is
-    // false.
     fn reduce_core(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.set_eliminate_and(m, false)?;
         self.propagate_values(m)?;
@@ -413,7 +385,6 @@ impl AssertedFormulas {
         if self.is_inconsistent {
             return Ok(());
         }
-        // max_bv_sharing, whose post_op reduces the formulas again.
         if self.simplify_formulas(m, Simplifier::BvSharing)? {
             self.is_reduce_pending = true;
         }
@@ -432,8 +403,6 @@ impl AssertedFormulas {
         self.flush_cache(m)
     }
 
-    // push_assertion: splits conjunctions and negated disjunctions. A false formula makes the
-    // assertions inconsistent.
     fn push_assertion(
         &mut self,
         m: &mut AstManager,
@@ -464,7 +433,6 @@ impl AssertedFormulas {
         if op == OP_NOT && m.get_op(m.get_arg(expr, 0)) == OP_OR {
             let disjunction = m.get_arg(expr, 0);
             for index in 0..m.get_num_args(disjunction) {
-                // narg holds the negation while it is pushed.
                 let negation = mk_not(m, m.get_arg(disjunction, index))?;
                 m.inc_ref(negation);
                 self.push_assertion(m, negation, result, depth + 1)?;
@@ -476,7 +444,6 @@ impl AssertedFormulas {
         Ok(())
     }
 
-    // flush_cache: the rewriter is reset, with the committed substitution.
     fn flush_cache(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.rewriter.reset(m)
     }
@@ -495,7 +462,6 @@ impl AssertedFormulas {
         self.flush_cache(m)
     }
 
-    // swap_asserted_formulas: the new formulas replace those from qhead on.
     fn swap_formulas(
         &mut self,
         m: &mut AstManager,
@@ -508,8 +474,6 @@ impl AssertedFormulas {
         formulas.reset(m)
     }
 
-    // simplify_fmls: a formula that simplify changes is split again. simplify returns its result
-    // with a reference. Whether a formula changed.
     fn simplify_formulas(
         &mut self,
         m: &mut AstManager,
@@ -536,8 +500,6 @@ impl AssertedFormulas {
         Ok(is_changed)
     }
 
-    // reduce_asserted_formulas: the rewriter rewrites the formulas, unless they are already in its
-    // normal form.
     fn reduce_asserted(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         if !self.is_reduce_pending {
             return Ok(());
@@ -547,8 +509,6 @@ impl AssertedFormulas {
         Ok(())
     }
 
-    // propagate: the formula at index, rewritten with the committed substitution and the units
-    // before it, which it then joins.
     fn propagate(
         &mut self,
         m: &mut AstManager,
@@ -571,10 +531,6 @@ impl AssertedFormulas {
         m.dec_ref(formula)
     }
 
-    // asserted_formulas::propagate_values: a forward and a backward pass that rewrite each formula
-    // with the committed substitution and the units of the formulas before it. Z3 stops after one
-    // round, since the passes add no formula. When a formula changed, reduce-asserted rewrites them
-    // all.
     fn propagate_values(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         let size = self.formulas.len();
         let mut num_propagated = 0;
@@ -599,9 +555,6 @@ impl AssertedFormulas {
         Ok(())
     }
 
-    // asserted_formulas::nnf_cnf: one NNF object normalizes every formula, and the rewriter, which
-    // does not eliminate and yet, rewrites each normal form and the definitions of the names it
-    // introduced.
     fn nnf_cnf(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         let mut nnf = Nnf::new(m);
         let mut formulas = RefVector::new();
@@ -624,10 +577,6 @@ impl AssertedFormulas {
         nnf.release(m)
     }
 
-    // asserted_formulas::flatten_clauses of Z3 4.8.9 (smt/asserted_formulas.cpp:378-415): an ite at
-    // the top becomes two clauses, and a binary clause with a conjunction (not (or ...)) as a
-    // disjunct is distributed when nothing else holds the disjunction or the other disjunct is a
-    // literal.
     fn flatten_clauses(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         let mk_negation = |m: &mut AstManager, expr: Expr| -> Result<Expr, SmtError> {
             if m.is_not(expr) {
@@ -636,7 +585,6 @@ impl AssertedFormulas {
                 m.mk_app(OP_NOT, &[expr], SORT_BOOL)
             }
         };
-        // is_literal: past one negation, a variable, a quantifier or a constant.
         let is_literal = |m: &AstManager, expr: Expr| {
             let atom = if m.is_not(expr) {
                 m.get_arg(expr, 0)
@@ -709,9 +657,6 @@ mod tests {
         manager.mk_app(OP_NOT, &[expr], SORT_BOOL).unwrap()
     }
 
-    // flatten_clauses on (or o (not (or q r))) and, when is_shared, (or s (or q r)), which holds
-    // (or q r) as well, where o is the constant p or, when is_literal is false, (or p s): the
-    // manager, o, q, r, the formulas and the flattened formulas.
     fn flatten(is_shared: bool, is_literal: bool) -> (AstManager, [Expr; 3], Vec<Expr>, Vec<Expr>) {
         let limits = Limits::new(f64::INFINITY, None, None);
         let mut manager = AstManager::new(ResourceLimit::new(&limits));

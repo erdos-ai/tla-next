@@ -68,8 +68,6 @@ pub fn decide(text: &str, limits: &Limits) -> Result<Decision, DecideError> {
     })
 }
 
-// A new file of the temporary directory's that holds `text`, which no one else can read or have
-// made beforehand, as a link to another file.
 #[cfg(unix)]
 fn write_new_file(text: &str) -> Result<std::path::PathBuf, DecideError> {
     use std::io::{ErrorKind, Write};

@@ -1,6 +1,3 @@
-//! encode/n_axioms.ml: the formulas of the axioms that depend on a count or on fields. A port of
-//! `src/prover/smt/axioms.ts`.
-
 use crate::errors::{ObligationError, Result};
 use crate::smt::format::{
     CAST_INT, FUN_APP, FUN_DOM, FUN_EXCEPT, FUN_ISAFCN, LEN, MEM, SEQ, call, conjoin, disjoin,
@@ -19,8 +16,6 @@ pub const TYPED_OPERATORS: [(&str, &str, usize); 7] = [
     ("IntLteq", "<=", 2),
 ];
 
-/// `getTyping`. The TypeScript fails with a `TypeError` on a name without a Typing axiom, which
-/// this reports as a bug.
 pub fn get_typing(name: &str) -> Result<Axiom> {
     let (_, operator, arity) = TYPED_OPERATORS
         .iter()
@@ -132,7 +127,6 @@ pub fn get_field_keys(fields: &[String]) -> Vec<String> {
         .collect()
 }
 
-// TupExcept and RecExcept: updating one component of a tuple or record.
 fn get_component_excepts(
     prefix: &str,
     args: &[AxiomArgument],
@@ -188,8 +182,6 @@ pub fn get_record_excepts(fields: &[String]) -> Vec<Axiom> {
     )
 }
 
-// TupIsafcn, TupDomDef and TupAppDef, or their Rec counterparts: a tuple or record is the
-// function from its keys to its components. The empty tuple has no domain or components to define.
 fn get_component_function(
     prefix: &str,
     args: &[AxiomArgument],
@@ -373,7 +365,6 @@ pub fn get_component_set(
     ]
 }
 
-// Expected values from running the TypeScript.
 #[cfg(test)]
 mod tests {
     use super::*;

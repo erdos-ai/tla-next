@@ -1,6 +1,3 @@
-// The integer solver end to end: a depth-first search that branches on the solver's branches and
-// adds its cuts as bounded terms. The expected logs, statistics and values come from running the
-// same driver over the TypeScript IntSolver.
 use std::cell::Cell;
 
 use prove_num::{Int, Rational};
@@ -23,8 +20,6 @@ fn add_bound(solver: &mut LarSolver<'_>, column: usize, kind: ConstraintKind, rh
     solver.activate(index);
 }
 
-// v<external>i|r adds a variable, t<external>:<external>=<coeff>,... a term, and
-// b<external><=|>=<value> a bound.
 fn apply(solver: &mut LarSolver<'_>, ops: &str) {
     for op in ops.split(' ') {
         if let Some(var) = op.strip_prefix('v') {
@@ -190,7 +185,6 @@ fn run(
 }
 
 fn check_case(ops: &str, result: &str, log: &[&str], stats: &str, values: &str, cancel_count: u64) {
-    // Each check of the closure counts a resource step in production, so their number is compared.
     let cancel_checks = Cell::new(0);
     let mut solver = LarSolver::new(Box::new(|| {
         cancel_checks.set(cancel_checks.get() + 1);
@@ -269,10 +263,7 @@ fn repairs_the_rounded_center_of_the_largest_cube() {
     );
 }
 
-// Terms the Diophantine solver holds are popped: one at a time while undoing is cheap, and by a
-// reset of its state when it is not.
 fn check_push_pop(max_work: u64, inner_state: &str, stats: &str, cancel_count: u64) {
-    // Each check of the closure counts a resource step in production, so their number is compared.
     let cancel_checks = Cell::new(0);
     let mut solver = LarSolver::new(Box::new(|| {
         cancel_checks.set(cancel_checks.get() + 1);

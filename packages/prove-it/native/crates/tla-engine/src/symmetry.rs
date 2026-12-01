@@ -1,22 +1,3 @@
-//! TLC's symmetry reduction on the engine's states, `symmetry.ts`'s `createCanonicalizer`: each
-//! state is replaced by its smallest image under the symmetry group, compared variable by variable
-//! in TLC's variable order, as TLCStateMut#fingerPrint picks it. Permuting a value is cached per
-//! permutation, by id, so a value is permuted once however many states hold it.
-//!
-//! A state's values are mostly new, but their parts mostly aren't, so a permutation's image of a
-//! state's value is compared with the smallest image so far without building it, from the cached
-//! images of its parts. Only the image of a permutation that wins is built.
-//!
-//! The smallest image is the least in the lexicographic order of the variables, so it is found
-//! variable by variable: the least image of the first variable under the whole group, then the
-//! least image of the next under the permutations that gave that, and so on. A step depends only
-//! on the value and the permutations left, and successors share their parents' values, so each
-//! step is remembered. The least image is the same whatever order the permutations are tried in;
-//! only the comparisons made differ, which matters where one can fail. A state is searched
-//! variable by variable only where none can: where the group keeps model values' types, and the
-//! shape of each of its values (`Shape`) shows that the images of a value compare without
-//! failing. Any other state is searched permutation by permutation, in TLC's order.
-
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -28,10 +9,8 @@ use tla_values::{Id, Store};
 
 const NONE: Id = u32::MAX;
 
-// The identity, among the permutations left at a step: permutation `index` is `index + 1`.
 const IDENTITY: u32 = 0;
 
-/// A multiplicative hash of the integer keys of the remembered steps.
 #[derive(Default)]
 pub(crate) struct IntegerHasher(u64);
 
@@ -59,7 +38,6 @@ impl Hasher for IntegerHasher {
     }
 }
 
-// A value's shape that some comparison of its images could fail on, and one not yet known.
 const UNSAFE: u32 = u32::MAX - 1;
 const UNKNOWN: u32 = u32::MAX;
 
@@ -71,7 +49,6 @@ const UNKNOWN: u32 = u32::MAX;
 /// with each other without failing.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Shape {
-    // The parts of an empty value.
     Any,
     // Untyped model values, which compare with any value, with values of the inner shape. TLC
     // compares a function with keys of such a mix with one over an interval only where the keys
@@ -81,14 +58,10 @@ enum Shape {
     Bool,
     Int,
     Str,
-    // A typed model value, by its type.
     Model(u16),
-    // By the shape of the elements.
     Set(u32),
-    // By key, sorted by id.
     Record(Vec<(Id, u32)>),
     Tuple(Vec<u32>),
-    // By the shape of the keys and of the values.
     Function(u32, u32),
     // An empty function or tuple, which compares with any other by its size.
     EmptyFunction,
@@ -106,28 +79,18 @@ pub struct Canonicalizer {
     // TLC sorts each image, which fails where it mixes model values of different types; the images
     // of a group that can mix them are built, so that the engine fails there too.
     is_type_preserving: bool,
-    // Each permutation's image of each id permuted so far, or NONE, and of each model value the
-    // group moves.
     images: Table,
-    // For each permutation and id, the image the id's image last compared larger than, or NONE: a
-    // state is generated again and again, and an image that compared equal or smaller is known.
     larger_than: Table,
     order: Vec<usize>,
-    // The parts of the value being compared, and stamps that mark ids by the comparison that saw
-    // them, with the position each key was seen at.
     parts: Vec<Id>,
     marks: Vec<u32>,
     positions: Vec<u32>,
     stamp: u32,
     smallest: Vec<Id>,
-    // Each set of permutations left at a step, the whole group first, and the index of each.
     survivors: Vec<Vec<u32>>,
     survivor_indices: HashMap<Vec<u32>, u32>,
-    // Each step taken, by the value and the permutations left (`step_key`): the least image and the
-    // permutations that give it.
     steps: HashMap<u64, (Id, u32), BuildHasherDefault<IntegerHasher>>,
     kept: Vec<u32>,
-    // Each value's shape by id, or UNKNOWN, each shape interned by its index.
     value_shapes: Vec<u32>,
     shapes: Vec<Shape>,
     shape_indices: HashMap<Shape, u32>,
@@ -137,11 +100,8 @@ fn step_key(id: Id, survivors: u32) -> u64 {
     u64::from(survivors) << 32 | u64::from(id)
 }
 
-/// An id for each permutation and id, or NONE, as a row of every permutation's by id, so that the
-/// permutations tried one after another for a value find its parts' images on the same lines.
 struct Table {
     width: usize,
-    // Each id's row, or NONE.
     rows: Vec<u32>,
     cells: Vec<Id>,
 }
@@ -162,7 +122,6 @@ impl Table {
         }
     }
 
-    // The row of the id, made with every cell `fill` if it has none.
     fn row(&mut self, id: Id, fill: Id, count: usize) -> usize {
         if id as usize >= self.rows.len() {
             self.rows
@@ -180,7 +139,6 @@ impl Table {
         self.cells[row * self.width + index] = value;
     }
 
-    // Keeps the rows of ids below `bound`, without the cells that are such ids.
     fn forget_from(&mut self, bound: Id) {
         self.rows.truncate(bound as usize);
         let mut cells = Vec::new();
@@ -280,7 +238,6 @@ pub fn close_group(permutations: Group) -> Group {
     group
 }
 
-// The permutation that applies `first`, then `second`.
 fn compose(first: &HashMap<Id, Id>, second: &HashMap<Id, Id>) -> HashMap<Id, Id> {
     first
         .keys()
@@ -358,7 +315,6 @@ impl Canonicalizer {
         self.larger_than.forget_from(bound);
         self.steps
             .retain(|&key, &mut (image, _)| (key as Id) < bound && image < bound);
-        // A record's shape holds its keys.
         self.value_shapes.clear();
         self.shapes.clear();
         self.shape_indices.clear();
@@ -454,9 +410,6 @@ impl Canonicalizer {
         }
     }
 
-    // How the parts, once sorted, compare in TLC's order with those of smallest, as many and as
-    // distinct: two such sequences first differ where the least of the parts in only one of them
-    // stands, so the sequence holding it is the smaller.
     fn compare_parts(
         &mut self,
         store: &mut Store,
@@ -492,8 +445,6 @@ impl Canonicalizer {
         store.compare(least, other)
     }
 
-    // How the image of a composite value compares with smallest, the image of the same value
-    // under another permutation, so of its kind and size.
     fn compare_unbuilt(
         &mut self,
         store: &mut Store,
@@ -523,8 +474,6 @@ impl Canonicalizer {
         if comparison != 0 || kind == KIND_SET {
             return Ok(comparison);
         }
-        // The domains are the same, so the values compare in the order of its keys, each of
-        // which, as a key of smallest, was marked and so has a position.
         for position in 0..size {
             let part = self.parts[position as usize];
             self.positions[part as usize] = position;
@@ -560,7 +509,6 @@ impl Canonicalizer {
         if known == smallest {
             return Ok(1);
         }
-        // A value compared again, with another image, is worth building.
         if known != NONE {
             let image = self.permute(store, id, index)?;
             return store.compare(image, smallest);
@@ -586,7 +534,6 @@ impl Canonicalizer {
         index
     }
 
-    // The shape of a function that isn't a record, by its keys' and values' shapes.
     fn function_shape(&mut self, key: u32, value: u32) -> u32 {
         if key == UNSAFE || value == UNSAFE {
             return UNSAFE;
@@ -599,7 +546,6 @@ impl Canonicalizer {
         self.intern_shape(Shape::Function(key, value))
     }
 
-    // The shape that compares as both do, or UNSAFE where a comparison of the two could fail.
     fn join(&mut self, left: u32, right: u32) -> u32 {
         if left == right || left == UNSAFE || right == UNSAFE {
             return if left == UNSAFE { left } else { right };
@@ -664,7 +610,6 @@ impl Canonicalizer {
         }
     }
 
-    // The shape of a value, or UNSAFE where comparisons of its images could fail.
     fn shape_of(&mut self, store: &mut Store, id: Id) -> u32 {
         if let Some(&known) = self.value_shapes.get(id as usize)
             && known != UNKNOWN
@@ -721,7 +666,6 @@ impl Canonicalizer {
                         (key, shape)
                     })
                     .collect();
-                // By key id, which `join` searches by, not TLC's order of the keys.
                 fields.sort_unstable_by_key(|&(key, _)| key);
                 if fields.iter().any(|&(_, shape)| shape == UNSAFE) {
                     UNSAFE
@@ -791,7 +735,6 @@ impl Canonicalizer {
         Ok(())
     }
 
-    // The least image of the value under the permutations left, and the permutations that give it.
     fn step(&mut self, store: &mut Store, id: Id, survivors: u32) -> Outcome<(Id, u32)> {
         let members = std::mem::take(&mut self.survivors[survivors as usize]);
         let least = self.least_image(store, id, &members);
@@ -883,7 +826,6 @@ mod tests {
         store.model(&name.encode_utf16().collect::<Vec<u16>>())
     }
 
-    // A permutation of model values as a function, as TLC's Permutations gives it.
     fn function(store: &mut Store, pairs: &[(&str, &str)]) -> Id {
         let keys: Vec<Id> = pairs.iter().map(|(key, _)| model(store, key)).collect();
         let images: Vec<Id> = pairs.iter().map(|(_, image)| model(store, image)).collect();
@@ -893,7 +835,6 @@ mod tests {
     #[test]
     fn closes_the_group_the_permutations_generate() {
         let mut store = Store::new();
-        // Two transpositions of {a, b, c} generate the five permutations that move something.
         let swaps = [
             function(&mut store, &[("a", "b"), ("b", "a"), ("c", "c")]),
             function(&mut store, &[("a", "a"), ("b", "c"), ("c", "b")]),
@@ -971,7 +912,6 @@ mod tests {
             }
             representatives.insert(in_order);
         }
-        // The states fall into fewer orbits than there are states.
         assert!(representatives.len() < 1000);
     }
 
@@ -979,7 +919,6 @@ mod tests {
     fn fails_where_tlc_fails_comparing_images() {
         let mut store = Store::new();
         let [a, b, c] = ["a", "b", "c"].map(|name| model(&mut store, name));
-        // The swap of a and b first, then that of b and c.
         let swaps = vec![
             HashMap::from([(a, b), (b, a)]),
             HashMap::from([(b, c), (c, b)]),
@@ -1022,7 +961,6 @@ mod tests {
     fn joins_records_by_field_whatever_order_their_keys_were_made_in() {
         let mut store = Store::new();
         let text = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
-        // TLC's order of the keys is f, g, h, but their ids are made in the order h, f, g.
         let names = [text("f"), text("g"), text("h")];
         store.rank_strings(names.iter().map(Vec::as_slice));
         let [h, f, g] = ["h", "f", "g"].map(|name| store.str(&text(name)));
@@ -1117,7 +1055,6 @@ mod tests {
         }
     }
 
-    // A value of mixed kinds, built from `next`, or none where the store refuses one.
     fn mixed_value(
         store: &mut Store,
         next: &mut impl FnMut(usize) -> usize,
@@ -1152,11 +1089,9 @@ mod tests {
     #[test]
     fn fails_or_not_as_tlc_does_on_values_of_mixed_kinds() {
         let mut store = Store::new();
-        // Records' keys whose ids are made against TLC's order of them.
         let text = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
         store.rank_strings([text("f"), text("g"), text("h")].iter().map(Vec::as_slice));
         store.str(&text("h"));
-        // And a string ranked after the order is frozen, which compares with no other.
         store.freeze_string_order();
         store.rank_text(&text("u"));
         let [a, b, c] = ["a", "b", "c"].map(|name| model(&mut store, name));

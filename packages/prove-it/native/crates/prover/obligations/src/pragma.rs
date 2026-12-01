@@ -1,11 +1,3 @@
-//! tlapm's method pragmas: the new `(*{ by (prover:"zenon"; timeout:@) }*)` after a definition,
-//! which `E_parser.read_new_method` reads into a Bpragma, and the old `(*{ by (zenon) }*)` of
-//! Method_prs. A port of `src/obligations/pragma.ts`, but for a string's contents, which it keeps
-//! as tlapm's lexer does (`read_string`) where the TypeScript reads them with `JSON.parse`.
-//!
-//! The source's lines are UTF-16 code units (any `AsRef<[u16]>`), so columns count as the
-//! TypeScript's string indices do.
-
 use crate::errors::{ObligationError, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -95,7 +87,6 @@ pub struct Lexical {
 }
 
 impl Lexical {
-    /// The end of the comment `position` is in or at the start of.
     fn get_comment_end(&self, position: Position) -> Option<Position> {
         self.comments
             .iter()
@@ -103,7 +94,6 @@ impl Lexical {
             .map(|(_, end)| *end)
     }
 
-    /// The start of the comment `position` is in or at the end of.
     fn get_comment_start(&self, position: Position) -> Option<Position> {
         self.comments
             .iter()
@@ -148,8 +138,6 @@ fn find_module_header<Line: AsRef<[u16]>>(lines: &[Line]) -> Position {
     Position { line: 0, column: 0 }
 }
 
-/// The end of the comment `(*` opens at `start`, nesting `(*` and `*)`, or of the text where no
-/// `*)` closes it.
 fn skip_comment<Line: AsRef<[u16]>>(lines: &[Line], start: Position) -> Position {
     let mut depth = 0;
     let mut position = start;
@@ -216,7 +204,6 @@ fn skip_string(line: &[u16], start: Position) -> Position {
     Position { column, ..start }
 }
 
-/// Reads the module's text as tlapm's lexer does.
 pub fn read_lexical<Line: AsRef<[u16]>>(lines: &[Line]) -> Lexical {
     let mut lexical = Lexical::default();
     let mut opened: Vec<(Position, Option<Position>)> = Vec::new();
@@ -262,7 +249,6 @@ pub fn read_lexical<Line: AsRef<[u16]>>(lines: &[Line]) -> Lexical {
     lexical
 }
 
-/// Past blanks, line ends and comments.
 fn skip_blanks_and_comments<Line: AsRef<[u16]>>(
     lexical: &Lexical,
     lines: &[Line],
@@ -292,8 +278,6 @@ pub fn find_pragma<Line: AsRef<[u16]>>(
         .copied()
 }
 
-/// The tokens of a pragma's content as tlapm's lexer cuts them: runs of name characters, and
-/// other characters one by one, with blanks, line ends and comments between them.
 fn get_pragma_tokens<Line: AsRef<[u16]>>(
     lexical: &Lexical,
     lines: &[Line],
@@ -334,7 +318,6 @@ fn get_pragma_tokens<Line: AsRef<[u16]>>(
     tokens
 }
 
-/// Whether a pragma is Proof.Parser's `suppress`: `(*{`, the one token `_` or `suppress`, `}*)`.
 fn is_suppression<Line: AsRef<[u16]>>(lexical: &Lexical, lines: &[Line], pragma: &Pragma) -> bool {
     let Some(close) = pragma.close else {
         return false;
@@ -359,7 +342,6 @@ pub fn find_pragma_before<Line: AsRef<[u16]>>(
     keyword: Position,
 ) -> Option<(Pragma, bool)> {
     let mut position = keyword;
-    // Back over blanks, line ends and comments to the last unit before the keyword.
     loop {
         let line = lines.get(position.line)?.as_ref();
         if position.column > line.len() {
@@ -418,7 +400,6 @@ fn get_digits_end(rest: &[u16], start: usize) -> usize {
             .count()
 }
 
-/// The length of `/^[A-Za-z_][A-Za-z0-9_]*/`'s match.
 fn match_ident(rest: &[u16]) -> Option<usize> {
     let is_start = |byte: u8| byte.is_ascii_alphabetic() || byte == b'_';
     let is_part = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
@@ -431,7 +412,6 @@ fn match_ident(rest: &[u16]) -> Option<usize> {
     })
 }
 
-/// The length of `/^\d+(\.\d+)?/`'s match.
 fn match_number(rest: &[u16]) -> Option<usize> {
     let whole = get_digits_end(rest, 0);
     if whole == 0 {
@@ -452,8 +432,6 @@ fn is_line_terminator(unit: u16) -> bool {
     matches!(unit, 0x0a | 0x0d | 0x2028 | 0x2029)
 }
 
-/// The length of `/^"(\\.|[^"\\])*"/`'s match. Its alternatives start with different characters,
-/// so it matches up to the first quote a backslash does not escape.
 fn match_string(rest: &[u16]) -> Option<usize> {
     if !is_unit(rest.first(), b'"') {
         return None;
@@ -478,12 +456,6 @@ fn match_string(rest: &[u16]) -> Option<usize> {
     }
 }
 
-/// The contents of a literal `match_string` matched, as tlapm's lexer reads a string
-/// (alexer.mll:173-197): verbatim. It keeps `\"`, `\\`, `\t`, `\n`, `\f`, `\r` and `\ddd` as
-/// they are written (alexer.mll:184-191) and adds every other character as it is
-/// (alexer.mll:195-197), so no escape is decoded or refused. tlapm's lexer fails on a TAB or a
-/// carriage return in a string (alexer.mll:174-182), as on a TAB anywhere; these keep the
-/// TypeScript's SyntaxError, which design/prover.md lists.
 fn read_string(literal: &[u16]) -> Result<String> {
     let inner = literal
         .get(1..literal.len().saturating_sub(1))
@@ -559,7 +531,6 @@ fn is_punct(token: Option<&Token>, text: u8) -> bool {
     token == Some(&Token::Punct(text))
 }
 
-/// `Number.parseFloat` of a number token, `/^\d+(\.\d+)?/`, which Rust reads the same way.
 fn parse_float(text: &str) -> f64 {
     text.parse().unwrap_or(f64::NAN)
 }
@@ -572,7 +543,6 @@ fn get_value(token: Option<&Token>) -> Option<PragmaValue> {
     }
 }
 
-/// The methods of Method_prs's old pragma syntax, by the name Method.prover_meth_of_tac gives them.
 const OLD_METHODS: [(&str, &str); 25] = [
     ("smt", "smt"),
     ("cvc3", "cvc4"),
@@ -610,7 +580,6 @@ pub struct OldMethod {
     pub timeout: Option<f64>,
 }
 
-/// The tokens and the index the TypeScript's `readOldMethod` closures share.
 struct OldMethodReader {
     tokens: Vec<Token>,
     index: usize,
@@ -776,7 +745,6 @@ mod tests {
         }
     }
 
-    // The settings without where their hints are, which the TypeScript didn't keep.
     fn unplaced(groups: Option<Vec<Vec<PragmaSetting>>>) -> Option<Vec<Vec<PragmaSetting>>> {
         groups.map(|groups| {
             groups
@@ -795,8 +763,6 @@ mod tests {
         text.split('\n').map(get_units).collect()
     }
 
-    /// Source text split on line feeds, a start, and what `src/obligations/pragma.ts` gives under
-    /// Bun for findPragma, readOldMethod and readNewMethod; `Err` is a SyntaxError it throws.
     #[test]
     #[allow(clippy::type_complexity)]
     fn reads_pragmas_as_the_typescript_does() {
@@ -1402,9 +1368,6 @@ mod tests {
         }
     }
 
-    /// Proof.Parser's `suppress`: the pragma just before the keyword, over blanks and line ends,
-    /// holding `_` or `suppress` alone, with only blanks, line ends and comments before the
-    /// keyword, and not what looks like one inside a comment or a string.
     #[test]
     fn finds_the_suppression_pragma_before_a_keyword() {
         type Case = (&'static str, (usize, usize), Option<(usize, usize)>);
@@ -1441,8 +1404,6 @@ mod tests {
         }
     }
 
-    /// Each setting keeps where its hint is: the line and the UTF-16 columns of the keyword, from
-    /// which tlapm's errors about the setting name their place.
     #[test]
     fn places_each_settings_hint() {
         let lines =

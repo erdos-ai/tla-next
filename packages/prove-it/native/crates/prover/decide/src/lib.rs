@@ -1,8 +1,3 @@
-//! What every prover backend shares, as `src/prover/verdict.ts` defines it: the verdict on the text
-//! tlapm would send the backend's prover, the limits a decision runs within, and the statistics it
-//! reports, which are the same in every port of a backend so that two ports can be shown to make
-//! the same search.
-
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -25,7 +20,6 @@ impl Verdict {
     }
 }
 
-/// One of a backend's statistics, under the name the TypeScript backend gives it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statistic {
     Count(u64),
@@ -35,16 +29,13 @@ pub enum Statistic {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
     pub verdict: Verdict,
-    /// In the order the TypeScript backend writes them.
     pub statistics: Vec<(&'static str, Statistic)>,
 }
 
-/// Why a backend gives no decision.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DecideError {
     /// The input is malformed, as a `TlaProverError` reports it: tlapm counts it as a failure.
     Prover(String),
-    /// The port doesn't decide this input, so the TypeScript backend does.
     Declined(String),
 }
 
@@ -93,7 +84,6 @@ impl Limits {
         }))
     }
 
-    /// The steps taken so far.
     pub fn steps(&self) -> u64 {
         self.0.steps.get()
     }

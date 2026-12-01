@@ -1,8 +1,5 @@
 //! Ported from Isabelle2025's Provers/blast.ML. Copyright (c) 1986-2025 University of Cambridge,
 //! Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! Operations on branches: naive substitution for equalities, closing a branch by complementary
-//! literals, and the pruning of choice points.
 
 use crate::pure::tactic::{assume_tac, ematch_tac, eq_assume_tac};
 use crate::pure::tactical::{GoalTactic, or_else_goal, then_goal};
@@ -52,7 +49,6 @@ pub fn neg_of_goals(state: &BlastState, pairs: &[Level]) -> Vec<Level> {
         .collect()
 }
 
-/// Replaces the atomic term old by new, returning the very same term where nothing changes.
 fn subst_atomic(old: &BlastTerm, replacement: &BlastTerm, term: &BlastTerm) -> BlastTerm {
     if let BlastTermNode::Var { var_ref } = &**term
         && let Some(value) = var_ref.value()
@@ -87,7 +83,6 @@ fn subst_atomic(old: &BlastTerm, replacement: &BlastTerm, term: &BlastTerm) -> B
     }
 }
 
-/// Eta-contracts a term from outside, just enough to reduce it to an atom.
 fn eta_contract_atom(term: &BlastTerm) -> BlastTerm {
     let BlastTermNode::Abs { body, .. } = &**term else {
         return term.clone();
@@ -138,8 +133,6 @@ fn subst_occur(term: &BlastTerm, other: &BlastTerm) -> bool {
     occ_eq(term, vars, other)
 }
 
-/// Takes apart an equality and orients it to eliminate a Skolem term or a free variable, or gives
-/// None (DEST_EQ) if it has no substitutable side.
 fn orient_equality(state: &BlastState, term: &BlastTerm) -> Option<(BlastTerm, BlastTerm)> {
     let BlastTermNode::App { fun, arg } = &**term else {
         return None;
@@ -183,7 +176,6 @@ fn orient_equality(state: &BlastState, term: &BlastTerm) -> Option<(BlastTerm, B
     None
 }
 
-/// The formulae of forms that substitution changed, in order before changed, and those it kept.
 fn sub_forms(
     subst: &impl Fn(&BlastTerm) -> BlastTerm,
     forms: &[Formula],
@@ -253,12 +245,10 @@ pub fn equal_subst(state: &BlastState, formula: &BlastTerm, branch: &Branch) -> 
     })
 }
 
-/// Tries to unify complementary literals, giving the tactic that closes the branch.
 fn e_assume_tac() -> GoalTactic {
     or_else_goal(eq_assume_tac(), assume_tac())
 }
 
-/// contr_tac: trying eq_contr_tac first increases the effort, slowing reconstruction.
 fn e_contr_tac(state: &BlastState) -> GoalTactic {
     then_goal(
         ematch_tac(std::slice::from_ref(&state.context.data.not_e)),
@@ -296,7 +286,6 @@ pub fn try_close(
     None
 }
 
-/// Were there Skolem terms in the premise? Must not chase variables.
 fn has_skolem(term: &BlastTerm) -> bool {
     match &**term {
         BlastTermNode::Skolem { .. } => true,
@@ -317,8 +306,6 @@ pub fn join_md(md: bool, terms: &[BlastTerm]) -> Vec<Formula> {
         .collect()
 }
 
-/// Whether any of the last count assignments of the trail below top occurs in vars or their
-/// instantiations.
 fn clash_var(state: &BlastState, vars: &[BlastTerm], count: isize, top: isize) -> bool {
     if vars.is_empty() {
         return false;
@@ -407,7 +394,6 @@ pub fn add_lit(state: &BlastState, term: &BlastTerm, lits: &[BlastTerm]) -> Vec<
     result
 }
 
-/// The penalty for a branching factor: log2 seems a little too severe.
 pub fn log4(count: usize) -> i32 {
     if count < 4 { 0 } else { 1 + log4(count / 4) }
 }

@@ -1,12 +1,4 @@
-//! Ported from Z3 (src/smt/theory_lra.cpp), MIT license, see z3-license.txt, through
-//! `theory-lra-propagate.ts`. How theory_lra propagates: asserted bounds go to the lp solver, the
-//! tableau is made feasible, and implied bounds and equalities of fixed columns come back as
-//! literals and equalities.
-//!
-//! The bound propagator calls back into the theory while it holds the lp solver: `LraView` is that
-//! side of the theory, the fields of the context and the theory that the callbacks read and write,
-//! borrowed apart from the solver for the call. `add_eq` lives on it, as the final check's lemmas
-//! call it too.
+//! Ported from Z3 (src/smt/theory_lra.cpp), MIT license, see z3-license.txt.
 
 use prove_num::Rational;
 
@@ -32,12 +24,10 @@ use crate::util::lbool::LBool;
 
 const NULL_THEORY_VAR: i32 = -1;
 
-/// The theory variable of a column, -1 for a column without one.
 pub(crate) fn get_external_var(solver: &LarSolver<'_>, column: usize) -> i32 {
     solver.get_external(column) as i32
 }
 
-/// is_bound_implied: the literal of the bound that the implied bound makes true or false.
 fn is_bound_implied(kind: ConstraintKind, value: &Rational, bound: &ApiBound) -> Option<Literal> {
     let literal = get_atom_literal(bound);
     let comparison = value.compare(&bound.value);
@@ -64,7 +54,6 @@ fn is_bound_implied(kind: ConstraintKind, value: &Rational, bound: &ApiBound) ->
     None
 }
 
-/// The theory as the bound propagator and nla's equalities see it.
 pub(crate) struct LraView<'a> {
     m: &'a AstManager,
     enodes: &'a Enodes,
@@ -111,7 +100,6 @@ impl LraView<'_> {
         });
     }
 
-    /// add_eq: an equality that the lp solver implies, with its explanation.
     pub(crate) fn add_eq(
         &mut self,
         solver: &LarSolver<'_>,
@@ -242,7 +230,6 @@ pub(crate) fn get_term_coeffs(
 }
 
 impl Context {
-    /// The bound propagator's view of the theory, with the lp solver and the propagator apart.
     pub(crate) fn lra_split_view(
         &mut self,
     ) -> (&mut LarSolver<'static>, &mut BoundPropagator, LraView<'_>) {
@@ -297,7 +284,6 @@ impl Context {
         Ok(())
     }
 
-    /// propagate_core: whether there was anything to propagate.
     pub(crate) fn lra_propagate_core(&mut self) -> Result<bool, SmtError> {
         self.lra_mut().is_model_initialized = false;
         self.lra_flush_bound_axioms()?;
@@ -408,7 +394,6 @@ impl Context {
         Ok(true)
     }
 
-    /// propagate_eqs: a bound that fixes a column, with the opposite bound of the same value.
     fn lra_propagate_eqs(
         &mut self,
         column: usize,
@@ -431,7 +416,6 @@ impl Context {
         self.lra_fixed_var_eh(bound.th_var, column, &dep, value)
     }
 
-    /// set_bound: records the bound of a term column, or checks that a column has the bound.
     fn lra_set_term_bound(
         &mut self,
         column: usize,
@@ -478,7 +462,6 @@ impl Context {
         true
     }
 
-    /// has_bound: the dependency of a bound of the column with the value, if it has one.
     fn lra_get_fixing_bound(
         &self,
         column: usize,
@@ -517,7 +500,6 @@ impl Context {
         self.root(self.theory_get_enode(first)) == self.root(self.theory_get_enode(second))
     }
 
-    /// report_equality_of_fixed_vars: two columns fixed to the same value are equal.
     pub(crate) fn lra_report_equality_of_fixed_vars(
         &mut self,
         first: usize,
@@ -526,7 +508,6 @@ impl Context {
         let solver = &self.lra().solver;
         let v1 = get_external_var(solver, first);
         let v2 = get_external_var(solver, second);
-        // Z3 assumes both columns have theory variables, but a cut column has none.
         if v1 == NULL_THEORY_VAR || v2 == NULL_THEORY_VAR {
             return Ok(());
         }
@@ -551,8 +532,6 @@ impl Context {
         Ok(())
     }
 
-    /// fixed_var_eh: a column fixed to a value is equal to an offset term, or to the variable of
-    /// the numeral with that value.
     fn lra_fixed_var_eh(
         &mut self,
         th_var: i32,
@@ -594,7 +573,6 @@ impl Context {
         Ok(())
     }
 
-    /// propagate_offset_eq: x - y fixed to 0 makes x and y equal.
     fn lra_propagate_offset_eq(
         &mut self,
         column: usize,
@@ -651,7 +629,6 @@ impl Context {
         Ok(())
     }
 
-    /// The implied bound at index in the propagator's list.
     fn lra_propagate_lp_solver_bound(&mut self, index: usize) {
         let theory = self.lra();
         let implied = &theory.bp.ibounds[index];

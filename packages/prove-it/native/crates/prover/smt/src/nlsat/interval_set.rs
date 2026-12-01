@@ -1,27 +1,8 @@
-// Ported from Z3 (src/nlsat/nlsat_interval_set.cpp), MIT license, see z3-license.txt. Sets of
-// disjoint infeasible intervals of the values of one variable, each justified by the literal that
-// excludes it. A null set is empty. The bounds are copies of the numbers they were built from, so
-// refining a bound while comparing it narrows only that copy, as in Z3.
-//
-// A union drops the clauses of the intervals it copies, as Z3's push_back does, and this is
-// sound. An interval's clause is read only by get_justifications, for R_propagate's lazy
-// justification (nlsat_solver.cpp). Its literals come from the justifications alone, and the lazy
-// clause they give is valid in the reals by itself. The clauses are used only for three things:
-// - resolve_lazy_justification joins their assumptions into the lemma's. Resolution already
-//   collects these: each core literal's own justification is resolved, or the literal stays in
-//   the lemma.
-// - update_var2eq skips a lazy justification with clauses. It also skips one with literals, and
-//   every interval brings a literal.
-// - Display.
-// So a dropped clause can only shrink an over-approximated assumption set, and never removes a
-// literal from an explanation.
-//
-// A null set is `None`. The manager holds no algebraic manager: its methods take it.
+// Ported from Z3 (src/nlsat/nlsat_interval_set.cpp), MIT license, see z3-license.txt.
 use super::algebraic::{AlgebraicManager, Anum};
 use super::types::ClauseRef;
 use super::{RandomGen, Rational, SmtError};
 
-// A null bound is infinite, and an infinite end is always open.
 #[derive(Clone)]
 pub struct Interval {
     pub is_lower_open: bool,
@@ -60,7 +41,6 @@ impl Default for IntervalSetManager {
     }
 }
 
-// The finite bound a TS non-null assertion reads.
 fn get_bound(bound: &Option<Anum>) -> Result<&Anum, SmtError> {
     bound
         .as_ref()
@@ -128,8 +108,6 @@ fn compare_upper_lower(
     })
 }
 
-// adjacent: curr ends where next starts and one of them holds the shared point. Both bounds are
-// finite.
 fn is_adjacent(
     am: &mut AlgebraicManager,
     current: &Interval,
@@ -141,7 +119,6 @@ fn is_adjacent(
     )
 }
 
-// push_back drops the clause, so a union only keeps the clauses of a set it returns unchanged.
 fn copy_interval(
     am: &mut AlgebraicManager,
     interval: &Interval,
@@ -158,7 +135,6 @@ fn copy_interval(
     }
 }
 
-// compare_interval_with_zero: -1 when the interval lies below zero, 1 above, 0 when it holds it.
 fn compare_interval_with_zero(
     am: &mut AlgebraicManager,
     interval: &Interval,
@@ -179,8 +155,6 @@ fn compare_interval_with_zero(
     Ok(0)
 }
 
-// find_complement_sup: the interval whose lower bound is the supremum of the complement, when
-// the set reaches +oo and the complement is not empty.
 fn find_complement_sup(
     am: &mut AlgebraicManager,
     set: Option<&IntervalSet>,
@@ -375,7 +349,6 @@ impl IntervalSetManager {
                 interval.upper.as_ref(),
             ));
         }
-        // Merge adjacent intervals with the same justification.
         let mut merged: Vec<Interval> = Vec::new();
         for next in result {
             if let Some(current) = merged.last_mut()
@@ -406,7 +379,6 @@ impl IntervalSetManager {
         set.is_some_and(|set| set.is_full)
     }
 
-    // subset: every interval of first lies in a run of adjacent intervals of second.
     pub fn subset(
         &self,
         am: &mut AlgebraicManager,
@@ -463,8 +435,6 @@ impl IntervalSetManager {
         Ok(first_index == first.intervals.len())
     }
 
-    // get_justifications: the distinct justifications in order, and the clauses of the intervals
-    // that first bring each.
     pub fn get_justifications(&self, set: Option<&IntervalSet>) -> Justifications {
         let mut literals: Vec<u32> = Vec::new();
         let mut clauses: Vec<ClauseRef> = Vec::new();
@@ -480,10 +450,6 @@ impl IntervalSetManager {
         Justifications { literals, clauses }
     }
 
-    // pick_in_complement: zero when it is outside the set. Otherwise an integer above the last
-    // interval, an integer below the first, or a number in a gap, picked uniformly at random among
-    // them when randomizing, else the first found. With no gap, the shared open end of two
-    // intervals, preferring a rational one. Z3 also takes is_int, and ignores it.
     pub fn pick_in_complement(
         &mut self,
         am: &mut AlgebraicManager,
@@ -533,7 +499,6 @@ impl IntervalSetManager {
             let lower = get_bound(&intervals[index].lower)?;
             if am.compare(previous_upper, lower)? < 0 {
                 count += 1;
-                // Without randomizing, this is the first pick (count 1), returned at once.
                 if count == 1 || self.rand.next().is_multiple_of(count) {
                     let value = am.select(previous_upper, lower)?;
                     if !is_randomized {
@@ -562,7 +527,6 @@ impl IntervalSetManager {
         Ok(am.copy(irrational))
     }
 
-    // pick_max_in_complement: the largest number of the complement, or a number just below it.
     pub fn pick_max_in_complement(
         &self,
         am: &mut AlgebraicManager,
@@ -584,7 +548,6 @@ impl IntervalSetManager {
         )?))
     }
 
-    // query_max_in_complement: the supremum of the complement, and whether it belongs to it.
     pub fn query_max_in_complement(
         &self,
         am: &mut AlgebraicManager,

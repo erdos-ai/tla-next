@@ -1,15 +1,9 @@
-//! Decides satisfiability of propositional linear temporal logic over infinite traces, the logic LS4
-//! decides. A tableau node is the set of formulas that must hold now. A SAT call per step picks the
-//! atoms and the formulas the next node must hold, and the formula is satisfiable when a reachable
-//! strongly connected component can fulfill every eventuality it postpones.
-
 use std::collections::HashMap;
 
 use prove_decide::Verdict;
 
 use crate::sat::{Solution, Solver};
 
-/// A formula as LS4's input writes it, each node at an index of `Formulas`.
 #[derive(Clone, Copy, Debug)]
 pub enum Formula {
     Constant(bool),
@@ -22,7 +16,6 @@ pub enum Formula {
     Or(usize, usize),
 }
 
-/// A parsed formula: its nodes, its atoms' names, and the node at its root.
 pub struct Formulas {
     pub nodes: Vec<Formula>,
     pub atoms: Vec<String>,
@@ -42,7 +35,6 @@ enum Modal {
     Eventually,
 }
 
-/// Formulas in negation normal form, numbered so that equal formulas share a number.
 enum Normal {
     Constant(bool),
     Literal { atom: usize, is_positive: bool },
@@ -122,7 +114,6 @@ impl Table {
 struct Normalizer<'a> {
     formulas: &'a Formulas,
     table: Table,
-    /// The number of each node, by whether it is negated, once normalized.
     memo: [Vec<Option<usize>>; 2],
 }
 
@@ -173,8 +164,6 @@ impl Normalizer<'_> {
     }
 }
 
-/// A way to satisfy a node's formulas now: the formulas the next node must hold, and the
-/// eventualities left pending.
 struct Step {
     next: Vec<usize>,
     pending: Vec<usize>,
@@ -185,7 +174,6 @@ struct Edge {
     pending: Vec<usize>,
 }
 
-/// Variables by key, in the order they were made, as a JavaScript `Map` iterates.
 #[derive(Default)]
 struct Variables {
     entries: Vec<(usize, i32)>,
@@ -204,8 +192,6 @@ impl Variables {
     }
 }
 
-/// Encodes a node's formulas as clauses, Plaisted-Greenbaum: a formula's literal implies the
-/// formula, which suffices in normal form.
 struct Encoder<'a> {
     normals: &'a [Normal],
     clauses: Vec<Vec<i32>>,
@@ -278,10 +264,6 @@ impl Encoder<'_> {
     }
 }
 
-/// Every way to satisfy the formulas now, keeping only the steps that require the fewest next
-/// formulas and leave the fewest eventualities pending. A step that requires more of both can only
-/// do what a smaller one can, so dropping it keeps the decision complete. None once `is_expired`
-/// turns true.
 fn get_steps(
     normals: &[Normal],
     formulas: &[usize],
@@ -319,8 +301,6 @@ fn get_steps(
             Solution::Unknown => return None,
         };
         let is_set = |model: &[i8], variable: i32| model[variable as usize] == 1;
-        // Drops each chosen variable that a model with no other choice can do without. A variable
-        // one pass keeps stays needed as the set shrinks, so the set that remains is minimal.
         let mut minimal = model;
         for &choice in &choices {
             if !is_set(&minimal, choice) {
@@ -360,7 +340,6 @@ fn get_steps(
     }
 }
 
-/// The tableau's nodes, each a sorted set of formulas, numbered as they are found.
 #[derive(Default)]
 struct Nodes {
     nodes: Vec<Vec<usize>>,
@@ -381,7 +360,6 @@ impl Nodes {
     }
 }
 
-/// Tarjan's algorithm, checking each component as it closes.
 struct Components<'a> {
     edges: &'a [Vec<Edge>],
     indices: Vec<Option<usize>>,
@@ -445,7 +423,6 @@ impl Components<'_> {
     }
 }
 
-/// Whether the formula is satisfiable, or unknown once `is_expired` turns true.
 pub fn get_satisfiability(formulas: &Formulas, is_expired: &mut dyn FnMut() -> bool) -> Verdict {
     let mut normalizer = Normalizer {
         formulas,

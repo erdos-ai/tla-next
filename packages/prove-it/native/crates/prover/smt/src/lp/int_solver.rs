@@ -1,11 +1,5 @@
 // Ported from Z3 (src/math/lp/int_solver.cpp, src/math/lp/int_gcd_test.cpp,
-// src/math/lp/int_branch.cpp), MIT license, see z3-license.txt. The integer check of the final
-// check: the GCD test on rows, patching fractional basic columns through integer non-basic ones,
-// the cube and largest cube tests, HNF cuts, the Diophantine solver, Gomory cuts, and a branch on a
-// fractional basic column.
-//
-// TypeScript's IntSolver holds the LarSolver; here `Lia` is the view that holds both while a
-// method runs, and dereferences to the IntSolver's own state.
+// src/math/lp/int_branch.cpp), MIT license, see z3-license.txt.
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 
@@ -38,7 +32,6 @@ fn get_fractional_part(value: &Rational) -> Rational {
     value.sub(&value.floor())
 }
 
-// gcd(a, b, u, v): the gcd of a and b, with a * u + b * v equal to it.
 fn get_extended_gcd(first: &Int, second: &Int) -> [Int; 3] {
     let mut previous = [first.clone(), Int::one(), Int::zero()];
     let mut current = [second.clone(), Int::zero(), Int::one()];
@@ -64,7 +57,6 @@ struct PatchingDeltas {
     minus: Rational,
 }
 
-// get_patching_deltas: the moves of a column with coefficient alpha that make x integral.
 fn get_patching_deltas(x: &Rational, alpha: &Rational) -> Option<PatchingDeltas> {
     if !(alpha.den() % x.den()).is_zero() {
         return None;
@@ -81,22 +73,18 @@ fn get_patching_deltas(x: &Rational, alpha: &Rational) -> Option<PatchingDeltas>
 struct Parity {
     offset: Int,
     modulus: Int,
-    // The row of the tableau, which no pivot changes during one GCD test.
     row: usize,
 }
 
 pub struct IntSolver {
     number_of_calls: u64,
-    // m_parities and m_inserted_vars of the GCD test, for one test. Only looked up.
     parities: HashMap<usize, Vec<Parity>>,
     parity_columns: Vec<usize>,
     lcube_period: u64,
     pub explanation: Explanation,
-    // m_t: the term of a branch or a cut, kept across calls as Z3 keeps its table.
     pub term: LarTerm,
     pub(crate) dio: DiophantineSolver,
     initial_dio_calls_period: u64,
-    // m_dio_undef_in_a_row: the Diophantine solver's calls in a row that found nothing.
     dio_undef_in_a_row: u64,
 }
 
@@ -116,7 +104,6 @@ impl IntSolver {
     }
 }
 
-// The integer solver with the LarSolver it works on.
 pub struct Lia<'a, 'l> {
     pub lia: &'a mut IntSolver,
     pub lra: &'a mut LarSolver<'l>,
@@ -190,7 +177,6 @@ impl<'l> Lia<'_, 'l> {
         }
         self.lia.term.clear();
         self.lia.explanation.clear();
-        // lp.dio_run_gcd is off, so the GCD test runs only when the Diophantine solver ignores terms.
         let lia_move = if self.has_ignored_terms() {
             self.gcd_test()
         } else {
@@ -258,8 +244,6 @@ impl<'l> Lia<'_, 'l> {
         Ok(self.branch())
     }
 
-    // find_lcube: the period doubles while the largest cube finds nothing, and resets when it finds a
-    // solution.
     fn find_lcube(&mut self) -> Result<bool, SmtError> {
         let is_sat = find_largest_cube(self.lra)?;
         if is_sat {
@@ -270,8 +254,6 @@ impl<'l> Lia<'_, 'l> {
         Ok(is_sat)
     }
 
-    // should_solve_dioph_eq: a draw with the current period, which relaxes toward the initial one
-    // when it misses.
     fn should_solve_diophantine_equations(&mut self) -> bool {
         let dio_calls_period = self.lra.settings().dio_calls_period;
         let is_hit = self.hit_period(dio_calls_period);
@@ -288,9 +270,6 @@ impl<'l> Lia<'_, 'l> {
         is_hit
     }
 
-    // solve_dioph_eq: a conflict resets the period and stops Gomory cuts, and nothing found doubles
-    // the period and starts Gomory cuts after enough failures in a row. Z3 also sets the GCD test's
-    // flag, which it does not read while the Diophantine solver is on.
     fn solve_diophantine_equations(&mut self) -> Result<LiaMove, SmtError> {
         if DiophantineSolver::check(self)? == DioMove::Conflict {
             DiophantineSolver::explain(self)?;
@@ -302,7 +281,6 @@ impl<'l> Lia<'_, 'l> {
             return Ok(LiaMove::Conflict);
         }
         let settings = self.lra.settings_mut();
-        // JavaScript's number doubles past any u64, where this saturates.
         settings.dio_calls_period = settings.dio_calls_period.saturating_mul(2);
         self.lia.dio_undef_in_a_row += 1;
         if self.lia.dio_undef_in_a_row >= self.lra.settings().dio_gomory_enable_period {
@@ -310,8 +288,6 @@ impl<'l> Lia<'_, 'l> {
         }
         Ok(LiaMove::Undef)
     }
-
-    // GCD test.
 
     fn gcd_test(&mut self) -> LiaMove {
         self.lra.settings_mut().stats.gcd_calls += 1;
@@ -322,12 +298,9 @@ impl<'l> Lia<'_, 'l> {
         LiaMove::Conflict
     }
 
-    // gcd_test: the rows of fractional basic columns, then the other rows of the columns whose
-    // parity a row fixed.
     fn is_gcd_test_feasible(&mut self) -> bool {
         self.lia.parities.clear();
         self.lia.parity_columns.clear();
-        // Only looked up, never iterated.
         let mut visited = HashSet::new();
         for row_index in 0..self.lra.get_row_count() {
             let basic = self.lra.core.basis[row_index];
@@ -424,8 +397,6 @@ impl<'l> Lia<'_, 'l> {
         self.accumulate_parity(row_index, least_coeff_column, &lcm, &consts, &least_coeff)
     }
 
-    // accumulate_parity: the row fixes the residue of its unique least column modulo the gcd of the
-    // others, and two rows that fix different residues for the same modulus conflict.
     fn accumulate_parity(
         &mut self,
         row_index: usize,
@@ -571,8 +542,6 @@ impl<'l> Lia<'_, 'l> {
         }
     }
 
-    // Patching.
-
     fn patch_basic_columns(&mut self) -> bool {
         self.lra.settings_mut().stats.patches += 1;
         self.lra.remove_fixed_vars_from_base();
@@ -664,8 +633,6 @@ impl<'l> Lia<'_, 'l> {
         self.lra.set_value_for_nbasic_column(column, value);
         true
     }
-
-    // Branching.
 
     fn branch(&mut self) -> LiaMove {
         self.lra.move_non_basic_columns_to_bounds();

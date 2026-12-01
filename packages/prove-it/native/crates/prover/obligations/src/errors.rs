@@ -1,7 +1,3 @@
-//! The errors of `src/errors.ts` the obligations throw: `TlaProofError` (with `TlapmBugError`, which
-//! keeps its name), `TlaProverError`, `TlaUnsupportedError`, and the `TlaSyntaxError` of a parse
-//! that fails without a place tlapm reports.
-
 use std::fmt;
 
 use crate::expression::Locus;
@@ -15,15 +11,15 @@ pub enum ObligationError {
         failure: Option<String>,
         exception: String,
     },
-    /// `TlaProverError`: a backend can't take an obligation.
     Prover(String),
     /// A method pragma tlapm can't read (`Prep.compute_meth`): it warns with `Errors.err` where
     /// the pragma or its use is, then fails with "error in prover specification", which
     /// `Prep.ship` catches, leaving the obligation untreated.
-    Method { message: String, at: Option<Locus> },
-    /// `TlaUnsupportedError`.
+    Method {
+        message: String,
+        at: Option<Locus>,
+    },
     Unsupported(String),
-    /// `TlaSyntaxError`.
     Syntax(String),
 }
 
@@ -72,7 +68,6 @@ pub fn quote_json(text: &str) -> String {
 }
 
 impl ObligationError {
-    /// `new TlaProofError(message)`: the failure is the message.
     pub fn proof(message: impl Into<String>) -> Self {
         let message = message.into();
         Self::Proof {
@@ -106,7 +101,6 @@ impl ObligationError {
         Self::proof_exception("Oops, this seems to be a bug in TLAPM.", exception)
     }
 
-    /// `new TlapmBugError()`.
     pub fn assert_failure() -> Self {
         Self::bug("Assert_failure")
     }

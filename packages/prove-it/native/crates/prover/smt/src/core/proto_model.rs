@@ -1,22 +1,5 @@
 //! Ported from Z3 (src/smt/proto_model/proto_model.cpp, src/model/func_interp.cpp,
-//! src/model/value_factory.cpp, src/model/model_core.cpp), MIT license, through `proto-model.ts`.
-//! The model that the SMT kernel builds from a satisfying assignment, and that model-based
-//! quantifier instantiation completes and checks.
-//!
-//! # Design
-//!
-//! - A `FuncInterp` belongs to the model that interprets its declaration: `func_interps` holds it
-//!   by value, and the TypeScript's moves of an interpretation between declarations and models
-//!   (`reregisterDecl`, `mkModel`) move the value. Neither class keeps the manager: each method that
-//!   reaches it takes `m`.
-//! - A `ProtoModel` is shared by its holders (the context's model state, the generated model, the
-//!   model checker that gets it from `get_model`), which the TypeScript counts with `incRef` and
-//!   `decRef`; the last `dec_ref` releases what it holds. So the kernel holds it as a
-//!   [`ProtoModelRef`], and keeps the explicit counts at the TypeScript's places.
-//! - The model owns its evaluator, which reads and completes the model as it evaluates. `eval`
-//!   takes the evaluator out of the model while it runs, and the evaluator's configuration borrows
-//!   the model (`model_evaluator.rs`).
-//! - The TypeScript's `null` for a missing else expression or interpretation is `None`.
+//! src/model/value_factory.cpp, src/model/model_core.cpp), MIT license.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -38,7 +21,6 @@ use crate::util::random_gen::RandomGen;
 
 pub type ProtoModelRef = Rc<RefCell<ProtoModel>>;
 
-/// func_entry: the arguments of an entry and its result.
 #[derive(Clone, Debug)]
 pub struct FuncEntry {
     pub args: Vec<Expr>,
@@ -51,7 +33,6 @@ pub struct FuncEntry {
 #[derive(Clone, Debug, Default)]
 pub struct FuncInterp {
     entries: Vec<FuncEntry>,
-    // The index of each entry by its arguments; only looked up, never iterated.
     entry_table: HashMap<Vec<Expr>, usize>,
     else_expr: Option<Expr>,
     interp: Option<Expr>,
@@ -96,7 +77,6 @@ impl FuncInterp {
         result: Expr,
     ) -> Result<(), SmtError> {
         self.reset_interp_cache(m)?;
-        // func_entry: the result is held first, then the arguments.
         m.inc_ref(result);
         for arg in args {
             m.inc_ref(*arg);
@@ -119,7 +99,6 @@ impl FuncInterp {
         let Some(index) = self.entry_table.get(args).copied() else {
             return self.insert_new_entry(m, args, result);
         };
-        // func_entry::set_result.
         m.inc_ref(result);
         m.dec_ref(self.entries[index].result)?;
         self.entries[index].result = result;
@@ -133,7 +112,6 @@ impl FuncInterp {
         Ok(())
     }
 
-    // func_entry::deallocate.
     fn release_entry(m: &mut AstManager, entry: &FuncEntry) -> Result<(), SmtError> {
         for arg in &entry.args {
             m.dec_ref(*arg)?;
@@ -141,7 +119,6 @@ impl FuncInterp {
         m.dec_ref(entry.result)
     }
 
-    /// ~func_interp.
     pub fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         for entry in &self.entries {
             FuncInterp::release_entry(m, entry)?;
@@ -152,7 +129,6 @@ impl FuncInterp {
         self.reset_interp_cache(m)
     }
 
-    // is_fi_entry_expr: (ite (and (= (:var 0) a0) ...) t e) with a ground t.
     fn get_entry_args(&self, m: &AstManager, expr: Expr) -> Option<Vec<Expr>> {
         if m.get_op(expr) != OP_ITE {
             return None;
@@ -226,7 +202,6 @@ impl FuncInterp {
     }
 
     pub fn get_max_occ_result(&self) -> Option<Expr> {
-        // Only looked up, never iterated.
         let mut counts: HashMap<Expr, usize> = HashMap::new();
         let mut best = None;
         let mut max = 0;
@@ -282,7 +257,6 @@ impl FuncInterp {
         Ok(())
     }
 
-    // is_identity: only Bool has a finite number of elements among tlapm's sorts.
     fn is_identity(&self, m: &AstManager) -> bool {
         let Some(else_expr) = self.else_expr else {
             return false;
@@ -304,8 +278,6 @@ impl FuncInterp {
         self.entries.len() + 1 == 2
     }
 
-    /// get_interp: the interpretation as an expression over the argument variables, which it
-    /// caches.
     pub fn get_interp(&mut self, m: &mut AstManager) -> Result<Option<Expr>, SmtError> {
         if self.interp.is_some() {
             return Ok(self.interp);
@@ -355,31 +327,19 @@ impl FuncInterp {
 }
 
 pub struct ProtoModel {
-    /// m_interp: the value of each constant, keyed by declaration, hashed by
-    /// `AstManager::get_decl_hash`.
     pub const_interps: ObjMap<Expr>,
-    // m_const_decls: the constants in the order they were registered.
     const_decls: Vec<Decl>,
-    /// m_finterp, in Z3's slot order, keyed and hashed like `const_interps`.
     pub func_interps: ObjMap<FuncInterp>,
-    // m_func_decls, in the order they were registered.
     func_decls: Vec<Decl>,
     aux_decls: ObjHashtable,
-    // user_sort_factory and the arith_factory: the values of each sort, in Z3's hash order (hashed
-    // by the expression's hash), and the values each factory holds, in the order it made or
-    // registered them.
     values: OrderedMap<Sort, ObjHashtable>,
     user_sort_values: RefVector,
     arith_values: RefVector,
-    // Only looked up, never iterated.
     next_value: HashMap<Sort, i32>,
     finite_sorts: HashSet<Sort>,
     bool_random: RandomGen,
-    // None while eval runs it.
     evaluator: Option<ModelEvaluator>,
-    // m_rewrite: the th_rewriter that cleanup simplifies the interpretations with.
     rewriter: Rewriter,
-    // The holders of a proto_model and a model are counted, and the last one releases it.
     ref_count: i32,
 }
 
@@ -403,14 +363,12 @@ impl ProtoModel {
         }
     }
 
-    /// `constInterps.get(decl)`.
     pub fn get_const_interp(&self, m: &AstManager, decl: Decl) -> Option<Expr> {
         self.const_interps
             .get(decl as u32, m.get_decl_hash(decl))
             .copied()
     }
 
-    /// `funcInterps.get(decl)`.
     pub fn get_func_interp(&self, m: &AstManager, decl: Decl) -> Option<&FuncInterp> {
         self.func_interps.get(decl as u32, m.get_decl_hash(decl))
     }
@@ -533,7 +491,6 @@ impl ProtoModel {
         self.values.get_or_insert_with(sort, ObjHashtable::new)
     }
 
-    // arith_factory's values are the integers, of either sort.
     fn mk_indexed_value(m: &mut AstManager, index: i32, sort: Sort) -> Expr {
         if is_arith_sort(sort) {
             m.mk_numeral_of_sort(&Rational::from_int(Int::from(index)), sort)
@@ -542,8 +499,6 @@ impl ProtoModel {
         }
     }
 
-    // mk_value and register_value: a value is inserted only when it is new, since inserting grows
-    // the table even for a value it has.
     fn add_value(&mut self, m: &mut AstManager, sort: Sort, value: Expr) {
         let hash = m.hashes[value as usize];
         if self.get_value_set(sort).contains(value as u32, hash) {
@@ -686,7 +641,6 @@ impl ProtoModel {
         m: &mut AstManager,
         is_using_fresh: bool,
     ) -> Result<(), SmtError> {
-        // get_some_value may register more declarations, which the loop then completes too.
         let mut index = 0;
         while index < self.func_decls.len() {
             let decl = self.func_decls[index];
@@ -696,9 +650,6 @@ impl ProtoModel {
         Ok(())
     }
 
-    // cleanup_expr: replaces the uninterpreted constants in an else expression with their values.
-    // Like Z3, it walks a todo stack, so it rewrites the last argument of a term first. The trail
-    // holds the terms it rewrote until the next call.
     fn cleanup_expr(
         &mut self,
         m: &mut AstManager,
@@ -707,7 +658,6 @@ impl ProtoModel {
         found_aux_decls: &mut ObjHashtable,
     ) -> Result<Expr, SmtError> {
         trail.reset(m)?;
-        // Only looked up, never iterated.
         let mut cache: HashMap<Expr, Expr> = HashMap::new();
         let mut todo = vec![expr];
         while let Some(current) = todo.last().copied() {
@@ -768,7 +718,6 @@ impl ProtoModel {
     pub fn cleanup(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         let mut found_aux_decls = ObjHashtable::new();
         let mut trail = RefVector::new();
-        // Like Z3, it collects the interpretations before it cleans them up.
         let decls: Vec<u32> = self.func_interps.keys().collect();
         for decl in decls {
             let hash = m.get_decl_hash(decl as Decl);
@@ -797,7 +746,6 @@ impl ProtoModel {
             index += 1;
         }
         if found_aux_decls.len() != self.aux_decls.len() {
-            // remove_aux_decls_not_in_set.
             let aux_decls = &self.aux_decls;
             self.func_decls.retain(|decl| {
                 let hash = m.get_decl_hash(*decl);
@@ -817,8 +765,6 @@ impl ProtoModel {
         trail.reset(m)
     }
 
-    // model_core::unregister_decl: releases the value or the interpretation. The last constant
-    // takes the place of a removed one.
     fn unregister_decl(&mut self, m: &mut AstManager, decl: Decl) -> Result<(), SmtError> {
         let hash = m.get_decl_hash(decl);
         if let Some(value) = self.const_interps.get(decl as u32, hash).copied() {
@@ -857,8 +803,6 @@ impl ProtoModel {
         Ok(())
     }
 
-    // ~proto_model: the rewriter, the evaluator and the factories go before the interpretations,
-    // and the user sort factory before the arith_factory.
     fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.rewriter.release(m)?;
         if let Some(evaluator) = self.evaluator.as_mut() {
@@ -916,7 +860,6 @@ impl ProtoModel {
         Ok(model)
     }
 
-    /// model::get_some_const_interp.
     pub fn get_some_const_interp(&mut self, m: &mut AstManager, decl: Decl) -> Expr {
         match self.get_const_interp(m, decl) {
             Some(value) => value,
@@ -924,7 +867,6 @@ impl ProtoModel {
         }
     }
 
-    /// model::are_equal for values.
     pub fn are_equal(&self, first: Expr, second: Expr) -> bool {
         first == second
     }
@@ -932,9 +874,6 @@ impl ProtoModel {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    //! The hand-built interpretations and models of `scripts/smt-model-reference.ts`, built in the
-    //! same order, against the table it printed (`tests/tables/models.txt`): each line of a section
-    //! here is the line the TypeScript printed.
 
     use prove_decide::Limits;
     use prove_num::Int;
@@ -948,7 +887,6 @@ pub(crate) mod tests {
 
     const TABLE: &str = include_str!("../../tests/tables/models.txt");
 
-    /// The lines of a section of the table.
     pub(crate) fn get_section(name: &str) -> Vec<String> {
         let header = format!("== {name} ==");
         TABLE
@@ -984,7 +922,6 @@ pub(crate) mod tests {
         parts.join(" ")
     }
 
-    /// The constants and functions in slot order, and the universes of the sorts.
     pub(crate) fn print_model(
         out: &mut Vec<String>,
         m: &AstManager,
@@ -1027,8 +964,6 @@ pub(crate) mod tests {
         ));
     }
 
-    /// The value of each term without and with model completion; the terms are held, as a caller
-    /// holds what it evaluates.
     pub(crate) fn print_evals(
         out: &mut Vec<String>,
         m: &mut AstManager,

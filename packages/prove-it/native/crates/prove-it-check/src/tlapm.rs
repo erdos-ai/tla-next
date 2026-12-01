@@ -1,13 +1,3 @@
-//! `prove-it tlapm …`: tlapm's command line (`Tlapm_lib.main`), with Prove It's obligations and
-//! back ends, as `src/cli/tlapm.ts` ran it. It prints what tlapm prints, on stdout, on stderr and
-//! in the toolbox's protocol, and keeps tlapm's cache: each module's theory and fingerprints file,
-//! and the fingerprints file's history.
-//!
-//! The obligations recurse as deep as the proofs nest and share their terms by `Rc`, so the run
-//! goes on a thread of its own with a deep stack, which reaches the host and the output only
-//! through `Io`. Each decision runs on a thread of the `--threads` pool; in WebAssembly, everything
-//! runs in place.
-
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
@@ -49,7 +39,6 @@ use crate::time::civil_from_days;
 
 const TLAPM_VERSION: &str = "9ed0376";
 
-/// The options `src/cli/options.ts` names in `TLAPM_COMMAND`, with how many values each takes.
 const OPTIONS: [(&str, usize); 17] = [
     ("-N", 0),
     ("--summary", 0),
@@ -77,7 +66,6 @@ const GLOB_CHARACTERS: [char; 4] = ['*', '?', '[', '{'];
 // Schedule.run's bounds on --threads.
 const MAXIMUM_THREADS: i64 = 99;
 
-// The most severe first.
 const STRICT_FAILED: i32 = 10;
 const STRICT_INCOMPLETE: i32 = 11;
 const STRICT_EMPTY_TARGET: i32 = 12;
@@ -102,8 +90,6 @@ const PROVE_STACK_BYTES: usize = 256 * 1024 * 1024;
 
 const PACKAGE: &str = include_str!("../../../../package.json");
 
-/// What the fingerprints file stores as the versions of tlapm, Zenon and Isabelle, which --safefp
-/// compares: Prove It's own, `tla-ts <package version>`.
 fn get_stored_version() -> String {
     let version = PACKAGE
         .split_once("\"version\": \"")
@@ -112,7 +98,6 @@ fn get_stored_version() -> String {
     format!("tla-ts {version}")
 }
 
-/// Why the run stops without tlapm's output: what Prove It can't do as tlapm does yet.
 struct Decline(String);
 
 type Run<T> = Result<T, Decline>;
@@ -123,8 +108,6 @@ fn decline<T>(reason: impl Into<String>) -> Run<T> {
 
 type Call<'a> = Box<dyn FnOnce(&mut Session<'_>) + Send + 'a>;
 
-/// What the run reaches on the thread that holds the output: the output, which holds back what the
-/// run prints, and the overlay, which holds back what it writes.
 struct Session<'o> {
     output: Output<'o>,
     overlay: Overlay,
@@ -144,7 +127,6 @@ impl Session<'_> {
     }
 }
 
-/// How the run reaches the session from its own thread: each call runs on the thread that holds it.
 struct Io<'a> {
     send: Box<dyn Fn(Call<'a>) + 'a>,
 }
@@ -184,7 +166,6 @@ impl<'a> Io<'a> {
     }
 }
 
-/// What the run printed, on stdout and on stderr, in the order it printed it.
 #[derive(Default)]
 struct Recording {
     chunks: RefCell<Vec<(bool, Vec<u8>)>>,
@@ -210,9 +191,6 @@ impl Write for Recorder<'_> {
     }
 }
 
-/// Runs tlapm's command line `args`, without the word `tlapm`, and returns its exit status. A run
-/// either prints and writes what tlapm does or declines as a whole: it holds back what it prints
-/// and writes until it ends, then has the host apply the file operations in order and prints.
 pub fn run(args: &[String], output: &mut Output<'_>) -> i32 {
     let recording = Recording::default();
     let (result, overlay) = {
@@ -304,7 +282,6 @@ struct Parsed {
 }
 
 impl Parsed {
-    // Arg.parse_argv: each option in turn, until one stops it.
     fn parse(args: &[String]) -> Parsed {
         let mut parsed = Parsed {
             options: Vec::new(),
@@ -331,7 +308,6 @@ impl Parsed {
         parsed
     }
 
-    // What Arg reports, or what the option's action raises.
     fn check(&self, name: &str, values: &[String]) -> Option<Stop> {
         let arity = OPTIONS
             .iter()
@@ -485,7 +461,6 @@ fn format_general(value: f64) -> String {
     trim(&format!("{value:.decimals$}"))
 }
 
-/// Node's `path.posix.dirname`.
 fn get_dirname(path: &str) -> String {
     let bytes = path.as_bytes();
     if bytes.is_empty() {
@@ -512,7 +487,6 @@ fn get_dirname(path: &str) -> String {
     }
 }
 
-/// Node's `path.posix.join` of two paths: joined by a slash, then normalized.
 fn join_paths(left: &str, right: &str) -> String {
     let joined = match (left.is_empty(), right.is_empty()) {
         (true, true) => return ".".to_owned(),
@@ -547,7 +521,6 @@ fn join_paths(left: &str, right: &str) -> String {
     }
 }
 
-// A message of tlapm's toolbox protocol, which it writes to stderr.
 /// What a warning prints, by its channel: Util.printf on stdout, Errors.err as a toolbox message
 /// or on stderr, and what only the toolbox sees.
 fn format_warning(warning: &ObligationWarning, is_toolbox: bool) -> Option<Printed> {
@@ -589,7 +562,6 @@ fn format_obligation_message(
     format_toolbox_message(&all)
 }
 
-/// The local time now.
 fn get_local_time(host: &dyn Host) -> LocalTime {
     let utc = host
         .now()
@@ -661,7 +633,6 @@ fn run_tlapm(io: &Io<'_>, args: &[String]) -> Run<i32> {
         .collect();
     let is_toolbox = parsed.has("--toolbox") || parsed.has("--line");
     if is_toolbox {
-        // tlapm prints its own command line, which here is Prove It's.
         let command = std::iter::once("prove-it")
             .chain(std::iter::once("tlapm"))
             .chain(args.iter().map(String::as_str))
@@ -766,8 +737,6 @@ struct Search {
     loader: Vec<String>,
 }
 
-/// A module's file as tlapm finds it: the path it reads and names it by, or, where `Loader` read
-/// it, the path it read and the name it was asked for, which it names it by.
 struct Found {
     path: String,
     name: String,
@@ -898,8 +867,6 @@ enum Generated {
     Declined(String),
 }
 
-// What the obligations print as they are generated, held until it is known that the run doesn't
-// decline.
 enum Printed {
     Out(String),
     Err(String),
@@ -1170,7 +1137,6 @@ fn check_modules(
         return Ok(0);
     }
     for (index, module) in modules.iter().enumerate() {
-        // Tlapm_lib.mkdir_tlaps.
         let directory = format!("{cache_directory}/{}.tlaps", module.name);
         let fingerprints_path = format!("{directory}/fingerprints");
         let loaded_path = parsed
@@ -1250,7 +1216,6 @@ fn check_modules(
         if !is_processing {
             continue;
         }
-        // tlapm's history holds the source of each module read so far.
         let sources = get_history_sources(module_names, &modules[..=index]);
         let now = io.call(|session| get_local_time(session.host()));
         save_history(io, &fingerprints_path, &sources, now)?;
@@ -1288,7 +1253,6 @@ fn check_modules(
         .unwrap_or(0))
 }
 
-// tlapm's history holds the source of each module read so far.
 fn get_history_sources(module_names: &[String], modules: &[ModuleObligations]) -> Vec<String> {
     module_names
         .iter()
@@ -1297,8 +1261,6 @@ fn get_history_sources(module_names: &[String], modules: &[ModuleObligations]) -
         .collect()
 }
 
-/// Reads what the run reads of each module's cache before it proves any, and whether the host held
-/// all of it: a host that answers what it lacks once the run returns has it stop before it proves.
 fn read_cache(
     io: &Io<'_>,
     parsed: &Parsed,
@@ -1450,8 +1412,6 @@ fn save_history(io: &Io<'_>, path: &str, sources: &[String], now: LocalTime) -> 
         let host = session.output.host;
         let overlay = &session.overlay;
         let directory = PathBuf::from(directory);
-        // The history's entries say whether the directory, named by the time, is there, which the
-        // host is then not asked: a host that answers in rounds would be asked anew each second.
         let now = get_milliseconds(host);
         let name = directory
             .file_name()
@@ -1504,7 +1464,6 @@ struct ModulePaths {
     fingerprints: String,
 }
 
-/// A decision the driver asked for, as a thread of the pool makes it.
 struct Job {
     key: String,
     prover: String,
@@ -1512,8 +1471,6 @@ struct Job {
     time_limit_ms: f64,
 }
 
-/// A decision made: the answer, and what tlapm copies to stdout of what the backend wrote to
-/// stderr; or why Prove It can't say what tlapm prints for it.
 type Decided = (String, Result<(Answer, Option<String>), String>);
 
 fn decide(job: Job, cancel: &Cancel) -> Decided {
@@ -1618,8 +1575,6 @@ fn check_solver_output(
     ))
 }
 
-/// Where the driver's decisions are made: `submit` hands one over, and `receive` waits for one
-/// made.
 struct Pool<'p> {
     capacity: usize,
     submit: Box<dyn FnMut(Job) + 'p>,
@@ -1696,7 +1651,6 @@ fn with_pool<T>(threads: usize, work: impl FnOnce(&mut Pool<'_>) -> Run<T>) -> R
     work(&mut pool)
 }
 
-// Tlapm_lib.process_obs. Returns whether some obligation failed.
 #[allow(clippy::too_many_arguments)]
 fn prove_module(
     io: &Io<'_>,
@@ -1803,14 +1757,11 @@ fn prove_module(
     Ok(!unproved.is_empty())
 }
 
-/// What proving a module came to: each obligation's report, in order, and what each prover
-/// concluded for each fingerprint, which the fingerprints file saves.
 struct Proved {
     reports: Vec<Report>,
     results: KnownResults,
 }
 
-/// A decision in flight: its task and the fingerprint and prover whose result it saves.
 struct Running {
     key: String,
     task: Task,
@@ -1969,7 +1920,6 @@ fn prove_scheduled(
     })
 }
 
-// What the frontends printed as the step ran them (Util.printf, Util.eprintf and Errors.err).
 fn print_frontend_warnings(io: &Io<'_>, prover: &mut Prover<'_>, is_toolbox: bool) {
     for warning in prover.take_warnings() {
         match format_warning(&warning, is_toolbox) {
@@ -2030,27 +1980,17 @@ fn print_settled(
     print_attempts(io, &report.attempts, obligation, printed, is_toolbox)
 }
 
-/// What decides whether the order in which decisions in flight together come back changes what
-/// tlapm prints or writes. Any two decisions of different tasks can come back in either order
-/// once two are ever in flight together.
 #[derive(Default)]
 struct Race {
     is_racing: bool,
-    // Each obligation's fingerprint and provers, once a race needs them.
     heads: Vec<(String, Vec<String>)>,
     numbering: HashMap<usize, bool>,
-    // What Zenon and SPASS wrote that tlapm copies, and the tasks that wrote it.
     notes: HashMap<String, HashSet<usize>>,
-    // The tasks whose Isabelle proof tlapm writes to the theory as it comes back.
     theorems: HashSet<usize>,
-    // What decisions in flight together concluded for one fingerprint and prover.
     outcomes: HashMap<(String, String), Vec<(usize, bool)>>,
 }
 
 impl Race {
-    // Two decisions are in flight: the result either saves may be read by a thunk of another task
-    // with the same fingerprint that is still to be evaluated, and the CASE count an SMT encoding
-    // starts from may change with the order the thunks are evaluated in.
     fn check(
         &mut self,
         prover: &mut Prover<'_>,
@@ -2067,8 +2007,6 @@ impl Race {
                 self.heads.push(head);
             }
         }
-        // The thunks still to be evaluated, by task: those after each decision in flight, and those
-        // of each task waiting.
         let pending: Vec<(usize, usize)> = running
             .iter()
             .map(|running| (running.task.position, prover.get_next(&running.task)))
@@ -2190,7 +2128,6 @@ impl Race {
     }
 }
 
-// A report Prove It can't print as tlapm would: a method it couldn't try, which tlapm tries.
 fn check_report(report: &Report, is_proving: bool) -> Run<()> {
     if let Status::Unsupported { reason } = &report.status
         && (is_proving || !reason.is_empty())
@@ -2212,7 +2149,6 @@ fn check_report(report: &Report, is_proving: bool) -> Run<()> {
     Ok(())
 }
 
-// What the toolbox reports of an obligation once it is settled.
 fn format_report(report: &Report, obligation: &PrintedObligation) -> Run<String> {
     if report.status == Status::Trivial {
         return Ok(format_obligation_message(
@@ -2231,7 +2167,6 @@ fn format_report(report: &Report, obligation: &PrintedObligation) -> Run<String>
     Ok(text)
 }
 
-/// How far a failed obligation is normalized before it prints.
 #[derive(Clone, Copy)]
 enum Normalized {
     /// Prep.normalize_expand, for a new failure.
@@ -2267,7 +2202,6 @@ fn format_normalized(
     Ok(format!("{text}\n"))
 }
 
-// Toolbox.print_res_aux.
 fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<String> {
     let method = &attempt.attempt.method;
     let is_cooper = method.prover == "cooper";
@@ -2349,7 +2283,6 @@ fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<Stri
     ))
 }
 
-// Method.Fail, for an error obligation or one no method was tried on.
 fn format_failed_obligation(obligation: &PrintedObligation, reason: &str) -> String {
     format_obligation_message(
         obligation,

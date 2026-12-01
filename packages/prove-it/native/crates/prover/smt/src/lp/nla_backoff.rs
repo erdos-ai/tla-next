@@ -1,7 +1,5 @@
-// Ported from Z3 (src/math/lp/nla_backoff.h), MIT license, see z3-license.txt. When the core runs
-// its expensive engines.
+// Ported from Z3 (src/math/lp/nla_backoff.h), MIT license, see z3-license.txt.
 
-// backoff: how many calls to skip before the next run of an expensive engine.
 pub struct Backoff {
     delay: u64,
     delay_bound: u64,
@@ -32,7 +30,6 @@ impl Backoff {
     }
 }
 
-// squeeze_schedule: when to run the bounds optimization of the monomials.
 #[derive(Default)]
 pub struct SqueezeSchedule {
     fail_streak: u64,

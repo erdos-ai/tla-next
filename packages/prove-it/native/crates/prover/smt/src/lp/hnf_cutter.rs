@@ -1,7 +1,5 @@
 // Ported from Z3 (src/math/lp/hnf_cutter.cpp, and get_equality_and_right_side_for_term_on_current_x
-// in src/math/lp/lar_solver.cpp), MIT license, see z3-license.txt. Cuts from proofs: the integer
-// terms tight at the current solution form A x = b; with A in Hermite normal form H, a row of
-// H^-1 b that is fractional gives a cut that every integer solution meets.
+// in src/math/lp/lar_solver.cpp), MIT license, see z3-license.txt.
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
@@ -13,19 +11,15 @@ use crate::lp::hnf::{
 };
 use crate::lp::int_solver::{Lia, LiaMove};
 
-// The -1 of find_cut_row_index: no entry is fractional.
 const NO_ROW: usize = usize::MAX;
 
 struct TightTerm {
-    // The index of the term in lar_solver's terms.
     term: usize,
     is_upper: bool,
     right_side: Rational,
     dep: Dependency,
 }
 
-// get_equality_and_right_side_for_term_on_current_x: the non-strict bound of an integer term that
-// its current value meets, without infinitesimals.
 fn get_tight_term(lia: &Lia<'_, '_>, term_index: usize) -> Option<TightTerm> {
     let solver = &*lia.lra;
     let term = &solver.terms[term_index];
@@ -64,7 +58,6 @@ fn get_tight_term(lia: &Lia<'_, '_>, term_index: usize) -> Option<TightTerm> {
     None
 }
 
-// find_cut_row_index: a fractional entry, drawn uniformly by reservoir sampling.
 fn find_cut_row_index(lia: &mut Lia<'_, '_>, values: &[Rational]) -> usize {
     let mut result = NO_ROW;
     let mut count = 0;
@@ -90,7 +83,6 @@ fn find_cut_row_index(lia: &mut Lia<'_, '_>, values: &[Rational]) -> usize {
     result
 }
 
-// make_hnf_cut: the cut, in the term and the explanation of the integer solver.
 #[expect(
     clippy::needless_range_loop,
     reason = "a literal port of Z3's matrix loops, which index rows i, j, k and l together"
@@ -100,7 +92,6 @@ pub fn make_hnf_cut(lia: &mut Lia<'_, '_>) -> LiaMove {
     let limit_on_columns = lia.lra.settings().limit_on_columns_for_hnf_cutter;
     let mut tight_terms = Vec::new();
     let mut columns = Vec::new();
-    // Only looked up, never iterated.
     let mut local_columns = HashMap::new();
     let mut abs_max = Rational::zero();
     for term_index in 0..lia.lra.terms.len() {
@@ -180,7 +171,6 @@ pub fn make_hnf_cut(lia: &mut Lia<'_, '_>) -> LiaMove {
     if cut_row == NO_ROW {
         return LiaMove::Undef;
     }
-    // get_ei_H_minus_1: the row cutRow of the inverse of H.
     let mut inverse_row = vec![Rational::zero(); matrix.get_column_count()];
     inverse_row[cut_row] = Rational::one().div(&h[cut_row][cut_row]);
     for k in (0..cut_row).rev() {

@@ -1,8 +1,3 @@
-//! The pure builtins the TypeScript engine runs in the interpreter (`compileBridgedBuiltin`), on
-//! ids: SubSeq, SortSeq, Permutations, IsFiniteSet and the Bags operators. Each evaluates its
-//! value arguments in order and computes what the interpreter's builtin computes, and stops
-//! wherever the interpreter's fails, which then reports TLC's error.
-
 use std::collections::HashSet;
 
 use tla_ir::NodeId;
@@ -20,13 +15,8 @@ use super::{
 use crate::footprint::Footprint;
 use crate::machine::Machine;
 
-// Beyond these the interpreter would build more values than a model can use.
 const MAXIMUM_PERMUTED: usize = 10;
-/// What IsFiniteSet stops with where TLC fails asking a set it keeps lazy whether it is finite,
-/// or the engine can't tell what TLC answers.
 const LAZY_FINITE: Bail = Bail("unsupported: IsFiniteSet of a set TLC keeps lazy");
-/// What IsFiniteSet stops with where TLC may fail asking a set it keeps lazy whether it is
-/// finite (`SetCapValue.isFinite` and the like), which the evaluator of failures follows.
 const UNSURE_FINITE: Bail = Bail("IsFiniteSet of a set TLC may fail to tell finite");
 const MAXIMUM_SUB_BAGS: f64 = 1e6;
 
@@ -170,8 +160,6 @@ impl Compiler<'_> {
 }
 
 impl Compiler<'_> {
-    // The S of an operand written `Seq(S)`, Sequences' Seq.
-    // S of an operand written UNION S.
     fn union_operand(&self, operand: &Operand) -> Option<NodeId> {
         if operand.is_param {
             return None;
@@ -336,7 +324,6 @@ impl Compiler<'_> {
 }
 
 impl Applier {
-    /// Applies the operator to ids bound to its parameters, restoring the slots after.
     pub(crate) fn apply(&self, machine: &mut Machine<'_>, args: &[Id]) -> Outcome<Id> {
         let saved: Vec<Id> = self
             .slots
@@ -389,8 +376,6 @@ fn pairs_of(machine: &mut Machine<'_>, function: Id) -> (Vec<Id>, Vec<Id>) {
     (keys, values)
 }
 
-/// The positions `SubSeq(sequence, start, end)` takes, from and to, where TLC's SubSeq takes them,
-/// failing where it fails.
 pub(crate) fn sub_seq_bounds(
     machine: &Machine<'_>,
     sequence: Id,
@@ -544,7 +529,6 @@ fn permute(
     }
 }
 
-// The engine holds only finite sets and functions; the interpreter fails on anything else.
 fn is_finite_set(machine: &mut Machine<'_>, args: &[Id], _: &[Applier]) -> Outcome<Id> {
     let kind = machine.store.kind_of(args[0]);
     if kind == tla_values::store::KIND_ANY {
@@ -556,7 +540,6 @@ fn is_finite_set(machine: &mut Machine<'_>, args: &[Id], _: &[Applier]) -> Outco
     }
 }
 
-/// What IsABag of a function TLC keeps lazy stops with, for the evaluator of failures to word.
 pub(crate) const IS_A_BAG_OF_LAZY_FUNCTION: &str =
     "unsupported: IsABag of a function TLC keeps lazy";
 
@@ -598,8 +581,6 @@ fn add_counts(left: i64, right: i64) -> Outcome<i64> {
     Ok(sum)
 }
 
-// The count of an element in a bag, found by TLC's equality, which fails on values it can't
-// compare.
 fn find_count(machine: &mut Machine<'_>, bag: Id, element: Id) -> Outcome<Option<Id>> {
     for index in 0..machine.store.size_of(bag) {
         let key = machine.store.get_key(bag, index);
@@ -644,7 +625,6 @@ fn expect_bag(machine: &mut Machine<'_>, id: Id) -> Outcome<Id> {
     }
 }
 
-// The bags' pairs merged in order, the counts of equal elements added.
 fn merge_bags(machine: &mut Machine<'_>, bags: &[(Vec<Id>, Vec<Id>)]) -> Outcome<Id> {
     let mut keys: Vec<Id> = Vec::new();
     let mut counts: Vec<Id> = Vec::new();

@@ -1,5 +1,4 @@
 // Ported from Zenon's ext_tla.ml, as shipped in tlapm. Copyright 2008 INRIA, see LICENSE.
-//! The rules for tuples and records.
 
 use std::cmp::Ordering;
 use std::rc::Rc;

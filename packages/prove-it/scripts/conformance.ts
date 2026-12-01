@@ -16,7 +16,6 @@ interface ConformanceResult {
   expected: ExpectedResult;
   actual: ModelOutcome | undefined;
   detail: string | undefined;
-  // What the engine did, as its [engine] line says: completed, skipped or handed over.
   engine: string;
   engineLine: string | undefined;
 }
@@ -27,7 +26,6 @@ interface ModelRun {
 }
 
 const PASSING_PATH = join(CONFORMANCE_DIRECTORY, "passing.json");
-// The models the native check declines, each with its reason, which a run accepts declined.
 const DECLINED_PATH = join(CONFORMANCE_DIRECTORY, "declined.json");
 const RESULTS_PATH = join(CONFORMANCE_DIRECTORY, ".results.json");
 
@@ -40,7 +38,6 @@ const maximumTlcMilliseconds = Number(getArgument("--max-tlc-ms") ?? 20000);
 const filter = getArgument("--filter");
 const isUpdate = process.argv.includes("--update");
 const concurrency = Number(getArgument("--concurrency") ?? 4);
-// With --check, every model passing.json lists must still match TLC, or the run fails.
 const isChecked = process.argv.includes("--check");
 
 const runModel = (specPath: string, configPath: string) =>
@@ -74,8 +71,6 @@ const expectedById = new Map(expectedResults.map((result) => [result.id, result]
 const isLarge = (model: CorpusModel) =>
   (expectedById.get(model.id)?.tlcMilliseconds ?? 0) > maximumTlcMilliseconds;
 
-// TLC only errors after the time limit when it runs out of memory or disk on an unbounded state
-// space, so those runs have no verdict to compare.
 const models = findModels().filter((model) => {
   const expected = expectedById.get(model.id);
   return (
@@ -161,8 +156,6 @@ if (isChecked) {
   );
   const getVerdict = (id: string) =>
     results.find((result) => result.id === id)?.verdict ?? "not found";
-  // A listed model the run's options leave out is skipped; one the run didn't find, such as when
-  // the corpora weren't fetched, fails the run.
   const isSelected = (id: string) => {
     const expected = expectedById.get(id);
     return (
@@ -172,7 +165,6 @@ if (isChecked) {
     );
   };
   const regressed = [...passing].filter((id) => isSelected(id) && !matches.has(id));
-  // A model declined.json lists must still decline, or match, which `gained` reports.
   const declined: Record<string, string> = existsSync(DECLINED_PATH)
     ? JSON.parse(readFileSync(DECLINED_PATH, "utf8"))
     : {};

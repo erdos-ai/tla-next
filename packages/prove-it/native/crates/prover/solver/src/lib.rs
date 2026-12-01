@@ -12,12 +12,10 @@ mod run;
 #[cfg(not(target_arch = "wasm32"))]
 pub use run::run as run_program;
 
-/// A solver as Params makes it (`make_exec`) and Prep runs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Solver {
     /// The program `Params.get_exec` looks for.
     pub program: &'static str,
-    /// What the command line holds before the file.
     pub arguments: &'static [&'static str],
     /// The suffix of the file Prep's `mk_temps` writes the text to.
     pub suffix: &'static str,
@@ -65,7 +63,6 @@ pub fn decide(prover: &str, text: &str, limits: &Limits) -> Result<Decision, Dec
 
 #[cfg(not(target_arch = "wasm32"))]
 fn decide_with(solver: Solver, text: &str, limits: &Limits) -> Result<Decision, DecideError> {
-    // tlapm fails the method with an error that holds its PATH, which Prove It can't word.
     let Some(program) = run::find_program(solver.program) else {
         return Err(DecideError::Declined(format!(
             "{}, which isn't installed",

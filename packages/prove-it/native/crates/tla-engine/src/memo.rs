@@ -1,8 +1,3 @@
-//! Caches of pure computations keyed by the ids of what they read, as `src/engine/memo.ts` keeps
-//! them: a [`MemoTable`] of one to six keys, and an [`EpochCache`] for an expression that reads
-//! many variables of the current state but no primed one. A table that hits too rarely turns
-//! itself off after [`PROBATION`] lookups, as the TypeScript tables do.
-
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
@@ -12,35 +7,17 @@ use crate::symmetry::IntegerHasher;
 
 /// An empty entry, which no id is: ids count up from 0 and stop well short of it.
 pub const EMPTY: Id = u32::MAX;
-// The value of an entry being forgotten, until the entries that probed past it are placed again
-// (`MemoTable::forget_stored`): no id either.
 const GONE: Id = EMPTY - 1;
 
 const PROBATION: u64 = 1 << 13;
 const MINIMUM_HIT_RATE: f64 = 0.2;
-/// The most entries a table holds, shared out between the machines of a search on threads.
 pub const MAXIMUM_ENTRIES: usize = 1 << 22;
-// A full table takes no more entries, so a miss costs a lookup, mostly a miss to memory in a table
-// that size, on top of the evaluation, and saves nothing later. A full table fewer than
-// FULL_MINIMUM_HITS of whose FULL_WINDOW lookups hit turns off, and lets its memory go.
 const FULL_WINDOW: u64 = 1 << 16;
 const FULL_MINIMUM_HITS: u64 = FULL_WINDOW / 2;
-// A table of width 1 indexes its values by its key while it has at least one entry for every
-// DIRECT_SPARSITY ids its array spans past the first DIRECT_MINIMUM, and never past
-// DIRECT_MAXIMUM ids.
 const DIRECT_SPARSITY: usize = 16;
 const DIRECT_MINIMUM: usize = 1 << 16;
 const DIRECT_MAXIMUM: usize = 1 << 23;
 
-// A table of two keys or more clusters once it grows to CLUSTER_CAPACITY slots, past which its
-// rows mostly miss the cache: an entry's home is then a hash of its first key alone, so the entries
-// that share it, such as those a state's variable and the bound names of a quantifier over it key,
-// lie in one run that a state's lookups read from one place in memory. A smaller table stays
-// scattered by all its keys, which probes less.
-// Where too many entries share a first key, the runs grow long, and the table scatters its entries
-// for good as soon as the lookups of a window of WINDOW lookups have probed more than PROBE_BUDGET
-// slots past their homes: a run's slots are read one after another, mostly from the cache, so a
-// clustered table pays for far more probes than a scattered one makes.
 const WINDOW: u64 = 1 << 14;
 const PROBE_BUDGET: u64 = 32 * WINDOW;
 const CLUSTER_CAPACITY: usize = 1 << 12;
@@ -57,14 +34,10 @@ fn hash_keys(keys: &[Id]) -> u32 {
     keys.iter().fold(OFFSET_BASIS, |hash, &key| fold(hash, key))
 }
 
-/// One entry of a table of width one or two: its keys packed in one word, so a probe compares
-/// once, beside its value.
 #[derive(Clone, Copy)]
 struct Packed {
     key: u64,
     value: Id,
-    // How many recursive calls nested below the value's evaluation (`MemoTable::find`), in what
-    // would otherwise be the entry's padding.
     height: u32,
 }
 
@@ -94,42 +67,27 @@ fn wide_home(keys: &[Id]) -> usize {
     (hash ^ (hash >> 15)) as usize
 }
 
-// The part of a packed key that a clustered table hashes: its first key.
 const FIRST: u64 = 0xffff_ffff;
 
 /// A table of the values of one expression, keyed by the ids it reads.
 pub struct MemoTable {
     width: usize,
-    // A table of width 1 is keyed by one id, so while its keys are dense enough its values are an
-    // array indexed by the id, read without hashing or probing.
     direct: Vec<Id>,
-    // The heights of a direct table's entries, by key, once one isn't 0.
     direct_heights: Vec<u32>,
-    // Width 1 once it isn't direct, and width 2: open addressing over packed keys.
     packed: Vec<Packed>,
-    // Widths 3 to 6: open addressing over rows of the value, then the keys.
     wide: Vec<Id>,
     mask: usize,
     size: usize,
     lookups: u64,
     hits: u64,
-    // The slots probed past the home in this window of lookups.
     probes: u64,
     is_enabled: bool,
-    // Whether the table is a recursive definition's, which doesn't turn off once full and forgets
-    // what it holds then: a full table that took no more entries, or none at all, would make a
-    // recursion that reads a call twice exponential, at a room that depends on the threads. Its
-    // probation stands, which its first lookups decide on any number of threads.
     is_kept: bool,
     is_direct: bool,
     is_clustered: bool,
-    // Whether the table may cluster: it has two keys or more, and has never scattered.
     can_cluster: bool,
-    // The largest id stored since the table last forgot, so that it forgets only if it must.
     largest: Id,
-    // The most entries it takes.
     maximum: usize,
-    // The lookups of the current window since the table filled up, and their hits.
     full_lookups: u64,
     full_hits: u64,
     // How many recursive calls nest below each entry of a table of three keys or more whose
@@ -137,16 +95,10 @@ pub struct MemoTable {
     // expression again where it reads it, so its stack goes that much deeper there. A table of one
     // or two keys keeps the height beside the value.
     heights: HashMap<HeightKey, u32, BuildHasherDefault<IntegerHasher>>,
-    // Once the table has forgotten, as a thread's does at every level: where it stored since it
-    // last did, a direct table's keys or the slots of the others, so that forgetting again costs
-    // what was stored and not the table's room. None before that, and once a rehash has moved the
-    // entries, until the table next forgets.
     stored: Option<Vec<u32>>,
-    // The bound the table last forgot from: every entry stored before then is below it.
     floor: Id,
 }
 
-/// An entry's keys, padded to six with [`EMPTY`], hashed two keys to a word.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct HeightKey([Id; 6]);
 
@@ -220,9 +172,6 @@ impl MemoTable {
         self.maximum = maximum;
     }
 
-    /// Takes no more than `maximum` entries from now on, nor more than it took before: its
-    /// misses cost less than a row of a longer table. Full, it turns off as any table does
-    /// where too few lookups hit.
     #[inline]
     pub(crate) fn shorten(&mut self, maximum: usize) {
         self.maximum = self.maximum.min(maximum);
@@ -292,8 +241,6 @@ impl MemoTable {
         }
     }
 
-    // Scatters a clustered table's entries once its lookups have probed too far, and starts a new
-    // window at the end of one.
     #[inline(always)]
     fn review(&mut self) {
         if self.probes > PROBE_BUDGET {
@@ -328,8 +275,6 @@ impl MemoTable {
         slot
     }
 
-    // Grows a direct table's array to hold the id, or makes the table a hash table when its keys
-    // are too sparse for the array that would take.
     fn reserve_direct(&mut self, id: Id) {
         let capacity = (2 * self.direct.len()).max(id as usize + 1);
         if capacity <= DIRECT_MAXIMUM && capacity <= DIRECT_SPARSITY * self.size + DIRECT_MINIMUM {
@@ -351,7 +296,6 @@ impl MemoTable {
         }
     }
 
-    // Counts a lookup, and says whether the table is on once its probation ends.
     #[inline(always)]
     fn open(&mut self) -> bool {
         self.lookups += 1;
@@ -378,8 +322,6 @@ impl MemoTable {
         self.wide = Vec::new();
     }
 
-    // Counts a full table's lookup, and turns the table off at the end of a window in which too
-    // few of them hit.
     #[inline(always)]
     fn review_full(&mut self, is_hit: bool) {
         if self.is_kept || self.size < self.maximum {
@@ -396,7 +338,6 @@ impl MemoTable {
         }
     }
 
-    // Whether the table takes another entry. A kept table that is full forgets what it holds.
     fn has_room(&mut self) -> bool {
         if self.is_kept && self.size >= self.maximum {
             self.clear();
@@ -417,7 +358,6 @@ impl MemoTable {
         }
     }
 
-    // Makes room for a new entry, or says the table takes no more.
     fn claim(&mut self) -> bool {
         if !self.has_room() {
             return false;
@@ -435,7 +375,6 @@ impl MemoTable {
             return;
         }
         if self.largest < bound {
-            // Nothing it holds goes, so nothing it stored since it last forgot may go later.
             if bound >= self.floor
                 && let Some(stored) = &mut self.stored
             {
@@ -446,7 +385,6 @@ impl MemoTable {
         }
         self.heights
             .retain(|keys, _| keys.0.iter().all(|&key| key == EMPTY || key < bound));
-        // What is kept is below the bound, which a later, lower bound may still have to forget.
         self.largest = bound.saturating_sub(1);
         let mut stored = match self.stored.take() {
             Some(stored) if bound >= self.floor => {
@@ -463,7 +401,6 @@ impl MemoTable {
         self.floor = bound;
     }
 
-    // `forget_from` by every entry the table has room for, into a new array for a hashed table.
     fn forget_all(&mut self, bound: Id) {
         if self.is_direct {
             self.direct.truncate(bound as usize);
@@ -501,9 +438,6 @@ impl MemoTable {
         }
     }
 
-    // `forget_from` by the entries stored since the table last forgot, the only ones that may
-    // hold an id from the bound on: each of those that does goes, and in a hashed table the
-    // entries of its run, which may have probed past it, are placed again.
     fn forget_stored(&mut self, bound: Id, stored: &[u32]) {
         if self.is_direct {
             for &key in stored {
@@ -543,7 +477,6 @@ impl MemoTable {
             if self.value_at(slot) != GONE {
                 continue;
             }
-            // The run's first entry that goes: the entries before it stay where they are.
             let mut before = (slot + self.mask) & self.mask;
             while self.value_at(before) != EMPTY {
                 if self.value_at(before) == GONE {
@@ -593,7 +526,6 @@ impl MemoTable {
         }
     }
 
-    // Notes where the table stored, once it forgets.
     #[inline(always)]
     fn note_stored(&mut self, place: usize) {
         if let Some(stored) = &mut self.stored {
@@ -634,7 +566,6 @@ impl MemoTable {
             let mut slot = self.wide_home(keys);
             let value = loop {
                 let row = &self.wide[slot * stride..(slot + 1) * stride];
-                // Compared key by key, which beats a call to memcmp for six keys or fewer.
                 if row[0] == EMPTY || row[1..].iter().zip(keys).all(|(stored, key)| stored == key) {
                     break row[0];
                 }
@@ -702,7 +633,6 @@ impl MemoTable {
         self.store(keys, value, 0)
     }
 
-    // Stores a value for the keys, and in a table of one or two keys its height.
     fn store(&mut self, keys: &[Id], value: Id, height: u32) -> bool {
         self.largest = keys
             .iter()
@@ -731,7 +661,6 @@ impl MemoTable {
             }
         }
         if self.width <= 2 && self.is_enabled {
-            // An evaluation that stored its own keys within it is stored again with its height.
             let key = pack(keys);
             let mut slot = self.packed_home(key);
             while self.packed[slot].value != EMPTY {
@@ -776,7 +705,6 @@ pub struct EpochCache {
     epochs: [u64; EPOCH_ENTRIES],
     keys: [[Id; EPOCH_KEYS]; EPOCH_ENTRIES],
     values: [Id; EPOCH_ENTRIES],
-    // How many recursive calls nested below each entry's evaluation, as a table keeps them.
     heights: [u32; EPOCH_ENTRIES],
     lookups: u64,
     hits: u64,
@@ -809,7 +737,6 @@ impl EpochCache {
     }
 
     pub fn get(&mut self, epoch: u64, entry: usize, keys: &[Id; EPOCH_KEYS]) -> Id {
-        // A cache whose expression is evaluated about once per state only costs.
         self.lookups += 1;
         if self.lookups == PROBATION
             && (self.hits as f64) < self.lookups as f64 * EPOCH_MINIMUM_HIT_RATE
@@ -878,13 +805,11 @@ mod tests {
             assert_eq!(table.height(&other), 0);
             table.forget_from(100);
             assert_eq!(table.height(&keys), 1500);
-            // An entry that reads a forgotten id goes with its height; the others keep theirs.
             table.forget_from(10);
             assert_eq!(table.get(&keys), EMPTY);
             assert_eq!(table.height(&keys), 0);
             assert_eq!(table.get(&low), 6);
             assert_eq!(table.height(&low), 700);
-            // A value stored again for the keys keeps the height of its own evaluation.
             table.set_with_height(&low, 6, 0);
             assert_eq!(table.height(&low), 0);
         }
@@ -1021,9 +946,6 @@ mod tests {
         }
     }
 
-    // A recursion that reads each call twice, as `F[i-1]` in IsSimpleCycle, keyed by a candidate
-    // and the argument: a kept table that is full forgets what it holds rather than take no more,
-    // so each second read still hits, however many candidates fill it.
     #[test]
     fn a_full_kept_table_forgets_and_keeps_hitting() {
         for width in 1..=6 {
@@ -1063,8 +985,6 @@ mod tests {
         assert!(table.is_enabled());
     }
 
-    // A recursive definition's table that rarely hits turns off at its probation, as any table
-    // does: that is decided by its first lookups, whatever the threads.
     #[test]
     fn a_kept_table_that_rarely_hits_turns_off() {
         let mut table = MemoTable::kept(2);
@@ -1104,7 +1024,6 @@ mod tests {
                 assert_eq!(table.get(&keys(key)), expected, "width {width}, key {key}");
             }
             assert_eq!(table.size(), 20);
-            // Each entry kept reads or holds an id from 50 on.
             table.forget_from(50);
             for key in 0..100u32 {
                 assert_eq!(table.get(&keys(key)), EMPTY, "width {width}, key {key}");
@@ -1113,10 +1032,6 @@ mod tests {
         }
     }
 
-    // A table that forgets by what it stored since it last forgot keeps what one that forgets
-    // by every entry keeps, level after level of a thread: bounds that rise, each level storing
-    // entries below its bound and from it on, with a table small enough to stay clustered or
-    // scattered and one that grows as it goes.
     #[test]
     fn forgets_by_what_it_stored_what_it_forgets_by_every_entry() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -1150,7 +1065,6 @@ mod tests {
                         if whole.get(&keys) == EMPTY {
                             whole.set(&keys, value);
                         }
-                        // Hits enough to stay on past its probation.
                         for _ in 0..2 {
                             assert_eq!(logged.get(&keys), whole.get(&keys));
                         }

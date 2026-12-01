@@ -1,7 +1,3 @@
-//! The checks of the TLA+ extension's rules that rewrite a subterm in place: evaluating a function
-//! application, DOMAIN, IF, CASE, Len, or a formula used as a term. Each rule names the context of
-//! the subterm as a lambda, (\x. context).
-
 use super::records::get_fields;
 use super::terms::{
     Checked, Checker, RuleSpec, Term, TermKind, UncheckedError, and, app, domain, ensure, equal,
@@ -26,7 +22,6 @@ fn find(hole: &str, context: &Term, candidate: &Term) -> Option<Term> {
     (0..context.arity()).find_map(|index| find(hole, &context.arg(index), &candidate.arg(index)))
 }
 
-// The term that fills the hole of a context to give a formula.
 fn get_filled(lambda: &Term, formula: &Term) -> Checked<Term> {
     ensure(lambda.kind() == TermKind::Lam)?;
     find(lambda.arg(0).symbol(), &lambda.arg(1), formula).ok_or(UncheckedError)
@@ -59,7 +54,6 @@ fn get_case_branches(lambda: &Term, args: &[Term], condition: &Term) -> Vec<Vec<
     }
 }
 
-// A formula used as a term splits into the cases where it equals TRUE and FALSE.
 fn get_bool_case_spec(
     checker: &mut Checker<'_>,
     args: &[Term],
@@ -88,7 +82,6 @@ fn get_bool_case_spec(
     )
 }
 
-// `/^(0|[1-9][0-9]*)$/`.
 fn is_numeral(text: &str) -> bool {
     text == "0"
         || (!text.is_empty()
@@ -268,7 +261,6 @@ fn tuple_len(args: &[Term], checker: &mut Checker<'_>) -> Checked<RuleSpec> {
     })
 }
 
-/// `REWRITE_RULES`.
 pub fn rewrite_rules(
     name: RuleName,
     args: &[Term],

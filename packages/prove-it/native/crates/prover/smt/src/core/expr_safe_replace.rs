@@ -1,10 +1,4 @@
-//! Ported from Z3 (src/ast/rewriter/expr_safe_replace.cpp), MIT license, through
-//! `expr-safe-replace.ts`. Replaces subterms by terms, under quantifiers too, without rewriting.
-//! Like Z3, it visits the arguments of an application from the last one, and holds the expressions
-//! it creates.
-//!
-//! Under a quantifier it applies another replacer, so the nesting of quantifiers is a recursion,
-//! which stops past `MAX_RECURSION_DEPTH`.
+//! Ported from Z3 (src/ast/rewriter/expr_safe_replace.cpp), MIT license.
 
 use std::collections::HashMap;
 
@@ -20,7 +14,6 @@ pub struct ExprSafeReplace {
     pub targets: RefVector,
     refs: RefVector,
     cache: HashMap<Expr, Expr>,
-    // The nesting of the expr_safe_replace and var_subst that apply this one.
     depth: usize,
 }
 
@@ -111,7 +104,6 @@ impl ExprSafeReplace {
         Ok(result)
     }
 
-    // Replaces the quantifier, or pushes the children it still needs.
     fn apply_quantifier(
         &mut self,
         m: &mut AstManager,
@@ -240,7 +232,6 @@ impl ExprSafeReplace {
         m.dec_ref(body)
     }
 
-    /// ~expr_safe_replace.
     pub fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.cache.clear();
         self.refs.reset(m)?;

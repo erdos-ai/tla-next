@@ -1,12 +1,9 @@
 // Ported from Z3 (src/math/lp/static_matrix.h, src/math/lp/static_matrix_def.h), MIT license, see
-// z3-license.txt. The sparse tableau: every row cell knows the offset of its column cell and back,
-// and cells are removed by moving the last cell of the strip into their place, so the order of
-// the cells is Z3's.
+// z3-license.txt.
 use prove_num::Rational;
 
 use crate::lp::lar_term::LarTerm;
 
-// The -1 of TypeScript's row offsets: the column is not in the row.
 const NO_OFFSET: usize = usize::MAX;
 
 fn get_term_cells(term: &LarTerm) -> Vec<(usize, Rational)> {
@@ -78,7 +75,6 @@ impl StaticMatrix {
         self.row_offsets.clear();
     }
 
-    // set: appends a nonzero cell to the row and to the column.
     pub fn set(&mut self, row: usize, column: usize, coeff: Rational) {
         if coeff.is_zero() {
             return;
@@ -100,7 +96,6 @@ impl StaticMatrix {
         });
     }
 
-    // TypeScript passes the row's cells and the cell; here the row and the cell's offset in it.
     pub fn remove_element(&mut self, row: usize, cell_offset: usize) {
         let column = self.rows[row][cell_offset].column;
         let column_offset = self.rows[row][cell_offset].offset;
@@ -127,8 +122,6 @@ impl StaticMatrix {
         }
     }
 
-    // pivot_row_to_row_given_cell: eliminates the pivot column from the row of the cell by adding a
-    // multiple of the pivot row.
     pub fn pivot_row_to_row_given_cell(
         &mut self,
         pivot_row: usize,
@@ -186,7 +179,6 @@ impl StaticMatrix {
         }
     }
 
-    // add_rows: adds row from multiplied by alpha to row to.
     pub fn add_rows(&mut self, alpha: &Rational, from: usize, to: usize) {
         let cells: Vec<(usize, Rational)> = self.rows[from]
             .iter()
@@ -195,8 +187,6 @@ impl StaticMatrix {
         self.add_cells_to_row(to, &cells, alpha, NO_OFFSET);
     }
 
-    // pivot_row_to_row_given_cell_with_sign: eliminates the pivot column from the row of the cell by
-    // adding the pivot row times the sign.
     pub fn pivot_row_to_row_given_cell_with_sign(
         &mut self,
         pivot_row: usize,
@@ -211,7 +201,6 @@ impl StaticMatrix {
         self.pivot_cells_to_row(&cells, cell, pivot_column, sign);
     }
 
-    // pivot_term_to_row_given_cell: the same with the cells of a term in place of the pivot row.
     pub fn pivot_term_to_row_given_cell(
         &mut self,
         term: &LarTerm,
@@ -222,7 +211,6 @@ impl StaticMatrix {
         self.pivot_cells_to_row(&get_term_cells(term), cell, pivot_column, sign);
     }
 
-    // add_term_to_row: adds the term multiplied by alpha to the row.
     pub fn add_term_to_row(&mut self, alpha: &Rational, term: &LarTerm, row: usize) {
         for entry in term.iter() {
             self.add_columns_up_to(entry.0);
@@ -243,8 +231,6 @@ impl StaticMatrix {
         self.add_cells_to_row(target, cells, &alpha, pivot_column);
     }
 
-    // The cells times alpha added to the row, skipping a column, and the cells that cancel removed
-    // from the end. NO_OFFSET as the skipped column skips none, as TypeScript's -1.
     fn add_cells_to_row(
         &mut self,
         row: usize,
@@ -287,15 +273,12 @@ impl StaticMatrix {
         }
     }
 
-    // fill_last_row_with_pivoting: the row of a new basic column for a term, with the basic columns
-    // of the term substituted by their rows.
     pub fn fill_last_row_with_pivoting(
         &mut self,
         term: &LarTerm,
         basic: usize,
         basis_heading: &[i64],
     ) {
-        // TypeScript's sparse work array, whose holes are zero.
         let mut work: Vec<Rational> = Vec::new();
         let mut index: Vec<usize> = Vec::new();
         fn get_work(work: &[Rational], column: usize) -> Rational {
@@ -321,7 +304,6 @@ impl StaticMatrix {
         let pivot_columns: Vec<usize> = std::iter::once(basic)
             .chain(term.iter().map(|entry| entry.0))
             .collect();
-        // pivotOut: the column's row, when it is basic, substituted into the work row.
         for column in pivot_columns {
             let row_index = basis_heading[column];
             if row_index < 0 {

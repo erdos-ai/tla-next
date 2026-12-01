@@ -1,6 +1,4 @@
-//! Ported from Z3 (src/smt/theory_lra.cpp), MIT license, see z3-license.txt, through
-//! `theory-lra-model.ts`. The model of theory_lra: the values of its variables, and the equalities
-//! between shared terms with equal values that it assumes.
+//! Ported from Z3 (src/smt/theory_lra.cpp), MIT license, see z3-license.txt.
 
 use std::collections::{HashMap, HashSet};
 
@@ -40,7 +38,6 @@ impl Context {
         self.is_relevant(self.node(node).owner) && self.lra_is_shared(node)
     }
 
-    /// The key the TypeScript writes as `${isInt}:${value}`.
     fn lra_value_key(&mut self, th_var: i32) -> (bool, Impq) {
         let column = self.lra_register_var(th_var);
         (
@@ -49,7 +46,6 @@ impl Context {
         )
     }
 
-    /// random_update: moves the values of shared variables that collide with others.
     fn lra_random_update(&mut self) {
         if self
             .lra_with_nla(|nla| nla.has_relevant_monomial())
@@ -89,7 +85,6 @@ impl Context {
         }
     }
 
-    /// assume_eqs: model-based theory combination.
     pub(crate) fn lra_assume_eqs(&mut self) -> Result<bool, SmtError> {
         if self.lra_delayed_assume_eqs()? {
             return Ok(true);
@@ -106,7 +101,6 @@ impl Context {
             if !self.lra_is_relevant_and_shared(self.theory_get_enode(th_var)) {
                 continue;
             }
-            // m_model_eqs: with nlsat's model, the values are compared one by one.
             let key = self.lra_value_key(th_var);
             let other = if self.lra_is_using_nra_model() {
                 let mut found = None;
@@ -215,7 +209,6 @@ impl Context {
         {
             return Ok(Some(self.lra_get_value_expr(th_var)));
         }
-        // nlsat's value, zero for an integer whose value is not one.
         let anum = self.lra_with_nra_model(|nla| get_nl_value(nla, th_var))?;
         let value = anum.value();
         if self.lra_is_int_var(th_var) {
@@ -231,7 +224,6 @@ impl Context {
         }
     }
 
-    /// is_eq: whether two variables have the same value, in nlsat's model when nla uses it.
     fn lra_is_eq(&mut self, first: i32, second: i32) -> Result<bool, SmtError> {
         if self.lra_is_using_nra_model() {
             return self.lra_with_nra_model(|nla| {
@@ -246,8 +238,6 @@ impl Context {
         Ok(solver.get_value(first_column) == solver.get_value(second_column))
     }
 
-    /// nla's view for reading nlsat's model, which `lra_is_using_nra_model` says nla has. Reading
-    /// it consults no relevancy, so the view answers none, unlike `lra_with_nla`'s.
     fn lra_with_nra_model<T>(
         &mut self,
         body: impl FnOnce(&mut Nla<'_, 'static>) -> Result<T, SmtError>,
@@ -305,8 +295,6 @@ impl Context {
         self.lra_is_shared_with_underspecified(root)
     }
 
-    /// theory_lra::is_shared: whether the class is an argument of a division by a term or by
-    /// zero.
     fn lra_is_shared_with_underspecified(&self, root: EnodeId) -> bool {
         let terms = &self.lra().underspecified_terms;
         let count = terms.len();
@@ -327,7 +315,6 @@ impl Context {
             .any(|parent| self.lra_is_underspecified(self.node(*parent).owner))
     }
 
-    /// arith_util::is_underspecified.
     fn lra_is_underspecified(&self, expr: Expr) -> bool {
         let op = self.m.get_op(expr);
         op == OP_DIV
@@ -339,7 +326,6 @@ impl Context {
     }
 }
 
-/// nl_value: the value of a variable in nlsat's model, a term's the sum over its columns.
 fn get_nl_value(nla: &mut Nla<'_, '_>, th_var: i32) -> Result<Anum, SmtError> {
     let column = nla.lra.external_to_local_column(th_var as usize);
     if !nla.lra.has_term(column) {
@@ -378,8 +364,6 @@ mod tests {
     use crate::core::smtlib_parser::parse_smtlib;
     use crate::util::rlimit::ResourceLimit;
 
-    // context::is_shared of Z3 4.8.9 keeps no answer (smt_context.cpp:4493): a pop that deletes
-    // the parent that made a class shared makes it unshared again.
     #[test]
     fn asks_again_whether_a_class_is_shared() {
         let mut m = AstManager::new(ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)));

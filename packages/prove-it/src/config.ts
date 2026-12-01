@@ -174,7 +174,6 @@ const tokenizeConfig = (source: string) => {
   return tokens;
 };
 
-// TLC's messages for a configuration file it can't read, from ModelConfig.parse.
 const createSyntaxError = (line: number, problem: string) =>
   new TlaConfigError(`TLC found an error in the configuration file at line ${line}\n${problem}`);
 
@@ -269,7 +268,6 @@ export const parseConfig = (source: string): ModelConfig => {
     throw createSyntaxError(token.line, "It was expecting a value, but did not find it.");
   };
 
-  // A module name in brackets after = or <-, which applies the assignment in that module.
   const parseModuleScope = (operator: string) => {
     const name = advance();
     if (name.kind === "End") {
@@ -406,7 +404,6 @@ const formatValue = (value: ConfigValue): string =>
           ? value.name
           : `{${value.elements.map(formatValue).join(", ")}}`;
 
-// The objects' fields in one order, so that their texts compare.
 const getCanonical = (value: unknown) =>
   JSON.stringify(value, (_, inner) =>
     inner !== null && typeof inner === "object" && !Array.isArray(inner)
@@ -414,8 +411,6 @@ const getCanonical = (value: unknown) =>
       : inner,
   );
 
-// The configuration file that holds a ModelConfig, or undefined for one no file holds, which
-// parseConfig wouldn't read back as the same object, as for an object of another shape.
 export const formatConfig = (config: ModelConfig) => {
   const scope = (module: string | undefined) => (module === undefined ? "" : `[${module}] `);
   try {

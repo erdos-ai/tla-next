@@ -32,8 +32,6 @@ pub struct BindingRead {
     pub reads: Arc<Footprint>,
 }
 
-// What it reads is the same whichever names it reads it through: a recursive definition's body
-// compiles until what it reads settles, and binds its names anew each time.
 impl PartialEq for Footprint {
     fn eq(&self, other: &Footprint) -> bool {
         self.vars == other.vars && self.primes == other.primes && self.slots == other.slots
@@ -146,7 +144,6 @@ impl Footprint {
         self.vars.len() + self.primes.len() + self.slots.len()
     }
 
-    // What it reads beside the names bound once it reads, and those names.
     fn beside(&self) -> (&[u32], &[u32], &[u32], &[BindingRead]) {
         match &self.through {
             Some(through) => (

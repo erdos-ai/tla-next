@@ -51,7 +51,6 @@ pub fn add_sany_message(messages: &mut Vec<SanyMessage>, message: SanyMessage) {
     }
 }
 
-/// `Location.toString`.
 pub fn format_sany_location(location: &MessageLocation) -> String {
     match location {
         MessageLocation::Unknown => "Unknown location".to_owned(),
@@ -75,7 +74,6 @@ pub fn format_sany_location(location: &MessageLocation) -> String {
     }
 }
 
-/// An insertion-ordered set of nodes, as a TypeScript `Set<SymbolNode>`.
 pub type NodeSet = OrderedMap<NodeId, ()>;
 
 /// SANY's ArgLevelParam: the level of argument `index` of operator `op` depends on `param`.
@@ -113,7 +111,6 @@ pub struct LevelFields {
 }
 
 impl Default for LevelFields {
-    /// `createLevelFields`: a node is level-correct until its check finds otherwise.
     fn default() -> Self {
         LevelFields {
             level_checked: 0,
@@ -129,7 +126,6 @@ impl Default for LevelFields {
     }
 }
 
-/// SANY's kinds of declared symbols, from `tla2sany.semantic.ASTConstants`.
 pub const CONSTANT_DECL_KIND: u32 = 2;
 pub const VARIABLE_DECL_KIND: u32 = 3;
 pub const NEW_CONSTANT_KIND: u32 = 24;
@@ -182,7 +178,6 @@ pub struct OpDef {
     pub max_levels: Vec<u8>,
     pub min_max_level: Option<Vec<Vec<u8>>>,
     pub labels: OrderedMap<Name, NodeId>,
-    /// The DEFINE, USE, HIDE or INSTANCE step that a NumberedProofStep definition names.
     pub step: Option<NodeId>,
 }
 
@@ -215,8 +210,6 @@ pub struct ThmOrAssumpDef {
     pub min_max_level: Vec<Vec<u8>>,
 }
 
-/// A module. Its level fields are the node's `LevelFields` (`level_correct`, `arg_level_params`,
-/// `level_constraints`, `arg_level_constraints`).
 #[derive(Clone, Debug)]
 pub struct Module {
     pub name: Name,
@@ -227,7 +220,6 @@ pub struct Module {
     pub definitions: Vec<NodeId>,
     pub op_defs_in_recursive_section: Vec<NodeId>,
     pub is_level_checked: bool,
-    /// ModuleNode.getRecords: the record constructors and sets of records generated for it.
     pub records: Vec<NodeId>,
 }
 
@@ -346,7 +338,6 @@ pub struct UseOrHide {
     pub location: SanyLocation,
 }
 
-/// A node's kind with its own fields, one variant per interface of `nodes.ts`.
 #[derive(Clone, Debug)]
 pub enum NodeKind {
     FormalParam(FormalParam),
@@ -400,14 +391,12 @@ pub enum NodeKind {
 
 #[derive(Clone, Debug)]
 pub struct Node {
-    /// SANY's UID.
     pub uid: u32,
     pub levels: LevelFields,
     pub kind: NodeKind,
 }
 
 impl Node {
-    /// The node's name, for the symbols: FormalParam, OpDecl, OpDef, ThmOrAssumpDef and Module.
     pub fn symbol_name(&self) -> Option<&Name> {
         match &self.kind {
             NodeKind::FormalParam(node) => Some(&node.name),
@@ -452,7 +441,6 @@ impl Node {
         }
     }
 
-    /// `getSymbolArity`.
     pub fn symbol_arity(&self) -> usize {
         match &self.kind {
             NodeKind::FormalParam(node) => node.arity,
@@ -463,13 +451,11 @@ impl Node {
         }
     }
 
-    /// `isAbsent`.
     pub fn is_absent(&self) -> bool {
         matches!(&self.kind, NodeKind::OpAppl(node) if node.is_absent)
     }
 }
 
-/// The arena of a specification's nodes.
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
     pub nodes: Vec<Node>,
@@ -535,7 +521,6 @@ impl Graph {
         }
     }
 
-    /// `addToContext` of the symbol `symbol` to the context of `module`.
     pub fn add_to_module_context(&mut self, module: NodeId, symbol: NodeId) {
         let (key, hash_key) = get_symbol_key(self.node(symbol));
         let module = self.module_mut(module).expect("a module");
@@ -652,7 +637,6 @@ impl Context {
         self.threshold = capacity * 3 / 4;
     }
 
-    /// `putHashtableValue`: a key always comes with the same `hash_key`, its symbol's name.
     fn put(&mut self, key: Name, hash_key: &str, value: NodeId) {
         if let Some(&position) = self.positions.get(&key) {
             self.entries[position].value = value;
@@ -669,20 +653,17 @@ impl Context {
         self.positions.insert(key, position);
     }
 
-    /// `addToContext`, given the symbol's key and name (`get_symbol_key`).
     pub fn add(&mut self, key: Name, hash_key: &str, symbol: NodeId) {
         self.put(key, hash_key, symbol);
         self.symbols.push(symbol);
     }
 
-    /// `getContextSymbol`.
     pub fn get_symbol(&self, name: &str) -> Option<NodeId> {
         self.positions
             .get(name)
             .map(|&position| self.entries[position].value)
     }
 
-    /// `getContextModule`.
     pub fn get_module(&self, name: &str) -> Option<NodeId> {
         self.get_symbol(&format!("{MODULE_KEY_PREFIX}{name}"))
     }
@@ -758,8 +739,6 @@ mod tests {
         assert_eq!(get_java_hash("polygenelubricants"), i32::MIN);
     }
 
-    /// `Hashtable.elements()` of the first n names, each put with its index, as OpenJDK 21
-    /// enumerates them.
     #[test]
     fn hashtable_enumerates_as_java_does() {
         let names = [

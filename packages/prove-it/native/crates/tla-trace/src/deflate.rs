@@ -147,7 +147,6 @@ fn reverse_bits(mut code: u32, length: usize) -> u32 {
     reversed
 }
 
-// `gen_codes`: the code of each symbol of a nonzero length up to `max_code`, the rest 0.
 fn generate_codes(lengths: &[u16], max_code: usize, bit_counts: &[u16]) -> Vec<u16> {
     let mut next_code = [0u16; MAX_BITS + 1];
     let mut code: u32 = 0;
@@ -167,8 +166,6 @@ fn generate_codes(lengths: &[u16], max_code: usize, bit_counts: &[u16]) -> Vec<u
     codes
 }
 
-// A dynamic tree of trees.c (`ct_data` with its `tree_desc`): zlib keeps the frequency and the code
-// in one field, and the parent and the length in another, which here are apart.
 struct Tree {
     frequencies: Vec<u32>,
     codes: Vec<u16>,
@@ -304,7 +301,6 @@ impl<'a> State<'a> {
         self.insert_hash = ((self.insert_hash << HASH_SHIFT) ^ usize::from(byte)) & HASH_MASK;
     }
 
-    // `INSERT_STRING`: the previous head of the string's chain.
     fn insert_string(&mut self, position: usize) -> usize {
         self.update_hash(self.window[position + MIN_MATCH - 1]);
         let head = self.head[self.insert_hash];
@@ -577,7 +573,6 @@ impl<'a> State<'a> {
         self.bit_count = 0;
     }
 
-    // `smaller`: by frequency, then by depth.
     fn is_smaller(&self, kind: TreeKind, left: usize, right: usize) -> bool {
         let frequencies = match kind {
             TreeKind::Literal => &self.literal_tree.frequencies,

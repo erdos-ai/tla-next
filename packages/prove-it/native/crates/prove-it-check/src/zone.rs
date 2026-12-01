@@ -10,7 +10,6 @@ pub struct Rule {
     daylight: Option<(i64, Transition, Transition)>,
 }
 
-/// When daylight time starts or ends: a day of the year and the local time of day.
 #[derive(Debug, PartialEq, Clone, Copy)]
 struct Transition {
     day: Day,
@@ -43,7 +42,6 @@ impl Zone {
         rule: None,
     };
 
-    /// The zone of this process.
     pub fn local() -> Self {
         match std::env::var("TZ") {
             Ok(name) => Self::named(name.strip_prefix(':').unwrap_or(&name)),
@@ -79,7 +77,6 @@ impl Zone {
         }
     }
 
-    /// Whether the zone is UTC at every time.
     pub fn is_utc(&self) -> bool {
         self.transitions.iter().all(|&(_, offset)| offset == 0)
             && self.initial == 0
@@ -225,7 +222,6 @@ fn parse_number(rest: &mut &str) -> Option<i64> {
     Some(number)
 }
 
-/// `[+-]hh[:mm[:ss]]`, in seconds.
 fn parse_time(rest: &mut &str) -> Option<i64> {
     let sign = match rest.chars().next() {
         Some('-') => -1,
@@ -282,7 +278,6 @@ pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 impl Transition {
-    /// The UTC second the transition happens in a year, its local time in the given offset.
     fn at(self, year: i64, offset: i64) -> i64 {
         let january = days_from_civil(year, 1, 1);
         let day = match self.day {
@@ -290,7 +285,6 @@ impl Transition {
             Day::Zero(day) => january + day,
             Day::Month(month, week, weekday) => {
                 let first = days_from_civil(year, month, 1);
-                // 1970-01-01 was a Thursday, weekday 4.
                 let first_weekday = (first + 4).rem_euclid(7);
                 let next_month = if month == 12 {
                     days_from_civil(year + 1, 1, 1)
@@ -338,7 +332,6 @@ mod tests {
         let new_york = parse_rule("EST5EDT,M3.2.0,M11.1.0").expect("a rule");
         assert_eq!(new_york.offset(utc(2026, 1, 15, 12)), -5 * 3600);
         assert_eq!(new_york.offset(utc(2026, 7, 15, 12)), -4 * 3600);
-        // 2026-03-08 02:00 EST is 07:00 UTC; 2026-11-01 02:00 EDT is 06:00 UTC.
         assert_eq!(new_york.offset(utc(2026, 3, 8, 7) - 1), -5 * 3600);
         assert_eq!(new_york.offset(utc(2026, 3, 8, 7)), -4 * 3600);
         assert_eq!(new_york.offset(utc(2026, 11, 1, 6) - 1), -4 * 3600);
@@ -362,7 +355,6 @@ mod tests {
 
     #[test]
     fn reads_a_tzif_file_and_its_footer() {
-        // A version 2 file with one transition, in 1990 to +1h, and a footer rule after it.
         let mut bytes = b"TZif2".to_vec();
         bytes.resize(44, 0);
         bytes.extend(b"TZif2");

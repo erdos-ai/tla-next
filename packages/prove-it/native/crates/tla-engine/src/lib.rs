@@ -1,8 +1,3 @@
-//! Prove It's native engine. M4 (native/DESIGN.md 11) compiles expressions: [`compile`] turns the
-//! expressions of an engine IR into closures over the ids of a tla-values store, as
-//! `src/engine/compile.ts` turns the TypeScript AST into closures over its ids, and a
-//! [`machine::Machine`] runs them. The search is M5's.
-
 pub mod checkpoint;
 pub mod clock;
 pub mod compile;

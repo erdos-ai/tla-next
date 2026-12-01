@@ -1,13 +1,7 @@
-// Runs a script's work on each item, such as a recorded module, in worker processes, --jobs of them
-// at once, each taking one item at a time, largest first. The script forks itself with --worker,
-// and a worker does the work on each item the parent sends it, by index.
-
 import { fork } from "node:child_process";
 
 import { getOption } from "./corpora";
 
-// The results by module index. A module whose worker exits mid-module has none. In a worker, it
-// never resolves. A worker wraps each result, as a process can't send undefined.
 export const runModuleWorkers = async <Item extends { id: string }, Result>(
   records: Item[],
   getSize: (record: Item) => number,
@@ -30,7 +24,6 @@ export const runModuleWorkers = async <Item extends { id: string }, Result>(
     .toSorted((left, right) => right.size - left.size)
     .map((entry) => entry.index);
   const byModule = new Map<number, Result>();
-  // A worker that exits mid-module, as when a backend overflows the stack, gives way to a new one.
   await Promise.all(
     Array.from({ length: Math.min(jobs, queue.length) }, async () => {
       while (queue.length > 0) {

@@ -1,6 +1,5 @@
 const zeroPad = (value: number) => String(value).padStart(2, "0");
 
-// The names of the zones that are UTC, as TZ or /etc/localtime names them, after "Etc/".
 const UTC_ZONES = new Set([
   "UTC",
   "UCT",

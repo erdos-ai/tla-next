@@ -1,14 +1,3 @@
-//! A prototype of `design/distributed.md`: a level-synchronous search whose expansion runs on
-//! worker processes and whose fingerprint set is split over shard processes, all on one machine
-//! over loopback TCP. The transition system is a stand-in, a ring of counters, not a TLA+ spec.
-//!
-//!     distributed local [options]            the one-process search, the reference
-//!     distributed check [options]            the same search with workers and shards
-//!
-//! Options: `--counters <n>`, `--limit <n>`, `--workers <n>`, `--shards <n>` (a power of two),
-//! `--run <states>`, `--log`, and to lose a process on purpose `--kill-worker-at <level>` and
-//! `--kill-shard-at <level>`.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -35,9 +24,6 @@ struct Model {
 }
 
 impl Model {
-    // The successors of a state in the order the search generates them: each counter in turn may
-    // step up while it is no more than one ahead of the next around the ring, and may fall back
-    // to zero from the limit.
     fn successors(self, state: u64, out: &mut Vec<u64>) {
         out.clear();
         for index in 0..self.counters {
@@ -54,7 +40,6 @@ impl Model {
     }
 }
 
-// A state's 64-bit fingerprint: splitmix64's finalizer.
 fn fingerprint(state: u64) -> u64 {
     let mut mixed = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -62,7 +47,6 @@ fn fingerprint(state: u64) -> u64 {
     mixed ^ (mixed >> 31)
 }
 
-// The shard of a fingerprint: its leading bits, as the engine's table takes a home slot.
 fn shard_of(fingerprint: u64, bits: u32) -> usize {
     if bits == 0 {
         0
@@ -106,8 +90,6 @@ fn expect(stream: &mut TcpStream, kind: u8) -> io::Result<Vec<u64>> {
     }
 }
 
-// What the search found: each state in the order found, its parent, and how many successors
-// were generated.
 #[derive(Default)]
 struct Found {
     states: Vec<u64>,
@@ -168,8 +150,6 @@ fn search_locally(model: Model) -> Found {
     found
 }
 
-// A worker's answer for a run: for each of its states in order, how many successors it
-// generated and its candidates, each a state and the position in the run of its parent.
 struct Run {
     generated: u64,
     candidates: Vec<(u64, u32)>,
@@ -183,9 +163,6 @@ fn to_candidates(words: &[u64]) -> Vec<(u64, u32)> {
         .collect()
 }
 
-// Expands a run. `returned` is the worker's cache for the level: the earliest run in which it
-// returned each fingerprint. A successor is dropped only where an earlier or the same run
-// returned it, since a run handed back by a lost worker can come after a later one.
 fn expand_run(
     model: Model,
     run: u64,
@@ -274,7 +251,6 @@ struct Coordinator<'o> {
     children: Mutex<Vec<Child>>,
     workers: Vec<Mutex<Option<Peer>>>,
     shards: Vec<Option<Peer>>,
-    // The shard that holds each range of fingerprints.
     owners: Vec<usize>,
     found: Found,
 }
@@ -288,9 +264,6 @@ impl Coordinator<'_> {
         }
     }
 
-    // Expands the level's runs on the workers, each taking the next run when it has answered
-    // its last. A run whose worker is lost goes back for another, and what no worker is left
-    // for is expanded here.
     fn expand_level(&self, level: u64, states: &[u64]) -> Vec<Run> {
         let runs: Vec<&[u64]> = states.chunks(self.options.run).collect();
         let unclaimed = Mutex::new((0..runs.len()).collect::<VecDeque<_>>());
@@ -359,9 +332,6 @@ impl Coordinator<'_> {
             .collect()
     }
 
-    // Puts a range's fingerprints into its shard, in order, and returns which were new. A shard
-    // that is lost has its ranges rebuilt on the next one left, from the fingerprints of the
-    // states found so far, before the put is repeated.
     fn put_block(&mut self, range: usize, fingerprints: &[u64]) -> io::Result<Vec<u64>> {
         loop {
             let owner = self.owners[range];
@@ -399,13 +369,10 @@ impl Coordinator<'_> {
             }
         }
         let peer = self.shards[heir].as_mut().expect("found live");
-        // The heir may be lost in turn: the put that follows finds that out and replaces it.
         let _ = send(&mut peer.stream, LOAD, &moved).and_then(|()| expect(&mut peer.stream, BITS));
         Ok(())
     }
 
-    // Admits a level's candidates: the runs in order, each run's candidates in the order its
-    // worker generated them, each new where its shard, asked in that order, had not seen it.
     fn merge(&mut self, start: usize, answers: &[Run]) -> io::Result<()> {
         let bits = self.owners.len().trailing_zeros();
         let mut blocks = vec![Vec::new(); self.owners.len()];
@@ -570,7 +537,6 @@ fn main() -> ExitCode {
     };
     match ran {
         Ok(()) => ExitCode::SUCCESS,
-        // A worker or shard whose coordinator has gone has nothing left to do.
         Err(_)
             if matches!(
                 arguments.first().map(String::as_str),

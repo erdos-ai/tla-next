@@ -59,7 +59,6 @@ fn flatten(message: &str) -> String {
     message.replace('\n', " ").trim().to_owned()
 }
 
-// `line [0-9]+, col [0-9]+ to line [0-9]+, col [0-9]+ of module tlarepl`.
 fn is_place(text: &str) -> bool {
     fn number<'t>(text: &'t str, before: &str, after: &str) -> Option<&'t str> {
         let text = text.strip_prefix(before)?;

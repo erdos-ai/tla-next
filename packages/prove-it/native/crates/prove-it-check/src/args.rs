@@ -1,7 +1,3 @@
-//! The command line: the TLC options of `prove-it <Spec>`, read as `TLC.handleParameters` reads
-//! them, and the Java launch `prove-it [<JVM option>]... tlc2.TLC <option>... <Spec>`
-//! that tools running TLC with Java use.
-
 use tla_front::TlcVersion;
 use tla_values::fingerprint::POLYNOMIALS;
 
@@ -25,7 +21,6 @@ const JAVA_MAIN_CLASSES: [&str; 6] = [
     "pcal.trans",
 ];
 
-/// What the JVM options in front of TLC's set.
 #[derive(Debug, Default, PartialEq)]
 pub struct Java {
     pub has_opaque_vm_options: bool,
@@ -36,7 +31,6 @@ pub struct Java {
     /// The TLC to reproduce: the one `-Dtla-ts.tlc` names, or else the tla2tools.jar on the class
     /// path is.
     pub tlc_version: Option<TlcVersion>,
-    /// The first system property of TLC's that the binary doesn't model.
     pub unmodelled_property: Option<String>,
     /// The names of the system properties the command line sets, which `TLCGet("-Dname")` reads.
     pub properties: Vec<String>,
@@ -58,10 +52,8 @@ impl Java {
     }
 }
 
-/// Where TLC's classes name their system properties.
 pub const TLC_PROPERTY_NAMESPACES: [&str; 4] = ["tlc2.", "util.", "tla2sany.", "tlc."];
 
-/// The system properties the command line's options model, which the binary reads only there.
 pub const MODELLED_PROPERTIES: [&str; 3] = ["TLA-Library", "java.io.tmpdir", "tla-ts.tlc"];
 
 /// Whether a system property is the JVM's own, such as `java.class.path` or
@@ -75,7 +67,6 @@ pub fn is_class_property(name: &str) -> bool {
             .any(|namespace| name.starts_with(namespace))
 }
 
-/// Whether a system property is one of TLC's that the binary doesn't model.
 pub fn is_unmodelled_property(name: &str) -> bool {
     TLC_PROPERTY_NAMESPACES
         .iter()
@@ -87,7 +78,6 @@ pub fn is_unmodelled_property(name: &str) -> bool {
 /// statistics TLC reports home (TLC.java:1710, ExecutionStatisticsCollector.java:74 and 205).
 const SILENT_PROPERTIES: [&str; 2] = ["tlc2.TLC.ide", "util.ExecutionStatisticsCollector.id"];
 
-/// A Java launch: the main class, its arguments and the JVM's options.
 #[derive(Debug, PartialEq)]
 pub struct Launch {
     pub main_class: String,
@@ -168,21 +158,20 @@ pub fn is_class_vm_option(option: &str) -> bool {
 /// to the root module's EXTENDS for it.
 pub const INVARIANT: &str = "-inv";
 
-/// The command line's postcondition `module!operator`, kept as its module and its operator.
 pub const POST_CONDITION: &str = "-postCondition";
 
-/// Why a command line starts no check.
 #[derive(Debug, PartialEq)]
 pub enum Stop {
     /// What `TLC.printErrorMsg` reports, and whether `-tool` came before it.
-    Error { message: String, is_tool: bool },
-    /// What TLC does with the command line that the binary doesn't do.
+    Error {
+        message: String,
+        is_tool: bool,
+    },
     NotNative(String),
     /// `-help` or `-h`, where TLC prints its usage text and stops (`TLC.printUsage`).
     Usage,
 }
 
-/// The options TLC reads that the binary doesn't model. TLC reads the last two in any case.
 const UNMODELLED: [&str; 5] = ["-generate", "-terse", "-view", "-debug", "-inv"];
 
 /// `String.split(",")`: the pieces between commas, without the empty ones at the end, and no
@@ -197,15 +186,12 @@ fn split_like_java(text: &str) -> Vec<&str> {
     pieces
 }
 
-/// The most fingerprint bits -fpbits takes in the binary.
 const MODELLED_FP_BITS: i32 = 8;
 
 pub const DUMP_TRACE: &str = "-dumpTrace";
 
-/// `-loadTrace <format> <file>`, its format lowercased.
 pub const LOAD_TRACE: &str = "-loadTrace";
 
-/// The formats of -dumpTrace, as `TLC.DumpTraceFormat` names them.
 const DUMP_FORMATS: [&str; 8] = [
     "json",
     "tla",
@@ -229,14 +215,12 @@ fn get_dump_library(format: &str) -> Option<&'static str> {
     }
 }
 
-/// The format -dumpTrace names, by its flag in any case (`DumpTraceFormat.of`).
 fn get_dump_format(flag: &str) -> Option<&'static str> {
     DUMP_FORMATS
         .into_iter()
         .find(|format| format.eq_ignore_ascii_case(flag))
 }
 
-/// How the parsed options mark a code of SANY's.
 const SANY_CODE: &str = "sany:";
 
 /// The file of a -userFile, which TLC creates as it reads the option, and whether `-tool` came
@@ -247,7 +231,6 @@ pub struct UserFile {
     pub is_tool: bool,
 }
 
-/// The options and specs of a check, as `TLC.handleParameters` reads them.
 #[derive(Debug, Default)]
 pub struct Parsed {
     pub options: Vec<(String, Vec<String>)>,
@@ -258,7 +241,6 @@ fn error(message: String, is_tool: bool) -> Stop {
     Stop::Error { message, is_tool }
 }
 
-/// The value an option takes, or the error TLC reports where none follows.
 fn take(args: &[String], index: &mut usize, missing: &str, is_tool: bool) -> Result<String, Stop> {
     let value = args
         .get(*index)
@@ -318,7 +300,6 @@ impl Parsed {
         }
     }
 
-    /// The files of the -userFile options, in the order TLC reads them.
     pub fn get_user_files(&self) -> Vec<UserFile> {
         self.options
             .iter()
@@ -330,8 +311,6 @@ impl Parsed {
             .collect()
     }
 
-    /// The codes every time the option is given lists.
-    /// The codes of SANY's an option names, kept apart from TLC's.
     pub fn get_sany_codes(&self, name: &str) -> Vec<u32> {
         self.options
             .iter()
@@ -363,7 +342,6 @@ impl Parsed {
             .count()
     }
 
-    /// Whether an -fpmem gives an absolute memory size.
     pub fn is_fpmem_absolute(&self) -> bool {
         self.count_fpmem_absolute() > 0
     }
@@ -742,7 +720,6 @@ impl Parsed {
                             is_tool,
                         ));
                     }
-                    // A duration other than zero checkpoints into the metadir (check.rs).
                     vec![minutes]
                 }
                 // The fingerprint set's memory, which changes nothing TLC prints but the notice of
@@ -795,9 +772,6 @@ impl Parsed {
                         .push((arg.into(), vec![size, (number > 1.0).to_string()]));
                     continue;
                 }
-                // How many fingerprint sets TLC divides its memory into, which changes nothing it
-                // prints for few; the binary declines more, where the Java heap's size decides
-                // whether TLC can allocate them (MultiFPSet.getNestedFPSets).
                 "-fpbits" => {
                     let bits = take(args, &mut index, "fpbits required.", is_tool)?;
                     if !bits.is_ascii() {
@@ -1006,7 +980,6 @@ impl Parsed {
                     continue;
                 }
                 _ if arg.eq_ignore_ascii_case(DUMP_TRACE) => {
-                    // TLC takes a format and a file, and knows the format by its flag in any case.
                     let [format, file] = args.get(index..index + 2).unwrap_or_default() else {
                         return Err(error(
                             "Error: A format and a file name for dumping traces required.".into(),
@@ -1026,8 +999,6 @@ impl Parsed {
                     continue;
                 }
                 "-help" | "-h" => return Err(Stop::Usage),
-                // The directory of the checkpoint to recover from, which TLC reads as it starts
-                // (`UniqueString.internTbl.recover`).
                 "-recover" => vec![take(
                     args,
                     &mut index,
@@ -1126,7 +1097,6 @@ impl Parsed {
                 ));
             }
         }
-        // Then SANY's codes, named as `ErrorCode` names them.
         let mut both: Vec<u32> = parsed
             .get_sany_codes("-messagesAsErrors")
             .into_iter()
@@ -1152,8 +1122,6 @@ impl Parsed {
                 ));
             }
         }
-        // What SANY suppresses or fails with is followed for its linter's warning alone, whose
-        // code no message of its parser or semantic analysis has.
         let is_lint_code = |code: &u32| *code == tla_front::report::RECORD_FIELD_NAME_CLASH;
         if !(sany_suppressed.iter().all(is_lint_code)
             && parsed
@@ -1183,8 +1151,6 @@ impl Parsed {
         self.options.iter().any(|(option, _)| option == name)
     }
 
-    /// The first -dumpTrace whose format's module imports the CommunityModules: the format, and
-    /// the module of theirs TLC looks for.
     pub fn get_library_dump(&self) -> Option<(&str, &'static str)> {
         self.options
             .iter()
@@ -1192,7 +1158,6 @@ impl Parsed {
             .find_map(|(_, values)| Some((values[0].as_str(), get_dump_library(&values[0])?)))
     }
 
-    /// The values of the last time the option is given.
     pub fn get(&self, name: &str) -> Option<&[String]> {
         self.options
             .iter()
@@ -1206,7 +1171,6 @@ impl Parsed {
     }
 }
 
-/// Whether -workers asks for a worker a core, as TLC's `trim().toLowerCase().equals("auto")`.
 pub fn is_auto(workers: &str) -> bool {
     workers
         .trim_matches(|character| character <= ' ')
@@ -1421,12 +1385,10 @@ mod tests {
                 &["-dumpTrace", "xml", "out", "Spec"],
                 "Unknown format xml given to -dumpTrace.",
             ),
-            // The format and the file are the two arguments after the option, whatever they are.
             (&["-dumpTrace", "tlc", "Spec"], "Missing input TLA+ module."),
         ] {
             assert_eq!(get_error(args), format!("Error: {message}"));
         }
-        // TLC stops at the first argument it rejects, and marks the error only after -tool.
         assert_eq!(
             parse(&["-tool", "-seed", "x", "-foo"]).err(),
             Some(Stop::Error {
@@ -1495,7 +1457,6 @@ mod tests {
         for args in [
             &["-debug", "Spec"][..],
             &["-simulate", "num=3,file=trace", "Spec"],
-            // An earlier -simulate's number of traces holds for a later one's file.
             &["-simulate", "num=1", "-simulate", "file=trace", "Spec"],
             &[
                 "-simulate",
@@ -1573,7 +1534,6 @@ mod tests {
         ] {
             assert_eq!(get_error(args), message, "{args:?}");
         }
-        // `String.split` drops the empty pieces at the end.
         let parsed = parse(&["-postCondition", "a!b!", "Spec"]).expect("options");
         assert_eq!(
             parsed.get(POST_CONDITION),
@@ -1707,7 +1667,6 @@ mod tests {
         assert_eq!(parsed.first("-depth"), Some("-1"));
         assert_eq!(parsed.first("-aril"), Some("2"));
         assert_eq!(parsed.positionals, strings(&["Spec"]));
-        // TLC takes the next argument as settings only where it names one.
         let bare = parse(&["-simulate", "Spec"]).expect("options");
         assert_eq!(bare.get("-simulate"), Some(&[][..]));
         assert_eq!(bare.positionals, strings(&["Spec"]));

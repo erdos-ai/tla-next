@@ -1,11 +1,5 @@
 // Ported from Z3 (src/math/lp/nla_patcher.{h,cpp}, src/util/mpz.cpp is_perfect_square), MIT
-// license, see z3-license.txt. Moves the values of monic variables, or of one of their factors, to
-// agree with the products, without breaking monics that are already correct.
-//
-// TS hands lar_solver's tryToPatch two closures over the core. LarSolver::try_to_patch holds the
-// solver mutably and passes it to its callbacks, so the functions those callbacks run take nla's
-// state and the solver apart (`core: &mut NlaCore, lra: &LarSolver`), and the two callbacks share
-// the core through a RefCell, one at a time as try_to_patch calls them.
+// license, see z3-license.txt.
 use std::cell::RefCell;
 
 use prove_num::Rational;
@@ -14,7 +8,6 @@ use crate::lp::lar_solver::LarSolver;
 use crate::lp::nla_core::{Nla, NlaCore, get_mul_val, get_val};
 use crate::lp::numeric_pair::Impq;
 
-// in_power: whether the variable at an index occurs next to an equal one.
 fn is_in_power(vars: &[usize], index: usize) -> bool {
     let lp_var = vars[index];
     (index != 0 && vars[index - 1] == lp_var)
@@ -24,7 +17,6 @@ fn is_in_power(vars: &[usize], index: usize) -> bool {
 #[derive(Default)]
 pub struct Patcher {
     patched_var: usize,
-    // The monic index of the monic being patched.
     patched_monic: Option<usize>,
 }
 
@@ -180,7 +172,6 @@ mod tests {
     use crate::lp::constraints::{KIND_GE, KIND_LE};
     use crate::lp::nla_core::tests::NlaFixture;
 
-    // Expected states from the TS oracle on the same setups.
     #[test]
     fn patches_the_monic_to_the_product() {
         let (mut fixture, _) = NlaFixture::mk_scenario(
@@ -198,7 +189,6 @@ mod tests {
         assert!(fixture.core.lemmas.is_empty());
     }
 
-    // The square's root and the factor's ratio are of the product 0, so neither patches.
     #[test]
     fn leaves_a_blocked_square_and_a_zero_product() {
         let (mut fixture, _) =

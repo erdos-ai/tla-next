@@ -1,8 +1,3 @@
-//! The files tlapm's command line writes, held back until the run is known not to decline: each
-//! operation goes into a journal, which the host applies in order once the run ends, and into an
-//! overlay, through which the run reads back what it made, wrote, moved or removed. What the
-//! overlay doesn't hold, the run reads from the host, as the files were when it started.
-
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,8 +17,6 @@ pub enum FileOperation {
 }
 
 impl FileOperation {
-    /// Why the run declines where the host can't apply the operation. `src/cli/tlapm.ts` gives the
-    /// same reasons.
     pub fn get_failure(&self) -> String {
         match self {
             FileOperation::MakeDirectory(path) => {
@@ -43,17 +36,11 @@ impl FileOperation {
     }
 }
 
-/// What the run has made of a path.
 #[derive(Clone, Debug, PartialEq)]
 enum Node {
     Removed,
-    /// A file, with its bytes, or the file it is a copy of.
     File(Contents),
-    /// A directory, `is_new` where it wasn't there before, so that nothing the host held under it
-    /// is.
-    Directory {
-        is_new: bool,
-    },
+    Directory { is_new: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,7 +55,6 @@ pub struct Overlay {
     journal: RefCell<Vec<FileOperation>>,
 }
 
-/// What the overlay says of a path: what it holds, that nothing is there, or that the host knows.
 enum Found {
     Node(Node),
     Missing,
@@ -112,7 +98,6 @@ impl Overlay {
         }
     }
 
-    /// The entries of a directory, those the run made last modified `now`.
     pub fn list(&self, path: &Path, now: f64, host: &dyn Host) -> Option<Vec<Entry>> {
         let mut entries = match self.find(path) {
             Found::Node(Node::Directory { is_new: true }) => Vec::new(),
@@ -142,7 +127,6 @@ impl Overlay {
         Some(entries)
     }
 
-    /// Holds that nothing is at the path, where the run knows it from a directory's entries.
     pub fn set_missing(&self, path: &Path) {
         if matches!(self.find(path), Found::Underlying) {
             self.nodes
@@ -155,8 +139,6 @@ impl Overlay {
         self.journal.borrow_mut().push(operation);
     }
 
-    /// Makes the directory, as `mkdir -p` where `is_recursive` and as `Unix.mkdir` otherwise;
-    /// whether it could.
     pub fn create_directory(&self, path: &Path, is_recursive: bool, host: &dyn Host) -> bool {
         let mut missing = Vec::new();
         for ancestor in path.ancestors() {
@@ -197,7 +179,6 @@ impl Overlay {
         true
     }
 
-    /// Removes what the path names, a directory with what it holds, as `rm -rf` does.
     pub fn remove(&self, path: &Path, host: &dyn Host) {
         if self.get_kind(path, host) == FileKind::Absent {
             return;
@@ -244,7 +225,6 @@ impl Overlay {
         true
     }
 
-    /// The operations, in the order the run made them.
     pub fn into_journal(self) -> Vec<FileOperation> {
         self.journal.into_inner()
     }
@@ -376,7 +356,6 @@ mod tests {
         );
     }
 
-    // Unix.mkdir makes one directory, in one that is there.
     #[test]
     fn makes_one_directory_as_unix_mkdir_does() {
         let overlay = Overlay::default();
@@ -390,7 +369,6 @@ mod tests {
         assert_eq!(overlay.into_journal().len(), 3);
     }
 
-    // What a directory's entries say isn't there, the host isn't asked of again.
     #[test]
     fn knows_a_path_missing_without_the_host() {
         let overlay = Overlay::default();

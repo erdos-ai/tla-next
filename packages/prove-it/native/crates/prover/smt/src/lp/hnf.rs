@@ -1,14 +1,12 @@
 // Ported from Z3 (src/math/lp/hnf.h, src/math/lp/general_matrix.h,
 // src/math/lp/permutation_matrix.h, and the extended gcd of src/util/mpz.cpp), MIT license, see
-// z3-license.txt. The Hermite normal form of an integer matrix, computed modulo a multiple of the
-// determinant of its rows, as the HNF cutter needs it.
+// z3-license.txt.
 use std::cmp::Ordering;
 
 use prove_num::Int;
 
 use prove_num::Rational;
 
-// rem of mpq: the remainder of the numerators, truncated toward zero.
 fn get_rem(first: &Rational, second: &Rational) -> Rational {
     Rational::from_int(first.num() % second.num())
 }
@@ -19,7 +17,6 @@ struct ExtendedGcd {
     v: Rational,
 }
 
-// mpz_manager::gcd(r1, r2, a, b, g): the gcd g of r1 and r2, with a * r1 + b * r2 equal to it.
 fn get_extended_gcd(first: &Rational, second: &Rational) -> ExtendedGcd {
     let mut left = first.num().abs();
     let mut right = second.num().abs();
@@ -54,8 +51,6 @@ struct MinimalUv {
     v: Rational,
 }
 
-// extended_gcd_minimal_uv: the gcd d of a and b with a * u + b * v = d, where v is the smallest
-// coefficient of its residue class with the sign of -b.
 fn get_extended_gcd_minimal_uv(a: &Rational, b: &Rational) -> MinimalUv {
     if a.is_zero() {
         return MinimalUv {
@@ -116,7 +111,6 @@ fn get_extended_gcd_minimal_uv(a: &Rational, b: &Rational) -> MinimalUv {
     MinimalUv { d, u, v }
 }
 
-// permutation_matrix: a permutation and its inverse.
 #[derive(Clone)]
 struct Permutation {
     forward: Vec<usize>,
@@ -151,7 +145,6 @@ impl Permutation {
     }
 }
 
-// general_matrix: dense rows behind a row and a column permutation.
 #[derive(Clone)]
 pub struct GeneralMatrix {
     row_permutation: Permutation,
@@ -198,7 +191,6 @@ impl GeneralMatrix {
         self.column_permutation.transpose_from_left(first, second);
     }
 
-    // shrink_to_rank: only the given data rows, leaving the permutations as they are.
     pub fn shrink_to_rank(&mut self, basis_rows: &[usize]) {
         if basis_rows.len() == self.get_row_count() {
             return;
@@ -210,7 +202,6 @@ impl GeneralMatrix {
     }
 }
 
-// prepare_pivot_for_lower_triangle: moves a nonzero entry of the lower right block to (r, r).
 fn prepare_pivot(matrix: &mut GeneralMatrix, r: usize) -> bool {
     for row in r..matrix.get_row_count() {
         for column in r..matrix.get_column_count() {
@@ -229,8 +220,6 @@ fn prepare_pivot(matrix: &mut GeneralMatrix, r: usize) -> bool {
     false
 }
 
-// pivot_column_non_fractional: a fraction-free elimination step under (r, r); false when an entry
-// reaches the big number.
 fn pivot_column_non_fractional(
     matrix: &mut GeneralMatrix,
     r: usize,
@@ -262,9 +251,6 @@ fn pivot_column_non_fractional(
     true
 }
 
-// determinant_of_rectangular_matrix: the gcd of the last row of the triangulated matrix, a
-// multiple of the gcd of its maximal minors, and the data rows of a basis; the big number when an
-// entry grows too large.
 pub fn get_determinant_of_rectangular_matrix(
     matrix: &GeneralMatrix,
     basis_rows: &mut Vec<usize>,
@@ -307,8 +293,6 @@ pub fn get_determinant_of_rectangular_matrix(
     gcd
 }
 
-// hnf: W, the Hermite normal form of the rows of the matrix, computed modulo d. None when
-// canceled.
 #[expect(
     clippy::needless_range_loop,
     reason = "a literal port of Z3's matrix loops, which index rows i, j and k together"

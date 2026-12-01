@@ -1,7 +1,3 @@
-//! A port of tlapm's Backend.Zenon: an obligation as the input of Zenon's TLA+ front end, a $hyp for
-//! each visible fact and a $goal, naming identifiers as Isabelle does. A port of
-//! `src/prover/zenon/encode.ts`.
-
 use crate::errors::{ObligationError, Result};
 use crate::expression::{
     Bound, BoundDomain, Builtin, Bullet, ExceptPoint, Expr, ExprCore, Field, Hyp, HypCore,
@@ -91,7 +87,6 @@ fn get_successors(integer: &str) -> Result<String> {
     ))
 }
 
-/// The closures of `encodeZenon`, over the names bound where they print.
 struct Printer {
     context: Context,
 }
@@ -121,7 +116,6 @@ impl Printer {
         Ok(format("(%s %a)", vec![name.into(), delimited.into()]))
     }
 
-    /// A binder's name binds in the body, and what comes before prints outside it.
     fn print_binder(&mut self, name: &str, before: Doc, body: &Expr) -> Result<Doc> {
         let bound = self.adjoin(name)?;
         let printed = self.print_expr(body)?;
@@ -255,7 +249,6 @@ impl Printer {
         }
     }
 
-    /// SetOf and Fcn take one bound, whose domain prints outside it.
     fn print_one_bound(
         &mut self,
         name: &str,
@@ -279,7 +272,6 @@ impl Printer {
         )
     }
 
-    /// A sequent inside an expression, as an implication under quantifiers.
     fn print_nested_sequent(&mut self, context: &[Hyp], active: &Expr) -> Result<Doc> {
         let Some((hyp, rest)) = context.split_first() else {
             return self.print_expr(active);
@@ -656,8 +648,6 @@ mod tests {
     use super::*;
     use crate::first_order::test_cases::{describe, get_cases, to_sequent};
 
-    /// Every shared case encodes to the same text, or fails with the same error, as
-    /// `src/prover/zenon/encode.ts` under Bun.
     #[test]
     fn encodes_as_the_typescript_does() {
         let cases = get_cases();

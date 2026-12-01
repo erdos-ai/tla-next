@@ -1,39 +1,4 @@
-//! Ported from Z3 (src/ast/rewriter/rewriter.h, rewriter.cpp, rewriter_def.h), MIT license, through
-//! `rewriter-tpl.ts`. The main loop of Z3's rewriters, ported step for step with Z3's references:
-//! the result stack, the caches and m_r hold their expressions, so that expressions are created and
-//! deleted in Z3's order. A configuration overrides the hooks of default_rewriter_cfg.
-//!
-//! # Design
-//!
-//! The TypeScript's `RewriterTpl` is default_rewriter_cfg, which a configuration subclasses to
-//! override its hooks, and it owns a `RewriterEngine`, the main loop, which calls them. Here the
-//! hooks are the trait [`RewriterConfig`], each with the TypeScript base class's default, and
-//! [`RewriterTpl<C>`] owns a configuration `cfg: C` beside its `engine: RewriterEngine`. The
-//! engine is not generic: each of its methods that calls a hook takes `cfg: &mut C`, so that a
-//! hook may change the configuration's own state while the engine runs, and the caller can reach
-//! the configuration as `rewriter.cfg` (as the TypeScript calls a configuration's own methods,
-//! such as th_rewriter's `reduceQuantifier`, on the rewriter object). Like every class of the core,
-//! none of them keeps the manager: each method takes `m: &mut AstManager`.
-//!
-//! - The TypeScript tests whether a configuration overrides `getSubst` and `getMacro`, and skips
-//!   the calls when it does not. A configuration says so with the associated constants
-//!   [`RewriterConfig::IS_SUBSTITUTING`] and [`RewriterConfig::IS_EXPANDING_MACROS`].
-//! - `reduceApp` returns `number | Rewrite`, with -1 for BR_FAILED: here [`Reduced`].
-//! - A configuration's `setLastResult(-1)` (th_rewriter's `releaseResult`, which writes the m_r of
-//!   the rewriter that applies it) is the [`LastResult`] that `reduce_app` receives: the engine
-//!   passes its own m_r, and a configuration that applies another one's `reduce_app` passes it on.
-//! - `mkNested` returns a rewriter with the same configuration for a constant that rewrites to a
-//!   term with arguments. Here it returns the configuration, `None` for the default one (the
-//!   TypeScript's base `new RewriterTpl(manager)`), and [`RewriterConfig::rewrite_nested`] runs
-//!   it with [`rewrite_nested_with`]. A configuration whose nested one borrows what it borrows
-//!   (the model evaluator's model) cannot return it, so it overrides `rewrite_nested` instead.
-//! - A configuration's `release`, which runs before the engine's caches are released (`~imp`), is
-//!   [`RewriterConfig::release`].
-//! - The depth of a rewrite, `Infinity` in the TypeScript, is [`UNBOUNDED_DEPTH`].
-//! - `VarShifterCore`'s abstract `processVar` is the `ShiftMode` its two shifters set.
-//!
-//! The main loops keep their frames on a stack of their own; the one recursion, the nested
-//! rewriter of a constant, stops past [`MAX_RECURSION_DEPTH`] (design/smt-core.md, recursion).
+//! Ported from Z3 (src/ast/rewriter/rewriter.h, rewriter.cpp, rewriter_def.h), MIT license.
 
 use crate::core::act_cache::ActCache;
 use crate::core::ast::{
@@ -42,8 +7,6 @@ use crate::core::ast::{
 use crate::util::error::SmtError;
 use crate::util::ordered_map::OrderedSet;
 
-/// The depth past which the port's recursions stop with `SmtError::Unsupported`, where the
-/// TypeScript's would overflow the stack and the solver answer unknown.
 pub const MAX_RECURSION_DEPTH: usize = 50_000;
 
 /// The depth of a rewrite without a bound, the TypeScript's `Infinity`.
@@ -66,8 +29,6 @@ pub enum Reduced {
     Rewrite(Rewrite),
 }
 
-/// The depth to rewrite a Rewrite's result to. A frame keeps its depth in two bits, where 3 is
-/// RW_UNBOUNDED_DEPTH, so BR_REWRITE3 rewrites the result without a bound.
 pub fn get_rewrite_depth(rewrite: &Rewrite) -> u32 {
     if rewrite.depth >= 3 {
         UNBOUNDED_DEPTH
@@ -113,11 +74,7 @@ impl Default for LastResult {
 /// The hooks of default_rewriter_cfg, which a configuration overrides. The results of
 /// `reduce_app` and `reduce_quantifier` come with a reference, and -1 is Z3's false.
 pub trait RewriterConfig: Sized {
-    /// Whether the configuration overrides `get_subst`. Otherwise nothing is substituted and the
-    /// call is skipped.
     const IS_SUBSTITUTING: bool = false;
-    /// Whether the configuration overrides `get_macro`. Otherwise nothing is expanded and the call
-    /// is skipped.
     const IS_EXPANDING_MACROS: bool = false;
 
     fn is_flat_assoc(&self, _m: &AstManager, _decl: Decl) -> bool {
@@ -132,7 +89,6 @@ pub trait RewriterConfig: Sized {
         Ok(None)
     }
 
-    /// reduce_app: last_result is the m_r of the rewriter that applies the configuration.
     fn reduce_app(
         &mut self,
         _m: &mut AstManager,
@@ -188,7 +144,6 @@ pub trait RewriterConfig: Sized {
         }
     }
 
-    /// The configuration's part of `~imp`, before the caches of rewriter_tpl.
     fn release(&mut self, _m: &mut AstManager) -> Result<(), SmtError> {
         Ok(())
     }
@@ -213,20 +168,15 @@ pub fn rewrite_nested_with<N: RewriterConfig>(
     Ok(result)
 }
 
-/// default_rewriter_cfg, which overrides nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultRewriterConfig;
 
 impl RewriterConfig for DefaultRewriterConfig {}
 
-// rewriter_tpl's frame states.
 const PROCESS_CHILDREN: u8 = 0;
 const REWRITE_BUILTIN: u8 = 1;
 const EXPAND_DEF: u8 = 2;
 
-// A rewrite still to finish: its expression, state, next child, the depth left to rewrite, where
-// its children's results start on the result stack, whether to cache its result, and whether a
-// child changed.
 #[derive(Clone, Copy, Debug)]
 struct Frame {
     curr: Expr,
@@ -244,11 +194,8 @@ struct Scope {
     num_qvars: i32,
 }
 
-// rewriter_core: the frames, the result stack and one cache per quantifier scope.
 #[derive(Clone, Debug)]
 struct RewriterCore {
-    // m_frame_stack: the first num_frames frames are open. Like the svector, the stack keeps the
-    // frames past them, which push_frame writes over.
     frames: Vec<Frame>,
     num_frames: usize,
     result_stack: Vec<Expr>,
@@ -276,7 +223,6 @@ impl RewriterCore {
         &mut self.caches[index]
     }
 
-    // must_cache: the result of a shared application with arguments or quantifier.
     fn is_caching(&self, m: &AstManager, expr: Expr) -> bool {
         m.get_ref_count(expr) > 1
             && expr != self.root
@@ -321,7 +267,6 @@ impl RewriterCore {
         self.num_frames += 1;
     }
 
-    // begin_scope: each quantifier level gets its own cache, which starts empty.
     fn begin_scope(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.scopes.push(Scope {
             root: self.root,
@@ -344,7 +289,6 @@ impl RewriterCore {
         Ok(())
     }
 
-    // rewriter_core::reset: releases the outermost cache and the result stack.
     fn reset_core(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.caches[0].reset(m)?;
         self.num_frames = 0;
@@ -355,7 +299,6 @@ impl RewriterCore {
         Ok(())
     }
 
-    // del_cache_stack: releases every cache, the outermost first.
     fn release_caches(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         for cache in &mut self.caches {
             cache.reset(m)?;
@@ -363,7 +306,6 @@ impl RewriterCore {
         Ok(())
     }
 
-    // rewriter_core::cleanup.
     fn cleanup_core(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.release_caches(m)?;
         self.shrink_results(m, 0)?;
@@ -376,7 +318,6 @@ impl RewriterCore {
         Ok(())
     }
 
-    // The result of main_loop: the top of the result stack, whose reference passes to the caller.
     fn pop_result(&mut self) -> Result<Expr, SmtError> {
         self.result_stack
             .pop()
@@ -384,7 +325,6 @@ impl RewriterCore {
     }
 }
 
-// The child of a quantifier at index: its body, then its patterns.
 fn get_quantifier_child(m: &AstManager, quantifier: Expr, index: usize) -> Result<Expr, SmtError> {
     let data = m.get_quantifier(quantifier)?;
     Ok(if index == 0 {
@@ -394,23 +334,18 @@ fn get_quantifier_child(m: &AstManager, quantifier: Expr, index: usize) -> Resul
     })
 }
 
-// What processVar does in each subclass of var_shifter_core.
 #[derive(Clone, Copy, Debug)]
 enum ShiftMode {
-    // var_shifter: a free variable with index at least bound moves up by shift1, any other by
-    // shift2.
     Shift {
         bound: i32,
         shift1: i32,
         shift2: i32,
     },
-    // inv_var_shifter: the free variables move down by amount.
     Inv {
         amount: i32,
     },
 }
 
-/// var_shifter_core: rebuilds an expression with its free variables renamed by process_var.
 #[derive(Clone, Debug)]
 struct VarShifterCore {
     core: RewriterCore,
@@ -553,7 +488,6 @@ impl VarShifterCore {
         Ok(())
     }
 
-    // main_loop: the result comes with a reference, which the caller releases.
     fn main_loop(&mut self, m: &mut AstManager, expr: Expr) -> Result<Expr, SmtError> {
         self.core.root = expr;
         if !self.visit(m, expr) {
@@ -685,17 +619,13 @@ impl InvVarShifter {
     }
 }
 
-// The bindings of rewriter_tpl's substitution.
 #[derive(Clone, Debug, Default)]
 struct SubstCore {
-    // m_bindings and m_shifts: the binding of each variable of the substitution, innermost last,
-    // and the number of bindings when it was bound.
     bindings: Vec<Expr>,
     shifts: Vec<usize>,
 }
 
 impl SubstCore {
-    /// set_inv_bindings: (:var i) becomes bindings[n - 1 - i], and -1 keeps it.
     fn set_inv_bindings(&mut self, bindings: &[Expr]) {
         self.bindings.clear();
         self.shifts.clear();
@@ -705,7 +635,6 @@ impl SubstCore {
         }
     }
 
-    /// set_bindings: (:var i) becomes bindings[i].
     fn set_bindings(&mut self, bindings: &[Expr]) {
         self.bindings.clear();
         self.shifts.clear();
@@ -729,8 +658,6 @@ impl SubstCore {
         self.shifts.truncate(self.shifts.len() - count);
     }
 
-    // The binding of (:var index), and the number of quantifiers entered since it was bound, or
-    // None when the variable keeps.
     fn get_binding(&self, index: i32) -> Option<(Expr, usize)> {
         let index = usize::try_from(index).ok()?;
         if index >= self.bindings.len() {
@@ -742,9 +669,6 @@ impl SubstCore {
     }
 }
 
-// process_var of rewriter_tpl and beta_reducer: a bound variable becomes its binding, shifted
-// over the quantifiers entered since it was bound. It returns whether the variable was replaced,
-// which the caller marks as a new child, and sets is_shifted when the shifter was used.
 fn process_subst_var(
     m: &mut AstManager,
     core: &mut RewriterCore,
@@ -771,12 +695,10 @@ fn process_subst_var(
     Ok(true)
 }
 
-/// rewriter_tpl's main loop, which calls the hooks of its configuration.
 #[derive(Clone, Debug)]
 pub struct RewriterEngine {
     core: RewriterCore,
     subst: SubstCore,
-    // m_r: the last result, which Z3 holds until it assigns the next one.
     last_result: LastResult,
     new_args: Vec<Expr>,
     shifter: VarShifter,
@@ -838,12 +760,10 @@ impl RewriterEngine {
         self.core.release_caches(m)
     }
 
-    /// m_r, for a configuration that writes it.
     pub fn last_result_mut(&mut self) -> &mut LastResult {
         &mut self.last_result
     }
 
-    /// setLastResult.
     pub fn set_last_result(&mut self, m: &mut AstManager, expr: Expr) -> Result<(), SmtError> {
         self.last_result.set(m, expr)
     }
@@ -872,8 +792,6 @@ impl RewriterEngine {
         }
         self.core.root = expr;
         self.core.num_qvars = 0;
-        // main_loop and each step of resume_core count a step of the resource limit, and stop
-        // with SmtError::Canceled when it cancels the rewrite.
         m.limit.checkpoint()?;
         if !self.visit(m, cfg, expr, UNBOUNDED_DEPTH)? {
             while self.core.num_frames > 0 {
@@ -897,7 +815,6 @@ impl RewriterEngine {
                 } else if kind == KIND_QUANTIFIER {
                     self.process_quantifier(m, cfg, curr, top)?;
                 } else {
-                    // A definition that is a variable gets a frame of its own.
                     self.core.num_frames -= 1;
                     self.process_var(m, curr)?;
                 }
@@ -933,8 +850,6 @@ impl RewriterEngine {
         Ok(())
     }
 
-    // visit: whether expr is rewritten and its result is on the result stack. Otherwise it pushes a
-    // frame for expr.
     fn visit<C: RewriterConfig>(
         &mut self,
         m: &mut AstManager,
@@ -985,9 +900,6 @@ impl RewriterEngine {
         Ok(false)
     }
 
-    // process_const: a constant is reduced, and a constant it rewrites to is reduced again. It
-    // returns false when the constant rewrites to a term with arguments, which m_r holds. The
-    // constant being reduced is held, like Z3's t.
     fn process_const<C: RewriterConfig>(
         &mut self,
         m: &mut AstManager,
@@ -1038,9 +950,6 @@ impl RewriterEngine {
         }
     }
 
-    // A constant that rewrites to a term with arguments: a rewriter with the same configuration
-    // rewrites the term, with the constant blocked so that it is not expanded again. m_r keeps the
-    // result.
     fn rewrite_const_result<C: RewriterConfig>(
         &mut self,
         m: &mut AstManager,
@@ -1063,8 +972,6 @@ impl RewriterEngine {
         Ok(())
     }
 
-    // process_var: a bound variable becomes its binding, shifted over the quantifiers entered since
-    // it was bound.
     fn process_var(&mut self, m: &mut AstManager, variable: Expr) -> Result<(), SmtError> {
         let mut is_shifted = false;
         if process_subst_var(
@@ -1095,7 +1002,6 @@ impl RewriterEngine {
             return self.finish_expand_def(m, expr, top);
         }
         let num_args = m.get_num_args(expr);
-        // visit pushes a child at depth 0 as it is when the config substitutes nothing.
         if self.core.frames[top].max_depth == 0 && !C::IS_SUBSTITUTING && m.get_op(expr) != OP_ITE {
             while self.core.frames[top].child_index < num_args {
                 let arg = m.get_arg(expr, self.core.frames[top].child_index);
@@ -1126,8 +1032,6 @@ impl RewriterEngine {
                 return Ok(());
             }
         }
-        // new_args: Z3 passes the results on the stack itself. Nothing rewrites with this engine
-        // before the arguments are used, so one buffer holds them.
         let spos = self.core.frames[top].spos;
         self.new_args.clear();
         self.new_args
@@ -1136,8 +1040,6 @@ impl RewriterEngine {
         let reduced = cfg.reduce_app(m, &mut self.last_result, decl, &self.new_args, sort)?;
         let reduced = match reduced {
             Reduced::Rewrite(rewrite) => {
-                // BR_REWRITE: the result replaces the arguments and is rewritten to the depth it
-                // asks for.
                 self.last_result.set(m, rewrite.expr)?;
                 m.dec_ref(rewrite.expr)?;
                 self.core.shrink_results(m, spos)?;
@@ -1158,7 +1060,6 @@ impl RewriterEngine {
             -1
         };
         if definition != -1 && (!m.is_ground_app(definition) || cfg.is_reducing_macro()) {
-            // The definition is rewritten with the arguments bound to its variables.
             self.core.frames[top].state = EXPAND_DEF;
             let size = self.subst.bindings.len();
             for index in (0..self.new_args.len()).rev() {
@@ -1195,7 +1096,6 @@ impl RewriterEngine {
         self.last_result.set(m, -1)
     }
 
-    // REWRITE_BUILTIN: the result of the rewritten term replaces the term on the result stack.
     fn finish_rewrite_builtin(
         &mut self,
         m: &mut AstManager,
@@ -1217,8 +1117,6 @@ impl RewriterEngine {
         Ok(())
     }
 
-    // EXPAND_DEF: the rewritten definition, with its variables moved back down, replaces the term.
-    // m_r keeps it until the next result.
     fn finish_expand_def(
         &mut self,
         m: &mut AstManager,
@@ -1248,7 +1146,6 @@ impl RewriterEngine {
         Ok(())
     }
 
-    // constant_fold: an ite whose condition rewrote to true or false becomes the chosen branch.
     fn is_constant_folded<C: RewriterConfig>(
         &mut self,
         m: &mut AstManager,
@@ -1315,7 +1212,6 @@ impl RewriterEngine {
         }
         let frame = self.core.frames[top];
         let new_body = self.core.result_stack[frame.spos];
-        // new_pats: the patterns, which Z3 holds until the quantifier is done.
         let patterns = if is_rewriting_patterns {
             self.core.result_stack[frame.spos + 1..].to_vec()
         } else {
@@ -1358,7 +1254,6 @@ impl RewriterEngine {
     }
 }
 
-/// rewriter_tpl with a configuration, default_rewriter_cfg's hooks overridden by `C`.
 #[derive(Clone, Debug)]
 pub struct RewriterTpl<C: RewriterConfig> {
     pub cfg: C,
@@ -1393,7 +1288,6 @@ impl<C: RewriterConfig> RewriterTpl<C> {
         self.engine.cleanup(m)
     }
 
-    /// The configuration's release, then the engine's caches.
     pub fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.cfg.release(m)?;
         self.engine.release(m)
@@ -1419,8 +1313,6 @@ impl<C: RewriterConfig> RewriterTpl<C> {
     }
 }
 
-// The flags of a BetaReducer frame: whether to cache its result, whether a child changed, and
-// whether it waits for the branch that an ite folded to, REWRITE_BUILTIN.
 const FRAME_CACHING: u8 = 1;
 const FRAME_NEW_CHILD: u8 = 2;
 const FRAME_FOLDED: u8 = 4;
@@ -1433,20 +1325,13 @@ struct BetaFrame {
     flags: u8,
 }
 
-/// beta_reducer: rewriter_tpl with beta_reducer_cfg, which substitutes bindings for variables and
-/// rewrites nothing else. Its main loop is RewriterEngine's with the config's hooks folded in:
-/// pre_visit skips a ground term, and nothing reduces, expands or rewrites to a depth. So a frame
-/// needs no depth and only the ite folding's state.
 #[derive(Clone, Debug)]
 pub struct BetaReducer {
     core: RewriterCore,
     subst: SubstCore,
-    // m_r: the last result, which Z3 holds until it assigns the next one.
     last_result: LastResult,
     shifter: VarShifter,
-    // Whether the shifter's cache has entries, which reset releases.
     is_shifted: bool,
-    // The frames, of which the first core.num_frames are open; the TypeScript's typed arrays.
     beta_frames: Vec<BetaFrame>,
 }
 
@@ -1474,8 +1359,6 @@ impl BetaReducer {
         self.subst.update_inv_binding_at(index, binding);
     }
 
-    /// reset: releases the outermost cache and the bindings. The inverse shifter of rewriter_tpl
-    /// only shifts an expanded definition, so it is always empty and left out.
     pub fn reset(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.core.reset_core(m)?;
         self.subst.clear();
@@ -1487,8 +1370,6 @@ impl BetaReducer {
         Ok(())
     }
 
-    /// ~rewriter_tpl: the last result m_r goes first, then the shifter's cache, then the
-    /// rewriter's.
     pub fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.last_result.set(m, -1)?;
         self.shifter.release(m)?;
@@ -1509,8 +1390,6 @@ impl BetaReducer {
         }
         self.core.root = expr;
         self.core.num_qvars = 0;
-        // main_loop and each step of resume_core count a step of the resource limit, and stop
-        // with SmtError::Canceled when it cancels the rewrite.
         m.limit.checkpoint()?;
         if !self.visit(m, expr)? {
             while self.core.num_frames > 0 {
@@ -1572,9 +1451,6 @@ impl BetaReducer {
         self.core.num_frames += 1;
     }
 
-    // visit: whether expr is rewritten and its result is on the result stack. Otherwise it opens a
-    // frame for expr. pre_visit's test for a ground term comes before the cache's, which holds no
-    // ground term.
     fn visit(&mut self, m: &mut AstManager, expr: Expr) -> Result<bool, SmtError> {
         if m.is_ground_app(expr) {
             self.core.push_result(m, expr);
@@ -1594,8 +1470,6 @@ impl BetaReducer {
         Ok(false)
     }
 
-    // process_var: a bound variable becomes its binding, shifted over the quantifiers entered since
-    // it was bound.
     fn process_var(&mut self, m: &mut AstManager, variable: Expr) -> Result<(), SmtError> {
         if process_subst_var(
             m,
@@ -1649,7 +1523,6 @@ impl BetaReducer {
         self.last_result.set(m, -1)
     }
 
-    // REWRITE_BUILTIN: the result of the folded branch replaces the ite on the result stack.
     fn finish_folded(
         &mut self,
         m: &mut AstManager,
@@ -1672,7 +1545,6 @@ impl BetaReducer {
         Ok(())
     }
 
-    // constant_fold: an ite whose condition rewrote to true or false becomes the chosen branch.
     fn is_constant_folded(
         &mut self,
         m: &mut AstManager,
@@ -1732,7 +1604,6 @@ impl BetaReducer {
         let frame = self.beta_frames[top];
         let spos = frame.start;
         let new_body = self.core.result_stack[spos];
-        // new_pats: the patterns, which Z3 holds until the quantifier is done.
         let patterns = self.core.result_stack[spos + 1..].to_vec();
         for pattern in &patterns {
             m.inc_ref(*pattern);
@@ -1785,8 +1656,6 @@ mod tests {
         m.mk_app(decl, &[], SORT_BOOL).unwrap()
     }
 
-    // ~rewriter_tpl releases m_r, which holds the last result (rewriter.h:227): once the rewriter
-    // and the result are released, so is every expression the rewrite made.
     #[test]
     fn releases_the_last_result_of_a_rewriter() {
         let mut m = mk_manager();

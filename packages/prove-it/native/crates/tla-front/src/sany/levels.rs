@@ -1,8 +1,3 @@
-//! A port of `src/sany/levels.ts`: the levelCheck methods of SANY's semantic nodes, which compute
-//! the levels, weights and Leibniz flags its XMLExporter writes, and report its level errors. Each
-//! check returns what SANY's returns, which is whether the node is free of level errors, or true
-//! for the nodes that ignore that.
-
 use crate::levels::{ACTION_LEVEL, CONSTANT_LEVEL, TEMPORAL_LEVEL, VARIABLE_LEVEL};
 use crate::ordered_map::OrderedMap;
 use crate::sany::nodes::{
@@ -15,12 +10,10 @@ type ArgLevelParams = OrderedMap<ArgLevelParam, ArgLevelParam>;
 type LevelConstraints = OrderedMap<NodeId, u8>;
 type ArgLevelConstraints = OrderedMap<(NodeId, usize), ArgLevelConstraint>;
 
-/// `LevelCheck`: where the check reports SANY's level errors.
 pub struct LevelCheck<'a> {
     pub messages: &'a mut Vec<SanyMessage>,
 }
 
-/// `addError`.
 fn add_error(
     check: &mut LevelCheck,
     location: &SanyLocation,
@@ -38,20 +31,17 @@ fn add_error(
     );
 }
 
-/// `addAll`.
 fn add_all(target: &mut NodeSet, source: &NodeSet) {
     for &item in source.keys() {
         target.insert(item, ());
     }
 }
 
-/// `addArgLevelParam`.
 fn add_arg_level_param(target: &mut ArgLevelParams, op: NodeId, index: usize, param: NodeId) {
     let arg_level_param = ArgLevelParam { op, index, param };
     target.insert(arg_level_param, arg_level_param);
 }
 
-/// `addArgLevelParams`.
 fn add_arg_level_params(
     target: &mut ArgLevelParams,
     source: &ArgLevelParams,
@@ -70,7 +60,6 @@ fn put_level_constraint(target: &mut LevelConstraints, param: NodeId, level: u8)
     target.insert(param, level.min(old));
 }
 
-/// `putLevelConstraints`.
 fn put_level_constraints(
     target: &mut LevelConstraints,
     source: &LevelConstraints,
@@ -103,7 +92,6 @@ fn put_arg_level_constraint(
     );
 }
 
-/// `putArgLevelConstraints`.
 fn put_arg_level_constraints(
     target: &mut ArgLevelConstraints,
     source: &ArgLevelConstraints,
@@ -121,8 +109,6 @@ fn put_arg_level_constraints(
     }
 }
 
-/// Runs `update` on the levels of `target` and those of `source`, a copy of them when the two are
-/// one node.
 fn update_levels(
     graph: &mut Graph,
     target: NodeId,
@@ -143,8 +129,6 @@ fn update_levels(
     update(target_levels, source_levels);
 }
 
-/// `shareLevels`. The TypeScript shares the source's sets and maps with the node; the port copies
-/// them, which differs only where the source changes them after its check.
 fn share_levels(graph: &mut Graph, node: NodeId, source: NodeId) {
     update_levels(graph, node, source, |node, source| {
         node.level_params = source.level_params.clone();
@@ -155,7 +139,6 @@ fn share_levels(graph: &mut Graph, node: NodeId, source: NodeId) {
     });
 }
 
-/// `mergeLevels`.
 fn merge_levels(node: &mut LevelFields, part: &LevelFields) {
     add_all(&mut node.level_params, &part.level_params);
     add_all(&mut node.all_params, &part.all_params);
@@ -170,22 +153,18 @@ fn merge_levels(node: &mut LevelFields, part: &LevelFields) {
     add_arg_level_params(&mut node.arg_level_params, &part.arg_level_params, |_| true);
 }
 
-/// `isOccurring`: ArgLevelParam.occur.
 fn is_occurring(arg_level_param: &ArgLevelParam, symbols: &[NodeId]) -> bool {
     symbols.contains(&arg_level_param.op) || symbols.contains(&arg_level_param.param)
 }
 
-/// `isParam`.
 fn is_param(symbol: &Node) -> bool {
     matches!(symbol.kind, NodeKind::OpDecl(_) | NodeKind::FormalParam(_))
 }
 
-/// `isLevelNode`.
 fn is_level_node(node: &Node) -> bool {
     !matches!(node.kind, NodeKind::Module(_))
 }
 
-/// `isAnyDef`.
 fn is_any_def(symbol: &Node) -> bool {
     matches!(
         symbol.kind,
@@ -202,7 +181,6 @@ fn get_index(definition: &Node, index: usize) -> usize {
     }
 }
 
-/// `getWeight`.
 fn get_weight(definition: &Node, index: usize) -> u8 {
     match &definition.kind {
         NodeKind::OpDef(node) => node
@@ -214,7 +192,6 @@ fn get_weight(definition: &Node, index: usize) -> u8 {
     }
 }
 
-/// `getMaxLevel`.
 fn get_max_level(definition: &Node, index: usize) -> u8 {
     let max_levels = match &definition.kind {
         NodeKind::OpDef(node) => &node.max_levels,
@@ -227,7 +204,6 @@ fn get_max_level(definition: &Node, index: usize) -> u8 {
         .unwrap_or(TEMPORAL_LEVEL)
 }
 
-/// `getMinMaxLevel`.
 fn get_min_max_level(definition: &Node, operand: usize, position: usize) -> u8 {
     let min_max_level = match &definition.kind {
         NodeKind::OpDef(node) => node.min_max_level.as_ref(),
@@ -239,7 +215,6 @@ fn get_min_max_level(definition: &Node, operand: usize, position: usize) -> u8 {
         .unwrap_or(CONSTANT_LEVEL)
 }
 
-/// `isLeibnizArgument`.
 fn is_leibniz_argument(definition: &Node, index: usize) -> bool {
     match &definition.kind {
         NodeKind::OpDef(node) => node
@@ -252,7 +227,6 @@ fn is_leibniz_argument(definition: &Node, index: usize) -> bool {
     }
 }
 
-/// `getOpLevelCond`.
 fn get_op_level_cond(definition: &Node, operand: usize, other: usize, index: usize) -> bool {
     let op_level_cond = match &definition.kind {
         NodeKind::OpDef(node) => node.op_level_cond.as_ref(),
@@ -264,14 +238,12 @@ fn get_op_level_cond(definition: &Node, operand: usize, other: usize, index: usi
         .unwrap_or(false)
 }
 
-/// `getBoundSymbols`.
 fn get_bound_symbols(node: &OpAppl) -> Vec<NodeId> {
     let unbounded = node.unbounded.iter().flatten();
     let bounded = node.bounded.iter().flatten().flatten();
     unbounded.chain(bounded).copied().collect()
 }
 
-/// `getSubstitute`.
 fn get_substitute(symbol: NodeId, substs: &[Subst]) -> Option<NodeId> {
     substs
         .iter()
@@ -279,7 +251,6 @@ fn get_substitute(symbol: NodeId, substs: &[Subst]) -> Option<NodeId> {
         .map(|subst| subst.expr)
 }
 
-/// `getSubstitutedParams`: Subst.paramSet and Subst.allParamSet.
 fn get_substituted_params(graph: &Graph, param: NodeId, substs: &[Subst], is_all: bool) -> NodeSet {
     match get_substitute(param, substs) {
         None => NodeSet::from_iter([(param, ())]),
@@ -288,7 +259,6 @@ fn get_substituted_params(graph: &Graph, param: NodeId, substs: &[Subst], is_all
     }
 }
 
-/// `getSubstitutedArgLevelParams`: Subst.getSubALPSet.
 fn get_substituted_arg_level_params(
     graph: &Graph,
     source: &ArgLevelParams,
@@ -313,7 +283,6 @@ fn get_substituted_arg_level_params(
     result
 }
 
-/// `getSubstitutedLevelConstraints`: Subst.getSubLCSet, of the levels of `body`.
 fn get_substituted_level_constraints(
     graph: &mut Graph,
     body: NodeId,
@@ -369,7 +338,6 @@ fn get_substituted_level_constraints(
     result
 }
 
-/// `getSubstitutedArgLevelConstraints`: Subst.getSubALCSet, of the levels of `body`.
 fn get_substituted_arg_level_constraints(
     graph: &mut Graph,
     body: NodeId,
@@ -433,7 +401,6 @@ fn get_substituted_arg_level_constraints(
     result
 }
 
-/// `isConstantModule`: ModuleNode.isConstant.
 fn is_constant_module(graph: &mut Graph, module: NodeId, check: &mut LevelCheck) -> bool {
     if !graph
         .get_declarations(module, VARIABLE_DECL_KIND)
@@ -458,8 +425,6 @@ fn is_constant_module(graph: &mut Graph, module: NodeId, check: &mut LevelCheck)
     })
 }
 
-/// `checkDefinitionBody`: the parts of OpDefNode.levelCheck and ThmOrAssumpDefNode.levelCheck that
-/// follow the body's.
 fn check_definition_body(graph: &mut Graph, node: NodeId, params: &[NodeId], body: NodeId) {
     let arities: Vec<usize> = params
         .iter()
@@ -564,7 +529,6 @@ fn check_definition_body(graph: &mut Graph, node: NodeId, params: &[NodeId], bod
     });
 }
 
-/// The OpAppl `node` is.
 fn get_op_appl(graph: &Graph, node: NodeId) -> &OpAppl {
     match graph.kind(node) {
         NodeKind::OpAppl(appl) => appl,
@@ -572,7 +536,6 @@ fn get_op_appl(graph: &Graph, node: NodeId) -> &OpAppl {
     }
 }
 
-/// The name of the symbol `symbol`.
 fn get_name(graph: &Graph, symbol: NodeId) -> String {
     graph
         .node(symbol)
@@ -581,7 +544,6 @@ fn get_name(graph: &Graph, symbol: NodeId) -> String {
         .to_string()
 }
 
-/// The arity of a symbol, with none for the builtins of any number of arguments (`getIndex`).
 fn get_symbol_arity(symbol: &Node) -> usize {
     match &symbol.kind {
         NodeKind::OpDef(definition) if definition.params.is_none() => 0,
@@ -589,8 +551,6 @@ fn get_symbol_arity(symbol: &Node) -> usize {
     }
 }
 
-/// `checkArguments`: the checks of OpApplNode.levelCheck that compare the levels of the arguments
-/// of a defined operator with the levels it allows.
 fn check_arguments(
     graph: &mut Graph,
     node: NodeId,
@@ -700,8 +660,6 @@ fn check_arguments(
     }
 }
 
-/// `constrainArguments`: the level constraints OpApplNode.levelCheck derives for an application of
-/// a defined operator.
 fn constrain_arguments(
     graph: &mut Graph,
     node: NodeId,
@@ -1000,8 +958,6 @@ fn get_logical_operator_name(name: &str) -> Option<&'static str> {
     }
 }
 
-/// `checkTemporalApplication`: the checks at the end of OpApplNode.levelCheck of the temporal
-/// operators and quantifiers.
 fn check_temporal_application(graph: &mut Graph, node: NodeId, check: &mut LevelCheck) {
     let appl = get_op_appl(graph, node);
     let name = get_name(graph, appl.operator);
@@ -1069,7 +1025,6 @@ fn check_temporal_application(graph: &mut Graph, node: NodeId, check: &mut Level
     }
 }
 
-/// `checkApplication`.
 fn check_application(
     graph: &mut Graph,
     node: NodeId,
@@ -1199,7 +1154,6 @@ fn check_application(
     graph.levels(node).level_correct
 }
 
-/// `checkDefinition`.
 fn check_definition(
     graph: &mut Graph,
     node: NodeId,
@@ -1245,7 +1199,6 @@ fn check_definition(
     graph.levels(node).level_correct
 }
 
-/// `checkTheoremDefinition`.
 fn check_theorem_definition(
     graph: &mut Graph,
     node: NodeId,
@@ -1451,7 +1404,6 @@ pub fn check_module_levels(graph: &mut Graph, module: NodeId, check: &mut LevelC
     graph.levels(module).level_correct
 }
 
-/// `checkSubnodes`: LevelNode.levelCheckSubnodes, which skips modules.
 fn check_subnodes(
     graph: &mut Graph,
     node: NodeId,
@@ -1525,7 +1477,6 @@ fn check_temporal_proof(graph: &Graph, proof: Option<NodeId>, check: &mut LevelC
     }
 }
 
-/// `checkInstance`: InstanceNode.levelCheck.
 fn check_instance(graph: &mut Graph, node: NodeId, iteration: u32, check: &mut LevelCheck) -> bool {
     if graph.levels(node).level_checked >= iteration {
         return graph.levels(node).level_correct;
@@ -1732,7 +1683,6 @@ fn check_instance(graph: &mut Graph, node: NodeId, iteration: u32, check: &mut L
     graph.levels(node).level_correct
 }
 
-/// `checkLevel`.
 fn check_level(graph: &mut Graph, node: NodeId, iteration: u32, check: &mut LevelCheck) -> bool {
     let levels = graph.levels(node);
     let (level_checked, level_correct) = (levels.level_checked, levels.level_correct);
@@ -2003,7 +1953,6 @@ fn check_level(graph: &mut Graph, node: NodeId, iteration: u32, check: &mut Leve
             let is_body_correct = check_level(graph, body, iteration, check);
             let is_definition_correct = definition
                 .is_none_or(|definition| check_level(graph, definition, iteration, check));
-            // AssumeNode's getters return its expression's levels.
             let level = graph.levels(body).level;
             graph.levels_mut(node).level = level;
             share_levels(graph, node, body);
@@ -2139,7 +2088,6 @@ fn check_level(graph: &mut Graph, node: NodeId, iteration: u32, check: &mut Leve
             for part in [goal].into_iter().chain(assumptions) {
                 update_levels(graph, node, part, merge_levels);
             }
-            // LevelNode.addTemporalLevelConstraintToConstants.
             if graph.levels(node).level_correct {
                 let constants: Vec<NodeId> = graph
                     .levels(node)
@@ -2213,8 +2161,6 @@ mod tests {
         }
     }
 
-    /// A builtin of one argument, as `createBuiltins` makes it, with its level and the maximum
-    /// level of its argument, whose weight is 0.
     fn add_builtin(graph: &mut Graph, name: &str, level: u8, max_level: u8) -> NodeId {
         let param = graph.add(
             0,
@@ -2254,7 +2200,6 @@ mod tests {
         )
     }
 
-    /// Checks the module `M` with `VARIABLE v` and `A == wrap(v')`.
     fn check_primed_definition(
         wrap: impl FnOnce(&mut Graph, NodeId) -> NodeId,
     ) -> (Graph, NodeId, NodeId, Vec<SanyMessage>) {

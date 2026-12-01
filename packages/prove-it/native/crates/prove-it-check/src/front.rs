@@ -1,7 +1,3 @@
-//! The front end's part of a run, which `tla-front` computes (native/DESIGN.md 13.2): the engine
-//! IR and what TLC prints before the search, SANY's report and the messages TLC prints as it
-//! starts, or where TLC stops before it searches.
-
 use std::cell::Cell;
 use std::path::Path;
 
@@ -19,55 +15,32 @@ use crate::host_path::{Platform, get_stem};
 use crate::outcome::Thrown;
 use crate::stack::on_search_stack;
 
-/// What the front end gives a run: the model to check, or where TLC stops before it searches.
 pub enum Read {
     Model(Front),
     Failed(Failure),
-    /// The position of the first command-line invariant (`-inv`) whose definition names an
-    /// operator SANY doesn't know, where the root module links without them.
     UnknownInInvariant(usize),
 }
 
-/// A spec TLC stops at before the search: SANY's report, then SANY's rejection of the spec, or
-/// else the warnings TLC prints before the error it reports with its code, or the exception SANY
-/// threw, which ends the report.
 pub struct Failure {
     pub sany: String,
     pub warnings: Vec<StartupMessage>,
     pub error: Option<CodedError>,
     pub exception: Option<String>,
-    /// The error the library throws for it.
     pub thrown: Option<Thrown>,
 }
 
-/// The model to check, and what TLC prints after the banner and before it computes the initial
-/// states: SANY's report as tla-front writes it, then `Starting...`. The rest, what TLC prints as
-/// it starts, comes from the engine's startup.
 pub struct Front {
     pub ir: Vec<u8>,
-    /// The names TLC's `Defns` holds, which the trace exploration spec reads.
     pub defined_names: Vec<String>,
-    /// None for the IR a test names, which has no source to report on.
     pub sany: Option<String>,
-    /// Whether SANY printed a warning, which the TypeScript check prints before an error it throws.
     pub is_sany_warned: bool,
-    /// What TLC prints of the Java overrides it loads, right after `Starting...`.
     pub override_messages: Vec<StartupMessage>,
-    /// What TLC prints itself after the constant definitions and before the assumptions (the
-    /// engine's `startup_done`).
     pub startup_messages: Vec<StartupMessage>,
-    /// How a simulation labels an initial state, where the front end knows.
     pub initial_label: Option<String>,
-    /// The name and place TLC's simulator records as an initial state's action
-    /// (`LoweredModel::initial_action`).
     pub initial_action: Option<(String, String, [i32; 4])>,
-    /// `LoweredModel::next_action`.
     pub next_action: Option<(String, String, [i32; 4])>,
-    /// SANY's warnings as the library's check prints them (`LoweredModel::sany_warnings`).
     pub sany_warnings: Vec<String>,
-    /// `LoweredModel::is_tlcext_declined`.
     pub is_tlcext_declined: bool,
-    /// `LoweredModel::alias_decline`.
     pub alias_decline: Option<String>,
 }
 
@@ -106,8 +79,6 @@ fn get_unknown_in_invariant(error: &FrontError, main_file: &str, first_line: u32
         .min()
 }
 
-/// The root module's text with lines inserted at the start of the line of its end, `====`, which
-/// must start its line, and the number of that line, which the first inserted line takes.
 pub fn insert_before_module_end(source: &str, lines: &str) -> Option<(String, u32)> {
     use tla_front::lexer::TokenKind;
     let tokens = tla_front::lexer::tokenize(source).ok()?;
@@ -143,9 +114,6 @@ pub fn insert_before_module_end(source: &str, lines: &str) -> Option<(String, u3
     Some((text, line))
 }
 
-/// The front as tla-front finds it: the model it lowers, or where TLC stops before the search, as
-/// SANY rejects the spec or lowering the model raises an error TLC reports with a code. Otherwise
-/// why tla-front doesn't find either.
 pub fn read_front(
     spec_path: &str,
     config_text: &str,
@@ -184,7 +152,6 @@ pub fn read_front(
         let mut model_text = source
             .as_deref()
             .map(|source| tla_front::report::end_lines_at_carriage_returns(source).into_owned());
-        // The line the definitions of the command line's invariants start at.
         let mut appended_line = None;
         if !files.appended.is_empty() {
             model_text = match model_text.as_deref() {
@@ -206,9 +173,6 @@ pub fn read_front(
             load_module: &load_model_module,
             load_class: &load_class,
         });
-        // The tests check engine IRs of models whose sources they don't hold: PROVE_IT_TEST_IR names
-        // the IR to check in place of the one tla-front lowers, with nothing printed before the search
-        // but what the engine's startup prints.
         if let Some(path) = host.get_variable("PROVE_IT_TEST_IR") {
             let ir = std::fs::read(&path)
                 .map_err(|error| format!("the IR PROVE_IT_TEST_IR names: {error}"))?;
@@ -273,8 +237,6 @@ pub fn read_front(
         );
         origin.resolved_class = Some(&load_class);
         origin.module_source_reads = Some(&module_source_reads);
-        // Batch pure presence requests before either early-error branch or class-byte loading.
-        // The complete linked module graph, rather than this demand batch, proves final closure.
         let requested_modules: Vec<_> = sany
             .text
             .lines()
@@ -325,8 +287,6 @@ pub fn read_front(
                 thrown,
             }));
         }
-        // A class-free candidate is only a hint.  With an uncertain Strings origin,
-        // run the old lowering path first; a failure precedes standard-class reporting.
         let legacy_result = missing_constant.is_some().then(|| {
             lower(
                 model_sources.as_ref(),
@@ -400,7 +360,6 @@ pub fn read_front(
                 &visible,
             )
         });
-        // TLC's seed as the generator's 64 bits.
         let (warnings, error) = match legacy_error.map_or_else(
             || {
                 lower(
@@ -453,14 +412,8 @@ pub fn read_front(
         if has_standard_reports && coded.code != 2222 {
             return Err("the reports of a user class overriding a standard module".to_owned());
         }
-        // The library prints SANY's warnings before it throws, which it doesn't know here. The
-        // front end raises the error without computing the constant definitions, which TLC
-        // computes first where the error comes after them, and which may print.
         let thrown = match error {
             _ if sany.is_warned || !host.is_plain() => None,
-            // TLC reports a configuration number too big for it as a NumberFormatException, which
-            // the front end words otherwise, and doesn't reject a decimal an INSTANCE substitutes,
-            // which the front end does (fallback.md, "Known wrong outputs").
             FrontError::Evaluation(message) if message.starts_with("Integer overflow: ") => None,
             _ if get_rejected_literal(&error).is_some() => None,
             _ if model_sources
@@ -493,7 +446,6 @@ pub fn read_front(
     read
 }
 
-/// The variables the JVM reads more options from.
 pub const JVM_OPTION_VARIABLES: [&str; 3] =
     ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"];
 
@@ -557,7 +509,6 @@ fn has_default_strings_origin(origin: &ModelOrigin<'_>) -> bool {
             .all(|name| (origin.class_origin)(name) == tla_front::model::ClassOrigin::Absent)
 }
 
-// The model as tla-front lowers it.
 fn lower(
     sources: Option<&ModelSources>,
     config_text: &str,
@@ -577,7 +528,6 @@ fn lower(
         random_seed,
         root_extendees,
     };
-    // The evaluator recurses, so it runs with the search's stack.
     let get_startup_texts = |ir: &tla_ir::Ir, definitions: &[tla_ir::Index], interned: usize| {
         on_search_stack(|| tla_trace::get_startup_texts(ir, definitions, interned))
     };

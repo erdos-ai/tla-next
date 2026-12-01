@@ -1,12 +1,3 @@
-//! The SMT-LIB that tlapm's encoder writes (`backend/smtlib.ml`, ported in the obligations crate's
-//! `smt` module), which is all the solver decides, read as Z3 4.8.9 reads it under the logic the
-//! script sets. Z3 reads more, with errors and warnings after which it reads on, drops what it
-//! couldn't read and answers; tlapm never sends that: over the 10,376 smt and z3 inputs of the
-//! decider corpus Z3 reports no error. A script outside this subset is declined, never answered,
-//! so that the port never answers a script Z3 read otherwise.
-//!
-//! The subset, read from the encoder, from what Z3's parser (`smt2parser.cpp`, `cmd_context.cpp`,
-//! `pattern_validation.cpp`) rejects or drops, and checked against every input of the corpus:
 //! - commands, in this order: an optional `(set-option :rlimit <numeral>)` (tlapm's rlimit, which
 //!   the decision honours as a step limit: the port's steps are Z3's rlimit units),
 //!   `(set-logic <symbol>)`, then `(declare-sort Idv 0)`, `(declare-fun <name> (<sort>*) <sort>)`
@@ -48,7 +39,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-// A token: a parenthesis, a plain symbol, a quoted symbol's text, or a keyword.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Token<'a> {
     Open,
@@ -57,7 +47,6 @@ enum Token<'a> {
     Quoted(&'a str),
 }
 
-// A token and the byte it starts at.
 struct Lexeme<'a> {
     token: Token<'a>,
     start: usize,
@@ -144,7 +133,6 @@ fn tokenize(text: &str) -> Result<Vec<Lexeme<'_>>, String> {
     Ok(lexemes)
 }
 
-// The nodes, and each command with the bytes it spans.
 type Commands = Vec<(usize, Range<usize>)>;
 
 fn read<'a>(lexemes: &[Lexeme<'a>]) -> Result<(Vec<Node<'a>>, Commands), String> {
@@ -201,16 +189,12 @@ enum Sort {
     Idv,
 }
 
-// The checks Z3's check_logic makes under a logic, of the theories the encoder's sorts and
-// operators can meet: arrays, bit-vectors, datatypes and the rest of its table never do. Reals
-// enter only as the numerals a logic of reals reads.
 #[derive(Clone, Copy)]
 struct Logic {
     uf: bool,
     ints: bool,
     quantifiers: bool,
     nonlinear: bool,
-    // The logic allows only difference arithmetic, which check_diff_predicate checks.
     diff: bool,
     // smt_logics::logic_has_reals_only: Z3 reads a numeral as a real.
     numeral_as_real: bool,
@@ -276,11 +260,9 @@ impl Logic {
     }
 }
 
-// Where the port stops reading a command.
 enum Fault {
     // Z3 prints an error and reads on: the command is dropped.
     Dropped,
-    // Something the port doesn't read: the script is declined.
     Unread(String),
 }
 
@@ -296,34 +278,26 @@ impl From<&str> for Fault {
     }
 }
 
-// The names a quantifier binds, within the scope around it.
 struct Scope<'a> {
     parent: Option<usize>,
     names: Vec<(&'a str, Sort)>,
 }
 
 enum Task {
-    // A term in a scope.
     Term(usize, usize),
-    // An application, once its arguments are sorted: the list, and how many arguments.
     Apply(usize, usize),
-    // A quantifier, once its body is sorted.
     Quantifier,
 }
 
 struct Checker<'a> {
     nodes: Vec<Node<'a>>,
     logic: Logic,
-    // The domain and range of each declared function.
     funcs: HashMap<&'a str, (Vec<Sort>, Sort)>,
-    // The names whose declaration the logic refused.
     dropped: HashSet<&'a str>,
     // Every plain symbol of the script, which a :named name may not be.
     symbols: HashSet<&'a str>,
-    // The :named names so far.
     named: HashSet<&'a str>,
     scopes: Vec<Scope<'a>>,
-    // Whether the term being read has a quantifier, and a term of sort Int.
     quantified: bool,
     ints: bool,
 }
@@ -352,7 +326,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    // The scope and sort of the innermost bound name, if the name is bound.
     fn find_bound(&self, scope: usize, name: &str) -> Option<(usize, Sort)> {
         let mut current = Some(scope);
         while let Some(index) = current {
@@ -369,7 +342,6 @@ impl<'a> Checker<'a> {
         None
     }
 
-    // A quantifier's scope, from its sorted names.
     fn bind(&mut self, id: usize, parent: usize) -> Result<usize, String> {
         let declarations = self.list(id).ok_or("malformed bound names")?.to_vec();
         let mut names: Vec<(&'a str, Sort)> = Vec::new();
@@ -396,7 +368,6 @@ impl<'a> Checker<'a> {
         Ok(self.scopes.len() - 1)
     }
 
-    // The sort of an application, from its arguments' sorts.
     fn apply(&self, head: &str, args: &[Sort]) -> Result<Sort, String> {
         let all = |sort: Sort| args.iter().all(|arg| *arg == sort);
         let same = args.windows(2).all(|pair| pair[0] == pair[1]);
@@ -427,7 +398,6 @@ impl<'a> Checker<'a> {
         })
     }
 
-    // check_logic's is_numeral: a numeral, or the negation of one.
     fn is_numeral(&self, id: usize) -> bool {
         let mut id = id;
         for _ in 0..2 {
@@ -440,7 +410,6 @@ impl<'a> Checker<'a> {
         self.symbol(id).is_some_and(is_numeral)
     }
 
-    // check_sort, on a term of the sort.
     fn check_sort(&mut self, sort: Sort) -> Result<(), Fault> {
         if sort == Sort::Int {
             self.ints = true;
@@ -452,8 +421,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    // check_logic on an application, once Z3 has read it: check_sort on its sort, check_mul and
-    // check_div on nonlinear arithmetic, and the difference checks, which the port declines.
     fn check_application(
         &mut self,
         id: usize,
@@ -484,10 +451,6 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    // The sort of a term in a scope, without recursion: the terms may nest thousands deep. In a
-    // pattern of the quantifier whose scope is `pattern`, only applications of declared functions,
-    // its own bound names, declared constants and numerals may appear, and the bound names found
-    // are collected.
     fn get_sort(
         &mut self,
         root: usize,
@@ -539,7 +502,6 @@ impl<'a> Checker<'a> {
                 } else if pattern.is_none() && matches!(text, "true" | "false") {
                     Sort::Bool
                 } else if self.dropped.contains(text) {
-                    // The parser's "unknown function/constant".
                     return Err(Fault::Dropped);
                 } else {
                     return Err(format!("the term {text}").into());
@@ -585,7 +547,6 @@ impl<'a> Checker<'a> {
         sorts.pop().ok_or_else(|| "an empty term".into())
     }
 
-    // A quantifier's body without its patterns, once each pattern is checked.
     fn check_patterns(&mut self, body: usize, scope: usize) -> Result<usize, Fault> {
         let Some(list) = self.list(body).map(<[usize]>::to_vec) else {
             return Ok(body);
@@ -635,7 +596,6 @@ impl<'a> Checker<'a> {
         Ok(*term)
     }
 
-    // An assertion's term, without its name, once the name is checked.
     fn check_name(&mut self, term: usize) -> Result<usize, String> {
         let Some(list) = self.list(term).map(<[usize]>::to_vec) else {
             return Ok(term);
@@ -660,7 +620,6 @@ impl<'a> Checker<'a> {
         Ok(*inner)
     }
 
-    // cmd_context::insert's check of a declaration: whether the logic takes it.
     fn declares(&self, domain: &[Sort], range: Sort) -> bool {
         self.logic.unknown
             || (domain.is_empty() || self.logic.uf)
@@ -670,7 +629,6 @@ impl<'a> Checker<'a> {
                     .all(|sort| self.logic.allows(*sort))
     }
 
-    // Whether the assertion survives Z3's reading, or the port stops.
     fn check_assertion(&mut self, term: usize) -> Result<bool, String> {
         self.quantified = false;
         self.ints = false;
@@ -722,7 +680,6 @@ pub fn check_script(text: &str) -> Result<Script<'_>, String> {
     let mut rlimit = None;
     let mut logic = "";
     let mut dropped = Vec::new();
-    // Of the assertions Z3 keeps: how many, whether any has a quantifier, and a term of sort Int.
     let mut kept = 0;
     let mut quantified = false;
     let mut ints = false;

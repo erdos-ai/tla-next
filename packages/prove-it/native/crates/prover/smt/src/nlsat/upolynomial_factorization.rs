@@ -1,8 +1,6 @@
 // Ported from Z3 (src/math/polynomial/upolynomial_factorization{.cpp,_int.h}, the factorization
 // in src/math/polynomial/upolynomial.cpp, src/util/prime_generator.cpp and mpz_manager::root),
-// MIT license, see z3-license.txt. Factorization of univariate integer polynomials: square-free
-// decomposition, Berlekamp's algorithm in Z_p for small primes p, quadratic Hensel lifting to
-// p^e above a Mignotte bound, and a search over combinations of the lifted factors (Zassenhaus).
+// MIT license, see z3-license.txt.
 
 use super::upolynomial::{Upolynomial, UpolynomialManager};
 use super::{Int, SmtError};
@@ -19,7 +17,6 @@ pub struct FactorParams {
     pub max_search_size: u32,
 }
 
-/// polynomial::factor_params(), which polynomial factorization and nlsat use.
 pub const DEFAULT_FACTOR_PARAMS: FactorParams = FactorParams {
     max_prime: UINT_MAX,
     prime_trials: 4,
@@ -59,7 +56,6 @@ fn push_factor(um: &UpolynomialManager, fs: &mut UpolynomialFactors, factor: &[I
     fs.degrees.push(degree);
 }
 
-// factors::multiply
 fn multiply_factors(
     um: &UpolynomialManager,
     fs: &UpolynomialFactors,
@@ -78,7 +74,6 @@ fn multiply_factors(
     Ok(result)
 }
 
-// prime_iterator: 2, 3, 5, 7, ...
 fn mk_prime_iterator() -> impl FnMut() -> u64 {
     let mut current = 1u64;
     move || {
@@ -101,8 +96,6 @@ fn mk_prime_iterator() -> impl FnMut() -> u64 {
     }
 }
 
-// mpz_manager::root for n = 2: bisection from powers of two, returning the upper end when the
-// square root is not an integer.
 fn get_square_root(value: &Int) -> Int {
     if value.is_zero() {
         return value.clone();
@@ -143,7 +136,6 @@ pub fn get_exact_square_root(value: &Int) -> Option<Int> {
     }
 }
 
-// factorization_degree_set: the degrees that products of the factors can have.
 fn get_degree_set(fs: &UpolynomialFactors) -> Vec<bool> {
     let mut set = vec![true];
     for index in 0..fs.factors.len() {
@@ -169,7 +161,6 @@ fn is_trivial_degree_set(set: &[bool]) -> bool {
     true
 }
 
-// berlekamp_matrix: Q - I, where row i of Q holds x^(p*i) modulo f.
 struct BerlekampMatrix {
     zp: UpolynomialManager,
     matrix: Vec<Int>,
@@ -230,8 +221,6 @@ impl BerlekampMatrix {
         self.matrix[row * self.size + column] = self.zp.normalize_numeral(&value);
     }
 
-    // diagonalize: column operations that turn each pivot into -1. Returns the rank of the null
-    // space.
     fn diagonalize(&mut self) -> Result<usize, SmtError> {
         let mut null_rank = 0;
         for row in 0..self.size {
@@ -270,7 +259,6 @@ impl BerlekampMatrix {
         Ok(null_rank)
     }
 
-    // next_null_space_vector: the next basis vector of the null space, skipping [1, 0, ..., 0].
     fn next_null_space_vector(&mut self) -> Option<Vec<Int>> {
         while self.null_row < self.size {
             if self.row_pivot[self.null_row].is_some() {
@@ -291,7 +279,6 @@ impl BerlekampMatrix {
     }
 }
 
-// Number(zp.zp): the modulus of Z_p, which the callers set.
 fn zp_number(zp: &UpolynomialManager) -> Result<u64, SmtError> {
     zp.zp()
         .and_then(Int::to_i64)
@@ -299,8 +286,6 @@ fn zp_number(zp: &UpolynomialManager) -> Result<u64, SmtError> {
         .ok_or_else(|| SmtError::Invariant("a small prime modulus".to_string()))
 }
 
-// zp_factor_square_free_berlekamp, deterministic: splits the monic square-free f in Z_p with
-// gcd(v - s, f) for the null space vectors v of Q - I. Returns false when f is irreducible.
 fn factor_square_free_in_zp(
     zp: &mut UpolynomialManager,
     f: &[Int],
@@ -353,8 +338,6 @@ struct LiftedFactors {
     b: Upolynomial,
 }
 
-// hensel_lift: from C = A*B (mod b) and U*A + V*B = 1 (mod r) with r | b, the A1 = A (mod b) and
-// B1 = B (mod b) with C = A1*B1 (mod b*r), deg(A1) = deg(A) and lc(A1) = lc(A).
 fn hensel_lift_once(
     z: &UpolynomialManager,
     b: &Int,
@@ -377,8 +360,6 @@ fn hensel_lift_once(
     })
 }
 
-// hensel_lift_quadratic: lifts C = A*B from Z_p to Z_(p^e), squaring the modulus of zpe and
-// lifting U*A + V*B = 1 along with A and B.
 fn hensel_lift_quadratic(
     z: &UpolynomialManager,
     c: &[Int],
@@ -436,8 +417,6 @@ fn hensel_lift_quadratic(
     })
 }
 
-// hensel_lift: the monic factors of f in Z_p lifted one by one to Z_(p^e), the last one carrying
-// lc(f) until it is divided out.
 fn hensel_lift_factors(
     z: &UpolynomialManager,
     f: &[Int],
@@ -481,8 +460,6 @@ fn hensel_lift_factors(
     Ok(zpe_fs)
 }
 
-// mignotte_bound: the e, a power of two, with p^e above 2^n * (|f| + |lc(f)|) for n = deg(f)/2,
-// which bounds twice the coefficients of the factors of degree at most n.
 fn get_mignotte_bound(f: &[Int], prime: &Int) -> u32 {
     let mut square_norm = Int::zero();
     for coeff in f {
@@ -502,9 +479,6 @@ fn get_mignotte_bound(f: &[Int], prime: &Int) -> u32 {
     e
 }
 
-// ufactorization_combination_iterator: the subsets of the enabled factors, smallest first and at
-// most half of them, whose degree is in the degree set. Selected factors that turn out to be true
-// factors are removed from later subsets.
 struct CombinationIterator<'a> {
     zpe: &'a UpolynomialManager,
     fs: &'a UpolynomialFactors,
@@ -621,7 +595,6 @@ impl<'a> CombinationIterator<'a> {
         degree
     }
 
-    // The enabled factors outside the selection, in order.
     fn get_rest(&self) -> Vec<usize> {
         let mut rest = Vec::new();
         let mut selected = 0;
@@ -660,7 +633,6 @@ impl<'a> CombinationIterator<'a> {
         Ok(result)
     }
 
-    // get_left_tail_coeff, get_right_tail_coeff: m times the constant terms of the side's factors.
     fn get_left_tail_coeff(&self, multiplier: &Int) -> Int {
         let mut result = self.zpe.normalize_numeral(multiplier);
         for index in 0..self.current_size {
@@ -803,8 +775,6 @@ pub fn factor_square_free(
             is_removing = false;
             continue;
         };
-        // The factor is the side of degree at most half, which the bound makes recoverable. The
-        // search continues with the other side.
         push_factor(
             z,
             fs,
@@ -822,7 +792,6 @@ pub fn factor_square_free(
     Ok(result)
 }
 
-// factor_2_sqf_pp: a square-free primitive quadratic splits when its discriminant is a square.
 fn factor_quadratic(z: &UpolynomialManager, p: &[Int], fs: &mut UpolynomialFactors, k: u32) {
     let Some(root) = get_exact_square_root(&(&p[1] * &p[1] - Int::from(4) * &p[2] * &p[0])) else {
         push_factor(z, fs, p, k);
@@ -842,7 +811,6 @@ fn factor_quadratic(z: &UpolynomialManager, p: &[Int], fs: &mut UpolynomialFacto
     );
 }
 
-// factor_sqf_pp
 fn factor_sqf_pp(
     z: &UpolynomialManager,
     p: &[Int],
@@ -861,7 +829,6 @@ fn factor_sqf_pp(
     factor_square_free(z, p, fs, k, params)
 }
 
-// flip_factor_sign_if_lm_neg
 fn flip_factor_sign_if_lm_neg(p: &[Int], fs: &mut UpolynomialFactors, k: u32) -> Upolynomial {
     if p.last().is_none_or(|leading| !leading.is_negative()) {
         return p.to_vec();
@@ -939,8 +906,6 @@ mod tests {
         )
     }
 
-    // factor <coefficients> with polynomial::factor_params(), afactor with the algebraic number
-    // module's limits.
     fn run_factor_command(input: &str) -> String {
         let words: Vec<&str> = input.split(' ').collect();
         let mut um = UpolynomialManager::new(None, NlsatLimit::default());
@@ -975,9 +940,6 @@ mod tests {
         )
     }
 
-    // Products of random factors up to degree 15, some with Swinnerton-Dyer style polynomials such
-    // as x^4 - 10x^2 + 1 that split modulo every prime, factored as Z3 does: Berlekamp in Z_p,
-    // Hensel lifting and the search over combinations of lifted factors.
     #[test]
     fn factors_the_fixture_polynomials() {
         let failures: Vec<String> = read_fixture("upolynomial-factorization.json")
@@ -991,8 +953,6 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    // A double's square root of a 60-digit discriminant is off by about 2^44, so a search from it
-    // does not end.
     #[test]
     fn factors_a_quadratic_whose_discriminant_is_past_the_precision_of_a_double() {
         let root: Int = "1234567890123456789012345678901"

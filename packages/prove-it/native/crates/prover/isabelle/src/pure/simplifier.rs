@@ -1,10 +1,6 @@
 //! Ported from Isabelle2025's Pure/simplifier.ML and the PREFER_GOAL of Pure/goal.ML, the
 //! simplification tactics. Copyright (c) 1986-2025 University of Cambridge, Technische Universitaet
 //! Muenchen, and contributors, see LICENSE.
-//!
-//! (`pure/simplifier.ts`.) The simplifier recurses through its prover: proving a premise of a
-//! conditional rule simplifies it with the subgoaler, which rewrites again, so the prover enters a
-//! level of `check_stack`.
 
 use std::rc::Rc;
 
@@ -32,7 +28,6 @@ fn with_solvers(context: &SimpContext, solvers: &Rc<[Solver]>) -> SimpContext {
     }
 }
 
-/// solve_all_tac: solves goal 1 completely with the subgoaler.
 fn solve_all_tac(solvers: &Rc<[Solver]>, context: &SimpContext) -> Tactic {
     let inner = with_solvers(context, solvers);
     let solve_tac = then_all_new((inner.simpset.subgoal_tac)(&inner), Rc::new(|_| no_tac()));
@@ -60,7 +55,6 @@ fn single_prover(solvers: Rc<[Solver]>) -> Prover {
     })
 }
 
-/// What generic_simp_tac's loop shares.
 struct SimpLoop {
     mode: RewriteMode,
     context: SimpContext,
@@ -84,7 +78,6 @@ fn simp_loop_tac(shared: Rc<SimpLoop>) -> GoalTactic {
     })
 }
 
-/// generic_simp_tac
 fn generic_simp_tac(is_safe: bool, mode: RewriteMode, context: &SimpContext) -> GoalTactic {
     let context = context.clone();
     Rc::new(move |index| {
@@ -160,7 +153,6 @@ pub fn safe_asm_full_simp_tac(context: &SimpContext) -> GoalTactic {
     )
 }
 
-/// Simplifier.simp_thm: simplifies a theorem's proposition.
 fn simp_thm(mode: RewriteMode, context: &SimpContext, thm: &Thm) -> Res<Thm> {
     let prover = single_prover(
         context
@@ -248,7 +240,6 @@ mod tests {
         Limits::new(f64::INFINITY, limit, None)
     }
 
-    /// A term's text, or `@name`: the statement of a fixture.
     fn read_goal(field: &str) -> Term {
         match field.strip_prefix('@') {
             Some(name) => fixture_goal(name),
@@ -269,7 +260,6 @@ mod tests {
             }
         }
 
-        /// Runs a problem under its limits, and adds the steps it took.
         fn run(&self, limit: &str, solve: impl FnOnce(&mut Vec<String>)) -> Vec<String> {
             let limits = limits_of(limit);
             let mut lines = Vec::new();
@@ -353,8 +343,6 @@ mod tests {
             }
         }
 
-        /// How a theorem becomes rewrite rules: mk, extract_safe_rrules, add_simps and
-        /// mk_procrule.
         fn rrules(&self, lines: &mut Vec<String>, text: &str) {
             let thm = axiom_thm(parse_term(text));
             let context = self.context();
@@ -413,7 +401,6 @@ mod tests {
         }
     }
 
-    /// Checks a file of problems on a thread with room for the simplifier's recursion.
     fn check_file(text: &'static str) {
         std::thread::Builder::new()
             .stack_size(256 * 1024 * 1024)
@@ -428,14 +415,11 @@ mod tests {
             .unwrap();
     }
 
-    // The expectations are recorded from raw-simplifier.ts, rewriter.ts and simplifier.ts, with
-    // simpdata.ts's simpset.
     #[test]
     fn rewriting_matches_the_typescript() {
         check_file(include_str!("../../testdata/kernel/simp.txt"));
     }
 
-    // The expectations are recorded from simplifier.ts and object-logic.ts.
     #[test]
     fn simp_tactics_match_the_typescript() {
         check_file(include_str!("../../testdata/kernel/simp-tac.txt"));

@@ -1,19 +1,3 @@
-//! Replays what the TypeScript engine recorded on the Rust store, and reports the first line whose
-//! result differs:
-//!
-//! - `replay store <trace>...` runs each operation of a trace `PROVE_IT_STORE_TRACE` wrote, as
-//!   `scripts/store-replay.ts` does on the TypeScript store, and checks every id, comparison and
-//!   reason to stop;
-//! - `replay fingerprints <log>...` interns each state of a log `PROVE_IT_STATE_LOG` wrote, or the
-//!   key it was fingerprinted by, and checks TLC's fingerprint of it, from the state's parent as the
-//!   engine computes it and from scratch.
-//!
-//! - `replay expressions <ir> <state log> [states]` compiles the model's expressions with
-//!   tla-engine and evaluates them on the first states of a log, writing each value's TLC
-//!   fingerprint or why it stopped, for `scripts/native-expressions.ts` to compare.
-//!
-//! All read a file a line at a time, so a trace larger than memory replays.
-
 mod expressions;
 mod json;
 
@@ -264,7 +248,6 @@ fn main() -> ExitCode {
         };
     }
     if arguments.first().map(String::as_str) == Some("enumerate") {
-        // Each request of the enumeration oracle, answered as ValueOracle.java answers it.
         let Some(path) = arguments.get(1) else {
             eprintln!("usage: replay enumerate <requests>");
             return ExitCode::from(2);

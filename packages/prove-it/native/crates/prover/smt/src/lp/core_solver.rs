@@ -1,8 +1,6 @@
 // Ported from Z3 (src/math/lp/lar_core_solver.h, src/math/lp/lp_core_solver_base.h,
 // src/math/lp/lp_primal_core_solver.h, src/math/lp/lp_primal_core_solver_tableau_def.h), MIT
-// license, see z3-license.txt. The tableau, the column values and bounds, and the primal simplex
-// that lar_solver runs with the tableau_rows strategy: the smallest infeasible basic column
-// leaves, and the entering column is the one in its row that frees the fewest bounded basics.
+// license, see z3-license.txt.
 use std::cmp::Ordering;
 
 use prove_num::Rational;
@@ -12,7 +10,6 @@ use crate::lp::lp_settings::LpSettings;
 use crate::lp::numeric_pair::Impq;
 use crate::lp::static_matrix::{RowCell, StaticMatrix};
 
-// column_type: which bounds a column has.
 pub type ColumnType = u8;
 pub const COLUMN_FREE: ColumnType = 0;
 pub const COLUMN_LOWER: ColumnType = 1;
@@ -28,12 +25,10 @@ pub const LP_FEASIBLE: LpStatus = 3;
 pub const LP_CANCELLED: LpStatus = 4;
 pub const LP_UNBOUNDED: LpStatus = 5;
 
-// The -1 of TypeScript's infRowIndex.
 const NO_ROW: usize = usize::MAX;
 
 const BLAND_MODE_THRESHOLD: u64 = 1000;
 
-// setAt: the value at the index, growing the vector by one when the index is its length.
 fn set_at(values: &mut Vec<Impq>, index: usize, value: Impq) {
     if index < values.len() {
         values[index] = value;
@@ -44,8 +39,6 @@ fn set_at(values: &mut Vec<Impq>, index: usize, value: Impq) {
 }
 
 pub struct CoreSolver<'l> {
-    // TypeScript shares one LpSettings object between LarSolver and CoreSolver; here CoreSolver
-    // owns it and LarSolver reaches it through `core`.
     pub settings: LpSettings<'l>,
     pub matrix: StaticMatrix,
     pub column_types: StackedVector<ColumnType>,
@@ -54,18 +47,14 @@ pub struct CoreSolver<'l> {
     pub x: Vec<Impq>,
     pub basis: Vec<usize>,
     pub nbasis: Vec<usize>,
-    // The row of a basic column, and -index - 1 for a nonbasic column at that index of nbasis.
     pub heading: Vec<i64>,
     pub inf_heap: VarHeap,
-    // TypeScript's touchedRows is LarSolver's set, which CoreSolver shares, or null while
-    // withoutTouchedRows runs: the set lives here and is_recording_touched_rows is false for null.
     pub touched_rows: IndexedUintSet,
     pub is_recording_touched_rows: bool,
     pub status: LpStatus,
     pub inf_row_index: usize,
     pub infeasible_sum_sign: i32,
     pub infeasible_combination: Vec<(Rational, usize)>,
-    // m_d: the reduced costs while maximize_term runs the tableau_costs strategy, kept on pivots.
     pub reduced_costs: Option<Vec<Rational>>,
     is_bland_mode: bool,
     left_basis: IndexedUintSet,
@@ -102,7 +91,6 @@ impl<'l> CoreSolver<'l> {
         self.matrix.get_column_count()
     }
 
-    // add_new_var_to_core_fields_for_mpq: a column at zero, basic in a new row or nonbasic.
     pub fn add_column(&mut self, is_basic: bool) {
         let column = self.matrix.get_column_count();
         self.matrix.add_column();
@@ -119,8 +107,6 @@ impl<'l> CoreSolver<'l> {
         self.nbasis.push(column);
     }
 
-    // remove_last_column_from_basis_tableau: the last column out of the basis or the nonbasic
-    // columns, once the tableau no longer holds it.
     pub fn remove_last_column(&mut self, column: usize) {
         self.x.truncate(self.matrix.get_column_count());
         let position = self.heading[column];
@@ -146,9 +132,6 @@ impl<'l> CoreSolver<'l> {
         self.heading.pop();
     }
 
-    // The action, with pivots not recording the rows they touch. TypeScript's closure reaches the
-    // core through `this`; here the action gets the state that owns the core, which get_core
-    // reaches.
     pub fn without_touched_rows<S, T>(
         state: &mut S,
         get_core: fn(&mut S) -> &mut CoreSolver<'l>,
@@ -225,7 +208,6 @@ impl<'l> CoreSolver<'l> {
         self.track_column_feasibility(column);
     }
 
-    // make_column_feasible: moves the value of a column into its bounds, and returns the move.
     pub fn make_column_feasible(&mut self, column: usize) -> Option<Impq> {
         let value = &self.x[column];
         let lower = &self.lower_bounds[column];
@@ -285,7 +267,6 @@ impl<'l> CoreSolver<'l> {
         true
     }
 
-    // pivot_column_tableau: makes the column a unit column with its one in the pivot row.
     pub fn pivot_column_tableau(&mut self, column: usize, pivot_row: usize) -> bool {
         if !self.divide_row_by_pivot(pivot_row, column) {
             return false;
@@ -320,7 +301,6 @@ impl<'l> CoreSolver<'l> {
         true
     }
 
-    // pivot_to_reduced_costs_tableau: eliminates the reduced cost of the column that enters.
     fn pivot_to_reduced_costs(
         matrix: &StaticMatrix,
         reduced_costs: &mut [Rational],
@@ -352,8 +332,6 @@ impl<'l> CoreSolver<'l> {
         self.heading.swap(first_basic, second_basic);
         self.matrix.transpose_rows(first, second);
     }
-
-    // The simplex.
 
     fn needs_to_grow(&self, basic: usize) -> bool {
         let column_type = *self.column_types.get(basic);
@@ -441,8 +419,6 @@ impl<'l> CoreSolver<'l> {
         result
     }
 
-    // find_beneficial_entering_tableau_rows: the offset in the row of the entering column's cell,
-    // or None.
     fn find_beneficial_entering(&mut self, row_index: usize) -> Option<usize> {
         let basic = self.basis[row_index];
         let is_growing = self.needs_to_grow(basic);
@@ -567,7 +543,6 @@ impl<'l> CoreSolver<'l> {
         }
     }
 
-    // lp_primal_core_solver::solve, looking only for a feasible solution.
     fn solve_tableau(&mut self) {
         if self.is_feasible() {
             self.status = LP_FEASIBLE;
@@ -592,7 +567,6 @@ impl<'l> CoreSolver<'l> {
         }
     }
 
-    // lar_core_solver::solve.
     pub fn solve(&mut self) {
         if self.is_feasible() {
             self.status = LP_OPTIMAL;

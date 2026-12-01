@@ -8,7 +8,6 @@ use prove_it_check::{Entry, FileOperation};
 
 use crate::value::HostValue;
 
-/// The operations, as the check's result hands them to JavaScript.
 pub fn get_journal(operations: &[FileOperation]) -> HostValue {
     let path = |path: &std::path::Path| HostValue::text(&path.to_string_lossy());
     HostValue::Array(

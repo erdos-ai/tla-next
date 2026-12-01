@@ -1,6 +1,4 @@
-//! Ported from Z3 (src/ast/rewriter/maximize_ac_sharing.cpp), MIT license, through
-//! `maximize-ac-sharing.ts`. maximize_bv_sharing_rw: an associative application of more than two
-//! arguments becomes a tree of binary applications that reuses the pairs it made before.
+//! Ported from Z3 (src/ast/rewriter/maximize_ac_sharing.cpp), MIT license.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,25 +13,19 @@ struct SharingEntry {
     second: Expr,
 }
 
-// MAX_NUM_ARGS_FOR_OPT: pairs are reused only for fewer arguments.
 const MAX_NUM_ARGS_FOR_OPT: usize = 128;
 
-/// maximize_bv_sharing_rw's configuration.
 #[derive(Clone, Debug, Default)]
 pub struct MaxBvSharingConfig {
     // Z3 registers the kinds of bvadd, bvmul, bvor and bvand when the first scope is pushed, and
     // compares the kind without the family. bvmul has the kind of or and of +, so those are
     // shared.
     is_init: bool,
-    // m_entries and m_cache: the pairs made, which hold their arguments. The cache maps a
-    // declaration and the lower of two arguments to the higher ones, so a pair matches in either
-    // order.
     entries: Vec<SharingEntry>,
     pair_cache: HashMap<Decl, HashMap<Expr, HashSet<Expr>>>,
     pair_scopes: Vec<usize>,
 }
 
-/// rewriter_tpl with maximize_bv_sharing_rw's configuration.
 pub type MaxBvSharing = RewriterTpl<MaxBvSharingConfig>;
 
 impl MaxBvSharingConfig {
@@ -41,7 +33,6 @@ impl MaxBvSharingConfig {
         MaxBvSharingConfig::default()
     }
 
-    // The result of reduce_app, which the innermost temporaries hold.
     fn reduce_core(
         &mut self,
         m: &mut AstManager,
@@ -50,9 +41,6 @@ impl MaxBvSharingConfig {
         sort: Sort,
     ) -> Result<Expr, SmtError> {
         let mut pending = args.to_vec();
-        // Reuses the pairs made before, the first pair found first. Z3 scans every pair again
-        // after each reuse, but no pair is made meanwhile, so before the reused pair only the pairs
-        // with the argument it became can match.
         let mut merged = 0;
         while pending.len() > 1 && pending.len() < MAX_NUM_ARGS_FOR_OPT {
             let mut pair: Option<(usize, usize)> = None;
@@ -98,7 +86,6 @@ impl MaxBvSharingConfig {
         Ok(pending[0])
     }
 
-    // entry orders its arguments by id, and pop_scope releases them in that order.
     fn insert(&mut self, m: &mut AstManager, decl: Decl, first: Expr, second: Expr) {
         let is_ordered = m.ids[first as usize] <= m.ids[second as usize];
         self.entries.push(SharingEntry {

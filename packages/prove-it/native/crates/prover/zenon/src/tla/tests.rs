@@ -1,8 +1,3 @@
-//! Checks the extension against the TypeScript on the fixtures: from each fixture's hypotheses, a
-//! walk that adds each formula to the index, takes it apart where it's a connective, asks for its
-//! extension nodes and goes on with their branches. Each step prints the nodes as the TypeScript's
-//! twin of the walk printed them.
-
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::path::Path;
@@ -124,7 +119,6 @@ fn trace(text: &str) -> Vec<String> {
     lines
 }
 
-/// FNV-1a over the lines, each ended by a newline.
 fn get_digest(lines: &[String]) -> u64 {
     lines
         .iter()
@@ -148,7 +142,6 @@ fn walks_the_fixtures_as_the_typescript_does() {
     }
 }
 
-/// Each fixture's walk, from the TypeScript: the number of steps and the digest of their lines.
 const TRACES: &[(&str, usize, u64)] = &[
     ("rules/boolcase_all.znn", 16, 0xe45a09e36769c3ed),
     ("rules/boolcase_equal.znn", 300, 0x0a04e2a458269468),

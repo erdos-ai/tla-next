@@ -1,10 +1,8 @@
-//! When Zenon gives up: past the deadline, past the step limit, or once the cancel cell is set.
 //! tlapm kills Zenon at its deadline whether Zenon is searching or printing the proof, so the
 //! search, the checker and the printer each check the limits at every step.
 
 use prove_decide::Limits;
 
-/// Why the limits have stopped Zenon, if they have: `getStopReason`.
 pub fn get_stop_reason(limits: &Limits) -> Option<&'static str> {
     if limits.is_step_limit_passed() {
         Some("step limit")

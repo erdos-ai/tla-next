@@ -1,7 +1,3 @@
-// The library's check: the native binary's check, run in-process through checkSources as the CLI
-// runs it, which reads the spec, its configuration and its modules from the options rather than
-// files. Where the native check declines the model, check throws TlaUnsupportedError.
-
 import { type CheckProgress, type CheckResult, fromNativeOutcome } from "./check-result";
 import { formatConfig, type ModelConfig, parseConfig } from "./config";
 import { checkAllSources, getNativeAddon, loadWasmEngine, withReadyEngine } from "./engine/native";
@@ -17,30 +13,20 @@ import {
 } from "./errors";
 import { getNativeProgress } from "./native-progress";
 
-// TLC's -dump: the reachable states, or with `dot` the state graph, which the native check doesn't
-// write yet.
 interface StateDump {
   path: string;
   dot?: boolean;
 }
 
 export interface CheckOptions {
-  // The spec's root module.
   source: string;
-  // Its configuration, as TLC reads a .cfg file, or parsed.
   config: string | ModelConfig;
-  // The text of a module the spec extends or instantiates, by name, where it isn't a standard one.
   loadModule?: (name: string) => string | undefined;
-  // The bytes of a Java class that overrides an operator, by name.
   loadClass?: (name: string) => Uint8Array | undefined;
-  // Where TLC prints a line: the spec's prints, and SANY's warnings.
   onPrint?: (line: string) => void;
-  // A file the spec reads or writes, as IOUtils does, and the -dump file.
   readFile?: (path: string) => string | undefined;
   writeFile?: (path: string, text: string) => void;
-  // The Java system properties TLCGet("-Dname") reads, as a Java launch's -D sets them.
   systemProperties?: ReadonlyMap<string, string>;
-  // TLC's -seed, -workers, -lncheck final, -dump, -tool, -continue, -nowarning, and -generateSpecTE.
   seed?: bigint;
   workers?: number;
   livenessCheck?: "default" | "final";
@@ -49,14 +35,10 @@ export interface CheckOptions {
   isContinued?: boolean;
   isTraceRecorded?: boolean;
   isWarningEnabled?: boolean;
-  // Whether the caller reported SANY's warnings, which the check otherwise prints.
   isSanyReported?: boolean;
-  // Reports the points of the search at which TLC prints a message, once the check ends, in order
-  // among what the spec printed.
   onProgress?: (progress: CheckProgress) => void;
 }
 
-// The standard modules the engine reads as its own, never asking loadModule for them.
 const BUILT_IN_MODULES = new Set(["Naturals", "Integers", "Sequences", "FiniteSets", "TLC"]);
 
 // Whether the engine as WebAssembly declined a recursion its stack doesn't hold: it trapped
@@ -66,8 +48,6 @@ const isWebAssemblyStack = (reason: string) =>
   reason === "WebAssembly ran out of stack" ||
   reason.endsWith(": recursion deeper than WebAssembly's stack holds");
 
-// The options with the check written to PROVE_IT_CHECK_LOG, and each module, class and file it
-// reads as it reads it.
 const logCheck = (options: CheckOptions): CheckOptions => {
   const append = getCheckLog();
   if (!append) return options;
@@ -125,7 +105,6 @@ export const check = async (options: CheckOptions): Promise<CheckResult> => {
 
 const checkLoaded = (options: CheckOptions): CheckResult => {
   const logged = logCheck(options);
-  // TLC's file name for the spec: its module's.
   const name = /^\s*-{4,}\s*MODULE\s+(\w+)\s*-{4,}/m.exec(logged.source)?.[1];
   if (name === undefined)
     throw new TlaUnsupportedError("not native yet: a spec without a module header");
@@ -163,13 +142,10 @@ const checkLoaded = (options: CheckOptions): CheckResult => {
   const read = (key: string) => {
     const [kind, ...rest] = key.split(":");
     const path = rest.join(":");
-    // Whether the caller gave classes at all: without loadClass, no name has one.
     if (key === "class-space") return logged.loadClass === undefined ? "absent" : "unknown";
     return kind === "text"
       ? texts.get(path)
-      : // The bytes of a tla2tools.jar a Java launch names, which the library's command line,
-        // with no launch, never does.
-        kind === "bytes"
+      : kind === "bytes"
         ? undefined
         : kind === "module"
           ? BUILT_IN_MODULES.has(path)
@@ -177,12 +153,9 @@ const checkLoaded = (options: CheckOptions): CheckResult => {
             : logged.loadModule?.(path)
           : kind === "class"
             ? logged.loadClass?.(path)
-            : // A file the spec reads, as the Json module's operators do.
-              kind === "read"
+            : kind === "read"
               ? logged.readFile?.(path)
-              : // SANY's report names the file of each module it parses, which the result
-                // doesn't hold.
-                kind === "file"
+              : kind === "file"
                 ? ""
                 : undefined;
   };
@@ -202,8 +175,6 @@ const checkLoaded = (options: CheckOptions): CheckResult => {
       true,
     ],
     read,
-    // What the check asks for first, which the caller holds: the spec, its configuration, the
-    // modules the engine reads as its own and whether there are classes.
     [...texts.keys()]
       .map((path) => `text:${path}`)
       .concat(
@@ -241,8 +212,6 @@ const checkLoaded = (options: CheckOptions): CheckResult => {
   };
   const { outcome, thrown } = result;
   if (outcome === undefined) {
-    // The check stopped before it searched, at a spec or a configuration TLC rejects, after what
-    // the spec printed as TLC computed its constants.
     if (thrown === undefined)
       throw new TlaUnsupportedError(
         `not native yet: the engine stopped before it searched (exit ${result.exitCode})`,

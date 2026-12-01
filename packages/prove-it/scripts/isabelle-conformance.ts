@@ -1,7 +1,3 @@
-// Runs each Isabelle theory tlapm wrote through the native Isabelle and compares the verdict with
-// Isabelle's. An unsound answer proves what Isabelle couldn't. Each theory gets tlapm's limit of
-// 30 s, which the port enforces itself.
-
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 

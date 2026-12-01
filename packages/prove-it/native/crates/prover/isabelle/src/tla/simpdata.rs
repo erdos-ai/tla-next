@@ -5,8 +5,6 @@
 //! The heap's only looper, "split PredicateLogic.cond", is left out: its rule splitCond has the
 //! premise isBool(Q(x)), so Splitter.split_tac never composes it with a goal and the looper always
 //! fails.
-//!
-//! (`tla/simpdata.ts`.)
 
 use std::rc::Rc;
 
@@ -51,13 +49,10 @@ struct Rewriting {
     eq_reflection: Thm,
     eq_true_i: Thm,
     neq_to_eq_false: Thm,
-    /// The rules that split a premise by its outermost operator, and whether to simplify what they
-    /// give.
     pairs: Vec<(&'static str, Vec<Thm>, bool)>,
 }
 
 impl Rewriting {
-    /// Simpdata.mk_eq
     fn mk_eq(&self, thm: &Thm) -> Res<Thm> {
         let conclusion = concl_of(thm);
         if is_const_app("Pure.eq", 2, conclusion) {
@@ -77,7 +72,6 @@ impl Rewriting {
         rs(&rs(thm, &self.eq_true_i)?, &self.eq_reflection)
     }
 
-    /// Simpdata.mk_atomize
     fn atoms(&self, context: &SimpContext, thm: &Thm) -> Res<Vec<Thm>> {
         let concl = concl_of(thm);
         let Some((_, arg)) = concl

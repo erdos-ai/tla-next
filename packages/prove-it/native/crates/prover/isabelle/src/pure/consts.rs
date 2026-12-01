@@ -1,8 +1,5 @@
 //! Ported from Isabelle2025's Pure/consts.ML. Copyright (c) 1986-2025 University of Cambridge,
 //! Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! A constant's type arguments: the instances of the type variables of its declared type, which
-//! Consts.declare locates once so that Consts.typargs only has to look them up.
 
 use crate::error::{Res, type_exn};
 
@@ -14,7 +11,6 @@ pub type TypargPosition = Vec<usize>;
 
 /// Consts.typargs_of: the path to the first occurrence of each type variable.
 pub fn typargs_of(ty: &Typ) -> Vec<TypargPosition> {
-    // The type variables in order of first occurrence, with their paths.
     fn visit(current: &Typ, path: &mut Vec<usize>, found: &mut Vec<(IndexKey, TypargPosition)>) {
         match &**current {
             TypNode::Type { args, .. } => {
@@ -66,7 +62,6 @@ mod tests {
     use crate::pure::logic::tests::show_typ;
     use crate::pure::term::{empty_sort, fun_t, fun_ts, mk_tfree, mk_tvar, mk_type, prop_t};
 
-    // Expected values from running consts.ts with bun on the same types.
     #[test]
     fn locates_type_arguments() {
         let i = mk_type("i", Vec::new());

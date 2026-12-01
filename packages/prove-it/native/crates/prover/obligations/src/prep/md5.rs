@@ -1,6 +1,5 @@
 //! MD5 (RFC 1321), as OCaml's Digest computes it. tlapm names the operators it coalesces by
 //! the digest of their printed form, so matching its SMT-LIB output needs the same digest.
-//! A port of `src/prover/prep/md5.ts`.
 
 const SHIFTS: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
 
@@ -70,7 +69,6 @@ pub fn get_md5(text: &str) -> String {
 mod tests {
     use super::*;
 
-    /// `Math.floor(Math.abs(Math.sin(index + 1)) * 2 ** 32)`.
     #[test]
     fn constants_match_the_sine_formula() {
         for (index, constant) in CONSTANTS.iter().enumerate() {
@@ -79,7 +77,6 @@ mod tests {
         }
     }
 
-    // Digests from Bun, running the TypeScript.
     #[test]
     fn matches_the_typescript() {
         let cases = [
@@ -105,7 +102,6 @@ mod tests {
         }
     }
 
-    // Lengths around the block boundaries, where the padding spills into another block.
     #[test]
     fn pads_across_block_boundaries() {
         let cases = [

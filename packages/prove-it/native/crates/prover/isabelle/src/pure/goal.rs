@@ -11,12 +11,10 @@ use super::seq::empty_seq;
 use super::tactical::{GoalTactic, Tactic, primitive, then_tac};
 use super::thm::{Thm, nprems, permute_prems};
 
-/// A ==> ... ==> C becomes A ==> #(... ==> C), keeping count premises.
 fn protect(count: usize, thm: &Thm) -> Res<Thm> {
     comp_no_flatten(thm, count, 1, &protect_i())
 }
 
-/// A ==> ... ==> #C becomes A ==> ... ==> C.
 fn conclude(thm: &Thm) -> Res<Thm> {
     comp_no_flatten(thm, nprems(thm), 1, &protect_d())
 }

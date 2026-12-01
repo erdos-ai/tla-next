@@ -1,7 +1,3 @@
-//! The trace exploration spec TLC writes after an error trace in its default mode
-//! (`TraceExplorationSpec.writeSpecTEStreams`, `SpecTraceExpressionWriter`): one file that holds
-//! the spec, the modules it instances, and its configuration, beside the checked spec.
-
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -73,7 +69,6 @@ pub fn is_modelled_out(out: &str) -> bool {
     }
 }
 
-/// Whether a name is an operator of a module `_TLCTrace` loads, or one of its own.
 fn is_trace_module_name(name: &str) -> bool {
     const TRACE_MODULES: [&str; 6] = [
         "TLC",
@@ -100,21 +95,14 @@ pub fn join_place(directory: &str, file: &str) -> String {
     }
 }
 
-/// What TLC knows of the run as it writes the spec, but the trace.
 pub struct TraceSpec {
-    /// The checked spec's module.
     pub module: String,
-    /// `<Spec>_TTrace_<epoch>`, the spec's module and the stem of its files.
     pub name: String,
-    /// The directory TLC writes the files in, as `Path.resolve` prints it.
     pub directory: String,
-    /// The variables in TLC's order of their declarations.
     pub variables: Vec<String>,
-    /// The configuration's CONSTANT entries, split as `getConstantsAsList` splits them.
     pub constants: Vec<Vec<String>>,
     /// The model values in the order TLC made them (`ModelValue.mvs`).
     pub model_values: Vec<ModelValueName>,
-    /// Why the binary can't write the spec TLC writes, where it can't.
     pub unsupported: Option<String>,
 }
 
@@ -122,13 +110,10 @@ pub struct ModelValueName {
     pub name: String,
     /// `Value.hashCode`: of its fingerprint from the run's polynomial, the high word xor the low.
     pub hash: i32,
-    /// Whether the spec defines or declares its name, which `Defns` holds.
     pub is_defined: bool,
 }
 
 impl TraceSpec {
-    /// The spec TLC writes for the spec at `main_file`, the path TLC was given without `.tla`, in
-    /// the place `get_files_place` names.
     pub fn new(
         main_file: &str,
         place: (String, &str, String),
@@ -201,7 +186,6 @@ impl TraceSpec {
         }
     }
 
-    /// The path of the spec's file with the extension, as TLC prints it.
     pub fn get_path(&self, extension: &str) -> String {
         join_place(&self.directory, &format!("{}{extension}", self.name))
     }
@@ -217,19 +201,14 @@ enum Mark {
 #[derive(Clone)]
 struct RecordedState {
     number: usize,
-    /// Each variable's `Value.toString`, in TLC's order of the variables; `None` for one the step
-    /// left undefined.
     values: Vec<Option<String>>,
     mark: Mark,
 }
 
-/// The error trace TLC's `ErrorTraceMessagePrinterRecorder` records from the states it prints.
 #[derive(Default)]
 pub struct RecordedTrace {
     states: Vec<RecordedState>,
     is_finished: bool,
-    /// The states the printer printed as a trace's and those recorded, which differ where a trace
-    /// was printed that the binary doesn't record.
     printed: usize,
     recorded: usize,
 }
@@ -239,7 +218,6 @@ impl RecordedTrace {
         self.printed += 1;
     }
 
-    /// A state of the trace (`TLC_STATE_PRINT2`).
     pub fn record_state(&mut self, number: usize, values: Vec<Option<String>>) {
         self.recorded += 1;
         if !self.is_finished {
@@ -251,7 +229,6 @@ impl RecordedTrace {
         }
     }
 
-    /// The trace ends in stuttering (`TLC_STATE_PRINT3`).
     pub fn record_stuttering(&mut self) {
         self.recorded += 1;
         if !self.is_finished {
@@ -288,14 +265,11 @@ impl RecordedTrace {
     }
 }
 
-/// After `Finished in`: the spec TLC writes for a trace of two states or more, and the line that
-/// says where. Where the binary can't write what TLC writes, the run declines.
 pub fn write_after_finish(printer: &mut Printer) {
     let Some(spec) = printer.trace_spec.take() else {
         return;
     };
     let trace = std::mem::take(&mut printer.recorded_trace);
-    // TLC writes the spec of a trace of two states or more.
     if trace.printed <= 1 && trace.states.len() <= 1 {
         return;
     }
@@ -327,7 +301,6 @@ pub fn write_after_finish(printer: &mut Printer) {
         return;
     }
     let path = spec.get_path(".tla");
-    // TLC makes the directories first (`File.mkdirs`), and reports a spec it can't write.
     if let Some(directory) = printer.absent_trace_spec_directory.clone()
         && path.rsplit_once('/').is_some_and(|(at, _)| at == directory)
     {
@@ -359,7 +332,6 @@ pub fn write_after_finish(printer: &mut Printer) {
     );
 }
 
-/// Java's `String.hashCode`.
 pub fn java_string_hash(text: &str) -> i32 {
     text.encode_utf16().fold(0i32, |hash, unit| {
         hash.wrapping_mul(31).wrapping_add(i32::from(unit))
@@ -385,7 +357,6 @@ pub fn java_hash_order<T>(keys: Vec<(i32, T)>) -> Option<Vec<T>> {
     Some(buckets.into_iter().flatten().collect())
 }
 
-// A set of module names, as the Java code builds it, in its iteration order.
 fn module_set(names: &[&str]) -> Vec<String> {
     let mut unique: Vec<&str> = Vec::new();
     for name in names {
@@ -402,12 +373,10 @@ fn module_set(names: &[&str]) -> Vec<String> {
     .unwrap_or_default()
 }
 
-// `StringHelper.copyString("=", 77)` and a newline.
 fn closing_tag() -> String {
     format!("{}\n", "=".repeat(CLOSING_TAG_WIDTH))
 }
 
-// `SpecWriterUtilities.getExtendingModuleContent`.
 fn primer(module: &str, extended: &[String]) -> String {
     let mut text = format!("{SEPARATOR} MODULE {module} {SEPARATOR}\n");
     if !extended.is_empty() {
@@ -437,7 +406,6 @@ fn java_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-// `SpecTraceExpressionWriter.indentString`.
 fn indent(text: &str, times: usize) -> String {
     let indentation = INDENT.repeat(times);
     format!(
@@ -446,7 +414,6 @@ fn indent(text: &str, times: usize) -> String {
     )
 }
 
-// The variables of a state with their values, in the order of TLC's HashMap of them.
 fn hashed_variables<'s>(
     spec: &'s TraceSpec,
     state: &'s RecordedState,
@@ -466,7 +433,6 @@ fn hashed_variables<'s>(
     .ok_or_else(|| "the order of many variables of the same hash".into())
 }
 
-// `getStateConjunction`.
 fn state_conjunction(
     spec: &TraceSpec,
     state: &RecordedState,
@@ -487,7 +453,6 @@ fn state_conjunction(
     Ok(indent(&formula, 2))
 }
 
-// `MCState.asSimpleRecord`.
 fn simple_record(spec: &TraceSpec, state: &RecordedState) -> Result<String, String> {
     let fields: Vec<String> = hashed_variables(spec, state)?
         .into_iter()
@@ -496,7 +461,6 @@ fn simple_record(spec: &TraceSpec, state: &RecordedState) -> Result<String, Stri
     Ok(format!("[{}]", fields.join(",")))
 }
 
-/// The spec's text, `writeSpecTEStreams` as TLC writes it to the file.
 fn get_text(spec: &TraceSpec, trace: &[RecordedState], date: &str) -> Result<String, String> {
     if trace
         .iter()
@@ -729,7 +693,6 @@ fn get_text(spec: &TraceSpec, trace: &[RecordedState], date: &str) -> Result<Str
     ))
 }
 
-// `addTraceExpressionStub`: the identity alias over the variables, with comments.
 fn expression_stub(module: &str, variables: &[String]) -> String {
     let mut local = String::new();
     local.push_str(&format!(

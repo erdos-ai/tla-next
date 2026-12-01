@@ -82,7 +82,6 @@ impl ModelConfig {
     }
 }
 
-/// `TlaConfigError`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigError {
     pub message: String,
@@ -236,7 +235,6 @@ impl Tokenizer<'_> {
         self.push(Kind::Error, text, self.line);
     }
 
-    /// The length of `/^"((?:[^"\\\n]|\\[^\n])*)("?)/`'s match, and whether it ends in a quote.
     fn match_string(rest: &str) -> (usize, bool) {
         let bytes = rest.as_bytes();
         let mut index = 1;
@@ -356,7 +354,6 @@ impl Tokenizer<'_> {
     }
 }
 
-/// TLC's messages for a configuration file it can't read, from `ModelConfig.parse`.
 fn syntax_error(line: u32, problem: &str) -> ConfigError {
     ConfigError {
         message: format!("TLC found an error in the configuration file at line {line}\n{problem}"),
@@ -372,14 +369,11 @@ type Parsed<T> = Result<T, ConfigError>;
 
 struct Parser {
     tokens: Vec<ConfigToken>,
-    /// Whether the source ends a line with a carriage return alone.
     has_lone_return: bool,
     index: usize,
     version: TlcVersion,
     config: ModelConfig,
-    /// The first token of the CONSTANT entry being read.
     entry_start: Option<usize>,
-    /// The model values made so far (`ModelValue.mvTable`).
     model_values: std::collections::HashSet<String>,
 }
 
@@ -641,9 +635,6 @@ fn get_list(keyword: &str) -> Option<fn(&mut ModelConfig) -> &mut Vec<String>> {
     })
 }
 
-/// Why the front end can't word TLC's error for a backslash in a string of the configuration:
-/// TLC's lexer stops at a backslash before any character but those of an escape sequence, and
-/// counts a lone carriage return as the end of a line.
 fn get_unworded_string(text: &str, has_lone_return: bool) -> Option<&'static str> {
     let mut characters = text.chars();
     while let Some(character) = characters.next() {
@@ -657,7 +648,6 @@ fn get_unworded_string(text: &str, has_lone_return: bool) -> Option<&'static str
         .then_some("a backslash in a string of a configuration with lone carriage returns")
 }
 
-/// `parseConfig`.
 pub fn parse_config(source: &str, version: TlcVersion) -> Result<ModelConfig, ConfigError> {
     let tokens = Tokenizer {
         source,

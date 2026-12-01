@@ -1,7 +1,3 @@
-//! The AST of `src/ast.ts`. A node that TypeScript reaches from two places, such as the set of
-//! `\A x, y \in S` or a theorem's statement that its name defines, is one `Rc` here, so later stages
-//! see the same identities the TypeScript ones do.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -85,7 +81,6 @@ impl Expression {
         )
     }
 
-    /// `isLocallyResolved`.
     pub fn is_locally_resolved(&self) -> bool {
         matches!(
             self.kind,
@@ -214,7 +209,6 @@ pub enum ExpressionKind {
         body: Expr,
         operator: Option<Name>,
     },
-    /// `And` when `is_and`, else `Or`.
     Junction {
         is_and: bool,
         operands: Vec<Expr>,
@@ -277,7 +271,6 @@ pub enum ExpressionKind {
         domain: Expr,
         range: Expr,
     },
-    /// `Record`, or `RecordSet` when `is_set`.
     Record {
         is_set: bool,
         fields: Vec<RecordField>,
@@ -297,7 +290,6 @@ pub enum ExpressionKind {
         field: Name,
     },
     Product(Vec<Expr>),
-    /// `BoxAction`, or `AngleAction` when not `is_box`.
     Action {
         is_box: bool,
         action: Expr,
@@ -595,7 +587,6 @@ pub struct Module {
 }
 
 impl Expression {
-    /// `getChildren`: the expressions a node holds, in the order `ast.ts` lists them.
     pub fn children(&self) -> Vec<Expr> {
         match &self.kind {
             ExpressionKind::Number { .. }

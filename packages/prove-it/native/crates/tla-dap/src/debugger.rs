@@ -87,7 +87,6 @@ pub struct Module {
     pub one_line_expressions: Vec<u32>,
 }
 
-/// A source breakpoint the front end set (`TLCSourceBreakpoint`).
 #[derive(Clone, Debug, PartialEq)]
 struct Breakpoint {
     line: u32,
@@ -98,22 +97,17 @@ struct Breakpoint {
 struct State {
     out: Option<Box<dyn Write + Send>>,
     seq: i64,
-    /// What was printed before a front end connected (`AttachingDebugger.buffer`).
     buffer: String,
     modules: HashMap<String, Module>,
     breakpoints: HashMap<String, Vec<Breakpoint>>,
     step: Step,
-    /// The stack depth a step over or out started at.
     source_depth: Option<usize>,
     halt_exceptions: bool,
     halt_violations: bool,
     halted: bool,
-    /// The front end asked to pause, which the next halt reports.
     pausing: bool,
-    /// Bumped on each resume, so a halted thread knows its halt has ended.
     generation: u64,
     stack: Vec<Frame>,
-    /// The ids of the frames of the halt, and of their variables' groups.
     frame_ids: Vec<i64>,
     references: HashMap<i64, Vec<Variable>>,
     next_reference: i64,
@@ -167,7 +161,6 @@ impl Debugger {
         self.lock().out = Some(out);
     }
 
-    /// Whether the front end asked to stop the run.
     pub fn is_terminated(&self) -> bool {
         self.lock().terminated
     }
@@ -268,8 +261,6 @@ impl Debugger {
     }
 
     fn resume(&self, state: &mut State, step: Step) {
-        // The halt's frames and their variables end with it, under the lock a request reads
-        // them under.
         state.halted = false;
         state.frame_ids.clear();
         state.references.clear();
@@ -282,7 +273,6 @@ impl Debugger {
         self.shared.1.notify_all();
     }
 
-    /// Answers one message of the front end.
     pub fn handle(&self, message: &Json) {
         let Some(command) = message.get("command").and_then(Json::as_str) else {
             return;
@@ -346,8 +336,6 @@ impl Debugger {
                 self.resume(&mut state, Step::Out);
                 None
             }
-            // The checking thread halts as it enters its next frame, which reports it stopped
-            // then; a thread halted already stays so.
             "pause" => {
                 if !state.halted {
                     state.step = Step::In;
@@ -386,7 +374,6 @@ impl Debugger {
         respond(&mut state, request_seq, command, body);
     }
 
-    /// The front end disconnected: the run goes on without halting (`TLCDebugger.disconnect`).
     fn disconnect(&self, state: &mut State) {
         state.breakpoints.clear();
         state.halt_exceptions = false;
@@ -401,7 +388,6 @@ impl Debugger {
         self.disconnect(&mut state);
     }
 
-    /// What `TLCDebugger.initialize` reports.
     fn capabilities(&self) -> Json {
         let mut filters = Vec::new();
         if self.options.workers > 1 {
@@ -596,8 +582,6 @@ fn hits_breakpoint(state: &mut State) -> bool {
     })
 }
 
-/// Gives each frame of the halt an id and each group of variables a reference, from the top
-/// of the stack down.
 fn number_halt(state: &mut State) {
     state.references.clear();
     state.frame_ids.clear();
@@ -631,7 +615,6 @@ fn number_variables(
     next
 }
 
-/// The reference of each variable's children, in the order `number_variables` gave them.
 fn child_references(variables: &[Variable], reference: i64) -> (Vec<i64>, i64) {
     let mut next = reference + 1;
     let mut each = Vec::new();

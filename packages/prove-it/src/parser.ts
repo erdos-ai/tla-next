@@ -35,8 +35,6 @@ interface InfixOperator extends Precedence {
   isAssociative: boolean;
 }
 
-// TLAplusParser.lastOp, the operator parsed last, and the operator an operand being parsed follows
-// in its expression.
 interface OperatorContext {
   last?: Precedence;
   preceding?: Precedence;
@@ -156,7 +154,6 @@ const POSTFIX_OPERATORS = new Set(["^+", "^*", "^#"]);
 
 const PREFIX_OPERATOR_REFERENCES = new Set(["-", "~", "-."]);
 
-// The prefix operators SANY reads in a definition's left-hand side, built-in ones included.
 const DEFINABLE_PREFIX_OPERATORS = new Set([
   "-.",
   "~",
@@ -297,7 +294,6 @@ const BUILTIN_CONSTANTS = new Set(["TRUE", "FALSE", "BOOLEAN", "STRING"]);
 
 const NO_OFFSIDE = -1;
 
-// A SANY InfixExpr or PostfixExpr.
 const isOperatorExpression = (expression: Expression) =>
   expression.kind === "Prime" ||
   expression.kind === "Product" ||
@@ -342,9 +338,6 @@ export const extractModule = (source: string, name: string) => {
   return `${lines.slice(start, end === -1 ? undefined : end + 1).join("\n")}\n`;
 };
 
-// The tlapm mode parses as tlapm does for proof obligations, which accepts and rejects some modules
-// that SANY does not. The sany mode leaves the checks that SANY makes after parsing to the SANY
-// generator.
 type ParseMode = "tlc" | "tlapm";
 
 const parse = (source: string, mode: ParseMode, sourceTokens = tokenize(source)): Module => {
@@ -352,12 +345,9 @@ const parse = (source: string, mode: ParseMode, sourceTokens = tokenize(source))
   const tokens = isTlapm ? sourceTokens : sourceTokens.map(readAtAsIdentifier);
   const cursor = { index: 0, offsideColumns: [] as number[] };
   const operators: OperatorContext = {};
-  // A RECURSIVE declaration covers the definitions of its own LET or module.
   const recursiveScopes: Set<string>[] = [];
   const factNames = new Set<string>();
-  // The NEW, TAKE, and PICK names in scope, which a DEF clause cannot cite.
   const proofScopes: Set<string>[] = [];
-  // SANY reports a location in a nested module as one in the module of its file.
   const openModules: Module[] = [];
 
   const isRecursiveName = (name: string) => recursiveScopes[recursiveScopes.length - 1].has(name);
@@ -387,7 +377,6 @@ const parse = (source: string, mode: ParseMode, sourceTokens = tokenize(source))
     return range;
   };
 
-  // Each node gets its own location object from getLocation, so the range can be set in place.
   const withRange = <Node extends { location: SourceLocation }>(node: Node, startIndex: number) => {
     node.location.range = getRange(startIndex);
     return node;
@@ -528,7 +517,6 @@ const parse = (source: string, mode: ParseMode, sourceTokens = tokenize(source))
     ranges: names.map((item) => item.range),
   });
 
-  // TLAplusParser.Substitution: an identifier, or a prefix, infix or postfix operator.
   const expectSubstitutionTarget = () => {
     const token = peek();
     const isOperator =
@@ -542,7 +530,6 @@ const parse = (source: string, mode: ParseMode, sourceTokens = tokenize(source))
     return token.text;
   };
 
-  // SANY takes a keyword for the name of a module, as it does for a field.
   const keywordModuleName = { isUsed: false };
   const expectModuleName = () => {
     if (peek().kind === "Identifier" || !isFieldName(peek())) return expectIdentifier();
@@ -769,7 +756,6 @@ const parse = (source: string, mode: ParseMode, sourceTokens = tokenize(source))
   const parseBracket = (start: Token): Expression =>
     withBracketLayout(() => {
       const location = getLocation(start);
-      // SANY takes a keyword for the first field of a record, as it does for a selected field.
       const isIdentifier = peek().kind === "Identifier";
       const isRecord = isAt("|->", 1) && (isIdentifier || isFieldName(peek()));
       if (isRecord || (isIdentifier && isAt(":", 1))) {
@@ -985,7 +971,6 @@ const parse = (source: string, mode: ParseMode, sourceTokens = tokenize(source))
         if (params.names.length > 0) expect(")");
         expect("::");
         const body = parseExpression();
-        // TLAplusParser.labelDoesNotChangeParse.
         if (
           !isTlapm &&
           preceding !== undefined &&
@@ -1501,7 +1486,6 @@ const parse = (source: string, mode: ParseMode, sourceTokens = tokenize(source))
     return isAt("==", 1);
   };
 
-  // SANY's proof levels, one for each open proof, which stay -1 until a step sets them.
   const proofLevels: number[] = [];
 
   const getProofLevel = () => proofLevels[proofLevels.length - 1] ?? -1;
@@ -1624,7 +1608,6 @@ const parse = (source: string, mode: ParseMode, sourceTokens = tokenize(source))
         module.variables.some((variable) => variable.name === name),
     );
 
-  // tlapm's definable: names and operators joined by !.
   const parseDefinable = (): Fact => {
     const start = cursor.index;
     const token = peek();
@@ -1831,8 +1814,6 @@ const parse = (source: string, mode: ParseMode, sourceTokens = tokenize(source))
     return { name: getStepName(step), token: step.text, location: getLocation(step) };
   };
 
-  // The names an assertion assumes stay in its own proof, and other steps declare theirs for the rest
-  // of the enclosing proof.
   const parseStep = (): ProofStep => {
     const start = cursor.index;
     const step = parseStepStart(isAt("QED", 1));

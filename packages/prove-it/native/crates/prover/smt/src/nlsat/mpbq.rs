@@ -1,7 +1,4 @@
-//! Ported from Z3 (src/util/mpbq.{h,cpp}), MIT license, see z3-license.txt. Binary rationals
-//! num/2^k, normalized so that k is 0 or num is odd. Like Z3, mul, div2 and power skip normalizing
-//! when a normalized input cannot need it, so an unnormalized input stays unnormalized. That
-//! matters because magnitudes and is_int read k.
+//! Ported from Z3 (src/util/mpbq.{h,cpp}), MIT license, see z3-license.txt.
 
 use std::fmt;
 
@@ -182,7 +179,6 @@ impl Mpbq {
         self.to_rational().compare(other) as i32
     }
 
-    /// lt_1div2k: this < 1/2^k.
     pub fn is_less_than_one_div2k(&self, k: u32) -> bool {
         if !self.num.is_positive() {
             return true;

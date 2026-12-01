@@ -1,7 +1,3 @@
-//! tlapm's Expr.Deref: a subexpression reference such as Op!2!<< resolves to the
-//! subexpression it names, abstracted over the bound names it uses.
-//! A port of `src/obligations/subexpression.ts`.
-
 use std::rc::Rc;
 
 use crate::errors::{ObligationError, Result};
@@ -25,7 +21,6 @@ struct LabelMatch {
     indices: Vec<XlabelIndex>,
 }
 
-/// What a selector resolves to, with the selectors left and whether it named a label.
 struct Step {
     resolution: Resolution,
     rest: Vec<Selector>,
@@ -85,7 +80,6 @@ fn has_negative_index(expression: &Expr) -> bool {
     }
 }
 
-/// `substituteExpr(shift(-(position - 1)), expression)`.
 fn shift_down(position: usize, expression: &Expr) -> Result<Expr> {
     let amount = 1 - isize::try_from(position).map_err(|_| ObligationError::assert_failure())?;
     substitute_expr(&shift(amount), expression)
@@ -219,7 +213,6 @@ fn get_ix(index: usize) -> Expr {
     })
 }
 
-// The first count indices in reverse, and the rest past the parameters.
 fn get_reversal(count: usize, param_count: usize) -> Result<crate::substitution::Substitution> {
     let amount =
         isize::try_from(count + param_count).map_err(|_| ObligationError::assert_failure())?;
@@ -377,7 +370,6 @@ fn check_at_most(
     ))
 }
 
-/// The item at `position`; the TypeScript reads `undefined` at position 0, which no selector has.
 fn pick_item(
     on_warning: &mut Warn,
     position: usize,
@@ -602,7 +594,6 @@ fn get_numbered(
     Ok((definitions, result))
 }
 
-// Reorders label arguments given in source order to the order of the label's de Bruijn indices.
 fn permute(indices: &[usize], args: &[Expr]) -> Result<Vec<Expr>> {
     let to_signed =
         |value: usize| isize::try_from(value).map_err(|_| ObligationError::assert_failure());
@@ -626,7 +617,6 @@ fn permute(indices: &[usize], args: &[Expr]) -> Result<Vec<Expr>> {
             })
             .collect();
     }
-    // The TypeScript reads `undefined` past the arguments, which a label's indices never reach.
     current
         .iter()
         .map(|index| {
@@ -1030,7 +1020,6 @@ pub fn resolve_subexpression(
 
 #[cfg(test)]
 mod tests {
-    // The expected outputs come from running `subexpression.ts` under Bun on the same inputs.
     use super::*;
     use crate::expression::{
         Builtin, Bullet, CaseArm, ExceptPoint, ExceptSpec, Fairness, Field, Locus, Modal, Sequent,

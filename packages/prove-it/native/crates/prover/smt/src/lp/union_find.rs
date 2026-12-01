@@ -1,11 +1,4 @@
-// Ported from Z3 (src/util/trail.h, src/util/union_find.h), MIT license, see z3-license.txt. A
-// scoped undo trail, and the union-find over it whose merges a pop undoes, which nla's variable
-// equivalences and monomial congruence classes use.
-//
-// The TS trail holds undo closures. Here it holds an undo value of its owner's type `U`; the owner
-// pops it with `pop_scope` and `pop_above` and applies each entry, in the same LIFO order. The TS
-// union-find calls the handler closures its owner installs; here the owner passes the handler to
-// `merge` and `undo`, which call it at the same points.
+// Ported from Z3 (src/util/trail.h, src/util/union_find.h), MIT license, see z3-license.txt.
 
 pub struct TrailStack<U> {
     trail: Vec<U>,
@@ -34,9 +27,6 @@ impl<U> TrailStack<U> {
         self.scopes.push(self.trail.len());
     }
 
-    // pop_scope: drops `count` scopes and returns the trail size to undo down to, which the owner
-    // does with `pop_above` until it returns `None`, applying each entry. The entries an undo pushes
-    // are popped in the same loop, as in TS.
     pub fn pop_scope(&mut self, count: usize) -> usize {
         if count == 0 {
             return self.trail.len();
@@ -55,8 +45,6 @@ impl<U> TrailStack<U> {
     }
 }
 
-// The handlers of union_find's context: r2 becomes the root of r1's class. Each receives the
-// union-find, which is borrowed for the merge or the undo that calls it.
 pub trait UnionFindHandler {
     fn merge_eh(
         &mut self,
@@ -81,10 +69,8 @@ pub trait UnionFindHandler {
     fn unmerge_eh(&mut self, _union_find: &UnionFind, _r2: usize, _r1: usize) {}
 }
 
-// No handlers.
 impl UnionFindHandler for () {}
 
-// What the union-find's trail closures captured.
 pub enum UnionFindUndo {
     MkVar,
     Merge { r1: usize, r2: usize },
@@ -152,7 +138,6 @@ impl UnionFind {
         handler.after_merge_eh(self, r2, r1, v2, v1);
     }
 
-    // Applies an entry of the trail, as its TS closure does.
     pub fn undo(&mut self, undo: UnionFindUndo, handler: &mut impl UnionFindHandler) {
         match undo {
             UnionFindUndo::MkVar => {
@@ -207,7 +192,6 @@ mod tests {
         }
     }
 
-    // Expected values from running union-find.ts on the same steps.
     #[test]
     fn merges_and_undoes_merges_with_handlers() {
         let mut trail = TrailStack::<UnionFindUndo>::new();

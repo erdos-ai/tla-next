@@ -1,13 +1,5 @@
 // Ported from Z3 (src/math/lp/nla_grobner.h, src/math/lp/nla_grobner.cpp), MIT license, see
-// z3-license.txt. nla's Grobner pass: the rows around the monomials to refine become polynomial
-// equations, which dd::solver saturates, and the equations then yield lemmas: interval conflicts,
-// quotient and residue bounds, failed gcd tests, fixed variables, factorizations, and new linear
-// rows. Z3's nlsat conflict check (is_nla_conflict) is not ported, nor are the statistics.
-//
-// The TypeScript gives the solver `() => core.isCanceled()` when it is made; here the solver
-// takes it on each call that checks it (pdd_solver.rs), made from the lar_solver's settings, as
-// core.isCanceled is. The pdd manager is the solver's. An equation is its index in the solver's
-// arena. The cross-nested search moves the creator out of the state for its run, as horner does.
+// z3-license.txt.
 use std::collections::HashMap;
 
 use prove_num::{Rational, get_euclidean_mod, get_gcd, get_lcm};
@@ -64,7 +56,6 @@ fn get_denominator(value: &Rational) -> Rational {
     Rational::from(value.den().clone())
 }
 
-// divides: whether the integer a divides the integer b, where 0 divides only 0.
 fn divides(divisor: &Rational, value: &Rational) -> bool {
     if divisor.is_zero() {
         value.is_zero()
@@ -73,7 +64,6 @@ fn divides(divisor: &Rational, value: &Rational) -> bool {
     }
 }
 
-// ps_root: the root a of a^2 * M^2, a perfect square with every variable of even multiplicity.
 fn get_perfect_square_root(coeff: &Rational, vars: &[usize]) -> Option<Rational> {
     if vars.len() % 2 == 1 {
         return None;
@@ -92,8 +82,6 @@ fn get_perfect_square_root(coeff: &Rational, vars: &[usize]) -> Option<Rational>
     Some(root)
 }
 
-// ps_cross: whether (c12, v12) is the cross term -2ab*M1*M2 of the perfect squares a^2*M1^2 and
-// b^2*M2^2.
 fn is_perfect_square_cross(
     first: &Rational,
     first_vars: &[usize],
@@ -125,8 +113,6 @@ fn is_perfect_square_cross(
     first_index >= first_vars.len() && second_index >= second_vars.len()
 }
 
-// Z3 catches every exception around the propagations, of which a failed pdd allocation is the one
-// that can occur.
 fn catch_memory_out(result: Result<bool, SmtError>) -> Result<bool, SmtError> {
     match result {
         Err(SmtError::PddMemoryOut) => Ok(false),
@@ -151,7 +137,6 @@ pub struct Grobner {
 }
 
 impl Grobner {
-    // TS makes its PddManager over the lar_solver's column count when nla is made.
     pub fn new(column_count: usize) -> Grobner {
         Grobner {
             propagates_quotients: NLA_PARAMS.grobner_propagate_quotients,
@@ -170,7 +155,6 @@ impl Grobner {
         }
     }
 
-    // operator(): runs the pass, unless the quota of misses delays it.
     pub fn run(nla: &mut Nla<'_, '_>) -> Result<(), SmtError> {
         if nla.lra.get_column_count() > 5000 {
             return Ok(());
@@ -235,8 +219,6 @@ impl Grobner {
         Ok(())
     }
 
-    // update_growth_boost: two productive runs in a row raise the boost by half, up to the cap, and a
-    // miss takes back a quarter of the excess over the unit.
     fn update_growth_boost(&mut self, is_productive: bool) {
         if is_productive {
             self.hit_streak += 1;
@@ -310,7 +292,6 @@ impl Grobner {
         &mut nla.core.grobner.solver.manager
     }
 
-    // propagate_fixed: k*x = 0 gives x = 0, and x + b = 0 gives x = -b.
     fn propagate_fixed(nla: &mut Nla<'_, '_>, equation: usize) -> Result<bool, SmtError> {
         let poly = Grobner::get_poly(nla, equation);
         let manager = &nla.core.grobner.solver.manager;
@@ -353,7 +334,6 @@ impl Grobner {
         true
     }
 
-    // propagate_factorization: x*q = 0 gives x = 0 or q = 0, for a linear q.
     fn propagate_factorization_of(
         nla: &mut Nla<'_, '_>,
         equation: usize,
@@ -382,8 +362,6 @@ impl Grobner {
         Ok(true)
     }
 
-    // linear_to_term: the linear polynomial times the lcm of its denominators, as a term and an
-    // offset.
     fn linear_to_term(manager: &PddManager, poly: Pdd) -> LinearTerm {
         let mut lcm = Rational::one();
         let mut current = poly;
@@ -422,8 +400,6 @@ impl Grobner {
                 .all(|variable| nla.var_is_int(*variable))
     }
 
-    // propagate_gcd_test: x^k - y = 0 limits y modulo k^2. For each residue r of x modulo k, the
-    // gcd of the coefficients of p with k*x + r for x must divide its constant term.
     fn propagate_gcd_test_of(nla: &mut Nla<'_, '_>, equation: usize) -> Result<bool, SmtError> {
         let mut poly = Grobner::get_poly(nla, equation);
         let manager = Grobner::manager(nla);
@@ -487,8 +463,6 @@ impl Grobner {
         Ok(false)
     }
 
-    // propagate_quotients: for x*y + z = 0 over the integers, the residue of a linear variable and
-    // bounds that relate a factor to the rest.
     fn propagate_quotients_of(nla: &mut Nla<'_, '_>, equation: usize) -> Result<bool, SmtError> {
         let poly = Grobner::get_poly(nla, equation);
         let manager = Grobner::manager(nla);
@@ -498,7 +472,6 @@ impl Grobner {
         if Grobner::get_value(nla, poly).is_zero() {
             return Ok(false);
         }
-        // The TypeScript's Set of the variables, in insertion order.
         let mut nl_vars: Vec<usize> = Vec::new();
         let mut lcm = Rational::one();
         for monomial in nla.grobner.solver.manager.monomials(poly) {
@@ -539,8 +512,6 @@ impl Grobner {
         Ok(is_lemma_found)
     }
 
-    // mod_residue: when every monomial but c_v*v is a multiple of M*c_v and the constant term is
-    // K*c_v, then v = -K modulo M, so 0 <= v < M forces v to the residue.
     fn propagate_mod_residue(nla: &mut Nla<'_, '_>, equation: usize) -> bool {
         let poly = Grobner::get_poly(nla, equation);
         let monomials = nla.grobner.solver.manager.monomials(poly);
@@ -601,7 +572,6 @@ impl Grobner {
         false
     }
 
-    // The lemmas of p = v*lc + r for a linear r, by the values of v, lc and r.
     fn add_quotient_lemma(
         nla: &mut Nla<'_, '_>,
         equation: usize,
@@ -619,7 +589,6 @@ impl Grobner {
             {
                 return false;
             }
-            // v = 0 or lc = 0 or r != 0
             let lc_term = Grobner::linear_to_term(&nla.grobner.solver.manager, lc);
             let rest_term = Grobner::linear_to_term(&nla.grobner.solver.manager, rest);
             let lemma = LemmaBuilder::new(nla);
@@ -636,7 +605,6 @@ impl Grobner {
             return true;
         }
         if variable_value.is_zero() {
-            // v = 0 => r = 0
             let lemma = LemmaBuilder::new(nla);
             Grobner::add_dependencies(nla, &lemma, equation);
             let rest_term = Grobner::linear_to_term(&nla.grobner.solver.manager, rest);
@@ -651,7 +619,6 @@ impl Grobner {
             if !Grobner::manager(nla).is_linear(lc) {
                 return false;
             }
-            // lc = 0 => r = 0
             let lemma = LemmaBuilder::new(nla);
             Grobner::add_dependencies(nla, &lemma, equation);
             let lc_term = Grobner::linear_to_term(&nla.grobner.solver.manager, lc);
@@ -677,7 +644,6 @@ impl Grobner {
             1
         });
         if variable_value.abs().compare(&rest_value.abs()).is_gt() {
-            // v*c + t = 0 with |v| > |t| != 0: v changes sign, t changes sign, or |v| <= |t|
             let lemma = LemmaBuilder::new(nla);
             let rest_term = Grobner::linear_to_term(&nla.grobner.solver.manager, rest);
             Grobner::add_dependencies(nla, &lemma, equation);
@@ -719,7 +685,6 @@ impl Grobner {
             && variable_value.abs().compare(&one).is_gt()
             && variable_value.abs().compare(&rest_value.abs()).is_ge()
         {
-            // v*c + t = 0 & |c| > 1, |v| > 1 => |v| < |t|
             let lemma = LemmaBuilder::new(nla);
             let mut rest_term = Grobner::linear_to_term(&nla.grobner.solver.manager, rest);
             let lc_term = Grobner::linear_to_term(&nla.grobner.solver.manager, lc);
@@ -816,7 +781,6 @@ impl Grobner {
         Ok(true)
     }
 
-    // equation_is_true: the equation holds at the values, or a free column can make it hold.
     fn is_equation_true(nla: &Nla<'_, '_>, equation: usize) -> bool {
         let poly = Grobner::get_poly(nla, equation);
         if nla
@@ -847,8 +811,6 @@ impl Grobner {
         )
     }
 
-    // is_conflicting: the interval of the polynomial excludes 0, or a cross-nested form or a
-    // perfect square shows that it does.
     fn is_equation_conflicting(nla: &mut Nla<'_, '_>, equation: usize) -> Result<bool, SmtError> {
         if Grobner::is_equation_true(nla, equation) {
             return Ok(false);
@@ -879,7 +841,6 @@ impl Grobner {
         LemmaBuilder::new(core).add_explanation(core, &explanation);
     }
 
-    // monomial_interval: coeff times the product of the variables' intervals.
     fn get_monomial_interval(
         lra: &LarSolver<'_>,
         coeff: &Rational,
@@ -909,8 +870,6 @@ impl Grobner {
         result
     }
 
-    // add_perfect_square_conflict: a triple of monomials a^2*M1^2, b^2*M2^2 and -2ab*M1*M2 is
-    // (a*M1 - b*M2)^2, at least 0, which replaces their interval when its lower bound is negative.
     fn add_perfect_square_conflict(nla: &mut Nla<'_, '_>, equation: usize) -> bool {
         let poly = Grobner::get_poly(nla, equation);
         let monomials: Vec<SortedMonomial> = nla
@@ -1005,7 +964,6 @@ impl Grobner {
         if !is_found {
             return false;
         }
-        // [0, oo) for the perfect squares is an unconditional bound, without a dependency.
         let mut sum = mk_dep_interval();
         sum.is_lower_inf = false;
         sum.lower = Rational::zero();
@@ -1035,16 +993,12 @@ impl Grobner {
         })
     }
 
-    // add_horner_conflict: the cross-nested forms of the polynomial, whose intervals may exclude 0.
     fn add_horner_conflict(nla: &mut Nla<'_, '_>, equation: usize) -> bool {
         let poly = Grobner::get_poly(nla, equation);
         let mut creator = std::mem::take(&mut nla.grobner.nex_creator);
-        // No expression outlives the run, so dropping the earlier ones (which TS's garbage
-        // collector frees) changes nothing.
         creator.clear();
         let manager = &nla.core.grobner.solver.manager;
         let free_vars = manager.free_vars(poly);
-        // The TypeScript's sparse array from a variable to its nex.
         let mut var2nex: HashMap<usize, NexId> = HashMap::new();
         for &variable in &free_vars {
             var2nex.insert(variable, creator.mk_var(variable));
@@ -1087,8 +1041,6 @@ impl Grobner {
         is_done
     }
 
-    // propagate_linear_equations: an equation whose monomials all have columns and that the values
-    // violate becomes a new row fixed to its constant.
     fn propagate_linear_equations(nla: &mut Nla<'_, '_>) -> Result<bool, SmtError> {
         let core = &mut *nla.core;
         core.grobner.mon2var.clear();
@@ -1119,8 +1071,6 @@ impl Grobner {
                 value = value.add(&monomial.coeff);
                 continue;
             }
-            // The monomial's column: Z3 looks up the variables in the pdd's order in the sorted
-            // variables of the monics.
             let column = if monomial.vars.len() == 1 {
                 Some(monomial.vars[0])
             } else {
@@ -1157,7 +1107,6 @@ impl Grobner {
         true
     }
 
-    // find_nl_cluster: the variables and rows reachable from the monomials to refine.
     fn find_nl_cluster(nla: &mut Nla<'_, '_>) -> Result<(), SmtError> {
         nla.grobner.rows.clear();
         nla.active_var_set.clear();
@@ -1168,7 +1117,6 @@ impl Grobner {
         Ok(())
     }
 
-    // add_var_and_its_factors_to_q_and_collect_new_rows.
     fn add_var_and_its_factors_to_queue(
         nla: &mut Nla<'_, '_>,
         lp_var: usize,
@@ -1204,19 +1152,16 @@ impl Grobner {
             let lra = &*nla.lra;
             let grobner = &nla.core.grobner;
             let basic = lra.core.basis[row];
-            // A free column over the reals can be assigned.
             if lra.is_free(basic) && basic != lp_var {
                 if !lra.is_int(basic) {
                     continue;
                 }
-                // Free integer columns count only for the gcd test, the quotients, or all equations.
                 if !grobner.is_adding_all_eqs
                     && !grobner.has_gcd_test
                     && !grobner.propagates_quotients
                 {
                     continue;
                 }
-                // A free integer column with integer coefficients can be assigned.
                 if !grobner.is_adding_all_eqs
                     && lra
                         .get_row(row)
@@ -1264,8 +1209,6 @@ impl Grobner {
         Ok(result)
     }
 
-    // pdd_expr: coeff times the column, with fixed columns as values, terms expanded, and monics as
-    // the products of their variables.
     fn get_pdd(
         nla: &mut Nla<'_, '_>,
         coeff: Rational,
@@ -1306,8 +1249,6 @@ impl Grobner {
         Ok(result)
     }
 
-    // is_solved: p = 0 as v = r, for a linear p where v is the only variable bounded on one side
-    // while several are bounded on the other, so that r has no bound on that side.
     fn get_solved_form(nla: &mut Nla<'_, '_>, poly: Pdd) -> Result<Option<(usize, Pdd)>, SmtError> {
         let lra = &*nla.lra;
         let manager = &mut nla.core.grobner.solver.manager;
@@ -1362,7 +1303,6 @@ impl Grobner {
         )))
     }
 
-    // add_eq: adds the equation in solved form when it has one.
     fn add_eq(nla: &mut Nla<'_, '_>, poly: Pdd, dep: Dependency) -> Result<(), SmtError> {
         let (simplified, simplified_dep) = nla.grobner.solver.simplify(poly, dep)?;
         match Grobner::get_solved_form(nla, simplified)? {
@@ -1408,7 +1348,6 @@ impl Grobner {
         Grobner::add_eq(nla, sum, dep)
     }
 
-    // set_level2var: the columns by weight, then index, from the lowest level.
     fn set_level2var(nla: &mut Nla<'_, '_>) {
         let count = nla.lra.get_column_count();
         let mut weights: Vec<u32> = (0..count)
@@ -1443,8 +1382,6 @@ mod tests {
     use crate::lp::nla_core::tests::{NlaFixture, show_lemmas};
     use crate::lp::nla_types::is_conflict_lemma;
 
-    // tests/unit/smt-pdd.test.ts's getCore: x*x is the monic m, and the constraints that
-    // add_bounds makes are activated.
     fn get_core(
         is_x_int: bool,
         add_bounds: impl FnOnce(&mut LarSolver<'static>, usize, usize) -> Vec<usize>,
@@ -1505,7 +1442,6 @@ mod tests {
         );
     }
 
-    // Expected lemmas from the TS oracle on the same setup: x*y - 7 is in [2, 18].
     #[test]
     fn finds_that_the_interval_of_a_fixed_monic_excludes_its_value() {
         let (mut fixture, constraints) = NlaFixture::mk_scenario(
@@ -1526,8 +1462,6 @@ mod tests {
         assert_eq!(show_lemmas(&fixture.core), ["[] {0,2,4,5}"]);
     }
 
-    // Expected lemmas from the TS oracle on the same setup: t = x*y - 2z fixed to 3 at y = 0, so
-    // the quotient lemma y = 0 => -2z = 3, for each of x and y.
     #[test]
     fn propagates_the_quotient_of_a_row() {
         let mut fixture = NlaFixture::new();

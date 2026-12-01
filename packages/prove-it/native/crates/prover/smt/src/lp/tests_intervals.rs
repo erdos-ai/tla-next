@@ -1,5 +1,3 @@
-// Ported from the deleted tests/unit/smt-intervals.test.ts: dep_intervals, nex_creator and
-// cross_nested.
 use std::collections::HashSet;
 
 use prove_decide::Limits;
@@ -36,7 +34,6 @@ fn ratio(num: i64, den: i64) -> Rational {
     Rational::of(Int::from(num), Int::from(den))
 }
 
-// mk_random_interval from Z3's src/test/interval.cpp. Z3's rand() is RandomGen's generator.
 fn mk_random_interval(random: &mut RandomGen, magnitude: u32) -> DepInterval {
     let mut interval = mk_dep_interval();
     let kind = random.next() % 3;
@@ -89,8 +86,6 @@ fn mk_random_interval(random: &mut RandomGen, magnitude: u32) -> DepInterval {
     interval
 }
 
-// The points that satisfy the bounds the dependency names: leaf lower_leaf for the lower bound,
-// upper_leaf for the upper bound. A bound the dependency leaves out does not constrain them.
 fn get_samples(
     interval: &DepInterval,
     leaves: &[u32],
@@ -128,8 +123,6 @@ fn get_samples(
         .collect()
 }
 
-// The lemma Z3's test writes for each bound of the result: the argument bounds its dependency
-// names imply the bound.
 fn expect_deps_justify(
     first: &DepInterval,
     second: Option<&DepInterval>,

@@ -70,28 +70,20 @@ pub fn get_settings(words: &[i32], state_log: String) -> Result<Settings, String
         state_log: (!state_log.is_empty()).then_some(state_log),
         is_live_checked: live_checked != 0,
         threads: usize::try_from(threads).unwrap_or(1).max(1),
-        // The engine declines TLCGet("config") here.
         workers: 1,
         minimum_shared_level: usize::try_from(minimum_shared_level).unwrap_or(MINIMUM_SHARED_LEVEL),
-        // The interpreter reports a violation itself.
         is_violation_reported: false,
-        // The host's search declines a model whose startup fails.
         is_failed_startup_retried: false,
         is_liveness_periodic: liveness_periodic != 0,
         test_live_check_at: usize::try_from(test_live_check_at).ok(),
-        // Only the native checker's tests set these.
         test_memo_entries: None,
         test_evaluations: None,
         test_progress_at: None,
-        // The interpreter writes -dump itself.
         is_dumped: false,
         is_dot_dumped: false,
-        // The interpreter goes on past violations itself.
         is_continued: false,
         is_debugged: false,
-        // The addon's tables stay on the pages its host's allocator gives.
         large_region_advice: None,
-        // The interpreter reads and writes the Json module's files.
         json_files: JsonFiles::Declined,
         adopter: None,
         checkpoint: None,
@@ -123,7 +115,6 @@ pub fn get_event_call(event: Event) -> EventCall {
     }
 }
 
-/// What each _POSSIBLE predicate counted, or -1 where it wasn't evaluated.
 fn get_possible(counts: &[i64]) -> HostValue {
     HostValue::Float64s(counts.iter().map(|&count| count as f64).collect())
 }
@@ -139,7 +130,6 @@ fn get_shared(
     properties.push((states, HostValue::Int32s(shared.states.clone())));
 }
 
-/// A checkpoint's properties, as above.
 fn get_checkpoint(
     properties: &mut Vec<(&'static str, HostValue)>,
     checkpoint: &Checkpoint,
@@ -170,8 +160,6 @@ fn get_checkpoint(
     }
 }
 
-/// What checking the temporal properties found, `branches` -1 where the check declined before
-/// it knew them.
 fn get_verdict(liveness: &Liveness) -> HostValue {
     let violated = match &liveness.verdict {
         Verdict::Lasso { violated, .. } => {
@@ -261,7 +249,6 @@ fn get_graph(graph: &GraphCheckpoint) -> HostValue {
     HostValue::Object(properties)
 }
 
-/// What `check` returns for the search's outcome.
 pub fn get_outcome(outcome: &SearchOutcome) -> HostValue {
     let declined = |reason: &str| {
         HostValue::Object(vec![
@@ -289,15 +276,11 @@ pub fn get_outcome(outcome: &SearchOutcome) -> HostValue {
             declined("DFID is not requested through this host")
         }
         SearchOutcome::DfidLimited { .. } => declined("DFID is not requested through this host"),
-        // The search doesn't report violations here, so it declines an assumption that fails to
-        // evaluate rather than report it.
         SearchOutcome::AssumptionFailed { .. } => {
             declined("an assumption's failure reported without is_violation_reported")
         }
-        // The interpreter rejects the configuration before it hands the search over.
         SearchOutcome::ConfigError { message } => declined(message),
         SearchOutcome::StartupException { message } => declined(message),
-        // The interpreter checks the assumptions before it hands the search over.
         SearchOutcome::AssumptionViolated { name } => {
             declined(&format!("the assumption {name} is false"))
         }
@@ -311,7 +294,6 @@ pub fn get_outcome(outcome: &SearchOutcome) -> HostValue {
             threads,
             collisions,
             possible,
-            // The interpreter prints a lasso.
             violation: _,
             registers: _,
         } => {

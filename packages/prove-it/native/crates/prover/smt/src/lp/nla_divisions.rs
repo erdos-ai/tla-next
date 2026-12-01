@@ -1,10 +1,5 @@
 // Ported from Z3 (src/math/lp/nla_divisions.h, src/math/lp/nla_divisions.cpp), MIT license, see
-// z3-license.txt. The lemmas of nla on div, mod and /: monotonicity in the dividend and the
-// divisor, bounded divisions by numerals, and divisibility closures over a shared divisor. The
-// check is skipped while nla uses nlsat's model.
-//
-// TS pushes `() => divisions.pop()` on the emonics trail; here `CoreUndo::PopIdivision`,
-// `PopBoundedDivision` and `PopDivisibility`, which `Nla::pop` applies.
+// z3-license.txt.
 use prove_num::{Rational, get_euclidean_div};
 
 use crate::lp::constraints::{KIND_EQ, KIND_GE, KIND_GT, KIND_LE, KIND_LT, KIND_NE};
@@ -14,7 +9,6 @@ use crate::lp::nla_core::Nla;
 use crate::lp::nla_emonics::CoreUndo;
 use crate::lp::nla_types::{LemmaBuilder, mk_ineq, mk_term_ineq};
 
-// A division q = x / y with r its remainder, or a divisibility fact r = mod(x, y), q = div(x, y).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Division {
     pub quotient: usize,
@@ -32,7 +26,6 @@ struct DivisionValues {
     quotient_value: Rational,
 }
 
-// div on integers: Euclidean division, as mpz_manager::div.
 fn get_int_div(dividend: &Rational, divisor: &Rational) -> Rational {
     Rational::from(get_euclidean_div(dividend.num(), divisor.num()))
 }
@@ -52,13 +45,10 @@ fn mk_difference(first: usize, second: usize) -> LarTerm {
 pub struct Divisions {
     pub(crate) idivisions: Vec<Division>,
     pub(crate) bounded_divisions: Vec<Division>,
-    // Divisibility facts, whose quotient is div(x, y) and remainder mod(x, y).
     pub(crate) divisibility: Vec<Division>,
 }
 
 impl Divisions {
-    // The theory calls the three add functions: each is an entry point of nla, so it drains the
-    // changed bounds first (see nla_core.rs).
     pub fn add_idivision(nla: &mut Nla<'_, '_>, division: Division) {
         nla.drain_changed_bounds();
         if has_null_column(&division) {
@@ -93,7 +83,6 @@ impl Divisions {
         nla.emons.push_core_undo(CoreUndo::PopDivisibility);
     }
 
-    // y1 >= y2 > 0 & 0 <= x1 <= x2 => x1/y1 <= x2/y2
     fn monotonicity1(
         nla: &mut Nla<'_, '_>,
         first: &DivisionValues,
@@ -138,7 +127,6 @@ impl Divisions {
         true
     }
 
-    // y2 <= y1 < 0 & x1 >= x2 >= 0 => x1/y1 <= x2/y2
     fn monotonicity2(
         nla: &mut Nla<'_, '_>,
         first: &DivisionValues,
@@ -183,7 +171,6 @@ impl Divisions {
         true
     }
 
-    // y2 <= y1 < 0 & x1 <= x2 <= 0 => x1/y1 >= x2/y2
     fn monotonicity3(
         nla: &mut Nla<'_, '_>,
         first: &DivisionValues,
@@ -252,9 +239,6 @@ impl Divisions {
         }
     }
 
-    // The monotonicity lemmas of the integer divisions whose quotients are wrong, against the
-    // others. Z3's theory_lra registers no real divisions, so the rdivisions it would also check
-    // stay empty.
     fn check_monotonicity(nla: &mut Nla<'_, '_>) -> bool {
         for index in 0..nla.divisions.idivisions.len() {
             let division = nla.divisions.idivisions[index];
@@ -297,8 +281,6 @@ impl Divisions {
         Divisions::check_mod_congruence(nla);
     }
 
-    // p <= q * div(r, q) + q - 1 => div(p, q) <= div(r, q), and p >= q * div(r, q) =>
-    // div(r, q) <= div(p, q), for a bounded p, a value q and r = eval(p).
     pub fn check_bounded_divisions(nla: &mut Nla<'_, '_>) {
         let offset = nla.random() as usize;
         let size = nla.divisions.bounded_divisions.len();
@@ -342,7 +324,6 @@ impl Divisions {
         }
     }
 
-    // mod(factor, p) = 0 => mod(factor * k, p) = 0
     fn check_mod_mult(nla: &mut Nla<'_, '_>) {
         let offset = nla.random() as usize;
         let size = nla.divisions.bounded_divisions.len();
@@ -384,7 +365,6 @@ impl Divisions {
         }
     }
 
-    // y != 0 & mod(a, y) = 0 & x = c * a, for an integer constant c, => mod(x, y) = 0
     fn check_linear_divisibility(nla: &mut Nla<'_, '_>) {
         let size = nla.divisions.divisibility.len();
         for index in 0..size {
@@ -452,7 +432,6 @@ impl Divisions {
         }
     }
 
-    // div(x,y) - div(s,y) = delta => mod(x,y) - mod(s,y) = (x - s) - delta*y, for y != 0
     fn check_mod_congruence(nla: &mut Nla<'_, '_>) {
         let size = nla.divisions.divisibility.len();
         for index in 0..size {
@@ -526,7 +505,6 @@ mod tests {
         }
     }
 
-    // The expected lemmas here and below are the TS oracle's on the same setups.
     #[test]
     fn makes_a_monotonicity_lemma_of_integer_divisions() {
         let (mut fixture, _) = NlaFixture::mk_scenario(
@@ -553,8 +531,6 @@ mod tests {
         );
     }
 
-    // The values of a bounded division always lie between its low and high, as in Z3, so the
-    // check makes no lemma; it draws one random number.
     #[test]
     fn checks_a_bounded_division() {
         let (mut fixture, _) = NlaFixture::mk_scenario(

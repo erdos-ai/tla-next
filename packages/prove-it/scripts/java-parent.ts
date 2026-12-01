@@ -1,10 +1,3 @@
-// Regenerates the static class and package facts of the native front end's modeled parent runtime
-// (tla-front/src/java_parent): the class entries of the pinned tla2tools.jar and the packages of
-// every system module of the pinned JDK, which scripts/java-parent/JdkFacts.java reads, with
-// provenance.json recording what they came from. See scripts/java-parent/README.md.
-// Usage: bun scripts/java-parent.ts --jar <tla2tools.jar> --jdk <pinned JDK> --tlc-source <tlaplus>
-//   [--output <directory>]
-
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -56,7 +49,6 @@ const lines = (bytes: Uint8Array) =>
     .decode(bytes)
     .split("\n")
     .filter((line) => line !== "");
-// Sorted by code point, as the names are ASCII.
 const sorted = (names: Iterable<string>) => [...names].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
 const commit = run("git", ["-C", source, "rev-parse", "HEAD"]).toString().trim();

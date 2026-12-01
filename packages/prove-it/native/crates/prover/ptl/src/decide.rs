@@ -29,7 +29,6 @@ impl Builder {
         self.nodes.len() - 1
     }
 
-    /// `trp_ReadId`: an identifier LS4's buffer holds.
     fn atom(&mut self, name: &str) -> Option<usize> {
         if name.len() > IDENTIFIER_LIMIT {
             return None;
@@ -60,7 +59,6 @@ impl Builder {
         }
     }
 
-    /// `trp_ReadClauseCore`: the clause's disjunction, or none where LS4 rejects the clause.
     fn clause(&mut self, clause: &[translate::Formula], is_universal: bool) -> Option<usize> {
         use translate::Formula::*;
         let mut disjunction = None;
@@ -125,7 +123,6 @@ impl Builder {
 
 /// The verdict, with the steps as its one statistic, each a check of the limits.
 pub fn decide(text: &str, limits: &Limits) -> Result<Decision, DecideError> {
-    // The translation checks the stop as it goes; the tableau's steps count against the limits.
     let formulas = translate::translate(text, &mut || {
         limits.is_canceled() || limits.is_past_deadline()
     })

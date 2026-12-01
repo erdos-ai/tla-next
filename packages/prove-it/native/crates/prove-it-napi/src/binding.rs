@@ -1,7 +1,3 @@
-//! The N-API binding, written by hand against Node-API version 8, which Node and Bun both load, so
-//! the addon has no dependencies. Node or Bun defines the `napi_*` functions when it loads the
-//! addon.
-
 #![allow(non_camel_case_types)]
 
 use std::ffi::{CStr, c_char, c_void};
@@ -39,7 +35,6 @@ macro_rules! napi_functions {
     };
 }
 
-// The address of a function the host's executable exports, or null, given its name and a NUL.
 #[cfg(windows)]
 fn find_host_function(name: &str) -> *mut c_void {
     #[link(name = "kernel32")]
@@ -50,7 +45,6 @@ fn find_host_function(name: &str) -> *mut c_void {
     unsafe { GetProcAddress(GetModuleHandleW(null()), name.as_ptr().cast()) }
 }
 
-// The address of an N-API function, which the check as the addon loads found.
 #[cfg(windows)]
 fn get_host_function(name: &str) -> usize {
     let address = find_host_function(name);
@@ -58,8 +52,6 @@ fn get_host_function(name: &str) -> usize {
     address as usize
 }
 
-// The first N-API function the addon calls that the host doesn't export, as an older Node or Bun
-// may not, so the addon fails to load, naming it, and the TypeScript engine searches instead.
 #[cfg(windows)]
 fn find_missing_host_function() -> Option<&'static str> {
     NAPI_NAMES
@@ -126,11 +118,9 @@ napi_functions! {
     ) -> napi_status;
 }
 
-// Returns a JavaScript exception for a failed call or a panic, which the caller throws.
 enum Thrown {
     Error(&'static CStr),
     TypeError(&'static CStr),
-    // A TypeError whose message says which argument is wrong.
     WrongArgument(std::ffi::CString),
 }
 
@@ -142,7 +132,6 @@ fn status(status: napi_status) -> Result<(), Thrown> {
     }
 }
 
-// Runs a callback's body, and throws what it returns as an error, as a panic does.
 unsafe fn guard(env: napi_env, body: impl FnOnce() -> Result<napi_value, Thrown>) -> napi_value {
     let thrown = match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(value)) => return value,
@@ -168,7 +157,6 @@ unsafe fn set_property(
     status(unsafe { napi_set_named_property(env, object, name.as_ptr(), value) })
 }
 
-// abiVersion(): number
 unsafe extern "C" fn abi_version(env: napi_env, _info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -179,7 +167,6 @@ unsafe extern "C" fn abi_version(env: napi_env, _info: napi_callback_info) -> na
     }
 }
 
-// The bytes of a Uint8Array, in place.
 unsafe fn get_bytes<'a>(env: napi_env, value: napi_value) -> Result<&'a [u8], Thrown> {
     let mut is_typed_array = false;
     if !value.is_null() {
@@ -231,9 +218,6 @@ unsafe fn export(
     unsafe { set_property(env, exports, name, function) }
 }
 
-// sanyText(root: string, source: string, fileName: string | undefined, version: string,
-// rootExtendees: string[], known: [string, string | undefined][]): { kind, ... }, as
-// prove-it-host's `sany` describes it.
 unsafe extern "C" fn sany_text(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -246,8 +230,6 @@ unsafe extern "C" fn sany_text(env: napi_env, info: napi_callback_info) -> napi_
     }
 }
 
-// resolveFiles(args: string[], given: string, request: string, known: [string, string |
-// Uint8Array | undefined][]): { kind, ... }, as prove-it-host's `check` describes it.
 unsafe extern "C" fn resolve_files(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -260,8 +242,6 @@ unsafe extern "C" fn resolve_files(env: napi_env, info: napi_callback_info) -> n
     }
 }
 
-// checkSources(args: string[], known: [string, string | undefined][], machine): { kind, ... }, as
-// prove-it-host's `check` describes it.
 unsafe extern "C" fn check_sources(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -274,7 +254,6 @@ unsafe extern "C" fn check_sources(env: napi_env, info: napi_callback_info) -> n
     }
 }
 
-/// The first element of a cancel cell, read in place.
 struct CancelCell(*const AtomicI32);
 
 // SAFETY: the cell is an `Int32Array` over a `SharedArrayBuffer`, which other threads set
@@ -289,7 +268,6 @@ fn get_cancel(first: &mut i32) -> prove_it_host::prover::Cancel {
     let cell = CancelCell(unsafe { AtomicI32::from_ptr(first) });
     std::sync::Arc::new(move || {
         let cell = &cell;
-        // SAFETY: as for CancelCell, the array outlives every read.
         unsafe { &*cell.0 }.load(std::sync::atomic::Ordering::Relaxed) != 0
     })
 }
@@ -316,8 +294,6 @@ unsafe extern "C" fn decide(env: napi_env, info: napi_callback_info) -> napi_val
     }
 }
 
-// prove(file: string, source: string, known: [key, value][]), as prove-it-host's `prove`
-// describes it.
 unsafe extern "C" fn prove(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -330,8 +306,6 @@ unsafe extern "C" fn prove(env: napi_env, info: napi_callback_info) -> napi_valu
     }
 }
 
-// obligations(file: string, source: string, known: [key, value][], encode: [id, prover][]), as
-// prove-it-host's `obligations` describes it.
 unsafe extern "C" fn obligations(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -344,8 +318,6 @@ unsafe extern "C" fn obligations(env: napi_env, info: napi_callback_info) -> nap
     }
 }
 
-// fingerprint(file: string, source: string, known: [key, value][]), as prove-it-host's
-// `obligations` describes it.
 unsafe extern "C" fn fingerprint(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {

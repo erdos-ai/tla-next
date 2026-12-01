@@ -1,5 +1,3 @@
-// Proves a module's obligations with Prove It's own backends, in tlapm's order, or with tlapm.
-
 import {
   getNativeAddon,
   loadWasmEngine,
@@ -71,7 +69,6 @@ const getProver = () => {
 
 const BUG_MESSAGE = new TlapmBugError().message;
 
-// The error the Rust driver reports, as the TypeScript would throw it.
 const getDriverError = (result: Extract<NativeProve, { kind: "error" }>) => {
   if (result.name === "TlaProofError")
     return result.message === BUG_MESSAGE
@@ -87,8 +84,6 @@ const getDriverError = (result: Extract<NativeProve, { kind: "error" }>) => {
   return new TlaProverError(result.message);
 };
 
-// A decision as the Rust driver reads it: the verdict and the time it took, or the message of the
-// TlaProverError the backend threw. Its strings hold only well-formed UTF-16.
 const getAnswer = (decision: Promise<Decision>) =>
   decision.then(
     (answer) => {
@@ -107,10 +102,6 @@ const getAnswer = (decision: Promise<Decision>) =>
     },
   );
 
-// prove with the Rust driver, which proves in rounds: each asks for the modules and the decisions
-// it needs, which this answers through the engine's decide, in the pool when there is one, and the
-// next starts again from the beginning with them (design/prover.md, section 4c).
-// The engine declines a source or module with a lone surrogate, which its strings can't hold.
 const proveNatively = async (options: ProveOptions, name: string): Promise<ProveResult> => {
   const workerCount = options.workers ?? 1;
   const pool =
@@ -121,19 +112,15 @@ const proveNatively = async (options: ProveOptions, name: string): Promise<Prove
   const onAbort = () => pool?.terminate(options.signal?.reason);
   options.signal?.addEventListener("abort", onAbort);
   const known = new Map<string, string | undefined>();
-  // The decisions that threw what ends the run, by key.
   const failures = new Map<string, unknown>();
-  // The decisions being made, by key.
   const inFlight = new Map<string, Promise<unknown>>();
   let reportedCount = 0;
-  // As the TypeScript driver does, each report waits for an abort to land first.
   const report = async (reports: ProofObligation[]) => {
     if (options.onObligation === undefined && options.signal === undefined) return;
     for (const obligation of reports.slice(reportedCount)) {
       options.signal?.throwIfAborted();
       reportedCount++;
       options.onObligation?.(obligation);
-      // HACK: the driver runs synchronously, so yield to let an abort land, as the TypeScript does.
       await new Promise((resolve) => setTimeout(resolve));
     }
   };
@@ -143,8 +130,6 @@ const proveNatively = async (options: ProveOptions, name: string): Promise<Prove
         getProver().prove(`${name}.tla`, options.source, [...known]),
       );
       if (result.kind === "error") {
-        // An obligation's error waits for an abort, as the TypeScript driver checks the signal at
-        // each obligation; getObligations's has no reports.
         if (result.reports !== undefined) {
           await report(result.reports);
           options.signal?.throwIfAborted();
@@ -158,16 +143,12 @@ const proveNatively = async (options: ProveOptions, name: string): Promise<Prove
           missingProofCount: result.missingProofCount,
           omittedProofCount: result.omittedProofCount,
         };
-      // Only the first module it needs, as the TypeScript reads the next one only once it has
-      // read this one, and stops at one that doesn't parse.
       const [key] = result.keys;
       if (key !== undefined) {
         const moduleName = key.slice("module:".length, key.lastIndexOf("#"));
         known.set(key, options.loadModule?.(moduleName));
         continue;
       }
-      // A decision that threw ends the run once no earlier obligation needs a decision, as the
-      // TypeScript driver decides each obligation's in turn.
       const failed = result.requests
         .filter((request) => failures.has(request.key))
         .toSorted((left, right) => left.priority - right.priority)[0];
@@ -181,7 +162,6 @@ const proveNatively = async (options: ProveOptions, name: string): Promise<Prove
       if (requests.length > 0) options.signal?.throwIfAborted();
       for (const request of requests) {
         if (inFlight.has(request.key)) continue;
-        // A decide that throws at once is read as one that rejects, as the TypeScript awaits it.
         const decided = getAnswer(
           Promise.resolve().then(() =>
             decideText(
@@ -200,9 +180,6 @@ const proveNatively = async (options: ProveOptions, name: string): Promise<Prove
           decided.then(() => inFlight.delete(request.key)),
         );
       }
-      // The next round starts once a decision settles, with every other that settled with it, so
-      // that obligations are reported as they settle and their next methods start, as with the
-      // TypeScript driver.
       if (inFlight.size > 0) await Promise.race(inFlight.values());
       await new Promise((resolve) => setTimeout(resolve));
     }
@@ -212,8 +189,6 @@ const proveNatively = async (options: ProveOptions, name: string): Promise<Prove
   }
 };
 
-// The obligations of the module, as the Rust driver reads them, each with the last result tlapm
-// reported for it.
 const proveWithTlapm = async (
   options: ProveOptions,
   name: string,
@@ -227,8 +202,6 @@ const proveWithTlapm = async (
     const result = native.obligations(`${name}.tla`, options.source, [...known], []);
     if (result.kind === "error") throw getDriverError(result);
     if (result.kind === "needed") {
-      // A module's n-th read, `module:<name>#<n>`, and the file it came from, `path:<name>#<n>`,
-      // which is `<name>.tla` as loadModule names none.
       for (const key of result.keys) {
         if (!key.startsWith("module:")) {
           known.set(key, undefined);

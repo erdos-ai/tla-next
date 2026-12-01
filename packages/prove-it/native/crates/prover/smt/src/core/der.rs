@@ -1,9 +1,4 @@
-//! Ported from Z3 (src/ast/rewriter/der.cpp), MIT license, through `der.ts`. Destructive equality
-//! resolution: a quantified variable that a literal of the body defines is replaced by its
-//! definition.
-//!
-//! der_sort_vars visits the definitions by recursion, which stops past `MAX_RECURSION_DEPTH`
-//! (design/smt-core.md, recursion).
+//! Ported from Z3 (src/ast/rewriter/der.cpp), MIT license.
 
 use std::collections::HashSet;
 
@@ -22,7 +17,6 @@ struct VarDefinition {
     definition: Expr,
 }
 
-// der::is_var_diseq for a universal quantifier and der::is_var_eq for an existential one.
 fn get_var_definition(
     m: &mut AstManager,
     literal: Expr,
@@ -116,7 +110,6 @@ pub fn is_occurring(m: &AstManager, index: usize, expr: Expr) -> Result<bool, Sm
     Ok(collect_used_vars(m, expr, index + 1)?[index])
 }
 
-// The state of der_sort_vars' visit.
 struct EliminationOrder<'a> {
     definitions: &'a mut [Option<Expr>],
     order: Vec<usize>,
@@ -162,8 +155,6 @@ impl EliminationOrder<'_> {
     }
 }
 
-// der_sort_vars: the definitions in an order where each only uses the ones before it, dropping
-// the definitions on a cycle.
 fn get_elimination_order(
     m: &mut AstManager,
     definitions: &mut [Option<Expr>],
@@ -191,8 +182,6 @@ fn get_elimination_order(
     Ok(state.order)
 }
 
-/// der: destructive equality resolution. Its var_subst keeps the cache of its last substitution,
-/// and m_map, m_subst_map and m_new_args keep their expressions, until der next fills them.
 #[derive(Clone, Debug)]
 pub struct Der {
     subst: VarSubst,
@@ -232,7 +221,6 @@ impl Der {
         }
     }
 
-    /// ~der.
     pub fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.new_args.reset(m)?;
         self.subst_map.reset(m)?;
@@ -240,7 +228,6 @@ impl Der {
         self.subst.release(m)
     }
 
-    // der::reduce1.
     fn reduce(&mut self, m: &mut AstManager, expr: Expr) -> Result<Expr, SmtError> {
         let data = m.get_quantifier(expr)?.clone();
         let count = data.sorts.len();
@@ -255,8 +242,6 @@ impl Der {
                 m.true_expr
             });
         }
-        // The literals vector holds its expressions until reduce1 returns, and releases them in
-        // order.
         let mut vector = RefVector::new();
         m.without_temporaries(|m| {
             vector.push(m, data.body);
@@ -271,7 +256,6 @@ impl Der {
         Ok(result)
     }
 
-    // The rest of der::reduce1, on the flattened literals of the body.
     fn reduce_literals(
         &mut self,
         m: &mut AstManager,
@@ -302,7 +286,6 @@ impl Der {
         if positions.iter().all(Option::is_none) {
             return Ok(expr);
         }
-        // der_sort_vars drops the definitions on a cycle from m_map.
         let mut definitions: Vec<Option<Expr>> = self
             .map
             .items
@@ -318,8 +301,6 @@ impl Der {
         if order.is_empty() {
             return Ok(expr);
         }
-        // create_substitution: (:var i) becomes the entry at size - i - 1, with the definitions
-        // before it in the order substituted.
         let size = self.map.len();
         self.subst_map.reset(m)?;
         self.subst_map.resize(m, size)?;
@@ -329,8 +310,6 @@ impl Der {
                 .apply(m, self.map.items[index], &self.subst_map.items)?;
             self.subst_map.set_owned(m, size - index - 1, applied)?;
         }
-        // apply_substitution: m_new_args holds the kept literals, and the junction of them is held
-        // until it returns.
         self.new_args.reset(m)?;
         for (position, literal) in literals.iter().enumerate() {
             let is_kept = positions[position].is_none_or(|index| self.map.items[index] == -1);

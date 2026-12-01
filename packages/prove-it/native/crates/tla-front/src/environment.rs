@@ -1,8 +1,3 @@
-//! The modules of a spec linked into one environment, as `createEnvironment` in
-//! `src/environment.ts` links them: each module's definitions under their keys, the builtins of
-//! the standard modules it loads, and its variables, with every name resolved. This is the linking
-//! that the IR reads; the model's values and the startup evaluation come later (F7, F8).
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -41,8 +36,6 @@ use crate::subexpressions::{resolve_instance_subexpressions, resolve_module_sube
 use crate::tlc_messages::is_eval_exception;
 use crate::values::ValueOrder;
 
-/// A builtin the environment holds: its name, arity and flags (state-level, level-constant,
-/// lazy), which the IR writes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Intrinsic {
     Any,
@@ -94,7 +87,6 @@ impl JsonSourceOpcode {
     }
 }
 
-/// An original configuration OpDef header whose positive arity prevents startup replacement.
 pub(crate) struct ConfigOpDefHeader {
     definition: Rc<Definition>,
 }
@@ -105,9 +97,6 @@ impl ConfigOpDefHeader {
     }
 }
 
-/// A definition a global substitution targets that has a module-scoped value: whether the
-/// linking took its body for of constant level, what it took of TLC's computation of the body as
-/// it starts, and the definitions TLC computes as it starts that read the value.
 #[derive(Clone, Debug)]
 struct ScopedTargetCheck {
     key: Name,
@@ -115,7 +104,6 @@ struct ScopedTargetCheck {
     is_constant: bool,
     /// Whether TLC computes Y's body as it starts, through a declared constant at any level.
     is_attempted: bool,
-    /// Whether the linking left the entry out, taking that computation to succeed.
     is_hidden: bool,
     cached: Vec<Rc<Definition>>,
     /// Whether each of `cached` may fail as TLC computes it, reading the entry, rather than
@@ -125,10 +113,6 @@ struct ScopedTargetCheck {
     must_fail: bool,
 }
 
-/// What the startup checks found of the substitutions' targets with a module-scoped value:
-/// those whose body of constant level TLC fails to compute as it starts (`failed`), and those
-/// whose every reader TLC computes before Y fails reading the entry, without an effect, so that
-/// every read finds Y's computed body (`reread`).
 #[derive(Default)]
 struct TargetFacts {
     failed: FastSet<Name>,
@@ -141,12 +125,10 @@ impl TargetFacts {
     }
 }
 
-/// What linking makes of a spec.
 pub struct Environment {
     /// The definitions by key, the instance copies included, and the root module's definitions
     /// also by the names it gives them.
     pub definitions: OrderedMap<Name, Rc<Definition>>,
-    /// Exact pre-configuration copied headers, retained to verify later resolution identity.
     pub pre_override_headers: OrderedMap<Name, Rc<Definition>>,
     pub builtins: OrderedMap<Name, Builtin>,
     pub(crate) operator_objects: TableObjects,
@@ -213,7 +195,6 @@ pub struct Environment {
     pub instanced_definitions: Vec<Rc<Definition>>,
     /// The assumptions of the root module and the modules it extends, an extended module's first.
     pub assumptions: Vec<Rc<Assumption>>,
-    /// The resolution tables SANY's level analysis reads.
     pub tables: Rc<Tables>,
     /// The methods of the Java class that overrides a module's operators, which TLC reports as it
     /// starts.
@@ -228,8 +209,6 @@ pub struct Environment {
     pub uninitialized_literals: FastSet<usize>,
     /// INSTANCE copies whose level inspection would follow a built-in's absent body.
     pub missing_operator_bodies: FastSet<usize>,
-    /// The definitions a substitution targets that have a module-scoped value, with what the
-    /// linking assumed of them, which the startup checks confirm.
     scoped_target_checks: Vec<ScopedTargetCheck>,
     /// The definitions a selector of the configuration names whose module-scoped value the
     /// environment leaves out (`check_selected_scoped_values`), by key, with that value.
@@ -239,7 +218,6 @@ pub struct Environment {
     pub is_scoped_selection_kept: bool,
     /// Whether it keeps them for a LET's INSTANCE, whose copies the front end checks apart.
     pub is_scoped_selection_let_instanced: bool,
-    /// What `getLevelBound` read of the environment, which a change to its constants empties.
     pub(crate) level_bounds: crate::startup::LevelBoundCache,
 }
 
@@ -283,8 +261,6 @@ impl Environment {
         self.config_opdef_headers.get(name)
     }
 
-    /// `createLevelAnalyzer` over the model: its assigned constants, and its variables with the
-    /// builtins of `state_builtins` the spec has.
     /// A level analyzer of the specification as SANY level-checks it, before TLC substitutes
     /// the configuration's definitions for the root module's declared constants: such a
     /// constant stays the declaration it is (`LevelNode.levelParams`).
@@ -377,7 +353,6 @@ struct LinkedModule {
     extended: Vec<Rc<LinkedModule>>,
 }
 
-/// `errors` and `warnings` collect what SANY reports for the module.
 struct ModuleScope {
     id: Name,
     symbols: Symbols,
@@ -388,11 +363,9 @@ struct ModuleScope {
     level_checks: LevelChecks,
 }
 
-/// The modules a top-level module links, each with the instances SANY checks with it.
 type ModuleLevelChecks = Vec<(Rc<LinkedModule>, Vec<InstanceCheck>)>;
 type LevelChecks = Rc<RefCell<ModuleLevelChecks>>;
 
-/// `createSanyError`.
 fn sany_error(errors: Vec<SanyError>, is_fatal: bool, warnings: Vec<SanyError>) -> FrontError {
     let mut error = SyntaxError::sany(errors);
     if let Some(report) = &mut error.sany {
@@ -548,13 +521,10 @@ struct Linker<'a> {
     allow_native_aliases: bool,
     options: &'a EnvironmentOptions<'a>,
     root: Rc<Module>,
-    /// Each module text parsed once, as `createTlcOrder`'s `parseText` reads it.
     texts: RefCell<FastMap<String, Rc<Module>>>,
     definitions: RefCell<OrderedMap<Name, Rc<Definition>>>,
     builtins: RefCell<OrderedMap<Name, Builtin>>,
     builtin_java_methods: RefCell<OrderedMap<Name, Name>>,
-    /// The standard modules whose Java class TLC binds to a file of the user's that replaces the
-    /// module (`REPLACEABLE_TLC_MODULES`), which the source evidence then covers too.
     user_replaced_modules: RefCell<Vec<Name>>,
     standard_exports: RefCell<FastMap<Name, Rc<Symbols>>>,
     packaged_methods: RefCell<Vec<PackagedMethod>>,
@@ -563,39 +533,25 @@ struct Linker<'a> {
     nested_modules: RefCell<FastMap<Name, Rc<LinkedModule>>>,
     link_order: RefCell<Vec<Rc<LinkedModule>>>,
     external_module_order: RefCell<Vec<Name>>,
-    /// The methods of the Java class that overrides a module's operators.
     java_overrides: RefCell<Vec<crate::java_overrides::JavaOverride>>,
     dependencies: RefCell<FastMap<Name, FastSet<Name>>>,
     loading: RefCell<Vec<FastSet<Name>>>,
-    /// The top-level modules being linked, to report a cycle of EXTENDS or INSTANCE.
     linking: RefCell<Vec<Name>>,
     warnings: ErrorList,
     copy_count: Cell<usize>,
-    /// Whether each definition's module has parameters, which an INSTANCE copies it for.
     parameterized: RefCell<FastMap<Name, bool>>,
-    /// The copies an INSTANCE with substitutions makes, by address.
     substituted_definitions: RefCell<FastMap<usize, Rc<Definition>>>,
-    /// The copies an INSTANCE with substitutions makes of such a copy, by address.
     nested_substitutions: RefCell<FastSet<usize>>,
-    /// The copies an INSTANCE in a LET with substitutions makes of such a copy, by key.
     nested_let_copies: RefCell<FastSet<Name>>,
-    /// The definition each instance copy came from, and the instance parameters the copy adds.
     copy_sources: RefCell<OrderedMap<Name, (Name, usize)>>,
     missing_operator_bodies: RefCell<FastSet<usize>>,
     tables: Rc<Tables>,
-    /// The instances linked so far whose substitutions SANY checks.
     instance_checks: RefCell<Vec<InstanceCheck>>,
-    /// The first module linked of each name, which an instance check reads.
     checked_modules: RefCell<FastMap<Name, Rc<LinkedModule>>>,
-    /// The qualified name, such as I!Foo, of each copy a named INSTANCE makes.
     qualified_names: RefCell<FastMap<Name, Name>>,
     instance_actions: RefCell<OrderedMap<Name, InstanceAction>>,
     instance_names: RefCell<OrderedMap<Name, Name>>,
-    /// The modules an INSTANCE in a LET, or an INSTANCE of an inner module, names, whose copies
-    /// TLC computes as it starts in an order the front end doesn't follow.
     unordered_instancees: RefCell<FastSet<Name>>,
-    /// The definition each copy an INSTANCE in a LET makes came from, and the instance
-    /// parameters the copy adds.
     let_copy_sources: RefCell<OrderedMap<Name, (Name, usize)>>,
     /// The definitions with a module-scoped configuration entry that copies an INSTANCE in a LET
     /// makes read in place of their own bodies, as TLC's copies share the body the entry is set
@@ -607,16 +563,13 @@ struct Linker<'a> {
     collected: RefCell<Collected>,
 }
 
-/// What linking collects of each top-level module for SANY's report.
 #[derive(Default)]
 struct Collected {
     errors: FastMap<Name, Vec<SanyError>>,
-    /// The module each warning so far was reported in.
     warning_modules: Vec<Name>,
     level_checks: FastMap<Name, ModuleLevelChecks>,
 }
 
-/// SANY's messages for a module: its warnings and its errors.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModuleMessages {
     pub warnings: Vec<SanyError>,
@@ -662,15 +615,12 @@ fn is_sany_standard_module(name: &str, version: TlcVersion) -> bool {
 }
 
 thread_local! {
-    /// The standard modules of the pinned TLC as the parser reads them, by name, each parsed on
-    /// the first read of one of its definitions; and what each name read gave.
     static PARSED_STANDARD_MODULES: RefCell<FastMap<&'static str, Option<Rc<Module>>>> =
         RefCell::new(FastMap::default());
     static STANDARD_DEFINITIONS: RefCell<FastMap<Box<str>, Option<StandardDefinition>>> =
         RefCell::new(FastMap::default());
 }
 
-/// A standard module's definition, with the module it is read in.
 pub(crate) type StandardDefinition = (Rc<Module>, Rc<Definition>);
 
 fn get_parsed_standard_module(name: &'static str, source: &'static str) -> Option<Rc<Module>> {
@@ -683,9 +633,6 @@ fn get_parsed_standard_module(name: &'static str, source: &'static str) -> Optio
     })
 }
 
-/// The definition of `name` in the standard modules of the pinned TLC, as the parser reads
-/// them, with its module: the first module in order that defines it. The operator tables say
-/// which modules define a name, so only those are parsed, each once.
 pub(crate) fn get_standard_module_definition(name: &str) -> Option<StandardDefinition> {
     STANDARD_DEFINITIONS.with(|definitions| {
         if let Some(definition) = definitions.borrow().get(name) {
@@ -788,8 +735,6 @@ impl Linker<'_> {
         }
     }
 
-    /// The text of a standard module SANY reads, as the parser reads it, where no module of the
-    /// user's has its name.
     fn get_standard_source(&self, name: &str) -> Option<Rc<Module>> {
         self.standard_exports.borrow().get(name)?;
         let texts = match self.options.version {
@@ -852,7 +797,6 @@ impl Linker<'_> {
         } else {
             flags
         };
-        // Keep the earlier byte-based legacy gate distinct from the new presence-only proof.
         if (operator == "Any" || module == "Json" && operator == "ToJson")
             && self
                 .options
@@ -1054,7 +998,6 @@ impl Linker<'_> {
         Ok(symbols)
     }
 
-    /// `overrideDefinitions` with the class TLC loads for the module, if any.
     fn override_module(&self, module: Rc<Module>, is_root: bool) -> Result<Rc<Module>> {
         let Some((load, bytes)) = self
             .options
@@ -1087,7 +1030,6 @@ impl Linker<'_> {
             })
             .or_else(|| extract_module(self.options.source, name))
             .ok_or_else(|| missing_module_error(name, importer))?;
-        // A module SANY's parser rejects fails with SANY's message, which F5 ports.
         let module = self
             .parse_text(&source)
             .map_err(|_| FrontError::NotYet(format!("SANY's parse error for module {name}")))?;
@@ -1214,8 +1156,6 @@ impl Linker<'_> {
         Ok((linked, closure))
     }
 
-    /// `checkModuleLevels`'s context of a linked module: its declarations, and its definitions by
-    /// the names it sees them by.
     fn create_level_context(&self, linked: &Rc<LinkedModule>) -> LevelContext<'_> {
         let get_key = {
             let linked = linked.clone();
@@ -1247,7 +1187,6 @@ impl Linker<'_> {
         }
     }
 
-    /// What an instance check reads of the module an instance names.
     fn create_module_level_context(&self, name: &Name) -> Result<ModuleLevelContext<'_>> {
         let checked = self.checked_modules.borrow().get(name).cloned();
         let linked = match checked {
@@ -1276,7 +1215,6 @@ impl Linker<'_> {
         })
     }
 
-    /// `checkModuleLevels`: SANY's level errors in a linked module and its instances.
     fn check_levels(&self, linked: &Rc<LinkedModule>, checks: Vec<InstanceCheck>) -> Result<()> {
         let analyzer = LevelAnalyzer::new(self.create_level_context(linked), &self.tables);
         let instance_units = checks
@@ -1381,8 +1319,6 @@ impl Linker<'_> {
                 self.construct_builtin(
                     symbol.key.clone(),
                     Builtin {
-                        // The IR names the method of a module TLC's jar holds as the standard
-                        // module's operator, which the engine knows.
                         intrinsic: REPLACEABLE_TLC_MODULES
                             .contains(&&**name)
                             .then_some(Intrinsic::StandardMethod),
@@ -1645,9 +1581,6 @@ impl Linker<'_> {
         let is_root = Rc::ptr_eq(parsed, &self.root);
         let native_subset_set = self.has_native_subset_set(&parsed.name);
         let id = scope.id.clone();
-        // A file of the user's that replaces a module TLC's jar holds keys each definition TLC
-        // binds to the Java method as the standard module keys its operator, so that what the
-        // spec reads by the name, such as PrintT, is the builtin it is with the jar's module.
         let standard_methods: Vec<(&'static str, usize)> = if REPLACEABLE_TLC_MODULES
             .contains(&&*parsed.name)
             && is_sany_standard_module(&parsed.name, self.options.version)
@@ -1686,7 +1619,6 @@ impl Linker<'_> {
         };
         let is_parameter_free = constants.is_empty() && variables.is_empty();
         let instanced: Rc<RefCell<FastMap<usize, Symbols>>> = Rc::default();
-        // Where an INSTANCE first made each name it adds visible.
         let mut imported_at: FastMap<Name, Position> = FastMap::default();
         let mut items: Vec<(Position, LinkItem)> = parsed
             .instances
@@ -1916,7 +1848,6 @@ impl Linker<'_> {
         Ok(linked)
     }
 
-    /// `getUnit`: what resolution reads of the module and the modules it links to.
     #[allow(clippy::too_many_arguments)]
     fn create_context<'b>(
         &'b self,
@@ -2056,8 +1987,6 @@ impl Linker<'_> {
         Ok(symbols)
     }
 
-    /// The definition with a module-scoped entry a copy of `source` an INSTANCE in a LET makes
-    /// reads, through any number of copies, and the parameters the copies add before its own.
     fn get_let_alias(&self, source: &Name, prefix: usize) -> Option<(Name, usize)> {
         if self.let_aliased_keys.is_empty() {
             return None;
@@ -2096,8 +2025,6 @@ impl Linker<'_> {
         )
     }
 
-    /// `instantiate`: links an INSTANCE of a module, adding the copies of its definitions to the
-    /// environment, and returns the names it adds.
     fn instantiate(
         &self,
         instance: &Rc<Instance>,
@@ -2358,7 +2285,6 @@ impl Linker<'_> {
         )
     }
 
-    /// `instantiateLocally`: the definitions an INSTANCE in a LET adds to the LET.
     fn instantiate_locally(
         &self,
         instance: &Rc<Instance>,
@@ -2450,8 +2376,6 @@ impl Linker<'_> {
             })
             .collect();
         let copies: Rc<RefCell<Vec<Rc<Definition>>>> = Rc::default();
-        // The copies that read a definition with a module-scoped entry, each with the copy of
-        // the definition's own body.
         let let_aliased: Rc<RefCell<FastMap<Name, Name>>> = Rc::default();
         let aliased = let_aliased.clone();
         let instance_module = instance.module.clone();
@@ -2463,7 +2387,6 @@ impl Linker<'_> {
                 .iter()
                 .map(|declaration| {
                     let name: Name = Rc::from(format!("{}{suffix}", declaration.name));
-                    // The instance's parameters the definition takes are written nowhere.
                     let unwritten = Location {
                         range: None,
                         ..location.clone()
@@ -2608,10 +2531,6 @@ impl Linker<'_> {
                     ..location.clone()
                 }
             };
-            // The copy's parameters are the name's own, which TLC's `SubstInNode` evaluates
-            // where the expression that applies the name gives them: the arguments the name
-            // forwards are written nowhere, so an argument's evaluation puts no frame at the
-            // INSTANCE.
             let unwritten = Location {
                 range: None,
                 ..location.clone()
@@ -2640,7 +2559,6 @@ impl Linker<'_> {
     }
 }
 
-/// What a module links in the order of its text: an INSTANCE, or a module nested in it.
 enum LinkItem {
     Instance(Rc<Instance>),
     Module(Rc<Module>),
@@ -2657,8 +2575,6 @@ fn merge_modules(
     merged
 }
 
-/// `getLetModule`: the module nested in this one that an INSTANCE in a LET or a proof
-/// instantiates, which it may name only after the module.
 fn get_let_module(
     parsed: &Module,
     instance: &Instance,
@@ -2723,7 +2639,6 @@ fn create_argument_params(arity: usize) -> Vec<OperatorParam> {
         .collect()
 }
 
-/// `createLocalAlias`: a definition that names another, forwarding its arguments.
 fn create_local_alias(
     name: Name,
     key: Name,
@@ -2734,7 +2649,6 @@ fn create_local_alias(
     create_local_alias_at(name, key, params, forwarded, location, location)
 }
 
-// `createLocalAlias` whose body is at `body_location`.
 fn create_local_alias_at(
     name: Name,
     key: Name,
@@ -2755,7 +2669,6 @@ fn create_local_alias_at(
     Rc::new(operator_definition(name, params, body, true, location))
 }
 
-/// `createLocalFunction`: an operator whose LET defines the function a LET INSTANCE copies.
 fn create_local_function(definition: &Rc<Definition>, key: &Name) -> Rc<Definition> {
     let location = &definition.location;
     Rc::new(operator_definition(
@@ -2789,8 +2702,6 @@ fn mentions_name(expression: &Expression, names: &FastSet<Name>) -> bool {
     }
 }
 
-/// `getSubstitutionBody`: the parameters and body of the definition a LET INSTANCE makes for a
-/// declaration of the module.
 fn get_substitution_body(
     replacement: Expr,
     declaration: &Declaration,
@@ -2824,7 +2735,6 @@ fn get_substitution_body(
 
 const BUILTIN_LAZY: u32 = 4;
 
-/// `formatSanyWarnings`.
 pub fn format_sany_warnings(warnings: &[SanyError]) -> String {
     format!(
         "*** Warnings: {}\n\n{}",
@@ -2837,7 +2747,6 @@ pub fn format_sany_warnings(warnings: &[SanyError]) -> String {
     )
 }
 
-/// `getEnabledVariableName`.
 pub fn get_enabled_variable_name(name: &str) -> Name {
     Rc::from(format!("{name}@ENABLED"))
 }
@@ -3034,8 +2943,6 @@ pub(crate) fn create_environment_without_native_aliases(
     create_checked_environment(options, false)
 }
 
-// Links the spec, and again where TLC fails to compute a substitution's target with a
-// module-scoped value as it starts.
 fn create_checked_environment(
     options: &EnvironmentOptions,
     allow_native_aliases: bool,
@@ -3056,7 +2963,6 @@ fn create_checked_environment(
     Ok(environment)
 }
 
-/// The modules whose Java class TLC counts as its own (`BuiltInModuleHelper.isBuiltInModule`).
 const BUILT_IN_CLASSES: [&str; 15] = [
     "AnySet",
     "Bags",
@@ -3133,8 +3039,6 @@ fn reject_class_overrides(
     if replaced.is_empty() {
         return Ok(());
     }
-    // The keys of the replaced definitions, and of their copies an INSTANCE makes, which keep the
-    // definition's place in its module.
     let is_replaced = |definition: &Definition| {
         replaced.iter().any(|(module, name, start)| {
             definition.name == *name
@@ -3166,15 +3070,10 @@ fn reject_class_overrides(
     }
 }
 
-/// The operators a `tlc2.overrides.TLCOverrides` index replaces (`decline_index_overrides`): the
-/// builtins by key, and the definitions that became declined builtins, each with the name TLC
-/// gives it and whether its method is quiet (`IndexTarget::is_quiet`).
 #[derive(Default)]
 struct IndexReplaced {
     builtins: FastMap<Name, (String, bool)>,
     definitions: FastMap<Name, (String, bool)>,
-    /// The builtins a global value or a substitute replaces in the root module, which only an
-    /// INSTANCE's copy reads as the method.
     global: FastMap<Name, (String, bool)>,
 }
 
@@ -3205,7 +3104,6 @@ fn decline_index_overrides(
     for target in crate::java_overrides::get_index_targets(load_class)? {
         let is_arity = |arity: usize| target.arity.is_none_or(|target| target == arity);
         let label = format!("{}!{}", target.module, target.identifier);
-        // The spellings of the name SANY gives the operator, where the identifier is that name.
         let synonyms: Vec<&str> = match crate::tlc_data::SANY_OPERATOR_SYNONYMS
             .iter()
             .find(|group| group.contains(&target.identifier.as_str()))
@@ -3216,8 +3114,6 @@ fn decline_index_overrides(
         };
         let module: Name = Rc::from(target.module.as_str());
         let linked = linker.linked_modules.borrow().get(&module).cloned();
-        // The module's context: the root's or a user module's scope, or a standard module's
-        // operators with those of the modules it extends or instantiates.
         let symbol = if *root.name == *target.module {
             synonyms
                 .iter()
@@ -3250,7 +3146,6 @@ fn decline_index_overrides(
         }) else {
             continue;
         };
-        // The definition the name resolves to, by the module that wrote it.
         let resolved = definitions.get(&symbol.key).cloned();
         let builtin = if resolved.is_some() {
             None
@@ -3266,7 +3161,6 @@ fn decline_index_overrides(
             {
                 continue;
             }
-            // Every builtin of the operator's name and arity, as Integers' `+` is Naturals'.
             Some(builtin) => linker
                 .builtins
                 .borrow()
@@ -3418,12 +3312,6 @@ fn decline_index_overrides(
     Ok(replaced_index)
 }
 
-/// Declines a spec that may evaluate a builtin a TLCOverrides index replaces
-/// (`decline_index_overrides`), by the names what TLC evaluates reaches (`get_reached_key`), and
-/// one where a definition TLC computes as it starts (`get_startup_model`) may call a replacement
-/// that isn't quiet, whose print or exit then shows: TLC drops the value, or the exception, of
-/// a definition no part of the model reads, and computes the replacement of a builtin wherever
-/// the model reads it.
 fn reject_index_builtins(
     environment: &Environment,
     config: &ModelConfig,
@@ -3458,7 +3346,6 @@ fn reject_index_builtins(
             .iter()
             .any(|instance| is_tlc_instance(instance))
     });
-    // A LET's copy, whose names the front end resolves within the LET, declines wherever it is.
     let is_instanced = is_unnamed_instanced
         || expressions.iter().any(has_any_let_instance)
         || is_named_instanced
@@ -3518,14 +3405,6 @@ fn reject_index_builtins(
     }
 }
 
-/// A name the configuration selects, or substitutes for another, whose body a module-scoped
-/// substitution replaces (`body_evaluated`, with whether the body is one the front end can read
-/// unsubstituted): TLC evaluates the definition's own body there (`def.getBody()`), where a
-/// reference to the definition reads the substitute (`lookup`). Where nothing TLC evaluates but
-/// the selection names the definition, the front end drops the substitution, so the selection
-/// reads the body as TLC does, which `processConstantDefns` doesn't compute; it declines where both are read, where TLC substitutes the
-/// definition for another name (whose `evalAppl` evaluates the body), and where TLC fails to
-/// cast a literal body's substitute.
 fn check_body_evaluated_keys(
     environment: &mut Environment,
     config: &ModelConfig,
@@ -3565,7 +3444,6 @@ fn check_body_evaluated_keys(
             return decline(&substitution.target);
         }
     }
-    // The names the configuration names other than as the target of a shadowed substitution.
     let mut shadowed_targets: FastMap<&str, usize> = FastMap::default();
     for substitution in config.substitutions.iter().filter(|s| is_shadowed(s)) {
         *shadowed_targets
@@ -3590,9 +3468,6 @@ fn check_body_evaluated_keys(
     if selected.is_empty() {
         return Ok(());
     }
-    // What TLC evaluates but the selections: every assumption and INSTANCE substitution, the
-    // bodies of what the configuration names, and every definition without parameters of
-    // constant level but K, which `processConstantDefns` computes as it starts.
     let mut unselected = ModelConfig {
         substitutions: config.substitutions.clone(),
         constants: config.constants.clone(),
@@ -3689,8 +3564,6 @@ fn check_body_evaluated_keys(
         })
         .map(|(key, definition)| (key.clone(), definition.body.clone()))
         .collect();
-    // Whether a substitute is of constant level, which a definition TLC computes as it starts
-    // that names K then reads at once, where the front end would read K's own body.
     let has_constant_substitute = selected.iter().any(|(_, key)| {
         body_evaluated
             .get(key)
@@ -3770,12 +3643,6 @@ fn check_body_evaluated_keys(
     )
     .or_else(|| get_reached_key(environment, None, &keys, Roots::Expressions(bodies)))
     .or_else(|| {
-        // A definition TLC computes as it starts, but nothing reads, that names K computes the
-        // substitute there (`getLevelBound` and `lookup` follow it), which shows only where the
-        // substitute or K's own body the front end would then compute has an effect, or, where
-        // the substitute is of constant level, that definition (`R == PrintT(K)`, which TLC
-        // prints as it starts with the substitute's value, or doesn't where computing the
-        // substitute fails, whatever K's body gives).
         let effects: FastSet<Name> = crate::lower::STARTUP_VALUE_EFFECTS
             .iter()
             .map(|name| Rc::from(*name))
@@ -3832,7 +3699,6 @@ fn check_body_evaluated_keys(
     Ok(())
 }
 
-/// The names the configuration selects, and those it substitutes for others.
 fn get_configured_names(config: &ModelConfig) -> impl Iterator<Item = &str> {
     [
         &config.init,
@@ -3867,7 +3733,6 @@ fn get_configured_names(config: &ModelConfig) -> impl Iterator<Item = &str> {
     .map(String::as_str)
 }
 
-/// Whether an expression names one of the keys by a name written with an INSTANCE's prefix.
 fn writes_prefixed(expression: &Expr, keys: &FastMap<Name, (String, bool)>) -> bool {
     let written = match &expression.kind {
         ExpressionKind::Identifier { name, .. } => Some(name),
@@ -3886,12 +3751,10 @@ fn writes_prefixed(expression: &Expr, keys: &FastMap<Name, (String, bool)>) -> b
             .any(|child| writes_prefixed(child, keys))
 }
 
-/// Whether an INSTANCE is of TLC.
 fn is_tlc_instance(instance: &Instance) -> bool {
     &*instance.module == "TLC"
 }
 
-/// Whether an expression holds a LET with an INSTANCE of TLC.
 fn has_any_let_instance(expression: &Expr) -> bool {
     matches!(
         &expression.kind,
@@ -3902,12 +3765,6 @@ fn has_any_let_instance(expression: &Expr) -> bool {
     ) || expression.children().iter().any(has_any_let_instance)
 }
 
-/// The first of the keys that TLC may evaluate a name of, by the definition the name resolves to:
-/// one named in what TLC evaluates, from every definition without parameters (which TLC may
-/// compute as it starts), every assumption, every INSTANCE's substitutions and every name the
-/// configuration gives, through the bodies of the definitions those name. A definition with
-/// parameters that nothing reached applies is never evaluated, nor is a replaced definition's
-/// own body, which is the class's method in TLC.
 fn get_named_definition(
     environment: &Environment,
     config: &ModelConfig,
@@ -3921,8 +3778,6 @@ fn get_named_definition(
     )
 }
 
-/// Where `get_reached_key` starts: what TLC evaluates, with or without every definition without
-/// parameters, or only the given expressions.
 enum Roots {
     Evaluated { is_startup: bool },
     Expressions(Vec<Expr>),
@@ -3934,7 +3789,6 @@ fn get_reached_key(
     keys: &FastSet<Name>,
     roots: Roots,
 ) -> Option<Name> {
-    // The text of every name an expression writes, which a LET definition is named by.
     fn written(expression: &Expr, texts: &mut FastSet<Name>) {
         match &expression.kind {
             ExpressionKind::Identifier { name, .. } => {
@@ -4088,7 +3942,6 @@ fn get_reached_key(
         }
         None
     };
-    // What the configuration names is evaluated whatever the spec's own expressions name.
     for key in configured {
         if let Some(found) = reached(key, &mut pending) {
             return Some(found);
@@ -4114,8 +3967,6 @@ pub fn link_environment(options: &EnvironmentOptions) -> Result<Environment> {
     link_environment_with_aliases(options, true, &TargetFacts::default())
 }
 
-/// `failed_targets` is what the startup checks found of the substitutions' targets with a
-/// module-scoped value (`TargetFacts`).
 fn link_environment_with_aliases(
     options: &EnvironmentOptions,
     allow_native_aliases: bool,
@@ -4129,9 +3980,6 @@ fn link_environment_with_aliases(
         FastSet::default(),
         &let_aliased_keys,
     );
-    // The copies an INSTANCE in a LET makes of a definition with a module-scoped entry read the
-    // definition, which only the configuration's processing names: the spec is linked again with
-    // those definitions.
     match (linked, let_aliased_keys.take()) {
         (Err(_), Some(keys)) => link_environment_once(
             options,
@@ -4144,9 +3992,6 @@ fn link_environment_with_aliases(
     }
 }
 
-/// `let_aliased_keys` are the definitions with a module-scoped entry that copies an INSTANCE in a
-/// LET makes read; the definitions such copies read where they are other ones are put in
-/// `wanted_let_aliases`.
 fn link_environment_once(
     options: &EnvironmentOptions,
     allow_native_aliases: bool,
@@ -4538,7 +4383,6 @@ fn link_environment_once(
                         .to_owned(),
                 ))
             };
-            // An operator the configuration doesn't replace, which TLC evaluates as written.
             let is_plain = |name: &Name| {
                 !config.substitutions.iter().any(|substitution| {
                     get_scoped_keys(&substitution.name, substitution.module.as_deref())
@@ -4549,7 +4393,6 @@ fn link_environment_once(
                     && !java_keys.contains(name)
                     && !closed_java_methods.contains(name)
             };
-            // What TLC can evaluate: every definition, assumption and INSTANCE substitution.
             let evaluated_roots: Vec<Expr> = roots
                 .iter()
                 .cloned()
@@ -4610,10 +4453,6 @@ fn link_environment_once(
                         .iter()
                         .filter(|(_, other)| other == key)
                         .count();
-                    // A name the substitution gives the table, read only where TLC never looks
-                    // into its value (`get_uninspected_parts`), or as a whole assumption, which
-                    // fails as TLC expects a boolean for the table as for the literal, shows
-                    // nowhere either.
                     let opaque: FastSet<Name> =
                         names.iter().filter(|name| *name != key).cloned().collect();
                     let inspected_roots: Vec<Expr> = evaluated_roots
@@ -4648,9 +4487,6 @@ fn link_environment_once(
                     &definition.kind,
                     DefinitionKind::Operator { params, .. } if params.is_empty()
                 );
-                // An entry with arguments for Y without parameters, as `Y(0) = [M] 7`, the only
-                // entry for Y, is one TLC reads nowhere: what TLC computes as it starts and every
-                // later read find Y's body alike.
                 if !is_literal
                     && is_nullary
                     && assignment.args.is_some()
@@ -4768,9 +4604,6 @@ fn link_environment_once(
                     };
                     position
                 };
-                // The definitions whose evaluation can read Y: an argument of a parameter the
-                // operator never names, a LET definition nothing names and a branch a literal
-                // decides away aren't reads (`references_shown`).
                 let mut readers: FastSet<Name> = FastSet::default();
                 readers.insert(key.clone());
                 loop {
@@ -4810,11 +4643,6 @@ fn link_environment_once(
                     })
                     .cloned()
                     .collect();
-                // Of `readers`, the definitions without parameters that nothing reads but each
-                // other and operators with parameters that nothing applies, of no substitution
-                // and no name the configuration reads, with no effect that shows what they read
-                // as TLC computes them as it starts (`is_without_effects`): which value they read
-                // doesn't show. TLC computes no operator with parameters as it starts.
                 let get_unread = |readers: Vec<&Rc<Definition>>| -> FastSet<usize> {
                     let is_configured = |definition: &Rc<Definition>| {
                         config.substitutions.iter().any(|substitution| {
@@ -4878,7 +4706,6 @@ fn link_environment_once(
                         }
                     }
                 };
-                // Where nothing reads what TLC computes before Y, it doesn't show the entry.
                 let unread_early = get_unread(early.iter().collect());
                 if early
                     .iter()
@@ -4897,9 +4724,6 @@ fn link_environment_once(
                     });
                     continue;
                 }
-                // The definitions TLC computes before Y whose value shows, which read the entry.
-                // Where each fails as TLC computes it, without an effect, TLC computes it again at
-                // each use, reading Y's computed body, as everything else does (`TargetFacts`).
                 let shown_early: Vec<Rc<Definition>> = early
                     .iter()
                     .filter(|reader| !unread_early.contains(&(Rc::as_ptr(reader) as usize)))
@@ -4908,9 +4732,6 @@ fn link_environment_once(
                 let may_reread = shown_early
                     .iter()
                     .all(|reader| is_rereadable(&definitions, &reader.body));
-                // A reader TLC computes before Y without reading it there, as TLC builds it
-                // lazily or at once without its body (`Deferral::is_deferred`), reads Y's
-                // computed body, as one that fails reading the entry does.
                 let deferral = Deferral {
                     definitions: &definitions,
                     readers: &readers,
@@ -4920,9 +4741,6 @@ fn link_environment_once(
                     builtin_keys: &builtin_keys,
                 };
                 let is_deferred = |reader: &Rc<Definition>| deferral.is_deferred(reader, 0, &[]);
-                // Where only definitions TLC computes before Y read it, each reads the entry, and
-                // the rest read what those computed: every definition that can read Y is one
-                // such, or an operator with parameters that only such ones apply.
                 if references_key(&assumption_roots, key)
                     || crate::lower::is_read_by_config(config, &|named| *named == *definition.name)
                 {
@@ -4958,8 +4776,6 @@ fn link_environment_once(
                     .map(|substitution| get_root_key(&substitution.target))
                     .filter(|target| target != key)
                     .collect();
-                // The definitions that read Y other than through what one TLC computes before Y
-                // computed, and those it computes there that read it.
                 let mut live: FastSet<Name> = FastSet::default();
                 let mut computed: FastSet<Name> = FastSet::default();
                 live.insert(key.clone());
@@ -4986,8 +4802,6 @@ fn link_environment_once(
                         }
                     }
                 }
-                // The rest that nothing reads, which TLC computes as it starts after Y, reading
-                // Y's computed body, with no effect that shows what they read.
                 let unread = get_unread(
                     live.iter()
                         .filter(|name| *name != key)
@@ -4996,8 +4810,6 @@ fn link_environment_once(
                 );
                 let is_unread =
                     |reader: &Rc<Definition>| unread.contains(&(Rc::as_ptr(reader) as usize));
-                // What else reads Y must be an operator with parameters that only those apply, or
-                // a definition nothing reads.
                 let is_safe = |name: &Name| {
                     let Some(reader) = definitions.get(name) else {
                         return false;
@@ -5021,16 +4833,11 @@ fn link_environment_once(
                 if is_scoped_target {
                     return decline();
                 }
-                // Where something else reads Y, it reads Y's computed body, which every
-                // definition TLC computes before Y must then read too: each must fail reading
-                // the entry, without an effect, so that TLC computes it again at each use.
                 let is_read_otherwise = !live.iter().filter(|name| *name != key).all(is_safe);
                 let cached: Vec<Rc<Definition>> = computed
                     .iter()
                     .filter_map(|name| definitions.get(name).cloned())
                     .collect();
-                // One that defers its reads reads Y's computed body, which the others read only
-                // where each fails.
                 let has_deferred = cached.iter().any(is_deferred);
                 let cached: Vec<Rc<Definition>> = cached
                     .into_iter()
@@ -5063,9 +4870,6 @@ fn link_environment_once(
         })
         .collect();
     assignments.sort_by_key(|assignment| module_rank(assignment.module.as_deref()));
-    // The definitions INIT, NEXT, an INVARIANT, a PROPERTY or a (ACTION_)CONSTRAINT names, which
-    // `processConfigSpec` and its siblings look up in `defns`. A scoped entry leaves `defns`
-    // alone (see `check_selected_scoped_values`).
     let selected_keys: FastSet<Name> = [&config.init, &config.next]
         .into_iter()
         .flatten()
@@ -5082,7 +4886,6 @@ fn link_environment_once(
         .filter_map(|name| linked_root.visible.get(name.as_str()))
         .map(|symbol| symbol.key.clone())
         .collect();
-    // The keys only a PROPERTY selects.
     let property_keys: FastSet<Name> = config
         .properties
         .iter()
@@ -5106,11 +4909,7 @@ fn link_environment_once(
         })
         .collect();
     let mut selected_scoped_keys: Vec<Name> = Vec::new();
-    // The value of each, from the last entry, as for any other scoped entry.
     let mut scoped_selected_values: FastMap<Name, ConfigValue> = FastMap::default();
-    // Whether a scoped entry gives a value to the definition an unnamed INSTANCE copies into the
-    // root module under a name a selector reads: TLC's copy's body is a SubstInNode over the
-    // body that holds the value, which the front end's copy doesn't share.
     let mut is_copy_scoped = false;
     // Likewise a scoped substitution of that definition: the configuration's checks evaluate the
     // copy's own body (`def.getBody()`, a SubstInNode over the body an OpApplNode ignores the
@@ -5212,7 +5011,6 @@ fn link_environment_once(
     }) {
         operator_objects.assign_value(&Rc::from(assignment.name.as_str()), &assignment.value);
     }
-    // The rows of each operator the configuration gives by its values, as a table.
     let mut tables: OrderedMap<String, (Name, Option<String>, usize, OperatorTable)> =
         OrderedMap::new();
     for assignment in &config.constants {
@@ -5290,8 +5088,6 @@ fn link_environment_once(
     for method in linker.packaged_methods.borrow().iter() {
         operator_objects.install_method(&method.builtin.name, method);
     }
-    // An unmodeled installation is unknown, including a Java method on a user-supplied module
-    // whose signature the native linker did not recognize. Do not infer absence from no event.
     for module in &external_modules {
         let symbols = get_scoped_symbols(module);
         for operator in PackagedMethod::operators(module) {
@@ -5395,8 +5191,6 @@ fn link_environment_once(
             .find(|substitution| substitution.name == name)
             .map(|substitution| substitution.target.as_str())
     };
-    // What TLC reports of the substitution for a name it holds, but for a declared constant's
-    // arity.
     let substitution_error = |name: &str, target: &str| -> Option<FrontError> {
         if global.iter().any(|other| other.name == target) {
             return Some(FrontError::Config(format!(
@@ -5530,9 +5324,7 @@ fn link_environment_once(
         .iter()
         .filter_map(|substitution| substitution.module.as_deref())
         .collect();
-    // The scoped substitutions whose target TLC's `defns` holds as a Java method.
     let mut method_arity_mismatches: FastSet<(Name, Name)> = FastSet::default();
-    // Those whose target the configuration gives a value, which the method replaces in `defns`.
     let mut method_values: FastSet<(Name, Name)> = FastSet::default();
     if !scoped_modules.is_empty() {
         let order = TlcOrder::new(options.source, options.load_module, options.version)?;
@@ -5740,9 +5532,6 @@ fn link_environment_once(
         .flat_map(|item| get_scoped_keys(&item.name, item.module.as_deref()))
         .filter(|key| !global_keys.contains(key) && !hidden_scoped_keys.contains(key))
         .collect();
-    // Where nothing TLC evaluates reads the substituted name, nor the configuration, and the
-    // copy's body has no effect, the value the substitution gives it shows nowhere:
-    // `processConstantDefns` computes it as it starts, swallowing a failure, and drops it.
     let is_table_copy_shown = |substitution: &crate::config::Substitution, target: &Name| {
         let keys: FastSet<Name> =
             get_scoped_keys(&substitution.name, substitution.module.as_deref())
@@ -5776,10 +5565,6 @@ fn link_environment_once(
         };
         let mut assumptions = Vec::new();
         add_assumptions(&linked_root, &mut Vec::new(), &mut assumptions);
-        // A definition of no parameters TLC computes as it starts and drops, whose value nothing
-        // else names, the configuration doesn't read, and whose body has no effect, prints no
-        // warning (EXCEPT) and names no INSTANCE, shows nothing of what it reads
-        // (`processConstantDefns` swallows a failure): its body is no root (`Unused == K`).
         let written = get_written_names(
             definitions
                 .values()
@@ -6155,14 +5940,12 @@ fn link_environment_once(
             }
         }
     }
-    // The definitions whose body TLC evaluates other than a reference to them reads.
     let mut body_evaluated_keys: FastMap<Name, (bool, Name)> = FastMap::default();
     for substitution in scoped {
         let target = get_root_key(&substitution.target);
         let target = globals.get(&target).cloned().unwrap_or(target);
         let entry = get_scoped_entry(substitution);
         let is_method_mismatch = method_arity_mismatches.contains(&entry);
-        // The target's Java method, as the global entries' snapshot of `defns` holds it.
         let method = method_values
             .contains(&entry)
             .then(|| original_builtins.get(&target).cloned())
@@ -6202,15 +5985,11 @@ fn link_environment_once(
                         | ExpressionKind::String { .. }
                 )
             });
-            // A Value `defns` holds for the substitute: an assigned one, a Java method or a
-            // builtin's value.
             let gives_value = method.is_some()
                 || global_value_keys.contains(&target)
                 || body_values.contains_key(&target)
                 || !definitions.contains_key(&target);
             if !(is_literal && gives_value) {
-                // Only an OpApplNode body without another entry and without parameters, which
-                // TLC evaluates as written, the front end can read unsubstituted.
                 let is_plain = !is_literal
                     && !had_entry
                     && !is_method_mismatch
@@ -6460,8 +6239,6 @@ fn link_environment_once(
         startup_inner_siblings,
         instanced_definitions,
         operator_objects,
-        // A file of the user's that replaces a module whose Java class TLC binds to it holds the
-        // definitions the standard shortcuts read in its place.
         standard_shortcut_modules: linker
             .standard_exports
             .borrow()
@@ -6574,15 +6351,6 @@ fn link_environment_once(
 /// `processConfigProps` and `processConstraints` take K's body from `defns` and walk it as
 /// written. `processConstantDefns` skips K, as `lookup` gives v rather than K's node, so TLC
 /// doesn't compute a K of constant level before the search either.
-///
-/// The environment leaves the values out of K's keys where nothing else reads v, and gives them
-/// keys of their own where an application of K reads v (`ScopedSelection::Dropped`). Where an
-/// application of a copy an INSTANCE of K's module makes may read v, it keeps them
-/// (`ScopedSelection::Kept`): a selector then reads a K above constant level by its definition,
-/// which the front end keys apart from the name the configuration gives, and
-/// `check_scoped_selection` (`spec.rs`) declines most K of constant level. It declines a K the
-/// root module defines then, whose key is the name, and a K whose name another part of the
-/// configuration reads.
 fn check_selected_scoped_values(
     environment: &Environment,
     config: &ModelConfig,
@@ -6593,15 +6361,11 @@ fn check_selected_scoped_values(
         return Ok(ScopedSelection::Dropped { is_applied: false });
     }
     let names: FastSet<Name> = keys.iter().cloned().collect();
-    // The module that defines a key: `Name@Module` for another module's definition, the root's for
-    // its own and for the copies INSTANCE makes (`Name@Root#n`, `I!Name`), which no INSTANCE
-    // copies again.
     let homes: FastSet<&str> = keys
         .iter()
         .filter(|key| !key.contains('#') && !key.contains('!'))
         .filter_map(|key| key.split_once('@').map(|(_, module)| module))
         .collect();
-    // The modules that extend a home, which an INSTANCE of them copies too.
     let mut extending: FastSet<&str> = homes.clone();
     loop {
         let before = extending.len();
@@ -6641,7 +6405,6 @@ fn check_selected_scoped_values(
                 .iter()
                 .any(|instance| extending.contains(&*instance.module))
         });
-    // A LET's INSTANCE makes copies the definitions don't list, which the LET may apply.
     let is_let_instanced = !extending.is_empty()
         && (environment
             .definitions
@@ -6666,7 +6429,6 @@ fn check_selected_scoped_values(
                 .any(|assumption| mentions_name(&assumption.expression, names))
     };
     let is_applied = mentions(&names);
-    // The copies an INSTANCE may make of K (`I!K`, `K@Root#n`), whose applications read v.
     let copies: FastSet<Name> = environment
         .definitions
         .iter()
@@ -6725,17 +6487,11 @@ fn check_selected_scoped_values(
     })
 }
 
-/// What `check_selected_scoped_values` does with the module-scoped values of the definitions
-/// the configuration selects.
 enum ScopedSelection {
-    /// It keeps them, for the copies an INSTANCE of their module makes, one in a LET or not.
     Kept { is_let_instanced: bool },
-    /// It leaves them out of K's key. Where an application of K reads v (`is_applied`), it gives
-    /// v a key of its own, which the applications then name.
     Dropped { is_applied: bool },
 }
 
-/// The expressions of a definition: its body, and a function definition's sets.
 fn get_definition_expressions(definition: &Rc<Definition>) -> Vec<Expr> {
     match &definition.kind {
         DefinitionKind::Function { bounds } => bounds
@@ -6747,7 +6503,6 @@ fn get_definition_expressions(definition: &Rc<Definition>) -> Vec<Expr> {
     }
 }
 
-/// Points each application of a key `renamed` holds at the key it maps the key to.
 fn rename_applications(
     expression: &Expr,
     renamed: &FastMap<Name, Name>,
@@ -6877,8 +6632,6 @@ fn config_key_order(names: &[&str]) -> Vec<usize> {
     buckets.into_iter().rev().flatten().collect()
 }
 
-/// TLC evaluates a substitute for a constant as it computes the constant definitions, and rejects
-/// it only when that fails and the level bound it computes is above constant.
 fn check_constant_substitutes(
     environment: &Environment,
     version: TlcVersion,
@@ -6928,7 +6681,6 @@ fn check_constant_substitutes(
             Ok(_) => {}
         }
     }
-    // What the linking assumed of a substitution's target with a module-scoped value.
     let not_yet = || {
         Err(FrontError::NotYet(
             "a substitution whose target has a module-scoped value the spec reads otherwise"
@@ -6948,8 +6700,6 @@ fn check_constant_substitutes(
             return not_yet();
         }
         if check.is_attempted {
-            // The body of a function definition is under its bounds, which the linking takes
-            // only where TLC certainly computes the function.
             if matches!(check.definition.kind, DefinitionKind::Function { .. }) {
                 if !check.is_constant || !certainly_computes_definition(&check.definition) {
                     return not_yet();
@@ -6966,9 +6716,6 @@ fn check_constant_substitutes(
                                 facts.failed.insert(check.key.clone());
                             }
                         }
-                        // A body the constant evaluator doesn't compute, but one built of literals
-                        // TLC computes without effects (`certainly_computes`), or one whose draws
-                        // decide only whether it fails (`is_drawn_alike`).
                         Err(_) => {
                             if !certainly_computes_definition(&check.definition)
                                 && !(check.is_hidden
@@ -6985,9 +6732,6 @@ fn check_constant_substitutes(
                 }
             }
         }
-        // TLC computes each of these as it starts, reading the entry, and one that fails
-        // stays an operator, which reads Y's computed body: where all fail, without an effect,
-        // so does every read (`TargetFacts`), and otherwise the linking took each to succeed.
         let mut failures = 0;
         for cached in &check.cached {
             if !is_constant(cached)? || matches!(cached.kind, DefinitionKind::Function { .. }) {
@@ -7020,8 +6764,6 @@ fn check_constant_substitutes(
     Ok(facts)
 }
 
-/// What computing an expression whose only effects are draws gives, however they come out: a
-/// failure, a value, or one of the two (`Drawn::Either`).
 #[derive(Clone)]
 enum Drawn {
     Fails,
@@ -7029,12 +6771,8 @@ enum Drawn {
     Either(ConfigValue),
 }
 
-/// The builtins that draw from TLC's generator (`RandomEnumerableValues`).
 pub(crate) const DRAWS: [&str; 3] = ["RandomElement", "RandomSubset", "RandomSetOfSubsets"];
 
-/// `Drawn` of an expression TLC computes as it starts: one without effects as the constant
-/// evaluator computes it, or an IF whose condition is either without effects or a draw of a
-/// boolean, `RandomElement` of a set of booleans, which never fails. Anything else is unknown.
 fn get_drawn(
     definitions: &OrderedMap<Name, Rc<Definition>>,
     evaluator: &Evaluator,
@@ -7071,7 +6809,6 @@ fn get_drawn(
     get_drawn_choice(definitions, evaluator, condition, consequent, alternative)
 }
 
-/// `Drawn` of the arms of a CASE from the first on.
 fn get_drawn_arms(
     definitions: &OrderedMap<Name, Rc<Definition>>,
     evaluator: &Evaluator,
@@ -7094,7 +6831,6 @@ fn get_drawn_arms(
     )
 }
 
-/// `Drawn` of `IF condition THEN consequent ELSE alternative`.
 fn get_drawn_choice(
     definitions: &OrderedMap<Name, Rc<Definition>>,
     evaluator: &Evaluator,
@@ -7111,8 +6847,6 @@ fn get_drawn_choice(
     )
 }
 
-/// `Drawn` of a choice between two branches by a condition: the branch a condition without
-/// effects takes, or either where it is a draw that gives a boolean whatever it draws.
 fn get_drawn_branches(
     definitions: &OrderedMap<Name, Rc<Definition>>,
     evaluator: &Evaluator,
@@ -7163,10 +6897,6 @@ fn get_drawn_branches(
     }
 }
 
-/// Whether a condition whose only effects are draws of `TLC.RandomElement` written in it gives a
-/// boolean, without failing, for every element each draw may take, as `RandomElement({1, 2, 3})
-/// = 1`: the front end's evaluator computes it once for each combination of the elements
-/// (`for_every_draw`).
 fn is_boolean_for_every_draw(
     definitions: &OrderedMap<Name, Rc<Definition>>,
     evaluator: &Evaluator,
@@ -7306,8 +7036,6 @@ fn fails_building(evaluator: &Evaluator, expression: &Expr) -> bool {
     )
 }
 
-/// Whether TLC certainly computes a definition's value without effects, as it starts
-/// (`certainly_computes`): a function definition `Y[x \in S] == e` as a function construction.
 fn certainly_computes_definition(definition: &Definition) -> bool {
     match &definition.kind {
         DefinitionKind::Operator { .. } => certainly_computes(&definition.body, &[]),
@@ -7334,9 +7062,6 @@ fn is_rereadable(definitions: &OrderedMap<Name, Rc<Definition>>, body: &Expr) ->
             && args.iter().all(|argument| is_without_effects(definitions, argument)))
 }
 
-/// Whether a filter `{x \in S : p}` ranges over a set S of few elements that TLC enumerates
-/// without computing anything that may run long: `SUBSET {..}` of at most 10 elements, or
-/// `[{..} -> {..}]` of at most 1,024 functions (`Deferral::tests_lazily`).
 fn is_small_base(filter: &Expr) -> bool {
     let ExpressionKind::SetFilter { bound, .. } = &strip_labels(filter).kind else {
         return false;
@@ -7370,7 +7095,6 @@ fn is_small_base(filter: &Expr) -> bool {
     }
 }
 
-/// An expression without the labels around it.
 fn strip_labels(expression: &Expr) -> &Expr {
     let mut expression = expression;
     while let ExpressionKind::Label { body, .. } = &expression.kind {
@@ -7379,19 +7103,14 @@ fn strip_labels(expression: &Expr) -> &Expr {
     expression
 }
 
-/// Whether a definition's body is a set filter `{x \in S : p}`, which TLC builds as a
-/// `SetPredValue` where S isn't `Reducible`.
 fn is_filter(body: &Expr) -> bool {
     matches!(&strip_labels(body).kind, ExpressionKind::SetFilter { .. })
 }
 
-/// What tells a reader of a substitution's target Y that TLC computes before Y apart, where it
-/// reads Y only where its value is used, after TLC computed Y (`Deferral::is_deferred`).
 struct Deferral<'a> {
     definitions: &'a OrderedMap<Name, Rc<Definition>>,
     readers: &'a FastSet<Name>,
     early: &'a [Rc<Definition>],
-    /// Of `early`, those whose value nothing shows (`get_unread`).
     unread: &'a FastSet<usize>,
     is_plain: &'a dyn Fn(&Name) -> bool,
     builtin_keys: &'a FastSet<Name>,
@@ -7449,7 +7168,6 @@ impl Deferral<'_> {
         }
     }
 
-    /// The definitions of the spec's a bare name reads, by its key.
     fn get_definition(&self, expression: &Expr) -> Option<&Rc<Definition>> {
         if !matches!(&expression.kind, ExpressionKind::Identifier { .. })
             || expression.is_locally_resolved()
@@ -7462,8 +7180,6 @@ impl Deferral<'_> {
             .flatten()
     }
 
-    /// Whether a set a reader ranges over reads Y as TLC computes the reader: it names none of
-    /// `readers`, or is a bare name of a deferred reader, whose value TLC holds lazily.
     fn is_set_unread(&self, set: &Expr, depth: usize, assumed: &[*const Definition]) -> bool {
         !references_any(set, self.readers)
             || self
@@ -7537,12 +7253,6 @@ impl Deferral<'_> {
         }
     }
 
-    /// Whether a definition nothing shows the value of names a filter only where TLC tests an
-    /// element's membership in it (`x \in R`, `SetPredValue.member`) or its elements' in another
-    /// set (`R \subseteq S`, `EnumerableValue.isSubsetEq` over its `elements`), where neither
-    /// operand otherwise names it. TLC enumerates the filter's set for the latter as it starts,
-    /// which ends soon only where that set is small: the power set of a set enumeration of at
-    /// most 10 elements, or the functions from one set enumeration to another, at most 1,024.
     fn tests_lazily(
         &self,
         body: &Expr,
@@ -7565,24 +7275,12 @@ impl Deferral<'_> {
         }
     }
 
-    /// Whether a reader TLC computes before Y reads it there only lazily: a set filter `{x \in S
-    /// : p}`, or a function `[x \in S |-> e]`, over a set TLC doesn't reduce (`is_unreduced`),
-    /// TLC builds lazily (`Tool`'s OPCODE_sso and OPCODE_fc), and its `deepNormalize` normalizes
-    /// only S; a function over sets one of which is certainly empty TLC builds at once without
-    /// computing e; and a bare name of such a reader holds its value. Under a LET without
-    /// instances whose definitions read no reader, whose names S may be. Where no set it ranges
-    /// over reads Y (`is_set_unread`), and no other definition TLC computes before Y reads the
-    /// reader but as such a deferred reader's set or whole body (`SetPredValue.toSetEnum` and
-    /// `FcnLambdaValue.toFcnRcd` keep what they compute, and a membership test computes p), its
-    /// predicate or body reads Y only where its value is used, after TLC computed Y: it reads
-    /// Y's computed body, as one that fails reading the entry does.
     fn is_deferred(
         &self,
         reader: &Rc<Definition>,
         depth: usize,
         assumed: &[*const Definition],
     ) -> bool {
-        // A reader whose deferral the walk already assumes, holding another.
         if assumed.contains(&Rc::as_ptr(reader)) {
             return true;
         }
@@ -7646,8 +7344,6 @@ impl Deferral<'_> {
             .filter(|(_, other)| Rc::ptr_eq(other, reader))
             .map(|(name, _)| name.clone())
             .collect();
-        // Another reader that holds it only as a deferred reader's set or whole body doesn't
-        // compute it.
         let reads_lazily = |other: &Rc<Definition>| {
             let is_bare = |expression: &Expr| {
                 self.get_definition(expression)
@@ -7692,7 +7388,6 @@ impl Deferral<'_> {
     }
 }
 
-/// The expressions TLC evaluates for a definition: a function's bounds and its body.
 fn definition_roots_of(definition: &Definition) -> Vec<Expr> {
     let bounds = match &definition.kind {
         DefinitionKind::Function { bounds } => bounds.as_slice(),
@@ -7716,10 +7411,6 @@ fn is_certainly_empty(set: &Expr) -> bool {
     }
 }
 
-/// Whether TLC certainly computes an expression without effects, as it starts: a number or a
-/// string, a tuple or a record of such, a set of numbers or of strings, or a function over such a
-/// set whose body is such or the function's own bound name. TLC compares only numbers with
-/// numbers and strings with strings as it normalizes the sets.
 fn certainly_computes(expression: &Expr, bound: &[Name]) -> bool {
     let is_literal_set = |set: &Expr| match &set.kind {
         ExpressionKind::SetEnumeration(elements) => {
@@ -7772,13 +7463,9 @@ fn certainly_computes(expression: &Expr, bound: &[Name]) -> bool {
     }
 }
 
-/// A module's own definitions TLC computes as it starts, and those it holds from the modules it
-/// extends (`get_startup_walk`).
 type OwnAndInherited = (Vec<Rc<Definition>>, Vec<Rc<Definition>>);
 type OwnDefinitions<'a> = dyn Fn(&Rc<LinkedModule>) -> Result<OwnAndInherited> + 'a;
 
-/// The definitions TLC computes as it starts, with the groups of them whose order the front end
-/// doesn't know (`startup_inner_siblings`) and the definitions of the modules an INSTANCE names.
 type StartupDefinitions = (
     Vec<Rc<Definition>>,
     Vec<Vec<Vec<Rc<Definition>>>>,
@@ -7799,9 +7486,6 @@ fn get_startup_definitions(
     Ok(get_startup_walk(linker, linked_root, definitions, options)?.0)
 }
 
-// The definitions TLC computes as it starts, and where the root module's begin. The order of
-// the definitions of two inner modules of a module isn't known (`startup_inner_siblings`),
-// which declines.
 fn get_startup_order(
     linker: &Linker,
     linked_root: &Rc<LinkedModule>,
@@ -7818,7 +7502,6 @@ fn get_startup_order(
     Ok((startup, root_start))
 }
 
-// `get_startup_definitions`, with where the root module's definitions begin.
 fn get_startup_walk(
     linker: &Linker,
     linked_root: &Rc<LinkedModule>,
@@ -7870,13 +7553,10 @@ fn get_startup_walk(
         }
         Ok((own, inherited))
     };
-    // A module's own definitions, then those of its inner modules, each with its own inner ones.
     struct Walk<'a> {
         link_order: &'a [Rc<LinkedModule>],
         visited: FastSet<usize>,
         siblings: Vec<Vec<Vec<Rc<Definition>>>>,
-        // Each inherited definition, with how many definitions the walk listed before the
-        // module that holds it.
         repeats: Vec<(usize, Rc<Definition>)>,
         listed: usize,
     }
@@ -7935,7 +7615,6 @@ fn get_startup_walk(
         }
         walk(&mut state, linked, &own_definitions, &mut startup)?;
     }
-    // An inner module no module of a file holds, which the front end still keeps.
     for linked in link_order.iter() {
         walk(&mut state, linked, &own_definitions, &mut startup)?;
     }
@@ -7984,8 +7663,6 @@ fn get_startup_walk(
     ))
 }
 
-// Whether the expression, or a definition it names, reads a variable or primes, which makes its
-// level bound above constant; the startup checks confirm it with the level analysis.
 fn reaches_variable(
     definitions: &OrderedMap<Name, Rc<Definition>>,
     variables: &FastSet<Name>,
@@ -8022,7 +7699,6 @@ fn reaches_variable(
     false
 }
 
-// Whether the expression names any of the symbols whose keys are `keys`.
 fn references_any(root: &Expr, keys: &FastSet<Name>) -> bool {
     let mut pending: Vec<Expr> = vec![root.clone()];
     let mut visited = FastSet::default();
@@ -8041,9 +7717,6 @@ fn references_any(root: &Expr, keys: &FastSet<Name>) -> bool {
     false
 }
 
-/// How many times each name is written in the expressions, as a reference, its resolved key, or
-/// a string (as TLCEvalDefinition names a definition), or none where one holds an INSTANCE in a
-/// LET, which may name anything.
 fn get_written_names(roots: impl Iterator<Item = Expr>) -> Option<FastMap<Name, usize>> {
     let mut written: FastMap<Name, usize> = FastMap::default();
     let mut pending: Vec<Expr> = roots.collect();
@@ -8067,7 +7740,6 @@ fn get_written_names(roots: impl Iterator<Item = Expr>) -> Option<FastMap<Name, 
         for name in names {
             *written.entry(name).or_insert(0) += 1;
         }
-        // A string an operator only compares, prints or evaluates as a value names nothing.
         let is_valued = matches!(&node.kind, ExpressionKind::Apply { .. })
             && !node.is_locally_resolved()
             && node.reference().is_some_and(|name| {
@@ -8085,14 +7757,11 @@ fn get_written_names(roots: impl Iterator<Item = Expr>) -> Option<FastMap<Name, 
     Some(written)
 }
 
-/// Whether an expression writes `name`, as `get_written_names` counts it, at least once.
 fn writes_name(expression: &Expr, name: &Name) -> bool {
     get_written_names(std::iter::once(expression.clone()))
         .is_none_or(|written| written.contains_key(name))
 }
 
-/// Whether evaluating an expression, through the definitions it names, may reach an EXCEPT,
-/// which may warn as TLC computes it.
 fn writes_except(definitions: &OrderedMap<Name, Rc<Definition>>, body: &Expr) -> bool {
     let mut pending: Vec<Expr> = vec![body.clone()];
     let mut visited = FastSet::default();
@@ -8129,11 +7798,6 @@ fn references_shown(
     references_shown_but(roots, keys, definitions, is_plain, &FastSet::default())
 }
 
-/// Whether evaluating a body may evaluate a name written in it, as an operator's parameter:
-/// TLC evaluates only the branch a literal IF condition or CASE guard takes, a junction's operands
-/// up to a literal that decides it, and a LET's definitions its body, or one of them it
-/// computes, names (`references_shown`'s rules, by the written name, where any binding of the
-/// same name inside counts as the name).
 fn may_evaluate_name(body: &Expr, name: &Name) -> bool {
     let is_written = |expression: &Expr| match &expression.kind {
         ExpressionKind::Identifier { name: written, .. }
@@ -8223,7 +7887,6 @@ fn may_evaluate_name(body: &Expr, name: &Name) -> bool {
     false
 }
 
-/// The value of a literal `TRUE` or `FALSE` nothing redefines.
 fn get_literal_boolean(expression: &Expr) -> Option<bool> {
     if !matches!(&expression.kind, ExpressionKind::Identifier { .. })
         || expression.is_locally_resolved()
@@ -8237,7 +7900,6 @@ fn get_literal_boolean(expression: &Expr) -> Option<bool> {
     }
 }
 
-/// Whether an expression reads, without anything that applies or substitutes it, one of `names`.
 fn is_bare_reference(expression: &Expr, names: &FastSet<Name>) -> bool {
     matches!(&expression.kind, ExpressionKind::Identifier { .. })
         && !expression.is_locally_resolved()
@@ -8322,8 +7984,6 @@ fn get_uninspected_parts(
     }
 }
 
-/// `references_shown`, where the reads of `opaque` that `get_uninspected_parts` leaves out don't
-/// count.
 fn references_shown_but(
     roots: &[Expr],
     keys: &FastSet<Name>,
@@ -8331,8 +7991,6 @@ fn references_shown_but(
     is_plain: &dyn Fn(&Name) -> bool,
     opaque: &FastSet<Name>,
 ) -> bool {
-    // Whether an expression may name `name`: an INSTANCE in a LET, whose substitutions aren't
-    // among its children, may.
     fn writes(expression: &Expr, name: &Name) -> bool {
         if matches!(
             &expression.kind,
@@ -8487,13 +8145,10 @@ fn references_shown_but(
     false
 }
 
-// Whether an expression under any of `roots` names any of the symbols whose keys are `keys`.
 fn references_any_of(roots: &[Expr], keys: &FastSet<Name>) -> bool {
     roots.iter().any(|root| references_any(root, keys))
 }
 
-/// The first of `keys` that `key` is, or a definition it was copied from through any number of
-/// copies (named or in a LET), with the instance parameters the copies add.
 fn get_copy_target(
     copy_sources: &OrderedMap<Name, (Name, usize)>,
     let_copy_sources: &OrderedMap<Name, (Name, usize)>,
@@ -8517,10 +8172,6 @@ fn get_copy_target(
     }
 }
 
-/// Whether `key`, or a definition an INSTANCE with substitutions copied it from, through any number
-/// of copies, is one of `keys`. The copy keeps the override of the definition it copies: an
-/// unnamed `INSTANCE Base WITH C <- 7` beside `CONSTANT K <- A` and `A <- [Base] B` makes TLC fail
-/// with the cast of an `OpDefNode` to a `Value` as it evaluates K, as the definition itself does.
 /// The ClassCastException `makeConstantTable` throws where it adds a row of an operator's table
 /// to the value the configuration gave its name before.
 fn get_table_cast_error(value: &ConfigValue) -> FrontError {
@@ -8559,8 +8210,6 @@ fn is_copy_of_any(
     }
 }
 
-/// The builtins a definition TLC computes as it starts may apply without an effect that shows
-/// what it computed: no print, register, draw, assertion or file.
 const BUILTINS_WITHOUT_EFFECTS: [&str; 44] = [
     "TRUE",
     "FALSE",
@@ -8608,13 +8257,10 @@ const BUILTINS_WITHOUT_EFFECTS: [&str; 44] = [
     "=>",
 ];
 
-/// Whether evaluating an expression applies, through the definitions it names, only builtins
-/// without effects (`BUILTINS_WITHOUT_EFFECTS`).
 fn is_without_effects(definitions: &OrderedMap<Name, Rc<Definition>>, body: &Expr) -> bool {
     is_without_effects_reading(definitions, body, &[])
 }
 
-/// `is_without_effects`, where applying the builtins `allowed` names has no effect either.
 fn is_without_effects_but(
     definitions: &OrderedMap<Name, Rc<Definition>>,
     body: &Expr,
@@ -8670,7 +8316,6 @@ fn is_without_effects_within(
     true
 }
 
-/// Whether an expression, through the definitions it names, is of state level at most.
 fn is_state_level_through(definitions: &OrderedMap<Name, Rc<Definition>>, body: &Expr) -> bool {
     let mut pending: Vec<Expr> = vec![body.clone()];
     let mut visited = FastSet::default();
@@ -8694,7 +8339,6 @@ fn is_state_level_through(definitions: &OrderedMap<Name, Rc<Definition>>, body: 
     true
 }
 
-/// Whether a node, its operands aside, is of state level at most.
 fn is_state_level_node(node: &Expr) -> bool {
     match &node.kind {
         ExpressionKind::Prime(_)
@@ -8712,7 +8356,6 @@ fn is_state_level_node(node: &Expr) -> bool {
     }
 }
 
-// Whether an expression under any of `roots` names the symbol whose key is `key`.
 fn references_key(roots: &[Expr], key: &Name) -> bool {
     let mut pending: Vec<Expr> = roots.to_vec();
     let mut visited = FastSet::default();
@@ -8747,8 +8390,6 @@ fn add_assumptions(
 mod standard_definition_tests {
     use super::*;
 
-    /// The lookup, which parses only the modules whose text spells the name, finds what parsing
-    /// every module and taking the first definition of the name would, for every builtin.
     #[test]
     fn finds_the_standard_definition_parsing_every_module_would() {
         let modules: Vec<Module> = standard_modules::MASTER

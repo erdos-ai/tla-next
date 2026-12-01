@@ -1,11 +1,5 @@
 // Ported from Z3 (src/math/lp/horner.h, src/math/lp/horner.cpp, and nexvar, create_sum_from_row,
-// and add_deps_of_fixed from src/math/lp/nla_common.cpp), MIT license, see z3-license.txt. Horner
-// lemmas: a tableau row is a sum that equals zero. Each cross-nested form of the row that
-// intervals proves nonzero yields a conflict.
-//
-// CrossNested holds the creator mutably while its callbacks hold the view, and the creator is a
-// field of nla's state: so the creator is moved out of the state for the run (`std::mem::take`)
-// and back after it.
+// and add_deps_of_fixed from src/math/lp/nla_common.cpp), MIT license, see z3-license.txt.
 use prove_num::Rational;
 
 use crate::lp::cross_nested::{CrossNested, CrossNestedCallbacks};
@@ -16,8 +10,6 @@ use crate::lp::nla_core::{NLA_PARAMS, Nla, NlaCore};
 use crate::lp::nla_intervals::Intervals;
 use crate::lp::static_matrix::RowCell;
 
-// The callbacks that horner and grobner give CrossNested: check_nex of each form with the
-// dependency, var_is_fixed, and the limit's inc, which is !is_canceled.
 pub struct CheckNexCallbacks<'n, 'a, 'l> {
     pub nla: &'n mut Nla<'a, 'l>,
     pub dep: Dependency,
@@ -40,7 +32,6 @@ impl CrossNestedCallbacks for CheckNexCallbacks<'_, '_, '_> {
 #[derive(Default)]
 pub struct Horner {
     nex_creator: NexCreator,
-    // The joined bounds of the fixed variables that the row's sum replaced by their values.
     fixed_dep: Dependency,
 }
 
@@ -53,7 +44,6 @@ impl Horner {
             nla.is_nla_satisfied = true;
             return false;
         }
-        // The TypeScript's set of rows, sorted: the rows sorted without duplicates.
         let mut rows: Vec<usize> = Vec::new();
         for &lp_var in &nla.core.to_refine.elems {
             for cell in &nla.lra.core.matrix.columns[lp_var] {
@@ -75,7 +65,6 @@ impl Horner {
         false
     }
 
-    // row_is_interesting: whether two monomials of the row share a variable.
     fn row_is_interesting(core: &mut NlaCore, row: &[RowCell]) -> bool {
         if row.len() > NLA_PARAMS.horner_row_length_limit {
             return false;
@@ -104,8 +93,6 @@ impl Horner {
         nla.active_var_set.clear();
         nla.horner.fixed_dep = None;
         let mut creator = std::mem::take(&mut nla.horner.nex_creator);
-        // No expression outlives the run, so dropping the earlier ones (which TS's garbage
-        // collector frees) changes nothing.
         creator.clear();
         let cells: Vec<(Rational, usize)> = nla.lra.core.matrix.rows[row_index]
             .iter()
@@ -137,7 +124,6 @@ impl Horner {
         is_done
     }
 
-    // set_active_vars_weights: without the weights the comparisons of nex_creator are wrong.
     fn set_active_vars_weights(nla: &Nla<'_, '_>, creator: &mut NexCreator) {
         creator.set_number_of_vars(nla.lra.get_column_count());
         for &lp_var in &nla.active_var_set.elems {
@@ -145,7 +131,6 @@ impl Horner {
         }
     }
 
-    // add_deps_of_fixed.
     fn add_deps_of_fixed(nla: &mut Nla<'_, '_>, lp_var: usize) {
         nla.core.horner.fixed_dep = mk_join(
             &nla.core.horner.fixed_dep,
@@ -153,8 +138,6 @@ impl Horner {
         );
     }
 
-    // nexvar: coeff times the column, a product for a monic, where horner_subs_fixed replaces
-    // fixed variables by their values (1) or only those fixed to zero (2).
     fn nexvar(
         nla: &mut Nla<'_, '_>,
         creator: &mut NexCreator,
@@ -205,8 +188,6 @@ mod tests {
     use crate::lp::constraints::{KIND_GE, KIND_LE};
     use crate::lp::nla_core::tests::{NlaFixture, show_lemmas};
 
-    // Expected lemmas from the TS oracle on the same setup: the row of t = x*y + x*z is
-    // x*(y + z) - t = 0 in cross-nested form, whose interval [-oo, -3] excludes 0.
     #[test]
     fn finds_a_cross_nested_form_whose_interval_excludes_zero() {
         let mut fixture = NlaFixture::new();

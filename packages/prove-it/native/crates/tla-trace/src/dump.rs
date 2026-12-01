@@ -20,7 +20,6 @@ use crate::rebuild::{Rebuilder, run};
 use crate::value::{Class, Text, Value, elements, set_of, settle};
 use crate::{CounterExample, Unsupported};
 
-// `ValueConstants`.
 const BOOLVALUE: u8 = 0;
 const INTVALUE: u8 = 1;
 const STRINGVALUE: u8 = 3;
@@ -88,7 +87,6 @@ impl Rebuilder<'_> {
         self.dump_trace_using_aliases(counter_example, is_sharing_followed, aliases.as_deref())
     }
 
-    /// Serializes the ALIAS values already evaluated for the worker's shared counterexample.
     pub fn dump_trace_using_aliases(
         &mut self,
         counter_example: &CounterExample<'_>,
@@ -116,8 +114,6 @@ impl Rebuilder<'_> {
                 .map(|name| Value::Str(evaluator.text_of(name.clone())))
                 .collect::<Vec<_>>()
         };
-        // `UNION { DOMAIN trace[i] : i \in DOMAIN trace }`: each state's record has the variables
-        // as its domain, or the fields of its ALIAS, which DOMAIN makes strings of.
         let vars: Vec<Value> = match &aliases {
             _ if counter_example.trace.states.is_empty() => Vec::new(),
             None => variable_names(),
@@ -151,7 +147,6 @@ impl TraceDump {
     /// the order TLC makes them (`ModelValue.make` as `ModelConfig.parse` reads them), whose
     /// position TLC writes for each.
     pub fn to_tlc(&self, model_values: &[&str]) -> Result<Vec<u8>, Unsupported> {
-        // The record the trace module builds, a new one each time.
         let value = run(Value::record(vec![
             (
                 Rc::clone(&self.counter_example_field),
@@ -194,7 +189,6 @@ impl TraceDump {
 struct Writer<'a> {
     bytes: Vec<u8>,
     handles: usize,
-    /// The handle of each value written, by the address of its `Rc`.
     objects: HashMap<usize, usize>,
     /// The handle of each record field's name written, by its text: TLC interns a name.
     names: HashMap<Box<[u16]>, usize>,
@@ -204,7 +198,6 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    // `ValueOutputStream.put`: the handle of an object written before, or else a new one.
     fn put(&mut self, address: usize) -> Option<usize> {
         if let Some(&handle) = self.objects.get(&address) {
             return Some(handle);
@@ -222,7 +215,6 @@ impl Writer<'_> {
         self.bytes.extend(value.to_be_bytes());
     }
 
-    // `writeNat`.
     fn nat(&mut self, value: usize) -> Result<(), Unsupported> {
         let Ok(value) = i32::try_from(value) else {
             return unsupported("of a value too large to write");

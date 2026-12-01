@@ -1,10 +1,3 @@
-//! Rebuilds the states of a trace as TLC does, by evaluating them again from the initial
-//! predicate along the path the engine found, so that each value prints as TLC built it: a
-//! record in the order written until TLC sorts it, an interval as `1..3`, and the lazy sets TLC
-//! keeps. The engine's store interns values and keeps none of that (native/DESIGN.md 2.8). The
-//! evaluator works on values of its own ([`value`]) and only reads the store, to find the state
-//! the search found among the candidates. native/design/trace.md has the plan.
-//!
 //! The evaluator recurses with the expressions and values it evaluates, so a caller runs it on a
 //! thread with a deep stack, as the search runs.
 
@@ -92,7 +85,6 @@ pub struct Trace {
     /// caller let it (`Rebuilder::keep_lost_successor`): the trace then holds the initial state,
     /// and TLC fails with a NullPointerException as it prints the successor (`printTrace`).
     pub is_successor_lost: bool,
-    // Actual per-prefix reconstruction output, before compose groups it for printTrace.
     pub(crate) quiet_prefixes: Option<Vec<bool>>,
 }
 

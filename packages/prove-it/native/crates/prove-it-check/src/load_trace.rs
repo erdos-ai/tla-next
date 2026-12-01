@@ -1,12 +1,3 @@
-//! `-loadTrace json <file>`: the trace `-dumpTrace json` wrote, which TLC's `_JsonTrace` reads
-//! with `JsonDeserialize` and checks each state against (`_JsonTraceConstraint`), with a VIEW that
-//! keeps apart the states of different levels (`_JsonTraceView`).
-//!
-//! The engine doesn't evaluate `JsonDeserialize`, so the binary reads the file itself and writes
-//! the module's definitions with the values as literals: objects as records, arrays as tuples,
-//! as `JsonDeserialize` builds them, and declines what it doesn't read the same.
-
-/// A JSON value as the file holds it.
 enum Json {
     Number(String),
     Text(String),
@@ -45,7 +36,6 @@ impl Parser<'_> {
             self.at += 1;
             match byte {
                 b'"' => return Some(text),
-                // Escapes beyond these are of text the binary declines.
                 b'\\' => {
                     let escaped = *self.bytes.get(self.at)?;
                     self.at += 1;
@@ -194,19 +184,13 @@ fn to_literal(value: &Json) -> Option<String> {
     })
 }
 
-/// The trace a JSON file holds, as `_JsonTrace` reads it.
 pub struct LoadedTrace {
-    /// `trace[i][2]`, each state's fields with their literals, by position.
     states: Vec<Vec<(String, String)>>,
-    /// `vars`, in the order of TLC's set of strings.
     vars: Vec<String>,
-    /// `_JsonTraceLassoTarget`.
     lasso_target: i64,
 }
 
 impl LoadedTrace {
-    /// The trace, or none where the file isn't one `-dumpTrace json` writes of values the binary
-    /// reads the same, or `_JsonTrace` would fail to read it.
     pub fn parse(text: &str) -> Option<LoadedTrace> {
         let mut parser = Parser {
             bytes: text.as_bytes(),
@@ -357,7 +341,6 @@ mod tests {
             "(level = 1 => (x = 0 /\\ y = 0)) /\\ (level = 2 => (x = 1 /\\ y = 0)) /\\ (level = 3 => (x = 2 /\\ y = 0))"
         ));
         assert!(text.contains("IF _N!<=(level, 3) THEN << level, [x |-> x, y |-> y] >> ELSE << 0, [x |-> x, y |-> y] >>"));
-        // Only the variables of both the trace and the spec are compared.
         let text = trace.get_definitions(&["x".into(), "z".into()]).unwrap();
         assert!(text.contains("(level = 1 => (x = 0))"));
     }
@@ -385,7 +368,6 @@ mod tests {
         ] {
             assert!(LoadedTrace::parse(text).is_none(), "{text}");
         }
-        // A state without a variable the trace and the spec share fails TLC's lookup.
         let trace = LoadedTrace::parse(
             r#"{"counterexample":{"action":[],"state":[[1,{"x":1}]]},"vars":["x","y"]}"#,
         )

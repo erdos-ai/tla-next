@@ -1,11 +1,3 @@
-//! Prove It's liveness checker (native/DESIGN.md 5.1, stage 3): TLC's check of the temporal
-//! properties on the graph of a complete search, as `liveness-checker.ts` makes it. It builds the
-//! tableau of the negated properties and fairness, a behavior graph per solution with each state's
-//! successors in TLC's order, searches each graph's strongly connected components and chooses the
-//! counterexample TLC prints. The predicates it asks about are the engine's answers, one table per
-//! atom (`tla-engine`'s `live`); where the engine left one to the interpreter, it declines, and the
-//! interpreter's checker checks the properties as before.
-
 mod checker;
 mod tableau;
 
@@ -71,15 +63,10 @@ impl Graph<'_> {
         self.parents.len()
     }
 
-    /// How many of the states the search stored it expanded, which have their steps: all of them
-    /// once it is complete, and the first few for a check part way through it. Under SYMMETRY or a
-    /// VIEW the steps of the states it reached but didn't store follow theirs.
     fn expanded(&self) -> usize {
         self.edge_offsets.len().saturating_sub(1).min(self.count())
     }
 
-    /// Where a slot's answer is in an atom's table: the states, the steps by their edges, then
-    /// each state's stuttering step.
     fn position(&self, slot: Slot) -> usize {
         match slot {
             Slot::State(state) | Slot::Reached { state, .. } => state as usize,
@@ -128,10 +115,6 @@ pub struct Source<'s> {
     pub answers: &'s dyn Answers,
 }
 
-/// The answers of a search that is over, one table per atom (`None` for an atom the engine doesn't
-/// answer): a state predicate's or ENABLED's answer per state, an action's per step and then per
-/// state for its stuttering step, 0 or 1, and for an atom that reads TLCGet("diameter") the
-/// answers for each diameter one after another.
 struct Tables<'t> {
     tables: &'t [Option<&'t [u8]>],
     graph: &'t Graph<'t>,
@@ -298,7 +281,6 @@ impl Online {
         })
     }
 
-    /// How many solutions TLC checks, which it calls branches.
     pub fn branches(&self) -> usize {
         self.checker.branches()
     }
@@ -328,7 +310,6 @@ impl Online {
         self.checker.drain_events()
     }
 
-    /// The first atom the engine didn't answer as TLC added a state.
     pub fn unanswered(&self) -> Option<Unanswered> {
         self.checker.unanswered.get()
     }
@@ -376,10 +357,8 @@ pub fn find_unanswered(
     )
 }
 
-/// What the check found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// The properties hold.
     Holds,
     /// A counterexample: the states of the lasso, the cycle from `loop_start` on, whether the
     /// solution it violates constrains the cycle, so TLC warns of a stuttering one, and the
@@ -488,7 +467,6 @@ impl Lasso<'_> {
         }
     }
 
-    /// The term at `at` and those of its operands: where the next term starts.
     fn skip(terms: &[Term], at: usize) -> usize {
         let mut at = at;
         let mut pending = 1usize;
@@ -508,8 +486,6 @@ impl Lasso<'_> {
         let Some(&term) = terms.get(at) else {
             return Err(Declined::from("a formula that ends early"));
         };
-        // The states from the earlier of this one and the cycle's first, which the lasso
-        // repeats from then on.
         let future = position.min(self.loop_start)..self.length;
         match term {
             Term::Boolean(value) => Ok(value),
@@ -565,8 +541,6 @@ pub fn check_trace(
         return Ok(None);
     };
     let graph = source.graph;
-    // The step from the state at one position of the trace to that at another: an edge of the
-    // graph, or the state's stuttering step.
     let step = |from: u32, to: u32| -> Result<Slot, Declined> {
         if from == to {
             return Ok(Slot::Stutter(from));
@@ -698,9 +672,6 @@ pub fn check(
             graph,
             answers: &answers,
         };
-        // Where nothing has effects or reads TLC's diameter, which grows as the states are
-        // added, the threads read the tables ahead and each behavior's graph may be built on a
-        // thread of its own.
         let verdict = if !is_effectful && graph.diameters.is_none() && threads > 1 {
             checker::check_shared(
                 &mut checker,

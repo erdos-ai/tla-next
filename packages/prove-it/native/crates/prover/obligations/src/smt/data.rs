@@ -1,6 +1,3 @@
-//! encode/n_data.ml: the declaration, dependencies, and axioms of each symbol tlapm's SMT encoding
-//! uses. A port of `src/prover/smt/data.ts`.
-
 use std::collections::HashMap;
 
 use crate::errors::{ObligationError, Result};
@@ -23,11 +20,8 @@ pub struct SymbolSpec {
     pub axioms: Vec<Axiom>,
 }
 
-// N_data.s: what the symbols collected so far change about the axioms of the next ones. The maps
-// are looked up only, never iterated.
 #[derive(Clone, Debug)]
 pub struct CollectState<'encoder> {
-    // The fields of each record symbol the obligation uses.
     pub record_fields: &'encoder HashMap<String, Vec<String>>,
     pub strings: Vec<String>,
     pub is_fun_constr: bool,
@@ -42,7 +36,6 @@ const SEQUENCE_DEPS: [&str; 7] = [
     "Mem", "Seq", "Len", "FunApp", "NatSet", "Cast_Int", "Proj_Int",
 ];
 
-/// `/^<prefix>(\d+)$/` and `Number` of the digits. A count too large for `usize` doesn't match.
 fn get_count(name: &str, prefix: &str) -> Option<usize> {
     let digits = name.strip_prefix(prefix)?;
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -67,7 +60,6 @@ fn with_formula(name: &str, formula: String) -> Axiom {
     axiom(name, vec![], Some(formula), None)
 }
 
-// N_data.get_deps, with arithmetic and set extensionality as tlapm's SMT backend sets them.
 pub fn get_symbol_spec(name: &str, state: &mut CollectState) -> Result<SymbolSpec> {
     let symbol = tla(name);
     let fixed = |arity: usize, deps: Vec<String>, axioms: Vec<Axiom>, sort: &str| SymbolSpec {
@@ -748,13 +740,11 @@ pub fn get_symbol_spec(name: &str, state: &mut CollectState) -> Result<SymbolSpe
         }
         "BoolSet" | "StrSet" | "IntSet" | "Tt_Idv" => fixed(0, &[], vec![], "Idv"),
         "TIntLteq" => spec(None, &["IntLteq"], vec![get_typing("IntLteq")?]),
-        // The rest are numerals, which SMT-LIB has natively.
         _ if name.starts_with("TIntLit_") => spec(None, &[], vec![]),
         _ => return Err(ObligationError::unsupported(format!("the symbol {name}"))),
     })
 }
 
-// Expected values from running the TypeScript.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,7 +762,6 @@ mod tests {
         }
     }
 
-    /// FNV-1a over the UTF-8 bytes, which the TypeScript side computes the same way.
     fn get_digest(text: &str) -> u64 {
         text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)

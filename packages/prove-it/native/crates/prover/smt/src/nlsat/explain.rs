@@ -1,9 +1,4 @@
-//! Ported from Z3 (src/nlsat/nlsat_explain.cpp), MIT license, see z3-license.txt. Explains a set of
-//! literals that is infeasible at the sample: the literals of a lemma that exclude a cell around
-//! the sample in which the set stays infeasible. Only Z3's default nlsat parameters are ported:
-//! simplify_conflicts and factor on, minimize_conflicts, add_all_coeffs and zero_disc off, and lws
-//! on. So the cell always comes from the levelwise construction, and Z3's fallback projection
-//! (project with cac_add_cell_lits, add_lcs and the psc_* helpers) is not ported.
+//! Ported from Z3 (src/nlsat/nlsat_explain.cpp), MIT license, see z3-license.txt.
 
 use std::collections::HashSet;
 
@@ -18,7 +13,6 @@ use super::polynomial::{NULL_VAR, Polynomial, PolynomialCache, PolynomialManager
 use super::types::{Atom, AtomRef, IneqAtom, IneqKind, RootKind};
 use super::{Int, L_TRUE, SmtError};
 
-/// The solver state an explanation reads.
 pub struct ExplainContext<'a> {
     pub pm: &'a mut PolynomialManager,
     pub am: &'a mut AlgebraicManager,
@@ -26,7 +20,6 @@ pub struct ExplainContext<'a> {
     pub atoms: &'a mut AtomTable,
     /// sample(): the solver's assignment, refined in place.
     pub sample: &'a mut Vec<Option<Anum>>,
-    /// With the Boolean values of `hooks`, what value(l) reads: l_true, l_false or l_undef.
     pub evaluator: &'a mut Evaluator,
     /// The solver's onMk and onDelete, which the atoms Explain makes and frees fire, and its
     /// Boolean values, which they reset.
@@ -35,9 +28,6 @@ pub struct ExplainContext<'a> {
     pub var2eq: &'a [Option<AtomRef>],
 }
 
-// add_all_coeffs_restart: every coefficient of a polynomial vanished, so the explanation starts
-// over adding all coefficients. It travels as an error beside the solver's own, and
-// compute_conflict_explanation catches it.
 enum ExplainError {
     AddAllCoeffsRestart,
     Smt(SmtError),
@@ -49,7 +39,6 @@ impl From<SmtError> for ExplainError {
     }
 }
 
-// eq_info: an equation used to rewrite the core, and what its leading coefficient must satisfy.
 struct EqInfo {
     eq: Polynomial,
     variable: Var,
@@ -61,7 +50,6 @@ struct EqInfo {
     is_lc_ineq_added: bool,
 }
 
-// ROOT_TO_INEQ: the inequality kind, and whether it is negated, of a linear root atom.
 fn get_root_to_ineq(kind: RootKind) -> (IneqKind, bool) {
     match kind {
         RootKind::RootEq => (IneqKind::Eq, false),
@@ -95,7 +83,6 @@ fn get_kind_for_sign(sign: i32) -> IneqKind {
     }
 }
 
-// The equation var2eq keeps for a variable, an inequality atom.
 fn get_eq_atom(eq: &Atom) -> Result<&IneqAtom, SmtError> {
     match eq {
         Atom::Ineq(atom) => Ok(atom),
@@ -104,8 +91,6 @@ fn get_eq_atom(eq: &Atom) -> Result<&IneqAtom, SmtError> {
 }
 
 pub struct Explain {
-    // The caller's result while an explanation runs: swapped in from the caller and back out by
-    // reset_result, since the explanation cannot keep the caller's reference.
     result: ScopedLiterals,
     added: HashSet<u32>,
     todo: TodoSet,
@@ -197,7 +182,6 @@ impl Explain {
         result
     }
 
-    // add_assumption: the negation of p kind 0, or of p != 0 when is_neg, into the lemma.
     fn add_assumption(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -216,7 +200,6 @@ impl Explain {
         self.add_literal(ctx, 2 * bool_var + if is_neg { 0 } else { 1 });
     }
 
-    // find_cell_roots for one polynomial: the root equal to the sample of its maximal variable.
     fn find_section_root(
         ctx: &mut ExplainContext<'_>,
         polynomial: &Polynomial,
@@ -253,8 +236,6 @@ impl Explain {
         Ok(None)
     }
 
-    // add_zero_assumption: p vanishes at the sample, so the sample lies on a root of its
-    // square-free part, which becomes a section literal.
     fn add_zero_assumption(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -271,8 +252,6 @@ impl Explain {
         Ok(())
     }
 
-    // elim_vanishing: p without its leading coefficients that vanish at the sample, each of which
-    // becomes an assumption. Zero when all do.
     fn elim_vanishing(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -292,9 +271,6 @@ impl Explain {
             if ctx.pm.is_nonzero_const_coeff(&p, variable, degree) {
                 return Ok(p);
             }
-            // Z3 passes lc to insert_fresh_factors_in_todo by reference, so from here on lc is
-            // without its own vanishing coefficients, which equals it given the assumptions that
-            // removed them.
             let coeff = ctx.pm.coeff(&p, variable, degree);
             let lc = self.insert_fresh_factors_in_todo(ctx, &coeff)?;
             let reduct = ctx.pm.reduct(&p, variable, degree);
@@ -330,8 +306,6 @@ impl Explain {
             .collect())
     }
 
-    // insert_fresh_factors_in_todo: the factors of p, without their vanishing coefficients.
-    // Returns p without its vanishing coefficients, which Z3 writes back to its argument.
     fn insert_fresh_factors_in_todo(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -353,8 +327,6 @@ impl Explain {
         Ok(p)
     }
 
-    // normalize: the literal without the vanishing coefficients of max and the factors of lower
-    // stages, which become assumptions. True or false when nothing is left.
     fn normalize_literal(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -464,8 +436,6 @@ impl Explain {
         Ok(())
     }
 
-    // simplify(l, info, max, new_lit): rewrites the factors of degree at least the equation's by
-    // their pseudo-remainders, recording the condition on the equation's leading coefficient.
     fn simplify_literal(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -559,7 +529,6 @@ impl Explain {
             &is_even,
         ) ^ u32::from(is_neg);
         new_literal.set(ctx.atoms, Some(&mut *ctx.hooks), simplified);
-        // Z3's null_var is the largest unsigned, so true and false never count as lower stage.
         let max_var = ctx.atoms.get_max_var(new_literal.literal);
         if max_var == NULL_VAR || max_var >= max {
             let normalized = self.normalize_literal(ctx, new_literal.literal, max)?;
@@ -584,8 +553,6 @@ impl Explain {
         Ok(())
     }
 
-    // simplify(C, eq, max): the core rewritten by eq. Like Z3's scoped_literal, new_literal keeps a
-    // reference until the next literal or the end, also when an elimination restarts.
     fn simplify_with_eq(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -649,7 +616,6 @@ impl Explain {
         outcome
     }
 
-    // select_eq: the positive single-factor odd equation of least degree in max.
     fn select_eq(
         ctx: &ExplainContext<'_>,
         core: &ScopedLiterals,
@@ -680,8 +646,6 @@ impl Explain {
         Ok(result)
     }
 
-    // select_lower_stage_eq: an assigned equation of a lower variable with a constant leading
-    // coefficient that can rewrite a literal of the core.
     fn select_lower_stage_eq(
         ctx: &ExplainContext<'_>,
         core: &ScopedLiterals,
@@ -750,8 +714,6 @@ impl Explain {
         Ok(())
     }
 
-    // add_root_literal: the negation of y kind root[i](p), as an inequality when p is linear or
-    // quadratic in y, else as a root atom.
     fn add_root_literal(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -813,7 +775,6 @@ impl Explain {
         self.add_assumption(ctx, ineq_kind, &p, is_neg);
     }
 
-    // mk_plinear_root: a root of p linear in y whose coefficient keeps its sign.
     fn mk_plinear_root(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -834,8 +795,6 @@ impl Explain {
         Ok(true)
     }
 
-    // mk_quadratic_root: by Thom's lemma, the signs of the discriminant, the leading coefficient,
-    // the derivative and p characterize the sample's position among the roots of a quadratic.
     fn mk_quadratic_root(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -901,7 +860,6 @@ impl Explain {
         Ok(sign)
     }
 
-    // levelwise_single_cell: the literals that bound the cell.
     fn add_cell_literals(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -956,7 +914,6 @@ impl Explain {
         Ok(())
     }
 
-    // project: the factors of the polynomials, then the cell around the sample.
     fn project(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -989,9 +946,6 @@ impl Explain {
         self.project(ctx, &eliminated, max_var)
     }
 
-    // process2: with simplify_conflicts, the core normalized and rewritten by its equations first.
-    // As in Z3, a restart leaves the core holding its literals until the next attempt: the core
-    // is out of self while the steps borrow self, and back in also on a restart.
     fn process(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -1067,8 +1021,6 @@ impl Explain {
             Ok(())
         })();
         self.reset_result(result);
-        // The TS lets the restart escape here, where only an elimination with every coefficient
-        // vanishing could raise it; the Rust names it an invariant failure.
         outcome.map_err(|error| match error {
             ExplainError::Smt(error) => error,
             ExplainError::AddAllCoeffsRestart => SmtError::Invariant(
@@ -1105,8 +1057,6 @@ mod tests {
         (RootKind::RootGe, "ROOT_GE"),
     ];
 
-    // The harness's table has no hooks, and its getValue reads no Boolean values: they stay
-    // l_undef.
     #[derive(Default)]
     struct UndefHooks {
         bvalues: Vec<LBool>,
@@ -1166,11 +1116,6 @@ mod tests {
         vector[index] = Some(value);
     }
 
-    // The harness's explain programs: a sample with the top variable unassigned, or every
-    // variable assigned for the linear variant, atoms made by the solver's atom table, the
-    // equations Z3's solver keeps for some assigned variables, then the explanations of sets of
-    // literals. Each explanation prints its literals with their atoms, numbered as Z3 numbers
-    // them.
     fn run_explain_program(program: &str) -> Result<String, SmtError> {
         let mut am = AlgebraicManager::new();
         let mut pm = PolynomialManager::new();
@@ -1233,7 +1178,6 @@ mod tests {
                         &polynomials,
                         &is_even,
                     ));
-                    // The harness holds a reference to each atom it makes, as a clause would.
                     let bool_var = atoms[atoms.len() - 1];
                     table.inc_ref(2 * bool_var);
                     show_atom(&pm, &table, bool_var)
@@ -1306,10 +1250,6 @@ mod tests {
         Ok(lines.join("\n"))
     }
 
-    // Random samples, atoms and cores, with lower stage equations, leading coefficients that
-    // vanish at the sample, and factors whose every coefficient does, which restarts the
-    // explanation with all coefficients. Each program explains one or two cores, so the second
-    // reuses the Boolean variables the first freed.
     #[test]
     fn explains_the_fixture_cores() {
         let mut failures = Vec::new();
@@ -1326,8 +1266,6 @@ mod tests {
 
     #[test]
     fn throws_a_named_error_for_a_linear_cell_around_an_irrational_section() {
-        // x0 is the root sqrt(2) of the equation x0^2 - 2, so the cell at x0 is an irrational
-        // section, where Z3 exits.
         let program = [
             "vars 2",
             "root 0 2 -2 0 1",

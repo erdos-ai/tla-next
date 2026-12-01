@@ -1,20 +1,3 @@
-//! The nlsat differential, `tests/fixtures/nlsat/differential.json`: random small problems, each
-//! decided under a step budget and checked at random rational points by the TypeScript solver, the
-//! oracle, which `scripts/nlsat-differential.ts` recorded before both were deleted. The fixture is
-//! frozen expected data. The port must make the same search: the same verdict, model, core, steps
-//! and statistics, and the same lemmas.
-//!
-//! A problem's text is one item per line:
-//!   vars n                      n variables
-//!   int f0 f1 ...               1 for an integer variable
-//!   budget steps                the step budget of check
-//!   conflicts n|none            maxConflicts
-//!   a KIND e|o poly | e|o poly  an atom, KIND EQ, LT or GT of the product of the factors, each
-//!                               even (e) or odd (o), a poly as `test_util::parse_polynomial` reads it
-//!   cl assumption ref ...       a clause, assumption -1 for none, ref a signed 1-based atom number
-//!   point v0 v1 ...             a point for check_assignment, each value n, n/d or _ for none,
-//!                               the values that are there first
-
 use super::algebraic::Anum;
 use super::polynomial::Var;
 use super::solver::NlsatSolver;
@@ -95,7 +78,6 @@ fn show_atom(solver: &NlsatSolver, atom: Option<&Atom>) -> String {
     }
 }
 
-// The solver of a problem's text, with its atoms and clauses, and the literal of each atom.
 fn mk_solver(
     input: &str,
     limit: Option<&ResourceLimit>,
@@ -198,7 +180,6 @@ fn run_check(input: &str) -> Vec<String> {
     output
 }
 
-// check_assignment at each point in turn, on one solver of the problem, until one fails.
 fn run_check_assignment(input: &str) -> Vec<String> {
     let mut solver = mk_solver(input, None, None).0;
     let mut output = Vec::new();
@@ -259,8 +240,6 @@ fn searches_as_the_typescript_does() {
     );
 }
 
-// A problem on which the search used to run without end inside the resultants of eval_sign_at,
-// between two of its own checkpoints.
 const UNBOUNDED_PROBLEM: &str = "vars 3
 int 0 0 1
 a LT o 4:2^2 12:2^1 9:

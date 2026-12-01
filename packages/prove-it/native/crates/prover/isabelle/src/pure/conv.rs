@@ -20,7 +20,6 @@ fn is_reflexive(eq: &Thm) -> Res<bool> {
     Ok(aconv(&lhs, &rhs))
 }
 
-/// Drule.imp_cong_rule
 pub fn imp_cong_rule(first: &Thm, second: &Thm) -> Res<Thm> {
     combination(&combination(&reflexive(&implies())?, first)?, second)
 }

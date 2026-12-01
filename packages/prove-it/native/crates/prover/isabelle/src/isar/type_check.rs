@@ -64,7 +64,6 @@ fn fresh_param(inference: &mut Inference) -> Typ {
     param
 }
 
-/// The index of a type parameter, if the type is one.
 fn param_index(ty: &Typ) -> Option<i32> {
     match &**ty {
         TypNode::TVar { name, index, .. } if &**name == PARAM_NAME => Some(*index),
@@ -147,7 +146,6 @@ fn unify(inference: &mut Inference, left: &Typ, right: &Typ) -> Res<()> {
     }
 }
 
-/// The key of a type variable in a scheme: a TFree's name, or a TVar's `name.index`.
 fn scheme_key(ty: &Typ) -> String {
     match &**ty {
         TypNode::TVar { name, index, .. } => format!("{name}.{index}"),
@@ -156,7 +154,6 @@ fn scheme_key(ty: &Typ) -> String {
     }
 }
 
-/// A constant's declared type with fresh parameters for its type variables.
 fn instantiate_scheme(inference: &mut Inference, ty: &Typ) -> Typ {
     fn instantiate(
         inference: &mut Inference,
@@ -189,7 +186,6 @@ fn const_type(scope: &NameScope, name: &str) -> Res<Typ> {
     }
 }
 
-/// Builds the term with parameter types and infers its type, constraining the parameters.
 fn elaborate(
     scope: &NameScope,
     inference: &mut Inference,
@@ -245,7 +241,6 @@ fn elaborate(
         }
         Ast::Var { name, index } => {
             let key = (name.clone(), *index);
-            // Variable.def_type: outside a pattern, a bound variable has its term's type.
             let bound_type = if inference.mode.pattern {
                 None
             } else {
@@ -308,7 +303,6 @@ fn instantiate_matched(ty: &Typ, instantiation: &HashMap<String, Typ>) -> Typ {
     }
 }
 
-/// Consts.certify with normalize: unfolds abbreviations and applies them to their arguments.
 fn expand_abbreviations(scope: &NameScope, term: &Term) -> Term {
     let (head, args) = strip_comb(term);
     let expanded_args: Vec<_> = args
@@ -424,7 +418,6 @@ pub fn check_terms(
             None => ty.clone(),
         }
     }
-    // In a pattern the open parameters stay schematic, which matching may instantiate.
     fn fix_pattern_type(names: &HashMap<i32, String>, ty: &Typ) -> Typ {
         if let TypNode::Type { name, args, .. } = &**ty {
             return mk_type(

@@ -1,9 +1,3 @@
-//! backend/smtlib.ml's names and the SMT-LIB terms the encoding builds. A port of
-//! `src/prover/smt/format.ts`.
-//!
-//! Text positions here are byte offsets into the Rust string, where the TypeScript counts UTF-16
-//! code units; each offset only slices the text it was found in, so the slices are the same.
-
 use crate::expression::Builtin;
 use crate::expression::is_js_space;
 
@@ -44,7 +38,6 @@ pub fn format_name(name: &str) -> String {
     format!("smt__{}", spelled.replace('_', "__"))
 }
 
-/// `formatName("TLA__")`.
 const TLA_PREFIX: &str = "smt__TLA____";
 
 pub fn tla(name: &str) -> String {
@@ -54,7 +47,6 @@ pub fn tla(name: &str) -> String {
 // The builtin a symbol that tla names stands for, or undefined for any other symbol.
 pub fn get_tla_name(symbol: &str) -> Option<String> {
     let rest = symbol.strip_prefix(TLA_PREFIX)?.replace("__", "_");
-    // The spelled words, tried in order at each position as the regular expression's alternatives.
     let mut unspelled = String::with_capacity(rest.len());
     let mut index = 0;
     while let Some(tail) = rest.get(index..).filter(|tail| !tail.is_empty()) {
@@ -107,7 +99,6 @@ pub const TAIL: &str = "smt__TLA____Tail";
 pub const SUB_SEQ: &str = "smt__TLA____SubSeq";
 pub const TUPLE_0: &str = "smt__TLA____Tuple__0";
 
-/// The SMT symbol of each builtin that has one, in the TypeScript's order.
 pub const BUILTIN_SYMBOLS: [(Builtin, &str); 22] = [
     (Builtin::Cup, CUP),
     (Builtin::Cap, CAP),
@@ -139,7 +130,6 @@ pub fn get_names(prefix: &str, count: usize) -> Vec<String> {
         .collect()
 }
 
-/// `getBinders`; the TypeScript's default sort is `Idv`.
 pub fn get_binders(variables: &[String], sort: &str) -> String {
     variables
         .iter()
@@ -148,7 +138,6 @@ pub fn get_binders(variables: &[String], sort: &str) -> String {
         .join(" ")
 }
 
-/// `forall`; the TypeScript's defaults are no patterns and the sort `Idv`.
 pub fn forall(variables: &[String], body: &str, patterns: &[Vec<String>], sort: &str) -> String {
     if variables.is_empty() {
         return body.to_string();
@@ -190,7 +179,6 @@ pub fn call(symbol: &str, args: &[String]) -> String {
     }
 }
 
-/// `declare`; the TypeScript's default sorts are `Idv`.
 pub fn declare(symbol: &str, arity: usize, sort: &str, arg_sort: &str) -> String {
     format!(
         "(declare-fun {symbol} ({}) {sort})",
@@ -239,19 +227,16 @@ pub(crate) fn step_over(text: &str, index: usize) -> usize {
         .map_or(index + 1, |character| index + character.len_utf8())
 }
 
-/// The owned strings of a literal list, for the term builders that take `&[String]`.
 pub(crate) fn to_strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| item.to_string()).collect()
 }
 
-/// `text.slice(start, end)`, which clamps both offsets to the text.
 pub(crate) fn slice(text: &str, start: usize, end: usize) -> &str {
     let end = end.min(text.len());
     let start = start.min(end);
     text.get(start..end).unwrap_or("")
 }
 
-// Expected values from running the TypeScript.
 #[cfg(test)]
 mod tests {
     use super::*;

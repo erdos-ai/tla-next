@@ -1,6 +1,5 @@
 //! Converts the tla-front AST into tlapm's parse trees: expressions name operators opaquely until
 //! anonymization resolves them, and proof steps get tlapm's levels and anonymous step numbers.
-//! A port of `src/obligations/source.ts`, on tla-front's AST of `parse_tlapm_module`.
 
 use std::rc::Rc;
 
@@ -66,8 +65,6 @@ fn get_canonical_name(name: &str) -> String {
     lookup_operator(name).name
 }
 
-/// A step token's level (digits, `*` or `+`) and label, as `/^<(\d+|\*|\+)>([A-Za-z0-9_]*)\.*$/`
-/// matches it.
 struct StepToken {
     level: String,
     label: String,
@@ -149,8 +146,6 @@ fn get_names(names: &[ast::Name]) -> Vec<String> {
     names.iter().map(ToString::to_string).collect()
 }
 
-/// A 1-based line or column as a 0-based index; 0 becomes an index no line has, as -1 is in the
-/// TypeScript.
 fn get_index(position: u32) -> usize {
     (position as usize).wrapping_sub(1)
 }
@@ -159,8 +154,6 @@ fn get_utf16_length(text: &str) -> u32 {
     text.encode_utf16().count() as u32
 }
 
-/// The string a literal `"..."` that ends `text` holds as written, as
-/// `/"((?:[^"\\]|\\.)*)"$/.exec(text)?.[1]` finds it.
 fn get_written_string(text: &[u16]) -> Option<String> {
     let is_quote = |unit: u16| unit == u16::from(b'"');
     let is_backslash = |unit: u16| unit == u16::from(b'\\');
@@ -241,7 +234,6 @@ fn proof_props(location: Option<Locus>, step: Option<StepNumber>) -> ProofProps 
     }
 }
 
-/// `createSource`: the conversion of one file's module.
 pub struct Source {
     file: Rc<str>,
     lines: Vec<Vec<u16>>,
@@ -307,8 +299,6 @@ impl Source {
         }
     }
 
-    /// The pragma after the node that ends at `end`, which the node's parser read as its
-    /// method pragma, now owned by the node.
     fn own_pragma(&self, end: &ast::Position) {
         let pragma = find_pragma(
             &self.lexical,
@@ -340,7 +330,6 @@ impl Source {
             return Ok(None);
         }
         if !is_suppression {
-            // What tlapm's parser makes of a pragma there isn't recorded yet.
             return Err(ObligationError::Unsupported(
                 "a pragma before a proof or a USE that isn't a suppression".to_owned(),
             ));
@@ -377,7 +366,6 @@ impl Source {
         Ok(method)
     }
 
-    /// A method pragma belongs to the node it follows, whose locus then takes it in.
     fn with_method(&self, range: &ast::SourceRange) -> Result<ProofProps> {
         let method = self.get_method(Some(range))?;
         let location = self.get_range_locus(range);
@@ -391,7 +379,6 @@ impl Source {
         })
     }
 
-    /// Module.Parser's with_meth, which wraps the expression a method follows.
     fn with_expression_method(
         &self,
         expression: Expr,
@@ -435,7 +422,6 @@ impl Source {
         located(core, location)
     }
 
-    /// A name with ! selects through instances, which anonymization resolves by joining the names.
     fn convert_name(
         &self,
         name: &str,
@@ -1123,7 +1109,6 @@ impl Source {
             }
             ast::DefinitionUnit::Definition(definition) => definition,
         };
-        // A prefix minus is the operator -.
         let name = match &definition.kind {
             ast::DefinitionKind::Operator { params, .. }
                 if params.len() == 1 && &*definition.name == "-" =>
@@ -1226,7 +1211,6 @@ impl Source {
         }))
     }
 
-    // Anonymization judges the time of each assumption once it resolves the names in it.
     fn convert_sequent(&self, statement: &ast::Statement) -> Result<Sequent> {
         match statement {
             ast::Statement::Expression(expression) => Ok(Sequent {
@@ -1789,8 +1773,6 @@ impl Source {
 
 #[cfg(test)]
 mod tests {
-    // Each case converts a module tla-front parses and expects the canonical JSON that
-    // `source.ts` gives under Bun for the TypeScript parser's module.
     use super::*;
     use crate::pragma::{PragmaSetting, PragmaValue};
     use tla_front::dump::Json;
@@ -2591,7 +2573,6 @@ mod tests {
         ])
     }
 
-    /// The canonical JSON of the conversion of a module named `M.tla`, or of its error.
     fn convert(source: &str, is_expanding: bool) -> String {
         let module = tla_front::parser::parse_tlapm_module(source, None).expect("parses");
         let counter = Rc::new(Counter::default());
@@ -2625,7 +2606,6 @@ mod tests {
         out
     }
 
-    /// The name of each case, its module, whether it expands tuples, and what Bun gives.
     const CASES: &[(&str, &str, bool, &str)] = &[
         (
             r"regroup",

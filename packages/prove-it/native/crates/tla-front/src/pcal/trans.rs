@@ -1,8 +1,3 @@
-//! `pcal.trans`, the translator's command line: the options `trans.parseAndProcessArguments`
-//! reads from it, the module `trans.performTranslation` makes, with the translation between its
-//! BEGIN TRANSLATION and END TRANSLATION lines and the checksums the first of them records, and
-//! the .cfg file `trans.runMe` writes. It reads and writes no file itself.
-
 use super::{
     PcalSession, TranslateFailure, find_algorithm, find_checksum_spans, find_token_pair,
     get_checksum, remove_tabs,
@@ -14,7 +9,6 @@ const CONFIG_DELIMITER: &str = "\\* Add statements after this line.";
 const BEGIN_TRANSLATION: &str = "\\* BEGIN TRANSLATION";
 const END_TRANSLATION: &str = "\\* END TRANSLATION";
 
-/// What the command line asks of trans.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandLine {
     /// Translate the module of this file, named without its extension.
@@ -53,12 +47,10 @@ fn get_path(name: &str) -> String {
 }
 
 impl PcalSession {
-    /// PcalDebug.reportInfo.
     pub fn report_info(&mut self, text: &str) {
         self.log.push(text.to_owned());
     }
 
-    /// PcalDebug.reportError of a message.
     pub fn report_failure(&mut self, message: &str) {
         self.report_unrecoverable_error(message);
     }
@@ -78,7 +70,6 @@ impl PcalSession {
         !self.params.no_cfg
     }
 
-    /// trans.parseAndProcessArguments for the command line, whose last argument names the file.
     pub fn read_command_line(&mut self, args: &[String]) -> CommandLine {
         let Some((file, options)) = args.split_last() else {
             self.report_command_line_error("No arguments specified");
@@ -303,7 +294,6 @@ impl PcalSession {
     }
 }
 
-/// Where the comment that holds the algorithm ends, just past its "*)": the line and the column.
 fn find_comment_end(
     lines: &[Vec<u16>],
     start_line: usize,

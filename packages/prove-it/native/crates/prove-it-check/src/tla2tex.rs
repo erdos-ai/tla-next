@@ -29,7 +29,6 @@ fn remove_extension(name: &str) -> &str {
     name.split_once('.').map_or(name, |(stem, _)| stem)
 }
 
-/// Runs TLATeX with the arguments after its class name.
 pub fn run(args: &[String], output: &mut Output<'_>) -> i32 {
     match run_native(args, output) {
         Ok(code) => code,
@@ -96,7 +95,6 @@ fn write(output: &mut Output<'_>, path: &Path, text: &str) -> Result<(), String>
     }
 }
 
-/// Runs `latex <file>` in `directory` as `ExecuteCommand` does, discarding what it prints.
 fn run_latex(directory: &Path, file: &str) -> Result<(), String> {
     std::process::Command::new("latex")
         .arg(file)

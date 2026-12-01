@@ -1,13 +1,5 @@
 //! Ported from Isabelle2025's Provers/blast.ML. Copyright (c) 1986-2025 University of Cambridge,
 //! Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! The tableau prover, based on leanTaP. It works on a list of branches, each with its unexpanded
-//! formulae, its literals and a bound on unsafe expansions. Every inference records the tactic
-//! that replays it; once all branches close, the continuation reconstructs the proof. Each
-//! recursion level that can be backtracked to owns a token, and a choice point raises it.
-//!
-//! (`provers/blast/prove.ts`.) Each level of the search enters `check_stack`, as JavaScript's
-//! stack would bound it.
 
 use crate::error::{Error, Res};
 use crate::pure::interrupt::{check_interrupt, check_stack};
@@ -34,8 +26,6 @@ pub type Tactics = List<ReplayTactic>;
 
 pub type Continuation<'a> = &'a dyn Fn(Tactics, Choices) -> Res<Seq<Thm>>;
 
-/// A step either finishes the search or continues the same branches without a choice point, which
-/// blast.ML does by a tail call. prv loops on the latter, so a long search can't exhaust the stack.
 enum Step {
     Done(Seq<Thm>),
     Next {
@@ -52,7 +42,6 @@ fn add_prems_vars(prems: &[Vec<BlastTerm>], vars: Vec<VarRef>) -> Vec<VarRef> {
         .fold(vars, |result, prem| add_terms_vars(prem, result))
 }
 
-/// Whether the error backtracks to the choice point of token; any other error propagates.
 fn catch_backtrack(error: Error, token: u64) -> Res<()> {
     if is_backtrack_to(&error, Some(token)) {
         Ok(())
@@ -69,7 +58,6 @@ struct Prover<'a> {
 }
 
 impl Prover<'_> {
-    /// Applies a safe rule only, possibly allowing instantiation; defers any unsafe formulae.
     fn safe_step(&self, tactics: Tactics, choices: Choices, brs: &[Branch]) -> Res<Step> {
         let state = self.state;
         let token = state.new_token();
@@ -88,7 +76,6 @@ impl Prover<'_> {
         let nxt_vars = next_vars(rest);
         let formula = norm(&head.safe[0].term);
         let rules = net_mk_rules(state, &formula, &branch.vars, &self.safe_list)?;
-        // Makes the new branches, decrementing lim if instantiations occur.
         let new_br = |vars: &[VarRef], lim: i32, prems: &[Vec<BlastTerm>]| -> Vec<Branch> {
             let mut result: Vec<Branch> = prems
                 .iter()
@@ -125,8 +112,6 @@ impl Prover<'_> {
             result.extend(rest.iter().cloned());
             result
         };
-        // Seeks a matching rule; if unifiable, adds its premises to the branch. None is
-        // NEWBRANCHES.
         let deeper = |rules: &[TableauRule]| -> Res<Option<Seq<Thm>>> {
             for rule in rules {
                 let major = rule.major();
@@ -134,7 +119,6 @@ impl Prover<'_> {
                     continue;
                 }
                 let is_updated = ntrl < state.trail_len();
-                // Discourages branching updates.
                 let lim = if is_updated {
                     branch.lim - (1 + log4(rules.len()))
                 } else {
@@ -158,7 +142,6 @@ impl Prover<'_> {
                         rest.to_vec(),
                     )
                 } else if lim < 0 {
-                    // Faster to kill all the alternatives.
                     clear_to(state, ntrl);
                     return Ok(None);
                 } else {
@@ -168,8 +151,6 @@ impl Prover<'_> {
                     Ok(seq) => return Ok(Some(seq)),
                     Err(error) => catch_backtrack(error, token)?,
                 }
-                // Backtracks at this level, resetting variables and trying another rule, or to
-                // the previous level.
                 if !is_updated {
                     return Err(backtrack(&choices));
                 }
@@ -177,7 +158,6 @@ impl Prover<'_> {
             }
             Ok(None)
         };
-        // Tries to close the branch by unifying the formula with a literal. None is CLOSEF.
         let close_f = |literals: &[BlastTerm]| -> Res<Option<Seq<Thm>>> {
             for literal in literals {
                 let Some(tactic) = try_close(state, &formula, literal) else {
@@ -208,7 +188,6 @@ impl Prover<'_> {
             }
             Ok(None)
         };
-        // Tries to unify a queued formula, safe or unsafe, with the formula.
         let close_fl = |levels: &[Level]| -> Res<Option<Seq<Thm>>> {
             for level in levels {
                 let safe: Vec<BlastTerm> = level
@@ -263,7 +242,6 @@ impl Prover<'_> {
             return Ok(Step::Done(closed));
         }
         if net_mk_rules(state, &formula, &branch.vars, &self.unsafe_list)?.is_empty() {
-            // There are no plausible unsafe rules: the formula becomes a literal.
             let mut next_brs = vec![Branch {
                 lits: add_lit(state, &formula, &branch.lits),
                 pairs,
@@ -277,7 +255,6 @@ impl Prover<'_> {
                 brs: next_brs,
             });
         }
-        // The formula admits some unsafe rules: try them later.
         let deferred = Formula {
             term: neg_of_goal(state, &formula),
             md,
@@ -307,7 +284,6 @@ impl Prover<'_> {
         })
     }
 
-    /// No safe steps are possible at any level: applies an unsafe rule.
     fn unsafe_step(&self, tactics: Tactics, choices: Choices, brs: &[Branch]) -> Res<Step> {
         let state = self.state;
         let token = state.new_token();
@@ -319,7 +295,6 @@ impl Prover<'_> {
         let formula = norm(&queued[0].term);
         let ntrl = state.trail_len();
         let rules = net_mk_rules(state, &formula, &branch.vars, &self.unsafe_list)?;
-        // The new premises of unsafe rules may not be duplicated.
         let new_prem = |vars: &[VarRef],
                         pattern: &BlastTerm,
                         is_dup: bool,
@@ -380,9 +355,7 @@ impl Prover<'_> {
                 let vars = vars_in_vars(&branch.vars);
                 let prems = rule.prems();
                 let new_vars = add_prems_vars(&prems, vars.clone());
-                // Duplicates the formula if md permits.
                 let is_dup = md;
-                // Decrements lim extra if updates occur.
                 let lim = if is_updated {
                     branch.lim - (1 + log4(rules.len()))
                 } else {
@@ -395,7 +368,6 @@ impl Prover<'_> {
                 let may_undo =
                     position + 1 < rules.len() || is_updated || same_vars(&vars, &new_vars);
                 let tactic = rule.tactic(is_updated, is_dup, true);
-                // Faster to kill all the alternatives.
                 if lim < 0 && !prems.is_empty() {
                     clear_to(state, ntrl);
                     return Ok(None);
@@ -433,7 +405,6 @@ impl Prover<'_> {
         if let Some(closed) = deeper()? {
             return Ok(Step::Done(closed));
         }
-        // If no rule closes the branch, the formula becomes a literal.
         let mut lits = vec![formula.clone()];
         lits.extend(branch.lits.iter().cloned());
         let mut next_brs = vec![Branch {
@@ -460,7 +431,6 @@ impl Prover<'_> {
         let mut brs = branches;
         loop {
             check_interrupt()?;
-            // All branches closed.
             let Some(branch) = brs.first() else {
                 return (self.cont)(tactics, choices);
             };
@@ -489,7 +459,6 @@ impl Prover<'_> {
                 None => {}
             }
             if branch.pairs.len() > 1 {
-                // No more safe formulae: transfers the unsafe ones down a level.
                 let below = &branch.pairs[1];
                 let mut r#unsafe = head.r#unsafe.clone();
                 r#unsafe.extend(below.r#unsafe.iter().cloned());

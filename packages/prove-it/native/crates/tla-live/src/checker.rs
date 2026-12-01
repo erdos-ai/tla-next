@@ -1,8 +1,3 @@
-//! TLC's behavior graphs and its search of them (`liveness-checker.ts`): a graph per solution of
-//! the formula, a node per state or per state and tableau node, built state by state in the order
-//! of the search with each state's successors in the order of TLC's `SetOfStates`, then TLC's
-//! `LiveWorker#checkSccs` and `printTrace` on each.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -14,8 +9,6 @@ use crate::tableau::{Kind, Model, Solution, Tableau, TermId, Terms};
 use crate::{Answers, Declined, Event, Graph, Slot, Source, Unanswered, Verdict};
 
 const NO_NODE: u32 = u32::MAX;
-/// The most words of a state's row of consistency the checker reads from the tables: tableaux of
-/// up to 256 nodes.
 const READ_WORDS: usize = 4;
 const UNWRITTEN: usize = usize::MAX;
 const SUCCESSOR_CAPACITY: usize = 16;
@@ -26,7 +19,6 @@ const UNKNOWN_RESULT: u8 = 0;
 const KNOWN_FALSE: u8 = 1;
 const KNOWN_TRUE: u8 = 2;
 
-/// A multiplicative hash of the integer keys of the maps below.
 #[derive(Default)]
 struct IntegerHasher(u64);
 
@@ -54,7 +46,6 @@ impl Hasher for IntegerHasher {
     }
 }
 
-/// A check's value without its step: known, read from the step, or not answered in the tables.
 #[derive(Clone, Copy)]
 enum Partial {
     Known(bool),
@@ -62,7 +53,6 @@ enum Partial {
     Unknown,
 }
 
-/// Buffers kept between the states the checker adds, so that adding one allocates nothing.
 #[derive(Default)]
 struct Scratch {
     consistency: Vec<u64>,
@@ -73,18 +63,11 @@ struct Scratch {
     order: Vec<u32>,
 }
 
-/// What checkers that share the behaviors between threads read ahead, on every thread: the action
-/// checks' results the tables answer on each step of the graph, by its position, and the order
-/// of each state's successor set.
 struct Shared {
     steps: StepResults,
     orders: Orders,
 }
 
-/// Each expanded state's successor set in TLC's order, as positions among its entries: its steps
-/// in the order generated, then its stuttering step. TLC's SetOfStates orders a set by a capacity
-/// that grows with every set that outgrows it, which a scan of the sets' sizes finds ahead of
-/// building them, so that threads build the sets, each a run of states.
 #[derive(Default)]
 struct Orders {
     offsets: Vec<usize>,
@@ -97,8 +80,6 @@ impl Orders {
     }
 }
 
-/// What the tables answer of a behavior's state checks and of each state's consistency with its
-/// tableau's nodes, read ahead on threads for the states in order.
 #[derive(Default)]
 struct StateReads {
     results: Vec<u8>,
@@ -107,9 +88,6 @@ struct StateReads {
     is_read: Vec<bool>,
 }
 
-/// The results of the action checks on each step, a row of bits per step by the checks' ids:
-/// whether each was checked, and what it found. A row takes the checks' count rounded up to a
-/// power of two, so that one of up to 64 checks lies in one word, or else whole words.
 #[derive(Default)]
 struct StepResults {
     stride: usize,
@@ -130,7 +108,6 @@ impl StepResults {
         }
     }
 
-    /// Adds rows for `count` steps, and returns the first.
     fn add(&mut self, count: usize) -> usize {
         let first = self.count;
         self.count += count;
@@ -156,12 +133,10 @@ impl StepResults {
         self.values[bit / 64] >> (bit % 64) & 1 == 1
     }
 
-    /// A word of a row's results, as a mask from `mask` reads it.
     fn word(&self, row: usize, word: usize) -> u64 {
         Self::word_of(&self.values, self.stride, row, word)
     }
 
-    /// Whether a row has every check a mask from `mask` names.
     fn is_complete(&self, row: usize, mask: &[u64]) -> bool {
         mask.iter().enumerate().all(|(word, &mask)| {
             mask == 0 || Self::word_of(&self.checked, self.stride, row, word) & mask == mask
@@ -177,8 +152,6 @@ impl StepResults {
         }
     }
 
-    /// Copies a row of another's, of the same width, into a row of this one's that has nothing
-    /// set.
     fn copy_row(&mut self, row: usize, from: &StepResults, from_row: usize) {
         let (bit, from_bit) = (row * self.stride, from_row * from.stride);
         if self.stride >= 64 {
@@ -195,8 +168,6 @@ impl StepResults {
         self.values[bit / 64] |= read(&from.values) << (bit % 64);
     }
 
-    /// Copies every row of another's, of the same width, into the rows from `row` on, which have
-    /// nothing set: whole words at a time, each shifted to where the rows start.
     fn copy_rows(&mut self, row: usize, from: &StepResults) {
         let (start, length) = (row * self.stride, from.count * from.stride);
         let (first, shift) = (start / 64, start % 64);
@@ -227,21 +198,14 @@ impl StepResults {
     }
 }
 
-/// A counterexample's states: the prefix, then the cycle.
 type Lasso = (Vec<u32>, Vec<u32>);
 
-/// A lasso's states, where its cycle starts, and whether its solution constrains the cycle.
 type Violation = (Vec<u32>, usize, bool);
 
-/// The stack of a thread that builds behavior graphs, whose late nodes it adds by recursion:
-/// reserved, not committed, as the engine's search thread.
 const STACK_BYTES: usize = 256 * 1024 * 1024;
 
 type IntegerMap<Key, Value> = HashMap<Key, Value, BuildHasherDefault<IntegerHasher>>;
 
-/// A step of the search: a successor of a state, the state the step reached (the successor itself
-/// unless SYMMETRY or a VIEW told it apart from the state stored for it), and where the engine
-/// answers the actions of the step.
 #[derive(Clone, Copy)]
 struct Step {
     target: u32,
@@ -251,9 +215,7 @@ struct Step {
 
 struct Behavior {
     solution: usize,
-    /// One id per distinct action check across the solutions.
     action_ids: Vec<usize>,
-    /// The action checks as a mask of a row of `StepResults`.
     action_mask: Vec<u64>,
     node_states: Vec<u32>,
     node_tableaux: Vec<u32>,
@@ -262,20 +224,15 @@ struct Behavior {
     edge_targets: Vec<u32>,
     edge_steps: Vec<u32>,
     state_results: Vec<u8>,
-    /// Whether a state's checks were read ahead into `state_results`.
     state_checked: Vec<bool>,
-    /// Whether the behaviors before this one have every action check of this one.
     is_covered: bool,
     consistency: Vec<u8>,
-    /// Each state's consistency with the tableau's nodes as the tables answer it, a row of
-    /// `words` words of bits by node, where `is_read` says the state has its row.
     read_consistency: Vec<u64>,
     is_read: Vec<bool>,
     initial: Vec<u32>,
     first_nodes: Vec<u32>,
     last_nodes: Vec<u32>,
     next_siblings: Vec<u32>,
-    /// The state each late node reached, where it isn't the state stored for the node.
     node_reals: IntegerMap<u32, u32>,
     is_done: Vec<bool>,
     /// TLC's `AbstractDiskGraph#size`: the states its node table has a key for. A graph without
@@ -336,44 +293,24 @@ pub struct Checker {
     terms: Terms,
     solutions: Vec<Solution>,
     behaviors: Vec<Behavior>,
-    /// The action checks' results on the steps this checker checked itself, in the rows after
-    /// the shared table's.
     steps: StepResults,
-    /// Each action check, by its id.
     action_terms: Vec<TermId>,
-    /// What a checker that shares the behaviors with others reads rather than computes again:
-    /// a step's row of action checks is its position in the shared table where that has every
-    /// check `needed` names, and the successor sets come in their order.
     shared: Option<Arc<Shared>>,
-    /// Every action check of the behaviors this checker builds, as a mask of a row.
     needed: Vec<u64>,
     /// TLC's SetOfStates grows its capacity with every set that outgrows it.
     capacity_multiplier: usize,
     slots: Vec<u32>,
     scratch: Scratch,
     is_cycle_constrained: Vec<bool>,
-    /// Where an atom's evaluation has effects, which TLC has each time it evaluates the atom: the
-    /// checks keep no results across evaluations and log each evaluation of an atom.
     effects: RefCell<Option<Effects>>,
-    /// TLC's diameter as it evaluates, for the atoms that read it.
     diameter: Cell<u32>,
-    /// The state being added, with whether as an initial state, and the first atom found
-    /// unanswered while adding one.
     adding: Cell<Option<(u32, bool)>>,
-    /// The edge of the step that reached the state the checker checks against a tableau node, as
-    /// TLC checks a successor, whose level is one past its source's.
     reached: Cell<Option<u32>>,
     pub(crate) unanswered: Cell<Option<Unanswered>>,
-    /// The position among all the behaviors of each this checker builds, which a checker that
-    /// shares them with others builds only some of.
     global: Vec<usize>,
-    /// Where adding the states got to, in TLC's order: whether past the initial states, the
-    /// state, and the behavior.
     at: Cell<(bool, u32, usize)>,
 }
 
-/// The evaluations of atoms so far, and the atoms' answers within the evaluation of one check, as
-/// `evaluateLive`'s cache keeps them.
 #[derive(Default)]
 struct Effects {
     events: Vec<Event>,
@@ -468,8 +405,6 @@ impl Checker {
             at: Cell::new((false, 0, 0)),
         })
     }
-
-    // --- evaluation: `evaluateLive` over the engine's answers ---
 
     fn answer(&self, source: &Source<'_>, atom: u32, slot: Slot) -> Result<bool, Declined> {
         let answer = source.answers.answer(atom, slot, self.diameter.get());
@@ -575,8 +510,6 @@ impl Checker {
         }
     }
 
-    /// A check's value: read straight from the answer tables where nothing is logged and every
-    /// atom it reads has an answer, and otherwise as `evaluate` finds it.
     fn evaluate_check(
         &self,
         source: &Source<'_>,
@@ -624,12 +557,10 @@ impl Checker {
         self.effects.borrow().is_some()
     }
 
-    /// Has the checks evaluate each atom each time TLC does, and log the evaluations.
     pub fn log_effects(&mut self) {
         *self.effects.get_mut() = Some(Effects::default());
     }
 
-    /// The evaluations logged so far, which the log goes on from.
     pub fn drain_events(&mut self) -> Vec<Event> {
         self.effects
             .get_mut()
@@ -638,8 +569,6 @@ impl Checker {
             .unwrap_or_default()
     }
 
-    /// Whether TLC evaluates an atom as it adds an initial state: a state predicate of an initial
-    /// node of a tableau.
     pub fn asks_initial_states(&self) -> bool {
         self.solutions
             .iter()
@@ -651,8 +580,6 @@ impl Checker {
             })
     }
 
-    /// Adds an initial state, or a state the search expanded, naming the first atom left
-    /// unanswered as `add_states` does.
     pub fn add_one(
         &mut self,
         source: &Source<'_>,
@@ -669,7 +596,6 @@ impl Checker {
         added
     }
 
-    /// The evaluations logged, which ends the log.
     pub fn take_events(&mut self) -> Vec<Event> {
         self.effects
             .get_mut()
@@ -689,8 +615,6 @@ impl Checker {
     fn edge_step(source: &Source<'_>, state: u32, edge: usize) -> Step {
         edge_step(source.graph, state, edge)
     }
-
-    // --- the rows of the action checks' results: the shared table's, then this checker's ---
 
     fn shared_rows(&self) -> usize {
         self.shared.as_ref().map_or(0, |shared| shared.steps.count)
@@ -721,9 +645,6 @@ impl Checker {
         }
     }
 
-    /// The rows of a successor set's steps, in `rows`: the shared table's where it has every
-    /// check this checker's behaviors make, and otherwise rows of this checker's own, copied from
-    /// the shared table's for the checks to fill in.
     fn share_rows(&mut self, graph: &Graph<'_>, set: &[Step], rows: &mut Vec<u32>) {
         let Self {
             shared,
@@ -760,7 +681,6 @@ impl Checker {
         step: Step,
         row: usize,
     ) -> Result<(), Declined> {
-        // A shared row has every check the behaviors make.
         let Some(row) = row.checked_sub(self.shared_rows()) else {
             return Ok(());
         };
@@ -777,9 +697,6 @@ impl Checker {
         Ok(())
     }
 
-    // The action checks on each step of a successor set, in its `rows`, where the rows don't
-    // have them all: each check's part that reads only the state once for all the steps, where
-    // the tables answer it.
     fn check_steps(
         &mut self,
         source: &Source<'_>,
@@ -808,7 +725,6 @@ impl Checker {
         Ok(())
     }
 
-    // Fills what the tables answer of the action checks on the steps, and whether they answer all.
     fn read_steps(
         &mut self,
         tables: &[Option<&[u8]>],
@@ -825,7 +741,6 @@ impl Checker {
             let id = self.behaviors[behavior].action_ids[position];
             let partial = self.read_partially(tables, check, state);
             for (&step, &row) in set.iter().zip(rows) {
-                // A shared row has every check the behaviors make.
                 let Some(row) = (row as usize).checked_sub(shared) else {
                     continue;
                 };
@@ -862,7 +777,6 @@ impl Checker {
         Ok(row as u32)
     }
 
-    // The state checks of a state the search reached, kept for the nodes of the state it reached.
     fn check_state(
         &mut self,
         source: &Source<'_>,
@@ -891,8 +805,6 @@ impl Checker {
         Ok(())
     }
 
-    /// The atoms `add_initial_state` may read: those under the state predicates of each tableau's
-    /// initial nodes.
     pub(crate) fn initially_read(&self) -> Vec<u32> {
         let mut atoms = Vec::new();
         let mut pending: Vec<TermId> = (0..self.behaviors.len())
@@ -943,7 +855,6 @@ impl Checker {
         consistent
     }
 
-    // Whether a reached state is consistent with a tableau node.
     fn is_consistent(
         &mut self,
         source: &Source<'_>,
@@ -987,8 +898,6 @@ impl Checker {
         Ok(is_held)
     }
 
-    // Reads a state's row of consistency from the tables, where they answer every node's
-    // predicates, and whether they did.
     fn read_consistency(
         &mut self,
         tables: &[Option<&[u8]>],
@@ -1057,9 +966,6 @@ impl Checker {
         tableau_node.particle.is_empty() && tableau_node.successors == [node]
     }
 
-    // Whether a state may reach a tableau node that accepts every behavior, which TLC stops at as
-    // it adds the state: one with no particle that leads only to itself, of a solution with a
-    // model that asks nothing of the cycle.
     fn may_accept(&self) -> bool {
         (0..self.behaviors.len()).any(|behavior| {
             self.has_empty_model(behavior)
@@ -1079,7 +985,6 @@ impl Checker {
             })
     }
 
-    // The node of a state and tableau node, among the state's nodes, which are few.
     fn node_id(&self, behavior: usize, state: u32, tableau_node: u32) -> Option<u32> {
         let graph = &self.behaviors[behavior];
         let mut node = *graph.first_nodes.get(state as usize)?;
@@ -1088,8 +993,6 @@ impl Checker {
         }
         (node != NO_NODE).then_some(node)
     }
-
-    // --- building the graphs: TLC's TableauLiveChecker and LiveChecker ---
 
     /// TLC collects a state's successors and the state itself in a SetOfStates, a hash set it
     /// iterates in slot order, keyed by the states' fingerprints.
@@ -1158,8 +1061,6 @@ impl Checker {
         Ok(())
     }
 
-    /// Adds a state with its successors to every graph, and returns the path to a node of a
-    /// tableau that accepts every behavior, when TLC finds one.
     fn add_state(&mut self, source: &Source<'_>, state: u32) -> Result<Option<Vec<u32>>, Declined> {
         self.log(Event::Expanded(state));
         if let Some(diameters) = &source.graph.diameters {
@@ -1207,7 +1108,6 @@ impl Checker {
         has_reals: bool,
     ) {
         let behavior = &mut self.behaviors[behavior];
-        // A node for the state and each successor, which stays undone until its state is added.
         let last = set.iter().map(|step| step.target).fold(state, u32::max);
         while behavior.node_states.len() <= last as usize {
             let next = behavior.node_states.len() as u32;
@@ -1298,8 +1198,6 @@ impl Checker {
             targets.clear();
             steps.clear();
             for (position, step) in set.iter().enumerate() {
-                // Without representatives, earlier steps reach other states. Only this
-                // step's own tableau successors can repeat an edge.
                 let from = if source.graph.reals.is_none() {
                     targets.len()
                 } else {
@@ -1482,15 +1380,10 @@ impl Checker {
         Err(Declined::from("a liveness trace TLC couldn't re-create"))
     }
 
-    // --- the search: TLC's LiveWorker#checkSccs and printTrace ---
-
-    /// How many solutions TLC checks, which it calls branches.
     pub fn branches(&self) -> usize {
         self.solutions.len()
     }
 
-    /// The states of the behavior graphs, summed over the branches, which TLC reports as it
-    /// checks them (`LiveCheck.check0`).
     pub fn size(&self) -> u64 {
         self.behaviors
             .iter()
@@ -1498,7 +1391,6 @@ impl Checker {
             .sum()
     }
 
-    // The step from one state to another, as the first of the search's steps between them.
     fn step_to(source: &Source<'_>, state: u32, target: u32) -> Result<Step, Declined> {
         if state == target {
             return Ok(Self::self_step(state, state));
@@ -1511,7 +1403,6 @@ impl Checker {
             .ok_or_else(|| Declined::from("a step the search didn't take"))
     }
 
-    /// Whether a formula holds of the lasso from the position on, as `evaluateOnLasso` finds it.
     fn evaluate_on_lasso(
         &self,
         source: &Source<'_>,
@@ -1597,7 +1488,6 @@ impl Checker {
         }
     }
 
-    /// The positions of the properties the lasso violates, in order.
     pub fn violated(
         &self,
         source: &Source<'_>,
@@ -1618,8 +1508,6 @@ impl Checker {
         self.first_violation().1
     }
 
-    // The search of the behaviors in order up to the first that finds a lasso or fails, with its
-    // position among all the behaviors.
     fn first_violation(&self) -> (usize, Result<Option<Violation>, Declined>) {
         for behavior in 0..self.behaviors.len() {
             let solution = &self.solutions[self.behaviors[behavior].solution];
@@ -1644,8 +1532,6 @@ impl Checker {
         (self.behaviors.len(), Ok(None))
     }
 
-    /// Keeps only the behaviors at these positions, in order, for a checker that builds them
-    /// while others build the rest.
     fn keep(&mut self, positions: Vec<usize>) {
         let mut kept: Vec<Behavior> = Vec::with_capacity(positions.len());
         for (position, mut behavior) in std::mem::take(&mut self.behaviors).into_iter().enumerate()
@@ -1664,7 +1550,6 @@ impl Checker {
         );
     }
 
-    /// Takes what was read ahead of each behavior's state checks and consistency, in order.
     fn adopt(&mut self, reads: Vec<StateReads>) {
         for (behavior, reads) in self.behaviors.iter_mut().zip(reads) {
             behavior.state_results = reads.results;
@@ -1675,7 +1560,6 @@ impl Checker {
     }
 }
 
-/// Whether the behaviors before one have every action check of it.
 fn is_covered(before: &[Behavior], ids: &[usize]) -> bool {
     ids.iter().all(|id| {
         before
@@ -1684,8 +1568,6 @@ fn is_covered(before: &[Behavior], ids: &[usize]) -> bool {
     })
 }
 
-// `evaluate` on the tables, or None where it reads an atom without an answer there or would
-// fail: `evaluate` then finds what fails, in its order.
 fn read(
     terms: &Terms,
     tables: &[Option<&[u8]>],
@@ -1734,7 +1616,6 @@ fn read(
     }
 }
 
-// `read` of a check without its step: its value where that doesn't depend on the step.
 fn read_partially(terms: &Terms, tables: &[Option<&[u8]>], term: TermId, state: u32) -> Partial {
     let answer = |atom: u32| match tables
         .get(atom as usize)
@@ -1762,7 +1643,6 @@ fn read_partially(terms: &Terms, tables: &[Option<&[u8]>], term: TermId, state: 
             Partial::Known(value) => Partial::Known(!value),
             other => other,
         },
-        // An operand that reads the step comes first, so the others decide nothing alone.
         Kind::And | Kind::Or => {
             let is_and = terms.kind(term) == Kind::And;
             for &operand in terms.children(term) {
@@ -1778,7 +1658,6 @@ fn read_partially(terms: &Terms, tables: &[Option<&[u8]>], term: TermId, state: 
     }
 }
 
-/// `read` of each run of `count` items in order, one run a thread, as many runs as threads.
 fn on_runs<T: Send>(
     count: usize,
     threads: usize,
@@ -1862,11 +1741,6 @@ fn slot_order(
     size > initial
 }
 
-/// The successor sets of the expanded states in TLC's order, built on threads: first how many
-/// distinct steps each state has, which says whether its set outgrows the slots, since the
-/// stuttering step goes in last, and how long its set is; then the multiplier as each set is
-/// built, which the sets before it grew; then each run of states' sets with theirs, written where
-/// the lengths before it put it.
 fn order_sets(graph: &Graph<'_>, threads: usize) -> Orders {
     let expanded = graph.expanded();
     let entries_of = |state: usize, entries: &mut Vec<(u32, u32)>| {
@@ -1878,7 +1752,6 @@ fn order_sets(graph: &Graph<'_>, threads: usize) -> Orders {
             (step.target, step.real)
         }));
     };
-    // Each state's distinct steps, and whether one of them is its stuttering step.
     let distinct: Vec<Vec<(u32, bool)>> = on_runs(expanded, threads, |start, end| {
         let (mut entries, mut slots, mut order) = (Vec::new(), Vec::new(), Vec::new());
         (start..end)
@@ -1953,8 +1826,6 @@ fn order_sets(graph: &Graph<'_>, threads: usize) -> Orders {
     Orders { offsets, positions }
 }
 
-/// A state's row of consistency with a tableau's nodes as the tables answer it, where they answer
-/// every node's predicates, in `words` words of bits by node.
 fn read_consistency_row(
     terms: &Terms,
     tables: &[Option<&[u8]>],
@@ -1986,8 +1857,6 @@ fn read_consistency_row(
     Some(row)
 }
 
-/// What the tables answer of each behavior's state checks and consistency on each state the
-/// search stored or reached, read on threads, each a run of the states.
 fn read_states(
     terms: &Terms,
     solutions: &[Solution],
@@ -2048,9 +1917,6 @@ fn read_states(
     all
 }
 
-/// The action checks' results that the tables answer on each step of the graph, by its position:
-/// each step from a state the search expanded, then each state's stuttering step. Threads read
-/// them, each a run of the states, and the runs follow one another.
 fn read_positions(
     terms: &Terms,
     action_terms: &[TermId],
@@ -2059,7 +1925,6 @@ fn read_positions(
     threads: usize,
 ) -> StepResults {
     let (count, expanded) = (graph.count(), graph.expanded());
-    // A run's steps from its states and its states' stuttering steps.
     let read_run = |start: usize, end: usize| {
         let first_edge = graph.edge_offsets[start.min(expanded)] as usize;
         let last_edge = graph.edge_offsets[end.min(expanded)] as usize;
@@ -2115,8 +1980,6 @@ fn read_positions(
     positions
 }
 
-// The step of an edge of the search's graph from a state, its stuttering step where it leads back
-// to the very state.
 fn edge_step(graph: &Graph<'_>, state: u32, edge: usize) -> Step {
     let target = graph.edges[edge];
     let real = graph.reals.map_or(target, |reals| reals[edge]);
@@ -2144,16 +2007,12 @@ fn remove_repeats(states: impl Iterator<Item = u32>) -> Vec<u32> {
     path
 }
 
-/// The search of one model of one behavior graph for a strongly connected component that
-/// violates it.
 struct Search<'s> {
     checker: &'s Checker,
     index: usize,
     behavior: &'s Behavior,
     solution: &'s Solution,
     model: &'s Model,
-    /// The action checks the edges of a cycle must all pass, and those its edges must pass
-    /// between them, as masks of a row of `StepResults`.
     allowed: Vec<u64>,
     required: Vec<u64>,
     links: Vec<i64>,
@@ -2161,7 +2020,6 @@ struct Search<'s> {
     members: Vec<u32>,
     member_marks: Vec<u32>,
     mark: u32,
-    /// Whether each tableau node fulfills each promise.
     fulfilling: Vec<bool>,
 }
 
@@ -2208,7 +2066,6 @@ impl<'s> Search<'s> {
         }
     }
 
-    // The row of the action checks' results on the step of a node's edge.
     fn row(&self, node: u32, edge: usize) -> usize {
         let behavior = self.behavior;
         behavior.edge_steps[behavior.edge_starts[node as usize] + edge] as usize
@@ -2253,8 +2110,6 @@ impl<'s> Search<'s> {
             .is_some_and(|edge| self.is_allowed(node, edge))
     }
 
-    // Whether the component's edges that stay in it take every action that the model requires
-    // infinitely often.
     fn is_action_satisfied(&self) -> bool {
         let mut satisfied = vec![0u64; self.required.len()];
         let is_done = |satisfied: &[u64]| satisfied == self.required.as_slice();
@@ -2543,8 +2398,6 @@ impl<'s> Search<'s> {
     }
 }
 
-/// The first atom the engine didn't answer that TLC evaluates as it adds the states to the
-/// behavior graphs, unless it stops first at a node that accepts every behavior.
 pub fn find_unanswered(checker: &mut Checker, source: &Source<'_>) -> Option<Unanswered> {
     add_states(checker, source)
         .is_err()
@@ -2552,8 +2405,6 @@ pub fn find_unanswered(checker: &mut Checker, source: &Source<'_>) -> Option<Una
         .flatten()
 }
 
-/// Where no state may reach a tableau node that accepts every behavior, none: otherwise as
-/// `add_states`.
 pub fn find_accepted(
     checker: &mut Checker,
     source: &Source<'_>,
@@ -2564,8 +2415,6 @@ pub fn find_accepted(
     add_states(checker, source)
 }
 
-/// Adds the states to the behavior graphs as TLC does as it searches, and returns the evaluations
-/// logged, unless a tableau node accepts every behavior.
 pub fn add_logged(checker: &mut Checker, source: &Source<'_>) -> Result<Vec<Event>, Declined> {
     if add_states(checker, source)?.is_some() {
         return Err(Declined::from("a node that accepts every behavior"));
@@ -2573,8 +2422,6 @@ pub fn add_logged(checker: &mut Checker, source: &Source<'_>) -> Result<Vec<Even
     Ok(checker.take_events())
 }
 
-/// Adds the states to the behavior graphs as TLC does as it searches: the first whose tableau node
-/// accepts every behavior, and the path to it.
 fn add_states(
     checker: &mut Checker,
     source: &Source<'_>,
@@ -2599,8 +2446,6 @@ fn add_states(
     Ok(None)
 }
 
-/// The path to a node that accepts every behavior, and the properties it violates, which TLC
-/// names from the path with its last state stuttering.
 pub fn accepted(
     checker: &Checker,
     source: &Source<'_>,
@@ -2616,8 +2461,6 @@ pub fn accepted(
     })
 }
 
-/// Checks the formula on the search's graph, and names the properties a lasso violates.
-/// Builds the behavior graphs, into `events` the evaluations it logged, and searches them.
 pub fn check(
     checker: &mut Checker,
     source: &Source<'_>,
@@ -2633,19 +2476,12 @@ pub fn check(
     finish(checker, source, properties, events, is_effectful)
 }
 
-/// What one thread of `check_shared` found: its checker, what adding the states stopped at, and
-/// what the search of its graphs found.
 struct Part {
     checker: Checker,
     added: Result<Option<(u32, Vec<u32>)>, Declined>,
     violation: Option<(usize, Result<Option<Violation>, Declined>)>,
 }
 
-/// `check` where nothing has effects, with the behaviors shared between threads: each thread
-/// builds and searches the graphs of some of them in a checker of its own, made by `build`. Each
-/// behavior's graph depends on no other's, so what the check finds is what the thread found first
-/// in TLC's order: the first state and behavior where adding the states stopped, or else the lasso
-/// of the first behavior that has one.
 pub fn check_shared(
     checker: &mut Checker,
     build: &(dyn Fn() -> Result<Checker, Declined> + Sync),
@@ -2672,8 +2508,6 @@ pub fn check_shared(
         orders: order_sets(graph, threads),
     });
     let shared = &shared;
-    // What each group's behaviors have read ahead, the behaviors a group builds being every
-    // `groups`th from its own.
     let mut reads: Vec<Vec<StateReads>> = (0..groups).map(|_| Vec::new()).collect();
     if let Some(tables) = answers.tables() {
         let read = read_states(
@@ -2759,9 +2593,6 @@ pub fn check_shared(
     })
 }
 
-/// TLC's check of the behavior graphs once the states are added: the search of each for a
-/// counterexample, whose properties it names, logging what it evaluates for that into `events`
-/// where the atoms have effects.
 pub fn finish(
     checker: &mut Checker,
     source: &Source<'_>,
@@ -2805,7 +2636,6 @@ mod tests {
         let mut checker = Checker::new(terms, root).unwrap();
         let first = [Checker::self_step(2, 2), Checker::self_step(0, 0)];
         checker.add_plain_state(0, &first, &[1, 0], 0, false);
-        // Real states 3 and 4 project onto written state 0 and unwritten state 2.
         let projected = [(2, 2), (0, 0), (2, 4), (1, 1), (0, 3)]
             .map(|(target, real)| Checker::self_step(target, real));
         checker.add_plain_state(0, &projected, &[7, 8, 9, 10, 11], 1, true);

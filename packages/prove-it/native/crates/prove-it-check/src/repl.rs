@@ -1,8 +1,3 @@
-//! TLC's REPL (`tlc2.REPL`) given one expression, which it evaluates and prints the value of: it
-//! defines the expression in a module `tlarepl` it writes to a temporary directory, with a
-//! configuration, and evaluates the definition with the tool it builds for them. The binary reads
-//! that module from memory.
-
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -24,19 +19,14 @@ use crate::time::format_logged_date;
 use crate::trace::format_print;
 use crate::zone::Zone;
 
-/// The module the REPL writes (`REPL_SPEC_NAME`).
 const MODULE: &str = "tlarepl";
 
-/// The definition the REPL gives the expression (`replValueVarName`).
 const DEFINITION: &str = "replvalue";
 
 /// The modules the REPL's module extends, without the Community Modules', which TLC adds where
 /// their jar is on the class path.
 const EXTENDED: &str = "Reals,Sequences,Bags,FiniteSets,TLC,Randomization";
 
-/// The configuration the REPL writes, and the definition named as a postcondition, which TLC
-/// evaluates as the REPL evaluates it, its body with no state once the tool has started: the
-/// front end lowers only what the model reaches, and the REPL's definition is reached by nothing.
 const CONFIGURATION: &str = "INIT replinit\nNEXT replnext\nPOSTCONDITION replvalue\n";
 
 /// The module the REPL writes for an expression, each line ended as `BufferedWriter.newLine`
@@ -56,7 +46,6 @@ pub(crate) fn get_module(expression: &str, line_end: &str) -> String {
     .collect()
 }
 
-/// The host with the REPL's module at the path TLC would write it to.
 struct ReplHost<'h> {
     host: &'h dyn Host,
     path: PathBuf,
@@ -166,8 +155,6 @@ impl Host for ReplHost<'_> {
     }
 }
 
-/// What the REPL prints of an expression on its output, or why the binary doesn't follow TLC
-/// there.
 fn evaluate(expression: &str, java: &Java, host: &dyn Host) -> Result<String, String> {
     let platform = host.platform();
     let jar = java
@@ -189,7 +176,6 @@ fn evaluate(expression: &str, java: &Java, host: &dyn Host) -> Result<String, St
     if host.is_file(&host.current_dir().join(format!("{MODULE}.tla"))) {
         return Err("the REPL where a tlarepl.tla is".into());
     }
-    // And so for the configuration, which TLC then reads in place of the REPL's.
     if host.is_file(&host.current_dir().join(format!("{MODULE}.cfg"))) {
         return Err("the REPL where a tlarepl.cfg is".into());
     }
@@ -304,10 +290,8 @@ pub(crate) fn run(args: &[String], java: &Java, output: &mut Output<'_>) -> i32 
     }
 }
 
-/// The prompt of the REPL's session (`REPL.prompt`).
 const PROMPT: &str = "(tla+) ";
 
-/// What JLine logs where it finds no terminal to read from.
 const DUMB_TERMINAL: &str = "org.jline.utils.Log logr\nWARNING: Unable to create a system terminal, creating a dumb terminal (enable debug logging for more information)";
 
 // Whether JLine takes the terminal's type for a dumb one, which it then makes without a warning
@@ -316,8 +300,6 @@ fn is_dumb(terminal_type: Option<&str>) -> bool {
     terminal_type.is_some_and(|name| name == "dumb" || name.starts_with("dumb-color"))
 }
 
-// The names of a line that TLC may hold as a record's fields: those written before `|->` or
-// `:`, or after a `.`.
 fn field_names(line: &str) -> Vec<&str> {
     let is_word = |character: char| character.is_ascii_alphanumeric() || character == '_';
     let mut names = Vec::new();
@@ -330,15 +312,11 @@ fn field_names(line: &str) -> Vec<&str> {
         let word = &rest[start..end];
         let before = line[..offset + start].trim_end();
         let after = rest[end..].trim_start();
-        // `[a : S, b : T]` of a set of records: not `:>`, `::` or `:=`, nor the colon after a
-        // quantifier's or a filter's bound.
         let is_typed = (before.ends_with('[') || before.ends_with(','))
             && after
                 .strip_prefix(':')
                 .is_some_and(|rest| !rest.starts_with(['>', ':', '=']));
-        // `r.a`, not the end of an interval `m..n`.
         let is_selected = before.ends_with('.') && !before.ends_with("..");
-        // A name has a letter, which a numeral has none of.
         let is_name = word.contains(|character: char| character.is_ascii_alphabetic());
         if is_name && (after.starts_with("|->") || is_typed || is_selected) {
             names.push(word);
@@ -349,7 +327,6 @@ fn field_names(line: &str) -> Vec<&str> {
     names
 }
 
-// The line with spaces for what its strings and comments hold, which names no field.
 fn blank_strings_and_comments(line: &str) -> String {
     let mut code = String::with_capacity(line.len());
     let mut rest = line;
@@ -430,8 +407,6 @@ fn decline_line(line: &str, is_first: bool) -> Result<Line, &'static str> {
     Err(SEVERAL_FIELDS)
 }
 
-// Whether a reply prints a record: a `|->` outside the strings it prints and outside the
-// expression a failure echoes.
 fn prints_a_record(reply: &str, line: &str) -> bool {
     let reply = reply.replacen(&format!("Error evaluating expression: '{line}'"), "", 1);
     blank_strings_and_comments(&reply).contains("|->")
@@ -442,8 +417,6 @@ const SEVERAL_FIELDS: &str = "the REPL on a record of several fields after a ses
 #[derive(Debug, PartialEq, Eq)]
 enum Line {
     Runs,
-    /// The line writes records of several fields, but no set, merge or name that could order
-    /// them, so their fields' order shows only where the value or a failure prints a record.
     RunsUnlessARecordPrints,
 }
 
@@ -578,7 +551,6 @@ pub(crate) fn run_session(args: &[String], output: &mut Output<'_>) -> Option<i3
             return decline(output, "the REPL on a line that isn't UTF-8");
         };
         if !is_ended {
-            // `String.isBlank`.
             if !line.chars().all(char::is_whitespace) {
                 let _ = writeln!(output.err, "Warning: ignoring partial line '{line}'");
             }
@@ -600,7 +572,6 @@ pub(crate) fn run_session(args: &[String], output: &mut Output<'_>) -> Option<i3
                 let _ = output.out.write_all(text.as_bytes());
                 let _ = output.out.flush();
             }
-            // As a check that declines once its output streams: what TLC printed so far stays.
             Err(reason) => {
                 let _ = writeln!(output.out);
                 return decline(output, &reason);

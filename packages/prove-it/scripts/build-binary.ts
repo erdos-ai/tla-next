@@ -1,12 +1,3 @@
-// Compiles the CLI and its workers into a standalone Bun executable, dist/prove-it, whose code Bun
-// has compiled to bytecode ahead of time, so a run neither parses nor compiles the bundle first.
-// With --aot, Bun compiles it to machine code instead (Bun's ahead-of-time compiler, in its canary
-// builds: scripts/ci/bootstrap.sh bun-canary), as dist/prove-it-aot. Then it runs the executable
-// on models that need what it embeds. It embeds the native engine too: the addon when
-// scripts/platform-packages.ts has built it for this platform, or else the engine as WebAssembly
-// when it has built that, and checks that the executable loads it.
-// Usage: bun scripts/build-binary.ts [--aot]
-
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,7 +12,6 @@ const PACKAGE_DIRECTORY = join(import.meta.dirname, "..");
 // addon and the entries go in a directory of their own.
 const EMBEDDED_DIRECTORY = "dist/embedded";
 
-// The engine goes beside the CLI's entry, where the loader looks for it.
 const addonPath = join(PACKAGE_DIRECTORY, EMBEDDED_DIRECTORY, ADDON_FILE);
 const wasmPath = join(PACKAGE_DIRECTORY, EMBEDDED_DIRECTORY, WASM_FILE);
 mkdirSync(dirname(addonPath), { recursive: true });
@@ -67,7 +57,6 @@ const result = await Bun.build({
   // executable embeds the entries and the addon side by side at its root, and the ahead-of-time
   // one the addon at its path from the package, so the entries go beside it.
   naming: isAheadOfTime ? `${EMBEDDED_DIRECTORY}/[name].[ext]` : "[name].[ext]",
-  // An ahead-of-time binary holds machine code rather than bytecode.
   bytecode: !isAheadOfTime,
   define: {
     PROVE_IT_BINARY: "true",
@@ -88,10 +77,7 @@ const result = await Bun.build({
 result.logs.forEach((log) => console.error(log));
 if (!result.success) process.exit(1);
 
-// The executable checks with the addon it embeds, and proves with the engine it embeds, the addon
-// or else the WebAssembly, on tlapm's command line.
 const cacheDirectory = mkdtempSync(join(tmpdir(), "prove-it-binary-"));
-// SANY's report needs the engine, so a check of a model needs the embedded addon.
 const checks = [
   ...(builtAddon === undefined
     ? []

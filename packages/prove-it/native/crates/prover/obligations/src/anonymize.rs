@@ -1,10 +1,5 @@
 //! A port of tlapm's anonymization (Expr.Anon, Elab.desugar and Proof.Anon): names become de Bruijn
 //! indices into the context, builtin definitions are inlined, and anonymous steps get names.
-//! A port of `src/obligations/anonymize.ts`.
-//!
-//! `createAnonymizer` closes over the counter, `expandInstance` and `onWarning`. Expanding an
-//! INSTANCE re-enters the anonymizer, so the Rust passes the latter two as an `AnonymizerHost` to
-//! each call, and the host is handed the anonymizer back when it expands an instance.
 
 use std::rc::Rc;
 
@@ -26,7 +21,6 @@ use crate::subexpression::resolve_subexpression;
 use crate::substitution::{cons_substitution, normalize_apply, shift, shift_expr, substitute_expr};
 use crate::temporal::get_time;
 
-/// What `createAnonymizer` takes besides the counter.
 pub trait AnonymizerHost {
     /// `expandInstance`: the definitions an INSTANCE in a LET or DEFINE stands for.
     fn expand_instance(
@@ -39,7 +33,6 @@ pub trait AnonymizerHost {
     fn on_warning(&mut self, warning: ObligationWarning);
 }
 
-/// Elab.desugar's current_at: the value @ stands for inside an EXCEPT, and the context size there.
 struct CurrentAt {
     expression: Expr,
     size: usize,
@@ -48,7 +41,6 @@ struct CurrentAt {
 pub struct Anonymizer {
     counter: Rc<Counter>,
     current_at: Option<CurrentAt>,
-    /// `DUMMY_FACT`, one node shared by every context, as the TypeScript constant is.
     dummy_fact: Hyp,
 }
 
@@ -64,7 +56,6 @@ fn bad_expression() -> Expr {
     })
 }
 
-// Util.set_locus: the node keeps its properties and takes the location of from.
 fn with_locus(expression: Expr, from: &ExprNode) -> Expr {
     match &from.location {
         Some(location) => Rc::new(ExprNode {
@@ -83,7 +74,6 @@ fn get_anon_selector_failure(selector: &Selector) -> &'static str {
         Selector::At => "1AT",
         Selector::Instance(_) => "1INST",
         Selector::Left | Selector::Right => "1",
-        // The TypeScript table has no entry for a label, which resolveBang never looks up.
         Selector::Label { .. } => "undefined",
     }
 }
@@ -192,7 +182,6 @@ fn is_citable(step: &Step) -> bool {
     )
 }
 
-/// `createAnonymizer`.
 pub fn create_anonymizer(counter: Rc<Counter>) -> Anonymizer {
     Anonymizer {
         counter,
@@ -274,7 +263,6 @@ impl Anonymizer {
     }
 }
 
-/// One call into the anonymizer, with its host.
 struct Pass<'call> {
     anonymizer: &'call mut Anonymizer,
     host: &'call mut dyn AnonymizerHost,
@@ -590,7 +578,6 @@ impl Pass<'_> {
         Ok((adjoin_bounds(context, &mapped), mapped))
     }
 
-    // Visit.map, apart from the definitions an ASSUME or a LET binds.
     fn visit(&mut self, context: &AnonContext, expression: &Expr) -> Result<Expr> {
         match &expression.core {
             ExprCore::Sequent { sequent } => Ok(expression.with_core(ExprCore::Sequent {
@@ -613,7 +600,6 @@ impl Pass<'_> {
         }
     }
 
-    // Expr.Anon's defn turns a recursive function definition into a CHOOSE over its own equation.
     fn defn(&mut self, context: &AnonContext, definition: &Defn) -> Result<Defn> {
         let DefnCore::Operator { name, body } = &definition.core else {
             return Ok(definition.clone());
@@ -657,7 +643,6 @@ impl Pass<'_> {
         )))
     }
 
-    // Module.Elab.anon#defns: an INSTANCE stands for the definitions it instantiates.
     fn defns(
         &mut self,
         context: &AnonContext,
@@ -1081,8 +1066,6 @@ fn anon_paren_form(context: &AnonContext, form: &ParenForm) -> Result<ParenForm>
 
 #[cfg(test)]
 mod tests {
-    // Each case builds its input as `anonymize.ts`'s would be, and expects what the TypeScript gives
-    // under Bun for it, printed by the same printer.
     use super::*;
     use crate::expression::{BoundDomain, InstanceDefinition, Locus, Modal, Param};
 

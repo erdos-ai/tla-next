@@ -1,6 +1,3 @@
-//! The check of unfolding a definition: a real definition from the input, or a pseudo-definition
-//! that Zenon reads off a hypothesis.
-
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -98,7 +95,6 @@ fn get_bound(origin: &Expr) -> Quantified {
     Quantified { bound, matrix }
 }
 
-// A pseudo-definition stands for its hypothesis, \A params : f(params) = body or <=> body.
 fn is_defined_by(
     checker: &mut Checker<'_>,
     definition: &Definition,
@@ -132,7 +128,6 @@ fn is_defined_by(
         heads.push(variable(definition.symbol()));
     }
     let sides = matrix.args();
-    // The parameters are free in the head and the body, so compare them under the same names.
     let env = Rc::new(
         bound
             .iter()
@@ -188,7 +183,6 @@ fn visit(
     true
 }
 
-// Real definitions are sound when each symbol has one and they don't refer to themselves.
 fn is_well_founded(definition: &Definition, definitions: &[Rc<Definition>]) -> bool {
     let reals: Vec<&Definition> = definitions
         .iter()
@@ -210,7 +204,6 @@ fn is_well_founded(definition: &Definition, definitions: &[Rc<Definition>]) -> b
     visit(definition, &by_symbol, &mut HashSet::new())
 }
 
-/// The check of the rule that unfolds `definition`: `getDefinitionSpec`.
 pub fn get_definition_spec(
     definition: &Rc<Definition>,
     args: &[Term],
@@ -223,8 +216,6 @@ pub fn get_definition_spec(
             .iter()
             .any(|candidate| Rc::ptr_eq(candidate, definition)),
     )?;
-    // An equivalence only says the two sides have the same truth value, so it unfolds where a
-    // formula is expected, not inside a term.
     let is_equivalence = match &**definition {
         Definition::Pseudo { origin, .. } => get_bound(origin).matrix.kind == Kind::Equiv,
         Definition::Real { .. } => false,

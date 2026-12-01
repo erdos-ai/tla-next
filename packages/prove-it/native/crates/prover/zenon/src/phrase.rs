@@ -1,6 +1,4 @@
 // Ported from Zenon's phrase.ml, as shipped in tlapm. Copyright 2004 INRIA, see LICENSE.
-//! Splits the input into definitions and hypotheses. A hypothesis that defines a symbol, such as
-//! x = e or \A a, b : f(a, b) <=> e, becomes a definition that the prover unfolds.
 
 use std::rc::Rc;
 

@@ -1,5 +1,4 @@
 //! Ported from Z3 (src/util/rational.h), MIT license, through `src/prover/smt/solver/rational.ts`.
-//! Exact rationals for the simplex tableau, normalized with a positive denominator.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -19,7 +18,6 @@ pub fn get_gcd(first: &Int, second: &Int) -> Int {
     left
 }
 
-/// `getLcm`: `|first * second| / gcd`.
 pub fn get_lcm(first: &Int, second: &Int) -> Int {
     (first * second).abs() / get_gcd(first, second)
 }
@@ -126,7 +124,6 @@ impl Rational {
         }
     }
 
-    /// `Rational.fromNumber` of an integer.
     pub fn from_i64(value: i64) -> Rational {
         Rational::from_int(Int::from(value))
     }

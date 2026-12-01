@@ -1,11 +1,6 @@
 //! Ported from Isabelle2025's Provers/clasimp.ML and the prune_params_tac of Pure/tactic.ML.
 //! Copyright (c) 1986-2025 University of Cambridge, Technische Universitaet Muenchen, and
 //! contributors, see LICENSE.
-//!
-//! The classical reasoner combined with the simplifier: auto, clarsimp and force.
-//!
-//! (`provers/clasimp.ts`.) The tactics that build a simpset (prune_params_tac) or atomize_prems_tac
-//! (force's best-first search, blast) raise where those do, when the tactic is built.
 
 use std::rc::Rc;
 
@@ -38,7 +33,6 @@ pub struct ClasimpContext {
     pub blast_depth_tac: BlastDepthTac,
 }
 
-/// addss: the simplifier as an unsafe wrapper.
 fn addss(context: &ClasimpContext) -> ClassicalContext {
     let simp = context.simp.clone();
     with_claset(
@@ -51,7 +45,6 @@ fn addss(context: &ClasimpContext) -> ClassicalContext {
     )
 }
 
-/// addSss: the simplifier as a safe wrapper.
 fn add_sss(context: &ClasimpContext) -> ClassicalContext {
     let simp = context.simp.clone();
     with_claset(
@@ -71,7 +64,6 @@ pub fn clarsimp_tac(context: &ClasimpContext) -> GoalTactic {
     )
 }
 
-/// A variant of Classical.depth_tac that keeps the simplifier from interfering with dup_step_tac.
 fn nodup_depth_tac(context: &ClassicalContext, limit: i32) -> GoalTactic {
     let context = context.clone();
     Rc::new(move |index| {
@@ -100,7 +92,6 @@ fn nodup_depth_tac(context: &ClassicalContext, limit: i32) -> GoalTactic {
     })
 }
 
-/// prune_params_tac: drops the parameters that no goal uses.
 fn prune_params_tac(simp: &SimpContext) -> Res<Tactic> {
     let empty = SimpContext {
         simpset: empty_simpset(),

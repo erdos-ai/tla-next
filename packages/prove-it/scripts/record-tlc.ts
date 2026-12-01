@@ -1,17 +1,3 @@
-// Records TLC's outcome on each corpus model in tests/conformance/expected.json, or with --stdout
-// its full output, in the default and -tool modes and in TLC's own default, which writes the trace
-// exploration files, in tests/conformance/tlc-stdout (see tlc-recordings.ts). --stdout records
-// only the models expected.json lists with TLC under --max-tlc-ms, and only those it has no
-// recording of yet.
-// TLA2TOOLS_JAR must be tla2tools.jar as tlatools' `dist` target builds it, at
-// /tmp/tlaplus/tlatools/org.lamport.tlatools/dist/tla2tools.jar, where the recordings were made,
-// since TLCGet("config") prints where it is: TLC's classes compiled with -g, which Java's messages
-// name variables by, and only the libraries `dist` folds in (javax.mail, jline, gson). A jar that
-// folds in the rest of lib/, as CommunityModules.jar, loads its Java overrides of the community
-// modules and records another TLC.
-// Usage: TLA2TOOLS_JAR=path [TLC_COMMIT=commit] bun scripts/run.ts record-tlc [--stdout]
-//        [--keep-unfinished] [--max-tlc-ms 20000] [--filter text] [--concurrency 2]
-
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,7 +32,6 @@ export interface ExpectedResult {
   distinctStates?: number;
   depth?: number;
   traceLength?: number;
-  // TLC's estimate "based on the actual fingerprints", as check-model.ts's ModelOutcome has it.
   fingerprintProbability?: string;
   tlcMilliseconds: number;
 }
@@ -174,8 +159,6 @@ const runTlc = (model: CorpusModel) =>
     });
   });
 
-// A recording is only as good as the commit its key names, which a jar built without its git
-// history doesn't print.
 if (isStdout && process.env.TLC_COMMIT !== TLC_COMMIT) {
   console.error(`Build tla2tools.jar from ${TLC_COMMIT} and set TLC_COMMIT to it`);
   process.exit(1);
@@ -213,8 +196,6 @@ const recordOutput = async (model: CorpusModel, mode: OutputMode) => {
   return recording;
 };
 
-// The recordings run TLC as the outcomes do, so they give expected.json the fingerprint estimate of
-// each model they agree with on the counts.
 const addFingerprintProbabilities = (expectedResults: ExpectedResult[], models: CorpusModel[]) => {
   const expectedById = new Map(expectedResults.map((result) => [result.id, result]));
   for (const model of models) {
@@ -268,9 +249,6 @@ const recordOutputs = async () => {
   addFingerprintProbabilities(expectedResults, models);
 };
 
-// The recorder that made the first expected.json stopped TLC at 300 s and recorded an error, so an
-// entry like that says only that TLC didn't finish in 300 s, which running TLC without a limit can't
-// reproduce. --keep-unfinished carries those entries over without running TLC on their models.
 const UNFINISHED_MILLISECONDS = 300000;
 
 const getUnfinishedResults = () =>

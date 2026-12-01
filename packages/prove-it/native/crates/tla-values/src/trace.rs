@@ -5,7 +5,6 @@
 
 use crate::store::{Bail, Id, Store, is_function_kind};
 
-/// An argument as a trace records it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Argument {
     Number(f64),

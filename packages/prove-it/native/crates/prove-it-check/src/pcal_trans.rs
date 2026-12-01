@@ -1,8 +1,3 @@
-//! `prove-it pcal.trans ...`: the PlusCal translator's own command line (`pcal.trans.runMe`),
-//! which writes the translation of a module's algorithm into the module, keeps the module it read
-//! in a .old file and writes a .cfg file, printing what the translator prints and exiting as it
-//! exits. It prints and writes nothing until it knows the whole run is native.
-
 use std::path::{Path, PathBuf};
 
 use tla_front::pcal::{
@@ -13,16 +8,13 @@ use crate::host::{FileKind, Host};
 use crate::messages::Output;
 use crate::overlay::FileOperation;
 
-/// What `trans.OutputHelpMessage` prints: the lines of pcal/help.txt.
 const HELP: &str = include_str!("pcal_help.txt");
 
-/// PcalParams.version and PcalParams.modDate.
 const BANNER: &str = "pcal.trans Version 1.12 of 01 July 2024";
 
 /// `trans.STATUS_EXIT_WITH_ERRORS`, -1, as the JVM's exit status.
 const ERROR: i32 = 255;
 
-/// The file trans names as Java's string concatenation does.
 fn name_file(input: &str, extension: &str) -> PathBuf {
     PathBuf::from(format!("{input}.{extension}"))
 }
@@ -30,7 +22,6 @@ fn name_file(input: &str, extension: &str) -> PathBuf {
 enum Read {
     Absent,
     Unreadable,
-    /// What Files.readAllLines throws an IOException for: a directory, or bytes that aren't UTF-8.
     Failed,
     Lines(Vec<String>),
 }
@@ -71,7 +62,6 @@ fn finish(session: &PcalSession, output: &mut Output<'_>, status: i32) -> i32 {
     status
 }
 
-/// Runs pcal.trans with the arguments after its class name.
 pub fn run_pcal_trans(args: &[String], output: &mut Output<'_>) -> Result<i32, String> {
     let host = output.host;
     let mut session = PcalSession::new();
@@ -112,8 +102,6 @@ pub fn run_pcal_trans(args: &[String], output: &mut Output<'_>) -> Result<i32, S
             return Err("the stack trace pcal.trans prints of its exception".to_owned());
         }
     };
-    // The .cfg file is read before the module is written, so that a run that declines writes
-    // nothing.
     let config_path = name_file(&input, "cfg");
     let existing = if session.writes_config() {
         match read_lines(host, &config_path) {

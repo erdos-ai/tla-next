@@ -1,9 +1,3 @@
-//! encode/n_rewrite.ml, type/t_synth.ml, and encode/n_standardize.ml: a TLA+ expression as an
-//! SMT-LIB term over the sort Idv. Set extensionality is in extensionality.rs, and the axioms each
-//! flattened symbol brings are in instances.rs. A port of `src/prover/smt/rewrite.ts`.
-//!
-//! The encoder's state is an explicit struct; the TypeScript closes over it in `createEncoder`.
-
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -34,11 +28,9 @@ use crate::substitution::{normalize_apply, shift_expr};
 struct Term {
     is_bool: bool,
     text: String,
-    // Type.Synthesize: the Int-sorted form of a term that is an integer before it's cast to Idv.
     integer: Option<String>,
 }
 
-// What tlapm keeps across the obligations of one run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncodingSession {
     pub case_errors: usize,
@@ -46,7 +38,6 @@ pub struct EncodingSession {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mode {
-    // Whether the text encodes a fact that tlapm leaves out, which may declare operators.
     pub is_omitted: bool,
     pub polarity: Polarity,
     pub at: Option<String>,
@@ -82,10 +73,8 @@ pub struct Env {
     pub rest: EnvRef,
 }
 
-/// `Env | undefined`.
 pub type EnvRef = Option<Rc<Env>>;
 
-// One of a nested ASSUME's wrappers around the goal: a quantifier, or an implication.
 enum Wrapper {
     Forall {
         variable: String,
@@ -112,8 +101,6 @@ impl Wrapper {
     }
 }
 
-// A nested ASSUME's declarations and facts so far: each wraps the goal in a quantifier or an
-// implication.
 struct NestedContext {
     env: EnvRef,
     mode: Mode,
@@ -131,16 +118,12 @@ struct Operand {
     text: String,
 }
 
-/// The encoder `createEncoder` returns.
 pub struct Encoder<'session> {
     session: &'session mut EncodingSession,
     flattener: Flattener,
-    // The arity of each anonymous operator Coalesce introduces.
     pub anonymous: HashMap<String, usize>,
-    // The fields of each record symbol.
     pub record_fields: HashMap<String, Vec<String>>,
     context: Context,
-    // The salted name of each declared user symbol, for the printer's context.
     pub declared: HashMap<String, Identifier>,
 }
 
@@ -206,8 +189,6 @@ fn push(env: &EnvRef, binding: Binding) -> EnvRef {
     }))
 }
 
-/// `/[^\s()]+#\d+/g`: in each run of other characters, the longest prefix that a `#` and digits
-/// follow, through all the digits.
 fn get_numbered_variables(text: &str) -> Vec<&str> {
     text.split(|character: char| is_js_space(character) || character == '(' || character == ')')
         .filter_map(|run| {
@@ -224,7 +205,6 @@ fn get_numbered_variables(text: &str) -> Vec<&str> {
         .collect()
 }
 
-// The variables bound outside depth that text uses, outermost first.
 fn get_free(text: &str, depth: usize) -> Vec<String> {
     let mut free: Vec<String> = Vec::new();
     for variable in get_numbered_variables(text) {
@@ -262,8 +242,6 @@ fn get_site(mode: &Mode) -> Site {
     }
 }
 
-/// The TypeScript reads an application's arguments by position whatever its arity, and throws a
-/// `TypeError` on a missing one; an application of the wrong arity is a bug in tlapm's terms.
 fn get_arg(args: &[Expr], index: usize) -> Result<&Expr> {
     args.get(index).ok_or_else(ObligationError::assert_failure)
 }
@@ -292,8 +270,6 @@ fn bind_variables(names: &[String], env: &EnvRef, mode: &Mode) -> BoundVariables
     }
 }
 
-// Rewrite.elim_flex: the Action frontend's name#prime is the primed copy of the variable it
-// names, which tlapm finds by name.
 fn get_primed(env: &EnvRef, name: &str) -> Result<String> {
     let mut current = env.clone();
     while let Some(node) = current {
@@ -313,9 +289,7 @@ fn get_primed(env: &EnvRef, name: &str) -> Result<String> {
     ))
 }
 
-/// The digits of `digits` in `radix` as a decimal string.
 fn to_decimal(digits: &str, radix: u32) -> Option<String> {
-    // Little-endian base 10^9 limbs.
     let mut limbs: Vec<u64> = vec![0];
     for character in digits.chars() {
         let mut carry = u64::from(character.to_digit(radix)?);
@@ -375,7 +349,6 @@ fn get_big_int(text: &str) -> Result<String> {
     })
 }
 
-/// An expression's `kind`, as the TypeScript names it.
 fn get_kind(core: &ExprCore) -> &'static str {
     match core {
         ExprCore::Ix { .. } => "Ix",
@@ -420,7 +393,6 @@ impl Encoder<'_> {
         &self.flattener.flattened
     }
 
-    // Smtlib.adj: the Action frontend's name, salted while it's taken.
     pub fn get_unique_name(&mut self, name: &str) -> String {
         let identifier = self.context.adjoin(name);
         self.context.enter(&identifier);
@@ -675,7 +647,6 @@ impl Encoder<'_> {
         Ok(idv_term(call(&symbol, &args)))
     }
 
-    // Elab: CHOOSE x \in S : P is CHOOSE x : x \in S /\ P.
     fn encode_choose(
         &mut self,
         name: &str,
@@ -726,8 +697,6 @@ impl Encoder<'_> {
         Ok(get_equality(&left, &right, mode.polarity, is_negated))
     }
 
-    // Type.Synthesize: SelectSeq's test becomes the predicate LAMBDA x1 : Test(x1), its body the
-    // text Flatten compares.
     fn get_selection_test(
         &mut self,
         test: &Expr,
@@ -777,13 +746,11 @@ impl Encoder<'_> {
             Builtin::Eq => bool_term(self.encode_equality(args, env, mode, false)?),
             Builtin::Neq => bool_term(self.encode_equality(args, env, mode, true)?),
             Builtin::Mem => bool_term(call(MEM, &self.encode_idvs(args, env, mode)?)),
-            // Rewrite.elim_notmem: a \notin S is ~(a \in S).
             Builtin::Notmem => bool_term(format!(
                 "(not {})",
                 call(MEM, &self.encode_idvs(args, env, mode)?)
             )),
             Builtin::Subseteq => bool_term(call(SUBSET_EQ, &self.encode_idvs(args, env, mode)?)),
-            // Rewrite.elim_compare: a < b is a <= b /\ a # b, and a > b is b < a.
             Builtin::Lteq => bool_term(call(INT_LTEQ, &self.encode_idvs(args, env, mode)?)),
             Builtin::Gteq => {
                 let mut operands = self.encode_idvs(args, env, mode)?;
@@ -807,7 +774,6 @@ impl Encoder<'_> {
                     second.join(" ")
                 ))
             }
-            // Flatten: SelectSeq(s, Test) is a fresh operator of s and the bound variables Test uses.
             Builtin::SelectSeq => {
                 let (body, variable) = self.get_selection_test(get_arg(args, 1)?, env, mode)?;
                 let free = get_free(&body, mode.depth);
@@ -874,8 +840,6 @@ impl Encoder<'_> {
                 }
                 Ok(idv_term(call(symbol, &self.encode_idvs(args, env, mode)?)))
             }
-            // Flatten: an application of a second-order operator, which has no axioms, is a fresh
-            // operator of its first-order arguments and the bound variables its others use.
             Binding::SecondOrder { name, shapes } => {
                 if args.len() != shapes.len() {
                     return Err(ObligationError::unsupported(
@@ -951,8 +915,6 @@ impl Encoder<'_> {
         }
     }
 
-    // Standardize: an opaque name the Action frontend introduces is an anonymous operator, named
-    // OPAQUE_ when it has no arguments.
     fn encode_opaque(
         &mut self,
         name: &str,
@@ -977,7 +939,6 @@ impl Encoder<'_> {
         )))
     }
 
-    // Elab.desugar: @ is the value at the whole trail.
     fn update(
         &mut self,
         spec: &ExceptSpec,
@@ -1051,7 +1012,6 @@ impl Encoder<'_> {
             .iter()
             .map(|arm| self.encode(&arm.body, env, mode))
             .collect::<Result<Vec<_>>>()?;
-        // Standardize: a CASE with no OTHER ends in an unknown value.
         let other = match other {
             Some(other) => self.encode(other, env, mode)?,
             None => idv_term(self.get_case_error()),
@@ -1312,7 +1272,6 @@ impl Encoder<'_> {
                 &self.encode_idvs(elements, env, mode)?,
             ))),
             ExprCore::Fcn { bounds, body } => self.encode_function(bounds, body, env, mode),
-            // Rewrite.elim_multiarg: f[a, b] applies f to the tuple <<a, b>>.
             ExprCore::FcnApp { function, args } => {
                 let encoded_function = self.encode_idv(function, env, mode)?;
                 let args = self.encode_idvs(args, env, mode)?;
@@ -1397,7 +1356,6 @@ impl Encoder<'_> {
     }
 }
 
-// Expected values from running the TypeScript.
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1651,7 +1609,6 @@ mod tests {
                 "a reference outside the obligation"
             ))
         );
-        // The TypeScript throws a TypeError reading the missing argument.
         assert_eq!(
             encoder.encode_bool(&apply(Builtin::Neg, Vec::new()), &env, &neither_mode()),
             Err(ObligationError::assert_failure())

@@ -8,14 +8,11 @@ import { collapseWhitespace, getDigest } from "./tlapm-digest";
 
 export type BackendVerdict = "unsat" | "sat" | "unknown";
 
-// One backend run: a digest of the input tlapm sent and what the backend answered. tlapm frames an
-// obligation as unsat when the backend proves it. Zenon and Isabelle only ever find a proof or give up.
 interface BackendRecord<Verdict extends BackendVerdict = BackendVerdict> {
   input: string;
   verdict: Verdict;
 }
 
-// tlapm proves a trivial obligation itself, without a backend.
 interface TrivialObligationRecord {
   id: number;
   loc: string;
@@ -38,13 +35,11 @@ interface ProvedObligationRecord extends DecidedObligationRecord {
   status: "proved";
 }
 
-// tlapm's reason is "false" when a backend refuted the obligation, "timeout", or its own message.
 interface FailedObligationRecord extends DecidedObligationRecord {
   status: "failed";
   reason?: string;
 }
 
-// tlapm stopped before a backend answered.
 interface UnfinishedObligationRecord {
   id: number;
   loc: string;
@@ -71,7 +66,6 @@ export const getObligationCount = (record: ModuleProofRecord) => record.obligati
 
 export const PROOFS_PATH = join(CONFORMANCE_DIRECTORY, "proofs.json");
 
-// The backend inputs themselves take hundreds of megabytes, so only their digests are committed.
 export const PROOF_INPUTS_DIRECTORY = join(CONFORMANCE_DIRECTORY, ".proofs");
 
 // Comments carry tlapm's version and the module's path, which differ between machines.
@@ -81,11 +75,8 @@ const removeComments = (text: string) =>
     .filter((line) => !line.startsWith(";"))
     .join("\n");
 
-// Digests an SMT-LIB or Zenon input.
 export const getInputDigest = (text: string) => getDigest(collapseWhitespace(removeComments(text)));
 
-// An Isabelle theory with its comments removed and its theory name, which tlapm takes from a
-// temporary file, made the same.
 export const normalizeTheory = (text: string) =>
   collapseWhitespace(
     text.replace(/\(\*[\s\S]*?\*\)/g, "").replace(/\btlapm_[0-9a-f]+\b/g, "tlapm"),
@@ -123,8 +114,6 @@ export const getLs4Verdict = (output: string): BackendVerdict => {
   return answer === undefined ? "unknown" : answer.startsWith("UNSAT") ? "unsat" : "sat";
 };
 
-// The records of the modules whose ids contain the --filter argument, or of every module, less
-// those whose ids contain the --skip argument.
 export const readProofRecords = (): ModuleProofRecord[] => {
   if (!existsSync(PROOFS_PATH)) {
     console.error("Run conformance:record-proofs first");
@@ -142,8 +131,6 @@ export const readProofRecords = (): ModuleProofRecord[] => {
 
 const libraryModules = getLibraryModules();
 
-// Reads a module the corpus module at path uses, where tlapm finds it: in the module's directory,
-// then the -I library, then tlapm's own standard library.
 export const readModule = (path: string, name: string) => {
   const file = [
     join(dirname(path), `${name}.tla`),
@@ -155,14 +142,9 @@ export const readModule = (path: string, name: string) => {
 
 export const getModuleLoader = (path: string) => (name: string) => readModule(path, name)?.source;
 
-// The obligations of a corpus module, and the text each backend receives for each [id, prover] of
-// encode. A submodule reports its own obligations, before the module that contains it.
 export const getModuleObligations = (path: string, encode: [number, string][] = []) =>
   getObligations(path, readFileSync(path, "utf8"), (name) => readModule(path, name), encode);
 
-// The obligations of a corpus module by id, and the text prover receives for each of ids that the
-// module has an obligation for that isEncoded keeps, by id, or the error that stops it. The SMT
-// encoder counts its CASE errors across them, in the order of ids.
 export const getModuleEncodings = (
   path: string,
   ids: number[],
@@ -180,14 +162,11 @@ export const getModuleEncodings = (
     encoded.map((id): [number, string] => [indexes.get(id) ?? -1, prover]),
   ).encodings;
   return {
-    // As in a map, the last obligation with an id is the one it names.
     obligations: new Map(listed.map((obligation) => [obligation.id, obligation])),
     encodings: new Map(encoded.map((id, index) => [id, encodings[index]])),
   };
 };
 
-// Prints how many results have each verdict, then the ones worth a look, all of them with
-// --verbose and otherwise the first 20.
 export const printResults = <Result extends { verdict: string }>(
   results: Result[],
   verdicts: readonly Result["verdict"][],

@@ -1,14 +1,9 @@
-//! The checks of the TLA+ extension's rules for booleans, CHOOSE, natural numbers, bounded
-//! quantifiers and equal propositions, after the lemmas in Zenon.thy that justify them.
-
 use super::terms::{
     Checked, Checker, RuleSpec, Term, TermKind, ensure, equal, equiv, expect_app, expect_not,
     instantiate, is_variable, member, not, spec, term,
 };
 use crate::proof::RuleName;
 
-// From P and a = b, or ~P and a = b, where P is one side: P differs from that side, or the other
-// side holds.
 fn get_proposition_equality_spec(
     args: &[Term],
     is_negated: bool,
@@ -35,8 +30,6 @@ fn get_proposition_equality_spec(
     )
 }
 
-// a = TRUE, TRUE = a, ~(a = TRUE) and the like: the side `constant` is TRUE or FALSE, and the
-// other side holds or fails.
 fn get_boolean_equality_spec(
     args: &[Term],
     is_negated: bool,
@@ -145,7 +138,6 @@ fn notex_in(args: &[Term], checker: &mut Checker<'_>) -> Checked<RuleSpec> {
     )
 }
 
-/// `TLA_RULES`.
 pub fn tla_rules(
     name: RuleName,
     args: &[Term],

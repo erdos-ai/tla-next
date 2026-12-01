@@ -5,7 +5,6 @@ const EXIT_STATUSES: Record<string, string> = {
   "postcondition-violation": "assumption-violation",
 };
 
-// The fields of an outcome that two runs of a model must agree on.
 export const OUTCOME_FIELDS = [
   "status",
   "violation",

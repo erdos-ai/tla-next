@@ -1,17 +1,13 @@
-// Ported from Z3 (src/math/lp/lar_constraints.h), MIT license, see z3-license.txt. The bounds
-// that the theory asserts on columns, each with a leaf dependency on its own index, and the set of
-// active ones, both undone by pop.
+// Ported from Z3 (src/math/lp/lar_constraints.h), MIT license, see z3-license.txt.
 use crate::lp::dependency::{Dependency, mk_leaf};
 use crate::lp::numeric_pair::Impq;
 
-// lconstraint_kind: flipping negates the kind, and halving a non-strict kind gives the strict one.
 pub type ConstraintKind = i32;
 pub const KIND_LE: ConstraintKind = -2;
 pub const KIND_LT: ConstraintKind = -1;
 pub const KIND_EQ: ConstraintKind = 0;
 pub const KIND_GT: ConstraintKind = 1;
 pub const KIND_GE: ConstraintKind = 2;
-// NE: a kind of nla's inequalities, never of a bound the theory asserts.
 pub const KIND_NE: ConstraintKind = 3;
 
 pub struct LarConstraint {
@@ -20,7 +16,6 @@ pub struct LarConstraint {
     pub rhs: Impq,
     pub dep: Dependency,
     pub is_active: bool,
-    // Made for the atom of an nla lemma.
     pub is_auxiliary: bool,
 }
 
@@ -34,7 +29,6 @@ pub struct ConstraintSet {
     pub constraints: Vec<LarConstraint>,
     active: Vec<usize>,
     scopes: Vec<ConstraintScope>,
-    // m_is_auxiliary_mode: whether new constraints are auxiliary.
     pub is_auxiliary_mode: bool,
 }
 

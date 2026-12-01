@@ -1,6 +1,5 @@
 //! A port of tlapm's obligation generation (Proof.Gen and Module.Gen): leaf proofs become
 //! obligations whose context is everything the proof may use at that point.
-//! A port of `src/obligations/generate.ts`.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -20,7 +19,6 @@ use crate::proof::{
 use crate::substitution::shift_expr;
 use crate::temporal::get_scope_time;
 
-/// `AT_NOWHERE`.
 pub fn at_nowhere() -> Expr {
     located(ExprCore::At { is_except: false }, None)
 }
@@ -44,7 +42,6 @@ pub fn get_true(from: &ExprProps) -> Expr {
     )
 }
 
-/// The properties `at` takes from a step: its location.
 fn get_step_props(props: &ProofProps) -> ExprProps {
     ExprProps {
         location: props.location.clone(),
@@ -52,13 +49,11 @@ fn get_step_props(props: &ProofProps) -> ExprProps {
     }
 }
 
-/// `context[context.length - index]`, which is undefined out of range.
 fn get_from_end(context: &[Hyp], index: isize) -> Option<(usize, &Hyp)> {
     let position = usize::try_from(to_index(context.len()).checked_sub(index)?).ok()?;
     context.get(position).map(|hyp| (position, hyp))
 }
 
-/// `{...hyp, visibility}` on a fact or a definition.
 fn with_visibility(hyp: &HypNode, visibility: Visibility) -> Hyp {
     let core = match &hyp.core {
         HypCore::Fact {
@@ -90,7 +85,6 @@ fn with_visibility(hyp: &HypNode, visibility: Visibility) -> Hyp {
     hyp.with_core(core)
 }
 
-// Each visible fact of the sequent, shifted past the hypotheses after it.
 fn get_assumed_facts(offset: usize, sequent: &Sequent) -> Result<Vec<Expr>> {
     let length = sequent.context.len();
     let mut facts = Vec::new();
@@ -214,8 +208,6 @@ pub fn use_assertion(
     })
 }
 
-// A cited fact or step keeps the scope it was proved in, and any other fact, a declaration's
-// name included, takes the current one.
 fn get_fact_time(context: &[Hyp], fact: &ExprNode, time: Time) -> Time {
     let ExprCore::Ix { index } = fact.core else {
         return time;
@@ -255,8 +247,6 @@ pub(crate) fn set_definition(
     Ok(result)
 }
 
-/// A `Mem` of a second argument TypeScript would read as undefined, which tlapm never makes, does
-/// not match.
 fn is_domain_match(fact: &ExprNode, domain: &ExprNode) -> bool {
     is_builtin_apply(fact, Builtin::Mem).is_some_and(|args| {
         matches!(
@@ -357,7 +347,6 @@ fn get_obligation_count(props: &ProofProps) -> usize {
     props.obligations.as_ref().map_or(0, Vec::len)
 }
 
-/// A step's proof, for the steps that have one.
 fn get_step_proof(step: &Step) -> Option<&Proof> {
     match &step.core {
         StepCore::Assert { proof, .. }
@@ -426,15 +415,12 @@ pub struct ModuleSummary {
     pub theorems: Vec<TheoremSummary>,
 }
 
-/// What `generateModule` returns.
 #[derive(Clone, Debug)]
 pub struct GeneratedModule {
     pub obligations: Vec<Obligation>,
     pub summary: ModuleSummary,
 }
 
-/// `createGenerator`'s closure. It takes `on_warning` with each module, so the caller can lend it
-/// to others between modules.
 pub struct Generator {
     input_files: HashSet<String>,
     lines: LineRange,
@@ -712,7 +698,6 @@ impl Generator {
         ))
     }
 
-    // The definitions go first, then each fact on its own, shifting the facts after it.
     fn mutate(
         &self,
         on_warning: &mut Warn,
@@ -763,7 +748,6 @@ impl Generator {
         Ok((last, [first, others].concat()))
     }
 
-    /// Module.Gen.generate.
     pub fn generate_module(
         &self,
         on_warning: &mut Warn,
@@ -897,11 +881,6 @@ mod tests {
     use crate::expression::{Bound, BoundDomain, Level, Modal, ObligationWarning, Quantifier};
     use crate::module::{Declaration, ModuleUnit};
     use crate::pragma::OldMethod;
-
-    // The fixtures are the inputs `generate.ts` received under Bun: the Mules normalize made from
-    // small modules with proofs of every step kind, and hand-built ones. They are S-expressions,
-    // read below, and the expected values are what `generate.ts` returned for them, compared as a
-    // canonical JSON dump (sorted keys, no undefined), by its length and FNV-1a hash.
 
     #[derive(Debug)]
     enum Sexp {
@@ -1038,7 +1017,6 @@ mod tests {
         }
     }
 
-    /// `@line:column-line:column`, then `@file` when the file is not M.tla.
     fn read_locus(sexp: &Sexp) -> Option<Locus> {
         optional(sexp, |sexp| {
             let mut parts = atom(sexp).trim_start_matches('@').split('@');
@@ -1429,7 +1407,6 @@ mod tests {
         }
     }
 
-    /// JSON as `JSON.stringify` writes it, with each object's keys sorted and absent ones left out.
     enum Json {
         Raw(String),
         Array(Vec<Json>),
@@ -1737,7 +1714,6 @@ mod tests {
         output
     }
 
-    /// The length and FNV-1a hash of a dump, as the expectations give them.
     fn digest(value: &Json) -> (usize, String) {
         let text = to_text(value);
         let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -1791,7 +1767,6 @@ mod tests {
             .collect()
     }
 
-    /// Checks a module's obligations and summary against the TypeScript's.
     fn check(
         fixture: &str,
         files: &[&str],
@@ -2242,8 +2217,6 @@ mod tests {
     fn proves_and_uses_assertions() {
         let context = list(&parse(HELPER_CONTEXT), read_hyp);
         let goal = read_expr(&parse(HELPER_GOAL));
-        // Per step, then per time: the proving sequent's time and digest, and the using sequent's
-        // digest without and with SUFFICES.
         let expected = [
             [
                 (

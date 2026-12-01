@@ -1,6 +1,3 @@
-//! TLC's order of values, as `compareValues` in `src/values.ts` gives it for the values the front
-//! end knows: strings and model values by when TLC first interned their texts.
-
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -81,7 +78,6 @@ impl ValueOrder<'_> {
                     Ordering::Equal
                 }
             }
-            // `compareFunctions` on two records: their sizes, then their names, then their values.
             (ConfigValue::Record(left), ConfigValue::Record(right)) => {
                 if left.len() != right.len() {
                     return Ok(left.len().cmp(&right.len()));
@@ -108,7 +104,6 @@ impl ValueOrder<'_> {
         })
     }
 
-    /// `compareStrings`: by the texts' ranks.
     pub fn compare_strings(&self, left: &str, right: &str) -> Result<Ordering> {
         if left == right {
             return Ok(Ordering::Equal);
@@ -136,7 +131,6 @@ impl ValueOrder<'_> {
         if elements.len() < 2 || is_sorted {
             return Ok(ConfigValue::Set(elements));
         }
-        // Sorting compares the elements pairwise; a comparison that fails stops the front end.
         let mut sorted = elements.clone();
         try_sort_by(&mut sorted, &mut |left, right| self.compare(left, right))?;
         let mut unique: Vec<ConfigValue> = Vec::with_capacity(sorted.len());
@@ -192,8 +186,6 @@ pub(crate) fn try_sort_by<T: Clone>(
     Ok(())
 }
 
-/// How comparing two of the configuration's values in TLC's classes ends: their order, or the
-/// message TLC fails with.
 enum Compared {
     Order(Ordering),
     Failed(String),

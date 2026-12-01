@@ -1,6 +1,3 @@
-//! How the binary backs the search's large regions of memory.
-
-/// On Linux, huge pages, where transparent huge pages are on for regions that ask for them.
 #[cfg(target_os = "linux")]
 pub const LARGE_REGION_ADVICE: Option<fn(*const u8, usize)> = Some(advise_huge_pages);
 

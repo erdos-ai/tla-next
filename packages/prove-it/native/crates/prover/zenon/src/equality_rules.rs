@@ -1,6 +1,4 @@
 // Ported from Zenon's prove.ml, as shipped in tlapm. Copyright 2002 INRIA, see LICENSE.
-//! The rules for equality and other relations: instances that unify a metavariable, matching a
-//! literal against its negation, congruence, reflexivity, symmetry and transitivity.
 
 use std::rc::Rc;
 
@@ -146,7 +144,6 @@ fn make_not_equiv(
     )
 }
 
-/// The string literal's value, an expression, if `expression` is `$string` applied to one.
 pub fn get_string_value(expression: &Expr) -> Option<Expr> {
     expression
         .is_app_with_arity("$string", 1)

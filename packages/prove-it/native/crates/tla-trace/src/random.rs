@@ -186,8 +186,6 @@ pub fn random_subset(random: &mut JavaRandom, count: u64, set: &Value) -> Evalua
             .collect();
         return set_of(drawn);
     }
-    // The lists a product draws an element of each from, and the keys of a function or record.
-    // An empty set, of any shape, draws nothing.
     let product = match set {
         Value::Lazy(lazy) => match &***lazy {
             Lazy::FunctionSet(domain, range) => {
@@ -222,7 +220,6 @@ pub fn random_subset(random: &mut JavaRandom, count: u64, set: &Value) -> Evalua
             .collect();
         return set_of(drawn);
     };
-    // TLC indexes a product with a BigInteger, which i128 holds exactly up to its maximum.
     let Some(size) = lists
         .iter()
         .try_fold(1u128, |size, list| size.checked_mul(list.len() as u128))
@@ -288,8 +285,6 @@ pub fn random_subset_set(
     Ok(value)
 }
 
-/// Shapes whose size and fingerprint normalization the value tree can preserve without deferred
-/// function evaluation or a lazy set's mutable conversion cache.
 pub fn subset_set_input_is_known(value: &Value) -> bool {
     match value {
         Value::Unsorted(_) | Value::Lambda(_) | Value::Lazy(_) => false,

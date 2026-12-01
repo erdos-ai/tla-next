@@ -1,15 +1,9 @@
-//! The TLA+ translation of an exploded algorithm, as `pcal.PcalTLAGen.generate` writes it. It
-//! covers a uniprocess algorithm without procedures whose steps are assignments, ifs, awaits,
-//! eithers, withs, prints, asserts and skips; anything else declines with the construct it lacks.
-
 use super::ast::{
     Algorithm, AlgorithmBody, BUILTIN, Expr, IDENT, STRING, StmtKind, StmtRef, VarDecl, clone_expr,
     create_normalized_expr, create_token, get_java_length, get_token_width, substitute_expr,
 };
 use super::{PcalError, bug, error, error_at};
 
-/// What generation needs beyond the exploded AST: ParseAlgorithm's omitPC and
-/// omitStutteringWhenDone, and the options PcalParams holds.
 pub struct GenOptions<'a> {
     pub omit_pc: bool,
     pub omit_stuttering_when_done: bool,
@@ -19,7 +13,6 @@ pub struct GenOptions<'a> {
     pub wrap_column: i64,
 }
 
-/// Why the translation can't be generated natively yet, or the error the Java reports.
 pub enum GenFailure {
     NotNative(String),
     Error(PcalError),
@@ -47,8 +40,6 @@ fn java_substring(text: &str, start: i64, end: i64) -> String {
     String::from_utf16_lossy(&units[start..end])
 }
 
-/// TLAExpr.toStringVector: the expression's lines, each indented by its anchor's move and its
-/// tokens spaced by their columns.
 fn to_string_vector(expr: &Expr) -> Vec<String> {
     let mut result = Vec::new();
     for (index, line) in expr.tokens.iter().enumerate() {
@@ -177,7 +168,6 @@ fn needs_parentheses(lines: &[String]) -> bool {
     need_paren
 }
 
-/// Changed: how many times each variable is assigned along a path.
 #[derive(Clone)]
 struct Changed {
     count: Vec<i64>,
@@ -222,7 +212,6 @@ impl Generator<'_> {
         }
     }
 
-    /// The variables unchanged in `this`, and changed in `other` when it is given.
     fn unchanged_names(&self, this: &Changed, other: Option<&Changed>) -> Vec<&str> {
         self.vars
             .iter()
@@ -234,7 +223,6 @@ impl Generator<'_> {
             .collect()
     }
 
-    /// Changed.Unchanged(ch): the names, comma separated and broken into lines of about ch.
     fn unchanged_lines(&self, this: &Changed, other: Option<&Changed>, width: i64) -> Vec<String> {
         let mut lines = Vec::new();
         let mut current = String::new();
@@ -305,7 +293,6 @@ impl Generator<'_> {
         }
     }
 
-    /// AddSubscriptsToExpr for a uniprocess algorithm: primes the variables already changed.
     fn prime_changed(&self, expr: &Expr, changed: &Changed) -> Result<Expr, PcalError> {
         let mut result = clone_expr(expr);
         let mut names: Vec<String> = Vec::new();
@@ -907,8 +894,6 @@ impl Generator<'_> {
     }
 }
 
-/// PcalTLAGen.generate for an algorithm that PcalTranslate.Explode has exploded into bodies: the
-/// lines of the translation, which the caller puts between the BEGIN and END TRANSLATION lines.
 pub fn generate(
     ast: &Algorithm,
     bodies: &[Vec<StmtRef>],

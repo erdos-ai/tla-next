@@ -1,14 +1,3 @@
-//! A native decline is a decision not to run: hold a run's output until that decision is known.
-//! Nested scopes isolate each specification in a batch. A scope records declines explicitly,
-//! rather than inferring them from an exit code or from the contents of stderr.
-//!
-//! The engine can decline at any point of a search, so no run is known to be native before it
-//! ends. TLC prints each line as it goes, though, and a check runs until it finishes or the user
-//! stops it: a user watching a long check must see its progress, and stopping it must leave what
-//! TLC would have printed so far. So the hold lasts [`HOLD`] from the start of the outermost
-//! scope. After that every scope streams, and a later decline follows what was printed, as the
-//! binary did before it held its output.
-
 use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
@@ -18,8 +7,6 @@ use tla_engine::clock::Instant;
 
 use crate::messages::Output;
 
-/// How long a run's output is held back before it streams. A decline within it prints nothing
-/// but the decline; the front end and the startup take milliseconds, as most declining searches do.
 const HOLD: Duration = Duration::from_secs(2);
 
 enum Decline {
@@ -34,23 +21,15 @@ struct ScopeState {
 
 thread_local! {
     static DECLINES: RefCell<Vec<ScopeState>> = const { RefCell::new(Vec::new()) };
-    /// When the outermost scope started to hold its output, until the hold ends.
     static HELD_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
-    /// How many lowerings of a model are under way, through which output is held however long
-    /// they take.
     static LOWERING: Cell<u32> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Whether a lowering ends past the hold, as a slow one does, for the tests.
     static IS_LOWERING_SLOW: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runs `lower`, the front end's lowering of a model, with the run's output held however long it
-/// takes: the front end declines as it lowers, before the search prints anything of its own, so
-/// a decline there never follows what the run printed. The hold then lasts as it would have, so
-/// output streams at the first write once [`HOLD`] has passed.
 pub(crate) fn holding_through<T>(lower: impl FnOnce() -> T) -> T {
     struct Lowering;
     impl Drop for Lowering {
@@ -112,9 +91,7 @@ impl Drop for Scope {
     }
 }
 
-/// How much longer output is held, or `None` where it streams already.
 pub(crate) fn get_hold_left() -> Option<Duration> {
-    // WebAssembly hands the output over only as the run ends.
     if cfg!(target_arch = "wasm32") {
         return None;
     }
@@ -127,8 +104,6 @@ pub(crate) fn get_hold_left() -> Option<Duration> {
         .filter(|left| !left.is_zero())
 }
 
-// Whether output streams now: true once the hold has lasted [`HOLD`], from then on, unless the
-// run has declined before it streamed, whose output then goes with the decline, however late.
 fn is_streaming() -> bool {
     if cfg!(target_arch = "wasm32") {
         return false;
@@ -165,22 +140,12 @@ pub(crate) fn mark_thrown() {
     });
 }
 
-// The CLI does not retain prints in Outcome. Spill a long run's provisional output to a private
-// temporary file rather than making its memory proportional to the transcript. Hosts that cannot
-// create a temporary file, including WebAssembly, keep the bytes in memory instead. Once the hold
-// ends, the spool hands what it holds to `parent` and passes everything after it straight on.
-//
-// What a spool holds sits where the binary's interrupt handler finds it
-// (`flush_held_on_interrupt`): a user who stops a run while the hold lasts gets what TLC would
-// have printed so far, as after it.
 struct Spool<'p> {
     parent: &'p mut dyn Write,
     is_streaming: bool,
     held: Arc<Mutex<Held>>,
 }
 
-// The bytes a spool holds, in memory or in its temporary file, and whether they are the run's
-// standard error.
 #[derive(Default)]
 struct Held {
     #[cfg(unix)]
@@ -191,7 +156,6 @@ struct Held {
 }
 
 impl Held {
-    // Writes what it holds to `out`, and empties it, removing its temporary file.
     fn drain(&mut self, out: &mut dyn Write) -> io::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((mut file, path)) = self.file.take() {
@@ -217,12 +181,8 @@ impl Held {
     }
 }
 
-/// The spools that hold output, outermost first, which an interrupt prints in that order: an
-/// inner scope's spool takes every write while it lasts, and hands what it holds to the spool
-/// around it only as it ends.
 static SPOOLS: Mutex<Vec<Arc<Mutex<Held>>>> = Mutex::new(Vec::new());
 
-/// Held while a spool changes, so the interrupt handler sees no write half done.
 static SPOOLING: Mutex<()> = Mutex::new(());
 
 thread_local! {
@@ -235,8 +195,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-// Runs a change to the spools, holding `SPOOLING`; a spool that writes to the spool around it
-// changes both in one hold.
 fn spooling<R>(change: impl FnOnce() -> R) -> R {
     struct Depth;
     impl Drop for Depth {
@@ -310,12 +268,10 @@ impl<'p> Spool<'p> {
         }
     }
 
-    /// Hands what the spool holds to `parent`, and empties it.
     fn commit(&mut self) -> io::Result<()> {
         spooling(|| lock(&self.held).drain(self.parent))
     }
 
-    // Starts to stream once the hold is over, with what the spool held first.
     fn is_streamed(&mut self) -> io::Result<bool> {
         if !self.is_streaming && is_streaming() {
             self.is_streaming = true;
@@ -337,8 +293,6 @@ impl<'p> Spool<'p> {
                 match file.write(bytes) {
                     Ok(written) => return Ok(written),
                     Err(_) => {
-                        // An exhausted temporary filesystem must not turn a supported run into a
-                        // decline. Recover the bytes already staged and continue in memory.
                         use std::io::{Read, Seek, SeekFrom};
                         file.seek(SeekFrom::Start(0))?;
                         let mut recovered = Vec::new();
@@ -394,7 +348,6 @@ impl Drop for Spool<'_> {
 /// can tell a print that goes on from one that waits.
 #[cfg(unix)]
 fn print_held(printed: &std::sync::atomic::AtomicU64) {
-    // Counts what passes through to the process's output.
     struct Counted<'a, W: Write>(W, &'a std::sync::atomic::AtomicU64);
     impl<W: Write> Write for Counted<'_, W> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -449,8 +402,6 @@ pub fn flush_held_on_interrupt() {
         fn write(descriptor: i32, bytes: *const std::ffi::c_void, length: usize) -> isize;
     }
 
-    // Runs in the signal's context: it only writes the signal's number to the watcher's socket,
-    // which `write` may do there.
     extern "C" fn on_signal(number: i32) {
         let descriptor = NOTIFY.load(Ordering::Relaxed);
         if descriptor >= 0 {
@@ -466,7 +417,6 @@ pub fn flush_held_on_interrupt() {
         return;
     };
     NOTIFY.store(sender.as_raw_fd(), Ordering::Relaxed);
-    // The sender stays open for the process's life, for the handler.
     std::mem::forget(sender);
     let watcher = std::thread::Builder::new()
         .name("interrupt".into())
@@ -532,8 +482,6 @@ pub(crate) fn run(output: &mut Output<'_>, action: impl FnOnce(&mut Output<'_>) 
     run_scoped(output, action).0
 }
 
-/// Runs `action` in a scope of its own: its exit code, whether it declined, and whether it
-/// printed anything (what streamed before a decline, or all of a run that didn't decline).
 pub(crate) fn run_scoped(
     output: &mut Output<'_>,
     action: impl FnOnce(&mut Output<'_>) -> i32,
@@ -552,9 +500,6 @@ pub(crate) fn run_scoped(
     let outcome = staged.outcome;
     let scope = scope.finish();
     let is_streamed = stdout.is_streaming || stderr.is_streaming;
-    // A run that declines hands the model to another checker, which must find the files as the
-    // run found them. One that doesn't lets go of what it kept, unless an outer scope may still
-    // decline and put back what it wrote.
     let unrestored = match scope.decline {
         Some(_) => tla_values::written::restore(written),
         None => {
@@ -562,8 +507,6 @@ pub(crate) fn run_scoped(
             Vec::new()
         }
     };
-    // A decline that leaves a file otherwise than the run found it isn't one another checker may
-    // take up: it says what it couldn't put back, and not that it declined.
     if let (Some(decline), false) = (&scope.decline, unrestored.is_empty()) {
         let reason = match decline {
             Decline::Message(reason) => reason.as_str(),
@@ -580,14 +523,11 @@ pub(crate) fn run_scoped(
         return (status, false, true);
     }
     match &scope.decline {
-        // What streamed stays, as TLC printed it, the decline's own note among it; what is held
-        // goes with the decline.
         Some(Decline::Message(_)) if stderr.is_streaming => {}
         Some(Decline::Message(reason)) => {
             let _ = writeln!(stderr.parent, "prove-it: not native yet: {reason}");
         }
         Some(Decline::Thrown) => {
-            // SourcesHost communicates this decline through Outcome rather than stderr.
             output.outcome = outcome;
         }
         None => {
@@ -686,8 +626,6 @@ mod tests {
         assert!(stderr.is_empty());
     }
 
-    // A decline that can't put back a file it wrote says so, and doesn't decline: another checker
-    // must not take up the model over files the run changed.
     #[cfg(unix)]
     #[test]
     fn a_decline_that_cannot_put_a_file_back_says_so() {
@@ -706,7 +644,6 @@ mod tests {
         };
         let (status, declined, printed) = super::run_scoped(&mut output, |inner| {
             tla_values::written::keep_file(&file).unwrap();
-            // What the run made there, `remove_file` can't take away.
             std::fs::create_dir(&file).unwrap();
             writeln!(inner.out, "discard").unwrap();
             mark_declined("unsupported model");
@@ -747,8 +684,6 @@ mod tests {
         assert_eq!(output, content);
     }
 
-    // A model whose lowering declines, and takes longer than the hold, prints the decline alone:
-    // the check reports it once the lowering has returned.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_slow_lowering_that_declines_prints_the_decline_alone() {
@@ -789,7 +724,6 @@ mod tests {
         );
     }
 
-    // A lowering holds the output past the hold's end, so a decline in it prints nothing else.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_decline_as_the_model_lowers_prints_nothing_however_long_it_takes() {
@@ -820,8 +754,6 @@ mod tests {
         assert_eq!(stderr, b"prove-it: not native yet: unsupported model\n");
     }
 
-    // After the hold, what was held and everything after it goes straight through, and a decline
-    // follows what streamed.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn output_streams_after_the_hold_and_a_later_decline_follows_it() {

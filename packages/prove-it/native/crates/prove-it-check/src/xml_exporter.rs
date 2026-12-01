@@ -1,6 +1,3 @@
-//! `prove-it tla2sany.xml.XMLExporter ...`: `exportXml` in `src/cli/xml-exporter.ts`, SANY's
-//! XMLExporter of TLC master, which prints a spec's semantic tree as XML.
-
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
@@ -23,7 +20,6 @@ fn bold(text: &str) -> String {
     format!("\x1b[1m{text}\x1b[0m")
 }
 
-/// The usage that XMLExporter.printUsage prints with UsageGenerator.
 fn get_usage() -> String {
     let options = [
         (
@@ -145,7 +141,6 @@ fn print_missing_root(
     XML_EXPORT_SPEC_PARSING_FAILURE
 }
 
-/// Runs XMLExporter with the arguments after its class name.
 pub fn run_xml_exporter(args: &[String], output: &mut Output<'_>) -> Result<i32, String> {
     if args.is_empty() {
         return Ok(print_usage_error(

@@ -1,5 +1,3 @@
-// Worker threads as Web Workers, or as Node's worker_threads where there are none.
-
 import { MissingBuildFileError } from "./errors";
 
 const WORKER_THREADS_MODULE = "node:worker_threads";

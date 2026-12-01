@@ -1,14 +1,5 @@
 // Ported from Z3 (src/math/dd/dd_pdd.h, src/math/dd/dd_pdd.cpp, src/math/dd/pdd_eval.h), MIT
-// license, see z3-license.txt. Polynomial decision diagrams over the rationals, which nla's Grobner
-// solver works on: a node is x*hi + lo for the variable x at its level, lo has no x, and the leaves
-// are values. Only the free semantics is ported, the one nla and dd::solver use: not mod2, mod2N or
-// zero_one_vars, nor what only those or polysat use (the boolean operations, substitution of
-// values, resolve, quot_rem, and division without the inverse). Nodes are never freed, so there is
-// no garbage collection: node indices match Z3's until its first collection, and the node limit
-// counts every node made. The op cache keys on both operands, where Z3's eq_entry compares the
-// first operand of one entry with the second of the other.
-//
-// A Pdd is a node index, and its operations are the manager's methods, which take it by value.
+// license, see z3-license.txt.
 use std::collections::{HashMap, HashSet};
 
 use prove_num::{Rational, get_gcd};
@@ -25,7 +16,6 @@ const SUB_OP: u8 = 3;
 const MINUS_OP: u8 = 4;
 const MUL_OP: u8 = 5;
 const REDUCE_OP: u8 = 6;
-// Nodes below this index stand for the operations in the op cache, besides 0 and 1.
 const NO_OP: usize = 10;
 const INITIAL_FREE_NODES: usize = 1024;
 
@@ -167,7 +157,6 @@ impl PddManager {
         self.levels[node.0]
     }
 
-    // A value node is at level 0, so its var is the lowest variable, as in Z3.
     pub fn var(&self, node: Pdd) -> usize {
         self.level2var[self.levels[node.0]]
     }
@@ -246,7 +235,6 @@ impl PddManager {
             let value = self.val(poly).pow(exponent);
             return self.mk_val(value);
         }
-        // j even: pow(p,2*j') = pow(p*p,j'); j odd: pow(p,2*j'+1) = p*pow(p*p,j')
         let square = self.mul(poly, poly);
         let half = self.pow(square, exponent / 2)?;
         Ok(if exponent % 2 == 1 {
@@ -256,8 +244,6 @@ impl PddManager {
         })
     }
 
-    // apply: operations grow the node limit where Z3 catches mem_out, collects garbage, retries and
-    // then doubles the limit. Without garbage to collect, only the doubling matters.
     fn apply(&mut self, first: Pdd, second: Pdd, op: u8) -> Pdd {
         self.while_applying(|manager| manager.apply_rec(first, second, op))
     }
@@ -360,30 +346,24 @@ impl PddManager {
             }
             SUB_OP => {
                 if self.is_val(first) || (!self.is_val(second) && first_level < second_level) {
-                    // p - (ax + b) = -ax + (p - b)
                     let lo = self.apply_rec(first, self.lo(second), op)?;
                     let hi = self.minus_rec(self.hi(second))?;
                     return self.make_node(second_level, lo, hi);
                 }
                 if self.is_val(second) || first_level > second_level {
-                    // (ax + b) - k = ax + (b - k)
                     let lo = self.apply_rec(first_lo, second, op)?;
                     return self.make_node(first_level, lo, first_hi);
                 }
-                // (ax + b) - (cx + d) = (a - c)x + (b - d)
                 let lo = self.apply_rec(first_lo, self.lo(second), op)?;
                 let hi = self.apply_rec(first_hi, self.hi(second), op)?;
                 self.make_node(first_level, lo, hi)
             }
             MUL_OP => {
                 if self.is_val(second) || first_level != second_level {
-                    // (x*hi(p)+lo(p))*b = x*hi(p)*b + lo(p)*b
                     let lo = self.apply_rec(first_lo, second, op)?;
                     let hi = self.apply_rec(first_hi, second, op)?;
                     return self.make_node(first_level, lo, hi);
                 }
-                // (xa + b)(xc + d) = x(x*ac + ad + bc) + bd, where ad + bc may be x*e + f, so that the
-                // hi child is x*(ac + e) + f.
                 let ac = self.apply_rec(first_hi, self.hi(second), op)?;
                 let ad = self.apply_rec(first_hi, self.lo(second), op)?;
                 let bc = self.apply_rec(first_lo, self.hi(second), op)?;
@@ -435,7 +415,6 @@ impl PddManager {
         Ok(result)
     }
 
-    // reduce_on_match: the monomials of a that lm(b) divides become (b - lt(b))/lm(b).
     fn reduce_on_match(&mut self, first: Pdd, second: Pdd) -> Result<Pdd, SmtError> {
         let mut current = first;
         while self.lm_occurs(second, current) {
@@ -446,7 +425,6 @@ impl PddManager {
         Ok(current)
     }
 
-    // lm_occurs: whether the leading monomial of p divides a monomial of q.
     fn lm_occurs(&mut self, first: Pdd, second: Pdd) -> bool {
         let mut divisor = self.first_leading(first);
         let mut target = second;
@@ -471,7 +449,6 @@ impl PddManager {
         }
     }
 
-    // lt_quotient: minus the r such that lt(p)*r is a monomial of q, given lm_occurs(p, q).
     fn lt_quotient(&mut self, first: Pdd, second: Pdd) -> Result<Pdd, SmtError> {
         let mut divisor = self.first_leading(first);
         let mut target = second;
@@ -501,8 +478,6 @@ impl PddManager {
         self.apply_rec(self.var2pdd[self.var(second)], quotient, MUL_OP)
     }
 
-    // try_spoly: a*q*qc - b*p*pc, where p = lcm(lm(a),lm(b))/lm(a), q = lcm(lm(a),lm(b))/lm(b) and pc
-    // and qc are the leading coefficients of a and b, when the leading monomials share a variable.
     pub fn try_spoly(&mut self, first: Pdd, second: Pdd) -> Result<Option<Pdd>, SmtError> {
         let Some(factors) = self.common_factors(first, second) else {
             return Ok(None);
@@ -573,7 +548,6 @@ impl PddManager {
         }
     }
 
-    // lm_lt: compares the leading monomials, then the monomials in degree-lex order.
     pub fn lm_lt(&mut self, first: Pdd, second: Pdd) -> bool {
         let mut first_node = self.first_leading(first);
         let mut second_node = self.first_leading(second);
@@ -652,8 +626,6 @@ impl PddManager {
         }
     }
 
-    // first_leading: the first node with a term of the leading monomial, the monomial of highest
-    // degree and then highest variables.
     fn first_leading(&mut self, node: Pdd) -> Pdd {
         let mut current = node;
         while !self.is_val(current)
@@ -688,7 +660,6 @@ impl PddManager {
         degree
     }
 
-    // factor: p = lc*v^degree + rest, where the degree of v in rest is below degree.
     pub fn factor(
         &mut self,
         poly: Pdd,
@@ -754,7 +725,6 @@ impl PddManager {
         Ok(PddFactor { lc, rest })
     }
 
-    // is_binary: v1, x*v1 + v2 or x*v1 + y*v2 + v3, for values v1, v2 and v3.
     pub fn is_binary(&self, node: Pdd) -> bool {
         let lo = self.lo(node);
         self.is_val(node)
@@ -762,8 +732,6 @@ impl PddManager {
                 && (self.is_val(lo) || (self.is_val(self.hi(lo)) && self.is_val(self.lo(lo)))))
     }
 
-    // get_powers: the variables with a power above 1. The var of a value node is the lowest
-    // variable, so Z3 counts a value under that variable as one more power of it.
     pub fn get_powers(&self, poly: Pdd) -> Vec<PddPower> {
         let mut powers = Vec::new();
         let mut marked = HashSet::new();
@@ -795,7 +763,6 @@ impl PddManager {
         powers
     }
 
-    // var_is_leaf: whether every node of v has values as children.
     pub fn var_is_leaf(&self, poly: Pdd, variable: usize) -> bool {
         let mut marked = HashSet::new();
         let mut todo = vec![poly];
@@ -885,8 +852,6 @@ impl PddManager {
         }
     }
 
-    // insert_node: Z3 adds half as many free nodes again when they run out, and is out of memory
-    // when the nodes already number more than the limit.
     fn insert_node(&mut self, level: usize, lo: usize, hi: usize) -> Result<Pdd, SmtError> {
         let key = (level, lo, hi);
         if let Some(&existing) = self.node_table.get(&key) {
@@ -909,8 +874,6 @@ impl PddManager {
         Ok(node)
     }
 
-    // The operations of TypeScript's Pdd class.
-
     pub fn is_zero(&self, poly: Pdd) -> bool {
         poly == ZERO_PDD
     }
@@ -927,39 +890,32 @@ impl PddManager {
         !self.is_val(poly) && self.is_zero(self.lo(poly)) && self.is_one(self.hi(poly))
     }
 
-    // a*x for a value a.
     pub fn is_unary(&self, poly: Pdd) -> bool {
         !self.is_val(poly) && self.is_zero(self.lo(poly)) && self.is_val(self.hi(poly))
     }
 
-    // x + b for a value b.
     pub fn is_offset(&self, poly: Pdd) -> bool {
         !self.is_val(poly) && self.is_val(self.lo(poly)) && self.is_one(self.hi(poly))
     }
 
-    // Pdd.add(Rational).
     pub fn add_val(&mut self, poly: Pdd, value: Rational) -> Result<Pdd, SmtError> {
         let value_pdd = self.mk_val(value)?;
         Ok(self.add(value_pdd, poly))
     }
 
-    // Pdd.sub(Rational).
     pub fn sub_val(&mut self, poly: Pdd, value: Rational) -> Result<Pdd, SmtError> {
         self.add_val(poly, value.neg())
     }
 
-    // Pdd.mul(Rational).
     pub fn mul_val(&mut self, poly: Pdd, value: Rational) -> Result<Pdd, SmtError> {
         let value_pdd = self.mk_val(value)?;
         Ok(self.mul(value_pdd, poly))
     }
 
-    // div: in the free semantics, multiplication by the inverse, which shares the op cache.
     pub fn div(&mut self, poly: Pdd, divisor: &Rational) -> Result<Pdd, SmtError> {
         self.mul_val(poly, Rational::one().div(divisor))
     }
 
-    // var_factors: the variables that divide every monomial, with their product divided out.
     pub fn var_factors(&mut self, poly: Pdd) -> Result<PddVarFactors, SmtError> {
         let none = PddVarFactors {
             vars: Vec::new(),
@@ -1012,7 +968,6 @@ impl PddManager {
         })
     }
 
-    // Moves the variables in both lists to lo_and_hi and keeps the rest in place, by level.
     fn merge_var_factors(
         &self,
         lo_vars: &mut Vec<usize>,
@@ -1059,7 +1014,6 @@ impl PddManager {
         Ok(product)
     }
 
-    // subst_pdd: replaces the variable by the polynomial, without the op cache.
     pub fn subst_pdd(
         &mut self,
         poly: Pdd,
@@ -1083,7 +1037,6 @@ impl PddManager {
         Ok(self.add(product, lo))
     }
 
-    // The monomials, hi before lo, each with its variables from the highest level down.
     pub fn monomials(&self, poly: Pdd) -> Vec<PddMonomial> {
         let mut monomials = Vec::new();
         let mut nodes: Vec<IteratorNode> = Vec::new();
@@ -1138,7 +1091,6 @@ impl PddManager {
         monomials
     }
 
-    // The coefficients, each marked as the constant term or not. Zero yields one constant 0.
     pub fn coefficients(&self, poly: Pdd) -> Vec<PddCoefficient> {
         let mut coefficients = Vec::new();
         let mut nodes = Vec::new();
@@ -1168,7 +1120,6 @@ impl PddManager {
         coefficients
     }
 
-    // Pdd.toString.
     pub fn display(&self, poly: Pdd) -> String {
         let mut text = String::new();
         for monomial in self.monomials(poly) {
@@ -1213,7 +1164,6 @@ impl PddManager {
     }
 }
 
-// pdd_eval: the value of the polynomial under the values of its variables.
 pub fn evaluate_pdd(
     manager: &PddManager,
     poly: Pdd,
@@ -1242,8 +1192,6 @@ pub(crate) mod tests {
         Rational::from(value)
     }
 
-    // A pdd with its manager, so that the tests read as the TypeScript's method chains, in the
-    // same order of operations.
     #[derive(Clone, Copy)]
     pub(crate) struct Poly<'m> {
         pub manager: &'m RefCell<PddManager>,
@@ -1600,8 +1548,6 @@ pub(crate) mod tests {
             get_powers(y * z * z + y),
             vec![PddPower { var: 2, degree: 2 }]
         );
-        // As in Z3, a value under the lowest variable counts as one more power of it: x + 1 reports
-        // x^2, and x^2*y reports x^3.
         assert_eq!(get_powers(x + 1), vec![PddPower { var: 0, degree: 2 }]);
         assert_eq!(get_powers(poly), vec![PddPower { var: 0, degree: 3 }]);
         assert_eq!(manager.borrow_mut().degree(poly.pdd), 3);

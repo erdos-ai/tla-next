@@ -1,17 +1,3 @@
-// Differential fuzzing of the native prove-it binary against TLC, beyond the corpus: seeded
-// random TLA+ modules, each a batch of constant expressions over the standard modules (Naturals,
-// Integers, Sequences, FiniteSets, Bags, TLC), CHOOSE, recursion, functions, records, sets and
-// strings that the module prints with PrintT in ASSUMEs, or a small state machine with an invariant
-// and a temporal property. TLC and prove-it run each module with the command line the
-// differential gives a corpus model, and their normalised outputs must be equal. A run prove-it
-// declines as not native yet is counted, not failed.
-//
-// A batch that differs is split, expression by expression, to the first one whose module alone
-// differs, and that module is written to --out with TLC's and prove-it's outputs beside it.
-// Usage: TLA2TOOLS_JAR=... bun scripts/run.ts fuzz-tlc --native path [--seed 1] [--runs 200]
-//        [--batch 12] [--kind expr|spec|both] [--concurrency 3] [--out dir]
-//        bun scripts/run.ts fuzz-tlc --native path --replay dir   (re-runs saved cases)
-
 import { spawn } from "node:child_process";
 import {
   existsSync,
@@ -42,7 +28,6 @@ const concurrency = Number(getOption("--concurrency") ?? 3);
 const outDirectory = resolve(getOption("--out") ?? "fuzz-out");
 const replayDirectory = getOption("--replay");
 
-// A small, seeded generator (mulberry32), so a seed names the same modules on every machine.
 const makeRandom = (start: number) => {
   let state = start >>> 0;
   const next = () => {
@@ -59,7 +44,6 @@ const makeRandom = (start: number) => {
 };
 type Random = ReturnType<typeof makeRandom>;
 
-// The types an expression is generated at.
 type Type =
   | { k: "int" }
   | { k: "bool" }
@@ -112,7 +96,6 @@ class Generator {
     return `v${scope.counter.n}`;
   }
 
-  // A small finite set of the given element type, to bind a variable over.
   smallSet(t: Type, scope: Scope, depth: number): string {
     const r = this.r;
     if (t.k === "int" && r.chance(0.5)) {
@@ -200,8 +183,6 @@ class Generator {
     return this.paren(r.pick(all)());
   }
 
-  // Whether to generate a form that may fail, as applying a function outside its domain, so
-  // TLC's failures compare too; most forms are guarded, so a batch mostly runs to its end.
   risky() {
     return this.r.chance(0.06);
   }
@@ -447,9 +428,6 @@ Next == UNCHANGED x
 
 const EXPR_CONFIG = "INIT Init\nNEXT Next\n";
 
-// A small state machine: counters over a bounded range, with random guards, an invariant and a
-// temporal property, under weak or strong fairness, so liveness checking and its counterexamples
-// compare too.
 const specModule = (r: Random, name: string) => {
   const g = new Generator(r);
   const scope: Scope = {
@@ -634,12 +612,10 @@ const runOne = async (index: number) => {
   }
   if (result.declined) {
     tally.declined++;
-    // A decline hides everything after it; the expressions alone still compare.
   } else if (result.tlc === result.native) {
     tally.same++;
     return;
   } else tally.differ++;
-  // Split to the expressions whose module alone differs.
   let isReproduced = false;
   for (const [i, e] of expressions.entries()) {
     const single = `${name}_${i + 1}`;
@@ -656,7 +632,6 @@ const runOne = async (index: number) => {
       console.log(`DIFF ${single}: ${e}\n${firstDifference(alone.tlc, alone.native)}`);
     }
   }
-  // The expressions differ only together, as where one changes what TLC has interned.
   if (!result.declined && !isReproduced) {
     saveCase(name, exprModule(name, expressions), EXPR_CONFIG, result);
     console.log(`DIFF ${name} (the batch only)\n${firstDifference(result.tlc, result.native)}`);

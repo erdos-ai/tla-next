@@ -3,7 +3,6 @@
 
 use crate::errors::FrontError;
 
-/// EXIT_STATUS in `src/exit-codes.ts`.
 const SPEC_EVALUATION_FAILURE: i32 = 75;
 const SAFETY_EVALUATION_FAILURE: i32 = 76;
 const LIVENESS_EVALUATION_FAILURE: i32 = 77;
@@ -24,9 +23,7 @@ const LIVE_FORMULA_TAUTOLOGY: u32 = 2253;
 const LIVE_CANNOT_HANDLE_FORMULA: u32 = 2213;
 const LIVE_WRONG_FORMULA_FORMAT: u32 = 2214;
 const EXPECTED_VALUE: u32 = 2215;
-/// EC.TLC_FEATURE_UNSUPPORTED.
 const FEATURE_UNSUPPORTED: u32 = 2156;
-/// EC.TLC_SPECIFICATION_FEATURES_TEMPORAL_QUANTIFIER.
 const SPEC_TEMPORAL_QUANTIFIER: u32 = 2301;
 
 /// MESSAGE_CODE.general, the code of a message TLC builds from no template.
@@ -110,14 +107,12 @@ const CODED_MESSAGES: &[(u32, &str, bool)] = &[
     (2301, "TLC does not support temporal existential, nor universal, quantification over state variables.", false),
 ];
 
-/// The message of a code: the code, and whether TLC throws it as an EvalException.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodedMessage {
     pub code: u32,
     pub is_eval_exception: bool,
 }
 
-/// Whether the text matches the template, whose `%n%` placeholders match any text.
 fn matches_template(text: &str, template: &str) -> bool {
     let mut parts: Vec<String> = vec![String::new()];
     let mut rest = template;
@@ -142,7 +137,6 @@ fn matches_template(text: &str, template: &str) -> bool {
     matches_parts(text, &parts)
 }
 
-/// Whether the text is the parts with any text between each two.
 fn matches_parts(text: &str, parts: &[String]) -> bool {
     let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
         return text.is_empty();
@@ -220,10 +214,8 @@ pub fn with_unexpected_exception(error: FrontError) -> FrontError {
     FrontError::Evaluation(format!("{prefix}{message}"))
 }
 
-/// The messages that end with the message of the error they report, after this text.
 fn get_inner_message_prefix(code: u32) -> Option<&'static str> {
     match code {
-        // "The exception was a <class>\n: "
         1000 => Some("\n: "),
         2105 => Some("failed.\n"),
         2154 => Some("but it produced the following error:\n"),
@@ -339,7 +331,6 @@ impl FrontError {
         Some(CodedError {
             code,
             text: format_inner_message(code, message, is_tool),
-            // TLC exits as for any general error after an exception it didn't expect.
             exit_code: match code {
                 INVARIANT_VIOLATED_LEVEL => SAFETY_EVALUATION_FAILURE,
                 LIVE_FORMULA_TAUTOLOGY => LIVENESS_EVALUATION_FAILURE,

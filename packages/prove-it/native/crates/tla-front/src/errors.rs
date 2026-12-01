@@ -1,5 +1,3 @@
-//! The errors of `src/errors.ts` the front end raises, with the same messages.
-
 /// Where a syntax error is, as `SyntaxFailure` in `errors.ts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyntaxFailure {
@@ -25,7 +23,6 @@ pub struct SanyReport {
     pub parse_error: Option<String>,
 }
 
-/// `TlaSyntaxError`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyntaxError {
     pub message: String,
@@ -67,7 +64,6 @@ pub const UNEXPECTED_EXCEPTION: &str = "TLC threw an unexpected exception.\nThis
 /// How TLC begins its report of an EvalException it didn't expect (`UNEXPECTED_EVAL_EXCEPTION`).
 pub const UNEXPECTED_EVAL_EXCEPTION: &str = "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: ";
 
-/// `formatRange`.
 pub fn format_range(range: &crate::ast::SourceRange) -> String {
     format!(
         "line {}, col {} to line {}, col {} of module {}",
@@ -88,11 +84,8 @@ pub fn describe_range(expression: &crate::ast::Expression) -> String {
 /// it doesn't cover yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrontError {
-    /// `TlaSyntaxError`.
     Syntax(SyntaxError),
-    /// `TlaEvaluationError`, which the front end raises for a literal TLC can't hold.
     Evaluation(String),
-    /// `TlaConfigError`.
     Config(String),
     /// `TlaStackOverflowError`: TLC overflows its stack, as it does expanding a formula whose
     /// substitutions lead back to it.

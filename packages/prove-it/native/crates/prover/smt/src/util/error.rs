@@ -1,5 +1,3 @@
-//! The SMT solver's errors, `src/errors.ts`'s `Smt*Error` classes.
-
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -8,9 +6,7 @@ pub enum SmtError {
     Canceled,
     /// `SmtUnsupportedError`: input outside the subset tlapm emits.
     Unsupported(String),
-    /// `SmtInvariantError`: a bug in the port.
     Invariant(String),
-    /// `SmtParseError`: malformed SMT-LIB.
     Parse(String),
     /// `NlsatUnsupportedError`: what nlsat does not implement, which nra_solver answers unknown on.
     NlsatUnsupported(String),

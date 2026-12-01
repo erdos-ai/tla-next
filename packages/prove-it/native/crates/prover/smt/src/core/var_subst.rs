@@ -1,8 +1,4 @@
-//! Ported from Z3 (src/ast/rewriter/var_subst.cpp), MIT license, through `var-subst.ts`.
-//! Substitution and shifting of de Bruijn variables.
-//!
-//! `var_subst` and `expr_safe_replace` apply each other under quantifiers; the depth of that
-//! recursion, the nesting of quantifiers, stops past `MAX_RECURSION_DEPTH`.
+//! Ported from Z3 (src/ast/rewriter/var_subst.cpp), MIT license.
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,7 +16,6 @@ use crate::util::error::SmtError;
 pub struct VarSubst {
     reducer: BetaReducer,
     is_std_order: bool,
-    // The nesting of the expr_safe_replace and var_subst that apply this one.
     depth: usize,
 }
 
@@ -106,14 +101,11 @@ impl VarSubst {
         self.reducer.rewrite(m, expr)
     }
 
-    /// ~var_subst.
     pub fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.reducer.release(m)
     }
 }
 
-// A term whose children replace_free_vars is rebuilding: where its children's results start on the
-// result stack, and the next child to visit.
 struct ReplaceFrame {
     expr: Expr,
     shift: i32,
@@ -121,8 +113,6 @@ struct ReplaceFrame {
     next: usize,
 }
 
-// The key of an expression under shift binders in the caches of replace_free_vars and
-// get_free_var_sorts, as the TypeScript computes it.
 fn get_shift_key(expr: Expr, shift: i32) -> i64 {
     i64::from(expr) * 64 + i64::from(shift)
 }
@@ -172,7 +162,6 @@ pub fn replace_free_vars(
         let shift = frame.shift;
         let start = frame.start;
         let is_quantifier = m.kinds[current as usize] == KIND_QUANTIFIER;
-        // A quantifier's children are its body and its patterns, under its binders.
         let (num_children, num_decls) = if is_quantifier {
             let data = m.get_quantifier(current)?;
             (1 + data.patterns.len(), data.sorts.len() as i32)
@@ -282,8 +271,6 @@ pub fn collect_used_vars(m: &AstManager, expr: Expr, count: usize) -> Result<Vec
         .collect())
 }
 
-/// unused_vars_eliminator: drops the variables that neither the body nor a pattern uses. Its
-/// var_subst keeps the cache of its last substitution until the next one.
 #[derive(Clone, Debug)]
 pub struct UnusedVarsEliminator {
     subst: VarSubst,
@@ -308,12 +295,10 @@ impl UnusedVarsEliminator {
             m.inc_ref(expr);
             return Ok(expr);
         };
-        // ignore_patterns_on_ground_qbody: a ground body drops the patterns with the variables.
         if m.is_ground(data.body) {
             m.inc_ref(data.body);
             return Ok(data.body);
         }
-        // used_vars: the sort of each free variable of the body and the patterns.
         let mut used_sorts: Vec<Option<Sort>> = Vec::new();
         for term in std::iter::once(data.body).chain(data.patterns.iter().copied()) {
             let bound = usize::try_from(m.free_var_bounds[term as usize]).unwrap_or(0);
@@ -345,7 +330,6 @@ impl UnusedVarsEliminator {
             kept_sorts.push(*sort);
             kept_names.push(data.names[index].clone());
         }
-        // var_mapping: (:var i) becomes the variable it moves to, and an unused variable stays.
         let mut mapping: Vec<Expr> = Vec::new();
         let mut num_removed = 0;
         for index in 0..num_decls.max(used_sorts.len()) {
@@ -394,7 +378,6 @@ impl UnusedVarsEliminator {
         Ok(result)
     }
 
-    /// ~unused_vars_eliminator.
     pub fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.subst.release(m)
     }

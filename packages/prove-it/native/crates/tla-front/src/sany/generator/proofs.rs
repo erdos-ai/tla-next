@@ -1,7 +1,3 @@
-//! The proofs of `generateModule` (`generator.ts` lines 2335–2997): facts, DEF clauses, USE and
-//! HIDE, NEW, ASSUME/PROVE, theorem definitions, leaf and non-leaf proofs, step bodies, theorems
-//! and assumptions.
-
 use std::rc::Rc;
 
 use crate::ast::{
@@ -29,8 +25,6 @@ use super::{
     get_syntax_kind_of, resolve_synonym,
 };
 
-/// What `generateStepBody` gives: the step's node, and whether it is a PICK, whose context the
-/// caller pops.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GeneratedStep {
     pub(super) node: NodeId,
@@ -57,7 +51,6 @@ impl ModuleGenerator<'_> {
         Vec::new()
     }
 
-    /// `generateFacts` (generator.ts 2348–2356).
     pub(super) fn generate_facts(&mut self, facts: &[Fact]) -> Result<Vec<NodeId>> {
         let mut nodes = Vec::new();
         for fact in facts {
@@ -92,19 +85,15 @@ impl ModuleGenerator<'_> {
         Ok(nodes)
     }
 
-    /// `isParenthesized` (generator.ts 2358–2359).
     pub(super) fn is_parenthesized(&self, span: TokenSpan) -> bool {
         is_token(&self.file, span.start, "(")
             && get_matching_index(&self.file, span.start) == span.end
     }
 
-    /// `getOperandSpan` (generator.ts 2360–2361).
     pub(super) fn get_operand_span(&self, expression: &Expr) -> TokenSpan {
         get_parenthesized_span(&self.file, get_expression_span(&self.file, expression))
     }
 
-    /// `getApplicationKind` (generator.ts 2363–2368): how SANY's parser shapes an application.
-    /// `expression` is an `Apply`.
     pub(super) fn get_application_kind(&self, expression: &Expr, span: TokenSpan) -> &'static str {
         let ExpressionKind::Apply { args, .. } = &expression.kind else {
             unreachable!("an Apply")
@@ -126,8 +115,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `getSyntaxKind` (generator.ts 2370–2375): the kind of SANY's syntax node for an
-    /// expression, or for a token its text.
     pub(super) fn get_syntax_kind(&self, expression: &Expr, span: TokenSpan) -> Option<String> {
         if self.is_parenthesized(span) {
             return Some("N_ParenExpr".to_owned());
@@ -143,7 +130,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `hasChildlessFirstChild` (generator.ts 2378–2383), whose `undefined` is `None`.
     pub(super) fn has_childless_first_child(
         &self,
         expression: &Expr,
@@ -160,7 +146,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `getPart` in `getDefEntryParts`: the last part of a DEF clause entry, at `span`.
     fn get_def_entry_part(
         &self,
         has_childless_first_child: Option<bool>,
@@ -174,7 +159,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `getDefEntryParts` (generator.ts 2386–2474).
     pub(super) fn get_def_entry_parts(
         &self,
         expression: &Expr,
@@ -274,7 +258,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `reportDefEntry` (generator.ts 2476–2497).
     pub(super) fn report_def_entry(&mut self, expression: &Expr) -> bool {
         let span = self.get_operand_span(expression);
         let is_name = matches!(
@@ -318,7 +301,6 @@ impl ModuleGenerator<'_> {
         true
     }
 
-    /// `generateDefs` (generator.ts 2499–2521).
     pub(super) fn generate_defs(&mut self, defs: &[Fact]) -> Result<Vec<NodeId>> {
         let mut nodes = Vec::new();
         for fact in defs {
@@ -381,8 +363,6 @@ impl ModuleGenerator<'_> {
         Ok(nodes)
     }
 
-    /// `checkKeywordOnly` (generator.ts 2525–2531), of a USE, HIDE or BY with `is_only`, `facts`
-    /// and `defs`.
     pub(super) fn check_keyword_only(
         &mut self,
         is_only: bool,
@@ -396,7 +376,6 @@ impl ModuleGenerator<'_> {
         self.add_error(location, "Empty BY, USE, or HIDE");
     }
 
-    /// `generateUseOrHide` (generator.ts 2533–2559).
     pub(super) fn generate_use_or_hide(&mut self, use_or_hide: &UseOrHide) -> Result<NodeId> {
         let location = get_span_location(&self.file, self.get_unit_span(&use_or_hide.location));
         self.check_keyword_only(
@@ -449,7 +428,6 @@ impl ModuleGenerator<'_> {
         ))
     }
 
-    /// `generateNewSymbol` (generator.ts 2562–2586).
     pub(super) fn generate_new_symbol(&mut self, symbol: &NewSymbol) -> Result<NodeId> {
         let span = self.get_unit_span(&symbol.location);
         let set = symbol
@@ -493,7 +471,6 @@ impl ModuleGenerator<'_> {
         ))
     }
 
-    /// `assumeProveState.isDeclared[depth] = is_declared`.
     fn set_declared(&mut self, depth: usize, is_declared: bool) {
         let declared = &mut self.assume_prove_state.is_declared;
         if declared.len() <= depth {
@@ -502,8 +479,6 @@ impl ModuleGenerator<'_> {
         declared[depth] = is_declared;
     }
 
-    /// `generateAssumeProve` (generator.ts 2589–2667): `goal` is the TypeScript's
-    /// `goal?.isSuffices`, `None` without a goal.
     pub(super) fn generate_assume_prove(
         &mut self,
         assume_prove: &AssumeProve,
@@ -636,8 +611,6 @@ impl ModuleGenerator<'_> {
         Ok(node)
     }
 
-    /// `createTheoremDefinition` (generator.ts 2671–2695). The TypeScript's default `isTheorem` is
-    /// true.
     pub(super) fn create_theorem_definition(
         &mut self,
         uid: u32,
@@ -668,7 +641,6 @@ impl ModuleGenerator<'_> {
         )
     }
 
-    /// `generateLeafProof` (generator.ts 2697–2713). `proof` is not `Steps`.
     pub(super) fn generate_leaf_proof(&mut self, proof: &Proof) -> Result<NodeId> {
         let location = get_span_location(&self.file, self.get_unit_span(&proof.location));
         let (facts, defs, is_only) = match &proof.kind {
@@ -704,7 +676,6 @@ impl ModuleGenerator<'_> {
         ))
     }
 
-    /// `generateStepBody` (generator.ts 2716–2758), whose `undefined` is `None`.
     pub(super) fn generate_step_body(
         &mut self,
         step: &ProofStep,
@@ -796,7 +767,6 @@ impl ModuleGenerator<'_> {
         }))
     }
 
-    /// `isInfixExpression` (generator.ts 2761–2769): an expression SANY parses as N_InfixExpr.
     pub(super) fn is_infix_expression(&self, expression: &Expr) -> bool {
         match &expression.kind {
             ExpressionKind::Junction { is_bulleted, .. } => !is_bulleted,
@@ -809,7 +779,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `generateProof` (generator.ts 2772–2930).
     pub(super) fn generate_proof(&mut self, proof: &Proof) -> Result<NodeId> {
         let ProofKind::Steps { level, steps } = &proof.kind else {
             return self.generate_leaf_proof(proof);
@@ -996,8 +965,6 @@ impl ModuleGenerator<'_> {
         ))
     }
 
-    /// `generateOtherStep` in `generateProof` (generator.ts 2784–2815): a DEFINE, USE, HIDE or
-    /// INSTANCE step, whose instances join the proof's `instances`.
     pub(super) fn generate_other_step(
         &mut self,
         body: &StepBody,
@@ -1064,10 +1031,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `generateAssertion` in `generateProof` (generator.ts 2846–2880). `previous_right` is
-    /// `infixStep.previousRight`, and `assume_context` the step's `assumeContext`, which the
-    /// assertion takes for the context of an ASSUME/PROVE and gives back. None where generateProof
-    /// returns null, at an @ step whose operator it doesn't find.
     pub(super) fn generate_assertion(
         &mut self,
         statement: &Statement,
@@ -1166,7 +1129,6 @@ impl ModuleGenerator<'_> {
         Ok(Some(expression))
     }
 
-    /// `processTheorem` (generator.ts 2934–2972).
     pub(super) fn process_theorem(&mut self, theorem: &Theorem) -> Result<()> {
         let location = get_span_location(&self.file, self.get_unit_span(&theorem.location));
         let assume_prove = match &theorem.statement {
@@ -1237,7 +1199,6 @@ impl ModuleGenerator<'_> {
         Ok(())
     }
 
-    /// `processAssumption` (generator.ts 2974–2995).
     pub(super) fn process_assumption(&mut self, assumption: &Assumption) -> Result<()> {
         let span = self.get_unit_span(&assumption.location);
         let location = get_span_location(&self.file, span);
@@ -1277,7 +1238,6 @@ impl ModuleGenerator<'_> {
         Ok(())
     }
 
-    /// `currentModule`, to change.
     fn module_node_mut(&mut self) -> &mut crate::sany::nodes::Module {
         self.spec.graph.module_mut(self.module).expect("a module")
     }

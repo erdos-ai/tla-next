@@ -84,9 +84,6 @@ mod tests {
     use crate::pure::term::{empty_sort, mk_tfree, mk_type};
     use crate::tla::logic::load_logic;
 
-    // The expectations in testdata/statement are what statement.ts and type-check.ts produce,
-    // rendered alike.
-
     macro_rules! fixtures {
         ($($name:literal),* $(,)?) => {
             [$((
@@ -175,8 +172,6 @@ mod tests {
         }
     }
 
-    /// The scope the `check` cases use: Trueprop, a declared T.g :: 'a => 'a, and f standing for
-    /// the undeclared T.f.
     fn check_scope() -> NameScope {
         let trueprop = load_logic().consts["PredicateLogic.Trueprop"].clone();
         let a = mk_tfree("'a", empty_sort());

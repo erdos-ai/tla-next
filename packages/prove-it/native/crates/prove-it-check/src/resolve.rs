@@ -1,8 +1,3 @@
-//! Where TLC's resolver (`SimpleFilenameToStream`) finds a spec, its configuration, its modules and
-//! the Java classes that override them, and what TLC prints of a spec it doesn't find, on the
-//! host's file system. The binary, the CLI's check and the CLI's TypeScript check resolve through
-//! these (`resolve_files`).
-
 use std::path::{Path, PathBuf};
 
 use tla_front::report::ModuleOrigin;
@@ -417,7 +412,6 @@ mod tests {
     use crate::host::{FileDescription, Machine, SystemHost};
     use crate::zone::Zone;
 
-    /// A Windows host, whose files are at the paths given, the working directory `C:\work`.
     struct WindowsHost {
         system: SystemHost,
         files: Vec<(&'static str, &'static str)>,
@@ -466,7 +460,6 @@ mod tests {
             }
         }
 
-        // As std's `canonicalize` on Windows, a verbatim path.
         fn real_path(&self, path: &Path) -> Option<PathBuf> {
             (self.kind(path) != FileKind::Absent).then(|| {
                 let real = Platform::Windows.resolve("C:\\work", &path.to_string_lossy());
@@ -634,8 +627,6 @@ mod tests {
         }
     }
 
-    // SimpleFilenameToStream's directories, by Node's rules for a Windows path, as the CLI's
-    // TypeScript resolver found them.
     #[test]
     fn finds_the_directories_of_a_windows_spec() {
         let libraries = strings(&["D:\\lib"]);
@@ -659,7 +650,6 @@ mod tests {
                 "{main_file}"
             );
         }
-        // On Unix a backslash is part of a name.
         assert_eq!(
             get_module_directories(Platform::Unix, "sub\\Spec", &libraries),
             ["", "D:\\lib"]
@@ -692,7 +682,6 @@ mod tests {
         assert_eq!(module("M").as_deref(), Some("more"));
         assert_eq!(module("N").as_deref(), Some("shared"));
         assert_eq!(module("L"), None);
-        // A spec named relative to the working directory finds its modules beside it.
         assert_eq!(
             get_module(&host, &["tlc2.TLC"], "sub\\Spec", "L").as_deref(),
             Some("local")
@@ -706,7 +695,6 @@ mod tests {
         let (path, _, config) = get_spec(&host, &launch, "Spec.tla");
         assert_eq!(path, "D:\\lib/Spec.tla");
         assert!(matches!(config, Config::Found(found) if found == Path::new("Other.cfg")));
-        // A spec named with a directory is looked for there alone.
         let (path, _, config) = get_spec(&host, &["tlc2.TLC"], "sub\\Spec.tla");
         assert_eq!(path, "sub\\Spec.tla");
         assert!(matches!(config, Config::Missing(name) if name == "sub\\Spec.cfg"));

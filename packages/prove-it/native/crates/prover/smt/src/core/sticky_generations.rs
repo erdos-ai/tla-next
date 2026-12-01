@@ -1,28 +1,20 @@
-//! Ported from Z3 (src/smt/smt_context.cpp), MIT license, see z3-license.txt, through
-//! `sticky-generations.ts`. m_sticky_generation_updates: the generations that update_generation
-//! lowered, by node. Only a node of the same declaration can be congruent to another, so the updates
-//! are grouped by declaration. Each group keeps its updates in the order of insertion, as a Map
-//! does, in arrays that iterate without allocating. A deleted update leaves a hole until holes are
-//! half of its group.
+//! Ported from Z3 (src/smt/smt_context.cpp), MIT license, see z3-license.txt.
 
 use crate::core::ast::Decl;
 use std::collections::HashMap;
 
 use super::enode::{EnodeId, Enodes};
 
-/// The updates of a declaration in the order of insertion, where a deleted one is `None`.
 #[derive(Clone, Debug)]
 pub struct Group {
     pub nodes: Vec<Option<EnodeId>>,
     pub generations: Vec<u32>,
-    /// Only looked up, never iterated.
     indices: HashMap<EnodeId, usize>,
     num_holes: usize,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct StickyGenerations {
-    /// Only looked up, never iterated.
     groups: HashMap<Decl, Group>,
 }
 

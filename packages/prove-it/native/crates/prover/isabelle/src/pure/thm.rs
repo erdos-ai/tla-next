@@ -3,10 +3,6 @@
 //!
 //! Every TLA+ type variable has the empty sort, so the kernel drops the sort hypotheses and
 //! constraints. Proof terms and certificates are not recorded either.
-//!
-//! (`pure/thm.ts`.) The TypeScript passes `limits: Limits | undefined` to the unifier, which
-//! checks for an interrupt only with limits; here the checks see the limits installed for the
-//! thread, and `without_limits` runs a computation as the TypeScript's `undefined`.
 
 use std::ops::Deref;
 use std::rc::Rc;
@@ -54,7 +50,6 @@ impl Deref for Thm {
 }
 
 impl Thm {
-    /// The TypeScript's `===` on theorems.
     pub fn ptr_eq(left: &Thm, right: &Thm) -> bool {
         Rc::ptr_eq(&left.0, &right.0)
     }
@@ -171,7 +166,6 @@ pub fn implies_intr(premise: &Term, thm: &Thm) -> Res<Thm> {
     ))
 }
 
-/// The head, left and right of `c $ x $ y` for the constant c of that name.
 fn dest_const_app2<'term>(
     term: &'term Term,
     name: &str,
@@ -200,7 +194,6 @@ fn occurs_in(variable: &Term, terms: &[Term], tpairs: &[Tpair]) -> bool {
     terms.iter().any(occurs) || tpairs.iter().any(|pair| occurs(&pair.0) || occurs(&pair.1))
 }
 
-/// The name and type of a Free or a Var, and whether it is a Free.
 fn dest_variable(variable: &Term) -> Option<(&Name, &Typ, bool)> {
     match &**variable {
         TermNode::Free { name, ty } => Some((name, ty, true)),
@@ -294,7 +287,6 @@ pub fn transitive(first: &Thm, second: &Thm) -> Res<Thm> {
     ))
 }
 
-/// The argument and abstraction body of a beta redex.
 fn dest_redex(term: &Term) -> Option<(&Term, &Term)> {
     let (fun, arg) = term.dest_app()?;
     Some((arg, fun.abs_body()?))
@@ -534,7 +526,6 @@ pub fn instantiate(insts: &[Instantiation], thm: &Thm) -> Res<Thm> {
     ))
 }
 
-/// Thm.instantiate for type variables.
 fn instantiate_types_term(tyenv: &TyEnv, term: &Term) -> Term {
     if maxidx_of_term(term, -1) < 0 {
         return term.clone();
@@ -674,7 +665,6 @@ pub fn incr_indexes_thm(increment: i32, thm: &Thm) -> Res<Thm> {
     ))
 }
 
-/// What Thm.assumption's sequence shares.
 struct Assumption {
     state: Thm,
     parts: State,
@@ -758,7 +748,6 @@ pub fn assumption(index: i32, state: &Thm) -> Res<Seq<Thm>> {
 pub fn eq_assumption(index: i32, state: &Thm) -> Res<Thm> {
     let parts = dest_state(state, index)?;
     let problems = assum_problems(-1, &parts.goal);
-    // Envir.aeconv against each assumption, contracting the conclusion only once.
     let conclusion = eta_contract(&problems.conclusion);
     let is_found = problems
         .hyps
@@ -851,7 +840,6 @@ pub struct ComposeRule {
     pub subgoals: usize,
 }
 
-/// What bicompose_aux's sequences share.
 struct Composer {
     flags: ComposeFlags,
     state: Thm,
@@ -961,7 +949,6 @@ impl Composer {
     }
 }
 
-/// What eres's search over the assumptions shares.
 struct Eres {
     composer: Rc<Composer>,
     envir: Envir,
@@ -1124,7 +1111,6 @@ pub struct BiresRule {
     pub rule: Thm,
 }
 
-/// What biresolution's sequence of rules shares.
 struct Biresolution {
     is_match: bool,
     rules: Vec<BiresRule>,
@@ -1231,7 +1217,6 @@ pub(crate) mod tests {
     use crate::pure::variable::trade;
     use prove_decide::Limits;
 
-    /// A term in an expectation: its text, or past 160 characters its length and FNV-1a hash.
     pub(crate) fn digest(term: &Term) -> String {
         let text = show(term);
         if text.len() <= 160 {
@@ -1289,7 +1274,6 @@ pub(crate) mod tests {
         });
     }
 
-    /// The rules the problems refer to by number.
     pub(crate) fn rule_of(id: &str) -> Thm {
         let text = include_str!("../../testdata/kernel/rules.txt")
             .lines()
@@ -1302,7 +1286,6 @@ pub(crate) mod tests {
         Rc::new(|term| beta_conversion(true, term))
     }
 
-    /// The kernel's rules, Drule's, conversions and Variable.trade on one proposition.
     fn rule_problem(text: &str) -> Vec<String> {
         let p = parse_term(text);
         let i = mk_type("i", Vec::new());
@@ -1496,7 +1479,6 @@ pub(crate) mod tests {
         lines
     }
 
-    /// Resolution of a rule with goal 1 of a state, in each of the kernel's ways.
     fn resolve_problem(fields: &[&str]) -> Vec<String> {
         let count: usize = fields[0].parse().unwrap();
         let rule = rule_of(fields[1]);
@@ -1548,7 +1530,6 @@ pub(crate) mod tests {
         lines
     }
 
-    // The expectations are recorded from thm.ts, drule.ts, conv.ts and variable.ts.
     #[test]
     fn rules_match_the_typescript() {
         check_problems(
@@ -1560,7 +1541,6 @@ pub(crate) mod tests {
         );
     }
 
-    // The expectations are recorded from thm.ts and bicompose.ts.
     #[test]
     fn resolution_matches_the_typescript() {
         check_problems(

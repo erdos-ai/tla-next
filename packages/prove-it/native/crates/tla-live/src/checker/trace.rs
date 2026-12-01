@@ -21,9 +21,6 @@ pub struct TraceCounterexample {
     pub is_stuttering: bool,
 }
 
-// A node of the behavior graph (`BEGraphNode`, `BTGraphNode`): a state of the trace, by its
-// index in the graph, with a node of the tableau, the results of the solution's state checks, its
-// transitions with the results of the action checks on each, and the numbers the searches give it.
 struct Node {
     state: u32,
     tableau: u32,
@@ -66,20 +63,17 @@ impl Graph {
     }
 }
 
-/// Why the search stopped: at a counterexample, or where it doesn't follow TLC.
 enum Stop {
     Found(Found),
     Declined(Declined),
 }
 
-/// Where a check found the counterexample.
 struct Found {
     node: usize,
     initial: usize,
     cycle: Vec<usize>,
 }
 
-// The checks of one solution on the trace.
 struct Checks<'c, 's, 'g> {
     checker: &'c mut Checker,
     source: &'s Source<'g>,
@@ -112,7 +106,6 @@ impl Checks<'_, '_, '_> {
             .collect()
     }
 
-    // The step of the trace from one state to the next, which the graph holds as an edge.
     fn step(&self, state: u32, next: u32) -> Result<Step, Declined> {
         if state == next {
             return Ok(Checker::self_step(state, state));
@@ -131,7 +124,6 @@ impl Checks<'_, '_, '_> {
             .is_consistent(self.source, self.behavior, tableau, state)
     }
 
-    // `LiveCheck1.constructBEGraph`.
     fn construct(&mut self, trace: &[u32]) -> Result<Graph, Declined> {
         let mut graph = Graph {
             nodes: Vec::new(),
@@ -156,7 +148,6 @@ impl Checks<'_, '_, '_> {
         let initial_stutter =
             self.action(source_state, Checker::self_step(source_state, source_state))?;
         let Some((initial_count, successors)) = tableau else {
-            // Without a tableau, a node per state of the trace, keyed by the state.
             let mut nodes: Vec<Option<usize>> = Vec::new();
             let node_of = |nodes: &Vec<Option<usize>>, state: u32| {
                 nodes.get(state as usize).copied().flatten()
@@ -226,7 +217,6 @@ impl Checks<'_, '_, '_> {
                 (state, &states, &actions),
             )?;
             let stutter = self.action(state, Checker::self_step(state, state))?;
-            // The nodes of the state each node made reaches by stuttering, which grow as it goes.
             let mut index = 0;
             while index < targets.len() {
                 let source = targets[index];
@@ -248,8 +238,6 @@ impl Checks<'_, '_, '_> {
         Ok(graph)
     }
 
-    // The transitions from each of `sources` to the nodes of `state` its tableau node steps to:
-    // a node consistent with the state that the graph lacks is made, and goes into `targets`.
     fn extend(
         &mut self,
         graph: &mut Graph,
@@ -292,7 +280,6 @@ fn set_node(nodes: &mut Vec<Option<usize>>, key: u32, node: usize) {
     nodes[key] = Some(node);
 }
 
-// The search of one solution's graph for a counterexample, with `LiveCheck1`'s numbers.
 struct Search<'s> {
     graph: Graph,
     checker: &'s Checker,
@@ -327,7 +314,6 @@ impl Search<'_> {
         self.checker.terms.is_fulfilling(particle, promise)
     }
 
-    // `getCheckAction` of the eventually-always actions: all of them hold on the transition.
     fn is_eventually_always(&self, node: usize, transition: usize) -> bool {
         let actions = &self.graph.nodes[node].actions[transition];
         self.model()
@@ -336,7 +322,6 @@ impl Search<'_> {
             .all(|&check| actions[check])
     }
 
-    // `checkSccs`: the node's lowlink, or where the search stopped.
     fn check_components(&mut self, node: usize) -> Result<i64, Stop> {
         let mut lowlink = self.first;
         self.first += 1;
@@ -362,7 +347,6 @@ impl Search<'_> {
             .ok_or_else(|| Stop::Declined(Declined::from("an empty stack of the search")))
     }
 
-    // `checkComponent` and `extractComponent`.
     fn check_component(&mut self, node: usize) -> Result<(), Stop> {
         let mut popped = self.pop()?;
         if popped == node && !self.graph.is_transition(node, node) {
@@ -393,7 +377,6 @@ impl Search<'_> {
         Ok(())
     }
 
-    // `checkSccs1`.
     fn check_subcomponents(&mut self, node: usize) -> Result<i64, Stop> {
         let mut lowlink = self.second;
         self.second += 1;
@@ -417,7 +400,6 @@ impl Search<'_> {
         Ok(lowlink)
     }
 
-    // `extractComponent1`.
     fn extract_subcomponent(&mut self, node: usize) -> Result<bool, Stop> {
         let mut popped = self.pop()?;
         if popped == node && !self.can_stutter(node) {
@@ -445,8 +427,6 @@ impl Search<'_> {
         }
     }
 
-    // `checkSubcomponent`: where the part satisfies every check, the search stops at the
-    // counterexample it holds.
     fn check_subcomponent(&mut self, node: usize) -> Result<(), Stop> {
         let model = self.model();
         let states_checks = model.infinitely_often_states.clone();
@@ -494,7 +474,6 @@ impl Search<'_> {
         })
     }
 
-    // The bad cycle `printErrorTrace` finds from the node, as the nodes on its cycle stack.
     fn find_cycle(&mut self, node: usize) -> Result<Found, Declined> {
         let lost = || Declined::from("a bad cycle TLC fails to print");
         let model = self.model();
@@ -560,7 +539,6 @@ impl Search<'_> {
                     self.third += 1;
                     break;
                 }
-                // Backtrack where no successor is left to visit.
                 while unvisited.is_none() {
                     current = cycle.pop().ok_or_else(lost)?;
                     for &target in &self.graph.nodes[current].successors {
@@ -577,7 +555,6 @@ impl Search<'_> {
                 self.graph.nodes[current].number = self.third;
             }
         }
-        // Close the path to form a cycle; `current` isn't on the stack.
         self.third += 1;
         self.graph.nodes[current].number = self.third;
         'done: while current != node {
@@ -610,7 +587,6 @@ impl Search<'_> {
         })
     }
 
-    // `BEGraph.getPath`: a breadth-first path from the initial node to the node.
     fn path(&mut self, start: usize, end: usize) -> Result<Vec<usize>, Declined> {
         if start == end {
             self.graph.nodes[start].parent = None;
@@ -649,8 +625,6 @@ impl Search<'_> {
     }
 }
 
-/// `LiveCheck1.checkTrace` of a trace, the state of the graph at each position: the first
-/// counterexample of any solution, in their order, as `printErrorTrace` prints it, or none.
 pub(crate) fn check_trace(
     checker: &mut Checker,
     source: &Source<'_>,
@@ -705,8 +679,6 @@ pub(crate) fn check_trace(
     Ok(None)
 }
 
-// What `printErrorTrace` prints of the counterexample: its states are the trace's, from the first,
-// as many as the prefix to the node and the cycle change states (`StateTraceResolver`).
 fn print_error_trace(
     search: &mut Search<'_>,
     found: &Found,

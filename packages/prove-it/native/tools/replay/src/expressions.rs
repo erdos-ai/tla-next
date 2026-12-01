@@ -1,9 +1,3 @@
-//! `replay expressions <ir> <state log> [states]`: compiles the roots of a model's engine IR, its
-//! invariants, properties, constraints, action constraints, initial predicates and VIEW, and
-//! evaluates each on the first states of a log, writing one line per root, then one per state and
-//! root: TLC's fingerprint of the value, or why it stopped. `scripts/native-expressions.ts` writes
-//! the same lines with the TypeScript engine's compiler and compares them, as they stream.
-
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 
@@ -134,7 +128,6 @@ pub fn replay(arguments: &[String]) -> Result<String, String> {
     let mut count = 0usize;
     let mut evaluations = 0u64;
     let file = File::open(log_path).map_err(|error| format!("{log_path}: {error}"))?;
-    // The header, then only as many states as are evaluated.
     let lines = BufReader::with_capacity(1 << 20, file)
         .lines()
         .skip(1)

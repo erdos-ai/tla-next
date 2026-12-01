@@ -1,5 +1,3 @@
-//! A port of Zenon as tlapm ships it, with its TLA+ extension and an independent check of each
-//! proof, on the .znn text tlapm writes: `src/prover/zenon` in TypeScript (design/prover.md, P2).
 //! Zenon is Copyright INRIA, under the licence in `LICENSE` beside this crate; `ocaml` ports parts
 //! of OCaml's standard library under the LGPL with OCaml's linking exception.
 
@@ -41,8 +39,6 @@ impl ZenonError {
 /// error, which tlapm counts as a failure.
 pub fn decide(text: &str, limits: &Limits) -> Result<Decision, DecideError> {
     let run = decide::run_zenon(text, limits).map_err(|error| DecideError::Prover(error.0))?;
-    // Zenon prints every proof its search finds; the port's check of the proof (`check`) refuses
-    // one a rule of Zenon's finds unsoundly, and the port declines rather than print it.
     if run.proof.is_some() && run.isar.is_none() && run.failure.is_none() {
         return Err(DecideError::Declined(
             "a proof Zenon finds that the port's check refuses".into(),

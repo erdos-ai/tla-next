@@ -1,11 +1,3 @@
-//! TLC's coverage report (`-coverage`): how often TLC evaluated each expression of each action,
-//! invariant and constraint, and how many distinct values each variable took (native/design
-//! coverage notes in trace.md). The engine's compiled search memoizes and fuses expressions, so
-//! its counts aren't TLC's: this pass runs TLC's breadth-first search again at one worker, with
-//! a port of TLC's `Tool` ([`tool`]) over SANY's view of the IR ([`sem`]) that counts into TLC's
-//! cost model ([`model`]) as TLC does, and prints the report as `CostModelCreator.report` does.
-//! Where the port can't be sure of TLC's counts it declines.
-
 mod hll;
 mod model;
 mod sem;
@@ -102,7 +94,6 @@ impl std::hash::Hasher for FastHasher {
 
 pub(crate) type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
 
-// What the port doesn't follow of TLC at all.
 fn decline_unported(ir: &tla_ir::Ir) -> Result<(), Unsupported> {
     let model = &ir.model;
     let why = if model.view.is_some() {
@@ -137,10 +128,7 @@ fn decline_unported(ir: &tla_ir::Ir) -> Result<(), Unsupported> {
     }
 }
 
-/// What the model asks of the search, translated: the initial predicates, TLC's actions, the
-/// invariants and the constraints, each with its definition.
 struct Plan {
-    /// Each initial predicate, with how TLC names it.
     inits: Vec<(SId, String)>,
     next: SId,
     invariants: Vec<(SId, DefId)>,
@@ -263,7 +251,6 @@ fn definition_named(sem: &mut Sem, index: Index, text: tla_ir::TextId) -> Result
     Ok(def)
 }
 
-/// TLC's state queue at one worker, first in first out, with which states it wrote out.
 struct Queue {
     taken: VecDeque<Queued>,
     written: VecDeque<Vec<Queued>>,
@@ -272,7 +259,6 @@ struct Queue {
 
 struct Queued {
     state: St,
-    /// The state's record in the trace.
     record: usize,
 }
 
@@ -315,7 +301,6 @@ impl Queue {
     }
 }
 
-// A value with allocations of its own, as TLC reads it back from disk.
 fn copied(value: &Value) -> Value {
     match value {
         Value::Set(elements) => Value::set_with_class(
@@ -344,20 +329,17 @@ fn copied(value: &Value) -> Value {
     }
 }
 
-/// A state the search kept: its fingerprint and the state it came from.
 struct Record {
     fingerprint: u64,
     parent: Option<usize>,
 }
 
-/// The states of TLC's actions, with a cost model each, and the other roots.
 struct Roots {
     inits: Vec<Action>,
     actions: Vec<Action>,
     invariants: Vec<Action>,
     action_constraints: Vec<Action>,
     constraints: Vec<Action>,
-    /// The roots in the order TLC reports them, after the variables.
     report: Vec<Cm>,
 }
 
@@ -381,10 +363,8 @@ fn label(sem: &Sem, def: DefId, pred: SId) -> Result<String, Halt> {
 
 fn run(tool: &mut Tool, plan: &Plan, polynomial: Option<usize>) -> Result<CoverageReport, Halt> {
     let sem = tool.sem;
-    // TLC's actions, split as `Tool.getActions` splits the next-state relation.
     let mut split = Vec::new();
     split_actions(tool, plan.next, &Ctx::default(), None, &mut split)?;
-    // The primed nodes of the next-state relation (`getPrimedLocs`).
     let mut primed = HashSet::new();
     collect_primed(tool, plan.next, &Ctx::default(), &mut primed)?;
     let mut model = Model::new();
@@ -576,7 +556,6 @@ fn run(tool: &mut Tool, plan: &Plan, polynomial: Option<usize>) -> Result<Covera
     })
 }
 
-/// TLC's order of the variables, as positions in the IR's.
 fn tlc_order(ir: &tla_ir::Ir) -> Vec<usize> {
     if ir.tlc_order.len() == ir.variables.len() {
         ir.tlc_order
@@ -855,7 +834,6 @@ enum Ending {
     Stopped,
 }
 
-/// TLC's `ModelChecker` and `Worker` at one worker.
 struct Search<'r> {
     roots: &'r Roots,
     queue: Queue,
@@ -868,7 +846,6 @@ struct Search<'r> {
     check_deadlock: bool,
 }
 
-/// What a successor did to the search.
 enum Successor {
     Kept,
     Violation { state: St, record: Option<usize> },
@@ -893,7 +870,6 @@ impl Search<'_> {
     }
 
     fn run(&mut self, tool: &mut Tool) -> Result<Ending, Halt> {
-        // `doInit`: each initial state checked as `DoInitFunctor` checks it.
         let inits = self.roots.inits.clone();
         let mut violation = false;
         {
@@ -944,7 +920,6 @@ impl Search<'_> {
         if violation {
             return Ok(Ending::InitialViolation);
         }
-        // The workers: each state in turn, through each action.
         while let Some(current) = self.queue.dequeue() {
             let before = self.generated;
             let actions = self.roots.actions.clone();
@@ -979,7 +954,6 @@ impl Search<'_> {
         Ok(Ending::Done)
     }
 
-    /// `Worker.addElement`.
     fn successor(
         &mut self,
         tool: &mut Tool,
@@ -1043,7 +1017,6 @@ impl Search<'_> {
         Ok(Successor::Kept)
     }
 
-    // The path of records from an initial state to `record`, the initial state first.
     fn path(&self, record: usize) -> Vec<u64> {
         let mut path = Vec::new();
         let mut at = Some(record);
@@ -1133,11 +1106,9 @@ impl Search<'_> {
         }
         self.step(tool, &current.state, Target::State(next.clone()))?;
         match record {
-            // The successor TLC kept: its trace up to `current`, then the successor.
             Some(record) => {
                 self.trace(tool, record)?;
             }
-            // A successor outside the constraints, which TLC didn't keep.
             None if is_initial => {
                 self.initial_state(tool, fingerprint)?;
             }

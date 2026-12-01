@@ -12,14 +12,9 @@ import {
   readProofRecords,
 } from "./proof-records";
 
-// tlapm gives Zenon 10 s per obligation unless a proof says otherwise.
 const TIME_LIMIT_MS = 10_000;
 
-// --shard 2/4 checks every fourth obligation, starting with the second, to split a run across
-// processes.
 const shard = (getOption("--shard") ?? "1/1").split("/").map(Number);
-// With ZENON set to tlapm's Zenon binary, it runs on the same files, to compare verdicts, node
-// counts and times.
 const zenonPath = process.env.ZENON;
 
 const addon = getNativeAddon();
@@ -43,7 +38,6 @@ const runs = readProofRecords()
   )
   .filter((_, index) => index % shard[1] === shard[0] - 1);
 
-// The runs come module by module, so only the current module's encodings stay kept.
 const current: { moduleId: string; encodings: Map<number, string | Error> | string } = {
   moduleId: "",
   encodings: "",
@@ -97,7 +91,6 @@ const results = runs.map((run) => {
   const name = `${run.moduleId} #${run.id}`;
   const encoderOutcome = getEncoderOutcome(run.moduleId, run.id, run.record.input);
   if (encoderOutcome !== "match") console.log(`encoder ${encoderOutcome.padEnd(12)} ${name}`);
-  // The prover runs on the file tlapm wrote, so a gap in the encoder doesn't hide one in the prover.
   const path = join(PROOF_INPUTS_DIRECTORY, run.moduleId, `${run.id}.znn`);
   if (!existsSync(path)) return { encoderOutcome };
   const isFound = run.record.verdict === "unsat";
@@ -117,8 +110,6 @@ const results = runs.map((run) => {
   const reference = runReference(path);
   if (reference !== undefined && reference.isProved !== isProved)
     console.log(`binary  ${reference.isProved ? "miss" : "surplus"}      ${name}`);
-  // The node counts match only where both searches stop by themselves: tla-ts bounds its memory
-  // by nodes rather than by Zenon's heap.
   const isCounted =
     reference?.nodesSearched !== undefined &&
     zenon.failure !== "time limit" &&

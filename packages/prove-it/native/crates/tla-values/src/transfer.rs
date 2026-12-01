@@ -26,7 +26,6 @@ const FUNCTION_TAG: i32 = 6;
 const INTERVAL_FUNCTION_TAG: i32 = 7;
 const ANY_TAG: i32 = 8;
 
-// The positions of TLC's function classes in FUNCTION_CLASSES: none, "lambda", "tuple", "record".
 const NO_CLASS: i32 = 0;
 const TUPLE_CLASS: i32 = 2;
 const RECORD_CLASS: i32 = 3;
@@ -158,16 +157,13 @@ impl StateEncoder {
 /// encoding would, so it gives the same ids.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SharedStates {
-    /// The values, `count` of them.
     pub values: EncodedStates,
     /// Each state's values, by position in the table.
     pub states: Vec<i32>,
 }
 
-/// Writes states into one [`SharedStates`].
 pub struct SharedEncoder {
     encoder: StateEncoder,
-    // The position of each id in the table, or -1.
     positions: Vec<i32>,
     states: Vec<i32>,
 }
@@ -212,7 +208,6 @@ impl SharedEncoder {
         parts.map(|part| self.write(store, part)).collect()
     }
 
-    // The value's position, writing it and the parts not yet written first.
     fn write(&mut self, store: &Store, id: Id) -> Result<i32, Bail> {
         let known = self.positions[id as usize];
         if known != -1 {
@@ -241,8 +236,6 @@ impl SharedEncoder {
                     self.write_parts(store, (0..size).map(|index| store.element_at(id, index)))?;
                 self.push(&[&[SET_TAG, size as i32][..], &elements].concat())
             }
-            // A reader interns an interval's keys before its values, so the keys a reset store
-            // doesn't hold already are written first.
             KIND_TUPLE if size > 0 => {
                 for key in SMALL_INT_MAX + 1..=size as i32 {
                     self.push(&[INTEGER_TAG, key]);
@@ -328,7 +321,6 @@ pub fn decode_shared_states(
         .collect()
 }
 
-/// Why words couldn't be read as states.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DecodeError {
     /// The store stopped, as `fromValue` would have.
@@ -396,7 +388,6 @@ impl Reader<'_> {
         Ok(word)
     }
 
-    // A length of values to read, each of which takes a word at least.
     fn next_length(&mut self) -> Result<usize, DecodeError> {
         let length = usize::try_from(self.next()?)
             .map_err(|_| DecodeError::Malformed("a negative length"))?;
@@ -419,7 +410,6 @@ impl Reader<'_> {
         (0..length).map(|_| self.read_value(store)).collect()
     }
 
-    // Parts, each the position of a value read before.
     fn read_parts(&mut self, ids: &[Id], length: usize) -> Result<Vec<Id>, DecodeError> {
         (0..length)
             .map(|_| {

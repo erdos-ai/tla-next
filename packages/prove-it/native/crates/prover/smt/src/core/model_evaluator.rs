@@ -1,22 +1,4 @@
-//! Ported from Z3 (src/model/model_evaluator.cpp), MIT license, through `model-evaluator.ts`.
-//! Evaluates an expression in a model with rewriter_tpl and evaluator_cfg: uninterpreted symbols
-//! take their interpretations, the interpretation of a function is expanded like a macro, and the
-//! rewriters fold the interpreted operators. With model completion, a symbol without an
-//! interpretation gets some value, so a ground expression always evaluates to a value. The cache
-//! persists between evaluations until the model completion flag changes.
-//!
-//! # Design
-//!
-//! The TypeScript's `ModelEvaluator extends RewriterTpl` keeps its model, which keeps the
-//! evaluator. Here [`ModelEvaluator`] is the main loop and evaluator_cfg's own state, and the model
-//! lends itself to each evaluation: `ProtoModel::eval` takes the evaluator out of the model and
-//! passes the model to [`ModelEvaluator::rewrite`], which runs the main loop with an
-//! [`EvaluatorCfg`] that borrows both. The nested evaluator of a constant whose value has an
-//! equality (`mkNested`) borrows the same model, with a state of its own.
-//!
-//! th_rewriter's `releaseResult`, which the TypeScript sets to the evaluator's
-//! `setLastResult(-1)`, is the `LastResult` the main loop passes to `reduce_app`, which the
-//! evaluator passes on to `Rewriter::reduce_app_core`.
+//! Ported from Z3 (src/model/model_evaluator.cpp), MIT license.
 
 use std::collections::HashSet;
 
@@ -36,7 +18,6 @@ use crate::core::var_subst::VarSubst;
 use crate::util::error::SmtError;
 use crate::util::ordered_map::OrderedSet;
 
-// The division by zero that a division stands for when its divisor is zero.
 fn get_by_zero_op(op: i32) -> Option<i32> {
     match op {
         OP_DIV => Some(OP_DIV0),
@@ -46,9 +27,6 @@ fn get_by_zero_op(op: i32) -> Option<i32> {
     }
 }
 
-/// evaluator_cfg's own state: a th_rewriter with the default parameters, m_b_rw and m_a_rw, whose
-/// reductions it applies, the model completion flag, and the arguments of a reduced arithmetic
-/// term, reused across evaluations.
 #[derive(Clone, Debug)]
 pub struct EvaluatorState {
     rewriter: Rewriter,
@@ -66,7 +44,6 @@ impl EvaluatorState {
     }
 }
 
-/// model_evaluator: rewriter_tpl with evaluator_cfg, whose model each evaluation lends.
 #[derive(Clone, Debug)]
 pub struct ModelEvaluator {
     engine: RewriterEngine,
@@ -109,14 +86,12 @@ impl ModelEvaluator {
         self.engine.rewrite(m, &mut cfg, expr)
     }
 
-    /// ~imp: evaluator_cfg goes before the caches of rewriter_tpl.
     pub fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.state.rewriter.release(m)?;
         self.engine.release(m)
     }
 }
 
-/// evaluator_cfg over a model it borrows.
 pub struct EvaluatorCfg<'a> {
     model: &'a mut ProtoModel,
     state: &'a mut EvaluatorState,
@@ -143,9 +118,6 @@ impl RewriterConfig for EvaluatorCfg<'_> {
         Ok(result)
     }
 
-    /// get_macro: the interpretation of an uninterpreted function. With model completion, a
-    /// partial interpretation gets an else value, and a function without one gets a constant
-    /// interpretation.
     fn get_macro(&mut self, m: &mut AstManager, decl: Decl) -> Result<Expr, SmtError> {
         let range = m.func_decls[decl as usize].range;
         let family = m.func_decls[decl as usize].family;
@@ -183,7 +155,6 @@ impl RewriterConfig for EvaluatorCfg<'_> {
         true
     }
 
-    /// evaluator_cfg::reduce_quantifier: a th_rewriter of its own reduces the quantifier.
     fn reduce_quantifier(
         &mut self,
         m: &mut AstManager,
@@ -197,7 +168,6 @@ impl RewriterConfig for EvaluatorCfg<'_> {
         Ok(result)
     }
 
-    /// mkNested: an evaluator of the same model, with the same model completion flag.
     fn rewrite_nested(
         &mut self,
         m: &mut AstManager,
@@ -213,14 +183,12 @@ impl RewriterConfig for EvaluatorCfg<'_> {
         rewrite_nested_with(m, nested, blocked, expr, target)
     }
 
-    /// ~imp: evaluator_cfg goes before the caches of rewriter_tpl.
     fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.state.rewriter.release(m)
     }
 }
 
 impl EvaluatorCfg<'_> {
-    // evaluator_cfg::reduce_app_core.
     fn reduce_app_core(
         &mut self,
         m: &mut AstManager,
@@ -294,8 +262,6 @@ impl EvaluatorCfg<'_> {
         })
     }
 
-    // evaluate and eval_fi: the result of the entry for the arguments when they are values.
-    // Otherwise get_macro expands the interpretation.
     fn evaluate(&self, m: &AstManager, decl: Decl, args: &[Expr]) -> Option<Expr> {
         let interp = self.model.get_func_interp(m, decl)?;
         if interp.get_entries().is_empty() || !args.iter().all(|arg| m.is_unique_value(*arg)) {
@@ -304,9 +270,6 @@ impl EvaluatorCfg<'_> {
         interp.get_entry(args).map(|entry| entry.result)
     }
 
-    // evaluate_partial_theory_func: div0, idiv0 and mod0 take their interpretations, or 0 without
-    // one, and so does a division by zero. A division by a term is its interpretation when the
-    // term is zero.
     fn evaluate_partial_theory_func(
         &mut self,
         m: &mut AstManager,
@@ -373,10 +336,6 @@ impl EvaluatorCfg<'_> {
         }))
     }
 
-    // arith_rewriter::mk_and_core: of lower bounds (<= a y) and (<= b y) on the same term, the
-    // conjunction keeps the greatest. Z3 compares each bound with the first rather than with the
-    // greatest so far, which drops the greatest when a smaller one follows it. This port keeps the
-    // greatest.
     fn mk_arith_and_core(
         &mut self,
         m: &mut AstManager,
@@ -415,7 +374,6 @@ impl EvaluatorCfg<'_> {
     }
 }
 
-// var_subst without the standard order, whose result the temporaries hold.
 fn substitute(m: &mut AstManager, expr: Expr, args: &[Expr]) -> Result<Expr, SmtError> {
     let mut subst = VarSubst::new(m, false);
     let result = subst.apply(m, expr, args)?;
@@ -424,12 +382,10 @@ fn substitute(m: &mut AstManager, expr: Expr, args: &[Expr]) -> Result<Expr, Smt
     Ok(result)
 }
 
-// contains_redex: whether a constant's value has an equality to evaluate.
 fn contains_redex(m: &AstManager, expr: Expr) -> Result<bool, SmtError> {
     if m.kinds[expr as usize] != KIND_APP || m.get_num_args(expr) == 0 {
         return Ok(false);
     }
-    // Only looked up, never iterated.
     let mut visited = HashSet::new();
     let mut todo = vec![expr];
     while let Some(current) = todo.pop() {

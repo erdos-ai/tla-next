@@ -24,7 +24,6 @@ type Predicate = Rc<dyn Fn(&mut State) -> bool>;
 type Action = Rc<dyn Fn(&mut State) -> Option<String>>;
 type Exit = Rc<dyn Fn(&mut Frame, &mut State) -> Option<String>>;
 
-/// A set of token kinds.
 #[derive(Clone, Default)]
 struct KindSet([u64; KIND_COUNT.div_ceil(64)]);
 
@@ -67,7 +66,6 @@ enum Unit {
     Sequence(Vec<usize>),
     Choice(Vec<usize>),
     Repeat(Repeat, usize),
-    /// Java code in a production, which may throw a ParseException with a message.
     Action(Action),
     Lookahead {
         amount: i64,
@@ -80,7 +78,6 @@ struct Production {
     /// The name TLAplusParser.bpa pushes on the message stack, if the production calls it.
     message: Option<&'static str>,
     body: usize,
-    /// Java code that runs after the production's epa.
     exit: Option<Exit>,
 }
 
@@ -97,8 +94,6 @@ struct Grammar {
     analyses: RefCell<HashMap<usize, Analysis>>,
 }
 
-/// A SyntaxTreeNode: a token, or what a production matched, which spans from its first token to
-/// its last.
 struct Node {
     kind: &'static str,
     heirs: Vec<Rc<Node>>,
@@ -117,8 +112,6 @@ fn create_node(kind: &'static str, heirs: Vec<Rc<Node>>) -> Rc<Node> {
     })
 }
 
-/// The production being parsed: the nodes of what it has matched, and the node it returns if
-/// that is not a node of its own kind over them.
 #[derive(Default)]
 struct Frame {
     heirs: Vec<Rc<Node>>,
@@ -142,7 +135,6 @@ struct Operator {
     fix: Fix,
 }
 
-/// An OSelement of OperatorStack: an operand, or an operator with its node.
 #[derive(Clone)]
 struct StackElement {
     node: Rc<Node>,
@@ -295,7 +287,6 @@ fn create_operators() -> Operators {
     add(Fix::Infix, 30, 30, true, &["\\land", "\\lor"]);
     add(Fix::Infix, 20, 20, false, &["~>", "\\equiv", "-+->"]);
     add(Fix::Infix, 10, 10, false, &["=>"]);
-    // Operators.getOperator, which knows an operator by its name or a synonym.
     let mut master: HashMap<String, Rc<Operator>> = canonical.iter().cloned().collect();
     for synonyms in SANY_OPERATOR_SYNONYMS {
         let Some(operator) = master.get(synonyms[0]).cloned() else {
@@ -345,7 +336,6 @@ struct State {
     operators: Rc<Operators>,
     is_174: bool,
     token: usize,
-    /// jj_gen, which counts consumed tokens, and its value at the last failed jj_ntk switch.
     generation: i64,
     failed_switch_generation: i64,
     scan_position: usize,
@@ -354,14 +344,12 @@ struct State {
     is_looking_ahead: bool,
     is_rescanning: bool,
     farthest_rescan: i64,
-    /// The jj_2 calls of each lookahead site, in the order the sites first ran.
     calls: Vec<(usize, Vec<LookaheadCall>)>,
     expecting: String,
     messages: Vec<(&'static str, usize)>,
     module_name: Option<String>,
     junctions: Vec<(usize, i64)>,
     frames: Vec<Frame>,
-    /// OperatorStack's stack of stacks, one for each Expression being parsed.
     operator_stacks: Vec<Vec<StackElement>>,
     last_operator: Option<Rc<Operator>>,
     proof_levels: Vec<f64>,
@@ -405,8 +393,6 @@ impl State {
         next
     }
 
-    /// TLAplusParser.getToken, which counts from the scan position while a semantic lookahead
-    /// runs during a scan.
     fn get_token(&mut self, index: usize) -> usize {
         let mut token = if self.is_looking_ahead {
             self.scan_position
@@ -429,7 +415,6 @@ impl State {
         names.iter().any(|name| get_kind(name) == kind)
     }
 
-    /// JunctionListContext.isAboveCurrent, for the next token by default.
     fn is_above_current(&mut self, column: Option<i64>) -> bool {
         let column = match column {
             Some(column) => column,
@@ -451,12 +436,10 @@ impl State {
             .is_some_and(|junction| junction.1 == column && junction.0 == kind)
     }
 
-    /// TLAplusParser.caseSep.
     fn is_case_separator(&mut self) -> bool {
         self.is_next_kind(&["CASESEP"]) && self.is_above_current(None)
     }
 
-    /// SyntaxTreeNode.getLocation for the tokens first to last, as Location.toString prints it.
     fn format_location(&self, first: usize, last: usize) -> String {
         let (first, last) = (&self.tokens[first], &self.tokens[last]);
         format!(
@@ -469,7 +452,6 @@ impl State {
         )
     }
 
-    /// The node offset nodes back among those of what the production being parsed has matched.
     fn get_heir(&self, offset: usize) -> Option<Rc<Node>> {
         let heirs = &self.frames.last()?.heirs;
         heirs
@@ -483,7 +465,6 @@ impl State {
     }
 }
 
-/// Operator.succ and Operator.prec: whether left binds tighter than right, or looser.
 fn is_tighter(left: &Operator, right: &Operator) -> bool {
     left.low > right.high
 }
@@ -504,8 +485,6 @@ fn get_mixfix(state: &State, operator: &Rc<Operator>) -> Option<Rc<Operator>> {
         .cloned()
 }
 
-/// OperatorStack.reducePostfix: replaces the operand and postfix operator below index top with
-/// their expression.
 fn reduce_postfix(state: &State, stack: &mut Vec<StackElement>, top: usize) {
     let operand = stack[top - 2].node.clone();
     let postfix = stack[top - 1].clone();
@@ -529,8 +508,6 @@ fn reduce_postfix(state: &State, stack: &mut Vec<StackElement>, top: usize) {
     );
 }
 
-/// OperatorStack.reducePrefix and reduceInfix: replace the operator below the top of the stack
-/// and its operands with their expression.
 fn reduce_operator(stack: &mut Vec<StackElement>, operator: &Operator) {
     let top = stack.len() - 1;
     if operator.fix != Fix::Infix && operator.fix != Fix::Nfix {
@@ -677,9 +654,6 @@ impl Grammar {
         &self.productions[name]
     }
 
-    /// What JavaCC's ParseEngine.genFirstSet and Semanticize.emptyExpansionExists compute: the
-    /// tokens an expansion can start with, whether it can match nothing, and whether its start
-    /// passes a semantic lookahead, which makes JavaCC decide by a jj_2 call instead of a switch.
     fn analyze(&self, unit: usize) -> Analysis {
         if let Some(cached) = self.analyses.borrow().get(&unit) {
             return cached.clone();
@@ -1012,8 +986,6 @@ impl Grammar {
         true
     }
 
-    /// Parses a production, and adds the node it returns to those of the production that called
-    /// it.
     fn parse_production(&self, state: &mut State, name: &'static str) -> bool {
         let production = self.get_production(name);
         if let Some(message) = production.message {
@@ -1046,8 +1018,6 @@ impl Grammar {
         true
     }
 
-    /// Runs the parse-mode code JavaCC generates for unit. It returns false once a
-    /// ParseException's report is recorded.
     fn parse(&self, state: &mut State, unit: usize) -> bool {
         match &self.units[unit] {
             Unit::Tokens(kinds) => self.consume(state, kinds),
@@ -1087,13 +1057,10 @@ impl Grammar {
 }
 
 thread_local! {
-    // What SANY's parser reported for the texts it read last, which the front end asks again of
-    // a module as each of its passes parses it.
     static PARSE_ERRORS: std::cell::RefCell<Vec<(TlcVersion, String, Option<String>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-// How many texts' reports `PARSE_ERRORS` keeps.
 const KEPT_PARSE_ERRORS: usize = 16;
 
 /// What SANY reports for a module its lexer or parser rejects, or none if it accepts the module.

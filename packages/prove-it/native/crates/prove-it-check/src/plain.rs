@@ -39,14 +39,12 @@ pub fn to_plain(value: &Value) -> String {
         .map_or_else(|| "null".into(), |()| writer.out)
 }
 
-/// Writes plain data, taking each element it writes from what remains of the bound.
 struct Writer {
     out: String,
     remaining: u64,
 }
 
 impl Writer {
-    // Takes `count` elements from what remains, if that many do.
     fn take(&mut self, count: u64) -> Option<()> {
         self.remaining = self.remaining.checked_sub(count)?;
         Some(())
@@ -92,7 +90,6 @@ impl Writer {
         Some(())
     }
 
-    // A function's keys and values each count as elements.
     fn write_function(&mut self, domain: &[Value], range: &[Value]) -> Option<()> {
         self.take(2 * domain.len() as u64)?;
         let is_sequence = domain.iter().enumerate().all(

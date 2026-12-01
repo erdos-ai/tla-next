@@ -1,10 +1,3 @@
-//! tlapm's E_subst: substitutions for de Bruijn indices, applied to every part of an expression.
-//! A port of `src/obligations/substitution.ts`.
-//!
-//! A substitution is persistent and shares its tail, as the TypeScript objects do, so it is an
-//! `Rc` that clones cheaply. Shifts may be negative, and an index may end at 0 or below, as in the
-//! TypeScript.
-
 use std::rc::Rc;
 
 use crate::errors::{ObligationError, Result};
@@ -66,8 +59,6 @@ pub fn bump_by(amount: usize, substitution: &Substitution) -> Substitution {
     }
 }
 
-/// What `applyIndex` gives: an index, which becomes an `Ix` with the properties of `from`, or
-/// another expression.
 enum Applied {
     Index(isize),
     Expression(Expr),
@@ -95,7 +86,6 @@ fn apply_index(substitution: &Substitution, index: isize, from: &ExprNode) -> Re
                 apply_index(rest, index - 1, from)
             }
         }
-        // Substituting into `Ix i @@ from` is applying the index to `from`.
         SubstitutionNode::Compose { outer, inner } => match apply_index(inner, index, from)? {
             Applied::Index(inner_index) => apply_index(outer, inner_index, from),
             Applied::Expression(expression) => {
@@ -474,9 +464,6 @@ mod tests {
     };
     use crate::pragma::OldMethod;
 
-    // The expected text is what `src/obligations/substitution.ts` gives under Bun for the same
-    // inputs, printed by the same printer.
-
     fn show_props(location: Option<&Locus>, is_atomic: bool) -> String {
         let line = location.map_or_else(String::new, |locus| format!("@{}", locus.start_line));
         format!("{line}{}", if is_atomic { "!" } else { "" })
@@ -848,7 +835,6 @@ mod tests {
         })
     }
 
-    /// Every binder kind, the hidden hypotheses of a sequent included.
     fn sequent() -> Sequent {
         Sequent {
             context: vec![

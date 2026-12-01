@@ -26,8 +26,6 @@ pub fn encode(units: &[u16], out: &mut Vec<u8>) {
     }
 }
 
-/// The code point that starts at `bytes[at]` and its length in bytes, or `None` where the bytes
-/// aren't WTF-8 there.
 fn decode_point(bytes: &[u8], at: usize) -> Option<(u32, usize)> {
     let lead = *bytes.get(at)?;
     let (length, initial, minimum) = match lead {

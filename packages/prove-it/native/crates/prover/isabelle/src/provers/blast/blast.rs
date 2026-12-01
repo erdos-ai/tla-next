@@ -30,7 +30,6 @@ use super::term::{
 /// Blast's depth_limit configuration option.
 const DEPTH_LIMIT: i32 = 20;
 
-/// TRANS: the subgoal has no translation, such as one applying an unknown to a non-parameter.
 fn trans(message: &str) -> Error {
     Error::Trans(message.into())
 }
@@ -65,11 +64,9 @@ struct SubgoalVar {
     name: Name,
     index: i32,
     var_ref: VarRef,
-    /// The parameters the variable is applied to.
     bounds: Vec<i32>,
 }
 
-/// Translates a subgoal, Skolemizing all its parameters.
 fn from_subgoal(state: &BlastState, term: &Term) -> Res<BlastTerm> {
     struct Translation<'a> {
         state: &'a BlastState,
@@ -263,7 +260,6 @@ fn init_branch(terms: Vec<BlastTerm>, lim: i32) -> Branch {
     }
 }
 
-/// The tableau engine and proof reconstruction on subgoal 1, with depth limit lim.
 fn raw_blast(context: Rc<BlastContext>, lim: i32) -> Tactic {
     Rc::new(move |goal_state: Thm| {
         let state = initialize(&context, &goal_state)?;
@@ -308,7 +304,6 @@ pub fn blast_depth_tac(context: Rc<BlastContext>, limit: i32) -> Res<GoalTactic>
     }))
 }
 
-/// Search.DEEPEN (1, lim) from depth m on goal 1.
 fn deepen(context: Rc<BlastContext>, limit: i32, depth: i32) -> Tactic {
     Rc::new(move |state: Thm| {
         if nprems(&state) < 1 || depth > limit {
@@ -337,8 +332,6 @@ pub fn blast_tac(context: Rc<BlastContext>) -> Res<GoalTactic> {
 mod tests {
     use crate::provers::testing::check_provers;
 
-    // The expectations are recorded from the TypeScript on the fixture theories' statements and on
-    // facts and rules of the logic, under a step limit.
     #[test]
     fn blast_matches_the_typescript() {
         check_provers(include_str!("../../../testdata/provers/blast.txt"));

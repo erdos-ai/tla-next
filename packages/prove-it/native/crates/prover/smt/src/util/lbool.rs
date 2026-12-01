@@ -1,6 +1,4 @@
-//! Ported from Z3 (src/util/lbool.h), MIT license, through `lbool.ts`. The three truth values of a
-//! literal, an assignment or a search. The TypeScript's numbers `L_TRUE` 1, `L_FALSE` -1 and
-//! `L_UNDEF` 0 are `to_i8`.
+//! Ported from Z3 (src/util/lbool.h), MIT license
 
 use std::ops::Not;
 
@@ -21,7 +19,6 @@ impl LBool {
         self as i8
     }
 
-    /// The value of a TypeScript number: its sign.
     pub fn from_sign(value: i32) -> LBool {
         match value.signum() {
             1 => LBool::True,
@@ -31,7 +28,6 @@ impl LBool {
     }
 }
 
-/// `-value`: true and false swap, undef stays.
 impl Not for LBool {
     type Output = LBool;
     fn not(self) -> LBool {

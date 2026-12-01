@@ -1,6 +1,3 @@
-//! JSON as JavaScript's `JSON.stringify` writes it, so the differential harness compares the
-//! Rust front end's output with the TypeScript one's as text.
-
 use std::fmt::Write;
 
 pub fn write_js_string(out: &mut String, text: &str) {

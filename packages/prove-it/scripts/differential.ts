@@ -1,31 +1,3 @@
-// Compares the full output of Java TLC and of Prove It on each corpus model, in TLC's default output
-// and with -tool. TLC's output comes from the
-// recordings record-tlc.ts --stdout makes (tlc-recordings.ts); Prove It runs as its CLI with the
-// same command line. Each output is the exit code, stdout and stderr, normalised by
-// normalize-output.ts. Every difference must be the one tests/conformance/known-differences.json
-// lists for that model, mode and pair of checkers, or the run fails.
-//
-// Prove It, named rust in the pairs, is compared with TLC (tlc/rust). --update rewrites
-// known-differences.json from the run, keeping the reasons it gives.
-// --native names the native prove-it binary (native/DESIGN.md 13), which then runs on each model
-// too, as it ships, with tla-front as its front end, and is compared with TLC as tlc/native. That
-// pair fails nothing: the run reports how many runs it matches and why the others differ.
-// --native-only runs the native binary alone, without the CLI's runs, so a pass over the
-// whole corpus takes minutes, and fails if it prints something TLC doesn't that
-// known-differences.json doesn't list for tlc/native; a run it declines as not native fails nothing.
-// --modes te, with --native-only, compares it in TLC's own default, where TLC records the trace and
-// writes the trace exploration files, which the transcripts hold, and runs each model with an ALIAS
-// with -tool -dumpTrace tlc too, in the jar and the binary. TLC's binary trace file, the .bin,
-// holds each string's token in the run that wrote it, which no other run reproduces, so the
-// transcript holds what TLC's -loadTrace rebuilds from it, with the jar TLA2TOOLS_JAR names: TLC's
-// file and the binary's are the same where TLC reads the same trace back from each. A truncated and
-// a corrupted copy of each of the binary's must not read back to that trace, or the run fails.
-// A run without a TLC recording fails the check, since nothing compared it with TLC. --timeout-ms
-// stops a checker that runs longer, and without it nothing does.
-// Usage: bun scripts/run.ts differential [--max-tlc-ms 20000] [--filter text] [--concurrency 3]
-//        [--modes default,tool,te] [--timeout-ms ms] [--update] [--out path]
-//        [--native path [--native-only]]
-
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -55,9 +27,7 @@ import {
 } from "./tlc-recordings";
 
 interface Output {
-  // The exit code, stdout and stderr, normalised, as one text.
   transcript: string;
-  // Whether a signal ended the process other than the timeout's, as when it overflows its stack.
   isAborted: boolean;
   engineLine: string | undefined;
   stdout: string;
@@ -67,7 +37,6 @@ interface Output {
 interface KnownDifference {
   id: string;
   mode: OutputMode;
-  // The two checkers, such as "tlc/ts" or "ts/interpreter".
   pair: string;
   reason: string;
   diff: string[];
@@ -78,7 +47,6 @@ interface Comparison {
   mode: OutputMode;
   pair: string;
   diff: string[];
-  // Whether there is no diff or it is the one known-differences.json lists.
   isKnown: boolean;
 }
 
@@ -96,7 +64,6 @@ const modes = (getOption("--modes")?.split(",") ?? OUTPUT_MODES).filter(
 );
 const isUpdate = process.argv.includes("--update");
 const outPath = getOption("--out") ?? join(CONFORMANCE_DIRECTORY, ".differential.json");
-// Resolved here, since each checker runs from its model's directory.
 const nativeOption = getOption("--native");
 const nativeBinary = nativeOption && resolve(nativeOption);
 const isNativeOnly = process.argv.includes("--native-only");
@@ -106,10 +73,8 @@ const tlaToolsJar = process.env.TLA2TOOLS_JAR;
 if (modes.includes("te") && (!tlaToolsJar || !existsSync(tlaToolsJar))) {
   throw new Error("--modes te needs TLA2TOOLS_JAR, the tla2tools.jar that reads each trace file");
 }
-// The runs whose damaged trace file TLC read back to the trace the whole file holds.
 const undamaged: string[] = [];
 
-// Runs a checker with TLC's command line for the model, from the model's directory.
 const spawnChecker = (
   command: string,
   args: string[],
@@ -144,7 +109,6 @@ const spawnChecker = (
     });
   });
 
-// Runs the jar's TLC from the directory, and returns its exit code, stdout and stderr, normalised.
 const runJar = (directory: string, args: string[]) =>
   new Promise<string>((resolve) => {
     const child = spawn("java", ["-XX:+UseParallelGC", "-cp", tlaToolsJar ?? "", ...args], {
@@ -216,17 +180,12 @@ const readTrace = async (model: CorpusModel, bytes: Buffer) => {
   rmSync(directory, { recursive: true, force: true });
   return {
     text: `${loaded}\n--- the fingerprint of the value it holds\n${value}`,
-    // Whether TLC read the value and printed its fingerprint, as the false assumption after it
-    // says; where it couldn't, the comparison of the two files says nothing of their values.
     isValueRead: value.includes("Assumption line"),
   };
 };
 
-// The trace files, intact, whose value TLC didn't read: the run fails, since nothing compared it.
 const unreadValues: string[] = [];
 
-// The -dumpTrace tlc file a checker writes for the model with -tool, which no recording holds:
-// TLC words the message of an ALIAS that fails as -tool prints it, which the file holds.
 const dumpWithTool = async (model: CorpusModel, command: string, args: string[]) => {
   const directory = mkdtempSync(join(tmpdir(), "prove-it-tool-dump-"));
   const dumpPath = join(directory, "trace.bin");
@@ -257,13 +216,9 @@ const dumpWithTool = async (model: CorpusModel, command: string, args: string[])
   return bytes;
 };
 
-// The models with an ALIAS whose -tool dump the binary writes and TLC reads back to something else,
-// and those whose -tool dump the binary declines, which fail nothing but are reported.
 const toolDumpDifferences: string[] = [];
 const toolDumpDeclines: string[] = [];
 
-// The -tool dumps of a model with an ALIAS, the jar's and the binary's, read back by TLC; the
-// binary may decline, and writes no file then.
 const compareToolDumps = async (model: CorpusModel) => {
   if (!/\bALIAS\b/.test(readFileSync(model.configPath, "utf8"))) return;
   const native = await dumpWithTool(model, nativeBinary ?? "", []);
@@ -279,8 +234,6 @@ const compareToolDumps = async (model: CorpusModel) => {
   if (!isSame) toolDumpDifferences.push(model.id);
 };
 
-// The trace exploration files with each .bin, held in base64, as what TLC reads back from it. Where
-// `isDamageChecked`, a truncated and a corrupted copy of each must read back to something else.
 const readTraceFiles = async (
   model: CorpusModel,
   files: Record<string, string>,
@@ -311,7 +264,6 @@ const readTraceFiles = async (
     ),
   );
 
-// A run in TLC's own default writes the trace exploration files, which its transcript holds.
 const runChecker = async (
   command: string,
   args: string[],
@@ -362,16 +314,12 @@ const models = findModels()
       (expectedById.get(left.id)?.tlcMilliseconds ?? 0),
   );
 
-// A model expected.json selects that isn't in the fetched corpora is one the run didn't check.
 const foundIds = new Set(models.map((model) => model.id));
 const absent = expectedResults
   .filter((expected) => isSelected(expected) && !foundIds.has(expected.id))
   .map((expected) => expected.id);
 
 const comparisons: Comparison[] = [];
-// The native binary's comparisons with TLC, which measure how much of TLC's output it prints and
-// fail nothing yet: why it couldn't do a run, if it said.
-// The last line of a --native-only run: how many native runs differ unlisted and how many aborted.
 const nativeSummary: { text?: string } = {};
 const nativeComparisons: (Comparison & { reason: string | undefined; isAborted: boolean })[] = [];
 const missing: string[] = [];
@@ -401,7 +349,6 @@ const compare = (id: string, mode: OutputMode, pair: string, left: string, right
   return comparison;
 };
 
-// Compares the native binary's run with TLC's, why it couldn't do the run if it said.
 const compareNative = (id: string, mode: OutputMode, tlc: string, native: Output) => {
   const comparison = getComparison(id, mode, "tlc/native", tlc, native.transcript);
   nativeComparisons.push({
@@ -464,7 +411,6 @@ const total = runs.length;
 await Promise.all(Array.from({ length: concurrency }, () => work(runs, total)));
 writeResults(outPath, results);
 
-// The pairs a run compares, so a known difference of a pair it didn't run isn't reported fixed.
 const isCompared = (known: KnownDifference) =>
   comparisons.some(
     (comparison) =>
@@ -513,7 +459,6 @@ if (nativeBinary) {
   for (const [reason, count] of [...reasons].sort((left, right) => right[1] - left[1])) {
     console.log(`  ${String(count).padStart(5)}  ${reason}`);
   }
-  // A run that aborted fails even where its model is a listed difference.
   const aborted = nativeComparisons.filter((comparison) => comparison.isAborted);
   const differing = nativeComparisons.filter(
     (comparison) => !comparison.isAborted && comparison.reason === undefined && !comparison.isKnown,
@@ -581,7 +526,6 @@ if (fixed.length > 0) {
 }
 
 if (isUpdate) {
-  // Entries of runs this one didn't make stay as they are.
   const kept = knownDifferences.filter((known) => !isCompared(known));
   const recorded = differing.map((comparison) => ({
     id: comparison.id,
@@ -603,7 +547,6 @@ if (isUpdate) {
   }
   process.exitCode = 1;
 } else if (nativeSummary.text !== undefined) {
-  // --native-only compares no other pair, so its own tally ends the run.
   console.log(`\n${nativeSummary.text}`);
 } else {
   console.log("\nEvery difference is one known-differences.json lists.");

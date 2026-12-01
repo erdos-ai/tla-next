@@ -1,5 +1,3 @@
-//! Helpers for the simplifier's and the provers' tests: the statements of the fixtures as goals.
-
 use crate::isar::statement::read_statement;
 use crate::isar::theory::parse_theory;
 use crate::tla::logic::load_logic;
@@ -16,7 +14,6 @@ macro_rules! fixtures {
     };
 }
 
-/// The statement of a fixture as a goal: its assumptions imply its conclusion.
 pub(crate) fn fixture_goal(name: &str) -> Term {
     let (_, text) = fixtures!(
         "AllocatorImplementation_proof-127",

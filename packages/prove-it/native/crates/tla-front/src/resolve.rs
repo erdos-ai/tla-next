@@ -1,7 +1,3 @@
-//! Name resolution, as `src/resolve.ts`: binds each name of a module to the symbol it names,
-//! writing on the AST what the TypeScript resolver writes (the key of a module's symbol in place of
-//! its name, and a local binding's resolution), and reports SANY's semantic errors as it goes.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -40,7 +36,6 @@ pub struct ModuleSymbol {
 
 pub type Symbols = OrderedMap<Name, ModuleSymbol>;
 
-/// What a binding is to `isBindable`.
 #[derive(Clone, Debug)]
 struct Binding {
     kind: SymbolKind,
@@ -69,10 +64,6 @@ struct Goal {
     is_in_proof: Cell<bool>,
 }
 
-/// A local name (`LocalName`), or a name the module binds from `position` on (`ModuleBinding`).
-/// `is_pending` holds for an operator a RECURSIVE declaration names until its definition.
-/// `is_non_fact` holds for the name of a USE, HIDE, DEFINE or INSTANCE step, and `unselectable`
-/// is SANY's error for the name of a step that asserts no expression used as one.
 #[derive(Debug)]
 struct Local {
     name: Name,
@@ -84,11 +75,9 @@ struct Local {
     goal: Option<Rc<Goal>>,
     is_pending: Cell<bool>,
     is_non_fact: bool,
-    /// The name of a DEFINE step, which a DEF clause may name.
     is_definition_step: bool,
     unselectable: Option<&'static str>,
     position: Position,
-    /// The parameters of a function a LET defines, which SANY checks its applications against.
     function_params: Option<usize>,
 }
 
@@ -136,15 +125,8 @@ pub struct InstancedModule {
 pub type GetInstance<'a> = Rc<dyn Fn(&Rc<Instance>) -> Result<InstancedModule> + 'a>;
 pub type GetKey = Rc<dyn Fn(&Definition) -> Name>;
 
-/// A name that selects nothing, the arguments SANY analyzes before it, and the error it reports.
 type SelectionError = (Expr, Vec<Expr>, SanyError);
 
-/// What the TypeScript front end keeps in `WeakSet`s and `WeakMap`s by node: the names that select
-/// a subexpression (`selections`, `selectionErrors`), the arities of the names resolution renamed
-/// (`renamedArities`), the names of the definitions instances copy (`sourceNames`), and the
-/// expressions instances put in for declarations. A table
-/// keeps each node it names, so no other node takes its address.
-/// A copy a module's subexpressions are resolved with, and the definition it stands for.
 type AliasSource = (Rc<Definition>, Rc<Definition>);
 
 #[derive(Default)]
@@ -155,8 +137,6 @@ pub struct Tables {
     selected: RefCell<FastMap<usize, (Expr, Location, bool)>>,
     instance_contexts: RefCell<InstanceContexts>,
     selection_origins: RefCell<FastMap<usize, Vec<Rc<Definition>>>>,
-    /// The definition each copy a module's subexpressions are resolved with stands for, by the
-    /// copy's address, the copy kept so no other takes it.
     alias_sources: RefCell<FastMap<usize, AliasSource>>,
     source_names: RefCell<FastMap<usize, (Rc<Definition>, Name)>>,
     errors: RefCell<FastMap<usize, SelectionError>>,
@@ -166,8 +146,6 @@ pub struct Tables {
     substitute_uses: RefCell<FastMap<usize, SubstituteUse>>,
 }
 
-/// A use of an INSTANCE's substitute where the instantiated module names the declaration: the
-/// copy that stands for it there, the declaration's name as written there, and the substitute.
 type SubstituteUse = (Expr, Location, Expr);
 
 type InstanceContexts = FastMap<usize, (Rc<Definition>, Vec<Expr>)>;
@@ -206,9 +184,6 @@ impl Tables {
         if let Some((_, location, is_nop)) = selection {
             self.add_selection(copy, &location, is_nop);
         }
-        // A copy whose parts differ from the source's, as one an enclosing INSTANCE's
-        // substitution rewrote, no longer stands for the substitute as written, which the IR
-        // would write unsubstituted: it is lowered as itself.
         if let Some((location, substitute)) = self.substitute_use(source) {
             let (old, new) = (source.children(), copy.children());
             if old.len() == new.len() && old.iter().zip(&new).all(|(a, b)| Rc::ptr_eq(a, b)) {
@@ -307,7 +282,6 @@ impl Tables {
             .unwrap_or_default()
     }
 
-    /// `getSourceName`.
     pub fn get_source_name(&self, definition: &Rc<Definition>) -> Name {
         self.source_names
             .borrow()
@@ -364,17 +338,11 @@ impl Tables {
     }
 }
 
-/// The operators a module's LETs declare RECURSIVE, each with its LET's level and what it binds,
-/// in the order SANY reads them (`recursiveDecls`).
 type LetRecursive = Rc<RefCell<Vec<(usize, Rc<Declaration>, Rc<Local>)>>>;
 
-/// What SANY reports while it goes on analyzing a unit of a module, and the scope it analyzes it
-/// in (`Unit`).
 #[derive(Clone)]
 struct Unit<'a> {
     imported: Rc<Symbols>,
-    /// Where the module declares each of its constants and variables, which a unit sees only
-    /// after.
     declared: Rc<FastMap<Name, Position>>,
     /// The modules `SymbolTable.resolveModule` finds from the unit on, by where they begin to be
     /// found: the module itself and its extended modules, and each inner module from its own.
@@ -389,27 +357,20 @@ struct Unit<'a> {
     bindings: Rc<RefCell<OrderedMap<Name, Rc<Local>>>>,
     errors: ErrorList,
     warnings: ErrorList,
-    /// In a definition, a named theorem, or a numbered step.
     has_label_scope: bool,
-    /// In the scope of a NEW in a nested ASSUME.
     is_label_forbidden: bool,
     is_in_except: bool,
     /// The @ of an assertion step that continues the infix assertion of the step before it, which
     /// stands for that step's right side.
     step_at: Option<usize>,
-    /// Resolving a fact, which may name any step.
     is_fact: bool,
-    /// The names bound since the innermost definition, label, or step, which a label must take.
     label_params: Rc<Vec<Name>>,
     labels: Rc<RefCell<FastSet<Name>>>,
-    /// In a definition generated for a LET INSTANCE, or a subexpression analyzed where it is
-    /// defined.
     is_generated: bool,
     /// In a copy an INSTANCE in a LET makes of a definition of the instancee, whose names the
     /// instancee's analysis resolved where the definition is written.
     is_copy: bool,
     tables: Rc<Tables>,
-    /// How many LETs enclose the unit's definitions (`curLevel`).
     let_level: usize,
     let_recursive: LetRecursive,
 }
@@ -578,7 +539,6 @@ fn bind_name(scope: &Scope, name: &Name, added: Binding, unit: &Unit) -> Scope {
     }
 }
 
-/// Binds the names of a module from the unit on.
 fn bind_module_name(name: &Name, added: Binding, unit: &Unit) {
     let current = unit
         .bindings
@@ -697,7 +657,6 @@ fn utf16_length(text: &str) -> u32 {
     text.encode_utf16().count() as u32
 }
 
-/// SANY reports a name at the range of its text.
 fn get_name_range(location: &Location, name: &str) -> Range {
     SourceRange {
         module: location
@@ -755,7 +714,6 @@ fn get_spelled_name_range(expression: &Expression, name: &str) -> Range {
     }
 }
 
-/// SANY reports an operator symbol applied to operands as one it cannot resolve.
 fn get_fixity(expression: &Expression) -> Option<&'static str> {
     let ExpressionKind::Apply { args, .. } = &expression.kind else {
         return None;
@@ -988,14 +946,11 @@ fn find_label(expression: &Expr, name: &str) -> Option<Expr> {
     }
 }
 
-/// A clause of an ASSUME/PROVE, or the statement of a theorem or step, that a name selects part
-/// of.
 #[derive(Clone)]
 enum Clause {
     Expression(Expr),
     NewSymbol(NewSymbol),
     AssumeProve(AssumeProve),
-    /// A labeled ASSUME/PROVE, which the front end lets a name select only as a fact.
     Label(Name),
 }
 
@@ -1312,7 +1267,6 @@ fn check_selection(
     Ok(())
 }
 
-/// `Generator.generateLabel` reports a label where it may not appear, and skips the label's body.
 fn is_label_reported(range: Option<&Range>, unit: &Unit) -> bool {
     let message = if unit.is_generated {
         None
@@ -1413,7 +1367,6 @@ fn check_label(
     unit.labels.borrow_mut().insert(name.clone());
 }
 
-/// The unit of a label's body, which begins a label scope of its own.
 fn get_label_unit<'a>(unit: &Unit<'a>) -> Unit<'a> {
     Unit {
         label_params: Rc::default(),
@@ -1422,7 +1375,6 @@ fn get_label_unit<'a>(unit: &Unit<'a>) -> Unit<'a> {
     }
 }
 
-/// Checks a name that selects part of a theorem or step, and tells whether it is one.
 fn check_reference(expression: &Expr, scope: &Scope, unit: &Unit, is_fact: bool) -> Result<bool> {
     if !is_reference(expression) {
         return Ok(false);
@@ -1471,7 +1423,6 @@ fn get_symbol_arity(
     if is_key(name) {
         return Ok(Some(apply_arity(expression)));
     }
-    // The prime, which the parser reads alone or given other than one argument.
     if &**name == "'" {
         return Ok(Some(1));
     }
@@ -1525,8 +1476,6 @@ fn get_symbol_arity(
             .insert(address(expression), (expression.clone(), symbol.arity));
         return Ok(Some(symbol.arity));
     }
-    // A name such as Inv!P1 selects the label P1 of a definition or theorem, which takes its own
-    // arguments.
     let prefix = name.find('!').map_or("", |index| &name[..index]);
     let is_selected = !prefix.is_empty()
         && (lookup_local(scope, prefix).is_some()
@@ -1561,14 +1510,11 @@ fn get_symbol_arity(
             _ => None,
         };
         let (range, message) = if apply_arity(expression) == instance.arity {
-            // A fact may name an instance, which `UseOrHideNode.factCheck` checks.
             if unit.is_fact {
                 return Err(FrontError::NotYet(format!(
                     "the instance {name} named as a fact"
                 )));
             }
-            // SANY analyzes the arguments against the INSTANCE's parameters first
-            // (`generateExprOrOpArg`), which the front end doesn't follow.
             if instance.arity != 0 {
                 return Err(FrontError::NotYet(format!(
                     "the instance {name} applied to its arguments as an expression"
@@ -1608,8 +1554,6 @@ fn get_symbol_arity(
         );
         return Ok(None);
     }
-    // A theorem or an assumption whose statement is an expression is one SANY takes, which the
-    // front end doesn't follow.
     let is_named = unit.facts.borrow().contains(name)
         || current.is_some_and(|local| local.binding().kind == SymbolKind::Theorem);
     if is_named {
@@ -1658,7 +1602,6 @@ fn is_referenced(expression: &Expression, name: &str) -> bool {
             .any(|child| is_referenced(child, name))
 }
 
-/// Gives each reference to name in the expression the arity given.
 fn set_reference_arities(expression: &Expr, name: &str, arity: usize, tables: &Tables) {
     if matches!(
         expression.kind,
@@ -1836,7 +1779,6 @@ fn bind_let_recursive(
                     kind: SymbolKind::Definition,
                     arity: declaration.arity,
                     params: Some(Rc::from(vec![0; declaration.arity])),
-                    // Where SANY reports a second declaration of it.
                     range: (!is_defined)
                         .then(|| declaration.location.range.clone())
                         .flatten(),
@@ -1857,8 +1799,6 @@ fn bind_let_recursive(
     Ok((declared, locals))
 }
 
-/// SANY analyzes an INSTANCE in a LET where it appears, before the definitions that follow it,
-/// which tla-ts generates at its location and analyzes without reporting.
 fn resolve_definitions(
     definitions: &[Rc<Definition>],
     scope: &Scope,
@@ -1947,7 +1887,6 @@ fn resolve_definitions(
     resolve_instances(resolved, &mut pending, &|_| true)
 }
 
-/// The INSTANCE that a name such as `K!C` starts with, whose arguments SANY requires at its name.
 fn find_instance(name: &str, scope: &Scope, unit: &Unit) -> Option<(Name, usize)> {
     let prefix = name.split('!').next().unwrap_or(name);
     if prefix == name {
@@ -2053,8 +1992,6 @@ fn resolve_apply(expression: &Expr, scope: &Scope, unit: &Unit) -> Result<()> {
         let expected = params.get(index).copied().unwrap_or(0);
         let range = arg.location.range.as_ref();
         if expected == 0 {
-            // SANY fails on an operator here with an internal error, so tla-ts words it as it
-            // does for a name.
             match &arg.kind {
                 ExpressionKind::Lambda {
                     operator: Some(operator),
@@ -2084,7 +2021,6 @@ fn resolve_apply(expression: &Expr, scope: &Scope, unit: &Unit) -> Result<()> {
             matched.push(true);
             continue;
         }
-        // A name that selects a subexpression gives an operator of the names it leaves unbound.
         if let ExpressionKind::Lambda {
             params: lambda_params,
             operator: lambda_operator,
@@ -2205,7 +2141,6 @@ fn resolve_apply(expression: &Expr, scope: &Scope, unit: &Unit) -> Result<()> {
     Ok(())
 }
 
-/// An argument may name an operator that takes arguments of its own.
 fn resolve_argument(arg: &Expr, scope: &Scope, unit: &Unit) -> Result<()> {
     if matches!(arg.kind, ExpressionKind::Identifier { .. }) {
         get_symbol_arity(arg, &arg.reference().unwrap_or_default(), scope, unit)?;
@@ -2215,7 +2150,6 @@ fn resolve_argument(arg: &Expr, scope: &Scope, unit: &Unit) -> Result<()> {
     }
 }
 
-/// Reports the error of a name that selects nothing, after the arguments SANY analyzes before it.
 fn is_selection_reported(expression: &Expr, scope: &Scope, unit: &Unit) -> Result<bool> {
     let Some((args, error)) = unit.tables.get_error(expression) else {
         return Ok(false);
@@ -2227,7 +2161,6 @@ fn is_selection_reported(expression: &Expr, scope: &Scope, unit: &Unit) -> Resul
     Ok(true)
 }
 
-// The parameters of a function definition: a bound each, a tuple of names one.
 fn get_function_params(definition: &Definition) -> Option<usize> {
     match &definition.kind {
         DefinitionKind::Function { bounds } => Some(
@@ -2300,7 +2233,6 @@ fn resolve_expression(expression: &Expr, scope: &Scope, unit: &Unit) -> Result<(
         ExpressionKind::Number { .. }
         | ExpressionKind::Decimal { .. }
         | ExpressionKind::String { .. } => Ok(()),
-        // SANY's generator defines @ only in an EXCEPT's new value.
         ExpressionKind::ExceptAt => {
             if !unit.is_in_except
                 && unit.step_at != Some(Rc::as_ptr(expression) as usize)
@@ -2512,7 +2444,6 @@ fn resolve_expression(expression: &Expr, scope: &Scope, unit: &Unit) -> Result<(
             check_function_arity(expression, function, args.len(), scope, unit);
             Ok(())
         }
-        // tla-ts leaves the arguments of [e1, ..., en] unresolved, as SANY rejects it.
         ExpressionKind::Bracket(_) => Ok(()),
         ExpressionKind::FieldAccess { record, .. } => resolve_expression(record, scope, unit),
         ExpressionKind::Product(factors) => resolve_all(factors, scope, unit),
@@ -2565,8 +2496,6 @@ fn check_facts(facts: &[Fact], scope: &Scope, unit: &Unit) -> Result<()> {
         let fact = match fact {
             Fact::Expression(fact) => fact,
             Fact::Module { name, .. } if is_module_found(name, unit) => continue,
-            // `generateUseOrHide` reports a module its symbol table doesn't hold, which no
-            // recording shows.
             Fact::Module { .. } => {
                 return Err(FrontError::NotYet(
                     "a module named as a fact that SANY may not find".to_owned(),
@@ -2605,8 +2534,6 @@ fn check_facts(facts: &[Fact], scope: &Scope, unit: &Unit) -> Result<()> {
     Ok(())
 }
 
-/// `SymbolTable.resolveModule` finds a module of the unit's table, or, as `generateUseOrHide`
-/// adds, the current module.
 fn is_module_found(name: &str, unit: &Unit) -> bool {
     unit.modules
         .get(name)
@@ -2625,8 +2552,6 @@ fn check_defs(defs: &[Fact], scope: &Scope, unit: &Unit) -> Result<bool> {
                 is_kept = true;
                 continue;
             }
-            // `generateUseOrHide` reports a module its symbol table doesn't hold, which no
-            // recording shows.
             Fact::Module { .. } => {
                 return Err(FrontError::NotYet(
                     "a module named in a DEF clause that SANY may not find".to_owned(),
@@ -2646,8 +2571,6 @@ fn check_defs(defs: &[Fact], scope: &Scope, unit: &Unit) -> Result<bool> {
         }
         let name = match &def.kind {
             ExpressionKind::Identifier { name, .. } => name,
-            // An operator symbol a module defines, such as Naturals' +, is kept; SANY's report of
-            // any other is not followed.
             ExpressionKind::OperatorReference { operator, .. } => {
                 let kind = find_current(scope, operator, unit, def.location.range.as_ref())
                     .map(|local| local.binding().kind);
@@ -2665,8 +2588,6 @@ fn check_defs(defs: &[Fact], scope: &Scope, unit: &Unit) -> Result<bool> {
                 ));
             }
         };
-        // SANY takes the name of a DEFINE step (`selectorToNode`), and a selection that names a
-        // definition; the front end follows no other.
         if name.starts_with('<') || name.contains('!') {
             let local = find_current(scope, name, unit, def.location.range.as_ref());
             let is_defined = local.is_some_and(|local| {
@@ -2717,7 +2638,6 @@ fn check_defs(defs: &[Fact], scope: &Scope, unit: &Unit) -> Result<bool> {
     Ok(is_kept)
 }
 
-/// SANY rejects a USE or HIDE that keeps no fact and no DEF entry.
 fn check_use_or_hide(use_or_hide: &UseOrHide, scope: &Scope, unit: &Unit) -> Result<()> {
     check_facts(&use_or_hide.facts, scope, unit)?;
     if check_defs(&use_or_hide.defs, scope, unit)? || !use_or_hide.facts.is_empty() {
@@ -2831,8 +2751,6 @@ fn resolve_statement(statement: &Statement, scope: &Scope, unit: &Unit) -> Resul
     }
 }
 
-/// SANY resolves the expressions of a proof, while its facts and DEF clauses may also name
-/// theorems, assumptions, and modules.
 fn resolve_proof(proof: Option<&Proof>, scope: &Scope, outer: &Unit) -> Result<()> {
     let unit = if outer.has_label_scope {
         Unit {
@@ -2865,7 +2783,6 @@ fn resolve_proof(proof: Option<&Proof>, scope: &Scope, outer: &Unit) -> Result<(
         }
         Some(ProofKind::Steps { steps, .. }) => {
             let mut current = scope.clone();
-            // Whether the assertion step before is infix, which an @ step continues.
             let mut is_previous_infix = false;
             for step in steps {
                 let asserted = match &step.body {
@@ -2896,8 +2813,6 @@ fn resolve_proof(proof: Option<&Proof>, scope: &Scope, outer: &Unit) -> Result<(
     }
 }
 
-// `isInfixExpression`, as the expression's form gives it: an unbulleted junction, or an infix
-// operator applied to two arguments.
 fn is_infix_expression(expression: &Expression) -> bool {
     match &expression.kind {
         ExpressionKind::Junction { is_bulleted, .. } => !is_bulleted,
@@ -2908,7 +2823,6 @@ fn is_infix_expression(expression: &Expression) -> bool {
     }
 }
 
-// The @ an assertion step `@ op e` takes for the right side of the infix step before it.
 fn get_step_at(expression: &Expression) -> Option<usize> {
     if !is_infix_expression(expression) {
         return None;
@@ -2921,7 +2835,6 @@ fn get_step_at(expression: &Expression) -> Option<usize> {
     matches!(left.kind, ExpressionKind::ExceptAt).then(|| Rc::as_ptr(left) as usize)
 }
 
-/// A LET or a step binds the name of the INSTANCE after the names it adds.
 fn resolve_local_instance(instance: &Rc<Instance>, scope: &Scope, unit: &Unit) -> Result<Scope> {
     let instanced = resolve_instance(instance, scope, unit)?;
     Ok(match &instance.name {
@@ -3135,7 +3048,6 @@ fn resolve_step(step: &ProofStep, scope: &Scope, unit: &Unit) -> Result<Scope> {
     }
 }
 
-/// SANY binds the name of a theorem after its statement and before its proof.
 fn resolve_theorem(theorem: &Theorem, unit: &Unit) -> Result<()> {
     let is_definition =
         theorem.name.is_some() && !matches!(theorem.statement, Statement::AssumeProve(_));
@@ -3188,7 +3100,6 @@ pub struct ModuleReport {
     pub warnings: ErrorList,
 }
 
-/// What resolution reads of the modules a module links to (`ModuleUnit` in `resolve.ts`).
 #[derive(Clone)]
 pub struct ModuleContext<'a> {
     pub imported: Rc<Symbols>,
@@ -3228,7 +3139,6 @@ pub fn is_theorem_definition(module: &Module, definition: &Definition) -> bool {
         })
 }
 
-// Where the module declares each constant and variable, and where its INSTANCEs add names.
 fn get_declared(module: &Module, unit: &ModuleContext) -> Rc<FastMap<Name, Position>> {
     Rc::new(
         module
@@ -3491,7 +3401,6 @@ fn resolve_instance(instance: &Rc<Instance>, scope: &Scope, unit: &Unit) -> Resu
         }))
 }
 
-/// tla-ts reports what SANY goes on after with an INSTANCE of the module.
 pub fn resolve_substitutions(
     instance: &Instance,
     declarations: &[Declaration],
@@ -3607,7 +3516,6 @@ pub fn collect_semantic_errors(
     Ok(errors)
 }
 
-/// A RECURSIVE declaration, and what it binds.
 type RecursiveDeclaration = (Rc<Declaration>, Rc<Local>);
 
 /// SANY binds the names of a module in the order of its units, and reports a RECURSIVE declaration
@@ -3837,7 +3745,6 @@ pub fn resolve_module(module: &Module, unit: &ModuleContext) -> Result<Vec<SanyE
                             None,
                         )
                     });
-                    // `check_recursive` leaves no other binding of the name after the declaration.
                     if bindings.borrow().contains_key(&declaration.name) {
                         return Err(FrontError::NotYet(format!(
                             "a module-level RECURSIVE declaration of {}, a name already bound",

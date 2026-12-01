@@ -28,10 +28,8 @@ use crate::search::{
 // TLC reports its progress every minute (`TLCGlobals.progressInterval`).
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
 
-// How often the main thread of a simulation on several workers asks whether the caller cancelled.
 const CANCEL_INTERVAL: Duration = Duration::from_millis(100);
 
-// What a worker of a simulation on several workers did.
 struct Worked {
     generated: u64,
     traces: u64,
@@ -40,28 +38,19 @@ struct Worked {
     is_noisy: bool,
 }
 
-// What a walk stops at once a successor violates an invariant, which the simulation then reports.
 const VIOLATED: &str = "a simulation's violation";
 
-// What a walk stops at once a step violates an action property, which the simulation then
-// reports.
 const ACTION_VIOLATED: &str = "a simulation's action property violation";
 
-// What the simulation stops at once it noted where it failed evaluating the model, which TLC
-// reports.
 const FAILED: &str = "a simulation's failure";
-/// Why the run stops where the initial predicate gives no state in the model.
 const UNSATISFIED: &str = "no initial state in the model";
 
-// Why the run stops at an initial state the initial predicate left incomplete, which the
-// simulation then reports.
 const INCOMPLETE_INITIAL: &str = "a simulation's incomplete initial state";
 
 // A successor the next-state relation leaves incomplete, which TLC's simulator reports otherwise
 // than a failure evaluating the model.
 const INCOMPLETE_SUCCESSOR: &str = "a successor that isn't complete";
 
-/// What a simulation runs besides the model, from TLC's command line.
 #[derive(Clone, Copy, Debug)]
 pub struct Simulation {
     /// How many traces to generate (`-simulate num=`), or none for no end.
@@ -101,14 +90,12 @@ pub enum SimulationOutcome {
     },
 }
 
-/// What TLC reports of a simulation.
 pub struct Simulated {
     /// How many initial states the initial predicate gave, and how many of them are in the model.
     pub initial_generated: u64,
     pub initial_states: u64,
     /// The states TLC counts as checked: every initial state and every successor.
     pub generated: u64,
-    /// The traces TLC started.
     pub traces: u64,
     /// The mean (low 32 bits) and the sum of squared deviations (high 32 bits) of the lengths of
     /// the traces that ended without a violation, as TLC keeps them (Welford's algorithm).
@@ -136,9 +123,6 @@ pub fn add_length(lengths: i64, length: i64, traces: u64) -> i64 {
     squares.wrapping_shl(32) | (i64::from(mean) & 0xFFFF_FFFF)
 }
 
-// The states of a trace TLC's worker walks, end to end in one vector of `width` ids each, and
-// the position among TLC's actions of the action that took each step: a long trace keeps eight
-// bytes a step for a state of one variable.
 struct Path {
     width: usize,
     length: usize,
@@ -171,7 +155,6 @@ impl Path {
     }
 }
 
-// The trace a violation stopped, with the registers as they were then.
 struct Stopped {
     kind: ViolationKind,
     states: Vec<Vec<Id>>,
@@ -291,8 +274,6 @@ pub fn simulate(
     };
     let violation = match run.stopped.take() {
         Some(stopped) => {
-            // The store goes with the violation, so whether the simulation ranked strings is
-            // read here.
             if machine.store.has_unordered_strings() {
                 return SimulationOutcome::Declined(
                     "unsupported: a violation's trace after ToString ranked strings".into(),
@@ -336,17 +317,12 @@ pub fn simulate(
     }))
 }
 
-// What every worker's run of a model reads alike.
 #[derive(Clone)]
 struct Traits {
-    // Whether the model reads TLCGet("diameter").
     is_diameter_read: bool,
-    // TLC's order of the variables.
     order: Vec<usize>,
     check_deadlock: bool,
     records: ActionRecords,
-    // The temporal properties TLC checks each behavior against (`LiveCheck1`): the formula of
-    // their negations and the fairness, and each property's.
     live: Option<(Vec<tla_live::Term>, Vec<Vec<tla_live::Term>>)>,
 }
 
@@ -360,32 +336,21 @@ struct Run<'r, 'c> {
     generated: u64,
     traces: u64,
     lengths: i64,
-    // The successors of the current state the action taken has generated in the model.
     next_states: Vec<Vec<Id>>,
     deferred: Vec<Option<crate::machine::DeferredCall>>,
-    // The violation, and the successor the walk stopped at with the invariant it violates.
     stopped: Option<Stopped>,
     violated: (Vec<Id>, usize),
-    // Where a check of a successor failed to evaluate, with the successor: `None` for a check
-    // whose failure isn't reported here, as a constraint's.
     failing: Option<(Option<ErrorSite>, Vec<Id>)>,
     failed_action: Option<u32>,
-    // The successor the walk left incomplete, which stops it, and whether the stop is it.
     incomplete: Option<Vec<Id>>,
     is_incomplete: bool,
-    // How many initial states are in the model.
     kept: u64,
     progressed: Instant,
     records: ActionRecords,
-    // The position in the model's actions of the action the walk takes.
     walking: u32,
-    // The first initial state the initial predicate left incomplete, once the run reached it.
     incomplete_initial: Option<Vec<Id>>,
     live: Option<(Vec<tla_live::Term>, Vec<Vec<tla_live::Term>>)>,
-    // TLC's simulator's workers (`-workers`), each generating `num=` traces of its own.
     workers: usize,
-    // On one of several workers: what the workers count together, the worker's place among them,
-    // and the length of each trace it finished, in order.
     tally: Option<(&'c Tally, usize)>,
     lengths_kept: Vec<u32>,
 }
@@ -439,13 +404,9 @@ impl<'r, 'c> Run<'r, 'c> {
     }
 }
 
-// What the workers of a simulation on several workers count together, as TLC's `Simulator` does
-// (`numOfGenTraces`, `welfordM2AndMean`, `numOfGenStates`), for the progress it reports as they
-// run, and whether they are to stop.
 struct Tally {
     traces: AtomicU64,
     lengths: AtomicI64,
-    // Each worker's states generated, on a cache line of its own.
     generated: Vec<Padded<AtomicU64>>,
     stop: AtomicBool,
 }
@@ -453,16 +414,12 @@ struct Tally {
 #[repr(align(128))]
 struct Padded<T>(T);
 
-// The reporter of a worker but the first: what it would print or warn of goes to no one, which
-// the run notes, and it stops once the run is to.
 struct WorkerReporter<'t> {
     stop: &'t AtomicBool,
     is_noisy: bool,
 }
 
 impl WorkerReporter<'_> {
-    // What it would print declines the run, so every worker stops rather than run on, as an
-    // endless one would.
     fn note_noise(&mut self) {
         self.is_noisy = true;
         self.stop.store(true, Ordering::Relaxed);
@@ -513,13 +470,10 @@ pub fn merge_lengths(lengths: &[Vec<u32>]) -> i64 {
 // it made, as the store holds it: none where the engine doesn't know it.
 #[derive(Clone)]
 struct ActionRecords {
-    // The initial predicate's, of an initial state.
     initial: Option<Id>,
-    // Each of the model's actions'.
     actions: Vec<Option<Id>>,
     // `Action.UNKNOWN`'s, of the state TLC builds as it computes the initial states and of none.
     unknown: Id,
-    // The name of each of the model's actions.
     names: Vec<Id>,
 }
 
@@ -595,15 +549,12 @@ fn action_records(ir: &Ir, store: &mut Store, simulation: &Simulation) -> Outcom
 }
 
 impl Run<'_, '_> {
-    // What the spec printed goes out as it runs.
     fn flush(&mut self, machine: &mut Machine<'_>) {
         for printed in &std::mem::take(&mut machine.output) {
             report_printed(self.reporter, &machine.store, printed);
         }
     }
 
-    // TLC's main thread: the initial states, then the worker's traces. Returns how many initial
-    // states the initial predicate gave and how many are in the model.
     fn run(&mut self, machine: &mut Machine<'_>, actions: &[crate::Step]) -> Outcome<(u64, u64)> {
         let context = self.context;
         let width = context.width;
@@ -628,10 +579,8 @@ impl Run<'_, '_> {
         self.flush(machine);
         self.generated = initial.len() as u64;
         machine.simulation.generated = self.generated;
-        // TLC checks each initial state, which its action made.
         machine.simulation.action = self.records.initial;
         self.reporter.initial_states_progress(self.generated);
-        // Each is checked against the invariants, then kept where it is in the model.
         let one = machine.store.int(1)?;
         let mut states = Vec::new();
         for state in &initial {
@@ -696,7 +645,6 @@ impl Run<'_, '_> {
         for _ in 0..simulation.aril {
             seeding.next_double();
         }
-        // `Simulator` makes its workers in turn, each drawing its seed.
         let seeds: Vec<i64> = (0..self.workers).map(|_| seeding.next_long()).collect();
         if let [seed] = seeds[..] {
             let mut random = JavaRandom::seeded(seed as u64);
@@ -710,8 +658,6 @@ impl Run<'_, '_> {
         Ok((self.generated, kept))
     }
 
-    // TLC's worker (`SimulationWorker.run`): traces from the states given, until `num=` of them,
-    // a violation, or TLCSet("exit").
     fn generate(
         &mut self,
         machine: &mut Machine<'_>,
@@ -875,7 +821,6 @@ impl Run<'_, '_> {
                 "unsupported: a simulation on several workers that prints or warns as it runs",
             ));
         }
-        // A noisy worker stops the others, which may then look stopped too.
         if finished.iter().any(|worked| worked.is_stopped) {
             return Err(Bail(
                 "unsupported: a violation, failure or stop in a simulation on several workers, whose workers race to it",
@@ -893,7 +838,6 @@ impl Run<'_, '_> {
         Ok(())
     }
 
-    // `SimulationWorker.simulateRandomTrace`.
     fn simulate_trace(
         &mut self,
         machine: &mut Machine<'_>,
@@ -1023,7 +967,6 @@ impl Run<'_, '_> {
             }
             let chosen = random.next_index(self.next_states.len());
             if let Some(deferred) = self.deferred[chosen].take() {
-                // What TLCGet reads of the state the deferred expression runs in isn't followed.
                 machine.simulation.action = None;
                 let locals = std::mem::replace(&mut machine.locals, deferred.locals);
                 let epoch = machine.next_epoch();
@@ -1052,7 +995,6 @@ impl Run<'_, '_> {
         let length = i64::from(self.simulation.depth).min(level as i64);
         match self.tally {
             Some((tally, _)) => {
-                // Only a run with an end prints the lengths' mean, so an endless one keeps none.
                 if self.simulation.traces.is_some() {
                     let length_kept = u32::try_from(length).expect("a trace no longer than -depth");
                     self.lengths_kept.push(length_kept);
@@ -1075,9 +1017,6 @@ impl Run<'_, '_> {
         Ok(false)
     }
 
-    // Notes where TLC's main thread failed evaluating the model, with the states it was working
-    // on, which TLC reports: a failure the evaluator of failures words, where the spec printed
-    // nothing in the evaluation that failed. Any other stop declines.
     fn note_failure(
         &mut self,
         machine: &Machine<'_>,
@@ -1171,8 +1110,6 @@ impl Run<'_, '_> {
         } else {
             path.length
         };
-        // The graph of the behavior: its distinct states, and the steps from each, in the order
-        // the behavior takes them first.
         let width = path.width;
         let mut states: Vec<Id> = Vec::new();
         let mut indices: std::collections::HashMap<&[Id], u32> = std::collections::HashMap::new();
@@ -1268,7 +1205,6 @@ impl Run<'_, '_> {
         Ok(None)
     }
 
-    // `TLCStateMut.equals`.
     fn is_equal(&self, machine: &mut Machine<'_>, left: &[Id], right: &[Id]) -> Outcome<bool> {
         for &variable in &self.order {
             let (left, right) = (left[variable], right[variable]);
@@ -1381,8 +1317,6 @@ impl Run<'_, '_> {
     }
 }
 
-// The successor as the state TLC checks, made by the action the walk takes: the action and the
-// steps TLCGet reads are its.
 fn to_successor(
     machine: &mut Machine<'_>,
     epoch: u64,
@@ -1396,7 +1330,6 @@ fn to_successor(
     run.action = record;
 }
 
-// Back to the state the walk expands, after `to_successor`.
 fn to_current(machine: &mut Machine<'_>, epoch: u64, level: Id) {
     swap(machine, epoch, level);
     let run = &mut machine.simulation;
@@ -1404,16 +1337,12 @@ fn to_current(machine: &mut Machine<'_>, epoch: u64, level: Id) {
     run.action = run.expanding_action.take();
 }
 
-// While a successor is checked as a state, it is current and the state the walk is expanding is
-// the next one, which a state's predicates don't read: the two swap rather than copy.
 fn swap(machine: &mut Machine<'_>, epoch: u64, level: Id) {
     std::mem::swap(&mut machine.cur, &mut machine.next);
     machine.epoch = epoch;
     machine.set_slot(LEVEL_SLOT, level);
 }
 
-// A failure TLC reports evaluating the model where the simulation doesn't note it, or the engine's
-// own limit.
 fn decline_failure(bail: Bail) -> Bail {
     if is_engine_limit(bail.0) {
         return bail;
@@ -1425,7 +1354,6 @@ fn decline_failure(bail: Bail) -> Bail {
 mod tests {
     use super::{add_length, merge_lengths};
 
-    // The mean and variance a progress line prints of the packed lengths, given the traces.
     fn printed(lengths: i64, traces: u64) -> (i64, i64) {
         let mean = lengths & 0xFFFF_FFFF;
         let squares = (lengths as u64 >> 32) as f64;

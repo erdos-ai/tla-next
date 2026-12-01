@@ -1,10 +1,4 @@
-//! Ported from Z3 (src/ast/pattern/pattern_inference.cpp), MIT license, through
-//! `pattern-inference.ts`. Infers E-matching patterns for quantifiers that have none, with Z3's
-//! default parameters: pi.max_multi_patterns=0, pi.block_loop_patterns=true,
-//! pi.decompose_patterns=true, pi.arith=1 (conservative), pi.avoid_skolems=true.
-//!
-//! The TypeScript's `collect` recurses on the body; here it counts its depth, and stops past
-//! `MAX_RECURSION_DEPTH` (design/smt-core.md, recursion).
+//! Ported from Z3 (src/ast/pattern/pattern_inference.cpp), MIT license.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -23,8 +17,6 @@ use crate::util::ordered_map::OrderedSet;
 struct CandidateInfo {
     free_vars: OrderedSet<i32>,
     bound_vars: OrderedSet<i32>,
-    /// A JavaScript number: the unfolded size of a shared DAG grows exponentially, past any
-    /// integer, and the TypeScript adds it as a float.
     size: f64,
 }
 
@@ -47,15 +39,12 @@ fn is_subset(left: &OrderedSet<i32>, right: &OrderedSet<i32>) -> bool {
     left.iter().all(|element| right.contains(element))
 }
 
-/// The patterns inferred for a quantifier, and its weight.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InferredPatterns {
     pub patterns: Vec<Expr>,
     pub weight: i32,
 }
 
-/// pattern_inference_cfg, which asserted_formulas keeps as long as it lives. m_candidates holds
-/// its candidates until the end of mk_patterns.
 #[derive(Clone, Debug)]
 pub struct PatternInference {
     candidates: RefVector,
@@ -224,7 +213,6 @@ impl PatternInference {
         self.candidates.push(m, expr);
     }
 
-    // smaller_pattern: whether second is an instance of first.
     fn is_smaller(&self, m: &AstManager, first: Expr, second: Expr) -> bool {
         let mut bindings: Vec<Expr> = vec![-1; self.num_bindings];
         let mut todo = vec![(first, second)];
@@ -325,8 +313,6 @@ impl PatternInference {
             }
             args.push(arg);
         }
-        // An argument without a variable argument is replaced by the last one, which is visited in
-        // its place, and its own arguments go last.
         let mut index = 0;
         while index < args.len() {
             let arg = args[index];
@@ -424,8 +410,6 @@ impl PatternInference {
                 .into_iter()
                 .filter(|candidate| !self.contains_subpattern(m, *candidate))
                 .collect();
-            // m_tmp1: the candidates that do not cover every variable, which may form a
-            // multi-pattern.
             let mut partial_candidates = Vec::new();
             for candidate in loose_candidates {
                 let is_total = self
@@ -440,7 +424,6 @@ impl PatternInference {
             }
             let num_extra_multi_patterns = usize::from(result.is_empty());
             if num_extra_multi_patterns > 0 && !partial_candidates.is_empty() {
-                // std::stable_sort with m_pattern_weight_lt.
                 let mut sorted: Vec<(Expr, usize)> = partial_candidates
                     .iter()
                     .enumerate()

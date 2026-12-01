@@ -1,9 +1,3 @@
-//! The Isabelle/TLA+ object logic that tlapm ships, decoded from logic_data.rs: its constants, the
-//! theorems its theories prove, and the order of the simpset and the classical rule nets.
-//!
-//! (`tla/logic.ts`.) Each theorem is one `axiom_thm`, shared by id wherever the logic names it, as
-//! parseLogic shares it.
-
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -29,11 +23,8 @@ pub struct ConstInfo {
     pub abbreviation: Option<Term>,
 }
 
-/// A rule of a claset net, with its insertion tag: the TypeScript's LogicNetItem, which is the
-/// tagged rule the net holds.
 pub type LogicNetItem = TaggedRule;
 
-/// A rule of the context rules, with its weight: the TypeScript's LogicExtraNetItem.
 pub type LogicExtraNetItem = ContextRule;
 
 pub struct LogicNetPair<Item> {
@@ -82,8 +73,6 @@ pub struct TlaLogic {
     pub context_rules: LogicContextRules,
 }
 
-/// parseLogic's getType and getTerm: decodes types and terms by id, each once, so that the logic
-/// shares them as the TypeScript does.
 struct Decoder<'data> {
     data: &'data LogicData,
     strings: Vec<Name>,

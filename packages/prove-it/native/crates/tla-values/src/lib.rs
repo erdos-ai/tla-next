@@ -95,8 +95,6 @@ pub const PAST_DEFAULT_SET_BOUND: Bail =
 /// check's own: its journal holds it, which every thread of the check takes ([`written`]).
 pub struct RaisedSetBound(written::Journal);
 
-/// How many checks hold a raised bound, which a thread outside any check's journal, where it
-/// can't tell whose bound it runs under, takes for its own: declining there is never wrong.
 static RAISED_SET_BOUND_CHECKS: AtomicUsize = AtomicUsize::new(0);
 
 impl Drop for RaisedSetBound {
@@ -194,7 +192,6 @@ mod tests {
             Err(super::PAST_DEFAULT_SET_BOUND)
         );
         assert_eq!(super::count_default_set_bound_reached(), 1);
-        // Another check, on a thread of its own, keeps the default bound.
         std::thread::spawn(|| {
             let _mark = super::written::mark();
             assert_eq!(

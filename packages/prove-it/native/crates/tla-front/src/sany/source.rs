@@ -1,10 +1,3 @@
-//! A port of `src/sany/source.ts`: the tokens of one file, to find the locations SANY gives to
-//! names, brackets and parentheses that the syntax tree leaves out, and the comments SANY attaches
-//! to definitions.
-//!
-//! The TypeScript offsets count UTF-16 code units; those here are byte offsets of the same
-//! characters, found as the TypeScript finds them, so the texts sliced at them are the same.
-
 use std::rc::Rc;
 
 use crate::TlcVersion;
@@ -28,7 +21,6 @@ pub struct SourceFile {
 
 const OPENERS: [(&str, &str); 4] = [("(", ")"), ("[", "]"), ("{", "}"), ("<<", ">>")];
 
-/// `createSourceFile`, given the tokens of `source`.
 pub fn create_source_file(name: Name, source: &str, tokens: &[Token]) -> SourceFile {
     let tokens: Vec<Token> = tokens
         .iter()
@@ -54,7 +46,6 @@ pub fn create_source_file(name: Name, source: &str, tokens: &[Token]) -> SourceF
     }
 }
 
-/// `isToken`.
 pub fn is_token(file: &SourceFile, index: usize, text: &str) -> bool {
     file.tokens
         .get(index)
@@ -90,7 +81,6 @@ fn get_end_token_index(file: &SourceFile, position: Position) -> usize {
     count_tokens_before(file, position, true).saturating_sub(1)
 }
 
-/// `getMatchingIndex`.
 pub fn get_matching_index(file: &SourceFile, open_index: usize) -> usize {
     let opener = &*file.tokens[open_index].text;
     let Some(&(_, closer)) = OPENERS.iter().find(|entry| entry.0 == opener) else {
@@ -117,7 +107,6 @@ pub struct TokenSpan {
     pub end: usize,
 }
 
-/// `getRangeSpan`.
 pub fn get_range_span(file: &SourceFile, range: &SourceRange) -> TokenSpan {
     TokenSpan {
         start: get_token_index(file, range.start),
@@ -174,7 +163,6 @@ pub fn get_argument_span(file: &SourceFile, span: TokenSpan) -> TokenSpan {
     }
 }
 
-/// `getSpanLocation`.
 pub fn get_span_location(file: &SourceFile, span: TokenSpan) -> SanyLocation {
     SanyLocation {
         file: file.name.clone(),
@@ -185,7 +173,6 @@ pub fn get_span_location(file: &SourceFile, span: TokenSpan) -> SanyLocation {
     }
 }
 
-/// `getTokenLocation`.
 pub fn get_token_location(file: &SourceFile, index: usize) -> SanyLocation {
     get_span_location(
         file,
@@ -196,13 +183,10 @@ pub fn get_token_location(file: &SourceFile, index: usize) -> SanyLocation {
     )
 }
 
-/// `getTabStop` of `src/sany/lexer.ts`.
 fn get_tab_stop(column: u32) -> u32 {
     column + 8 - column % 8
 }
 
-/// `getOffset`: the offset of the character at a line and column, with tabs stopping at
-/// multiples of 8.
 fn get_offset(file: &SourceFile, line: u32, column: u32) -> usize {
     let start = file.line_offsets[line as usize];
     let mut width = 0;
@@ -219,7 +203,6 @@ fn get_offset(file: &SourceFile, line: u32, column: u32) -> usize {
     file.source.len()
 }
 
-/// `getOffset(...) + 1`: the offset after the character at a line and column.
 fn get_offset_after(file: &SourceFile, line: u32, column: u32) -> usize {
     let offset = get_offset(file, line, column);
     offset
@@ -250,10 +233,6 @@ pub fn is_box_token(file: &SourceFile, index: usize) -> bool {
         && next.column == token.end_column + 1
 }
 
-/// `getUnboxedSource`. HACK: the parser has no []ASSUME or []PROVE, so it parses the source with
-/// the two UTF-16 code units at each such [] blanked out, which keeps every other token where it
-/// was. SANY's parser takes them only in an ASSUME/PROVE, which unboxing hides. Such a [] comes
-/// right before its keyword, so a source that never spells one has nothing to blank out.
 pub fn get_unboxed_source(source: &str) -> Result<String, SyntaxError> {
     let is_spelled = ["[]ASSUME", "[]PROVE", "□ASSUME", "□PROVE"]
         .iter()
@@ -300,11 +279,8 @@ pub struct SanyReading {
     pub is_unboxed: bool,
 }
 
-/// The readings of the texts a run reads, by text.
 pub type SanyReadings = FastMap<String, Rc<SanyReading>>;
 
-/// `readSanyText`: each text is read once. The parser reports a syntax error by returning it, and
-/// every reader of the text gets it.
 pub fn read_sany_text(readings: &mut SanyReadings, text: &str) -> Rc<SanyReading> {
     if let Some(known) = readings.get(text) {
         return known.clone();
@@ -380,8 +356,6 @@ pub fn get_pre_comments(file: &SourceFile, index: usize) -> Vec<String> {
     comments
 }
 
-/// `findNameTokens`: the indexes of the identifiers `names`, in order, from `start` to before
-/// `end`.
 pub fn find_name_tokens(file: &SourceFile, start: usize, end: usize, names: &[Name]) -> Vec<usize> {
     let mut found = Vec::new();
     for (index, token) in file.tokens.iter().enumerate().take(end).skip(start) {
@@ -398,7 +372,6 @@ pub fn find_name_tokens(file: &SourceFile, start: usize, end: usize, names: &[Na
     found
 }
 
-/// `findToken`, whose -1 is `None`: the first token `text` from `start` to `end`.
 pub fn find_token(file: &SourceFile, start: usize, end: usize, text: &str) -> Option<usize> {
     (start..=end).find(|&index| is_token(file, index, text))
 }
@@ -412,8 +385,6 @@ mod tests {
         read_sany_text,
     };
     use crate::lexer::tokenize;
-
-    // The expected values are what `src/sany/source.ts` gives for the same texts.
 
     #[test]
     fn pre_comments_split_nested_comments_as_sany_does() {
@@ -459,7 +430,6 @@ mod tests {
 
     #[test]
     fn blanks_two_code_units_of_a_box_symbol() {
-        // The [] of □ASSUME is one code unit, so the blanking takes the A of ASSUME too.
         let text = "---- MODULE M ----\nTHEOREM T == ASSUME NEW x, □ASSUME TRUE PROVE TRUE PROVE TRUE\n====\n";
         assert_eq!(
             get_unboxed_source(text).unwrap_err().message,

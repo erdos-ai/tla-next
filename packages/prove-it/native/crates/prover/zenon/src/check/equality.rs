@@ -1,6 +1,3 @@
-//! The checks of Zenon's rules for equality, strings and the relations that the hypotheses make
-//! reflexive, symmetric or transitive.
-
 use super::terms::{
     Checked, Checker, RelationProperty, RuleSpec, Term, TermKind, UncheckedError, app, ensure,
     equal, expect_app, expect_kind, expect_not, get_string_text, instantiate, not, spec,
@@ -99,7 +96,6 @@ fn get_transitive_equality_spec(
     )
 }
 
-// Of t1 = s1 and t2 = s2 with distinct strings s1 and s2, in the order of the rule's sides.
 fn get_string_difference_spec(args: &[Term], sides: &str) -> Checked<RuleSpec> {
     let term1 = &args[0];
     let string1 = &args[1];
@@ -124,7 +120,6 @@ fn get_string_difference_spec(args: &[Term], sides: &str) -> Checked<RuleSpec> {
     )
 }
 
-// Of f(a1, ..., an) and ~g(b1, ..., bn) with f and g the same: some argument differs.
 fn get_arguments_differ_spec(premises: Vec<Term>, left: &Term, right: &Term) -> Checked<RuleSpec> {
     let left_args = expect_kind(left, TermKind::App)?;
     let right_args = expect_kind(right, TermKind::App)?;
@@ -168,7 +163,6 @@ fn string_equal(args: &[Term]) -> Checked<RuleSpec> {
     )
 }
 
-/// `EQUALITY_RULES`.
 pub fn equality_rules(
     name: RuleName,
     args: &[Term],
@@ -202,7 +196,6 @@ pub fn equality_rules(
     })
 }
 
-/// The check of a rule that names its relation: `getRelationRuleSpec`.
 pub fn get_relation_rule_spec(
     name: RuleName,
     symbol: &str,

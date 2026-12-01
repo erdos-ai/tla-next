@@ -49,7 +49,6 @@ pub struct TheoryText {
     pub method: Vec<OuterToken>,
 }
 
-/// JavaScript's `\s`: its WhiteSpace and LineTerminator characters.
 pub(crate) fn is_js_whitespace(char: char) -> bool {
     matches!(
         char,
@@ -68,7 +67,6 @@ fn is_word_char(char: char) -> bool {
     char.is_ascii_alphanumeric() || matches!(char, '_' | '\'' | '.')
 }
 
-/// The character at a byte position of text, which is always on a character boundary.
 fn char_at(text: &str, position: usize) -> Option<char> {
     text.get(position..).and_then(|rest| rest.chars().next())
 }
@@ -116,7 +114,6 @@ fn skip_comment(text: &str, start: usize) -> Res<usize> {
     }
 }
 
-/// A cartouche's text, and the position after its `\<close>`.
 fn read_cartouche(text: &str, start: usize) -> Res<(String, usize)> {
     const OPEN: &str = "\\<open>";
     const CLOSE: &str = "\\<close>";
@@ -268,7 +265,6 @@ pub fn parse_theory(text: &str) -> Res<TheoryText> {
         tokens: tokenize(text)?,
         position: 0,
     };
-    // A markup command before the header, as Isabelle/TLA+'s own theories start.
     if parser.is_name() && !parser.is_word("theory") {
         return Err(Error::Unsupported(
             "a theory beyond the consts and the one lemma tlapm writes a goal as".into(),
@@ -379,8 +375,6 @@ mod tests {
     use super::*;
     use crate::isar::inner_syntax::{Ast, parse_prop, parse_type};
     use crate::pure::term::{Typ, TypNode};
-
-    // The expectations in testdata/isar are what the TypeScript parsers produce, rendered alike.
 
     macro_rules! fixtures {
         ($($name:literal),* $(,)?) => {
@@ -555,7 +549,6 @@ mod tests {
 
     #[test]
     fn reads_a_character_beyond_the_basic_plane_as_one_symbol() {
-        // The TypeScript reads UTF-16 code units, so it makes a symbol of each surrogate.
         let theory = parse_theory(
             "theory T imports Constant begin lemma L: shows \"x\" (is \"PROP ?G\") proof - show \
              \"PROP ?G\" by auto \u{1F600} qed end",
@@ -567,7 +560,6 @@ mod tests {
 
     #[test]
     fn reports_a_symbol_without_its_closing_bracket() {
-        // The TypeScript starts tokenizing over forever here.
         assert_eq!(
             attempt(parse_prop("a = \\<foo b").map(|ast| render_ast(&ast))),
             "ERROR: Inner lexical error at: \\<foo b"

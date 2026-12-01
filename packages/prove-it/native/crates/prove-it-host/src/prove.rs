@@ -37,7 +37,6 @@ use crate::value::HostValue;
 #[cfg(not(target_arch = "wasm32"))]
 const PROVE_STACK_BYTES: usize = 256 * 1024 * 1024;
 
-/// `prove(file, source, known)`.
 pub fn prove(arguments: &[HostValue]) -> HookResult {
     let [file, source, known, ..] = arguments else {
         return Err("prove takes a file name, a source and what is known".into());
@@ -59,10 +58,6 @@ fn on_deep_stack(prove: impl FnOnce() -> HookResult + Send) -> HookResult {
     prove()
 }
 
-/// On the calling thread's prove thread, which has a deep stack, since the obligations recurse as
-/// deep as the proofs nest, and which keeps a run's cache from one round to the next. Each calling
-/// thread keeps its own for as long as it lives; a panic replaces it, as its cache may be half
-/// built.
 #[cfg(not(target_arch = "wasm32"))]
 fn on_deep_stack(prove: impl FnOnce() -> HookResult + Send + 'static) -> HookResult {
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -107,7 +102,6 @@ fn on_deep_stack(prove: impl FnOnce() -> HookResult + Send + 'static) -> HookRes
     result.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
-// A run's obligations and cache, by what the run reads: the main module and the modules it loads.
 struct Run {
     key: String,
     modules: Vec<ModuleObligations>,
@@ -119,7 +113,6 @@ thread_local! {
     static RUN: RefCell<Option<Run>> = const { RefCell::new(None) };
 }
 
-// Each part of a run's key with its length, so that no two runs share one.
 fn push_key(key: &mut String, part: Option<&str>) {
     match part {
         Some(text) => key.push_str(&format!("{}:{text}", text.len())),
@@ -156,18 +149,13 @@ fn prove_here(file: String, source: String, sources: Sources) -> HookResult {
     }))
 }
 
-// A new run's obligations, or what to return in place of a round: the modules it needs, or the
-// error getObligations throws.
 fn load_run(
     key: String,
     file: String,
     source: String,
     sources: &Sources,
 ) -> Result<Run, HostValue> {
-    // A run gives what a fresh process gives, whatever ran on this thread before.
     reset_caches();
-    // Each time getObligations reads a module is its own key, as the TypeScript reads a module
-    // named like a standard one, or a missing one, again for each module citing it.
     let mut reads: HashMap<String, usize> = HashMap::new();
     let mut ill_formed = None;
     let modules = get_obligations(
@@ -210,7 +198,6 @@ fn load_run(
     })
 }
 
-// The modules the run needs, with no requests or reports yet.
 fn get_needed(sources: &Sources) -> HostValue {
     let Some(HostValue::Object(mut needed)) = sources.get_needed() else {
         return HostValue::Undefined;
@@ -279,7 +266,6 @@ fn prove_round(run: &mut Run, answers: &HashMap<String, Answer>) -> HostValue {
     ])
 }
 
-// An answer as JavaScript writes it, or None for one it can't have written.
 fn get_answer(text: &str) -> Option<Answer> {
     if let Some(message) = text.strip_prefix("error:") {
         return Some(Answer::Failed(message.to_owned()));
@@ -325,8 +311,6 @@ fn get_ill_formed(what: &str) -> HostValue {
     )))
 }
 
-/// An error the obligations or the driver throw, as `{ kind: "error", name, message }`, with the
-/// `failure` and `exception` of a `TlaProofError`.
 pub(crate) fn get_error(error: &ObligationError) -> HostValue {
     let mut properties = vec![
         ("kind", HostValue::text("error")),

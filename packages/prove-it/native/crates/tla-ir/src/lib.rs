@@ -7,11 +7,6 @@ mod decode;
 mod encode;
 pub mod wtf8;
 
-/// The stack the decoder and the encoder run on. Both follow nested nodes by recursion, up to the
-/// decoder's limit, and a Rust stack overflow aborts the process rather than failing, so they run
-/// on a thread whose stack holds that many levels. Ten thousand levels took between 128 and 256 MB
-/// in a debug build and under 32 MB in a release build; each size is about twice that. The stack
-/// is reserved, not committed.
 #[cfg(not(target_arch = "wasm32"))]
 const NESTING_STACK_BYTES: usize = if cfg!(debug_assertions) {
     512 * 1024 * 1024
@@ -94,7 +89,6 @@ impl Ir {
         })
     }
 
-    /// A node, through the references that stand for it.
     fn resolve(&self, node: NodeId) -> (NodeId, &NodeKind) {
         let mut id = node;
         loop {
@@ -254,7 +248,6 @@ impl Builtin {
     /// The environment found an external Java class for this builtin's module or an override
     /// index that may replace it. Optimizations assuming the packaged method keep their prior path.
     pub const EXTERNAL_CLASS: i32 = 256;
-    /// The frontend proved the complete Java producer context closed for this model.
     pub const CLOSED_JAVA_CONTEXT: i32 = 8192;
     /// With `DECLINED`, a definition a method a `tlc2.overrides.TLCOverrides` index lists
     /// replaces (`processModuleOverrides`): the engine declines where it computes it, and only
@@ -1026,7 +1019,6 @@ impl NodeKind {
     }
 }
 
-// The tags of the blob, the positions of NODE_KINDS in ir.ts.
 pub(crate) mod tag {
     pub const NUMBER: i32 = 0;
     pub const DECIMAL: i32 = 1;
@@ -1071,13 +1063,10 @@ pub(crate) mod tag {
     pub const SUBEXPRESSION: i32 = 40;
     pub const REFERENCE: i32 = 64;
     pub const DEFINITION: i32 = 65;
-    /// The one flag a node's tag word may carry above its tag.
     pub const FLAG: i32 = 1 << 8;
-    /// Where a definition's flags start in its tag word.
     pub const DEFINITION_FLAGS: i32 = 8;
 }
 
-// The numbers of the other sections.
 pub(crate) mod code {
     pub const RESOLUTION_NONE: i32 = 0;
     pub const RESOLUTION_VARIABLE: i32 = 1;

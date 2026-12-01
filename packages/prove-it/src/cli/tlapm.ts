@@ -18,8 +18,6 @@ import {
 import { EngineUnavailableError } from "../errors";
 import { getMachine, NOT_NATIVE_EXIT_CODE, readFileKey } from "./shared";
 
-// The environment variables tlapm's command line reads: where tlapm is, for its standard library,
-// and where it keeps its cache.
 const TLAPM_VARIABLES = ["PATH", "TLAPM_CACHE_DIR"];
 
 // Each entry's mtimeMs and name, each ended by a NUL, which no name holds.
@@ -30,7 +28,6 @@ const listEntries = (path: string) =>
         .join("")
     : undefined;
 
-// The files the native check reads for tlapm's command line, by key (prove-it-host's check.rs).
 const readKey = (key: string) =>
   key.startsWith("entries:") ? listEntries(key.slice("entries:".length)) : readFileKey(key);
 
@@ -49,8 +46,6 @@ const applyFileOperation = (operation: NativeFileOperation) => {
   }
 };
 
-// Why the run declines where an operation fails, as prove-it-check's FileOperation::get_failure
-// gives it.
 const getFailure = (operation: NativeFileOperation) => {
   switch (operation[0]) {
     case "mkdir":
@@ -66,7 +61,6 @@ const getFailure = (operation: NativeFileOperation) => {
   }
 };
 
-// Applies the operations in order, up to the first that fails, and returns why it failed.
 const applyFileOperations = (operations: NativeFileOperation[]) => {
   for (const operation of operations) {
     try {
@@ -78,8 +72,6 @@ const applyFileOperations = (operations: NativeFileOperation[]) => {
   return undefined;
 };
 
-// tlapm's command line, which the native engine runs as the binary does: it prints what the binary
-// prints, writes the files it writes, and exits as it does.
 export const runTlapm = async (args: string[]) => {
   await loadWasmEngine();
   const addon = getNativeAddon();

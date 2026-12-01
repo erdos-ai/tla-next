@@ -206,7 +206,6 @@ const ND_DESERIALIZE: &str = "public static tlc2.value.IValue tlc2.module.Json.n
 const SERIALIZE: &str = "public static synchronized tlc2.value.impl.BoolValue tlc2.module.Json.serialize(tlc2.value.impl.StringValue,tlc2.value.impl.Value) throws java.io.IOException";
 const ND_SERIALIZE: &str = "public static synchronized tlc2.value.impl.BoolValue tlc2.module.Json.ndSerialize(tlc2.value.impl.StringValue,tlc2.value.impl.Value) throws java.io.IOException";
 
-/// The builtins whose effect TLC repeats where it computes a constant definition again.
 const STARTUP_EFFECTS: &[&str] = &[
     "Print",
     "PrintT",
@@ -221,7 +220,6 @@ const STARTUP_EFFECTS: &[&str] = &[
     "JavaTime",
 ];
 
-/// The builtins by which a model may write a file before the replay reads it.
 const FILE_WRITERS: &[&str] = &[
     "JsonSerialize",
     "ndJsonSerialize",
@@ -473,7 +471,6 @@ impl Evaluator<'_> {
     }
 }
 
-/// The names `StandardOpenOption.valueOf` takes.
 const OPEN_OPTIONS: &[&str] = &[
     "READ",
     "WRITE",
@@ -696,9 +693,6 @@ fn count_missing(path: &std::path::Path) -> Option<usize> {
     None
 }
 
-/// Whether the path is, holds, or is held by one TLC made before it evaluated anything, where TLC
-/// finds a directory or a file the replay doesn't. Each is compared by its real path, as far as it
-/// is there; a path through `..` counts as made, since what it names depends on what is there.
 fn is_made_path(path: &std::path::Path, made_paths: &[std::path::PathBuf]) -> bool {
     let Some(path) = get_real_path(path) else {
         return true;
@@ -708,8 +702,6 @@ fn is_made_path(path: &std::path::Path, made_paths: &[std::path::PathBuf]) -> bo
     })
 }
 
-/// The path's real path: that of the nearest path above it that is there, followed by the names
-/// that aren't. `None` where a name that isn't there is `..`, or no path above it is there.
 fn get_real_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
     let path = std::path::absolute(path).ok()?;
     let mut rest = Vec::new();

@@ -1,7 +1,3 @@
-//! What a check reads from the host it runs on: the spec's files and facts about the machine. The
-//! binary reads them from the file system and its process (`SystemHost`); a host that runs the
-//! check in-process answers them itself.
-
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -80,7 +76,6 @@ pub struct Entry {
     pub modified: f64,
 }
 
-/// Whether the directory that holds the file is there, or the path names none.
 pub fn is_directory_there<H: Host + ?Sized>(host: &H, path: &Path) -> bool {
     let text = path.to_string_lossy();
     host.platform()
@@ -106,7 +101,6 @@ pub trait Host {
     /// The JVM's default `java.io.tmpdir`.
     fn temp_dir(&self) -> PathBuf;
     fn read_text(&self, path: &Path) -> Option<String>;
-    /// The bytes of a file, such as a tla2tools.jar.
     fn read_bytes(&self, path: &Path) -> Option<Vec<u8>>;
     /// A module's text: `<name>.tla` in the first of the directories that has it, or that path
     /// where TLC finds it there but can't read it, as a directory (`FileUtil.toIStream`).
@@ -125,7 +119,6 @@ pub trait Host {
         tla_front::model::ClassOrigin::Unknown
     }
     fn get_file_describer<'h>(&'h self, files: &Files) -> FileDescription<'h>;
-    /// An environment variable.
     fn get_variable(&self, name: &str) -> Option<String>;
     fn now(&self) -> SystemTime;
     fn zone(&self) -> &Zone;
@@ -220,7 +213,6 @@ pub struct SystemHost {
 
 impl SystemHost {
     pub fn new(large_region_advice: Option<Advice>) -> Self {
-        // Node's os.type(): the kernel's name.
         let system = read_trimmed("/proc/sys/kernel/ostype").unwrap_or_else(|| {
             match std::env::consts::OS {
                 "macos" => "Darwin",
@@ -270,8 +262,6 @@ impl Host for SystemHost {
     }
 
     fn modeled_parent_runtime(&self, is_java_launch: bool) -> tla_front::model::ParentRuntime {
-        // Bare native invocation defines the supported modeled runtime. An explicit
-        // Java launch needs artifact/JDK/manifest attribution that this host lacks.
         if is_java_launch {
             tla_front::model::ParentRuntime::Unknown
         } else {
@@ -403,8 +393,6 @@ impl Host for SystemHost {
         std::env::var(name).ok()
     }
 
-    // The tests fix the clock with PROVE_IT_TEST_NOW, milliseconds since the epoch, to check
-    // what TLC writes of the time it ran.
     fn now(&self) -> SystemTime {
         std::env::var("PROVE_IT_TEST_NOW")
             .ok()
@@ -444,8 +432,6 @@ fn read_trimmed(path: &str) -> Option<String> {
         .map(|text| text.trim().to_string())
 }
 
-/// The memory the banner reports as the heap: the machine's, since the native search has no limit
-/// of its own.
 fn get_memory_megabytes() -> u64 {
     std::fs::read_to_string("/proc/meminfo")
         .ok()

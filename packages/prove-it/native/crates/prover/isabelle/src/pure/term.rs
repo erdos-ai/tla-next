@@ -6,16 +6,6 @@
 //! equality (`Term::ptr_eq`) stays a fast path. Neither `Term` nor `Typ` implements `PartialEq`:
 //! a comparison says which one it means, `ptr_eq` (the TypeScript's `===`), `aconv`, `eq_term` or
 //! `eq_typ`.
-//!
-//! Unlike Isabelle, applications, abstractions and compound types record what their subterms
-//! contain when built: the largest index (maxidx), a bound above every loose bound variable (loose),
-//! whether a schematic variable, a beta redex or an eta redex occurs, and a bit for the name of each
-//! free variable (flags). A term has every flag of its subterms. Traversals use this to skip
-//! subterms they would return unchanged, which gives the same results while touching only the parts
-//! that change.
-//!
-//! Names are ASCII (decide declines other input), so comparing them by bytes compares them by
-//! UTF-16 code units, as JavaScript does, and their byte length is their JavaScript length.
 
 use std::ops::Deref;
 use std::rc::Rc;
@@ -54,7 +44,6 @@ impl Deref for Typ {
 }
 
 impl Typ {
-    /// The TypeScript's `===` on types.
     pub fn ptr_eq(left: &Typ, right: &Typ) -> bool {
         Rc::ptr_eq(&left.0, &right.0)
     }
@@ -131,7 +120,6 @@ impl Deref for Term {
 }
 
 impl Term {
-    /// The TypeScript's `===` on terms.
     pub fn ptr_eq(left: &Term, right: &Term) -> bool {
         Rc::ptr_eq(&left.0, &right.0)
     }
@@ -161,7 +149,6 @@ impl Term {
         matches!(&**self, TermNode::App { .. })
     }
 
-    /// Whether this is the constant of that name.
     pub fn is_const_named(&self, constant: &str) -> bool {
         matches!(&**self, TermNode::Const { name, .. } if &**name == constant)
     }
@@ -243,7 +230,6 @@ pub fn loose_of(term: &Term) -> i32 {
     }
 }
 
-/// One of the 28 bits above the others, picked by a cheap hash of the name.
 fn free_bit(name: &str) -> u32 {
     let bytes = name.as_bytes();
     let first = bytes.first().copied().unwrap_or(0) as u64;
@@ -359,7 +345,6 @@ pub fn fun_t(domain: Typ, range: Typ) -> Typ {
     mk_type("fun", vec![domain, range])
 }
 
-/// op --->
 pub fn fun_ts(domains: &[Typ], range: Typ) -> Typ {
     domains
         .iter()
@@ -431,7 +416,6 @@ pub fn eq_typ(left: &Typ, right: &Typ) -> bool {
 /// fastype_of1: the type of a term, with minimal checking. Types holds the types of the loose
 /// bound variables, innermost first.
 pub fn fastype_of1(types: &[Typ], term: &Term) -> Res<Typ> {
-    // The binders entered below, innermost last, in front of types.
     fn go(types: &[Typ], inner: &mut Vec<Typ>, term: &Term) -> Res<Typ> {
         match &**term {
             TermNode::Const { ty, .. } | TermNode::Free { ty, .. } | TermNode::Var { ty, .. } => {
@@ -508,7 +492,6 @@ pub fn size_of_term(term: &Term) -> usize {
     }
 }
 
-/// The bound variable and body of `Pure.all (Abs …)`.
 fn dest_all_abs(term: &Term) -> Option<(&Name, &Typ, &Term)> {
     let (fun, arg) = term.dest_app()?;
     if !fun.is_const_named("Pure.all") {
@@ -570,7 +553,6 @@ pub fn update_abs(term: &Term, body: Term, ty: Option<Typ>) -> Term {
     mk_abs(name.clone(), ty, body)
 }
 
-/// incr_bv: increments the bound variables at or above level by increment.
 fn incr_bv_at(increment: i32, level: i32, term: &Term) -> Term {
     if loose_of(term) <= level {
         return term.clone();
@@ -648,7 +630,6 @@ pub fn loose_bnos(term: &Term) -> Vec<i32> {
     numbers
 }
 
-/// subst_bounds: Bound i becomes args[i]; loose bound variables beyond shift down.
 fn subst_bounds_at(args: &[Term], level: i32, term: &Term) -> Term {
     if loose_of(term) <= level {
         return term.clone();
@@ -774,7 +755,6 @@ pub fn eq_term(left: &Term, right: &Term) -> bool {
     }
 }
 
-/// could_unify: a fast filter, false only if the normal terms can't unify.
 fn match_rands(left: &Term, right: &Term) -> bool {
     let mut current_left = left;
     let mut current_right = right;
@@ -813,7 +793,6 @@ pub fn could_unify(left: &Term, right: &Term) -> bool {
     }
 }
 
-/// abstract_over: replaces the occurrences of pattern with Bound, ready to become an Abs body.
 fn abstract_at(pattern: &Term, level: i32, term: &Term) -> Term {
     if !may_occur(pattern, term) {
         return term.clone();
@@ -1048,7 +1027,6 @@ pub fn add_free_names(term: &Term, names: Vec<Name>) -> Vec<Name> {
     )
 }
 
-/// match_bvs: the pairs of corresponding abstraction names while two terms look alike.
 fn match_bvs(left: &Term, right: &Term, pairs: Vec<(Name, Name)>) -> Vec<(Name, Name)> {
     match (&**left, &**right) {
         (

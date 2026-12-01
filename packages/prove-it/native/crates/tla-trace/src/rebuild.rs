@@ -23,26 +23,16 @@ use crate::{Ending, Trace, TraceState, Unsupported};
 pub struct Rebuilder<'ir> {
     evaluator: Evaluator<'ir>,
     key: Key,
-    /// The state of the generator TLC's startup left, which the initial predicate draws from.
     startup_random: u64,
-    /// The state of the generator where an invariant of the trace's last state stopped the
-    /// search, where the caller gave it.
     violation_random: Option<u64>,
-    /// TLC's set of fingerprints when the search stopped, sorted, where the caller gave it.
     pub(crate) fingerprints: Option<Vec<u64>>,
-    /// Whether a trace keeps a violating successor of the initial state TLC fails to find again.
     is_lost_successor_kept: bool,
 }
 
-/// How TLC tells a candidate is the state it looks for: by its fingerprint, which is of the state,
-/// of its VIEW, or of the least state in its orbit under SYMMETRY.
 enum Key {
     State,
-    /// The body of the VIEW's definition.
     View(NodeId),
-    /// The permutations of the symmetry group, as the model values each one renames.
     Symmetry(Vec<Vec<(Rc<Text>, Rc<Text>)>>),
-    /// The VIEW of the least state of the orbit.
     ViewOfSymmetry(NodeId, Vec<Vec<(Rc<Text>, Rc<Text>)>>),
 }
 
@@ -50,7 +40,6 @@ fn unsupported<T>(reason: impl Into<String>) -> Result<T, Unsupported> {
     Err(Unsupported(reason.into()))
 }
 
-/// Whether the spec prints or sets TLC's registers.
 fn is_effectful(ir: &Ir) -> bool {
     ir.builtins.iter().any(|builtin| {
         matches!(
@@ -65,7 +54,6 @@ fn is_effectful(ir: &Ir) -> bool {
             .any(|node| matches!(node.kind, NodeKind::Unchanged(_) | NodeKind::Except { .. })))
 }
 
-// The rebuilder's evaluation ends with it: another enumerates an interval as TLC counts it.
 impl Drop for Rebuilder<'_> {
     fn drop(&mut self) {
         crate::value::decline_walked_intervals(false);
@@ -116,7 +104,6 @@ impl<'ir> Rebuilder<'ir> {
         run(evaluator.compute_startup())?;
         evaluator.printed.clear();
         let writes = evaluator.register_writes;
-        // Within a call stack, which tells a failure TLC's evaluation may not meet.
         let call_stack = evaluator.call_stack.replace(CallStack::default());
         let counts = evaluator.startup_failure_counts();
         let computed = evaluator.evaluate(defined.body, &Context::default());
@@ -175,7 +162,6 @@ impl<'ir> Rebuilder<'ir> {
         self.fingerprints = Some(fingerprints.to_vec());
     }
 
-    /// Whether TLC fingerprints the state itself, with no VIEW or SYMMETRY.
     pub(crate) fn is_keyed_by_state(&self) -> bool {
         matches!(self.key, Key::State)
     }
@@ -287,8 +273,6 @@ impl<'ir> Rebuilder<'ir> {
         self.evaluator.level = level;
         self.evaluator.next_level = Some(next_level);
         let answer = self.evaluate_atom(atom, state, next);
-        // What evaluates with the evaluator next, such as the ALIAS, reads the next state's level
-        // as one past the state's again.
         self.evaluator.next_level = None;
         answer
     }
@@ -372,8 +356,6 @@ impl<'ir> Rebuilder<'ir> {
         self.rebuild_checked(store, states, actions, ending, true)
     }
 
-    /// `rebuild`, with TLC's checks of a violating state outside the model replayed only when
-    /// `is_checked`: a failure replays the check that failed itself.
     pub(crate) fn rebuild_checked(
         &mut self,
         store: &Store,
@@ -466,7 +448,6 @@ impl<'ir> Rebuilder<'ir> {
         Ok(compose(rebuilt, None, Ending::Violation))
     }
 
-    // One rebuild of the path, with what the spec printed finding the first state and each step.
     fn rebuild_pass(
         &mut self,
         store: &Store,
@@ -498,8 +479,6 @@ impl<'ir> Rebuilder<'ir> {
                     | "TestRandomSetOfSubsets"
             )
         });
-        // A random draw depends on every draw before it in the expansion, as what the spec prints
-        // and the registers it sets do.
         let is_printing = is_drawing || is_effectful(ir);
         // TLC's worker seeds the draws of each expansion with the fingerprint of the state it
         // expands, which is of the state itself where TLC fingerprints no other key.
@@ -576,8 +555,6 @@ impl<'ir> Rebuilder<'ir> {
         let initial_output = std::mem::take(&mut evaluator.printed);
         let mut outputs: Vec<Vec<crate::OutputEvent>> = vec![Vec::new()];
         rebuilt.push(initial);
-        // Each candidate action, with its position in the model's actions: the next-state
-        // relation, which is none of them, when the IR has none.
         let Some(next) = ir.model.next else {
             return unsupported("a trace of a model without a next-state relation");
         };
@@ -592,7 +569,6 @@ impl<'ir> Rebuilder<'ir> {
                 .collect()
         };
         let mut steps: Vec<Option<u32>> = vec![None];
-        // Whether the walk of the step before drew from the generator.
         let mut is_drawn = false;
         for (position, pair) in states.windows(2).enumerate() {
             // TLC recovers a state, and so fingerprints it, before it takes its step.
@@ -715,14 +691,11 @@ impl<'ir> Rebuilder<'ir> {
     }
 }
 
-// What a rebuild of a path gives: its states, the action of each step, and what the spec printed
-// finding the first state and then each step.
 struct Pass {
     rebuilt: Vec<Vec<Value>>,
     steps: Vec<Option<u32>>,
     initial_output: Vec<crate::OutputEvent>,
     outputs: Vec<Vec<crate::OutputEvent>>,
-    /// Whether TLC fails to find the violating successor of the initial state again.
     is_successor_lost: bool,
 }
 
@@ -953,7 +926,6 @@ fn find(
     Ok(found.map(|(state, _)| state))
 }
 
-// The VIEW of a state, evaluated with the state as the current one.
 fn view_of(evaluator: &mut Evaluator<'_>, view: NodeId, state: &[Value]) -> Evaluated<Value> {
     let saved = std::mem::replace(
         &mut evaluator.current,
@@ -1040,8 +1012,6 @@ pub(crate) fn is_same(store: &Store, target: &[Id], state: &[Value]) -> bool {
         .all(|(value, &id)| matches(store, id, value))
 }
 
-// Whether the last state satisfies the model's constraints and, if a step reached it, its action
-// constraints, as TLC's `isInModel` and `isInActions` find before it fingerprints a state.
 pub(crate) fn is_in_model(
     evaluator: &mut Evaluator<'_>,
     rebuilt: &[Vec<Value>],
@@ -1129,7 +1099,6 @@ fn check_violation(
     evaluator.next = state(&rebuilt[last]);
     evaluator.level = last as i32;
     for property in &ir.model.action_properties {
-        // `[A]_v`: A, or else v unchanged.
         let context = run(evaluator.scope_context(property.scope))?;
         if run(evaluator.boolean(property.action, &context))? {
             continue;
@@ -1151,7 +1120,6 @@ mod tests {
         crate::OutputEvent::Print(vec![text.to_string()])
     }
 
-    // The prints of a trace of states 0..count: Init printed "i", and the step to state n "n".
     fn composed(count: usize, ending: Ending) -> Trace {
         let outputs = (0..count)
             .map(|position| match position {
@@ -1182,18 +1150,15 @@ mod tests {
 
     #[test]
     fn composes_what_tlc_prints_as_it_rebuilds_a_trace() {
-        // A deadlock: every state but the last is recovered before the trace prints.
         let kept = composed(3, Ending::Kept);
         assert_eq!(
             printed(&kept),
             [vec![print("i"), print("1")], vec![], vec![print("2")]]
         );
         assert_eq!(kept.trace_output, [print("i"), print("1"), print("2")]);
-        // A violation: TLC holds the last two states, so nothing is recovered from two.
         let violation = composed(2, Ending::Violation);
         assert_eq!(printed(&violation), [vec![], vec![print("1")]]);
         assert_eq!(violation.trace_output, [print("i"), print("1")]);
-        // A lasso: everything is recovered first, and the trace isn't rebuilt again.
         let lasso = composed(3, Ending::Lasso);
         assert_eq!(
             printed(&lasso),

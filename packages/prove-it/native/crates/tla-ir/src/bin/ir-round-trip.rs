@@ -1,7 +1,3 @@
-//! Decodes each engine IR file it is given, and each `.ir` file under each directory, encodes it
-//! again, and reports any whose bytes differ: `ir-round-trip [--dump] <path>...`. With `--dump` it
-//! prints each decoded IR instead.
-
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -48,7 +44,6 @@ fn main() -> ExitCode {
     }
 }
 
-// The file at `path`, or the `.ir` files in it and its subdirectories, in order.
 fn find_files(path: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
     if !path.is_dir() {
         files.push(path.to_path_buf());

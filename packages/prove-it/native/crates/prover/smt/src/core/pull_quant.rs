@@ -1,6 +1,4 @@
-//! Ported from Z3 (src/ast/normal_forms/pull_quant.cpp), MIT license, through `pull-quant.ts`.
-//! Pulls the universal quantifiers nested in a formula in Skolem normal form to the top, so the
-//! model finder sees one flat quantifier.
+//! Ported from Z3 (src/ast/normal_forms/pull_quant.cpp), MIT license.
 
 use crate::core::ast::{
     AstManager, Decl, Expr, KIND_QUANTIFIER, OP_AND, OP_NOT, OP_OR, QuantifierData, SmtSymbol, Sort,
@@ -11,14 +9,11 @@ use crate::core::rewriter_tpl::{
 };
 use crate::util::error::SmtError;
 
-/// pull_quant's rw_cfg.
 #[derive(Clone, Debug)]
 pub struct PullQuantConfig {
-    // rw_cfg::m_shift.
     var_shifter: VarShifter,
 }
 
-/// rewriter_tpl with pull_quant's rw_cfg.
 pub type PullQuant = RewriterTpl<PullQuantConfig>;
 
 impl PullQuantConfig {
@@ -28,8 +23,6 @@ impl PullQuantConfig {
         }
     }
 
-    /// pull_quant1_core for an application of not, and or or. The result comes with a reference,
-    /// and is -1 when nothing is pulled.
     fn pull_from_app(
         &mut self,
         m: &mut AstManager,
@@ -53,8 +46,6 @@ impl PullQuantConfig {
             return Ok(result);
         }
         let mut is_forall: Option<bool> = None;
-        // The variables in reverse, the last variable of the first quantifier first. A name that
-        // repeats becomes a fresh one.
         let mut sorts: Vec<Sort> = Vec::new();
         let mut names: Vec<SmtSymbol> = Vec::new();
         let mut weight = i32::MAX;
@@ -92,7 +83,6 @@ impl PullQuantConfig {
         };
         let num_decls = sorts.len() as i32;
         let mut shift_amount = 0;
-        // new_adjusted_children, which holds each shifted child.
         let mut adjusted = Vec::with_capacity(args.len());
         for child in args {
             if m.kinds[*child as usize] != KIND_QUANTIFIER {
@@ -190,7 +180,6 @@ impl RewriterConfig for PullQuantConfig {
         Ok(result)
     }
 
-    /// ~rw: the configuration's shifter goes first, then the rewriter.
     fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.var_shifter.release(m)
     }

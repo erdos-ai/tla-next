@@ -1,8 +1,4 @@
-//! Ported from Z3 (src/util/ref_vector.h), MIT license, through `ref-vector.ts`. expr_ref_vector: a
-//! vector that holds a reference to each expression in it, with -1 for Z3's null pointer.
-//!
-//! The vector keeps no manager, so each method that counts a reference takes it, and nothing is
-//! released on drop: its owner calls `reset` where Z3's destructor would run.
+//! Ported from Z3 (src/util/ref_vector.h), MIT license.
 
 use crate::core::ast::{AstManager, Expr};
 use crate::util::error::SmtError;
@@ -30,7 +26,6 @@ impl RefVector {
         RefVector::default()
     }
 
-    /// `size`.
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -131,7 +126,6 @@ mod tests {
         assert_eq!(manager.get_ref_count(first), 1);
         let asts = manager.get_num_asts();
         vector.set(&mut manager, 1, first).unwrap();
-        // second lost its only reference, so it and its declaration are deleted.
         assert_eq!(manager.ids[second as usize], -1);
         assert_eq!(manager.get_num_asts(), asts - 2);
         vector.reset(&mut manager).unwrap();

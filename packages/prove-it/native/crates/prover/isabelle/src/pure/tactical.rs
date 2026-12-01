@@ -1,9 +1,5 @@
 //! Ported from Isabelle2025's Pure/tactical.ML and Pure/search.ML. Copyright (c) 1986-2025
 //! University of Cambridge, Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! (`pure/tactical.ts`.) A tactic may raise when applied, before its sequence is pulled, so it
-//! returns a `Res`. A goal tactic takes a goal index, `i32` as the TypeScript's number: callers may
-//! pass an index out of range, which the tactics reject.
 
 use std::rc::Rc;
 
@@ -117,8 +113,6 @@ pub fn eq_thm_prop(left: &Thm, right: &Thm) -> bool {
     aconv(&left.prop, &right.prop)
 }
 
-/// A choice point of EVERY: the state a tactic returned, its alternatives, and the tactics after
-/// it (from `start` on).
 #[derive(Clone)]
 struct Trail {
     state: Thm,
@@ -295,7 +289,6 @@ pub fn subgoal(build: impl Fn(&Term, i32) -> Res<Tactic> + 'static) -> GoalTacti
     })
 }
 
-/// Seq.INTERVAL: applies tactic to goals last down to first.
 fn interval(tactic: &GoalTactic, first_index: i32, last_index: i32) -> Tactic {
     if last_index < first_index {
         all_tac()
@@ -357,7 +350,6 @@ pub fn cond_tac(
     })
 }
 
-/// What Search.DEPTH_FIRST's sequence shares.
 struct DepthFirst {
     test: Rc<dyn Fn(&Thm) -> bool>,
     tactic: Tactic,
@@ -388,9 +380,6 @@ fn depth(search: Rc<DepthFirst>, used: List<Thm>, stack: List<Seq<Thm>>) -> Res<
     Ok(None)
 }
 
-/// Search.DEPTH_FIRST: depth-first search for a state satisfying the test. The stack of
-/// alternatives and the states already returned are lists, as in Isabelle, since the stack can grow
-/// as deep as the search goes.
 fn depth_first(test: impl Fn(&Thm) -> bool + 'static, tactic: Tactic) -> Tactic {
     let search = Rc::new(DepthFirst {
         test: Rc::new(test),

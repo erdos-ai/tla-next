@@ -1,5 +1,4 @@
 // Ported from Zenon's ext_tla.ml, as shipped in tlapm. Copyright 2008 INRIA, see LICENSE.
-//! The rules for sets: membership in each kind of set, set equality and inclusion.
 
 use crate::ZenonError;
 use crate::expr::{Expr, Kind};
@@ -438,7 +437,6 @@ pub fn get_set_equality_nodes(literal: &Literal) -> Option<Vec<Item>> {
     None
 }
 
-/// A metavariable in a set, against the disequalities of that set.
 pub fn get_meta_membership_nodes(literal: &Literal) -> Option<Vec<Item>> {
     let exprs = literal.context.exprs;
     let index = literal.context.index;

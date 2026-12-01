@@ -1,13 +1,6 @@
 // Ported from Z3 (src/math/interval/interval.h, src/math/interval/interval_def.h,
 // src/math/interval/dep_intervals.h, src/math/interval/dep_intervals.cpp), MIT license, see
-// z3-license.txt. Exact rational intervals with open, closed, or infinite bounds, where each bound
-// carries the dependency that justifies it. Only the operations nla_intervals, horner,
-// pdd_interval, and monomial_bounds call are here; mpq is exact, so there is no rounding.
-//
-// The TypeScript lets a result be one of the arguments (monomial_bounds' `power(i, k, i)` and
-// `mul(p, i, p)`), which Rust's borrows forbid: `power_in_place` and `mul_in_place` are those
-// calls. Every operation reads all of its arguments before it writes the result, so for the
-// others a caller passes a clone of the argument the result replaces.
+// z3-license.txt.
 use prove_num::Rational;
 
 use crate::lp::dependency::{Dependency, linearize, mk_join};
@@ -24,7 +17,6 @@ pub struct DepInterval {
     pub upper_dep: Dependency,
 }
 
-// with_deps_t: whether an operation also computes the dependencies of the result.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DepsMode {
     WithDeps,
@@ -44,7 +36,6 @@ struct ExtNumeral {
     value: Rational,
 }
 
-// interval_deps_combine_rule: bitmasks of the argument bounds that justify each result bound.
 struct CombineRule {
     lower: u32,
     upper: u32,
@@ -192,8 +183,6 @@ fn ext_lt(first: &ExtNumeral, second: &ExtNumeral) -> bool {
     second.kind == ExtKind::PlusInf
 }
 
-// The bounds of a result go in only after every bound of the arguments is read, since the result
-// may be one of the arguments.
 fn set_bounds(
     result: &mut DepInterval,
     lower: ExtNumeral,
@@ -257,12 +246,10 @@ fn is_m(interval: &DepInterval) -> bool {
     lower_is_neg(interval) && upper_is_pos(interval)
 }
 
-// interval_manager::is_zero, which unlike dep_intervals::is_zero ignores openness.
 fn are_bounds_zero(interval: &DepInterval) -> bool {
     lower_is_zero(interval) && upper_is_zero(interval)
 }
 
-// The TypeScript returns at once when target is source, which Rust's borrows rule out.
 fn im_set(target: &mut DepInterval, source: &DepInterval) {
     if !source.is_lower_inf {
         target.lower = source.lower.clone();
@@ -286,7 +273,6 @@ fn im_add(first: &DepInterval, second: &DepInterval, result: &mut DepInterval) {
     );
 }
 
-// div_mul with inv_k false.
 fn im_mul_scalar(scalar: &Rational, interval: &DepInterval, result: &mut DepInterval) {
     if scalar.is_zero() {
         return set_bounds(result, minus_inf(), true, plus_inf(), true);
@@ -434,7 +420,6 @@ fn im_mul(first: &DepInterval, second: &DepInterval, result: &mut DepInterval) {
     );
 }
 
-// The divisor must not contain zero. Like Z3, a zero test of c or d reads the stored value.
 fn im_div(first: &DepInterval, second: &DepInterval, result: &mut DepInterval) {
     if are_bounds_zero(first) {
         return set_bounds(
@@ -803,7 +788,6 @@ fn get_power_rule(interval: &DepInterval, exponent: u32) -> CombineRule {
     }
 }
 
-// im_config::mk_dependency: the joined dependencies of the bounds in the mask.
 fn mk_dependency(first: &DepInterval, second: Option<&DepInterval>, mask: u32) -> Dependency {
     let with_lower1 = if mask & DEP_IN_LOWER1 != 0 {
         first.lower_dep.clone()
@@ -825,7 +809,6 @@ fn mk_dependency(first: &DepInterval, second: Option<&DepInterval>, mask: u32) -
     }
 }
 
-// im_config::add_deps.
 fn combine_deps(
     first: &DepInterval,
     second: Option<&DepInterval>,
@@ -863,7 +846,6 @@ pub fn power(interval: &DepInterval, exponent: u32, result: &mut DepInterval, mo
     }
 }
 
-// power(interval, exponent, interval, mode), where the TypeScript returns at once for exponent 1.
 pub fn power_in_place(interval: &mut DepInterval, exponent: u32, mode: DepsMode) {
     if exponent == 1 {
         return;
@@ -901,7 +883,6 @@ pub fn mul(first: &DepInterval, second: &DepInterval, result: &mut DepInterval, 
     }
 }
 
-// mul(product, second, product, mode).
 pub fn mul_in_place(product: &mut DepInterval, second: &DepInterval, mode: DepsMode) {
     let first = product.clone();
     mul(&first, second, product, mode);
@@ -922,7 +903,6 @@ pub fn add(first: &DepInterval, second: &DepInterval, result: &mut DepInterval, 
     }
 }
 
-// add(rational, interval): shifts the finite bounds and keeps the dependencies.
 pub fn add_scalar(scalar: &Rational, interval: &mut DepInterval) {
     if !interval.is_lower_inf {
         interval.lower = interval.lower.add(scalar);
@@ -950,7 +930,6 @@ fn copy_upper_bound(source: &DepInterval, target: &mut DepInterval, mode: DepsMo
     }
 }
 
-// On equal bounds the bound of first wins if it is open, else the bound of second.
 pub fn intersect(
     first: &DepInterval,
     second: &DepInterval,
@@ -973,7 +952,6 @@ pub fn intersect(
     }
 }
 
-// set_value and set_interval_for_scalar: the closed point interval, keeping the dependencies.
 pub fn set_value(interval: &mut DepInterval, value: &Rational) {
     set_bounds(
         interval,
@@ -1013,8 +991,6 @@ pub fn separated_from_zero(interval: &DepInterval) -> bool {
     separated_from_zero_on_upper(interval) || separated_from_zero_on_lower(interval)
 }
 
-// When the interval excludes zero, reports the joined dependency of dep and the separating bound,
-// lower first.
 pub fn check_interval_for_conflict_on_zero(
     interval: &DepInterval,
     dep: &Dependency,

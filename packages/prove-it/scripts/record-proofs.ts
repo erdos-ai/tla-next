@@ -26,8 +26,6 @@ import {
   PROOFS_PATH,
 } from "./proof-records";
 
-// Each tlapm runs its backends on one thread, so a busy machine doesn't push proofs past their
-// time limits.
 const CONCURRENCY = Math.max(1, Math.floor(availableParallelism() / 2));
 
 const HAS_PROOF = /\b(PROOF|BY|OBVIOUS|OMITTED)\b/;
@@ -40,7 +38,6 @@ if (!tlapmPath || !existsSync(tlapmPath)) {
   process.exit(1);
 }
 
-// --debug tempfiles keeps every file tlapm sends to a backend, next to the backend's output.
 const runTlapm = (path: string, cacheDirectory: string) =>
   new Promise<string>((resolve) => {
     const child = spawn(
@@ -212,7 +209,6 @@ const recordModule = async (module: CorpusModule): Promise<ModuleProofRecord> =>
 };
 
 linkLibraryModules();
-// Module ids on the command line rerecord just those modules into the existing proofs.json.
 const moduleIds = new Set(process.argv.slice(2));
 const modules = findModules().filter((module) =>
   moduleIds.size > 0 ? moduleIds.has(module.id) : HAS_PROOF.test(readFileSync(module.path, "utf8")),

@@ -1,7 +1,3 @@
-//! What a search needs of a model: the walks of the initial predicate and the next-state
-//! relation, and the compiled invariants, constraints and properties, as `createEngineContext` in
-//! `context.ts` builds them, in its order.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -82,7 +78,6 @@ pub struct EngineContext {
     pub is_invariant_printing: bool,
     /// Whether an action property may print, which the search prints among Next's prints.
     pub is_action_property_printing: bool,
-    /// What TLC evaluates when it starts.
     pub startup: Startup,
     /// The constant definitions whose body is a CHOOSE over a set, as the compiler found them
     /// once it compiled the rest (`Compiler::get_constant_choices`).
@@ -192,13 +187,10 @@ pub struct StartupSymmetry {
     pub is_enumerated: bool,
 }
 
-// What `Tool.getActions` meets in the next-state relation, as far as the engine follows it.
 enum NextAction {
     // A literal, by its text (`NumeralNode.toString`), on which TLC fails.
     Literal(String),
-    // An action TLC takes whole without evaluating anything.
     Whole,
-    // Something TLC may evaluate, print or fail in, or a literal whose text the IR doesn't hold.
     Unknown,
 }
 
@@ -329,13 +321,9 @@ fn reaches_application_cast(ir: &Ir) -> bool {
     )
 }
 
-// A local name the walk of `reaches_application_cast` binds.
 #[derive(Clone, Copy)]
 enum Local {
-    // A name of a tuple an \E binds, or a function a LET defines, which TLC looks up to a value.
     Bound(TextId),
-    // A formal parameter of the operator whose application the walk went into, with whether its
-    // argument is FALSE, or a name an \E binds, with whether its set holds FALSE alone.
     Param {
         name: TextId,
         is_false: bool,
@@ -357,16 +345,11 @@ impl Local {
     }
 }
 
-// Where the walk of `reaches_application_cast` stops: at a cast, which the innermost catch
-// takes (`is_excused` where the engine follows that), or at one the engine declines.
 enum Stop {
     Cast { is_excused: bool },
     Declined,
 }
 
-// `reaches_application_cast` of an expression, `in_catcher` inside what catches the failure,
-// with the local names a LET, an \E or an application of the walk binds; `added` says whether
-// the walk added an action inside the innermost catch so far.
 fn application_cast(
     ir: &Ir,
     node: NodeId,
@@ -378,7 +361,6 @@ fn application_cast(
     if depth > 64 {
         return Err(Stop::Declined);
     }
-    // What the walk takes as one action: `getActions`' default.
     let leaf = |added: &mut bool| {
         *added = true;
         Ok(())
@@ -436,7 +418,6 @@ fn application_cast(
             let mut inner = locals.to_vec();
             for bound in bounds {
                 match &bound.pattern {
-                    // A name bound to FALSE alone, as a parameter whose argument is FALSE.
                     Pattern::Name(name) => inner.push(Local::Param {
                         name: *name,
                         is_false: matches!(&ir.nodes.arena[bound.set as usize].kind,
@@ -571,8 +552,6 @@ fn application_cast(
     }
 }
 
-// Whether an argument is FALSE: the literal, a constant the configuration sets so, a definition
-// TLC computes so as it starts, or a parameter bound to FALSE.
 fn is_false_argument(ir: &Ir, node: NodeId, locals: &[Local]) -> bool {
     match &ir.nodes.arena[node as usize].kind {
         NodeKind::Identifier(name) if name.is_local => locals
@@ -584,9 +563,6 @@ fn is_false_argument(ir: &Ir, node: NodeId, locals: &[Local]) -> bool {
     }
 }
 
-// What TLC's evaluation of a constant expression as it starts gives, as far as the walk of
-// `reaches_application_cast` follows it: a boolean, another value, or what it doesn't follow,
-// which may fail.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Computed {
     Bool(bool),
@@ -594,9 +570,6 @@ enum Computed {
     Unknown,
 }
 
-// `Computed` of an expression of literals, constants the configuration sets, definitions without
-// parameters of those, and the junctions and negations of booleans, which `Tool.eval` evaluates
-// in order, a junction ending at the first operand that decides it.
 fn startup_value(ir: &Ir, node: NodeId, depth: u32) -> Computed {
     if depth > 32 {
         return Computed::Unknown;
@@ -616,7 +589,6 @@ fn startup_value(ir: &Ir, node: NodeId, depth: u32) -> Computed {
         NodeKind::Reference(target) => startup_value(ir, *target, depth + 1),
         NodeKind::Label { body, .. } => startup_value(ir, *body, depth + 1),
         NodeKind::Number(_) | NodeKind::String(_) => Computed::Other,
-        // `LET q == e IN q`.
         NodeKind::Let {
             definitions, body, ..
         } => match &ir.nodes.arena[*body as usize].kind {
@@ -723,8 +695,6 @@ fn mentions_state(ir: &Ir, node: NodeId, locals: &[Local], seen: &mut HashSet<No
             .any(|child| mentions_state(ir, child, locals, seen))
 }
 
-// What `Tool.getActions` meets first of a variable or a constant (`Some(true)`) and a literal it
-// fails on with its own error (`Some(false)`), taking the disjuncts in order.
 fn next_declaration(ir: &Ir, node: NodeId) -> Option<bool> {
     match &ir.nodes.arena[node as usize].kind {
         NodeKind::Reference(target) => next_declaration(ir, *target),
@@ -912,9 +882,6 @@ pub type SubscriptSlots = Arc<[u32]>;
 /// A subscript's expression and the scope it is read in.
 pub type SubscriptKey = (NodeId, Option<Index>);
 
-// What a subscript's value depends on besides the state: the expression in its scope, or, for a
-// definition of a module without parameters read where the scopes bind only values, which none of
-// its names can be bound to, the definition alone.
 fn get_subscript_key(ir: &Ir, node: NodeId, scope: Option<Index>) -> SubscriptKey {
     let mut id = node;
     while let NodeKind::Reference(target) = &ir.nodes.arena[id as usize].kind {
@@ -1037,13 +1004,10 @@ pub fn first_failing(
     Ok(None)
 }
 
-/// A conjunct the engine checks: a name the configuration gives, as an identifier of it, or an
-/// expression of the model.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Conjunct {
     Named(Index),
     Node(NodeId),
-    /// An expression read in the scope of the instance it comes from, checked whole.
     Scoped(NodeId, Index),
 }
 
@@ -1083,8 +1047,6 @@ impl<'i> Conjuncts<'i> {
         }
     }
 
-    // The definition a conjunct asserts, a zero-arity operator TLC doesn't evaluate at startup,
-    // as the compiler resolves a name nothing binds locally.
     fn asserted(&self, conjunct: Conjunct) -> Option<Index> {
         let index = match conjunct {
             Conjunct::Named(index) => index,
@@ -1110,10 +1072,6 @@ impl<'i> Conjuncts<'i> {
         }
     }
 
-    // The expressions an expression asserts as conjuncts, through zero-arity definitions. A
-    // definition that reaches itself stays a conjunct, for the compiler to refuse. A constant
-    // definition TLC computes as it starts (`processConstantDefns`) stays one too, whose value
-    // TLC keeps and every use reads (`Compiler::adopted_definition`).
     fn collect(&mut self, conjunct: Conjunct) {
         let conjunct = match conjunct {
             Conjunct::Node(node) => Conjunct::Node(self.resolve(node).0),
@@ -1168,16 +1126,6 @@ fn compile_conjunct(
     compiler.compile_scoped(root, scope, can_print)
 }
 
-// Whether the engine leaves a startup definition it doesn't compile to its reporter, as it leaves
-// an assumption it doesn't compile to the trace evaluator: TLC computes it as it starts
-// (`processConstantDefns`), printing and drawing there, and every use reads the value it kept.
-// Only where the first assumption names it, so that the reporter's evaluator, which checks that
-// assumption, computes it before anything else TLC checks reads it, and where nothing but the
-// assumptions reads it: what the engine compiles names it and fails to compile as it does, and
-// the trace evaluator computes no ALIAS, POSTCONDITION or VIEW that may name it without the
-// value TLC kept. Without the configuration's predicates or a symmetry, which the evaluator of
-// assumptions doesn't follow, and only of a definition without parameters that TLC computes
-// for its value, not its warnings.
 fn is_left_to_reporter(ir: &Ir, index: Index) -> bool {
     let model = &ir.model;
     let startup = &model.startup;
@@ -1199,8 +1147,6 @@ fn is_left_to_reporter(ir: &Ir, index: Index) -> bool {
             .is_some_and(|&(assumption, _)| reaches_definition(ir, assumption, node))
 }
 
-// Whether evaluating an expression may name a definition, itself or through the definitions it
-// names.
 fn reaches_definition(ir: &Ir, root: NodeId, target: NodeId) -> bool {
     let mut seen = HashSet::new();
     let mut pending = vec![root];
@@ -1229,10 +1175,6 @@ fn reaches_definition(ir: &Ir, root: NodeId, target: NodeId) -> bool {
     false
 }
 
-// The variables a state predicate reads, which decide its value: it reads only its footprint.
-// Whether evaluating an expression may read the next state outside an ENABLED: a prime, an
-// UNCHANGED or an action's subscript, itself or through the definitions it names. SANY rejects
-// such an invariant, but not one whose declared constant the configuration replaces by an action.
 fn may_read_next(ir: &Ir, root: NodeId) -> bool {
     let mut seen = HashSet::new();
     let mut pending = vec![root];
@@ -1308,7 +1250,6 @@ impl EngineContext {
                         .map(|compiled| compiled.eval)
                 })
                 .collect::<Result<_, CompileError>>()?,
-            // One the compiler can't take it can't take where it is read either.
             recursive_substitutes: model
                 .startup
                 .recursive_substitutes
@@ -1354,8 +1295,6 @@ impl EngineContext {
                         && compiler.is_native
                         && is_left_to_reporter(ir, index)
                     {
-                        // Nothing the engine compiles reads it, and the reporter gives what TLC
-                        // prints and draws as it computes it (`Reporter::computes_left_startup`).
                         return Ok(StartupDefinition {
                             evaluate: crate::compile::eval(|_| Ok(TRUE)),
                             is_retried: false,
@@ -1454,7 +1393,6 @@ impl EngineContext {
                         NodeKind::Definition(definition) => definition.body,
                         _ => unreachable!("a definition's node"),
                     };
-                    // A number or a string isn't a set (`getSymmetryPerms`).
                     let failure = match &ir.nodes.arena[body as usize].kind {
                         NodeKind::Number(_) | NodeKind::String(_) => {
                             Some(NOT_A_SET_OF_FUNCTIONS)
@@ -1505,9 +1443,6 @@ impl EngineContext {
                     compiler.is_diameter_read = is_diameter_read;
                     let eval = match compiled {
                         Ok(compiled) => compiled.eval,
-                        // The native checker leaves one the engine doesn't compile to its
-                        // caller, as it does one it stops at a limit of: RandomSubset in an
-                        // operator's argument draws once where TLC first uses the argument.
                         Err(CompileError::Bail(_)) if compiler.is_native => {
                             crate::compile::eval(|_| Err(Bail(UNCOMPILED_ASSUMPTION)))
                         }
@@ -1517,11 +1452,6 @@ impl EngineContext {
                 })
                 .collect::<Result<_, CompileError>>()?,
         };
-        // Each invariant and constraint is checked conjunct by conjunct, so a successor skips
-        // each conjunct that reads only variables its step left unchanged. An invariant that may
-        // print is checked whole each time, as TLC checks it, where the search may print.
-        // With temporal properties, the search keeps what it prints until the checker has
-        // evaluated the atoms, whose prints go between its own.
         let can_print = true;
         let mut conjuncts = Conjuncts::new(ir);
         let mut printed = HashSet::new();
@@ -1599,8 +1529,6 @@ impl EngineContext {
             }
         }
         let is_invariant_printing = invariants.iter().any(Compiled::is_printing);
-        // An initial predicate in an instance's scope resolves its names there, so it implies
-        // nothing.
         let init_conjuncts: HashSet<Conjunct> = if model.scope.is_none() {
             let mut found = Conjuncts::new(ir);
             found.collect(Conjunct::Node(model.init));
@@ -1743,9 +1671,6 @@ impl EngineContext {
                 "a model without a next-state relation".into(),
             ));
         }
-        // The action atoms made of pieces of Next, each with a bit of its own, which the walk sets
-        // on the steps it takes through them; the steps' answers are then the bits. Recorded only
-        // where the steps aren't labelled by TLC's actions, which answer them otherwise.
         let mut pieces: Vec<Option<u32>> = match model.next {
             Some(next) if model.is_recording_graph && !model.is_labelled => {
                 let mut count = 0;
@@ -1785,8 +1710,6 @@ impl EngineContext {
                 )
             })
             .transpose()?;
-        // An atom answers from its bit only where the walk of Next went through each of its
-        // pieces under the values it fixes.
         for piece in &mut pieces {
             *piece = piece.filter(|&bit| compiler.is_piece_walked(bit));
         }
@@ -1795,21 +1718,17 @@ impl EngineContext {
             .flatten()
             .max()
             .map_or(0, |&last| last as usize / 8 + 1);
-        // Compiled whether or not the search walks them, since they also label a printed path.
         let actions = match Some(&model.actions).filter(|actions| !actions.is_empty()) {
             None => None,
             Some(actions) => {
                 let mut steps = Vec::with_capacity(actions.len());
                 for action in actions {
-                    // Where one doesn't compile, the search walks the next-state relation
-                    // unlabelled, and ENABLED runs.
                     match compiler.compile_action(
                         action.expression,
                         action.scope,
                         ActionOptions {
                             is_init: false,
                             is_shortcut: model.is_warning_enabled,
-                            // A simulation takes its steps by the actions alone.
                             can_print: compiler.simulation.is_some(),
                         },
                         "an action",
@@ -1821,7 +1740,6 @@ impl EngineContext {
                 (steps.len() == actions.len()).then_some(steps)
             }
         };
-        // TLC's diameter grows as the search goes, which only the liveness checker's atoms follow.
         let is_diameter_searched = compiler.is_diameter_read;
         if is_diameter_searched && !compiler.is_native {
             return Err(CompileError::Bail(DIAMETER_SEARCHED.into()));
@@ -1912,7 +1830,6 @@ fn resolve(ir: &Ir, node: NodeId) -> &NodeKind {
     }
 }
 
-/// Why the engine doesn't search a model that reads TLC's diameter.
 const UNCOMPILED_ASSUMPTION: &str = "unsupported: an assumption the engine doesn't compile";
 pub const DIAMETER_SEARCHED: &str = "unsupported: TLCGet(\"diameter\") in the search";
 pub const VIEW_SEARCH_READ: &str = "unsupported: TLCGet in a VIEW";
@@ -1923,8 +1840,6 @@ fn describe(error: CompileError) -> String {
     }
 }
 
-// An expression of an atom, compiled in the atom's scope. What TLCGet reads holds only while the
-// search runs; what the atom prints the search prints in TLC's order.
 fn compile_live(
     compiler: &mut Compiler<'_>,
     node: NodeId,
@@ -1945,7 +1860,6 @@ fn compile_live(
     }
 }
 
-// A subscript the checker compares in each state of a step: a state function.
 fn compile_subscript(
     compiler: &mut Compiler<'_>,
     node: NodeId,
@@ -1966,7 +1880,6 @@ fn compile_subscript(
     Ok(compiled)
 }
 
-// An atom, compiled, with whether evaluating it may print and whether it reads TLCGet("diameter").
 struct CompiledAtom {
     atom: Atom,
     is_printing: bool,
@@ -1975,9 +1888,6 @@ struct CompiledAtom {
     is_repeatable: bool,
 }
 
-// Whether an atom's action is the next-state relation, named as the specification names it in the
-// same scope, and TLC evaluates it as a predicate as it walks it but for the comparisons of the
-// primed variables.
 fn is_next(compiler: &Compiler<'_>, ir: &Ir, atom: &tla_ir::Atom) -> bool {
     let Some(next) = ir.model.next else {
         return false;
@@ -1995,8 +1905,6 @@ fn is_next(compiler: &Compiler<'_>, ir: &Ir, atom: &tla_ir::Atom) -> bool {
         && compiler.is_walk_repeatable(next, &mut HashSet::new())
 }
 
-// The values an atom's scope binds its names to below the model's scope, as the liveness checker
-// expands a temporal `\A`, innermost first; none where it binds anything else.
 fn get_bound_values(
     ir: &Ir,
     scope: Option<Index>,
@@ -2176,8 +2084,6 @@ fn compile_atom(
                 (_, EnabledActions::Unknown) => None,
                 _ if may_warn_unchanged => None,
                 (NodeKind::AngleAction { subscript, .. }, actions) => {
-                    // A subscript that reads TLC's diameter leaves ENABLED to its run, which
-                    // doesn't read it.
                     compile_subscript(compiler, *subscript, scope)
                         .ok()
                         .filter(|subscript| !subscript.reads_diameter())

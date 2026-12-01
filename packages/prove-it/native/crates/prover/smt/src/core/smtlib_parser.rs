@@ -1,11 +1,4 @@
-//! Ported from Z3 (src/parsers/smt2/smt2parser.cpp), MIT license, through `smtlib-parser.ts`.
-//! Parses the SMT-LIB subset that tlapm emits into Z3-style expressions.
-//!
-//! The s-expressions live in one arena and refer to each other by index, so that a deeply nested
-//! input is neither read nor dropped by recursion. Where the TypeScript reads a missing element of a
-//! list (`undefined`), the Rust takes `None`; where it then crashes with a `TypeError` (a missing
-//! term: `(assert)`, `(! )`, a `let` or quantifier without a body), the Rust returns
-//! `SmtError::Parse("expected a term")`.
+//! Ported from Z3 (src/parsers/smt2/smt2parser.cpp), MIT license.
 
 use std::collections::{HashMap, HashSet};
 
@@ -21,7 +14,6 @@ use crate::core::ast::{
 use crate::core::var_subst::replace_free_vars;
 use crate::util::error::SmtError;
 
-// An s-expression: an index into the arena that read_sexprs fills.
 type SExprId = usize;
 
 enum SExpr<'a> {
@@ -29,8 +21,6 @@ enum SExpr<'a> {
     List(Vec<SExprId>),
 }
 
-// A name in scope: a variable bound by a quantifier, or a let binding's term. depth is the number of
-// binders above it.
 #[derive(Clone, Copy)]
 enum Binding {
     Var { depth: i32, sort: Sort },
@@ -43,8 +33,6 @@ pub struct SmtProblem {
     pub has_check_sat: bool,
 }
 
-// An application that parse_term is parsing: its name, its list, where its arguments start on the
-// result stack, and its next argument.
 struct ApplicationFrame<'a> {
     name: &'a str,
     list: &'a [SExprId],
@@ -84,9 +72,6 @@ const CHAINABLE_OPS: [(&str, i32); 5] = [
     (">", OP_GT),
 ];
 
-// The quantifiers, lets and annotations that may nest, which the parser enters by recursion where
-// the TypeScript would exhaust its stack and give up. A decision runs on a 256 MB stack
-// (design/prover.md 3.6), which this depth stays well within.
 const MAX_NESTING: usize = 10_000;
 
 fn get_op(ops: &[(&str, i32)], name: &str) -> Option<i32> {
@@ -139,7 +124,6 @@ fn tokenize(text: &str) -> Result<Vec<&str>, SmtError> {
     Ok(tokens)
 }
 
-// The arena of the s-expressions, and the commands.
 fn read_sexprs<'a>(tokens: &[&'a str]) -> Result<(Vec<SExpr<'a>>, Vec<SExprId>), SmtError> {
     let mut nodes = Vec::new();
     let mut stack: Vec<Vec<SExprId>> = vec![Vec::new()];
@@ -174,8 +158,6 @@ fn parse_int(digits: &str) -> Result<Int, SmtError> {
         .map_err(|_| SmtError::Invariant(format!("{digits} is not a numeral")))
 }
 
-// JavaScript's Number of a string, as far as the weight of a quantifier needs it: NaN for what it
-// does not read.
 fn get_js_number(text: &str) -> f64 {
     let trimmed =
         text.trim_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
@@ -205,7 +187,6 @@ fn get_js_number(text: &str) -> f64 {
             f64::INFINITY
         };
     }
-    // Rust also reads inf and nan, which JavaScript does not.
     if unsigned.starts_with(|character: char| character.is_ascii_alphabetic()) {
         return f64::NAN;
     }
@@ -225,7 +206,6 @@ fn get_join(m: &AstManager, args: &[Expr]) -> Option<Sort> {
     })
 }
 
-// The sort of the arguments of a builtin, as Z3's decl plugins pick its declaration.
 fn get_domain_sort(m: &AstManager, op: i32, args: &[Expr]) -> Option<Sort> {
     if op == OP_ITE {
         return get_join(m, args.get(1..).unwrap_or_default());
@@ -299,7 +279,6 @@ fn mk_app(
     let domain = func_decl.domain.clone();
     let range = func_decl.range;
     let is_builtin_arith = func_decl.family == FAMILY_ARITH;
-    // None where the TypeScript's sort is undefined: abs, to_real and to_int without arguments.
     let builtin_sort = if is_uninterpreted {
         Some(-1)
     } else {
@@ -364,7 +343,6 @@ fn mk_app(
             m.func_decls[decl as usize].name
         )));
     }
-    // A builtin whose sort is None has no arguments, so its arity was refused above.
     let sort = if is_uninterpreted {
         range
     } else {
@@ -395,9 +373,6 @@ fn expect_bool(m: &AstManager, expr: Expr) -> Result<Expr, SmtError> {
     Ok(expr)
 }
 
-// pattern_validator: a pattern has no Boolean operator other than equality, no quantifier, and
-// every variable of its quantifier. The TypeScript recurses; the walk here keeps its own stack, and
-// gives the same answer, since the variables it finds only count when every term is valid.
 fn is_valid_pattern(m: &AstManager, pattern: Expr, num_decls: usize) -> bool {
     let mut found = HashSet::new();
     let mut todo: Vec<Expr> = m.get_args(pattern).into_iter().rev().collect();
@@ -426,11 +401,7 @@ fn is_valid_pattern(m: &AstManager, pattern: Expr, num_decls: usize) -> bool {
     found.len() == num_decls
 }
 
-// The weight of a quantifier, `Number(value)` in the TypeScript. A quantifier keeps an i32 weight,
-// so one that Number does not make an i32 is unsupported.
 fn get_weight(nodes: &[SExpr], value: Option<SExprId>) -> Result<i32, SmtError> {
-    // A list's text is its elements' joined by commas, which Number reads only for a chain of lists
-    // of one element.
     let mut current = value;
     let text = loop {
         match current.map(|id| &nodes[id]) {
@@ -457,7 +428,6 @@ struct SmtlibParser<'a> {
     funcs: HashMap<&'a str, Decl>,
     scopes: Vec<HashMap<&'a str, Binding>>,
     depth: i32,
-    // The quantifiers, lets and annotations that parse_leaf is in.
     num_nested: usize,
 }
 
@@ -688,8 +658,6 @@ impl<'a> SmtlibParser<'a> {
         mk_app(m, decl, args, None)
     }
 
-    // A term without nested applications to parse first: a symbol, a quantifier, a let or an
-    // annotation.
     fn parse_leaf(&mut self, m: &mut AstManager, sexpr: Option<SExprId>) -> Result<Expr, SmtError> {
         let nodes = self.nodes;
         match sexpr.map(|id| &nodes[id]) {
@@ -735,9 +703,6 @@ impl<'a> SmtlibParser<'a> {
                 depth: binding_depth,
                 sort,
             }) => Ok(m.mk_var(depth - 1 - binding_depth, sort)),
-            // Z3's var_shifter moves the free variables of a let binding up by the binders since.
-            // Its cache holds the terms it makes, but this parser holds no references, so it
-            // rebuilds the binding with replace_free_vars.
             Some(Binding::Let {
                 depth: binding_depth,
                 expr,
@@ -755,7 +720,6 @@ impl<'a> SmtlibParser<'a> {
         }
     }
 
-    // A quantifier, a let or an annotation.
     fn parse_binder(&mut self, m: &mut AstManager, list: &'a [SExprId]) -> Result<Expr, SmtError> {
         let head = self.get_symbol(list.first().copied());
         if head == Some("forall") || head == Some("exists") {
@@ -765,7 +729,6 @@ impl<'a> SmtlibParser<'a> {
             return self.parse_let(m, list);
         }
         let named = self.parse_term(m, list.get(1).copied())?;
-        // name_expr: cmd_context keeps a named expression as a macro.
         let name_index = list
             .iter()
             .position(|item| self.get_symbol(Some(*item)) == Some(":named"));
@@ -805,8 +768,6 @@ impl<'a> SmtlibParser<'a> {
         Ok(())
     }
 
-    // Applications keep their own stack, like Z3's parser, so deeply nested terms do not exhaust
-    // the call stack.
     fn parse_term(&mut self, m: &mut AstManager, sexpr: Option<SExprId>) -> Result<Expr, SmtError> {
         let mut frames = Vec::new();
         let mut results = Vec::new();
@@ -897,7 +858,6 @@ pub fn parse_smtlib(
                 parser.funcs.insert(func_name, decl);
             }
             "assert" => {
-                // cmd_context::assert_expr keeps the assertion, and passes it to the solver.
                 let assertion = parser.parse_term(m, list.get(1).copied())?;
                 let assertion = expect_bool(m, assertion)?;
                 m.inc_ref(assertion);
@@ -993,7 +953,6 @@ mod tests {
 
     #[test]
     fn refuses_binders_nested_too_deeply() {
-        // On a stack the size of a decision's.
         std::thread::Builder::new()
             .stack_size(256 << 20)
             .spawn(|| {
@@ -1009,7 +968,6 @@ mod tests {
             .unwrap();
     }
 
-    // The TypeScript crashes with a TypeError on these.
     #[test]
     fn refuses_a_missing_term() {
         for text in [

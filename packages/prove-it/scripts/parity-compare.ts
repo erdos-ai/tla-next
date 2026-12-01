@@ -1,8 +1,3 @@
-// Compares Z3 4.8.9's verdicts (.z3-parity-4.8.9.json) on each smt and z3 input with
-// (i) tlapm's recorded verdict in proofs.json, matched by tlapm's input digest of the same text,
-// (ii) the record, (iii) the record at #313's parent, given as a path, and (iv) Z3 5.3.3's
-// verdicts, from .z3-parity-5.3.3.json when it exists.
-//   bun scripts/run.ts parity-compare <prover-inputs.json at 52b1c5d1> [out.json]
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -29,7 +24,6 @@ const parent: Record<string, { verdict: string }> = JSON.parse(
   readFileSync(process.argv[2], "utf8"),
 );
 
-// tlapm's verdict by its input digest, and where it was recorded.
 const tlapm = new Map<string, { verdict: string; where: string[] }>();
 for (const module of readProofRecords())
   for (const obligation of module.obligations)
@@ -91,7 +85,6 @@ const comparisons = [
   compare("52b1c5d1", (row) => row.parent),
   ...(z3533 ? [compare("5.3.3", (row) => row.z3533)] : []),
 ];
-// What tlapm proved that the record doesn't and the parent did, and the reverse.
 const lost = rows.filter((row) => proved(row.tlapm) && !proved(row.record) && proved(row.parent));
 const gained = rows.filter((row) => proved(row.tlapm) && proved(row.record) && !proved(row.parent));
 console.log(`tlapm proves, the record doesn't, 52b1c5d1 did: ${lost.length}`);

@@ -1,10 +1,3 @@
-// Runs `prove-it tlapm` on every module of tlapm.json as record-tlapm.ts ran tlapm on it, and
-// compares what it prints with what tlapm printed: each obligation's location and text byte for
-// byte, or the error tlapm ended with. The native binary runs it, or with --cli the CLI of dist/,
-// through the engine as an addon or as WebAssembly. tlapm finds its standard library beside its
-// binary on the PATH, so the script installs the corpus's tlapm library as one.
-// Usage: bun scripts/run.ts tlapm-conformance [--filter <text>] [--cli] [--verbose]
-
 import { spawn } from "node:child_process";
 import {
   existsSync,
@@ -42,7 +35,6 @@ const NOT_NATIVE = "prove-it: not native yet: ";
 
 const isCli = process.argv.includes("--cli");
 
-// bin/tlapm, with lib/tlapm/stdlib beside it.
 const installTlapm = () => {
   const root = mkdtempSync(join(tmpdir(), "prove-it-tlapm-install-"));
   mkdirSync(join(root, "bin"));
@@ -91,7 +83,6 @@ const runTlapm = (path: string) =>
     });
   });
 
-// What record-tlapm.ts reads of tlapm's output.
 const parseMessages = (output: string) =>
   output
     .split("@!!BEGIN\n")

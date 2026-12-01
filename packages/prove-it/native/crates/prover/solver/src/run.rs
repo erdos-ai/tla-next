@@ -1,5 +1,3 @@
-//! Running a solver as Prep.gen_smt_solve and Schedule do.
-
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,7 +26,6 @@ fn is_program(candidate: &Path) -> bool {
     candidate.is_file()
 }
 
-// The files of one decision, which no other decision of this or another process names.
 fn get_stem() -> PathBuf {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()

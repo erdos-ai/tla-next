@@ -48,7 +48,6 @@ struct SymbolTable {
     threshold: usize,
     keys: FastSet<Rc<str>>,
     inserted: Vec<SymbolEntry>,
-    /// Where the entries the module adds itself start, after those of the modules it extends.
     own_start: usize,
 }
 
@@ -113,7 +112,6 @@ pub fn get_checker_strings<'a>(config: &ModelConfig) -> impl Iterator<Item = &'a
         .chain(RECORD_VALUE_FIELDS)
 }
 
-/// Texts in the order of their first occurrences, as TLC interns them.
 pub fn get_unique<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut seen: FastSet<&str> = FastSet::default();
     texts
@@ -380,7 +378,6 @@ fn get_parsed_texts(tokens: &[Token]) -> Vec<String> {
     texts
 }
 
-/// A module starts with `---- MODULE Name`, so its third token is its name.
 fn get_module_name(tokens: &[Token]) -> Option<&str> {
     text_at(tokens, 2)
 }
@@ -414,11 +411,9 @@ fn find_module(modules: &[Rc<Module>], name: &str) -> Option<Rc<Module>> {
         })
 }
 
-/// The references of a module, read once, which may read inner modules too.
 type GetUnitReferences<'a> = dyn FnMut(Option<&Name>, &mut FastMap<String, Rc<ModuleReferences>>) -> Result<Rc<ModuleReferences>>
     + 'a;
 
-/// A module's source read into tokens once, and parsed from them once.
 struct ModuleText {
     text: Option<String>,
     tokens: Rc<[Token]>,
@@ -440,7 +435,6 @@ impl ModuleText {
     }
 }
 
-/// The tokens of a module TLC reads: a file's, or a module nested in one, in `start..end`.
 #[derive(Clone)]
 struct ParsedModule {
     text: Rc<ModuleText>,
@@ -474,7 +468,6 @@ pub struct TlcOrder<'a> {
     nested_modules: RefCell<FastMap<String, ParsedModule>>,
     texts: RefCell<FastMap<String, Rc<ModuleText>>>,
     contexts: RefCell<FastMap<String, Rc<RefCell<SymbolTable>>>>,
-    /// The modules TLC adds to the root module's EXTENDS for its post conditions.
     root_extendees: &'a [&'a str],
 }
 
@@ -494,9 +487,6 @@ fn missing_module_error(name: &str, importer: &str) -> FrontError {
     FrontError::Syntax(error)
 }
 
-/// A module's context, which a module that names its own module while the front end builds its
-/// context, such as a file instantiating its inner module of the file's name, finds unbuilt: the
-/// front end keys contexts by name where SANY scopes the inner module's.
 fn get_built(table: &RefCell<SymbolTable>) -> Result<std::cell::Ref<'_, SymbolTable>> {
     table
         .try_borrow()
@@ -571,7 +561,6 @@ impl<'a> TlcOrder<'a> {
                     .map(|module| module.1.to_owned())
             })
             .or_else(|| (self.load_module)(name))
-            // The post conditions' modules, as `_TLCTrace`, are SANY's own standard modules.
             .or_else(|| crate::get_standard_module(name, self.version).map(str::to_owned))
             .or_else(|| extract_module(self.source, name)),
         };
@@ -854,7 +843,6 @@ impl<'a> TlcOrder<'a> {
         Ok(None)
     }
 
-    /// SANY's Context of a module, which the root module has under `None`.
     fn get_context(&self, name: Option<&str>) -> Result<Rc<RefCell<SymbolTable>>> {
         let key = name.unwrap_or("").to_owned();
         if let Some(cached) = self.contexts.borrow().get(&key) {
@@ -1097,8 +1085,6 @@ impl<'a> TlcOrder<'a> {
     /// The names of the definitions a module adds to its context, in the order of
     /// `ModuleNode.getOpDefs`, in which TLC computes the constant definitions as it starts.
     pub fn get_definition_order(&self, name: Option<&str>) -> Result<Vec<Name>> {
-        // The root module's context reads every file of the spec, and so finds the modules
-        // nested in the files it extends or instantiates.
         self.get_context(None)?;
         let table = self.get_context(name)?;
         let table = table.borrow();

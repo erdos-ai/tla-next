@@ -1,16 +1,5 @@
-//! A conflict-driven clause learning SAT solver for the clauses of one tableau node. A literal is a
-//! variable number, negated when below zero. The solver keeps what it learns across calls, which
-//! add clauses or assume literals. It decides each open variable false first, so a model sets few
-//! variables, and a model holds 1 for each true variable and -1 for each false one. It gives up at
-//! the first conflict after `is_expired` turns true.
-//!
-//! A clause is an index into the solver's clauses, which the watches and the reasons share: moving a
-//! watch reorders the clause's literals in place.
-
-/// What `solve` found.
 #[derive(Debug, PartialEq)]
 pub enum Solution {
-    /// The value of each variable, by number, with 0 unused.
     Model(Vec<i8>),
     Unsat,
     Unknown,
@@ -85,8 +74,6 @@ impl Solver {
         clause
     }
 
-    /// Moves each watch off a literal that turned false, and returns the clause of a conflict. The
-    /// literal a clause implies sits first in it.
     fn propagate(&mut self) -> Option<usize> {
         while self.head < self.trail.len() {
             let falsified = -self.trail[self.head];
@@ -134,8 +121,6 @@ impl Solver {
         self.head = self.trail.len();
     }
 
-    /// Resolves the conflict back to the first literal of the current level that all its paths
-    /// pass through, and returns the learned clause with that literal first.
     fn analyze(&mut self, conflict: usize) -> Vec<i32> {
         let mut learned = vec![0];
         let current = self.level_starts.len();
@@ -181,8 +166,6 @@ impl Solver {
         learned
     }
 
-    /// Adds a clause. Literals false for good are dropped, since the solver adds clauses only at
-    /// level 0.
     pub fn add_clause(&mut self, clause: &[i32]) {
         self.backtrack(0);
         let mut literals: Vec<i32> = Vec::with_capacity(clause.len());
@@ -215,7 +198,6 @@ impl Solver {
         }
     }
 
-    /// A model of the clauses in which every assumed literal holds, or unsat when there is none.
     pub fn solve(&mut self, assumptions: &[i32], is_expired: &mut dyn FnMut() -> bool) -> Solution {
         self.backtrack(0);
         if self.is_unsatisfiable {

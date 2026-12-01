@@ -1,10 +1,3 @@
-// Records TLC's answer to each cell of the grids of tests/union-grid.ts in
-// tests/fixtures/union-grid: what the assumptions print, then the error TLC reports as it checks
-// them, or success. The grid of unions goes in tlc.json and the grid of reduced operations in
-// reductions.json; --only names one of the two files to record it alone.
-//
-// Usage: TLA2TOOLS_JAR=path bun scripts/run.ts record-union-grid [--only reductions.json]
-
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
@@ -27,8 +20,6 @@ if (!jarPath || !existsSync(jarPath)) {
 
 const run = promisify(execFile);
 
-// TLC's output between "Starting..." and "Finished in": the lines the assumptions print, then an
-// error's text, as the library's headline holds it, or success.
 const getAnswer = (output: string): RecordedAnswer => {
   const lines = output.split("\n");
   const start = lines.findIndex((line) => line.startsWith("Starting..."));

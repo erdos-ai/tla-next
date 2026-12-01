@@ -1,9 +1,6 @@
 //! Ported from Isabelle2025's Pure/drule.ML, Pure/term_subst.ML and the basic rules of Pure.thy.
 //! Copyright (c) 1986-2025 University of Cambridge, Technische Universitaet Muenchen, and
 //! contributors, see LICENSE.
-//!
-//! (`pure/drule.ts`.) The basic rules are built once per thread, so that each is the same theorem
-//! every time, as the TypeScript's constants.
 
 use std::rc::Rc;
 
@@ -35,7 +32,6 @@ fn type_a() -> Typ {
     mk_tvar("'a", 0, empty_sort())
 }
 
-/// `mk_equals` on terms whose type is known.
 fn equals(left: Term, right: Term) -> Term {
     mk_equals(left, right).unwrap_or_else(|_| unreachable!("a variable has a type"))
 }
@@ -50,7 +46,6 @@ macro_rules! basic_rule {
     };
 }
 
-// The basic rules of Pure.thy, with the variable names Isabelle gives them.
 basic_rule!(
     cut_rl,
     mk_implies(
@@ -122,7 +117,6 @@ basic_rule!(
     )
 );
 basic_rule!(
-    /// Drule.norm_hhf_eq: (PROP ?phi ==> (!!x. PROP ?psi x)) == (!!x. PROP ?phi ==> PROP ?psi x).
     norm_hhf_eq,
     equals(
         mk_implies(
@@ -177,7 +171,6 @@ pub fn is_norm_hhf(is_protecting: bool, term: &Term) -> bool {
     }
 }
 
-/// Drule.outer_params: the outermost parameters, named apart.
 fn outer_params(term: &Term) -> Vec<(Name, Typ)> {
     let vars = strip_all_vars(term);
     let names = variant_list(
@@ -326,7 +319,6 @@ pub fn make_elim(rule: &Thm) -> Res<Thm> {
     zero_var_indexes(&rs(rule, &revcut_rl())?)
 }
 
-/// The results that differ under eq_thm, in order.
 fn distinct_results(results: Vec<Thm>) -> Vec<Thm> {
     results
         .iter()
@@ -338,7 +330,6 @@ fn distinct_results(results: Vec<Thm>) -> Vec<Thm> {
         .collect()
 }
 
-/// Drule.compose: resolves tha into premise index of thb without lifting, with a unique result.
 fn compose(tha: &Thm, index: i32, thb: &Thm) -> Res<Thm> {
     let results = distinct_results(without_limits(|| {
         list_of_seq(&bicompose(
@@ -362,7 +353,6 @@ fn compose(tha: &Thm, index: i32, thb: &Thm) -> Res<Thm> {
     Ok(results[0].clone())
 }
 
-/// COMP_INCR
 pub fn comp_incr(tha: &Thm, thb: &Thm) -> Res<Thm> {
     compose(tha, 1, &incr_indexes_thm(tha.maxidx + 1, thb)?)
 }

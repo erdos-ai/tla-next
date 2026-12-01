@@ -1,7 +1,3 @@
-//! TLA+'s parser, as `src/parser.ts` parses in its `tlc`, `sany` and `tlapm` modes: the same AST,
-//! with the same locations and ranges, and the same errors. The `tlapm` mode reads a module as
-//! tlapm does for proof obligations, and fails with the reason and position tlapm prints.
-
 use std::rc::Rc;
 
 use crate::TlcVersion;
@@ -25,7 +21,6 @@ struct InfixOperator {
     is_associative: bool,
 }
 
-/// SANY's precedences of a postfix operator and of the `[` of a function application.
 const POSTFIX_PRECEDENCE: Precedence = Precedence { low: 15, high: 15 };
 const FUNCTION_PRECEDENCE: Precedence = Precedence { low: 16, high: 16 };
 
@@ -82,7 +77,6 @@ fn is_prefix_operator_reference(text: &str) -> bool {
     matches!(text, "-" | "~" | "-.")
 }
 
-/// The prefix operators SANY reads in a definition's left-hand side, built-in ones included.
 fn is_definable_prefix(text: &str) -> bool {
     matches!(
         text,
@@ -175,7 +169,6 @@ fn is_unnamed_step_label(label: &str) -> bool {
     matches!(label, "" | "*" | "-")
 }
 
-/// A SANY InfixExpr or PostfixExpr.
 fn is_operator_expression(expression: &Expression) -> bool {
     match &expression.kind {
         ExpressionKind::Prime(_) | ExpressionKind::Product(_) => true,
@@ -299,7 +292,6 @@ struct Parser {
     fairness_subscripts: usize,
 }
 
-/// The punctuation tlapm names by its text alone when it fails at it.
 fn is_tlapm_punctuation(text: &str) -> bool {
     matches!(
         text,
@@ -416,12 +408,10 @@ impl Parser {
         self.error_at(message, token.line, token.column)
     }
 
-    /// An error at the token `peek` gives, which tlapm reports as an unexpected token.
     fn unexpected_at(&self, message: &str, token: &Peeked) -> SyntaxError {
         self.create_error(message, token.line, token.column, Some(token))
     }
 
-    /// An error at the next token, which tlapm reports as an unexpected token.
     fn unexpected(&self, message: &str) -> SyntaxError {
         let token = self.raw(0);
         let raw = Peeked {
@@ -465,7 +455,6 @@ impl Parser {
         }
     }
 
-    /// Where the `==` of the module unit being parsed ends, or else `fallback`.
     fn get_definition_end(&self, fallback: Position) -> Position {
         self.tokens[self.unit_start.min(self.index)..self.index]
             .iter()
@@ -476,7 +465,6 @@ impl Parser {
             })
     }
 
-    /// Just past the last token that starts before the position.
     fn get_previous_end(&self, line: u32, column: u32) -> Position {
         self.tokens
             .iter()
@@ -491,12 +479,10 @@ impl Parser {
             })
     }
 
-    /// tlapm reads `TRUE`, `FALSE`, `BOOLEAN`, `STRING` and the other keywords only as keywords.
     fn is_tlapm_keyword(&self, token: &Peeked) -> bool {
         self.is_tlapm() && (token.kind == TokenKind::Keyword || is_builtin_constant(&token.text))
     }
 
-    /// The token as tlapm names it.
     fn get_tlapm_name(&self, token: &Peeked) -> String {
         let text = &*token.text;
         let is_rule = |rule: u8| text.len() >= 4 && text.bytes().all(|byte| byte == rule);
@@ -563,7 +549,6 @@ impl Parser {
         }
     }
 
-    /// The kind `peek` gives the token at `offset`, without the rest.
     fn peek_kind(&self, offset: usize) -> TokenKind {
         let token = self.raw(offset);
         if self.is_offside(token) {
@@ -661,7 +646,6 @@ impl Parser {
         Ok(self.separated(Self::expect_name)?.into_iter().unzip())
     }
 
-    /// `TLAplusParser.Substitution`: an identifier, or a prefix, infix or postfix operator.
     fn expect_substitution_target(&mut self) -> Parsed<Name> {
         let token = self.peek(0);
         let is_operator = token.kind != TokenKind::String
@@ -676,7 +660,6 @@ impl Parser {
         Ok(token.text)
     }
 
-    /// SANY takes a keyword for the name of a module, as it does for a field.
     fn expect_module_name(&mut self) -> Parsed<Name> {
         let token = self.peek(0);
         if token.kind == TokenKind::Identifier || !self.is_field_name(&token) {
@@ -1137,7 +1120,6 @@ impl Parser {
                     path.push(ExceptPathStep::Index(args));
                     parser.expect("]")?;
                 }
-                // SANY's ExceptComponent takes one field or index at least.
                 if path.is_empty() && !parser.is_tlapm() {
                     return Err(parser.unexpected("Expected a field or an index after !"));
                 }
@@ -1327,7 +1309,6 @@ impl Parser {
     fn parse_case(&mut self, start: &Token) -> Parsed<Expression> {
         let mut arms = Vec::new();
         loop {
-            // OTHER ends the arms, so it can't be the first.
             if !arms.is_empty() && self.accept("OTHER") {
                 self.expect("->")?;
                 let other = Some(Rc::new(self.parse_expression(0)?));
@@ -1350,7 +1331,6 @@ impl Parser {
         ))
     }
 
-    /// Whether a selector follows, after the arguments in parentheses, if any.
     fn is_selector_after_arguments(&self) -> bool {
         if !self.is_at("(", 0) {
             return self.is_selector_ahead();
@@ -1470,8 +1450,6 @@ impl Parser {
         Some(Rc::from(format!("<{level}>{label}")))
     }
 
-    /// The rest of a name SANY reads as a primary expression: its arguments, and the selectors
-    /// after it.
     fn parse_name_rest(
         &mut self,
         name: Name,
@@ -1666,7 +1644,6 @@ impl Parser {
                 }
                 self.expect("::")?;
                 let body = self.parse_expression(0)?;
-                // TLAplusParser.labelDoesNotChangeParse.
                 if let (Some(preceding), Some(last)) = (preceding, self.last)
                     && !self.is_tlapm()
                     && is_operator_expression(&body)
@@ -2409,8 +2386,6 @@ impl Parser {
 
     fn parse_declaration_unit(&mut self) -> Parsed<Declaration> {
         let location = self.peek_location();
-        // SANY's SomeFixDecl: `_ op _` for an infix operator, `_ op` for a postfix one and `op _`
-        // for a prefix one.
         if self.is_at("_", 0) {
             self.advance()?;
             let operator = self.peek(0);
@@ -3031,7 +3006,6 @@ impl Parser {
             ));
         }
         self.index += 1;
-        // SANY's generator rejects it at the step, a semantic error.
         if is_named_unnumbered && self.mode == Mode::Tlc {
             let error = SanyError {
                 location: format_range(&self.get_range(start)),
@@ -3519,11 +3493,6 @@ fn parse_collecting(
         fairness_subscripts: 0,
     };
     let module = parser.parse_module_body()?;
-    // SANY's lexer marks where each definition begins before its parser runs, which can split a
-    // module's name from a keyword that the parser would take for one. That check is SANY's own
-    // parser, which a later milestone ports.
-    // A standard module's text is one SANY's parser accepts (`standard_modules_parse`), so
-    // Bags, whose `{<<` would ask it, doesn't run it on every check that extends Bags.
     if parser.is_keyword_module_name
         || (mode != Mode::Tlapm
             && (keyword_field || set_tuple)

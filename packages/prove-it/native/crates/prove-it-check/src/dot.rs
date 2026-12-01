@@ -1,7 +1,3 @@
-//! TLC's `-dump dot` (`DotStateWriter`): the state graph the model checker hands its writer as it
-//! searches, which the search records (`tla_engine::search::DotLog`) and this module words as TLC
-//! writes it, with the order of the Java hash maps TLC closes the graph from.
-
 use tla_engine::search::{DotLog, DotWrite};
 use tla_ir::{DefinitionForm, Ir, NodeId, NodeKind, Resolution};
 
@@ -28,8 +24,6 @@ impl DotOptions {
         }
     }
 
-    /// Whether the edges name or color the action that took them, for which the search takes its
-    /// steps through TLC's actions.
     pub(crate) fn is_labelled(&self) -> bool {
         self.colorize || self.action_labels
     }
@@ -39,8 +33,6 @@ impl DotOptions {
 /// TLC turns into a tree, which it walks in another order than the bucket's list.
 const TREE_BIN: &str = "-dump dot whose ranks TLC's HashMap keeps in a tree";
 
-/// A Java `HashMap`, as far as the order it iterates in: its table of buckets, each a list in the
-/// order `put` appends to and `computeIfAbsent` prepends to, which a resize splits in order.
 struct JavaMap<K, V> {
     buckets: Vec<Vec<(i32, K, V)>>,
     size: usize,
@@ -58,7 +50,6 @@ impl<K: PartialEq + Clone, V> JavaMap<K, V> {
         self.buckets.len() * 3 / 4
     }
 
-    // `HashMap.hash`: the key's hash with its high half spread into the low one.
     fn index(&self, hash: i32) -> usize {
         let spread = (hash as u32) ^ ((hash as u32) >> 16);
         spread as usize & (self.buckets.len() - 1)
@@ -166,8 +157,6 @@ fn string_hash(text: &str) -> i32 {
     })
 }
 
-/// A state's text in the graph (`DotStateWriter.states2dot`): TLC's text of the state with its
-/// backslashes and quotes escaped, trimmed, and its line breaks written as `\n`.
 fn states2dot(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('"', "\\\"")
@@ -302,10 +291,6 @@ pub(crate) fn format(
     Ok(text)
 }
 
-/// Whether TLC's next-state relation, under `-dump dot,constrained`, writes no step to a state
-/// it leaves out (`Tool.processUnsatisfied`): one made only of disjunctions and conjunctions of
-/// `v' = e`, each conjunction of distinct variables, through definitions without parameters, has
-/// no conjunct TLC evaluates false once every variable is assigned.
 pub(crate) fn is_free_of_guards(ir: &Ir, node: NodeId) -> bool {
     is_free_of_guards_within(ir, node, 0)
 }
@@ -336,8 +321,6 @@ fn is_free_of_guards_within(ir: &Ir, node: NodeId, depth: u32) -> bool {
     }
 }
 
-// The variables a conjunction's conjunct assigns, where it only assigns them: `v' = e`, or a
-// definition without parameters whose body is.
 fn get_assigned(ir: &Ir, node: NodeId, depth: u32) -> Option<Vec<u32>> {
     if depth > 64 {
         return None;

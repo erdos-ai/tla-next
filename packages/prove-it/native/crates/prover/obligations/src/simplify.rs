@@ -1,7 +1,6 @@
 //! A port of tlapm's Proof.Simplify, which rewrites each proof into the steps Proof.Gen handles:
 //! BY becomes USE steps and an OBVIOUS QED, and HAVE, TAKE, WITNESS, CASE and PICK become
 //! assertions.
-//! A port of `src/obligations/simplify.ts`.
 
 use std::rc::Rc;
 
@@ -25,7 +24,6 @@ use crate::substitution::{
 };
 use crate::temporal::get_time;
 
-/// tlapm builds nodes with x @@ step, which copies all of the step's properties.
 fn get_props(from: &ProofProps) -> ProofProps {
     ProofProps {
         location: from.location.clone(),
@@ -36,7 +34,6 @@ fn get_props(from: &ProofProps) -> ProofProps {
     }
 }
 
-/// The properties `at` takes from a step: its location.
 fn get_step_expr_props(from: &ProofProps) -> ExprProps {
     ExprProps {
         location: from.location.clone(),
@@ -51,7 +48,6 @@ fn get_level(step: Option<&StepNumber>) -> usize {
     }
 }
 
-/// `isBinary`: the two arguments when the expression applies the builtin to two.
 fn is_binary(expression: &ExprNode, builtin: Builtin) -> Option<(&Expr, &Expr)> {
     match is_builtin_apply(expression, builtin)? {
         [left, right] => Some((left, right)),
@@ -63,8 +59,6 @@ fn get_message(pattern: &str, args: Vec<FormatArg>) -> Result<String> {
     render_doc(&format(pattern, args), 68)
 }
 
-/// Visit.hyps_of_bounds_unditto: dittos repeat the previous domain, and each domain shifts past the
-/// names bound before it.
 fn get_bound_hyps(bounds: &[Bound]) -> Result<Vec<Hyp>> {
     expand_dittoes(bounds)
         .iter()
@@ -106,7 +100,6 @@ fn expand_dittoes(bounds: &[Bound]) -> Vec<Bound> {
         .collect()
 }
 
-/// The bounds after a witnessed one, where a ditto takes the witnessed domain.
 fn get_remaining_bounds(first: &Bound, rest: &[Bound]) -> Result<Vec<Bound>> {
     let mut shifted = substitute_bounds(&shift(1), rest)?.1;
     if let (Some(head), BoundDomain::Domain(expression)) = (shifted.first_mut(), &first.domain)
@@ -205,7 +198,6 @@ fn replace_at(expression: &Expr, replacement: &Expr) -> Result<Expr> {
     }
 }
 
-/// `{...step, proof}` on a step that has a proof.
 fn with_step_proof(step: &Step, proof: Proof) -> Step {
     let core = match &step.core {
         StepCore::Assert { sequent, .. } => StepCore::Assert {
@@ -245,13 +237,11 @@ fn get_step_proof(step: &Step) -> Option<&Proof> {
     }
 }
 
-/// What `stripBounds` gives: the side facts and the goal left, or an error message.
 enum Stripped {
     Goal { side_facts: Vec<Expr>, goal: Expr },
     Error(String),
 }
 
-/// `createSimplifier`: the simplifier shares the counter with anonymization.
 pub struct Simplifier {
     counter: Rc<Counter>,
 }
@@ -403,7 +393,6 @@ impl Simplifier {
         Ok(goal.clone())
     }
 
-    /// at_expand: @ in a step stands for the right side of the previous step's assertion.
     fn expand_at(&self, proof: &Proof) -> Result<Proof> {
         let ProofCore::Steps {
             steps: original,
@@ -1140,7 +1129,6 @@ impl Simplifier {
     }
 }
 
-/// `{...hyp, visibility: "Hidden", location: step.location}` on a definition.
 fn hide_definition(current: &Hyp, step: &Step) -> Hyp {
     let core = match &current.core {
         HypCore::Defn {
@@ -1181,12 +1169,6 @@ mod tests {
     use crate::expression::{Defn, Locus, Param, ParenForm};
     use crate::pragma::OldMethod;
     use crate::proof::UseDef;
-
-    // The fixtures are the inputs `simplify.ts` received under Bun: those of `getObligations` on
-    // small modules with proofs of every step kind, and hand-built ones for the error paths, methods
-    // and atomic nodes. Each is `(case counter time context goal proof)` as an S-expression, and the
-    // expected values are what the TypeScript returned for it: the simplified proof as the same kind
-    // of S-expression, by its length and FNV-1a hash, and the counter after; or the error.
 
     #[derive(Debug)]
     enum Sexp {
@@ -1307,7 +1289,6 @@ mod tests {
         items(sexp).iter().map(read).collect()
     }
 
-    /// `@line:column-line:column`, in M.tla.
     fn read_locus(sexp: &Sexp) -> Option<Locus> {
         optional(sexp, |sexp| {
             let numbers: Vec<u32> = atom(sexp)
@@ -1644,8 +1625,6 @@ mod tests {
             props: read_props(&fields[fields.len() - 1]),
         }
     }
-
-    // The writer of `emit.ts`'s S-expressions, whose strings escape spaces.
 
     fn str(value: &str) -> String {
         quote_json(value).replace(' ', "\\u0020")

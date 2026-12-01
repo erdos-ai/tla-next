@@ -1,29 +1,3 @@
-// Runs Z3 4.8.9, the version tlapm's build bundles (deps/z3/Makefile), or with --version 5.3.3 that
-// one, on each smt and z3 input prover-inputs.ts wrote, as tlapm runs it, under the time limit
-// prove sent the input with, and compares its verdict with the recorded one. The record shows what
-// the port decides; this shows how far it is from Z3. Citations are to tlapm at ff40755.
-//   tlapm runs `z3 -smt2 -v:0 AUTO_CONFIG=false smt.MBQI=true "$file"` for both methods
-//     (src/params.ml:221-231, the default solver by src/params.ml:274-276), with its output on
-//     stdout only (src/backend/prep.ml:700), and counts the input proved when a line of the output
-//     starts with "unsat" (src/backend/prep.ml:693, 721-729). The smt and z3 methods' time limit
-//     is 5 s unless the proof names one (src/method.ml:10-13). The scheduler first looks at a
-//     running prover after Params.wait, 3 s (src/params.ml:49, src/backend/prep.ml:745), then
-//     moves its deadline to the method's time limit and kills it there (src/backend/prep.ml:
-//     424-428, src/backend/schedule.ml:166-170), so it runs for the longer of the two. A method
-//     with an rlimit budget has no time limit (src/backend/prep.ml:1489-1492), the budget being an
-//     option in the text (src/backend/prep.ml:712-714).
-//   Here Z3's own -T stops it at that time, which tlapm's kill gives too, and -st prints its
-//     statistics, rlimit-count and quant-instantiations, after the verdict; neither changes the
-//     search.
-//   --z3 path names the binary, z3 on the PATH by default. The script fails unless it runs the
-//     pinned binary of the version, by its SHA-256, which it records with the results.
-//   --prover smt|z3 and --filter text keep the inputs of one prover, or whose key contains the
-//     text. --jobs n runs n Z3s at once.
-//   --retry scale runs Z3 again, with scale times the time limit, on each input of the last run
-//     that the TypeScript proves and Z3 doesn't, to tell a time limit from a real divergence.
-// Each run is kept in .z3-parity-<version>.jsonl as it ends, and a run that finds the journal goes
-// on from it. The results are in .z3-parity-<version>.json.
-
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -39,7 +13,6 @@ import {
   TIME_LIMITS_PATH,
 } from "./prover-records";
 
-// contradiction: one answers sat and the other unsat, which is a soundness bug on one side.
 type Kind = "same" | "contradiction" | "ts-proves" | "z3-proves" | "mismatch" | "z3-error";
 
 interface Z3Run {
@@ -53,7 +26,6 @@ interface Z3Run {
 interface Result {
   verdict: Kind;
   key: string;
-  // The time limit Z3 ran under, in seconds, null for none.
   timeLimit: number | null;
   ts: InputRecord;
   z3: Z3Run;
@@ -66,8 +38,6 @@ interface Run extends Z3Run {
   sha256: string;
 }
 
-// The binaries each version is pinned to: 4.8.9 from Z3's z3-4.8.9-x64-ubuntu-16.04 release, and
-// 5.3.3 from the z3-solver 5.3.3.0 wheel.
 const BINARIES = new Map([
   ["4.8.9", "4321b0c0db1574a1e90881d9e097f12b8753d0c3e78b21a0155c77005a631436"],
   ["5.3.3", "f6aa070c73728253a404a4a6f3f97b6d5306f61c215150f3ccaaaa709b326470"],
@@ -78,7 +48,6 @@ const VERSION = getOption("--version") ?? "4.8.9";
 const RESULTS_PATH = join(CONFORMANCE_DIRECTORY, `.z3-parity-${VERSION}.json`);
 const JOURNAL_PATH = join(CONFORMANCE_DIRECTORY, `.z3-parity-${VERSION}.jsonl`);
 
-// Params.wait, the seconds tlapm's scheduler waits before it first looks at a prover's time limit.
 const WAIT_SECONDS = 3;
 
 const OPTIONS = ["-smt2", "-v:0", "AUTO_CONFIG=false", "smt.MBQI=true", "-st"];
@@ -107,7 +76,6 @@ const getStatistic = (output: string, name: string) => {
   return match === null ? undefined : Number(match[1]);
 };
 
-// tlapm's reading of the output: proved when a line starts with "unsat", else failed.
 const getZ3Verdict = (output: string): Z3Run["verdict"] => {
   if (/^unsat/m.test(output)) return "unsat";
   if (/^\(error/m.test(output)) return "error";
@@ -163,7 +131,6 @@ const getKind = (ts: InputRecord, run: Z3Run): Kind => {
   return ts.error === undefined && ts.verdict === z3Verdict ? "same" : "mismatch";
 };
 
-// Runs Z3 on each key, jobs at once, journaling each run, and gives the runs by key.
 const runAll = async (limits: Map<string, number | null>) => {
   repairJournal(JOURNAL_PATH);
   const runs = new Map(
@@ -205,8 +172,6 @@ const KINDS: Kind[] = ["same", "contradiction", "ts-proves", "z3-proves", "misma
 
 const records = readInputRecords();
 if (!existsSync(TIME_LIMITS_PATH)) throw new Error("Run prover-inputs first");
-// The largest time limit prove sent each input with, which is the most time tlapm gives Z3 on it,
-// or null where a method had none.
 const timeLimits = new Map(
   Object.entries(
     JSON.parse(readFileSync(TIME_LIMITS_PATH, "utf8")) as Record<string, (number | null)[]>,
@@ -255,7 +220,6 @@ if (retry === undefined) {
   const audit: { z3: { sha256: string }; results: Result[] } = JSON.parse(
     readFileSync(RESULTS_PATH, "utf8"),
   );
-  // A retry is only comparable with the run of the same binary.
   if (audit.z3.sha256 !== sha256)
     throw new Error(
       `the last run used the Z3 binary with SHA-256 ${audit.z3.sha256}, not ${sha256}: run the audit again with this binary first`,

@@ -11,7 +11,6 @@ import {
 } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 
-/** `isReportOnly` marks TLC's tests of SANY, which only `sany-corpus.ts` runs. */
 export interface Corpus {
   name: string;
   repository: string;
@@ -29,8 +28,6 @@ export interface CorpusModel {
 
 export const CONFORMANCE_DIRECTORY = join(import.meta.dirname, "../tests/conformance");
 
-// A checkout may link its corpora from another's. The spec paths are the real ones, as the
-// recordings' are, since TLC names a module whose path isn't real by the path it was given too.
 const CORPORA_LINK = join(CONFORMANCE_DIRECTORY, ".corpora");
 export const CORPORA_DIRECTORY = existsSync(CORPORA_LINK)
   ? realpathSync(CORPORA_LINK)
@@ -83,8 +80,6 @@ export const findModules = (): CorpusModule[] =>
       .map((path) => ({ id: `${corpus.name}/${relative(root, path)}`, path }));
   });
 
-// tla2tools.jar ships these, and SANY reads a library's own copy of one, such as the Bags module in
-// TLAPS, only when that library comes first on its path.
 const STANDARD_MODULES = new Set([
   "Bags",
   "FiniteSets",
@@ -100,8 +95,6 @@ const STANDARD_MODULES = new Set([
   "Toolbox",
 ]);
 
-// The modules that the corpora extend from TLAPS and the Community Modules, by name. A library
-// that hasn't been fetched has none, so a script checking a model outside the corpora still runs.
 export const getLibraryModules = () =>
   new Map(
     ["tlapm/library", "community/modules"]
@@ -113,7 +106,6 @@ export const getLibraryModules = () =>
       .reverse(),
   );
 
-// One directory of library modules, so SANY and TLC find them after their standard modules.
 export const LIBRARY_PATH = join(CONFORMANCE_DIRECTORY, ".library");
 
 export const linkLibraryModules = () => {

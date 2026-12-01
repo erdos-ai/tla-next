@@ -1,8 +1,3 @@
-//! tlapm's PTL backend up to the text it sends LS4 (Pltl.process_obligation, Prep.flatten, and
-//! Ls4's printer): temporal operators reduce to [], <> and prime, assumptions that hold
-//! always get a [], and every other subformula becomes an atom named by a hash of its printed form.
-//! The text is the negated obligation. A port of `src/prover/ptl/encode.ts`.
-
 use std::rc::Rc;
 
 use crate::errors::Result;
@@ -64,7 +59,6 @@ fn rename_hyp(current: &ScopeRef, hyp: &Hyp) -> Result<Hyp> {
                 return Ok(hyp.clone());
             };
             let body = rename_declarations(current, body)?;
-            // The TypeScript prints undefined for a level past the prefixes.
             let level = LEVEL_NUMBER_PREFIXES
                 .get(get_level_info(current, &body)?.level)
                 .copied()
@@ -164,7 +158,6 @@ fn rename_declarations(scope: &ScopeRef, expression: &Expr) -> Result<Expr> {
     Ok(mapped.with_core(core))
 }
 
-/// `PreparedHyps`.
 struct PreparedHyps {
     scope: ScopeRef,
     substitution: Substitution,
@@ -196,8 +189,6 @@ impl PreparedHyps {
     }
 }
 
-// Pltl.expand_domains and Pltl.box_assumptions: NEW x \in S becomes NEW x and the fact x \in S, and
-// each visible fact that holds always gets a [].
 fn prepare_hyps(scope: &ScopeRef, expression: &Expr) -> Result<Expr> {
     let ExprCore::Sequent { sequent } = &expression.core else {
         return map_scoped(scope, expression, &mut prepare_hyps, &mut adjoin, Hyps::All);
@@ -341,8 +332,6 @@ fn remove_true(expression: &Expr) -> Option<Expr> {
 
 const TRUE_TEXT: &str = "(cc | ~ cc)";
 
-// Ls4's printer. A sequent becomes an implication from its visible facts, joined by &, and
-// Prep.flatten applies to the facts of the outermost one.
 fn print(hyps: &[Hyp], expression: &Expr, is_outermost: bool) -> Result<String> {
     let recurse = |inner: &Expr| print(hyps, inner, false);
     match &expression.core {
@@ -403,7 +392,6 @@ fn print(hyps: &[Hyp], expression: &Expr, is_outermost: bool) -> Result<String> 
         }
         _ => {}
     }
-    // Pltl.coalesce_fol names an atom as Coalesce does.
     get_hash_name(hyps, expression)
 }
 

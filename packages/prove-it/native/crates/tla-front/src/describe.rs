@@ -41,7 +41,6 @@ pub struct Description {
     pub constraints: Vec<Part>,
 }
 
-/// An operator an expression applies (`resolveClosure`): its name, parameters, body and scope.
 struct Closure {
     name: Name,
     params: Vec<OperatorParam>,
@@ -144,7 +143,6 @@ impl Describer<'_> {
         get_level(expression, scope, self.environment, self.facts, &[])
     }
 
-    // `isEvaluable`: whether the expression has a value, which the front end may not know.
     fn is_evaluable(&self, expression: &Expr) -> Result<bool> {
         match self.evaluator.evaluate(expression, None) {
             Ok(_) => Ok(true),
@@ -153,7 +151,6 @@ impl Describer<'_> {
         }
     }
 
-    // `isConstantValue`.
     fn is_constant_value(&self, definition: &Rc<Definition>) -> Result<bool> {
         let is_operator = matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty());
         let is_literal = matches!(
@@ -167,7 +164,6 @@ impl Describer<'_> {
         self.is_evaluable(&definition.body)
     }
 
-    // `getOperatorDefinition`.
     fn get_operator_definition(&self, name: &str) -> Result<Option<Rc<Definition>>> {
         let Some(definition) = get_definition(name, self.environment) else {
             return Ok(None);
@@ -180,7 +176,6 @@ impl Describer<'_> {
         Ok(Some(definition.clone()))
     }
 
-    // `isConstantDefinition`.
     fn is_constant_definition(&self, closure: &Closure) -> Result<bool> {
         match get_definition(&closure.name, self.environment) {
             Some(definition) if Rc::ptr_eq(&definition.body, &closure.body) => {
@@ -190,7 +185,6 @@ impl Describer<'_> {
         }
     }
 
-    // `getThunk`: what a name a LET or an argument binds stands for.
     fn get_thunk(
         &self,
         expression: &Expr,
@@ -209,7 +203,6 @@ impl Describer<'_> {
         }
     }
 
-    // `resolveClosure`.
     fn resolve_closure(&self, expression: &Expr, scope: Option<&Rc<Scope>>) -> Option<Closure> {
         if !matches!(
             expression.kind,
@@ -262,7 +255,6 @@ impl Describer<'_> {
         }
     }
 
-    // `describeSpecification`, without the next-state relation, which the engine splits.
     fn describe_specification(
         &mut self,
         expression: &Expr,
@@ -370,7 +362,6 @@ impl Describer<'_> {
         Ok(())
     }
 
-    // `describeProperty`.
     fn describe_property(
         &mut self,
         name: &str,

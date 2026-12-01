@@ -1,9 +1,3 @@
-//! An arbitrary-precision integer with JavaScript `bigint`'s semantics: `/` truncates toward zero,
-//! `%` takes the dividend's sign, `>>` floors, `&` acts on the infinite two's complement, and
-//! printing and parsing are decimal. Values that fit an `i64` are kept inline; larger ones as a
-//! sign and a little-endian magnitude of `u32` limbs. Division is Knuth's algorithm D,
-//! multiplication schoolbook: the SMT solver's operands are a few limbs.
-
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::{
@@ -15,7 +9,6 @@ use std::str::FromStr;
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Repr {
     Small(i64),
-    /// Only for values outside `i64`: a sign and a magnitude with no high zero limbs.
     Big {
         is_negative: bool,
         magnitude: Vec<u32>,
@@ -64,7 +57,6 @@ impl Int {
         !self.is_zero() && !self.is_negative()
     }
 
-    /// -1, 0 or 1.
     pub fn signum(&self) -> i32 {
         if self.is_zero() {
             0
@@ -101,7 +93,6 @@ impl Int {
             } => (*is_negative, magnitude),
         };
         let bits = bit_length_of(magnitude);
-        // The top 64 bits, with a sticky low bit for any bit below them, round as the whole does.
         let shift = bits - 64;
         let top = shr_magnitude(magnitude, shift);
         let mut mantissa = u64::from(top[0]) | (u64::from(*top.get(1).unwrap_or(&0)) << 32);
@@ -126,7 +117,6 @@ impl Int {
         }
     }
 
-    /// `(value & 1n) === 1n`, whatever the sign.
     pub fn is_odd(&self) -> bool {
         match &self.0 {
             Repr::Small(value) => value & 1 == 1,
@@ -148,7 +138,6 @@ impl Int {
         }
     }
 
-    /// `value ** exponent`.
     pub fn pow(&self, exponent: u32) -> Int {
         let mut result = Int::one();
         let mut base = self.clone();
@@ -253,7 +242,6 @@ impl Int {
         )
     }
 
-    /// Two's complement limbs, `length` of them, of a value that fits them.
     fn to_twos_complement(&self, length: usize) -> Vec<u32> {
         let (is_negative, mut magnitude) = self.to_parts();
         magnitude.resize(length, 0);
@@ -339,7 +327,6 @@ fn add_magnitude(left: &[u32], right: &[u32]) -> Vec<u32> {
     result
 }
 
-/// `left - right` where `left >= right`.
 fn sub_magnitude(left: &[u32], right: &[u32]) -> Vec<u32> {
     let mut result = Vec::with_capacity(left.len());
     let mut borrow = 0i64;
@@ -380,7 +367,6 @@ fn div_rem_small(left: &[u32], divisor: u32) -> (Vec<u32>, u32) {
     (quotient, remainder as u32)
 }
 
-/// Knuth's algorithm D (TAOCP 4.3.1) on magnitudes, `right` not zero.
 fn div_rem_magnitude(left: &[u32], right: &[u32]) -> (Vec<u32>, Vec<u32>) {
     if compare_magnitude(left, right) == Ordering::Less {
         return (Vec::new(), left.to_vec());
@@ -690,7 +676,6 @@ impl Shr<u64> for &Int {
         if !is_negative {
             return Int::from_parts(false, shr_magnitude(&magnitude, bits));
         }
-        // floor(-m / 2^n) = -(((m - 1) >> n) + 1)
         let reduced = shr_magnitude(&sub_magnitude(&magnitude, &[1]), bits);
         Int::from_parts(true, add_magnitude(&reduced, &[1]))
     }

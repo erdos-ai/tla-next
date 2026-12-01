@@ -1,9 +1,3 @@
-//! tlapm's fingerprints file, ported from src/backend/fpfile.ml through `src/prover/tlapm/cache.ts`.
-//!
-//! It reads and writes the file's bytes, which the caller reads and writes where its host keeps
-//! them. The caller also passes the clock and the version: `version` is what Prove It stores as
-//! `tla-ts <package version>`, and `now` the local time.
-
 use prove_obligations::errors::{ObligationError, Result};
 use prove_obligations::marshal::{MarshalValue, block, read_marshaled, write_marshaled};
 use prove_obligations::prep::methods::Method;
@@ -83,7 +77,6 @@ fn get_float(value: Option<&MarshalValue>) -> f64 {
     }
 }
 
-// String(value) on what the TypeScript reads: a string, a number, or an object otherwise.
 fn get_text(value: Option<&MarshalValue>) -> String {
     match value {
         Some(MarshalValue::Text(text)) => text.clone(),
@@ -356,8 +349,6 @@ pub struct KnownAttempts {
     stored: Option<Vec<MarshalValue>>,
 }
 
-/// Fpfile.query: what each prover concluded for each fingerprint. The TypeScript keeps the loaded
-/// fields in maps keyed by the result objects; here each result carries its own.
 #[derive(Clone, Debug, Default)]
 pub struct KnownResults {
     pub results: OrderedMap<String, KnownAttempts>,
@@ -439,8 +430,6 @@ mod tests {
         }
     }
 
-    // Every result the TypeScript encoded into the fixtures' files, decoded and encoded again at its
-    // own date and version, is the value it wrote.
     #[test]
     fn encodes_a_result_as_the_typescript_does() {
         let mut count = 0;

@@ -394,7 +394,6 @@ pub fn pretty_print(text: &[u16]) -> String {
 mod tests {
     use super::*;
 
-    // Values and what `prettyPrint` in `src/pretty-print.ts` makes of each, generated from it.
     const CASES: &str = include_str!("../tests/pretty-print.txt");
 
     #[test]

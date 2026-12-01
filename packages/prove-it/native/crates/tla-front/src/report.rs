@@ -1,6 +1,3 @@
-//! What SANY prints while TLC runs it on a spec, as `getSanyReport` in `src/sany/report.ts` does:
-//! the file it parses each module from, each module it analyzes and each module it lints.
-
 use std::path::Path;
 use std::rc::Rc;
 
@@ -30,19 +27,13 @@ use crate::sany_parse_error::{get_sany_174_lexical_error, get_sany_parse_error};
 
 type Result<T> = std::result::Result<T, Stop>;
 
-/// Why SANY stops: a fatal error of its parsing phase, which it prints, or what the front end
-/// doesn't cover yet.
 enum Stop {
     Fatal {
         location: Option<Rc<str>>,
         message: String,
-        /// The report of SANY's parser, which SANY prints before the fatal error.
         parse_error: Option<String>,
     },
-    /// A Java exception of SANY's validation of PlusCal, which it prints with its parse
-    /// messages so far.
     Pcal(String),
-    /// SANY's report ends with the errors of its parsing phase, which it has printed.
     Rejected,
     Front(FrontError),
 }
@@ -53,7 +44,6 @@ impl From<FrontError> for Stop {
     }
 }
 
-/// Where the loader that doesn't bind names to inner modules declines.
 const NESTED_IN_EXTENDEE: &str = "a module nested in a module its extender extends";
 
 fn not_yet(reason: &str) -> Stop {
@@ -148,8 +138,6 @@ pub const RECORD_FIELD_NAME_CLASH: u32 = 4802;
 /// brackets, and between 800 and 1,000 function constructors.
 const MAX_NESTING_DEPTH: usize = 1100;
 
-/// The deepest nesting of parentheses, brackets, braces and angle brackets in a module's text, a
-/// square bracket counting twice.
 fn get_nesting_depth(text: &str) -> usize {
     let Ok(tokens) = tokenize(text) else {
         return 0;
@@ -192,7 +180,6 @@ struct Loaded {
     dependencies: Rc<ModuleDependencies>,
 }
 
-/// A message of SANY's parsing phase, which come from its validation of PlusCal.
 struct ParseMessage {
     module: Rc<str>,
     text: String,
@@ -203,7 +190,6 @@ struct Loader<'a> {
     options: &'a ReportOptions<'a>,
     source: &'a str,
     modules: FastMap<Rc<str>, Loaded>,
-    /// The modules in the order they loaded.
     loaded: Vec<Rc<str>>,
     lines: Vec<String>,
     /// The translator's state, which carries over between the modules SANY validates.
@@ -212,22 +198,17 @@ struct Loader<'a> {
     /// What TLC 1.7.4's SpecObj.validateParseUnit prints after the file SANY parses next.
     validations: Vec<String>,
     is_parse_reported: bool,
-    /// Whether SANY's semantic analysis found errors.
     is_failed: bool,
     exception: Option<String>,
-    /// Whether the loader binds names to the inner modules of the files their modules extend.
     is_binding: bool,
     report: Option<SanyReport>,
     is_warned: bool,
     /// The names a module of a file names that SANY binds to an inner module of a file the module
     /// extends, which SANY doesn't read a file for (`resolveNamesBetweenSpecAndExtention`).
     inner_bindings: FastSet<(Rc<str>, Rc<str>)>,
-    /// Where SANY reads the root module from: its file, or its standard modules where no file
-    /// holds it.
     root_origin: ModuleOrigin,
 }
 
-/// The inner modules of `module`, at any depth.
 fn get_inner_modules(module: &Module) -> Vec<Rc<Module>> {
     module
         .modules
@@ -240,8 +221,6 @@ fn get_inner_modules(module: &Module) -> Vec<Rc<Module>> {
         .collect()
 }
 
-/// The names of `names` that only the inner modules of `module`, at any depth, extending
-/// `extendee` directly or through one another name.
 fn get_inner_bindings(module: &Module, extendee: &str, names: &[Rc<str>]) -> Vec<Rc<str>> {
     fn split(module: &Module, extended: &mut Vec<Rc<str>>, inner: &mut Vec<Rc<Module>>) -> Module {
         let mut outer = module.clone();
@@ -334,7 +313,6 @@ impl Loader<'_> {
             .flatten();
         let parse_error = match (lexical_error, &parsed) {
             (Some(lexical_error), _) => Some(lexical_error),
-            // SANY's parser accepts what the front end's parser doesn't.
             (None, Err(_)) => Some(
                 get_sany_parse_error(&raw, self.options.version)
                     .ok_or_else(|| not_yet("a module SANY's parser accepts"))?,
@@ -395,7 +373,6 @@ impl Loader<'_> {
         }) {
             return Err(not_yet("a proof's INSTANCE of a module SANY loads"));
         }
-        // The root module extends the modules of TLC's post conditions after its own.
         if self.loaded.is_empty() {
             for (offset, &extendee) in self.options.root_extendees.iter().enumerate() {
                 let extendee: Rc<str> = Rc::from(extendee);
@@ -431,7 +408,6 @@ impl Loader<'_> {
         Ok(())
     }
 
-    /// A line of SANY's progress, which XMLExporter's SANY doesn't print.
     fn push_progress(&mut self, line: String) {
         if !self.options.is_xml_export {
             self.lines.push(line);
@@ -476,7 +452,6 @@ impl Loader<'_> {
         let is_tla_changed = results.contains(&ValidationResult::TlaDivergenceExists);
         let is_pcal_changed = results.contains(&ValidationResult::PcalDivergenceExists);
         let is_error = results.contains(&ValidationResult::ErrorEncountered);
-        // Both versions word a change to just one of the algorithm and its translation alike.
         let one_change = (is_tla_changed != is_pcal_changed).then(|| {
             let what = if is_tla_changed {
                 "TLA+ translation"
@@ -582,8 +557,6 @@ impl Loader<'_> {
         Ok(())
     }
 
-    /// Whether a module the file of `extender` extends, through others, has an inner module
-    /// `name` at its top level.
     fn is_nested_in_extendee(
         &self,
         extender: &Rc<str>,
@@ -606,15 +579,12 @@ impl Loader<'_> {
             })
     }
 
-    /// The text of a module other than the root module as the front end reads it
-    /// (`end_lines_at_carriage_returns`).
     fn read_text(&self, name: &str) -> Option<String> {
         self.read(name)
             .0
             .map(|text| end_lines_at_carriage_returns(&text).into_owned())
     }
 
-    /// The text of a module other than the root module and where SANY reads it from.
     fn read(&self, name: &str) -> (Option<String>, ModuleOrigin) {
         if let Some(file) = (self.options.load_module)(name) {
             return (Some(file), ModuleOrigin::File);
@@ -779,8 +749,6 @@ impl Loader<'_> {
         self.bind(bindings, resolutions)
     }
 
-    /// Binds each name of a file to an inner module, as `bind_inner_modules` finds them, where
-    /// SANY hasn't bound it before (`bindIfNotBound`).
     fn bind(
         &mut self,
         bindings: Vec<(Rc<str>, Rc<str>)>,
@@ -794,8 +762,6 @@ impl Loader<'_> {
         Ok(())
     }
 
-    /// Whether the loader bound a name to an inner module where every module it read, at any
-    /// depth, has a name of its own, and no bound name names a file or a standard module.
     fn is_unambiguous(&self) -> bool {
         let mut names: FastSet<Rc<str>> = FastSet::default();
         let is_distinct = self.modules.iter().all(|(name, loaded)| {
@@ -1003,7 +969,6 @@ fn get_root_text(
             is_warned: false,
             is_parse_failed: true,
         }),
-        // The fatal error follows the messages of the parsing phase.
         Err(Stop::Fatal { .. })
             if options.version == TlcVersion::V1_7_4 && !loader.parse_messages.is_empty() =>
         {
@@ -1100,8 +1065,6 @@ fn get_root_text(
     }
 }
 
-/// The loader of the root module `root` of the text `source`, and how SANY's report of it ends,
-/// binding names to the inner modules of extended files where `is_binding`.
 fn load_spec<'a>(
     root: &Rc<str>,
     source: &'a str,
@@ -1213,9 +1176,6 @@ fn get_generator_exception(module: &Module) -> Result<Option<&'static str>> {
                     }
                     continue;
                 }
-                // `check_recursive` leaves no other binding of a declared name in the module, but
-                // one from an EXTENDS or an INSTANCE that `SymbolTable.addSymbol` would reject the
-                // declaration over, which only the resolver finds.
                 let is_conflicting = !module.extends.is_empty() || !module.instances.is_empty();
                 if is_cleared && is_conflicting {
                     return Err(not_yet(
@@ -1253,15 +1213,12 @@ fn get_generator_exception(module: &Module) -> Result<Option<&'static str>> {
     Ok(None)
 }
 
-/// SANY's messages as linking derives them, or why it doesn't.
 fn link_messages(
     loader: &Loader,
     order: &[Rc<str>],
     undecided: Option<FrontError>,
     is_user_module_added: bool,
 ) -> Result<Vec<ModuleMessages>> {
-    // Linking takes the standard modules as TLC ships them, so their messages are none, which a
-    // module of the user's named like one they read may not keep.
     let is_standard_replaced = order.iter().any(|name| {
         let dependencies = loader.get_dependencies(name);
         loader.read(name).1 == ModuleOrigin::Standard
@@ -1311,7 +1268,6 @@ fn link_messages(
     }
 }
 
-/// The names of the modules within a module, at any depth.
 fn get_inner_names(module: &Module, names: &mut Vec<Rc<str>>) {
     for inner in &module.modules {
         names.push(inner.name.clone());
@@ -1319,7 +1275,6 @@ fn get_inner_names(module: &Module, names: &mut Vec<Rc<str>>) {
     }
 }
 
-/// The modules each parse unit extends and those it instantiates, as SANY has resolved them so far.
 type Referencees = FastMap<Rc<str>, (Vec<Rc<str>>, Vec<Rc<str>>)>;
 
 /// `SpecObj.nonCircularityTest`: once SANY resolves a module's name, it aborts where the module
@@ -1439,10 +1394,6 @@ fn write_sany_text(loader: &mut Loader, root: &Rc<str>) -> Result<()> {
     if !options.phases.is_analyzed {
         return Ok(());
     }
-    // SANY's generator throws on the root module before it reports its messages, and
-    // `SANY.parse` prints the exception. The standard modules before it have none.
-    // Where the shapes `get_generator_exception` reads don't decide whether SANY's generator
-    // throws, the generator below does, declining where it would throw.
     let known_exception = get_generator_exception(&loader.modules[&root].module);
     let undecided = known_exception.as_ref().err().and_then(|stop| match stop {
         Stop::Front(error @ FrontError::NotYet(_)) => Some(error.clone()),
@@ -1455,9 +1406,6 @@ fn write_sany_text(loader: &mut Loader, root: &Rc<str>) -> Result<()> {
     } {
         return push_generator_exception(loader, &order, &root, exception);
     }
-    // SANY's messages come from the port of SANY's generator and levelCheck, which declines the
-    // shapes of messages no recording has shown, and else from linking, which reports what SANY's
-    // semantic analysis does.
     let generated = match options.version {
         TlcVersion::Master => get_generator_messages(
             &root,
@@ -1471,9 +1419,6 @@ fn write_sany_text(loader: &mut Loader, root: &Rc<str>) -> Result<()> {
             "SANY's generator of TLC 1.7.4".to_owned(),
         )),
     };
-    // Where a message of the generator has a shape no recording shows, linking's messages are
-    // printed only if they are the generator's. Where linking can't give them, the generator's
-    // are, as the TypeScript report, its port, printed them.
     let (generated, unproven) = match generated {
         Ok(Generated::Unproven(messages, lints, message)) => {
             (None, Some((messages, lints, message)))
@@ -1482,7 +1427,6 @@ fn write_sany_text(loader: &mut Loader, root: &Rc<str>) -> Result<()> {
         Err(_) => (None, None),
     };
     let undecided_link = undecided.clone();
-    // Where linking gives the messages, the linter of its modules gives the warnings of SANY's.
     let messages = match generated {
         Some(generated) => generated,
         None => match (
@@ -1514,8 +1458,6 @@ fn write_sany_text(loader: &mut Loader, root: &Rc<str>) -> Result<()> {
             return Err(not_yet("SANY's generator exception before the root module"));
         }
     };
-    // The TypeScript check throws the errors linking gives, which the library throws only where
-    // they are SANY's.
     let is_linked = messages.iter().all(|module| module.errors.is_empty())
         || link_messages(loader, &order, undecided_link, is_user_module_added)
             .is_ok_and(|linked| linked == messages);
@@ -1557,8 +1499,6 @@ fn write_sany_text(loader: &mut Loader, root: &Rc<str>) -> Result<()> {
                     .push(format!("{}\n\n\n\n", format_message(warning)));
             }
         }
-        // The TypeScript check throws at the first module with errors, with the warnings so far,
-        // unless a module holds a literal TLC can't hold, which it rejects as it loads it.
         let has_rejected_literal = || {
             loader
                 .modules

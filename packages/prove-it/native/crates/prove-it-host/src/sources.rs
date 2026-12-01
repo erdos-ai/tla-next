@@ -33,14 +33,12 @@ use std::collections::{HashMap, HashSet};
 
 use crate::value::HostValue;
 
-/// What JavaScript has answered, and the keys asked for that it hasn't.
 pub struct Sources {
     known: HashMap<String, Option<Known>>,
     needed: RefCell<Vec<String>>,
     ill_formed: HashSet<String>,
 }
 
-/// A value JavaScript answered: a string, or a Uint8Array.
 #[derive(Clone)]
 enum Known {
     Text(String),
@@ -119,7 +117,6 @@ impl Sources {
         }
     }
 
-    /// `get` of a key JavaScript answers with a Uint8Array.
     pub fn get_bytes(&self, key: String) -> Option<Vec<u8>> {
         match self.get_known(key)? {
             Known::Bytes(bytes) => Some(bytes),
@@ -159,7 +156,6 @@ impl Sources {
         self.ill_formed.contains(key)
     }
 
-    /// Whether a key was read that isn't known.
     pub fn has_needed(&self) -> bool {
         !self.needed.borrow().is_empty()
     }

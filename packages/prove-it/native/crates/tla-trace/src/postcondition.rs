@@ -59,7 +59,6 @@ pub enum Verdict {
     },
 }
 
-/// `EC.TLC_EXPECTED_VALUE`.
 const EXPECTED_VALUE: u32 = 2215;
 
 fn unsupported<T>(reason: &str) -> Result<T, Unsupported> {
@@ -209,7 +208,6 @@ impl Rebuilder<'_> {
         Ok((counter_example, printed))
     }
 
-    /// Evaluates one postcondition, preparing its counterexample once.
     pub fn postcondition(
         &mut self,
         index: usize,
@@ -246,7 +244,6 @@ impl Rebuilder<'_> {
         Ok(results)
     }
 
-    /// Checks against the ALIAS values already evaluated for this worker counterexample.
     pub fn postconditions_using_aliases(
         &mut self,
         inputs: &PostconditionInputs<'_>,
@@ -329,8 +326,6 @@ impl Rebuilder<'_> {
             .chain([("worker", Value::Int(0))])
             .collect(),
         ))?;
-        // The named registers, each the tuple of one worker's value: those TLCSet set, and each
-        // `_POSSIBLE` count TLC took, by name.
         let possible_counts = possible_counts(evaluator, inputs.possible)?;
         let (mut names, mut values): (Vec<_>, Vec<_>) = evaluator
             .registers
@@ -431,7 +426,6 @@ impl Rebuilder<'_> {
     ) -> Result<Value, Unsupported> {
         let evaluator = self.evaluator();
         let ir = evaluator.ir;
-        // The values TLC binds the parameters of each action of the trace's steps to.
         let mut parameters = HashMap::new();
         {
             let positions = counter_example
@@ -510,14 +504,12 @@ impl Rebuilder<'_> {
                 ]))
             })
             .collect::<Result<Vec<_>, Unsupported>>()?;
-        // TLC records each step with its action's name and location.
         let action = |position: Option<u32>| {
             let Some(action) =
                 position.and_then(|position| ir.model.actions.get(position as usize))
             else {
                 return unsupported("of a step whose action the trace lacks");
             };
-            // TLC records the name and location its action holds (`TLCStateInfo`).
             let name = &ir.texts[action.name as usize];
             let Some(range) = action.location else {
                 return unsupported("of an action without a location");
@@ -530,7 +522,6 @@ impl Rebuilder<'_> {
                 ("module", text(&ir.texts[range.module as usize])),
             ]))?;
             let mut fields = vec![("name", text(name)), ("location", location)];
-            // TLC adds the parameters bound to values, by name and in order.
             let bound = position.and_then(|position| parameters.get(&position));
             if let Some(bound) = bound.filter(|bound| !bound.is_empty()) {
                 // A dump writes a value TLC wrote before as a reference to it, and TLC binds a
@@ -599,16 +590,11 @@ impl Rebuilder<'_> {
     }
 }
 
-// The parameters of the operator TLC splits an action from (`Action.getParameters`), with the
-// values the action's scope binds them to.
 fn action_parameters<'ir>(
     evaluator: &mut Evaluator<'ir>,
     action: &tla_ir::Action,
 ) -> Result<Vec<(&'ir str, Value)>, Unsupported> {
     let ir = evaluator.ir;
-    // The operator TLC split the action from, whose parameters the action's scope binds. None
-    // stands for an action of no operator, which has no parameters, or for an operator a LET
-    // defines, which a label naming the values of parameters gives away.
     let Some(index) = action.definition else {
         return if ir.texts[action.label as usize].contains('(') {
             unsupported("of an action of an operator a LET defines")
@@ -623,7 +609,6 @@ fn action_parameters<'ir>(
     };
     let mut bound = Vec::with_capacity(params.len());
     for param in params {
-        // The innermost binding of the parameter's name in the action's scope.
         let mut scope = action.scope;
         let binding = loop {
             let Some(index) = scope else {

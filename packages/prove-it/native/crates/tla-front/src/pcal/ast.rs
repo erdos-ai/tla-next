@@ -1,14 +1,9 @@
-//! The translator's AST and expressions, as `src/pcal/ast.ts` ports them from the Java of
-//! `pcal.AST` and `pcal.TLAExpr`. Statements and tokens are shared and changed in place, as the
-//! Java's objects are: the translation changes the AST that SANY then checksums.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::{PcalError, bug, error, runtime};
 use crate::TlcVersion;
 
-/// TLAToken's types.
 pub const BUILTIN: u8 = 1;
 pub const NUMBER: u8 = 2;
 pub const STRING: u8 = 3;
@@ -53,7 +48,6 @@ pub struct Expr {
     pub anchor_tok_col: Option<Vec<i64>>,
 }
 
-/// IntPair, as the "Java coordinates" of a token in an expression.
 #[derive(Clone, Copy, Debug)]
 pub struct Coord {
     pub line: i64,
@@ -69,18 +63,15 @@ pub struct Params {
     pub fairness_option: String,
     pub check_termination: bool,
     pub no_done_disjunct: bool,
-    /// PcalTLAGen.wrapColumn, which -lineWidth sets.
     pub wrap_column: i64,
     pub spec_option: bool,
     pub myspec_option: bool,
     pub input_version_number: f64,
     pub no_old: bool,
     pub no_cfg: bool,
-    /// Whether the command line requested -unixEOL.
     pub unix_eol: bool,
 }
 
-/// PcalParams.versionWeight.
 pub const VERSION_WEIGHT: f64 = 1903.0;
 
 impl Default for Params {
@@ -126,7 +117,6 @@ pub fn get_version_number(text: &str) -> f64 {
     result * 10f64.powi((3 - digits_after_decimal).max(0))
 }
 
-/// The line and column of a node, and of the macro call it was expanded from.
 #[derive(Clone, Copy, Debug)]
 pub struct Position {
     pub line: i64,
@@ -151,7 +141,6 @@ impl Position {
         }
     }
 
-    /// AST.location.
     pub fn location(&self) -> String {
         if self.macro_line < 0 {
             format!("line {}, column {}", self.line, self.col)
@@ -290,7 +279,6 @@ impl StmtKind {
     }
 }
 
-/// A VarDecl, or with `is_eq` true a PVarDecl.
 #[derive(Debug)]
 pub struct VarDecl {
     pub pos: Position,
@@ -311,7 +299,6 @@ pub struct Procedure {
     pub body: Vec<StmtRef>,
 }
 
-/// AST.UNFAIR_PROC, WF_PROC and SF_PROC index FairnessString.
 const FAIRNESS: [&str; 3] = ["unfair", "wf", "sf"];
 
 #[derive(Debug)]
@@ -350,7 +337,6 @@ pub struct Algorithm {
     pub body: AlgorithmBody,
 }
 
-/// A Java cast of a statement to AST.LabeledStmt.
 pub fn check_labeled(stmt: &StmtRef) -> Result<(), PcalError> {
     let stmt = stmt.borrow();
     match stmt.kind {
@@ -359,7 +345,6 @@ pub fn check_labeled(stmt: &StmtRef) -> Result<(), PcalError> {
     }
 }
 
-/// The label of a labeled statement.
 pub fn get_label(stmt: &StmtRef) -> String {
     match &stmt.borrow().kind {
         StmtKind::LabeledStmt { label, .. } => label.clone(),
@@ -367,7 +352,6 @@ pub fn get_label(stmt: &StmtRef) -> String {
     }
 }
 
-/// The statements of a labeled statement, shared.
 pub fn get_labeled_stmts(stmt: &StmtRef) -> Vec<StmtRef> {
     match &stmt.borrow().kind {
         StmtKind::LabeledStmt { stmts, .. } => stmts.clone(),
@@ -391,8 +375,6 @@ pub fn create_expr(tokens: Vec<Vec<Token>>) -> Expr {
     }
 }
 
-/// TLAExpr.normalize: drops empty first and last lines, shifts the tokens left as far as they go,
-/// and records the token each line is aligned under.
 pub fn normalize_expr(expr: &mut Expr) {
     while expr.tokens.first().is_some_and(Vec::is_empty) {
         expr.tokens.remove(0);
@@ -444,7 +426,6 @@ pub fn create_normalized_expr(tokens: Vec<Vec<Token>>) -> Expr {
     expr
 }
 
-/// TLAExpr.renormalize: shifts each line right by as much as its anchor token has moved.
 fn renormalize_expr(expr: &mut Expr) -> Result<(), PcalError> {
     let (Some(anchor_tokens), Some(anchor_tok_col)) =
         (&expr.anchor_tokens, &mut expr.anchor_tok_col)
@@ -475,7 +456,6 @@ fn renormalize_expr(expr: &mut Expr) -> Result<(), PcalError> {
     Ok(())
 }
 
-/// TLAExpr.cloneAndNormalize: a copy of the expression with tokens of its own.
 pub fn clone_expr(expr: &Expr) -> Expr {
     create_normalized_expr(
         expr.tokens
@@ -492,7 +472,6 @@ pub fn clone_expr(expr: &Expr) -> Expr {
     )
 }
 
-/// TLAExpr.prepend: puts prefix in front of the expression, spaces columns before its first token.
 pub fn prepend_expr(expr: &mut Expr, prefix: &Expr, spaces: i64) -> Result<(), PcalError> {
     let prefix_lines = prefix.tokens.len();
     let (Some(prefix_line), true) = (prefix.tokens.last(), prefix_lines <= expr.tokens.len())
@@ -546,7 +525,6 @@ fn get_line_length(expr: &Expr, line: i64) -> i64 {
         .map_or(0, |line| line.len() as i64)
 }
 
-/// TLAExpr.stepCoord: the coordinates steps tokens after coord, or none past the end.
 pub fn step_coord(expr: &Expr, coord: Coord, steps: i64) -> Result<Option<Coord>, PcalError> {
     let lines = expr.tokens.len() as i64;
     if lines <= coord.line {
@@ -744,8 +722,6 @@ fn substitute_at(
     step_coord(expr, result, 1)
 }
 
-/// TLAExpr.substituteForAll: replaces each instance of names[i] with exprs[i], in the order the
-/// instances appear.
 pub fn substitute_expr(
     expr: &mut Expr,
     exprs: &[Expr],

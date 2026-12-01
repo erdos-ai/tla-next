@@ -1,16 +1,10 @@
-// The library's progress events for a native check, from the messages TLC prints, which the check
-// records with its outcome. They arrive once the check ends, in TLC's order among what the spec
-// printed.
-
 import type { CheckProgress, CheckStatus, Violation } from "./check-result";
 import type { ModelConfig } from "./config";
 import type { NativeCheckOutcome } from "./engine/native";
 import { MESSAGE_CODE, MESSAGE_LEVEL } from "./tlc/messages";
 
-// TLC's text of a count, with the thousands separated.
 const toCount = (text: string) => Number(text.replaceAll(",", ""));
 
-// The messages that report a violation -continue goes on past, by the status the check gives it.
 const CONTINUED_STATUSES = new Map<number, CheckStatus>([
   [MESSAGE_CODE.invariantViolatedInitial, "invariant-violation"],
   [MESSAGE_CODE.invariantViolatedBehavior, "invariant-violation"],
@@ -18,8 +12,6 @@ const CONTINUED_STATUSES = new Map<number, CheckStatus>([
   [MESSAGE_CODE.actionPropertyViolatedBehavior, "liveness-violation"],
 ]);
 
-// The warnings the events name apart from a warning's code and text, and those of a violation's
-// report, which the result holds.
 const NAMED_WARNINGS = new Set<number>([
   MESSAGE_CODE.noSpecificationButProperty,
   MESSAGE_CODE.noFairnessButProperty,
@@ -45,7 +37,6 @@ const getStatistics = (text: string) => {
     : undefined;
 };
 
-// Each message's events, with how many of what the spec printed come before them.
 export const getNativeProgress = (
   outcome: NativeCheckOutcome,
   violations: Violation[],

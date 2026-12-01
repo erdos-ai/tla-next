@@ -1,7 +1,6 @@
 // Ported from Z3 (src/math/lp/bound_analyzer_on_row.h, src/math/lp/lp_bound_propagator.h,
 // src/math/lp/implied_bound.h, and propagate_bounds_for_touched_rows in src/math/lp/lar_solver.h),
-// MIT license, see z3-license.txt. Bounds that a row implies on its columns from the bounds of the
-// others, and equalities between columns that rows with fixed columns imply.
+// MIT license, see z3-license.txt.
 use std::collections::{HashMap, HashSet};
 
 use prove_num::Rational;
@@ -12,8 +11,6 @@ use crate::lp::dependency::{Dependency, linearize};
 use crate::lp::explanation::Explanation;
 use crate::lp::lar_solver::{LarSolver, NULL_LPVAR};
 
-// The theory side of lp_bound_propagator. TypeScript's host reaches the solver through its own
-// back-pointer; here each call gets it.
 pub trait BoundPropagatorHost {
     fn column_is_interesting(&mut self, solver: &LarSolver<'_>, column: usize) -> bool;
     fn bound_is_interesting(
@@ -34,11 +31,9 @@ pub trait BoundPropagatorHost {
     ) -> bool;
 }
 
-// The -1 and -2 of analyzeRow: no column yet, and more than one.
 const NO_COLUMN: usize = usize::MAX;
 const MANY_COLUMNS: usize = usize::MAX - 1;
 
-// implied_bound: the explanation is a weighted list of the witnesses of the other columns.
 fn get_bound_kind(is_lower: bool, is_strict: bool) -> ConstraintKind {
     if is_lower {
         return if is_strict { KIND_GT } else { KIND_GE };
@@ -46,9 +41,6 @@ fn get_bound_kind(is_lower: bool, is_strict: bool) -> ConstraintKind {
     if is_strict { KIND_LT } else { KIND_LE }
 }
 
-// TypeScript's explain closure captures the row, the column's coefficient sign and the bound side;
-// here they are fields, and explain reads the row from the solver, which nothing changes between
-// the propagation and the explanation.
 pub struct ImpliedBound {
     pub column: usize,
     pub bound: Rational,
@@ -89,7 +81,6 @@ impl ImpliedBound {
     }
 }
 
-// bound_kind: the kind of a lower or upper bound, strict or not.
 pub fn get_implied_kind(bound: &ImpliedBound) -> ConstraintKind {
     get_bound_kind(bound.is_lower, bound.is_strict)
 }
@@ -99,7 +90,6 @@ struct MonoidBound {
     is_strict: bool,
 }
 
-// extract_non_fixed's result.
 struct NonFixed {
     count: usize,
     x: usize,
@@ -129,7 +119,6 @@ impl BoundPropagator {
         self.ibounds.clear();
     }
 
-    // propagate_bounds_for_touched_rows.
     pub fn propagate_bounds_for_touched_rows(
         &mut self,
         solver: &mut LarSolver<'_>,
@@ -164,8 +153,6 @@ impl BoundPropagator {
         }
         solver.core.touched_rows.clear();
     }
-
-    // Bound analysis of a row whose sum is zero.
 
     fn analyze_row(
         &mut self,
@@ -236,7 +223,6 @@ impl BoundPropagator {
         }
     }
 
-    // The bound of a monoid a * x at its maximum, or its minimum, and whether it is strict.
     fn get_monoid_bound(
         solver: &LarSolver<'_>,
         coeff: &Rational,
@@ -255,7 +241,6 @@ impl BoundPropagator {
         }
     }
 
-    // limit_all_monoids_from_below (is_from_below) and limit_all_monoids_from_above.
     fn limit_all_monoids(
         &mut self,
         solver: &LarSolver<'_>,
@@ -296,7 +281,6 @@ impl BoundPropagator {
         }
     }
 
-    // limit_monoid_u_from_below (is_from_below) and limit_monoid_l_from_above.
     fn limit_monoid_from_one(
         &mut self,
         solver: &LarSolver<'_>,
@@ -362,7 +346,6 @@ impl BoundPropagator {
         );
     }
 
-    // TypeScript passes the explain closure; here what it captures.
     fn add_bound(
         &mut self,
         value: Rational,
@@ -406,9 +389,6 @@ impl BoundPropagator {
         }
     }
 
-    // Equalities from rows.
-
-    // column_is_fixed: fixed, without an infinitesimal.
     fn is_fixed(solver: &LarSolver<'_>, column: usize) -> bool {
         solver.core.get_column_type(column) == COLUMN_FIXED
             && solver.get_lower_bound(column).y.is_zero()
@@ -552,8 +532,6 @@ impl BoundPropagator {
         BoundPropagator::add_eq_on_columns(solver, host, &explanation, other, column, true);
     }
 
-    // extract_non_fixed: the basic column, the other non-fixed column and the sign of its unit
-    // coefficient, when the row has at most two non-fixed columns.
     fn extract_non_fixed(solver: &LarSolver<'_>, row_index: usize) -> NonFixed {
         let x = solver.core.basis[row_index];
         if BoundPropagator::is_fixed(solver, x) {

@@ -1,9 +1,3 @@
-// Bundles the entries into dist, splitting the code they share and the code they import dynamically
-// into chunks, so the CLI loads the prover, the XML exporter and tlapm only for the commands that
-// run them. The prover finds its workers as new URL("./prove-worker.js", import.meta.url), so the
-// entries and the chunks sit side by side in dist.
-// Usage: bun scripts/build.ts
-
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 

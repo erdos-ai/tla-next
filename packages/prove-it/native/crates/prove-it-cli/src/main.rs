@@ -1,6 +1,3 @@
-//! The native `prove-it` binary (native/DESIGN.md 13): checks a TLA+ spec as the TypeScript CLI
-//! does and prints exactly what TLC prints.
-
 mod pages;
 
 use prove_it_check::{Outcome, Output, RUN_STACK_BYTES, SystemHost};
@@ -10,7 +7,6 @@ fn main() {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    // A user who stops the run while its output is held gets what TLC would have printed.
     prove_it_check::flush_held_on_interrupt();
     let status = std::thread::Builder::new()
         .stack_size(RUN_STACK_BYTES)

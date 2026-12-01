@@ -1,7 +1,5 @@
 //! Ported from Z3 (src/smt/theory_lra.cpp, src/smt/arith_eq_adapter.cpp), MIT license, see
-//! z3-license.txt, through `theory-lra-axioms.ts`. The axioms of theory_lra: those of div, mod,
-//! to_int and is_int, and the arith_eq_adapter axioms that tie an equality of terms to their two
-//! inequalities.
+//! z3-license.txt.
 
 use prove_num::{Int, Rational};
 
@@ -17,7 +15,6 @@ use crate::core::theory_lra_state::TheoryClosure;
 use crate::util::error::SmtError;
 
 impl Context {
-    /// The enode of a term, internalized first if it has none.
     pub(crate) fn lra_get_internalized_enode(&mut self, expr: Expr) -> Result<EnodeId, SmtError> {
         if !self.is_e_internalized(expr) {
             self.internalize(expr, false)?;
@@ -161,7 +158,6 @@ impl Context {
         }
     }
 
-    /// mk_literal.
     pub(crate) fn lra_mk_literal(&mut self, atom: Expr) -> Result<Literal, SmtError> {
         if !self.is_e_internalized(atom) {
             self.internalize(atom, false)?;
@@ -169,19 +165,13 @@ impl Context {
         self.get_literal(atom)
     }
 
-    /// ensure_enode: the relevant enode of a term.
     fn lra_ensure_enode(&mut self, expr: Expr) -> Result<EnodeId, SmtError> {
         let node = self.lra_get_internalized_enode(expr)?;
         self.mark_as_relevant(expr)?;
         Ok(node)
     }
 
-    /// mk_axiom: a theory axiom whose literals are relevant. Of two literals, the second becomes
-    /// relevant only once the first is false. A unit axiom is the clause of false and the literal,
-    /// so mk_clause drops false and the literal is justified by unit resolution with true, which
-    /// lemma minimization can see through, rather than by an axiom.
     pub(crate) fn lra_mk_axiom(&mut self, literals: &[Literal]) -> Result<(), SmtError> {
-        // mkThAxiom simplifies the literals it is given, which this reads after.
         let mut clause = if literals.len() == 1 {
             vec![FALSE_LITERAL, literals[0]]
         } else {
@@ -200,7 +190,6 @@ impl Context {
         self.mark_literal_as_relevant(literals[0])?;
         let consequent = self.bool_var2expr[get_var(literals[1]) as usize];
         let antecedent = self.bool_var2expr[get_var(literals[0]) as usize];
-        // simple_relevancy_eh marks the consequent without propagating.
         RelevancyPropagator::add_watch(
             self,
             antecedent,
@@ -243,7 +232,6 @@ impl Context {
         self.lra_mk_axiom(&[negate(upper_literal)])
     }
 
-    /// mk_is_int_axiom: is_int x if and only if to_real (to_int x) = x.
     pub(crate) fn lra_mk_is_int_axiom(&mut self, atom: Expr) -> Result<(), SmtError> {
         let arg = self.m.get_arg(atom, 0);
         let to_int = self.m.mk_app(OP_TO_INT, &[arg], SORT_INT)?;
@@ -254,7 +242,6 @@ impl Context {
         self.lra_mk_axiom(&[is_int, negate(eq)])
     }
 
-    /// theory::mk_eq: the literal of an equality between two terms, internalized.
     pub(crate) fn lra_mk_eq(&mut self, first: Expr, second: Expr) -> Result<Literal, SmtError> {
         if first == second {
             return Ok(TRUE_LITERAL);
@@ -267,7 +254,6 @@ impl Context {
         self.get_literal(atom)
     }
 
-    /// mk_idiv_mod_axioms: q * (div p q) + (mod p q) = p and 0 <= (mod p q) < |q| when q is not 0.
     pub(crate) fn lra_mk_idiv_mod_axioms(
         &mut self,
         dividend: Expr,
@@ -276,7 +262,6 @@ impl Context {
         if self.m.get_numeral(divisor).is_some_and(Int::is_zero) {
             return Ok(());
         }
-        // The expr_refs of mk_idiv_mod_axioms, released in reverse when it returns.
         let mut refs = Vec::new();
         let outer = self.m.suspend_temporaries();
         let result = self.lra_mk_idiv_mod_axioms_core(dividend, divisor, &mut refs);
@@ -306,7 +291,6 @@ impl Context {
         let zero = self.m.mk_numeral(&Int::zero());
         let zero = hold(self, refs, zero);
         if self.m.get_numeral(dividend).is_some_and(Int::is_zero) {
-            // q != 0 implies div 0 q = 0 and mod 0 q = 0.
             let atom = self.m.mk_app(OP_GE, &[divisor, zero], SORT_BOOL)?;
             let is_divisor_nonnegative = self.lra_mk_literal(atom)?;
             let atom = self.m.mk_app(OP_LE, &[divisor, zero], SORT_BOOL)?;
@@ -350,8 +334,6 @@ impl Context {
             let literal = self.lra_mk_literal(atom)?;
             return self.lra_mk_axiom(&[literal]);
         }
-        // q = 0 or (mod p q) >= 0, q >= 0 or (mod p q) + q <= -1, and q <= 0 or (mod p q) - q <=
-        // -1.
         let minus_one = self.m.mk_numeral(&Int::from(-1));
         let minus_one = hold(self, refs, minus_one);
         let minus_divisor = self.m.mk_app(OP_MUL, &[minus_one, divisor], SORT_INT)?;

@@ -1,9 +1,3 @@
-//! An independent check of the proofs that the Zenon port finds. It shares no code with the search:
-//! formulas compare by their own alpha-equivalence, substitution and unfolding are rebuilt here, and
-//! each rule's branches come from the lemma that justifies the rule in tlapm's Zenon.thy rather than
-//! from the prover. The check walks the proof bottom up and computes the formulas each subproof
-//! needs. A proof is valid when every rule is one of the lemmas and the root needs only hypotheses.
-
 mod definitions;
 mod equality;
 mod functions;
@@ -48,7 +42,6 @@ const PLAIN_RULES: [SpecTable; 7] = [
 
 fn get_rule_spec(proof: &Proof, checker: &mut Checker<'_>) -> Checked<RuleSpec> {
     let rule = &proof.rule;
-    // The TypeScript's types give each rule its arguments; a proof built here could break that.
     let arity = rule.name.arity();
     ensure(if rule.name.is_variadic() {
         rule.args.len() >= arity
@@ -75,7 +68,6 @@ fn get_rule_spec(proof: &Proof, checker: &mut Checker<'_>) -> Checked<RuleSpec> 
     }
 }
 
-/// A set of keys that keeps the order they were added in, as a JavaScript `Set` does.
 #[derive(Default)]
 struct KeySet {
     order: Vec<Rc<str>>,
@@ -124,7 +116,6 @@ fn get_needed(
 
 fn check(root: &Rc<Proof>, checker: &mut Checker<'_>, limits: &Limits) -> Checked<bool> {
     let mut needed: HashMap<ProofKey, KeySet> = HashMap::new();
-    // Subproofs before their parents, without recursion: proofs can be deep.
     let mut stack = vec![(root.clone(), false)];
     while !stack.is_empty() {
         if get_limit_failure(limits).is_some() {
@@ -244,8 +235,6 @@ mod tests {
         ));
     }
 
-    // tlapm kills Zenon at its deadline, so a proof that the checker hasn't accepted by then
-    // doesn't count.
     #[test]
     fn stops_at_the_deadline_past_the_step_limit_or_once_aborted() {
         let fixture = Fixture::new();

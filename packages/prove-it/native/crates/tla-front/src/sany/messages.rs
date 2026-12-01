@@ -31,11 +31,6 @@ pub enum Generated {
     Exception(usize, String),
 }
 
-/// The shapes of the first lines of the messages SANY prints in `tests/conformance/sany-stdout`'s
-/// recordings of the real SANY (`grid.json`, `corpus.json`, `report-cases.json` and
-/// `sany-cases.json`; `get_message_shape`). A message of the generator whose shape isn't one of
-/// these is unproven: only what a recording shows SANY printing is printed. The test below derives
-/// the list from the recordings.
 const PROVEN_MESSAGES: &[&str] = &[
     "!: should not follow an operand selector.",
     "<*> and <+> cannot be used for a named step.",
@@ -352,7 +347,6 @@ fn get_message_shape(text: &str) -> String {
     let mut index = 0;
     while index < characters.len() {
         let character = characters[index];
-        // A name SANY quotes, `name' or 'name', is a parameter of the message, written `X' or 'X'.
         let is_quote = character == '`'
             || (character == '\''
                 && characters
@@ -368,7 +362,6 @@ fn get_message_shape(text: &str) -> String {
             index += length + 2;
             continue;
         }
-        // An operator SANY spells with a backslash, such as \lnot, is a name too.
         if character == '\\'
             && characters
                 .get(index + 1)
@@ -440,7 +433,6 @@ pub fn get_generator_messages(
     );
     let specification = match generated {
         Err(FrontError::NotYet(reason)) if reason.starts_with(EXCEPTION) => {
-            // The modules before the one that throws are those `on_module` saw.
             return Ok(Generated::Exception(
                 ends.into_inner().len(),
                 reason[EXCEPTION.len()..].to_owned(),
@@ -517,7 +509,6 @@ mod tests {
 
     use super::{PROVEN_MESSAGES, get_message_shape};
 
-    /// The values of a recording's `"id": "output"` lines, unescaped.
     fn get_outputs(recording: &str) -> Vec<String> {
         recording
             .lines()

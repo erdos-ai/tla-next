@@ -1,6 +1,3 @@
-//! What the rule checks share: the formulas they build and take apart, and how a check rejects a
-//! proof.
-
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -79,9 +76,6 @@ pub struct TermNode {
     args: Vec<Term>,
 }
 
-/// A formula as the checker sees it: one of the prover's expressions, or one the checker built.
-/// "subst" stands for its first argument with the variable named `symbol` replaced by its second
-/// argument.
 #[derive(Clone)]
 pub enum Term {
     Expr(Expr),
@@ -131,8 +125,6 @@ impl Term {
     }
 }
 
-/// A term as a key by identity, as a JavaScript `WeakMap` holds it. The key keeps the term alive,
-/// so that its address isn't reused while the key is in a map.
 pub struct TermKey(pub Term);
 
 impl TermKey {
@@ -166,7 +158,6 @@ pub struct CheckContext {
     pub definitions: Vec<Rc<Definition>>,
 }
 
-/// What a rule needs on its branch: its premises, and the formulas each of its branches adds.
 pub struct RuleSpec {
     pub premises: Vec<Term>,
     pub branches: Vec<Vec<Term>>,
@@ -189,9 +180,6 @@ impl RelationProperty {
     }
 }
 
-/// What a variable stands for while printing a key: the depth of its binder, or a term substituted
-/// for it with the environment where the substitution was made. A substituted term prints where it
-/// lands, so its own binders get depths below the binders around it.
 #[derive(Clone)]
 pub enum Binding {
     Depth(i64),
@@ -206,7 +194,6 @@ pub type Env = HashMap<Rc<str>, Binding>;
 
 pub type Operators = HashMap<Rc<str>, Term>;
 
-/// One check of a proof, with the caches that last as long as it does.
 pub struct Checker<'a> {
     pub context: &'a CheckContext,
     pub keys: Keys,
@@ -214,7 +201,6 @@ pub struct Checker<'a> {
 }
 
 impl Checker<'_> {
-    /// A canonical text for a formula up to the names of bound variables.
     pub fn get_key(
         &mut self,
         formula: &Term,
@@ -233,7 +219,6 @@ impl Checker<'_> {
         self.keys.is_same(left, right)
     }
 
-    /// A binder whose variable can't clash with any name in the input.
     pub fn bind(
         &mut self,
         kind: TermKind,
@@ -243,7 +228,6 @@ impl Checker<'_> {
         self.keys.bind(kind, type_name, build)
     }
 
-    /// Rejects the proof unless the hypotheses give the relation these properties.
     pub fn ensure_relation(
         &mut self,
         symbol: &str,
@@ -253,14 +237,11 @@ impl Checker<'_> {
     }
 }
 
-/// Raised inside a rule check to reject the proof.
 #[derive(Debug)]
 pub struct UncheckedError;
 
 pub type Checked<T> = Result<T, UncheckedError>;
 
-/// The check of the rules of one table, given the rule's arguments and the formulas the proof says
-/// it uses; `None` when the rule isn't in the table.
 pub type SpecTable = fn(RuleName, &[Term], &mut Checker<'_>, &[Term]) -> Option<Checked<RuleSpec>>;
 
 pub fn ensure(condition: bool) -> Checked<()> {
@@ -335,7 +316,6 @@ pub fn false_term() -> Term {
     Term::Expr(efalse())
 }
 
-/// Instantiates the body of a binder with a term.
 pub fn instantiate(binder: &Term, value: &Term) -> Term {
     term(
         TermKind::Subst,
@@ -369,7 +349,6 @@ pub fn is_variable(formula: &Term, name: &str) -> bool {
     formula.kind() == TermKind::Var && &**formula.symbol() == name
 }
 
-/// The text of a string literal. Escapes could spell one string two ways, so they don't count.
 pub fn get_string_text(formula: &Term) -> Checked<Rc<str>> {
     ensure(is_app(formula, "$string", Some(1)) && formula.arg(0).kind() == TermKind::Var)?;
     let text = formula.arg(0).symbol().clone();

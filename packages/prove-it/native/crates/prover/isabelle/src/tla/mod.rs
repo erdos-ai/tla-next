@@ -1,5 +1,3 @@
-//! The Isabelle/TLA+ object logic.
-
 pub mod classical_setup;
 pub mod context;
 pub mod logic;

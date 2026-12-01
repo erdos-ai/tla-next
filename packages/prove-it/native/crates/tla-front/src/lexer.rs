@@ -52,7 +52,6 @@ pub struct Token {
     pub end_column: u32,
 }
 
-/// In ASCII order, for a binary search.
 const KEYWORDS: &[&str] = &[
     "ACTION",
     "ACTIONS",
@@ -182,7 +181,6 @@ const SYMBOL_ALIASES: &[(&str, &str)] = &[
     ("(\\X)", "\\otimes"),
 ];
 
-/// A longer operator comes before the operators it starts with.
 const SYMBOL_OPERATORS: &[&str] = &[
     "-+->", "(\\X)", "<=>", "|->", "...", "::=", ">>_", "(+)", "(-)", "(.)", "(/)", "==", "=>",
     "=<", "=|", "<<", "<=", "<>", "<-", ">>", ">=", "/\\", "\\/", "/=", "[]", "]_", "|-", "|=",
@@ -191,7 +189,6 @@ const SYMBOL_OPERATORS: &[&str] = &[
     "{", "}", "|", "-", "~", ".", ":", "@", ",", "'", "!", "#", "%", "+", "*", "^", "&", "$", "?",
 ];
 
-/// The symbol operators that start with each ASCII character, in the order above.
 static SYMBOL_OPERATORS_BY_START: OnceLock<[Vec<&str>; 128]> = OnceLock::new();
 
 /// The Unicode forms of the operators SANY's grammar, javacc/tla+.jj, reads, as their ASCII forms.
@@ -297,7 +294,6 @@ fn skip_bytes(bytes: &[u8], index: usize, is_match: impl Fn(u8) -> bool) -> usiz
             .count()
 }
 
-/// An operator at `index`: its text, and its length in bytes.
 pub struct OperatorMatch {
     pub text: &'static str,
     pub length: usize,
@@ -311,8 +307,6 @@ fn match_unicode_operator(source: &str, index: usize) -> Option<(&'static str, u
     let first = rest.chars().next()?;
     let second = rest[first.len_utf8()..].chars().next();
     let pair_end = first.len_utf8() + second.map_or(0, char::len_utf8);
-    // A pair is two UTF-16 code units: either one character outside the BMP, which no operator
-    // is, or two characters.
     let pair = if first.len_utf16() == 1 {
         &rest[..pair_end]
     } else {
@@ -413,7 +407,6 @@ fn match_step(bytes: &[u8], index: usize) -> usize {
     ) - index
 }
 
-/// The length of a based numeral such as `\b01` or `\hFF` at `index`, or 0.
 pub(crate) fn match_based_number(bytes: &[u8], index: usize) -> usize {
     if bytes.get(index) != Some(&b'\\') {
         return 0;
@@ -443,7 +436,6 @@ pub(crate) fn is_js_whitespace(character: char) -> bool {
     )
 }
 
-/// Where `/-{4,} *MODULE\b/` first matches.
 fn find_module_header(source: &str) -> Option<usize> {
     let bytes = source.as_bytes();
     let mut index = 0;
@@ -483,7 +475,6 @@ struct Lexer<'a> {
     line: u32,
     line_start: usize,
     module_depth: i32,
-    // The column cache: where it last measured up to on which line, and the width there.
     scan_line_start: usize,
     scan_position: usize,
     scan_width: u32,
@@ -556,8 +547,6 @@ impl<'a> Lexer<'a> {
             .clone()
     }
 
-    /// Skips a comment, which may nest, a byte at a time: the delimiters and newlines are ASCII,
-    /// which no byte of another character's UTF-8 is.
     fn skip_comment(&mut self) -> Result<(), SyntaxError> {
         let mut depth = 0u32;
         loop {
@@ -746,9 +735,6 @@ impl<'a> Lexer<'a> {
 }
 
 thread_local! {
-    /// The tokens of each text a run has read, by the text, while a `SharedTokens` holds them:
-    /// SANY's report, the lowering, TLC's module order and the linker each read a spec's text,
-    /// in several readers of their own.
     static TOKENS: RefCell<Option<SharedTokenMap>> = const { RefCell::new(None) };
 }
 

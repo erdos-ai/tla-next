@@ -51,14 +51,9 @@ export interface ApplyExpression {
   operator: string;
   spelling?: string;
   args: Expression[];
-  // The number of args each part of a name like F(x)!l(y) takes, when a part before the last takes
-  // some.
   argumentCounts?: number[];
-  // The range of the parenthesized arguments of a named operator, or of the whole name when its
-  // last part takes none, where SANY reports their count.
   argumentsRange?: SourceRange;
   selectorRanges?: SourceRange[];
-  // The range of the arguments of each part of a name like F(x)!l(y), for a part that takes some.
   argumentRanges?: (SourceRange | undefined)[];
   location: SourceLocation;
   resolution?: LocalResolution;
@@ -71,8 +66,6 @@ export interface OperatorReferenceExpression {
   location: SourceLocation;
 }
 
-// operator holds the operator, such as SUBSET, that an argument names, which tla-ts reads as a
-// LAMBDA.
 export interface LambdaExpression {
   kind: "Lambda";
   params: string[];
@@ -138,7 +131,6 @@ export interface LetExpression {
   location: SourceLocation;
 }
 
-// ranges holds the range of each name the pattern binds.
 export type BoundPattern =
   | { kind: "Name"; name: string; ranges?: SourceRange[] }
   | { kind: "Tuple"; names: string[]; ranges?: SourceRange[] };
@@ -437,7 +429,6 @@ export interface AssumeProve {
 
 export type Fact = Expression | { kind: "ModuleFact"; name: string; location: SourceLocation };
 
-// keyword is the range of the USE or HIDE token and any ONLY after it.
 export interface UseOrHide {
   kind: "Use" | "Hide";
   isOnly: boolean;
@@ -447,7 +438,6 @@ export interface UseOrHide {
   location: SourceLocation;
 }
 
-// keyword is the range of the BY, OBVIOUS, or OMITTED token.
 export type Proof =
   | { kind: "Obvious" | "Omitted"; keyword: SourceRange; location: SourceLocation }
   | {
@@ -489,8 +479,6 @@ export type StepBody =
   | { kind: "Assert"; isSuffices: boolean; statement: Expression | AssumeProve }
   | { kind: "Qed" };
 
-// head is the range of the step number and its statement, without the proof, and statement is the
-// range of the statement alone.
 export interface ProofStep {
   name: string | undefined;
   token: string;
@@ -508,7 +496,6 @@ export interface Theorem {
   location: SourceLocation;
 }
 
-// The units of a module in source order, for consumers that need the order across kinds.
 export type ModuleUnit =
   | { kind: "Constants" | "Variables"; declarations: Declaration[]; location: SourceLocation }
   | { kind: "Recursive"; declarations: Declaration[] }

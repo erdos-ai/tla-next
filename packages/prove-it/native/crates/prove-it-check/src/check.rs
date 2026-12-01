@@ -1,6 +1,3 @@
-//! `prove-it <Spec>...`: `checkSpecs` and `checkSpec` in `src/cli/tlc.ts`. Each spec is checked as
-//! TLC would in a process of its own; the exit code is the first that is not success.
-
 use std::path::Path;
 
 use crate::host_path::Platform;
@@ -65,15 +62,10 @@ const NO_NEXT_ACTION: i32 = 75;
 const SPEC_PARSE_ERROR: i32 = 150;
 const CONFIG_PARSE_ERROR: i32 = 151;
 
-/// The most levels of DFID stacks the binary answers for: about 15 MB of TLC's heap, which any
-/// JVM it runs on has.
 const DFID_STACKS_MODELLED: u64 = 100_000;
 
-/// The exit code of a run that needs something the binary doesn't do natively yet.
 const NOT_NATIVE: i32 = 1;
-// The engine's reason for an initial state some variable lacks a value in.
 const INCOMPLETE_INITIAL_STATE: &str = "an initial state that isn't complete";
-// How much of the -dump file's text the relay holds before it sends it to be written.
 const DUMP_PART_BYTES: usize = 1 << 20;
 
 const GLOB_CHARACTERS: [char; 4] = ['*', '?', '[', '{'];
@@ -88,7 +80,6 @@ const XML_EXPORTER_PROPERTIES: [&str; 2] = [
 /// Runs the command line `args` as TLC (or SANY's XMLExporter) would, writing to `output`, and
 /// returns the exit code.
 pub fn run(args: &[String], output: &mut Output<'_>) -> i32 {
-    // The REPL's session prints as it reads, with no output held.
     if let Some(status) = crate::repl::run_session(args, output) {
         return status;
     }
@@ -155,7 +146,6 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
             .find(|name| XML_EXPORTER_PROPERTIES.contains(&name.as_str()))
         {
             Some(property) => not_native(output, &format!("the system property {property}")),
-            // TLC 1.7.4's XMLExporter is retired, and only master's is ported.
             None if launch.java.tlc_version == Some(TlcVersion::V1_7_4) => {
                 not_native(output, "TLC 1.7.4")
             }
@@ -180,7 +170,6 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
         "tla2tex.TLA" => crate::tla2tex::run(&launch.args, output),
         "pcal.trans" => match &launch.java.unmodelled_property {
             Some(property) => not_native(output, &format!("the system property {property}")),
-            // TLC 1.7.4's translator is 1.11, and only master's is ported.
             None if launch.java.tlc_version == Some(TlcVersion::V1_7_4) => {
                 not_native(output, "TLC 1.7.4")
             }
@@ -425,7 +414,6 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
                      to set the fraction to be used for fingerprint storage.",
                 );
             }
-            // TLC checks one spec, so Prove It names each of several it checks.
             if paths.len() > 1 {
                 let name = platform.file_name(path).to_string();
                 let stem = name.strip_suffix(".tla").unwrap_or(&name);
@@ -434,13 +422,9 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
             let main_file = given.strip_suffix(".tla").unwrap_or(given);
             let reached = tla_values::count_default_set_bound_reached();
             let exit_code = check_spec(path, main_file, &parsed, java, is_tlc, &mut printer);
-            // Reaching the default bound under a larger one declines, even where a failure TLC
-            // catches at the default bound was caught.
             if tla_values::count_default_set_bound_reached() != reached {
                 return report_not_native(&mut printer, tla_values::PAST_DEFAULT_SET_BOUND.0);
             }
-            // A run with an error TLC may have checked `_TLCTrace`'s postcondition on, which fails
-            // to write its file, other than the report of a safety violation's trace.
             if exit_code != SUCCESS && printer.unplaced_trace_file.take().is_some() {
                 printer.trace_spec_decline.get_or_insert_with(|| {
                     "-teSpecOutDir into a directory that isn't there".into()
@@ -481,7 +465,6 @@ fn print_welcome(printer: &mut Printer) {
     printer.print(code::VERSION, Level::None, &version_message());
 }
 
-/// The version of the npm package the binary is built with.
 fn package_version() -> &'static str {
     const PACKAGE: &str = include_str!("../../../../package.json");
     PACKAGE
@@ -501,7 +484,6 @@ fn print_command_line_error(printer: &mut Printer, message: &str) -> i32 {
     1
 }
 
-// A whole number an environment variable sets.
 fn get_number(host: &dyn Host, name: &str) -> Option<usize> {
     host.get_variable(name)?.parse().ok()
 }
@@ -531,8 +513,6 @@ fn print_startup_banner(
     );
 }
 
-/// JavaScript's `Math.max(1, Number.parseInt(value, 10) || 1)`.
-/// What the search reports as it runs, relayed from its thread.
 pub(crate) enum Event {
     /// What TLC prints itself as it starts, after the constant definitions and before the
     /// assumptions, as tla-front writes it.
@@ -543,41 +523,22 @@ pub(crate) enum Event {
     InitialStatesProgress(u64),
     InitialStates(u64, u64),
     Progress(u64, u64, u64, u64),
-    /// TLC checks the temporal properties part way through the search: of how many branches, on
-    /// behavior graphs of how many states in all, and the search's counts then.
     LivenessStarted(u64, u64, Statistics),
     LivenessFinished,
-    /// What Print or PrintT printed, or nothing when TLC's text isn't known.
     Print(Option<String>),
     Warning(tla_engine::RuntimeWarning),
-    /// TLC warns that the sets the symmetry permutes, by these names, hold fewer than two
-    /// elements.
     SymmetrySetsTooSmall(Vec<String>),
-    /// TLC would evaluate the `_PERIODIC` expression now, as it prints its progress, which the
-    /// engine doesn't: the search ends as not native.
     Periodic,
-    /// TLC would print a coverage report now, as it prints its progress, at a point that depends
-    /// on how fast it runs: the search ends as not native.
     CoverageReported,
-    /// A simulation's progress: the states checked, the traces generated, and TLC's packed mean
-    /// and squared deviations of their lengths.
     SimulationProgress(u64, u64, i64),
-    /// A part of the `-dump` file's text, in order, for the host to append.
     Dumped(String),
-    /// Under -continue, a violation the search went on past, as TLC reports it.
     Continued(Box<ContinuedReport>),
-    /// The relay can't print what TLC prints next, for this reason: the search ends as not
-    /// native.
     Declined(String),
-    /// The search starts to write a checkpoint, and has written it.
     Checkpointing,
     Checkpointed,
-    /// The search went on from a checkpoint with this many states found and queued.
     Recovered(u64, u64),
 }
 
-/// A violation TLC reports under -continue and goes on past: its headline, and its trace with
-/// each step's label, or the initial state alone.
 pub(crate) struct DfidContinuedReport {
     code: u32,
     headline: String,
@@ -595,61 +556,35 @@ pub(crate) struct ContinuedReport {
 
 pub(crate) struct Relay<'ir> {
     sender: mpsc::Sender<Event>,
-    /// `-debugger`: where the search's states go to be shown, and halted at.
     pub(crate) debugger: Option<crate::debug::Session>,
-    /// Whether something printed has a text TLC's isn't known to be, which ends the search.
     is_misprinted: bool,
-    /// Whether the configuration names a `_PERIODIC` expression, which TLC evaluates as it prints
-    /// its progress; the search ends there, if it gets that far.
     is_periodic: bool,
     is_periodic_reached: bool,
     /// With -coverage, how many more progress reports TLC prints before the one it follows with
     /// a coverage report (`count` in `AbstractChecker.runTLC`).
     coverage_countdown: Option<i32>,
     is_coverage_reached: bool,
-    /// Whether the relay sent `Event::Declined`.
     is_declined: bool,
-    /// The -dfid bound, past which the relay declines a search as its level 2 starts.
     dfid: Option<u32>,
-    /// Whether `-dump` writes each state the search found, as TLC's `StateWriter` does: the relay
-    /// sends the text in parts (`Event::Dumped`) for the host to write.
     is_dumped: bool,
-    /// Whether the dump holds every state, or why it doesn't, once the search handed them over.
     dumped: Option<Result<(), &'static str>>,
-    /// Under `-dump dot`, its options, and the graph once the search handed it over, or why the
-    /// binary doesn't write it as TLC does.
     dot: Option<DotOptions>,
     dotted: Option<Result<(String, bool), &'static str>>,
     ir: &'ir tla_ir::Ir,
     is_tool: bool,
-    /// Whether a trace's states carry plain data (`Host::is_plain`).
     is_plain: bool,
     workers: usize,
-    /// What TLC prints itself at `startup_done`, as tla-front writes it.
     startup_messages: Vec<StartupMessage>,
-    /// What the substitutes and constant definitions printed as the store words it, where it
-    /// does, until `startup_done`.
     startup_worded: Option<Vec<Option<String>>>,
-    /// What the assumptions printed as the store words it, or as the trace evaluator printed an
-    /// assumption the engine left to it, from `startup_done` on.
     assumed_worded: Vec<Option<String>>,
-    /// Whether the search found each startup definition failing as TLC started.
     failed_startup: Vec<bool>,
-    /// What the run printed of the assumptions, from `startup_done` on.
     pub(crate) assumed_printed: Vec<crate::trace::PrintedOutput>,
-    /// Why the trace evaluator mustn't check an assumption the engine leaves to it, as where it
-    /// would read the model checker's TLCGet in a simulation.
     pub(crate) undelegated: Option<&'static str>,
-    /// What the trace evaluator finds the assumptions print, in order, where the store forgot how
-    /// TLC built a value one prints.
     assumed_texts: Option<Option<Vec<String>>>,
-    /// What the trace evaluator finds they print, as TLC built the values, where the store
-    /// forgot how TLC built one.
     startup_texts: Option<Option<Vec<String>>>,
     /// Whether the configuration substitutes for a name in one module (`<-[M]`), where the frames
     /// of a predicate TLC fails to compute at startup, and checks in the search, aren't followed.
     pub(crate) is_scoped_substituted: bool,
-    /// PROVE_IT_TEST_CHECKPOINT_PAUSE_MS: how long the search waits after each checkpoint.
     checkpoint_pause: Option<std::time::Duration>,
 }
 
@@ -698,8 +633,6 @@ impl<'ir> Relay<'ir> {
         let _ = self.sender.send(Event::Print(printed));
     }
 
-    // What an assumption prints, which the trace evaluator prints as TLC built it where the store
-    // forgot, as long as it prints the same: each print before it the store worded alike.
     fn word_assumed(&mut self, worded: Option<String>) -> Option<String> {
         self.assumed_worded.push(worded.clone());
         if self.assumed_texts.is_none() && worded.is_some() {
@@ -710,8 +643,6 @@ impl<'ir> Relay<'ir> {
         let worded_prints = &self.assumed_worded;
         let failed_startup = &self.failed_startup;
         let texts = self.assumed_texts.get_or_insert_with(|| {
-            // Each assumption's prints in turn, up to one the evaluator doesn't follow, as TLC
-            // stops at an assumption that doesn't hold.
             let mut texts = Vec::new();
             for position in 0..ir.model.startup.assumptions.len() as u32 {
                 let checked = Rebuilder::new(ir).and_then(|mut rebuilder| {
@@ -761,7 +692,6 @@ impl Reporter for Relay<'_> {
             || self.is_periodic_reached
             || self.is_coverage_reached
             || self.is_declined
-            // The front end's `terminate` stops the search, not only the halt it was in.
             || self
                 .debugger
                 .as_ref()
@@ -967,9 +897,6 @@ impl Reporter for Relay<'_> {
         let _ = self.sender.send(Event::Warning(warning.clone()));
     }
 
-    // What the substitutes and constant definitions print, which the trace evaluator prints as
-    // TLC built it where the store forgot, as long as it prints the same: each print the store
-    // words alike, and as many.
     fn startup_print(&mut self, store: &Store, prints: &Prints) {
         let worded = format_printed(store, prints);
         let Some(worded_prints) = self.startup_worded.as_mut() else {
@@ -999,7 +926,6 @@ impl Reporter for Relay<'_> {
                     _ => None,
                 })
                 .collect();
-            // The prints already sent, which the store worded, must be the evaluator's.
             let index = worded_prints.len() - 1;
             (texts.len() > index
                 && worded_prints[..index]
@@ -1124,8 +1050,6 @@ impl Reporter for Relay<'_> {
         }
     }
 
-    // The trace evaluator computes a startup print as TLC does, apart from the startup around it,
-    // which the confirmation evaluates again (`confirm_startup`).
     fn computes_startup_print(&mut self, position: usize) -> Option<Vec<tla_ir::RuntimeWarning>> {
         if self.ir.model.startup.symmetry.is_some() {
             return None;
@@ -1135,9 +1059,6 @@ impl Reporter for Relay<'_> {
         rebuilder.computes_startup_print(position)
     }
 
-    // The trace evaluator computes a register probe the engine stopped at a limit of its own on as
-    // TLC does as it starts, after the startup's definitions, and confirms it fails there before
-    // any effect, with TLC's own error.
     fn fails_register_probe(&mut self, position: usize) -> bool {
         Rebuilder::new(self.ir).is_ok_and(|mut rebuilder| {
             rebuilder.set_workers(self.workers);
@@ -1147,11 +1068,6 @@ impl Reporter for Relay<'_> {
         })
     }
 
-    // The trace evaluator computes the startup as TLC does up to the definition the engine left to
-    // it, and again past it: where it made as many prints before it as the engine did, from the
-    // same generator's state, and computes it without a warning or a register's write, its prints
-    // are TLC's there, which `startup_print` words, and its draws leave TLC's generator as the
-    // evaluator's.
     fn computes_left_startup(
         &mut self,
         position: usize,
@@ -1179,15 +1095,6 @@ impl Reporter for Relay<'_> {
             })
     }
 
-    // The search swallowed each startup definition it found failing, as TLC does, which the trace
-    // evaluator confirms TLC fails on too, whether or not anything reads the definition.
-    // It confirms too that the trace evaluator computes each print the search couldn't compute.
-    // A warning-only definition the search failed at a limit of its own the evaluator confirms
-    // TLC computes, or fails on, as it starts without a warning or a print (`set_searched_limited`),
-    // and one it failed on otherwise before any warning, where the evaluator words what TLC does
-    // there (`set_searched_unwarned`).
-    // Each failure it confirms it confirms after as many prints, and draws, as the search made
-    // before it (`set_searched_effects`).
     fn confirm_startup(
         &mut self,
         failed: &[bool],
@@ -1235,8 +1142,6 @@ impl Reporter for Relay<'_> {
         }
     }
 
-    // The trace evaluator words TLC's messages, which AssertError compares. It runs on the
-    // search's thread, with its stack.
     fn check_assumption(&mut self, position: u32) -> Result<Delegated, String> {
         if let Some(reason) = self.undelegated {
             return Err(reason.into());
@@ -1248,8 +1153,6 @@ impl Reporter for Relay<'_> {
                 rebuilder.check_assumption(position, self.is_tool)
             })
             .map_err(|Unsupported(reason)| format!("checking an assumption again: {reason}"))?;
-        // What the run printed of the assumption before it left it to the trace evaluator must be
-        // what TLC prints first, after what the assumptions before it print.
         let expected: Vec<crate::trace::PrintedOutput> = checked
             .printed_before
             .iter()
@@ -1278,8 +1181,6 @@ impl Reporter for Relay<'_> {
         })
     }
 
-    // The trace evaluator words TLC's messages, which AssertError compares, here of one whose
-    // value is the same wherever TLC evaluates it.
     fn check_constant(&mut self, node: u32) -> Result<bool, String> {
         if let Some(reason) = self.undelegated {
             return Err(reason.into());
@@ -1378,8 +1279,6 @@ impl Reporter for Relay<'_> {
     }
 }
 
-// TLC's text of a value of a state it dumps, which it fingerprinted first, normalizing it, where
-// the store words it as TLC does.
 fn get_dumped_text(store: &Store, id: Id) -> Option<String> {
     let mut text = Vec::new();
     is_printable_normalized(store, id)
@@ -1388,7 +1287,6 @@ fn get_dumped_text(store: &Store, id: Id) -> Option<String> {
         .and_then(|()| String::from_utf16(&text).ok())
 }
 
-// Why the binary doesn't write the graph `-dump dot` asks for as TLC does, if it doesn't.
 fn decline_dot(ir: &tla_ir::Ir, dot: &DotOptions) -> Option<&'static str> {
     let model = &ir.model;
     if !model.live_formula.is_empty() {
@@ -1433,10 +1331,6 @@ fn decline_dot(ir: &tla_ir::Ir, dot: &DotOptions) -> Option<&'static str> {
     None
 }
 
-// The trace evaluator's computation of a constant definition TLC computes as it starts, which the
-// engine failed on (`Settings::adopter`): TLC keeps its value, a boolean it computes without an
-// effect or a warning, and every use reads it. The evaluator recurses, so it runs with the
-// search's stack.
 fn get_adopter(ir: &Arc<tla_ir::Ir>, workers: usize, is_tool: bool) -> tla_engine::search::Adopter {
     let ir = Arc::clone(ir);
     tla_engine::search::Adopter(Arc::new(move |index| {
@@ -1448,10 +1342,7 @@ fn get_adopter(ir: &Arc<tla_ir::Ir>, workers: usize, is_tool: bool) -> tla_engin
     }))
 }
 
-// What Print or PrintT prints of the values: TLC's text of each that the engine knew, or that the
-// store words, unless the store has forgotten how TLC built one.
 fn format_printed(store: &Store, prints: &Prints) -> Option<String> {
-    // Only the trace evaluator words a print the search couldn't compute.
     if prints.is_unworded() {
         return None;
     }
@@ -1473,8 +1364,6 @@ fn format_printed(store: &Store, prints: &Prints) -> Option<String> {
     Some(printed.join("  "))
 }
 
-// What TLC prints as it adds the state it stopped at to the behavior graphs, where the search
-// placed it.
 fn format_added(violation: &Violation) -> Result<Vec<String>, &'static str> {
     violation
         .added
@@ -1485,7 +1374,6 @@ fn format_added(violation: &Violation) -> Result<Vec<String>, &'static str> {
         .ok_or("printing a value whose text depends on how TLC built it")
 }
 
-/// The counts a Progress line reports.
 #[derive(Clone, Copy)]
 pub(crate) struct Statistics {
     pub generated: u64,
@@ -1662,7 +1550,6 @@ fn check_spec(
             return report_not_native(printer, why);
         }
     }
-    // `-dump dot,...` writes the state graph (`DotStateWriter`), with the options its word holds.
     let dot = match dump {
         Some([word, _]) => Some(DotOptions::parse(word)),
         _ => None,
@@ -1683,7 +1570,6 @@ fn check_spec(
             } else {
                 format!("{file}{suffix}")
             };
-            // The library's host answers for files alone, and has no directory to tell.
             let is_unopenable = !printer.host.is_plain()
                 && (!crate::host::is_directory_there(printer.host, Path::new(&path))
                     || printer.host.kind(Path::new(&path)) == crate::host::FileKind::Directory);
@@ -1713,11 +1599,6 @@ fn check_spec(
                     return report_not_native(printer, why);
                 }
             }
-            // A run that declines later, as a search can, puts the file back as it found it
-            // (`tla_values::written::restore`). The journal keeps a file it can read whole, of
-            // at most `KEPT_DUMP_BYTES`; another it truncates as TLC does and leaves so on a
-            // decline, as main did, but under -dfid, which main declined before it opened any
-            // file, where it declines first.
             const KEPT_DUMP_BYTES: u64 = 64 << 20;
             if printer.host.is_file_system() {
                 let is_keepable = std::fs::metadata(&path)
@@ -2184,13 +2065,10 @@ fn check_spec(
     if let Some((is_json, file)) = extended_dump {
         dumps.add_extended(is_json, file);
     }
-    // The files the run may write after the search: the trace exploration spec and each dump.
     if is_trace_spec_written(args, spec_path, printer.host.platform()) {
         let (directory, _, name) = te_spec::get_files_place(main_file, started, te_spec_out);
         let path = te_spec::join_place(&directory, &format!("{name}.tla"));
         printer.host.prepare_write(Path::new(&path));
-        // Where -teSpecOutDir names the directory, whether it is there, asked before the search
-        // as the files it writes are (the spec's own directory is).
         if te_spec_out.is_some()
             && let Some((directory, _)) = path.rsplit_once('/')
             && !directory.is_empty()
@@ -2247,14 +2125,11 @@ fn check_spec(
         )
     };
     let mut read_result = read(config_text.as_deref().unwrap_or_default(), &appended);
-    // The loaded trace's constraint and VIEW read the whole state, `_TLCState(level)`, as a record
-    // of the spec's variables, which the binary learns from the spec read without them.
     if let Some(trace) = &loaded_trace {
         let first = match &read_result {
             Ok(Read::Model(front)) => tla_ir::decode(&front.ir).ok(),
             _ => None,
         };
-        // The definitions instance TLC, whose builtins the IR then holds, all of them.
         load_trace_drawn = first.as_ref().map(crate::dump_trace::is_drawing);
         let variables = first.map(|ir| {
             ir.variables
@@ -2378,7 +2253,6 @@ fn check_spec(
         Ok(Read::Failed(failure)) => return print_failed_front(printer, &failure, start),
         Err(reason) => return report_not_native(printer, &reason),
     };
-    // Everything the check reads, it has read by now: a host still missing some answers it first.
     if !printer.host.is_complete() {
         return NOT_NATIVE;
     }
@@ -2432,8 +2306,6 @@ fn check_spec(
         print_finished(printer, start);
         return SPEC_PARSE_ERROR;
     }
-    // Each invariant's definition, at the root module's end, moves to the fourth line of TLC's
-    // module of its own.
     if !debugger_modules.is_empty() {
         let source = printer
             .host
@@ -2687,7 +2559,6 @@ fn check_spec(
     for message in &front.override_messages {
         print_startup_message(printer, message);
     }
-    // TLC seeds its generator with -seed, which an IR tla-front lowers doesn't hold.
     ir.model.random_seed = seed as u64;
     ir.model.fingerprint_index = fingerprint_index;
     // The root module's name is the spec file's, as SANY requires.
@@ -2703,9 +2574,6 @@ fn check_spec(
     if args.has("-deadlock") {
         ir.model.check_deadlock = false;
     }
-    // The front end evaluates nothing, so the IR it lowers has none of TLC's actions, which the
-    // trace evaluator finds as check.ts does. A model it can't split keeps none, and its traces
-    // name no actions natively. The evaluator recurses, so it runs with the search's stack.
     if ir.model.actions.is_empty() {
         match on_search_stack(|| tla_trace::add_actions(&ir)) {
             Ok(split) => ir = split,
@@ -2726,11 +2594,7 @@ fn check_spec(
         // actions, in their order, as TLC's `getNextStates` takes them.
         ir.model.is_labelled |= dot.is_labelled();
     }
-    // Shared with the engine's computation of a constant definition it fails on
-    // (`Settings::adopter`).
     let ir = Arc::new(ir);
-    // -debugger is native behind PROVE_IT_DEBUGGER=1 until a Parity recording of TLC's output
-    // under it holds.
     let mut debugging = match args.get("-debugger") {
         None => None,
         Some(_) if printer.host.get_variable("PROVE_IT_DEBUGGER").as_deref() != Some("1") => {
@@ -2910,8 +2774,6 @@ fn check_spec(
             if std::fs::create_dir_all(&directory).is_err() {
                 return report_not_native(printer, "-checkpoint into a directory it can't make");
             }
-            // PROVE_IT_TEST_CHECKPOINT_EVERY_LEVEL, for tests: a checkpoint as each level
-            // starts, rather than every -checkpoint minutes.
             let every = if printer
                 .host
                 .get_variable("PROVE_IT_TEST_CHECKPOINT_EVERY_LEVEL")
@@ -2926,8 +2788,6 @@ fn check_spec(
         }
         _ => None,
     };
-    // PROVE_IT_TEST_CHECKPOINT_PAUSE_MS, for tests: how long the search waits after each
-    // checkpoint, so that a test can stop the process with a checkpoint written.
     let checkpoint_pause = printer
         .host
         .get_variable("PROVE_IT_TEST_CHECKPOINT_PAUSE_MS")
@@ -2945,9 +2805,6 @@ fn check_spec(
     let settings = Settings {
         dfid,
         is_violation_reported: true,
-        // The front end leaves out a substitute or a value the configuration scopes to a module
-        // (`<- [M]`, `= [M]`), which TLC applies, so what a model whose startup failed reads past
-        // it may differ.
         is_failed_startup_retried: config
             .substitutions
             .iter()
@@ -2957,10 +2814,6 @@ fn check_spec(
                 .iter()
                 .all(|assignment| assignment.module.is_none()),
         workers,
-        // The search shares its levels and the liveness checker's atoms between as many threads
-        // as TLC has workers, and finds what one thread finds. PROVE_IT_WORKERS asks for another
-        // number, such as to check that under -workers 1; PROVE_IT_SHARED_LEVEL sets the fewest
-        // states a level shares.
         threads: get_number(printer.host, "PROVE_IT_WORKERS")
             .unwrap_or(workers)
             .clamp(1, printer.host.machine().cores),
@@ -3002,10 +2855,7 @@ fn check_spec(
     let is_plain = printer.host.is_plain();
     // How many initial states TLC generated, which TLCGet("stats") reports.
     let mut initial_generated = 0;
-    // Whether a recovered search has checked the checkpoint against the initial states.
     let mut is_recovered = false;
-    // When the check of the temporal properties part way through the search that found a
-    // counterexample started.
     let mut checking = None;
     let mut is_misprinted = false;
     let mut is_periodic_reached = false;
@@ -3039,7 +2889,6 @@ fn check_spec(
             relay.checkpoint_pause = checkpoint_pause;
             relay.debugger = session;
             let outcome = search(ir, &settings, &mut relay);
-            // Under -dump dot the graph stands for the dump.
             let (dumped, dotted) = match relay.dotted {
                 Some(Ok(graph)) => (Some(Ok(())), Some(graph)),
                 Some(Err(reason)) => (Some(Err(reason)), None),
@@ -3050,10 +2899,6 @@ fn check_spec(
         },
         || {
             loop {
-                // TLC prints each line as it goes, so what waits in the buffer goes out whenever
-                // the search has nothing more to say yet.
-                // While the run's output is held, the wait ends with the hold, so that what was
-                // printed streams from then on.
                 let event = match receiver.try_recv() {
                     Ok(event) => event,
                     Err(_) => {
@@ -3168,8 +3013,6 @@ fn check_spec(
                             break;
                         }
                     }
-                    // Nothing more this run prints can be right, so it prints nothing more, and the
-                    // search, which the relay cancels, ends with the events it sends unread.
                     Event::Print(None) => {
                         is_misprinted = true;
                         break;
@@ -3206,8 +3049,6 @@ fn check_spec(
             drop(receiver);
         },
     );
-    // The host reads the files the Json module's operators would have read, and writes those they
-    // wrote.
     if let JsonFiles::Host(files) = &json_files {
         for path in files.take_unread() {
             printer.host.read_spec_file(&path);
@@ -3249,8 +3090,6 @@ fn check_spec(
             counts.initial_generated
         }
     };
-    // A search that found no state hands none over, and one that stopped computing its initial
-    // states hands over none of those it found.
     let is_stateless = matches!(
         outcome,
         SearchOutcome::Declined(_)
@@ -3364,9 +3203,6 @@ fn check_spec(
             Ok(messages) => printer.coverage = Some(messages),
             Err(why) => return report_not_native(printer, &why),
         }
-        // TLC reports part way through a run past its first report's time, and ends a report of a
-        // run of more than 5 minutes with 2777 rather than 2202, by its own clock, which a native
-        // run past the cut can't rule out (design/cli.md, "-coverage").
         let cut = printer
             .host
             .get_variable("PROVE_IT_TEST_COVERAGE_CUT")
@@ -3629,11 +3465,7 @@ fn check_spec(
                 )
             });
         }
-        // TLC rejects the value of a constant definition the configuration names as it reads
-        // the configuration.
         SearchOutcome::ConfigError { message } => {
-            // The engine's startup reports the value of a predicate it computed, which TLC holds
-            // as the definition the configuration substitutes for it, and checks as an operator.
             let is_substituted = config.substitutions.iter().any(|substitution| {
                 let name = &substitution.name;
                 [
@@ -3721,8 +3553,6 @@ fn check_spec(
                 {
                     Err("a POSTCONDITION TLC rejects".to_string())
                 }
-                // TLC stops with no statistics, before it would search, as at an error the
-                // library throws, so the outcome has no status.
                 ViolationKind::NoNextState => {
                     let message =
                         "No next state actions defined to generate successor states from.";
@@ -4285,7 +4115,6 @@ fn print_liveness_started(
 ) -> Instant {
     print_progress(printer, statistics, None);
     let branches = branches as u64;
-    // Each branch's behavior graph has every state once the search is complete.
     print_liveness_check(
         printer,
         branches,
@@ -4315,7 +4144,6 @@ fn print_liveness_check(printer: &mut Printer, branches: u64, states: u64, space
     checking
 }
 
-/// TLC has checked the temporal properties (`liveness-finished`).
 fn print_liveness_finished(printer: &mut Printer, checking: Instant) {
     printer.print(
         code::CHECKING_TEMPORAL_END,
@@ -4583,7 +4411,6 @@ fn print_dfid_next_failure(
         None if printer.host.is_plain() => {
             return Err("a recursion that overflows TLC's stack, in the library".into());
         }
-        // What the spec printed before TLC overflowed, which the search doesn't keep.
         None if !ir.model.live_properties.is_empty() || crate::failure::may_print(ir) => {
             return Err(
                 "a recursion that overflows TLC's stack in a model that prints or checks more"
@@ -4857,10 +4684,8 @@ fn print_dfid_violation(
 const BOOK: &str = "(compare Chapter 8, page 87ff of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).";
 const NO_SPECIFICATION_WARNING: &str = "The stuttering counterexample above may be caused by the absence of a behavior specification (SPECIFICATION). Only INIT and NEXT have been provided, so TLC permits infinite stuttering. To rule out such counterexamples, use SPECIFICATION Spec, with Spec asserting a suitable fairness constraint (compare Chapter 8, page 87ff of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).";
 
-/// Why `print_violation` can't print a violation yet, where the IR doesn't name what it reports.
 const NOT_IN_IR: &str = "a name the IR doesn't carry";
 
-// Whether a failure is among the initial states, before TLC has taken a step.
 fn is_initial_site(site: ErrorSite) -> bool {
     matches!(
         site,
@@ -4873,9 +4698,6 @@ fn is_initial_site(site: ErrorSite) -> bool {
     )
 }
 
-/// Prints a violation the engine stopped at, or the lasso the liveness checker found, as
-/// `printViolation` in `src/cli/tlc.ts` does, and returns the exit code, or why it can't print
-/// it yet.
 pub(crate) fn print_violation(
     printer: &mut Printer,
     ir: &tla_ir::Ir,
@@ -4894,8 +4716,6 @@ pub(crate) fn print_violation(
     if possible.len() != ir.model.possible.len() || possible.iter().any(|(_, count)| *count <= 0) {
         return Err("a _POSSIBLE predicate");
     }
-    // TLC prints a trace once it has rebuilt all of it, and a state that the evaluator can't
-    // rebuild as TLC built it keeps the run not native.
     let checked = postconditions.filter(|_| !ir.model.postconditions.is_empty());
     let checks = TraceChecks {
         run: checked,
@@ -5182,7 +5002,6 @@ pub(crate) fn print_violation(
             .ok_or("printing a value whose text depends on how TLC built it")?,
         _ => Vec::new(),
     };
-    // A check part way through the search reported its start as it began.
     let checking = match liveness {
         Some(liveness) => Some(match started {
             Some(started) => started,
@@ -5420,9 +5239,6 @@ pub(crate) fn print_violation(
     Ok(exit_code)
 }
 
-// A trace's states, each after what the spec printed as TLC rebuilt it.
-// How TLC names an invariant: an owner past the configuration's invariants is a property checked
-// as one.
 fn invariant_name(ir: &tla_ir::Ir, owner: usize) -> Result<&str, &'static str> {
     let model = &ir.model;
     let name = match owner.checked_sub(model.invariants.len()) {
@@ -5435,7 +5251,6 @@ fn invariant_name(ir: &tla_ir::Ir, owner: usize) -> Result<&str, &'static str> {
     Ok(&ir.texts[name as usize])
 }
 
-// TLC's report of a step that violates the action property at this position.
 fn action_property_headline(ir: &tla_ir::Ir, position: usize) -> Result<String, &'static str> {
     let property = ir.model.action_properties.get(position).ok_or(NOT_IN_IR)?;
     Ok(format!(
@@ -5652,7 +5467,6 @@ fn temporal_headline(ir: &tla_ir::Ir, liveness: &Liveness) -> Option<String> {
     properties_headline(ir, violated)
 }
 
-// The headline that names the temporal properties at `violated` in the model's properties.
 pub(crate) fn properties_headline(ir: &tla_ir::Ir, violated: &[usize]) -> Option<String> {
     let mut names: Vec<&str> = Vec::new();
     for &position in violated {
@@ -5859,7 +5673,6 @@ fn print_trace_file_failure(printer: &mut Printer, error: &str) {
 
 /// A spec TLC stops at before it searches: SANY's report, framed by SANY's start and finish under
 /// -tool, then Starting..., then SANY's rejection of the spec or the error TLC reports.
-// What TLC prints from SANY's report to `Starting...`: SANY's report, framed under -tool.
 fn print_sany(printer: &mut Printer, sany: &str) {
     if printer.is_tool {
         printer.print(code::STARTING_SANY, Level::None, "Starting SANY...");
@@ -5875,8 +5688,6 @@ fn print_sany(printer: &mut Printer, sany: &str) {
     );
 }
 
-// Whether evaluating an expression may print: whether it reaches Print or PrintT, itself or
-// through the definitions it names.
 fn may_print(ir: &tla_ir::Ir, root: tla_ir::NodeId) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut pending = vec![root];
@@ -5911,7 +5722,6 @@ fn may_print(ir: &tla_ir::Ir, root: tla_ir::NodeId) -> bool {
     false
 }
 
-// `isTraceRecorded`: whether TLC writes the trace exploration spec, which it parses with the spec.
 // Whether TLC writes a trace exploration spec after an error trace: unless -noGenerateSpecTE, -tool
 // or -continue says not to, or the spec is one it wrote (`TraceExplorationSpec.isTESpecFile`), or
 // where -generateSpecTE says to.
@@ -5924,8 +5734,6 @@ fn is_trace_spec_written(args: &Parsed, spec_path: &str, platform: Platform) -> 
             && !name.contains("_TTrace"))
 }
 
-// Whether TLC records the trace in a file for its trace exploration spec too, with `_TLCTrace`'s
-// postcondition.
 // The paths TLC makes before it evaluates anything, which the replay doesn't see on the file
 // system. `FileUtil.makeMetaDir` makes a directory named for the start time in the -metadir, or in
 // `states` in the spec's directory where TLC was given the spec by an absolute path and in the
@@ -5959,7 +5767,6 @@ fn is_trace_recorded(args: &Parsed, spec_path: &str, platform: Platform) -> bool
     is_trace_spec_written(args, spec_path, platform) && !args.has("-noGenerateSpecTEBin")
 }
 
-// A message TLC prints itself as it starts, as tla-front writes it.
 pub(crate) fn print_startup_message(printer: &mut Printer, message: &StartupMessage) {
     let level = if message.is_warning {
         Level::Warning
@@ -5972,9 +5779,6 @@ pub(crate) fn print_startup_message(printer: &mut Printer, message: &StartupMess
 pub(crate) const SMALL_SET_UNNAMED: &str =
     "a too-small symmetry set written in a form TLC names by its tokens";
 
-// `TLC_SYMMETRY_SET_TOO_SMALL`, as `symmetry.ts` words it, false where it names a set by an
-// image the front end couldn't take from its tokens (`addToSubTwoSizedSymmetrySetList`), which
-// it doesn't print.
 pub(crate) fn print_small_sets(printer: &mut Printer, names: &[String]) -> bool {
     if names.iter().any(String::is_empty) {
         return false;
@@ -6038,11 +5842,6 @@ fn print_failed_front(printer: &mut Printer, failure: &Failure, start: Instant) 
     }
 }
 
-/// Keeps the error the library throws where the engine stops as it starts, before it searches,
-/// after what the spec printed as it computed the constant definitions and assumptions. The
-/// library prints SANY's warnings before it throws, which it doesn't know here; and what the
-/// constant definitions the engine leaves out of its startup print as TLC computes them isn't
-/// known (fallback.md, "Known wrong outputs").
 fn set_startup_thrown(
     printer: &mut Printer,
     thrown: Thrown,
@@ -6111,7 +5910,6 @@ mod tests {
         fn print(&mut self, _store: &tla_values::Store, _prints: &tla_engine::Prints) {}
     }
 
-    // The engine IR of a model of the module, which is named `name`, and the configuration.
     fn lower(name: &str, module: &str, config: &str) -> tla_ir::Ir {
         let directory =
             std::env::temp_dir().join(format!("prove-it-{name}-{}", std::process::id()));
@@ -6164,9 +5962,6 @@ mod tests {
         }
     }
 
-    // IsSimpleCycle as the ewd998 example's Utils.tla defines it, with Range from the community
-    // modules' Functions.tla, which reads F[i-1] twice: without its memo table, a call over n
-    // nodes evaluates F's body 2^n - 1 times.
     const SIMPLE_CYCLE: &str = r"EXTENDS Integers, Sequences, FiniteSets, TLC
 Range(f) == { f[x] : x \in DOMAIN f }
 IsSimpleCycle(S, r) ==
@@ -6179,8 +5974,6 @@ IsSimpleCycle(S, r) ==
   IN Range(F[Cardinality(S)]) = S
 ";
 
-    // What a search found, from its counts and the fingerprints of its states in order, and on
-    // how many threads it shared a level.
     fn get_found(ir: &tla_ir::Ir, settings: &Settings) -> (String, usize) {
         let outcome = tla_engine::on_nesting_stack(|| search(ir, settings, &mut Quiet));
         match outcome {
@@ -6197,10 +5990,6 @@ IsSimpleCycle(S, r) ==
         }
     }
 
-    // The workers read the ring the search's machine chose as the initial states were computed,
-    // as TLC's do the value it computed at startup (SpecProcessor.processConstantDefns), rather
-    // than choose it again each: within a budget of twice what one thread evaluates, they find
-    // what one thread finds.
     #[test]
     fn shares_the_constants_the_search_computed_with_the_threads() {
         let ir = lower(
@@ -6222,14 +6011,8 @@ IsSimpleCycle(S, r) ==
         assert!(threads > 1);
     }
 
-    // Twice the 9,710 bodies of F that the search evaluates on one thread, choosing RingOfNodes
-    // over 1..5, where each of four threads choosing it again would take about five times that.
     const RING_EVALUATIONS: u64 = 2 * 9_710;
 
-    // A constant the threads read first is computed at most once on each, rather than again at
-    // each level, by those that read it before the search's machine has it: within a budget of
-    // four times the 4,855 bodies of F that choosing RingOfNodes over 1..5 evaluates, and a
-    // fifth for room, they find what one thread finds.
     #[test]
     fn computes_a_constant_the_threads_read_first_at_most_once_on_each() {
         let ir = lower(
@@ -6251,9 +6034,6 @@ IsSimpleCycle(S, r) ==
         assert!(threads > 1);
     }
 
-    // A full memo table of a recursive function forgets what it holds rather than take no more or
-    // turn off, so each state's call over 20 nodes evaluates F's body 20 times rather than
-    // 2^20 - 1, with a room that fills in a few states, on any number of threads.
     #[test]
     fn keeps_memoizing_a_recursive_function_once_its_table_is_full() {
         let ir = lower(
@@ -6276,15 +6056,12 @@ IsSimpleCycle(S, r) ==
         assert!(threads > 1);
     }
 
-    // What one thread and four find in a model whose levels the threads may share, and how many
-    // threads shared one.
     fn get_found_on_threads(name: &str, body: &str, config: &str) -> (String, String, usize) {
         let ir = lower(
             name,
             &format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\n{body}====\n"),
             config,
         );
-        // The native checker's search, which follows TLC's registers.
         let settings = |threads| Settings {
             threads,
             minimum_shared_level: 1,
@@ -6324,9 +6101,6 @@ IsSimpleCycle(S, r) ==
         assert!(threads > 1);
     }
 
-    // What prints, draws or reads a register as the search goes keeps it on one thread: in the
-    // next-state relation, in an invariant, and in an operator, which the compiler keeps by its
-    // definition, that both a constant and the next-state relation apply.
     #[test]
     fn keeps_a_search_that_prints_or_draws_as_it_goes_on_one_thread() {
         for (name, body, config) in [
@@ -6357,9 +6131,6 @@ IsSimpleCycle(S, r) ==
         }
     }
 
-    // An effect a constant has through an operator it applies or a definition its LET makes is
-    // compiled with that definition, which the compiler may use again: only one written in the
-    // constant's own body counts as made at startup.
     #[test]
     fn keeps_a_search_on_one_thread_where_a_constant_draws_through_another_definition() {
         for (name, constant) in [
@@ -6382,7 +6153,6 @@ IsSimpleCycle(S, r) ==
         }
     }
 
-    // The progress a search reported: states generated, distinct and left on the queue.
     struct Progressed(Vec<[u64; 3]>);
 
     impl Reporter for Progressed {
@@ -6395,9 +6165,6 @@ IsSimpleCycle(S, r) ==
         fn print(&mut self, _store: &tla_values::Store, _prints: &tla_engine::Prints) {}
     }
 
-    // TLC reports its progress while its workers expand a level, so a search that shares a level
-    // reports it there too: once a thread claims the state PROVE_IT_TEST_PROGRESS_AT names, with
-    // more than the 4,001 states generated before the level and fewer than the 8,001 after it.
     #[test]
     fn reports_its_progress_inside_a_shared_level() {
         let ir = lower(
@@ -6432,7 +6199,6 @@ IsSimpleCycle(S, r) ==
     }
 }
 
-// MonolithSpecExtractor.config reads lines independently of the module parser.
 fn embedded_config(text: &str, name: &str) -> String {
     let mut active = false;
     let mut result = String::new();

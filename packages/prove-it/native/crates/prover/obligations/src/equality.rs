@@ -1,6 +1,3 @@
-//! tlapm's E_eq: alpha-equivalence of expressions.
-//! A port of `src/obligations/equality.ts`.
-
 use std::collections::HashMap;
 
 use crate::expression::{
@@ -27,8 +24,6 @@ fn is_equal_optional(left: Option<&ExprNode>, right: Option<&ExprNode>) -> bool 
     }
 }
 
-/// The fields as a JavaScript `Map` built from them holds them: each name at its first position,
-/// with its last value.
 fn get_field_map(fields: &[Field]) -> Vec<(&str, &ExprNode)> {
     let mut entries: Vec<(&str, &ExprNode)> = Vec::new();
     let mut positions = HashMap::new();

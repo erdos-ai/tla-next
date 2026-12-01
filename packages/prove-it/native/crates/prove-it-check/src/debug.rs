@@ -1,6 +1,3 @@
-//! `-debugger`'s frames of the search: each state it finds, shown as TLC's debugger shows the
-//! states Init and Next generate.
-
 use std::collections::HashMap;
 use std::net::TcpListener;
 
@@ -91,8 +88,6 @@ pub struct Debugging {
     pub listener: TcpListener,
 }
 
-/// Where Init's or Next's body is, as the front end gives it: name, module, and begin line and
-/// column, end line and column.
 type Place = (String, String, [i32; 4]);
 
 fn get_location(place: &Place) -> Location {
@@ -135,8 +130,6 @@ pub fn prepare(
     let (Some(init), Some(next)) = places else {
         return Err("-debugger where Init or NEXT has no place of its own".to_owned());
     };
-    // The frames point the front end at the root module's file, which holds Init and Next only
-    // where the root module defines them.
     let root = std::path::Path::new(spec_path)
         .file_stem()
         .and_then(|stem| stem.to_str())

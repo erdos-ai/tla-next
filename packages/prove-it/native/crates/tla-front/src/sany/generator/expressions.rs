@@ -1,7 +1,3 @@
-//! The expressions of `generateModule` (`generator.ts` lines 1159–1815): junctions, CASE, EXCEPT,
-//! records, LET, CHOOSE, `generateExpression`, bounds, labels and the parameters and spans of
-//! definitions.
-
 use std::rc::Rc;
 
 use crate::ast::{
@@ -21,7 +17,6 @@ use super::{
     get_numeral_digits, get_operator_node_kind, is_identifier, is_selector, resolve_synonym,
 };
 
-/// `LetUnit`: a unit of a LET, in source order.
 #[derive(Clone, Debug)]
 pub(super) enum LetUnit {
     Recursive(Vec<Rc<Declaration>>),
@@ -29,8 +24,6 @@ pub(super) enum LetUnit {
     Definition(Rc<Definition>),
 }
 
-/// What `getUnresolvedOperator` finds: an infix, prefix or postfix operator that no symbol
-/// defines, with the token SANY names it by. `fixity` is "prefix", "infix" or "postfix".
 #[derive(Clone, Debug)]
 pub(super) struct UnresolvedOperator {
     pub(super) index: usize,
@@ -110,7 +103,6 @@ impl ModuleGenerator<'_> {
         Ok(left)
     }
 
-    /// `generateCase` (generator.ts 1182–1208). `expression` is a `Case`.
     pub(super) fn generate_case(&mut self, expression: &Expr) -> Result<NodeId> {
         let ExpressionKind::Case { arms, other } = &expression.kind else {
             return not_yet("Expected a CASE");
@@ -166,7 +158,6 @@ impl ModuleGenerator<'_> {
         ))
     }
 
-    /// `findTokenBefore` (generator.ts 1210–1215).
     pub(super) fn find_token_before(&self, index: usize, text: &str) -> usize {
         (0..=index)
             .rev()
@@ -174,7 +165,6 @@ impl ModuleGenerator<'_> {
             .unwrap_or(index)
     }
 
-    /// `generateExcept` (generator.ts 1217–1256). `expression` is an `Except`.
     pub(super) fn generate_except(&mut self, expression: &Expr) -> Result<NodeId> {
         let ExpressionKind::Except { function, updates } = &expression.kind else {
             return not_yet("Expected an EXCEPT");
@@ -313,14 +303,12 @@ impl ModuleGenerator<'_> {
         Ok(except_node)
     }
 
-    /// `node.operands.push(operand)` of an OpAppl, whose operands the TypeScript shares.
     fn push_operand(&mut self, node: NodeId, operand: NodeId) {
         if let NodeKind::OpAppl(application) = &mut self.spec.graph.node_mut(node).kind {
             application.operands.push(Some(operand));
         }
     }
 
-    /// `findNameOrKeyword` (generator.ts 1258–1263).
     pub(super) fn find_name_or_keyword(&self, start: usize, name: &str) -> usize {
         self.file
             .tokens
@@ -331,8 +319,6 @@ impl ModuleGenerator<'_> {
             .map_or(start, |(index, _)| index)
     }
 
-    /// `generateRecordFields` (generator.ts 1265–1290): `operator` is "$RcdConstructor" or
-    /// "$SetOfRcds", and `expression` a `Record`.
     pub(super) fn generate_record_fields(
         &mut self,
         operator: &str,
@@ -389,7 +375,6 @@ impl ModuleGenerator<'_> {
         Ok(record)
     }
 
-    /// `getTokenPosition` (generator.ts 1292–1297).
     pub(super) fn get_token_position(&self, index: usize) -> Position {
         let token = &self.file.tokens[index];
         Position {
@@ -398,8 +383,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `getLetUnits` (generator.ts 1326–1354): the units of a LET in source order, with its
-    /// RECURSIVE statements found among its tokens. `expression` is a `Let`.
     pub(super) fn get_let_units(&self, expression: &Expr) -> Vec<LetUnit> {
         let ExpressionKind::Let {
             definitions,
@@ -436,8 +419,6 @@ impl ModuleGenerator<'_> {
                 is_token(file, index, "RECURSIVE") && !is_in_unit
             })
             .collect();
-        // Each RECURSIVE statement declares the parser's declarations from its keyword to the next
-        // statement's, or to the body.
         let get_place = |index: usize| {
             let position = self.get_token_position(index);
             (position.line, position.column)
@@ -470,7 +451,6 @@ impl ModuleGenerator<'_> {
         entries.into_iter().map(|(unit, _)| unit).collect()
     }
 
-    /// `generateLet` (generator.ts 1356–1384). `expression` is a `Let`.
     pub(super) fn generate_let(&mut self, expression: &Expr) -> Result<NodeId> {
         let ExpressionKind::Let { body, .. } = &expression.kind else {
             return not_yet("Expected a LET");
@@ -523,14 +503,12 @@ impl ModuleGenerator<'_> {
                 }),
             ))
         })?;
-        // The LetIn holds its context, which is complete once its body is generated.
         if let NodeKind::LetIn(node) = &mut self.spec.graph.node_mut(let_in).kind {
             node.context = context.context;
         }
         Ok(let_in)
     }
 
-    /// `generateChoose` (generator.ts 1386–1420). `expression` is a `Choose`.
     pub(super) fn generate_choose(&mut self, expression: &Expr) -> Result<NodeId> {
         let ExpressionKind::Choose { pattern, set, body } = &expression.kind else {
             return not_yet("Expected a CHOOSE");
@@ -599,7 +577,6 @@ impl ModuleGenerator<'_> {
         Ok(choose)
     }
 
-    /// `getUnresolvedOperator` (generator.ts 1422–1450). `expression` is an `Apply`.
     pub(super) fn get_unresolved_operator(&self, expression: &Expr) -> Option<UnresolvedOperator> {
         let ExpressionKind::Apply { operator, args, .. } = &expression.kind else {
             return None;
@@ -641,7 +618,6 @@ impl ModuleGenerator<'_> {
         })
     }
 
-    /// `{ ...createNullNode(), isAbsent: true }`.
     pub(super) fn create_absent_node(&mut self) -> NodeId {
         let node = self.create_null_node();
         if let NodeKind::OpAppl(application) = &mut self.spec.graph.node_mut(node).kind {
@@ -650,7 +626,6 @@ impl ModuleGenerator<'_> {
         node
     }
 
-    /// `applyBuiltin` of an operator with the one operand `generateExpression(operand)`.
     fn apply_builtin_to(
         &mut self,
         name: &str,
@@ -661,7 +636,6 @@ impl ModuleGenerator<'_> {
         Ok(self.apply_builtin(name, [operand], location, OpApplBinding::default()))
     }
 
-    /// `expressions.map(generateExpression)`.
     fn generate_expressions(&mut self, expressions: &[Expr]) -> Result<Vec<NodeId>> {
         expressions
             .iter()
@@ -669,7 +643,6 @@ impl ModuleGenerator<'_> {
             .collect()
     }
 
-    /// `generateExpression` (generator.ts 1452–1686).
     pub(super) fn generate_expression(&mut self, expression: &Expr) -> Result<NodeId> {
         let location = self.get_location(expression);
         let file = self.file.clone();
@@ -1030,7 +1003,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `generateBoundsWithRanges` (generator.ts 1688–1711).
     pub(super) fn generate_bounds_with_ranges(
         &mut self,
         bounds: &[Bound],
@@ -1074,9 +1046,6 @@ impl ModuleGenerator<'_> {
         }
     }
 
-    /// `generateLabel` (generator.ts 1713–1782). `expression` is a `Label`.
-    /// The name of the function `node` applies and how many parameters its definition binds,
-    /// where it applies a user-defined function (`$NonRecursiveFcnSpec` or `$RecursiveFcnSpec`).
     fn get_function_parameters(&self, node: NodeId) -> Option<(Name, usize)> {
         let graph = &self.spec.graph;
         let NodeKind::OpAppl(application) = graph.kind(node) else {
@@ -1135,8 +1104,6 @@ impl ModuleGenerator<'_> {
         })
     }
 
-    /// `generateLabel` for a label whose parameters are the tokens at `param_indexes`, and whose
-    /// body, an ASSUME/PROVE when `is_assume_prove`, `generate_body` generates.
     pub(super) fn generate_labeled(
         &mut self,
         name: &Name,
@@ -1272,8 +1239,6 @@ impl ModuleGenerator<'_> {
         Ok(label)
     }
 
-    /// `getParams` (generator.ts 1785–1805): the parameters of a definition's or instance's
-    /// left-hand side, located as SANY locates them.
     pub(super) fn get_params(
         &mut self,
         params: &[OperatorParam],
@@ -1301,8 +1266,6 @@ impl ModuleGenerator<'_> {
             .collect()
     }
 
-    /// `getDefinitionSpan` (generator.ts 1807–1815): the span of a definition or instance at
-    /// `location`, with the LOCAL before it.
     pub(super) fn get_definition_span(&self, location: &Location, is_local: bool) -> TokenSpan {
         let span = self.get_unit_span(location);
         let file = &self.file;

@@ -1,12 +1,4 @@
 // Ported from OCaml: LGPL-2.1 with OCaml's linking exception, not MIT (THIRD_PARTY_NOTICES.md).
-//! A port of OCaml's Format module, which tlapm uses to lay out obligations. Only the parts tlapm
-//! reaches are ported: boxes, breaks, forced newlines and text. The Rust port of
-//! `src/obligations/format.ts`.
-//!
-//! Numbers are `f64`, as the TypeScript's are, so a malformed directive's NaN lays out as it does
-//! there. Where the TypeScript throws (a negative repeat count, an argument `format` was not given)
-//! `render_doc` returns an error, and a directive missing its `>`, on which the TypeScript loops
-//! forever, makes a doc that fails to render.
 
 use crate::errors::{ObligationError, Result};
 use crate::expression::is_js_space;
@@ -19,7 +11,6 @@ enum BoxKind {
     Hov,
     B,
     Fits,
-    /// A name `BOX_KINDS` lacks, which is `undefined` in the TypeScript.
     Unknown,
 }
 
@@ -39,7 +30,6 @@ struct QueueElement<'doc> {
     length: f64,
 }
 
-/// `element` indexes the formatter's elements, which the queue and the scan stack share.
 #[derive(Clone, Copy, Debug)]
 struct ScanElement {
     left_total: f64,
@@ -52,8 +42,6 @@ struct FormatElement {
     width: f64,
 }
 
-/// The TypeScript's queue and scan stack share mutable element objects; here both hold indices
-/// into `elements`, which only grows, so an element the queue has dropped can still be resized.
 struct Formatter<'doc> {
     elements: Vec<QueueElement<'doc>>,
     queue: Vec<usize>,
@@ -75,7 +63,6 @@ const INFINITY: f64 = 1_000_000_010.0;
 
 const UNKNOWN: f64 = -1.0;
 
-/// `Math.min`, which is NaN when either side is.
 fn js_min(left: f64, right: f64) -> f64 {
     if left.is_nan() || right.is_nan() {
         return f64::NAN;
@@ -83,7 +70,6 @@ fn js_min(left: f64, right: f64) -> f64 {
     left.min(right)
 }
 
-/// `" ".repeat(count)`, which throws a RangeError on a negative or infinite count.
 fn get_spaces(count: f64) -> Result<String> {
     if count.is_nan() {
         return Ok(String::new());
@@ -94,7 +80,6 @@ fn get_spaces(count: f64) -> Result<String> {
             "RangeError: Invalid count value: {count}"
         )));
     }
-    // The count is a whole, non-negative, finite number.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     Ok(" ".repeat(whole as usize))
 }
@@ -362,7 +347,6 @@ impl<'doc> Formatter<'doc> {
         self.advance_left()
     }
 
-    /// pp_print_newline: flush, print a newline, and start over with no open boxes.
     fn flush_newline(&mut self) -> Result<()> {
         self.flush()?;
         let mut output = std::mem::take(&mut self.output);
@@ -373,8 +357,6 @@ impl<'doc> Formatter<'doc> {
     }
 }
 
-// Printers build a document of layout commands first and render it once, so names resolve while
-// the printer still knows the context they were bound in.
 #[derive(Clone, Debug, PartialEq)]
 enum Command {
     Open { box_kind: BoxKind, indent: f64 },
@@ -389,14 +371,10 @@ enum Command {
 enum Entry {
     Command(Command),
     Doc(Doc),
-    /// A `%s` or `%a` with no argument left, which the TypeScript pushes as `undefined`.
     Undefined,
-    /// A directive with no closing `>`.
     Malformed,
 }
 
-/// A document of layout commands and nested documents. `Doc::from(vec![...])` stands for the
-/// TypeScript's array literal of docs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Doc(Vec<Entry>);
 
@@ -406,7 +384,6 @@ impl From<Vec<Doc>> for Doc {
     }
 }
 
-/// An argument of `format`: a string for `%s` or a doc for `%a`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FormatArg {
     Text(String),
@@ -431,7 +408,6 @@ impl From<Doc> for FormatArg {
     }
 }
 
-/// `getLength`: the UTF-8 length, which is the string's length when it is ASCII.
 fn get_text(value: String) -> Command {
     #[allow(clippy::cast_precision_loss)]
     let size = value.len() as f64;
@@ -456,7 +432,6 @@ const CUT: Command = Command::Break {
     offset: 0.0,
 };
 
-/// `String(value)` of a doc, an array whose commands are objects.
 fn get_doc_string(doc: &Doc) -> String {
     doc.0
         .iter()
@@ -484,7 +459,6 @@ fn is_decimal_literal(text: &str) -> bool {
     is_digits(whole) && is_digits(fraction) && whole.len() + fraction.len() > 0 && is_exponent
 }
 
-/// `Number(text)` of a string.
 fn get_number(units: &[u16]) -> f64 {
     let decoded = String::from_utf16_lossy(units);
     let trimmed = decoded.trim_matches(is_js_space);
@@ -541,7 +515,6 @@ fn parse_open(directive: &[u16]) -> Command {
     }
 }
 
-/// `pattern.slice(start, end)`, which is empty when start passes end.
 fn get_slice(units: &[u16], start: usize, end: usize) -> &[u16] {
     units.get(start.min(units.len())..end).unwrap_or(&[])
 }
@@ -670,7 +643,6 @@ pub fn format(pattern: &str, args: Vec<FormatArg>) -> Doc {
     Doc(doc)
 }
 
-/// The items' docs between separators; `separator` defaults to `,@ `.
 pub fn format_delimited<Item>(
     items: &[Item],
     mut format_item: impl FnMut(&Item) -> Result<Doc>,
@@ -735,8 +707,6 @@ mod tests {
         format_delimited(&items, |item| Ok(item.clone()), separator).expect("identity items")
     }
 
-    /// Expected layouts from rendering the same docs with `src/obligations/format.ts` under Bun:
-    /// hand-picked cases, then random ones. `None` is a render the TypeScript throws on.
     #[test]
     fn renders_as_the_typescript_does() {
         let cases: Vec<(Doc, u32, Option<&str>)> = vec![
@@ -781,14 +751,14 @@ mod tests {
         (format("@[<hov2>a@;<1>wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww@]", vec![]), 68, Some("a\nwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww")),
         (format("@[<v2>a@;<1.5 2.5>b@]", vec![]), 68, Some("a\n    b")),
         (format("@[<v2>a@;<+1 -0>b@;<Infinity 1>c@]", vec![]), 68, Some("a\n  b\n   c")),
-        (format("@[<h>a@;<-1 0>b@]", vec![]), 68, None /* RangeError: String.prototype.repeat argument must be greater than or equal to 0 and not be Infinity */),
-        (format("@[<v0>a@;<1 -5>b@]", vec![]), 68, None /* RangeError: String.prototype.repeat argument must be greater than or equal to 0 and not be Infinity */),
+        (format("@[<h>a@;<-1 0>b@]", vec![]), 68, None),
+        (format("@[<v0>a@;<1 -5>b@]", vec![]), 68, None),
         (format("@<x>%s", vec!["y".into()]), 68, Some("y")),
         (format("@<2>%s", vec![format("a@ b", vec![]).into()]), 68, Some("[object Object],[object Object],[object Object]")),
         (format("@<2>%s", vec![Doc::from(vec![Doc::from(vec![]), format("a", vec![])]).into()]), 68, Some(",[object Object]")),
         (format("@<2>%s", vec![]), 68, Some("undefined")),
-        (format("a%sb", vec![]), 68, None /* TypeError: undefined is not an object (evaluating 'entry.kind') */),
-        (format("@[<v2>a@ %a@]", vec![]), 68, None /* TypeError: undefined is not an object (evaluating 'entry.kind') */),
+        (format("a%sb", vec![]), 68, None),
+        (format("@[<v2>a@ %a@]", vec![]), 68, None),
         (format("@[<v2>a@ %a@]", vec![text("").into()]), 68, Some("a\n  ")),
         (Doc::from(vec![format("@[<v2>", vec![]), format("a@ b", vec![]), Doc::from(vec![format("c@ d", vec![]), format("@]", vec![])]), format("@ tail", vec![])]), 68, Some("a\n  bc\n  d\ntail")),
         (Doc::from(vec![]), 68, Some("")),

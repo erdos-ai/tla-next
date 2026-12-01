@@ -1,8 +1,5 @@
 //! Ported from Z3 (src/math/polynomial/upolynomial.{h,cpp}, src/util/mpzzp.h,
-//! src/math/polynomial/polynomial_primes.h), MIT license, see z3-license.txt. Univariate
-//! polynomials with integer coefficients, as coefficient arrays from the constant term up with no
-//! leading zeros, over Z or over Z_p. Root isolation by Descartes' rule of signs, Sturm sequences
-//! and refinement of isolating intervals with binary rational endpoints.
+//! src/math/polynomial/polynomial_primes.h), MIT license, see z3-license.txt.
 
 use super::limit::NlsatLimit;
 use super::mpbq::{Mpbq, get_log2, refine_lower, refine_upper};
@@ -10,7 +7,6 @@ use super::{Int, Rational, SmtError, get_gcd};
 
 pub type Upolynomial = Vec<Int>;
 
-/// g_big_primes: the primes mod_gcd tries, in order.
 const BIG_PRIMES: [i64; 231] = [
     39103, 39107, 39113, 39119, 39133, 39139, 39157, 39161, 39163, 39181, 39191, 39199, 39209,
     39217, 39227, 39229, 39233, 39239, 39241, 39251, 39293, 39301, 39313, 39317, 39323, 39341,
@@ -32,7 +28,6 @@ const BIG_PRIMES: [i64; 231] = [
     41467, 41479, 41491, 41507, 41513, 41519, 41521, 41539, 41543, 41549,
 ];
 
-/// mpz div: rounds toward minus infinity.
 fn floor_div(dividend: &Int, divisor: &Int) -> Int {
     let quotient = dividend / divisor;
     if !(dividend % divisor).is_zero() && dividend.is_negative() != divisor.is_negative() {
@@ -42,7 +37,6 @@ fn floor_div(dividend: &Int, divisor: &Int) -> Int {
     }
 }
 
-/// mpz gcd(a, b, x, y, g): a*x + b*y = g. Returns (x, y, g).
 fn get_extended_gcd(first: &Int, second: &Int) -> (Int, Int, Int) {
     let (mut old_r, mut r) = (first.clone(), second.clone());
     let (mut old_s, mut s) = (Int::one(), Int::zero());
@@ -114,11 +108,8 @@ struct DrsFrame {
 
 #[derive(Clone, Debug, Default)]
 pub struct UpolynomialManager {
-    /// Z_p when set, else Z. Coefficients over Z_p lie in the symmetric range around zero. Hensel
-    /// lifting also sets a prime power.
     modulus: Option<Int>,
     is_prime_modulus: bool,
-    /// m_limit: the polynomial manager's, or the solver's.
     pub limit: NlsatLimit,
 }
 
@@ -135,12 +126,10 @@ impl UpolynomialManager {
         self.modulus.as_ref()
     }
 
-    /// field: Z_p for a prime p. Over a prime power, division falls back to pseudo-division.
     fn is_field(&self) -> bool {
         self.modulus.is_some() && self.is_prime_modulus
     }
 
-    /// set_zp
     pub fn set_zp(&mut self, prime: Int) {
         self.modulus = Some(prime);
         self.is_prime_modulus = true;
@@ -156,7 +145,6 @@ impl UpolynomialManager {
         Ok(())
     }
 
-    /// scoped_set_zp. Unlike the TS, it also restores the ring when the body returns an error.
     pub fn with_zp<T>(&mut self, prime: Int, body: impl FnOnce(&mut UpolynomialManager) -> T) -> T {
         let saved_modulus = self.modulus.clone();
         let saved_is_prime = self.is_prime_modulus;
@@ -167,9 +155,6 @@ impl UpolynomialManager {
         result
     }
 
-    // Numerals.
-
-    /// p_normalize
     pub fn normalize_numeral(&self, value: &Int) -> Int {
         let Some(modulus) = &self.modulus else {
             return value.clone();
@@ -190,7 +175,6 @@ impl UpolynomialManager {
         }
     }
 
-    // The inverse of value modulo the current modulus, as inv computes it.
     fn get_inverse(&self, value: &Int, modulus: &Int) -> Int {
         self.normalize_numeral(&get_extended_gcd(&self.normalize_numeral(value), modulus).0)
     }
@@ -202,8 +186,6 @@ impl UpolynomialManager {
         Ok(self.get_inverse(value, modulus))
     }
 
-    /// mpzzp div: exact over Z (rounding toward minus infinity), multiplication by the inverse over
-    /// Z_p.
     fn div_numeral(&self, dividend: &Int, divisor: &Int) -> Int {
         match &self.modulus {
             None => floor_div(dividend, divisor),
@@ -233,8 +215,6 @@ impl UpolynomialManager {
                 .collect(),
         )
     }
-
-    // Core operations.
 
     pub fn get_content(&self, coeffs: &[Int]) -> Int {
         let mut content = Int::zero();
@@ -285,7 +265,6 @@ impl UpolynomialManager {
         )
     }
 
-    /// mul_core: the outer loop runs over the longer polynomial.
     pub fn mul(&self, first: &[Int], second: &[Int]) -> Result<Upolynomial, SmtError> {
         if first.is_empty() || second.is_empty() {
             return Ok(Vec::new());
@@ -382,7 +361,6 @@ impl UpolynomialManager {
         }
     }
 
-    // The polynomial times the inverse of its leading coefficient, as mk_monic computes it.
     fn get_monic(&self, coeffs: &[Int], modulus: &Int) -> Upolynomial {
         if coeffs.last().is_none_or(|leading| *leading == Int::one()) {
             return coeffs.to_vec();
@@ -506,7 +484,6 @@ impl UpolynomialManager {
         let is_field = self.is_field();
         let leading = &divisor[divisor.len() - 1];
         let mut power = 0;
-        // A canceled step ends the loop and leaves the remainder unfinished, as in Z3.
         while self.limit.inc() {
             if remainder.len() < divisor.len() {
                 return RemWithPower { remainder, power };
@@ -553,7 +530,6 @@ impl UpolynomialManager {
         }
     }
 
-    /// divides: whether divisor divides dividend, checking only the leading coefficients.
     pub fn divides(&self, dividend: &[Int], divisor: &[Int]) -> bool {
         if divisor.is_empty() {
             return false;
@@ -619,8 +595,6 @@ impl UpolynomialManager {
         Some(trim(result))
     }
 
-    // GCD.
-
     fn euclid_gcd(&self, first: &[Int], second: &[Int]) -> Result<Upolynomial, SmtError> {
         if first.is_empty() {
             return Ok(self.flip_sign_if_lm_neg(&self.set(second)));
@@ -646,8 +620,6 @@ impl UpolynomialManager {
         })
     }
 
-    /// CRA_combine_images: the image modulo bound * prime, in the symmetric range. Returns the
-    /// coefficients and the new bound.
     fn combine_images(
         &self,
         image: &[Int],
@@ -680,8 +652,6 @@ impl UpolynomialManager {
         (result, new_bound)
     }
 
-    /// mod_gcd: the gcd over Z from images modulo big primes, combined by the Chinese remainder
-    /// theorem.
     fn mod_gcd(&mut self, first: &[Int], second: &[Int]) -> Result<Upolynomial, SmtError> {
         let content_u = self.get_content(first);
         let content_v = self.get_content(second);
@@ -712,8 +682,6 @@ impl UpolynomialManager {
             if image.len() <= 1 {
                 return Ok(vec![content_g]);
             }
-            // The first image, or one of lower degree, replaces the accumulated image. Before the
-            // first image the bound is zero, which is even.
             if image.len() < combined.len() || (&bound % &Int::from(2)).is_zero() {
                 combined = image;
                 bound = prime;
@@ -747,7 +715,6 @@ impl UpolynomialManager {
         }
     }
 
-    /// square_free: p divided by gcd(p, p'), normalized.
     pub fn square_free(&mut self, coeffs: &[Int]) -> Result<Upolynomial, SmtError> {
         if coeffs.len() <= 1 {
             return Ok(self.set(coeffs));
@@ -801,8 +768,6 @@ impl UpolynomialManager {
         })
     }
 
-    // Transformations.
-
     pub fn has_zero_roots(&self, coeffs: &[Int]) -> bool {
         coeffs.first().is_some_and(Int::is_zero)
     }
@@ -815,7 +780,6 @@ impl UpolynomialManager {
         coeffs[index..].to_vec()
     }
 
-    /// has_one_half_root: 2^n * p(1/2) = 0.
     fn has_one_half_root(&self, coeffs: &[Int]) -> bool {
         if coeffs.is_empty() {
             return true;
@@ -830,7 +794,6 @@ impl UpolynomialManager {
         result.is_zero()
     }
 
-    /// descartes_bound_0_1: the sign changes of (x+1)^n p(1/(x+1)), stopping above 1.
     fn descartes_bound01(&self, coeffs: &[Int]) -> Result<u32, SmtError> {
         if coeffs.len() <= 1 {
             return Ok(0);
@@ -860,7 +823,6 @@ impl UpolynomialManager {
         Ok(changes)
     }
 
-    /// translate: p(x + 1).
     pub fn translate(&self, coeffs: &[Int]) -> Result<Upolynomial, SmtError> {
         let mut result = coeffs.to_vec();
         let degree = result.len().saturating_sub(1);
@@ -892,7 +854,6 @@ impl UpolynomialManager {
         Ok(result)
     }
 
-    /// compose_2n_p_x_div_2: 2^n * p(x/2).
     fn compose2n_p_x_div2(&self, coeffs: &[Int]) -> Upolynomial {
         let degree = coeffs.len().saturating_sub(1);
         coeffs
@@ -902,7 +863,6 @@ impl UpolynomialManager {
             .collect()
     }
 
-    /// p_minus_x: p(-x).
     pub fn p_minus_x(&self, coeffs: &[Int]) -> Upolynomial {
         coeffs
             .iter()
@@ -922,7 +882,6 @@ impl UpolynomialManager {
         coeffs.iter().rev().cloned().collect()
     }
 
-    /// compose_p_2k_x: p(2^k * x).
     fn compose_p2k_x(&self, coeffs: &[Int], k: u32) -> Upolynomial {
         coeffs
             .iter()
@@ -931,7 +890,6 @@ impl UpolynomialManager {
             .collect()
     }
 
-    /// compose_an_p_x_div_a: a^n * p(x/a).
     fn compose_an_p_x_div_a(&self, coeffs: &[Int], factor: &Int) -> Upolynomial {
         let degree = coeffs.len() - 1;
         coeffs
@@ -965,9 +923,6 @@ impl UpolynomialManager {
             .collect()
     }
 
-    // Signs.
-
-    /// eval_sign_at for a binary rational: the sign of (2^k)^n * p(b).
     pub fn eval_sign_at_bq(&self, coeffs: &[Int], value: &Mpbq) -> i32 {
         if coeffs.is_empty() {
             return 0;
@@ -1082,8 +1037,6 @@ impl UpolynomialManager {
         )
     }
 
-    // Root bounds.
-
     /// knuth_positive_root_upper_bound: k with every positive root below 2^k.
     pub fn knuth_positive_root_upper_bound(&self, coeffs: &[Int]) -> u32 {
         if coeffs.is_empty() {
@@ -1127,9 +1080,6 @@ impl UpolynomialManager {
             .max(self.knuth_negative_root_upper_bound(&reversed))
     }
 
-    // Root isolation by Descartes' rule of signs.
-
-    /// push_child_frames: the halves (0, 1/2) and (1/2, 1), as 2^n p(x/2) and its translation.
     fn push_child_frames(
         &self,
         coeffs: &[Int],
@@ -1153,7 +1103,6 @@ impl UpolynomialManager {
         Ok(())
     }
 
-    /// The interval (0, 1), or the point 1/2, of the top frame mapped back through its ancestors.
     fn map_to_root(&self, frames: &[DrsFrame], value: &Mpbq) -> Mpbq {
         let mut result = value.clone();
         let mut index = frames.len().checked_sub(1);
@@ -1223,8 +1172,6 @@ impl UpolynomialManager {
         Ok(())
     }
 
-    /// drs_isolate_roots: the positive roots in (0, 2^k) and the negative ones in (-2^k', 0), each
-    /// found as the roots in (0, 1) of p(2^k x) or p(-2^k' x) and scaled back.
     fn drs_isolate_roots(
         &self,
         coeffs: &[Int],
@@ -1281,9 +1228,6 @@ impl UpolynomialManager {
         Ok(result)
     }
 
-    // Sturm sequences.
-
-    /// A canceled step ends the sequence early, as in Z3.
     fn sturm_seq_core(&self, mut sequence: Vec<Upolynomial>) -> Vec<Upolynomial> {
         while self.limit.inc() {
             let remainder = self.srem(&sequence[sequence.len() - 2], &sequence[sequence.len() - 1]);
@@ -1309,8 +1253,6 @@ impl UpolynomialManager {
             self.mul(&self.derivative(first), second)?,
         ]))
     }
-
-    // Refinement.
 
     /// isolating2refinable: an isolating interval of a square-free polynomial turned into one whose
     /// endpoint signs differ, or the root it contains.
@@ -1630,8 +1572,6 @@ mod tests {
         format!(" {}", if is_true { 1 } else { 0 })
     }
 
-    // Isolates the roots of the square-free part, then makes each interval refinable, refines it
-    // to width 1/2^20, and reports the root's index and the interval normalized around zero.
     fn show_isolation(um: &mut UpolynomialManager, coeffs: &[Int]) -> String {
         let square_free = um.square_free(coeffs).expect("no limit");
         let isolated = um.sqf_isolate_roots(&square_free).expect("no limit");
@@ -1700,8 +1640,6 @@ mod tests {
         sequence.iter().map(|coeffs| show_coeffs(coeffs)).collect()
     }
 
-    // The harness commands: <op> <coefficients from the constant term up> [; <operand>]. The ops
-    // starting with z take a prime first and run over Z_p.
     fn run_upolynomial_command(input: &str) -> String {
         let words: Vec<&str> = input.split(' ').collect();
         let op = words[0];
@@ -1855,10 +1793,6 @@ mod tests {
         }
     }
 
-    // Products of random factors up to degree 3, so with repeated, rational and irrational roots,
-    // and what Z3's upolynomial manager computes for them: root isolation and refinement, gcds
-    // over Z and Z_p, pseudo-division, Sturm sequences and the transformations algebraic numbers
-    // use.
     #[test]
     fn computes_univariate_polynomials_as_z3() {
         let failures: Vec<String> = read_fixture("upolynomial.json")

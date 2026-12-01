@@ -1,9 +1,3 @@
-//! The answers to the liveness checker's questions about a search's states, as `live.ts`'s
-//! `createLiveOracle` gives them, computed for every state and step at once so that the
-//! interpreter crosses into the engine once for all of them (DESIGN.md 5.1). Each answer is 1 for
-//! true, 0 for false, or [`UNKNOWN`] where the engine stops, which the interpreter answers itself,
-//! failing where TLC fails.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,20 +12,12 @@ use crate::machine::{Eval, Machine, Printed, UNASSIGNED};
 
 pub const UNKNOWN: u8 = 2;
 
-/// The most answers an atom that reads TLCGet("diameter") takes, one per state or step for each
-/// diameter: past them the interpreter answers it.
 const MAXIMUM_DIAMETER_ANSWERS: usize = 1 << 26;
 
-/// What PROVE_IT_LIVE_CHECK finds when ENABLED from the steps the search took differs from
-/// ENABLED run.
 pub const ENABLED_DIFFERS: &str = "ENABLED from the steps the search took differs from ENABLED run";
 
-/// What PROVE_IT_LIVE_CHECK finds when an action the steps the search took answer, evaluated on a
-/// step, differs.
 pub const STEPS_DIFFER: &str = "an action the steps the search took answer differs from its run";
 
-/// What PROVE_IT_LIVE_CHECK finds when a subscript's variables tell a step from the subscript's
-/// values otherwise.
 pub const SUBSCRIPT_DIFFERS: &str = "a subscript's variables on a step differ from its values";
 
 /// The states of a search and its steps: those from state i between `edge_offsets[i]` and
@@ -70,9 +56,6 @@ pub struct LiveGraph<'g> {
     pub asked: Option<&'g [bool]>,
 }
 
-/// How a step is told to leave a subscript unchanged: by the subscript's value on each of its
-/// states, by the values of the state variables it is a tuple of, or, where it is a tuple of every
-/// variable and equal states are one state, by whether the step reaches another state.
 #[derive(Clone, Copy)]
 enum Subscript<'a> {
     Value(&'a Eval),
@@ -115,17 +98,11 @@ fn are_slots_unchanged(
     Ok(true)
 }
 
-/// What the steps the search took answer of an action atom on each step whose subscript changed:
-/// true of every step where the action is Next or all of TLC's actions, or of the steps the
-/// actions it splits into took, or a walk through its pieces took.
 enum Taken {
     All,
     Steps(Vec<bool>),
 }
 
-/// Which of the steps the search took an action atom's split or pieces mark as the action's: all
-/// of them where the action is Next or all of TLC's actions, the steps labelled with one of the
-/// actions it splits into, or the steps a walk through its pieces took; or none it can tell.
 #[derive(Clone, Copy)]
 enum Marks<'a> {
     Unknown,
@@ -167,14 +144,9 @@ impl<'a> Marks<'a> {
         }
     }
 
-    /// The successors the marked steps from a state reach, sorted into `marked`: TLC evaluates
-    /// the action once for each successor, so it holds of every step to a successor one marked
-    /// step reaches.
     fn successors(&self, graph: &LiveGraph<'_>, index: usize, marked: &mut Vec<u32>) {
         let steps = graph.edge_offsets[index] as usize..graph.edge_offsets[index + 1] as usize;
         marked.clear();
-        // A loop for each kind of mark, read once a step; where every step is marked or none can
-        // be told, `taken` reads no successors.
         match *self {
             Marks::Unknown | Marks::All => return,
             Marks::Labels { actions, labels } => marked.extend(
@@ -196,7 +168,6 @@ impl<'a> Marks<'a> {
         marked.sort_unstable();
     }
 
-    /// Whether the steps answer the action on a step from the state, given its `successors`.
     fn taken(&self, graph: &LiveGraph<'_>, edge: usize, marked: &[u32]) -> Option<bool> {
         match self {
             Marks::Unknown => None,
@@ -221,8 +192,6 @@ impl Taken {
         }
     }
 
-    // Each state's steps are read on their own, so the states are split between the threads,
-    // each writing the answers of its states' steps.
     fn of_steps(graph: &LiveGraph<'_>, marks: Marks<'_>, threads: usize) -> Taken {
         let mut answers = vec![false; graph.edges.len()];
         let of_states = |states: std::ops::Range<usize>, answers: &mut [bool]| {
@@ -269,9 +238,6 @@ impl Taken {
     }
 }
 
-/// An action atom the helpers answer with the others of its subscript: its action, its subscript,
-/// what marks the steps its split or pieces take, and the ENABLED of its fairness on each state,
-/// where the checker asks about no step from a state where that is false.
 struct Member<'a> {
     action: &'a Eval,
     subscript: Option<Subscript<'a>>,
@@ -300,7 +266,6 @@ impl Table {
     }
 }
 
-// Keeps what the evaluation at the position printed.
 fn keep_printed(
     machine: &mut Machine<'_>,
     prints: &mut Vec<(usize, Vec<Printed>)>,
@@ -323,12 +288,8 @@ struct Evaluator<'m, 'p, 'g> {
     machine: &'m mut Machine<'p>,
     graph: &'g LiveGraph<'g>,
     unassigned: Vec<Id>,
-    // The epoch each state is current under, 0 until it first is: a state keeps one epoch for the
-    // whole of the answers, so what its steps evaluate of it is cached across them.
     epochs: Vec<u64>,
     current: Option<usize>,
-    // Under PROVE_IT_LIVE_CHECK, whether a subscript's variables told a step otherwise than its
-    // values, which are then compared too.
     is_checked: bool,
     differs: bool,
 }
@@ -388,7 +349,6 @@ impl Evaluator<'_, '_, '_> {
         answer(eval(self.machine))
     }
 
-    // A subscript's value on each state, evaluated once each.
     fn subscript_value(
         &mut self,
         values: &mut [Id],
@@ -426,7 +386,6 @@ impl Evaluator<'_, '_, '_> {
         }
     }
 
-    // `is_unchanged`, compared under PROVE_IT_LIVE_CHECK with what the subscript's values give.
     fn is_step_unchanged(
         &mut self,
         values: &mut [Id],
@@ -442,8 +401,6 @@ impl Evaluator<'_, '_, '_> {
         unchanged
     }
 
-    // An action on a step, false where the subscript's value is unchanged, and else what the steps
-    // the search took answer of it (`taken`), where they do.
     fn action(
         &mut self,
         values: &mut [Id],
@@ -470,9 +427,6 @@ impl Evaluator<'_, '_, '_> {
         answer(action(self.machine))
     }
 
-    // The actions, as bits of `words` words for each expanded state, that took a step from the
-    // state changing the subscript, and the states where the subscript failed on a step, which
-    // `enabled_from_steps` scans instead. A step of an action already found isn't evaluated.
     fn changed_actions(
         &mut self,
         values: &mut [Id],
@@ -501,8 +455,6 @@ impl Evaluator<'_, '_, '_> {
         (changed, failed)
     }
 
-    // Whether a step from the state that the steps' actions take changes the subscript, scanning
-    // the steps in the order generated.
     fn enabled_from_steps(&mut self, values: &mut [Id], steps: &EnabledSteps, index: usize) -> u8 {
         let graph = self.graph;
         let subscript = Subscript::of(graph, &steps.subscript, steps.slots.as_deref());
@@ -524,24 +476,18 @@ impl Evaluator<'_, '_, '_> {
     }
 }
 
-// A run of states a helper answers, from `start` on, each current under an epoch of the helper's,
-// so that what the state's steps evaluate of it is cached across them.
 struct Run<'m, 'p, 'g> {
     machine: &'m mut Machine<'p>,
     graph: &'g LiveGraph<'g>,
     start: usize,
     epochs: Vec<u64>,
     unassigned: Vec<Id>,
-    // A subscript's value on each state the helper evaluated it on, in the helper's store, once
-    // it evaluates one.
     subscripts: Vec<Id>,
-    // The successors a state's marked steps reach, for the action atom being answered.
     marked: Vec<u32>,
 }
 
 impl Run<'_, '_, '_> {
     fn set_current(&mut self, index: usize) {
-        // A state past the run, the target of a step, is current under an epoch of its own.
         let epoch = match self.epochs.get_mut(index.wrapping_sub(self.start)) {
             Some(epoch) => {
                 if *epoch == 0 {
@@ -572,7 +518,6 @@ impl Run<'_, '_, '_> {
         Ok(value)
     }
 
-    // UNCHANGED v of a step: `Evaluator::is_unchanged` on a helper.
     fn is_unchanged(
         &mut self,
         subscript: Subscript<'_>,
@@ -598,10 +543,6 @@ impl Run<'_, '_, '_> {
         answer(eval(self.machine))
     }
 
-    // An action on a step, false where the subscript's value is unchanged, and else what the steps
-    // the search took answer of it, where they do. Only the states asked
-    // about have their subscript evaluated, as on one thread, and an evaluation that fails leaves
-    // the step unknown on either.
     fn action(
         &mut self,
         action: &Eval,
@@ -627,9 +568,6 @@ impl Run<'_, '_, '_> {
         answer(action(self.machine))
     }
 
-    // The actions that took a step from the state changing the subscript, as bits of `words`
-    // words pushed to `changed`, and whether the subscript failed on one of its steps, pushed to
-    // `failed`: `Evaluator::changed_actions` for one state, on a helper.
     fn changed_actions(
         &mut self,
         subscript: Subscript<'_>,
@@ -659,8 +597,6 @@ impl Run<'_, '_, '_> {
     }
 }
 
-// Where the first `count` states split into `threads` runs of about the same `weight`: the end of
-// each run, the last of them `count`.
 fn split_states(count: usize, weight: impl Fn(usize) -> usize, threads: usize) -> Vec<usize> {
     let total: usize = (0..count).map(&weight).sum();
     let share = total.div_ceil(threads.max(1)).max(1);
@@ -676,11 +612,6 @@ fn split_states(count: usize, weight: impl Fn(usize) -> usize, threads: usize) -
     ends
 }
 
-// What `answer` gives for each of the first `count` states, on the helpers: each answers a run of
-// the states, of about the same `weight`, on the store of the machine that answers the rest, into
-// answers of its own, which come back in the runs' order. Each evaluation is the same on any
-// thread, since none prints, draws or reads what the search keeps. Each helper's overlay copies
-// the store's values, as each thread of a parallel search does.
 fn on_helpers<T: Default + Send>(
     machine: &mut Machine<'_>,
     helpers: &mut [Machine<'_>],
@@ -696,7 +627,6 @@ fn on_helpers<T: Default + Send>(
     // again with its own generator.
     let onces = &machine.onces;
     let deep_onces = &machine.deep_onces;
-    // Each helper writes files for the check this thread runs ([`tla_values::written`]).
     let journal = tla_values::written::current();
     let parts: Vec<T> = std::thread::scope(|scope| {
         let threads: Vec<_> = helpers
@@ -709,8 +639,6 @@ fn on_helpers<T: Default + Send>(
                     .stack_size(NESTING_STACK_BYTES)
                     .spawn_scoped(scope, move || {
                         let _entered = journal.as_ref().map(tla_values::written::Journal::enter);
-                        // What the helper cached in an earlier run may name values of the
-                        // overlay it lays again, or ids the store has given since.
                         helper.forget_from(0);
                         helper.onces.clone_from(onces);
                         helper.deep_onces.clone_from(deep_onces);
@@ -747,8 +675,6 @@ fn on_helpers<T: Default + Send>(
     parts
 }
 
-/// A subscript's values on the states and, for each expanded state, the actions that took a step
-/// changing it, as bits, unless it failed on one of the state's steps.
 struct Changes {
     values: Vec<Id>,
     actions: Vec<u64>,
@@ -792,10 +718,7 @@ pub fn answer_atoms(
         differs: false,
     };
     let mut tables = Vec::with_capacity(atoms.len());
-    // For each subscript the steps answer ENABLED with, its values on the states and the actions
-    // that changed it from each, which atoms with the same subscript share.
     let mut changes: HashMap<SubscriptKey, Changes> = HashMap::new();
-    // The tables of the action atoms answered on the helpers with an earlier one, by position.
     let mut pending: HashMap<usize, Table> = HashMap::new();
     let words = graph
         .labels
@@ -823,9 +746,6 @@ pub fn answer_atoms(
             });
             continue;
         }
-        // An atom that reads TLCGet("diameter") is answered for each diameter from 1 to the last,
-        // and left to the interpreter where the search isn't complete or the answers for every
-        // diameter wouldn't fit in memory.
         let is_diameter_read = diameter_atoms.get(position) == Some(&true);
         let is_too_deep = last_diameter.is_some_and(|last| {
             (graph.edges.len() + graph.count).saturating_mul(last as usize)
@@ -984,10 +904,6 @@ pub fn answer_atoms(
                     }
                 }
                 Atom::Action { key, .. } if is_shared => {
-                    // This atom and the action atoms after it whose subscripts share its values,
-                    // each with the ENABLED of its fairness answered already, in one pass of the
-                    // helpers: a helper evaluates the subscript on each of its states once for
-                    // them all, and marks the state's steps once for each.
                     let group: Vec<usize> = (position..atoms.len())
                         .filter(|&at| match &atoms[at] {
                             Atom::Action {
@@ -1034,8 +950,6 @@ pub fn answer_atoms(
                         })
                         .collect();
                     let members = &members;
-                    // A state's steps and its stuttering step in one run, so that the helper
-                    // evaluates the subscript on the state once for them all.
                     let parts: Vec<Vec<(Vec<u8>, Vec<u8>)>> = on_helpers(
                         evaluator.machine,
                         helpers,
@@ -1087,7 +1001,6 @@ pub fn answer_atoms(
                         },
                     );
                     let mut own = None;
-                    // A helper that had no states answered nothing.
                     for (member, &at) in group.iter().enumerate() {
                         let mut answers = Vec::with_capacity(graph.edges.len() + graph.count);
                         for part in parts.iter().filter_map(|part| part.get(member)) {
@@ -1199,10 +1112,6 @@ pub fn answer_atoms(
                             Subscript::of(graph, &steps.subscript, steps.slots.as_deref());
                         changes.remove(&steps.key).unwrap_or_else(|| {
                             if is_shared {
-                                // The helpers evaluate the subscript in overlays of their own, so
-                                // its values stay unassigned here: a state whose subscript
-                                // failed on a step, which `enabled_from_steps` scans, evaluates
-                                // them again on this thread.
                                 let parts: Vec<(Vec<u64>, Vec<bool>)> = on_helpers(
                                     evaluator.machine,
                                     helpers,
@@ -1241,7 +1150,6 @@ pub fn answer_atoms(
                             }
                         })
                     });
-                    // The actions A splits into, as bits, or all of them.
                     let mask: Vec<u64> = match steps.and_then(|steps| steps.actions.as_ref()) {
                         Some(actions) => (0..words)
                             .map(|word| {
@@ -1252,7 +1160,6 @@ pub fn answer_atoms(
                             .collect(),
                         None => vec![u64::MAX; words],
                     };
-                    // What the steps answer of each state, UNKNOWN where ENABLED must run.
                     let mut answers: Vec<u8> = (0..graph.count)
                         .map(|index| match (steps, &mut changed) {
                             (Some(steps), Some(changed))
@@ -1271,8 +1178,6 @@ pub fn answer_atoms(
                         })
                         .collect();
                     match run {
-                        // ENABLED run on the states the steps don't answer, on the helpers, each
-                        // state's evaluation the same on any thread.
                         Ok(eval) if is_shared && answers.contains(&UNKNOWN) => {
                             let asked = &answers;
                             let ran = on_helpers(
@@ -1369,7 +1274,6 @@ impl LiveAnswers<'_, '_, '_> {
         &self.states[index as usize * self.width..(index as usize + 1) * self.width]
     }
 
-    // An atom of a state, with no next state.
     fn of_state(&self, index: u32, eval: &Eval) -> Outcome<Id> {
         let machine = &mut **self.machine.borrow_mut();
         let epoch = machine.next_epoch();

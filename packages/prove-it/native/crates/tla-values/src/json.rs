@@ -99,8 +99,6 @@ pub fn write_json(store: &Store, id: Id, out: &mut Vec<u16>) -> Outcome<()> {
     Ok(())
 }
 
-/// Check the in-memory JSON string before the recursive writer reads it. The store can share a
-/// child at different depths, so keep the greatest depth at which each value has been reached.
 /// [`write_json`] of a function of one key, written as `key`: TLC's text of the key as it built
 /// it, where the store may hold the key as another value of its text (`getObjectNode`).
 pub fn write_json_with_key(store: &Store, id: Id, key: &[u16], out: &mut Vec<u16>) -> Outcome<()> {
@@ -199,23 +197,18 @@ pub const JSON_UNPARSED: Bail = Bail("JSON that TLC's Json module fails to parse
 /// number that isn't a 32-bit integer.
 pub const JSON_UNCONVERTED: Bail = Bail("a JSON value TLC's Json module fails to convert");
 
-/// Gson's troubleshooting page for malformed JSON (`TroubleshootingGuide.createUrl`).
 const MALFORMED_JSON_URL: &str =
     "https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json";
-/// `JsonReader.DEFAULT_NESTING_LIMIT`.
 const NESTING_LIMIT: usize = 255;
 /// `JsonReader.BUFFER_SIZE`: a number that fills the buffer is read as an unquoted literal.
 const BUFFER_SIZE: usize = 1024;
 
-/// What Gson's `JsonReader` throws: a `MalformedJsonException`, or the `EOFException` of input
-/// that ends before a value, each with its message.
 enum ReadError {
     Malformed(Vec<u16>),
     EndOfInput(Vec<u16>),
 }
 
 impl ReadError {
-    /// The message of the `JsonSyntaxException` that wraps it, its `toString`.
     fn message(self) -> Vec<u16> {
         let (class, message) = match self {
             ReadError::Malformed(message) => {
@@ -263,7 +256,6 @@ enum Peeked {
     Eof,
 }
 
-/// The `NUMBER_CHAR_*` states of `peekNumber`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NumberChar {
     None,
@@ -636,7 +628,6 @@ impl<'a> Reader<'a> {
                 self.check_lenient()?;
                 match self.text[self.pos] {
                     peek if peek == unit('*') => {
-                        // A /* c-style comment */.
                         self.pos += 1;
                         if !self.skip_to_comment_end() {
                             return Err(self.syntax_error("Unterminated comment"));
@@ -644,7 +635,6 @@ impl<'a> Reader<'a> {
                         p = self.pos + 2;
                     }
                     peek if peek == unit('/') => {
-                        // A // end-of-line comment.
                         self.pos += 1;
                         self.skip_to_end_of_line();
                         p = self.pos;
@@ -680,7 +670,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    // `skipTo("*/")`.
     fn skip_to_comment_end(&mut self) -> bool {
         while self.pos + 2 <= self.text.len() {
             if self.text[self.pos] == unit('\n') {
@@ -782,7 +771,6 @@ impl<'a> Reader<'a> {
         self.path_indices[self.stack_size - 1] += 1;
     }
 
-    // `nextString`, of the token `peek` found.
     fn next_string(&mut self) -> Read<Vec<u16>> {
         let value = match self.peeked {
             Peeked::Unquoted => self.next_unquoted_value()?,
@@ -816,7 +804,6 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    // `JsonElementTypeAdapter.read`, of the token `peek` found.
     fn element(&mut self) -> Read<Json> {
         Ok(match self.peek()? {
             Peeked::BeginArray => {
@@ -827,7 +814,6 @@ impl<'a> Reader<'a> {
                 while self.has_next()? {
                     elements.push(self.element()?);
                 }
-                // `endArray`.
                 self.stack_size -= 1;
                 self.count_value();
                 Json::Array(elements)
@@ -845,7 +831,6 @@ impl<'a> Reader<'a> {
                         None => members.push((name, value)),
                     }
                 }
-                // `endObject`.
                 self.stack_size -= 1;
                 self.path_names[self.stack_size] = None;
                 self.count_value();
@@ -864,7 +849,6 @@ impl<'a> Reader<'a> {
             Peeked::Unquoted | Peeked::SingleQuoted | Peeked::DoubleQuoted => {
                 Json::Text(self.next_string()?)
             }
-            // `peek` gives a value where `JsonElementTypeAdapter` reads one.
             Peeked::None
             | Peeked::EndObject
             | Peeked::EndArray
@@ -881,7 +865,6 @@ impl<'a> Reader<'a> {
 /// null fails the strict check that nothing does.
 pub fn parse_json(text: &[u16]) -> Result<Json, Vec<u16>> {
     let mut reader = Reader::new(text);
-    // `Streams.parse`.
     match reader.peek() {
         Err(ReadError::EndOfInput(_)) => return Ok(Json::Null),
         Err(error) => return Err(error.message()),
@@ -992,7 +975,6 @@ fn to_integer(source: &[u16]) -> Option<i32> {
     String::from_utf16(source).ok()?.parse().ok()
 }
 
-/// A string ranked as `rankString` ranks it.
 fn ranked_string(store: &mut Store, text: &[u16]) -> Outcome<Id> {
     if let Some(string) = store.find_str(text)
         && store.text_rank_of(string) < 0
@@ -1073,7 +1055,6 @@ pub fn decode_file_text(bytes: &[u8]) -> Vec<u16> {
     while at < bytes.len() {
         let rest = &bytes[at..];
         let b1 = rest[0];
-        // How many bytes a character or a malformed sequence takes, and the character.
         let (taken, unit): (usize, Option<u32>) = match b1 {
             0x00..=0x7F => (1, Some(u32::from(b1))),
             0xC2..=0xDF => match rest.get(1) {
@@ -1129,7 +1110,6 @@ pub fn decode_file_text(bytes: &[u8]) -> Vec<u16> {
                     _ => (rest.len(), None),
                 }
             }
-            // C0, C1, a continuation byte, F8 to FF.
             _ => (1, None),
         };
         match unit {
@@ -1182,7 +1162,6 @@ mod tests {
         }
     }
 
-    // Valid UTF-8 decodes as Rust decodes it.
     #[test]
     fn decodes_valid_utf8_as_rust_does() {
         let text = "a\u{7F}\u{80}\u{7FF}\u{800}\u{D7FF}\u{E000}\u{FFFF}\u{10000}\u{10FFFF}";

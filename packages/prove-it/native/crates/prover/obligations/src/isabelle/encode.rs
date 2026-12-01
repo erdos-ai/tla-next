@@ -1,6 +1,4 @@
 // Ported from tlapm's src/backend/isabelle.ml (BSD licensed, see LICENSE-tlapm).
-//! An obligation as the Isabelle/TLA+ theory tlapm writes for Isabelle to prove with a tactic. A
-//! port of `src/prover/isabelle/encode.ts`.
 
 use crate::errors::{ObligationError, Result};
 use crate::expression::{
@@ -100,7 +98,6 @@ fn get_nonfix(builtin: Builtin) -> Result<Option<(String, usize)>> {
     }
 }
 
-/// thy_header's tdoms_table: the operators the theory declares, with their arities.
 const DECLARED: [(&str, usize); 8] = [
     ("Real", 0),
     ("/", 2),
@@ -134,7 +131,6 @@ fn get_successors(integer: &str) -> Result<String> {
     ))
 }
 
-/// thy_header.
 fn get_theory_header(name: &str, is_verbose: bool) -> Result<Vec<String>> {
     let mut lines = vec![
         "(* automatically generated -- do not edit manually *)".to_owned(),
@@ -147,7 +143,6 @@ fn get_theory_header(name: &str, is_verbose: bool) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-/// The closures of `printLemma`, over the names bound where they print.
 struct Printer {
     context: Context,
 }
@@ -173,7 +168,6 @@ impl Printer {
         push_name(&mut self.context, "");
     }
 
-    /// A binder's name binds in what prints inside it.
     fn with_bound(
         &mut self,
         name: &str,
@@ -185,7 +179,6 @@ impl Printer {
         Ok(printed)
     }
 
-    /// pp_print_expr: every expression, apart from the obligation's sequent, prints in parentheses.
     fn print_expr(&mut self, expression: &Expr) -> Result<String> {
         Ok(format!("({})", self.format_expr(expression)?))
     }
@@ -305,7 +298,6 @@ impl Printer {
         }
     }
 
-    /// pp_print_sequent_inner: a sequent inside an expression, as a meta-level implication.
     fn print_nested_sequent(&mut self, context: &[Hyp], active: &Expr) -> Result<String> {
         let Some((hyp, rest)) = context.split_first() else {
             return self.print_expr(active);
@@ -633,8 +625,6 @@ impl Printer {
         }
     }
 
-    /// pp_print_sequent_outer: the obligation's sequent as the lines of a lemma's fixes, assumes
-    /// and shows. A pragma's definition ends it with an empty line in place of the goal.
     fn print_sequent(&mut self, sequent: &Sequent) -> Result<Vec<String>> {
         let mut lines = Vec::new();
         for hyp in &sequent.context {
@@ -701,7 +691,6 @@ impl Printer {
     }
 }
 
-/// pp_print_expr on an obligation after Backend.Prep has shipped it.
 fn print_lemma(sequent: &Sequent) -> Result<Lemma> {
     let mut printer = Printer {
         context: create_context(),
@@ -744,12 +733,10 @@ pub struct IsabelleProof {
     pub tactic: String,
 }
 
-/// Isabelle.thy_init, thy_write and thy_close.
 pub fn encode_isabelle_theory(name: &str, proofs: &[IsabelleProof]) -> Result<String> {
     join_isabelle_theory(name, proofs.iter().map(write_isabelle_proof).collect())
 }
 
-/// Isabelle.thy_write: a proof's lines of the theory.
 pub fn write_isabelle_proof(proof: &IsabelleProof) -> Result<Vec<String>> {
     let id = proof.id;
     Ok(vec![
@@ -783,8 +770,6 @@ mod tests {
     use super::*;
     use crate::first_order::test_cases::{describe, get_cases, to_sequent};
 
-    /// Every shared case encodes to the same theory, or fails with the same error, as
-    /// `src/prover/isabelle/encode.ts` under Bun, and so does a theory of several proofs.
     #[test]
     fn encodes_as_the_typescript_does() {
         let cases = get_cases();

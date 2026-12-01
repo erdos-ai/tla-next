@@ -52,7 +52,6 @@ pub fn mk_equals(left: Term, right: Term) -> Res<Term> {
     ))
 }
 
-/// The head and the two arguments of a term c $ x $ y for the constant c of that name.
 fn dest_const_app2_head<'term>(
     term: &'term Term,
     name: &str,
@@ -62,7 +61,6 @@ fn dest_const_app2_head<'term>(
     head.is_const_named(name).then_some((head, left, right))
 }
 
-/// The two arguments of a term c $ x $ y for the constant c of that name.
 fn dest_const_app2<'term>(term: &'term Term, name: &str) -> Option<(&'term Term, &'term Term)> {
     dest_const_app2_head(term, name).map(|(_, left, right)| (left, right))
 }
@@ -192,7 +190,6 @@ fn incr_tvar(increment: i32, ty: &Typ) -> Typ {
     )
 }
 
-/// Logic.incr_indexes_operation: lifts the variables over the types and increments their indexes.
 fn incr_indexes_fixed(
     fixed: &[Name],
     types: &[Typ],
@@ -253,7 +250,6 @@ pub fn incr_indexes(types: &[Typ], increment: i32, term: &Term) -> Term {
     incr_indexes_fixed(&[], types, increment, 0, term)
 }
 
-/// The head, bound name, type and body of `Pure.all $ Abs …`.
 fn dest_all_abs(term: &Term) -> Option<(&Term, &Name, &Typ, &Term)> {
     let (fun, arg) = term.dest_app()?;
     if !fun.is_const_named("Pure.all") {
@@ -375,8 +371,6 @@ pub fn has_meta_prems(term: &Term) -> bool {
     false
 }
 
-/// Logic.remove_params: drops count parameters and premise number index. Raises TERM where the
-/// premise is missing.
 fn remove_params(count: i32, index: i32, term: &Term) -> Res<Term> {
     if count == 0 && index <= 0 {
         return Ok(term.clone());
@@ -425,7 +419,6 @@ pub fn flatten_params(index: i32, term: &Term) -> Res<Term> {
     ))
 }
 
-/// Logic.strip_assums_imp: strips at most count premises. A negative count strips them all.
 fn strip_assums_imp(count: i32, hyps: Vec<Term>, term: &Term) -> (Vec<Term>, Term) {
     let mut hyps = hyps;
     let mut count = count;
@@ -458,7 +451,6 @@ fn strip_assums_all(params: Vec<Binder>, term: &Term) -> (Vec<Binder>, Term) {
 }
 
 pub struct AssumProblems {
-    /// The parameters, innermost first, that `abstract_term` binds again.
     params: Vec<Binder>,
     pub hyps: Vec<Term>,
     pub conclusion: Term,
@@ -488,7 +480,6 @@ pub(crate) mod tests {
     use crate::error::Exception;
     use crate::pure::term::{empty_sort, mk_tfree, mk_type};
 
-    /// The printing of the TypeScript script that computed the expected values.
     pub(crate) fn show_typ(ty: &Typ) -> String {
         match &**ty {
             TypNode::Type { name, args, .. } if args.is_empty() => name.to_string(),
@@ -519,7 +510,6 @@ pub(crate) mod tests {
     const IMP: &str = "Pure.imp::fun(prop,fun(prop,prop))";
     const Q_B0_B1: &str = "((Q::fun('a,fun(i,prop)) B0) B1)";
 
-    /// !!x::i. P x ==> (!!x::'a. Q x x' ==> R x'), and P ?v ==> R (k ?w).
     fn goal_and_term() -> (Term, Term) {
         let i = mk_type("i", Vec::new());
         let a = mk_tfree("'a", empty_sort());
@@ -553,7 +543,6 @@ pub(crate) mod tests {
         (goal, term)
     }
 
-    // Expected values from running logic.ts with bun on the same terms.
     #[test]
     fn lifts_over_a_goal() {
         let (goal, term) = goal_and_term();

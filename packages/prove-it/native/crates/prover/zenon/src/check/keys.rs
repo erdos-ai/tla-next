@@ -1,6 +1,3 @@
-//! Comparing formulas by their own alpha-equivalence: each formula prints to a key in which a bound
-//! variable is the number of binders between it and its own.
-
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -24,7 +21,6 @@ fn without(operators: Option<&Rc<Operators>>, name: &str) -> Option<Rc<Operators
     }
 }
 
-/// The caches of one check: `createKeys`.
 #[derive(Default)]
 pub struct Keys {
     free_names: HashMap<TermKey, Rc<Vec<Rc<str>>>>,
@@ -33,8 +29,6 @@ pub struct Keys {
 }
 
 impl Keys {
-    // The variables and applied symbols that a formula doesn't bind, which are the names an
-    // environment can change.
     fn get_free_names(&mut self, formula: &Term) -> Rc<Vec<Rc<str>>> {
         if let Some(cached) = self.free_names.get(&TermKey(formula.clone())) {
             return cached.clone();
@@ -72,7 +66,6 @@ impl Keys {
         names
     }
 
-    // `operators` replaces applied symbols, for definitions whose parameters are operators.
     pub fn get_key(
         &mut self,
         formula: &Term,
@@ -212,7 +205,6 @@ impl Keys {
         if let Some(cached) = self.top_keys.get(&TermKey(formula.clone())) {
             return Ok(cached.clone());
         }
-        // Keys count binders from the variable, so a formula's key doesn't depend on where it sits.
         let key: Rc<str> = self
             .get_env_key(formula, &Rc::new(Env::new()), 0, None)?
             .into();

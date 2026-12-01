@@ -1,10 +1,3 @@
-//! Isabelle interrupts a proof that runs out of time, wherever it is; this port checks for that at
-//! the points where Isabelle's tactics and unifier spend their time (`pure/interrupt.ts`).
-//!
-//! The TypeScript hands its `Limits` to every closure that checks them. Here the limits of the
-//! decision running on this thread are installed for its duration by `with_limits`, so that lazy
-//! sequences and tactics, which outlive any borrow, can check them without carrying them.
-
 use std::cell::{Cell, RefCell};
 
 use prove_decide::Limits;
@@ -12,14 +5,10 @@ use prove_decide::Limits;
 use crate::error::{Error, Exception, Res, isabelle_error};
 
 thread_local! {
-    /// The limits of the decision running on this thread, while `with_limits` runs it.
     static LIMITS: RefCell<Option<Limits>> = const { RefCell::new(None) };
-    /// How deep the recursions that call `check_stack` are nested.
     static DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Puts back the limits that were installed before, when the decision ends however it ends, so
-/// that no decision keeps its limits after it returns.
 struct Installed(Option<Limits>);
 
 impl Drop for Installed {
@@ -56,9 +45,6 @@ pub fn check_interrupt() -> Res<()> {
     Ok(())
 }
 
-/// How deep the recursions that call `check_stack` may nest. A decision runs natively on a thread
-/// with a stack sized for this; WebAssembly runs on the host's JavaScript stack, which is far
-/// shallower, so its bound is lower (design/fallback.md, "WebAssembly's stack").
 #[cfg(not(target_arch = "wasm32"))]
 pub const MAXIMUM_DEPTH: usize = 20_000;
 #[cfg(target_arch = "wasm32")]

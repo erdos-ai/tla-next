@@ -1,5 +1,4 @@
 // Ported from Zenon's prove.ml, as shipped in tlapm. Copyright 2002 INRIA, see LICENSE.
-//! The rules for connectives and quantifiers, closing a branch, and unfolding definitions.
 
 use std::rc::Rc;
 
@@ -11,7 +10,6 @@ use crate::parse::Definition;
 use crate::proof::{Rule, RuleName};
 use crate::rules::{RuleResult, SearchContext};
 
-// Zenon's is_conj and is_disj: how many more conjuncts or disjuncts a formula needs to reach m.
 fn count_conjuncts(formula: &Expr, needed: i64) -> i64 {
     if needed <= 0 {
         return 0;
@@ -35,7 +33,6 @@ fn count_disjuncts(formula: &Expr, needed: i64) -> i64 {
     }
 }
 
-/// Prepends the conjuncts to the accumulator, which `reversed` holds last first.
 fn decompose_conjunction(
     exprs: &Expressions,
     is_negated: bool,

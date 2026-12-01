@@ -1,13 +1,3 @@
-// Runs every check of the library's tests through the native binary: the tests write each check to
-// PROVE_IT_CHECK_LOG (src/parallel.ts), and each distinct check runs as TLC's command line would
-// run it, on one thread and with every level shared between four. Prints how many the binary
-// checks natively, and each reason it gives for the rest with the tests that reach it, as
-// native/design/fallback.md records them, with what of a check the log keeps, and how many it
-// checks natively in TLC's default mode, which generates the trace exploration spec. A check of TLC
-// 1.7.4 is counted apart, retired with the interpreter, and not run. --log reads a log a run wrote
-// before instead of running the tests; --json writes each check with its answers.
-// Usage: bun scripts/run.ts check-log [--binary path] [--log path] [--json path]
-
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -27,7 +17,6 @@ interface LoggedCheck {
   isContinued: boolean;
   isWarningEnabled: boolean;
   version?: string;
-  // PROVE_IT_TEST_LIVE_CHECK_AT, which has the search check the temporal properties at that state.
   testLiveCheckAt: number;
   caller?: string;
 }
@@ -82,7 +71,6 @@ const binary =
   getArgument("--binary") ?? join(PACKAGE_DIRECTORY, "native", "target", "release", "prove-it");
 const logPath = getArgument("--log") ?? join(workDirectory, "checks.jsonl");
 if (!getArgument("--log")) {
-  // The tests run in Bun, which this script, run under Node, spawns by name.
   const tests = spawnSync("bun", ["test", "--parallel"], {
     cwd: PACKAGE_DIRECTORY,
     env: { ...process.env, PROVE_IT_CHECK_LOG: logPath },
@@ -95,7 +83,6 @@ const lines = readFileSync(logPath, "utf8").split("\n").filter(Boolean);
 const entries: (LoggedCheck | LoggedModule | LoggedClass | LoggedFile)[] = lines.map((line) =>
   JSON.parse(line),
 );
-// The modules each check loaded, by name, its classes in base64, and the files it read, by path.
 const modulesById = new Map<string, Map<string, string>>();
 const classesById = new Map<string, Map<string, string>>();
 const filesById = new Map<string, Map<string, string>>();
@@ -115,14 +102,12 @@ for (const entry of entries) {
   }
 }
 
-// The test a check comes from: the first frame of its caller in a test file.
 const getTest = (caller: string | undefined) => {
   const frame = caller?.split("\n").find((line) => /\/tests\/.*\.test\.ts:/.test(line));
   const location = frame?.match(/\(?([^()\s]+\/tests\/[^()\s]+):\d+\)?$/)?.[1];
   return location ? relative(join(PACKAGE_DIRECTORY, "tests"), location) : "?";
 };
 
-// TLC's command line, but the spec, for a check's options: Java's properties, then TLC's options.
 const getOptions = (check: LoggedCheck) => [
   ...(check.systemProperties ?? []).map(([name, value]) => `-D${name}=${value}`),
   "tlc2.TLC",
@@ -197,7 +182,6 @@ const runBinary = (run: Run, directory: string, name: string, options: string[],
     const stderr: Buffer[] = [];
     child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
     child.stdout.resume();
-    // A run a signal ends checked nothing, whatever it printed.
     child.on("close", (code, signal) => {
       const declined = Buffer.concat(stderr)
         .toString()
@@ -218,7 +202,6 @@ const answer = async (run: Run): Promise<Answer> => {
   for (const [className, bytes] of run.classes) {
     writeFileSync(join(directory, `${className}.class`), Buffer.from(bytes, "base64"));
   }
-  // The binary reads a file outside the check's directory where it is, if the test left it there.
   for (const [path, text] of run.files) {
     if (isAbsolute(path) || path.startsWith("..")) continue;
     mkdirSync(dirname(join(directory, path)), { recursive: true });
@@ -247,7 +230,6 @@ const answer = async (run: Run): Promise<Answer> => {
   };
 };
 
-// The binary declines TLC 1.7.4, which leaves with the interpreter rather than becoming native.
 const retired = [...runs.values()].filter((run) => run.check.version === "1.7.4");
 const pending = [...runs.values()].filter((run) => run.check.version !== "1.7.4");
 const answers: Answer[] = [];

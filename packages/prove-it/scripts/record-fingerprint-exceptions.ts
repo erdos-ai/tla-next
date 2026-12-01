@@ -1,19 +1,3 @@
-// Records what TLC prints where it fails to fingerprint a state or a value, for the cells the
-// binary's test `fingerprint_exceptions` runs: memberships of values in sets TLC tests by their own
-// methods, searches of a constant definition's sorted set whose comparison fails, in it or in a set
-// nested in it, constant definitions TLC can't normalize at startup, functions whose body fails as
-// TLC builds them and applications of tuples and records, failures in a value TLC gives no source,
-// comparisons TLC can't make in the next-state relation or of an initial state's value with a set,
-// initial states that hold values TLC can't fingerprint, temporal properties that fail on the
-// initial state with an EvalException, function definitions that fail as TLC builds them,
-// ALIASes TLC holds as values, state checks that fail after the initial predicate's last
-// enumeration, sets of functions over Nat, and checks of initial states that print before the
-// replay of the initial states. Each cell runs at -workers 1 and 4 and writes TLC's exit code and
-// its output without the lines that differ from run to run, which the test drops from the binary's
-// too.
-// Usage: TLA2TOOLS_JAR=path bun scripts/record-fingerprint-exceptions.ts
-// TLA2TOOLS_JAR is a classpath for java -cp: a tla2tools.jar, or a build's classes and libraries.
-
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,8 +14,6 @@ const OUTPUT_PATH = join(
   "../native/crates/prove-it-cli/tests/fingerprint-exceptions.txt",
 );
 
-// The lines that differ from run to run or between TLC and the binary: the banner, the files
-// parsed, the times.
 const VARYING = [
   "TLC2 Version",
   "Running ",
@@ -102,8 +84,6 @@ const comparisons: Cell[] = [
   config: "INIT Init\nNEXT Next\nINVARIANT Inv",
 }));
 
-// Constant definitions TLC can't normalize as it computes them at startup, which it evaluates
-// again where they are used.
 const startup: Cell[] = ["x = S", "x \\in {S}"].map((init) => ({
   name: `S == {A_a, B_b}: ${init}`,
   spec: [
@@ -120,8 +100,6 @@ const startup: Cell[] = ["x = S", "x \\in {S}"].map((init) => ({
   config: "CONSTANT A_a = A_a\nCONSTANT B_b = B_b\nINIT Init\nNEXT Next\nINVARIANT Inv",
 }));
 
-// Memberships whose failing comparison is in a set nested in the one tested, which TLC reports
-// with the sources of the values whose `compareTo` fails there.
 const nestedComparisons: Cell[] = [
   "[a |-> [b |-> x]] \\in [a : S]",
   "<<[b |-> x]>> \\in S \\X S",
@@ -153,8 +131,6 @@ const nestedComparisons: Cell[] = [
   config: "INIT Init\nNEXT Next\nINVARIANT Inv",
 }));
 
-// Functions whose body fails as TLC builds them with a source, and applications TLC fails in a
-// tuple's or a record's method, in the initial and next states.
 const functions: Cell[] = [
   ["x = [k \\in {1, 2} |-> k \\div 0]", "x' = x"],
   ["x = [k \\in {1, 2} |-> <<1, 2>>[k + 1]]", "x' = x"],
@@ -178,8 +154,6 @@ const functions: Cell[] = [
   config: "INIT Init\nNEXT Next",
 }));
 
-// Failures in a value with no source, which TLC reports with the nested expressions instead: a
-// set filter, which `CallStackTool.eval` copies without its source.
 const unsourced: Cell[] = ["{n \\in Nat : n > 2}"].map((set) => ({
   name: `Init == x \\in ${set}`,
   spec: [
@@ -193,9 +167,6 @@ const unsourced: Cell[] = ["{n \\in Nat : n > 2}"].map((set) => ({
   config: "INIT Init\nNEXT Next",
 }));
 
-// A state check that fails as the initial predicate's last conjunct enumerates its set: TLC
-// checks the state from `Tool.getInitStates`, after the set's enumerator returned, so the failure
-// is in no method of the set and TLC reports the nested expressions.
 const continued: Cell[] = [
   ["x \\in 0..1 /\\ y \\in {0}", "INVARIANT Inv", "Inv == 1"],
   ["x = 0 /\\ y \\in {0, 1}", "INVARIANT Inv", "Inv == 1"],
@@ -215,10 +186,6 @@ const continued: Cell[] = [
   config: `INIT Init\nNEXT Next\n${section}`,
 }));
 
-// A set of functions over Nat, which TLC enumerates by its own method wherever it enumerates it:
-// as the set of a quantifier, a CHOOSE or a set map, and as the base of a set filter TLC keeps
-// lazy, which another value's method enumerates. Cardinality, a Java method, reports the
-// FingerprintException as its failure.
 const functionSets: Cell[] = [
   "{f \\in [Nat -> {0}] : TRUE} = {}",
   "\\E f \\in [Nat -> {0}] : TRUE",
@@ -280,8 +247,6 @@ const initialComparisons: Cell[] = ["[a |-> 1]", '"a" :> 1', '"a b" :> 1'].map((
   config: "INIT Init\nNEXT Next\nINVARIANT Inv",
 }));
 
-// Initial states TLC's replay fails to fingerprint: a filter, whose source `CallStackTool` drops,
-// a state the constraints hold of or exclude, and states past the one that fails.
 const initialStates: Cell[] = [
   ["x = {n \\in Nat : n > 1} /\\ y = 0", ""],
   ["x = {{n \\in Nat : n > 1}} /\\ y = 0", ""],
@@ -304,8 +269,6 @@ const initialStates: Cell[] = [
   config: `INIT Init\nNEXT Next${constraint ? "\nCONSTRAINT C" : ""}`,
 }));
 
-// Temporal properties whose atoms fail with an EvalException as TLC adds the initial state to the
-// behavior graphs, which escapes `doInit` without the state.
 const initialAtoms: Cell[] = [
   "<>(1 \\div 0 = x)",
   '<>(Assert(x > 0, "no") /\\ x = 2)',
@@ -326,8 +289,6 @@ const initialAtoms: Cell[] = [
   config: "SPECIFICATION Spec\nPROPERTY Prop",
 }));
 
-// Function definitions that fail as TLC builds them, in the frame of the function constructor
-// SANY makes of the definition, which `FcnLambdaValue` raises as a FingerprintException.
 const functionDefinitions: Cell[] = [
   ["F[k \\in {1}] == 1 \\div (x - 1)\nStep == x' = (x + 1 + 0 * F[1]) % 3", "INIT Init\nNEXT Step"],
   ["F[k \\in {1}] == 1 \\div x\nInv == F[1] = 0", "INIT Init\nNEXT Next\nINVARIANT Inv"],
@@ -353,9 +314,6 @@ const functionDefinitions: Cell[] = [
   config,
 }));
 
-// An ALIAS TLC holds as a value rather than the definition it names: a definition TLC computes as
-// it starts, which a numeral or a string isn't, and a name the configuration assigns, beside an
-// ALIAS that takes an argument, one the configuration substitutes and state functions.
 const constantAliases: Cell[] = [
   ["Alias == 3", ""],
   ['Alias == "a"', ""],
@@ -399,8 +357,6 @@ const constantAliases: Cell[] = [
   })),
 );
 
-// An ALIAS the configuration assigns a value the front end can't normalize, on a run that prints
-// no trace, where TLC never reads the ALIAS.
 const unprintedAliases: Cell[] = ["", "\nCONSTANT Alias <- Q"].map((substitution) => ({
   name: `CONSTANT Alias = {1, "a"}${substitution.replaceAll("\n", ", ")}, no trace`,
   spec: [
@@ -417,9 +373,6 @@ const unprintedAliases: Cell[] = ["", "\nCONSTANT Alias <- Q"].map((substitution
   config: `INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Alias\nCONSTANT Alias = {1, "a"}${substitution}`,
 }));
 
-// A literal definition TLC computes as it starts after all: one the configuration substitutes for
-// another definition, which TLC computes in that one's name, an INSTANCE's copy whose literal is a
-// substitution, and a function whose body is a literal.
 const substitutedLiterals: Cell[] = [
   {
     name: "Alias == 3, CONSTANT X <- Alias",
@@ -473,9 +426,6 @@ const substitutedLiterals: Cell[] = [
   },
 ];
 
-// An ALIAS the spec also reads that the configuration assigns and substitutes for, which TLC holds
-// as the substituted definition, a theorem's name, which isn't one of TLC's definitions, and an
-// assignment scoped to a module that defines no such name, which TLC applies to nothing.
 const reviewedAliases: Cell[] = [
   {
     name: "Alias == 1 read by the invariant, CONSTANT Alias = 1, CONSTANT Alias <- Q",
@@ -510,13 +460,6 @@ const reviewedAliases: Cell[] = [
   },
 ];
 
-// Failures TLC reports otherwise than the FingerprintException of a value with a source: a
-// TLCEval whose argument fails in a value's method, which TLC's Java method catches and reports
-// with the nested expressions, a membership in a union of a set enumeration TLC can't sort in the
-// next-state relation, successors TLC can't fingerprint, whose trace TLC prints by finding them
-// again, a TLCEval of a CHOOSE over a set enumeration TLC can't sort, a TLCEval failing in another
-// TLCEval without a source, TLCEvals applied as functions in an assumption, and an ALIAS that
-// holds a function over Nat, which TLC fails to fingerprint as it prints the trace.
 const traceFailures: Cell[] = [
   {
     name: 'TLCEval({1, "a"} = {2}) in the initial predicate',
@@ -570,10 +513,6 @@ const traceFailures: Cell[] = [
   },
 ];
 
-// Memberships in a filter TLC keeps lazy whose predicate or set fails, EXCEPTs at a key of the
-// wrong class, sets TLC holds unnormalized that fail to sort, comparisons and IsABag of functions
-// TLC keeps lazy, sets of functions over a lazy domain, and DOMAIN of a lazy function of several
-// parameters.
 const laziness: Cell[] = [
   {
     name: "{1, 2} \\subseteq {y \\in Nat : y \\div 0 = 1} in the initial predicate",
@@ -688,9 +627,6 @@ const record = (cell: Cell, workers: number) => {
   return { exit: result.status, output: lines.join("\n").trimEnd() };
 };
 
-// Checks of initial states that print, where one fails on a later initial state or the initial
-// predicate fails after them: TLC's replay of the initial states checks each state again, the
-// duplicates and those the constraints exclude among them, and prints again what they printed.
 const initialReplays: Cell[] = [
   {
     name: "PrintT(x) in an invariant that fails on the second initial state",

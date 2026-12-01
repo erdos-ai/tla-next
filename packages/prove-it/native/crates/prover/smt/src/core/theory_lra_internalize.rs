@@ -1,10 +1,4 @@
-//! Ported from Z3 (src/smt/theory_lra.cpp), MIT license, see z3-license.txt, through
-//! `theory-lra-internalize.ts`. How theory_lra internalizes terms: a term becomes a column of the
-//! lp solver, a linear sum becomes a term column, nonlinear products and divisions go to nla, and
-//! numerals are fixed columns.
-//!
-//! The terms of a nesting depth (`m_internalize_states`) are reached by their depth, since a
-//! nested internalization may add depths while one is in use.
+//! Ported from Z3 (src/smt/theory_lra.cpp), MIT license, see z3-license.txt.
 
 use std::collections::HashMap;
 
@@ -27,13 +21,11 @@ use crate::lp::nla_core::{Nla, NlaCore};
 use crate::lp::nla_divisions::{Division, Divisions};
 use crate::util::error::SmtError;
 
-/// The theory variables of a linear sum and their coefficients.
 struct LinearizedSum {
     vars: Vec<i32>,
     coeffs: Vec<Rational>,
 }
 
-/// Which of nla's three lists of divisions a division goes to.
 #[derive(Clone, Copy)]
 enum DivisionKind {
     Idivision,
@@ -42,8 +34,6 @@ enum DivisionKind {
 }
 
 impl Context {
-    /// init: the constants 1 and 0, integer and then real, each in a scope of its own. The context
-    /// runs it once, when it registers the theory.
     pub fn theory_init(&mut self) -> Result<(), SmtError> {
         if self.theory.is_none() {
             return Err(SmtError::Invariant("the theory is not set up".into()));
@@ -112,7 +102,6 @@ impl Context {
         }
     }
 
-    /// mk_enode: the arguments, which become relevant, then the term.
     pub(crate) fn lra_mk_enode(&mut self, expr: Expr) -> Result<(), SmtError> {
         for index in 0..self.m.get_num_args(expr) {
             let arg = self.m.get_arg(expr, index);
@@ -146,7 +135,6 @@ impl Context {
         Ok(())
     }
 
-    /// found_unsupported: the list of unsupported terms is on the trail.
     pub(crate) fn lra_found_unsupported(&mut self, expr: Expr) {
         self.lra_mut().unsupported_terms.push(expr);
         self.push_trail(TrailClosure::Theory(TheoryClosure::PopUnsupportedTerm));
@@ -210,7 +198,6 @@ impl Context {
         Ok(th_var)
     }
 
-    /// internalize_mul: a product of terms is a variable whose arguments have variables.
     fn lra_internalize_mul(&mut self, expr: Expr) -> Result<i32, SmtError> {
         self.lra_internalize_args(expr)?;
         let has_var = self.is_e_internalized(expr) && self.lra_is_attached_expr(expr);
@@ -232,8 +219,6 @@ impl Context {
         Ok(th_var)
     }
 
-    /// ensure_nla: the nonlinear solver, made on the first nonlinear term, in the current scopes.
-    /// Its is_relevant is built per call (lra_with_nla).
     fn lra_ensure_nla(&mut self) {
         let theory = self.lra_mut();
         if theory.nla.is_some() {
@@ -246,9 +231,6 @@ impl Context {
         }
     }
 
-    /// Runs body on the view of nla, if the theory made it, with is_relevant answered from the
-    /// relevancy of each column's term as it is now: nla reads the relevancy of the columns of
-    /// theory variables and changes neither them nor the relevancy.
     pub(crate) fn lra_with_nla<T>(
         &mut self,
         body: impl FnOnce(&mut Nla<'_, 'static>) -> T,
@@ -277,8 +259,6 @@ impl Context {
         Some(body(&mut nla))
     }
 
-    /// The columns of a quotient, its dividend and divisor, and the remainder, internalized in
-    /// that order.
     fn lra_register_division(
         &mut self,
         quotient: Expr,
@@ -314,8 +294,6 @@ impl Context {
         self.m.is_numeral(expr) && !self.m.get_rational_value(expr).is_zero()
     }
 
-    /// arith_util::is_bounded: a numeral, a mod by a numeral, or a div by a numeral of a bounded
-    /// term.
     fn lra_is_bounded(&self, expr: Expr) -> bool {
         let mut current = expr;
         loop {
@@ -334,8 +312,6 @@ impl Context {
             .is_some_and(|node| self.lra_is_attached_to_var(node))
     }
 
-    /// scoped_internalize_state: the depth of the next terms, reset. The caller decrements the
-    /// head.
     pub(crate) fn lra_push_internalize_state(&mut self) -> Result<usize, SmtError> {
         let theory = get_lra_mut(&mut self.theory);
         let depth = theory.internalize_head;
@@ -368,7 +344,6 @@ impl Context {
         &self.lra().internalize_states[depth].items
     }
 
-    /// linearize: the theory variables of a weighted sum of terms, with their coefficients.
     fn lra_linearize(
         &mut self,
         depth: usize,
@@ -476,8 +451,6 @@ impl Context {
         Ok(LinearizedSum { vars, coeffs })
     }
 
-    /// The divisions, the unsupported terms and the axioms of an arithmetic term that linearize
-    /// meets first.
     fn lra_internalize_first_arith_term(
         &mut self,
         term: Expr,
@@ -556,7 +529,6 @@ impl Context {
         Ok(())
     }
 
-    /// init_left_side: the coefficients of the variables summed, in the order of the variables.
     fn lra_init_left_side(&mut self, vars: &[i32], coeffs: &[Rational]) -> Vec<(usize, Rational)> {
         let mut sums: HashMap<i32, Rational> = HashMap::new();
         for (index, th_var) in vars.iter().enumerate() {
@@ -581,7 +553,6 @@ impl Context {
         left_side
     }
 
-    /// internalize_def: the variable of a term, with a column for its linear combination.
     pub(crate) fn lra_internalize_def(&mut self, expr: Expr) -> Result<i32, SmtError> {
         let depth = self.lra_push_internalize_state()?;
         self.lra_terms_push(depth, expr);
@@ -591,7 +562,6 @@ impl Context {
         Ok(th_var)
     }
 
-    /// internalize_linearized_def: term - v = 0, unless the term is its own variable.
     fn lra_internalize_linearized_def(
         &mut self,
         expr: Expr,

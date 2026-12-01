@@ -1,25 +1,13 @@
-//! What TLC's evaluation needs to know about each definition of a spec, as `src/dependencies.ts`
-//! computes it: whether it is constant-level, which effects evaluating it has, which variables it
-//! reads, and its liveness level. Each fact is reachability over the definitions it calls, so one
-//! pass over the spec's call graph computes them all. A row of words holds a definition's facts:
-//! the first word holds the flags below, and the rest a bitset of the variables it reads.
-
 use std::rc::Rc;
 
 use crate::ast::*;
 use crate::environment::Environment;
 use crate::hash::FastMap;
 
-/// The definition reads a variable, a state-level builtin, or an action or temporal operator.
 const NONCONSTANT: u32 = 1;
-/// Evaluating the definition again can print, assert, read the clock or choose at random.
 const IMPURE: u32 = 2;
-/// Like `IMPURE`, but an Assert that held holds again, so repeating it looks the same.
 const REPEATED_EFFECT: u32 = 4;
-/// The definition builds a set with UNION or `\cup`, which streams until TLC caches it.
 const STREAMED: u32 = 8;
-/// The variables the definition reads don't decide its value: it has an effect, or it is an
-/// action.
 const READS_IMPURE: u32 = 16;
 /// The liveness level of the definition, as thresholds so that reachability is a bitwise or.
 /// A formula's level, `CONSTANT_LEVEL` to `TEMPORAL_LEVEL` in `liveness.ts`.
@@ -71,7 +59,6 @@ const TEMPORAL_OPERATORS: [&str; 2] = ["~>", "-+->"];
 /// The facts of every definition of the environment, by the definition's address.
 pub struct DefinitionFacts {
     ids: FastMap<usize, usize>,
-    // The definitions `ids` keys, kept so their addresses aren't reused.
     _definitions: Vec<Rc<Definition>>,
     rows: Vec<u32>,
     words: usize,
@@ -79,11 +66,7 @@ pub struct DefinitionFacts {
 
 struct Edge {
     callee: Rc<Definition>,
-    /// The configuration replaces the name by a constant value, which TLC's level and variable
-    /// analyses take for a constant and its effect analysis evaluates.
     is_overridden: bool,
-    /// Whether the reference is outside every action and temporal operator, where the level of
-    /// the callee counts.
     is_level_counted: bool,
 }
 
@@ -111,7 +94,6 @@ fn is_temporal_quantifier(kind: &ExpressionKind) -> bool {
     )
 }
 
-/// The operator an `Apply` applies, as written.
 fn applied(expression: &Expression) -> Option<Name> {
     match expression.kind {
         ExpressionKind::Apply { .. } => expression.reference(),
@@ -138,7 +120,6 @@ pub(crate) fn is_impure_builtin(name: &str, environment: &Environment) -> bool {
     IMPURE_BUILTINS.contains(&name) || builtin_flags(environment, name) & BUILTIN_STATE_LEVEL != 0
 }
 
-/// The level flags of a node, or none for a node whose level the nodes it holds decide.
 fn get_own_level_flags(node: &Expression) -> Option<u32> {
     let operator = applied(node);
     if is_action_kind(&node.kind) || operator.as_deref() == Some("\\cdot") {
@@ -156,7 +137,6 @@ fn get_own_level_flags(node: &Expression) -> Option<u32> {
     None
 }
 
-/// The facts an expression's own nodes establish, with the definitions it refers to.
 fn collect_local_facts(
     expressions: &[Expr],
     environment: &Environment,
@@ -275,9 +255,6 @@ fn get_definition_expressions(definition: &Definition) -> Vec<Expr> {
     expressions
 }
 
-/// Closes each row under bitwise or along the edges: a definition's facts are its own and those
-/// of every definition it reaches. Tarjan's algorithm lists the strongly connected components
-/// with the callees first, so each component ors in components that are already final.
 fn close_rows(local: &[u32], words: usize, edges: &[Vec<usize>], mask: u32) -> Vec<u32> {
     let count = edges.len();
     let mut closed = local.to_vec();
@@ -285,7 +262,6 @@ fn close_rows(local: &[u32], words: usize, edges: &[Vec<usize>], mask: u32) -> V
     let mut low_link = vec![0; count];
     let mut component = vec![usize::MAX; count];
     let mut stack: Vec<usize> = Vec::new();
-    // The frames of a depth-first visit: the node and the edge it resumes at.
     let mut frames: Vec<(usize, usize)> = Vec::new();
     let mut next_index = 0;
     let mut component_count = 0;
@@ -315,7 +291,6 @@ fn close_rows(local: &[u32], words: usize, edges: &[Vec<usize>], mask: u32) -> V
                     next_index += 1;
                     stack.push(callee);
                 } else if component[callee] == usize::MAX {
-                    // A visited node without a component is still on the stack.
                     low_link[node] = low_link[node].min(index[callee]);
                 }
                 continue;
@@ -327,8 +302,6 @@ fn close_rows(local: &[u32], words: usize, edges: &[Vec<usize>], mask: u32) -> V
             if low_link[node] != index[node] {
                 continue;
             }
-            // The component is complete: its members share one row, which ors in their callees'
-            // rows.
             let mut members = Vec::new();
             loop {
                 let member = stack.pop().unwrap_or(node);
@@ -367,7 +340,6 @@ fn is_evaluated_once(definition: &Definition, flags: u32) -> bool {
         && flags & NONCONSTANT == 0
 }
 
-// A theorem's or an assumption's name, which isn't one of TLC's OpDefNodes.
 fn is_fact(definition: &Definition) -> bool {
     matches!(
         definition.kind,
@@ -379,7 +351,6 @@ fn address(definition: &Rc<Definition>) -> usize {
     Rc::as_ptr(definition) as usize
 }
 
-/// `createDefinitionFacts`.
 pub fn create_definition_facts(environment: &Environment) -> DefinitionFacts {
     let mut ids: FastMap<usize, usize> = FastMap::default();
     let mut definitions: Vec<Rc<Definition>> = Vec::new();
@@ -490,8 +461,6 @@ impl DefinitionFacts {
         self.words
     }
 
-    /// The facts of a definition: from the table, or for a LET definition from its own body and
-    /// the table's rows of the definitions it calls.
     fn get_row(&self, definition: &Rc<Definition>, environment: &Environment) -> Vec<u32> {
         match self.ids.get(&address(definition)) {
             Some(id) => self.rows[id * self.words..(id + 1) * self.words].to_vec(),
@@ -499,7 +468,6 @@ impl DefinitionFacts {
         }
     }
 
-    /// The facts of expressions: their own, with the rows of the definitions they call ored in.
     fn get_expressions_row(&self, expressions: &[Expr], environment: &Environment) -> Vec<u32> {
         let (mut row, edges) = collect_local_facts(expressions, environment, self.words);
         for edge in &edges {
@@ -549,7 +517,6 @@ impl DefinitionFacts {
         self.get_row(definition, environment)[0] & WARNINGS != 0
     }
 
-    /// `isConstantLevel`.
     pub fn is_constant_level(
         &self,
         definition: &Rc<Definition>,
@@ -573,7 +540,6 @@ impl DefinitionFacts {
         }
     }
 
-    /// `hasRepeatedEffect`.
     pub fn has_repeated_effect(&self, expression: &Expr, environment: &Environment) -> bool {
         self.get_expressions_row(std::slice::from_ref(expression), environment)[0] & REPEATED_EFFECT
             != 0

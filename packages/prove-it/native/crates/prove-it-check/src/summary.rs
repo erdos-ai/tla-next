@@ -1,9 +1,5 @@
-//! What TLC reports at the end of a search, as `src/tlc/summary.ts` computes it: the estimates of a
-//! fingerprint collision and the outdegree of the state graph.
-
 use crate::stack::map_on_threads;
 
-/// TLC's optimistic estimate of a fingerprint collision, from AbstractChecker.
 pub fn optimistic_probability(distinct: u64, generated: u64) -> f64 {
     distinct as f64 * ((generated as f64 - distinct as f64) / 2f64.powi(64))
 }
@@ -30,7 +26,6 @@ fn to_java_string(value: f64) -> String {
     format!("{}E{exponent}", with_decimal_point(mantissa))
 }
 
-/// Adds one to the last digit and carries it over nines and the decimal point.
 fn round_up(digits: &str) -> String {
     let Some(last) = digits.chars().last() else {
         return "1".to_string();
@@ -131,7 +126,6 @@ pub fn fingerprint_distance(
     }
     let ranges = threads.next_power_of_two();
     let shift = u64::BITS - ranges.trailing_zeros();
-    // A fingerprint's key orders as the signed fingerprint does.
     let sorted = map_on_threads(0..ranges, |range| {
         let mut keys: Vec<u64> = fingerprints
             .iter()
@@ -155,8 +149,6 @@ pub fn fingerprint_distance(
 const RADIX_BITS: u32 = 16;
 const RADIX_MINIMUM: usize = 1 << 12;
 
-/// Sorts the keys a digit of `RADIX_BITS` at a time from the lowest, in passes over them that
-/// cost what a comparison sort's few levels do.
 fn sort_keys(keys: &mut Vec<u64>) {
     if keys.len() < RADIX_MINIMUM {
         keys.sort_unstable();
@@ -184,8 +176,6 @@ fn sort_keys(keys: &mut Vec<u64>) {
     }
 }
 
-/// TLC counts how many new states each expanded state yields in buckets, the last of which holds
-/// every count from its index up.
 pub fn out_degree_summary(buckets: &[u64]) -> Option<String> {
     let observations: u64 = buckets.iter().sum();
     if observations == 0 {
@@ -213,7 +203,6 @@ pub fn out_degree_summary(buckets: &[u64]) -> Option<String> {
     ))
 }
 
-/// A count as JavaScript's `toLocaleString("en-US")` writes it, with a comma between thousands.
 pub fn format_count(count: u64) -> String {
     let digits = count.to_string();
     let mut result = String::new();
@@ -308,7 +297,6 @@ mod tests {
                 Some(i64::MAX as u64)
             );
         }
-        // Next to one another in the order, sorted by different threads.
         let fingerprints = [u64::MAX - 1, (1 << 62) - 1, 1 << 62, 0, 5];
         for threads in [1, 2, 4, 16] {
             assert_eq!(

@@ -6,7 +6,6 @@
 
 use std::fmt::Write;
 
-/// An atom's argument (`Fotypes.arg`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Arg {
     Variable(String),
@@ -14,7 +13,6 @@ pub enum Arg {
     Skolem(String, Vec<String>),
 }
 
-/// `Fotypes.formula`, with a literal's two cases as variants of their own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Formula {
     True,
@@ -342,7 +340,6 @@ fn subst_args(args: &[Arg], var: &Arg, sk: &Arg) -> Vec<Arg> {
         .collect()
 }
 
-/// `Fofunctions.subst`: the argument `var` replaced by `sk` in every atom.
 fn subst(f: &Formula, var: &Arg, sk: &Arg) -> Formula {
     let go = |g: &Formula| Box::new(subst(g, var, sk));
     match f {
@@ -384,7 +381,6 @@ fn except_all<T: PartialEq + Clone>(exceptions: &[T], list: &[T]) -> Vec<T> {
     result
 }
 
-/// `Fofunctions.freeVars`: the variables of the atoms' arguments, less the bound ones.
 fn free_vars(f: &Formula) -> Vec<String> {
     match f {
         True | False => Vec::new(),
@@ -414,7 +410,6 @@ fn is_temporal_literal(f: &Formula) -> bool {
     }
 }
 
-/// `isDisjunctive`: a truth constant, a literal, or a disjunction of such, under quantifiers.
 fn is_disjunctive(f: &Formula) -> bool {
     match f {
         True | False => true,
@@ -442,7 +437,6 @@ fn is_temporal_free(f: &Formula) -> bool {
     }
 }
 
-/// `Fofunctions.nnf`: implications and negations pushed to the literals.
 fn nnf(f: &Formula, stop: &mut Stop) -> Result<Formula, Failure> {
     check(stop)?;
     let mut go = |g: &Formula| nnf(g, stop).map(Box::new);
@@ -500,11 +494,8 @@ fn negate(f: &Formula, stop: &mut Stop) -> Result<Formula, Failure> {
     })
 }
 
-/// The initial part, the universal, step and eventuality parts of a formula's DSNF.
 type Dsnf = (Formula, Vec<Formula>, Vec<Formula>, Vec<Formula>);
 
-/// The translation's state: the counter new names take, and the formulas renamed so far with
-/// their names (`seenList`), so that the same subformula is named once.
 struct Translator<'a> {
     count: u32,
     seen: Vec<(Formula, Formula)>,
@@ -540,7 +531,6 @@ impl Translator<'_> {
         self.seen.insert(0, (f, name));
     }
 
-    /// `rename`: `always (proposition => formula)`, universally quantified over the free variables.
     fn rename(&mut self, proposition: &Formula, formula: &Formula) -> Result<Formula, Failure> {
         let vars = free_vars(formula);
         let body = Or(
@@ -729,8 +719,6 @@ impl Translator<'_> {
         }
     }
 
-    /// `eliminateQ`: universal quantifiers dropped, existential ones Skolemized over the free
-    /// variables, on a formula in NNF.
     fn eliminate_quantifiers(
         &mut self,
         form: &Formula,
@@ -769,7 +757,6 @@ impl Translator<'_> {
     }
 }
 
-/// `cnf`: disjunctions distributed over conjunctions, under a leading `always`.
 fn cnf(f: &Formula, stop: &mut Stop) -> Result<Formula, Failure> {
     check(stop)?;
     Ok(match f {
@@ -806,7 +793,6 @@ fn cnf_aux(f: Formula, stop: &mut Stop) -> Result<Formula, Failure> {
     })
 }
 
-/// `clausify`: a formula in CNF as its clauses, each a list of literals.
 fn clausify(f: &Formula, stop: &mut Stop) -> Result<Vec<Vec<Formula>>, Failure> {
     check(stop)?;
     Ok(match f {
@@ -906,7 +892,6 @@ fn write_args(out: &mut String, args: &[Arg]) {
     }
 }
 
-/// `string_of_formula`.
 pub fn write_formula(out: &mut String, f: &Formula) {
     let binary = |out: &mut String, f: &Formula, op: &str, g: &Formula| {
         out.push('(');

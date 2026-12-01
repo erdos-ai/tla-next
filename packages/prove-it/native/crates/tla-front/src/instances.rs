@@ -83,14 +83,12 @@ pub fn apply(operator: Name, args: Vec<Expr>, location: &Location) -> Expr {
     ))
 }
 
-/// `createLocalIdentifier`.
 pub fn local_identifier(name: Name, location: &Location) -> Expr {
     let expression = identifier(name, location);
     expression.resolved.is_local.set(true);
     expression
 }
 
-/// `createLocalArguments`.
 pub fn local_arguments(params: &[OperatorParam], location: &Location) -> Vec<Expr> {
     params
         .iter()
@@ -106,7 +104,6 @@ pub fn param(name: Name, arity: usize) -> OperatorParam {
     }
 }
 
-/// An operator definition the front end makes, as an object literal in TypeScript.
 pub fn operator_definition(
     name: Name,
     params: Vec<OperatorParam>,
@@ -167,8 +164,6 @@ pub fn rename_locals(
             let renamed = names.get(&name).cloned().unwrap_or(name);
             with_reference(&mapped, renamed, None)
         }
-        // An operator symbol names a parameter of its own, such as the `++` of
-        // `M(_ ++ _) == INSTANCE I WITH F <- ++`, which the resolver leaves unmarked.
         ExpressionKind::OperatorReference { .. }
             if mapped
                 .reference()
@@ -197,7 +192,6 @@ fn map_bounds(bounds: &[Bound], map: &mut Map) -> Result<Vec<Bound>> {
         .collect()
 }
 
-/// `mapDefinition`: a copy of a definition with its body, and a function's bounds, mapped.
 pub fn map_definition(
     definition: &Rc<Definition>,
     tables: &Tables,
@@ -514,7 +508,6 @@ pub struct Instantiation<'a> {
     pub is_named_where_used: bool,
 }
 
-/// LAMBDA is a keyword, so no name bound inside the instance can capture it.
 const LAMBDA_NAME: &str = "LAMBDA";
 
 /// The application an operator parameter's use became where an INSTANCE substituted a LAMBDA for
@@ -548,7 +541,6 @@ enum Mode {
     Primed = 2,
 }
 
-/// The rewrite of each mode (`Rewrite`): the copies each keeps, by the key of the definition.
 pub struct Instantiator<'a> {
     instantiation: Instantiation<'a>,
     substituted_names: FastSet<Name>,
@@ -639,13 +631,11 @@ fn rename_params(definition: &Definition, rename: &mut dyn FnMut(&Name) -> Name)
     }
 }
 
-/// `getEnabledVariableName`.
 pub fn get_enabled_variable_name(name: &str) -> Name {
     Rc::from(format!("{name}@ENABLED"))
 }
 
 impl<'a> Instantiator<'a> {
-    /// `createInstantiation`.
     pub fn new(instantiation: Instantiation<'a>, tables: &'a Tables) -> Instantiator<'a> {
         let mut names = Vec::new();
         for expression in instantiation.substitutions.values() {
@@ -690,7 +680,6 @@ impl<'a> Instantiator<'a> {
         })
     }
 
-    /// `createRenamer`: renames a name a substitution mentions, once per copy.
     fn create_renamer(&self) -> impl FnMut(&Name) -> Name + '_ {
         let mut renamed: FastMap<Name, Name> = FastMap::default();
         move |name: &Name| {
@@ -1301,7 +1290,6 @@ fn has_let_instance(expression: &Expression) -> bool {
         .any(|child| has_let_instance(child))
 }
 
-/// Puts the definitions an INSTANCE in a LET makes before the first definition after it.
 type Instantiate<'a> =
     dyn FnMut(&Rc<Instance>, &[Rc<Definition>]) -> Result<Vec<Rc<Definition>>> + 'a;
 
@@ -1349,7 +1337,6 @@ fn expand_let_instances(
     ))
 }
 
-/// A named theorem's statement is linked as its definition.
 fn get_unnamed_statement(theorem: &Theorem) -> Option<&Expr> {
     match (&theorem.name, &theorem.statement) {
         (None, Statement::Expression(expression)) => Some(expression),

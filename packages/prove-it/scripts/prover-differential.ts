@@ -1,15 +1,3 @@
-// Decides each input prover-inputs.ts wrote again with the native backends, with its recorded step
-// limit and no time limit, and compares the verdict and the statistics with the recorded ones. The
-// answers must be the same, statistics included, which shows the same search was made.
-//   --prover smt|z3|zenon|isabelle|ls4 and --filter text keep the inputs of one backend, or whose
-//     key, prover/digest, contains the text. --jobs n runs n workers. --verbose lists every difference.
-//   --update writes the answer of each input that differs into the record, keeping its step limit,
-//     for a change to a backend that moves the search on the recorded limits.
-// "declined" counts the inputs the native backend doesn't decide yet, and isn't a failure.
-// An answer is "unstable" when the recording or the new decision stopped for a reason that is a
-// property of the runtime rather than of the search, a full stack, and isn't compared. The SMT
-// core's size cap (stop "heap") counts what the search holds, so it is compared like any stop.
-
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -53,7 +41,6 @@ const RUNTIME_STOPS = new Set(["stack"]);
 const prover = getOption("--prover");
 const filter = getOption("--filter");
 const isUpdating = process.argv.includes("--update");
-// The native backend's answer, which reads the input with no fallback, or why it declined.
 const decideNatively = (record: InputRecord, text: string): InputAnswer | string => {
   const addon = getNativeAddon();
   if (typeof addon === "string") throw new Error(`no native engine: ${addon}`);
@@ -123,7 +110,6 @@ printResults(
       ? `crash ${result.key}: ${result.crash}`
       : `${result.verdict} ${result.key}: expected ${JSON.stringify(result.expected)}, got ${JSON.stringify(result.actual)}`,
 );
-// An update records the answers that differ, so only a crash or a lost worker fails it.
 if (isUpdating) {
   const answers = new Map<string, InputAnswer>();
   for (const result of results)

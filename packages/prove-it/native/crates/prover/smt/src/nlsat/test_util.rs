@@ -1,6 +1,3 @@
-//! What the nlsat tests, ported from the deleted `tests/unit/smt-nlsat.test.ts`, share: reading
-//! their fixtures under `tests/fixtures/nlsat`, and their harness helpers.
-
 use std::fs;
 use std::path::PathBuf;
 
@@ -9,7 +6,6 @@ use super::polynomial::{Polynomial, PolynomialManager, Var};
 use super::types::{Atom, IneqAtom, IneqKind, RootAtom, RootKind};
 use super::{Int, Rational};
 
-// The harness syntax: terms separated by spaces, each coeff:var^degree,var^degree.
 pub fn parse_polynomial(pm: &mut PolynomialManager, text: &str) -> Polynomial {
     let terms: Vec<&str> = text.split_whitespace().collect();
     let as_: Vec<Int> = terms
@@ -44,7 +40,6 @@ pub fn parse_polynomial(pm: &mut PolynomialManager, text: &str) -> Polynomial {
     pm.mk_polynomial(&as_, &ms)
 }
 
-// Prints the monomials in the polynomial's own order, as the harness does.
 pub fn show_polynomial(pm: &PolynomialManager, polynomial: &Polynomial) -> String {
     let terms = polynomial.terms();
     let shown: Vec<String> = terms
@@ -64,7 +59,6 @@ pub fn show_polynomial(pm: &PolynomialManager, polynomial: &Polynomial) -> Strin
     format!("[{}]", shown.join(" "))
 }
 
-/// The `[input, expected]` pairs of `tests/fixtures/nlsat/<name>`.
 pub fn read_fixture(name: &str) -> Vec<(String, String)> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../../tests/fixtures/nlsat")
@@ -94,7 +88,6 @@ pub fn read_fixture(name: &str) -> Vec<(String, String)> {
     }
 }
 
-/// parseRational: `n` or `n/d`.
 pub fn parse_rational(text: &str) -> Rational {
     let mut parts = text.split('/');
     let num = parts
@@ -106,8 +99,6 @@ pub fn parse_rational(text: &str) -> Rational {
     Rational::of(num, den)
 }
 
-/// an_show in the harness: a rational, or the defining polynomial, root index and isolating
-/// interval.
 pub fn show_anum(am: &mut AlgebraicManager, anum: &Anum) -> String {
     if let AnumValue::Rational(value) = &*anum.value() {
         return format!(" q{value}");
@@ -126,13 +117,10 @@ pub fn show_anum(am: &mut AlgebraicManager, anum: &Anum) -> String {
     )
 }
 
-/// Rebuilds an atom from the harness's print of it: the solver normalizes atoms, which is not
-/// the evaluator's job.
 pub fn parse_atom(pm: &mut PolynomialManager, text: &str) -> Atom {
     let words: Vec<&str> = text.trim().split(' ').collect();
     let bool_var: u32 = words[0][1..].parse().expect("a Boolean variable");
     let max_var: Var = words[2].parse().expect("a variable");
-    // The matches of /([eoi]\d*) ?\[([^\]]*)\]/g: a tag and the polynomial in brackets.
     let mut factors: Vec<(&str, &str)> = Vec::new();
     let bytes = text.as_bytes();
     let mut start = 0;

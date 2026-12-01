@@ -127,7 +127,6 @@ const NUMERALS: [&str; 15] = [
     "Integers.fifteen",
 ];
 
-/// The numeral a run of digits names, `1` to `15`.
 fn numeral(digits: &str) -> Option<&'static str> {
     if digits.starts_with('0') {
         return None;
@@ -144,7 +143,6 @@ fn is_id_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\'')
 }
 
-/// `text.slice(0, length)` in UTF-16 code units, without a character that would be cut in half.
 fn js_prefix(text: &str, length: usize) -> &str {
     let mut units = 0;
     let end = text
@@ -250,7 +248,6 @@ fn tokenize(text: &str) -> Res<Vec<Token>> {
             position = end;
             continue;
         }
-        // A numeral is a literal of the grammar, and any other number has no grammar to read it.
         if bytes[position].is_ascii_digit() && bytes[position] != b'0' {
             let end = text[position..]
                 .find(|char: char| !char.is_ascii_digit())
@@ -340,7 +337,6 @@ fn infixl(name: &'static str, priority: i32) -> Infix {
     }
 }
 
-/// Neither left nor right associative, as `infix` declares.
 fn infix(name: &'static str, priority: i32) -> Infix {
     Infix {
         constant: name,
@@ -359,7 +355,6 @@ fn infixr(name: &'static str, priority: i32) -> Infix {
     }
 }
 
-/// INFIXES.get(text).
 fn get_infix(text: &str) -> Option<Infix> {
     Some(match text {
         "\\<Rightarrow>" | "=>" => infixr("PredicateLogic.imp", 25),
@@ -408,7 +403,6 @@ struct Prefix {
     priority: i32,
 }
 
-/// PREFIXES.get(text).
 fn get_prefix(text: &str) -> Option<Prefix> {
     let (constant, argument, priority) = match text {
         "~" | "\\<not>" => ("PredicateLogic.not", 40, 40),
@@ -425,8 +419,6 @@ fn get_prefix(text: &str) -> Option<Prefix> {
     })
 }
 
-/// A parse result: the term, its priority, and whether it is a proposition rather than an object
-/// of the logic, which Isabelle tells apart by syntactic category.
 struct Parsed {
     ast: Rc<Ast>,
     priority: i32,
@@ -470,7 +462,6 @@ impl Parser {
         self.is_delimiter_at(text, 0)
     }
 
-    /// The token's index, which next consumes.
     fn next(&mut self) -> usize {
         let index = self.position.min(self.tokens.len() - 1);
         self.position += 1;
@@ -507,7 +498,6 @@ impl Parser {
         matches!(self.peek(), Token::End)
     }
 
-    /// A type: c, prop, a function type, or [c, c] => c.
     fn ty(&mut self) -> Res<Typ> {
         let domains = if self.is_delimiter("[") {
             Some(self.type_list()?)
@@ -556,7 +546,6 @@ impl Parser {
         }
     }
 
-    /// Binder variables, each optionally constrained: x, x :: c.
     fn binders(&mut self, is_constrainable: bool) -> Res<Vec<Binder>> {
         let mut binders = Vec::new();
         while matches!(self.peek(), Token::Id(_)) {
@@ -591,7 +580,6 @@ impl Parser {
         Ok(items)
     }
 
-    /// An object-logic term of at least the given priority.
     fn logic(&mut self, minimum: i32) -> Res<Rc<Ast>> {
         let parsed = self.expression(minimum)?;
         if parsed.is_prop {
@@ -602,8 +590,6 @@ impl Parser {
         Ok(parsed.ast)
     }
 
-    /// A proposition: an object-logic term becomes one through Trueprop, as PredicateLogic's
-    /// "(_)" 5 mixfix declares.
     fn prop(&mut self, minimum: i32) -> Res<Rc<Ast>> {
         let parsed = self.expression(minimum)?;
         Ok(if parsed.is_prop {
@@ -640,7 +626,6 @@ impl Parser {
             if left.is_prop {
                 return Ok(left);
             }
-            // Pure's meta-equality, infix 2 over any two terms.
             if text == "\\<equiv>" || text == "==" {
                 if minimum > 2 || left.priority < 3 {
                     return Ok(left);
@@ -888,8 +873,6 @@ impl Parser {
         ))
     }
 
-    /// \<forall>x, y : P and \<forall>x, y \<in> S : P, with \<exists> alike, and their ASCII
-    /// forms \A and \E, whose bounded form takes \in.
     fn quantifier(&mut self, is_forall: bool, membership: &str) -> Res<Rc<Ast>> {
         let mut names = vec![self.identifier()?];
         while self.is_delimiter(",") {
@@ -939,8 +922,6 @@ impl Parser {
         }))
     }
 
-    /// The bracketed forms: [x \<in> S \<mapsto> e], [S \<rightarrow> T], [f EXCEPT ![x] = e, ...]
-    /// and [d : r, ...].
     fn bracket(&mut self) -> Res<Parsed> {
         if matches!(self.peek(), Token::Id(_)) && self.is_delimiter_at("\\<in>", 1) {
             let name = self.identifier()?;

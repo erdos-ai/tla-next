@@ -114,8 +114,6 @@ pub fn run_level<S: Clone + PartialEq, E>(
     statuses.next_level();
     let mut more = false;
     while let Some(((fp, state), rest)) = initial.split_first() {
-        // A completed initial stays completed for this iteration. One whose walk reaches a
-        // leaf may still be incomplete, so try it again before advancing.
         if statuses.completed(statuses.status(*fp)) {
             initial = rest;
             continue;
@@ -145,8 +143,6 @@ pub fn run_level<S: Clone + PartialEq, E>(
                 !statuses.completed(status) && depth < Statuses::discovery_level(status)
             });
             let Some((fp, state)) = choices.next() else {
-                // Every eligible sibling on this path was a duplicate of the chosen child.
-                // Levelling the child leaves its parent with no eligible successors either.
                 for fp in fingerprints.into_iter().rev() {
                     statuses.levelled(fp);
                 }

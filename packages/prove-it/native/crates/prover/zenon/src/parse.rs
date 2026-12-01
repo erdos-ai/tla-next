@@ -1,6 +1,5 @@
 // Ported from Zenon's lexzen.mll and parsezen.mly, as shipped in tlapm. Copyright 2005 INRIA, see
 // LICENSE.
-//! Reads Zenon's native input format, the .znn files that tlapm writes.
 
 use std::rc::Rc;
 
@@ -99,7 +98,6 @@ fn is_ident_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\'' | b'.')
 }
 
-/// The length of a string escape at the start of `bytes`, which starts with a backslash.
 fn get_escape_length(bytes: &[u8]) -> Option<usize> {
     match bytes.get(1)? {
         b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' | b'\'' | b'"' | b'\\' | b'?' => Some(2),
@@ -272,7 +270,6 @@ impl Parser<'_> {
         self.peek().kind == kind
     }
 
-    /// A lambda after its first parenthesis: ((x y "type") body).
     fn parse_lambda(&mut self) -> Result<Lambda, ZenonError> {
         self.expect(TokenKind::Open)?;
         let mut names = Vec::new();

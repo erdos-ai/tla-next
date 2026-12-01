@@ -1,11 +1,5 @@
 // Ported from Z3 (src/math/lp/nla_intervals.h, src/math/lp/nla_intervals.cpp), MIT license, see
-// z3-license.txt. Evaluates a nex expression over the bounds of its variables. When the interval
-// excludes zero, the expression cannot vanish, so the bounds behind the interval and the
-// dependencies of the row conflict with the row's equation, and the conflict becomes a lemma.
-//
-// The TypeScript passes a report closure down the evaluation, which always adds the explanation
-// as a lemma; here each function takes the view and adds it. The expressions are read from the
-// arena of the creator that made them (nex.rs).
+// z3-license.txt.
 use prove_num::Rational;
 
 use crate::lp::dep_intervals::{
@@ -21,7 +15,6 @@ use crate::lp::nex::{Nex, NexId, NexMul, NexSum, is_a_linear_term, is_elementary
 use crate::lp::nla_core::{Nla, NlaCore};
 use crate::lp::nla_types::LemmaBuilder;
 
-// The report of check_nex: the explanation becomes a lemma.
 fn report(core: &mut NlaCore, explanation: &Explanation) {
     LemmaBuilder::new(core).add_explanation(core, explanation);
 }
@@ -34,7 +27,6 @@ fn mk_explanation(constraints: Vec<u32>) -> Explanation {
     explanation
 }
 
-// expression_to_normalized_term's result: the sum is coeff * term + constant.
 struct NormalizedTerm {
     term: LarTerm,
     coeff: Rational,
@@ -45,7 +37,6 @@ struct NormalizedTerm {
 pub struct Intervals {}
 
 impl Intervals {
-    // check_nex: whether the expression's interval excludes zero, in which case a lemma explains it.
     pub fn check_nex(
         nla: &mut Nla<'_, '_>,
         nexes: &[Nex],
@@ -106,8 +97,6 @@ impl Intervals {
         has_inf
     }
 
-    // expression_to_normalized_term: the sum a*t + b, where t is the linear part divided by the
-    // coefficient of its smallest variable, which is a.
     fn expression_to_normalized_term(nexes: &[Nex], sum: &NexSum) -> NormalizedTerm {
         let mut pairs: Vec<(Rational, usize)> = Vec::new();
         let mut constant = Rational::zero();
@@ -197,8 +186,6 @@ impl Intervals {
         }
     }
 
-    // interval_from_term: the interval of a linear sum from the bounds of the term column that
-    // equals it, or from an equivalence that fixes it.
     fn interval_from_term(
         nla: &mut Nla<'_, '_>,
         nexes: &[Nex],
@@ -263,8 +250,6 @@ impl Intervals {
         true
     }
 
-    // conflict_u_l: whether first's upper bound is below second's lower bound. Like Z3, equal
-    // bounds conflict when either upper bound is open.
     fn conflict_upper_lower(first: &DepInterval, second: &DepInterval) -> bool {
         if first.is_upper_inf || second.is_lower_inf {
             return false;
@@ -372,7 +357,6 @@ impl Intervals {
         set(interval, &result, mode);
     }
 
-    // interval_of_expr: false when a sum met a conflict, which became a lemma.
     fn interval_of_expr(
         nla: &mut Nla<'_, '_>,
         nexes: &[Nex],
@@ -403,7 +387,6 @@ impl Intervals {
     }
 }
 
-// Expected lemmas from the TS oracle on the same setups.
 #[cfg(test)]
 mod tests {
     use prove_num::Rational;
@@ -413,7 +396,6 @@ mod tests {
     use crate::lp::nex_creator::{NexCreator, NexFactor};
     use crate::lp::nla_core::tests::{NlaFixture, show_lemmas};
 
-    // Columns x and y, the term column t = coeff*x + coeff*y, registered, and the sum x + y.
     fn mk_term_fixture(coeff: i64) -> (NlaFixture<'static>, usize, NexCreator, usize) {
         let mut fixture = NlaFixture::new();
         for external in 0..2 {

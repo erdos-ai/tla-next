@@ -1,10 +1,3 @@
-//! The sets TLC keeps lazy, enumerated in TLC's order (DESIGN.md 3.3). Where the TypeScript engine
-//! rebuilds the interpreter's value of such a set (`reference`) and asks the interpreter for its
-//! elements (`getStreamedElements`, `getQuantifierElements`), this builds a [`Lazy`] of the same
-//! shape and enumerates it as `values.ts` does: `enumerate` is `toFiniteSet`'s order (`enumerateSet`),
-//! the order a quantifier binds, and `stream` is `getStreamedElements`', the order `x' \in S`
-//! assigns, in which a `\cup` the set hasn't cached yields an element of both operands twice.
-
 use std::sync::Arc;
 
 use tla_values::store::{
@@ -16,39 +9,27 @@ use tla_values::{Bail, Id, check_set_insertion};
 use super::sets::{is_in_named, not_in};
 use crate::machine::Machine;
 
-// Beyond these the interpreter would list more elements than a search can use.
 const MAXIMUM_SUBSET_BASE: usize = 20;
 /// TLC counts a power set's elements in an int, and fails counting those of SUBSET S where S has
 /// this many elements or more (`SubsetValue.size`).
 pub(crate) const OVERFLOWING_SUBSET_BASE: usize = 31;
-/// What enumerating a set of functions stops with where TLC can't enumerate its domain.
 pub(crate) const INFINITE_DOMAIN: &str = "enumerated [D -> R] with D infinite";
-/// Sizing a set TLC builds past `TLCGlobals.setBound` elements to size it, which it words apart
-/// in each operator that sizes it.
 pub(crate) const SIZED_PAST_SET_BOUND: &str =
     "unsupported: sizing a set TLC builds past TLCGlobals.setBound elements";
 pub(crate) const SUBSET_OVERFLOW: &str = "an overflow counting the elements of a power set";
 pub(crate) const MAXIMUM_ELEMENTS: f64 = (1u64 << 24) as f64;
-/// What printing a set of functions, records or tuples stops with where TLC's `toString`, which
-/// PrintT calls unchecked, fails on a part.
 pub(crate) const UNSIZED_PRINT: &str = "printed a set with a part TLC can't size";
-/// What printing such a set stops with where the engine can't tell whether TLC's `toString` fails.
 const UNSURE_PRINT: Bail = Bail("unsupported: printing a set whose part TLC may fail to size");
 /// The fewest elements TLC prints a lazy set as written rather than enumerated
 /// (`TLCGlobals.enumBound`).
 const ENUM_BOUND: u64 = 2000;
-/// What streaming a [`Lazy::Kept`] other than as its normalized set stops with.
 const KEPT_STREAMED: &str =
     "unsupported: streaming a lazy set TLC may have normalized at an earlier use";
 
-/// What a set expression's value is, as the interpreter builds it.
 pub(crate) type Reference = Arc<dyn Fn(&mut Machine<'_>) -> Outcome<Lazy> + Send + Sync>;
 
-/// A filter's test of an element, with its names bound to it.
 pub(crate) type Test = Arc<dyn Fn(&mut Machine<'_>, Id) -> Outcome<bool> + Send + Sync>;
 
-/// What combining two sets stops with where TLC collects more elements than its bound, a limit the
-/// evaluator of failures evaluates again: it follows where TLC collects them and fails.
 pub(crate) const COLLECTED_PAST_BOUND: &str =
     "a set TLC collects past its bound on a set's elements";
 
@@ -80,30 +61,21 @@ pub(crate) enum Operator {
     Difference,
 }
 
-/// The largest base of a power set whose subsets `UNION`'s `isFinite` asks in turn.
 const MAXIMUM_ASKED_SUBSET_BASE: u64 = 20;
 
-/// The interpreter's value of a set: a normalized set (TLC's SetEnumValue), or one of the sets
-/// TLC implements lazily.
 #[derive(Clone)]
 pub(crate) enum Lazy {
     Set(Id),
-    /// Nat, Int or STRING, which TLC tests for membership and can't enumerate.
     Infinite(&'static str),
     /// AnySet.ANY: membership and finiteness are defined, but emptiness and comparison fail.
     Any,
-    /// Another set TLC can't enumerate, such as `{n \in Nat : p}` or `Seq(S)`, with the
-    /// engine's test of membership in it.
     Tested(Test),
     Subset(Box<Lazy>),
     FunctionSet(Box<Lazy>, Box<Lazy>),
-    /// The keys in TLC's order, each with its set.
     RecordSet(Vec<Id>, Vec<Lazy>),
     Product(Vec<Lazy>),
     Filtered(Box<Lazy>, Test),
     Operation(Operator, Box<Lazy>, Box<Lazy>),
-    /// `UNION S`, with S's elements the sets the engine holds, each enumerated as its normalized
-    /// set, or S an [`Lazy::Enumeration`].
     Union(Box<Lazy>),
     /// A set that may stream duplicates, as TLC keeps it for later uses (`LazyValue`, a constant
     /// definition): a use that sizes, compares or fingerprints it caches it as its normalized set
@@ -127,14 +99,11 @@ impl Lazy {
         )
     }
 
-    /// Whether streaming the set yields other than its normalized set's elements in order: an
-    /// element twice, or one out of order.
     pub(crate) fn streams_unnormalized(&self, machine: &mut Machine<'_>) -> Outcome<bool> {
         let streamed = self.stream(machine)?;
         is_unnormalized(machine, &streamed)
     }
 
-    /// The set as TLC keeps it for later uses.
     pub(crate) fn kept(self) -> Lazy {
         if matches!(self, Lazy::Kept(_)) || !self.may_stream_duplicates() {
             return self;
@@ -142,9 +111,6 @@ impl Lazy {
         Lazy::Kept(Box::new(self))
     }
 
-    // Whether TLC enumerates the set into a set enumeration it normalizes without a comparison
-    // that fails: a normalized set the store holds, or the power set, a set of functions or
-    // records, or a product of such sets, whose elements all compare.
     fn is_comparable_enumeration(&self, machine: &Machine<'_>) -> bool {
         match self {
             Lazy::Set(id) => machine.store.kind_of(*id) == KIND_SET,
@@ -164,7 +130,6 @@ impl Lazy {
         !matches!(self, Lazy::Infinite(_) | Lazy::Any | Lazy::Tested(_))
     }
 
-    /// Whether the set is or is built of a set TLC can't enumerate.
     pub(crate) fn is_infinite(&self) -> bool {
         match self {
             Lazy::Set(_) => false,
@@ -186,7 +151,6 @@ impl Lazy {
         }
     }
 
-    /// A set whose elements are those of a set enumeration in this order.
     fn of(machine: &mut Machine<'_>, elements: &[Id]) -> Outcome<Lazy> {
         Ok(Lazy::Set(machine.store.set_of(elements)?))
     }
@@ -307,8 +271,6 @@ impl Lazy {
             .collect())
     }
 
-    /// The native value of this reference. An overridden ANY remains a value rather than an
-    /// attempted enumeration; ordinary lazy sets still normalize to their set enumeration.
     pub(crate) fn value(&self, machine: &mut Machine<'_>) -> Outcome<Id> {
         match self {
             Lazy::Set(value) => Ok(*value),
@@ -320,19 +282,14 @@ impl Lazy {
         }
     }
 
-    /// The elements in `toFiniteSet`'s order, which a quantifier binds.
     pub(crate) fn enumerate(&self, machine: &mut Machine<'_>) -> Outcome<Vec<Id>> {
         self.elements(machine, false)
     }
 
-    /// The elements in `getStreamedElements`' order, which `x' \in S` assigns.
     pub(crate) fn stream(&self, machine: &mut Machine<'_>) -> Outcome<Vec<Id>> {
         self.elements(machine, true)
     }
 
-    // A set of functions, records or tuples streams the sets it combines (`isStreamedApart`),
-    // where enumerating them gives the same elements in the same order unless one streams a
-    // union, so streaming each in turn is `streamElements`' choice of the two.
     fn elements(&self, machine: &mut Machine<'_>, is_streamed: bool) -> Outcome<Vec<Id>> {
         match self {
             Lazy::Set(set) => Ok(machine
@@ -419,8 +376,6 @@ impl Lazy {
                 Ok(kept)
             }
             Lazy::Union(base) => {
-                // `getUnionSets`, then each set in turn: streamed, duplicates and all, or merged
-                // into the normalized set.
                 if !base.is_enumerable() {
                     return Err(Bail("enumerated UNION of an infinite set"));
                 }
@@ -525,7 +480,6 @@ impl Lazy {
         Ok(Some(lists))
     }
 
-    // `isEmptySet`.
     pub(crate) fn is_empty(&self, machine: &mut Machine<'_>) -> Outcome<bool> {
         Ok(match self {
             Lazy::Set(set) => machine.store.size_of(Self::set(machine, *set)?) == 0,
@@ -543,7 +497,6 @@ impl Lazy {
                 }
                 false
             }
-            // `UnionValue.isEmpty`: each set of the union is.
             Lazy::Union(base) if base.is_enumerable() => {
                 for set in base.enumerate(machine)? {
                     let set = Self::set(machine, set)?;
@@ -655,7 +608,6 @@ impl Lazy {
             Lazy::Operation(Operator::Union, left, right) => left
                 .streamed_at_most(machine)?
                 .saturating_add(right.streamed_at_most(machine)?),
-            // What an intersection or a difference enumerates, each element tested in the other.
             Lazy::Operation(Operator::Intersection, left, right) if !left.is_enumerable() => {
                 right.streamed_at_most(machine)?
             }
@@ -763,7 +715,6 @@ impl Lazy {
         Some(None)
     }
 
-    /// Membership as the interpreter tests it (`isElementOf`), failing where it fails.
     pub(crate) fn contains(&self, machine: &mut Machine<'_>, element: Id) -> Outcome<bool> {
         let kind = machine.store.kind_of(element);
         match self {
@@ -771,7 +722,6 @@ impl Lazy {
                 let set = Self::set(machine, *set)?;
                 machine.store.is_member(element, set)
             }
-            // Seq(S) holds sequences of S's elements, which its reference doesn't keep.
             Lazy::Infinite(name) => is_in_named(machine, name, element),
             Lazy::Any => Ok(true),
             Lazy::Tested(test) => test(machine, element),
@@ -905,21 +855,13 @@ impl Lazy {
     }
 }
 
-/// What TLC found a set of functions, records or tuples it prints to hold, from its parts, before
-/// it enumerated any (`Lazy::check_printed`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrintedSet {
-    /// None, as a part is empty, or the range of functions of a nonempty domain is.
     Empty,
-    /// The one function of an empty domain.
     OfEmptyFunction,
-    /// What enumerating it gives.
     Enumerated,
 }
 
-// What TLC's `toString` of a set of functions, records or tuples asks of its parts, unchecked as
-// PrintT prints: `Err(UNSIZED_PRINT)` where TLC fails, `Err(UNSURE_PRINT)` where the engine can't
-// tell, and otherwise the answer.
 impl Lazy {
     /// Whether TLC's `toString` of this set of functions, records or tuples prints it, as PrintT
     /// calls it unchecked: it sizes the parts in order up to an empty one, failing on a part it
@@ -993,7 +935,6 @@ impl Lazy {
                 Some(true)
             }
             Lazy::Enumeration(_) => Some(true),
-            // Nat, Int and STRING (`UserValue.isFinite`), and Seq(S), whose S isn't held.
             Lazy::Infinite(name) => (*name != "Seq").then_some(false),
             Lazy::Any => Some(false),
             Lazy::Tested(_) => return None,
@@ -1105,8 +1046,6 @@ impl Lazy {
         })
     }
 
-    // A part's `size`: a set's count, a function's, tuple's or record's number of keys, and a
-    // failure for any other value or a set TLC can't enumerate.
     fn printed_size(&self, machine: &mut Machine<'_>) -> Outcome<u64> {
         match self {
             Lazy::Set(id) => {
@@ -1162,7 +1101,6 @@ impl Lazy {
     }
 }
 
-// Kleene's conjunction, of values `None` leaves unknown: false where one is, true where all are.
 fn all(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
     let mut result = Some(true);
     for value in values {
@@ -1175,7 +1113,6 @@ fn all(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
     result
 }
 
-// Kleene's disjunction: true where one is, false where all are.
 fn any(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
     let mut result = Some(false);
     for value in values {
@@ -1188,13 +1125,11 @@ fn any(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
     result
 }
 
-// Whether elements streamed differ from their normalized set's, in order.
 fn is_unnormalized(machine: &mut Machine<'_>, elements: &[Id]) -> Outcome<bool> {
     let set = machine.store.set_of(elements)?;
     Ok(machine.store.set_elements(set) != elements)
 }
 
-// The next combination of `indices.len()` positions below `length`, in lexicographic order.
 pub(super) fn advance_combination(indices: &mut [usize], length: usize) -> bool {
     let count = indices.len();
     for position in (0..count).rev() {
@@ -1209,8 +1144,6 @@ pub(super) fn advance_combination(indices: &mut [usize], length: usize) -> bool 
     false
 }
 
-// The value `build` makes of every combination of one element from each list, the last list
-// turning fastest.
 fn cartesian(lists: &[Vec<Id>], mut build: impl FnMut(&[Id]) -> Outcome<Id>) -> Outcome<Vec<Id>> {
     let total: f64 = lists.iter().map(|list| list.len() as f64).product();
     if total > MAXIMUM_ELEMENTS {
@@ -1239,8 +1172,6 @@ fn cartesian(lists: &[Vec<Id>], mut build: impl FnMut(&[Id]) -> Outcome<Id>) -> 
     Ok(combinations)
 }
 
-// `getSortedUnion`: a merge of the two lists by TLC's order, an element of both kept once, from
-// the left. The lists of lazy sets need not be in TLC's order, which the merge doesn't check.
 fn sorted_union(machine: &mut Machine<'_>, left: Vec<Id>, right: Vec<Id>) -> Outcome<Vec<Id>> {
     if left.is_empty() {
         return Ok(right);
@@ -1277,8 +1208,6 @@ mod tests {
     use crate::machine::Program;
     use tla_values::Store;
 
-    // UNION {{1, 2}, {2, 3}}, kept lazy: it streams each set in turn, 2 twice, and enumerates the
-    // normalized union.
     #[test]
     fn streams_each_set_of_a_union_in_turn() {
         let program = Program::default();
@@ -1312,8 +1241,6 @@ mod tests {
         assert!(infinite.enumerate(&mut machine).is_err());
     }
 
-    // A set kept for later uses streams only where it streams its normalized set's elements in
-    // order, and a set that streams none twice isn't kept.
     #[test]
     fn streams_a_kept_set_only_as_its_normalized_set() {
         let program = Program::default();
@@ -1352,8 +1279,6 @@ mod tests {
         ));
     }
 
-    // `SetOfFcnsValue.size` and its like: an empty part decides before a part TLC can't enumerate
-    // is asked, and a range of one element makes one function.
     #[test]
     fn sizes_a_set_by_its_parts_as_tlc_does() {
         let program = Program::default();
@@ -1393,9 +1318,6 @@ mod tests {
         assert_eq!(size(Lazy::Subset(Box::new(Lazy::Set(three)))), Some(8));
     }
 
-    // `SetOfTuplesValue.toString` and its siblings, which PrintT calls unchecked: the parts are
-    // sized in order up to an empty one, so a part TLC can't size fails only before it, and the
-    // set it then enumerates tests each part for emptiness, which fails on a non-set.
     #[test]
     fn prints_a_set_by_its_parts_as_tlc_does() {
         let program = Program::default();

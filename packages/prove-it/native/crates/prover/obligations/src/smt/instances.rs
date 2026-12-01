@@ -1,8 +1,3 @@
-//! Flatten.instantiate: the axioms of encode/n_axioms.ml for a second-order construct, instantiated
-//! for one flattened symbol. Each takes the symbol's name, the bound variables its argument uses,
-//! which become its last arguments, and the argument's text with the variable it binds. A port of
-//! `src/prover/smt/instances.ts`.
-
 use std::collections::HashSet;
 
 use crate::smt::format::{
@@ -278,7 +273,6 @@ pub fn get_select_seq_axioms(
     ]
 }
 
-// Expected values from running the TypeScript.
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,8 +1,4 @@
-//! Ported from Z3 (src/tactic/goal.cpp), MIT license, through `goal.ts`. The formulas that a tactic
-//! transforms, kept split into conjuncts. Like Z3's goal, it holds a reference to each formula.
-//!
-//! The goal keeps no manager, so its methods take it; its owner calls `forms.reset` where Z3's
-//! destructor would run.
+//! Ported from Z3 (src/tactic/goal.cpp), MIT license.
 
 use std::collections::HashSet;
 
@@ -26,7 +22,6 @@ impl Goal {
         Goal::default()
     }
 
-    // push_back: a false formula replaces the whole goal.
     fn push_back(&mut self, m: &mut AstManager, form: Expr) -> Result<(), SmtError> {
         if m.is_true(form) {
             return Ok(());
@@ -40,9 +35,6 @@ impl Goal {
         m.limit.check_size(m.get_num_nodes() + self.forms.len())
     }
 
-    // quick_process: splits conjunctions and negated disjunctions in order. With is_saving_first,
-    // the first conjunct is returned instead of added. The formula comes with a reference, and so
-    // does the result. The negations it creates are held until it returns.
     fn quick_process(
         &mut self,
         m: &mut AstManager,
@@ -103,7 +95,6 @@ impl Goal {
         Ok(first)
     }
 
-    /// assert_expr.
     pub fn assert(&mut self, m: &mut AstManager, form: Expr) -> Result<(), SmtError> {
         m.inc_ref(form);
         if !self.is_inconsistent {
@@ -114,9 +105,6 @@ impl Goal {
         m.dec_ref(form)
     }
 
-    /// update: the first conjunct replaces the formula and the others are added at the end. When the
-    /// first conjunct is false, Z3 adds the whole formula (goal.cpp:312), and this adds false, so the
-    /// goal becomes inconsistent.
     pub fn update(&mut self, m: &mut AstManager, index: usize, form: Expr) -> Result<(), SmtError> {
         if self.is_inconsistent {
             return Ok(());
@@ -133,7 +121,6 @@ impl Goal {
         m.dec_ref(first)
     }
 
-    // shrink: drops the formulas from size on, the last one first.
     fn shrink(&mut self, m: &mut AstManager, size: usize) -> Result<(), SmtError> {
         while self.forms.len() > size {
             self.forms.pop(m)?;
@@ -141,7 +128,6 @@ impl Goal {
         Ok(())
     }
 
-    /// elim_true.
     pub fn elim_true(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         let mut kept = 0;
         for (index, form) in self.forms.items.clone().into_iter().enumerate() {
@@ -242,7 +228,6 @@ mod tests {
         let not_r = mk_not(&mut manager, r);
         assert_eq!(goal.forms.items, [p, not_q, not_r, s]);
         assert!(!goal.is_inconsistent);
-        // The goal holds the negations it created, and released the formula.
         assert_eq!(manager.get_ref_count(not_q), 1);
         assert_eq!(manager.ids[form as usize], -1);
         goal.forms.reset(&mut manager).unwrap();
@@ -279,7 +264,6 @@ mod tests {
         goal.update(&mut manager, 0, form).unwrap();
         assert_eq!(goal.forms.items, [r, q, s]);
         assert_eq!(manager.ids[p as usize], -1);
-        // A false first conjunct makes the goal inconsistent.
         let false_expr = manager.false_expr;
         let form = manager.mk_app(OP_AND, &[false_expr, q], SORT_BOOL).unwrap();
         goal.update(&mut manager, 1, form).unwrap();

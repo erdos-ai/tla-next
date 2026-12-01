@@ -4,7 +4,6 @@
 //! platform, which the CLI's TypeScript resolver used; the paths TLC prints are built from these
 //! with `/`, as that resolver built them.
 
-/// The rules a host names its files by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
     Unix,
@@ -177,14 +176,11 @@ impl Platform {
         format!("{root}{body}")
     }
 
-    /// The root `path` resolves under on Windows, as `\\server\share\` or `C:\`, and the parts
-    /// after it, with `current` first where `path` is relative to it.
     fn get_windows_start(self, current: &str, path: &str) -> (String, String) {
         let (current_root, current_rest) = self.split_windows_root(current);
         let (root, rest) = self.split_windows_root(path);
         let is_rooted = rest.starts_with(|character| self.is_separator(character));
         match root {
-            // A UNC path or a drive with a separator after it.
             Some(root) if is_rooted || root.starts_with("\\\\") => (root, rest.to_string()),
             // `C:a`: relative to the drive's directory, which is the current one on that drive.
             Some(root)
@@ -210,7 +206,6 @@ impl Platform {
         }
     }
 
-    /// A Windows path's drive, as `C:\`, or its UNC share, as `\\server\share\`, and the rest.
     fn split_windows_root(self, path: &str) -> (Option<String>, &str) {
         let bytes = path.as_bytes();
         let is_separator = |index: usize| {
@@ -306,7 +301,6 @@ mod tests {
         );
     }
 
-    // path.win32.isAbsolute and path.posix.isAbsolute.
     #[test]
     fn tells_absolute_paths_as_node_does() {
         for (path, unix, windows) in [
@@ -329,7 +323,6 @@ mod tests {
     #[test]
     fn names_the_last_part_after_either_separator_on_windows() {
         assert_eq!(Windows.file_name("C:\\a/b\\Spec"), "Spec");
-        // As Java's File.getName: the separators at the end dropped, `.` and `..` kept.
         assert_eq!(Unix.file_name("/a/Spec/"), "Spec");
         assert_eq!(Unix.file_name("/a/Spec//"), "Spec");
         assert_eq!(Unix.file_name("/a/Spec/."), ".");
@@ -353,7 +346,6 @@ mod tests {
         assert_eq!(Unix.join("lib", "M.tla"), "lib/M.tla");
     }
 
-    // path.win32.resolve and path.posix.resolve, with the first argument the working directory.
     #[test]
     fn resolves_as_node_does() {
         for (current, path, resolved) in [
@@ -383,8 +375,6 @@ mod tests {
         }
     }
 
-    // Paths drawn from the characters that matter to the rules, a few thousand of them: what
-    // holds of every path, on both platforms.
     #[test]
     fn keeps_its_rules_for_any_path() {
         let alphabet = ['a', 'B', '/', '\\', ':', '.', 'C', ' '];

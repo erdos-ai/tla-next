@@ -1,8 +1,3 @@
-//! TLC's states as it prints them in a violation: rebuilt by `tla-trace` from the initial predicate
-//! along the engine's path, so each value prints as TLC built it, and written as `TLCState.toString`
-//! (`formatState` in `values.ts`) writes them, a line per variable in TLC's order, as a conjunction
-//! when there are several. What the spec printed as TLC rebuilt the trace comes with it.
-
 use tla_engine::machine::Registers as EngineRegisters;
 use tla_engine::search::{AcceptedTrace, ContinuedTrace, FinalRegisters, Violation, ViolationKind};
 use tla_engine::symmetry::NamedGroup;
@@ -27,12 +22,9 @@ pub(crate) fn format_output(output: &tla_trace::OutputEvent) -> PrintedOutput {
     }
 }
 
-/// A trace's states as TLC prints them, each with what TLC printed before it, and what it prints
-/// after the trace.
 pub struct PrintedTrace {
     pub states: Vec<PrintedState>,
     pub trace_output: Vec<PrintedOutput>,
-    /// What the postconditions found on the trace, when the caller asked for them.
     pub postconditions: Option<Postconditions>,
     /// The files -dumpTrace's postconditions write, which TLC checks before the configuration's.
     pub dumped: Vec<DumpedFile>,
@@ -46,15 +38,11 @@ pub struct PrintedTrace {
     pub is_successor_lost: bool,
 }
 
-/// What TLCGet reads after the search, for the postconditions.
 pub struct PostconditionRun {
-    /// Each `_POSSIBLE` predicate's name and count, -1 where TLC evaluated it on none.
     pub possible: Vec<(String, i64)>,
     pub stats: Stats,
 }
 
-/// The postconditions TLC checks on a violation's trace: -dumpTrace's first, then, where the
-/// caller asks for them, the configuration's with what TLCGet reads.
 #[derive(Clone, Copy)]
 pub struct TraceChecks<'a> {
     pub workers: Option<usize>,
@@ -62,8 +50,6 @@ pub struct TraceChecks<'a> {
     pub run: Option<&'a PostconditionRun>,
 }
 
-/// What TLC printed as it evaluated the postconditions, each print as one line, and the first one
-/// that doesn't hold, by its position in the model's postconditions, with what TLC found.
 pub struct Postconditions {
     pub printed: Vec<PrintedOutput>,
     pub failure: Option<(usize, Verdict)>,
@@ -73,22 +59,16 @@ pub struct PrintedState {
     /// Each variable's text in TLC's order of the variables, as TLC records the state for its
     /// trace exploration spec, whatever the ALIAS prints.
     pub values: Vec<Option<String>>,
-    /// The variables as TLC prints the state, through the ALIAS where the configuration has one.
     pub variables: Vec<Variable>,
     /// The position in the model's actions of the action that took the step to the state, as
     /// TLC finds it.
     pub action: Option<u32>,
     pub output: Vec<PrintedOutput>,
     pub alias_output: Vec<PrintedOutput>,
-    /// For each of `variables`, whether its text tells whether TLC finds it equal to a value
-    /// under -difftrace (`is_compared_by_text`).
     pub comparable: Vec<bool>,
-    /// Whether the ALIAS gives a record for the state, which TLC then prints in its place.
     pub is_alias_record: bool,
 }
 
-/// What a trace is rebuilt from besides its states, as the search left it: a violation's, or one
-/// it went on past under -continue.
 struct Recorded<'v> {
     store: &'v Store,
     startup: &'v [Id],
@@ -119,7 +99,6 @@ impl<'v> From<&'v Violation> for Recorded<'v> {
     }
 }
 
-/// How a rebuilt trace's states are written: with -tool's messages, and with plain data.
 #[derive(Clone, Copy)]
 struct Writing {
     is_tool: bool,
@@ -127,8 +106,6 @@ struct Writing {
     workers: Option<usize>,
 }
 
-/// The violation's trace, or why `tla-trace` can't rebuild it. The evaluator recurses with the
-/// expressions it evaluates, so it runs on a thread with the search's stack.
 pub fn rebuild_trace(
     ir: &Ir,
     violation: &Violation,
@@ -151,7 +128,6 @@ pub fn rebuild_trace(
     )
 }
 
-/// A simulation's trace.
 pub fn rebuild_simulated(
     ir: &Ir,
     violation: &Violation,
@@ -178,7 +154,6 @@ pub fn rebuild_simulated(
     )
 }
 
-/// The trace of the tableau node a deadlocked state reaches, from the deadlock's store.
 pub fn rebuild_accepted(
     ir: &Ir,
     violation: &Violation,
@@ -203,8 +178,6 @@ pub fn rebuild_accepted(
     )
 }
 
-/// The trace of a violation the search went on past under -continue, which TLC labels as it
-/// rebuilds it.
 pub fn rebuild_continued(
     ir: &Ir,
     trace: &ContinuedTrace<'_>,
@@ -301,7 +274,6 @@ fn rebuild(
             ViolationKind::Lasso { loop_start, .. } => Some(loop_start),
             _ => None,
         };
-        // TLC prints each state through the ALIAS, when there is one.
         let rebuilt = Rebuilder::new(ir).and_then(|mut rebuilder| {
             rebuilder.set_startup(recorded.store, recorded.startup, recorded.startup_random)?;
             rebuilder.set_chosen(recorded.store, recorded.chosen);
@@ -383,7 +355,6 @@ fn rebuild(
                     loop_label,
                     ..
                 } => {
-                    // The rebuilt step back into the cycle closes a lasso that doesn't.
                     let is_stuttering = closing.is_none()
                         && (loop_start + 1 == trace.states.len()
                             || states.last() == states.get(loop_start));
@@ -529,8 +500,6 @@ fn rebuild(
     })
 }
 
-// The properties a rebuilt lasso violates, as TLC's `Liveness.findViolatedProperties` finds them:
-// each evaluated on the lasso's states, with the cycle from `loop_start`.
 fn name_violated(
     rebuilder: &mut Rebuilder<'_>,
     ir: &Ir,
@@ -591,7 +560,6 @@ fn to_term(term: tla_ir::LiveTerm) -> tla_live::Term {
     }
 }
 
-/// The postconditions of a search that completed, as TLC checks them, or why `tla-trace` can't.
 pub fn check_postconditions(
     ir: &Ir,
     run: &PostconditionRun,
@@ -625,7 +593,6 @@ pub fn print_possible_counts(ir: &Ir, run: &PostconditionRun) -> Result<PrintedO
     })
 }
 
-// Each postcondition in turn, up to the first that doesn't hold.
 pub(crate) fn check(
     rebuilder: &mut Rebuilder<'_>,
     _ir: &Ir,
@@ -689,7 +656,6 @@ fn pretty(text: &str) -> String {
     pretty_print(&text.encode_utf16().collect::<Vec<_>>())
 }
 
-// What one Print or PrintT printed: each value pretty printed, two spaces apart.
 pub(crate) fn format_print(texts: &[String]) -> String {
     texts
         .iter()
@@ -719,8 +685,6 @@ pub(crate) fn is_compared_by_text(value: &Value) -> bool {
     true
 }
 
-/// For each variable a state prints, through the ALIAS's record where it gives one, whether its
-/// text tells how TLC compares it (`is_compared_by_text`).
 pub(crate) fn get_comparable(ir: &Ir, alias: Option<&Alias>, values: &[Value]) -> Vec<bool> {
     match alias {
         Some(Alias::Record(fields)) => fields
@@ -735,8 +699,6 @@ pub(crate) fn get_comparable(ir: &Ir, alias: Option<&Alias>, values: &[Value]) -
     }
 }
 
-/// A printed state as -difftrace diffs it: its variables, whether each compares by its text,
-/// and whether the ALIAS gave a record for it.
 pub(crate) type Diffed<'s> = (&'s [Variable], &'s [bool], bool);
 
 /// The state as -difftrace prints it after `previous`: the variables whose values TLC doesn't
@@ -779,14 +741,10 @@ pub(crate) fn get_diff_text(state: Diffed, previous: Diffed) -> Option<String> {
     Some(text)
 }
 
-/// A state's values, in the engine's order of the variables, as TLC prints the state, with their
-/// plain data where `is_plain`.
 pub(crate) fn get_state_variables(ir: &Ir, values: &[Value], is_plain: bool) -> Vec<Variable> {
     get_partial_variables(ir, &values.iter().map(Some).collect::<Vec<_>>(), is_plain)
 }
 
-/// A state's variables' texts in TLC's order of the variables, `None` for one unassigned, for the
-/// trace exploration spec: a lone surrogate is U+FFFD, which marks the spec declined.
 pub(crate) fn state_values(ir: &Ir, values: &[Option<&Value>]) -> Vec<Option<String>> {
     ir.tlc_order
         .iter()
@@ -796,7 +754,6 @@ pub(crate) fn state_values(ir: &Ir, values: &[Option<&Value>]) -> Vec<Option<Str
         .collect()
 }
 
-/// A state some of whose variables are unassigned, which TLC prints as null.
 pub(crate) fn get_partial_variables(
     ir: &Ir,
     values: &[Option<&Value>],
@@ -813,7 +770,6 @@ pub(crate) fn get_partial_variables(
     )
 }
 
-/// A state whose values are the texts TLC prints for them, in the IR's order of the variables.
 pub(crate) fn format_texts(ir: &Ir, texts: &[String]) -> String {
     let is_conjunction = ir.tlc_order.len() > 1;
     let mut text = String::new();
@@ -828,8 +784,6 @@ pub(crate) fn format_texts(ir: &Ir, texts: &[String]) -> String {
     text
 }
 
-/// Named values as TLC prints them in a state, null where unassigned, and their plain data, which
-/// only the library's check asks for: else `null`, which nothing reads.
 pub(crate) fn get_field_variables<'v>(
     fields: impl Iterator<Item = (&'v str, Option<&'v Value>)>,
     is_plain: bool,
@@ -845,8 +799,6 @@ pub(crate) fn get_field_variables<'v>(
         .collect()
 }
 
-/// A state as TLC prints it (`TLCStateMut.toString`): a line per variable, as a conjunction when
-/// there are several.
 pub(crate) fn format_variables(variables: &[Variable]) -> String {
     let conjunct = if variables.len() > 1 { "/\\ " } else { "" };
     variables

@@ -15,9 +15,7 @@ use crate::host::Host;
 
 const JSON_MODULE: &str = "_JsonTrace";
 
-/// The command line's -dumpTrace options and what they need of the configuration.
 pub struct TraceDumps {
-    /// Each option in the order given: whether it writes JSON, and its file.
     dumps: Vec<(bool, String)>,
     /// The configuration's model values in the order TLC makes them, whose positions a `tlc`
     /// dump writes.
@@ -25,27 +23,18 @@ pub struct TraceDumps {
     /// Whether TLC records the trace for its trace exploration spec, whose postcondition writes
     /// its `.bin` with `_TLCTrace` after the command line's.
     is_trace_recorded: bool,
-    /// That `.bin`, where the binary knows where TLC writes it.
     trace_file: Option<String>,
-    /// Whether the dumps are the postcondition of a trace module the root module extends, which
-    /// TLC adds to no EXTENDS of its own.
     is_extended: bool,
-    /// Whether the spec may draw at random, where the binary knows it from the spec read without
-    /// the instance of TLC that -loadTrace's definitions add, which holds every builtin of TLC.
     is_drawn: Option<bool>,
 }
 
-/// A file a dump writes, and what TLC prints as it writes it.
 pub struct DumpedFile {
     pub path: String,
     pub bytes: Vec<u8>,
-    /// Whether its postcondition prints that it wrote it, as the trace exploration spec's doesn't.
     pub is_printed: bool,
 }
 
 impl DumpedFile {
-    /// `PrintT("CounterExample written: " \o file)`, which `TraceDumps::dump` keeps to files
-    /// whose names print as they are.
     pub fn get_line(&self) -> String {
         format!("\"CounterExample written: {}\"", self.path)
     }
@@ -77,8 +66,6 @@ impl TraceDumps {
         }
     }
 
-    /// Says whether the spec itself may draw at random (`is_drawing`), as the spec read without
-    /// -loadTrace's definitions knows.
     pub fn set_drawn(&mut self, is_drawn: bool) {
         self.is_drawn = Some(is_drawn);
     }
@@ -92,14 +79,11 @@ impl TraceDumps {
         self.is_extended = true;
     }
 
-    /// Leaves out the trace exploration spec's file, for a model whose spec the front end didn't
-    /// read, such as an IR a test names, which the binary checks as TLC checks without the spec.
     pub fn leave_out_trace_file(&mut self) {
         self.is_trace_recorded = false;
         self.trace_file = None;
     }
 
-    /// The files the dumps may write: the command line's, then the trace exploration spec's.
     pub fn get_paths(&self) -> impl Iterator<Item = &str> {
         self.dumps
             .iter()
@@ -107,13 +91,10 @@ impl TraceDumps {
             .chain(self.trace_file.as_deref())
     }
 
-    /// Whether the command line asks for a dump, as the trace exploration spec's postcondition
-    /// doesn't.
     pub fn has_command_line_dumps(&self) -> bool {
         !self.dumps.is_empty()
     }
 
-    /// Whether the trace exploration spec's postcondition writes the trace's file.
     pub fn is_trace_recorded(&self) -> bool {
         self.is_trace_recorded
     }
@@ -122,8 +103,6 @@ impl TraceDumps {
         self.dumps.is_empty() && !self.is_trace_recorded
     }
 
-    /// The modules TLC adds to the root module's EXTENDS for the postconditions, in the order it
-    /// adds them: the command line's, then the trace exploration spec's.
     pub fn get_root_extendees(&self) -> Vec<&'static str> {
         self.dumps
             .iter()
@@ -206,14 +185,12 @@ impl TraceDumps {
     }
 }
 
-/// Writes the files in their order, as the postconditions do, or says it couldn't.
 pub fn write(host: &dyn Host, files: &[DumpedFile]) -> bool {
     files
         .iter()
         .all(|file| host.write_file(Path::new(&file.path), &file.bytes, false))
 }
 
-/// Whether the IR holds TLC's random draws.
 pub fn is_drawing(ir: &Ir) -> bool {
     ir.builtins.iter().any(|builtin| {
         matches!(

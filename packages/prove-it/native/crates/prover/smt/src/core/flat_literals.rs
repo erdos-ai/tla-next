@@ -1,12 +1,4 @@
-//! Ported from Z3 (src/ast/rewriter/bool_rewriter.cpp), MIT license, through `flat-literals.ts`.
-//! The literals of a flattened conjunction or disjunction, without duplicates. Like the
-//! expr_fast_mark1 and expr_fast_mark2 of mk_nflat_and_core, it marks the literals and the negated
-//! atoms it holds, here with a stamp for each use, so it finds a complementary pair without
-//! creating each negation. Its manager owns the one instance that its rewriters share: a list is
-//! filled and read before any other starts, so like Z3's ptr_buffer it reuses one array.
-//!
-//! The manager holds it as `flat_literals`, so `add`, which reads the manager, is the manager's
-//! `flat_literals_add`.
+//! Ported from Z3 (src/ast/rewriter/bool_rewriter.cpp), MIT license.
 
 use crate::core::ast::{AstManager, Expr};
 
@@ -33,7 +25,6 @@ impl FlatLiterals {
         }
     }
 
-    /// Starts a new, empty list.
     pub fn clear(&mut self) {
         self.list.clear();
         self.stamp = self.stamp.wrapping_add(1);

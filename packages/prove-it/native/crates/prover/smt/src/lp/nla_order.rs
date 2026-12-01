@@ -1,8 +1,5 @@
 // Ported from Z3 (src/math/lp/nla_order_lemmas.h, src/math/lp/nla_order_lemmas.cpp), MIT
-// license, see z3-license.txt. The order lemmas of nla: a > b and c > 0 imply ac > bc, over the
-// binary factorizations of the monomials to refine, and the sign lemmas of binomials.
-//
-// Monics are monic indices (see nla_core.rs). Order has no state; its functions take the view.
+// license, see z3-license.txt.
 use std::cmp::Ordering;
 
 use prove_num::Rational;
@@ -56,7 +53,6 @@ impl Order {
         }
     }
 
-    // Either variable of the binomial plays the role of c.
     fn order_lemma_on_binomial(nla: &mut Nla<'_, '_>, ac: usize) {
         let is_gt = nla.var_val(ac).compare(&nla.mul_val(ac)) == Ordering::Greater;
         for k in [0, 1] {
@@ -67,7 +63,6 @@ impl Order {
         }
     }
 
-    // y <= 0 or x < a or xy >= ay, and the like for the sign of val(xy) - val(x) * val(y).
     fn order_lemma_on_binomial_sign(
         nla: &mut Nla<'_, '_>,
         xy: usize,
@@ -105,7 +100,6 @@ impl Order {
         lemma.add_ineq(nla, mk_term_ineq(term, cmp, Rational::zero()));
     }
 
-    // The monics bd with d equivalent to ac[k].
     fn order_lemma_on_factor_binomial_explore(nla: &mut Nla<'_, '_>, ac: usize, k: usize) {
         let lp_var = nla.emons.monics[ac].vars[k];
         let mut products = nla.core.emons.get_products_of(lp_var, &nla.core.var_eqs);
@@ -130,7 +124,6 @@ impl Order {
         }
     }
 
-    // ac >= bd && |c| = |d| => ac/|c| >= bd/|d|
     fn order_lemma_on_binomial_ac_bd(
         nla: &mut Nla<'_, '_>,
         ac: usize,
@@ -156,7 +149,6 @@ impl Order {
         }
     }
 
-    // ac > bd => ac/|c| > bd/|d| => a*c_sign > b*d_sign, whose last inequality does not hold.
     #[allow(clippy::too_many_arguments)]
     fn generate_mon_ol(
         nla: &mut Nla<'_, '_>,
@@ -207,7 +199,6 @@ impl Order {
         lemma.explain_var(nla, d);
     }
 
-    // ac_f[k] plays the role of c.
     fn order_lemma_on_ac_and_bc(
         nla: &mut Nla<'_, '_>,
         ac: usize,
@@ -229,7 +220,6 @@ impl Order {
         }
     }
 
-    // m = ab: a monic n = cd with |b| = |d| gives m R n & |b| = |d| => ab/|b| R cd/|d|.
     fn order_lemma_on_factorization(nla: &mut Nla<'_, '_>, monic: usize, ab: &Factorization) {
         let mut is_negated = false;
         for factor in &ab.factors {
@@ -312,7 +302,6 @@ impl Order {
         Order::explain_ol(nla, &lemma, ac, a, bc, b, c);
     }
 
-    // c > 0 and ac >= bc => a >= b, and the like for the other signs and relations.
     fn generate_ol(
         nla: &mut Nla<'_, '_>,
         ac: usize,
@@ -367,7 +356,6 @@ impl Order {
         lemma.explain_factor(nla, c);
     }
 
-    // ac = a*c and bc = b*c: ac >= bc implies ac/|c| >= bc/|c|.
     fn order_lemma_on_ac_and_bc_and_factors(
         nla: &mut Nla<'_, '_>,
         ac: usize,
@@ -394,7 +382,6 @@ impl Order {
         false
     }
 
-    // sign * m = ab: b != val(b) or sign*m <= a*val(b), or >= when not gt.
     fn order_lemma_on_ab(
         nla: &mut Nla<'_, '_>,
         lemma: &LemmaBuilder,
@@ -420,10 +407,6 @@ mod tests {
     use super::*;
     use crate::lp::nla_core::tests::{NlaFixture, show_lemmas};
 
-    // The expected states and lemmas are the TS oracle's on the same setups.
-
-    // ac = a*c >= 5 and bc = b*c <= 1 with a >= 1, b >= 2 and c >= 1: the bounds explain the
-    // binomial sign lemmas away, and ac >= bc with a < b gives ac < bc or a >= b.
     #[test]
     fn orders_the_binomials_with_a_positive_c() {
         let (mut fixture, constraints) = NlaFixture::mk_scenario(
@@ -446,7 +429,6 @@ mod tests {
         );
     }
 
-    // The same with c <= -1, ac <= -10 and bc >= 1: ac < bc with -a > -b.
     #[test]
     fn orders_the_binomials_with_a_negative_c() {
         let (mut fixture, _) = NlaFixture::mk_scenario(
@@ -468,8 +450,6 @@ mod tests {
         );
     }
 
-    // m = x*y*z, n = y*z, p = w*x and q = w*n: the binary factorizations of the monics to refine,
-    // the binomials' sign lemmas, and the monics sharing a factor with them.
     #[test]
     fn orders_the_binary_factorizations() {
         let (mut fixture, _) = NlaFixture::mk_scenario(
@@ -507,7 +487,6 @@ mod tests {
         );
     }
 
-    // m = x*y*z = 6 and q = w*n = 6 with n = y*z = 3: only q is wrong.
     #[test]
     fn orders_a_binomial_over_a_monic() {
         let (mut fixture, _) = NlaFixture::mk_scenario(

@@ -1,11 +1,5 @@
 // Ported from Z3 (src/math/lp/monomial_bounds.{h,cpp}, src/util/mpq.h root), MIT license, see
-// z3-license.txt. Bounds of monomials from the intervals of their factors and back, the
-// linearization of monomials with at most one non-fixed factor, and the optimization of the bounds
-// of nonlinear variables over the tableau. The shared-factor and binomial-sign lemmas, off by
-// default (arith.nl.monomial_sandwich, arith.nl.monomial_binomial_sign), are not ported.
-//
-// optimize_nl_bounds calls find_feasible_solution twice and drains the changed bounds right after
-// each, see the top of nla_core.rs.
+// z3-license.txt.
 use std::cmp::Ordering;
 
 use prove_num::{Rational, get_lcm};
@@ -37,13 +31,11 @@ struct ImprovedBound {
     dep: Dependency,
 }
 
-// The non-fixed factor and the factor fixed to zero of a linear monomial, NULL_LPVAR for none.
 struct Linear {
     non_fixed: usize,
     fixed_to_zero: usize,
 }
 
-// pick_var_to_leave's result.
 struct Picked {
     is_safe: bool,
     gain: Gain,
@@ -51,7 +43,6 @@ struct Picked {
     leaving_coeff: Rational,
 }
 
-// The choice of a round of max_min, which TS keeps in the round's local variables.
 struct Round {
     entering: usize,
     leaving: usize,
@@ -69,7 +60,6 @@ fn get_abs(value: Impq) -> Impq {
     }
 }
 
-// normalize_gain: rounds a value down to a multiple of an integral divisor, -1 meaning none.
 fn round_down(value: &Impq, divisor: &Rational) -> Impq {
     if *divisor == Rational::one() {
         return Impq::from_x(value.floor());
@@ -105,8 +95,6 @@ fn is_safe_gain(gain: &Gain) -> bool {
 pub struct MonomialBounds {}
 
 impl MonomialBounds {
-    // generate_lemmas: with the sandwich and binomial-sign lemmas off, the conflict of an
-    // infeasible lp solver, once some monic needs refinement.
     pub fn generate_lemmas(nla: &mut Nla<'_, '_>) {
         if nla.to_refine.size() > 0 {
             MonomialBounds::add_lemma(nla);
@@ -152,8 +140,6 @@ impl MonomialBounds {
         }
     }
 
-    // tighten_lp: the bounds of the factors from the monic's interval, and of the monic from
-    // theirs.
     fn tighten_lp(nla: &mut Nla<'_, '_>, monic: usize) -> bool {
         let (num_free, free_var) = MonomialBounds::analyze_monomial(nla, monic);
         let variable = nla.emons.monics[monic].variable;
@@ -228,7 +214,6 @@ impl MonomialBounds {
             && nla.get_upper_bound(lp_var).is_zero()
     }
 
-    // analyze_monomial: the number of free variables of odd degree, and the last of them.
     fn analyze_monomial(nla: &Nla<'_, '_>, monic: usize) -> (usize, usize) {
         let vars = &nla.emons.monics[monic].vars;
         let mut num_free = 0;
@@ -276,7 +261,6 @@ impl MonomialBounds {
         is_propagated
     }
 
-    // add_lemma: a conflict lemma when the lp solver is infeasible.
     fn add_lemma(nla: &mut Nla<'_, '_>) -> bool {
         if nla.lra.status != LP_INFEASIBLE {
             return false;
@@ -320,8 +304,6 @@ impl MonomialBounds {
         is_propagated
     }
 
-    // propagate_violated_linear_monomials: the defining rows of violated monomials with at most
-    // one non-fixed factor, except for small fixed products, which branching enumerates.
     pub fn propagate_violated_linear_monomials(nla: &mut Nla<'_, '_>) -> bool {
         if !NLA_PARAMS.linearize_violated_monomials || !nla.lra.is_feasible() {
             return false;
@@ -386,7 +368,6 @@ impl MonomialBounds {
         true
     }
 
-    // propagate_nonfixed: the row m - k * w = 0.
     fn propagate_nonfixed(
         nla: &mut Nla<'_, '_>,
         monic: usize,
@@ -439,7 +420,6 @@ impl MonomialBounds {
         dep
     }
 
-    // is_linear: the one non-fixed factor, or a factor fixed to zero, unless two are non-fixed.
     fn get_linear(nla: &Nla<'_, '_>, monic: usize) -> Option<Linear> {
         let mut non_fixed = NULL_LPVAR;
         for lp_var in &nla.emons.monics[monic].vars {
@@ -461,7 +441,6 @@ impl MonomialBounds {
         })
     }
 
-    // fixed_var_product: from the lower bounds, since a value may lie outside its bounds.
     fn get_fixed_var_product(nla: &Nla<'_, '_>, monic: usize, non_fixed: usize) -> Rational {
         let mut product = Rational::one();
         for lp_var in &nla.emons.monics[monic].vars {
@@ -472,7 +451,6 @@ impl MonomialBounds {
         product
     }
 
-    // range is an interval that v^p lies in: v's upper bound from it.
     fn tighten_lp_upper_bound(
         nla: &mut Nla<'_, '_>,
         range: &DepInterval,
@@ -586,7 +564,6 @@ impl MonomialBounds {
         is_tightened
     }
 
-    // propagate_lp_bound: a bound on v, integral when v is.
     fn propagate_lp_bound(
         nla: &mut Nla<'_, '_>,
         lp_var: usize,
@@ -638,9 +615,6 @@ impl MonomialBounds {
         }
         is_new_bound
     }
-
-    // max_min: a bounded-effort primal simplex walk that maximizes or minimizes a column, keeping
-    // integer columns integral, as theory_arith::max_min does.
 
     fn init_gains(nla: &Nla<'_, '_>, column: usize, is_increasing: bool) -> Gain {
         let core = &nla.lra.core;
@@ -787,8 +761,6 @@ impl MonomialBounds {
         !gain.max_gain.is_zero()
     }
 
-    // The closure `consider` of optimize: whether the candidate column ends the search of the
-    // round, choosing it as the entering column when it gains more.
     fn consider(
         nla: &Nla<'_, '_>,
         round: &mut Round,
@@ -951,7 +923,6 @@ impl MonomialBounds {
         None
     }
 
-    // mm_dep_from_row: the witnesses of the bounds that bound the column through its row.
     fn get_dep_from_row(
         nla: &Nla<'_, '_>,
         target: usize,
@@ -1035,8 +1006,6 @@ impl MonomialBounds {
         }
     }
 
-    // optimize_nl_bounds: tightens the bounds of the variables of monomials by optimizing each
-    // over the tableau, then applies them together and makes the tableau feasible again.
     pub fn optimize_nl_bounds(nla: &mut Nla<'_, '_>) -> bool {
         if !NLA_PARAMS.optimize_bounds || !nla.lra.is_feasible() {
             return false;
@@ -1101,9 +1070,6 @@ mod tests {
     use super::*;
     use crate::lp::nla_core::tests::{NlaFixture, show_lemmas};
 
-    // What the TS oracle printed after a pass: the lp status, the values and the variables to
-    // refine, the bounds of the columns with their witnesses' constraints, and the equalities nla
-    // found.
     fn show(fixture: &NlaFixture<'_>) -> [String; 4] {
         let lra = &fixture.lra;
         let show_witness = |dep: &Dependency| {
@@ -1174,7 +1140,6 @@ mod tests {
         ]
     }
 
-    // The TS oracle's scenario with terms over the variables, added before the monics.
     fn mk_term_scenario<'l>(
         num_vars: usize,
         terms: &[(&[(usize, i64)], usize)],
@@ -1205,7 +1170,6 @@ mod tests {
         fixture
     }
 
-    // The expected states here and below are the TS oracle's on the same setups.
     #[test]
     fn tightens_the_monic_from_its_factors() {
         let (mut fixture, _) = NlaFixture::mk_scenario(
@@ -1271,7 +1235,6 @@ mod tests {
         );
     }
 
-    // TS's callback filled monics_with_changed_bounds in find_feasible_solution; here the drain.
     #[test]
     fn propagates_the_changed_bounds() {
         let (mut fixture, _) = NlaFixture::mk_scenario(

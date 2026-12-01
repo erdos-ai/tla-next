@@ -24,8 +24,6 @@ napi_functions! {
     ) -> napi_status;
 }
 
-// check(ir: Uint8Array, settings: Int32Array, stateLog: string, report: Function,
-// print: Function)
 pub(super) unsafe extern "C" fn check_model(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {

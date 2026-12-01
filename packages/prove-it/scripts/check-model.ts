@@ -20,8 +20,6 @@ const libraryModules = getLibraryModules();
 export const checkModel = async (
   specPath: string,
   configPath: string,
-  // TLC records the expected results with -nowarning; --warnings checks with warnings on, which
-  // changes how the engine walks the next-state relation.
   isWarningEnabled = false,
 ): Promise<ModelOutcome> => {
   const directory = dirname(specPath);
@@ -77,7 +75,6 @@ export const checkModel = async (
   const isStuttering = trace !== undefined && reported?.loopStart === trace.length - 1;
   return {
     status: result.status,
-    // The name TLC's report gives, as record-tlc.ts reads it.
     violation: /(?:Invariant|property) (\S+) is violated/.exec(reported?.headline ?? "")?.[1],
     traceLength: trace && trace.length + (isStuttering ? 1 : 0),
     milliseconds,

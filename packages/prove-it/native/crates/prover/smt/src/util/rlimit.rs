@@ -1,10 +1,4 @@
-//! Ported from Z3 (src/util/rlimit.h, src/util/rlimit.cpp), MIT license, through `rlimit.ts`. The
-//! resource limit of an ast_manager, shared by every context and rewriter that uses the manager:
-//! `&ResourceLimit` everywhere, since every method takes `&self`. It cancels the work at the
-//! deadline, when the cancel cell is set, or past the step limit.
-//!
-//! V8's heap check is not ported: the core stops at a cap on its own size instead
-//! (design/prover.md 3.6), with `stop(StopReason::Heap)`.
+//! Ported from Z3 (src/util/rlimit.h, src/util/rlimit.cpp), MIT license
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -13,16 +7,10 @@ use prove_decide::Limits;
 
 use crate::util::error::SmtError;
 
-/// The clock and the cancel cell are read on every 256th step, since a step costs less.
 const CLOCK_CHECK_MASK: u64 = 255;
 
-/// The cap on what a decision holds, in place of Z3's max_memory: the expressions the manager made,
-/// the goal's formulas, the e-graph's nodes and the instances E-matching found, each about 140
-/// bytes, so about 9 GB. Counts, so that it stops every run at the same step. The decider corpus
-/// holds at most 7.3 million under its step limits.
 pub const MAX_SIZE: usize = 1 << 26;
 
-/// Why the work was canceled: the statistic `stop`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopReason {
     Steps,
@@ -42,9 +30,6 @@ impl StopReason {
     }
 }
 
-/// Holds a clone of the decision's `Limits`, which counts the same steps; nothing keeps it after
-/// `decide` returns. Its clones share the stop reason too, so nlsat's managers, which keep one,
-/// count and stop as the limit itself.
 #[derive(Clone)]
 pub struct ResourceLimit {
     limits: Limits,
@@ -75,7 +60,6 @@ impl ResourceLimit {
         Err(SmtError::Canceled)
     }
 
-    /// Why the work was canceled, once it is.
     pub fn stop_reason(&self) -> Option<StopReason> {
         self.stop_reason.get()
     }

@@ -1,39 +1,30 @@
 //! Ported from Z3 (src/smt/smt_relevancy.h, src/smt/smt_relevancy.cpp), MIT license, see
-//! z3-license.txt, through `relevancy.ts`. Relevancy level 2: only subterms that the current
-//! assignment needs are relevant, and E-matching and the theories only look at relevant terms.
-//!
-//! The propagator lives in the context, and its methods that call back into the context (to read
-//! an assignment, to notify a newly relevant expression, to run a handler) are associated functions
-//! over a `RelevancyContext`, which reaches the propagator through `relevancy_mut`
-//! (design/smt-core.md, "Interfaces passed instead of the context").
+//! z3-license.txt.
 
 use crate::core::ast::{AstManager, Expr, KIND_APP, OP_AND, OP_IMPLIES, OP_ITE, OP_OR};
 use crate::core::enode::{EnodeId, Enodes};
 use crate::util::error::SmtError;
 use crate::util::lbool::LBool;
 
-/// The handlers the TypeScript stores as closures (`RelevancyHandler = () => void`), with what each
-/// captures. `Context::run_relevancy_handler` applies them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelevancyHandler {
-    /// internalizer.ts's ite_term_relevancy_eh for the term `expr`, whose equalities with its
-    /// branches are `then_eq` and `else_eq`.
     IteTerm {
         expr: Expr,
         then_eq: Expr,
         else_eq: Expr,
     },
-    /// internalizer.ts's and_relevancy_eh: `if (isRelevant(expr)) relevancy.propagateAnd(expr)`.
-    And { expr: Expr },
-    /// or_relevancy_eh.
-    Or { expr: Expr },
-    /// ite_relevancy_eh.
-    Ite { expr: Expr },
-    /// `() => this.markAsRelevant(target)`: add_dependency's handler, and theory-lra-axioms.ts's
-    /// simple_relevancy_eh.
-    MarkAsRelevant { target: Expr },
-    /// theory-lra-axioms.ts's handler of mk_axioms for an equality between `first` and `second`
-    /// (their owners): once both are relevant, so are `eq`, `le` and `ge`.
+    And {
+        expr: Expr,
+    },
+    Or {
+        expr: Expr,
+    },
+    Ite {
+        expr: Expr,
+    },
+    MarkAsRelevant {
+        target: Expr,
+    },
     EqAxioms {
         first: Expr,
         second: Expr,
@@ -43,7 +34,6 @@ pub enum RelevancyHandler {
     },
 }
 
-/// What the propagator reads from the context and calls back.
 pub trait RelevancyContext {
     fn relevancy(&self) -> &RelevancyPropagator;
     fn relevancy_mut(&mut self) -> &mut RelevancyPropagator;
@@ -52,10 +42,8 @@ pub trait RelevancyContext {
     /// lbool as 1, -1 or 0.
     fn find_assignment(&self, expr: Expr) -> LBool;
     fn find_enode(&self, expr: Expr) -> Option<EnodeId>;
-    /// The context's nodes, to walk an equivalence class.
     fn enodes(&self) -> &Enodes;
     fn relevant_eh(&mut self, expr: Expr) -> Result<(), SmtError>;
-    /// Calls a stored handler.
     fn run_relevancy_handler(&mut self, handler: RelevancyHandler) -> Result<(), SmtError>;
 }
 
@@ -66,14 +54,8 @@ const TRAIL_HANDLER: u32 = 2;
 #[derive(Clone, Debug)]
 pub struct RelevancyPropagator {
     qhead: usize,
-    /// m_relevant_exprs: the relevant expressions in the order they were marked, which it holds.
     relevant_exprs: Vec<Expr>,
-    /// A flag per expression, which grows with the expressions marked.
     is_relevant_flags: Vec<u8>,
-    /// The watches and handlers of each expression, by trail kind, are lists of cons cells like
-    /// Z3's relevancy_ehs. A trail entry is the cell it pushed: its handler and the list it
-    /// extends. heads holds, at 3 * expr + kind, one past the trail index of the list's first cell,
-    /// or 0.
     heads: Vec<u32>,
     trail_kinds: Vec<u32>,
     trail_exprs: Vec<Expr>,
@@ -163,8 +145,6 @@ impl RelevancyPropagator {
         Ok(())
     }
 
-    /// push_trail: the trail holds its expressions. The cell goes in front of the expression's
-    /// list.
     fn push_trail(
         context: &mut impl RelevancyContext,
         kind: u32,
@@ -185,9 +165,6 @@ impl RelevancyPropagator {
         relevancy.heads[head] = relevancy.trail_kinds.len() as u32;
     }
 
-    /// Runs the list of a kind and expression from its first cell, so the latest handler runs
-    /// first. Handlers that a run adds go in front of the cell it started from, so the run skips
-    /// them.
     fn run_list(
         context: &mut impl RelevancyContext,
         kind: u32,

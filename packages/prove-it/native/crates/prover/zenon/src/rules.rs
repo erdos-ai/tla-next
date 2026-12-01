@@ -1,6 +1,4 @@
 // Ported from Zenon's prove.ml, as shipped in tlapm. Copyright 2002 INRIA, see LICENSE.
-//! Zenon's newnodes: each rule in turn suggests nodes for a formula added to a branch, until one
-//! says that the rest don't apply.
 
 use std::rc::Rc;
 
@@ -25,7 +23,6 @@ pub struct SearchContext {
     pub exprs: Expressions,
 }
 
-/// The queue with the rule's nodes, and whether the rules after it don't apply.
 pub type RuleResult = (Queue, bool);
 
 pub type SearchRule = fn(&mut SearchContext, &Queue, &Expr, i64) -> Result<RuleResult, ZenonError>;

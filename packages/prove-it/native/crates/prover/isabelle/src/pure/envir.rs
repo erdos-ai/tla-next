@@ -1,8 +1,5 @@
 //! Ported from Isabelle2025's Pure/envir.ML. Copyright (c) 1986-2025 University of Cambridge,
 //! Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! Environments of assignments to schematic variables, and beta and eta normalization
-//! (`pure/envir.ts`).
 
 use std::cmp::Ordering;
 
@@ -51,7 +48,6 @@ pub fn is_empty_envir(envir: &Envir) -> bool {
     is_empty_table(&envir.tenv) && is_empty_table(&envir.tyenv)
 }
 
-/// The name, index and type of a Var.
 pub(crate) fn dest_var(variable: &Var) -> (&Name, i32, &Typ) {
     match &**variable {
         TermNode::Var { name, index, ty } => (name, *index, ty),
@@ -69,7 +65,6 @@ pub fn var_key(variable: &Var) -> IndexKey {
     }
 }
 
-/// radixstring (26, "a", n)
 fn radix_string(value: usize) -> String {
     let mut digits = Vec::new();
     let mut remaining = value;
@@ -376,7 +371,6 @@ fn eta_same(term: &Term) -> Term {
     }
 }
 
-/// Envir.eta_contract
 pub fn eta_contract(term: &Term) -> Term {
     if could_eta_contract(term) {
         eta_same(term)
@@ -389,7 +383,6 @@ pub fn aeconv(left: &Term, right: &Term) -> bool {
     aconv(left, right) || aconv(&eta_contract(left), &eta_contract(right))
 }
 
-/// The key of a type variable.
 fn tvar_key(ty: &Typ) -> Option<IndexKey> {
     match &**ty {
         TypNode::TVar { name, index, .. } => Some(IndexKey {
@@ -453,7 +446,6 @@ pub fn fastype(envir: &Envir, types: &[Typ], term: &Term) -> Res<Typ> {
     }
 }
 
-/// Envir.subst_term: instantiates without chasing variables.
 fn subst_term_aux(tyenv: &TyEnv, tenv: &TEnv, term: &Term) -> Res<Term> {
     if maxidx_of_term(term, -1) < 0 {
         return Ok(term.clone());
@@ -520,7 +512,6 @@ mod tests {
         attempt, check_problems, parse_term, parse_typ, show, show_envir, show_typ,
     };
 
-    // The expectations are recorded from envir.ts (see pure/testing.rs).
     #[test]
     fn matches_the_typescript() {
         check_problems(

@@ -1,56 +1,7 @@
 // Ported from Z3 (src/math/lp/nla_core.h, src/math/lp/nla_core.cpp, src/math/lp/nla_common.cpp,
 // src/math/lp/nla_explanations.cpp, src/math/lp/factorization.cpp,
 // src/math/lp/factorization_factory_imp.cpp, src/math/lp/nla_solver.cpp), MIT license, see
-// z3-license.txt. The nonlinear core over lar_solver: the monomials whose values disagree with the
-// products of their factors' values are refined by lemmas, which the passes below generate, and
-// by literals to split on, and by nlsat's search on what they leave open, see nra_solver.rs.
-//
-// How the TypeScript's object graph is held here (the architecture of every nla_*.rs file):
-// - `NlaCore` owns all of nla's state: every field of the TS class, and the state of each helper
-//   class (`basics`, `tangents`, `order`, `monotone`, `divisions`, `intervals`, `monomial_bounds`,
-//   `patcher`, `horner`, `grobner`, `nra`). The theory owns the `NlaCore`, as it owns the
-//   `LarSolver`. NlaCore holds neither the lar_solver, the resource limit nor the theory's
-//   is_relevant closure, which TS keeps on it.
-// - `Nla<'a, 'l>` is the short-lived view that holds the borrows TS reaches through `this`:
-//   `core: &mut NlaCore`, `lra: &mut LarSolver<'l>`, `limit: &ResourceLimit` (the
-//   manager's resource limit) and `is_relevant`. It
-//   derefs to `NlaCore`, so TS's `this.x` stays `self.x`, and `this.lra` is `self.lra`. The theory
-//   builds one per call: `Nla { core: &mut nla, lra: &mut solver, limit, is_relevant: &|lp_var|
-//   … }.check(level)`. When a borrow through the deref conflicts with another field (a method of
-//   `emons` taking `&var_eqs`, say), name the fields through `self.core.x`, which borrowck splits.
-// - TS's NlaCore methods are `impl Nla` methods here; those that read only nla's own state (no
-//   lar_solver) are `impl NlaCore` methods, which the view reaches by deref.
-// - A helper class with `private core: NlaCore` keeps its state in its `NlaCore` field and its
-//   methods are associated functions taking the view: `this.core.basics.basicLemma(true)` reads
-//   `Basics::basic_lemma(self, true)`, and its state is `nla.basics.field`. NlaThrottle's state
-//   lives in the lar_solver, so its functions take `&mut LarSolver` (nla_throttle.rs).
-// - A TS `Monic` object is a monic index into `emons.monics` (nla_emonics.rs): every method that
-//   takes a Monic takes `monic: usize`. `emon(lp_var)` gives the `&Monic` to read, and
-//   `emons.get_index(lp_var)` its index. `Factorization.mon` is a monic index.
-// - Values are returned owned (`val` clones the lar_solver's value), since a borrow of the view
-//   would block the next mutable call; TS's rationals are immutable, so a clone is the same value.
-// - The `getFactorizations` generator is the cursor `Factorizations`, as lazy as the generator:
-//   `let mut factorizations = nla.get_factorizations(monic); while let Some(factorization) =
-//   factorizations.next(nla) { … }`, and the caller may change nla between steps.
-// - `LemmaBuilder` (nla_types.rs) pushes its lemma onto `lemmas` when it is made, as TS does, and
-//   holds its index.
-// - Undo: TS's closures on `emons.trail` are `CoreUndo`s that `Emonics::pop` returns; `Nla::pop`
-//   applies them right after, in order (set_use_nra_model, the divisions' lists).
-// - Errors: a pass that TS lets throw returns `Result<_, SmtError>`, and `check` propagates it.
-//
-// The changed-bounds callback. TS installs `lra.onChangedBounds`, which findFeasibleSolution calls
-// at its end with the columns whose bounds changed, and which adds to `monics_with_changed_bounds`
-// the monic variables among them and the monics using them. Here `NlaCore::new` sets
-// `lra.is_reporting_changed_bounds`, find_feasible_solution appends those columns to
-// `lra.changed_bounds_pending`, and `Nla::drain_changed_bounds` runs the callback's body on them,
-// in order. INVARIANT: every pub entry point of `Nla` that the theory calls (push, pop, add_monic,
-// check, propagate, incremental_propagate, has_relevant_monomial, check_bounded_divisions, the
-// add functions of Divisions) drains first, and nla drains right after each
-// `find_feasible_solution` it calls itself (monomial bounds' optimize_nl_bounds). This is
-// equivalent to the callback: it only writes `monics_with_changed_bounds`, reading `emons` and the
-// columns, and only nla code reads or changes those, so applying it before any nla code runs again
-// gives the same state as applying it when find_feasible_solution returned. Any new entry point,
-// and any new nla call of find_feasible_solution, must keep this invariant.
+// z3-license.txt.
 use std::cmp::Ordering;
 use std::ops::{Deref, DerefMut};
 
@@ -133,7 +84,6 @@ pub struct NlaParams {
     pub cross_nested: bool,
 }
 
-// The arith.nl parameters of Z3's defaults that nla reads.
 pub const NLA_PARAMS: NlaParams = NlaParams {
     horner: true,
     horner_subs_fixed: 2,
@@ -189,7 +139,6 @@ pub struct NlaFixedEquality {
     pub explanation: Explanation,
 }
 
-// The passes that check_weighted draws from, which TS passes as closures.
 #[derive(Clone, Copy)]
 enum WeightedCheck {
     Horner,
@@ -200,7 +149,6 @@ enum WeightedCheck {
     Tangent,
 }
 
-// is_octagon_term's result: the term is +-first +-second, negated unless the signs differ.
 struct OctagonTerm {
     first: usize,
     second: usize,
@@ -230,14 +178,12 @@ pub struct NlaCore {
     pub horner: Horner,
     pub grobner: Grobner,
     pub nra: NraSolver,
-    // m_use_nra_model: whether the values of the last nra check stand for lar_solver's.
     pub is_using_nra_model: bool,
     nlsat_backoff: Backoff,
     check_assignment_fail_count: u64,
     squeeze_schedule: SqueezeSchedule,
 }
 
-// The view of nla that its methods run on, see the top of the file.
 pub struct Nla<'a, 'l> {
     pub core: &'a mut NlaCore,
     pub lra: &'a mut LarSolver<'l>,
@@ -259,13 +205,10 @@ impl DerefMut for Nla<'_, '_> {
     }
 }
 
-// val of a column, for the code that holds the lar_solver without the view (the patcher's
-// callbacks).
 pub fn get_val<'s>(lra: &'s LarSolver<'_>, lp_var: usize) -> &'s Rational {
     &lra.get_value(lp_var).x
 }
 
-// mul_val: the product of the values of the monic's variables.
 pub fn get_mul_val(lra: &LarSolver<'_>, monic: &Monic) -> Rational {
     let mut product = Rational::one();
     for lp_var in &monic.vars {
@@ -306,8 +249,6 @@ impl NlaCore {
             squeeze_schedule: SqueezeSchedule::default(),
         }
     }
-
-    // Monomials and their canonization.
 
     pub fn is_monic_var(&self, lp_var: usize) -> bool {
         self.emons.is_monic_var(lp_var)
@@ -350,7 +291,6 @@ impl NlaCore {
         sign
     }
 
-    // The variable of the canonical monic of the variables.
     pub fn find_canonical_monic_of_vars(&self, vars: &[usize]) -> Option<usize> {
         self.emons
             .find_canonical(vars)
@@ -361,7 +301,6 @@ impl NlaCore {
         self.emons.is_canonical_monic(lp_var)
     }
 
-    // divide: the factor b with bc = b * c, up to sign.
     pub fn divide(&self, product: usize, divisor: &Factor) -> Option<Factor> {
         let divisor_vars = self.sorted_rvars(divisor);
         let quotient_vars = get_vector_div(&self.emons.monics[product].rvars, &divisor_vars)?;
@@ -377,7 +316,6 @@ impl NlaCore {
         Some(quotient)
     }
 
-    // The factorizations of a monic: into its variables first, then into two canonical factors.
     pub fn get_factorizations(&self, rooted: usize) -> Factorizations {
         let vars = self.emons.monics[rooted].rvars.clone();
         let mask = if vars.len() != 2 {
@@ -418,7 +356,6 @@ impl NlaCore {
         self.lemmas.iter().any(is_conflict_lemma)
     }
 
-    // set_use_nra_model, undone on pop.
     pub fn set_use_nra_model(&mut self, is_using: bool) {
         if is_using == self.is_using_nra_model {
             return;
@@ -438,8 +375,6 @@ impl<'l> Nla<'_, 'l> {
         &mut self.lra.settings_mut().stats
     }
 
-    // onChangedBounds: the monic variables among the columns whose bounds changed, and the monics
-    // using them, see the top of the file.
     pub fn drain_changed_bounds(&mut self) {
         let columns = std::mem::take(&mut self.lra.changed_bounds_pending);
         let core = &mut *self.core;
@@ -454,8 +389,6 @@ impl<'l> Nla<'_, 'l> {
             }
         }
     }
-
-    // Values and bounds.
 
     pub fn val(&self, lp_var: usize) -> Rational {
         get_val(self.lra, lp_var).clone()
@@ -609,7 +542,6 @@ impl<'l> Nla<'_, 'l> {
         self.mul_val(monic)
     }
 
-    // check_monic: whether the value of the monic is the product of its factors' values.
     pub fn check_monic(&self, monic: usize) -> bool {
         let variable = self.emons.monics[monic].variable;
         let value = self.lra.get_value(variable);
@@ -645,8 +577,6 @@ impl<'l> Nla<'_, 'l> {
         weight
     }
 
-    // Lemma helpers.
-
     pub fn negate_relation(&mut self, lemma: &LemmaBuilder, lp_var: usize, value: &Rational) {
         let cmp = if self.val(lp_var).compare(value) == Ordering::Less {
             KIND_GE
@@ -655,8 +585,6 @@ impl<'l> Nla<'_, 'l> {
         };
         lemma.add_ineq(self, mk_ineq(lp_var, cmp, value.clone()));
     }
-
-    // Explanations of inequalities by bounds.
 
     fn explain_coeff_bound(
         &self,
@@ -713,7 +641,6 @@ impl<'l> Nla<'_, 'l> {
         true
     }
 
-    // explain_ineq: whether the bounds imply the negation of term cmp rs, added to the lemma.
     pub fn explain_ineq(
         &mut self,
         lemma: &LemmaBuilder,
@@ -762,7 +689,6 @@ impl<'l> Nla<'_, 'l> {
         true
     }
 
-    // collect_equivs: the term columns fixed to zero that equate or negate two variables.
     fn collect_equivs(&mut self) {
         for index in 0..self.lra.terms.len() {
             let term = &self.lra.terms[index];
@@ -798,18 +724,14 @@ impl<'l> Nla<'_, 'l> {
         core.emons.ensure_canonized(&core.var_eqs);
     }
 
-    // The search.
-
     pub fn random(&mut self) -> u32 {
         self.lra.settings_mut().get_random_next()
     }
 
-    // In production a step of the resource limit, so not a pure query.
     pub fn is_canceled(&self) -> bool {
         self.lra.settings().is_canceled()
     }
 
-    // check_bounded_divisions: the lemmas of the divisions of bounded terms by numerals.
     pub fn check_bounded_divisions(&mut self) {
         self.drain_changed_bounds();
         self.clear();
@@ -857,7 +779,6 @@ impl<'l> Nla<'_, 'l> {
         None
     }
 
-    // find_bfc_to_refine: a monic to refine (its index), with a binary factorization of it.
     pub fn find_bfc_to_refine(&mut self) -> Option<(usize, Factorization)> {
         let offset = self.random() as usize;
         let size = self.to_refine.size();
@@ -883,7 +804,6 @@ impl<'l> Nla<'_, 'l> {
         None
     }
 
-    // hasNoEffect of check: whether nothing so far has decided or refined the check.
     fn has_no_effect(&self, result: LBool) -> bool {
         result == LBool::Undef
             && !self.done()
@@ -922,7 +842,6 @@ impl<'l> Nla<'_, 'l> {
         Ok(())
     }
 
-    // check_weighted: runs the checks in a random order weighted by their weights, until one yields.
     fn check_weighted(
         &mut self,
         checks: &[(u32, WeightedCheck)],
@@ -949,7 +868,6 @@ impl<'l> Nla<'_, 'l> {
         Ok(())
     }
 
-    // add_bounds: a split on a free variable of a monic to refine.
     fn add_bounds(&mut self) {
         let offset = self.random() as usize;
         let size = self.to_refine.size();
@@ -999,7 +917,6 @@ impl<'l> Nla<'_, 'l> {
                 .nla_calls
                 .is_multiple_of(NLA_PARAMS.horner_frequency);
         let is_running_bounds = NLA_PARAMS.branching;
-        // Model-based basic lemmas are effective on small systems, and branching on larger ones.
         let is_delaying_bounds = is_running_bounds && self.emons.num_monics() <= 8;
         if self.has_no_effect(result) {
             MonomialBounds::generate_lemmas(self);
@@ -1103,8 +1020,6 @@ impl<'l> Nla<'_, 'l> {
         NLA_PARAMS.nra && self.core.nlsat_backoff.should_run()
     }
 
-    // bounded_nlsat: a run of nlsat capped at 100 conflicts and 100000 steps. A refutation, or a run
-    // that took less than a tenth of the steps, makes the backoff run it again sooner.
     fn bounded_nlsat(&mut self) -> Result<LBool, SmtError> {
         let budget = 100000;
         let result = NraSolver::check(self, Some(100), Some(budget))?;
@@ -1116,8 +1031,6 @@ impl<'l> Nla<'_, 'l> {
         }
         Ok(result)
     }
-
-    // Propagation.
 
     pub fn propagate(&mut self) -> bool {
         self.drain_changed_bounds();
@@ -1149,8 +1062,6 @@ impl<'l> Nla<'_, 'l> {
         }
         is_propagated
     }
-
-    // Pseudo-linear monomials: all but one factor are integers in a range of at most 4.
 
     fn is_pseudo_linear(&self, monic: usize) -> bool {
         let mut has_unbounded = false;
@@ -1218,8 +1129,6 @@ impl<'l> Nla<'_, 'l> {
         lemma.add_ineq(self, mk_term_ineq(term, KIND_EQ, Rational::zero()));
     }
 
-    // Scopes.
-
     pub fn push(&mut self) {
         self.drain_changed_bounds();
         let core = &mut *self.core;
@@ -1246,7 +1155,6 @@ impl<'l> Nla<'_, 'l> {
     }
 }
 
-// is_octagon_term: whether the term is +-x +-y, and whether its signs agree.
 fn get_octagon_term(term: &LarTerm) -> Option<OctagonTerm> {
     if term.size() != 2 {
         return None;
@@ -1271,7 +1179,6 @@ fn get_octagon_term(term: &LarTerm) -> Option<OctagonTerm> {
     })
 }
 
-// vector_div: the multiset difference of sorted vectors, when the divisor is a proper factor.
 fn get_vector_div(product: &[usize], divisor: &[usize]) -> Option<Vec<usize>> {
     if divisor.len() >= product.len() {
         return None;
@@ -1290,17 +1197,12 @@ fn get_vector_div(product: &[usize], divisor: &[usize]) -> Option<Vec<usize>> {
     (divisor_index == divisor.len()).then_some(quotient)
 }
 
-// The cursor of the getFactorizations generator: the factorization into the monic's variables,
-// then each binary one by a mask over its rooted variables, the last always in the first factor.
-// Each `next` runs the generator's body to its next yield, so it reads nla when it is called.
 pub struct Factorizations {
     vars: Vec<usize>,
-    // The monic index of emons.get(rooted.variable).
     monic: usize,
     mask: Vec<bool>,
     is_full_returned: bool,
     num_failures: u32,
-    // Whether a factorization was yielded, so that `next` resumes after the yield.
     is_started: bool,
     is_done: bool,
 }
@@ -1393,8 +1295,6 @@ pub(crate) mod tests {
     use crate::lp::nla_types::Lemma;
     use prove_decide::Limits;
 
-    // What the TS printed for a lemma: its inequalities as `term cmp rs`, the term's entries in
-    // their order, then its explanation's constraint indices.
     pub(crate) fn show_lemma(lemma: &Lemma) -> String {
         let ineqs: Vec<String> = lemma
             .ineqs
@@ -1416,8 +1316,6 @@ pub(crate) mod tests {
         core.lemmas.iter().map(show_lemma).collect()
     }
 
-    // A LarSolver with an NlaCore over it, as smt-pdd.test.ts's nla tests build them: `with_nla`
-    // runs a body on the view.
     pub(crate) struct NlaFixture<'l> {
         pub lra: LarSolver<'l>,
         pub core: NlaCore,
@@ -1430,15 +1328,12 @@ pub(crate) mod tests {
             NlaFixture { lra, core }
         }
 
-        // Adds and activates a bound, as the TS tests' activated constraints.
         pub(crate) fn add_bound(&mut self, column: usize, kind: ConstraintKind, rhs: i64) -> usize {
             let constraint = self.lra.mk_var_bound(column, kind, &Rational::from(rhs));
             self.lra.activate(constraint);
             constraint
         }
 
-        // The TS oracle's scenario: columns 0..num_vars, the monics, the activated bounds, a
-        // feasible solution, init_to_refine and init_search. Returns the bounds' constraints.
         pub(crate) fn mk_scenario(
             num_vars: usize,
             monics: &[(usize, &[usize])],
@@ -1469,7 +1364,6 @@ pub(crate) mod tests {
             });
         }
 
-        // The values of the columns and the variables to refine, as the TS oracle printed them.
         pub(crate) fn show_state(&self) -> String {
             let values: Vec<String> = (0..self.lra.get_column_count())
                 .map(|column| self.lra.get_value(column).to_string())
@@ -1519,8 +1413,6 @@ pub(crate) mod tests {
         assert_eq!(fixture.core.monics_with_changed_bounds.elems, [m]);
     }
 
-    // The order of the factorizations, from running the TS generator on x*y*z with the monics y*z
-    // and x*z: the mask that puts x with z finds no monic x*y for the other factor.
     #[test]
     fn enumerates_the_factorizations_lazily() {
         let mut fixture = NlaFixture::new();
@@ -1557,8 +1449,6 @@ pub(crate) mod tests {
         });
     }
 
-    // Expected lemmas from the TS oracle on the same setup: t = x - y fixed to 0 makes x and y
-    // equivalent, so x*z and y*z are one class, whose values 1 and 2 disagree.
     #[test]
     fn explains_the_derived_sign_lemma_by_the_equivalence() {
         let mut fixture = NlaFixture::new();
@@ -1588,8 +1478,6 @@ pub(crate) mod tests {
         );
     }
 
-    // Here x >= 2, y >= 3 and x*y = 1: the patcher is blocked, and the bounds conflict before the
-    // check reaches nra. The expected result and lemma are the TS oracle's.
     #[test]
     fn refutes_the_check_before_nra() {
         let (mut fixture, _) = NlaFixture::mk_scenario(

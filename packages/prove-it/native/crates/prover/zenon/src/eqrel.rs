@@ -1,7 +1,4 @@
 // Ported from Zenon's eqrel.ml, as shipped in tlapm. Copyright 2004 INRIA, see LICENSE.
-//! Finds the hypotheses that make a relation reflexive, symmetric or transitive. The prover then
-//! reasons with those properties directly, and drops the hypotheses that only state them. The
-//! translation to Isar proves the properties again from the hypotheses that stated them.
 
 use std::collections::HashMap;
 
@@ -28,7 +25,6 @@ pub struct RelationInfo {
     pub symmetric: Option<Origin>,
     pub transitive: Option<Origin>,
     pub transitive_symmetric: Option<Origin>,
-    /// The type of the relation's arguments.
     pub type_name: String,
 }
 
@@ -38,8 +34,6 @@ struct Bound {
     type_name: String,
 }
 
-/// A conjunct of a hypothesis: the variables quantified around it and the literals of its
-/// disjunction, when they all relate two of those variables by the same symbol.
 struct Leaves {
     directions: Vec<Direction>,
     env: Vec<Bound>,
@@ -262,8 +256,6 @@ fn partition(leaves: &[Expr]) -> (Vec<Pair>, Vec<Pair>) {
     (get(false), get(true))
 }
 
-/// Each check returns the variables that the translation instantiates to prove the property, or
-/// `None` when the conjunct doesn't state it.
 fn get_reflexive(leaves: &[Expr]) -> Option<Vec<String>> {
     if leaves.len() != 1 || leaves[0].kind == Kind::Not {
         return None;
@@ -319,7 +311,6 @@ fn get_symbol(leaves: &[Expr]) -> String {
     get_atom(&leaves[0]).symbol.to_string()
 }
 
-/// The relations the hypotheses describe: `createRelations`.
 pub struct Relations {
     relations: HashMap<String, RelationInfo>,
 }

@@ -1,9 +1,3 @@
-//! A map and a set that iterate in the order their keys were first set, as JavaScript's `Map` and
-//! `Set` do, for every `Map` or `Set` of the TypeScript solver that is iterated, spread or turned
-//! into an array (design/prover.md 4a). Setting a key it holds keeps the key's place; deleting a
-//! key and setting it again moves it to the end. Deleted entries leave holes that iteration skips,
-//! and the holes are compacted away once they outnumber the entries.
-
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -13,7 +7,6 @@ const MIN_COMPACTED_HOLES: usize = 32;
 #[derive(Clone, Debug)]
 pub struct OrderedMap<K, V> {
     entries: Vec<Option<(K, V)>>,
-    /// Only looked up, never iterated.
     positions: HashMap<K, usize>,
 }
 
@@ -31,7 +24,6 @@ impl<K: Hash + Eq + Clone, V> OrderedMap<K, V> {
         Self::default()
     }
 
-    /// `size`.
     pub fn len(&self) -> usize {
         self.positions.len()
     }
@@ -58,7 +50,6 @@ impl<K: Hash + Eq + Clone, V> OrderedMap<K, V> {
         self.entries[position].as_mut().map(|entry| &mut entry.1)
     }
 
-    /// `has`.
     pub fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -77,7 +68,6 @@ impl<K: Hash + Eq + Clone, V> OrderedMap<K, V> {
         self.entries.push(Some((key, value)));
     }
 
-    /// The value of a key, set to `make()` first when it has none.
     pub fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V {
         let position = match self.positions.get(&key) {
             Some(position) => *position,
@@ -94,7 +84,6 @@ impl<K: Hash + Eq + Clone, V> OrderedMap<K, V> {
             .expect("a key's position holds its entry")
     }
 
-    /// `delete`.
     pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -150,13 +139,11 @@ impl<K: Hash + Eq + Clone, V> OrderedMap<K, V> {
         self.iter_mut().map(|(_, value)| value)
     }
 
-    /// The first entry, as `map.entries().next()`.
     pub fn first(&self) -> Option<(&K, &V)> {
         self.iter().next()
     }
 }
 
-/// A JavaScript `Set` that is iterated: an `OrderedMap` to nothing.
 #[derive(Clone, Debug)]
 pub struct OrderedSet<K> {
     map: OrderedMap<K, ()>,
@@ -183,7 +170,6 @@ impl<K: Hash + Eq + Clone> OrderedSet<K> {
         self.map.is_empty()
     }
 
-    /// `has`.
     pub fn contains<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,

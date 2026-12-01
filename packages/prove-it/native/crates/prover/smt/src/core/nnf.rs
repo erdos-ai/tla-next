@@ -1,13 +1,4 @@
-//! Ported from Z3 (src/ast/normal_forms/nnf.cpp, name_exprs.cpp, defined_names.cpp), MIT license,
-//! through `nnf.ts`. Negation normal form in Z3's default NNF_SKOLEM mode: only subformulas that
-//! contain quantifiers are normalized, and existential quantifiers in positive positions become
-//! Skolem functions of the enclosing universal variables. A quantifier inside an atom gets a name, a
-//! fresh predicate over its free variables, with a definition that is normalized too. Like Z3, the
-//! frames, the result stack and the caches hold their expressions, so that expressions are created
-//! and deleted in Z3's order.
-//!
-//! The TypeScript's `Nnf` and `QuantifierNamer` keep the `DefinedNames` they were made with; here
-//! the owner keeps it, and passes it to [`Nnf::apply`].
+//! Ported from Z3 (src/ast/normal_forms/nnf.cpp, name_exprs.cpp, defined_names.cpp), MIT license.
 
 use std::collections::HashMap;
 
@@ -22,7 +13,6 @@ use crate::core::rewriter_tpl::{RewriterConfig, RewriterTpl};
 use crate::core::var_subst::{VarSubst, elim_unused_vars, get_free_var_sorts};
 use crate::util::error::SmtError;
 
-// The number of free variables of expr, the bound get_free_var_sorts takes.
 fn get_free_var_bound(m: &AstManager, expr: Expr) -> usize {
     usize::try_from(m.free_var_bounds[expr as usize]).unwrap_or(0)
 }
@@ -70,7 +60,6 @@ impl DefinedNames {
         if let Some(existing) = self.names.get(&quantifier) {
             return Ok((*existing, -1));
         }
-        // gen_name: a variable that does not occur still takes a position, filled with true.
         let free_var_sorts = get_free_var_sorts(m, quantifier, get_free_var_bound(m, quantifier))?;
         let var_sorts: Vec<Sort> = free_var_sorts
             .iter()
@@ -93,7 +82,6 @@ impl DefinedNames {
         self.names.insert(quantifier, name);
         self.exprs.push(m, quantifier);
         self.name_refs.push(m, name);
-        // bound_vars: the variables are in reverse order in the quantifier.
         let definition = m.with_temporaries(|m| {
             let bound_vars = |m: &mut AstManager, conjunct: Expr| -> Result<Expr, SmtError> {
                 if var_sorts.is_empty() {
@@ -126,9 +114,6 @@ impl DefinedNames {
     }
 }
 
-/// name_quantifier_labels' configuration: replaces each quantifier by its name, and collects the
-/// definitions of the new names. It holds the names and the definitions only while
-/// [`QuantifierNamer::name`] runs.
 #[derive(Clone, Debug, Default)]
 struct QuantifierNamerConfig {
     names: DefinedNames,
@@ -151,8 +136,6 @@ impl RewriterConfig for QuantifierNamerConfig {
     }
 }
 
-/// name_quantifier_labels: a rewriter that replaces each quantifier by its name, and collects the
-/// definitions of the new names.
 #[derive(Clone, Debug)]
 struct QuantifierNamer {
     rewriter: RewriterTpl<QuantifierNamerConfig>,
@@ -165,7 +148,6 @@ impl QuantifierNamer {
         }
     }
 
-    /// The result comes with a reference, which the caller releases.
     fn name(
         &mut self,
         m: &mut AstManager,
@@ -186,8 +168,6 @@ impl QuantifierNamer {
     }
 }
 
-/// skolemizer: the Skolem functions take the free variables of the quantifier. The function of the
-/// last variable comes first, and takes the variable's name.
 #[derive(Clone, Debug)]
 struct Skolemizer {
     cache: ActCache,
@@ -202,7 +182,6 @@ impl Skolemizer {
         }
     }
 
-    /// The result comes with a reference, which the caller releases.
     fn skolemize(&mut self, m: &mut AstManager, quantifier: Expr) -> Result<Expr, SmtError> {
         if let Some(cached) = self.cache.find(m, quantifier, 0) {
             m.inc_ref(cached);
@@ -247,15 +226,12 @@ impl Skolemizer {
         Ok(result)
     }
 
-    /// ~skolemizer: the cache goes first, then the substitution.
     fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         self.cache.reset(m)?;
         self.subst.release(m)
     }
 }
 
-// A normalization still to finish: its expression, the next child, its polarity, whether it is
-// nested in a quantifier, whether to cache its result, and where its children's results start.
 #[derive(Clone, Copy, Debug)]
 struct Frame {
     curr: Expr,
@@ -266,13 +242,10 @@ struct Frame {
     spos: usize,
 }
 
-/// nnf: one object normalizes the formulas of a reduction, and keeps its caches until it is
-/// released.
 #[derive(Clone, Debug)]
 pub struct Nnf {
     frames: Vec<Frame>,
     results: RefVector,
-    // One cache per polarity and nesting in a quantifier, in Z3's order of get_cache_idx.
     caches: Vec<ActCache>,
     todo_defs: RefVector,
     skolemizer: Skolemizer,
@@ -317,7 +290,6 @@ impl Nnf {
         })
     }
 
-    /// ~nnf: the namer, then the skolemizer, the definitions and the caches, the last first.
     pub fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         m.without_temporaries(|m| {
             self.namer.release(m)?;
@@ -376,8 +348,6 @@ impl Nnf {
         Ok(())
     }
 
-    // visit: whether the result of expr is on the result stack. Otherwise it pushes a frame for
-    // expr.
     fn visit(
         &mut self,
         m: &mut AstManager,
@@ -407,7 +377,6 @@ impl Nnf {
         Ok(false)
     }
 
-    // process: the normal form of expr, with a reference.
     fn process(
         &mut self,
         m: &mut AstManager,
@@ -459,8 +428,6 @@ impl Nnf {
             .ok_or_else(|| SmtError::Invariant("nnf has no result".into()))
     }
 
-    // Visits the children from the frame's index on, each with its polarity, and whether all are
-    // done.
     fn visit_children(
         &mut self,
         m: &mut AstManager,
@@ -478,7 +445,6 @@ impl Nnf {
         Ok(true)
     }
 
-    // Replaces the results from spos on with result.
     fn set_result(
         &mut self,
         m: &mut AstManager,
@@ -586,7 +552,6 @@ impl Nnf {
                 Ok(true)
             }
             _ => {
-                // process_default: the quantifiers of an atom get names.
                 let named = self.namer.name(m, expr, names, &mut self.todo_defs)?;
                 if is_positive {
                     self.results.push_owned(named);
@@ -624,7 +589,6 @@ impl Nnf {
                 }
             }
         }
-        // A skolemized quantifier's result is already on the stack.
         if !is_universal {
             return Ok(true);
         }

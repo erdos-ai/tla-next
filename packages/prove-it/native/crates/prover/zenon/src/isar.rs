@@ -76,7 +76,6 @@ fn strip_namespace(symbol: &str) -> &str {
     }
 }
 
-/// Zenon's Misc.base26.
 fn to_base26(number: usize) -> String {
     let letter = char::from(b'a' + (number % 26) as u8);
     if number < 26 {
@@ -132,14 +131,10 @@ fn increment(indent: usize) -> usize {
     if indent >= 15 { indent } else { indent + 1 }
 }
 
-/// A length as JavaScript prints it after subtracting from it.
 fn to_signed(length: usize) -> i64 {
     i64::try_from(length).unwrap_or(i64::MAX)
 }
 
-/// What the search knew when it found a proof: the .znn file's phrases, the proofs that it reused
-/// and the properties of relations that the hypotheses stated. The printer stops at the search's
-/// limits.
 pub struct IsarContext<'a> {
     pub exprs: &'a Expressions,
     pub phrases: &'a [Phrase],
@@ -153,7 +148,6 @@ pub struct IsarContext<'a> {
 pub fn print_isar(proof: &Rc<Proof>, context: IsarContext) -> Result<Option<String>, ZenonError> {
     let exprs = context.exprs;
     let numbers: RefCell<HashMap<Expr, usize>> = RefCell::default();
-    // Zenon's Index.get_number.
     let get_number = |expression: &Expr| {
         let mut numbers = numbers.borrow_mut();
         let next = numbers.len();
@@ -178,8 +172,6 @@ pub fn print_isar(proof: &Rc<Proof>, context: IsarContext) -> Result<Option<Stri
     print_lemmas(&lemmas, &get_number, context)
 }
 
-/// Prints the optimised lemmas, the theorem last, numbering formulas with `get_number`, which the
-/// translation numbered formulas with before.
 pub fn print_lemmas(
     lemmas: &[Lemma],
     get_number: &dyn Fn(&Expr) -> usize,
@@ -204,9 +196,6 @@ struct Printer<'a> {
     get_number: &'a dyn Fn(&Expr) -> usize,
     limits: &'a Limits,
     output: String,
-    /// The formulas that (is "...") patterns bound, as a persistent set: a version is the length
-    /// of the log, and a version only reads the log's prefix, which later additions from it don't
-    /// change. `None` stands for a hole that JavaScript leaves when it lengthens an array.
     dict_log: Vec<Option<usize>>,
     dict_positions: HashMap<usize, usize>,
 }
@@ -453,7 +442,6 @@ impl Printer<'_> {
         }
     }
 
-    /// Zenon's mk_pat: a pattern variable for a formula that has none yet.
     fn make_pattern(&mut self, dict: usize, expression: &Expr) -> (String, usize) {
         if expression.kind == Kind::Var && !is_meta_name(&expression.symbol) {
             return ("_".to_string(), dict);
@@ -498,7 +486,6 @@ impl Printer<'_> {
         pattern.1
     }
 
-    /// Zenon's p_is: binds the formula's parts to pattern variables.
     fn print_is(&mut self, dict: usize, formula: &Expr) -> Result<usize, ZenonError> {
         let args = &formula.args;
         match formula.kind {
@@ -576,7 +563,6 @@ impl Printer<'_> {
         })
     }
 
-    /// Zenon's p_sub: each branch assumes its formulas and proves FALSE.
     fn print_branches(
         &mut self,
         indent: usize,
@@ -604,7 +590,6 @@ impl Printer<'_> {
         Ok(())
     }
 
-    /// A have for each formula of the branch that the subproof uses, then the subproof.
     fn print_haves(
         &mut self,
         indent: usize,
@@ -668,7 +653,6 @@ impl Printer<'_> {
         self.print_branches(indent, dict, branches, &proof.subproofs)
     }
 
-    /// Zenon's p_gamma and p_delta: the instance of a quantified formula.
     #[expect(clippy::too_many_arguments, reason = "a literal port of printInstance")]
     fn print_instance(
         &mut self,
@@ -753,7 +737,6 @@ impl Printer<'_> {
         Ok(next)
     }
 
-    /// Zenon's p_subst: rewrites the arguments that differ one at a time.
     #[expect(
         clippy::too_many_arguments,
         reason = "a literal port of printSubstitution"
@@ -1207,7 +1190,6 @@ impl Printer<'_> {
             })
     }
 
-    /// A hypothesis of a product or record set's rules, and its negation, each in its own branch.
     fn print_negated_haves(
         &mut self,
         indent: usize,
@@ -1822,7 +1804,6 @@ impl Printer<'_> {
         Ok(())
     }
 
-    /// Zenon's p_theorem.
     fn print_theorem(&mut self, lemmas: &[Lemma], phrases: &[Phrase]) -> Result<(), ZenonError> {
         let exprs = self.exprs;
         let theorem = lemmas.last();
@@ -1841,7 +1822,6 @@ impl Printer<'_> {
             return Err(ZenonError::new("Zenon: a goal that isn't negated"));
         }
         let goal = &negated_goal.args[0];
-        // TypeScript reads the theorem's proof here, and throws a TypeError without one.
         let Some(theorem) = theorem else {
             return Err(ZenonError::new("Zenon: a proof without a theorem"));
         };
@@ -1902,8 +1882,6 @@ fn get_negation(branch: &[Expr]) -> Result<&Expr, ZenonError> {
     }
 }
 
-/// The lemmas for CASE rules and record sets that Zenon.thy lacks, by their sort key. A key set
-/// twice keeps its first place, as a JavaScript `Map` does.
 fn collect_nary_rules(rules: &mut Vec<(String, String)>, tree: &LlProof) -> Result<(), ZenonError> {
     let mut set = |key: String, value: String| match rules.iter_mut().find(|rule| rule.0 == key) {
         Some(rule) => rule.1 = value,

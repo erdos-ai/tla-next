@@ -263,7 +263,6 @@ pub fn is_letter(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_'
 }
 
-/// `BuiltInSymbols.IsStringChar`.
 pub fn is_string_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b" ~!@#$%^&*()_-+={}[]|:;<,>.?/`'".contains(&c)
 }

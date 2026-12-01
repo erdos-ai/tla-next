@@ -1,20 +1,4 @@
-//! Ported from Z3 (src/smt/smt_model_finder.cpp), MIT license, through `auf-solver.ts`. The
-//! instantiation sets and the AUF solver of the model finder: the solver groups the argument
-//! positions and variables that must share an instantiation set, and each group gets a projection
-//! function that maps any value to the value of a term in its set.
-//!
-//! # Design
-//!
-//! - The TypeScript `Node`s link to each other (`find`, the avoid sets), so they are an arena owned
-//!   by the solver, `nodes`, indexed by a [`NodeId`]; a node's methods are the solver's, taking the
-//!   node's id. Nodes are never removed before `reset`, so an id never aliases a newer node.
-//! - `m_A_f_is` is an `ObjMap` in Z3's slot order, hashed like `pair_hash` of the declaration and
-//!   the position. The TypeScript keys it by `decl * 2^20 + index`, which does not fit a `u32`, so
-//!   here it is keyed by the node's id (unique per declaration and position) with the same hash,
-//!   which gives the same slots, and `afi_index` finds the node of a declaration and position.
-//! - The TypeScript's `eval` never returns `null`, so its tests for a `null` value are left out.
-//! - The rewriter that the TypeScript's model finder shares with the solver and the quantifier
-//!   analyzer is the solver's `rewriter`.
+//! Ported from Z3 (src/smt/smt_model_finder.cpp), MIT license.
 
 use std::collections::HashMap;
 
@@ -37,9 +21,7 @@ pub type NodeId = u32;
 /// holds its terms.
 #[derive(Clone, Default)]
 pub struct InstantiationSet {
-    /// The generation of each term, keyed by the term, hashed by its hash.
     pub elems: ObjMap<u32>,
-    /// A term of each value, keyed by the value.
     pub inv: ObjMap<Expr>,
 }
 
@@ -66,7 +48,6 @@ impl InstantiationSet {
         m.dec_ref(expr)
     }
 
-    /// ~instantiation_set.
     pub fn release(&self, m: &mut AstManager) -> Result<(), SmtError> {
         for expr in self.elems.keys() {
             m.dec_ref(expr as Expr)?;
@@ -163,7 +144,6 @@ impl Node {
     }
 }
 
-// appendNew: the items of source that target lacks join it.
 fn append_new<T: PartialEq + Copy>(target: &mut Vec<T>, source: &[T]) {
     for item in source {
         if !target.contains(item) {
@@ -172,28 +152,19 @@ fn append_new<T: PartialEq + Copy>(target: &mut Vec<T>, source: &[T]) {
     }
 }
 
-/// auf_solver: the "almost uninterpreted fragment" of the paper.
 pub struct AufSolver {
     nodes: Vec<Node>,
-    // Only looked up, never iterated.
     uvars: HashMap<(Expr, u32), NodeId>,
-    // m_A_f_is, in Z3's slot order: the declaration of each node (module header), and its index.
     a_f_is: ObjMap<Decl>,
     afi_index: HashMap<(Decl, u32), NodeId>,
-    // Only looked up, never iterated.
     sort2k: HashMap<Sort, Expr>,
-    // m_ks, the range of m_sort2k.
     ks: RefVector,
     model: Option<ProtoModelRef>,
-    // m_eval_cache for each model completion flag, and m_eval_cache_range, which holds the
-    // results. Only looked up, never iterated.
     eval_cache: [HashMap<Expr, Expr>; 2],
     eval_cache_range: RefVector,
     root_nodes: Vec<NodeId>,
     /// The constraints of the last model, which the model finder asserts at the next restart.
     pub new_constraints: Vec<Expr>,
-    // m_rand, seeded with the steps the resource limit counted before the solver was made, which
-    // then counts one more.
     random: RandomGen,
     pub rewriter: Rewriter,
 }
@@ -251,8 +222,6 @@ impl AufSolver {
         self.eval_cache[1].clear();
         self.eval_cache_range.reset(m)
     }
-
-    // Nodes.
 
     pub fn node(&self, node: NodeId) -> &Node {
         &self.nodes[node as usize]
@@ -366,8 +335,6 @@ impl AufSolver {
         self.nodes[self.get_root(node) as usize].proj
     }
 
-    // The solver.
-
     fn mk_node(&mut self, sort: Sort) -> NodeId {
         let id = self.nodes.len() as NodeId;
         self.nodes.push(Node::new(id, sort));
@@ -428,7 +395,6 @@ impl AufSolver {
         }
     }
 
-    // cleanup_instantiation_sets: drops the terms that do not evaluate to values.
     fn cleanup_instantiation_sets(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         for index in 0..self.nodes.len() {
             if !self.nodes[index].is_root() {
@@ -494,8 +460,6 @@ impl AufSolver {
         first != second && m.is_unique_value(first) && m.is_unique_value(second)
     }
 
-    // pick_instance_diff_exceptions: the term of least generation whose value differs from every
-    // exception.
     fn pick_instance_diff_exceptions(
         &mut self,
         m: &mut AstManager,
@@ -515,7 +479,6 @@ impl AufSolver {
         Ok(result.map(|(term, _)| term))
     }
 
-    // Uninterpreted sorts are not assumed infinite in benchmarks with quantifiers.
     fn is_infinite(sort: Sort) -> bool {
         is_arith_sort(sort)
     }
@@ -560,8 +523,6 @@ impl AufSolver {
         };
         for exception in exceptions {
             let value = self.eval(m, *exception, true)?;
-            // The constraint cannot go into the context while the model is built, so it waits for
-            // the next restart.
             if !AufSolver::are_distinct(m, k_value, value) {
                 let eq = m.mk_eq(k, *exception)?;
                 let constraint = m.mk_not(eq)?;
@@ -602,7 +563,6 @@ impl AufSolver {
         Ok(())
     }
 
-    // add_mono_exceptions: e - 1 and e + 1 join the set for each integer exception e.
     fn add_mono_exceptions(&mut self, m: &mut AstManager, node: NodeId) -> Result<(), SmtError> {
         if self.nodes[node as usize].sort != SORT_INT {
             return Ok(());
@@ -623,7 +583,6 @@ impl AufSolver {
         node: NodeId,
     ) -> Result<Vec<Expr>, SmtError> {
         let mut values: Vec<Expr> = Vec::new();
-        // Only looked up, never iterated.
         let mut found = std::collections::HashSet::new();
         for (term, _) in self.get_instantiation_set(node)?.get_elems() {
             let value = self.eval(m, term, true)?;
@@ -690,7 +649,6 @@ impl AufSolver {
         Ok(())
     }
 
-    // collect_partial_funcs: a func_decl_set, in Z3's slot order.
     fn collect_partial_funcs(&mut self, m: &mut AstManager) -> Result<ObjHashtable, SmtError> {
         let model = self.get_model()?;
         let mut model = model.borrow_mut();
@@ -715,7 +673,6 @@ impl AufSolver {
         Ok(result)
     }
 
-    // mk_sorts_finite: every uninterpreted sort gets a finite universe.
     fn mk_sorts_finite(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         let model = self.get_model()?;
         let mut model = model.borrow_mut();
@@ -729,7 +686,6 @@ impl AufSolver {
     }
 
     fn add_elem_to_empty_inst_sets(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
-        // Only looked up, never iterated.
         let mut sort2elems: HashMap<Sort, Expr> = HashMap::new();
         let mut need_fresh = Vec::new();
         for index in 0..self.root_nodes.len() {
@@ -894,7 +850,6 @@ mod tests {
         let mut set = InstantiationSet::new();
         set.insert(m, a, 3);
         set.insert(m, b, 1);
-        // A term it has keeps its generation, and model values are left out.
         set.insert(m, a, 0);
         set.insert(m, value, 0);
         set.insert(m, c, 2);
@@ -902,7 +857,6 @@ mod tests {
         assert_eq!(set.get_generation(m, a), 3);
         assert_eq!(set.get_generation(m, x), 0);
         assert_eq!(m.get_ref_count(a), 1);
-        // a and b take the same value, c another: b has the least generation.
         set.mk_inverse(m, |_, expr| Ok(if expr == c { other } else { value }))
             .unwrap();
         let model = ProtoModel::new(m);
@@ -936,9 +890,7 @@ mod tests {
         let count = m.limit.count();
         let rewriter = Rewriter::new(m, TACTIC_REWRITER_OPTIONS, false);
         let mut solver = AufSolver::new(m, rewriter);
-        // The solver takes a step when it is made.
         assert_eq!(m.limit.count(), count + 1);
-        // Variable i takes the sort of the de Bruijn index i.
         let y = solver.get_uvar(m, quantifier, 0).unwrap();
         let x = solver.get_uvar(m, quantifier, 1).unwrap();
         assert_eq!(solver.node(y).sort, SORT_BOOL);
@@ -949,10 +901,8 @@ mod tests {
         assert_eq!(solver.get_uvar(m, quantifier, 1).unwrap(), x);
         solver.insert_exception(x, body);
         solver.insert_avoid(f0, y);
-        // Of two classes of one node, the first joins the second, with its exceptions.
         solver.merge(x, f0);
         assert_eq!(solver.get_root(x), f0);
-        // The smaller class joins the larger, whichever comes first.
         solver.set_mono_proj(f1);
         solver.merge(f0, f1);
         assert_eq!(solver.get_root(f1), f0);

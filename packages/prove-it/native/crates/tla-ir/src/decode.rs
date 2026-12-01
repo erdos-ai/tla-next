@@ -1,5 +1,3 @@
-//! Reads the blob `src/engine/ir.ts` writes, checking every count, index and offset as it goes.
-
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -29,10 +27,8 @@ impl std::error::Error for DecodeError {}
 
 type Decoded<T> = Result<T, DecodeError>;
 
-/// The deepest nesting of nodes the decoder follows, so a blob can't overflow its stack.
 const MAXIMUM_DEPTH: usize = 10_000;
 
-/// Decodes an IR.
 pub fn decode(bytes: &[u8]) -> Decoded<Ir> {
     crate::on_nesting_stack(|| decode_here(bytes))
 }
@@ -90,11 +86,9 @@ struct Decoder<'a> {
     text_count: u32,
     node_count: u32,
     depth: usize,
-    // The node at each word offset of the nodes section, or u32::MAX where none starts.
     offsets: Vec<NodeId>,
 }
 
-// A section that refers to nodes before they are read keeps their offsets, then the node ids.
 struct Pending {
     word: usize,
     offset: i32,
@@ -167,8 +161,6 @@ impl Decoder<'_> {
         Ok(count as usize)
     }
 
-    // A 64-bit number as two words, the low first.
-    // A definition's index, which the definitions decoded after the model bound.
     fn index(&mut self) -> Decoded<Index> {
         match self.next()? {
             index if index >= 0 => Ok(index as Index),
@@ -210,7 +202,6 @@ impl Decoder<'_> {
         self.below(self.text_count as usize, "text")
     }
 
-    // A node's source range: its module's text, or -1 and zeros for none.
     fn range(&mut self) -> Decoded<Option<SourceRange>> {
         let module = self.next()?;
         if module == -1 {
@@ -318,8 +309,6 @@ impl Decoder<'_> {
             })
             .collect::<Decoded<_>>()?;
 
-        // The values come after the builtins, constants and scopes that name them, so their
-        // ordinals are checked once the values are read.
         let mut value_refs = Vec::new();
         let builtin_count = self.count()?;
         let mut builtins = Vec::with_capacity(builtin_count);
@@ -651,7 +640,6 @@ impl Decoder<'_> {
         (0..count)
             .map(|_| {
                 let name = self.text()?;
-                // Definitions are checked against their count once it is read.
                 let definition = match self.next()? {
                     -1 => None,
                     index if index >= 0 => Some(index as u32),
@@ -1026,8 +1014,6 @@ impl Decoder<'_> {
         let line = self.next()?;
         let column = self.next()?;
         let range = self.range()?;
-        // An unbounded quantifier's second flag bit marks it temporal, and a numeral's that its
-        // image follows its value.
         let (flags, is_second_flagged) = match (tag, flags) {
             (tag::UNBOUNDED_QUANTIFIER, 2 | 3) => (flags & 1, true),
             (tag::NUMBER, 2) => (0, true),
@@ -1054,7 +1040,6 @@ impl Decoder<'_> {
         {
             return self.error(format!("tag {tag} with a flag"));
         }
-        // The node's id is taken before its children's, as its offset comes before theirs.
         let id = self.push(nodes, offset, (line, column, range), NodeKind::ExceptAt);
         let mut junction = None;
         let mut child = |decoder: &mut Self| decoder.node(start, limits, nodes);
@@ -1265,8 +1250,6 @@ impl Decoder<'_> {
                 NodeKind::Subexpression(selectors)
             }
             tag::DEFINITION => {
-                // IR16 has no RAW_BODY flag. Bit128 from the unadmitted warning prototype
-                // remains invalid; later carrier versions reserve it independently.
                 if flags
                     & !(0x7f
                         | Definition::STARTUP_WARNING_ONLY

@@ -1,6 +1,5 @@
 //! A port of tlapm's Backend.Fingerprints.fp_sequent: the digest of an obligation that names its
 //! hypotheses and bound variables by the order of their first use, so two obligations that differ
-//! only in names share it. A port of `src/prover/prep/fingerprint.ts`.
 
 use crate::errors::{ObligationError, Result};
 use crate::expression::{
@@ -113,8 +112,6 @@ fn get_fairness_number(fairness: Fairness) -> usize {
     }
 }
 
-// What a stack entry stands for: a hypothesis not yet used, under the label its first use prints,
-// one used, numbered, a bound variable not yet used, one used, a pragma, or a hidden fact.
 #[derive(Clone, Copy)]
 enum Ident {
     Hyp { label: &'static str },
@@ -198,13 +195,11 @@ fn get_numbers(entries: &[Entry]) -> Result<String> {
     Ok(text)
 }
 
-/// A binder's body, then what pops off the stack after it.
 struct BoundText {
     text: String,
     entries: Vec<Entry>,
 }
 
-// fp_sequent's text for an obligation, before its digest.
 struct Printer {
     stack: Vec<Entry>,
 }
@@ -228,7 +223,6 @@ impl Printer {
         self.stack.pop().ok_or_else(ObligationError::assert_failure)
     }
 
-    // Stack.popn: the entries from the top down.
     fn pop_variables(&mut self, count: usize) -> Result<Vec<Entry>> {
         (0..count).map(|_| self.pop()).collect()
     }
@@ -241,7 +235,6 @@ impl Printer {
         Ok(texts.join(","))
     }
 
-    // fp_bounds pairs each bound with an entry, and prints those with a domain.
     fn print_bounds(
         &mut self,
         counters: &mut Counters,
@@ -259,7 +252,6 @@ impl Printer {
         Ok(text)
     }
 
-    // A binder's body comes first, then what pops off the stack after it.
     fn print_bound(
         &mut self,
         counters: &mut Counters,
@@ -513,7 +505,6 @@ impl Printer {
         })
     }
 
-    /// Pushes the hypothesis, prints the rest of the sequent after it, and pops it.
     fn get_rest(
         &mut self,
         counters: &mut Counters,
@@ -678,9 +669,6 @@ pub fn get_fingerprint(sequent: &Sequent) -> Result<String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    //! A reader for sequents as the TypeScript's `JSON.stringify` prints them, without locations,
-    //! which the tests of this module and the other Prep modules share. Their expected values come
-    //! from running the TypeScript under Bun on the same sequents.
 
     use std::rc::Rc;
 
@@ -1002,7 +990,6 @@ pub(crate) mod tests {
                     },
                 }
             }
-            // The pragma's methods take no part in what the Prep modules tested here compute.
             _ => DefnCore::Bpragma {
                 name,
                 body: to_expr(value.field("body")),
@@ -1107,7 +1094,6 @@ pub(crate) mod tests {
                 operator: to_expr(value.field("operator")),
                 args: to_exprs(value.items("args")),
             },
-            // Only the method's name: the rest takes no part in what these modules compute.
             "With" => ExprCore::With {
                 expression: to_expr(value.field("expression")),
                 method: OldMethod {
@@ -1279,12 +1265,10 @@ pub(crate) mod tests {
         })
     }
 
-    /// A sequent from the JSON the TypeScript prints for it.
     pub(crate) fn parse_sequent(text: &str) -> Sequent {
         to_sequent(&read_json(text))
     }
 
-    /// An outcome as the TypeScript scripts print it: `ok`, or `name|message|exception`.
     pub(crate) fn describe<Value>(result: Result<Value>) -> String {
         match result {
             Ok(_) => "ok".to_owned(),
@@ -1302,7 +1286,6 @@ pub(crate) mod tests {
         get_fingerprint(sequent).unwrap_or_else(|error| describe::<()>(Err(error)))
     }
 
-    /// Checks each case: the expected outcomes as JSON on one line, then the sequent on the next.
     pub(crate) fn check_cases(text: &str) -> usize {
         let lines = text
             .lines()
@@ -1349,9 +1332,6 @@ pub(crate) mod tests {
         lines.len() / 2
     }
 
-    /// Each case: the outcomes `fingerprint.ts`, `level-comparison.ts` and `enabled-axioms.ts`
-    /// give, then the sequent, from handwritten sequents of every form and obligations of tlapm's
-    /// tests.
     const CASES: &str = r##"
 {"fp":"89b94dbc59b2ff31da91da96fb58617d","lc":"TlaProverError|LevelComparison proof directive did not succeed.\n|","ea":"TlaProverError|ENABLEDaxioms proof directive did not succeed.\n|"}
 {"context":[],"active":{"kind":"Internal","builtin":"TRUE"}}

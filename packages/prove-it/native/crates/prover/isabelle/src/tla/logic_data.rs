@@ -1,23 +1,15 @@
 //! The Isabelle/TLA+ object logic that tlapm ships: its constants, the theorems its theories
 //! prove, and the order of the simpset and the classical rule nets. The theorems come from tlapm's
 //! Isabelle/TLA+ theories, BSD licensed, see LICENSE-tlapm.
-//!
-//! `data/logic.bin` holds it in a compact binary form of the JSON the TypeScript Isabelle read,
-//! beside the digest of that JSON, which the test below checks. Both are frozen: the script that
-//! exported them from tlapm's heap read the TypeScript Isabelle, and went with it. Types, terms and
-//! theorems refer to each other, and to `strings`, by their index (`u32`).
 
 use std::sync::OnceLock;
 
-/// A type node: `[0, name, ...args]`, `[1, name]` or `[2, name, index]`.
 pub enum TypeNode {
     Type { name: u32, args: Vec<u32> },
     TFree { name: u32 },
     TVar { name: u32, index: i32 },
 }
 
-/// A term node: `[0, name, type]`, `[1, name, type]`, `[2, name, index, type]`, `[3, index]`,
-/// `[4, name, type, body]` or `[5, function, argument]`.
 pub enum TermNode {
     Const { name: u32, typ: u32 },
     Free { name: u32, typ: u32 },
@@ -372,7 +364,6 @@ mod tests {
 
     use super::*;
 
-    /// Writes the data as JSON.stringify writes the LogicJson it was encoded from.
     struct Json(String);
 
     impl Json {
@@ -629,7 +620,6 @@ mod tests {
         json.0
     }
 
-    /// FNV-1a, 64 bits, in hexadecimal, as the script computed it.
     fn digest(text: &str) -> String {
         let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)

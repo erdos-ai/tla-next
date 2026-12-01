@@ -1,5 +1,4 @@
-// Ported from Z3 (src/math/lp/numeric_pair.h), MIT license, see z3-license.txt. The value x + δy
-// of a column, where δ is a positive infinitesimal that encodes strict bounds.
+// Ported from Z3 (src/math/lp/numeric_pair.h), MIT license, see z3-license.txt.
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -50,7 +49,6 @@ impl Impq {
         Impq::new(self.x.neg(), self.y.neg())
     }
 
-    // Lexicographic, as δ is smaller than any positive rational.
     pub fn compare(&self, other: &Impq) -> Ordering {
         self.x
             .compare(&other.x)
@@ -65,7 +63,6 @@ impl Impq {
         self.y.is_zero() && self.x.is_int()
     }
 
-    // floor and ceil of numeric_pair: x + δy rounded, for a positive δ smaller than any gap.
     pub fn floor(&self) -> Rational {
         if !self.x.is_int() {
             return self.x.floor();

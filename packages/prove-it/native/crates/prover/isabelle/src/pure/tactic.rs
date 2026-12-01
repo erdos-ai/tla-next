@@ -1,9 +1,6 @@
 //! Ported from Isabelle2025's Pure/tactic.ML, the basic resolution tactics. Copyright (c)
 //! 1986-2025 University of Cambridge, Technische Universitaet Muenchen, and contributors, see
 //! LICENSE.
-//!
-//! (`pure/tactic.ts`.) The tactics check for an interrupt where the TypeScript does, against the
-//! limits installed for the thread.
 
 use std::rc::Rc;
 
@@ -113,7 +110,6 @@ pub fn flexflex_tac() -> Tactic {
     prim_seq(|state| flexflex_rule(&state))
 }
 
-/// What the TypeScript's `{ isElim: boolean; rule: Thm }` bound asks of the items of a net.
 pub trait Brl {
     fn is_elim(&self) -> bool;
     fn rule(&self) -> &Thm;
@@ -158,7 +154,6 @@ impl<Tagged> Clone for NetPair<Tagged> {
     }
 }
 
-/// Tactic.insert_tagged_brl
 pub fn insert_tagged_brl<Tagged: Brl + Clone>(
     tagged: Tagged,
     netpair: &NetPair<Tagged>,
@@ -198,7 +193,6 @@ pub fn order_list<Item: Clone>(items: &[(i64, Item)]) -> Vec<Item> {
     result
 }
 
-/// Tactic.biresolution_from_nets_tac
 pub fn biresolution_from_nets_tac<Tagged: Brl + Clone + 'static>(
     order: impl Fn(Vec<Tagged>) -> Vec<BiresRule> + 'static,
     is_match: bool,
@@ -295,8 +289,6 @@ mod tests {
             })
     }
 
-    /// Builds the tactic a tactic expression of the test file names: the same grammar as the
-    /// script's (`(then T T)`, `(at N G)`, `rtac`, …).
     struct Builder<'a> {
         tokens: Vec<String>,
         position: usize,
@@ -494,7 +486,6 @@ mod tests {
         lines
     }
 
-    // The expectations are recorded from tactic.ts, tactical.ts, goal.ts and search.ts.
     #[test]
     fn tactics_match_the_typescript() {
         check_problems(

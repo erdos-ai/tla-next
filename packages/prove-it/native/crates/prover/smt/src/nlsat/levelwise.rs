@@ -1,13 +1,5 @@
 // Ported from Z3 (src/nlsat/levelwise.cpp, src/nlsat/nlsat_common.cpp,
-// src/util/index_sort_with_mutations.h), MIT license, see z3-license.txt. The levelwise single cell
-// construction: around the sample, for each variable below the top one, the interval of root
-// functions in which the projected polynomials keep their signs and orders.
-//
-// Deviation: Z3 breaks two ties by polynomial id: between root functions of equal value and degree,
-// and in the order of the arguments of a top-level resultant. Z3 recycles the ids of freed
-// polynomials (id_gen in polynomial.cpp), so its ids depend on its reference counting. Here ids
-// follow creation order. Either choice bounds a valid cell, but the bounding polynomial can be a
-// different one with the same root, such as x0 for -x0. Differential tests count these as ties.
+// src/util/index_sort_with_mutations.h), MIT license, see z3-license.txt.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -16,8 +8,6 @@ use super::SmtError;
 use super::algebraic::{AlgebraicManager, Anum, AnumValue};
 use super::polynomial::{NULL_VAR, Polynomial, PolynomialCache, PolynomialManager, Var};
 
-// A section is the index-th root of lower. A sector lies between the lower_index-th root of lower
-// and the upper_index-th root of upper, and a None bound is infinite.
 #[derive(Clone, Default)]
 pub struct CellInterval {
     pub is_section: bool,
@@ -27,7 +17,6 @@ pub struct CellInterval {
     pub upper_index: u32,
 }
 
-// lws_spt_threshold, lws_witness_subs_lc and lws_witness_subs_disc.
 struct LevelwiseParams {
     spanning_tree_threshold: u32,
     is_witness_subs_lc: bool,
@@ -55,11 +44,8 @@ enum ProjectionMode {
     SpanningTree,
 }
 
-// m_side_mask: bit 0 for a root at or below the sample, bit 1 above, 3 for both.
 const BOTH_SIDES: u32 = 3;
 
-// stable_index_merge_sort: bottom-up, so each pair is compared once even though comparing refines
-// the numbers.
 fn sort_indices_stably(
     count: usize,
     mut is_less: impl FnMut(usize, usize) -> Result<bool, SmtError>,
@@ -93,8 +79,6 @@ fn sort_indices_stably(
     Ok(source)
 }
 
-// todo_set with canonicalization: the distinct primitive, sign-normalized polynomials still to
-// project, in insertion order. A polynomial already in the cache goes in as it is.
 #[derive(Default)]
 pub struct TodoSet {
     pub polynomials: Vec<Polynomial>,
@@ -159,7 +143,6 @@ impl TodoSet {
         result
     }
 
-    // extract_max_polys: moves the polynomials of the maximal variable to out, after clearing it.
     pub fn extract_max_polys(&mut self, pm: &PolynomialManager, out: &mut Vec<Polynomial>) -> Var {
         out.clear();
         let variable = self.get_max_var(pm);
@@ -167,7 +150,6 @@ impl TodoSet {
         variable
     }
 
-    // extract_polys_at_level: moves the polynomials whose maximal variable is x to out.
     pub fn extract_polys_at_level(
         &mut self,
         pm: &PolynomialManager,
@@ -187,8 +169,6 @@ impl TodoSet {
     }
 }
 
-// A root function the TS marks as UNSET when absent: the bounds of a section or spanning tree
-// projection are always there.
 fn get_set_rf(rf: Option<usize>) -> Result<usize, SmtError> {
     rf.ok_or_else(|| SmtError::Invariant("a cell bound without its root function".to_string()))
 }
@@ -208,7 +188,6 @@ struct Levelwise<'a> {
     witnesses: Vec<Option<Polynomial>>,
     has_roots: Vec<bool>,
     root_functions: Vec<RootFunction>,
-    // m_rel.m_pairs: pairs of level_polys indices, smaller first, iterated in insertion order.
     pairs: Vec<(usize, usize)>,
     pair_keys: HashSet<(usize, usize)>,
     side_mask: Vec<u32>,
@@ -255,7 +234,6 @@ impl Levelwise<'_> {
         Ok(())
     }
 
-    // The first element of the subresultant chain that is not zero, or None when it is constant.
     fn get_first_psc(
         &mut self,
         first: &Polynomial,
@@ -287,8 +265,6 @@ impl Levelwise<'_> {
         self.get_first_psc(polynomial, &derivative, variable)
     }
 
-    // handle_nullified_poly: p vanishes at the sample. Its coefficients, then its partial
-    // derivatives level by level, in non-decreasing variable order, until one does not vanish.
     fn handle_nullified_poly(&mut self, polynomial: &Polynomial) -> Result<(), SmtError> {
         let degree = self.pm.degree(polynomial, self.level);
         for power in 0..=degree {
@@ -326,9 +302,6 @@ impl Levelwise<'_> {
         Ok(())
     }
 
-    // choose_nonzero_coeff: a coefficient of p in x that is nonzero at the sample: a constant if
-    // there is one, else the least by total degree, size and maximal variable. None when p
-    // vanishes.
     fn choose_nonzero_coeff(
         &mut self,
         polynomial: &Polynomial,
@@ -441,9 +414,6 @@ impl Levelwise<'_> {
         rf.map(|rf| self.root_functions[rf].ps_index)
     }
 
-    // compute_omit_lc_both_sides: by projective delineability, the leading coefficient of a
-    // polynomial with roots on both sides that does not bound the cell may be left out. With
-    // is_leaf_required, only for the leaves of the resultant graph.
     fn compute_omit_lc_both_sides(&mut self, is_leaf_required: bool) {
         self.is_lc_omitted = vec![false; self.level_polys.len()];
         if self.root_functions.is_empty() || self.pairs.is_empty() || self.side_mask.is_empty() {
@@ -497,8 +467,6 @@ impl Levelwise<'_> {
         Ok(())
     }
 
-    // build_both_side_spanning_tree: by the reaching orders lemma, in order of the lower root, each
-    // polynomial with roots on both sides is joined to the remaining one whose upper root is least.
     fn build_both_side_spanning_tree(&mut self) -> Result<(), SmtError> {
         let lower_rf = get_set_rf(self.lower_rf)?;
         let upper_rf = get_set_rf(self.upper_rf)?;
@@ -510,7 +478,6 @@ impl Levelwise<'_> {
         for index in upper_rf..self.root_functions.len() {
             upper_rfs[self.root_functions[index].ps_index] = Some(index);
         }
-        // (ps_index, lower_rf, upper_rf); None sorts first, as the TS's UNSET of -1.
         let mut both: Vec<(usize, Option<usize>, Option<usize>)> = (0..self.level_polys.len())
             .map(|ps_index| (ps_index, lower_rfs[ps_index], upper_rfs[ps_index]))
             .filter(|info| self.side_mask.get(info.0) == Some(&BOTH_SIDES))
@@ -536,7 +503,6 @@ impl Levelwise<'_> {
         self.build_both_side_spanning_tree()?;
         let lower_rf = get_set_rf(self.lower_rf)?;
         let upper_rf = get_set_rf(self.upper_rf)?;
-        // connect_non_tree_to_bounds
         for index in 0..lower_rf {
             if !self.is_both(index) {
                 self.add_pair(index, lower_rf);
@@ -547,7 +513,6 @@ impl Levelwise<'_> {
                 self.add_pair(upper_rf, index);
             }
         }
-        // connect_tree_extremes_to_bounds
         let mut max_lower_both = None;
         for index in 0..lower_rf {
             if self.is_both(index) {
@@ -571,8 +536,6 @@ impl Levelwise<'_> {
         Ok(())
     }
 
-    // isolate_roots_around_sample: the roots of p closest to v, at or below it in lower and above
-    // it in upper, only the one at v for a section. Whether p has roots.
     fn isolate_roots_around_sample(
         &mut self,
         ps_index: usize,
@@ -643,8 +606,6 @@ impl Levelwise<'_> {
         Ok(!roots.is_empty())
     }
 
-    // root_function_lt: by value, ties by degree, descending for the lower partition, whose last
-    // element bounds the cell, then by polynomial id.
     fn is_root_function_less(
         &mut self,
         first: &RootFunction,
@@ -767,13 +728,10 @@ impl Levelwise<'_> {
         }
     }
 
-    // add_linear_approximations: bounds of degree 2 or more are replaced by linear polynomials
-    // whose roots lie between them and the sample, so the cell only shrinks.
     fn add_linear_approximations(&mut self, value: &Anum) -> Result<(), SmtError> {
         let level = self.get_level();
         if self.intervals[level].is_section {
             if !self.am.is_rational(value)? {
-                // Z3's NOT_IMPLEMENTED_YET exits the process here.
                 return Err(SmtError::NlsatUnsupported(
                     "a linear cell around an irrational section".to_string(),
                 ));
@@ -814,7 +772,6 @@ impl Levelwise<'_> {
         Ok(())
     }
 
-    // build_interval: the root functions around the sample, sorted, and the interval they bound.
     fn build_interval(&mut self) -> Result<bool, SmtError> {
         self.root_functions = Vec::new();
         self.pairs.clear();
@@ -861,8 +818,6 @@ impl Levelwise<'_> {
         Ok(())
     }
 
-    // add_adjacent_root_resultants: at the top level, the resultants of the polynomials of
-    // adjacent roots.
     fn add_adjacent_root_resultants(&mut self) -> Result<(), SmtError> {
         let mut root_values: Vec<(Anum, Polynomial)> = Vec::new();
         let values = self.get_values_without(self.max_var);
@@ -905,8 +860,6 @@ impl Levelwise<'_> {
         Ok(())
     }
 
-    // Polynomials with roots keep their order by resultants with the section's polynomial. Those
-    // without need their leading coefficient and discriminant to stay without.
     fn add_section_projections(&mut self) -> Result<(), SmtError> {
         let section_polynomial = self.intervals[self.get_level()].lower.clone();
         let with_roots: HashSet<usize> = self
@@ -931,7 +884,6 @@ impl Levelwise<'_> {
             let polynomial = self.level_polys[index].clone();
             let is_lc_added = !self.is_lc_omitted.get(index).copied().unwrap_or(false);
             let mut witness = self.witnesses[index].clone();
-            // coeffNonNull: a leading coefficient nonzero at the sample is its own witness.
             if is_lc_added
                 && witness
                     .as_ref()
@@ -1006,8 +958,6 @@ impl Levelwise<'_> {
         self.add_relation_resultants()
     }
 
-    // collect_non_null_witnesses: a witness per polynomial, until handling the vanishing ones adds
-    // no more polynomials at this level.
     fn collect_non_null_witnesses(&mut self) -> Result<(), SmtError> {
         self.witnesses = Vec::new();
         let mut index = 0;
@@ -1044,8 +994,6 @@ impl Levelwise<'_> {
         self.process_level_with_mode(mode, has_interval)
     }
 
-    // The top level is projected out without an interval. By projective delineability, a
-    // polynomial without roots whose leading coefficient is nonzero needs only its discriminant.
     fn process_top_level(&mut self) -> Result<(), SmtError> {
         self.collect_non_null_witnesses()?;
         self.add_adjacent_root_resultants()?;
@@ -1091,8 +1039,6 @@ impl Levelwise<'_> {
     }
 }
 
-// levelwise::single_cell: the cell intervals of the variables below max_var around the sample.
-// is_linear forces linear bounds, for check_assignment's explanations.
 pub fn get_single_cell(
     pm: &mut PolynomialManager,
     am: &mut AlgebraicManager,
@@ -1156,8 +1102,6 @@ mod tests {
         slots[index] = Some(anum);
     }
 
-    // The harness's lw programs: a sample of rationals and roots, then the cell intervals of the
-    // levelwise single cell construction around it, and the sample its refinements left behind.
     fn run_levelwise_program(program: &str) -> Result<String, SmtError> {
         let mut am = AlgebraicManager::new();
         let mut pm = PolynomialManager::new();
@@ -1256,11 +1200,6 @@ mod tests {
         Ok(lines.join("\n"))
     }
 
-    // Random samples and polynomials, around the top variable left unassigned or, in the linear
-    // mode of check_assignment, every variable assigned. The last cases have four polynomials with
-    // roots on both sides of the sample, which take the spanning tree heuristic. Cases where Z3
-    // breaks a tie between equal roots by its recycled polynomial ids are left out, see the port
-    // header.
     #[test]
     fn levelwise() {
         let mut failures = Vec::new();

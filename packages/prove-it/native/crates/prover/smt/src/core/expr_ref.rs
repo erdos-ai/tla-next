@@ -1,6 +1,4 @@
-//! Ported from Z3 (src/ast/ast.h), MIT license, through `expr-ref.ts`. The assignments of
-//! expr_ref, for code that keeps Z3's reference counts by hand so that expressions are created and
-//! deleted in Z3's order. -1 stands for a null expression.
+//! Ported from Z3 (src/ast/ast.h), MIT license.
 
 use crate::core::ast::{AstManager, Expr};
 use crate::util::error::SmtError;

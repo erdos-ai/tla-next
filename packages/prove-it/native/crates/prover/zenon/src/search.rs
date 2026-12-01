@@ -1,8 +1,4 @@
 // Ported from Zenon's prove.ml, as shipped in tlapm. Copyright 2002 INRIA, see LICENSE.
-//! The tableau search. Each formula added to a branch suggests nodes, which wait in the queue by
-//! priority. The search takes the next node, and refutes each of its branches in turn. A branch is
-//! closed when it holds a formula and its negation. Zenon's mutually recursive search functions are
-//! one loop here, with an explicit stack of frames.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -32,7 +28,6 @@ fn reduce_branch(context: &SearchContext, branch: &[Expr]) -> Vec<Expr> {
     let exprs = &context.exprs;
     let index = &context.index;
     let relations = &context.relations;
-    // Last first: each kept formula goes to the front of the branch.
     let mut kept: Vec<Expr> = Vec::new();
     let is_known =
         |kept: &[Expr], formula: &Expr| index.is_member(formula) || kept.contains(formula);
@@ -126,7 +121,6 @@ fn count_metas(formulas: &[Expr]) -> usize {
     metas.len()
 }
 
-/// A branch's subproof once it is closed, `None` while it is open.
 type BranchState = Option<Rc<Proof>>;
 
 #[derive(Clone)]
@@ -213,13 +207,8 @@ pub enum SearchOutcome {
     Failure(&'static str),
 }
 
-// Zenon gives up once its heap passes 1 GB. The port bounds the nodes that the queues of the
-// current branch hold instead. On the corpus files where Zenon runs out of memory, its heap passes
-// 1 GB with 1.9 to 5.5 million of them, and no proof that Zenon finds needs more than 1.3 million.
 const MAX_QUEUED_NODES: u64 = 1_900_000;
 
-/// Where [`Search::unwind`] stops: at the root, with its proof, or at the frame to continue, with
-/// the proof recorded.
 enum Unwound {
     Root(Rc<Proof>),
     Frame(Frame),
@@ -265,8 +254,6 @@ impl Search<'_> {
         Ok(proof)
     }
 
-    // Zenon's next_branch and unwind: descend into the next open branch of a node, or close the
-    // node and pop frames until one has an open branch left.
     fn advance(
         &mut self,
         search_node: Rc<Node>,
@@ -304,8 +291,6 @@ impl Search<'_> {
         }
     }
 
-    // Pops the frames that the proof closes. Returns the proof when it closes the root, and the
-    // frame to continue otherwise, with the proof recorded.
     fn unwind(&mut self, proof: Rc<Proof>) -> Unwound {
         loop {
             let Some(mut frame) = self.stack.pop() else {
@@ -362,7 +347,6 @@ impl Search<'_> {
                 }
                 continue;
             }
-            // Zenon's next_node: the next node whose branches all add something new.
             loop {
                 self.statistics.inferences += 1;
                 let Some(removed) = remove_node(&self.queue) else {
@@ -447,8 +431,6 @@ mod tests {
         })
     }
 
-    /// The outcome, steps, nodes searched, proof nodes, reused proofs, expressions created, most
-    /// formulas on a branch, and the proof's rules in preorder (their length and digest when long).
     fn run(text: &str, step_limit: u64) -> String {
         let exprs = Expressions::new();
         let phrases = parse_zenon(&exprs, text).expect("a valid .znn text");

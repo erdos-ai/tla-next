@@ -1,9 +1,3 @@
-//! Expressions of the engine IR, evaluated on the evaluator's values as `evaluate.ts` evaluates
-//! the AST: names resolve as the engine's compiler resolves them (bound names first where SANY
-//! resolved them locally, then variables, constants, definitions and builtins), operators expand
-//! at the call site with their arguments evaluated where used, and functions TLC keeps lazy, a
-//! definition's or a LET's, are applied without building them.
-
 mod charsets;
 
 /// Whether `Charset.forName` of the pinned JVM finds a charset by this name, in any case of its
@@ -52,7 +46,6 @@ use crate::value::{
     written_function,
 };
 
-/// The bindings an expression sees, innermost first.
 #[derive(Clone, Default)]
 pub struct Env(Option<Rc<Frame>>);
 
@@ -60,12 +53,8 @@ pub struct Frame {
     name: TextId,
     binding: Binding,
     parent: Env,
-    /// Whether a thunk's value has been evaluated once.
     is_evaluated: Cell<bool>,
-    /// Whether a function a LET defines has been built here once, whatever the control.
     is_built: Cell<bool>,
-    /// Whether the value here holds a lazy function whose body printed as the evaluator built
-    /// it, which TLC may force, or apply, again where the evaluator reads it again.
     holds_lazy_print: Cell<bool>,
     /// Whether every function a LET defines here, built, was one TLC keeps lazy whose body
     /// printed, and TLC hasn't forced the one it holds (`toFcnRcd`): it builds it again at each
@@ -86,8 +75,6 @@ pub struct Frame {
 #[derive(Clone)]
 enum Binding {
     Value(Value),
-    /// An operator's argument or a zero-arity LET definition, evaluated where it is used. One that
-    /// closes over the scope that binds it sees that scope (`is_self`).
     Thunk {
         node: NodeId,
         context: Context,
@@ -157,24 +144,16 @@ pub struct Operator {
     params: Vec<Param>,
     body: Body,
     context: Context,
-    /// A RECURSIVE operator of a LET, or a closure of an instance's scope over that scope: its
-    /// body sees the scope that binds it.
     is_self: bool,
-    /// For a RECURSIVE operator of a LET, the scope that binds the whole LET, where it sees the
-    /// operators its declaration names that the LET defines after it.
     group_env: RefCell<Weak<Frame>>,
 }
 
 #[derive(Clone, Copy)]
 enum Body {
     Node(NodeId),
-    /// A builtin passed as an operator.
     Builtin(Index),
 }
 
-/// The predicate of a set filter TLC keeps lazy, with what it is evaluated in: the bound's
-/// pattern, the context and the states the filter was built in, and how TLC prints it where it
-/// can't enumerate it.
 pub struct Predicate {
     pattern: Pattern,
     body: NodeId,
@@ -182,14 +161,11 @@ pub struct Predicate {
     current: Vec<Option<Value>>,
     next: Vec<Option<Value>>,
     level: i32,
-    /// `{x \in`, and ` : <expression …> }`, around the set's text.
     text: (String, String),
     /// Whether TLC built the filter with a `Tool` that keeps no call stack, as it computed a
     /// definition as it started: the filter evaluates its predicate with that `Tool` until
     /// `CallStackTool.evalAppl` copies it (`retraced`).
     is_untraced: bool,
-    /// The elements that pass, where the evaluator filtered a finite set without effects, as
-    /// TLC's enumeration of the filter finds them.
     filtered: Option<Rc<Vec<Value>>>,
     converted: RefCell<Option<Rc<Vec<Value>>>>,
 }
@@ -200,13 +176,10 @@ enum SpeculativeChange {
 }
 
 thread_local! {
-    /// How many filters were converted (`convertAndCache`), which tells whether a replay's
-    /// copies of them may matter (`Predicate::copied`).
     static FILTER_CONVERSIONS: Cell<u64> = const { Cell::new(0) };
     static FILTER_CONVERSION_JOURNALS: RefCell<Vec<Vec<SpeculativeChange>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// How many filters were converted so far.
 pub(crate) fn filter_conversions() -> u64 {
     FILTER_CONVERSIONS.with(Cell::get)
 }
@@ -312,7 +285,6 @@ impl Predicate {
             next: self.next.clone(),
             level: self.level,
             text: self.text.clone(),
-            // The copy evaluates its predicate with the `CallStackTool` that made it.
             is_untraced: false,
             filtered: self.filtered.clone(),
             converted: RefCell::new(self.converted()),
@@ -339,8 +311,6 @@ impl std::fmt::Debug for Predicate {
     }
 }
 
-/// A group of a function's parameters as `FcnParams` holds it: the names a domain bounds,
-/// whether they form a tuple, and the domain.
 type ParamGroup = (Vec<TextId>, bool, Value);
 
 /// `[x \in S |-> e]` TLC keeps lazy (`FcnLambdaValue`) where the evaluator can't build it: its
@@ -355,7 +325,6 @@ pub struct Lambda {
     next: Vec<Option<Value>>,
     level: i32,
     excepts: Vec<(Value, Value)>,
-    /// `[x \in`, and ` |-> <expression …>]`, around the domain's text.
     text: (String, String),
     /// Where the function has several parameters or a tuple pattern: its `FcnParams`, each
     /// group of names a domain bounds, whether it is a tuple, and the domain. `domain` is then
@@ -368,7 +337,6 @@ pub struct Lambda {
 }
 
 impl Lambda {
-    /// The domain of each group of its parameters, as `FcnParams` sizes them.
     pub(crate) fn domains(&self) -> Vec<&Value> {
         match &self.params {
             None => vec![&self.domain],
@@ -376,7 +344,6 @@ impl Lambda {
         }
     }
 
-    /// Whether TLC prints the function with its domain between its texts.
     pub fn is_domain_printed(&self) -> bool {
         self.params.is_none()
     }
@@ -473,8 +440,6 @@ impl std::fmt::Debug for Lambda {
     }
 }
 
-/// Where an expression is evaluated: its bindings, whether it is under a prime, and the value `@`
-/// stands for in an EXCEPT.
 #[derive(Clone, Default)]
 pub struct Context {
     env: Env,
@@ -548,7 +513,6 @@ impl Context {
         held
     }
 
-    /// Marks the bindings this context holds over `outer`'s as LET definitions a walk bound.
     pub(crate) fn mark_walked(&self, outer: &Context) {
         let stop = outer.env.0.as_ref().map(Rc::as_ptr);
         let mut current = self.env.0.as_ref();
@@ -587,8 +551,6 @@ fn lookup(env: &Env, name: TextId) -> Option<Rc<Frame>> {
     None
 }
 
-/// The expression a local name binds and the scope it is evaluated in, to find its level: a LET
-/// definition's body or an operator argument. A value, a builtin or an unbound name has none.
 pub(crate) fn bound_expression(context: &Context, name: TextId) -> Option<(NodeId, Context)> {
     let frame = lookup(&context.env, name)?;
     match &frame.binding {
@@ -610,8 +572,6 @@ pub(crate) fn bound_expression(context: &Context, name: TextId) -> Option<(NodeI
     }
 }
 
-// The context an operator binding's body sees: a RECURSIVE one's of a LET, the LET's whole
-// scope, or a self-closing one's, the scope that binds it.
 fn operator_context(operator: &Operator, frame: &Rc<Frame>) -> Context {
     if operator.is_self
         && let Some(group) = operator.group_env.borrow().upgrade()
@@ -621,7 +581,6 @@ fn operator_context(operator: &Operator, frame: &Rc<Frame>) -> Context {
     own_context(&operator.context, frame, operator.is_self)
 }
 
-// The context a self-closing binding's body sees: the scope that binds it.
 fn own_context(context: &Context, frame: &Rc<Frame>, is_self: bool) -> Context {
     if is_self {
         context.with_env(Env(Some(Rc::clone(frame))))
@@ -630,17 +589,12 @@ fn own_context(context: &Context, frame: &Rc<Frame>, is_self: bool) -> Context {
     }
 }
 
-/// What a walk of bounds calls with each binding and the elements bound.
 type KeyedVisit<'v, 'ir> = dyn FnMut(&mut Evaluator<'ir>, &Context, &[Value]) -> Evaluated<()> + 'v;
 
-/// The evaluator: the IR, the texts as values, the state it evaluates in, and what it printed.
-/// The nodes only the copies an INSTANCE with substitutions makes hold, the copies' indices, and
-/// whether a copy is given as an operator's argument (`check_substituted_frames`).
 struct CopyFrames {
     nodes: HashSet<NodeId>,
     copies: HashSet<Index>,
     is_argument: bool,
-    /// The names of the copies an INSTANCE in a LET with substitutions makes of such a copy.
     nested_local: HashSet<TextId>,
 }
 
@@ -662,7 +616,6 @@ pub struct CallStack {
     /// value is the last node's, as `source` gives it, but where the replay's values are shared
     /// otherwise than TLC's objects the last may differ, so a few failures through one decline.
     resourced: HashSet<usize>,
-    /// The value each node of the replay last evaluated to.
     values: HashMap<NodeId, Value>,
     /// Whether the failure was in a method of a value with a source, which TLC reports as a
     /// FingerprintException rather than with the nested expressions.
@@ -705,8 +658,6 @@ pub struct CallStack {
     /// set enumeration's source too, as the enumeration of the holder reads it, which the replay
     /// doesn't follow.
     pub is_unsorted_held_member: bool,
-    /// Whether the failure is in a method of a value after such a union, which the replay can't
-    /// word.
     is_source_unfollowed: bool,
     /// Whether a TLCEval caught a FingerprintException and failed again (`catch_fingerprint`), or
     /// failed converting a value its argument evaluated to, which has a source in TLC.
@@ -726,8 +677,6 @@ pub struct CallStack {
     pub is_unsorted: bool,
     /// How many set enumerations TLC fails to normalize the replay built.
     unsorted_built: usize,
-    /// Whether value-evaluation failures had only scalar state slots and fresh call-stack frames.
-    /// None leaves state-search and fingerprint callback failures unproved.
     pub(crate) scalar_state_at_value_failure: Option<bool>,
     /// TLC's error as it prints an initial state it failed to fingerprint, where printing it fails
     /// too: TLC reports it as an exception it didn't expect.
@@ -738,24 +687,20 @@ pub struct CallStack {
 }
 
 impl CallStack {
-    /// The node that built a value with a source.
     pub(crate) fn source(&self, value: &Value) -> Option<NodeId> {
         self.sourced.get(&address(value)?).map(|&(node, _)| node)
     }
 
-    /// Whether a node other than the one that built a value gave it a source again.
     pub(crate) fn is_resourced(&self, value: &Value) -> bool {
         address(value).is_some_and(|address| self.resourced.contains(&address))
     }
 
-    /// Whether a node gave a source to Any, Nat, Int, Real or STRING, which TLC shares.
     fn sources_shared(&self) -> bool {
         self.sourced
             .keys()
             .any(|&address| address < SHARED_ADDRESSES)
     }
 
-    // Gives a value the source of the node that returned it, over any it had.
     fn replace_source(&mut self, value: &Value, node: NodeId) {
         if let Some(address) = address(value) {
             self.resourced.remove(&address);
@@ -815,8 +760,6 @@ enum ExceptSelect {
     Selected(Value),
 }
 
-/// What the method of a value that failed was given: the element a membership tests, the value an
-/// equality compares with, or neither.
 #[derive(Clone, Copy)]
 enum Given<'v> {
     Element(&'v Value),
@@ -831,7 +774,6 @@ enum Given<'v> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StackFrame {
     Node(NodeId),
-    /// The first `count` operands of a junction.
     Prefix(NodeId, usize),
     /// The tuple of the arguments of a function application of several, which SANY builds as a
     /// node of its own with the application's range (`f[a, b]` is `f[<<a, b>>]`).
@@ -852,9 +794,7 @@ pub enum Demand {
         index: usize,
         is_conjunction: bool,
     },
-    /// The condition of this IF, which `eval` takes (`OPCODE_ite`).
     If(NodeId),
-    /// The condition of a CASE arm, which `eval` takes (`OPCODE_case`).
     CaseCondition,
     /// The predicate of a filter of a set TLC filters at once (`OPCODE_sso` of a Reducible: a
     /// set enumeration or an interval).
@@ -862,25 +802,31 @@ pub enum Demand {
     /// The body of this bounded quantifier or CHOOSE, which `eval` takes (`OPCODE_be`,
     /// `OPCODE_bf`, `OPCODE_bc`, `EC.TLC_EXPECTED_VALUE`).
     Quantifier(NodeId),
-    /// What the walk evaluates as a guard: an expression it doesn't walk into, or a literal,
-    /// which it can't.
-    Guard { is_init: bool },
+    Guard {
+        is_init: bool,
+    },
     /// A conjunct the walk evaluates once every variable has a value (`allAssigned`).
-    Remaining { is_init: bool },
-    /// The condition of this IF, which the walk takes.
-    WalkedIf { node: NodeId, is_init: bool },
+    Remaining {
+        is_init: bool,
+    },
+    WalkedIf {
+        node: NodeId,
+        is_init: bool,
+    },
     /// The condition of a CASE arm, which the walk takes: TLC names the arm's body.
-    WalkedCase { body: NodeId, is_init: bool },
+    WalkedCase {
+        body: NodeId,
+        is_init: bool,
+    },
     /// A function's value at an argument, where the walk applies a function TLC holds built
     /// (`OPCODE_fa`, `EC.TLC_EXPECTED_EXPRESSION_IN_COMPUTING2`).
-    Applied { is_init: bool },
-    /// An invariant, of this expression (`EC.TLC_EXPECTED_VALUE`).
+    Applied {
+        is_init: bool,
+    },
     Invariant,
-    /// The action of this `[A]_e`, which `eval` takes (`OPCODE_sa`).
     SquareAction(NodeId),
 }
 
-/// The reason for a function's value the walk tests that isn't a boolean.
 const APPLIED_NON_BOOLEAN: &str = "a function's value the walk tests that isn't a boolean";
 const SUBSET_NON_ENUMERABLE: &str = "\\subseteq of a set TLC doesn't enumerate";
 /// `x \in S` of a variable with S a value that is no set, which `Tool.getInitStatesAppl`,
@@ -953,12 +899,8 @@ fn is_interval_sizing_failure(error: &EvalError) -> bool {
         .is_some_and(|message| message.text.starts_with("Size of interval"))
 }
 
-/// The reason for a primed variable a state doesn't assign, before the variable's name.
 pub(crate) const PRIMED_UNASSIGNED: &str = "primed variable not assigned: ";
 
-/// The states the builtin Trace holds at a position of a trace: the first `length` of the
-/// trace's records. The records are shared between positions, and the tuple is built only when an
-/// ALIAS reads Trace, so an ALIAS that doesn't costs nothing per state.
 #[derive(Clone, Copy)]
 pub(crate) enum TraceContext {
     Printed(usize),
@@ -973,8 +915,6 @@ pub struct TracePrefix {
     pub(crate) context: TraceContext,
 }
 
-/// The state `Evaluator::is_unsure_startup_failure` compares with, taken before a failed
-/// startup definition is evaluated again (`Evaluator::startup_failure_counts`).
 pub(crate) struct StartupFailureCounts {
     lazy_unions: usize,
     lazy_domains: usize,
@@ -988,21 +928,14 @@ pub(crate) struct StartupFailureCounts {
 
 pub struct Evaluator<'ir> {
     closed_java_context: bool,
-    /// The nodes of the definitions INSTANCEs with substitutions copy (`check_substituted_frames`).
     substituted_nodes: Option<HashSet<NodeId>>,
-    /// The nodes only those copies hold, and the copies' indices (`check_substituted_frames`).
     copy_frames: Option<CopyFrames>,
     pub ir: &'ir Ir,
-    /// Builtins that `can_read` counts as reading the state, as `is_precomputed` asks.
     pub(crate) state_builtins: &'static [&'static str],
-    /// Whether `can_read` bounds the level as TLC's `getLevelBound` does, for `may_reach_bound`.
     pub(crate) is_level_bound: bool,
-    /// What `may_reach_bound` found of each definition.
     pub(crate) level_bounds: HashMap<NodeId, bool>,
-    /// What `passes_operators_lexically` found of each RECURSIVE definition's body.
     lexical_recursions: HashMap<NodeId, bool>,
     texts: Vec<Option<Rc<Text>>>,
-    /// The value of each string literal, by its node.
     literals: HashMap<NodeId, Rc<Text>>,
     ranks: HashMap<Box<[u16]>, i32>,
     /// The texts ranked past the IR's, in order, while the startup ranks what it makes as TLC
@@ -1015,88 +948,52 @@ pub struct Evaluator<'ir> {
     /// The startup definitions that failed as TLC started, which it evaluates again where they are
     /// used (`processConstantDefns` swallows what one throws).
     pub(crate) failed_startup: HashSet<NodeId>,
-    // An actual NO_VALUE result without proof that a warning preceded the startup failure.
     pub(crate) uncomputed_warning_startup: HashSet<NodeId>,
-    /// Whether the evaluator took which startup definitions failed as the search started
-    /// (`set_failed_startup`), so that any other it holds no value of is one TLC computed.
     pub(crate) is_startup_known: bool,
-    /// The startup definitions the search found failing as TLC started.
     searched_failing: HashSet<NodeId>,
-    /// Of those, the ones it failed at a limit of its own before any warning
-    /// (`set_searched_limited`).
     searched_limited: HashSet<NodeId>,
     /// The warning-only startup definitions the search failed on before any warning other than
     /// at a limit of its own, which TLC may compute and warn on as it starts.
     searched_unwarned: HashSet<NodeId>,
-    /// How many prints the search made of each startup definition before it stopped
-    /// (`set_searched_printed`).
     searched_printed: HashMap<NodeId, usize>,
-    /// How many prints each startup definition made as the search evaluated it, and whether it
-    /// drew (`set_searched_effects`).
     searched_effects: HashMap<NodeId, (usize, bool)>,
-    /// The startup prints the search couldn't compute, which the evaluator words
-    /// (`set_searched_unworded`).
     searched_unworded: HashSet<NodeId>,
-    /// How many of the startup definitions the startup computes, where it stops before the rest
-    /// (`Rebuilder::compute_startup_until`).
     pub(crate) startup_limit: Option<usize>,
-    /// The value the search computed of each constant definition whose body is a CHOOSE over a
-    /// set, and whose evaluation has no effect but its value, by its node (`set_chosen`).
     chosen: HashMap<NodeId, Value>,
-    /// The current state's values, and the next state's: `None` until assigned.
     pub current: Vec<Option<Value>>,
     pub next: Vec<Option<Value>>,
-    /// How many times the evaluator read the state, so a definition that read none is cached.
     reads: u64,
     /// How many times the evaluator applied TLCGet to a key the search or the split makes
     /// (`is_varying_tlc_get_key`), which an \E's bound in the split of the next-state relation
     /// reads as TLC starts (`Splitter::evaluate_bound`).
     pub(crate) varying_tlc_gets: u64,
-    /// How many lazy functions and filters the evaluator built, each holding the states to
-    /// evaluate later in them: a definition that built one isn't the same value in other states.
     captures: u64,
-    /// The tool identity of cached lazy bindings, including those in captured contexts.
     identity: Rc<()>,
     cached_frames: Vec<Weak<Frame>>,
-    /// TLCGet("level") of the current state.
     pub level: i32,
     /// TLCGet("level") of the next state, where it isn't one past the current's.
     pub next_level: Option<i32>,
-    /// What Print and PrintT printed, each as the texts of its values.
     pub printed: Vec<crate::OutputEvent>,
     has_uninitialized_literals: bool,
-    /// The state a walk looks for, where a value that differs from it can't lead to it: a walk
-    /// then drops an assignment of another value, as nothing else follows from it.
     pub target: Option<Vec<Value>>,
-    /// Whether a walk is ENABLED's, which TLC's `Tool#enabled` runs.
     pub(crate) is_enabling: bool,
     /// The function application the walk tests, and whether it walks the initial predicate:
     /// `getInitStates`, `getNextStates` and `enabled` word a non-function applied there apart.
     pub(crate) walked_application: Option<(NodeId, bool)>,
-    /// Where a replay of a failure is, as TLC's `CallStackTool` records it: each node the walks and
-    /// the evaluation are in, outermost first, frozen once an evaluation fails.
     pub call_stack: Option<CallStack>,
-    /// The choices the walk made to reach where it is: at each disjunction or enumeration, the
-    /// position of the branch or element it took, and whether TLC takes them in the same order.
     pub choices: Vec<(u32, bool)>,
     /// The generator RandomElement and RandomSubset draw from: seeded with the fingerprint of the
     /// state TLC expands, as its workers do, and `None` where the evaluator doesn't follow TLC's.
     pub random: Option<JavaRandom>,
-    /// What TLCGet and CounterExample read once the search is over, as a postcondition reads them.
     pub runtime: Option<Runtime>,
-    /// TLC's registers, which TLCSet sets and TLCGet reads, as the search left them.
     pub registers: Registers,
-    /// How many times TLCSet set a register.
     pub register_writes: usize,
     /// Whether a failure came from what a walk goes on to once a value is chosen, the rest of the
     /// predicate or the check of the state it gives, and passed no frame since: TLC's
     /// `getInitStates` and `getNextStates` call that from `Tool`, after the set's enumerator
     /// returned, so the failure is in no method of the set.
     pub(crate) is_continued_failure: bool,
-    /// Where an EXCEPT's `select` of its path failed, for the EXCEPT to place the failure
-    /// (`place_except_failure`).
     except_selected: Option<ExceptSelect>,
-    /// Whether the failure the EXCEPT placed needs no other placing (`mark_fingerprinted`).
     is_except_placed: bool,
     /// Whether a failure of TLC's enumerator of a set must be placed among the values whose
     /// `elements` it passes through: where the search stopped at a set it can't enumerate,
@@ -1105,12 +1002,10 @@ pub struct Evaluator<'ir> {
     /// Whether the evaluator walks the initial predicate, where TLCExt's Trace is the record of
     /// the state, once all its variables are assigned (`TLCExt.getTrace`).
     pub(crate) is_initial_walk: bool,
-    /// How many UNIONs the evaluator held lazy, as TLC's `UnionValue`.
     lazy_unions: usize,
     /// How many times Print or PrintT failed normalizing a value deeply where the evaluator
     /// knows the order TLC walks it in (`deep_normalize`), with the last such failure's reason.
     print_normalizations: (usize, String),
-    /// How many times the evaluator evaluated a startup definition that failed as TLC started.
     pub(crate) failed_startup_uses: usize,
     /// The last failure of Print or PrintT where the evaluator followed TLC's `deepNormalize` of
     /// every value it prints, through sets whose Java class it knows.
@@ -1134,14 +1029,11 @@ pub struct Evaluator<'ir> {
     /// How many function constructors failed after their domains, other than one of a single
     /// name over a set enumeration or an interval TLC builds as it meets it (`construct_function`).
     unfollowed_constructions: usize,
-    /// How many function bodies produced effects while TLC keeps the function lazy.
     lazy_body_effects: usize,
-    /// Print forcing a lazy value can reword an exception according to a source not retained.
     printing_values: usize,
     /// How many prints the evaluator wrote without following how TLC deep-normalizes the value
     /// first (`deepNormalize`), which may fail there.
     pub(crate) unfollowed_print_normalizations: usize,
-    /// How many times TLCGet read a register.
     pub register_reads: usize,
     /// Whether TLC runs with -tool, under which the message of an error TLC raises with a code
     /// holds the code's markers, which AssertError compares with. `None` where the caller doesn't
@@ -1226,16 +1118,11 @@ pub struct Evaluator<'ir> {
     /// The functions TLC keeps lazy whose bodies printed as the evaluator built them, in the
     /// order it built them, which an operation that forces them has yet to take.
     lazy_prints: Vec<LazyPrint>,
-    /// How many lazy functions whose bodies printed the evaluator has held, which numbers them.
     lazy_print_count: u64,
-    /// The operation that forces the lazy functions its arguments hold, as it evaluates them.
     forcing: Option<Forcing>,
-    /// Where the first body that printed of the function being built began.
     lazy_print_start: Option<Effects>,
-    /// The keys of the bodies that printed of the function being built.
     lazy_print_keys: Vec<Value>,
     cache_control_primed: bool,
-    /// The function constructors a LET names once, found when first asked for.
     once_named: Option<HashSet<NodeId>>,
     /// Where the evaluator made a value TLC shares with another, or shared one TLC made again,
     /// which a dumped trace, writing each object once, would show.
@@ -1253,7 +1140,6 @@ pub struct Registers {
     pub properties: Vec<(Vec<u16>, Value)>,
 }
 
-/// The name the front end gives the operator a selection with arguments applies.
 const SELECTION_NAME: &str = "$subexpression";
 
 /// Whether a value's text (`Value.toString`) is the one `format_value` gives whatever TLC built
@@ -1294,42 +1180,23 @@ fn is_register_name(key: &Value) -> bool {
     matches!(key, Value::Str(text) if String::from_utf16_lossy(&text.units).starts_with(NAMED_REGISTER_PREFIX))
 }
 
-/// The values a postcondition reads of the run: TLCGet("all:named"), TLCGet("stats") and TLCExt's
-/// CounterExample, built as TLC builds them.
 pub struct Runtime {
     pub named: Value,
     pub stats: Value,
     pub counter_example: Value,
-    /// Each `_POSSIBLE` predicate's count by name, totalled over the workers, as `_Counts` gives
-    /// it.
     pub possible_counts: Value,
 }
 
 const MAXIMUM_DEPTH: u32 = 10_000;
 
-/// How many calls of RECURSIVE operators and recursive functions may nest, as the engine bounds
-/// them at 3,000 (`MAXIMUM_RECURSION` there), past which TLC's 2 MB thread stack overflowed on the
-/// cheapest recursion, `G(n) == IF n = 0 THEN 0 ELSE G(n - 1)`, in every probe. The evaluator
-/// answers what the engine stops on, under a larger bound: the corpus's `engine262` assumptions,
-/// recorded with a 64 MB stack (their `stack:` header, which the binary isn't told of), nest about
-/// 5,800 such calls here. A recursion from 3,000 to 6,000 calls that the evaluator answers is a
-/// known wrong output under a 2 MB stack (fallback.md); past 6,000 it declines.
 const MAXIMUM_RECURSION: u32 = 6_000;
 
-/// The stack an evaluation's nesting may use: half the stack the search's threads have, which
-/// leaves room for the frames between one nesting and the next.
 const MAXIMUM_STACK_BYTES: usize = 128 * 1024 * 1024;
 
 thread_local! {
     static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    // How many of those nestings are calls of a RECURSIVE operator or a recursive function.
     static RECURSIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    // Where the outermost nesting's frame is, which the stack grows from.
     static BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    // Whether a nesting went too deep inside the outermost one, where TLC's stack overflowed and
-    // it stopped: each nesting fails at once until the outermost ends, so that an evaluation that
-    // tries another way at each depth where the one below failed doesn't try again at every
-    // depth on the way out.
     static TOO_DEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Whether the nesting that last went too deep is a recursion TLC never finishes, reached only
     // through what TLC evaluates in `Tool` itself (`Evaluator::is_endless_recursion`).
@@ -1348,8 +1215,6 @@ pub fn take_endless_recursion() -> bool {
 /// of the calls, a few hundred bytes each.
 const UNREACHABLE_CALLS: i64 = 10_000_000;
 
-/// The depth and base outside a nesting, which it restores however it ends, as where a reused
-/// thread catches a panic.
 struct Nesting {
     depth: u32,
     recursions: u32,
@@ -1391,7 +1256,6 @@ const EXPECTED_EXPRESSION_IN_COMPUTING: u32 = 2247;
 const EXPECTED_EXPRESSION_IN_COMPUTING2: u32 = 2248;
 const EXPECTED_VALUE: u32 = 2215;
 
-// TLCGet of a register TLCSet hasn't set, named by its number or its name.
 // Whether TLCGet of this key reads a simulation's run, which differs from the model checker's:
 // any key `TLCGetStringValue` knows but the state's level, a Java property and the spec.
 fn is_simulation_run_key(key: &[u16]) -> bool {
@@ -1839,26 +1703,18 @@ struct LazyPrint {
     /// The thunk whose value it is (`Frame::is_thunk_unforced`), and whether the evaluator built
     /// it again for a later use of the thunk, where TLC holds one function for both.
     thunk: Option<(Weak<Frame>, bool)>,
-    /// The keys whose bodies printed.
     keys: Vec<Value>,
 }
 
-/// An operation that forces the lazy functions in its arguments (`toFcnRcd`): the number the
-/// first lazy function its arguments build takes, and where a print it forced one for printed.
 struct Forcing {
     first: u64,
     printed_at: Option<Effects>,
 }
 
-/// How an operation forces the lazy functions its arguments hold (`force_lazy_prints`).
 #[derive(Clone, Copy)]
 enum Force<'v> {
-    /// `toFcnRcd` of these arguments, in order.
     Built(&'v [&'v Value]),
-    /// A print of a copy of the first value, and of the second, which the operation returns, and
-    /// whether the first is written of names of LETs' functions, which nothing else reached.
     Copied(&'v Value, Option<&'v Value>, bool),
-    /// `toString` of the value.
     Shown(&'v Value),
 }
 
@@ -2107,12 +1963,10 @@ fn count_domains(sets: &[Value], is_comparing: bool, is_enumerated: &mut bool) -
     Ok(true)
 }
 
-// A failure `count_domains` found that TLC words, or none.
 fn worded_failure(counted: Evaluated<bool>) -> Option<EvalError> {
     counted.err().filter(|failure| failure.message.is_some())
 }
 
-// Whether a value holds a set TLC can't normalize anywhere in it.
 fn holds_unsorted_deep(value: &Value) -> bool {
     match value {
         Value::Unsorted(_) => true,
@@ -2224,7 +2078,6 @@ fn normalize_printed_parts(value: &Value) -> Evaluated<()> {
     Ok(())
 }
 
-/// Where TLC's `toStringUnchecked` of a value fails (`toString` without swallowing).
 pub(crate) fn check_unchecked(value: &Value) -> Evaluated<()> {
     check_to_string(value, false)
 }
@@ -2253,7 +2106,6 @@ pub(crate) fn check_to_string(value: &Value, swallow: bool) -> Evaluated<()> {
                 .try_for_each(|(_, _, domain)| check_to_string(domain, true)),
         },
         Value::Lazy(lazy) => {
-            // What the set prints where its expansion failed and `swallow` swallowed it.
             let operation = || -> Evaluated<()> {
                 match &***lazy {
                     Lazy::Cap(left, right) | Lazy::Cup(left, right) | Lazy::Diff(left, right) => {
@@ -2314,8 +2166,6 @@ pub(crate) fn check_to_string(value: &Value, swallow: bool) -> Evaluated<()> {
                     let domain = printed_size(domain)?;
                     let range = printed_size(range)?;
                     let mut size: i64 = 1;
-                    // The loop has no observations after the two size calls. Zero and one
-                    // ranges reach fixed points, even for a very large domain.
                     if domain > 0 && (range == 0 || range == 1) {
                         size = range;
                     } else {
@@ -2363,7 +2213,6 @@ pub(crate) fn check_to_string(value: &Value, swallow: bool) -> Evaluated<()> {
     }
 }
 
-// The product of the parts' sizes, past an int no further, and 0 from an empty part on.
 fn parts_size<'v>(parts: impl Iterator<Item = &'v Value>) -> Evaluated<i64> {
     let mut size: i64 = 1;
     for part in parts {
@@ -2378,7 +2227,6 @@ fn parts_size<'v>(parts: impl Iterator<Item = &'v Value>) -> Evaluated<i64> {
     Ok(size)
 }
 
-// Whether a part is empty, asking each in turn up to an empty one.
 fn parts_empty<'v>(mut parts: impl Iterator<Item = &'v Value>) -> Evaluated<bool> {
     parts.try_fold(false, |is_empty_set, part| {
         Ok(is_empty_set || is_empty(part)?)
@@ -2733,8 +2581,6 @@ impl<'ir> Evaluator<'ir> {
             is_starting: false,
             is_processing_constants: false,
             kept_at_startup: HashMap::new(),
-            // Any evaluator of the model may print a value another built, so each counts the
-            // install read wherever the model names "config".
             is_install_read: ir.may_read_tlc_get("config"),
             printed_subset: false,
             printed_subset_base: None,
@@ -2754,8 +2600,6 @@ impl<'ir> Evaluator<'ir> {
             unshared: None,
         }
     }
-
-    // --- texts and IR values ---
 
     pub fn text(&mut self, id: TextId) -> Rc<Text> {
         if let Some(text) = &self.texts[id as usize] {
@@ -2816,7 +2660,6 @@ impl<'ir> Evaluator<'ir> {
         if let Some(&rank) = self.ranks.get(&units) {
             return Rc::new(Text { units, rank });
         }
-        // Ranks of the prelude's texts, which no field is compared with, may be shared.
         let prelude: Box<[u16]> = "$$InAssume".encode_utf16().collect();
         let parsed = PARSED.iter().position(|field| *field == name);
         if let (true, Some(position), Some(&prelude)) =
@@ -2861,8 +2704,6 @@ impl<'ir> Evaluator<'ir> {
         self.node(node).1
     }
 
-    // Whether a LET is the front end's of a selection with arguments, which defines only the
-    // selected operator, by a name no module can write.
     pub(crate) fn is_selection_let(&self, node: NodeId) -> bool {
         matches!(self.kind(node), NodeKind::Let { definitions, .. }
             if matches!(definitions.as_slice(), [definition]
@@ -2876,7 +2717,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    /// A value of the IR's transfer encoding, by its index.
     pub fn value(&mut self, index: u32) -> Evaluated<Value> {
         if let Some(value) = &self.constants[index as usize] {
             return Ok(value.clone());
@@ -2959,8 +2799,6 @@ impl<'ir> Evaluator<'ir> {
         })
     }
 
-    // --- the state ---
-
     fn read_variable(
         &mut self,
         node: NodeId,
@@ -3013,13 +2851,10 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    // --- evaluation ---
-
     pub fn boolean(&mut self, node: NodeId, context: &Context) -> Evaluated<bool> {
         self.boolean_as(node, context, Demand::Unworded)
     }
 
-    /// A boolean, failing as TLC does where it demands one and the value isn't.
     pub fn boolean_as(
         &mut self,
         node: NodeId,
@@ -3276,7 +3111,6 @@ impl<'ir> Evaluator<'ir> {
         if let Some(text) = self.describe_node(node) {
             return Ok(text);
         }
-        // A decimal's `DecimalNode.toString`, its integral and fractional parts as written.
         let resolved = &self.ir.nodes.arena[self.resolved(node) as usize];
         if let (NodeKind::Decimal(text), Some(range)) = (&resolved.kind, resolved.range) {
             let written = &self.ir.texts[*text as usize];
@@ -3303,7 +3137,6 @@ impl<'ir> Evaluator<'ir> {
         let id = self.resolved(node);
         let resolved = &self.ir.nodes.arena[id as usize];
         let written = match &resolved.kind {
-            // A numeral written otherwise than its value in decimal, as written.
             NodeKind::Number(_) if let Some(&image) = self.ir.nodes.numerals.get(&id) => {
                 self.ir.texts[image as usize].to_string()
             }
@@ -3398,7 +3231,6 @@ impl<'ir> Evaluator<'ir> {
                 || matches!(&result, Ok(Value::Lazy(lazy))
                     if lazy.java_class != Some(SetClass::Overridden))
             {
-                // A caught error or deferred normalization can hide the original evaluation phase.
                 stack.scalar_state_at_value_failure = Some(false);
             }
         }
@@ -3449,8 +3281,6 @@ impl<'ir> Evaluator<'ir> {
         result
     }
 
-    // Whether an expression builds its value in place, from records, tuples, set enumerations,
-    // `:>` and `@@` of numbers and strings, so that nothing compared it before.
     fn is_built_here(&self, node: NodeId) -> bool {
         match &self.ir.nodes.arena[node as usize].kind {
             NodeKind::Number(_) | NodeKind::String(_) => true,
@@ -3550,7 +3380,6 @@ impl<'ir> Evaluator<'ir> {
         self.is_except_placed = true;
     }
 
-    // Marks the failure as one in a method of a value with a source, where it is.
     fn mark_fingerprinted(&mut self, frame: StackFrame, error: &EvalError) {
         let is_compared_filter = crate::value::take_compared_filter();
         if std::mem::take(&mut self.is_except_placed) {
@@ -3634,8 +3463,6 @@ impl<'ir> Evaluator<'ir> {
                         .then(|| stack.values[set].clone())
                 })
             {
-                // A set of scalars, which have no source, the replay built with its source fails
-                // in its own `normalize` alone.
                 let is_scalar = |value: &Value| {
                     matches!(
                         value,
@@ -3764,8 +3591,6 @@ impl<'ir> Evaluator<'ir> {
             .receiver(node)
             .or(chosen)
             .map(|receiver| self.resolved(receiver));
-        // The element a membership tests, whose failure passes through the sets nested in the
-        // receiver that test their own members, or the value an equality compares with.
         let given = match self.kind(node) {
             NodeKind::Apply { name, args } if !name.is_local && args.len() == 2 => {
                 match self.name(name.text) {
@@ -3782,7 +3607,6 @@ impl<'ir> Evaluator<'ir> {
             }
             _ => None,
         };
-        // The operands of a union, an intersection or a difference.
         let operands = match self.kind(node) {
             NodeKind::Apply { name, args }
                 if !name.is_local && matches!(self.name(name.text), "\\cup" | "\\cap" | "\\") =>
@@ -4025,7 +3849,6 @@ impl<'ir> Evaluator<'ir> {
             {
                 return self.mark_subset(args[0]);
             }
-            // A failure counting a set elsewhere is placed as any other failure is.
             _ if is_sizing => return false,
             _ => return self.leave_enumerated(),
         };
@@ -4033,7 +3856,6 @@ impl<'ir> Evaluator<'ir> {
         let Some(stack) = &self.call_stack else {
             return true;
         };
-        // A failure counting a set no bound builds a power set of is placed as any other is.
         if is_sizing
             && !bounds.iter().any(|set| {
                 stack
@@ -4072,7 +3894,6 @@ impl<'ir> Evaluator<'ir> {
                 _ => self.leave_enumerated(),
             };
         }
-        // With more than one bound, which set TLC enumerates first isn't placed.
         match chains.as_slice() {
             [Ok(Some(chain))] if crate::sets::ends_sizing_base(chain) != is_sizing => {
                 self.leave_enumerated()
@@ -4101,7 +3922,6 @@ impl<'ir> Evaluator<'ir> {
             NodeKind::Forall { bounds, .. }
             | NodeKind::Exists { bounds, .. }
             | NodeKind::SetMap { bounds, .. } => bounds.iter().map(|bound| bound.set).collect(),
-            // `x' \in S` and `x \in S` of a variable enumerate S (`mark_enumerated`).
             NodeKind::Apply { name, args }
                 if !name.is_local
                     && args.len() == 2
@@ -4196,7 +4016,6 @@ impl<'ir> Evaluator<'ir> {
             let chain = vec![left.clone()];
             return self.fingerprint_chain(&chain, false, true);
         }
-        // A failure counting a set neither side builds a power set of is placed as any other is.
         if is_sizing && !crate::sets::holds_power_set(left) && !crate::sets::holds_power_set(right)
         {
             return false;
@@ -4221,12 +4040,6 @@ impl<'ir> Evaluator<'ir> {
         self.fingerprint_chain(&chain, is_sizing, true)
     }
 
-    // Marks a failure as a FingerprintException with the sources of the values of `chain` that
-    // have one, outermost first, the same source once in a row where `is_merged`. TLC's
-    // `EvaluatingValue.eval` catches whatever its Java method throws, a FingerprintException too,
-    // and fails again with `Assert.fail`: TLC then reports the nested expressions of the call
-    // stack the FingerprintException froze (`CallStack.freeze(FingerprintException)`), which
-    // holds the sources of its values after the frames it was in.
     fn catch_fingerprint(&mut self) {
         let Some(stack) = &mut self.call_stack else {
             return;
@@ -4346,7 +4159,6 @@ impl<'ir> Evaluator<'ir> {
         fail("TLCCache of a key the evaluator doesn't fingerprint")
     }
 
-    // Takes the source the replay gave a value away, as TLC holds a value it made without one.
     fn unsource(&mut self, value: &Value) {
         if let Some(stack) = &mut self.call_stack
             && let Some(address) = address(value)
@@ -4485,9 +4297,6 @@ impl<'ir> Evaluator<'ir> {
         })
     }
 
-    // Leaves a failure of TLC's enumerator the evaluator doesn't place unfollowed, where it must
-    // place it as TLC does (`is_enumerator_placed`), and otherwise to the methods it follows.
-    // Whether it left it.
     fn leave_enumerated(&mut self) -> bool {
         match &mut self.call_stack {
             Some(stack) if self.is_enumerator_placed => {
@@ -4498,8 +4307,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    // Marks a failure in a method of an interval that may have a source, which is not one `..`
-    // builds at `node`.
     fn mark_interval_unplaced(&mut self, value: &Value, node: Option<NodeId>) {
         let is_range = node.is_some_and(|node| {
             matches!(self.kind(node), NodeKind::Apply { name, .. }
@@ -4560,8 +4367,6 @@ impl<'ir> Evaluator<'ir> {
         if matches!(given, Given::Element(_) | Given::Nothing) && reaches_unsorted_union(received) {
             stack.is_unsorted_union_member = true;
         }
-        // A function set, a record set or a product holding such a set enumeration, as its
-        // domain, range, fields' sets or factors, or as theirs.
         fn holds_unsorted_part(value: &Value) -> bool {
             let Value::Lazy(lazy) = value else {
                 return false;
@@ -4895,7 +4700,6 @@ impl<'ir> Evaluator<'ir> {
                 && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
         };
         let mut inserted = Vec::new();
-        // Whether the frames have entered a substitute, all of whose nodes are its own.
         let mut in_substitute = false;
         for (position, &node) in frames.iter().enumerate() {
             let is_copied = copy_frames.nodes.contains(&node);
@@ -4985,7 +4789,6 @@ impl<'ir> Evaluator<'ir> {
         Some(inserted)
     }
 
-    // The nodes reachable from some definitions, through the nodes the IR writes once.
     fn reach(ir: &Ir, roots: impl Iterator<Item = NodeId>) -> HashSet<NodeId> {
         let arena = &ir.nodes.arena;
         let mut pending: Vec<NodeId> = roots.collect();
@@ -5005,8 +4808,6 @@ impl<'ir> Evaluator<'ir> {
         nodes
     }
 
-    // The nodes the copies reach that no other definition does, the copies' indices, and whether
-    // a copy is given as an operator's argument.
     fn get_copy_frames(&mut self) -> &CopyFrames {
         self.copy_frames.get_or_insert_with(|| {
             let ir = self.ir;
@@ -5060,7 +4861,6 @@ impl<'ir> Evaluator<'ir> {
         })
     }
 
-    // The nodes of the definitions INSTANCEs with substitutions copy, and of what they reach.
     fn get_substituted_nodes(&mut self) -> &HashSet<NodeId> {
         self.substituted_nodes.get_or_insert_with(|| {
             let ir = self.ir;
@@ -5118,7 +4918,6 @@ impl<'ir> Evaluator<'ir> {
         Ok(Value::Bool(is_enabled))
     }
 
-    // TLC 1.7.4, which words some messages apart.
     pub(crate) fn is_174(&self) -> bool {
         self.ir
             .model
@@ -5376,7 +5175,6 @@ impl<'ir> Evaluator<'ir> {
         order
     }
 
-    /// The resolved node of a reference.
     pub fn resolved(&self, node: NodeId) -> NodeId {
         self.node(node).0
     }
@@ -6180,8 +5978,6 @@ impl<'ir> Evaluator<'ir> {
         Ok(())
     }
 
-    // --- names ---
-
     fn identifier(&mut self, node: NodeId, name: &Name, context: &Context) -> Evaluated<Value> {
         if name.is_local
             && let Some(frame) = lookup(&context.env, name.text)
@@ -6275,7 +6071,6 @@ impl<'ir> Evaluator<'ir> {
             let built = self.lazy_prints_from(first);
             if built < self.lazy_prints.len() {
                 frame.holds_lazy_print.set(true);
-                // One function, the thunk's value, whose build had no effect but its body's.
                 let now = self.lazy_effects();
                 let is_one = matches!(&self.lazy_prints[built..], [lazy]
                     if lazy.start == before
@@ -6470,7 +6265,6 @@ impl<'ir> Evaluator<'ir> {
         Some(value)
     }
 
-    // The value `cached_thunk` gives, with the reads and captures computing it made.
     fn peek_thunk(&self, frame: &Rc<Frame>) -> Option<(Value, u64, u64)> {
         let cached = frame.cached.borrow();
         let cached = cached.as_ref()?;
@@ -6686,8 +6480,6 @@ impl<'ir> Evaluator<'ir> {
         let mut known = HashMap::new();
         for index in substitutes.chain(definitions.iter().copied()) {
             let node = ir.definitions[index as usize];
-            // A definition that can neither make a text nor change what a later one computes adds
-            // no rank, however long TLC takes to compute it, as the CHOOSE of a ring of nodes.
             if !evaluator.may_rank_texts(node, &mut known) {
                 continue;
             }
@@ -6711,7 +6503,6 @@ impl<'ir> Evaluator<'ir> {
     /// one a walk met that ended without finding one doesn't. So the walks from each definition
     /// of a long chain of them take the chain once in all, not once each.
     fn may_rank_texts(&self, definition: NodeId, known: &mut HashMap<NodeId, bool>) -> bool {
-        // Every definition on the path to where the walk found it reaches it.
         fn found(
             known: &mut HashMap<NodeId, bool>,
             met_in: &HashMap<NodeId, Option<NodeId>>,
@@ -6732,7 +6523,6 @@ impl<'ir> Evaluator<'ir> {
         };
         let is_tuple = |node: &NodeId| matches!(self.kind(*node), NodeKind::Tuple(_));
         let mut visited = HashSet::new();
-        // The definition the walk met each definition in, a path from the first to each.
         let mut met_in: HashMap<NodeId, Option<NodeId>> = HashMap::from([(definition, None)]);
         let mut pending = vec![(definition, Some(definition))];
         while let Some((node, within)) = pending.pop() {
@@ -6781,7 +6571,6 @@ impl<'ir> Evaluator<'ir> {
                     }
                 }
             }
-            // `children` leaves out the set a filter's bound ranges over.
             if let NodeKind::SetFilter { bound, .. } = kind {
                 pending.push((bound.set, within));
             }
@@ -6809,13 +6598,10 @@ impl<'ir> Evaluator<'ir> {
         })
     }
 
-    /// Whether an expression may reach an effect the startup's computation doesn't see run
-    /// (`UNSEEN_EFFECTS`).
     pub(crate) fn may_reach_unseen_effects(&mut self, node: NodeId) -> bool {
         self.may_reach(node, UNSEEN_EFFECTS)
     }
 
-    /// The startup, with the generator left where its draws left it, for the assumptions.
     pub(crate) fn compute_startup_drawing(&mut self) -> Evaluated<()> {
         let is_starting = std::mem::replace(&mut self.is_starting, true);
         let is_processing = std::mem::replace(&mut self.is_processing_constants, true);
@@ -7073,14 +6859,10 @@ impl<'ir> Evaluator<'ir> {
         )
     }
 
-    /// Whether the startup computed the definition at `node`, which it keeps, rather than failed
-    /// on it.
     pub(crate) fn is_startup_computed(&self, node: NodeId) -> bool {
         self.cache.contains_key(&(node, false))
     }
 
-    /// Takes the values the search computed at startup for the model's startup definitions,
-    /// ids of `store` in their order, as the values of those definitions.
     pub fn set_startup(&mut self, store: &Store, values: &[Id]) -> Result<(), Unsupported> {
         self.set_failed_startup(values);
         for (&index, &id) in self.ir.model.startup.definitions.iter().zip(values) {
@@ -7122,8 +6904,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    /// Takes whether the search printed each startup definition, a PrintT, without computing what
-    /// it prints (`Prints::unworded`), in the model's order of them.
     pub fn set_searched_unworded(&mut self, unworded: &[bool]) {
         for (&index, &is_unworded) in self.ir.model.startup.definitions.iter().zip(unworded) {
             if is_unworded {
@@ -7133,8 +6913,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    /// Takes whether the search found each startup definition failing as TLC started, in the
-    /// model's order of them.
     pub fn set_searched_failing(&mut self, failed: &[bool]) {
         for (&index, &is_failed) in self.ir.model.startup.definitions.iter().zip(failed) {
             if is_failed {
@@ -7144,8 +6922,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    /// Takes how many prints the search made of each startup definition before it stopped, in
-    /// the model's order of them.
     pub fn set_searched_printed(&mut self, printed: &[usize]) {
         for (&index, &count) in self.ir.model.startup.definitions.iter().zip(printed) {
             self.searched_printed
@@ -7153,8 +6929,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    /// Takes how many prints each startup definition made as the search evaluated it, and whether
-    /// it drew, in the model's order of them.
     pub fn set_searched_effects(&mut self, effects: &[(usize, bool)]) {
         for (&index, &effect) in self.ir.model.startup.definitions.iter().zip(effects) {
             self.searched_effects
@@ -7162,8 +6936,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    /// Takes which warning-only startup definitions the search failed on before any warning
-    /// other than at a limit of its own, in the model's order of them.
     pub fn set_searched_unwarned(&mut self, unwarned: &[bool]) {
         for (&index, &is_unwarned) in self.ir.model.startup.definitions.iter().zip(unwarned) {
             if is_unwarned {
@@ -7173,8 +6945,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    /// Takes which startup definitions the search failed at a limit of its own before any
-    /// effect or warning, in the model's order of them.
     pub fn set_searched_limited(&mut self, limited: &[bool]) {
         for (&index, &is_limited) in self.ir.model.startup.definitions.iter().zip(limited) {
             if is_limited {
@@ -7243,8 +7013,6 @@ impl<'ir> Evaluator<'ir> {
         result
     }
 
-    /// What `is_unsure_startup_failure` compares, taken before the evaluation: the counts and
-    /// the state of the call stack the evaluation then changes.
     pub(crate) fn startup_failure_counts(&mut self) -> StartupFailureCounts {
         let (was_frozen, unsorted_built) = self
             .call_stack
@@ -7262,14 +7030,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    /// Whether a failure of a definition TLC computes as it starts, evaluated within the call
-    /// stack, may be one TLC's evaluation, which holds values unnormalized or lazy where the
-    /// evaluator doesn't always, meets elsewhere or not at all, as `evaluate_failed_startup`
-    /// asks: where the evaluation built a set TLC can't normalize or a value TLC may keep lazy,
-    /// failed in a function constructor's body or a filter TLC may keep lazy, or failed
-    /// comparing, enumerating or testing membership, as `fallback.md` lists. A power set, where
-    /// the failure is an enumeration's, is so outside an assumption, where a lazy set TLC gave a
-    /// source may fail in its method as a state TLC fails to fingerprint.
     pub(crate) fn is_unsure_startup_failure(
         &mut self,
         error: &EvalError,
@@ -7285,7 +7045,6 @@ impl<'ir> Evaluator<'ir> {
             combination_sort_failures,
             normalized_print_failure,
         } = counts;
-        // Whether the failure is that of a print whose `deepNormalize` the evaluator followed.
         let is_normalized_print =
             std::mem::replace(&mut self.normalized_print_failure, normalized_print_failure)
                 .is_some_and(|failure| &failure == error);
@@ -7302,7 +7061,6 @@ impl<'ir> Evaluator<'ir> {
                         .any(|value| matches!(value, Value::Lazy(inner) if is_kind(inner)))
                 };
                 let reason = error.reason.as_str();
-                // The failure is Print's deep normalization, whose walk the evaluator follows.
                 let is_print_normalization = self.print_normalizations.0
                     == print_normalizations + 1
                     && self.print_normalizations.1 == reason;
@@ -7355,8 +7113,6 @@ impl<'ir> Evaluator<'ir> {
                     || (is_unsure_failure(reason) && !self.is_assumption)
                     || (reason.ends_with("of a non-sequence")
                         && lazy.iter().any(|value| matches!(value, Value::Lambda(_)))
-                        // In an assumption the evaluator converts such a function as `toTuple`
-                        // does, and words its failure so, as probes matched.
                         && !self.is_assumption)
                     // In an assumption the evaluator streams an intersection, a union and a
                     // difference as their Enumerators do (`sets::stream`), up to where TLC stops.
@@ -7458,7 +7214,6 @@ impl<'ir> Evaluator<'ir> {
             if bounds.iter().any(|bound| self.node(bound.set).0 == *next))
     }
 
-    // Whether a node is `~`, `=>`, `<=>` or DOMAIN of a set enumeration written as its operand.
     fn fails_on_written_set(&self, node: NodeId) -> bool {
         let NodeKind::Apply { name, args } = self.kind(node) else {
             return false;
@@ -7761,7 +7516,6 @@ impl<'ir> Evaluator<'ir> {
         Ok(inner)
     }
 
-    /// The context of an instance's scope, as the compiler's `context_from_scope` builds it.
     pub fn scope_context(&mut self, scope: Option<Index>) -> Evaluated<Context> {
         let Some(index) = scope else {
             return Ok(Context::default());
@@ -7803,10 +7557,6 @@ impl<'ir> Evaluator<'ir> {
         Ok(parent.bind(scope.name, binding))
     }
 
-    // --- operators ---
-
-    /// The body and context of an operator applied, or of a name bound to an expression, which an
-    /// action walks into (`resolve_action`).
     pub fn resolve_action(
         &mut self,
         node: NodeId,
@@ -8238,7 +7988,6 @@ impl<'ir> Evaluator<'ir> {
         ))
     }
 
-    // Applies an operator argument, such as SelectSeq's test, to values.
     fn call_with_values(&mut self, operator: &Operator, values: &[Value]) -> Evaluated<Value> {
         if operator.params.len() != values.len() {
             return fail("an operator applied to the wrong number of arguments");
@@ -8502,7 +8251,6 @@ impl<'ir> Evaluator<'ir> {
         self.held_set(result)
     }
 
-    // Whether an expression applies an operator a scope binds, which may do anything.
     fn applies_local_operator(&self, node: NodeId) -> bool {
         let kind = &self.ir.nodes.arena[node as usize].kind;
         matches!(kind, NodeKind::Apply { name, .. } if name.is_local)
@@ -8532,7 +8280,6 @@ impl<'ir> Evaluator<'ir> {
         values: &[Value],
     ) -> Evaluated<Value> {
         match (name, values) {
-            // Whether a value is a function whose counts are positive integers.
             ("IsABag", [bag]) => Ok(Value::Bool(
                 function_entries(bag)?.is_some_and(|entries| is_bag(&entries)),
             )),
@@ -8708,7 +8455,6 @@ impl<'ir> Evaluator<'ir> {
                 }
                 Ok(Value::Bool(true))
             }
-            // The bag of an operator's images of a bag's elements, each image's copies added.
             ("BagOfAll", [bag]) => {
                 let operator = operator.expect("BagOfAll's operator");
                 // TLC passes an operator whose body is a number or a string as that literal.
@@ -8839,8 +8585,6 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    // Whether a call is the whole body of the definition it calls, which calls it again at once
-    // whatever its arguments (`is_endless_recursion`).
     fn is_endless_call(&self, call: NodeId, stack: &CallStack) -> bool {
         // A recursive function's body names it as a binding of its own (`RecursiveFcnSpec`),
         // which SANY resolves to the definition.
@@ -8928,7 +8672,6 @@ impl<'ir> Evaluator<'ir> {
                 if step == 0 {
                     return true;
                 }
-                // The argument the innermost call evaluated, from which it steps on.
                 let Some(Value::Int(last)) = stack.values.get(&self.node(*argument).0) else {
                     return false;
                 };
@@ -8947,8 +8690,6 @@ impl<'ir> Evaluator<'ir> {
         self.nesting(false, work)
     }
 
-    /// Nests an evaluation, which counts toward `MAXIMUM_RECURSION` too where it is a call of a
-    /// RECURSIVE operator or a recursive function.
     fn nesting<T>(
         &mut self,
         is_recursive: bool,
@@ -8959,8 +8700,6 @@ impl<'ir> Evaluator<'ir> {
             recursions: RECURSIONS.get(),
             base: BASE.get(),
         };
-        // How deep the frames are depends on the build, so the stack the nesting uses is bounded
-        // too, by its distance from the outermost frame.
         let frame = 0u8;
         let here = std::ptr::addr_of!(frame) as usize;
         if outer.depth == 0 {
@@ -8981,8 +8720,6 @@ impl<'ir> Evaluator<'ir> {
         RECURSIONS.set(outer.recursions + u32::from(is_recursive));
         work(self)
     }
-
-    // --- bound names ---
 
     pub fn bind_pattern(
         &mut self,
@@ -9214,8 +8951,6 @@ impl<'ir> Evaluator<'ir> {
         )
     }
 
-    // --- functions ---
-
     // A function a definition or a LET defines. TLC builds it in the frame of the definition,
     // which the replay doesn't record, so a failure building it isn't one the replay follows.
     // TLC keeps a function whose definition reaches itself lazy (SANY's RecursiveFcnSpec, which
@@ -9227,7 +8962,6 @@ impl<'ir> Evaluator<'ir> {
         context: &Context,
         is_recursive: bool,
     ) -> Evaluated<Value> {
-        // A function whose definition reaches itself as it is built recurses as an operator does.
         let keeps_lazy = u32::from(is_recursive);
         self.keeping_lazy += keeps_lazy;
         let result = self.nesting(is_recursive, |evaluator| {
@@ -9360,7 +9094,6 @@ impl<'ir> Evaluator<'ir> {
                     self.lazy_body_effects,
                     self.unfollowed_constructions,
                 ) = saved;
-                // The domain again, which evaluated without effects before.
                 let set = self.evaluate(set_node, context)?;
                 let is_held = match &set {
                     Value::Set(_) | Value::Interval(..) => self.keeping_lazy > 0,
@@ -9454,7 +9187,6 @@ impl<'ir> Evaluator<'ir> {
         result
     }
 
-    // `construct_function`, which sets `is_followed` once it has evaluated the domains.
     fn build_function(
         &mut self,
         bounds: &[Bound],
@@ -9542,8 +9274,6 @@ impl<'ir> Evaluator<'ir> {
                 if is_built {
                     crate::value::interval_size(low, high)?;
                 }
-                // The evaluator builds the function, which TLC may keep lazy and apply at a few
-                // arguments only, up to the size it builds an interval to.
                 if i64::from(high) - i64::from(low) >= crate::value::MAXIMUM_INTERVAL as i64 {
                     return fail("a function over an interval too large to build");
                 }
@@ -9616,7 +9346,6 @@ impl<'ir> Evaluator<'ir> {
             } else if let Value::Function(inner) = &function
                 && let Some(held) = held
             {
-                // The entries of functions nothing holds any more go as the map doubles.
                 let held_domains = &mut self.held_lazy_domains;
                 if held_domains.len() >= 1024 && held_domains.len().is_power_of_two() {
                     held_domains.retain(|_, (function, _)| function.strong_count() > 0);
@@ -9702,7 +9431,6 @@ impl<'ir> Evaluator<'ir> {
             preserves && !is_built,
             &mut Vec::new(),
             &mut |evaluator, inner, bound| {
-                // The key is the element of a single bound, or the tuple of the bounds' elements.
                 keys.push(match bound {
                     [element] => element.clone(),
                     _ => Value::tuple(bound.to_vec()),
@@ -10004,8 +9732,6 @@ impl<'ir> Evaluator<'ir> {
         else {
             return Ok(());
         };
-        // A membership with effects, such as a filter's predicate, is one the evaluator asked
-        // again as it built the function, so it declines it.
         let before = self.lazy_effects();
         let is_member = self.member(argument, &set);
         if self.lazy_effects() != before {
@@ -10051,7 +9777,6 @@ impl<'ir> Evaluator<'ir> {
         let (Value::Function(inner), Some(domain)) = (function, domain) else {
             return;
         };
-        // The entries of functions nothing holds any more go as the map doubles.
         let sets = &mut self.lazy_domain_sets;
         if sets.len() >= 1024 && sets.len().is_power_of_two() {
             sets.retain(|_, (function, _)| function.strong_count() > 0);
@@ -10059,7 +9784,6 @@ impl<'ir> Evaluator<'ir> {
         sets.insert(Rc::as_ptr(inner) as usize, (Rc::downgrade(inner), domain));
     }
 
-    // Records, as a failure is evaluated, a function the evaluator built that TLC keeps lazy.
     fn note_kept_lazy(&mut self, function: &Value, is_built: bool, is_reducible: bool) {
         if let Value::Function(function) = function {
             function.is_eager_record.set(is_built && is_reducible);
@@ -10105,12 +9829,10 @@ impl<'ir> Evaluator<'ir> {
             })
     }
 
-    /// How many bodies of functions TLC keeps lazy had effects as the evaluator built them.
     pub(crate) fn lazy_body_effects(&self) -> usize {
         self.lazy_body_effects
     }
 
-    // Where the lazy functions numbered from `first` on begin among those held.
     fn lazy_prints_from(&self, first: u64) -> usize {
         self.lazy_prints.partition_point(|lazy| lazy.id < first)
     }
@@ -10183,8 +9905,6 @@ impl<'ir> Evaluator<'ir> {
                 if let Some(returned) = returned {
                     self.reach_lazy_prints(returned, false, &mut held_returned);
                 }
-                // Each the arguments built, and any held before them whose copy no print built,
-                // once, and in the order the evaluator built them where there are several.
                 let mut forced: Vec<usize> = reached.iter().map(|&(index, _)| index).collect();
                 forced.sort_unstable();
                 if !held_returned.is_empty()
@@ -10249,7 +9969,6 @@ impl<'ir> Evaluator<'ir> {
                         .as_ref()
                         .is_some_and(|own| Weak::ptr_eq(own, origin))
             });
-            // A LET no longer held has no later use.
             let is_unforced = origin
                 .upgrade()
                 .is_none_or(|frame| frame.is_lazy_unforced.get());
@@ -10273,7 +9992,6 @@ impl<'ir> Evaluator<'ir> {
             // reached through anything but its name may have been forced on the way, by a
             // comparison that sorts a set (`compareTo`), so its later uses decline.
             for &index in forced.iter().rev() {
-                // So may a thunk's function reached through anything but its name.
                 if !is_named
                     && let Some((frame, _)) = &self.lazy_prints[index].thunk
                     && let Some(frame) = frame.upgrade()
@@ -10433,7 +10151,6 @@ impl<'ir> Evaluator<'ir> {
                 .map(|&(_, body)| body)
                 .chain(*other)
                 .all(|arm| self.names_lazy_functions(arm, context, functions, depth - 1)),
-            // A LET whose definitions are functions only.
             NodeKind::Let {
                 instances: 0,
                 definitions,
@@ -10937,8 +10654,6 @@ impl<'ir> Evaluator<'ir> {
         }
         let mut node = function;
         let mut context = context.clone();
-        // The value a thunk of the chain of arguments naming others keeps, which the evaluator
-        // gives where it is used, nearest the application.
         let mut kept: Option<(Value, Rc<Frame>)> = None;
         let (frame, inner, bound, body) = loop {
             let NodeKind::Identifier(name) = self.kind(node) else {
@@ -11070,8 +10785,6 @@ impl<'ir> Evaluator<'ir> {
             _ => false,
         };
         if !is_held {
-            // The evaluator evaluates the argument as it does any other, which evaluates the
-            // domain again: without effects, the same set.
             if self.printed.len() != printed {
                 return fail("the domain of a constructor in an argument, printed");
             }
@@ -11219,7 +10932,6 @@ impl<'ir> Evaluator<'ir> {
         false
     }
 
-    // The lambda `held_constructor` keeps of a constructor of one name over a set it evaluated.
     fn held_lambda(
         &self,
         name: TextId,
@@ -11818,7 +11530,6 @@ impl<'ir> Evaluator<'ir> {
         )
     }
 
-    // The bodies of the LET definitions that are function constructors named once in their LET.
     fn once_named(&mut self) -> &HashSet<NodeId> {
         if self.once_named.is_none() {
             let ir = self.ir;
@@ -11858,7 +11569,6 @@ impl<'ir> Evaluator<'ir> {
         self.once_named.as_ref().expect("the set just found")
     }
 
-    // How many times an expression names `name`, whatever binds it there.
     fn count_names(&self, node: NodeId, name: TextId) -> usize {
         let kind = self.kind(node);
         let own = match kind {
@@ -12160,9 +11870,6 @@ impl<'ir> Evaluator<'ir> {
         )
     }
 
-    // The bounds, body and context of a function definition or LET function a name refers to.
-    // Whether the function `lazy_function` finds for a name is a recursive one, whose application
-    // counts toward `MAXIMUM_RECURSION`.
     fn is_recursive_function(&self, name: &Name, context: &Context) -> bool {
         if name.is_local
             && let Some(frame) = lookup(&context.env, name.text)
@@ -12207,7 +11914,6 @@ impl<'ir> Evaluator<'ir> {
                         _ => None,
                     }
                 }
-                // A recursive function an instance's scope binds, as a LET's in an action's scope.
                 Binding::Thunk {
                     node,
                     context: bound,
@@ -12468,10 +12174,6 @@ impl<'ir> Evaluator<'ir> {
         })))
     }
 
-    // --- builtins ---
-
-    // A direct difference of freshly constructed finite sets has not been forced by a prior
-    // operation. Aliases, operator calls and repeated nodes have no cache-phase proof.
     fn fresh_print_difference(&self, operand: &Operand) -> bool {
         let Operand::Node(root, _) = operand else {
             return false;
@@ -12494,8 +12196,6 @@ impl<'ir> Evaluator<'ir> {
         ) {
             return false;
         }
-        // The tested set is one the operand builds afresh from literals, whatever the builtin
-        // set operations it computes it with: nothing outside it holds it, to force it first.
         if !matches!(self.kind(*right), NodeKind::SetEnumeration(_)) {
             return self.is_fresh_literal(*left, &mut Vec::new(), 0)
                 && self.is_fresh_literal(*right, &mut Vec::new(), 0);
@@ -12540,10 +12240,6 @@ impl<'ir> Evaluator<'ir> {
         true
     }
 
-    // Whether an expression computes its value afresh from literals: numbers, strings, booleans,
-    // set enumerations, tuples, records, sets of functions, records and tuples, filters and maps
-    // over such sets, naming only what they bind, and the builtin set and integer operations and
-    // integer comparisons, which have no effect and build nothing another value holds.
     fn is_fresh_literal(&self, node: NodeId, bound: &mut Vec<TextId>, depth: usize) -> bool {
         if depth > 64 {
             return false;
@@ -13119,7 +12815,6 @@ impl<'ir> Evaluator<'ir> {
                 }
                 Ok(false)
             }
-            // A set whose parts are lazy filters tests them as the evaluator does.
             _ => member_filtered(element, set, &mut filter_test(self), closed),
         }
     }
@@ -13178,7 +12873,6 @@ impl<'ir> Evaluator<'ir> {
         Ok(Value::Bool(streamed?))
     }
 
-    // A lazy filter's predicate on an element of its set, in the states the filter was built in.
     fn filters(&mut self, element: &Value, base: &Value, predicate: &Predicate) -> Evaluated<bool> {
         let context = match &predicate.pattern {
             Pattern::Name(_) => {
@@ -13333,7 +13027,6 @@ impl<'ir> Evaluator<'ir> {
         Ok(self.settled(value)?.unwrap_or_else(|| value.clone()))
     }
 
-    // A lazy filter's input is streamed, without materializing an inner filter into a ValueVec.
     fn filter_input(&mut self, set: &Value) -> Evaluated<Rc<Vec<Value>>> {
         if let Value::Lazy(lazy) = set
             && let Lazy::Filter(base, predicate) = &***lazy
@@ -13352,7 +13045,6 @@ impl<'ir> Evaluator<'ir> {
         crate::sets::stream(set)
     }
 
-    // `settle`'s value, where it differs.
     fn settled(&mut self, value: &Value) -> Evaluated<Option<Value>> {
         match value {
             Value::Lazy(lazy) => match &***lazy {
@@ -13545,7 +13237,6 @@ impl<'ir> Evaluator<'ir> {
             self.varying_tlc_gets += 1;
         }
         Ok(match key {
-            // A register, whose value no cache may keep.
             key @ Value::Int(index) if index >= 0 => {
                 self.reads += 1;
                 self.register_reads += 1;
@@ -13710,8 +13401,6 @@ impl<'ir> Evaluator<'ir> {
                     _ => return fail("TLCGet"),
                 }
             }
-            // Once the search is over, the run's counts, and its named registers, each
-            // the tuple of one worker's value.
             Value::Str(key) if self.runtime.is_some() => {
                 self.reads += 1;
                 let key = String::from_utf16_lossy(&key.units);
@@ -13916,8 +13605,6 @@ impl<'ir> Evaluator<'ir> {
         context: &Context,
     ) -> Evaluated<Value> {
         let builtin = &self.ir.builtins[index as usize];
-        // An operator the configuration defines by a table of its values, each row's arguments as
-        // a tuple.
         if builtin.flags & Builtin::TABLE != 0 {
             let mut arguments = Vec::with_capacity(operands.len());
             for operand in operands {
@@ -14622,7 +14309,6 @@ impl<'ir> Evaluator<'ir> {
                 } else {
                     as_java_runtime_failure(CARDINALITY, settled)?
                 };
-                // `FiniteSets.Cardinality` counts an `Enumerable` value.
                 if !is_enumerable(&set) {
                     // TLC words the failure with the value's text, which sorts each set
                     // enumeration it holds and fails, as the method's failure, where it can't sort
@@ -14692,7 +14378,6 @@ impl<'ir> Evaluator<'ir> {
                 arity(1)?;
                 Value::lazy(Lazy::Seq(self.operand(&operands[0])?))
             }
-            // A string is as long as its characters (`Sequences.Len`).
             "Len" => {
                 arity(1)?;
                 match self.sequence_operand(&operands[0])? {
@@ -14711,7 +14396,6 @@ impl<'ir> Evaluator<'ir> {
             "Tail" => {
                 arity(1)?;
                 let sequence = self.sequence_operand(&operands[0])?;
-                // A string's tail is the string of the characters past its first.
                 if let Value::Str(text) = &sequence {
                     if text.units.is_empty() {
                         return empty_sequence("Tail");
@@ -14793,7 +14477,6 @@ impl<'ir> Evaluator<'ir> {
                 let sequence = self.operand(&operands[0])?;
                 let from = self.operand(&operands[1])?;
                 let to = self.operand(&operands[2])?;
-                // A string slices as the sequence of its characters, and stays a string.
                 let length = match &sequence {
                     Value::Str(text) => text.units.len(),
                     _ => sequence_argument("SubSeq", "sequence", &sequence)?.len(),
@@ -15465,7 +15148,6 @@ impl<'ir> Evaluator<'ir> {
                             return bad("second", "a finite set", set);
                         }
                     }
-                    // A draw is never the same twice, so what reads one isn't cached.
                     self.reads += 1;
                     let is_174 = self.is_174();
                     // `SetEnumValue.getRandomSubset` and `IntervalValue.getRandomSubset` make room
@@ -15566,7 +15248,6 @@ impl<'ir> Evaluator<'ir> {
                     .possible_counts
                     .clone()
             }
-            // _Possible.tla's `_PrintCounts == PrintT(_Counts)`.
             "_PrintCounts" if self.runtime.is_some() => {
                 arity(0)?;
                 self.reads += 1;
@@ -15713,8 +15394,6 @@ impl<'ir> Evaluator<'ir> {
                     )?,
                 }
             }
-            // The states of a CounterExample as a sequence, each at its number
-            // (`CounterExample.toTrace`).
             "ToTrace" => {
                 arity(1)?;
                 let counter_example = self.operand(&operands[0])?;
@@ -16260,7 +15939,6 @@ impl<'ir> Evaluator<'ir> {
                 arity(2)?;
                 let key = self.operand(&operands[0])?;
                 let value = self.operand(&operands[1])?;
-                // What sets a register is never the same twice, so what calls it isn't cached.
                 self.reads += 1;
                 self.set_register(key, value)?;
                 Value::Bool(true)
@@ -16542,7 +16220,6 @@ impl Combined {
         }
     }
 
-    // The union of Reducible sets, as `Tool`'s OPCODE_cup builds it.
     fn reduced(&self) -> Evaluated<Value> {
         match self {
             Combined::Set(set) => Ok(set.clone()),
@@ -16561,8 +16238,6 @@ impl Combined {
     }
 }
 
-/// An argument of a builtin: an expression as written, or a value an operator argument is
-/// applied to.
 pub(crate) enum Operand {
     Node(NodeId, Context),
     Value(Value),
@@ -16590,7 +16265,6 @@ fn is_finite(value: &Value) -> Evaluated<bool> {
             }
             Lazy::RecordSet(fields, _) => is_all_finite(fields.iter().map(|(_, set)| set))?,
             Lazy::Product(factors) => is_all_finite(factors.iter())?,
-            // `SetCapValue.isFinite`, `SetCupValue.isFinite` and `SetDiffValue.isFinite`.
             Lazy::Cap(left, right) => {
                 if !is_finite(left)? && !is_finite(right)? {
                     return finiteness_failure(value);
@@ -16634,7 +16308,6 @@ fn is_finite(value: &Value) -> Evaluated<bool> {
                 false
             }
         },
-        // `isFinite` of a value that isn't a set.
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {
             let kind = match value {
                 Value::Bool(_) => "boolean",
@@ -16989,7 +16662,6 @@ fn evaluating_wrong<T>(form: &str, expected: &str, value: &Value) -> Evaluated<T
     )
 }
 
-// A value a dumped trace writes as it is, without an object of its own to refer back to.
 fn is_scalar(value: &Value) -> bool {
     matches!(
         value,
@@ -17084,7 +16756,6 @@ pub(super) fn record_null_failure(record: &Value) -> Option<Option<String>> {
     if !crate::value::contains_uninitialized(record) {
         return None;
     }
-    // The fields in the order the record holds them unsorted, as it prints.
     let Some(index) = crate::print::print_order(inner, false)
         .into_iter()
         .position(|position| crate::value::contains_uninitialized(&inner.range[position]))
@@ -17162,10 +16833,8 @@ const ENCOUNTERED_FORMULA_IN_PREDICATE: u32 = 2261;
 
 /// `EC.TLC_MODULE_BAG_UNION1`.
 const BAG_UNION1: u32 = 2177;
-/// The most sub-bags SubBag builds.
 const MAXIMUM_SUB_BAGS: usize = 1 << 20;
 
-// The Java method of a Bags operator, and the class it returns.
 fn bags_method(name: &str) -> (&str, &'static str) {
     match name {
         "IsABag" | "BagIn" => (name, "tlc2.value.IBoolValue"),
@@ -17250,7 +16919,6 @@ fn add_counts(left: i32, right: i32) -> Evaluated<i32> {
 
 // `EC.TLC_MODULE_APPLYING_TO_WRONG_VALUE` of a Bags method.
 fn wrong_value<T>(name: &str, expected: &str, value: &Value) -> Evaluated<T> {
-    // The caller reports it as the method's failure (`as_java_runtime_failure`).
     if matches!(name, "BagCardinality" | "BagToSet")
         && let Some(error) = print_failure(value)
     {
@@ -17385,8 +17053,6 @@ fn check_finite_argument_format<'v>(
     {
         return fail("the default formatting of a lazy @@ argument");
     }
-    // Successful unchecked formatting proves the default expansion without relying on which
-    // failures each lazy value swallows before falling back to its symbolic form.
     if check_unchecked(value).is_err() && !is_sized_unexpanded(&parts) {
         return fail("the default formatting of a lazy @@ argument");
     }
@@ -17408,7 +17074,6 @@ fn is_sized_unexpanded(parts: &[&Value]) -> bool {
             .all(|part| is_overridden(part) || matches!(part, Value::Set(_) | Value::Interval(..)))
 }
 
-// A plain function may already have lost nonstring keys' written order in `sorted_function`.
 fn function_order_is_known(function: &Function) -> bool {
     function.class.get() != Class::Plain
         || function.domain.len() < 2
@@ -17483,7 +17148,6 @@ fn function_entries(value: &Value) -> Evaluated<Option<Vec<(Value, Value)>>> {
     ))
 }
 
-// Whether each count is a positive integer (`Bags.IsABag`).
 fn is_bag(entries: &[(Value, Value)]) -> bool {
     entries
         .iter()
@@ -17541,7 +17205,6 @@ fn cast_count(count: &Value) -> Evaluated<i32> {
     )
 }
 
-// Legacy transfers retain presentation classes; a numeric cast needs proven runtime provenance.
 fn numeric_value_class(value: &Value) -> Option<&'static str> {
     if value.is_set() || matches!(value, Value::Unsorted(_)) {
         return java_set_class(value).map(SetClass::java_name);
@@ -17872,8 +17535,6 @@ fn is_held_lambda(lambda: &Lambda) -> bool {
         )
 }
 
-// Whether a value is a function the evaluator built of a constructor TLC keeps lazy
-// (`note_kept_lazy`), not yet built into a FcnRcdValue there.
 fn is_kept_lazy_build(value: &Value) -> bool {
     matches!(value, Value::Function(function) if function.java_class.get() == Some(Class::Lambda))
 }
@@ -17890,8 +17551,6 @@ fn held_elements(set: &Value) -> Evaluated<Rc<Vec<Value>>> {
     }
 }
 
-// Whether a value holds, anywhere within it, a set or a function TLC may keep lazy, which may read
-// what it reads only once applied or enumerated.
 fn holds_lazy_part(value: &Value) -> bool {
     match value {
         Value::Lambda(_) | Value::Lazy(_) | Value::Null => true,
@@ -17956,8 +17615,6 @@ fn direct_failing_unions(value: &Value) -> Vec<Value> {
         .collect()
 }
 
-// Whether `container` holds the lazy set `held` (the same value, not an equal one) inside it: as
-// an operand of a lazy set, an element of a set or a part of a function, at any depth.
 fn holds_within(container: &Value, held: &Value) -> bool {
     let Value::Lazy(held) = held else {
         return false;
@@ -18009,8 +17666,6 @@ fn holds_within(container: &Value, held: &Value) -> bool {
     false
 }
 
-// Whether a value is or holds, at any depth, a set enumeration TLC fails to normalize other than
-// `held`.
 fn holds_unsorted_other_than(value: &Value, held: &Rc<crate::value::Set>) -> bool {
     let mut pending = vec![value];
     let mut seen = HashSet::new();
@@ -18055,7 +17710,6 @@ fn holds_unsorted_other_than(value: &Value, held: &Rc<crate::value::Set>) -> boo
     false
 }
 
-// Whether a value holds a set TLC can't normalize.
 fn holds_unsorted(value: &Value) -> bool {
     match value {
         Value::Unsorted(_) => true,
@@ -18093,8 +17747,6 @@ fn is_null_enumeration(elements: &[Value]) -> Evaluated<bool> {
 mod tests {
     use super::*;
 
-    // A value the replay gave a source and then dropped keeps its address, so the next value the
-    // allocator makes can't take its source, whichever allocator it is.
     #[test]
     fn keeps_the_values_it_gives_a_source() {
         let mut stack = CallStack::default();
@@ -18162,13 +17814,11 @@ mod tests {
         let nat = || lazy(Lazy::Nat);
         let empty = || Value::set(Vec::new());
         let one = || Value::interval(0, 0);
-        // [Nat -> {}] and [Nat -> {0}] are finite, [Nat -> 0..1] isn't.
         assert!(is_finite(&lazy(Lazy::FunctionSet(nat(), empty()))).expect("finite"));
         assert!(is_finite(&lazy(Lazy::FunctionSet(nat(), one()))).expect("finite"));
         assert!(
             !is_finite(&lazy(Lazy::FunctionSet(nat(), Value::interval(0, 1)))).expect("infinite")
         );
-        // Nat \X {} and Seq({}) are finite, Seq({1}) isn't.
         assert!(is_finite(&lazy(Lazy::Product(vec![nat(), empty()]))).expect("finite"));
         assert!(is_finite(&lazy(Lazy::Seq(empty()))).expect("finite"));
         assert!(!is_finite(&lazy(Lazy::Seq(one()))).expect("infinite"));

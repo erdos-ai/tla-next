@@ -1,7 +1,3 @@
-//! TLC's report of an error the search stopped at, as `printResult` in `src/cli/tlc.ts` prints a
-//! failure: `tla-trace` evaluates again where the search failed, as TLC replays it with its call
-//! stack, and rebuilds the trace to the state TLC was expanding.
-
 use tla_engine::clock::Instant;
 
 use tla_engine::search::{DeadlockAtom, Violation};
@@ -28,42 +24,25 @@ use crate::trace::{
     get_field_variables, get_partial_variables, get_state_variables, state_values,
 };
 
-/// Where the search stopped on an error: the path to the state it was expanding, as ids of
-/// `store` (none in the initial predicate), the position in the model's actions of each step's
-/// action, where it failed, and the counts TLC reports with the error.
 pub struct ErrorStop<'a> {
-    /// The engine's reason for the stop, which names an incomplete successor.
     pub reason: &'a str,
     pub store: &'a Store,
     pub states: Vec<&'a [Id]>,
     pub actions: Vec<Option<u32>>,
     pub site: Site,
     pub statistics: Statistics,
-    /// The outdegree buckets of the state graph TLC reports after an invariant that fails to
-    /// evaluate.
     pub out_degrees: &'a [u64],
-    /// TLC's set of fingerprints when the search stopped at such an invariant, sorted.
     pub fingerprints: &'a [u64],
-    /// The values the search computed at startup, ids of `store`, for the startup definitions
-    /// that failed there.
     pub startup: &'a [Id],
-    /// With an ALIAS or postconditions, the violation the search stopped at, for the startup
-    /// values and registers they may read.
     pub replayed: Option<&'a Violation>,
-    /// Whether TLC prints the trace's states through an ALIAS.
     pub is_aliased: bool,
-    /// What TLCGet reads as TLC checks the postconditions after the failure, where it does.
     pub postconditions: Option<PostconditionRun>,
     /// Where the search placed what TLC prints adding the state it stopped at to the behavior
     /// graphs, which comes after the trace and before the replay of the expansion.
     pub added: Option<Vec<String>>,
-    /// How many workers TLC runs, which TLCGet("config") reads.
     pub workers: usize,
 }
 
-// The failure and the trace's states as TLC prints them, each with its label and what the spec
-// printed before it, then what it printed after the trace: as TLC rebuilt the trace once more,
-// and as it replayed the failure.
 struct Report {
     failure: Failure,
     states: Vec<PrintedStep>,
@@ -112,8 +91,6 @@ fn print_step(
     Ok(())
 }
 
-/// Prints TLC's report of the error and returns the status TLC exits with, or why the run isn't
-/// native yet.
 pub fn print_failure(
     printer: &mut Printer,
     ir: &Ir,
@@ -124,9 +101,6 @@ pub fn print_failure(
     // states, which can fail or print in turn.
     let is_atom = matches!(stop.site, Site::Atom { .. });
     let is_initial_atom = matches!(stop.site, Site::InitialAtom { .. });
-    // A failure among the initial states comes before TLC has taken a step, and the search
-    // hands one over only where the atoms TLC evaluated of the initial states before it
-    // evaluate.
     let is_initial = matches!(
         stop.site,
         Site::Init
@@ -469,9 +443,6 @@ pub fn print_failure(
     Ok(failure.exit_code)
 }
 
-// Whether an atom of the temporal properties may print as TLC evaluates it: one read in an
-// instance's scope, or one that reaches Print, PrintT or AssertEq, through the definitions it
-// names.
 fn atoms_print(ir: &Ir) -> bool {
     ir.model.atoms.iter().any(|atom| atom.scope.is_some())
         || reaches(
@@ -481,8 +452,6 @@ fn atoms_print(ir: &Ir) -> bool {
         )
 }
 
-// Whether the expressions at `pending` name what `is_target` picks, through the definitions they
-// name.
 fn reaches(
     ir: &Ir,
     mut pending: Vec<NodeId>,
@@ -621,7 +590,6 @@ pub fn print_assumption_failure(
         print_finished(printer, start);
         return Ok(ERROR);
     };
-    // What TLC prints of the assumptions before this one, which hold, and of this one.
     let mut expected: Vec<crate::trace::PrintedOutput> = failure
         .printed
         .iter()
@@ -644,8 +612,6 @@ pub fn print_assumption_failure(
     Ok(failure.exit_code)
 }
 
-/// Why the engine and the evaluator of failures stop where a recursion goes deeper than they
-/// follow.
 const TOO_DEEP: &str = "recursion too deep";
 
 /// Why the library declines where TLC overflows its stack, which it throws as
@@ -660,7 +626,6 @@ fn is_endless<T>(result: &Result<T, Unsupported>) -> bool {
         && tla_trace::take_endless_recursion()
 }
 
-// Whether the spec may print: Print and PrintT, anywhere in it.
 pub(crate) fn may_print(ir: &Ir) -> bool {
     ir.nodes.arena.iter().any(|node| {
         matches!(&node.kind, NodeKind::Apply { name, .. } if !name.is_local
@@ -684,7 +649,6 @@ fn print_overflow(
     stop: &ErrorStop<'_>,
     start: Instant,
 ) -> Result<i32, String> {
-    // The library throws `TlaStackOverflowError` where TLC overflows, which this doesn't build.
     if printer.host.is_plain() {
         return Err(LIBRARY_OVERFLOW.into());
     }
@@ -745,7 +709,6 @@ fn print_overflow(
     Ok(ERROR)
 }
 
-// Evaluates the failure again and rebuilds the trace.
 fn evaluate(
     ir: &Ir,
     stop: &ErrorStop<'_>,
@@ -801,7 +764,6 @@ fn evaluate(
         ) {
             Trace::new(Vec::new(), Vec::new(), false)
         } else {
-            // An atom's state past the path is no state of the trace.
             let (states, actions) = match stop.site {
                 Site::Atom { is_extra: true, .. } | Site::NextAtom { is_extra: true, .. } => {
                     let states = &stop.states[..stop.states.len().saturating_sub(1)];
@@ -885,15 +847,12 @@ fn evaluate(
     })
 }
 
-// Runs the evaluator with the search's stack, since it recurses with the expressions it evaluates.
 fn evaluate_on_search_stack<T: Send>(
     evaluate: impl FnOnce() -> Result<T, Unsupported> + Send,
 ) -> Result<T, String> {
     on_search_stack(evaluate).map_err(|Unsupported(reason)| reason)
 }
 
-// Each state of a rebuilt trace as TLC prints it, with its label and what the spec printed before
-// it.
 fn labelled(
     ir: &Ir,
     trace: &Trace,
@@ -1089,7 +1048,6 @@ pub(crate) fn dfid_next_failure(ir: &Ir, violation: &Violation) -> Result<Option
     })
 }
 
-/// Re-evaluate a pure DFID action-property failure for its call stack.
 pub(crate) fn dfid_action_failure(
     ir: &Ir,
     violation: &Violation,
@@ -1137,7 +1095,6 @@ pub(crate) fn dfid_initial_failure(
     .map_err(|Unsupported(why)| why)
 }
 
-/// Re-evaluate a DFID initial invariant failure for its nested message.
 pub(crate) fn dfid_initial_invariant_failure(
     ir: &Ir,
     violation: &Violation,

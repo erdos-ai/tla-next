@@ -1,6 +1,3 @@
-//! What the model section of the IR reads of a spec before the search: the scopes an instance's
-//! definitions are read in, and a formula's level, as `liveness.ts`'s `getLevel` computes it.
-
 use std::rc::Rc;
 
 use crate::TlcVersion;
@@ -41,12 +38,10 @@ pub enum Binding {
         value: ConfigValue,
         expression: Expr,
     },
-    /// `Thunk`: an expression read in a scope.
     Thunk {
         expression: Expr,
         scope: ScopeOf,
     },
-    /// An operator `Closure`.
     Closure {
         name: Name,
         is_recursive: bool,
@@ -119,7 +114,6 @@ pub fn get_level(
 #[derive(Default)]
 pub struct ThunkLevels(std::cell::RefCell<FastMap<*const Scope, KeptLevel>>);
 
-/// A registered thunk's node, which the entry keeps alive, and its level once a walk finds it.
 type KeptLevel = (Rc<Scope>, Option<Level>);
 
 impl ThunkLevels {
@@ -159,21 +153,15 @@ enum LevelIdentity {
 
 type LevelMemoKey = *const Definition;
 
-/// The levels SANY gives an operator, where its level check accepts the operator.
 type OperatorLevels = Option<Rc<levels::OperatorLevels>>;
 
 struct LevelWalk<'a> {
     active: std::cell::RefCell<FastSet<LevelIdentity>>,
     memo: std::cell::RefCell<std::collections::HashMap<LevelMemoKey, Level>>,
     cycles: std::cell::Cell<u64>,
-    /// SANY's level check, whose weights tell which arguments an application counts.
     analyzer: levels::LevelAnalyzer<'a>,
-    /// The LET definition each node a LET binds holds, with the scope SANY checks it in.
     let_definitions: std::cell::RefCell<FastMap<*const Scope, (Rc<Definition>, levels::Scope)>>,
-    /// The levels of a closure bound around the formula, a LAMBDA or an operator passed as an
-    /// argument, by its body.
     closure_levels: std::cell::RefCell<FastMap<*const Expression, OperatorLevels>>,
-    /// The levels of thunks kept from walk to walk.
     kept: Option<&'a ThunkLevels>,
 }
 
@@ -190,8 +178,6 @@ impl<'a> LevelWalk<'a> {
         }
     }
 
-    /// The scope SANY checks the levels of what a node binds in: a LET definition's, or the
-    /// module's for a binding the caller made around the formula.
     fn get_lexical_scope(&self, node: &Rc<Scope>) -> levels::Scope {
         self.let_definitions
             .borrow()
@@ -200,8 +186,6 @@ impl<'a> LevelWalk<'a> {
             .unwrap_or_default()
     }
 
-    /// Keeps each definition a LET bound, with the scope SANY checks it in: the node that binds
-    /// it, as `bind_definitions` makes one per definition, innermost last.
     fn record_let(
         &self,
         bound: Option<&Rc<Scope>>,
@@ -219,10 +203,6 @@ impl<'a> LevelWalk<'a> {
         }
     }
 
-    /// The level of a global operator's body without parameters, read in no scope, which the
-    /// memo holds once a walk without a cycle gave it: after the operators the body names that
-    /// the memo doesn't hold, each after those its body names, so that a chain of definitions is
-    /// walked one at a time rather than each within the walk of the one naming it.
     fn get_operator_level(
         &self,
         definition: &Rc<Definition>,
@@ -281,10 +261,6 @@ impl<'a> LevelWalk<'a> {
         level
     }
 
-    /// The global operators without parameters an expression names outside a local binding, as
-    /// `get_operator_level` walks them, whose level the memo doesn't hold and whose walk isn't
-    /// under way; a RECURSIVE operator is walked where it is named, as its cycle is counted
-    /// there.
     fn get_named_operators(
         &self,
         expression: &Expr,
@@ -316,15 +292,12 @@ impl<'a> LevelWalk<'a> {
         named
     }
 
-    /// The levels of a definition, checked in the module's scope as SANY checks it.
     fn get_definition_levels(&self, definition: &Rc<Definition>) -> OperatorLevels {
         self.analyzer
             .analyze_definition(definition, &levels::Scope::default())
             .ok()
     }
 
-    /// The levels of the operator a node binds: a LET definition's in the scope of its LET, or
-    /// a closure's with its parameters bound, where the formula's caller made the binding.
     fn get_binding_levels(
         &self,
         node: &Rc<Scope>,
@@ -492,8 +465,6 @@ fn get_level_inner(
         if shadowed.contains(&name) {
             return None;
         }
-        // A standard module's operator the front end implements, which SANY levels by the
-        // module's definition of it.
         let standard = || {
             let definition = environment.get_standard_definition(&name)?;
             match &definition.kind {
@@ -644,8 +615,6 @@ fn get_level_inner(
                 _ => get_name_level(expression).max(get_children_level(expression)),
             },
         },
-        // `LetInNode.levelCheck` takes the body's level: a definition the body doesn't apply
-        // counts for nothing, and one it applies counts through its application.
         ExpressionKind::Let {
             definitions, body, ..
         } => match bind_definitions(definitions, scope) {
@@ -712,7 +681,6 @@ const START: Location = Location {
     range: None,
 };
 
-/// `createIdentifier`.
 pub fn create_identifier(name: &str) -> Expr {
     Rc::new(Expression::new(
         ExpressionKind::Identifier {
@@ -731,7 +699,6 @@ fn not_yet(reason: &str) -> FrontError {
     FrontError::NotYet(reason.to_owned())
 }
 
-/// What `expandTemporal` reads.
 pub struct Expansion<'a> {
     /// The sole configured property, whose calls TLC tags in the specification.
     pub fairness_property: Option<&'a str>,
@@ -752,9 +719,6 @@ pub struct Expansion<'a> {
     pub unroll_is_independent: std::cell::Cell<bool>,
     pub has_action_substitutions: std::cell::Cell<bool>,
     label_probe: std::cell::Cell<bool>,
-    /// The bindings the expansion is in, each the scope that holds it and its expression: one
-    /// reached again in its own expansion, as a LET's `RECURSIVE F` with `F == F /\ ...`, recurses
-    /// until TLC's stack overflows, as a global definition does.
     expanding_bindings: std::cell::RefCell<Vec<(*const Scope, *const Expr)>>,
 }
 
@@ -975,7 +939,6 @@ impl Expansion<'_> {
                         .is_ok_and(|bindings| bindings.is_empty())
                 })
             {
-                // An empty comprehension never evaluates its predicate or mapped value.
                 return true;
             }
             if let ExpressionKind::If {
@@ -1058,7 +1021,6 @@ impl Expansion<'_> {
             })
     }
 
-    /// `expandTemporal`.
     pub fn expand(
         &self,
         expression: &Expr,
@@ -1085,8 +1047,6 @@ impl Expansion<'_> {
                 };
                 let mut current = Some(node);
                 while let Some(node) = current {
-                    // instantiateLocally binds SubstIn declarations as C#0, unlike its
-                    // copied operators, whose generated keys contain KEY_SEPARATOR.
                     if node.name.contains('#') && !node.name.contains(crate::resolve::KEY_SEPARATOR)
                     {
                         return true;
@@ -1140,7 +1100,6 @@ impl Expansion<'_> {
         Ok(expanded)
     }
 
-    /// Recover a source zero-argument operator name without decomposing its substituted body.
     fn synthetic_property_name(&self, expression: &Expr) -> Option<Name> {
         let mut current = expression.clone();
         let mut visited = std::collections::HashSet::new();
@@ -1235,8 +1194,6 @@ impl Expansion<'_> {
                     return self.expand(body, scope, expanding, is_substituted, name);
                 }
                 if self.is_property && self.environment.has_java_override_index {
-                    // The old transparent-label path already declines an unproved empty
-                    // unroll. Keeping the label must not bypass that boundary in liveness.
                     let unrolled = self.is_unrolled.get();
                     let independent = self.unroll_is_independent.get();
                     let substitutions = self.has_action_substitutions.get();
@@ -1259,8 +1216,6 @@ impl Expansion<'_> {
                 body,
                 ..
             } => {
-                // The front end evaluates what a parameterized INSTANCE in a LET makes as of
-                // constant level, so an argument naming a variable fails where TLC reads it.
                 if self.is_specification
                     && instances
                         .iter()
@@ -1276,8 +1231,6 @@ impl Expansion<'_> {
             }
             ExpressionKind::Identifier { name: written, .. } => {
                 let reference = expression.reference().unwrap_or_default();
-                // The definitions an INSTANCE in a LET makes are the LET's, which the copies'
-                // bodies name by keys no global definition has.
                 let binding = if expression.is_locally_resolved()
                     || get_definition(&reference, self.environment).is_none()
                 {
@@ -1288,7 +1241,6 @@ impl Expansion<'_> {
                 if let Some((node, Binding::Thunk { expression, scope })) = binding {
                     let key: (*const Scope, *const Expr) = (Rc::as_ptr(node), expression);
                     if self.expanding_bindings.borrow().contains(&key) {
-                        // TLC recurses until its stack overflows.
                         return Err(FrontError::StackOverflow);
                     }
                     self.expanding_bindings.borrow_mut().push(key);
@@ -1354,7 +1306,6 @@ impl Expansion<'_> {
                             > Level::Constant
                 }) {
                     if expanding.contains(&Rc::as_ptr(definition)) {
-                        // TLC recurses until its stack overflows.
                         return Err(FrontError::StackOverflow);
                     }
                     if expanding.len() + self.expanding_bindings.borrow().len()
@@ -1373,7 +1324,6 @@ impl Expansion<'_> {
                         // `opNode.getName()`: the name as written, `A!Safe` for an instance's.
                         Some(written.clone()),
                     )?;
-                    // The body is walked all the same, so one that names itself overflows.
                     if self.is_specification
                         && self.facts.get_definition_level(definition, self.environment)
                             == Level::Variable
@@ -1424,7 +1374,6 @@ impl Expansion<'_> {
                         expanding,
                         is_substituted
                             || definition.is_some_and(|definition| self.is_substituted(definition)),
-                        // An instance copy's application is named by its key.
                         Some(expression.reference().unwrap_or_else(|| operator.clone())),
                     );
                 }
@@ -1446,7 +1395,6 @@ impl Expansion<'_> {
                     ));
                 }
             }
-            // TLC unrolls a property's \A over constant sets, and stops at a tautology.
             ExpressionKind::Quantified {
                 quantifier: Quantifier::Forall,
                 bounds,
@@ -1516,8 +1464,6 @@ impl Expansion<'_> {
     }
 }
 
-/// The expression an operator's parameter or a LET's definition without parameters reads, through
-/// any number of them, or the expression itself where it is no such name.
 fn read_through(expression: &Expr, scope: Option<&Rc<Scope>>) -> Expr {
     let mut current = (expression.clone(), scope.cloned());
     for _ in 0..64 {
@@ -1540,7 +1486,6 @@ fn read_through(expression: &Expr, scope: Option<&Rc<Scope>>) -> Expr {
     current.0
 }
 
-/// Whether the expression names a definition of the environment, not a name a scope binds.
 fn names_global_definition(expression: &Expr, environment: &Environment) -> bool {
     matches!(expression.kind, ExpressionKind::Identifier { .. })
         && !expression.is_locally_resolved()
@@ -1549,7 +1494,6 @@ fn names_global_definition(expression: &Expr, environment: &Environment) -> bool
             .is_some_and(|reference| get_definition(&reference, environment).is_some())
 }
 
-/// `bindDefinitions`, for a LET, where each definition reads the scope that binds it.
 pub(crate) fn bind_definitions(
     definitions: &[Rc<Definition>],
     scope: Option<&Rc<Scope>>,
@@ -1581,7 +1525,6 @@ pub(crate) fn bind_definitions(
     Ok(bound)
 }
 
-/// `resolveApplyOperator`, for a closure: its parameters, body and scope.
 pub(crate) fn resolve_apply_operator(
     expression: &Expr,
     scope: Option<&Rc<Scope>>,
@@ -1616,7 +1559,6 @@ pub(crate) fn resolve_apply_operator(
     }
 }
 
-/// `bindOperatorArguments`: each parameter bound as `compileArgumentBinder` binds it.
 pub(crate) fn bind_operator_arguments(
     params: &[OperatorParam],
     args: &[Expr],
@@ -1691,14 +1633,10 @@ pub(crate) fn bind_operator_arguments(
     Ok(bound)
 }
 
-/// Whether a LET definition is what an INSTANCE in the LET substitutes for a declaration
-/// (`instantiateLocally`), named `v#0`, which no definition written in the spec can be named, and
-/// unlike the copies of its definitions, keyed `vars@Inner#0.1`.
 fn is_substitution(definition: &Definition) -> bool {
     definition.name.contains('#') && !definition.name.contains(crate::resolve::KEY_SEPARATOR)
 }
 
-/// The value of a literal TLC holds as a value: a string, or a number within its integers.
 fn get_literal(expression: &Expr) -> Option<ConfigValue> {
     match &expression.kind {
         ExpressionKind::String { value } => Some(ConfigValue::String(value.to_string())),
@@ -1709,7 +1647,6 @@ fn get_literal(expression: &Expr) -> Option<ConfigValue> {
     }
 }
 
-/// `evaluateOperatorArgument`: a LAMBDA, or the operator an argument names, as a closure.
 fn bind_operator_argument(
     argument: &Expr,
     scope: Option<&Rc<Scope>>,
@@ -1776,7 +1713,6 @@ enum GlobalName {
     Other,
 }
 
-/// `findGlobalName`, for an argument: a configuration's value, or something else global.
 fn find_global_name(name: &str, environment: &Environment) -> Result<Option<GlobalName>> {
     if environment.variable_index.contains_key(name) {
         return Ok(Some(GlobalName::Other));
@@ -1806,7 +1742,6 @@ fn is_tlc_integer(value: f64) -> bool {
     value.fract() == 0.0 && value >= f64::from(i32::MIN) && value <= f64::from(i32::MAX)
 }
 
-/// `getConfigOperator`: the definition the configuration names, without arguments.
 fn get_config_operator<'a>(
     kind: &str,
     name: &str,
@@ -1840,10 +1775,6 @@ fn get_config_operator<'a>(
     Ok(definition)
 }
 
-/// `NotYet` for the value of a name the configuration substitutes a definition for, but TRUE,
-/// which TLC checks as the operator it holds the name as: it computed the definition under the
-/// definition's own name, and checks the name where the front end would check its value
-/// (`SpecProcessor.processSpec`).
 fn check_unsubstituted(name: &str, value: &ConfigValue, environment: &Environment) -> Result<()> {
     if environment.substitutions.contains_key(name) && *value != ConfigValue::Boolean(true) {
         return Err(not_yet(
@@ -1908,7 +1839,6 @@ fn is_computed_as_substitute(
              constant, which the front end can't place in the modules' order",
         )
     };
-    // The module that defines K, and the first module that declares one of the J.
     let place = |is_in: &dyn Fn(&Module) -> bool| -> Result<usize> {
         let mut places = environment
             .modules
@@ -1976,9 +1906,6 @@ fn get_constant_value(
             Ok(Some(value))
         }
         Err(FrontError::Evaluation(_)) => Ok(None),
-        // The engine's startup checks what the evaluator can't compute (`Startup::predicates`).
-        // TLC rejects any value of a definition that isn't a predicate, which the front end then
-        // can't tell from one that fails to evaluate.
         Err(FrontError::NotYet(_)) if is_deferrable => {
             evaluator.defer();
             Ok(None)
@@ -1987,10 +1914,6 @@ fn get_constant_value(
     }
 }
 
-/// `Value#toString` of the values TLC's configuration errors show: a boolean, an integer, or a
-/// string, a model value or a set of them where TLC holds them as written, which `expression`, the
-/// definition TLC evaluated, or none for a configuration's value, writes as literals. `NotYet` for
-/// another value, such as an interval or a record, whose text depends on how TLC built it.
 fn format_config_value(
     value: &ConfigValue,
     expression: Option<&Expr>,
@@ -2052,7 +1975,6 @@ fn format_config_value(
     }
 }
 
-/// Whether an expression refers to a name, directly or through the definitions it applies.
 fn reaches_name(expression: &Expr, name: &str, environment: &Environment) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut pending = vec![expression.clone()];
@@ -2074,12 +1996,6 @@ fn reaches_name(expression: &Expr, name: &str, environment: &Environment) -> boo
     false
 }
 
-/// `isConstantTrue`, for a conjunct that is a constant name: TLC drops one that is TRUE, and
-/// rejects the spec for any other value. The engine's startup checks a conjunct of the
-/// specification the evaluator can't compute, which a definition of the root module names, and
-/// one whose computation fails: TLC keeps the definition of a constant it fails to compute as it
-/// starts (`processConstantDefns`), and checks its body with the initial predicate
-/// (`processConfigSpec`).
 fn is_constant_true(
     name: &str,
     item: &Expanded,
@@ -2167,8 +2083,6 @@ fn check_scoped_selection(
             "a module-scoped configuration value of a constant definition the configuration also selects",
         ))
     };
-    // The environment kept v for what else reads it, so the front end would read v for K too,
-    // but where `get_config_predicate` walks a PROPERTY's body.
     let is_kept = environment.is_scoped_selection_kept;
     if (is_kept && (kind != "property" || environment.is_scoped_selection_let_instanced))
         || facts.is_impure_definition(definition, environment)
@@ -2211,7 +2125,6 @@ fn check_scoped_selection(
     }
 }
 
-/// `getConfigDefinition`.
 fn get_config_definition(
     kind: &str,
     name: &str,
@@ -2303,8 +2216,6 @@ pub fn get_next_substitution(
     Ok(found.flatten())
 }
 
-// The next-state relation `describeSpecification` finds in a specification, with the substitution
-// it reaches it through: the first it finds, as TLC allows one.
 fn find_next(
     expression: &Expr,
     scope: Option<&Rc<Scope>>,
@@ -2377,8 +2288,6 @@ fn find_next(
         return Ok(());
     };
     if params.is_empty() {
-        // A definition of constant level holds no next-state relation, and one of variable
-        // level is an initial predicate.
         if get_level(&body, closure_scope.as_ref(), environment, facts, &[]) <= Level::Variable {
             return Ok(());
         }
@@ -2466,9 +2375,6 @@ pub fn check_invariants(
             let sany = environment
                 .create_unsubstituted_level_analyzer()
                 .analyze_definition(definition, &levels::Scope::default())?;
-            // An invariant TLC admits by SANY's level whose substitute is an action or a
-            // temporal formula, TLC evaluates as it is, of the state alone: it fails on a primed
-            // variable as on a temporal operator it reaches.
             levels = sany;
         }
         if levels.data.level >= ACTION_LEVEL {
@@ -2487,8 +2393,6 @@ pub fn check_invariants(
     Ok((!evaluator.is_deferring()).then_some(constant_true))
 }
 
-/// The LET definitions named so, of any definition's body, once each, and whether a LET's
-/// definition without parameters is a name of one.
 fn get_let_definitions(name: &str, environment: &Environment) -> (Vec<Rc<Definition>>, bool) {
     let mut found: Vec<Rc<Definition>> = Vec::new();
     let mut is_named = false;
@@ -2525,7 +2429,6 @@ pub fn is_command_line_invariant(name: &str) -> bool {
     name.starts_with("__DebuggerExpr__")
 }
 
-/// `getSpecification` (`search.ts`).
 pub fn get_specification(
     config: &crate::config::ModelConfig,
     environment: &Environment,
@@ -2722,7 +2625,6 @@ pub fn read_specification(
                             lookup_scope(item.scope.as_ref(), written).map(|(_, binding)| binding),
                             get_definition(written, environment).map(|definition| &definition.kind),
                         ) {
-                            // A LET's definition, which the expansion names as it reads it.
                             (Some(Binding::Closure { params, .. }), _) => !params.is_empty(),
                             (
                                 Some(Binding::Thunk {
@@ -2793,8 +2695,6 @@ pub fn read_specification(
                             .definitions
                             .contains_key(&*expression.reference().unwrap_or_default())
                 };
-                // A LET's definition taken whole reads, through the parameters, an expression that
-                // is no name.
                 let may_name_variable = if is_bound {
                     !matches!(
                         lookup_scope(item.scope.as_ref(), name),
@@ -2865,9 +2765,6 @@ pub fn read_specification(
                                 );
                             has_action_parameter_cast |=
                                 matches!(failure, Some(ActionSplitFailure::FormalParameter));
-                            // The engine declines a variable it finds TLC splits to as TLC builds
-                            // its `Tool`, but sees `A` only as the name of the scope the front end
-                            // binds around it, so the front end declines that.
                             has_action_variable_cast |= item.scope.is_some()
                                 && matches!(failure, Some(ActionSplitFailure::Variable));
                             has_action_constant_cast |=
@@ -2923,7 +2820,6 @@ pub fn read_specification(
     })();
     read?;
     if next_actions.len() > 1 {
-        // `processConfigSpec`: EC.TLC_CANT_HANDLE_TOO_MANY_NEXT_STATE_RELS.
         return Err(FrontError::Config(
             "The specification contains more than one conjunct of the form [][Next]_v,\nbut TLC can handle only specifications with one next-state relation.".to_owned(),
         ));
@@ -3043,13 +2939,8 @@ fn action_argument_level(
         .map(|data| data.level)
 }
 
-/// Why the front end declines a substituted constant applied as the next-state action to an
-/// argument it can't tell TLC evaluates without fail as it splits the action.
 pub(crate) const UNKNOWN_ARGUMENT: &str = "a substituted constant applied as the next-state action to an argument the front end can't tell TLC evaluates without fail as it splits the action";
 
-/// Why the front end declines a substituted constant applied as the next-state action to an
-/// argument that prints or draws, which TLC evaluates once as it splits the action, binding the
-/// value it then reads, or where it fails.
 pub(crate) const SHOWN_ARGUMENT: &str = "a substituted constant applied as the next-state action to an argument that prints or draws, which TLC evaluates once as it splits the action";
 
 enum ActionSplitFailure {
@@ -3059,9 +2950,6 @@ enum ActionSplitFailure {
     /// A declared constant the configuration substitutes a definition for, whose declaration
     /// `getActionsAppl` casts to OpDefNode where it doesn't split the definition.
     Constant,
-    /// A substituted constant applied to an argument whose evaluation as `getActionsAppl`
-    /// evaluates it the front end can't follow, with why: whether it fails, so that TLC casts,
-    /// or what it prints or draws there.
     UnknownArgument(&'static str),
     Other,
 }
@@ -3104,7 +2992,6 @@ fn substituted_constant_split_failure(
         _ => &[],
     };
     let DefinitionKind::Operator { params, .. } = &definition.kind else {
-        // A function's definition has no formal parameters to bind an argument to.
         return if args.is_empty() { Some(None) } else { cast };
     };
     if params.len() != args.len()
@@ -3155,9 +3042,6 @@ fn substituted_constant_split_failure(
     }) {
         return Some(Some(ActionSplitFailure::UnknownArgument(UNKNOWN_ARGUMENT)));
     }
-    // An argument the front end binds no value to (a builtin's, as `C(Nat)`) the body reads as
-    // the expression; an operator's argument it can't bind leaves the body unknown, which it
-    // takes for one that splits, as the engine did before.
     let bound = match bind_operator_arguments(params, args, None, scope, environment) {
         Ok(bound) => bound,
         Err(_) if params.iter().all(|param| param.arity == 0) => {
@@ -3192,25 +3076,6 @@ fn substituted_constant_split_failure(
     )
 }
 
-// Whether TLC evaluates an expression of constant level without fail, as it evaluates a
-// substituted constant's argument splitting the next-state action (`Tool.eval`):
-// - a literal integer or string, TRUE, FALSE, BOOLEAN, STRING, Nat or Int;
-// - a tuple, set enumeration, record, set of records, set of functions, product, SUBSET or Seq
-//   of such, which TLC builds without comparing or looking into the parts (`SubsetValue`,
-//   `SetOfFcnsValue` are lazy);
-// - `{x \in S : P}` and `[x \in S |-> e]` over Nat or Int, which aren't `Reducible`, so that
-//   TLC keeps them lazy and evaluates neither P nor e (`SetPredValue`, `FcnLambdaValue`), and the
-//   union of such a set with one of the others (`SetCupValue`);
-// - the length of a tuple of such, and a sum or difference of such lengths and literals;
-// - an element of a tuple of such at an index it writes within the tuple, a field of a record of
-//   such it writes, or the value at an integer it writes of a function of one bound variable over
-//   Nat or Int whose body is such or the variable;
-// - a LET of such, where a function the LET defines over such sets is lazy (`makeRecursive`)
-//   and another definition's body is such;
-// - a definition of no parameters whose body is such, and a bound parameter that holds a value or
-//   is such.
-// `bound` holds the names of function constructors' bound variables, and `lets` the definitions
-// of the LETs around.
 fn is_unfailing_argument(
     expression: &Expr,
     scope: Option<&Rc<Scope>>,
@@ -3241,7 +3106,6 @@ fn is_unfailing_argument(
             && standard(set, &["Naturals", "Integers"])
                 .is_some_and(|name| matches!(&*name, "Nat" | "Int"))
     };
-    // A small integer, of a literal, a tuple's length, or a sum or difference of such.
     fn is_small_integer(
         expression: &Expr,
         is_unfailing: &dyn Fn(&Expr) -> bool,
@@ -3325,8 +3189,6 @@ fn is_unfailing_argument(
             let Some(index) = integer(index) else {
                 return false;
             };
-            // The function as written, through the LET definitions and the definitions of no
-            // parameters that name it.
             let mut function = function.clone();
             let mut defined = None;
             for _ in 0..16 {
@@ -3484,8 +3346,6 @@ fn is_unfailing_argument(
     }
 }
 
-// The name of the builtin an expression applies, where it is TLC's own or the standard module's
-// among `modules` that defines it, and not one the spec or the configuration redefines.
 fn get_standard_builtin(
     expression: &Expr,
     environment: &Environment,
@@ -3511,8 +3371,6 @@ fn get_standard_builtin(
     is_builtin.then_some(name)
 }
 
-// The integer an expression writes, of a literal or a sum or difference of such, small enough
-// that TLC's arithmetic doesn't overflow.
 fn get_written_integer(expression: &Expr, environment: &Environment) -> Option<f64> {
     match &expression.kind {
         ExpressionKind::Number { value, .. } if value.fract() == 0.0 && value.abs() < 1e6 => {
@@ -3537,8 +3395,6 @@ fn get_written_integer(expression: &Expr, environment: &Environment) -> Option<f
     }
 }
 
-// The integers of a set an expression writes, of a set enumeration of written integers or an
-// interval of two, where TLC builds it without fail and draws from it as from any.
 fn get_written_integers(expression: &Expr, environment: &Environment) -> Option<Vec<f64>> {
     let mut values = Vec::new();
     match &expression.kind {
@@ -3573,12 +3429,6 @@ fn get_written_integers(expression: &Expr, environment: &Environment) -> Option<
     Some(values)
 }
 
-// Whether an argument is a draw of TLC's or the Randomization module's that can't fail: an
-// element of a nonempty set of integers it writes (`get_written_integers`), as
-// `RandomElement({1, 2})` or `RandomElement(1..4)`; a subset of such a set, empty too, of a
-// size it writes, not negative (`RandomSubset(1, {1, 2})`, `RandomSubset(1, {})`):
-// `SubsetEnumerator` draws as many indices as it is asked for, more than the set has too, and
-// fails at none; such a draw's TLCEval, or its union with a set of integers it writes.
 fn is_infallible_draw(arg: &Expr, environment: &Environment) -> bool {
     let ExpressionKind::Apply { args, .. } = &arg.kind else {
         return false;
@@ -3611,8 +3461,6 @@ fn is_infallible_draw(arg: &Expr, environment: &Environment) -> bool {
                     && is_infallible_draw(right, environment))
         }
         _ => {
-            // A sum or difference of a draw of an integer and a written integer or another such
-            // draw.
             let is_drawn_integer = |operand: &Expr| {
                 matches!(
                     operand.reference().as_deref(),
@@ -3639,11 +3487,6 @@ fn is_infallible_draw(arg: &Expr, environment: &Environment) -> bool {
     }
 }
 
-// How many of the applications of a builtin that draws the spec writes, counted as
-// `count_all_draws` counts them, show nothing of what they draw: those within an argument that
-// is an infallible draw (`is_infallible_draw`) of a substituted constant's application, whose
-// definition's body never names the parameter; and an element of a set it writes of one
-// integer (`RandomElement({0})`), which draws that integer whatever the generator gives.
 fn count_hidden_draws(environment: &Environment) -> usize {
     let count = |root: &Expr| {
         let mut count = 0;
@@ -3737,8 +3580,6 @@ fn count_hidden_draws(environment: &Environment) -> usize {
         .sum()
 }
 
-// How many applications of a builtin that draws the spec writes anywhere: in each of its
-// definitions, read or not, and in its assumptions.
 fn count_all_draws(environment: &Environment) -> usize {
     let mut seen = std::collections::HashSet::new();
     environment
@@ -3765,7 +3606,6 @@ fn count_all_draws(environment: &Environment) -> usize {
         .sum()
 }
 
-// Whether an expression names `name` anywhere within it.
 fn is_named_in(expression: &Expr, name: &Name) -> bool {
     let mut pending = vec![expression.clone()];
     while let Some(expression) = pending.pop() {
@@ -3902,11 +3742,8 @@ impl SubscriptCheck {
     }
 }
 
-/// Why the front end can't follow a subscript as TLC reads it.
 struct Unfollowed(&'static str);
 
-/// How deep the collector reads before it takes the reading for one that doesn't end, far deeper
-/// than a subscript's operators nest, and short of the front end's stack.
 const MAXIMUM_SUBSCRIPT_DEPTH: usize = 256;
 
 /// Why the collector stops where an operator leads back to itself: TLC's collector reads it again
@@ -3914,22 +3751,15 @@ const MAXIMUM_SUBSCRIPT_DEPTH: usize = 256;
 /// says.
 const RECURSIVE_SUBSCRIPT: &str = "a subscript of [][Next]_v that an operator leads back to itself, which TLC reads until its stack overflows";
 
-/// `processConfigSpec`'s `SubscriptCollector`: the state variables in the subscript of
-/// `[][Next]_v`, through tuples, the operators it applies and the definitions it names, where TLC
-/// holds them as operators. Any other builtin it ignores, and anything but an operator's
-/// application it can't read, a number or a string, after which TLC warns that it can't tell.
 struct SubscriptCollector<'a, 'b> {
     environment: &'a Environment,
     startup: &'a crate::startup::StartupModel,
     evaluator: Option<&'a Evaluator<'b>>,
-    /// How deep the reading is.
     depth: std::cell::Cell<usize>,
-    /// Whether a reading went deeper than any that ends.
     is_overflowed: std::cell::Cell<bool>,
 }
 
 impl SubscriptCollector<'_, '_> {
-    /// What TLC finds of the subscript.
     fn check(&self, subscript: &Expr, scope: Option<&Rc<Scope>>) -> Result<SubscriptCheck> {
         let mut found = Vec::new();
         match self.enter(subscript, scope, &mut found) {
@@ -3948,12 +3778,7 @@ impl SubscriptCollector<'_, '_> {
         ))
     }
 
-    /// Whether an expression of constant level evaluates without fail, which TLC then holds as a
-    /// value as it starts: literals, tuples, set enumerations and records of such, what Print and
-    /// PrintT print of such, and definitions of such.
     fn is_total(&self, expression: &Expr) -> bool {
-        // A definition that names itself, which TLC computes until its stack overflows, as its
-        // collector reads one.
         if self.depth.get() >= MAXIMUM_SUBSCRIPT_DEPTH {
             self.is_overflowed.set(true);
             return false;
@@ -3964,7 +3789,6 @@ impl SubscriptCollector<'_, '_> {
         is_total
     }
 
-    /// `is_total`, where a definition that names itself is a reading that doesn't end.
     fn total(&self, expression: &Expr) -> std::result::Result<bool, Unfollowed> {
         let is_total = self.is_total(expression);
         if self.is_overflowed.get() {
@@ -4014,15 +3838,12 @@ impl SubscriptCollector<'_, '_> {
         }
     }
 
-    // `enter`: false where TLC gives up on the subscript.
     fn enter(
         &self,
         expression: &Expr,
         scope: Option<&Rc<Scope>>,
         found: &mut Vec<Name>,
     ) -> std::result::Result<bool, Unfollowed> {
-        // The collector reads every expression a finite spec gives it but where an operator leads
-        // back to itself, so a reading this deep is one that doesn't end.
         if self.depth.get() >= MAXIMUM_SUBSCRIPT_DEPTH {
             return Err(Unfollowed(RECURSIVE_SUBSCRIPT));
         }
@@ -4105,7 +3926,6 @@ impl SubscriptCollector<'_, '_> {
                 ));
             }
             ExpressionKind::Identifier { .. } | ExpressionKind::Apply { .. } => {}
-            // TLC ignores the other builtins.
             _ => return Ok(true),
         }
         let Some(name) = expression.reference() else {
@@ -4141,7 +3961,6 @@ impl SubscriptCollector<'_, '_> {
                     return self.enter(bound, bound_scope.as_ref(), found);
                 }
                 Binding::Literal { expression, .. } => return self.enter(expression, None, found),
-                // A value TLC holds as one: a quantifier's element, or a constant's.
                 Binding::Value(_) => return Ok(true),
                 Binding::Closure { .. } => {}
             }
@@ -4151,7 +3970,6 @@ impl SubscriptCollector<'_, '_> {
                 found.push(name);
                 return Ok(true);
             }
-            // A constant or a definition the configuration gives a value TLC holds as the value.
             if environment.constants.contains_key(&name) {
                 return Ok(true);
             }
@@ -4171,7 +3989,6 @@ impl SubscriptCollector<'_, '_> {
                 let Some(definition) = environment.definitions.get(target) else {
                     return Err(unfollowed);
                 };
-                // A function definition's body is a function constructor, a builtin it ignores.
                 let DefinitionKind::Operator { params, .. } = &definition.kind else {
                     return Ok(true);
                 };
@@ -4192,9 +4009,6 @@ impl SubscriptCollector<'_, '_> {
         let Some((params, body, closure_scope)) =
             resolve_apply_operator(expression, scope, environment)
         else {
-            // A builtin, which TLC ignores, or a function definition, a builtin's application
-            // where TLC doesn't hold its value. A name an INSTANCE substitutes, which TLC reads
-            // through the substitution's value, the front end doesn't follow.
             if environment.builtins.contains_key(&name)
                 || get_definition(&name, environment).is_some()
             {
@@ -4279,21 +4093,17 @@ pub struct ActionProperty {
     pub scope: Option<Rc<Scope>>,
 }
 
-/// `getProperties` (`search.ts`).
 #[derive(Default)]
 pub struct Properties {
     pub initial_predicates: Vec<Property>,
     pub invariants: Vec<Property>,
     pub action_properties: Vec<ActionProperty>,
     pub liveness: Vec<Property>,
-    /// Whether a property's \A was unrolled, as `Expansion::is_unrolled`.
     pub is_unrolled: bool,
     /// The properties TLC warns are state formulas, which it checks only on the initial states.
     pub state_level: Vec<Name>,
 }
 
-/// `getConfigPredicate`: the definition of what the configuration names, or none for a constant
-/// whose value is TRUE.
 fn get_config_predicate<'a>(
     kind: &str,
     name: &str,
@@ -4363,8 +4173,6 @@ fn get_config_predicate<'a>(
 
 const BOOK: &str = "https://lamport.azurewebsites.net/tla/book.html";
 
-/// `getActionPropertyMessage`: TLC's error for a property that is an action, which says how to
-/// make `[A]_v`, `<<A>>_v` or another action a temporal formula.
 fn get_action_property_message(name: &str, conjunct: &Expr) -> String {
     let at = describe_range(conjunct);
     let advice = match conjunct.kind {
@@ -4383,9 +4191,6 @@ fn get_action_property_message(name: &str, conjunct: &Expr) -> String {
     )
 }
 
-/// The level SANY gives a definition, where the configuration substitutes a definition for a
-/// declared constant of the root module and that substitute changes the definition's level, or
-/// none where no substitute changes it.
 fn get_substituted_level_change(
     definition: &Rc<Definition>,
     environment: &Environment,
@@ -4565,7 +4370,6 @@ pub fn get_properties(
                     continue;
                 }
             }
-            // `getLevelBound` again, as `processConfigProps` sorts the conjunct by it.
             match crate::startup::get_level_bound(environment, conjunct, item.scope.as_ref()) {
                 0 | 1 => properties.initial_predicates.push(Property {
                     name: part_name,
@@ -4731,8 +4535,6 @@ pub fn get_constant_predicates(
                 definition.body.kind,
                 ExpressionKind::Number { .. } | ExpressionKind::String { .. }
             )
-            // `defns` keeps the operator, whose body the configuration's checks evaluate
-            // (`is_computed_as_substitute`, which declines a shape it can't tell first).
             && !matches!(
                 is_computed_as_substitute(&name, definition, environment),
                 Ok(true)

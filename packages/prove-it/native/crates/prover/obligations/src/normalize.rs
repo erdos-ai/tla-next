@@ -1,12 +1,5 @@
 //! A port of tlapm's Module.Elab: normalization anonymizes a module unit by unit and expands each
 //! instance into the units of the module it instantiates.
-//! A port of `src/obligations/normalize.ts`.
-//!
-//! The TypeScript's anonymizer calls back into `expandInstance` with the pipeline. The Rust lends
-//! the pipeline's other fields to the anonymizer as an `AnonymizerHost`, which `Expander` is, and
-//! the warning sink sits in a `RefCell` so that `lambdify` and the host can both report to it.
-//! The module maps are only looked up, so they are `HashMap`s, and they hold each module in an
-//! `Rc` so that copying one, as each axiom, theorem and USE does, is cheap.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -46,12 +39,10 @@ pub struct Pipeline<'sink, 'warn> {
     pub on_warning: RefCell<&'sink mut Warn<'warn>>,
 }
 
-/// The pipeline without its anonymizer: what the anonymizer calls back with.
 struct Expander<'pipeline, 'sink, 'warn> {
     salts: &'pipeline Counter,
     latest_modules: &'pipeline HashMap<String, Rc<Mule>>,
     on_warning: &'pipeline RefCell<&'sink mut Warn<'warn>>,
-    // The modules whose instantiated body is being expanded, innermost last.
     instantiating: Vec<String>,
 }
 
@@ -88,7 +79,6 @@ fn split<'pipeline, 'sink, 'warn>(
     )
 }
 
-/// `{...unit, ...changes}`: the unit's location on another core.
 fn with_core(unit: &ModuleUnit, core: ModuleUnitCore) -> ModuleUnit {
     ModuleUnit {
         core,
@@ -250,9 +240,6 @@ fn lambdify_body(
     )
 }
 
-// lambdify_enabled_cdot: the ENABLED and \cdot of each definition and theorem statement bind
-// their variables before instantiation substitutes for them. A theorem that cannot be lambdified
-// states TRUE.
 fn lambdify_units(
     anonymizer: &mut Anonymizer,
     expander: &mut Expander,
@@ -283,7 +270,6 @@ fn lambdify_units(
     })
 }
 
-/// The first parameter a parameter declaration declares, and the declaration without it.
 fn split_parameter(unit: &ModuleUnit) -> Result<Option<(String, ModuleUnit)>> {
     Ok(match &unit.core {
         ModuleUnitCore::Constants { declarations } => {
@@ -318,7 +304,6 @@ fn split_parameter(unit: &ModuleUnit) -> Result<Option<(String, ModuleUnit)>> {
     })
 }
 
-// apply_subst: each parameter declaration of the instancee gives way to its substitute.
 fn apply_parameters(
     units: Vec<ModuleUnit>,
     substitutes: &[(String, Expr)],
@@ -359,8 +344,6 @@ fn apply_parameters(
     Ok(body)
 }
 
-// resub_for: references to the instancee's own units become applications to the instance
-// arguments, which the definitions now bind themselves.
 fn get_local_substitution(
     count: usize,
     argument_count: usize,
@@ -449,8 +432,6 @@ fn get_localized_name(prefix: &str, name: &str) -> String {
     }
 }
 
-// localize: names the instancee's units under the instance name, salting its local definitions, and
-// abstracts each over the instance arguments.
 fn localize(
     expander: &Expander,
     units: Vec<ModuleUnit>,
@@ -604,8 +585,6 @@ fn localize(
     Ok(body)
 }
 
-// localize_axioms: an axiom becomes a hypothesis of each theorem after it, and a named one also a
-// definition.
 fn localize_axioms(units: Vec<ModuleUnit>) -> Result<Vec<ModuleUnit>> {
     let mut body = Vec::new();
     let mut rest = units;
@@ -683,7 +662,6 @@ fn localize_axioms(units: Vec<ModuleUnit>) -> Result<Vec<ModuleUnit>> {
     Ok(body)
 }
 
-/// The names the module declares as constants or variables, once each, in order.
 fn get_parameters(module: &Mule) -> Vec<String> {
     let mut parameters: Vec<String> = Vec::new();
     for unit in &module.body {
@@ -704,7 +682,6 @@ fn get_parameters(module: &Mule) -> Vec<String> {
     parameters
 }
 
-/// `Map.set` on the insertion-ordered entries.
 fn set_entry(entries: &mut Vec<(String, Expr)>, name: &str, expression: Expr) {
     match entries.iter_mut().find(|entry| entry.0 == name) {
         Some(entry) => entry.1 = expression,
@@ -712,7 +689,6 @@ fn set_entry(entries: &mut Vec<(String, Expr)>, name: &str, expression: Expr) {
     }
 }
 
-// Module.Elab.instantiate: the units of an instantiated module, in the context of the instance.
 #[allow(clippy::too_many_arguments)]
 fn instantiate(
     anonymizer: &mut Anonymizer,
@@ -910,7 +886,6 @@ pub fn normalize(
         name.as_deref()
             .is_some_and(|name| find_named(current, name).is_some())
     };
-    // Instantiated units arrive anonymized.
     let mut queue: Vec<(ModuleUnit, bool)> = module
         .body
         .iter()
@@ -1160,14 +1135,6 @@ mod tests {
     use crate::proof::{QedStep, Step, StepCore, StepNumber, Usable, UseDef, UseDefCore};
     use crate::simplify::create_simplifier;
 
-    // Each fixture is what `getObligations` handed `normalize.ts` under Bun, for one main module:
-    // `(fixture file counter modules calls)`, with the counter when normalization starts, the
-    // flattened modules in schedule order (a standard one by name), and what each call to
-    // `normalize` gave: `(ok length hash counter salts warnings-length warnings-hash)` for the
-    // normalized module as an S-expression, or `(error message failure exception ...)` for the
-    // error it threw. The warnings are each `channel: text`, joined by newlines. A location
-    // names its file only when it is not the main one.
-
     #[derive(Debug)]
     enum Sexp {
         Atom(String),
@@ -1299,7 +1266,6 @@ mod tests {
         items(sexp).iter().map(read).collect()
     }
 
-    /// `@line:column-line:column`, then `@file` when the file is not the main one.
     fn read_locus(sexp: &Sexp) -> Option<Locus> {
         optional(sexp, |sexp| {
             let mut parts = atom(sexp).trim_start_matches('@').splitn(2, '@');
@@ -2009,8 +1975,6 @@ mod tests {
         }
     }
 
-    // The writer of `emit.ts`'s S-expressions, whose strings escape spaces.
-
     fn str(value: &str) -> String {
         quote_json(value).replace(' ', "\\u0020")
     }
@@ -2590,7 +2554,6 @@ mod tests {
         }
     }
 
-    /// A call as the fixture records it, with its strings unescaped.
     fn show_call(call: &Sexp) -> String {
         let fields = items(call);
         let show = |sexp: &Sexp| match sexp {
@@ -2600,8 +2563,6 @@ mod tests {
         fields.iter().map(show).collect::<Vec<_>>().join(" ")
     }
 
-    /// Replays the fixture's calls to `normalize` and gives each one's result, as `show_call`
-    /// shows the fixture's, beside the expected one.
     fn replay(fixture: &str) -> Vec<(String, String)> {
         let sexp = parse(fixture);
         let fields = items(&sexp);
@@ -2687,9 +2648,6 @@ mod tests {
 
     const PARAMETRIC_WARNING: &str = "stderr: File \"M.tla\", line 8, characters 1-8:\nWarning: Instancing produces parametric theorems.\nSuch theorems will be forcibly hidden and cannot be cited.\n(This warning appears at-most once per INSTANCE declaration.)";
 
-    /// `expandInstance` on `N(args) == INSTANCE module WITH S <- T` in a context of `T`, with the
-    /// latest modules holding `EXPANDED_MODULE`: the definitions and the salts after, or the error,
-    /// and the warnings.
     fn expand(args: &str, module: &str) -> (String, Vec<String>) {
         MAIN.with(|main| *main.borrow_mut() = Rc::from("M.tla"));
         let warnings = Rc::new(RefCell::new(Vec::new()));

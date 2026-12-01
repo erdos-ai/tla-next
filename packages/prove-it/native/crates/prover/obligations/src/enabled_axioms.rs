@@ -1,11 +1,3 @@
-//! Module.Elab's check_enabled_axioms_usage and check_enabled_axioms_map (`m_elab.ml`): whether a
-//! theorem's simplified proof cites the ENABLEDaxioms directive anywhere, and if so, at each leaf,
-//! the level of the assumptions the leaf depends on, which the directive's rule is sound for only
-//! up to level 1. A leaf that cites the directive among assumptions of a higher level gets an
-//! error note at its location and the property `enabledaxioms` false, which Prep.expand_enabled_cdot
-//! refuses; every other leaf gets it true.
-//! A port of `src/obligations/enabled-axioms.ts`.
-
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -19,21 +11,16 @@ use crate::generate::{at_nowhere, get_step_definition, set_definition, set_expre
 use crate::levels::{get_context_level, get_level_info};
 use crate::proof::{Proof, ProofCore, QedStep, Step, StepCore, get_step_name};
 
-/// The visitor's state: the context, the level of the enclosing proof (`level`, a reference an
-/// assertion's proof writes and a SUFFICES replaces) and `sm`, the level each step name stands
-/// for.
 struct State {
     context: Vec<Hyp>,
     level: Rc<Cell<usize>>,
     step_levels: HashMap<String, usize>,
 }
 
-/// Expr.Visit.bump's dummy hypothesis: a fact that is `At`, which the level checks skip.
 fn dummy_fact() -> Hyp {
     get_fact(at_nowhere(), Visibility::Visible, Time::Always, None)
 }
 
-/// The hypothesis a fact at `index` of `context` refers to, where the fact is a reference.
 fn get_target<'context>(
     context: &'context [Hyp],
     index: usize,
@@ -72,14 +59,11 @@ fn get_define_hyp(definition: &crate::expression::Defn) -> Hyp {
 
 struct Checker<'warn, 'sink> {
     warn: &'sink mut Warn<'warn>,
-    /// check_enabled_axioms_usage: only find the directive, assign nothing.
     is_checking: bool,
     is_used: bool,
 }
 
 impl Checker<'_, '_> {
-    /// The levels an assertion's sequent gives its step: of its context's hypotheses alone
-    /// (`hyps_level`), and of the whole sequent (`Expr.Levels.get_level`).
     fn get_levels(&self, context: &[Hyp], sequent: &Sequent) -> Result<(usize, usize)> {
         if !self.is_checking {
             return Ok((0, 0));
@@ -89,7 +73,6 @@ impl Checker<'_, '_> {
         Ok((hyps, hyps.max(active)))
     }
 
-    /// check_usable: a leaf proof, whose usable facts simplification has made context facts.
     fn check_leaf(&mut self, state: &State, proof: &Proof, is_only: bool) -> Result<Proof> {
         let context = &state.context;
         if !self.is_checking {
@@ -125,9 +108,6 @@ impl Checker<'_, '_> {
         if is_only && !is_found {
             return Ok(with_soundness(proof, true));
         }
-        // check_steps, and check_assumptions where the proof's level is to be updated: a fact
-        // that names a step takes the level stored for it, a fact that names nothing else takes
-        // nothing, and any other fact its expression's level.
         let mut level = 0;
         for (index, expression) in &facts {
             let fact_level = match get_target(context, *index, expression) {
@@ -299,7 +279,6 @@ impl Checker<'_, '_> {
                 Ok((
                     State {
                         context,
-                        // The steps after a SUFFICES contribute to its proof's level.
                         level: proof_level,
                         step_levels,
                     },
@@ -323,7 +302,6 @@ impl Checker<'_, '_> {
                         fact.location.clone(),
                     ));
                 } else {
-                    // Proof.Visit's step bumps the context by the facts.
                     context.extend(usable.facts.iter().map(|_| dummy_fact()));
                     step_levels.insert(name, 1);
                 }
@@ -349,7 +327,6 @@ impl Checker<'_, '_> {
                     step.clone(),
                 ))
             }
-            // Proof.Simplify.simplify has removed these.
             StepCore::Pcase { .. }
             | StepCore::Have { .. }
             | StepCore::Take { .. }

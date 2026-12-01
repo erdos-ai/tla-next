@@ -1,6 +1,4 @@
 // Ported from Zenon's ext_tla.ml, as shipped in tlapm. Copyright 2008 INRIA, see LICENSE.
-//! What the rules of the TLA+ extension share: the symbols it knows, a literal taken apart, and the
-//! nodes it makes.
 
 use std::rc::Rc;
 
@@ -10,7 +8,6 @@ use crate::index_table::Index;
 use crate::node::{Node, Priority, make_node};
 use crate::proof::{Rule, RuleName};
 
-/// A node, or Zenon's Stop: the rules after it don't apply to the formula.
 #[derive(Clone)]
 pub enum Item {
     Node(Rc<Node>),
@@ -110,8 +107,6 @@ pub struct TlaContext<'a> {
     pub exprs: &'a Expressions,
 }
 
-/// A formula that the propositional rules look at: a literal, its atom and, when the atom relates
-/// two terms, the atom as a relation.
 pub struct Literal<'a> {
     pub context: TlaContext<'a>,
     pub formula: Expr,
@@ -122,7 +117,6 @@ pub struct Literal<'a> {
 }
 
 impl Literal<'_> {
-    /// The relation's symbol, or "" when the atom isn't a relation, for `relation?.symbol`.
     pub fn relation_symbol(&self) -> &str {
         self.relation
             .as_ref()

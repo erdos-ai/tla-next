@@ -172,7 +172,6 @@ impl Expr {
         self.kind == Kind::Meta
     }
 
-    /// An application to two arguments, such as an equality or another relation between terms.
     pub fn is_relation(&self) -> bool {
         self.kind == Kind::App && self.args.len() == 2
     }
@@ -181,7 +180,6 @@ impl Expr {
         self.kind == Kind::Not && self.args[0].is_relation()
     }
 
-    /// Whether `name` is free in the expression.
     pub fn has_free_var(&self, name: &str) -> bool {
         self.free_vars.iter().any(|free| &**free == name)
     }
@@ -358,7 +356,6 @@ fn is_equal_body(left_var: &Expr, right_var: &Expr, left: &Expr, right: &Expr) -
             ))
 }
 
-/// Zenon's HashedExpr.equal on two binders whose children are already hash-consed.
 fn is_same_binder(left: &Expr, right: &Expr) -> bool {
     left.kind == right.kind
         && left.symbol == right.symbol
@@ -399,7 +396,6 @@ pub fn compare_utf16(left: &str, right: &str) -> Ordering {
     left.encode_utf16().cmp(right.encode_utf16())
 }
 
-/// A substitution, as pairs of a variable and its value.
 pub type Substitution = Vec<(Expr, Expr)>;
 
 fn lookup(map: &[(Expr, Expr)], variable: &Expr) -> Option<Expr> {
@@ -418,14 +414,10 @@ fn has_conflict(variable: &Expr, map: &[(Expr, Expr)]) -> bool {
     map.iter().any(|pair| pair.1.has_free_var(&variable.symbol))
 }
 
-/// An expression's kind, symbol and the ids of its arguments.
 type InternKey = (Kind, Rc<str>, Vec<u32>);
 
-/// The store of one run's expressions, and the operations that build expressions in it.
 pub struct Expressions {
-    /// Binders are hash-consed by hash, since they're equal up to the names of their variables.
     binders: RefCell<HashMap<u32, Vec<Expr>>>,
-    /// Other expressions are equal exactly when their kind, symbol and children are.
     interned: RefCell<HashMap<InternKey, Expr>>,
     string_hashes: RefCell<HashMap<Rc<str>, u32>>,
     next_id: Cell<u32>,
@@ -710,8 +702,6 @@ impl Expressions {
         self.evar(&name)
     }
 
-    /// A binder's variable for a substitution, renamed when the substituted values capture it, and
-    /// the substitution to apply to its body.
     fn enter_binder(&self, expression: &Expr, map: &[(Expr, Expr)]) -> (Expr, Substitution) {
         let variable = &expression.args[0];
         let rest: Substitution = map

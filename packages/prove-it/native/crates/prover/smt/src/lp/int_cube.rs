@@ -1,9 +1,5 @@
 // Ported from Z3 (src/math/lp/int_cube.cpp, and tighten_term_bounds_by_delta and
-// round_to_integer_solution in src/math/lp/lar_solver.cpp), MIT license, see z3-license.txt. The
-// cube test: when the bounds of every term shrunk by half the sum of its integer coefficients still
-// admit a solution, rounding that solution gives an integer one. The largest cube test maximizes
-// the edge of that cube instead, and when the edge is below 1 it rounds the center and flips
-// rounded columns to repair the bounds the rounding broke.
+// round_to_integer_solution in src/math/lp/lar_solver.cpp), MIT license, see z3-license.txt.
 use std::collections::{HashMap, HashSet};
 
 use prove_num::Rational;
@@ -20,8 +16,6 @@ fn get_half() -> Rational {
     Rational::from_i64(1).div(&Rational::from_i64(2))
 }
 
-// get_cube_delta_for_term: an infinitesimal for x - y over integers, nothing for x + y, and
-// otherwise half the sum of the integer coefficients.
 fn get_cube_delta(solver: &LarSolver<'_>, term: &LarTerm) -> Impq {
     if term.size() == 2 {
         let mut is_plus_seen = false;
@@ -61,8 +55,6 @@ fn add_var_bound(solver: &mut LarSolver<'_>, column: usize, kind: ConstraintKind
     solver.activate(index);
 }
 
-// tighten_term_bounds_by_delta: whether the bounds of the column stay apart when each moves inward
-// by delta.
 fn tighten_term_bounds(solver: &mut LarSolver<'_>, column: usize, delta: &Impq) -> bool {
     let core = &solver.core;
     let has_upper = core.has_upper_bound(column);
@@ -102,10 +94,7 @@ fn tighten_term_bounds(solver: &mut LarSolver<'_>, column: usize, delta: &Impq) 
     true
 }
 
-// round_to_integer_solution: integer columns without terms round to the nearest integer, and the
-// terms that use them take their new values.
 fn round_to_integer_solution(solver: &mut LarSolver<'_>) {
-    // Only looked up, never iterated.
     let mut rounded = HashSet::new();
     for column in 0..solver.get_column_count() {
         if !solver.is_int(column) || solver.has_term(column) {
@@ -139,7 +128,6 @@ fn round_to_integer_solution(solver: &mut LarSolver<'_>) {
     }
 }
 
-// r_basis_has_inf_int.
 fn has_basic_inf_int(solver: &LarSolver<'_>) -> bool {
     solver
         .core
@@ -148,7 +136,6 @@ fn has_basic_inf_int(solver: &LarSolver<'_>) -> bool {
         .any(|column| solver.is_int(*column) && !solver.get_value(*column).is_int())
 }
 
-// int_cube::operator(): whether the cube test found an integer solution.
 pub fn find_cube(solver: &mut LarSolver<'_>) -> bool {
     solver.push();
     for index in 0..solver.terms.len() {
@@ -173,8 +160,6 @@ pub fn find_cube(solver: &mut LarSolver<'_>) -> bool {
     true
 }
 
-// add_edge_rows_for_term: the term column moved inward by the edge times delta stays within its
-// bounds, through a new term for each bound.
 fn add_edge_rows(solver: &mut LarSolver<'_>, column: usize, edge: usize) -> Result<bool, SmtError> {
     let delta = get_cube_delta(solver, solver.get_term(column)?);
     if delta.is_zero() {
@@ -212,7 +197,6 @@ fn add_edge_rows(solver: &mut LarSolver<'_>, column: usize, edge: usize) -> Resu
     Ok(true)
 }
 
-// sat_after_rounding.
 fn round_center(solver: &mut LarSolver<'_>) -> bool {
     round_to_integer_solution(solver);
     solver.status = LP_FEASIBLE;
@@ -220,14 +204,12 @@ fn round_center(solver: &mut LarSolver<'_>) -> bool {
     true
 }
 
-// A rounded column, its floor, and whether it sits at its floor plus one.
 struct FlipCandidate {
     column: usize,
     floor: Rational,
     is_at_high: bool,
 }
 
-// A term column with a bound, and its value while the repair flips columns.
 struct BoundedRow {
     column: usize,
     value: Impq,
@@ -252,8 +234,6 @@ fn get_step(flip: &FlipCandidate) -> Rational {
     }
 }
 
-// repair_rounded_candidate: while the bounded terms are violated, flips the rounded column that
-// decreases the total violation most, within a budget, and keeps the values when none is left.
 fn repair_rounded_candidate(
     solver: &mut LarSolver<'_>,
     flips: &mut [FlipCandidate],
@@ -278,7 +258,6 @@ fn repair_rounded_candidate(
     if flips.is_empty() {
         return Ok(false);
     }
-    // Only looked up, never iterated.
     let flip_of_column: HashMap<usize, usize> = flips
         .iter()
         .enumerate()
@@ -295,7 +274,6 @@ fn repair_rounded_candidate(
     let mut budget = (2 * flips.len() as u64).min(solver.settings().lcube_flips) as i64;
     let mut is_flipped = false;
     while !violation.is_zero() {
-        // budget-- > 0.
         let is_within_budget = budget > 0;
         budget -= 1;
         if !is_within_budget {
@@ -355,7 +333,6 @@ fn repair_rounded_candidate(
     Ok(true)
 }
 
-// round_and_repair: rounds the center of the cube and repairs it, or restores the center.
 fn round_and_repair(solver: &mut LarSolver<'_>) -> Result<bool, SmtError> {
     let backup = solver.core.x.clone();
     let mut flips = Vec::new();
@@ -385,8 +362,6 @@ fn round_and_repair(solver: &mut LarSolver<'_>) -> Result<bool, SmtError> {
     Ok(false)
 }
 
-// find_largest_cube: whether an integer solution comes from the largest cube that fits in the
-// bounds of the terms, with its edge as a new column that the optimizing simplex maximizes.
 pub fn find_largest_cube(solver: &mut LarSolver<'_>) -> Result<bool, SmtError> {
     solver.settings_mut().stats.lcube_calls += 1;
     solver.push();

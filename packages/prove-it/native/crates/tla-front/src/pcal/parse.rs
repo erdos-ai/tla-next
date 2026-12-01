@@ -1,5 +1,3 @@
-//! The translator's parser, as `src/pcal/parse.ts` ports `pcal.ParseAlgorithm`.
-
 use std::collections::HashSet;
 
 use super::ast::{
@@ -14,12 +12,10 @@ use super::{PcalError, PcalSession, bug, error, error_at};
 pub struct ParseResult {
     pub ast: Algorithm,
     pub omit_pc: bool,
-    /// ParseAlgorithm.omitStutteringWhenDone, kept only for a uniprocess algorithm.
     pub omit_stuttering_when_done: bool,
     pub has_default_initialization: bool,
 }
 
-/// ParseAlgorithm's static fields that Init resets for each algorithm.
 struct Parser<'a> {
     session: &'a mut PcalSession,
     reader: Reader,
@@ -42,12 +38,10 @@ struct Parser<'a> {
     omit_stuttering_when_done: bool,
 }
 
-/// PcalParams.DefaultVarInit: the value of a variable declared without one.
 fn create_default_var_init() -> Expr {
     create_normalized_expr(vec![vec![create_token("defaultInitValue", 0, 0)]])
 }
 
-/// ParseAlgorithm.Union.
 fn get_union(first: &[String], second: &[String]) -> Vec<String> {
     let mut result = first.to_vec();
     for (index, name) in second.iter().enumerate() {
@@ -58,7 +52,6 @@ fn get_union(first: &[String], second: &[String]) -> Vec<String> {
     result
 }
 
-/// ParseAlgorithm.HasEmptyIntersection.
 fn is_disjoint(first: &[String], second: &[String]) -> bool {
     !second.iter().any(|name| first.contains(name))
 }
@@ -71,7 +64,6 @@ fn get_pos(stmt: &StmtRef) -> Position {
     stmt.borrow().pos
 }
 
-/// The statements of a labeled statement, taken out to be changed and put back.
 fn take_labeled(stmt: &StmtRef) -> Vec<StmtRef> {
     match &mut stmt.borrow_mut().kind {
         StmtKind::LabeledStmt { stmts, .. } => std::mem::take(stmts),
@@ -90,7 +82,6 @@ fn get_first_label(stmts: &[StmtRef]) -> Option<usize> {
 }
 
 impl Parser<'_> {
-    /// ParseAlgorithm.ParsingError.
     fn parsing_error(&self, message: &str) -> PcalError {
         let last = &self.session.last_token;
         error(&format!(
@@ -146,7 +137,6 @@ impl Parser<'_> {
         Ok(self.peek_at_alg_token(1)? == token)
     }
 
-    /// ParseAlgorithm.PeekPastAlgToken: the rest of the line after the next token_number tokens.
     fn peek_past_alg_token(&mut self, token_number: usize) -> Result<String, PcalError> {
         if token_number < self.lookahead_size {
             return Err(bug(
@@ -333,7 +323,6 @@ impl Parser<'_> {
         Ok(result)
     }
 
-    /// ParseAlgorithm.IsLabelNext: an identifier followed by ":" but not ":=".
     fn is_label_next(&mut self) -> Result<bool, PcalError> {
         let keywords =
             "while if assert print else elsif either or end with when await skip call return goto";
@@ -626,7 +615,6 @@ impl Parser<'_> {
         Ok(create_stmt(pos, StmtKind::LabelEither { clauses }))
     }
 
-    /// ParseAlgorithm.InnerGetWith: "with x = e, y \in f" nests a with for each variable.
     fn get_with(&mut self, depth: usize) -> Result<StmtRef, PcalError> {
         if depth == 0 {
             self.gobble_this("with")?;
@@ -714,7 +702,6 @@ impl Parser<'_> {
         Ok(create_stmt(pos, StmtKind::Assign { ass }))
     }
 
-    /// The arguments of a call or macro call, through its ")" and ";".
     fn get_call_args(&mut self) -> Result<Vec<Expr>, PcalError> {
         let mut args = Vec::new();
         if !self.peek_past_alg_token(0)?.starts_with(')') {
@@ -898,8 +885,6 @@ impl Parser<'_> {
         })
     }
 
-    /// ParseAlgorithm.NeedsLabel: the label root and the next number no label of the algorithm
-    /// has.
     fn needs_label(&mut self, stmt: &StmtRef) {
         if !stmt.borrow().lbl.is_empty() {
             return;
@@ -917,8 +902,6 @@ impl Parser<'_> {
         self.added_labels_locs.push(stmt.pos.location());
     }
 
-    /// The variables a return, or a call of the procedure being labeled, assigns: those of every
-    /// procedure.
     fn get_procedure_vars(&self) -> Vec<String> {
         self.procedures
             .iter()
@@ -927,9 +910,6 @@ impl Parser<'_> {
             .collect()
     }
 
-    /// ParseAlgorithm.InnerAddLabels: labels the statements that must start a step, tracking the
-    /// variables assigned since the last label in out_assigned. True when the statement after the
-    /// sequence needs a label.
     fn add_labels(
         &mut self,
         stmts: &[StmtRef],
@@ -1098,8 +1078,6 @@ impl Parser<'_> {
         Ok(has_label || is_next_labeled)
     }
 
-    /// Splits a sequence into the statements before its first label and the labeled statements
-    /// from it on.
     fn split(
         &mut self,
         mut sequence: Vec<StmtRef>,
@@ -1113,8 +1091,6 @@ impl Parser<'_> {
         Ok((sequence, labeled))
     }
 
-    /// ParseAlgorithm.FixStmtSeq: splits each compound statement's sequences into the statements
-    /// before their first label and the labeled statements from it on.
     fn fix_stmt_seq(&mut self, stmts: &[StmtRef]) -> Result<(), PcalError> {
         for stmt in stmts {
             let kind = stmt.borrow().kind.name();
@@ -1183,7 +1159,6 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// ParseAlgorithm.InnerMakeLabeledStmtSeq: groups the statements into labeled statements.
     fn make_labeled_stmts(&mut self, stmts: Vec<StmtRef>) -> Result<Vec<StmtRef>, PcalError> {
         let mut result: Vec<StmtRef> = Vec::new();
         for stmt in stmts {
@@ -1383,7 +1358,6 @@ impl Parser<'_> {
         }
     }
 
-    /// ParseAlgorithm.ClassifyStmtSeq: a statement that ends a step can only end its sequence.
     fn classify_stmt_seq(&mut self, stmts: &mut [StmtRef]) -> Result<i32, PcalError> {
         for index in 0..stmts.len() {
             let stmt_class = self.classify_stmt(stmts, index)?;
@@ -1401,7 +1375,6 @@ impl Parser<'_> {
         Ok(0)
     }
 
-    /// ParseAlgorithm.AddLabelsToStmtSeq followed by MakeLabeledStmtSeq.
     fn make_labeled_stmt_seq(&mut self, stmts: Vec<StmtRef>) -> Result<Vec<StmtRef>, PcalError> {
         self.add_labels(&stmts, true, false, &[], &mut Vec::new())?;
         let result = self.make_labeled_stmts(stmts)?;
@@ -1411,7 +1384,6 @@ impl Parser<'_> {
         Ok(result)
     }
 
-    /// ParseAlgorithm.ExpandMacrosInStmtSeq: replaces each macro call with the macro's body.
     fn expand_macros_in_stmt_seq(
         &mut self,
         stmts: &mut Vec<StmtRef>,
@@ -1510,7 +1482,6 @@ impl Parser<'_> {
         }
     }
 
-    /// ParseAlgorithm.AddedMessagesError.
     fn added_labels_error(&self) -> PcalError {
         let header = if self.added_labels.len() > 1 {
             "Missing labels at the following locations:"
@@ -1649,7 +1620,6 @@ impl Parser<'_> {
         Self::check_for_duplicate_macros(&macros)?;
         self.expand_macros_in_stmt_seq(&mut body, &macros)?;
         self.fix_procedures(&macros)?;
-        // The first brace ends the body that gobble_begin_or_left_brace began.
         if self.c_syntax {
             self.gobble_this("}")?;
         }
@@ -1723,8 +1693,6 @@ fn expand_macro_call(
     Ok(result)
 }
 
-/// ParseAlgorithm.SubstituteInStmt: a copy of a macro's statement with the macro's arguments for
-/// its parameters, which records the position of the macro call.
 fn substitute_in_stmt(
     stmt: &StmtRef,
     args: &[Expr],
@@ -1885,7 +1853,6 @@ fn substitute_in_stmt(
     Ok(create_stmt(pos, kind))
 }
 
-/// TLAExpr.SeqSubstituteForAll.
 fn substitute_exprs(
     exprs: &[Expr],
     args: &[Expr],
@@ -1897,8 +1864,6 @@ fn substitute_exprs(
         .collect()
 }
 
-/// ParseAlgorithm.SubstituteInSingleAssign: a parameter assigned to becomes the variable its
-/// argument starts with, and the rest of the argument goes before the subscript.
 fn substitute_in_single_assign(
     assign: &SingleAssign,
     args: &[Expr],
@@ -1958,8 +1923,6 @@ fn substitute_in_single_assign(
     Ok(result)
 }
 
-/// ParseAlgorithm.getAlgorithm: parses the algorithm the reader is at, just after "--algorithm"
-/// or "--fair", adds the labels it needs, and expands its macros.
 pub fn parse_algorithm(
     session: &mut PcalSession,
     reader: Reader,

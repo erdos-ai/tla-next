@@ -1,6 +1,3 @@
-//! Expr.Action.implication_to_enabled, the ENABLEDaxioms frontend: it proves a rule about ENABLED
-//! from facts of the form the rule needs. A port of `src/prover/prep/enabled-axioms.ts`.
-
 use std::collections::BTreeSet;
 
 use crate::equality::is_equal_expr;
@@ -45,7 +42,6 @@ fn get_enabled(expression: &Expr) -> Option<&Expr> {
     }
 }
 
-// Both operands of the connective, when each is an ENABLED.
 fn get_enabled_operands(expression: &Expr, builtin: Builtin) -> Option<(&Expr, &Expr)> {
     let operands = get_operands(expression, builtin)?;
     Some((get_enabled(operands.0)?, get_enabled(operands.1)?))
@@ -57,7 +53,6 @@ struct PrimedState {
     is_primed: bool,
 }
 
-// E_visit.collect_primed_vars: the variables under a prime, an UNCHANGED, or a subscript.
 fn visit_primed(names: &mut BTreeSet<String>, state: &PrimedState, inner: &Expr) -> Result<Expr> {
     let primed = PrimedState {
         is_primed: true,
@@ -150,7 +145,6 @@ fn get_rule_of(name: &'static str, operands: (&Expr, &Expr)) -> Rule {
     }
 }
 
-// check_active: the rule the goal's form calls for, with the operands the facts must mention.
 fn get_rule(scope: &ScopeRef, goal: &Expr) -> Result<Option<Rule>> {
     let get_level_of =
         |expression: &Expr| -> Result<usize> { Ok(get_level_info(scope, expression)?.level) };
@@ -328,8 +322,6 @@ pub fn implication_to_enabled(
 mod tests {
     use crate::prep::fingerprint::tests::check_cases;
 
-    /// Each case: the outcomes `enabled-axioms.ts` (and the other Prep modules) give, then the
-    /// sequent, as the TypeScript prints them under Bun.
     const CASES: &str = r##"
 {"fp":"TlaProofError|Oops, this seems to be a bug in TLAPM.|Assert_failure","lc":"TlaProofError|Oops, this seems to be a bug in TLAPM.|Assert_failure","ea":"TlaProverError|ENABLEDaxioms proof directive did not succeed.\n|"}
 {"context":[{"kind":"Flex","name":"x"},{"kind":"Flex","name":"y"},{"kind":"Fact","expression":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Implies"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"ENABLED"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"Prime"},"args":[{"kind":"Ix","index":2}]}]},{"kind":"Apply","operator":{"kind":"Internal","builtin":"ENABLED"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"Prime"},"args":[{"kind":"Ix","index":3}]}]}]},"visibility":"Visible","time":"Now"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Implies"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"ENABLED"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"Prime"},"args":[{"kind":"Ix","index":1}]}]},{"kind":"Apply","operator":{"kind":"Internal","builtin":"ENABLED"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"Prime"},"args":[{"kind":"Ix","index":2}]}]}]}}

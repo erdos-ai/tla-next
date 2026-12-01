@@ -1,7 +1,3 @@
-//! The builtins, as `compileBuiltin` and `compileNativeBuiltin` compile them. The pure builtins
-//! the TypeScript engine runs in the interpreter (`PURE_BUILTINS`) are `bridged.rs`'s, except
-//! ToString, which prints as the interpreter's printer does (`format_value`).
-
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -35,7 +31,6 @@ use crate::footprint::Footprint;
 use crate::machine::{Eval, Machine, Member, Parts, Printed, Prints};
 use crate::search::{HostRead, JsonFiles};
 
-// Engine limits emitted when an infinite built-in value is enumerated.
 pub(crate) const ENUMERATED_INT: &str = "enumerated Int";
 /// Why the engine stops at a model value TLCModelValue makes of a name TLC numbers otherwise than
 /// the IR (`UniqueString.tok`), where it fingerprints it: TLC doesn't fail there.
@@ -45,19 +40,13 @@ pub(crate) const ENUMERATED_NAT: &str = "enumerated Nat";
 pub(crate) const ENUMERATED_STRING: &str = "enumerated STRING";
 pub(crate) const ENUMERATED_SEQ: &str = "enumerated Seq(S)";
 
-// Whether evaluating the expression reads no memo table keyed by a variable: a value a fused node
-// reads in place, or one of bound names alone, whose tables are as small as their sets.
 fn is_read_in_place(compiled: &Compiled) -> bool {
     !matches!(compiled.shape, Shape::Other | Shape::SimulationRun(_))
         || compiled.footprint.vars.is_empty() && compiled.footprint.primes.is_empty()
 }
 
-// The most entries the memo table of a membership takes once a miss was answered by scanning a
-// short set for the element's id: a longer table no longer stays in a core's own cache, and a row
-// read from memory costs more than the scan.
 const SHORT_TABLE: usize = 1 << 12;
 
-// Operators whose results depend on more than their arguments, or that print.
 const IMPURE_BUILTINS: [&str; 8] = [
     "Print",
     "PrintT",
@@ -69,7 +58,6 @@ const IMPURE_BUILTINS: [&str; 8] = [
     "Any",
 ];
 
-// The builtins the TypeScript engine runs in the reference interpreter.
 const PURE_BUILTINS: [&str; 21] = [
     "Warshall@TransitiveClosure",
     "Warshall",
@@ -192,8 +180,6 @@ fn binary(
 pub(crate) const DEFINITION_NOT_EVALUATED: &str =
     "TLCEvalDefinition of a name TLC finds no definition without parameters of";
 
-/// What ToTrace stops with where the spec names CounterExample, whose record the engine holds as
-/// any other.
 pub(crate) const TO_TRACE_OF_RECORD: &str =
     "unsupported: ToTrace of a value that may be TLC's CounterExample";
 
@@ -202,7 +188,6 @@ pub(crate) const TO_TRACE_OF_RECORD: &str =
 /// evaluator of failures words that, or finds none.
 pub(crate) const TLC_EVAL_OF_LAZY_FUNCTION: &str = "TLCEval of a function TLC keeps lazy";
 
-/// What ToTrace of a value that isn't the record CounterExample builds stops with.
 pub(crate) const TO_TRACE_OF_NON_COUNTER_EXAMPLE: &str =
     "ToTrace of a value that isn't a CounterExample";
 
@@ -279,16 +264,13 @@ pub(crate) fn power_set(machine: &mut Machine<'_>, set: Id) -> Outcome<Id> {
     machine.store.set_of(&subsets)
 }
 
-/// An operator argument compiled once, with its parameters bound to slots, to apply to ids.
 pub(crate) struct Applier {
     pub(crate) slots: Vec<u32>,
     pub(crate) body: Eval,
     pub(crate) footprint: Footprint,
-    /// Whether its body is a number or string literal.
     pub(crate) is_literal: bool,
 }
 
-// The failures of the Json module's operators TLC reports, which the replay words.
 pub(crate) const PRINTED_KEPT_LAZY: &str =
     "printing records in a function TLC may keep lazy, evaluated as the function of an application";
 pub(crate) const JSON_FILE_NOT_STRING: &str = "a Json operator's file that isn't a string";
@@ -461,9 +443,6 @@ impl Compiler<'_> {
         leaf(eval(|_| Err(Bail(INDEX_REPLACED))), Footprint::default())
     }
 
-    /// A place for `Machine::holds_all` to keep the set whose elements last passed membership in
-    /// `set`, where the set reads nothing, so that the test of an element does the same each
-    /// time.
     fn allocate_pass_in(&mut self, set: &Compiled) -> Option<usize> {
         (set.footprint.width() == 0 && !self.options.is_memo_off).then(|| self.allocate_pass())
     }
@@ -476,7 +455,6 @@ impl Compiler<'_> {
         Compiled {
             is_normalized: false,
             subset_base: Some(Box::new(base.clone())),
-            // It streams in its order, its elements are set enumerations, and theirs are S's.
             is_in_order: true,
             are_elements_in_order: true,
             are_elements_of_elements_in_order: base.are_elements_in_order,
@@ -520,7 +498,6 @@ impl Compiler<'_> {
         }
     }
 
-    // Nat, Int and STRING, which the engine only tests for membership.
     fn infinite_set(name: &'static str, value: i32, reason: &'static str) -> Compiled {
         Compiled {
             is_normalized: false,
@@ -691,8 +668,6 @@ impl Compiler<'_> {
             {
                 return Ok(super::constant(EMPTY_TUPLE));
             }
-            // Where the spec names CounterExample, the value may be it, which the engine holds
-            // as a plain record: the caller's evaluator tells them apart.
             let is_counter_example_named = self
                 .ir
                 .builtins
@@ -995,9 +970,6 @@ impl Compiler<'_> {
         }))
     }
 
-    // For `S = T` where S or T is a set TLC keeps lazy, such as `A \X B`: each operand's value,
-    // whether TLC keeps it lazy, and its reference. Both evaluate again, so neither may have an
-    // effect.
     fn bounded_compared(
         &self,
         left_operand: &Operand,
@@ -1005,7 +977,6 @@ impl Compiler<'_> {
         right_operand: &Operand,
         right: &Compiled,
     ) -> Option<[(Eval, bool, Option<Reference>); 2]> {
-        // A set with a part TLC can't enumerate is one the engine doesn't build either.
         let is_checked = |set: &Compiled| set.is_kept_lazy() && !set.may_be_infinite();
         if !is_checked(left) && !is_checked(right) {
             return None;
@@ -1083,8 +1054,6 @@ impl Compiler<'_> {
         Some([low, high, other_low, other_high])
     }
 
-    // The bounds of two intervals, or None where one isn't an integer, for the caller to
-    // evaluate the intervals as compiled, which fails as TLC does.
     fn interval_bounds(machine: &mut Machine<'_>, bounds: &[Eval; 4]) -> Option<[i64; 4]> {
         let mut values = [0; 4];
         for (value, bound) in values.iter_mut().zip(bounds) {
@@ -1227,7 +1196,6 @@ impl Compiler<'_> {
                         }
                     }
                 }
-                // A test may evaluate T's parts again, which an effect shows.
                 if machine.effects() != before {
                     return Err(Bail("a subset test of a set with effects"));
                 }
@@ -1296,8 +1264,6 @@ impl Compiler<'_> {
         let phase_known = ir.builtins[index as usize].flags & Builtin::TABLE_PHASE_KNOWN != 0;
         for &(arguments, value) in &ir.builtins[index as usize].table {
             if phase_known {
-                // An unused result need not normalize, and arguments run before any row key.
-                // Failed interning is therefore unavailable row data, not a compile-time error.
                 rows.push((
                     arguments.and_then(|index| self.intern_value(index).ok()),
                     value.and_then(|index| self.intern_value(index).ok()),
@@ -1401,9 +1367,6 @@ impl Compiler<'_> {
                 Footprint::slot(super::PRINT_SLOT),
             ));
         }
-        // Where the engine may not evaluate the application exactly when TLC does, it stops
-        // where it evaluates it, and nowhere else, so it draws and prints nothing: TLC never
-        // evaluates it under `\E x \in {}`.
         if !context.can_print {
             return Ok(leaf(
                 eval(|_| Err(Bail("unsupported: TestRandomSetOfSubsets"))),
@@ -1536,8 +1499,6 @@ impl Compiler<'_> {
                     }
                     (None, Some(reference)) => random::Source::Set(reference(machine)?),
                     (None, None) => {
-                        // A set of functions, records or tuples held as its elements, as a
-                        // variable holds one, may be one TLC draws component by component.
                         let set = evaluate_members(machine)?;
                         if !is_enumerated && random::is_shape_forgotten(machine, set) {
                             return Err(Bail("drew from a set whose shape the engine forgets"));
@@ -1563,9 +1524,6 @@ impl Compiler<'_> {
         ))
     }
 
-    // A Print or PrintT of arguments without effects, or a set enumeration of such prints and
-    // expressions without effects, which TLC evaluates in full, and prints, where it evaluates
-    // the operand, nothing of it kept lazy.
     fn is_eager_print_operand(&self, node: NodeId) -> bool {
         let is_quiet = |node: NodeId| self.is_walk_repeatable(node, &mut HashSet::new());
         let is_direct_print = |node: NodeId| match self.node(node).1 {
@@ -1656,7 +1614,6 @@ impl Compiler<'_> {
             .iter()
             .map(|operand| {
                 let mut inner = operand.context.without_print();
-                // Print evaluates this direct draw once before printing its normalized result.
                 if self.is_random_element_print_operand(operand.node)
                     || self.is_kept_draw_print_operand(operand.node, &operand.context)
                     || self.is_random_set_cardinality(operand.node)
@@ -1680,7 +1637,6 @@ impl Compiler<'_> {
                 {
                     inner.can_print = true;
                 }
-                // A simulation's run prints as TLC holds it, but for the empty sequence.
                 self.compile(operand.node, &inner).map(unguarded)
             })
             .collect::<Compiling<Vec<Compiled>>>()?;
@@ -1713,12 +1669,6 @@ impl Compiler<'_> {
                 None => operand.eval,
             })
             .collect();
-        // The native binary's reporter finds what it can't print itself: TLC prints the startup's
-        // in the front the binary records, and the binary stops at any later one. It prints each
-        // value as TLC prints a value built as the operand writes it, deep-normalized.
-        // A printed expression that builds its value afresh, naming no local name but its own
-        // binders, no variable, no definition and no register, evaluates to a value no use kept
-        // lazy (`kept_lazy_records`), whatever value the store shares it with.
         let may_hold_kept = operands.iter().any(|operand| {
             operand.is_param || !self.is_built_afresh(operand.node, &operand.context)
         });
@@ -1764,7 +1714,6 @@ impl Compiler<'_> {
         self.names_written_records(node, context, depth, &mut HashSet::new())
     }
 
-    // `names_argument_with_written_records`, each argument walked once (`arguments`).
     fn names_written_records(
         &self,
         node: NodeId,
@@ -1870,8 +1819,6 @@ impl Compiler<'_> {
             .any(|child| self.holds_written_records(child, in_function, seen))
     }
 
-    // Whether an expression builds its value afresh at each evaluation: it names no local name
-    // but its own binders, no variable, no definition, and no builtin that reads a register.
     fn is_built_afresh(&self, node: NodeId, context: &Context) -> bool {
         let mut pending = vec![node];
         let mut seen = HashSet::new();
@@ -1978,13 +1925,6 @@ impl Compiler<'_> {
         self.construction_of_node(operand.node, None, false)
     }
 
-    // How TLC builds the value of a Print's or PrintT's operand, as `construction_of` finds it,
-    // and, where the print is a conjunct the walk compiles, a variable the walk assigned on its
-    // path as its assignment built it (`walker::Assigned`): TLC prints the value the variable is
-    // bound to, not the state's, which keeps the value first found of the states equal to it.
-    // A primed expression is built as the expression is, and a filter of a set enumeration or an
-    // interval as the set enumeration of the elements it keeps, which its `toString` builds
-    // (`SetPredValue.toSetEnum`).
     fn printed_construction_of(&self, operand: &Operand) -> Construction {
         if operand.is_param {
             return Construction::Held;
@@ -1997,8 +1937,6 @@ impl Compiler<'_> {
         self.printed_construction(operand.node, sources, false, Some(&operand.context))
     }
 
-    // `scope`, where known, is the context the expression is written in, whose LET definitions
-    // named once are built as their expressions are (`named_once_expression`).
     fn printed_construction(
         &self,
         node: NodeId,
@@ -2182,9 +2120,6 @@ impl Compiler<'_> {
         }
     }
 
-    // `scope` as `printed_construction` takes it. With `is_printed`, the value is one Print or
-    // PrintT prints, normalized (`deepNormalize`), whose text doesn't show how many elements a set
-    // enumeration wrote: sets whose elements are built alike but for that join (`join_printed`).
     fn construction_of_node(
         &self,
         node: NodeId,
@@ -2496,9 +2431,6 @@ impl Compiler<'_> {
                         written.write(path, text.into_bytes());
                         return Ok(TRUE);
                     }
-                    // TLC makes the file's directories first, whether or not it then can. A run
-                    // that declines puts them and the file back as they were
-                    // (`tla_values::written::restore`).
                     if let Some(parent) = std::path::Path::new(&path).parent() {
                         let _ = tla_values::written::create_dir_all(parent);
                     }
@@ -2527,8 +2459,6 @@ impl Compiler<'_> {
             _ => None,
         };
         let key = key.as_deref();
-        // The interpreter would take a search over without TLC's registers, so under the
-        // TypeScript engine the engine declines all but the search's own keys, as it does.
         if !self.is_native
             && key.is_none_or(|key| !matches!(key, "level" | "distinct" | "diameter"))
         {
@@ -2600,8 +2530,6 @@ impl Compiler<'_> {
                 Footprint::slot(super::REGISTER_SLOT),
             ));
         }
-        // A simulation's run, its statistics and its search keys differ from the model
-        // checker's (`Simulator.getStatistics`).
         if self.simulation.is_some()
             && key.is_some_and(|key| {
                 !matches!(key, "level" | "spec" | "config")
@@ -2651,7 +2579,6 @@ impl Compiler<'_> {
             };
             let units: Vec<u16> = value.encode_utf16().collect();
             let default = self.store.str(&units);
-            // One TLCSet may have set (`System.setProperty`), which the run then reads.
             if !is_settable_property(name) || !self.may_set_registers() {
                 return Ok(super::constant(default));
             }
@@ -2668,7 +2595,6 @@ impl Compiler<'_> {
                 Footprint::slot(super::REGISTER_SLOT),
             ));
         }
-        // The specification's record, which the IR holds as the interpreter computes it for TLC's.
         if key == Some("spec")
             && let Some(index) = self.ir.model.tlc_spec
         {
@@ -2709,9 +2635,6 @@ impl Compiler<'_> {
         {
             return Ok(compiled);
         }
-        // TLC reads the other keys of its run, which the search doesn't keep: the native checker
-        // stops where TLC would read one, which TLC may never do, as where an assumption before
-        // it is false.
         if key != Some("level") && key != Some("distinct") && key != Some("diameter") {
             return Ok(leaf(
                 eval(|_| Err(Bail("unsupported: TLCGet of a key the search doesn't keep"))),
@@ -2812,7 +2735,6 @@ impl Compiler<'_> {
         )))
     }
 
-    // Whether the builtin is TLCExt's CounterExample, as TLC's Java method computes it.
     fn is_counter_example(&self, index: Index) -> bool {
         let builtin = &self.ir.builtins[index as usize];
         self.is_native
@@ -2841,7 +2763,6 @@ impl Compiler<'_> {
         self.store.function_of(&keys, &values)
     }
 
-    // The slot the search keeps a count of TLC's model checker in, where it keeps it.
     fn count_slot(&self, key: Option<&str>) -> Option<u32> {
         if !self.is_native || self.workers > 1 || self.simulation.is_some() {
             return None;
@@ -2919,7 +2840,6 @@ impl Compiler<'_> {
         }))
     }
 
-    // Whether the spec applies TLCSet, or TLCGetAndSet, which sets as it does.
     fn may_set_registers(&self) -> bool {
         self.ir
             .builtins
@@ -3017,11 +2937,6 @@ impl Compiler<'_> {
         Ok(super::constant(self.store.function_of(&keys, &values)?))
     }
 
-    // TLCSet(key, value) and TLCGet(key) of a register, as TLC runs them on one worker
-    // (`TLCGetSet.TLCSet`, `TLCGetSet.TLCGetEval`). TLCSet writes in the order TLC evaluates it,
-    // so like Print it compiles only where the engine evaluates as TLC does, and nothing caches
-    // what reads a register. TLCSet("exit", FALSE) and TLCSet("pause", FALSE) do nothing; the
-    // keys that stop or pause TLC, or set a Java property, stop the search.
     // The AssertError application of these operands whose value TLC computes the same wherever
     // it evaluates it (`TLCExt.assertError`): its message is a string written out, which TLC
     // checks it is, and its expression, written where no name is bound around it, reads no
@@ -3056,8 +2971,6 @@ impl Compiler<'_> {
             .map(|node| node as NodeId)
     }
 
-    // Whether an expression, through the definitions it names, reads no variable, no state of the
-    // search and no register, applies no operator bound around it, and has no effect.
     fn is_constant_and_pure(&self, node: NodeId, seen: &mut HashSet<NodeId>) -> bool {
         let (node, kind) = self.node(node);
         if !seen.insert(node) {
@@ -3288,8 +3201,6 @@ impl Compiler<'_> {
                 let Some((slots, body, value)) = &operator else {
                     return Ok(old);
                 };
-                // A key that stops or configures TLC, such as "exit", which the search and the
-                // simulation follow only for TLCSet.
                 if get_register_key(&machine.store, key).is_none() {
                     return Err(Bail(
                         "unsupported: TLCGetAndSet of a key that stops or configures TLC",
@@ -3430,8 +3341,6 @@ impl Compiler<'_> {
         if model.view.is_some() || model.startup.symmetry.is_some() {
             return unsupported("PickSuccessor under a VIEW or SYMMETRY");
         }
-        // TLC takes PickSuccessor for an action (its minLevel), which the properties' levels
-        // here don't follow.
         if !model.property_invariants.is_empty()
             || !model.action_properties.is_empty()
             || !model.atoms.is_empty()
@@ -3632,7 +3541,6 @@ impl Compiler<'_> {
         ))
     }
 
-    // Whether an argument names or writes an operator, such as Test in SelectSeq(s, Test).
     pub(crate) fn is_operator_argument(&self, operand: &Operand) -> bool {
         if operand.is_param {
             return false;
@@ -3689,7 +3597,6 @@ impl Compiler<'_> {
                 matches!(self.node(body).1, NodeKind::Number(_) | NodeKind::String(_)),
             ),
             OperatorBody::Builtin(index) => {
-                // The builtin applied to its parameters, as resolveOperatorArgument writes it.
                 let operands: Vec<Operand> = slots
                     .iter()
                     .map(|&slot| Operand {
@@ -3713,7 +3620,6 @@ impl Compiler<'_> {
         })
     }
 
-    // The arguments of SubSeq applied in place, rather than through a parameter.
     fn sub_seq_arguments(&self, operand: &Operand) -> Option<Vec<NodeId>> {
         if operand.is_param || operand.slot.is_some() {
             return None;
@@ -3768,8 +3674,6 @@ impl Compiler<'_> {
                 store.kind_of(sequence) == KIND_TUPLE && !store.comparison_can_fail(sequence)
             };
             let equals = if is_plain(store, left) && is_plain(store, right) {
-                // Tuples of other lengths differ; of one length, they equal where their first
-                // elements to differ do, or are one tuple.
                 left_to - left_from == right_to - right_from && {
                     let length = left_to - left_from;
                     let differing = (0..length).find(|&at| {
@@ -3798,7 +3702,6 @@ impl Compiler<'_> {
     }
 
     // Direct scalar literals can be held in TLC's SetEnumValue without interning or sorting.
-    // This capability belongs to the consuming expression and never follows a binding.
     fn written_scalar_elements(&mut self, operand: &Operand) -> Compiling<Option<Vec<Eval>>> {
         if operand.is_param || operand.slot.is_some() {
             return Ok(None);
@@ -4077,7 +3980,6 @@ impl Compiler<'_> {
                         )
                     }));
                 }
-                // An interval's membership compares with its bounds, which needs no fast path.
                 let is_interval = set.interval.is_some();
                 if set.member.is_none()
                     && set.infinite.is_none()
@@ -4104,16 +4006,11 @@ impl Compiler<'_> {
                         Ok(bool_id(test(machine, value)? == is_in))
                     })
                 });
-                // A miss in a set that isn't constant compares the element with the set's elements
-                // as TLC's binary search does, to fail where it fails, so it is cached too.
                 let compiled = Compiled {
                     is_costly: set.member.is_some() || is_interval || set.footprint.width() > 0,
                     is_boolean: true,
                     ..leaf(evaluate, footprint)
                 };
-                // A function's own keys answer most memberships in its domain in place, for
-                // less than a table's row costs and without the domain; the rest goes through
-                // the table, which evaluates both sides again, so neither may have an effect.
                 let is_repeatable = !compiled.is_printing()
                     && !compiled.uses_registers()
                     && !compiled.reads_search()
@@ -4132,11 +4029,6 @@ impl Compiler<'_> {
                             }
                         }))
                     }
-                    // A set the engine builds, short enough to scan, answers a miss by the
-                    // element's id, for less than a row of a table grown past a core's cache
-                    // costs: such a miss lets its table take no more entries than that. That
-                    // holds only where neither side reads a table of its own that grows with
-                    // the states, which a hit of this one would have spared.
                     None if set.member.is_none()
                         && set.infinite.is_none()
                         && !is_interval
@@ -4320,8 +4212,6 @@ impl Compiler<'_> {
                     }
                     _ => None,
                 };
-                // The one element of UNION {S}, compiled once for the set around it and for
-                // membership.
                 let single = only_node
                     .map(|node| self.compile(node, &operands[0].context))
                     .transpose()?;
@@ -4404,7 +4294,6 @@ impl Compiler<'_> {
                 Compiled {
                     is_normalized: is_enumerated,
                     is_enumerated,
-                    // Its elements are those of S's elements.
                     are_elements_in_order: outer.are_elements_of_elements_in_order,
                     is_reference_exact: reference.is_some(),
                     reference,
@@ -4450,7 +4339,6 @@ impl Compiler<'_> {
                 };
                 let function =
                     self.with_null_substituted(&nulls, |compiler| compiler.operand(operand))?;
-                // `RecordValue.getDomain` and `FcnRcdValue.getDomain` of a simulation's run.
                 let function = unguarded(function);
                 let domain = unary(
                     &function,
@@ -4598,11 +4486,7 @@ impl Compiler<'_> {
             "ToString" => {
                 arity(1)?;
                 self.is_ranking = true;
-                // TLC's text of a simulation's run, which the engine declines to write where it
-                // holds the empty sequence.
                 let value = unguarded(self.operand(&operands[0])?);
-                // The native checker writes a value as TLC does one built as the operand writes
-                // it.
                 let construction = if self.is_native {
                     self.construction_of(&operands[0])
                 } else {
@@ -4915,7 +4799,6 @@ impl Compiler<'_> {
                 arity(2)?;
                 let sequence = self.operand(&operands[0])?;
                 if !self.is_operator_argument(&operands[1]) {
-                    // The interpreter fails on a test that isn't an operator.
                     let test = self.operand(&operands[1])?;
                     let footprint = sequence.footprint.merge(&test.footprint);
                     let (sequence, test) = (sequence.eval, test.eval);
@@ -5210,11 +5093,7 @@ impl Compiler<'_> {
         right: &Compiled,
         has_effect: bool,
     ) -> Compiling<Option<Compiled>> {
-        // A set the engine tests for membership without building it, such as Nat \ {0}, combines
-        // the operands' tests.
         let is_lazy = |set: &Compiled| set.infinite.is_some() || set.member.is_some();
-        // Whether TLC's value is Reducible, a set enumeration or an interval, where the compiled
-        // set tells: a set with a membership test, such as DOMAIN f, may be either.
         let is_reducible = reducibility;
         // TLC reduces a union of two Reducible sets, an intersection with one, and a difference
         // from one (OPCODE_cup, OPCODE_cap, OPCODE_setdiff).
@@ -5299,7 +5178,6 @@ impl Compiler<'_> {
                 }),
             };
             let parts = operand_parts.clone();
-            // An operand's test may evaluate it again after its parts, which an effect shows.
             Some(if has_effect {
                 member(|_, _| {
                     Err(Bail(
@@ -5307,8 +5185,6 @@ impl Compiler<'_> {
                     ))
                 })
             } else {
-                // A name bound to an operand with effects, as LET binds one, shows them only as
-                // they run.
                 member(move |machine, element| {
                     let before = machine.effects();
                     machine.run_parts(&parts)?;
@@ -5348,8 +5224,6 @@ impl Compiler<'_> {
             let right_member = self.member_test(tested);
             let left_eval = enumerated.eval.clone();
             let is_kept_in_right = name == "\\cap";
-            // TLC evaluates both operands, left first, before it tests one's elements in the
-            // other, so an effect of either may show in another order than the engine's.
             let is_ordered = !has_effect || (left.infinite.is_none() && right.infinite.is_some());
             // TLC evaluates both operands, left first, whether or not there are elements to test:
             // the one whose elements it tests is evaluated as is, and the other as its parts.
@@ -5397,7 +5271,6 @@ impl Compiler<'_> {
             }));
         }
         if left.infinite.is_some() || right.infinite.is_some() {
-            // A combination of sets TLC can't enumerate is one it only tests for membership.
             let operator = match name {
                 "\\cup" => Operator::Union,
                 "\\cap" => Operator::Intersection,
@@ -5578,9 +5451,6 @@ impl Compiler<'_> {
         reducible: (Option<bool>, Option<bool>),
         has_effect: bool,
     ) -> Parts {
-        // Each run of tests: the operand whose elements TLC tests, whether its value is known to
-        // be Reducible, the other operand's test, and the operand that makes no test where it is
-        // empty.
         let mut runs: Vec<(Eval, bool, Member, Option<Eval>)> = Vec::new();
         let (left_reducible, right_reducible) = reducible;
         match name {
@@ -5617,7 +5487,6 @@ impl Compiler<'_> {
         if runs.is_empty() {
             return super::parts(|_| Ok(()));
         }
-        // The tests evaluate an operand its parts have evaluated, which an effect shows.
         if has_effect {
             return super::parts(|_| {
                 Err(Bail(
@@ -5636,8 +5505,6 @@ impl Compiler<'_> {
                         continue;
                     }
                 }
-                // A value the engine holds as no set, where TLC's may be Reducible or not, is
-                // one TLC keeps lazy, which it doesn't reduce.
                 let set = enumerated(machine)?;
                 if machine.store.kind_of(set) != KIND_SET {
                     if *is_reducible {
@@ -5650,8 +5517,6 @@ impl Compiler<'_> {
                     tested(machine, element)?;
                 }
             }
-            // A name bound to an operand with effects, as LET binds one, shows them only as they
-            // run.
             if machine.effects() != before {
                 return Err(Bail(
                     "a set operation TLC reduces on an operand with effects",
@@ -5866,8 +5731,6 @@ fn to_string(machine: &mut Machine<'_>, value: Id, construction: &Construction) 
             "ToString of a value whose text depends on how TLC built it",
         ));
     }
-    // A text the engine made before, such as by \o, keeps the rank it had then, -1, which the
-    // store's guard on unordered strings doesn't see.
     if let Some(string) = machine.store.find_str(&text)
         && machine.store.text_rank_of(string) < 0
     {
@@ -5883,22 +5746,11 @@ fn model_value(machine: &mut Machine<'_>, name: Id) -> Outcome<Id> {
     if machine.store.kind_of(name) != KIND_STRING {
         return Err(Bail("TLCModelValue of a value that isn't a string"));
     }
-    // The name's string, which \o may have made unranked, takes the rank too, as the interpreter's
-    // strings read it.
     let text = machine.store.text_of(name).to_vec();
     machine.store.rank_text(&text);
     Ok(machine.store.model(&text))
 }
 
-// Print's or PrintT's arguments, each evaluated in turn as TLC does, where one with a reference
-// (`checked`) is built as TLC holds it, and enumerated only once TLC's `toString` of each such
-// argument, in turn, is found to print it (`Lazy::check_printed`). Where the engine can't tell,
-// it declines if `is_unsure_declined` and otherwise enumerates the set. An argument only printed
-// (all but Print's second, which is its value) that TLC finds empty, or the one function of an
-// empty domain, from its parts, is that, where enumerating it may ask a part TLC never asks.
-// How the elements of a set enumeration a Print or PrintT prints are built, where they are built
-// alike but for how many elements the sets among them write, which a print, normalizing them,
-// doesn't show: an empty set enumeration is built as any other.
 fn join_printed(left: Construction, right: Construction) -> Option<Construction> {
     if left == right {
         return Some(left);
@@ -5917,8 +5769,6 @@ fn join_printed(left: Construction, right: Construction) -> Option<Construction>
     }
 }
 
-// How a set enumeration a Print or PrintT prints is built, of its elements' constructions:
-// alike but for how many elements the sets among them write (`join_printed`).
 fn printed_enumeration(
     mut elements: impl Iterator<Item = Construction>,
     written: usize,
@@ -5984,8 +5834,6 @@ fn element_construction(set: &Construction) -> Construction {
     }
 }
 
-/// What writing a value stops with where the value may hold a set TLC prints by its parts, which
-/// the store holds as its enumeration (`Program::holds_collapsed`).
 pub(crate) const COLLAPSED_WRITE: Bail =
     Bail("unsupported: writing a value that may hold a set TLC prints by its parts");
 
@@ -6040,8 +5888,6 @@ fn evaluate_printed(
         .collect()
 }
 
-// Prints the values of a Print or PrintT, with TLC's text of each where the native checker knows
-// how TLC built it.
 fn push_prints(
     machine: &mut Machine<'_>,
     values: Vec<Id>,
@@ -6065,8 +5911,6 @@ fn push_prints(
                         "printing a value whose text depends on how TLC built it",
                     ));
                 }
-                // The addon hands what it prints to the interpreter, whose encoding has no Nat,
-                // Int or STRING.
                 if machine.store.holds_lazy_function(value) {
                     return Err(UNENCODABLE);
                 }
@@ -6136,11 +5980,8 @@ enum RegisterKey {
     Named(Id),
 }
 
-/// What TLCGet of a simulation's run stops with as TLC starts, before it has a simulator.
 const SIMULATION_NOT_RUNNING: &str = "unsupported: TLCGet of a simulation's run as TLC starts";
 
-/// What TLCGet of a trace's count (the diameter, the statistics) stops with as the worker of a
-/// simulation without end runs (`SimulationRun::is_endless`).
 const SIMULATION_ENDLESS_COUNT: &str =
     "unsupported: TLCGet of a trace's count in a simulation without end";
 
@@ -6225,13 +6066,10 @@ pub(crate) enum SimulationRun {
     Registers { is_named: bool },
 }
 
-/// What a decline of a simulation's run where its value may differ from TLC's stops with.
 const SIMULATION_RUN_UNSURE: &str =
     "unsupported: TLCGet of a simulation's run where its empty records may matter";
 
 impl SimulationRun {
-    /// The value, where the empty sequence and records in it are only printed, or its domain or a
-    /// field read that holds none of them.
     pub(crate) fn value(self) -> Eval {
         eval(move |machine| {
             if !machine.simulation.is_running {
@@ -6245,7 +6083,6 @@ impl SimulationRun {
         })
     }
 
-    /// The value where it is used otherwise: only a behavior whose record of actions isn't empty.
     pub(crate) fn guarded(self) -> Eval {
         eval(move |machine| {
             if !machine.simulation.is_running {
@@ -6264,8 +6101,6 @@ impl SimulationRun {
     }
 }
 
-/// A compiled expression that TLCGet of a simulation's run is evaluated through, where its value is
-/// only printed or its domain read (`SimulationRun::value`).
 pub(crate) fn unguarded(compiled: Compiled) -> Compiled {
     match compiled.shape {
         Shape::SimulationRun(run) => Compiled {
@@ -6329,13 +6164,10 @@ fn simulation_registers(machine: &mut Machine<'_>, is_named: bool) -> Outcome<Id
 pub(crate) const TLC_CACHE_OF_LITERAL: &str =
     "TLCCache of a literal, whose tool object isn't a cache";
 
-/// What TLCGet of a count only the model checker keeps stops with in a simulation.
 pub(crate) const TLC_GET_UNDEFINED_IN_SIMULATION: &str = "TLCGet of a count a simulation lacks";
 
-/// What TLCGet of a string key `TLCGetSet.TLCGetStringValue` doesn't know stops with.
 pub(crate) const TLC_GET_UNKNOWN_KEY: &str = "TLCGet of a key TLC doesn't know";
 
-/// AssertError of a message other than a string written out, which TLC fails on.
 pub(crate) const ASSERT_ERROR_MESSAGE: &str = "AssertError of a message that isn't a string";
 
 /// Where a definition the engine computes as TLC does as it starts reaches TLCSet of a key TLC
@@ -6410,8 +6242,6 @@ fn get_register(machine: &mut Machine<'_>, key: Id) -> Outcome<Id> {
                     .find(|(set, _)| *set == name)
                     .map_or(key, |&(_, value)| value));
             }
-            // A key the spec computes may name a system property, which the search doesn't keep
-            // either.
             return Err(Bail("unsupported: TLCGet of a key the search doesn't keep"));
         }
         None => return Err(Bail("TLCGet of a key that isn't a natural number")),
@@ -6505,7 +6335,6 @@ fn set_register(machine: &mut Machine<'_>, key: Id, value: Id) -> Outcome<()> {
     Ok(())
 }
 
-// A field of TLCGet("config").
 enum Field {
     Text(String),
     Bool(bool),
@@ -6540,7 +6369,6 @@ struct SubsetSetDraw {
     average_mode: bool,
 }
 
-/// The values a draw takes: the count, the probability or the average, and the set.
 struct SubsetSetArguments {
     count: Id,
     probability: Id,
@@ -6770,8 +6598,6 @@ mod tests {
         }
     }
 
-    // The string it makes ranks then, after the strings TLC ranked before, and it stops where the
-    // text depends on how TLC built the value.
     #[test]
     fn ranks_the_string_it_makes_and_stops_on_a_value_it_cant_print() {
         let mut store = Store::new();

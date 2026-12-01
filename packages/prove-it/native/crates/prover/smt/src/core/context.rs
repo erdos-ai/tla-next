@@ -1,14 +1,4 @@
-//! Ported from Z3 (src/smt/smt_context.cpp), MIT license, see z3-license.txt, through
-//! `context.ts`. The SMT kernel's search: a CDCL loop over Boolean variables combined with an
-//! E-graph for congruence closure, relevancy propagation, the arithmetic theory and quantifier
-//! instantiation, with Z3's default parameters for UFNIA.
-//!
-//! `Context extends Internalizer` in the TypeScript: here one struct with the fields of both
-//! classes, whose internalizer methods are in `internalizer.rs` (design/smt-core.md, "The
-//! context"). The nodes and justifications are the arenas `enode_arena` and `justification_arena`,
-//! and the classes that keep the context (`ConflictResolution`, `DynAckManager`,
-//! `DefaultQuantifierManager`, `TheoryLra`) are fields whose methods that reach the context are
-//! `impl Context` methods in their modules.
+//! Ported from Z3 (src/smt/smt_context.cpp), MIT license, see z3-license.txt.
 
 use std::collections::{HashMap, HashSet};
 use std::mem;
@@ -53,15 +43,10 @@ const INV_ACTIVITY_LIMIT: f64 = 1e-100;
 const INV_DECAY: f64 = 1.052;
 const RESTART_INITIAL: u32 = 100;
 const RESTART_FACTOR: f64 = 1.1;
-// phase_caching_on and phase_caching_off: the numbers of conflicts while phase caching is on and
-// off.
 const PHASE_CACHING_ON: u32 = 400;
 const PHASE_CACHING_OFF: u32 = 100;
 const AGILITY_FACTOR: f64 = 0.9999;
-// The LGC_FIXED lemma garbage collection: lemma_gc_initial conflicts between collections, and the
-// activity and unassigned literal thresholds of del_inactive_lemmas2.
 const LEMMA_GC_INITIAL: u32 = 5000;
-// theory_lra::num_final_check_levels: level 2 also runs nlsat's full check.
 const NUM_ARITH_FINAL_CHECK_LEVELS: u32 = 2;
 const NEW_OLD_RATIO: usize = 16;
 const OLD_CLAUSE_ACTIVITY: i32 = 500;
@@ -73,7 +58,6 @@ pub const CHECK_MODEL_SAT: u8 = 0;
 pub const CHECK_MODEL_UNKNOWN: u8 = 1;
 pub const CHECK_MODEL_RESTART: u8 = 2;
 
-/// The reasons a search may stop without an answer that MBQI cares about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SearchFailure {
     Ok,
@@ -82,9 +66,6 @@ enum SearchFailure {
     Canceled,
 }
 
-/// m_model_generator's model, m_proto_model and m_model. The model generator holds the last model
-/// it made. From mk_proto_model to reset_model the context holds that model too as its proto
-/// model, and get_model adds the model the proto model makes.
 enum ModelState {
     None,
     Generated(Rc<GeneratedModel>),
@@ -95,9 +76,6 @@ enum ModelState {
     },
 }
 
-/// smt_params: the kernel runs model-based quantifier instantiation with relevancy level 2 and the
-/// CS_ACTIVITY_DELAY_NEW case split queue. The model checker's auxiliary context runs neither, as
-/// Z3 sets its relevancy level to 0 and its case split strategy to CS_ACTIVITY.
 #[derive(Clone, Copy, Debug)]
 pub struct SmtParams {
     pub is_mbqi: bool,
@@ -105,7 +83,6 @@ pub struct SmtParams {
     pub relevancy_level: u32,
 }
 
-/// An equality the E-graph merges at the next propagation.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NewEq {
     pub(crate) lhs: EnodeId,
@@ -113,29 +90,20 @@ pub(crate) struct NewEq {
     pub(crate) justification: EqJustification,
 }
 
-/// m_conflict and m_not_l: the justification of the conflict, and the literal it falsifies, if
-/// any.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Conflict {
     pub(crate) justification: BJustification,
     pub(crate) not_literal: Option<Literal>,
 }
 
-/// The closures the TypeScript pushes with `pushTrail`, with what each captures, undone by
-/// `undo_trail_closure`. A module that pushes another one adds its variant here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrailClosure {
-    /// context.ts attachThVar: `() => { node.thVar = oldVar; }`.
     ThVar { node: EnodeId, old_var: i32 },
-    /// quantifier-manager.ts finalCheckEh: `() => { this.lazyMatchingIndex = saved; }`.
     LazyMatchingIndex { saved: u32 },
-    /// The closures of the matchers and their compilers (`e_matching.rs`).
     Mam(MamClosure),
-    /// The closures of the arithmetic theory (`theory_lra_state.rs`).
     Theory(TheoryClosure),
 }
 
-/// The CaseSplitContext of `internalizer.ts`'s constructor, over the context's fields.
 pub(crate) struct CaseSplitView<'a> {
     activity: &'a [f64],
     is_searching: bool,
@@ -144,7 +112,6 @@ pub(crate) struct CaseSplitView<'a> {
     assignment: &'a [LBool],
 }
 
-/// random_gen from Z3's util/util.h with the default seed 0.
 pub(crate) fn next_random_value(seed: &mut u32) -> u32 {
     *seed = seed.wrapping_mul(214013).wrapping_add(2531011);
     (*seed >> 16) & 0x7fff
@@ -173,48 +140,31 @@ impl CaseSplitContext for CaseSplitView<'_> {
 }
 
 pub struct Context {
-    // Internalizer's fields.
     pub m: AstManager,
     pub rewriter: Rewriter,
     pub relevancy: RelevancyPropagator,
     pub case_split_queue: CaseSplitQueue,
     pub cg_table: CgTable,
     pub(crate) sticky_generations: StickyGenerations,
-    /// The nodes, which the TypeScript makes with `new Enode`. A slot is never reused, so a node
-    /// that `undo_mk_enode` drops stays in the arena unreachable.
     pub enode_arena: Enodes,
-    /// The justifications, which the TypeScript makes with `new …Justification`.
     pub justification_arena: Justifications,
-    // Per Boolean variable. Like Z3's vectors, the arrays keep their size when a variable is
-    // deleted. Only the first num_bool_vars entries are live.
     pub num_bool_vars: u32,
     pub bool_var2expr: Vec<Expr>,
-    /// bool_var_data: two words per variable. The first holds the level of its assignment and the
-    /// BV_ flags, the second the level of its internalization.
     pub(crate) bool_var_data: Vec<u32>,
     /// The reason of each variable's assignment; `Decision` (the TypeScript's `null`) while it is
     /// unassigned.
     pub justifications: Vec<BJustification>,
     pub activity: Vec<f64>,
-    // Per literal.
     pub(crate) assignment: Vec<LBool>,
     pub clauses: ClauseStore,
-    /// The watch lists of each literal. An empty list stands for the TypeScript's `undefined`.
     pub(crate) watches: Vec<Vec<Clause>>,
-    /// del_clauses' uint_set of the watch lists to filter, by literal, all 0 between calls.
     pub(crate) watch_marks: Vec<u8>,
-    /// The false literals that simplify_aux_clause_literals removes from the clause mk_clause
-    /// makes.
     pub(crate) removed_literals: Vec<Literal>,
-    /// The literal_buffer of mk_and_cnstr and mk_or_cnstr, and the array that mk_gate_clause keeps
-    /// on the stack.
     pub(crate) gate_buffer: Vec<Literal>,
     pub(crate) gate_literals: Vec<Literal>,
     /// The binary clauses of the binary clause optimization: the literals each literal propagates
     /// when it becomes true, which Z3 visits newest first and before the clauses.
     pub(crate) binary_watches: Vec<Vec<Literal>>,
-    // Per expression.
-    /// The Boolean variable of each expression, or -1.
     pub(crate) expr_to_bool_var: Vec<i32>,
     pub(crate) expr_to_enode: Vec<Option<EnodeId>>,
     pub assigned_literals: Vec<Literal>,
@@ -240,9 +190,6 @@ pub struct Context {
     pub(crate) cached_generation: HashMap<Expr, u32>,
     pub(crate) random_seed: u32,
     pub is_searching: bool,
-    // Context's fields.
-    /// setup_context makes the theories after the first formulas are asserted, so the field starts
-    /// unassigned.
     pub theory: Option<TheoryLra>,
     pub qmanager: DefaultQuantifierManager,
     pub conflict_resolution: ConflictResolution,
@@ -251,7 +198,6 @@ pub struct Context {
     pub(crate) scope_assigned_limits: Vec<usize>,
     scope_aux_clause_limits: Vec<usize>,
     scope_trail_limits: Vec<usize>,
-    /// The number of lemmas when each user scope began.
     base_scope_lemma_limits: Vec<usize>,
     pub(crate) atom_propagation_queue: Vec<Literal>,
     th_eq_queue: Vec<i32>,
@@ -369,9 +315,6 @@ impl Context {
         let is_relevancy_enabled = params.relevancy_level > 0;
         let is_delaying_new_case_splits = params.relevancy_level > 0;
         let rewriter = Rewriter::new(&m, KERNEL_REWRITER_OPTIONS, false);
-        // The TypeScript makes the quantifier manager after the internalizer's constructor made
-        // the variable and the nodes of true and false, which only count references, so it is the
-        // same to make it first.
         let qmanager = DefaultQuantifierManager::new(&mut m, params.is_mbqi);
         let mut context = Context {
             m,
@@ -470,7 +413,6 @@ impl Context {
         self.enode_arena.get(node).root
     }
 
-    /// The case split queue and the view of the context it reads.
     pub(crate) fn split_case_split_queue(&mut self) -> (&mut CaseSplitQueue, CaseSplitView<'_>) {
         (
             &mut self.case_split_queue,
@@ -484,7 +426,6 @@ impl Context {
         )
     }
 
-    /// register_plugin initializes each theory it registers.
     pub fn setup_context(&mut self) -> Result<(), SmtError> {
         self.theory = Some(TheoryLra::new(&mut self.m));
         self.theory_init()
@@ -508,8 +449,6 @@ impl Context {
             TrailClosure::Theory(closure) => self.lra_undo_closure(closure),
         }
     }
-
-    // Assignment and propagation.
 
     pub fn assign(&mut self, literal: Literal, justification: BJustification, is_decision: bool) {
         let value = self.assignment[literal as usize];
@@ -570,8 +509,6 @@ impl Context {
             let Some(slot) = self.watches.get_mut(literal as usize) else {
                 continue;
             };
-            // Nothing below adds a watch on this literal (a candidate is never false, and the
-            // negated literal is), so the list is taken out while it is filtered.
             let mut list = mem::take(slot);
             let mut kept = 0;
             let mut index = 0;
@@ -851,8 +788,6 @@ impl Context {
         }
     }
 
-    // Equalities.
-
     fn get_closest_var(&self, start: EnodeId) -> i32 {
         let mut node = Some(start);
         while let Some(current) = node {
@@ -952,7 +887,6 @@ impl Context {
 
     pub fn attach_th_var(&mut self, node: EnodeId, th_var: i32) -> Result<(), SmtError> {
         let old_var = self.node(node).th_var;
-        // A variable that an equality moved to the node's list, which the node's own replaces.
         if old_var >= 0 {
             self.node_mut(node).th_var = th_var;
             self.push_trail(TrailClosure::ThVar { node, old_var });
@@ -1066,8 +1000,6 @@ impl Context {
         }
     }
 
-    /// n1 = n2, justified by the justification, implied r1 = r2. A congruence that makes a false
-    /// equality true is the root of a conflict, which dynamic Ackermannization counts.
     fn reinsert_parents_into_cg_table(
         &mut self,
         r1: EnodeId,
@@ -1282,7 +1214,6 @@ impl Context {
         true
     }
 
-    /// Theory combination: assume that two shared terms are equal.
     pub fn assume_eq(&mut self, lhs: EnodeId, rhs: EnodeId) -> Result<bool, SmtError> {
         if self.root(lhs) == self.root(rhs) {
             return Ok(false);
@@ -1311,8 +1242,6 @@ impl Context {
         }
         Ok(is_new)
     }
-
-    // Search.
 
     pub fn inc_bvar_activity(&mut self, bool_var: BoolVar) {
         self.activity[bool_var as usize] += self.bvar_inc;
@@ -1569,7 +1498,6 @@ impl Context {
         })
     }
 
-    /// is_unit_clause: exactly one literal is unassigned and the rest are false.
     fn is_unit_clause(&self, clause: Clause) -> bool {
         let mut is_found = false;
         for index in 0..self.clauses.get_num_literals(clause) {
@@ -1587,7 +1515,6 @@ impl Context {
         is_found
     }
 
-    /// guess with PS_CACHING_CONSERVATIVE: the cached phase while phase caching is on, else false.
     fn guess(&self, bool_var: BoolVar) -> bool {
         if self.m.kinds[self.bool_var2expr[bool_var as usize] as usize] == KIND_QUANTIFIER {
             return false;
@@ -1679,8 +1606,6 @@ impl Context {
                 };
             }
         }
-        // restore_relevancy: marking propagates, so it only marks the literals that lost
-        // relevancy.
         for index in 0..literals.len() {
             if was_relevant[index]
                 && !self.is_relevant(self.bool_var2expr[get_var(literals[index]) as usize])
@@ -1747,7 +1672,6 @@ impl Context {
             if level >= max_level || result == FC_DONE || self.can_propagate() {
                 break;
             }
-            // A higher level reruns every check with the give-up state of the lower one cleared.
             level += 1;
             result = FC_DONE;
             failure = SearchFailure::Ok;
@@ -1817,7 +1741,6 @@ impl Context {
         self.check_canceled()
     }
 
-    /// reset_model: the model generator still holds the proto model.
     fn reset_model(&mut self) -> Result<(), SmtError> {
         match mem::replace(&mut self.model_state, ModelState::None) {
             ModelState::None => Ok(()),
@@ -1839,8 +1762,6 @@ impl Context {
         }
     }
 
-    /// mk_proto_model: the model of the current assignment, which the quantifier manager adjusts.
-    /// The model generator releases the last model first.
     fn mk_proto_model(&mut self) -> Result<Rc<GeneratedModel>, SmtError> {
         match &self.model_state {
             ModelState::None => {}
@@ -1894,7 +1815,6 @@ impl Context {
         Ok(model)
     }
 
-    /// The model generator's last model, for the tests.
     #[cfg(test)]
     pub(crate) fn get_generated_model(&self) -> Option<Rc<GeneratedModel>> {
         match &self.model_state {
@@ -1913,7 +1833,6 @@ impl Context {
             if !self.is_relevant(atom) {
                 continue;
             }
-            // n and res of Z3's loop hold the literal and its value.
             let expr = if is_negated(literal) {
                 self.m.mk_not(atom)?
             } else {
@@ -1936,9 +1855,6 @@ impl Context {
         Ok(true)
     }
 
-    /// restart: decides whether the search goes on after a bounded search. A candidate model of a
-    /// problem with quantifiers goes to model-based quantifier instantiation, which may add
-    /// instances and force a restart.
     fn restart(
         &mut self,
         input_status: LBool,
@@ -1987,7 +1903,6 @@ impl Context {
                 return Ok(Some(LBool::Undef));
             }
         }
-        // inc_limits with RS_IN_OUT_GEOMETRIC.
         if self.num_conflicts_since_restart >= self.restart_threshold {
             self.restart_threshold =
                 (f64::from(self.restart_threshold) * RESTART_FACTOR).trunc() as u32;
@@ -2016,7 +1931,6 @@ impl Context {
         Ok(None)
     }
 
-    /// can_delete: a lemma that justifies neither of its watched literals.
     fn is_deletable(&self, clause: Clause) -> bool {
         if self.clauses.is_reinit(clause) {
             return false;
@@ -2040,8 +1954,6 @@ impl Context {
         false
     }
 
-    /// del_inactive_lemmas2: deletes the lemmas of the current user scope with low activity and
-    /// many unassigned literals. The newest sixteenth of them tolerates more unassigned literals.
     fn del_inactive_lemmas(&mut self) -> Result<(), SmtError> {
         let mut lemmas = mem::take(&mut self.lemmas);
         let result = self.del_inactive_lemmas_of(&mut lemmas);
@@ -2186,10 +2098,6 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    //! Ground propositional and EUF problems, internalized from hand-built expressions and
-    //! searched. The expected results and conflict counts are those of the TypeScript kernel on the
-    //! same expressions, made in the same order (a script that builds each problem with
-    //! `ast.ts`'s manager and `context.ts`'s `Context`, after `setupContext`).
 
     use prove_decide::Limits;
 
@@ -2239,7 +2147,6 @@ mod tests {
         context.internalize_assertion(expr, 0).unwrap();
     }
 
-    /// The result, the conflicts and the steps of a search, which the TypeScript prints.
     fn search(context: &mut Context) -> (LBool, u32, u64) {
         let result = context.search().unwrap();
         (result, context.get_num_conflicts(), context.m.limit.count())
@@ -2429,8 +2336,6 @@ mod tests {
         assert_eq!(context.find_assignment(p), LBool::True);
     }
 
-    // get_assignment answers false for false, which shares its Boolean variable with true
-    // (smt_context.cpp:1646-1648, 1685).
     #[test]
     fn assigns_false_to_false() {
         let mut context = mk(2);
@@ -2470,7 +2375,6 @@ mod tests {
         }
     }
 
-    /// Eight holes take more than LEMMA_GC_INITIAL conflicts, so the lemmas are collected.
     #[test]
     fn refutes_the_pigeonhole_principle() {
         let cases = [
@@ -2492,7 +2396,6 @@ mod tests {
         }
     }
 
-    /// 3-SAT clauses from a linear congruential generator.
     fn lcg_clauses(num_vars: u32, num_clauses: u32, seed: u32) -> Vec<Vec<(usize, bool)>> {
         let mut state = seed;
         let mut next = || {
@@ -2557,8 +2460,6 @@ mod tests {
         }
     }
 
-    /// Pigeons equal to holes, told apart by f: from five holes on, pairs of applications are the
-    /// roots of enough conflicts to get Ackermann lemmas.
     #[test]
     fn counts_congruence_conflicts_for_dynamic_ackermannization() {
         let cases = [

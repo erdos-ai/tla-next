@@ -27,7 +27,6 @@ pub fn atomize_prems_conv(rules: &[Thm]) -> Res<Conversion> {
         simpset: add_simps(&empty, rules)?,
         ..empty
     };
-    // Raw_Simplifier.rewrite ctxt true: full rewriting, with a prover that proves no premises.
     let atomize = params_conv(prems_conv(rewrite_conv(
         RewriteMode {
             simprem: true,

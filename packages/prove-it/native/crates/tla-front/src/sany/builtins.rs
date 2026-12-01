@@ -1,5 +1,3 @@
-//! A port of `src/sany/builtins.ts`: SANY's builtin operators, `tla2sany.semantic.BuiltInOperators`.
-
 use std::rc::Rc;
 
 use crate::ordered_map::OrderedMap;
@@ -90,10 +88,8 @@ const BUILTIN_OPERATORS: &[BuiltinOperator] = &[
     ("$Suffices", 1, 0, Some(&[3]), Some(&[1])),
 ];
 
-/// The name of the module of `BUILTIN_LOCATION`.
 pub const BUILTIN_FILE: &str = "--TLA+ BUILTINS--";
 
-/// `BUILTIN_LOCATION`.
 pub fn get_builtin_location() -> SanyLocation {
     SanyLocation {
         file: Rc::from(BUILTIN_FILE),

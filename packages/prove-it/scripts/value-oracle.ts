@@ -1,16 +1,3 @@
-// The value oracle (native/DESIGN.md 6.8): seeded batches of generated values and operations on
-// them, answered by TLC's own Value classes (native/oracle/ValueOracle.java) and by the native
-// store (native/crates/tla-values) through the addon's store hooks. The operations are building a
-// value, compare, equals, membership and fingerprint.
-//
-// The store may stop where TLC doesn't (the engine then declines the model), but where TLC fails
-// the store must stop, and where both answer, the answers must agree. A batch interns its spec's
-// strings and model names first, in a random order, as TLC interns a spec's, and then the strings
-// a spec would build, in the order of their text; TLC and the store intern them all in that order
-// before the batch.
-// Usage: TLA2TOOLS_JAR=... PROVE_IT_ENGINE_ADDON=... bun scripts/run.ts value-oracle
-//        [--operations 100000] [--seed 1]
-
 import { spawnSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,7 +14,6 @@ type Tree =
   | { kind: "record"; fields: [string, Tree][] }
   | { kind: "function"; pairs: [Tree, Tree][]; isInterval: boolean };
 
-// An answer: a number, a boolean or a fingerprint as text, or why it failed.
 interface Answer {
   value?: string;
   failure?: string;
@@ -65,9 +51,6 @@ const next = (bound: number) => {
 };
 const pick = <Item>(items: readonly Item[]) => items[next(items.length)];
 
-// The traps of 6.8: ranked and unranked strings, wide characters, typed and untyped model values,
-// the ends of the integers, records against functions over strings, tuples against functions over
-// 1..n, the empty function, and sets of sets.
 const RANKED = ["a", "b", "c", "type", "msg"];
 const UNRANKED = ["zz", "abc", "é", "xā", "ā", "αβ", "ÿ"];
 const MODELS = ["m1", "m2", "p", "A_x", "A_y", "B_z"];
@@ -82,7 +65,6 @@ const generate = (depth: number): Tree => {
   if (choice === 4) return { kind: "int", value: next(4) };
   const length = next(4);
   if (choice <= 6) {
-    // Mostly one kind of element, as a spec's sets are.
     const kind = next(3);
     const elements = Array.from({ length }, () =>
       kind === 0 ? { kind: "int" as const, value: next(5) } : generate(kind === 1 ? 0 : depth - 1),
@@ -104,9 +86,6 @@ const generate = (depth: number): Tree => {
       isInterval: false,
     };
   }
-  // Keys from 1, which make a tuple of a function, or from 0, which don't, which TLC holds over an
-  // interval, as [i \in 0..n |-> e] makes one, or over their elements, as [i \in {0, 1} |-> e]
-  // does; or model values, alone or with integers.
   const low = next(2);
   const keyKind = next(3);
   const firstModel = next(MODELS.length);
@@ -160,11 +139,9 @@ const toTokens = (tree: Tree): string[] => {
   }
 };
 
-// The store's ids of FALSE and TRUE, which it holds from its start.
 const FALSE = 0;
 const TRUE = 1;
 
-// Why the store stopped, which its hooks give as a string.
 class Stopped extends Error {}
 
 const perform = (name: string, args: unknown[]) => {
@@ -179,7 +156,6 @@ const performId = (name: string, args: unknown[]) => {
   return result;
 };
 
-// A tree built as the engine builds a value: its parts first, a function's keys before its values.
 const build = (tree: Tree): number => {
   switch (tree.kind) {
     case "bool":
@@ -230,7 +206,6 @@ const tally = {
   answersDiffer: 0,
 };
 const examples: string[] = [];
-// The operations of each outcome, by name.
 const breakdown: Record<string, number> = {};
 const report = (kind: keyof typeof tally, text: string) => {
   tally[kind]++;
@@ -247,7 +222,6 @@ const runBatch = (operations: number) => {
   const trees: Tree[] = [];
   const ids: (number | undefined)[] = [];
   const requests = [`strings ${order.map((text) => `s${encodeText(text)}`).join(" ")}`];
-  // Each request with the store's answer, to compare with TLC's once it has answered them all.
   const asked: { text: string; native: Answer }[] = [];
   const ask = (text: string, native: Answer) => {
     requests.push(text);
@@ -267,7 +241,6 @@ const runBatch = (operations: number) => {
     const kind = next(4);
     const leftId = ids[left];
     const rightId = ids[right];
-    // A value the store couldn't build is no operand, but its build was an operation.
     if (leftId === undefined || rightId === undefined) continue;
     if (kind === 0) {
       ask(
@@ -298,7 +271,6 @@ const runBatch = (operations: number) => {
   if (tokens.some((token, index) => token !== index + 1)) {
     throw new Error(`TLC interned the strings as ${lines[0]}, not from 1 in order`);
   }
-  // A request with the values it names, as TLC's tokens.
   const describe = (text: string) =>
     text.startsWith("value ")
       ? text

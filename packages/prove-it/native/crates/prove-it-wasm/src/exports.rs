@@ -1,5 +1,3 @@
-//! The module's exports and imports, as `lib.rs` describes them.
-
 use prove_it_host::hooks::{self, HookResult};
 use prove_it_host::outcome::{EventCall, get_event_call, get_outcome, get_settings};
 use prove_it_host::value::HostValue;
@@ -38,8 +36,6 @@ pub extern "C" fn prove_it_abi_version() -> i32 {
     ABI_VERSION
 }
 
-// Runs a call on the arguments in a buffer from `prove_it_alloc`, which it frees, and returns
-// the buffer of its result.
 unsafe fn call(
     pointer: *mut u8,
     length: usize,

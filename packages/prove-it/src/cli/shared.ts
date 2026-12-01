@@ -15,7 +15,6 @@ import type { NativeMachine } from "../engine/native";
 import { getEngineVariables } from "../engine/settings";
 import { getErrorExitCode, TlaError } from "../errors";
 
-// What the CLI exits with where the native binary declines, as the binary does.
 export const NOT_NATIVE_EXIT_CODE = 1;
 
 const GLOB_CHARACTERS = /[*?[{]/;
@@ -43,20 +42,12 @@ const isWritable = (path: string) => {
   }
 };
 
-// A file there that isn't a directory and the CLI can write, or none in a directory it can write
-// into.
 const isFileWritable = (path: string) => {
   if (existsSync(path)) return !statSync(path).isDirectory() && isWritable(path);
   const directory = dirname(path);
   return existsSync(directory) && statSync(directory).isDirectory() && isWritable(directory);
 };
 
-// What the native check reads of the machine's files, by the keys prove-it-host's `check` names:
-// what is at a path, a file's bytes, the path with its links followed, the working directory, the
-// temporary directory, the platform, whose rules the engine as WebAssembly names paths by, and
-// whether the CLI can write a file, whether anything, even a broken link, is at a path, and an
-// environment variable. A path the system can't follow, as a loop of links, has none, and a file
-// it can't read, as a socket, has no bytes, as the binary reads them.
 export const readFileKey = (key: string) => {
   const [kind, ...rest] = key.split(":");
   const path = rest.join(":");
@@ -100,7 +91,6 @@ export const reportErrors = async (run: () => number | Promise<number>) => {
   }
 };
 
-// The zone TLC prints its dates in, as a POSIX TZ rule of the offset the process has now.
 const getZoneRule = () => {
   const offset = -new Date().getTimezoneOffset();
   const hours = Math.floor(Math.abs(offset) / 60);
@@ -108,7 +98,6 @@ const getZoneRule = () => {
   return `<${offset < 0 ? "-" : "+"}${String(hours).padStart(2, "0")}${minutes}>${offset > 0 ? "-" : ""}${hours}:${minutes}`;
 };
 
-// The machine the CLI's native check describes, as prove-it-host's `check` takes it.
 export const getMachine = (variables: [string, string][] = []): NativeMachine => [
   type(),
   release(),

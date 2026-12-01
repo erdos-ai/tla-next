@@ -1,15 +1,11 @@
 //! Ported from Isabelle2025's Pure/term_ord.ML. Copyright (c) 1986-2025 University of Cambridge,
 //! Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! The TypeScript's orders return numbers whose callers only look at the sign, so these return
-//! `Ordering`.
 
 use std::cmp::Ordering;
 
 use super::table::{IndexKey, fast_indexname_ord, fast_string_ord, indexname_ord};
 use super::term::{Name, Sort, Term, TermNode, Typ, TypNode, dummy_t, size_of_term};
 
-/// The first difference of the items at the same position, else the shorter list first.
 fn dict_ord<Item>(
     ord: impl Fn(&Item, &Item) -> Ordering,
     left: &[Item],
@@ -160,7 +156,6 @@ pub(crate) mod tests {
         mk_type, mk_var,
     };
 
-    /// Terms of every kind, shared with the tests of net.rs.
     pub(crate) fn sample_terms() -> Vec<Term> {
         let i = mk_type("i", Vec::new());
         let a = mk_tfree("'a", empty_sort());
@@ -192,7 +187,6 @@ pub(crate) mod tests {
         ]
     }
 
-    // Expected values from running term-ord.ts with bun on the same terms.
     #[test]
     fn orders_terms() {
         let expected = [

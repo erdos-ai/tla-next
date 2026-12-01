@@ -13,7 +13,6 @@ use crate::time::{format_date, format_java_date};
 use crate::trace::format_variables;
 
 pub const GENERAL: u32 = 1000;
-/// `EC.SYSTEM_STACK_OVERFLOW`.
 pub const SYSTEM_STACK_OVERFLOW: u32 = 1005;
 pub const COMMAND_LINE_ERROR: u32 = 1102;
 pub const STARTING: u32 = 2185;
@@ -257,7 +256,6 @@ const SANY_CODES: [(i32, &str, bool); 65] = [
     ),
 ];
 
-/// SANY's `ErrorCode` of a standard value, its name and whether it is an error.
 pub fn get_sany_code(code: i32) -> Option<(&'static str, bool)> {
     SANY_CODES
         .iter()
@@ -265,14 +263,11 @@ pub fn get_sany_code(code: i32) -> Option<(&'static str, bool)> {
         .map(|&(_, name, is_error)| (name, is_error))
 }
 
-/// Whether the binary follows -suppressMessages and -messagesAsErrors of the code.
 pub fn is_controlled_code(code: i32) -> bool {
     u32::try_from(code)
         .is_ok_and(|code| SUPPRESSIBLE_CODES.contains(&code) || UNSUPPRESSED_CODES.contains(&code))
 }
 
-/// Writes TLC's messages. MP.printWarning prints a warning once, which -nowarning drops, and
-/// without -tool, TLC follows the first warning with how to drop them.
 pub struct Printer<'o> {
     pub is_tool: bool,
     is_warning_enabled: bool,
@@ -280,37 +275,19 @@ pub struct Printer<'o> {
     out: BufWriter<&'o mut dyn Write>,
     err: &'o mut dyn Write,
     pub host: &'o dyn Host,
-    /// Whether the run records the trace TLC writes beside the spec for its trace exploration
-    /// spec: TLC's default, where tla-front read the spec.
     pub is_trace_recorded: bool,
-    /// The trace exploration spec TLC writes after an error trace, where it writes one.
     pub trace_spec: Option<TraceSpec>,
     pub recorded_trace: RecordedTrace,
-    /// Why the run declines, where it can't write the spec TLC writes.
     pub trace_spec_decline: Option<String>,
-    /// The directory `-teSpecOutDir` names for the trace exploration spec, where nothing is
-    /// there before the search, which TLC makes as it writes the spec (`File.mkdirs`).
     pub absent_trace_spec_directory: Option<String>,
-    /// TLC's coverage report of the run, which comes before the statistics.
     pub coverage: Option<Vec<tla_trace::CoverageMessage>>,
-    /// The metadir a checkpointing or recovered run holds its checkpoint in, which TLC deletes
-    /// once a run finds no error (`ModelChecker.cleanup`).
     pub metadir: Option<std::path::PathBuf>,
     pub outcome: &'o mut Outcome,
-    /// The codes of -suppressMessages, whose messages TLC records but doesn't print.
     pub suppressed: Vec<u32>,
-    /// The codes of -messagesAsErrors, whose warnings TLC fails with.
     pub as_errors: Vec<u32>,
-    /// The paths TLC makes before it evaluates anything (its metadir and its dumps), which a
-    /// replay that reads the file system doesn't see. `None` where the check doesn't know them.
     pub made_paths: Option<Vec<std::path::PathBuf>>,
-    /// Whether -difftrace asks TLC to print only what changed in a trace's state
-    /// (`TLCGlobals.printDiffsOnly`).
     pub is_diff_trace: bool,
-    /// `LoweredModel::alias_decline`: why a run that evaluates the ALIAS declines.
     pub alias_decline: Option<String>,
-    /// The file of -userFile, where Print and PrintT write in place of the console
-    /// (`tlc2.module.TLC.OUTPUT`).
     pub user_file: Option<std::path::PathBuf>,
     /// The trace's file of the trace exploration spec, where the directory -teSpecOutDir names
     /// isn't there as the check starts: `_TLCTrace`'s postcondition fails to write it, which only
@@ -345,8 +322,6 @@ impl<'o> Printer<'o> {
         }
     }
 
-    /// The message TLC reports a violation or an error with, which the outcome records with the
-    /// states printed after it.
     pub fn report(&mut self, code: u32, headline: &str) {
         self.print(code, Level::Error, headline);
         self.record(Reported {
@@ -357,15 +332,12 @@ impl<'o> Printer<'o> {
         });
     }
 
-    /// Keeps a violation or an error in the outcome, where its caller reads it (`Host::is_plain`).
     pub fn record(&mut self, reported: Reported) {
         if self.host.is_plain() {
             self.outcome.violations.push(reported);
         }
     }
 
-    /// Keeps the error the library throws where TLC stops before it searches, where its caller reads
-    /// it (`Host::is_plain`).
     pub fn set_thrown(&mut self, thrown: Option<Thrown>) {
         if self.host.is_plain() {
             if self.outcome.status.is_none() && matches!(thrown, Some(Thrown::NotNative(_))) {
@@ -375,7 +347,6 @@ impl<'o> Printer<'o> {
         }
     }
 
-    /// A state of the behavior TLC reports, at its position from 1.
     pub fn state(&mut self, position: usize, label: &str, variables: Vec<Variable>) {
         self.print(
             STATE_PRINT_2,
@@ -412,8 +383,6 @@ impl<'o> Printer<'o> {
         }
     }
 
-    /// A line the spec printed, as TLC searched or as it printed a trace and checked the
-    /// postconditions on it, which the outcome records where its caller reads it.
     pub fn printed(&mut self, text: &str) {
         self.user_print(text);
         if self.host.is_plain() {
@@ -490,7 +459,6 @@ impl<'o> Printer<'o> {
         Ok(())
     }
 
-    /// The date and time now, as TLC prints them.
     pub fn date(&self) -> String {
         format_date(self.host.now(), self.host.zone())
     }
@@ -565,20 +533,17 @@ impl<'o> Printer<'o> {
         self.line(&message);
     }
 
-    /// Declines the run once it ends, whatever it printed.
     fn decline(&mut self, reason: &str) {
         self.trace_spec_decline
             .get_or_insert_with(|| reason.to_owned());
     }
 
-    /// Notes the search's counts with the message just printed, for the library's events.
     pub fn count_message(&mut self, counts: crate::outcome::Counts) {
         if let Some(message) = self.outcome.messages.last_mut() {
             message.counts = Some(counts);
         }
     }
 
-    /// A line outside any message, such as what the front end printed.
     pub fn line(&mut self, text: &str) {
         let _ = writeln!(self.out, "{text}");
     }
@@ -604,7 +569,6 @@ impl<'o> Printer<'o> {
         let _ = self.err.flush();
     }
 
-    /// A note of Prove It's own, after what TLC printed so far.
     pub fn note(&mut self, text: &str) {
         self.flush();
         let _ = writeln!(self.err, "{text}");

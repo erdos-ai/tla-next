@@ -1,7 +1,3 @@
-//! TLC's Java overrides of a module's operators, as `src/java-overrides.ts` reads them: the
-//! public static methods of the class file named after the module, beside the spec, each of which
-//! replaces the operator of the same name and arity with the constant value it returns.
-
 use std::rc::Rc;
 
 use crate::ast::{Definition, DefinitionKind, Expr, Expression, ExpressionKind, Location, Module};
@@ -136,7 +132,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-// The Java names of the types a method descriptor lists.
 fn get_type_names(descriptor: &str) -> Result<Vec<String>> {
     let mut names = Vec::new();
     let mut characters = descriptor.chars().peekable();
@@ -199,7 +194,6 @@ fn skip_element_value(reader: &mut Reader) -> Result<()> {
     Ok(())
 }
 
-// An annotation's type, past its elements.
 fn read_annotation(reader: &mut Reader) -> Result<u16> {
     let type_index = reader.u16()?;
     for _ in 0..reader.u16()? {
@@ -267,7 +261,6 @@ fn read_pool(reader: &mut Reader) -> Result<Vec<PoolEntry>> {
     Ok(pool)
 }
 
-// The public static methods of a class file and their bytecode, in the order of the class file.
 fn read_class_file(bytes: &[u8], has_index: bool) -> Result<(Vec<PoolEntry>, Vec<JavaMethod>)> {
     let mut reader = Reader { bytes, offset: 0 };
     if reader.u32()? != CLASS_MAGIC {
@@ -406,7 +399,6 @@ fn read_class_file(bytes: &[u8], has_index: bool) -> Result<(Vec<PoolEntry>, Vec
     Ok((pool, methods))
 }
 
-// A class and a member of it that a constant names, with the member's descriptor.
 fn get_member(pool: &[PoolEntry], index: u16) -> Result<(String, String)> {
     let reference = get_entry(pool, index)?;
     let name_and_type = get_entry(pool, reference.second)?;
@@ -424,7 +416,6 @@ enum Item {
     Integer(i32),
     Text(String),
     Literal(Expr),
-    // An object `new` made: its class, and the literal its constructor gave it.
     Object(String, Option<Expr>),
 }
 
@@ -432,10 +423,6 @@ fn literal(kind: ExpressionKind, location: &Location) -> Expr {
     Rc::new(Expression::new(kind, location.clone()))
 }
 
-// Runs the bytecode of an override that returns a constant TLC value, such as
-// BoolValue.ValTrue, IntValue.gen(3), or new StringValue("a"), and returns that value as a literal.
-// One that computes its value TLC runs as Java, which the front end doesn't. The instructions it
-// runs, from the first to the first return, don't branch or throw, so no exception handler runs.
 fn get_returned_literal(
     method: &JavaMethod,
     pool: &[PoolEntry],
@@ -609,8 +596,6 @@ pub struct IndexTarget {
     pub is_quiet: bool,
 }
 
-/// The methods an index class may call: `Class.forName` with the loader that loaded it, and
-/// what wraps the `ClassNotFoundException` it declares. None of them prints or reads anything.
 const INDEX_CALLS: [(&str, &str); 7] = [
     ("java/lang/Object", "<init>()V"),
     ("java/lang/Object", "getClass()Ljava/lang/Class;"),
@@ -630,7 +615,6 @@ const INDEX_CALLS: [(&str, &str); 7] = [
     ("java/lang/RuntimeException", "<init>(Ljava/lang/String;)V"),
 ];
 
-/// The annotations `processModuleOverrides` reads on each method of a class an index lists.
 const INDEX_ANNOTATIONS: [&str; 3] = [
     "Ltlc2/overrides/TLAPlusOperator;",
     "Ltlc2/overrides/Evaluation;",
@@ -661,7 +645,6 @@ pub fn get_index_targets(load_class: &ClassLoader) -> Result<Vec<IndexTarget>> {
     Ok(targets)
 }
 
-// The header of a class file up to its pool, and the pool.
 fn read_index_header<'a>(bytes: &'a [u8]) -> Result<(Reader<'a>, Vec<PoolEntry>)> {
     let mut reader = Reader { bytes, offset: 0 };
     if reader.u32()? != CLASS_MAGIC {
@@ -679,7 +662,6 @@ fn read_index_header<'a>(bytes: &'a [u8]) -> Result<(Reader<'a>, Vec<PoolEntry>)
     Ok((reader, pool))
 }
 
-// Skips a class file's fields, which hold no code.
 fn skip_fields(reader: &mut Reader) -> Result<()> {
     for _ in 0..reader.u16()? {
         reader.bytes(6)?;
@@ -771,7 +753,6 @@ fn read_index_classes(bytes: &[u8]) -> Result<Option<Vec<(String, bool)>>> {
                         let entry = get_entry(&pool, constant)?;
                         let name = get_entry(&pool, entry.first)?.text.replace('/', ".");
                         match entry.tag {
-                            // A class of the JDK's, which declares no operator TLC replaces.
                             CLASS if name.starts_with("java.") => {}
                             CLASS => classes.push((name, false)),
                             STRING => names.push(name),

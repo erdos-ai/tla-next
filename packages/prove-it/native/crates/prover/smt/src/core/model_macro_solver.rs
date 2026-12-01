@@ -1,11 +1,5 @@
 //! Ported from Z3 (src/model/model_macro_solver.cpp, src/ast/macros/macro_util.cpp,
-//! src/ast/func_decl_dependencies.cpp), MIT license, through `model-macro-solver.ts`. Collects the
-//! conditional macros of a quantifier, f(x) = def when cond, and satisfies quantifiers by taking
-//! such a def as the else case of the interpretation of f.
-//!
-//! The TypeScript's `getInfo` callback is the model finder's quantifier infos, passed as the map
-//! that holds them; every quantifier the solvers see has one (the finder registers each first).
-//! The recursive walks over terms carry a depth counter (design/smt-core.md, "Recursion").
+//! src/ast/func_decl_dependencies.cpp), MIT license.
 
 use std::collections::{HashMap, HashSet};
 
@@ -35,7 +29,6 @@ pub struct CondMacro {
     pub weight: i32,
 }
 
-/// The quantifier infos, by quantifier: the TypeScript's `getInfo`.
 pub type Infos = HashMap<Expr, QuantifierInfo>;
 
 fn get_info(infos: &Infos, quantifier: Expr) -> Result<&QuantifierInfo, SmtError> {
@@ -89,7 +82,6 @@ fn is_macro_head(m: &AstManager, expr: Expr, num_decls: usize) -> bool {
     if !is_user_app(m, expr) || m.get_num_args(expr) != num_decls {
         return false;
     }
-    // Only looked up, never iterated.
     let mut seen = HashSet::new();
     for arg_index in 0..m.get_num_args(expr) {
         let arg = m.get_arg(expr, arg_index);
@@ -108,7 +100,6 @@ fn is_quasi_macro_head(m: &AstManager, expr: Expr, num_decls: usize) -> bool {
     if !is_user_app(m, expr) || m.get_num_args(expr) < num_decls {
         return false;
     }
-    // Only looked up and counted, never iterated.
     let mut found = HashSet::new();
     for arg_index in 0..m.get_num_args(expr) {
         let arg = m.get_arg(expr, arg_index);
@@ -140,7 +131,6 @@ fn get_hint_head_vars(m: &AstManager, expr: Expr) -> Vec<Expr> {
 }
 
 fn is_vars_of_subset(m: &AstManager, expr: Expr, vars: &[Expr]) -> Result<bool, SmtError> {
-    // Only looked up, never iterated.
     let mut visited = HashSet::new();
     visit_vars_of_subset(m, expr, vars, &mut visited, 0)
 }
@@ -213,8 +203,6 @@ pub fn collect_macro_candidates(
     quantifier: Expr,
 ) -> Result<Vec<CondMacro>, SmtError> {
     let data = m.get_quantifier(quantifier)?.clone();
-    // qa: an existential quantifier becomes a universal one of the negated body until the
-    // candidates are collected.
     let qa = if data.is_forall {
         quantifier
     } else {
@@ -239,7 +227,6 @@ pub fn collect_macro_candidates(
     Ok(candidates)
 }
 
-/// ~cond_macro, for each candidate in order.
 pub fn release_cond_macros(m: &mut AstManager, candidates: &[CondMacro]) -> Result<(), SmtError> {
     for candidate in candidates {
         if let Some(cond) = candidate.cond {
@@ -250,7 +237,6 @@ pub fn release_cond_macros(m: &mut AstManager, candidates: &[CondMacro]) -> Resu
     Ok(())
 }
 
-/// The state of macro_util::collect_macro_candidates on one quantifier.
 struct Collector<'a> {
     rewriter: &'a mut Rewriter,
     clause: Option<Vec<Expr>>,
@@ -258,7 +244,6 @@ struct Collector<'a> {
     weight: i32,
 }
 
-// macro_util::collect_macro_candidates.
 fn collect_candidates(
     m: &mut AstManager,
     rewriter: &mut Rewriter,
@@ -294,7 +279,6 @@ fn collect_candidates(
 }
 
 impl Collector<'_> {
-    // The expressions of a step without a reference live until the step returns.
     fn scope(
         &mut self,
         m: &mut AstManager,
@@ -335,7 +319,6 @@ impl Collector<'_> {
         })
     }
 
-    // get_rest_clause_as_cond: the condition comes with a reference, which the caller releases.
     fn get_rest_clause_as_cond(
         &mut self,
         m: &mut AstManager,
@@ -362,7 +345,6 @@ impl Collector<'_> {
         )
     }
 
-    // A step with the rest of the clause as its condition, which it holds until it returns.
     fn with_rest_clause_as_cond(
         &mut self,
         m: &mut AstManager,
@@ -377,7 +359,6 @@ impl Collector<'_> {
         Ok(())
     }
 
-    // normalize_expr: the variables of the head become (:var 0) ... (:var n-1) in order.
     fn normalize(m: &mut AstManager, head: Expr, expr: Expr) -> Result<Expr, SmtError> {
         let mut mapping: OrderedMap<i32, i32> = OrderedMap::new();
         for index in 0..m.get_num_args(head) {
@@ -394,7 +375,6 @@ impl Collector<'_> {
         })
     }
 
-    // insert_macro: the candidate holds references to the normalized definition and condition.
     fn insert_macro(
         &mut self,
         m: &mut AstManager,
@@ -428,10 +408,6 @@ impl Collector<'_> {
         })
     }
 
-    // insert_quasi_macro: a head whose arguments are not distinct variables gets fresh
-    // variables, and for a macro the equalities between them and the arguments join the
-    // condition. new_head, extra_cond and new_cond hold references until it returns, and are
-    // released in the reverse order of their declarations.
     #[allow(clippy::too_many_arguments)]
     fn insert_quasi_macro(
         &mut self,
@@ -446,11 +422,8 @@ impl Collector<'_> {
         if is_macro_head(m, head, m.get_num_args(head)) {
             return self.insert_macro(m, head, def, cond, is_ineq, is_hint);
         }
-        // quasi_macro_head_to_macro_head and hint_to_macro_head: the condition comes before the
-        // head.
         let (extra_cond, new_head) = m.with_temporaries_keeping(
             |m| {
-                // Only looked up, never iterated.
                 let mut seen = HashSet::new();
                 let mut new_args = Vec::new();
                 let mut new_conds = Vec::new();
@@ -576,11 +549,9 @@ impl Collector<'_> {
             } else {
                 collector.mk_sub(m, arith.rhs, rest)?
             };
-            // A hint's right-hand side may contain variables that are not arguments of the head.
             if is_hint && !is_poly_hint(m, def, head, None)? {
                 return Ok(());
             }
-            // add_arith_macro_candidate.
             if is_hint {
                 return collector.insert_quasi_macro(
                     m,
@@ -685,7 +656,6 @@ impl Collector<'_> {
     }
 }
 
-/// What collect_arith's tryHead closes over.
 struct Arith<'a> {
     lhs: Expr,
     rhs: Expr,
@@ -712,7 +682,6 @@ fn set_else_interp(
     }
 }
 
-/// The three solvers that base_macro_solver::operator() runs.
 #[derive(Clone, Copy)]
 enum MacroSolver {
     Simple,
@@ -720,17 +689,13 @@ enum MacroSolver {
     NonAuf,
 }
 
-/// What the solvers share: the TypeScript closures' captures.
 struct Solve<'a> {
     model: &'a ProtoModelRef,
     infos: &'a mut Infos,
-    // func_decl_dependencies of the non-AUF solver, kept across its rounds.
     dependencies: HashMap<Decl, OrderedSet<Decl>>,
     force_template: i32,
 }
 
-// base_macro_solver::operator(): runs the solver until it removes no more quantifiers, and leaves
-// in qs the quantifiers of its last round.
 fn run_macro_solver(
     m: &mut AstManager,
     solve: &mut Solve,
@@ -753,7 +718,6 @@ fn run_macro_solver(
     }
 }
 
-// simple_macro_solver: a macro for f satisfies its quantifier when no other quantifier uses f.
 fn simple_macro_solver(
     m: &mut AstManager,
     solve: &mut Solve,
@@ -788,8 +752,6 @@ fn simple_macro_solver(
             new_qs.push(*quantifier);
             continue;
         };
-        // The conditions of the macro can be ignored: the partial interpretation of f satisfies
-        // the ground part, and MBQI adds instances when it does not satisfy the quantifier.
         get_info_mut(solve.infos, *quantifier)?.the_one = Some(found.decl);
         set_else_interp(m, solve.model, found.decl, found.def)?;
         is_removed = true;
@@ -799,10 +761,8 @@ fn simple_macro_solver(
 
 const GREEDY_MAX_DEPTH: usize = 10;
 
-/// The state of hint_macro_solver's greedy search.
 struct HintSearch<'a> {
     infos: &'a mut Infos,
-    // Only looked up, never iterated.
     forbidden: HashSet<Decl>,
     q_f: OrderedMap<Decl, OrderedSet<Expr>>,
     q_f_def: OrderedMap<Decl, OrderedMap<Expr, OrderedSet<Expr>>>,
@@ -813,7 +773,6 @@ struct HintSearch<'a> {
 
 impl HintSearch<'_> {
     fn is_cyclic(&self, m: &AstManager) -> Result<bool, SmtError> {
-        // Only looked up and counted, never iterated.
         let mut acyclic = HashSet::new();
         loop {
             let size = acyclic.len();
@@ -837,7 +796,6 @@ impl HintSearch<'_> {
         acyclic: &HashSet<Decl>,
         def: Expr,
     ) -> Result<bool, SmtError> {
-        // Only looked up, never iterated.
         let mut visited = HashSet::new();
         self.visit_acyclic(m, acyclic, &mut visited, def, 0)
     }
@@ -912,7 +870,6 @@ impl HintSearch<'_> {
             let saved_satisfied: Vec<Expr> = self.satisfied.iter().copied().collect();
             let saved_residue: Vec<Expr> = self.residue.iter().copied().collect();
             self.fs.insert(decl, def);
-            // update_satisfied_residue.
             let mut is_useful = false;
             for quantifier in qs {
                 if self.satisfied.contains(&quantifier) {
@@ -957,8 +914,6 @@ impl HintSearch<'_> {
     }
 }
 
-// hint_macro_solver: searches greedily for a set of hints and macros, one per function symbol,
-// that satisfies a set of quantifiers without cyclic definitions.
 fn hint_macro_solver(
     m: &mut AstManager,
     solve: &mut Solve,
@@ -1043,10 +998,8 @@ fn hint_macro_solver(
     Ok(false)
 }
 
-// collect_func_decls with ng_only: the uninterpreted functions applied in non-ground terms.
 fn collect_ng_func_decls(m: &AstManager, expr: Expr) -> Result<OrderedSet<Decl>, SmtError> {
     let mut decls = OrderedSet::new();
-    // Only looked up, never iterated.
     let mut visited = HashSet::new();
     visit_ng_func_decls(m, expr, &mut decls, &mut visited, 0)?;
     Ok(decls)
@@ -1110,7 +1063,6 @@ fn is_cycle(
     Ok(false)
 }
 
-// func_decl_dependencies::insert: fails when f has a definition or the new one is cyclic.
 fn add_macro(
     m: &mut AstManager,
     solve: &mut Solve,
@@ -1122,7 +1074,6 @@ fn add_macro(
     }
     let decls = collect_ng_func_decls(m, else_expr)?;
     solve.dependencies.insert(decl, decls);
-    // Only looked up, never iterated.
     let mut colors = HashMap::new();
     if is_cycle(&solve.dependencies, &mut colors, decl, 0)? {
         solve.dependencies.remove(&decl);
@@ -1164,8 +1115,6 @@ fn is_unconditional(m: &AstManager, macro_: &CondMacro) -> bool {
     macro_.cond.is_none_or(|cond| m.is_true(cond))
 }
 
-// non_auf_macro_solver: satisfies quantifiers outside the AUF fragment with their macros, even
-// when other quantifiers use the defined symbol.
 fn non_auf_macro_solver(
     m: &mut AstManager,
     solve: &mut Solve,
@@ -1191,7 +1140,6 @@ fn non_auf_macro_solver(
             }
         }
     }
-    // Only looked up and counted, never iterated.
     let mut removed = HashSet::new();
     let full: Vec<(Decl, CondMacro, Expr)> = full_macros
         .iter()

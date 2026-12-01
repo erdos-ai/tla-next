@@ -1,8 +1,3 @@
-//! A port of tlapm's Expr.LevelComparison, the LevelComparison frontend: it proves an obligation
-//! whose goal is a visible fact, or the goal of a visible ASSUME/PROVE fact, with identifiers
-//! renamed to identifiers of no higher level, each renamed one declared by the fact.
-//! A port of `src/prover/prep/level-comparison.ts`.
-
 use std::cmp::Ordering;
 
 use crate::errors::{ObligationError, Result};
@@ -27,7 +22,6 @@ struct Declaration {
     level: i64,
 }
 
-/// `RANKS`.
 fn get_rank(kind: DeclarationKind) -> Option<i64> {
     match kind {
         DeclarationKind::Level(Level::Constant) => Some(0),
@@ -160,17 +154,13 @@ fn get_record_fields(fields: &[Field]) -> Vec<(&str, &Expr)> {
     )
 }
 
-/// A binder's name, domain and body: CHOOSE's or a set filter's.
 struct Binder<'a> {
     name: &'a str,
     domain: Option<&'a Expr>,
     body: &'a Expr,
 }
 
-// level_comparison#compare: the expressions match up to a renaming that maps each name one way,
-// and the fact's context declares each name it changes.
 struct Comparison {
-    /// Insertion-ordered, as the TypeScript's `Map`.
     renaming: Vec<(String, String)>,
 }
 
@@ -1064,8 +1054,6 @@ pub fn check_level_change(sequent: &Sequent) -> Result<Sequent> {
 mod tests {
     use crate::prep::fingerprint::tests::check_cases;
 
-    /// Each case: the outcomes `level-comparison.ts` (and the other Prep modules) give, then the
-    /// sequent, as the TypeScript prints them under Bun.
     const CASES: &str = r##"
 {"fp":"ffb3293bedffa059cebbcdcf5f20a7fc","lc":"ok","ea":"TlaProverError|ENABLEDaxioms proof directive did not succeed.\n|"}
 {"context":[{"kind":"Fresh","name":"c","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Flex","name":"v"},{"kind":"Fact","expression":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":2},{"kind":"Ix","index":2}]},"visibility":"Visible","time":"Now"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":3},{"kind":"Ix","index":3}]}}

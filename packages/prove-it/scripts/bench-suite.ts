@@ -1,27 +1,3 @@
-// Times TLA+ model checkers on the models in bench-suite.json and writes the medians as JSON (and,
-// with --markdown, a table): Java TLC on one worker and on every core, tla-ts under Node, tla-rs, and
-// Prove It as its compiled binary and under Bun and Node. Every run is a fresh process, so wall time
-// includes startup; CPU time is the user and system time of the process and its children, which a
-// loaded machine stretches less than wall time. The checkers take turns in each round, so a burst
-// of load spreads over all of them.
-//
-// Each checker's verdict and distinct states, and its depth and generated states where it counts
-// them as TLC does, must match TLC's on one worker; a checker that disagrees, fails or times out on a model
-// is reported as such, takes no further runs there and is left out of the speedups. TLC's recording
-// in expected.json stands in where TLC fails. Only Prove It failing or disagreeing, or a model with
-// nothing to check against, makes the run fail.
-//
-// Usage: bun scripts/bench-suite.ts [--runs 3] [--filter text] [--checkers tlc,tlc-auto,...]
-//        [--timeout seconds] [--out path] [--markdown path] [--suite bench-liveness.json]
-// TLA2TOOLS_JAR names tla2tools.jar, TLA_TS_CLI tla-ts's dist/cli.js and TLA_RS_BIN tla-rs's tla
-// binary, and PROVE_IT_BASE_BINARY another build's dist/prove-it (prove-it-base); the Prove It binary
-// is dist/prove-it (bun run build:binary), and the one Bun compiled ahead of time dist/prove-it-aot
-// (build-binary.ts --aot, prove-it-aot). The binaries embed the native engine
-// (scripts/platform-packages.ts build, before build-binary.ts). native and native-auto run the
-// native binary (cargo build --release -p prove-it-cli in native) on one worker and on every core,
-// and native-base PROVE_IT_BASE_NATIVE, another build of it, on one worker. A checker whose file is
-// missing is left out.
-
 import { spawnSync } from "node:child_process";
 import {
   appendFileSync,
@@ -47,16 +23,11 @@ interface SuiteModel {
   config: string;
   style: string;
   isUsingLibrary?: boolean;
-  // TLC's result where expected.json doesn't hold it, or holds it without counts: under the suite's
-  // options, which fix the seed.
   expected?: ExpectedResult;
 }
 
 interface Outcome {
-  // "success", "deadlock", "invariant <name>", "temporal <name>", "action property <name>", or
-  // "error" and "timeout", which carry no counts.
   verdict: string;
-  // Why a checker failed, when it says.
   message?: string;
   generatedStates?: number;
   distinctStates?: number;
@@ -66,7 +37,6 @@ interface Outcome {
 interface Checker {
   name: string;
   getCommand: (model: SuiteModel, metadataDirectory: string) => string[];
-  // The directory the checker runs in, when it isn't the model's.
   getDirectory?: (model: SuiteModel) => string;
   parse: (stdout: string, stderr: string) => Outcome;
   // tla-rs counts transitions where TLC counts generated states, which differ by the initial states.
@@ -97,16 +67,13 @@ const PACKAGE_DIRECTORY = join(import.meta.dirname, "..");
 const CLI_PATH = join(PACKAGE_DIRECTORY, "dist/cli.js");
 const BINARY_PATH = join(PACKAGE_DIRECTORY, "dist/prove-it");
 const AOT_BINARY_PATH = join(PACKAGE_DIRECTORY, "dist/prove-it-aot");
-// PROVE_IT_NATIVE names another native binary, such as a build with symbols for perf.
 const NATIVE_PATH =
   process.env.PROVE_IT_NATIVE ?? join(PACKAGE_DIRECTORY, "native/target/release/prove-it");
-// --suite names another list of models beside this script, such as bench-liveness.json.
 const MODELS: SuiteModel[] = JSON.parse(
   readFileSync(join(import.meta.dirname, getOption("--suite") ?? "bench-suite.json"), "utf8"),
 );
 const runs = Number(getOption("--runs") ?? 3);
 const filter = getOption("--filter");
-// No deadline unless --timeout asks for one.
 const timeoutOption = getOption("--timeout");
 const timeoutSeconds = timeoutOption === undefined ? undefined : Number(timeoutOption);
 const outPath = getOption("--out") ?? join(PACKAGE_DIRECTORY, ".bench-suite.json");
@@ -114,11 +81,8 @@ const markdownPath = getOption("--markdown");
 const jarPath = process.env.TLA2TOOLS_JAR ?? "";
 const tlaTsPath = process.env.TLA_TS_CLI ?? "";
 const tlaRsPath = process.env.TLA_RS_BIN ?? "";
-// Another build of Prove It's binary, such as main's, to time a change against.
 const baseBinaryPath = process.env.PROVE_IT_BASE_BINARY ?? "";
-// And that build's ahead-of-time binary.
 const baseAotBinaryPath = process.env.PROVE_IT_BASE_AOT_BINARY ?? "";
-// And another build's native binary.
 const baseNativePath = process.env.PROVE_IT_BASE_NATIVE ?? "";
 
 if (
@@ -135,17 +99,13 @@ if (!existsSync(CLI_PATH)) {
   process.exit(1);
 }
 
-// A model that extends a module of TLAPS or the Community Modules finds it on TLC's library path,
-// which tla-ts and Prove It take in the form of a java command line.
 const LIBRARY_OPTION = `-DTLA-Library=${LIBRARY_PATH}`;
 
-// tla-ts takes TLC's command line without the options the others share (getTlcOptions).
 const getTlaTsArguments = (model: SuiteModel) =>
   model.isUsingLibrary
     ? [LIBRARY_OPTION, "tlc2.TLC", "-config", model.config, model.spec]
     : [model.spec, "-config", model.config];
 
-// The lines that say why a checker failed, or its last ones.
 const getFailureLines = (output: string) => {
   const lines = output
     .split("\n")
@@ -158,7 +118,6 @@ const getFailureLines = (output: string) => {
 const readNumber = (text: string | undefined) =>
   text === undefined ? undefined : Number(text.replaceAll(",", ""));
 
-// TLC's messages, which tla-ts and Prove It print as TLC does.
 const parseTlcOutput = (stdout: string, stderr: string): Outcome => {
   const output = `${stdout}${stderr}`;
   const statistics = [
@@ -187,8 +146,6 @@ const parseTlcOutput = (stdout: string, stderr: string): Outcome => {
   return { verdict: violation[1] ? `${kind} ${violation[1]}` : kind, ...counts };
 };
 
-// tla-rs's --json report, which it prints to stdout after a summary of the spec; its progress goes
-// to stderr.
 const parseTlaRsOutput = (stdout: string, stderr: string): Outcome => {
   const parse = (text: string): Record<string, unknown> | undefined => {
     try {
@@ -224,8 +181,6 @@ const parseTlaRsOutput = (stdout: string, stderr: string): Outcome => {
   }
 };
 
-// TLC's options, which Prove It takes too: the differential's, so Prove It prints what TLC prints. A model that draws random values, such as with RandomElement, draws the same ones on
-// every run and in every checker under the fixed seed.
 const getTlcOptions = (workers: string, model: SuiteModel, metadataDirectory: string) => [
   "-workers",
   workers,
@@ -244,7 +199,6 @@ const getTlcOptions = (workers: string, model: SuiteModel, metadataDirectory: st
   model.spec,
 ];
 
-// Prove It's command line: TLC's, after the library a model that uses one finds its modules in.
 const getCliArguments = (model: SuiteModel, metadataDirectory: string, workers = "1") => [
   ...(model.isUsingLibrary ? [LIBRARY_OPTION, "tlc2.TLC"] : []),
   ...getTlcOptions(workers, model, metadataDirectory),
@@ -283,8 +237,6 @@ const getBunCommand = (model: SuiteModel, metadataDirectory: string) => [
   ...getCliArguments(model, metadataDirectory),
 ];
 
-// tla-rs reads modules only from the spec's directory, so a model that uses the library runs in a
-// directory of links to its own files and the library's.
 const TLA_RS_DIRECTORY = mkdtempSync(join(tmpdir(), "prove-it-bench-tla-rs-"));
 const linkFiles = (source: string, target: string) =>
   readdirSync(source)
@@ -413,7 +365,6 @@ if (unknown !== undefined && unknown.length > 0) {
   console.error(`Unknown checkers: ${unknown.join(", ")}`);
   process.exit(1);
 }
-// A checker asked for by name must run; with no --checkers, the ones missing are left out.
 const missing = ALL_CHECKERS.filter(
   (checker) =>
     !checker.isAvailable && (requested === undefined || requested.includes(checker.name)),
@@ -427,14 +378,11 @@ if (requested !== undefined && missing.length > 0) process.exit(1);
 const checkers = ALL_CHECKERS.filter(
   (checker) => checker.isAvailable && (requested === undefined || requested.includes(checker.name)),
 );
-// The speedups are over this Prove It, and the counts are checked against TLC on one worker, or
-// against TLC's recording in expected.json when TLC isn't run.
 const baseline = ["native", "prove-it", "prove-it-bun", "prove-it-node"].find((name) =>
   checkers.some((checker) => checker.name === name),
 );
 const isProveIt = (name: string) => name.startsWith("prove-it") || name.startsWith("native");
 
-// The engine is on, so the runs don't inherit a setting from the shell.
 const environment = Object.fromEntries(
   Object.entries(process.env).filter((entry) => entry[0] !== "PROVE_IT_ENGINE"),
 );
@@ -460,7 +408,6 @@ const run = (command: string[], cwd: string, settings: Record<string, string> = 
 
 const measure = (checker: Checker, model: SuiteModel): Measurement => {
   const metadataDirectory = mkdtempSync(join(tmpdir(), "prove-it-bench-"));
-  // Built before the clock starts, so the first run doesn't pay for a working directory.
   const command = checker.getCommand(model, metadataDirectory);
   const directory = checker.getDirectory?.(model) ?? model.directory;
   const startedAt = performance.now();
@@ -468,7 +415,6 @@ const measure = (checker: Checker, model: SuiteModel): Measurement => {
   try {
     execution = run(command, directory);
   } catch (error) {
-    // A checker that can't start fails its cell rather than the whole benchmark.
     rmSync(metadataDirectory, { recursive: true, force: true });
     return {
       verdict: "error",
@@ -487,7 +433,6 @@ const measure = (checker: Checker, model: SuiteModel): Measurement => {
     : checker.parse(execution.stdout, execution.stderr);
   // A process the kernel stopped, such as for running out of memory, reports no error of its own.
   const exitCode = execution.result.exitCode;
-  // Success only counts from a process that also exited cleanly; a violation exits non-zero on purpose.
   const checked: Outcome =
     parsed.verdict === "success" && exitCode !== 0
       ? {
@@ -525,8 +470,6 @@ const getVersion = (command: string[]) => {
     ?.trim();
 };
 
-// The commit a checkout is at, and +local when its files differ from it, as they do in a run of
-// local changes that depot ci run applies as a patch.
 const getCommit = (path: string) => {
   const git = (args: string[]) =>
     spawnSync("git", ["-C", path, ...args], { encoding: "utf8" }).stdout.trim();
@@ -555,7 +498,6 @@ const machine = {
   bun: Bun.version,
   node: getVersion(["node", "--version"]),
   java: jarPath ? getVersion(["java", "-version"]) : undefined,
-  // A jar built without its git history names its commit through TLC_COMMIT.
   tlc:
     jarPath &&
     /TLC2 Version [^\n]*/
@@ -564,7 +506,6 @@ const machine = {
   tlaTs: tlaTsPath ? getPackageVersion(tlaTsPath) : undefined,
   tlaRs: tlaRsPath ? getVersion([tlaRsPath, "--version"]) : undefined,
   proveIt: getCommit(PACKAGE_DIRECTORY),
-  // The commit of the checkout PROVE_IT_BASE_BINARY was built in.
   proveItBase: baseBinaryPath ? getCommit(dirname(baseBinaryPath)) : undefined,
   timeoutSeconds,
   loadAverageAtStart: loadavg(),
@@ -573,7 +514,6 @@ console.log(machine);
 
 if (MODELS.some((model) => model.isUsingLibrary)) linkLibraryModules();
 
-// A config named by a path, such as a scaled model's in benchmarks/liveness, is the package's.
 const models = MODELS.filter((model) => filter === undefined || model.id.includes(filter)).map(
   (model) => ({
     ...model,
@@ -581,7 +521,6 @@ const models = MODELS.filter((model) => filter === undefined || model.id.include
     config: model.config.includes("/") ? join(PACKAGE_DIRECTORY, model.config) : model.config,
   }),
 );
-// A model whose corpus wasn't fetched would fail in every checker as a process that can't start.
 const unfetched = models.filter((model) => !existsSync(model.directory));
 if (unfetched.length > 0) {
   console.error(
@@ -604,7 +543,6 @@ const VERDICT_KINDS = [
   "assumption",
 ];
 
-// "invariant TypeOK" is the kind "invariant" and the name "TypeOK"; a recording gives the kind alone.
 const splitVerdict = (verdict: string) => {
   const kind = VERDICT_KINDS.find((each) => verdict === each || verdict.startsWith(`${each} `));
   return { kind: kind ?? verdict, name: kind === undefined ? "" : verdict.slice(kind.length + 1) };
@@ -625,7 +563,6 @@ const isMatching = (outcome: Outcome, reference: Outcome | undefined, checker: C
     outcome.depth === reference.depth) &&
   (!checker.isCountingGenerated || outcome.generatedStates === reference.generatedStates);
 
-// expected.json's statuses, in the words the parsers use.
 const RECORDED_VERDICTS: Record<string, string> = {
   success: "success",
   deadlock: "deadlock",
@@ -648,7 +585,6 @@ const results = models.map((model, index) => {
           distinctStates: expected.distinctStates,
           depth: expected.depth,
         };
-  // One round runs every checker still in the race once, so a burst of load lands on all of them.
   const measurementsByChecker = new Map<string, Measurement[]>(
     checkers.map((checker) => [checker.name, []]),
   );
@@ -674,8 +610,6 @@ const results = models.map((model, index) => {
         }
       });
   }
-  // The baseline Prove It's engine, as it ran: the last line it reports says what it did. The
-  // native binary has one engine and reports none.
   const prober = checkers.find((checker) => checker.name === baseline);
   const engineLine =
     baseline === "native"
@@ -703,7 +637,6 @@ const results = models.map((model, index) => {
               : all.every((measurement) => isMatching(measurement, reference, checker))
                 ? "agrees"
                 : "disagrees";
-      // The run that disagrees, which stopped the checker, explains the cell.
       const shown =
         all.find(
           (measurement) =>
@@ -732,9 +665,7 @@ const results = models.map((model, index) => {
       ];
     }),
   );
-  // TLC failing leaves its recording in expected.json to check Prove It against.
   const problems = [
-    // Without TLC asked for, a model with no recording is only unchecked.
     ...(reference === undefined && isTlcRequested
       ? ["no run or recording of TLC to check against"]
       : []),
@@ -784,7 +715,6 @@ const getRatio = (
 ) => {
   const top = result.measurements[numerator];
   const bottom = baseline === undefined ? undefined : result.measurements[baseline];
-  // Two times compare when both checkers agree with TLC, or when no TLC result checks either.
   const isComparable =
     top !== undefined &&
     bottom !== undefined &&

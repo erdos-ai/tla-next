@@ -1,12 +1,4 @@
-//! Ported from Z3 (src/ast/ast.h, src/ast/ast.cpp), MIT license, through `ast.ts`. A hash-consed
-//! DAG of applications, de Bruijn variables and quantifiers, as in Z3's ast_manager.
-//!
-//! Expressions, declarations and sorts are `i32` handles, since the TypeScript stores -1 in each
-//! (a null expression, the declaration of a variable, the range of ite). Where the TypeScript
-//! throws, the methods return `Result`; a callback that may create expressions cannot borrow the
-//! manager, so `map_args`, `some_arg` and `every_arg` only read, and a caller that creates
-//! expressions per argument loops over `get_arg`. `mk_app` takes the arguments as a slice, which
-//! stands for the TypeScript's `start` offset into the caller's array.
+//! Ported from Z3 (src/ast/ast.h, src/ast/ast.cpp), MIT license.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -25,7 +17,6 @@ use crate::util::rlimit::{MAX_SIZE, ResourceLimit, StopReason};
 pub type Expr = i32;
 /// A declaration: an index into `func_decls`, -1 for a variable or quantifier.
 pub type Decl = i32;
-/// A sort: an index into `sort_names`.
 pub type Sort = i32;
 
 pub const KIND_APP: u8 = 0;
@@ -39,7 +30,6 @@ pub const SORT_REAL: Sort = 2;
 pub const FAMILY_BASIC: i32 = 0;
 pub const FAMILY_ARITH: i32 = 1;
 pub const FAMILY_USER: i32 = 2;
-// Model values: the elements that a model gives to an uninterpreted sort.
 pub const FAMILY_MODEL_VALUE: i32 = 3;
 
 pub const OP_TRUE: i32 = 0;
@@ -69,8 +59,6 @@ pub const OP_DIV: i32 = 23;
 pub const OP_TO_REAL: i32 = 24;
 pub const OP_TO_INT: i32 = 25;
 pub const OP_IS_INT: i32 = 26;
-// Z3's div0, idiv0 and mod0: division by zero, which theory_lra's found_underspecified equates with
-// the division it stands for.
 pub const OP_DIV0: i32 = 27;
 pub const OP_IDIV0: i32 = 28;
 pub const OP_MOD0: i32 = 29;
@@ -84,7 +72,6 @@ pub enum SmtSymbol {
     Number(u64),
 }
 
-/// The symbol as JavaScript's `String(symbol)` prints it.
 impl fmt::Display for SmtSymbol {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -109,7 +96,6 @@ pub struct FuncDecl {
     pub domain: Vec<Sort>,
     pub range: Sort,
     pub is_skolem: bool,
-    /// Z3's small id of the declaration, which its matcher hashes.
     pub small_id: i32,
 }
 
@@ -120,7 +106,6 @@ pub struct QuantifierData {
     /// The names of the variables, which tell apart quantifiers that differ only in them, as in Z3.
     pub names: Vec<SmtSymbol>,
     pub body: Expr,
-    /// Applications of the pattern declaration to the terms of each multi-pattern.
     pub patterns: Vec<Expr>,
     pub weight: i32,
     pub qid: String,
@@ -244,15 +229,11 @@ const FIRST_DECLARED_SMALL_ID: i32 = 143;
 // The ids of Z3's own expressions when it starts: the undef proof, true and false, then pi, euler, a
 // bit-vector numeral, fifteen real variables and a sum of two of them, which no problem shares.
 const FIRST_FREE_ID: i32 = 22;
-// MAX_SMALL_NUM_TO_CACHE: arith_decl_plugin holds the numerals below it once it makes them.
 const MAX_SMALL_NUM_TO_CACHE: usize = 16;
-// The sorts that finite_set_decl_plugin::init makes.
 const NUM_FINITE_SET_PLUGIN_SORTS: usize = 7;
 
-// The multiplier of the hashes of the application table and of the builtin hashes' cache.
 const GOLDEN_MULTIPLIER: i32 = 0x9e37_79b1_u32 as i32;
 
-// symbol::hash: a numerical symbol hashes to its number.
 fn get_symbol_hash(symbol: &SmtSymbol) -> u32 {
     match symbol {
         SmtSymbol::Number(number) => *number as u32,
@@ -260,7 +241,6 @@ fn get_symbol_hash(symbol: &SmtSymbol) -> u32 {
     }
 }
 
-/// Whether a sort is Int or Real.
 pub fn is_arith_sort(sort: Sort) -> bool {
     sort == SORT_INT || sort == SORT_REAL
 }
@@ -283,7 +263,6 @@ fn get_integer_hash(value: &Int) -> u32 {
     bytes_hash(&bytes, 17)
 }
 
-// decl_info::hash.
 fn get_info_hash(family: u32, kind: u32, parameter_hashes: &[u32]) -> u32 {
     mk_mix(
         family,
@@ -296,21 +275,17 @@ fn get_info_hash(family: u32, kind: u32, parameter_hashes: &[u32]) -> u32 {
     )
 }
 
-// astArrayHash over handles, whose hashes `hashes` holds.
 fn get_array_hash(items: &[i32], hashes: &[u32], init_value: u32) -> u32 {
     let items: Vec<u32> = items.iter().map(|item| *item as u32).collect();
     ast_array_hash(&items, |item| hashes[item as usize], init_value)
 }
 
-// The kinds of an integer signature, in its low three bits.
 const SIGNATURE_EQ: i64 = 0;
 const SIGNATURE_ITE: i64 = 1;
 const SIGNATURE_DIV0: i64 = 2;
 const SIGNATURE_MODEL_VALUE: i64 = 3;
 const SIGNATURE_NUMERAL: i64 = 4;
 
-/// The signature of a builtin declaration that Z3 makes on first use: an integer whose low three
-/// bits tell its kind, or a distinct or pattern by its domain (the TypeScript's string key).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum SignatureKey {
     Number(i64),
@@ -333,16 +308,11 @@ fn get_not_held_error(key: &SignatureKey) -> SmtError {
     SmtError::Invariant(format!("the signature {key} is not held"))
 }
 
-// A builtin declaration that Z3 makes once per signature: its small id, and the references that
-// applications and model values hold to it.
 struct SignatureDecl {
     small_id: i32,
     ref_count: i32,
 }
 
-/// The key of a numeral, model value, variable or quantifier in the table: the TypeScript's
-/// string keys, `n<value>`, `r<value>`, `m<sort>:<index>`, `v<index>:<sort>` and `q…` (which leaves
-/// out the qid).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum TableKey {
     Int(Int),
@@ -359,7 +329,6 @@ enum TableKey {
     },
 }
 
-/// The name, Z3 decl kind and domain of the Z3 declaration of a builtin application.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuiltinSignature {
     pub name: &'static str,
@@ -368,47 +337,29 @@ pub struct BuiltinSignature {
 }
 
 pub struct AstManager {
-    // The tables of the expressions, indexed by expression.
     pub kinds: Vec<u8>,
-    // The declaration of an application.
     pub decls: Vec<Decl>,
-    // The arguments of every expression end to end: those of expr are arg_pool[arg_starts[expr]] up
-    // to arg_pool[arg_starts[expr + 1]]. Variables and constants take an empty range and a
-    // quantifier takes its body.
     arg_pool: Vec<Expr>,
     arg_starts: Vec<u32>,
     pub sorts: Vec<Sort>,
-    // The index of a variable or model value, or of a numeral's value in numeral_values.
     pub values: Vec<i32>,
     numeral_values: Vec<Rational>,
-    // The integer numerals by value, which finds one without building its key in the table.
     int_numerals: HashMap<Int, Expr>,
-    // One more than the largest free de Bruijn index, so 0 means the expression is ground.
     pub free_var_bounds: Vec<i32>,
     pub has_quantifier_flags: Vec<u8>,
     pub depths: Vec<i32>,
-    // Z3's hash of each expression, which orders Z3's hash tables.
     pub hashes: Vec<u32>,
     pub quantifiers: HashMap<Expr, QuantifierData>,
-    // The marks that the rewriters of this manager share to flatten conjunctions and disjunctions.
     pub flat_literals: FlatLiterals,
     pub func_decls: Vec<FuncDecl>,
     pub sort_names: Vec<String>,
     sort_hashes: Vec<u32>,
-    // The hash of each uninterpreted declaration, and of each builtin by its Z3 declaration.
     decl_hashes: Vec<u32>,
-    // The hash of each builtin declaration other than pattern by op, argument sort, range and number
-    // of arguments: open addressing with linear probing, with the four keys of slot i at 4 i in
-    // builtin_keys and -1 for an empty slot.
     builtin_keys: Vec<i32>,
     builtin_hashes: Vec<u32>,
     num_builtin_hashes: usize,
-    // The hash of each pattern declaration by its domain and range.
     pattern_hashes: HashMap<(Vec<Sort>, Sort), u32>,
     table: HashMap<TableKey, Expr>,
-    // The hash-consing table of applications: open addressing with linear probing over the handles,
-    // -1 for an empty slot, which takes a few bytes per application where a map of buckets takes
-    // dozens. Applications stay in it when they are deleted, so a lookup can create them again.
     app_handles: Vec<i32>,
     app_hashes: Vec<i32>,
     num_apps: usize,
@@ -418,19 +369,10 @@ pub struct AstManager {
     next_small_id: i32,
     free_small_ids: Vec<i32>,
     num_decls: i64,
-    // The small id and the number of live applications of each builtin declaration that Z3 makes
-    // per signature, by its signature.
     signature_decls: HashMap<SignatureKey, SignatureDecl>,
-    // The references to each user declaration: the script holds the declared ones, and applications
-    // and models hold the fresh ones. A deleted declaration keeps its small id here, in case an
-    // application of it is created again. A builtin declaration (a model's div0, say) has no count:
-    // the TypeScript reads undefined there, which counting makes NaN, never above 0, so each release
-    // of it deletes it and each hold after that gives it a new small id. None is that NaN.
     decl_ref_counts: Vec<Option<i32>>,
-    // The named expressions of the recfun plugin, by declaration, hashed by `get_decl_hash`.
     pub macros: ObjMap<Expr>,
     deleted_decls: HashSet<Decl>,
-    // ast_manager::m_fresh_id, which numbers fresh declarations and variable names.
     fresh_id: u64,
     // Z3's id of each expression, which orders Z3's sorts. Like Z3, the manager counts references and
     // gives the id of a deleted expression to the next expression it creates, so its ids follow
@@ -440,12 +382,8 @@ pub struct AstManager {
     free_ids: Vec<i32>,
     next_id: i32,
     num_live: i64,
-    // The expressions that the open with_temporaries hold, like the expr_ref temporaries of Z3
-    // functions on the C++ stack: the innermost holds those from temporaries_mark on, and -1 marks
-    // that no temporaries are held.
     temporaries: Vec<Expr>,
     temporaries_mark: isize,
-    // m_small_ints and m_small_reals: the numerals below MAX_SMALL_NUM_TO_CACHE, which are held.
     small_ints: [Option<Expr>; MAX_SMALL_NUM_TO_CACHE],
     small_reals: [Option<Expr>; MAX_SMALL_NUM_TO_CACHE],
     is_finite_set_plugin_initialized: bool,
@@ -454,10 +392,6 @@ pub struct AstManager {
     pub limit: ResourceLimit,
 }
 
-// The first slot an application's table probes: its hash mixed (murmur3's fmix32), since the
-// hashes of constants and of an operator over consecutive handles are consecutive, and linear
-// probing over runs of them took quadratic time. Nothing iterates the table, so only the time
-// changes.
 fn get_home_slot(hash: i32, mask: usize) -> usize {
     let mut mixed = hash as u32;
     mixed ^= mixed >> 16;
@@ -571,7 +505,6 @@ impl AstManager {
         self.num_live + i64::from(FIRST_FREE_ID) - 2 + self.num_decls
     }
 
-    // The declaration that a held signature names.
     fn get_signature_decl(&mut self, key: &SignatureKey) -> Result<&mut SignatureDecl, SmtError> {
         self.signature_decls
             .get_mut(key)
@@ -606,7 +539,6 @@ impl AstManager {
         self.num_decls -= 1;
     }
 
-    // Sets the hash and the reference count of a new declaration, past the end of either table.
     fn set_decl_hash(&mut self, decl: Decl, hash: u32) {
         let index = decl as usize;
         if self.decl_hashes.len() <= index {
@@ -623,9 +555,6 @@ impl AstManager {
         self.decl_ref_counts[index] = Some(count);
     }
 
-    /// insert_macro: cmd_context keeps a named expression as a recursive function with one case,
-    /// whose declaration and case predicate it holds. The recfun plugin maps the declaration to the
-    /// expression, which a model of the context takes as the declaration's interpretation.
     pub fn mk_macro(&mut self, name: &str, expr: Expr) {
         let decl = self.func_decls.len() as Decl;
         let name = SmtSymbol::Name(name.into());
@@ -649,10 +578,6 @@ impl AstManager {
             .insert(decl as u32, self.get_decl_hash(decl), expr);
     }
 
-    // The signature of a builtin declaration that Z3 makes on first use, or None for a declaration
-    // that is not one. The low three bits of an integer signature tell its kind: an equality or ite
-    // by sort, a division by zero or model value by declaration, or a numeral by its value, which a
-    // numeral expression has alone. A distinct or pattern is keyed by its domain.
     fn get_signature(&self, expr: Expr) -> Option<SignatureKey> {
         let decl = self.decls[expr as usize];
         if decl == OP_NUM {
@@ -705,7 +630,6 @@ impl AstManager {
         }
     }
 
-    // An application holds its declaration, which Z3 makes with its first application.
     fn hold_decl(&mut self, expr: Expr) {
         let decl = self.decls[expr as usize];
         if self.func_decls[decl as usize].family == FAMILY_USER {
@@ -720,7 +644,6 @@ impl AstManager {
             return;
         }
         let small_id = self.mk_small_id();
-        // Z3 keeps the equality and ite declarations once it makes them.
         self.signature_decls.insert(
             key,
             SignatureDecl {
@@ -737,8 +660,6 @@ impl AstManager {
         }
     }
 
-    // The small id of the declaration a deleted application releases for good, or -1 when the
-    // declaration stays.
     fn release_decl(&mut self, expr: Expr) -> Result<i32, SmtError> {
         let decl = self.decls[expr as usize];
         if self.func_decls[decl as usize].family == FAMILY_USER {
@@ -793,7 +714,6 @@ impl AstManager {
         }
     }
 
-    // Counts a released reference to a declaration, and returns whether references remain.
     fn dec_decl_ref_count(&mut self, decl: Decl) -> bool {
         match self.decl_ref_counts.get_mut(decl as usize) {
             Some(Some(count)) => {
@@ -862,7 +782,6 @@ impl AstManager {
     }
 
     pub fn end_temporaries(&mut self, outer: isize) -> Result<(), SmtError> {
-        // A mark of -1 releases them all, as the TypeScript's loop down to -1 does.
         let mark = self.temporaries_mark.max(0) as usize;
         self.temporaries_mark = outer;
         for index in (mark..self.temporaries.len()).rev() {
@@ -930,8 +849,6 @@ impl AstManager {
                     worklist.push(-1 - small_id);
                 }
             }
-            // The children: the arguments of an application, and the body and then the patterns
-            // of a quantifier.
             if self.kinds[node as usize] != KIND_QUANTIFIER {
                 let end = self.arg_starts[node as usize + 1] as usize;
                 for index in self.arg_starts[node as usize] as usize..end {
@@ -962,8 +879,6 @@ impl AstManager {
         self.ids[expr as usize] = -1;
     }
 
-    // The child of a node at index: the arguments of an application, and the body and then the
-    // patterns of a quantifier.
     fn get_child(&self, expr: Expr, index: usize) -> Option<Expr> {
         if self.kinds[expr as usize] != KIND_QUANTIFIER {
             return (index < self.get_num_args(expr)).then(|| self.get_arg(expr, index));
@@ -975,9 +890,6 @@ impl AstManager {
         }
     }
 
-    // register_node_core: a new expression takes an id and a reference to each child. A deleted
-    // child is created again first, as the TypeScript's recursion through revive does, here with a
-    // stack of its own, so that a deep chain of deleted terms does not exhaust the call stack.
     fn register_node(&mut self, expr: Expr) {
         self.enter_node(expr);
         let mut stack = vec![(expr, 0)];
@@ -1001,7 +913,6 @@ impl AstManager {
                 self.inc_ref(node);
                 self.temporaries.push(node);
             }
-            // The parent's reference to the child it revived.
             if !stack.is_empty() {
                 self.inc_ref(node);
             }
@@ -1030,18 +941,15 @@ impl AstManager {
         self.arg_pool[self.arg_starts[expr as usize] as usize + index]
     }
 
-    /// The arguments as a slice.
     pub fn get_arg_slice(&self, expr: Expr) -> &[Expr] {
         &self.arg_pool
             [self.arg_starts[expr as usize] as usize..self.arg_starts[expr as usize + 1] as usize]
     }
 
-    /// Appends the arguments to target, for a caller that needs them as an array.
     pub fn push_args(&self, expr: Expr, target: &mut Vec<Expr>) {
         target.extend_from_slice(self.get_arg_slice(expr));
     }
 
-    /// A new array of the arguments.
     pub fn get_args(&self, expr: Expr) -> Vec<Expr> {
         self.get_arg_slice(expr).to_vec()
     }
@@ -1060,7 +968,6 @@ impl AstManager {
         (0..self.get_num_args(expr)).all(|index| predicate(self.get_arg(expr, index), index))
     }
 
-    // A lookup that finds a deleted expression creates it again.
     fn revive(&mut self, expr: Expr) -> Expr {
         if self.ids[expr as usize] == -1 {
             self.register_node(expr);
@@ -1078,7 +985,6 @@ impl AstManager {
         (self.sort_names.len() - 1) as Sort
     }
 
-    // The hash of a func_decl node: its name, range, info and domain.
     fn get_func_decl_hash(
         &self,
         name: &SmtSymbol,
@@ -1096,7 +1002,6 @@ impl AstManager {
         )
     }
 
-    /// The name, Z3 decl kind and domain of the Z3 declaration of a builtin application.
     pub fn get_builtin_signature(
         &self,
         op: i32,
@@ -1136,7 +1041,6 @@ impl AstManager {
         })
     }
 
-    // The hash of a pattern's Z3 declaration.
     fn get_pattern_hash(&mut self, args: &[Expr], range: Sort) -> Result<u32, SmtError> {
         let key = (
             args.iter()
@@ -1152,9 +1056,6 @@ impl AstManager {
         Ok(hash)
     }
 
-    // The slot in builtin_hashes of the hash of a builtin's Z3 declaration, other than a pattern's.
-    // The domain depends only on the sort of an argument and the number of arguments, which key the
-    // cache with the op and range.
     fn get_builtin_slot(&mut self, op: i32, args: &[Expr], range: Sort) -> Result<usize, SmtError> {
         let arg_sort = if args.is_empty() {
             0
@@ -1191,7 +1092,6 @@ impl AstManager {
         Ok(self.insert_builtin_hash(op, arg_sort, range, count, hash))
     }
 
-    // The slot of the builtin hash with these keys, or the free slot where it goes.
     fn find_builtin_slot(&self, op: i32, arg_sort: Sort, range: Sort, count: i32) -> usize {
         let keys = &self.builtin_keys;
         let mask = self.builtin_hashes.len() - 1;
@@ -1305,7 +1205,6 @@ impl AstManager {
         decl
     }
 
-    /// mk_fresh_var_name.
     pub fn mk_fresh_var_name(&mut self, prefix: Option<&str>) -> String {
         let name = format!("{}!{}", prefix.unwrap_or("var"), self.fresh_id);
         self.fresh_id += 1;
@@ -1353,7 +1252,6 @@ impl AstManager {
         self.hashes.push(hash);
         self.kinds.push(kind);
         self.decls.push(decl);
-        // Like Z3, a node keeps its own copy of the arguments, so callers may reuse their arrays.
         self.arg_pool.extend_from_slice(args);
         self.arg_starts.push(self.arg_pool.len() as u32);
         self.sorts.push(sort);
@@ -1381,13 +1279,9 @@ impl AstManager {
         id as Expr
     }
 
-    /// The op of a builtin declaration doubles as its index in func_decls. The arguments may be a
-    /// slice of the caller's stack, as a rewriter passes its result stack without copying it.
     pub fn mk_app(&mut self, decl: Decl, args: &[Expr], sort: Sort) -> Result<Expr, SmtError> {
         let func_decl = &self.func_decls[decl as usize];
         let (family, op) = (func_decl.family, func_decl.op);
-        // Numerals and model values carry their value, so only mk_numeral and mk_model_value create
-        // them.
         if decl == OP_NUM || family == FAMILY_MODEL_VALUE {
             return Err(SmtError::Invariant(format!(
                 "{} needs a value",
@@ -1410,8 +1304,6 @@ impl AstManager {
             }
             slot = (slot + 1) & mask;
         }
-        // The slot comes first, since finding it may replace builtin_hashes with one twice the
-        // size.
         let builtin_slot = if family == FAMILY_USER || op == OP_PATTERN {
             None
         } else {
@@ -1430,7 +1322,6 @@ impl AstManager {
             0,
             get_array_hash(args, &self.hashes, decl_hash),
         );
-        // The lookup ended at a free slot, which the application takes unless the table doubles.
         if 2 * (self.num_apps + 1) > self.app_handles.len() {
             let handles = std::mem::take(&mut self.app_handles);
             let hashes = std::mem::take(&mut self.app_hashes);
@@ -1463,8 +1354,6 @@ impl AstManager {
         self.num_apps += 1;
     }
 
-    // A numeral's declaration has the parameters (value, is_int), and a rational hashes as
-    // hash(numerator) + 3 hash(denominator).
     fn intern_numeral(&mut self, key: TableKey, value: Rational, sort: Sort) -> Expr {
         if let Some(existing) = self.table.get(&key) {
             let existing = *existing;
@@ -1529,7 +1418,6 @@ impl AstManager {
         numeral
     }
 
-    /// mk_numeral(value, is_int).
     pub fn mk_numeral_of_sort(&mut self, value: &Rational, sort: Sort) -> Expr {
         if sort == SORT_INT {
             self.mk_numeral(value.num())
@@ -1627,7 +1515,6 @@ impl AstManager {
         Ok(id)
     }
 
-    /// mk_pattern: a multi-pattern of a quantifier.
     pub fn mk_pattern(&mut self, terms: &[Expr]) -> Result<Expr, SmtError> {
         self.mk_app(OP_PATTERN, terms, SORT_BOOL)
     }
@@ -1638,8 +1525,6 @@ impl AstManager {
             .ok_or_else(|| SmtError::Invariant("the expression is not a quantifier".into()))
     }
 
-    // The data of an expression whose kind is a quantifier, which mk_quantifier sets before it
-    // registers the expression.
     fn quantifier_of(&self, expr: Expr) -> &QuantifierData {
         match self.quantifiers.get(&expr) {
             Some(data) => data,
@@ -1723,7 +1608,6 @@ impl AstManager {
             .then(|| self.get_numeral_value(expr))
     }
 
-    /// The value of an expression that is an integer numeral.
     pub fn get_numeral_value(&self, expr: Expr) -> &Int {
         self.numeral_values[self.values[expr as usize] as usize].num()
     }
@@ -1779,7 +1663,6 @@ impl AstManager {
         sort > SORT_REAL
     }
 
-    /// An uninterpreted constant, such as a declared constant or a Skolem constant.
     pub fn is_uninterpreted_const(&self, expr: Expr) -> bool {
         self.is_uninterpreted(expr) && self.get_num_args(expr) == 0
     }
@@ -1788,7 +1671,6 @@ impl AstManager {
         self.get_family(expr) == FAMILY_USER
     }
 
-    /// arith_util::is_times_minus_one: the t of (* -1 t).
     pub fn get_times_minus_one_arg(&self, expr: Expr) -> Option<Expr> {
         if self.get_op(expr) != OP_MUL || self.get_num_args(expr) != 2 {
             return None;
@@ -1799,7 +1681,6 @@ impl AstManager {
         .then(|| self.get_arg(expr, 1))
     }
 
-    /// occurs: decl is applied somewhere in expr.
     pub fn is_occurring(&self, decl: Decl, expr: Expr) -> bool {
         self.some_subterm(expr, |current| self.decls[current as usize] == decl)
     }
@@ -1808,10 +1689,7 @@ impl AstManager {
         self.some_subterm(expr, |current| self.is_model_value(current))
     }
 
-    // for_each_expr: visits the subterms with a stack of its own, so deep terms do not exhaust the
-    // call stack.
     fn some_subterm(&self, expr: Expr, predicate: impl Fn(Expr) -> bool) -> bool {
-        // Only looked up, never iterated.
         let mut visited = HashSet::new();
         let mut todo = vec![expr];
         while let Some(current) = todo.pop() {

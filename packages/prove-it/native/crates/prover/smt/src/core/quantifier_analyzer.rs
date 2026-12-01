@@ -1,11 +1,5 @@
 //! Ported from Z3 (src/smt/smt_model_finder.cpp, src/ast/macros/quantifier_macro_info.cpp), MIT
-//! license, through `quantifier-analyzer.ts`. The quantifier analyzer of the model finder, which
-//! collects how the variables of each quantifier occur, and the quantifier info where it records
-//! what it learns.
-//!
-//! `QuantifierInfo` keeps the context, which the model finder passes to the methods that read it
-//! (the finder is out of the context while they run, `model_finder.rs`). The TypeScript compares
-//! two `QInfo`s by their JSON, which is the derived equality of the enum.
+//! license.
 
 use std::collections::HashSet;
 
@@ -27,7 +21,6 @@ use crate::util::ordered_map::OrderedSet;
 /// in the AUF fragment.
 pub const MBQI_FORCE_TEMPLATE: i32 = 10;
 
-/// qinfo: a bit of information about how a variable occurs in a quantifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QInfo {
     FVar {
@@ -87,7 +80,6 @@ fn mk_var_pair(kind: VarPair, first: u32, second: u32) -> QInfo {
     }
 }
 
-/// quantifier_info: what the analyzer learned about one quantifier.
 pub struct QuantifierInfo {
     pub quantifier: Expr,
     pub flat_q: Expr,
@@ -96,8 +88,6 @@ pub struct QuantifierInfo {
     pub has_x_eq_y: bool,
     pub ng_decls: OrderedSet<Decl>,
     pub the_one: Option<Decl>,
-    // The sets of the variables a macro satisfies, by variable index. Like the TypeScript, they
-    // are dropped without releasing their terms.
     uvar_inst_sets: Option<Vec<Option<InstantiationSet>>>,
     pub cond_macros: Vec<CondMacro>,
 }
@@ -108,7 +98,6 @@ impl QuantifierInfo {
         quantifier: Expr,
         macro_rewriter: &mut Rewriter,
     ) -> Result<QuantifierInfo, SmtError> {
-        // m_flat_q, which holds a reference.
         let body = m.get_quantifier(quantifier)?.body;
         let is_nested = m.has_quantifier_flags[body as usize] != 0;
         let flat_q = if is_nested {
@@ -133,7 +122,6 @@ impl QuantifierInfo {
         })
     }
 
-    /// ~quantifier_info: the conditional macros go before the flat quantifier.
     pub fn release(&self, m: &mut AstManager) -> Result<(), SmtError> {
         release_cond_macros(m, &self.cond_macros)?;
         m.dec_ref(self.flat_q)
@@ -206,8 +194,6 @@ impl QuantifierInfo {
         Ok(())
     }
 
-    // The arguments at a position of the relevant applications of a declaration, with their
-    // generations.
     fn get_relevant_args(context: &Context, decl: Decl, arg_index: u32) -> Vec<(Expr, u32)> {
         let mut args = Vec::new();
         for enode in context.enodes_of(decl) {
@@ -257,8 +243,6 @@ impl QuantifierInfo {
                     let s_j = solver.get_uvar(&context.m, flat_q, var_index)?;
                     let s_j = solver.get_root(s_j);
                     if a_f_i == s_j {
-                        // There is no finite fixpoint, so the arguments minus the offset join the
-                        // set.
                         for (arg, generation) in
                             QuantifierInfo::get_relevant_args(context, decl, arg_index)
                         {
@@ -278,7 +262,6 @@ impl QuantifierInfo {
                 QInfo::XEqT { var_index, .. } => {
                     let sort = sorts[sorts.len() - var_index as usize - 1];
                     if context.m.is_uninterpreted_sort(sort) {
-                        // Every term of the sort joins the set, see Section 4.1 of the paper.
                         let node = solver.get_uvar(&context.m, flat_q, var_index)?;
                         let mut terms = Vec::new();
                         for enode in &context.enodes {
@@ -300,7 +283,6 @@ impl QuantifierInfo {
                 _ => {}
             }
         }
-        // The second pass for the offsets: A_f_i - k is in S_j and S_j + k is in A_f_i.
         for info in &self.qinfos {
             let QInfo::FVarPlusOffset {
                 decl,
@@ -406,18 +388,14 @@ enum Polarity {
     Neg,
 }
 
-/// A variable and a ground term found in an atom, and whether the variable was negated.
 struct VarAndGround {
     variable: Expr,
     term: Expr,
     is_inverted: bool,
 }
 
-/// quantifier_analyzer. One analyzer runs per quantifier and records what it learns in the
-/// quantifier's info.
 #[derive(Default)]
 pub struct QuantifierAnalyzer {
-    // Only looked up, never iterated.
     pos_cache: HashSet<Expr>,
     neg_cache: HashSet<Expr>,
     ftodo: Vec<(Expr, Polarity)>,
@@ -433,7 +411,6 @@ impl QuantifierAnalyzer {
         m.kinds[expr as usize] == KIND_VAR
     }
 
-    // poly_rewriter::is_var_plus_ground.
     fn is_var_plus_ground(
         m: &mut AstManager,
         rewriter: &mut Rewriter,
@@ -877,7 +854,6 @@ impl QuantifierAnalyzer {
         Ok(())
     }
 
-    // is_clause: a disjunction of literals.
     fn is_literal(m: &AstManager, expr: Expr) -> bool {
         let atom = if m.is_not(expr) {
             m.get_arg(expr, 0)
@@ -975,7 +951,6 @@ mod tests {
 
     #[test]
     fn records_how_the_variables_of_a_clause_occur() {
-        // ∀x y. x = y ∨ ¬r(x, y) ∨ f(x) ≠ a.
         let m = &mut mk_manager();
         let u = m.mk_sort("U");
         let r = m.mk_func_decl(SmtSymbol::Name("r".into()), &[u, u], SORT_BOOL, false);
@@ -1025,7 +1000,6 @@ mod tests {
 
     #[test]
     fn collects_a_macro_for_each_side_of_an_equation() {
-        // ∀x. f(x) = g(x).
         let m = &mut mk_manager();
         let u = m.mk_sort("U");
         let f = m.mk_func_decl(SmtSymbol::Name("f".into()), &[u], u, false);
@@ -1049,7 +1023,6 @@ mod tests {
                 (g, fx, Some(m.true_expr), false)
             ]
         );
-        // The terms of the equation are visited from a stack, the last first.
         assert_eq!(
             info.qinfos,
             [
@@ -1065,7 +1038,6 @@ mod tests {
                 },
             ]
         );
-        // The info holds the quantifier and each macro's definition.
         let count = m.get_ref_count(gx);
         info.release(m).unwrap();
         assert_eq!(m.get_ref_count(gx), count - 1);

@@ -1,12 +1,5 @@
 // Ported from Z3 (src/math/lp/nla_types.h, src/math/lp/nla_defs.h, src/math/lp/nla_common.h, and
-// lemma_builder of src/math/lp/nla_core.cpp), MIT license, see z3-license.txt. The inequalities and
-// lemmas that the nla passes make, and the builder that adds a lemma to the core.
-//
-// TS's LemmaBuilder holds the core and pushes its lemma onto `core.lemmas` when it is made, so the
-// lemma is visible, empty, from that moment and is filled in place. Here the builder holds the
-// index of that lemma in `lemmas`, pushed by `LemmaBuilder::new` as TS does, and each method takes
-// the core or the `Nla` view. A builder must not be used after `clear` empties `lemmas` (TS would
-// write into a lemma no longer in the list; no TS caller does either).
+// lemma_builder of src/math/lp/nla_core.cpp), MIT license, see z3-license.txt.
 use prove_num::Rational;
 
 use crate::lp::constraints::{
@@ -46,7 +39,6 @@ pub fn sign_to_rat(is_negated: bool) -> Rational {
     }
 }
 
-// An ineq: term cmp rs.
 #[derive(Clone)]
 pub struct Ineq {
     pub cmp: ConstraintKind,
@@ -54,17 +46,14 @@ pub struct Ineq {
     pub rs: Rational,
 }
 
-// mkIneq with a column for the term: the term 1 * column.
 pub fn mk_ineq(lp_var: usize, cmp: ConstraintKind, rs: Rational) -> Ineq {
     mk_term_ineq(LarTerm::from_entries([(lp_var, &Rational::one())]), cmp, rs)
 }
 
-// mkIneq with a term.
 pub fn mk_term_ineq(term: LarTerm, cmp: ConstraintKind, rs: Rational) -> Ineq {
     Ineq { cmp, term, rs }
 }
 
-// A lemma: its explanation implies one of its inequalities, or false when it has none.
 #[derive(Clone, Default)]
 pub struct Lemma {
     pub ineqs: Vec<Ineq>,
@@ -75,7 +64,6 @@ pub fn is_conflict_lemma(lemma: &Lemma) -> bool {
     lemma.ineqs.is_empty() && !lemma.expl.is_empty()
 }
 
-// lemma_builder: adds a lemma to the core and builds it in place.
 pub struct LemmaBuilder {
     index: usize,
 }
@@ -88,7 +76,6 @@ impl LemmaBuilder {
         }
     }
 
-    // The index of the lemma in `lemmas`.
     pub fn index(&self) -> usize {
         self.index
     }
@@ -97,7 +84,6 @@ impl LemmaBuilder {
         &core.lemmas[self.index].expl
     }
 
-    // |=: an inequality, unless the bounds already explain its negation away.
     pub fn add_ineq(&self, nla: &mut Nla<'_, '_>, ineq: Ineq) -> &Self {
         if !nla.explain_ineq(self, &ineq.term, ineq.cmp, &ineq.rs) {
             nla.lemmas[self.index].ineqs.push(ineq);
@@ -110,7 +96,6 @@ impl LemmaBuilder {
         self
     }
 
-    // &= on a monic (a monic index): the equivalences of its variables.
     pub fn explain_monic(&self, core: &mut NlaCore, monic: usize) -> &Self {
         for index in 0..core.emons.monics[monic].vars.len() {
             self.explain_var(core, core.emons.monics[monic].vars[index]);

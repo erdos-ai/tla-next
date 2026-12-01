@@ -1,7 +1,3 @@
-//! Expr.Levels: the level of an expression (0 constant, 1 state, 2 action, 3 temporal, 4 undefined),
-//! the weights of an operator's arguments, and the declared names the level depends on.
-//! A port of `src/obligations/levels.ts`.
-
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -14,8 +10,6 @@ use crate::expression::{
     map_accumulate,
 };
 
-/// The TypeScript's `params` is a `Set` that is only unioned, filtered and tested for membership,
-/// so no result depends on its order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LevelInfo {
     pub level: usize,
@@ -31,7 +25,6 @@ fn get_info(level: usize, arity: usize) -> LevelInfo {
     }
 }
 
-/// `BUILTIN_LEVELS`: a builtin's level and arity.
 fn get_builtin_level(builtin: Builtin) -> Option<(usize, usize)> {
     use Builtin::*;
     Some(match builtin {
@@ -71,7 +64,6 @@ fn get_builtin_level(builtin: Builtin) -> Option<(usize, usize)> {
     })
 }
 
-/// `LEVEL_NUMBERS`.
 pub fn level_number(level: Level) -> usize {
     match level {
         Level::Constant | Level::Unknown => 0,
@@ -94,12 +86,10 @@ fn combine_levels(infos: &[LevelInfo]) -> LevelInfo {
 }
 
 thread_local! {
-    // The level of each hypothesis depends only on the scope before it.
     static HYP_LEVELS: RefCell<IdentityCache<Scope, LevelInfo>> =
         RefCell::new(IdentityCache::new());
 }
 
-/// Forgets the hypotheses' levels.
 pub(crate) fn reset_caches() {
     HYP_LEVELS.with(|cache| *cache.borrow_mut() = IdentityCache::new());
 }
@@ -130,7 +120,6 @@ pub fn get_context_level(scope: &ScopeRef, context: &[Hyp]) -> Result<(ScopeRef,
         let next = adjoin(&current, hyp);
         let level = match &next {
             Some(next_scope) => get_hyp_level(next_scope)?.level,
-            // `adjoin` always gives a scope.
             None => return Err(ObligationError::assert_failure()),
         };
         Ok((next, level))
@@ -397,7 +386,6 @@ pub fn get_level_info(scope: &ScopeRef, expression: &Expr) -> Result<LevelInfo> 
     }
 }
 
-/// The `Choose` and `SetSt` case.
 fn get_binder_level(
     scope: &ScopeRef,
     name: &str,
@@ -425,8 +413,6 @@ mod tests {
     };
     use crate::expression::{Bullet, Fairness, Modal};
     use crate::pragma::OldMethod;
-
-    // The expected values come from running `levels.ts` under Bun on the same inputs.
 
     fn ix(index: isize) -> Expr {
         expr(ExprCore::Ix { index })
@@ -516,7 +502,6 @@ mod tests {
         adjoin_all(&None, hyps)
     }
 
-    /// #1 F (a constant operator of two arguments), #2 t, #3 x, #4 c.
     fn standard_scope() -> ScopeRef {
         scope_of(&[
             get_fresh("c", Level::Constant, 0),
@@ -953,7 +938,6 @@ mod tests {
         assert_eq!(describe(&flex, &ix(1)), "1 [] {}");
         let facts = scope_of(&[get_fresh("x", Level::State, 0), fact(prime(ix(1)))]);
         assert_eq!(describe(&facts, &ix(1)), "2 [true] {}");
-        // A second reading of the same scope comes from the cache and agrees.
         assert_eq!(describe(&facts, &ix(1)), "2 [true] {}");
     }
 

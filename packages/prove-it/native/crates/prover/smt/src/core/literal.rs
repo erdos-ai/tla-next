@@ -1,7 +1,4 @@
-//! Ported from Z3 (src/smt/smt_literal.h, src/smt/smt_types.h), MIT license, see z3-license.txt,
-//! through `literal.ts`. A Boolean variable numbers an atom. A literal is a variable or its
-//! negation, encoded as twice the variable plus one when negated, so a literal indexes per-literal
-//! arrays directly.
+//! Ported from Z3 (src/smt/smt_literal.h, src/smt/smt_types.h), MIT license, see z3-license.txt.
 
 pub type BoolVar = u32;
 pub type Literal = u32;

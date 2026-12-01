@@ -32,7 +32,6 @@ use crate::pure::unify::smash_unifiers;
 
 pub const DUMMY_PATTERN: &str = "Pure.dummy_pattern";
 
-/// A schematic variable's name and index.
 pub type Indexname = (Name, i32);
 
 /// Variable.binds_of: each bound variable's term and its type.
@@ -78,7 +77,6 @@ pub fn replace_dummy_patterns(terms: &[Term]) -> Vec<Term> {
         .collect()
 }
 
-/// Envir.expand_term with Variable.expand_binds' lookup, then Envir.beta_norm.
 pub fn expand_binds(binds: &TermBinds, term: &Term) -> Res<Term> {
     if binds.is_empty() {
         return Ok(term.clone());
@@ -96,7 +94,6 @@ pub fn expand_binds(binds: &TermBinds, term: &Term) -> Res<Term> {
         if let TermNode::Var { name, index, ty } = &*head
             && let Some((bound_type, bound)) = binds.get(&(name.clone(), *index))
         {
-            // Envir.expand_atom: the bound term at the type the variable has here.
             let Some(tyenv) = match_types(bound_type, ty, &empty_ty_env())? else {
                 return Err(error_exn("expand_atom: ill-typed replacement"));
             };
@@ -127,8 +124,6 @@ pub fn reject_schematic(term: &Term) -> Res<()> {
     }
 }
 
-/// Rebuilds a term with each Var renamed by `rename`, which returns the new index, and each
-/// type mapped by `map_type`.
 fn map_var_indexes(
     term: &Term,
     rename: &impl Fn(i32) -> i32,
@@ -151,11 +146,6 @@ fn map_var_indexes(
     }
 }
 
-/// Unify.matchers (more_unify.ML), as Proof_Context.simult_matches takes its first answer: the
-/// patterns, their indexes raised above the objects', unify with the objects, and an answer
-/// whose new variables stay above the objects' gives each pattern variable its normalized term,
-/// at the pattern's own index; with none, first-order matching decides. `None` where Isabelle
-/// reports "Pattern match failed!".
 fn matchers(pairs: &[(Term, Term)]) -> Res<Option<Vec<(Indexname, Term)>>> {
     if pairs.is_empty() {
         return Ok(Some(Vec::new()));
@@ -217,7 +207,6 @@ fn matchers(pairs: &[(Term, Term)]) -> Res<Option<Vec<(Indexname, Term)>>> {
         }
         return Ok(Some(result));
     }
-    // first_order_matchers, over the pairs as given.
     let mut env = MatchEnv {
         tyenv: empty_ty_env(),
         tenv: empty_tenv(),
@@ -261,7 +250,6 @@ fn close_schematic_term(term: &Term) -> Term {
         })
 }
 
-/// Variable.bind_term
 pub fn bind_term(binds: &mut TermBinds, name: Indexname, term: &Term) -> Res<()> {
     let closed = close_schematic_term(term);
     let ty = fastype_of(&closed)?;
@@ -289,7 +277,6 @@ impl BindContext {
         }
     }
 
-    /// The context with the types its statement gave the fixed variables.
     pub fn with_fixed_types(self, fixed_types: HashMap<Name, Typ>) -> BindContext {
         BindContext {
             fixed_types: Rc::new(fixed_types),
@@ -472,7 +459,6 @@ mod tests {
         let (ty, bound) = context.binds.get(&("f".into(), 0)).unwrap().clone();
         assert!(matches!(&*bound, TermNode::Abs { .. }));
         assert_eq!(crate::pure::term::binder_types(&ty).len(), 1);
-        // ?f(c) reads the body with c for x, beta-reduced.
         assert!(crate::pure::term::aconv(
             &read(&mut context, "?f(c)"),
             &read(&mut context, "c = a & p(c)")
@@ -535,7 +521,6 @@ mod tests {
         };
     }
 
-    /// Proofs Zenon found for TLAPS obligations (`tests/fixtures/zenon/proved`).
     const PROOFS: [(&str, &str, &str); 20] = proofs!(
         "AtomicBakeryWithoutSMT-116",
         "AtomicBakeryWithoutSMT-414",
@@ -559,8 +544,6 @@ mod tests {
         "setEuclid_test-105",
     );
 
-    /// Reads the proof as read_proof_props does, and checks that each pattern without a dummy,
-    /// read with the bindings it made, is the proposition it matched.
     fn read_checked(context: &BindContext, block: &ProofBlock, steps: &mut usize) -> Res<()> {
         for case in &block.cases {
             let mut inner = context.clone();
@@ -604,9 +587,6 @@ mod tests {
         Ok(())
     }
 
-    /// The types tlapm's lemma gives the variables it fixes, which its assumptions and goal fix
-    /// as Isabelle reads them together: each of the obligation's names (`a_...`) is a value of
-    /// TLA+'s one type, or an operator over such values of the arity it is applied at.
     fn fixed_types(obligation: &str) -> HashMap<Name, Typ> {
         let c = mk_type("PredicateLogic.c", Vec::new());
         let mut arities: HashMap<String, usize> = HashMap::new();

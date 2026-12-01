@@ -1,8 +1,4 @@
 // Ported from Zenon's mlproof.ml, as shipped in tlapm. Copyright 2004 INRIA, see LICENSE.
-//! The proofs that the search builds and the checker reads. Each rule takes a fixed number of
-//! arguments, or at least a fixed number. The rules of the TLA+ extension, Zenon's Ext, sit beside
-//! the core rules: their names don't clash. `notall` and `notallex` are the rules that only the
-//! translation to low-level proofs builds (mltoll's MlRule).
 
 use std::rc::Rc;
 
@@ -11,14 +7,12 @@ use crate::parse::Definition;
 
 macro_rules! rule_names {
     ($($variant:ident = $name:literal, $arity:literal, $is_variadic:literal, $is_relation:literal;)*) => {
-        /// A rule's name, as in Zenon's Mlproof.rule.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum RuleName {
             $($variant,)*
         }
 
         impl RuleName {
-            /// The name as the TypeScript and Zenon spell it.
             pub fn as_str(self) -> &'static str {
                 match self {
                     $(RuleName::$variant => $name,)*
@@ -193,7 +187,6 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// `makeRule`: a rule that names neither a relation nor a definition.
     pub fn new(name: RuleName, args: Vec<Expr>) -> Rule {
         debug_assert!(!name.is_relation() && name != RuleName::Definition);
         debug_assert!(if name.is_variadic() {
@@ -209,7 +202,6 @@ impl Rule {
         }
     }
 
-    /// `makeRelationRule`.
     pub fn relation(name: RuleName, relation: &str, args: Vec<Expr>) -> Rule {
         debug_assert!(name.is_relation() && args.len() == name.arity());
         Rule {
@@ -241,7 +233,6 @@ pub struct Proof {
     pub subproofs: Vec<Rc<Proof>>,
 }
 
-/// A proof as a key, by identity, as a JavaScript `Set` of proofs holds them.
 #[derive(Clone, Debug)]
 pub struct ProofKey(pub Rc<Proof>);
 

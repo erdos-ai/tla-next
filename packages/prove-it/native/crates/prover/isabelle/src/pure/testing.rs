@@ -1,13 +1,3 @@
-//! Helpers for the kernel's tests, whose expectations in `testdata/kernel` are recorded from the
-//! TypeScript by a script that renders and parses terms exactly as this module does.
-//!
-//! The text form: types are `name`, `name(arg,...)`, `'a` (TFree) and `?'a.0` (TVar), all with
-//! the empty sort; terms are `name::T` (Const), `name:T` (Free), `?name.0:T` (Var), `B0`
-//! (Bound), `(%name:T body)` (Abs) and `(f a)` (App).
-//!
-//! A test file is a list of problems, each a line `> kind<TAB>field<TAB>...` followed by the
-//! lines the TypeScript printed for it.
-
 use crate::error::{Error, Res};
 
 use super::envir::{Envir, TEnv};
@@ -166,7 +156,6 @@ pub(crate) fn parse_typ(text: &str) -> Typ {
     ty
 }
 
-/// An exception as the script prints it: `error EXCEPTION: message`, or the local class.
 pub(crate) fn show_error(error: &Error) -> String {
     match error {
         Error::Isabelle(exception, message) => format!("error {}: {message}", exception.name()),
@@ -183,7 +172,6 @@ pub(crate) fn show_error(error: &Error) -> String {
     }
 }
 
-/// Runs a computation that prints lines, ending at the first exception, which it prints.
 pub(crate) fn attempt(lines: &mut Vec<String>, run: impl FnOnce(&mut Vec<String>) -> Res<()>) {
     if let Err(error) = run(lines) {
         lines.push(show_error(&error));
@@ -216,7 +204,6 @@ pub(crate) fn show_envir(envir: &Envir) -> Vec<String> {
     lines
 }
 
-/// Solves each problem of a test file, and checks that it prints what the TypeScript printed.
 pub(crate) fn check_problems(text: &str, mut solve: impl FnMut(&str, &[&str]) -> Vec<String>) {
     let mut problems: Vec<(&str, Vec<&str>)> = Vec::new();
     for line in text.lines() {

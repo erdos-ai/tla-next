@@ -1,13 +1,5 @@
 //! Ported from Z3 (src/smt/qi_queue.cpp, src/smt/smt_checker.cpp), MIT license, see
-//! z3-license.txt, through `qi-queue.ts`. Instances found by E-matching wait here. Z3's default cost
-//! is (+ weight generation): cheap instances are created at once, expensive ones only in the final
-//! check, and the checker skips instances that the current assignment already satisfies.
-//!
-//! `QiQueue` and `Checker` keep the context, so (design/smt-core.md, "The context") the queue is a
-//! struct held by the quantifier manager whose methods that reach the context are `impl Context`
-//! methods named `qi_queue_<method>`. The checker only reads the context, except for `is_diseq`,
-//! and nothing it calls reaches the checker, so its methods take the context, and the queue lends
-//! it out for each run (`Context::qi_queue_checker`).
+//! z3-license.txt.
 
 use std::collections::HashMap;
 use std::mem;
@@ -36,24 +28,19 @@ struct Entry {
     is_instantiated: bool,
 }
 
-/// A copy of the array with room for the index, at least twice as long.
 fn grow(array: &mut Vec<i32>, index: usize) {
     let length = (2 * array.len()).max(index + 1);
     array.resize(length, 0);
 }
 
-/// smt::checker: evaluates a quantifier body under bindings with the E-graph and the assignment.
 #[derive(Clone, Debug, Default)]
 pub struct Checker {
     bindings: Vec<EnodeId>,
-    // The caches of a run, by expression, which hold an entry for the run whose stamp it has. So a
-    // run starts with them empty without clearing them.
     stamp: i32,
     check_stamps: Vec<i32>,
     check_results: Vec<i32>,
     enode_stamps: Vec<i32>,
     enode_results: Vec<Option<EnodeId>>,
-    // The ptr_buffer of each level of get_enode_eq_to_core, which Z3 keeps on the stack.
     arg_buffers: Vec<Vec<EnodeId>>,
     arg_depth: usize,
 }
@@ -254,9 +241,6 @@ impl Checker {
         self.is_assigned(context, owner, is_true)
     }
 
-    /// get_enode_eq_to: the relevant term of the E-graph that the expression equals by
-    /// congruence. It recurses on the term, which the TypeScript answers unknown on when the stack
-    /// overflows, so it stops past `MAX_RECURSION_DEPTH`.
     fn get_enode_eq_to(
         &mut self,
         context: &Context,
@@ -330,18 +314,12 @@ pub struct QiQueue {
     instantiated_trail: Vec<usize>,
     scopes: Vec<usize>,
     checker: Checker,
-    // cached_var_subst: each instance by its quantifier and bindings, which the queue holds with
-    // them until the next search. instance_refs lists the quantifier, the bindings and the
-    // instance of each. instance_starts holds where each instance starts there, and instance_next
-    // the earlier instance of the same hash, or None. instances maps a hash of the key to its last
-    // instance.
     subst: VarSubst,
     instances: HashMap<i32, usize>,
     instance_refs: Vec<Expr>,
     instance_starts: Vec<usize>,
     instance_next: Vec<Option<usize>>,
     binding_owners: Vec<Expr>,
-    // m_instances: the lemmas, which the queue holds until their scope is popped.
     lemmas: RefVector,
     pub num_instances: u32,
 }
@@ -408,7 +386,6 @@ impl QiQueue {
         Ok(instance)
     }
 
-    /// The instances queued to be made now or delayed to the final check.
     pub fn get_num_entries(&self) -> usize {
         self.new_entries.len() + self.delayed_entries.len()
     }
@@ -470,7 +447,6 @@ impl QiQueue {
 }
 
 impl Context {
-    /// A run of the checker, which the queue lends out while it runs.
     fn qi_queue_checker(
         &mut self,
         quantifier: Expr,
@@ -511,8 +487,6 @@ impl Context {
         Ok(())
     }
 
-    /// instantiate_entry. The caller marks a delayed entry as instantiated when the context is
-    /// consistent, as the TypeScript does here first.
     fn qi_queue_instantiate_entry(&mut self, entry: &Entry) -> Result<(), SmtError> {
         if self.is_inconsistent() {
             return Ok(());
@@ -521,7 +495,6 @@ impl Context {
         if self.qi_queue_checker(entry.quantifier, &entry.bindings, true)? {
             return Ok(());
         }
-        // The bindings' expressions, which Z3 writes into the buffer that m_subst returns.
         let mut owners = mem::take(&mut self.qmanager.qi_queue.binding_owners);
         owners.clear();
         for binding in &entry.bindings {

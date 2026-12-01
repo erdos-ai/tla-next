@@ -1,6 +1,3 @@
-//! encode/n_table.ml: the axioms tlapm's SMT encoding can assert, in the order it prints them. A
-//! port of `src/prover/smt/table.ts`.
-
 use crate::errors::quote_json;
 use crate::ocaml::{OcamlValue, compare_values};
 
@@ -126,7 +123,6 @@ const BLOCK_AXIOMS: [&str; 36] = [
     "AssertIsSetOf",
 ];
 
-// Table.tla_smb's typed constant constructors, which Typing takes, in order.
 pub const TYPED_SYMBOLS: [&str; 7] = [
     "TIntPlus",
     "TIntUminus",
@@ -137,7 +133,6 @@ pub const TYPED_SYMBOLS: [&str; 7] = [
     "TIntLteq",
 ];
 
-/// `AxiomArgument`: a number, a string, or a list of strings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AxiomArgument {
     Number(i64),
@@ -155,7 +150,6 @@ pub struct Axiom {
     pub formula: Option<String>,
 }
 
-/// `axiom`; the default label is the name and the flattened arguments.
 pub fn axiom(
     name: &str,
     args: Vec<AxiomArgument>,
@@ -239,7 +233,6 @@ pub fn compare_axioms(left: &Axiom, right: &Axiom) -> i64 {
     }
 }
 
-// Expected values from running the TypeScript.
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

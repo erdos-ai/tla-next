@@ -1,5 +1,3 @@
-//! tlapm's SMT encoding: `src/prover/smt/*.ts` in TypeScript (not the solver).
-
 pub mod axioms;
 pub mod context;
 pub mod data;

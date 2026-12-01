@@ -3,11 +3,6 @@
 //! tlapm writes use: auto, force and clarsimp (Provers/clasimp.ML), blast (Provers/blast.ML),
 //! iprover (Tools/intuitionistic.ML) and intro. Copyright (c) 1986-2025 University of Cambridge,
 //! Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! (`isar/method.ts`.) A method applied to its facts may raise (an undefined fact, a rule a
-//! modifier rejects) before it is given a goal, so it returns a `Res<Tactic>`. The tactics that
-//! build a simpset (norm_hhf_tac) are built once per proof rather than at each goal: building
-//! one takes no step.
 
 use std::rc::Rc;
 
@@ -47,8 +42,6 @@ pub enum ModifierKind {
     Simp,
 }
 
-/// The modifiers a method's Method.sections takes: Classical.cla_modifiers, Clasimp's
-/// clasimp_modifiers, Simplifier.simp_modifiers'.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sections {
     Classical,
@@ -161,7 +154,6 @@ fn syntax_error(token: Option<&OuterToken>) -> crate::error::Error {
     ))
 }
 
-/// Method.parse for the proof methods of by.
 struct MethodParser<'tokens> {
     tokens: &'tokens [OuterToken],
     position: usize,
@@ -238,8 +230,6 @@ impl MethodParser<'_> {
         0
     }
 
-    /// Attrib.thms: fact names up to the next section of `sections`, if any. An attribute in
-    /// brackets after a name, which the port doesn't apply, declines.
     fn facts(&mut self, sections: Option<Sections>) -> Res<Vec<String>> {
         let mut names = Vec::new();
         while self.is_word()
@@ -415,8 +405,6 @@ fn section_headers(sections: Sections) -> &'static [&'static str] {
     }
 }
 
-/// The modifier a section's header declares: one the port applies as Isabelle does, or one
-/// Isabelle takes and the port doesn't, which declines.
 fn section_kind(sections: Sections, header: &str) -> Res<ModifierKind> {
     match (sections, header) {
         (Sections::Classical | Sections::Clasimp, "intro") => Ok(ModifierKind::Intro),
@@ -455,7 +443,6 @@ fn get_facts(context: &ProofContext, names: &[String]) -> Res<Vec<Thm>> {
     Ok(facts)
 }
 
-/// Method.sections: the claset the modifiers declare.
 fn with_modifiers(context: &ProofContext, modifiers: &[Modifier]) -> Res<ClassicalContext> {
     let mut classical = context.classical.clone();
     for modifier in modifiers {
@@ -471,7 +458,6 @@ fn with_modifiers(context: &ProofContext, modifiers: &[Modifier]) -> Res<Classic
     Ok(classical)
 }
 
-/// Simplifier.simp_add for each fact of the `simp` modifiers, in order.
 fn with_simps(context: &ProofContext, modifiers: &[Modifier]) -> Res<SimpContext> {
     let mut simp = SimpContext {
         simpset: context.simpset.clone(),
@@ -493,8 +479,6 @@ fn get_clasimp(context: &ProofContext, modifiers: &[Modifier]) -> Res<ClasimpCon
     })
 }
 
-/// Method.rule_tac: the rules, with their first premises resolved against the facts, resolve
-/// against the goal, whose new goals are then normalized.
 fn rule_tac(rules: Vec<Thm>, facts: Vec<Thm>) -> Res<GoalTactic> {
     let rules: Rc<[Thm]> = rules.into();
     let facts: Rc<[Thm]> = facts.into();
@@ -524,7 +508,6 @@ fn insert_all_tac(facts: &[Thm]) -> Tactic {
     }))
 }
 
-/// SIMPLE_METHOD'
 fn simple_method_head(facts: &[Thm], tactic: GoalTactic) -> Res<Tactic> {
     Ok(then_tac(insert_tac(facts, 1)?, tactic(1)))
 }
@@ -541,15 +524,11 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
                 changed_prop(auto_tac(&get_clasimp(&context, &modifiers)?)?),
             ))
         }),
-        // The TypeScript reads the modifiers once SIMPLE_METHOD' gives the tactic its goal, after
-        // building insert_tac.
         MethodText::Clarsimp { modifiers } => Rc::new(move |facts| {
             let insert = insert_tac(facts, 1)?;
             let clasimp = get_clasimp(&context, &modifiers)?;
             Ok(then_tac(insert, changed_prop(clarsimp_tac(&clasimp)(1))))
         }),
-        // Simplifier.simp_method with its default options: SIMPLE_METHOD' of CHANGED_PROP over
-        // asm_full_simp_tac, in the simpset its `add:` sections extend.
         MethodText::Simp { modifiers } => Rc::new(move |facts| {
             let simp = with_simps(&context, &modifiers)?;
             simple_method_head(
@@ -561,7 +540,6 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
             let tactic = force_tac(&get_clasimp(&context, &modifiers)?, &context.atomize_rules)?;
             simple_method_head(facts, tactic)
         }),
-        // Classical.cla_method' fast_tac.
         MethodText::Fast { modifiers } => Rc::new(move |facts| {
             let tactic = fast_tac(
                 &with_modifiers(&context, &modifiers)?,
@@ -569,8 +547,6 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
             )?;
             simple_method_head(facts, tactic)
         }),
-        // Classical's rule method: METHOD (HEADGOAL o rule_tac ctxt rules), which without rules
-        // is some_rule_tac over the context's rules, which the port doesn't search.
         MethodText::Rule { facts: names } => Rc::new(move |facts| {
             let rules = get_facts(&context, &names)?;
             if rules.is_empty() {
@@ -623,7 +599,6 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
     }
 }
 
-/// Goal.norm_hhf_tac
 fn norm_hhf_tac() -> Res<GoalTactic> {
     let empty = SimpContext {
         simpset: empty_simpset(),
@@ -654,13 +629,10 @@ fn norm_hhf_tac() -> Res<GoalTactic> {
     ))
 }
 
-/// Goal.assume_rule_tac: solves a goal with one of its non-atomic premises.
 fn assume_rule_tac() -> Res<GoalTactic> {
     Ok(then_goal(
         norm_hhf_tac()?,
         subgoal(|goal, index| {
-            // Variable.focus_cterm and Variable.export: the parameters become schematic
-            // variables.
             let params = strip_all_vars(goal);
             let names = variant_list(
                 &add_free_names(goal, Vec::new()),
@@ -699,7 +671,6 @@ fn assume_rule_tac() -> Res<GoalTactic> {
     ))
 }
 
-/// Method.assm_tac
 fn assm_tac() -> Res<GoalTactic> {
     let cond_rtac = |is_rule: fn(&Term) -> bool, rule: Thm| {
         subgoal(move |goal, index| {
@@ -729,7 +700,6 @@ fn assm_tac() -> Res<GoalTactic> {
     ))
 }
 
-/// Method.all_assm_tac
 fn all_assm_tac(assm: GoalTactic, index: i32) -> Tactic {
     Rc::new(move |state: Thm| {
         if index > nprems(&state) as i32 {
@@ -866,7 +836,6 @@ mod tests {
         }
     }
 
-    // A section another method takes, or a word that is no section, is Isabelle's syntax error.
     #[test]
     fn rejects_what_isabelle_rejects() {
         for text in [

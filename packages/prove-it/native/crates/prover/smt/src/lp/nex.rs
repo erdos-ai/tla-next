@@ -1,15 +1,4 @@
-// Ported from Z3 (src/math/lp/nex.h), MIT license, see z3-license.txt. The nonlinear expressions
-// that horner splits into cross-nested forms: scalars, variables, products of powers with a
-// coefficient, and sums. Products and sums are mutable, since nex_creator simplifies them in place
-// and cross_nested rewrites their children.
-//
-// The TypeScript shares subtrees between expressions, compares expressions by identity (`===` in
-// nex_creator's gt), and mutates shared products and sums in place (the coefficient that
-// sort_join_sum merges into a summand, the children that cross_nested's slots rewrite). So an
-// expression here is a `NexId`, an index into the arena `NexCreator::nexes` that owns every node:
-// two ids are the same expression exactly when the TypeScript objects are the same object, and a
-// mutation through an id is seen by every expression that shares the node, as in the TypeScript.
-// The functions of this file read the arena they are given.
+// Ported from Z3 (src/math/lp/nex.h), MIT license, see z3-license.txt.
 use prove_num::Rational;
 
 /// An index into `NexCreator::nexes`.
@@ -81,7 +70,6 @@ pub fn is_linear(nexes: &[Nex], expr: NexId) -> bool {
     }
 }
 
-// is_a_linear_term: a linear combination of at least two variables.
 pub fn is_a_linear_term(nexes: &[Nex], sum: &NexSum) -> bool {
     let mut number_of_non_scalars = 0;
     for child in &sum.children {
@@ -97,8 +85,6 @@ pub fn is_a_linear_term(nexes: &[Nex], sum: &NexSum) -> bool {
     number_of_non_scalars > 1
 }
 
-// get_powers_from_mul: refills powers with the power of each variable child. powers is the
-// TypeScript's insertion-ordered Map from a variable to its power.
 pub fn get_powers_from_mul(nexes: &[Nex], mul: &NexMul, powers: &mut Vec<(usize, u32)>) {
     powers.clear();
     for child in &mul.children {
@@ -129,7 +115,6 @@ pub fn get_nex_val(
     }
 }
 
-// The variables in the order of their first occurrence, each once, as the TypeScript's Set.
 pub fn get_vars_of_expr(nexes: &[Nex], expr: NexId) -> Vec<usize> {
     let children: Vec<NexId> = match &nexes[expr] {
         Nex::Scalar(_) => return Vec::new(),
@@ -169,8 +154,6 @@ pub fn print_nex(nexes: &[Nex], expr: NexId) -> String {
     match &nexes[expr] {
         Nex::Scalar(value) => value.to_string(),
         Nex::Var(variable) => format!("j{variable}"),
-        // Like Z3, a coefficient other than one is followed by a space and a star before each
-        // factor.
         Nex::Mul(mul) => {
             if mul.coeff == Rational::one() {
                 return mul

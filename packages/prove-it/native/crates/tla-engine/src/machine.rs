@@ -1,9 +1,3 @@
-//! The registers compiled code reads, as `compile.ts`'s `CUR`, `NXT`, `LOC`, `STACK` and `EPOCH`,
-//! and the caches a compiled program fills as it runs. A [`Program`] is what compiling leaves
-//! besides the closures: the bodies of recursive definitions, which the closures that call them
-//! find by number, and how many caches of each kind to make. A [`Machine`] runs closures of one
-//! program on one store.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -54,7 +48,6 @@ pub struct WorkerPrints {
     pub is_raced: bool,
 }
 
-/// Why the engine stops at TLCExt's Trace where the search doesn't keep the behavior.
 pub(crate) const TRACE_UNKEPT: &str = "TLCExt's Trace, the behavior the engine doesn't keep";
 /// TLCExt's Trace of a state the initial predicate hasn't assigned every variable of, which TLC
 /// fails at (`TLCExt.getTrace`).
@@ -139,19 +132,8 @@ pub const UNASSIGNED: Id = u32::MAX;
 /// TLC keeps no value of and evaluates again at each use (`Machine::constant_once`).
 pub(crate) const RETRIED_ONCE: Id = u32::MAX - 1;
 
-// How far past its place in the set that last passed `Machine::holds_all` looks for an element.
 const PASSED_WINDOW: u32 = 4;
 
-/// How deep recursive operators and functions may call themselves before the engine hands over,
-/// so that deep TLA+ recursion stops cleanly rather than overflow the native stack. WebAssembly's
-/// frames are on the host's stack, which holds about 1,500 calls of a simple recursive operator
-/// under Bun and 1,800 under Node's default stack (fallback.md), so it stops sooner there. TLC's
-/// own JVM stack holds a few hundred to a few thousand, by the frames each level takes: under a
-/// 2 MB thread stack the cheapest recursion, `G(n) == IF n = 0 THEN 0 ELSE G(n - 1)`, evaluated
-/// 2,000 calls and overflowed past 2,900 in every probe, so a recursion that ends deeper than
-/// that is one TLC overflows on, which the engine leaves to TLC rather than answer. A value the
-/// engine kept counts the calls nested below its evaluation where it is read again
-/// (`reach_cached`), since TLC evaluates it again there.
 const MAXIMUM_RECURSION: u32 = if cfg!(target_arch = "wasm32") {
     1_000
 } else {
@@ -170,7 +152,6 @@ pub(crate) const TOO_DEEP: &str = if cfg!(target_arch = "wasm32") {
     "recursion too deep"
 };
 
-/// Where a memo table reads one of its keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Key {
     Current(u32),
@@ -178,30 +159,21 @@ pub(crate) enum Key {
     Slot(u32),
 }
 
-/// The most keys a name bound once is found by, as many as a memo table's.
 pub(crate) const BINDING_KEYS: usize = 6;
 
-/// A name bound once: a LET definition or an operator's argument its body may read more than
-/// once, where its keys are read and its expression.
 pub(crate) struct BoundName {
     pub keys: Box<[Key]>,
     pub inner: Eval,
 }
 
-/// Where a memo table of an expression that reads names bound once reads one of its keys: a
-/// place, or such a name's value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThroughKey {
     Read(Key),
     Binding(u32),
 }
 
-/// In place of the value of a name bound once: its expression gave no value to key a memo table
-/// by for what it read (`Machine::binding_key`), which a read of the name evaluates again.
 const UNKEYED: Id = EMPTY - 1;
 
-/// The value a name bound once last had, by what its expression read then, with how deep the
-/// evaluation nested recursive calls.
 #[derive(Clone)]
 pub(crate) struct BoundValue {
     read: [Id; BINDING_KEYS],
@@ -219,7 +191,6 @@ impl Default for BoundValue {
     }
 }
 
-/// A recursive operator or function once its body has settled.
 pub(crate) struct Recursive {
     pub body: Eval,
     pub table: Option<usize>,
@@ -246,20 +217,14 @@ pub(crate) struct TraceRecord {
 #[derive(Default)]
 pub struct Program {
     pub(crate) width: usize,
-    /// Where the spec reads TLCExt's Trace, how the engine makes it (`Machine::trace`).
     pub(crate) trace_record: Option<TraceRecord>,
     pub(crate) slot_count: usize,
-    /// Each memo table's width, and whether it is kept: a recursive definition's, which doesn't
-    /// turn off once full (`MemoTable::kept`).
     pub(crate) memo_tables: Vec<(usize, bool)>,
     pub(crate) epoch_count: usize,
     pub(crate) once_count: usize,
     pub(crate) round_count: usize,
     pub(crate) recursives: Vec<Option<Recursive>>,
-    /// The names bound once, which a memo table keyed by one's value reads by its number.
     pub(crate) bindings: Vec<BoundName>,
-    /// The bodies of the function constructors that may be the function of an application,
-    /// each list by the number `Machine::applying_construction` holds.
     pub(crate) constructions: Vec<Box<[NodeId]>>,
     pub(crate) is_epoch_checked: bool,
     /// What TLC seeds the generator its startup and initial states draw from with, and what a
@@ -267,33 +232,21 @@ pub struct Program {
     pub(crate) random_seed: u64,
     /// The index in FP64.Polys of the polynomial TLC fingerprints with.
     pub(crate) fingerprint_index: usize,
-    /// PROVE_IT_TEST_EVALUATIONS: how many bodies of recursive definitions the machines of a
-    /// search may evaluate between them, and how many they have.
     pub(crate) evaluation_budget: Option<u64>,
     pub(crate) evaluations: AtomicU64,
     /// Whether a machine enumerated a set of functions, records or tuples TLC keeps lazy and
     /// prints by its parts (`Lazy::check_printed`), whose enumeration the store holds and would
     /// print instead.
     pub(crate) is_collapsed: AtomicBool,
-    /// The AssertError applications the engine leaves to its caller to compute once as it
-    /// starts, each with the value the caller computed: their message is a string, and their
-    /// expression reads neither the state nor a name bound around it and has no effect, so TLC
-    /// computes the same value wherever it evaluates them.
     pub(crate) delegated: Vec<(NodeId, Arc<OnceLock<bool>>)>,
     /// How many workers TLC runs, whose threads share the system properties TLCSet sets in
     /// whatever order they race to them.
     pub(crate) workers: usize,
-    /// Whether the model may read TLCGet("config"), whose install the engine writes "unknown"
-    /// where TLC writes where its jar is (`TLCGlobals.Version.installLocation`).
     pub(crate) reads_config: bool,
-    /// How many tests of every element of a set keep the set that last passed
-    /// (`Machine::holds_all`).
     pub(crate) pass_count: usize,
 }
 
 impl Program {
-    /// Whether the machines evaluated more bodies of recursive definitions than
-    /// PROVE_IT_TEST_EVALUATIONS allows.
     pub(crate) fn is_evaluation_budget_spent(&self) -> bool {
         self.evaluation_budget
             .is_some_and(|budget| self.evaluations.load(Ordering::Relaxed) > budget)
@@ -339,29 +292,17 @@ pub struct Machine<'p> {
     pub(crate) program: &'p Program,
     pub(crate) tables: Vec<MemoTable>,
     pub(crate) epochs: Vec<EpochCache>,
-    /// The last value of each name bound once (`Program::bindings`).
     bindings: Vec<BoundValue>,
     pub(crate) onces: Vec<Id>,
-    /// The values computed once whose evaluation nested recursive calls, with how deep they
-    /// went, which a machine that adopts them counts where it reads them too.
     pub(crate) deep_onces: Vec<(Id, u32)>,
-    // The round of membership tests in which each set's parts last ran (`onceARound`).
     pub(crate) rounds: Vec<u64>,
-    /// For each round of parts whose sets read nothing, whether a run of it settled it
-    /// (`run_settled`).
     settled_rounds: Vec<bool>,
-    /// How many times a run of parts passed a round that ran before in it and didn't settle.
     unsettled_passes: u64,
     pub(crate) parts_round: u64,
     parts_rounds: u64,
     pub(crate) depth: u32,
-    /// The depth at which a recursive call stops with TOO_DEEP: MAXIMUM_RECURSION, or less while
-    /// the engine looks for a substitute TLC's stack may not hold (`within_recursion`).
     recursion_limit: u32,
-    /// The deepest `depth` the evaluation reached since the innermost cache that measures it
-    /// started (`reach_from_here`), counting what a cached value's evaluation nested below it.
     reach: u32,
-    /// How many variables the walk has assigned (`registers.assigned`).
     pub(crate) assigned: u32,
     /// Whether a step took TLC's shortcut past a conjunct it would otherwise walk
     /// (`shortcuts.isPastWalk`).
@@ -375,23 +316,17 @@ pub struct Machine<'p> {
     /// `[a : {}]`, which still tests the value's kind, or one that drops elements, as a filter
     /// does. Then the shapes the walks joined don't cover TLC's predicate evaluation.
     pub is_membership_unsafe: bool,
-    /// The bits of the action atoms whose pieces of Next the walk is in (`pieces.rs`).
     pub(crate) piece_bits: u64,
-    // The next states ENABLED runs its actions into, kept for the next test.
     pub(crate) spare_states: Vec<Vec<Id>>,
     /// What was printed since the search last handed it on (`tlc.output`).
     pub output: Vec<Printed>,
     pub(crate) deferred: Option<DeferredCall>,
-    /// The generator RandomElement and RandomSubset draw from: the interpreter's for the initial
-    /// states, then one seeded for each state the search expands (`runtime.getRandom`).
     pub(crate) random: JavaRandom,
-    /// The state of the generator the startup left, which a violation's trace draws from.
     pub(crate) startup_random: u64,
     pub(crate) startup_values: Option<Vec<Id>>,
     pub(crate) keeping_lazy_function_value: bool,
     /// The functions an application read with KeepLazy from an argument or a LET definition
     /// whose constructor holds records TLC may print as written (`names_argument_with_written_records`).
-    /// The last value put in `kept_lazy_records`, which an application reading it again skips.
     pub(crate) last_kept_lazy_record: Id,
     pub(crate) kept_lazy_records: std::collections::HashSet<
         Id,
@@ -425,16 +360,10 @@ pub struct Machine<'p> {
     /// expands as this one goes on (`StateQueue.sDequeue`), so the order of what they print
     /// changes from run to run.
     pub(crate) is_print_raced: bool,
-    /// Whether, with several workers, the machine evaluates as one of TLC's workers does.
     pub(crate) is_worker_evaluating: bool,
-    /// What TLC's workers printed so far, with several workers.
     pub(crate) worker_prints: WorkerPrints,
-    /// TLCCache's value of each expression it caches, by the expression's node and the key's
-    /// fingerprint (`tlcEval2`).
     pub(crate) tlc_caches: HashMap<(NodeId, u64), Id>,
-    /// The fingerprints of the values TLCFP and TLCCache's keys fingerprint.
     pub(crate) fingerprints: Fingerprints,
-    /// The functions TLC keeps lazy that the machine built, which the store's ids of them number.
     pub(crate) lazy_functions: Vec<Lambda>,
     /// For each variable the walk assigned a set TLC may stream an element of twice: the value
     /// assigned, and the set as TLC built it, or None where the engine has no reference of it.
@@ -445,21 +374,13 @@ pub struct Machine<'p> {
     /// which TLC fingerprints no state, so it has cached no value a state holds as its
     /// normalized set (`DoInitFunctor.addElement`).
     pub(crate) is_before_initial_state: bool,
-    /// Where the search keeps TLCExt's Trace, the epoch of the state it expands, whose behavior
-    /// is at `TRACE_SLOT`, as a list of pairs (`Search::keep_trace`): `u64::MAX` before it
-    /// expands one, where the slot holds the empty list.
     pub(crate) trace_epoch: Option<u64>,
-    /// The last behavior made a tuple of, and the tuple (`Machine::trace`).
     trace_tuple: (Id, Id),
     /// Whether the machine computes the substitutes and the constant definitions as TLC does
     /// as it processes the spec (`SpecProcessor.processConstantDefns`), before it has made its
     /// checker or simulator (`TLCGlobals.mainChecker`), whose registers TLCExt reads.
     pub(crate) is_processing_constants: bool,
-    /// Whether the machine computes a definition as TLC does as it starts only to find whether
-    /// TLC fails or completes there before any effect, stopping at its TLCSet
-    /// (`tla_ir::Startup::register_probes`).
     pub(crate) is_probing_registers: bool,
-    /// Whether such a computation reached TLCSet of a key that sets nothing as TLC starts.
     pub(crate) has_probed_unset_register: bool,
     /// Whether TLCSet("pause", TRUE) prompts, as TLC's breadth-first model checker does from its
     /// one worker and its main thread once it computes the initial states; elsewhere the engine
@@ -473,15 +394,11 @@ pub struct Machine<'p> {
     /// Where the simulation generates (`-generate`), the walk of an action: the worker's
     /// generator, and whether the walk kept a successor, past which TLC's walk stops.
     pub(crate) generate: Option<Generate>,
-    /// For each test of every element of a set in a set that reads nothing, the set that last
-    /// passed (`holds_all`), or EMPTY.
     passed: Vec<Id>,
 }
 
-/// What a walk of an action TLC generates draws from and has found (`Tool.probabilistic`).
 pub(crate) struct Generate {
     pub(crate) random: JavaRandom,
-    /// Whether the walk kept a successor (`SimulationWorker.hasStates`).
     pub(crate) has_states: bool,
 }
 
@@ -587,10 +504,6 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Notes a value a walk assigned to a variable, where the machine keeps their shapes. A walk
-    /// through an instance's action, as ENABLED takes, can assign slots past the spec's variables,
-    /// which no step the search keeps holds. A value the state being expanded holds, as most of a
-    /// successor's are, was noted when a walk assigned it to that state.
     #[inline(always)]
     pub(crate) fn note_assigned(&mut self, variable: usize, value: Id, is_initial: bool) {
         if let Some(join) = self
@@ -603,8 +516,6 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Notes that a walk enumerated such a set for an assignment, where the machine keeps the
-    /// shapes.
     pub(crate) fn note_unsafe_membership(&mut self) {
         self.is_membership_unsafe |= self.assigned_shapes.is_some();
     }
@@ -623,10 +534,6 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// A machine on `store`, an overlay of this one's store, that evaluates as this one would
-    /// from here: what it computed once, its slots, registers and run, but none of its caches,
-    /// which a thread of its own fills again. None where this machine keeps a function lazy,
-    /// which the overlay's ids of it would name in this machine only.
     pub(crate) fn fork(&self, store: Store) -> Option<Machine<'p>> {
         if !self.lazy_functions.is_empty() {
             return None;
@@ -646,7 +553,6 @@ impl<'p> Machine<'p> {
         Some(fork)
     }
 
-    /// Takes the values another machine on the same store computed once where this one has none.
     pub(crate) fn adopt_onces(&mut self, onces: &[Id], deep_onces: &[(Id, u32)]) {
         for (own, &other) in self.onces.iter_mut().zip(onces) {
             if *own == EMPTY {
@@ -746,7 +652,6 @@ impl<'p> Machine<'p> {
         Ok(self.store.append_tuple(behavior, record))
     }
 
-    // The behavior at `TRACE_SLOT` as the tuple of its records, made once for each behavior.
     fn behavior_tuple(&mut self) -> Id {
         let list = self.locals[crate::compile::TRACE_SLOT as usize];
         if self.trace_tuple.0 == list {
@@ -782,12 +687,10 @@ impl<'p> Machine<'p> {
         self.store.record_of(&trace.shape, &values)
     }
 
-    /// The epoch of the current state.
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
 
-    /// The current state.
     pub fn current(&self) -> &[Id] {
         &self.cur
     }
@@ -802,7 +705,6 @@ impl<'p> Machine<'p> {
         self.assigned = 0;
     }
 
-    /// Sets a slot that no bound name takes, such as the level TLCGet reads.
     pub fn set_slot(&mut self, slot: u32, value: Id) {
         self.locals[slot as usize] = value;
     }
@@ -849,9 +751,6 @@ impl<'p> Machine<'p> {
         }
     }
 
-    // Evaluates through a memo table, the keys read before the inner evaluation and the value
-    // stored after it, so a bailout stores nothing.
-    // The number of keys is the closure's own, so their reads unroll.
     #[inline(always)]
     pub(crate) fn lookup<const WIDTH: usize>(
         &mut self,
@@ -870,8 +769,6 @@ impl<'p> Machine<'p> {
         self.lookup_further(table, &read, known, height, inner)
     }
 
-    // A lookup that missed, or hit a value whose evaluation nested recursive calls, kept out of
-    // line so that a plain hit stays short.
     #[inline(never)]
     fn lookup_further(
         &mut self,
@@ -911,7 +808,6 @@ impl<'p> Machine<'p> {
     ) -> Outcome<Id> {
         let read = keys.map(|key| self.read_key(key));
         let known = &self.bindings[index];
-        // Compared key by key, which beats a call to memcmp for six keys or fewer.
         let mut is_known = known.value < UNKEYED && known.height == 0;
         for (place, &key) in read.iter().enumerate() {
             is_known &= known.read[place] == key;
@@ -948,13 +844,6 @@ impl<'p> Machine<'p> {
         kept.height = height;
     }
 
-    /// The value of a name bound once, for a memo table to key what reads the name by, or None
-    /// where the table can't: the expression fails or warns, which only a read of the name may
-    /// do, or its evaluation nests recursive calls, which each read counts from where it is. Nor
-    /// does a value of a thread's own key one: the thread lets go of it at the level's end, where
-    /// what the expression read may still find the entry in a later level. It is evaluated apart
-    /// from what TLC is evaluating: as no application's function, and reaching no deeper than
-    /// before.
     #[inline(always)]
     fn binding_key(&mut self, index: u32) -> Option<Id> {
         let program = self.program;
@@ -971,7 +860,6 @@ impl<'p> Machine<'p> {
         self.bind_key(index)
     }
 
-    // `binding_key` of a name whose value isn't known for what its expression reads now.
     #[inline(never)]
     fn bind_key(&mut self, index: u32) -> Option<Id> {
         let program = self.program;
@@ -1009,9 +897,6 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// `lookup` of an expression that reads names bound once, keyed by their values in place of
-    /// what their expressions read. Where one has no value to key by, `plain` evaluates it as it
-    /// would be without the names: through its table keyed by everything it reads, if it has one.
     #[inline(always)]
     pub(crate) fn lookup_through<const WIDTH: usize>(
         &mut self,
@@ -1094,7 +979,6 @@ impl<'p> Machine<'p> {
         Ok(value)
     }
 
-    /// The value kept once, counting the recursive calls its evaluation nested.
     #[inline(always)]
     fn known_once(&mut self, once: usize) -> Outcome<Option<Id>> {
         let known = self.onces[once];
@@ -1109,8 +993,6 @@ impl<'p> Machine<'p> {
         Ok(None)
     }
 
-    // Keeps a value computed once. One whose evaluation nested recursive calls is kept apart, with
-    // its height, which the machines that share it (`adopt_onces`) count too.
     fn keep_once(&mut self, once: usize, value: Id, height: u32) {
         if height == 0 {
             self.onces[once] = value;
@@ -1140,15 +1022,11 @@ impl<'p> Machine<'p> {
         Ok(value)
     }
 
-    /// Starts measuring how deep recursive calls nest below here, for a cache to keep with the
-    /// value; returns the outer measure, which `reached_below` restores.
     #[inline(always)]
     fn reach_from_here(&mut self) -> u32 {
         std::mem::replace(&mut self.reach, self.depth)
     }
 
-    /// Ends the measure `reach_from_here` started: how many recursive calls nested below here.
-    /// The outer measure reaches at least as deep.
     #[inline(always)]
     fn reached_below(&mut self, outer: u32) -> u32 {
         let height = self.reach.saturating_sub(self.depth);
@@ -1210,7 +1088,6 @@ impl<'p> Machine<'p> {
         result
     }
 
-    /// Whether the constructor of this body is the function an application evaluates.
     pub(crate) fn take_applied_construction(&mut self, body: NodeId) -> bool {
         let program = self.program;
         let is_applied = self
@@ -1230,8 +1107,6 @@ impl<'p> Machine<'p> {
         result
     }
 
-    /// What the effects so far have left: what was printed, the random draws, and the writes of
-    /// TLC's registers, which differ after an evaluation that printed, drew or set a register.
     pub(crate) fn effects(&self) -> (usize, u64, u64) {
         (
             self.output
@@ -1243,10 +1118,6 @@ impl<'p> Machine<'p> {
         )
     }
 
-    /// Runs the parts of a round whose sets read nothing, as `Compiler::once_a_round` runs a
-    /// round: once in each run of parts. Such parts do the same each time, so once a run of them
-    /// has neither failed nor nested a recursive call, a cached one's height included, nor passed
-    /// a round that did, they run no more on this machine: TLC's stack feels nothing of them.
     pub(crate) fn run_settled(
         &mut self,
         round: usize,
@@ -1256,7 +1127,6 @@ impl<'p> Machine<'p> {
             return Ok(());
         }
         if self.rounds[round] == self.parts_round {
-            // It ran in this run of parts and didn't settle, so it recursed.
             self.unsettled_passes += 1;
             return Ok(());
         }
@@ -1293,8 +1163,6 @@ impl<'p> Machine<'p> {
         let mut at = 0;
         for index in 0..self.store.size_of(set) {
             let element = self.store.element_at(set, index);
-            // Both sets are in TLC's order, so the element is at or just after `at` if the one
-            // that passed holds it; one further on is tested again, which changes nothing.
             let found = (at..known.min(at + PASSED_WINDOW))
                 .find(|&position| self.store.element_at(passed, position) == element);
             if let Some(position) = found {
@@ -1325,7 +1193,6 @@ impl<'p> Machine<'p> {
         result
     }
 
-    /// Runs a set's parts in a round of their own, in which each lazy set's parts run once.
     pub(crate) fn run_parts(&mut self, parts: &Parts) -> Outcome<()> {
         let outer = self.parts_round;
         self.parts_rounds += 1;
@@ -1335,8 +1202,6 @@ impl<'p> Machine<'p> {
         result
     }
 
-    /// Evaluates with the slots from `start` to `end` kept as they were, since a recursive
-    /// definition's body binds its names at slots fixed when it compiled.
     pub(crate) fn keeping_slots(&mut self, eval: &Eval, start: u32, end: u32) -> Outcome<Id> {
         match end.saturating_sub(start) {
             0 => return eval(self),
@@ -1365,7 +1230,6 @@ impl<'p> Machine<'p> {
         result
     }
 
-    /// Calls a recursive operator or function whose arguments are bound already.
     pub(crate) fn call_recursive(&mut self, index: usize) -> Outcome<Id> {
         let program = self.program;
         let recursive = program.recursives[index]
@@ -1384,7 +1248,6 @@ impl<'p> Machine<'p> {
         result
     }
 
-    // A call of an operator whose table keeps what its calls returned.
     #[inline(never)]
     fn call_kept(&mut self, recursive: &Recursive, table: usize) -> Outcome<Id> {
         let mut read = [0; 6];
@@ -1420,8 +1283,6 @@ impl<'p> Machine<'p> {
         self.keeping_slots(&recursive.body, recursive.slot_start, recursive.slot_end)
     }
 
-    /// Runs `run` with recursive calls stopped with TOO_DEEP once they nest `calls` deeper than
-    /// where it starts (or at MAXIMUM_RECURSION, whichever comes first).
     pub(crate) fn within_recursion<T>(
         &mut self,
         calls: u32,
@@ -1434,8 +1295,6 @@ impl<'p> Machine<'p> {
         result
     }
 
-    /// Runs a walk of a recursive function's body one call deeper, as `call_recursive` runs a
-    /// call.
     pub(crate) fn nested(&mut self, run: impl FnOnce(&mut Self) -> Outcome<()>) -> Outcome<()> {
         if self.depth >= self.recursion_limit {
             return Err(Bail(TOO_DEEP));

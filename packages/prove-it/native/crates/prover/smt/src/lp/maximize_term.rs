@@ -1,9 +1,6 @@
 // Ported from Z3 (maximize_term and its helpers in src/math/lp/lar_solver.cpp, and the tableau
 // part of src/math/lp/lp_primal_core_solver.h, src/math/lp/lp_primal_core_solver_def.h,
-// src/math/lp/lp_primal_core_solver_tableau_def.h), MIT license, see z3-license.txt. The primal
-// simplex with the tableau_costs strategy: from a feasible solution, a non-basic column whose
-// reduced cost improves the objective enters, the ratio test picks the basic column that leaves,
-// and the reduced costs follow every pivot.
+// src/math/lp/lp_primal_core_solver_tableau_def.h), MIT license, see z3-license.txt.
 use std::cmp::Ordering;
 
 use prove_num::Rational;
@@ -16,12 +13,9 @@ use crate::lp::lar_solver::LarSolver;
 use crate::lp::lar_term::LarTerm;
 use crate::lp::numeric_pair::Impq;
 
-// m_nbasis_sort_counter: the non-basic columns are sorted again after this many choices.
 const NBASIS_SORT_PERIOD: u64 = 20;
-// percent_of_entering_to_check, for more than 300 non-basic columns.
 const PERCENT_OF_ENTERING_TO_CHECK: usize = 5;
 
-// The theta of a ratio test, and whether a bound limits it yet.
 struct ThetaLimit {
     theta: Impq,
     is_unlimited: bool,
@@ -56,8 +50,6 @@ fn stop_at_zero(limit: &mut ThetaLimit) {
     limit.is_unlimited = false;
 }
 
-// TypeScript's CostsSimplex holds the reduced costs, the same array as core.reducedCosts; here it
-// reads them from the core.
 struct CostsSimplex<'a, 'l> {
     core: &'a mut CoreSolver<'l>,
     sort_counter: u64,
@@ -74,8 +66,6 @@ impl<'l> CostsSimplex<'_, 'l> {
             .expect("the costs simplex has reduced costs")[column]
     }
 
-    // lar_core_solver::solve and lp_primal_core_solver::solve, not only looking for a feasible
-    // solution.
     fn solve(&mut self) {
         self.core.status = LP_FEASIBLE;
         loop {
@@ -95,7 +85,6 @@ impl<'l> CostsSimplex<'_, 'l> {
         }
     }
 
-    // one_iteration_tableau.
     fn one_iteration(&mut self) {
         let Some(entering) = self.choose_entering() else {
             self.core.status = if self.core.is_feasible() {
@@ -113,7 +102,6 @@ impl<'l> CostsSimplex<'_, 'l> {
         self.advance(entering, leaving, &limit.theta);
     }
 
-    // sort_non_basis: the non-basic columns by the size of their columns, the empty ones last.
     fn sort_non_basis(&mut self) {
         let core = &mut *self.core;
         let columns = &core.matrix.columns;
@@ -138,7 +126,6 @@ impl<'l> CostsSimplex<'_, 'l> {
         }
     }
 
-    // get_number_of_non_basic_column_to_try_for_enter.
     fn get_number_to_try(&mut self) -> usize {
         let count = self.core.nbasis.len();
         let scaled = if count > 300 {
@@ -152,8 +139,6 @@ impl<'l> CostsSimplex<'_, 'l> {
         (self.core.settings.get_random_next() as usize % scaled).max(1)
     }
 
-    // choose_entering_column_tableau: among the first beneficial columns, the one with the fewest
-    // cells, and a random one among ties. It moves to the end of the list.
     fn choose_entering(&mut self) -> Option<usize> {
         if self.sort_counter == 0 {
             self.sort_non_basis();
@@ -199,7 +184,6 @@ impl<'l> CostsSimplex<'_, 'l> {
         Some(entering)
     }
 
-    // column_is_benefitial_for_entering_basis.
     fn is_beneficial(&self, column: usize) -> bool {
         let core = &self.core;
         let reduced_cost = self.get_reduced_cost(column);
@@ -221,9 +205,6 @@ impl<'l> CostsSimplex<'_, 'l> {
         }
     }
 
-    // find_leaving_and_t_tableau: the basic column that the ratio test stops first, with ties
-    // broken by the shortest row and then at random, or the entering column itself when it reaches
-    // its other bound first.
     fn find_leaving(&mut self, entering: usize, limit: &mut ThetaLimit) -> Option<usize> {
         let sign = Rational::from_i64(self.sign_of_entering_delta);
         let column_length = self.core.matrix.columns[entering].len();
@@ -291,8 +272,6 @@ impl<'l> CostsSimplex<'_, 'l> {
         Some(candidates[core.settings.get_random_next() as usize % candidates.len()])
     }
 
-    // limit_theta_on_basis_column: x[basic] + theta * m stays within the bounds of the column, or
-    // moves toward them when it is outside.
     fn limit_theta_on_basis_column(&self, basic: usize, m: &Rational, limit: &mut ThetaLimit) {
         let core = &self.core;
         let x = &core.x[basic];
@@ -362,7 +341,6 @@ impl<'l> CostsSimplex<'_, 'l> {
         }
     }
 
-    // advance_on_entering_and_leaving_tableau.
     fn advance(&mut self, entering: usize, leaving: usize, theta: &Impq) {
         let sign = Rational::from_i64(self.sign_of_entering_delta);
         if entering == leaving {
@@ -382,7 +360,6 @@ impl<'l> CostsSimplex<'_, 'l> {
         self.non_basis_list[last] = leaving;
     }
 
-    // update_x_tableau.
     fn update_x(&mut self, entering: usize, delta: &Impq) {
         let core = &mut *self.core;
         core.x[entering] = core.x[entering].add(delta);
@@ -395,8 +372,6 @@ impl<'l> CostsSimplex<'_, 'l> {
     }
 }
 
-// maximize_term_on_feasible_r_solver: the costs of the term and their reduced costs, the simplex,
-// and the term's value at the optimum, or None when it is unbounded or cancelled.
 fn maximize_on_feasible_solver(solver: &mut LarSolver<'_>, term: &LarTerm) -> Option<Impq> {
     solver.move_non_basic_columns_to_bounds();
     let core = &mut solver.core;
@@ -432,8 +407,6 @@ fn maximize_on_feasible_solver(solver: &mut LarSolver<'_>, term: &LarTerm) -> Op
     }
 }
 
-// maximize_term without fixing the integer columns: the maximum of the column or of its term, or
-// None, with the values restored, when it is unbounded.
 pub fn maximize_term(solver: &mut LarSolver<'_>, column: usize) -> Option<Impq> {
     let term = match solver.columns[column].term {
         Some(index) => solver.terms[index].clone(),

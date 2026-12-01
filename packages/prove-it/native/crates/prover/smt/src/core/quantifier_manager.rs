@@ -1,15 +1,4 @@
-//! Ported from Z3 (src/smt/smt_quantifier.cpp), MIT license, see z3-license.txt, through
-//! `quantifier-manager.ts`. Z3's default quantifier plugin: patterns go to an eager matcher, except
-//! that a quantifier with only multi-patterns keeps one of them eager and sends the rest to a lazy
-//! matcher that runs in the final check. With MBQI, the model finder and the model checker turn
-//! candidate models into instances.
-//!
-//! `DefaultQuantifierManager` keeps `private context: Context`, so (design/smt-core.md, "The
-//! context") its state is a struct held by the context as `qmanager`, the methods that touch only
-//! its own fields stay on it, and the methods that reach the context are `impl Context` methods
-//! named `qmanager_<method>`. Its matchers, queue, finder and checker are its fields, reached the
-//! same way (`mam_<method>`, `qi_queue_<method>`, `model_finder_<method>`,
-//! `model_checker_<method>`).
+//! Ported from Z3 (src/smt/smt_quantifier.cpp), MIT license, see z3-license.txt.
 
 use std::collections::HashMap;
 
@@ -31,9 +20,6 @@ use crate::util::ordered_map::OrderedMap;
 const QI_MAX_EAGER_MULTIPATTERNS: usize = 0;
 const QI_MAX_LAZY_MULTIPATTERN_MATCHING: u32 = 2;
 
-/// Model-based quantifier instantiation: the finder completes candidate models, the checker
-/// refutes them with instances. The finder's and the checker's methods that reach the context move
-/// it out of `mbqi` while they run (`model_finder.rs`).
 pub(crate) struct Mbqi {
     pub(crate) finder: ModelFinder,
     pub(crate) checker: ModelChecker,
@@ -47,14 +33,11 @@ pub struct DefaultQuantifierManager {
     lazy_mam: Mam,
     fingerprints: FingerprintSet,
     is_active: bool,
-    /// What the trail closure of `finalCheckEh` restores (`TrailClosure::LazyMatchingIndex`).
     pub lazy_matching_index: u32,
     pub(crate) mbqi: Option<Box<Mbqi>>,
 }
 
 impl DefaultQuantifierManager {
-    /// `new DefaultQuantifierManager(context, isMbqi)`: its matchers, queue and fingerprints, and
-    /// the model finder and checker with MBQI.
     pub fn new(m: &mut AstManager, is_mbqi: bool) -> Self {
         let qi_queue = QiQueue::new(m);
         let mbqi = if is_mbqi {
@@ -106,7 +89,6 @@ impl DefaultQuantifierManager {
         !self.quantifiers.is_empty()
     }
 
-    /// The instances the matchers found: a fingerprint of each, and the entries of those queued.
     pub fn get_num_found(&self) -> usize {
         self.fingerprints.len() + self.qi_queue.get_num_entries()
     }
@@ -213,7 +195,6 @@ impl Context {
         self.qi_queue_instantiate()
     }
 
-    /// add_instance: the matchers' onMatch.
     pub fn qmanager_add_instance(
         &mut self,
         quantifier: Expr,
@@ -273,7 +254,6 @@ impl Context {
         Ok(())
     }
 
-    /// adjust_model: the finder fixes the model with MBQI.
     pub fn qmanager_adjust_model(&mut self, model: &ProtoModelRef) -> Result<(), SmtError> {
         if self.qmanager.mbqi.is_some() {
             self.model_finder_fix_model(model)?;
@@ -311,10 +291,6 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    //! Quantified EUF problems that E-matching refutes without MBQI, internalized from hand-built
-    //! expressions and searched. The expected results, conflicts, steps and instances are those
-    //! `scripts/smt-ematching-reference.ts` printed for the TypeScript kernel on the same
-    //! expressions, made in the same order, with MBQI off.
 
     use prove_decide::Limits;
 
@@ -407,7 +383,6 @@ mod tests {
             self.context.internalize_assertion(expr, 0).unwrap();
         }
 
-        /// The result, the conflicts, the steps and the instances.
         fn search(&mut self) -> (LBool, u32, u64, u32) {
             let result = self.context.search().unwrap();
             (
@@ -421,7 +396,6 @@ mod tests {
 
     #[test]
     fn instantiates_an_inverse_on_its_pattern() {
-        // ∀x {g(x)}. f(g(x)) = x, g(a) = g(b), a ≠ b.
         let mut problem = Problem::new();
         let u = problem.sort;
         let f = problem.func("f", &[u], u);
@@ -446,8 +420,6 @@ mod tests {
 
     #[test]
     fn chains_transitivity_with_a_multi_pattern() {
-        // ∀x y z {r(x, y), r(y, z)}. ¬r(x, y) ∨ ¬r(y, z) ∨ r(x, z), r(a, b), r(b, c), r(c, d),
-        // ¬r(a, d).
         let mut problem = Problem::new();
         let u = problem.sort;
         let r = problem.func("r", &[u, u], SORT_BOOL);
@@ -478,7 +450,6 @@ mod tests {
 
     #[test]
     fn matches_a_nested_pattern_modulo_equalities() {
-        // ∀x {f(f(g(x)))}. f(f(g(x))) = g(x), b = g(a), c = f(b), f(c) ≠ b.
         let mut problem = Problem::new();
         let u = problem.sort;
         let f = problem.func("f", &[u], u);
@@ -508,7 +479,6 @@ mod tests {
 
     #[test]
     fn instantiates_over_several_rounds() {
-        // ∀x {p(x)}. ¬p(x) ∨ p(s(x)), p(a), ¬p(s(s(s(a)))).
         let mut problem = Problem::new();
         let u = problem.sort;
         let p = problem.func("p", &[u], SORT_BOOL);
@@ -535,7 +505,6 @@ mod tests {
 
     #[test]
     fn checks_the_instances_of_a_heavy_quantifier() {
-        // ∀x {p(x)} (weight 12). r(x) ∨ ¬p(x), p(a) ∨ p(b), ¬r(a), ¬r(b).
         let mut problem = Problem::new();
         let u = problem.sort;
         let p = problem.func("p", &[u], SORT_BOOL);
@@ -563,7 +532,6 @@ mod tests {
 
     #[test]
     fn matches_a_lazy_multi_pattern_in_the_final_check() {
-        // ∀x y {p(x, y), p(y, x)} {q(x), q(y)}. ¬q(x) ∨ ¬q(y) ∨ x = y, q(a), q(b), a ≠ b.
         let mut problem = Problem::new();
         let u = problem.sort;
         let p = problem.func("p", &[u, u], u);
@@ -594,7 +562,6 @@ mod tests {
 
     #[test]
     fn refutes_without_a_match() {
-        // ∀x {h(x)}. h(x) = x, f(a) ≠ f(b), a = b.
         let mut problem = Problem::new();
         let u = problem.sort;
         let h = problem.func("h", &[u], u);
@@ -618,7 +585,6 @@ mod tests {
 
     #[test]
     fn gives_up_on_a_satisfiable_problem_without_mbqi() {
-        // ∀x {h(x)}. h(x) = x, f(a) ≠ b. Without MBQI the kernel gives up with unknown.
         let mut problem = Problem::new();
         let u = problem.sort;
         let h = problem.func("h", &[u], u);

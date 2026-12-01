@@ -54,7 +54,6 @@ pub const LAZY_FUNCTION: Bail = Bail("unsupported: comparing a function TLC keep
 /// does where the engine stopped building such a function.
 pub const NON_SET_LAZY_FUNCTION: Bail = Bail("a function over a non-set");
 
-// The bit of a lazy function's payload that marks one over a value that isn't a set.
 const LAZY_OVER_NON_SET: u32 = 1 << 30;
 
 /// Why the store stops comparing a function over a run of integers with one over an untyped
@@ -84,22 +83,15 @@ pub type Outcome<T> = Result<T, Bail>;
 const SMALL_INT_MIN: i32 = -256;
 pub(crate) const SMALL_INT_MAX: i32 = 4096;
 const INITIAL_CAPACITY: usize = 1 << 12;
-// Each store's number, which an overlay keeps of the store it copied.
 static STORES: AtomicU64 = AtomicU64::new(0);
 pub(crate) const EMPTY_SLOT: Id = Id::MAX;
-// The most words of a block `Store::import` takes in on the stack rather than the heap.
 const SHORT_IMPORT: usize = 16;
-// A short sort runs by insertion, in place; longer ones are merged from such runs.
 const INSERTION_LENGTH: usize = 16;
-// Blocks this small are searched in order. A larger one is in TLC's order and searched by halving.
 const LINEAR_SIZE: usize = 16;
-// A set this small whose elements compare without failing is scanned for an id.
 const SCANNED_SIZE: usize = 256;
 const SHORT_SCALAR_SET: usize = 16;
-// The ids a scan compares with the key at once, without a branch between them.
 const SCAN_LANES: usize = 8;
 
-/// The position of the first word equal to the key.
 #[inline(always)]
 fn position_of(words: &[Id], key: Id) -> Option<usize> {
     #[inline(always)]
@@ -120,7 +112,6 @@ fn position_of(words: &[Id], key: Id) -> Option<usize> {
         }
         start += SCAN_LANES;
     }
-    // The last lanes overlap those scanned, which held no match.
     let last = words.len() - SCAN_LANES;
     let mask = matches(&words[last..], key);
     (mask != 0).then(|| last + mask.trailing_zeros() as usize)
@@ -128,8 +119,6 @@ fn position_of(words: &[Id], key: Id) -> Option<usize> {
 
 // A function whose keys are all strings, which TLC compares only with another record.
 const IS_RECORD: u8 = 1;
-// A block whose first words are a run of consecutive integers, such as 0..n, by its first and
-// last: a set's elements, a function's domain or a tuple's elements.
 const IS_INT_RUN: u8 = 2;
 // Whether a set, tuple or function holds, at any depth, a function TLC keeps lazy, which TLC
 // builds to compare: the store's equal ids say nothing of it.
@@ -140,23 +129,19 @@ const BUILT_AS_FUNCTION: u8 = 8;
 // Whether a composite holds ANY, whose equality fails even against the identical object.
 const HOLDS_ANY: u8 = 32;
 
-/// What the store keeps of each id: one 16-byte read finds its kind, size and payload.
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Meta {
     kind: u8,
     flags: u8,
     size: u32,
-    // An integer's value, a text's index, or the offset of a composite value's block in the heap.
     payload: i32,
     hash: u32,
 }
 
 struct Text {
     units: Box<[u16]>,
-    // TLC's rank of the text when it was interned, or -1.
     rank: i32,
-    // For a model value named like A_x, its type's character, or 0.
     model_type: u16,
 }
 
@@ -220,38 +205,29 @@ fn get_model_type(units: &[u16]) -> u16 {
 /// store of its own does, and looks a value up in the base's tables and then in its own.
 pub struct Store {
     base: Option<Arc<Store>>,
-    // Where the overlay's own values, blocks and texts start, past its copy of the base's: the
-    // base's counts when it was last laid on, and 0 for a store of its own.
     id_base: u32,
     heap_base: usize,
     text_base: usize,
     serial: u64,
-    // The number and generation of the store whose values the overlay copied.
     copied: Option<(u64, u32)>,
     meta: Vec<Meta>,
     heap: Vec<u32>,
-    // The intern table: a hash and an id per slot, an id of EMPTY_SLOT marking an empty one.
     table: Vec<[u32; 2]>,
     mask: usize,
     texts: Vec<Text>,
     string_ids: HashMap<Box<[u16]>, Id>,
     model_ids: HashMap<Box<[u16]>, Id>,
     order: StringOrder,
-    // The first rank of the strings ranked since `freeze_string_order`, which aren't ordered.
     unordered_rank: i32,
     small_ints: Vec<Id>,
     generation: u32,
     scratch: Vec<u32>,
     sort_scratch: Vec<u32>,
     pair_scratch: Vec<u32>,
-    // The words an EXCEPT changes in a block: their indexes, ascending, and their new values.
     patch_indexes: Vec<u32>,
     patch_values: Vec<u32>,
     shapes: shapes::Shapes,
-    // The values marked built as a function after they were interned, in order: in a store of its
-    // own, for the overlays laid on it to copy; in an overlay, the base's, for the base to take.
     marked: Vec<Id>,
-    // How many of the base's marks the overlay has copied.
     marks_copied: usize,
     // Whether the empty sequence the store holds may be TLC's empty record, which TLC prints and
     // writes apart from it: the store then writes neither.
@@ -377,7 +353,6 @@ impl Store {
         self.text_base = base.texts.len();
         self.generation = base.generation;
         self.copied = Some((base.serial, base.generation));
-        // The strings the base ranked since it froze its order compare with no other here either.
         self.unordered_rank = base.unordered_rank;
         self.is_empty_tuple_ambiguous = base.is_empty_tuple_ambiguous;
         self.small_ints.clone_from(&base.small_ints);
@@ -394,7 +369,6 @@ impl Store {
         self.is_empty_tuple_ambiguous = true;
     }
 
-    /// Whether the empty sequence may be TLC's empty record (`set_empty_tuple_ambiguous`).
     pub fn is_empty_tuple_ambiguous(&self) -> bool {
         self.is_empty_tuple_ambiguous
     }
@@ -405,7 +379,6 @@ impl Store {
         let meta = &mut self.meta[id as usize];
         if meta.kind == KIND_TUPLE && meta.size > 0 && meta.flags & BUILT_AS_FUNCTION == 0 {
             meta.flags |= BUILT_AS_FUNCTION;
-            // An overlay's own values carry the mark as they are imported.
             if self.base.is_none() || id < self.id_base {
                 self.marked.push(id);
             }
@@ -454,8 +427,6 @@ impl Store {
             KIND_STRING => self.str(text()),
             KIND_MODEL => self.model(text()),
             KIND_SET | KIND_FUNCTION | KIND_TUPLE if overlay.is_block_of_base(meta) => {
-                // A block of this store's values has this store's ids as its words, so the
-                // overlay hashed it, and read its flags, as this store would.
                 let length = meta.size as usize * if meta.kind == KIND_FUNCTION { 2 } else { 1 };
                 let source = &overlay.heap[meta.payload as usize..][..length];
                 let found = self.find(meta.hash, |id| {
@@ -524,7 +495,6 @@ impl Store {
         }
     }
 
-    // Whether every word of an overlay's own block is a value of the store under it.
     fn is_block_of_base(&self, meta: Meta) -> bool {
         let length = meta.size as usize * if meta.kind == KIND_FUNCTION { 2 } else { 1 };
         self.heap[meta.payload as usize..][..length]
@@ -537,7 +507,6 @@ impl Store {
     pub fn reset<'a>(&mut self, order: impl IntoIterator<Item = &'a [u16]>) {
         assert!(self.base.is_none(), "an overlay reset");
         self.generation = self.generation.wrapping_add(1);
-        // A store that was an overlay is a store of its own again.
         self.id_base = 0;
         self.heap_base = 0;
         self.text_base = 0;
@@ -583,7 +552,6 @@ impl Store {
         self.shapes.forget();
     }
 
-    /// Whether a string has been ranked since `freeze_string_order`.
     pub fn has_unordered_strings(&self) -> bool {
         (self.get_order().ranks.len() as i32) > self.unordered_rank
     }
@@ -610,7 +578,6 @@ impl Store {
             let known = &mut self.texts[payload as usize];
             if known.rank < 0 {
                 known.rank = rank;
-                // The string may now be unordered, as may the values that hold it.
                 self.shapes.forget();
             }
         }
@@ -636,7 +603,6 @@ impl Store {
         self.meta.len()
     }
 
-    // The base's order: an overlay ranks no text of its own.
     fn get_order(&self) -> &StringOrder {
         self.base.as_ref().map_or(&self.order, |base| &base.order)
     }
@@ -673,7 +639,6 @@ impl Store {
         self.meta(id).payload
     }
 
-    /// The text of a string or a model value.
     pub fn text_of(&self, id: Id) -> &[u16] {
         &self.text(self.meta(id).payload).units
     }
@@ -694,8 +659,6 @@ impl Store {
         self.is_startup_rank(self.text_rank_of(id))
     }
 
-    /// Whether a rank is one the store gave a text before `freeze_string_order`, which compares
-    /// with any other text.
     pub(crate) fn is_startup_rank(&self, rank: i32) -> bool {
         (0..self.unordered_rank).contains(&rank)
     }
@@ -719,7 +682,6 @@ impl Store {
         self.heap[at]
     }
 
-    // The heap's words at an offset. A scalar's payload is no offset, but its size is 0.
     #[inline]
     fn words(&self, offset: usize, length: usize) -> &[u32] {
         if length == 0 {
@@ -757,8 +719,6 @@ impl Store {
         if value { TRUE } else { FALSE }
     }
 
-    // --- interning ---
-
     fn grow_table(&mut self) {
         let slots = self.table.len() * 2;
         let mask = slots - 1;
@@ -774,7 +734,6 @@ impl Store {
         self.mask = mask;
     }
 
-    // Adds a value whose block, if any, is already on the heap at `payload`.
     fn allocate(&mut self, kind: u8, payload: i32, size: u32, hash: u32, slot: usize) -> Id {
         let flags = if matches!(kind, KIND_SET | KIND_FUNCTION | KIND_TUPLE) {
             self.get_flags(kind, payload as usize, size as usize)
@@ -784,8 +743,6 @@ impl Store {
         self.allocate_flagged(kind, payload, size, flags, hash, slot)
     }
 
-    // Adds a value whose block, if any, is already on the heap at `payload`, with its flags
-    // read already.
     fn allocate_flagged(
         &mut self,
         kind: u8,
@@ -804,7 +761,6 @@ impl Store {
             hash,
         });
         self.table[slot] = [hash, id];
-        // The table holds only the store's own values, an overlay's past its copy of the base's.
         if (self.meta.len() - self.id_base as usize) * 2 > self.table.len() {
             self.grow_table();
         }
@@ -859,8 +815,6 @@ impl Store {
             | if holds_any { HOLDS_ANY } else { 0 }
     }
 
-    // The id of the value with this hash that `is_match` accepts: an overlay looks in its base's
-    // table first, then in its own, and gives the slot of its own table to put a new value in.
     #[inline(always)]
     fn find(&self, hash: u32, is_match: impl Fn(Id) -> bool) -> Result<Id, usize> {
         if let Some(base) = &self.base
@@ -871,7 +825,6 @@ impl Store {
         probe(&self.table, self.mask, hash, &is_match)
     }
 
-    // Interns a scalar: a boolean, an integer, a string, or a model value, by its payload.
     fn intern_scalar(&mut self, kind: u8, payload: i32) -> Id {
         let hash = mix(imul(kind as u32 + 1, 0x9e3779b1) ^ payload as u32);
         let found = self.find(hash, |id| {
@@ -884,7 +837,6 @@ impl Store {
         }
     }
 
-    // Interns a composite value whose block is `words`.
     fn intern_block(&mut self, kind: u8, words: &[u32], size: u32) -> Id {
         let unmixed = words
             .iter()
@@ -892,7 +844,6 @@ impl Store {
         self.intern_hashed(kind, words, size, unmixed)
     }
 
-    // Interns a block whose hash over its words, before mixing, is already known.
     fn intern_hashed(&mut self, kind: u8, words: &[u32], size: u32, unmixed: u32) -> Id {
         let hash = mix(unmixed);
         let found = self.find(hash, |id| {
@@ -911,7 +862,6 @@ impl Store {
         }
     }
 
-    // Interns `self.scratch[..length]`.
     fn intern_scratch(&mut self, kind: u8, length: usize, size: u32) -> Id {
         let scratch = take(&mut self.scratch);
         let id = self.intern_block(kind, &scratch[..length], size);
@@ -933,8 +883,6 @@ impl Store {
         take(&mut self.pair_scratch)
     }
 
-    // --- scalars ---
-
     /// An integer, which fails as TLC's arithmetic overflows outside 32 bits.
     pub fn int(&mut self, value: i64) -> Outcome<Id> {
         if (i64::from(SMALL_INT_MIN)..=i64::from(SMALL_INT_MAX)).contains(&value) {
@@ -951,7 +899,6 @@ impl Store {
         self.small_ints[(value - SMALL_INT_MIN) as usize]
     }
 
-    // The integer `index + 1`, a tuple's key.
     #[inline(always)]
     fn position_key(&mut self, index: u32) -> Id {
         let value = index as i64 + 1;
@@ -1005,10 +952,6 @@ impl Store {
         id
     }
 
-    // --- TLC's order and equality ---
-
-    // Fails where either text was ranked since `freeze_string_order`, in an order that may not be
-    // TLC's.
     fn check_ordered(&self, left: i32, right: i32, reason: &'static str) -> Outcome<()> {
         let unordered = self.unordered_rank;
         if self.text(left).rank >= unordered || self.text(right).rank >= unordered {
@@ -1149,7 +1092,6 @@ impl Store {
             return Ok(size as i32 - right_meta.size as i32);
         }
         self.check_interval_keys(&left_meta, &right_meta)?;
-        // A value compares as 0 with itself, and with no side effect, so equal ids are skipped.
         for index in 0..size {
             let left_key = self.key_of(&left_meta, index);
             let right_key = self.key_of(&right_meta, index);
@@ -1210,7 +1152,6 @@ impl Store {
                 .any(|&key| self.kind_of(key) == KIND_MODEL && self.get_model_type(key) == 0)
     }
 
-    // get_key and get_range_value of a function whose meta is read already.
     #[inline(always)]
     fn key_of(&mut self, meta: &Meta, index: u32) -> Id {
         if meta.kind == KIND_TUPLE {
@@ -1300,7 +1241,6 @@ impl Store {
         if left_meta.size != right_meta.size {
             return Ok(false);
         }
-        // The keys in order, up to the first pair that differs: one of the left's isn't a string.
         for index in 0..left_meta.size {
             let left_key = self.key_of(&left_meta, index);
             let right_key = self.key_of(&right_meta, index);
@@ -1331,7 +1271,6 @@ impl Store {
                 KIND_FUNCTION | KIND_TUPLE => self.equals_functions(left, right),
                 // `UserValue.equals` compares.
                 KIND_INFINITE_SET => self.compare(left, right).map(|order| order == 0),
-                // Interned, so their ids differ only where they do.
                 KIND_BOOL | KIND_INT | KIND_STRING => Ok(false),
                 _ => Err(Bail("equality of values TLC can't compare")),
             };
@@ -1403,8 +1342,6 @@ impl Store {
         Ok(false)
     }
 
-    // --- sets ---
-
     /// The set of the given elements, in any order and with duplicates.
     pub fn set_of(&mut self, elements: &[Id]) -> Outcome<Id> {
         let length = elements.len();
@@ -1447,7 +1384,6 @@ impl Store {
         id
     }
 
-    // Sorts the set of words[..length], duplicates and all, and interns it.
     fn intern_sorted_set(&mut self, words: &mut [u32], length: usize) -> Outcome<Id> {
         if words[..length].iter().any(|&word| self.holds_any(word)) {
             // UserValue.compareTo accepts a typed model as its argument, whose reverse
@@ -1488,7 +1424,6 @@ impl Store {
         Ok(self.intern_block(KIND_SET, &words[..unique], unique as u32))
     }
 
-    // Sorts words[..length] in TLC's order: runs by insertion, then merged.
     fn sort_words(&mut self, words: &mut [u32], length: usize) -> Outcome<()> {
         for start in (0..length).step_by(INSERTION_LENGTH) {
             let end = (start + INSERTION_LENGTH).min(length);
@@ -1563,8 +1498,6 @@ impl Store {
             KIND_SET => {}
             _ => return Err(Bail("membership in a non-set")),
         }
-        // A boolean, integer or string compares with one of its own kind without failing, so a
-        // short set of that kind alone holds it if it holds its id.
         let kind = self.kind_of(element);
         if kind <= KIND_STRING && self.size_of(set) as usize <= SHORT_SCALAR_SET {
             let elements = self.set_elements(set);
@@ -1575,9 +1508,6 @@ impl Store {
         // TLC compares the element with the set's, which builds a function it kept lazy.
         if self.size_of(set) > 0 {
             if self.is_kept_lazy(element) || self.is_kept_lazy(set) {
-                // A function kept lazy over a value that isn't a set, tested in a set of values
-                // none of which is a model value or holds a lazy function or ANY, fails as TLC
-                // compares it with the set's first element.
                 let is_failing = self.is_lazy_over_non_set(element)
                     && !self.is_kept_lazy(set)
                     && !self.holds_any(set)
@@ -1622,8 +1552,6 @@ impl Store {
                 return Err(ANY_COMPARISON);
             }
         }
-        // Where no comparison can fail, the set holds the element if it holds its id: a short set
-        // is scanned, and a run of integers or a long set searched.
         if self.is_member_by_id(element, set) {
             return self.holds_id(set, element);
         }
@@ -1632,8 +1560,6 @@ impl Store {
         }
         let size = self.size_of(set) as usize;
         let offset = self.offset_of(set) as usize;
-        // A boolean, integer or string compares with one of its own kind without failing, so a
-        // miss in a set of that kind alone, its first and last element, is a miss.
         let kind = self.kind_of(element);
         if size > 0
             && kind <= KIND_STRING
@@ -1671,8 +1597,6 @@ impl Store {
         Ok(false)
     }
 
-    // Whether a set holds an element's id, where no comparison of the two can fail: a short set
-    // is scanned, and a run of integers or a long set searched.
     /// Whether a set holds an element, where [`Self::is_member`] answers by scanning the set for
     /// the element's id: a set short enough to scan, with neither holding a function TLC keeps
     /// lazy or ANY, and no comparison of TLC's search able to fail. Elsewhere, `None`.
@@ -1720,8 +1644,6 @@ impl Store {
         Err(Bail("membership of a value TLC can't compare"))
     }
 
-    // Merges two sets' blocks into the scratch, keeping the elements `keep` says, and returns the
-    // scratch and its length.
     fn merge(
         &mut self,
         left: Id,
@@ -1785,7 +1707,6 @@ impl Store {
         Ok((merged, length))
     }
 
-    // Interns a merge's result, unless it equals the operand of that size.
     fn finish_merge(&mut self, merged: Vec<u32>, length: usize, operands: &[Id]) -> Id {
         self.scratch = merged;
         for &operand in operands {
@@ -1819,10 +1740,6 @@ impl Store {
         Ok(self.finish_merge(merged, length, &[left, right]))
     }
 
-    // The set with one more element, where no comparison of the element with the set's can fail:
-    // the set itself if a binary search finds the element there, and otherwise the element put in
-    // its place, as a merge would put it. Elsewhere, none. Values of a class that compare equal
-    // are equal and have one id.
     fn with_comparable_element(&mut self, set: Id, element: Id) -> Outcome<Option<Id>> {
         let Some(joined) = self.joined_element_shape(element, set) else {
             return Ok(None);
@@ -1933,8 +1850,6 @@ impl Store {
         Ok(self.intern_scratch(KIND_SET, length, length as u32))
     }
 
-    // --- functions, records and tuples ---
-
     pub fn tuple_of(&mut self, elements: &[Id]) -> Id {
         if elements.is_empty() {
             return EMPTY_TUPLE;
@@ -2007,8 +1922,6 @@ impl Store {
         id
     }
 
-    // The function whose sorted keys and then their values fill words[..2 * size]. A domain of
-    // 1..n makes a tuple of the values.
     fn intern_pairs(&mut self, words: &[u32], size: usize) -> Id {
         if self.is_position_keys(&words[..size]) {
             return self.intern_block(KIND_TUPLE, &words[size..2 * size], size as u32);
@@ -2048,7 +1961,6 @@ impl Store {
             return Ok(self.function_of_sorted(keys, values));
         }
         if size <= INSERTION_LENGTH {
-            // The pairs, sorted by key as they are inserted: the keys, then the values.
             let mut words = self.take_scratch(2 * size);
             let sorted = self.insert_pairs(&mut words, keys, values);
             let id = sorted.map(|()| self.intern_pairs(&words, size));
@@ -2077,8 +1989,6 @@ impl Store {
         Ok(())
     }
 
-    // Sorts the indexes of keys by their keys, stably, as JavaScript's sort does with the store's
-    // comparison.
     fn merge_sort(&mut self, order: &mut [usize], keys: &[Id]) -> Outcome<()> {
         if order.len() <= 1 {
             return Ok(());
@@ -2152,7 +2062,6 @@ impl Store {
         self.find_in_block(function, key)
     }
 
-    // The position of a value in the sorted block of a set, or of a function's domain, or -1.
     fn find_in_block(&mut self, block: Id, key: Id) -> Outcome<i32> {
         let meta = *self.meta(block);
         let (offset, size) = (meta.payload as usize, meta.size as usize);
@@ -2167,7 +2076,6 @@ impl Store {
                 return Err(ANY_COMPARISON);
             }
         }
-        // A block of consecutive integers, such as 0..n, finds its key by subtraction.
         if meta.flags & IS_INT_RUN != 0 && key_meta.kind == KIND_INT {
             let low = self.meta(self.word(offset)).payload;
             let position = i64::from(key_meta.payload) - i64::from(low);
@@ -2177,15 +2085,12 @@ impl Store {
                 -1
             });
         }
-        // A short block, or one of keys no comparison with which can fail, holds the key where it
-        // holds its id: TLC's search, by compareTo or equals, would find it there.
         if size <= LINEAR_SIZE || size <= SCANNED_SIZE && self.is_key_comparable(block, key) {
             return Ok(position_of(self.words(offset, size), key).map_or(-1, |index| index as i32));
         }
         self.search_comparing(offset, size, key)
     }
 
-    // TLC's search of a sorted block by compareTo, out of the line of the searches by id.
     #[inline(never)]
     fn search_comparing(&mut self, offset: usize, size: usize, key: Id) -> Outcome<i32> {
         let (mut low, mut high) = (0i64, size as i64 - 1);
@@ -2227,7 +2132,6 @@ impl Store {
         self.apply_other(function, key)
     }
 
-    // `f[k]` of any other function, or of a key outside a run's domain.
     #[inline(never)]
     fn apply_other(&mut self, function: Id, key: Id) -> Outcome<Id> {
         let meta = *self.meta(function);
@@ -2241,9 +2145,6 @@ impl Store {
         Ok(self.get_range_value(function, position as u32))
     }
 
-    // Interns the function's block with the words at patch_indexes[..count] replaced. The result
-    // usually exists already, so it is looked up in place, hashed as intern_block would hash the
-    // changed block, and copied only when it is new.
     fn intern_patched(&mut self, function: Id, count: usize) -> Id {
         let meta = *self.meta(function);
         let offset = meta.payload as usize;
@@ -2291,7 +2192,6 @@ impl Store {
         id
     }
 
-    // Whether the block at other is the block at offset with the patches applied.
     fn is_patched(&self, other: usize, offset: usize, length: usize, count: usize) -> bool {
         let (other, source) = (self.words(other, length), self.words(offset, length));
         let mut from = 0;
@@ -2644,8 +2544,6 @@ enum Merge {
     Difference,
 }
 
-// Reads a value into the cache ahead of its use: the read goes on while the thread does other
-// work.
 #[inline(always)]
 fn prefetch<T>(value: &T) {
     let address: *const T = value;
@@ -2659,8 +2557,6 @@ fn prefetch<T>(value: &T) {
     let _ = address;
 }
 
-// The id in a table of a value with this hash that `is_match` accepts, or the empty slot where the
-// probe ended.
 #[inline(always)]
 fn probe(
     table: &[[u32; 2]],
@@ -2681,8 +2577,6 @@ fn probe(
     }
 }
 
-// Whether two blocks of one length hold the same words. Blocks are short, and a loop that stops at
-// the first difference beats a call to memcmp on them.
 #[inline(always)]
 fn is_same(left: &[u32], right: &[u32]) -> bool {
     left.len() == right.len() && left.iter().zip(right).all(|(left, right)| left == right)
@@ -2752,7 +2646,6 @@ mod tests {
         assert_eq!(store.set_elements(set), &[model, any]);
     }
 
-    // An overlay's intern table holds only its own values, so a large base doesn't make it grow.
     #[test]
     fn an_overlays_table_grows_with_its_own_values() {
         let mut base = Store::new();
@@ -2766,8 +2659,6 @@ mod tests {
         assert_eq!(overlay.table.len(), INITIAL_CAPACITY * 2);
     }
 
-    // A tuple marked built as a function, in an overlay or by EXCEPT, stays marked in the store
-    // the overlay is laid on and in the other overlays laid on it again.
     #[test]
     fn keeps_a_tuple_built_as_a_function_marked_across_overlays() {
         let mut base = Store::new();
@@ -2808,7 +2699,6 @@ mod tests {
             store.infinite_set(INT),
             store.infinite_set(STRINGS),
         );
-        // Nat is less than Int, so {{Nat}, {Int}} holds {Nat} first.
         assert_eq!(store.compare(nat, int), Ok(-1));
         assert_eq!(store.equals(nat, int), Ok(false));
         let (of_nat, of_int) = (store.set_of(&[nat]).unwrap(), store.set_of(&[int]).unwrap());

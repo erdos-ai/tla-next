@@ -3,10 +3,6 @@
 //! LICENSE.
 //!
 //! Isabelle/TLA+ declares no congruence procedures, so the simpset leaves them out.
-//!
-//! (`pure/raw-simplifier.ts`.) The simpset's functions (how theorems become rewrite rules, the
-//! simplification procedures, the subgoaler, loopers and solvers) may raise, so they return a
-//! `Res`; building a tactic raises nothing.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -160,8 +156,6 @@ fn has_new_tvar(ty: &Typ, keys: &HashSet<(i32, Name)>) -> bool {
     }
 }
 
-/// rewrite_rule_extra_vars: whether the right-hand sides have variables outside the left-hand side
-/// and the premises.
 fn rewrite_rule_extra_vars(prems: &[Term], elhs: &Term, erhss: &[Term]) -> bool {
     let terms: Vec<&Term> = std::iter::once(elhs).chain(prems).collect();
     let vars: Vec<Var> = terms.iter().flat_map(|term| vars_of(term)).collect();
@@ -369,7 +363,6 @@ fn mk_rrule(context: &SimpContext, thm: &Thm) -> Res<Vec<RawRrule>> {
     rrule_eq_true(context, thm, decomposed, thm)
 }
 
-/// default_reorient: catches looping rules and stupid orientations.
 fn default_reorient(prems: &[Term], lhs: &Term, rhs: &Term) -> Res<bool> {
     Ok(
         rewrite_rule_extra_vars(prems, lhs, std::slice::from_ref(rhs))

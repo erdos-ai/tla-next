@@ -20,14 +20,10 @@ use crate::value::{
 
 pub(crate) type St = Vec<Option<Value>>;
 
-/// Why a walk stops: the port can't follow TLC, or TLC stops it, as a violation does.
 #[derive(Debug)]
 pub(crate) enum Halt {
-    /// The port can't follow TLC.
     No(String),
-    /// TLC fails to evaluate, as it reports with an error.
     Fail(String),
-    /// The search stops, as at a violation.
     Stop,
 }
 
@@ -47,13 +43,10 @@ pub(crate) fn no<T>(why: impl Into<String>) -> R<T> {
     Err(Halt::No(why.into()))
 }
 
-/// `EvalControl`'s flags.
 pub(crate) const KEEP_LAZY: u8 = 1;
 pub(crate) const INIT: u8 = 2;
 pub(crate) const CLEAR: u8 = 0;
 
-/// A value as `Tool.eval` gives it: one of the trace evaluator's, or a function TLC keeps lazy
-/// (`FcnLambdaValue`) that this port built.
 #[derive(Clone)]
 pub(crate) enum CVal {
     V(Value),
@@ -77,7 +70,6 @@ impl CVal {
 }
 
 pub(crate) struct FcnLambda {
-    /// Each group of bound names, whether it is a tuple, and its domain.
     params: Vec<(Vec<Sym>, bool, Value)>,
     body: SId,
     ctx: Ctx,
@@ -112,10 +104,8 @@ struct LazyCell {
     cache: RefCell<Option<Cached>>,
 }
 
-/// A lazy value's value, with the states and the control it was evaluated in.
 type Cached = (CVal, St, Option<St>, u8);
 
-/// TLC's `Context`: bindings innermost first.
 #[derive(Clone, Default)]
 pub(crate) struct Ctx(Option<Rc<Frame>>);
 
@@ -150,16 +140,12 @@ impl Ctx {
     }
 }
 
-// --- the cost models of values ---
-
 enum WeakValue {
     Set(Weak<crate::value::Set>),
     Function(Weak<Function>),
     Lazy(Weak<crate::value::LazySet>),
 }
 
-/// TLC's `Value.cm` of the values `Tool` built, by the address of their allocation, with a weak
-/// reference that tells a live value from one whose address was freed and taken again.
 #[derive(Default)]
 pub(crate) struct Tags {
     table: FastMap<usize, (WeakValue, Cm)>,
@@ -225,8 +211,6 @@ impl Tags {
     }
 }
 
-// --- the walks' lists of what is left (`ActionItemList`) ---
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Conjunct,
@@ -258,7 +242,6 @@ impl Acts {
     }
 }
 
-/// An action as TLC splits it, with its bindings.
 #[derive(Clone)]
 pub(crate) struct Action {
     pub pred: SId,
@@ -266,8 +249,6 @@ pub(crate) struct Action {
     pub cm: Cm,
 }
 
-/// What a next-state walk does with each successor: `INextStateFunctor.addElement`, which may
-/// stop the walk with `Halt::Stop`.
 pub(crate) type NextFunctor<'f, 'a, 'ir> = dyn FnMut(&mut Tool<'a, 'ir>, &St) -> R<()> + 'f;
 pub(crate) type InitFunctor<'f, 'a, 'ir> = dyn FnMut(&mut Tool<'a, 'ir>, &St) -> R<()> + 'f;
 
@@ -278,7 +259,6 @@ pub(crate) struct Tool<'a, 'ir> {
     pub tags: Tags,
     pub is_warning_enabled: bool,
     empty: Rc<St>,
-    /// The values TLC computed at startup, by definition, or none where it failed.
     constants: FastMap<DefId, Option<Value>>,
     /// The enumeration counts of values built at startup aren't counted.
     pub width: usize,
@@ -331,9 +311,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         }
     }
 
-    // --- eval ---
-
-    /// `Tool.eval`.
     pub fn eval(
         &mut self,
         expr: SId,
@@ -420,7 +397,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         Some(true)
     }
 
-    /// `LazyValue.getValue`.
     fn lazy_value(
         &mut self,
         lazy: &Rc<LazyCell>,
@@ -443,8 +419,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         Ok(value)
     }
 
-    /// A definition's value as TLC computed it at startup, or none where TLC evaluates it each
-    /// time.
     fn constant(&mut self, def: DefId) -> R<Option<Value>> {
         if !self.sem.def(def).is_constant {
             return Ok(None);
@@ -477,7 +451,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
 
     fn builtin(&mut self, index: tla_ir::Index, values: Vec<Value>) -> R<Value> {
         let name = self.sem.text(self.sem.ir.builtins[index as usize].name);
-        // What Print and PrintT print the search printed already; their values are these.
         match (name, &values[..]) {
             ("Print", [_, value]) => return Ok(value.clone()),
             ("PrintT", [_]) => return Ok(Value::Bool(true)),
@@ -1006,7 +979,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             && self.tags.get(value) != NO_CM
     }
 
-    // `UnionValue.union`.
     fn union(&mut self, sets: &Value) -> R<CVal> {
         let class_is_known = crate::value::set_dispatch_is_known(sets)
             && match sets {
@@ -1113,7 +1085,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         Ok(value)
     }
 
-    // `Reducible.diff`, `cap` and `cup` of a set enumeration or an interval.
     fn reduce(&mut self, code: Code, set: &Value, other: &Value) -> R<Value> {
         let own_cm = self.tags.get(set);
         let own = elements(set)?;
@@ -1157,9 +1128,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         }
     }
 
-    // --- functions ---
-
-    /// `FunctionValue.apply`.
     fn apply(&mut self, function: &CVal, argument: &Value, control: u8) -> R<CVal> {
         let lambda = match function {
             CVal::V(Value::Function(function)) => {
@@ -1195,7 +1163,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         self.eval(body, &c1, &s0, s1.as_ref(), control, lambda.cm)
     }
 
-    /// `FcnLambdaValue.toFcnRcd`.
     fn fcn_rcd_of(&mut self, lambda: &Rc<FcnLambda>) -> R<Value> {
         if let Some(rcd) = &*lambda.fcn_rcd.borrow() {
             return Ok(rcd.clone());
@@ -1235,7 +1202,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         Ok(function)
     }
 
-    // `[f EXCEPT ![a]... = e, ...]`.
     fn except(
         &mut self,
         expr: SId,
@@ -1274,9 +1240,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         Ok(CVal::V(result))
     }
 
-    // --- enumerations, as TLC's `ValueEnumeration`s count them ---
-
-    /// `Enumerable.elements()`, or with `is_normalized` `elements(Ordering.NORMALIZED)`.
     pub(crate) fn elements(&mut self, set: &Value, is_normalized: bool) -> R<Enumeration> {
         let cm = self.tags.get(set);
         match set {
@@ -1414,8 +1377,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         }
     }
 
-    // The nested enumerations of a set of functions, records or tuples, each taking its first
-    // element; none where one is empty.
     fn product(&mut self, sets: Vec<Value>) -> R<Option<Product>> {
         let mut enums = Vec::with_capacity(sets.len());
         let mut current = Vec::with_capacity(sets.len());
@@ -1462,7 +1423,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         Ok(())
     }
 
-    /// `ValueEnumeration.nextElement`.
     pub(crate) fn next(&mut self, enumeration: &mut Enumeration) -> R<Option<Value>> {
         match enumeration {
             Enumeration::SetEnum {
@@ -1531,7 +1491,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                     .collect();
                 let result = Value::set(subset);
                 self.tags.tag(&result, *cm);
-                // The next subset of this size, or the first of the next size.
                 let mut position = size;
                 while position > 0 && indices[position - 1] == n - size + position - 1 {
                     position -= 1;
@@ -1631,8 +1590,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         }
     }
 
-    // --- comparison ---
-
     /// `toFcnRcd`, `toTuple` or `toRcd` of a function of another class, which counts into the
     /// cost model of the function converted.
     fn count_conversion(&mut self, value: &Value) -> R<()> {
@@ -1643,7 +1600,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         Ok(())
     }
 
-    /// `Value.equals`, with the conversions TLC makes between classes of functions.
     pub(crate) fn tlc_equals(&mut self, left: &Value, right: &Value) -> R<bool> {
         if self.is_converted_in_comparison(&[left.clone(), right.clone()]) {
             return no("an equality of a tuple or a record with another value");
@@ -1711,7 +1667,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         self.tlc_equals(&left, &right)
     }
 
-    /// `Value.member`.
     pub(crate) fn member(&mut self, element: &Value, set: &Value) -> R<bool> {
         if let Value::Function(function) = element
             && self.tags.get(element) != NO_CM
@@ -1893,7 +1848,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         Ok(())
     }
 
-    // `Enumerable.isSubsetEq`.
     fn is_subseteq(&mut self, left: &Value, right: &Value) -> R<bool> {
         if let (Value::Interval(low, high, _), Value::Interval(other_low, other_high, _)) =
             (left, right)
@@ -1915,8 +1869,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         }
         Ok(true)
     }
-
-    // --- contexts (`ContextEnumerator`), normalized as `Tool.contexts` asks ---
 
     pub(crate) fn contexts(
         &mut self,
@@ -2005,9 +1957,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         Ok(Some(c1))
     }
 
-    // --- the initial predicate (`getInitStates`) ---
-
-    /// `Tool.getInitStates(IStateFunctor)` over the initial predicates in order.
     pub(crate) fn init_states(
         &mut self,
         inits: &[Action],
@@ -2324,7 +2273,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         }
     }
 
-    // `eval(init, ...)` of an application whose wrapper `cm` already is.
     fn eval_appl_value(
         &mut self,
         expr: SId,
@@ -2338,7 +2286,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         self.eval_appl(expr, c, s0, s1, control, cm)
     }
 
-    /// `getVar`: the variable an expression names, through 0-ary definitions and lazy values.
     fn get_var(&mut self, expr: SId, c: &Ctx, _cutoff: bool) -> R<Option<u32>> {
         let SKind::Appl { op, args, .. } = &self.sem.node(expr).kind else {
             return Ok(match &self.sem.node(expr).kind {
@@ -2378,7 +2325,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         }
     }
 
-    /// `getPrimedVar`.
     fn get_primed_var(&mut self, expr: SId, c: &Ctx) -> R<Option<u32>> {
         match &self.sem.node(expr).kind {
             SKind::Let { defs, body } => {
@@ -2434,9 +2380,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         }
     }
 
-    // --- the next-state relation (`getNextStates`) ---
-
-    /// `Tool.getNextStates(action, ...)`: whether the walk added a successor.
     pub(crate) fn next_states(
         &mut self,
         action: &Action,
@@ -2578,7 +2521,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         let code = match op {
             Op::Code(code) => code,
             _ => {
-                // A user-defined operator, walked into, or a value.
                 match op {
                     Op::Def(def)
                         if c.lookup(Key::Def(def)).is_none() && self.constant(def)?.is_none() =>
@@ -2626,7 +2568,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                     }
                     _ => {}
                 }
-                // The operator's value: a constant's, a variable's, a builtin's applied.
                 let next = s1.clone();
                 let value = match op {
                     Op::Builtin(index) => {
@@ -2928,7 +2869,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             })
     }
 
-    // `getNextStatesApplUsrDefOp`: a value that must be a boolean.
     fn next_value(
         &mut self,
         value: CVal,
@@ -2944,7 +2884,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         Ok(false)
     }
 
-    /// `processUnchanged`.
     #[allow(clippy::too_many_arguments)]
     fn unchanged(
         &mut self,
@@ -3029,7 +2968,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 }
             }
         }
-        // `verifyUnchanged`.
         let empty = Rc::clone(&self.empty);
         let before = self.eval(expr, c, s0, Some(&empty), CLEAR, cm)?;
         let after = self.eval(expr, c, s1, None, CLEAR, cm)?;
@@ -3039,15 +2977,11 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         Ok(false)
     }
 
-    // --- the checks ---
-
-    /// `isValid(act, s0, s1)`: an invariant (`s1` empty) or an action's predicate.
     pub(crate) fn is_valid(&mut self, action: &Action, s0: &St, s1: Option<&St>) -> R<bool> {
         let ctx = action.ctx.clone();
         self.eval_bool(action.pred, &ctx, s0, s1, CLEAR, action.cm)
     }
 
-    /// `isInModel(constraint, state)` and `isInActions(constraint, s0, s1)`.
     pub(crate) fn is_in(&mut self, constraint: &Action, s0: &St, s1: Option<&St>) -> R<bool> {
         let empty = Rc::clone(&self.empty);
         let holds = self.eval_bool(
@@ -3092,7 +3026,6 @@ fn record_set(fields: Vec<(Rc<crate::value::Text>, Value)>) -> R<Value> {
     )))
 }
 
-// `select` of a path of keys: the value there, or none where a key is missing.
 fn select_path(value: &Value, path: &[Value]) -> R<Option<Value>> {
     let Some((first, rest)) = path.split_first() else {
         return Ok(Some(value.clone()));
@@ -3106,7 +3039,6 @@ fn select_path(value: &Value, path: &[Value]) -> R<Option<Value>> {
     }
 }
 
-// `takeExcept`: the function with the value at the path replaced, of the same class.
 fn replace_path(value: &Value, path: &[Value], new: Value) -> R<Value> {
     let Some((first, rest)) = path.split_first() else {
         return Ok(new);
@@ -3174,7 +3106,6 @@ fn is_overridden(name: &str) -> bool {
     )
 }
 
-/// A nested enumeration of a set of functions, records or tuples.
 pub(crate) struct Product {
     enums: Vec<Enumeration>,
     current: Vec<Value>,
@@ -3190,7 +3121,6 @@ pub(crate) enum Make {
     Tuple,
 }
 
-/// A `ValueEnumeration`, with the counting of its class.
 pub(crate) enum Enumeration {
     SetEnum {
         elements: Rc<Vec<Value>>,
@@ -3218,7 +3148,6 @@ pub(crate) enum Enumeration {
     },
 }
 
-/// `ContextEnumerator`.
 pub(crate) struct Contexts {
     ctx: Ctx,
     vars: Vec<(Vec<Sym>, bool)>,

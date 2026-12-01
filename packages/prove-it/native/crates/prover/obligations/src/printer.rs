@@ -1,6 +1,3 @@
-//! A port of tlapm's obligation printer: E_fmt with Fmtutil's minimal parenthesization, and the
-//! identifier renaming in Ctx. The Rust port of `src/obligations/printer.ts`.
-
 use std::collections::HashMap;
 
 use crate::errors::{ObligationError, Result};
@@ -13,7 +10,6 @@ use crate::expression::{
 use crate::format::{Doc, format, format_delimited, render_doc, text};
 use crate::operators::{Fixity, get_standard_form, lookup_operator};
 
-/// A name in scope: its representation and the salt that tells it apart.
 #[derive(Clone, Debug)]
 pub struct Ident {
     rep: String,
@@ -252,14 +248,11 @@ fn texts(items: &[String]) -> Result<Doc> {
     format_delimited(items, |item| Ok(text(item)), None)
 }
 
-/// A chunk of bounds that share a domain: the first bound's index and every bound's name.
 struct Chunk {
     names: Vec<String>,
     index: usize,
 }
 
-/// `hyps` names the indices beyond the printer's own context, as the hypothesis deque does in
-/// E_fmt.
 struct Printer<'hyps> {
     context: Context,
     hyps: &'hyps [Hyp],
@@ -304,8 +297,6 @@ impl Printer<'_> {
         })
     }
 
-    /// fmt_bounds: names bind left to right, domains print in the enclosing context, and dittos
-    /// share the previous domain.
     fn format_bounds(
         &mut self,
         bounds: &[Bound],
@@ -927,7 +918,6 @@ impl Printer<'_> {
         })
     }
 
-    /// pp_print_defn: returns the definition's document and binds its name for what follows.
     fn print_definition(&mut self, definition: &DefnCore) -> Result<Doc> {
         match definition {
             DefnCore::Operator { name, body } | DefnCore::Bpragma { name, body, .. } => {
@@ -1008,7 +998,6 @@ impl Printer<'_> {
         }
     }
 
-    /// pp_print_hyp: prints the hypothesis in the context before it, then binds it.
     fn print_hyp(&mut self, hyp: &HypNode) -> Result<Doc> {
         match &hyp.core {
             HypCore::Fresh {
@@ -1142,7 +1131,6 @@ mod tests {
     };
     use crate::pragma::OldMethod;
 
-    /// The JSON the TypeScript serializes its inputs and results to.
     #[derive(Clone, Debug)]
     enum Json {
         Null,
@@ -1785,7 +1773,6 @@ mod tests {
         })
     }
 
-    /// Prints each case the TypeScript printed and returns how many differ.
     fn check_cases(cases: &str) -> usize {
         let Json::Array(cases) = parse_json(cases) else {
             panic!("cases are an array");
@@ -1819,10 +1806,6 @@ mod tests {
         failures
     }
 
-    /// Each operator's fixity, precedence and associativity, wrapping at the margin, binders that
-    /// clash, hidden and elided hypotheses, selectors, labels, strings with escapes and non-ASCII
-    /// text and the printer's errors; then random expressions and sequents. Generated and printed
-    /// by `src/obligations/printer.ts` under Bun.
     const CASES: &str = r##"[
 {"mode":"expression","input":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Plus"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"Plus"},"args":[{"kind":"Opaque","name":"a"},{"kind":"Opaque","name":"c"}]},{"kind":"Opaque","name":"d"}]},"hyps":[],"output":"?a + ?c + ?d"},
 {"mode":"expression","input":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Plus"},"args":[{"kind":"Opaque","name":"a"},{"kind":"Apply","operator":{"kind":"Internal","builtin":"Plus"},"args":[{"kind":"Opaque","name":"c"},{"kind":"Opaque","name":"d"}]}]},"hyps":[],"output":"?a + (?c + ?d)"},
@@ -1982,7 +1965,6 @@ mod tests {
         assert_eq!(check_cases(CASES), 0);
     }
 
-    /// Expected names from `src/obligations/printer.ts` under Bun.
     #[test]
     fn names_binders_apart_as_the_typescript_does() {
         let mut context = create_context();

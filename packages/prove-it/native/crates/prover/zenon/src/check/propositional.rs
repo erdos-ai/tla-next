@@ -1,5 +1,3 @@
-//! The checks of Zenon's rules for connectives, quantifiers and the cut.
-
 use super::terms::{
     Checked, Checker, RuleSpec, Term, TermKind, and, equiv, expect_kind, expect_not, false_term,
     imply, instantiate, not, or, spec, term, true_term,
@@ -54,7 +52,6 @@ fn get_disjuncts(formula: &Term) -> Vec<Term> {
     }
 }
 
-// The witness of an existential: Hilbert's epsilon of its body.
 fn get_witness(exists: &Term) -> Term {
     instantiate(exists, &term(TermKind::Tau, exists.symbol(), exists.args()))
 }
@@ -95,7 +92,6 @@ fn not_ex(args: &[Term]) -> Checked<RuleSpec> {
     )
 }
 
-/// `PROPOSITIONAL_RULES`.
 pub fn propositional_rules(
     name: RuleName,
     args: &[Term],

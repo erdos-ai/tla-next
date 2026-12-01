@@ -1,12 +1,5 @@
 //! Ported from Isabelle2025's Provers/classical.ML. Copyright (c) 1986-2025 University of
 //! Cambridge, Technische Universitaet Muenchen, and contributors, see LICENSE.
-//!
-//! The classical reasoner: rule sets of safe and unsafe introduction and elimination rules, and
-//! the tactics that search with them. The rules Isabelle/TLA+ declares come with the logic; a
-//! method adds more with intro: and dest:.
-//!
-//! (`provers/classical.ts`.) The TypeScript's hypsubst tactic factories, which take the limits,
-//! are goal tactics here, since the limits are installed for the thread.
 
 use std::rc::Rc;
 
@@ -82,7 +75,6 @@ pub struct ClassicalData {
     pub atomize: Vec<Thm>,
 }
 
-/// flat_rule: flattens nested meta connectives in a rule's premises.
 fn flat_rule(data: &ClassicalData, rule: &Thm) -> Res<Thm> {
     fconv_rule(&prems_conv(atomize_prems_conv(&data.atomize)?), rule)
 }
@@ -100,8 +92,6 @@ pub fn with_claset(context: &ClassicalContext, claset: Claset) -> ClassicalConte
     }
 }
 
-/// classical_rule: strengthens an elimination rule whose conclusion is a variable, so that the
-/// negated conclusion becomes available to every case.
 fn classical_rule(data: &ClassicalData, rule: &Thm) -> Res<Thm> {
     let concl = if prems_of(rule).is_empty() {
         &rule.prop
@@ -146,7 +136,6 @@ fn classical_rule(data: &ClassicalData, rule: &Thm) -> Res<Thm> {
     })
 }
 
-/// swapify: the rules that eliminate ~A from the rules that introduce A.
 fn swapify(data: &ClassicalData, rules: &[Thm]) -> Res<Vec<Thm>> {
     let mut result = Vec::new();
     for rule in rules {
@@ -169,8 +158,6 @@ fn dup_intr(data: &ClassicalData, rule: &Thm) -> Res<Thm> {
     zero_var_indexes(&rs(rule, &data.classical)?)
 }
 
-/// Drule.rule_by_tactic: runs the tactic on the rule with its variables fixed.
-/// Tactic.rule_by_tactic
 fn rule_by_tactic(tactic: Tactic, rule: &Thm) -> Res<Thm> {
     let results = trade(
         |fixed| {
@@ -198,7 +185,6 @@ fn dup_elim(rule: &Thm) -> Res<Thm> {
     )
 }
 
-/// tag_brls: rules with fewer subgoals first, then the rules added last.
 fn tag_rules(start: i64, rules: Vec<BiresRule>) -> Vec<TaggedRule> {
     rules
         .into_iter()
@@ -280,7 +266,6 @@ pub fn add_unsafe_intro(context: &ClassicalContext, rule: &Thm) -> Res<Claset> {
     })
 }
 
-/// addE: an unsafe elimination rule.
 fn add_unsafe_elim(context: &ClassicalContext, rule: &Thm) -> Res<Claset> {
     let claset: &Claset = &context.claset;
     if nprems(rule) < 1 {
@@ -323,7 +308,6 @@ pub fn add_unsafe_dest(context: &ClassicalContext, rule: &Thm) -> Res<Claset> {
     add_unsafe_elim(context, &make_elim(rule)?)
 }
 
-/// AList.update: replaces a wrapper of the same name in place, or adds it in front.
 fn update_wrappers(wrappers: &[Wrapper], wrapper: Wrapper) -> Vec<Wrapper> {
     if wrappers.iter().any(|other| other.name == wrapper.name) {
         return wrappers
@@ -386,7 +370,6 @@ pub fn app_wrappers(context: &ClassicalContext, tactic: GoalTactic) -> GoalTacti
         .fold(tactic, |result, wrapper| (wrapper.wrap)(result))
 }
 
-/// contr_tac: solves a goal that assumes both P and ~P.
 fn contr_tac(context: &ClassicalContext) -> GoalTactic {
     then_goal(
         eresolve_tac(std::slice::from_ref(&context.data.not_elim)),
@@ -394,13 +377,11 @@ fn contr_tac(context: &ClassicalContext) -> GoalTactic {
     )
 }
 
-/// eq_mp_tac: from P --> Q and P, keeps Q, without instantiating variables.
 fn eq_mp_tac(context: &ClassicalContext) -> GoalTactic {
     let ematch = ematch_tac(&[context.data.not_elim.clone(), context.data.imp_elim.clone()]);
     Rc::new(move |index| then_tac(ematch(index), eq_assume_tac()(index)))
 }
 
-/// safe_step_tac: one safe inference, by matching rather than unification.
 fn safe_step_tac(context: &ClassicalContext) -> GoalTactic {
     app_swrappers(
         context,
@@ -456,7 +437,6 @@ fn eq_assume_contr_tac(context: &ClassicalContext) -> GoalTactic {
     or_else_goal(eq_assume_tac(), eq_contr_tac(context))
 }
 
-/// bimatch2_tac: two-way branching only where one branch closes at once.
 fn bimatch2_tac(context: &ClassicalContext, netpair: &NetPair<TaggedRule>) -> GoalTactic {
     let bimatch = n_bimatch_from_nets_tac(2, netpair);
     let close = eq_assume_contr_tac(context);
@@ -503,7 +483,6 @@ pub fn unsafe_step_tac(context: &ClassicalContext) -> GoalTactic {
     biresolve_from_nets_tac(context.claset.r#unsafe.clone())
 }
 
-/// step_tac: a safe step, or else an unsafe one.
 fn step_tac(context: &ClassicalContext) -> GoalTactic {
     let context = context.clone();
     Rc::new(move |index| {
@@ -525,8 +504,6 @@ pub fn fast_tac(context: &ClassicalContext, atomize_rules: &[Thm]) -> Res<GoalTa
     ))
 }
 
-/// Drule.size_of_thm, the sizef of Isabelle/TLA+'s Classical: the size of the proposition with its
-/// flex-flex pairs.
 fn size_of_thm(thm: &Thm) -> usize {
     thm.tpairs
         .iter()
@@ -551,8 +528,6 @@ pub fn first_best_tac(context: &ClassicalContext, atomize_rules: &[Thm]) -> Res<
 mod tests {
     use crate::provers::testing::check_provers;
 
-    // The expectations are recorded from the TypeScript on the fixture theories' statements and on
-    // facts and rules of the logic, under a step limit.
     #[test]
     fn classical_tactics_match_the_typescript() {
         check_provers(include_str!("../../testdata/provers/classical.txt"));

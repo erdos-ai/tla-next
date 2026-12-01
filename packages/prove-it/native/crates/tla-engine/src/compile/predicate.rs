@@ -1,12 +1,3 @@
-//! Fused predicates: `=`, `#`, `~`, `/\`, `\/` and `=>` over operands the compiler can read
-//! without calling them (a bound name, a constant, a variable, `f[i]`) are kept as a tree, so a
-//! parent can take its operands' trees in, and the whole tree is built into closures chosen by
-//! its shape, each doing the work of several nodes: `i # j => P` of two names bound over
-//! intervals compares their ids, `~(A /\ B)` is one closure, and `f[i] = c` applies and compares
-//! in place. A quantifier calls its body's closure in its own loop. Each closure evaluates what
-//! the nodes it replaces evaluate, in the same order and with the same short circuits, and checks
-//! a boolean where `compileBoolean` does.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -17,19 +8,15 @@ use super::nodes::field_of;
 use super::{Compiled, Shape, bool_id, eval};
 use crate::machine::{Eval, Machine};
 
-/// A compiled boolean, as a closure that gives a `bool`. Each has one owner, so a call needn't
-/// find its data in a shared allocation.
 pub(crate) type Test = Box<dyn Fn(&mut Machine<'_>) -> Outcome<bool> + Send + Sync>;
 
 fn test(run: impl Fn(&mut Machine<'_>) -> Outcome<bool> + Send + Sync + 'static) -> Test {
     Box::new(run)
 }
 
-/// An operand read in place.
 #[derive(Clone)]
 pub(crate) enum Leaf {
     Slot(u32),
-    /// A bound name whose values are integers.
     IntSlot(u32),
     Constant(Id),
     Current(u32),
@@ -43,7 +30,6 @@ pub(crate) enum Leaf {
         slot: u32,
         second: u32,
     },
-    /// `r.f` of a bound name, with the position the field was last found at.
     Field {
         slot: u32,
         key: Id,
@@ -59,7 +45,6 @@ pub(crate) enum Predicate {
         right: Leaf,
         is_equal: bool,
     },
-    /// `e \in S` and `e \notin S` of a set the engine builds.
     Member {
         element: Leaf,
         set: Leaf,
@@ -69,14 +54,12 @@ pub(crate) enum Predicate {
     And(Vec<Predicate>),
     Or(Vec<Predicate>),
     Implies(Box<Predicate>, Box<Predicate>),
-    /// Any other boolean, checked to be one unless it always is.
     Eval {
         eval: Eval,
         is_checked: bool,
     },
 }
 
-/// `f[i][j]` of a variable and two bound names.
 #[inline(always)]
 pub(crate) fn apply_var2(
     machine: &mut Machine<'_>,
@@ -151,7 +134,6 @@ impl Leaf {
 }
 
 impl Predicate {
-    /// The predicate of a compiled boolean: its own tree, or a call of it.
     pub(crate) fn of(compiled: &Compiled) -> Predicate {
         match &compiled.predicate {
             Some(predicate) => (**predicate).clone(),
@@ -162,7 +144,6 @@ impl Predicate {
         }
     }
 
-    /// The closures that evaluate the tree.
     pub(crate) fn build(&self) -> Test {
         match self {
             Predicate::Equal {
@@ -185,7 +166,6 @@ impl Predicate {
                     Ok(machine.store.is_member(element, set)? == is_in)
                 })
             }
-            // NotAnd: ~(A /\ B) in one closure.
             Predicate::Not(operand) => match &**operand {
                 Predicate::And(operands) => {
                     let operands = build_all(operands);
@@ -227,8 +207,6 @@ impl Predicate {
             }
             Predicate::Implies(left, right) => {
                 let consequent = right.build();
-                // ImpliesDiffer: i # j => P of two names bound over intervals, whose ids are
-                // equal only when their integers are.
                 if let Predicate::Equal {
                     left: Leaf::IntSlot(first),
                     right: Leaf::IntSlot(second),
@@ -268,12 +246,10 @@ fn build_all(predicates: &[Predicate]) -> Box<[Test]> {
 
 fn build_equal(left: &Leaf, right: &Leaf, is_equal: bool) -> Test {
     match (left, right) {
-        // Two names bound over intervals hold integers, equal when their ids are.
         (Leaf::IntSlot(first), Leaf::IntSlot(second)) => {
             let (first, second) = (*first as usize, *second as usize);
             test(move |machine| Ok((machine.locals[first] == machine.locals[second]) == is_equal))
         }
-        // ApplyVarEqConst: f[i] = c, with i a name bound over an interval.
         (
             Leaf::ApplyVar {
                 variable,
@@ -290,7 +266,6 @@ fn build_equal(left: &Leaf, right: &Leaf, is_equal: bool) -> Test {
                 Ok(machine.store.equals(value, constant)? == is_equal)
             })
         }
-        // f[k] = c and f[k] = j, with k and j bound names.
         (
             Leaf::ApplyVar { variable, slot, .. },
             Leaf::Constant(_) | Leaf::Slot(_) | Leaf::IntSlot(_),
@@ -308,8 +283,6 @@ fn build_equal(left: &Leaf, right: &Leaf, is_equal: bool) -> Test {
                 Ok(machine.store.equals(value, other)? == is_equal)
             })
         }
-        // FieldEqConst: r.f = c of a bound name r. Distinct ids of one kind of scalar are unequal
-        // values, as `equals` finds them.
         (Leaf::Field { slot, key, hint }, Leaf::Constant(constant)) => {
             let (slot, key, hint, constant) = (*slot as usize, *key, hint.clone(), *constant);
             test(move |machine| {
@@ -321,7 +294,6 @@ fn build_equal(left: &Leaf, right: &Leaf, is_equal: bool) -> Test {
                 Ok(machine.store.equals_asked(value, constant)? == is_equal)
             })
         }
-        // VarEqConst: x = c.
         (Leaf::Current(variable), Leaf::Constant(constant)) => {
             let (variable, constant) = (*variable, *constant);
             test(move |machine| {
@@ -329,7 +301,6 @@ fn build_equal(left: &Leaf, right: &Leaf, is_equal: bool) -> Test {
                 Ok(machine.store.equals(value, constant)? == is_equal)
             })
         }
-        // f[k][j] = c, with k and j bound names.
         (
             Leaf::ApplyVar2 {
                 variable,
@@ -369,17 +340,12 @@ fn build_equal(left: &Leaf, right: &Leaf, is_equal: bool) -> Test {
     }
 }
 
-// Whether two values are distinct scalars of one kind, which `equals` finds unequal without
-// failing.
 #[inline(always)]
 fn is_other_scalar(machine: &Machine<'_>, value: Id, constant: Id) -> bool {
     let kind = machine.store.kind_of(constant);
     value != constant && kind <= KIND_STRING && machine.store.kind_of(value) == kind
 }
 
-/// A body whose first conjunct is `r.f = c` of the name a loop binds: an element whose field `f`
-/// is found by its id and is another scalar of `c`'s kind makes the body FALSE, as evaluating it
-/// would, without failing or evaluating more, so the loop passes it without binding the name.
 pub(crate) struct Reject {
     key: Id,
     constant: Id,
@@ -406,7 +372,6 @@ impl Reject {
         }
     }
 
-    /// Whether the body is FALSE for the element.
     #[inline(always)]
     pub(crate) fn rejects(&self, machine: &Machine<'_>, element: Id) -> bool {
         let hinted = self.hint.load(Ordering::Relaxed);
@@ -421,7 +386,6 @@ impl Reject {
     }
 }
 
-/// The closure of a compiled boolean whose value is the predicate's.
 pub(crate) fn evaluate(predicate: &Predicate) -> Eval {
     let test = predicate.build();
     eval(move |machine| test(machine).map(bool_id))
@@ -437,7 +401,6 @@ mod tests {
         text.encode_utf16().collect()
     }
 
-    // `m.type = "phase1a"` of a name bound at slot 0.
     fn type_test(store: &mut Store, constant: Id) -> Predicate {
         Predicate::And(vec![
             Predicate::Equal {

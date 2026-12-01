@@ -1,6 +1,5 @@
 //! Ported from Z3 (src/smt/smt_solver.cpp, src/smt/smt_kernel.cpp, src/smt/smt_setup.cpp), MIT
-//! license, see z3-license.txt, through `solver.ts`. Decides an SMT-LIB problem the way `z3 -smt2
-//! AUTO_CONFIG=false smt.MBQI=true` does for tlapm's UFNIA obligations.
+//! license, see z3-license.txt.
 
 use prove_decide::{Decision, Limits, Statistic, Verdict};
 
@@ -41,7 +40,6 @@ pub fn check_smt(text: &str, limit: ResourceLimit) -> Result<SmtCheck, SmtError>
         });
     }
     let goal = apply_ufnia_tactic(&mut manager, &problem.assertions)?;
-    // and_then runs smt_tactic only on a goal that the preprocessing left undecided.
     if goal.is_inconsistent || goal.forms.is_empty() {
         return Ok(SmtCheck {
             verdict: if goal.is_inconsistent {
@@ -78,7 +76,6 @@ pub fn check_smt(text: &str, limit: ResourceLimit) -> Result<SmtCheck, SmtError>
     })
 }
 
-/// Sets a statistic as a JavaScript object's property is set: in place if it is there, else last.
 fn set_statistic(
     statistics: &mut Vec<(&'static str, Statistic)>,
     name: &'static str,
@@ -97,8 +94,6 @@ fn set_statistic(
 /// the TypeScript writes them. Every other error, which the TypeScript rethrows, fails as well.
 pub fn decide_smt(text: &str, limits: &Limits) -> Result<Decision, SmtError> {
     let mut statistics = Vec::new();
-    // Only the SMT-LIB tlapm's encoder writes is decided, as Z3 reads it under the script's
-    // logic; anything else is declined.
     let Ok(script) = check_script(text) else {
         set_statistic(
             &mut statistics,
@@ -153,8 +148,6 @@ pub fn decide_smt(text: &str, limits: &Limits) -> Result<Decision, SmtError> {
 
 #[cfg(test)]
 mod tests {
-    //! The statistics `decideSmt` writes, in its order, on what stops a decision early: each
-    //! expectation is the TypeScript's on the same input and limits.
 
     use std::sync::Arc;
 
@@ -182,7 +175,6 @@ mod tests {
         Statistic::Text(text.into())
     }
 
-    // A script outside what tlapm's encoder writes is declined before any step.
     #[test]
     fn unsupported_input_is_unknown_and_says_so_before_the_steps() {
         for script in [
@@ -198,7 +190,6 @@ mod tests {
         }
     }
 
-    // The parser reads the cancel on its 256th check, which takes no step, at step 174.
     #[test]
     fn a_canceled_decision_stops_where_it_reads_the_cancel() {
         let cancel: Cancel = Arc::new(|| true);

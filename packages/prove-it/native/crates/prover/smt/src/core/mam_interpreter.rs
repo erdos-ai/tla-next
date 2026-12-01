@@ -1,12 +1,4 @@
-//! Ported from Z3 (src/smt/mam.cpp), MIT license, see z3-license.txt, through
-//! `mam-interpreter.ts`. The interpreter of Z3's matching abstract machine: it runs a code tree
-//! against a term, backtracking through the choices of BIND, CONTINUE and CHOOSE, and reports each
-//! match.
-//!
-//! The interpreter keeps the context and its `onMatch`, which is always the quantifier manager's
-//! `addInstance`: a YIELD hands its match to `qmanager_add_instance` at once, as Z3's on_match
-//! does, so a run that finds the same instance many times keeps none of them. The code trees it
-//! runs are its matcher's (`Mam::code`), which the matcher lends it for the run (`e_matching.rs`).
+//! Ported from Z3 (src/smt/mam.cpp), MIT license, see z3-license.txt.
 
 use std::collections::HashSet;
 
@@ -20,15 +12,12 @@ use crate::core::mam_compiler::{
 };
 use crate::util::error::SmtError;
 
-/// The terms a CONTINUE goes through: all the terms with its label, or the parents a joint gave.
 #[derive(Clone, Debug)]
 enum Candidates {
     All(Decl),
     Some(Vec<EnodeId>),
 }
 
-/// backtrack_point: the instruction to resume, the generation to restore, the term a BIND is at,
-/// and the terms a CONTINUE goes through.
 #[derive(Clone, Debug)]
 struct BacktrackPoint {
     instr: InstrId,
@@ -39,7 +28,6 @@ struct BacktrackPoint {
     end: usize,
 }
 
-// GET_CGR1 to GET_CGR6 filter their arguments by the parent labels, GET_CGRN does not.
 const MAX_FILTERED_GET_CGR_ARGS: u32 = 6;
 
 fn get_candidates<'a>(context: &'a Context, candidates: &'a Candidates) -> &'a [EnodeId] {
@@ -58,11 +46,8 @@ pub struct Interpreter {
     registers: Vec<Option<EnodeId>>,
     backtrack_stack: Vec<BacktrackPoint>,
     top: usize,
-    // m_max_generation: the largest generation of a term the match went through.
     max_generation: u32,
-    // The arguments of a GET_CGR.
     args: Vec<EnodeId>,
-    // The bindings of a YIELD.
     bindings: Vec<EnodeId>,
 }
 
@@ -93,7 +78,6 @@ impl Interpreter {
         self.top - 1
     }
 
-    /// get_first_f_app and get_next_f_app: the next congruence root with the label in the class.
     fn get_next_f_app(
         &mut self,
         context: &Context,
@@ -123,8 +107,6 @@ impl Interpreter {
         }
     }
 
-    /// exec_is_cgr: whether the class has a term with the label and the arguments of the
-    /// registers.
     fn is_cgr(&mut self, context: &Context, instr: &Instruction) -> bool {
         let mut args = Vec::with_capacity(instr.regs.len());
         for reg in &instr.regs {
@@ -170,9 +152,6 @@ impl Interpreter {
             && context.enode_arena.get_arg_root(parent, arg_index) == child
     }
 
-    /// mk_depth1_vector: the relevant decl-parents of the class of node where it is argument
-    /// arg_index. init_continue drops a vector of limit terms or more, so this stops at limit and
-    /// returns None.
     fn get_depth1_vector(
         context: &Context,
         node: EnodeId,
@@ -194,7 +173,6 @@ impl Interpreter {
         Some(result)
     }
 
-    /// mk_depth2_vector, which stops at limit like get_depth1_vector.
     fn get_depth2_vector(
         &self,
         context: &Context,
@@ -233,7 +211,6 @@ impl Interpreter {
         Some(result)
     }
 
-    /// SET_VAR's filter: whether the class of each input register has a parent with the label.
     fn has_parent_labels(&self, context: &Context, instr: &Instruction) -> Result<bool, SmtError> {
         for reg in &instr.regs {
             let root = context.root(self.get_register(*reg).ok_or_else(missing_register)?);
@@ -255,8 +232,6 @@ impl Interpreter {
         None
     }
 
-    /// init_continue: the smallest candidate vector among the joints, or all terms with the
-    /// label.
     fn init_continue(
         &mut self,
         context: &Context,
@@ -347,8 +322,6 @@ impl Interpreter {
         }
     }
 
-    /// The backtracking step of execute_core: the instruction to resume at, or None when the top
-    /// choice is exhausted and was popped.
     fn resume(
         &mut self,
         context: &Context,

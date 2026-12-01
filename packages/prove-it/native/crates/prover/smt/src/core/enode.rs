@@ -1,10 +1,5 @@
 //! Ported from Z3 (src/smt/smt_enode.h, src/smt/smt_eq_justification.h,
-//! src/smt/smt_justification.h), MIT license, see z3-license.txt, through `enode.ts`. E-graph nodes
-//! and the justifications for their equalities.
-//!
-//! The nodes live in an `Enodes` arena and the justifications in a `Justifications` arena, both
-//! owned by the context, and refer to each other by handle (design/smt-core.md §2). A handle is
-//! never reused, so a handle never aliases a newer object.
+//! src/smt/smt_justification.h), MIT license, see z3-license.txt.
 
 use super::literal::Literal;
 use crate::core::ast::{Decl, Expr};
@@ -15,8 +10,6 @@ pub type EnodeId = u32;
 /// A justification: its index in `Justifications`.
 pub type JustificationId = u32;
 
-/// What a justification marks to explain itself, implemented by the conflict resolution. It also
-/// reads, for the justifications, what they read through their nodes in the TypeScript.
 pub trait Antecedents {
     fn mark_literal(&mut self, literal: Literal);
     fn mark_eq(&mut self, first: EnodeId, second: EnodeId);
@@ -27,38 +20,32 @@ pub trait Antecedents {
         second: EnodeId,
         justification: EqJustification,
     );
-    /// `node.root`.
     fn get_root(&self, node: EnodeId) -> EnodeId;
-    /// The `getLiteral` of an `MpIffJustification`, which the context always makes
-    /// `(node) => this.enodeToLiteral(node)`.
     fn enode_to_literal(&self, node: EnodeId) -> Result<Literal, SmtError>;
 }
 
-/// The subclasses of `Justification`, whose `isMarked` is kept by `Justifications`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Justification {
-    /// eq_propagation_justification: the equality atom is true because its sides are in one class.
-    EqPropagation { first: EnodeId, second: EnodeId },
-    /// eq_root_propagation_justification: a Boolean node merged with true or false.
-    EqRootPropagation { node: EnodeId },
-    /// eq_conflict_justification: two interpreted roots, such as two numerals, were merged.
+    EqPropagation {
+        first: EnodeId,
+        second: EnodeId,
+    },
+    EqRootPropagation {
+        node: EnodeId,
+    },
     EqConflict {
         first: EnodeId,
         second: EnodeId,
         justification: EqJustification,
     },
-    /// mp_iff_justification: a Boolean node takes the value of an equal node. Its `getLiteral` is
-    /// `Antecedents::enode_to_literal`.
-    MpIff { first: EnodeId, second: EnodeId },
-    /// unit_resolution_justification: a clause simplified with literals that were false.
+    MpIff {
+        first: EnodeId,
+        second: EnodeId,
+    },
     UnitResolution {
         justification: Option<JustificationId>,
         literals: Vec<Literal>,
     },
-    /// ext_theory_propagation_justification: theory reasoning from literals and equalities, the
-    /// equalities as pairs of nodes. The arithmetic theory makes it with the literals of its core
-    /// and no equalities; a theory that needs data of its own for its explanation adds a variant
-    /// here carrying it, explained by its own arm of `get_antecedents`.
     Theory {
         literals: Vec<Literal>,
         eqs: Vec<EnodeId>,
@@ -113,7 +100,6 @@ impl Justification {
     }
 }
 
-/// The justifications of a context, each with its `isMarked`.
 #[derive(Clone, Debug, Default)]
 pub struct Justifications {
     entries: Vec<Justification>,
@@ -125,7 +111,6 @@ impl Justifications {
         Self::default()
     }
 
-    /// `new …Justification(…)`.
     pub fn mk(&mut self, justification: Justification) -> JustificationId {
         let id = self.entries.len() as JustificationId;
         self.entries.push(justification);
@@ -171,7 +156,6 @@ pub enum EqJustification {
 
 pub const AXIOM_EQ_JUSTIFICATION: EqJustification = EqJustification::Axiom;
 
-/// The congruence justifications, which carry no data of their own and so are shared.
 pub const CONGRUENCE_JUSTIFICATIONS: [EqJustification; 2] = [
     EqJustification::Congruence {
         is_commutative: false,
@@ -188,7 +172,6 @@ const IS_CGC_ENABLED: u32 = 8;
 const IS_MARKED: u32 = 16;
 const IS_MARKED2: u32 = 32;
 const IS_INTERPRETED: u32 = 64;
-/// The number of arguments, in the bits of flags above the Boolean fields.
 const NUM_ARGS_SHIFT: u32 = 7;
 
 #[derive(Clone, Debug)]
@@ -199,7 +182,6 @@ pub struct Enode {
     pub next: EnodeId,
     pub cg: EnodeId,
     pub class_size: u32,
-    /// The parents, empty for a node without any.
     pub parents: Vec<EnodeId>,
     /// m_trans: the next node on the transitivity branch toward the root of the proof tree, and why
     /// the two are equal.
@@ -215,11 +197,7 @@ pub struct Enode {
     pub lbl_hash: i32,
     pub generation: u32,
     pub iscope_level: u32,
-    /// The Boolean fields, one bit each, so a node takes 48 bytes less, and the number of
-    /// arguments.
     flags: u32,
-    /// m_args: the first two arguments inline, like Z3's arguments after the node, and the rest in
-    /// an array. A missing argument is the node itself.
     arg0: EnodeId,
     arg1: EnodeId,
     more_args: Vec<EnodeId>,
@@ -295,7 +273,6 @@ impl Enode {
     }
 }
 
-/// The nodes of a context. A node's methods that read other nodes are methods here.
 #[derive(Clone, Debug, Default)]
 pub struct Enodes {
     nodes: Vec<Enode>,
@@ -374,7 +351,6 @@ impl Enodes {
         self.nodes.is_empty()
     }
 
-    /// `node.getArg(index).root`.
     pub fn get_arg_root(&self, node: EnodeId, index: u32) -> EnodeId {
         self.get(self.get(node).get_arg(index)).root
     }

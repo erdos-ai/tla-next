@@ -1,12 +1,10 @@
 // Ported from Z3 (src/util/uint_set.h, src/util/heap.h, src/math/lp/stacked_vector.h), MIT
-// license, see z3-license.txt. The containers whose iteration order the lp solver depends on.
+// license, see z3-license.txt.
 use std::collections::HashMap;
 
-// indexed_uint_set: insertion order, and a removal moves the last element into the gap.
 #[derive(Default, Clone)]
 pub struct IndexedUintSet {
     pub elems: Vec<usize>,
-    // usize::MAX where TypeScript's array has a hole.
     positions: Vec<usize>,
 }
 
@@ -56,11 +54,9 @@ impl IndexedUintSet {
     }
 }
 
-// heap<lpvar_lt>: the infeasible columns, smallest first.
 #[derive(Default)]
 pub struct VarHeap {
     values: Vec<usize>,
-    // usize::MAX for TypeScript's -1 and its holes.
     positions: Vec<usize>,
 }
 
@@ -164,7 +160,6 @@ struct StackedScope {
     log_size: usize,
 }
 
-// stacked_vector: a vector whose size and values a pop restores to the matching push.
 pub struct StackedVector<T> {
     pub values: Vec<T>,
     log: Vec<StackedLogEntry<T>>,
@@ -226,17 +221,14 @@ impl<T: Clone + PartialEq> StackedVector<T> {
     }
 }
 
-// The anchor of the node list, in the first slot of the links.
 const ANCHOR: usize = 0;
 
 struct HashLink<V> {
     key: usize,
     next: Option<usize>,
-    // None for the anchor and for a free slot.
     value: Option<V>,
 }
 
-// __constrain_hash: a mask for a power of two bucket count, and a remainder otherwise.
 fn get_bucket(hash: usize, count: usize) -> usize {
     if count & (count - 1) == 0 {
         hash & (count - 1)
@@ -273,7 +265,6 @@ fn get_next_prime(value: usize) -> usize {
 // std::unordered_map<unsigned, V> of libc++, which Z3's release build on macOS uses: one list
 // threads every node, each bucket points at the node before its first one, a new node goes to the
 // front of its bucket, and the table grows to the next prime. The iteration order is the list.
-// The nodes are slots of `links`, the anchor the first one; `nodes` finds the slot of a key.
 pub struct UnorderedUintMap<V> {
     links: Vec<HashLink<V>>,
     free_links: Vec<usize>,
@@ -327,7 +318,6 @@ impl<V> UnorderedUintMap<V> {
         })
     }
 
-    // __emplace_unique_key_args: the key is new.
     pub fn insert(&mut self, key: usize, value: V) {
         let link = HashLink {
             key,
@@ -365,7 +355,6 @@ impl<V> UnorderedUintMap<V> {
         }
     }
 
-    // remove: unlinks the node and repairs the buckets of it and of its successor.
     pub fn remove(&mut self, key: usize) {
         let Some(node) = self.nodes.remove(&key) else {
             return;
@@ -396,7 +385,6 @@ impl<V> UnorderedUintMap<V> {
         self.free_links.push(node);
     }
 
-    // clear keeps the bucket count.
     pub fn clear(&mut self) {
         self.links.truncate(1);
         self.links[ANCHOR].next = None;
@@ -447,7 +435,6 @@ impl<V> UnorderedUintMap<V> {
 mod tests {
     use super::*;
 
-    // The order comes from running the same steps through the TypeScript UnorderedUintMap.
     #[test]
     fn iterates_unordered_map_in_libcxx_order() {
         let mut map = UnorderedUintMap::new();

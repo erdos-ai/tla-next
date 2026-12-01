@@ -1,7 +1,3 @@
-//! What a check found, as the library's `check` reports it (`src/check-result.ts`), recorded as the
-//! check prints it: the status, the counts, what the spec printed as TLC searched, and each
-//! violation or error TLC reports with the states it prints after it.
-
 use tla_front::errors::SanyReport;
 
 use crate::plain::Variable;

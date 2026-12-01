@@ -54,29 +54,21 @@ use crate::hooks::HookResult;
 use crate::sources::{Sources, get_strings, get_text};
 use crate::value::HostValue;
 
-/// How the binary starts the line on stderr that declines a model.
 const NOT_NATIVE: &str = "prove-it: not native yet: ";
 
-/// What the host JavaScript runs on gives the check.
 struct SourcesHost {
     sources: Sources,
     machine: Machine,
-    /// The wall clock when the check started, which goes on from then by the monotonic clock.
     now: SystemTime,
     started: Instant,
     zone: Zone,
     variables: Vec<(String, String)>,
     is_library: bool,
-    /// What the library's check wrote, in order, as `(path, bytes, is_appended)`, which
-    /// JavaScript writes (`writes` in the result).
     writes: RefCell<Vec<(String, Vec<u8>, bool)>>,
-    /// The operations on the files the check asks for, which only tlapm's command line does.
     files: RefCell<Vec<FileOperation>>,
 }
 
 impl SourcesHost {
-    /// Whether the CLI can write the file (`writable:<path>`): a file there it can write, or none
-    /// in a directory it can write into.
     fn is_writable(&self, path: &Path) -> bool {
         self.get(format!("writable:{}", path.display())).is_some()
     }
@@ -88,9 +80,6 @@ impl SourcesHost {
 
 impl Host for SourcesHost {
     fn modeled_parent_runtime(&self, is_java_launch: bool) -> tla_front::model::ParentRuntime {
-        // The CLI's bare command line runs the TLC the binary models, as the binary's does, and
-        // the library's Java-shaped property arguments describe that same runtime. A Java launch
-        // on the CLI names a JVM and a jar the host can't attribute.
         if is_java_launch && !self.is_library {
             tla_front::model::ParentRuntime::Unknown
         } else {
@@ -98,10 +87,6 @@ impl Host for SourcesHost {
         }
     }
 
-    // The library names its files by the spec's name alone. The CLI answers for paths: what is
-    // there, its bytes and its real path, which the check reads next of a file it finds, so they
-    // come in the same round.
-    // The engine as WebAssembly runs on whatever host JavaScript does, which names its platform.
     fn platform(&self) -> Platform {
         if self.is_library || !cfg!(target_arch = "wasm32") {
             return Platform::NATIVE;
@@ -156,7 +141,6 @@ impl Host for SourcesHost {
         if self.is_library {
             return self.get(format!("text:{}", path.display()));
         }
-        // As the CLI read a file before, with readFileSync's UTF-8, and TLC reads text not in it.
         Some(String::from_utf8_lossy(&self.read_bytes(path)?).into_owned())
     }
 
@@ -168,7 +152,6 @@ impl Host for SourcesHost {
         parse_entries(&self.get(format!("entries:{}", path.display()))?)
     }
 
-    // JavaScript applies the operations once the check returns.
     fn apply(&self, operation: &FileOperation) -> bool {
         self.files.borrow_mut().push(operation.clone());
         true
@@ -225,8 +208,6 @@ impl Host for SourcesHost {
         Box::new(move |name, origin| describer.describe(name, origin))
     }
 
-    // The CLI's JavaScript passes the PROVE_IT_ settings with the machine; the variables the JVM
-    // reads, which make a launch's classes opaque, it answers as a key (`variable:<name>`).
     fn get_variable(&self, name: &str) -> Option<String> {
         let passed = self
             .variables
@@ -272,8 +253,6 @@ impl Host for SourcesHost {
             .collect()
     }
 
-    // The check's writes go back to JavaScript, which writes them: the library's, which answers
-    // for files itself, and the CLI's into a directory it said it can write.
     fn write_file(&self, path: &Path, bytes: &[u8], is_appended: bool) -> bool {
         let is_written = self.is_library || self.is_writable(path);
         if is_written {
@@ -292,8 +271,6 @@ impl Host for SourcesHost {
         }
     }
 
-    // The CLI's answer is what `prepare_write` asked, so that nothing new is asked once the check
-    // has searched.
     fn can_write(&self, path: &Path) -> bool {
         if self.is_library {
             return is_directory_there(self, path);
@@ -309,10 +286,6 @@ impl Host for SourcesHost {
         !self.sources.has_needed()
     }
 
-    // The library names a module by its name alone, which several specs in different directories
-    // could each resolve to another file. For the CLI, a spec that declines after another one fails
-    // would end in the other's exit code, which `check` doesn't take for a decline, so the
-    // TypeScript check checks each spec.
     fn is_checking_several(&self) -> bool {
         false
     }
@@ -412,8 +385,6 @@ fn check(arguments: &[HostValue]) -> HookResult {
         return Ok(needed);
     }
     let err = String::from_utf8_lossy(&err);
-    // What the binary prints as it declines, which the host checks otherwise: what was printed
-    // before it is dropped.
     let declined = match &outcome.thrown {
         Some(Thrown::NotNative(reason)) if outcome.status.is_none() => Some(*reason),
         _ => err
@@ -454,10 +425,6 @@ fn check(arguments: &[HostValue]) -> HookResult {
     ]))
 }
 
-/// Where the check stopped before it searched, the error the library throws, with what the spec
-/// printed before it, which the library prints first: `{ kind: "syntax", sany, prints }` with the
-/// report of `TlaSyntaxError`, `{ kind: "config" | "evaluation", message, prints }`, or
-/// `{ kind: "stack-overflow", prints }`; undefined otherwise.
 fn get_thrown(outcome: &Outcome) -> HostValue {
     let (Some(thrown), None) = (&outcome.thrown, outcome.status) else {
         return HostValue::Undefined;
@@ -522,7 +489,6 @@ fn get_thrown(outcome: &Outcome) -> HostValue {
     }
 }
 
-/// The outcome the library reads, or undefined where the check stopped before it searched.
 fn get_outcome(outcome: Outcome) -> HostValue {
     let Some(status) = outcome.status else {
         return HostValue::Undefined;
@@ -737,8 +703,6 @@ pub fn resolve_files(arguments: &[HostValue]) -> HookResult {
 mod tests {
     use super::*;
 
-    // A check's dates go on from the time it was given, so the date it finishes at is not the date
-    // it started at.
     #[test]
     fn the_clock_goes_on_from_the_time_given() {
         let host = SourcesHost {

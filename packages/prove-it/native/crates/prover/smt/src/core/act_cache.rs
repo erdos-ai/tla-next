@@ -1,12 +1,4 @@
-//! Ported from Z3 (src/ast/act_cache.cpp, src/util/chashtable.h), MIT license, through
-//! `act-cache.ts`. The rewriter's cache from an expression and a shift to its result. It holds a
-//! reference to each key and value, and keeps at most max_unused entries that were never looked up.
-//! Z3 releases the entries in the order of its chained hash table, so the table is ported cell for
-//! cell.
-//!
-//! The TypeScript keeps the cells of the tables that reset and expand_table let go, to reuse them
-//! for the next table of the same capacity, since V8 allocates typed arrays slowly. No cell of a
-//! reused table is read before it is written, so the port allocates each table afresh.
+//! Ported from Z3 (src/ast/act_cache.cpp, src/util/chashtable.h), MIT license.
 
 use crate::core::ast::{AstManager, Expr};
 use crate::util::error::SmtError;
@@ -15,7 +7,6 @@ const INIT_SLOTS: usize = 8;
 const INIT_CELLAR: usize = 2;
 const MIN_MAX_UNUSED: usize = 1024;
 const NO_CELL: i32 = -1;
-// m_next of a free cell, which Z3 tags.
 const FREE_CELL: i32 = -2;
 
 #[derive(Clone, Debug)]
@@ -25,13 +16,11 @@ pub struct ActCache {
     keys: Vec<Expr>,
     offsets: Vec<u32>,
     values: Vec<Expr>,
-    // Whether client code looked the entry up, the tag of Z3's value pointer.
     is_used: Vec<u8>,
     nexts: Vec<i32>,
     next_cell: usize,
     free_cell: i32,
     size: usize,
-    // The entries in insertion order from qhead on, where the oldest unused entry is searched.
     queue_keys: Vec<Expr>,
     queue_offsets: Vec<u32>,
     qhead: usize,
@@ -116,8 +105,6 @@ impl ActCache {
         self.nexts[target] = self.nexts[source];
     }
 
-    // expand_table: copy_table into twice the slots and cellar, doubling the cellar again while it
-    // is too small.
     fn expand_table(&mut self, m: &AstManager) {
         let old_slots = self.slots;
         let old_keys = std::mem::take(&mut self.keys);
@@ -165,7 +152,6 @@ impl ActCache {
         self.size = size;
     }
 
-    // del_unused: deletes the oldest entry that was never looked up.
     fn del_unused(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
         while self.qhead < self.queue_keys.len() {
             let key = self.queue_keys[self.qhead];
@@ -244,8 +230,6 @@ impl ActCache {
             while cell != NO_CELL {
                 let index = cell as usize;
                 if self.keys[index] == key && self.offsets[index] == offset {
-                    // A new value replaces the old one and clears the tag, though it is not counted
-                    // as unused.
                     if self.values[index] != value {
                         m.inc_ref(value);
                         m.dec_ref(self.values[index])?;
@@ -256,7 +240,6 @@ impl ActCache {
                 }
                 cell = self.nexts[index];
             }
-            // The new entry takes the slot, and the old head moves to a free cell after it.
             let moved = self.get_free_cell();
             self.copy_cell(moved, slot);
             self.nexts[slot] = moved as i32;

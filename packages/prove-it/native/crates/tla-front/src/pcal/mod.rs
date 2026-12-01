@@ -19,7 +19,6 @@ use crate::TlcVersion;
 
 pub use trans::{CommandLine, TranslatedModule};
 
-/// Validator.ValidationResult.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ValidationResult {
     NoPluscalExists,
@@ -63,8 +62,6 @@ pub enum TranslateFailure {
     Fatal(PcalFatal),
 }
 
-/// What the translator's Java throws: a PcalError, with the position of the statement it names, a
-/// RuntimeException, or the Error of a bug it finds in itself.
 #[derive(Debug)]
 pub(crate) enum PcalError {
     Error {
@@ -93,7 +90,6 @@ fn runtime(message: String) -> PcalError {
     PcalError::Runtime(message)
 }
 
-/// PcalDebug.ReportBug: the translator found itself in a state it considers a bug.
 fn bug(message: &str) -> PcalError {
     PcalError::Bug(format!(
         "You have discovered a bug in pcal.trans.\nSend the following information and the\ninput file to the current maintainer(s).\n\n -- {message}."
@@ -149,17 +145,14 @@ fn get_unit(line: &[u16], index: usize) -> Option<u16> {
     line.get(index).copied()
 }
 
-/// The code points of the line from the start, as JavaScript's Array.from reads them.
 fn get_chars(line: &[u16], start: usize) -> Vec<char> {
     char::decode_utf16(line.get(start..).unwrap_or(&[]).iter().copied())
         .map(|char| char.unwrap_or(char::REPLACEMENT_CHARACTER))
         .collect()
 }
 
-/// The characters of a line from the first index up to the second.
 type Span = (usize, usize);
 
-/// A cursor over a line, for Validator.CHECKSUM_PATTERN.
 struct Matcher<'a> {
     chars: &'a [char],
     index: usize,
@@ -208,7 +201,6 @@ impl Matcher<'_> {
         true
     }
 
-    /// `ch(ec)?ksum\(name\)`, without case.
     fn eat_checksum_name(&mut self, names: &[&str]) -> bool {
         if !self.eat_ignoring_case("ch") {
             return false;
@@ -217,7 +209,6 @@ impl Matcher<'_> {
         self.eat_ignoring_case("ksum(") && names.iter().any(|name| self.eat_ignoring_case(name))
     }
 
-    /// `=\s*"(hex*)"` or `\\in\s*STRING`: where the hex digits are, or none for the latter.
     fn eat_value(&mut self) -> Option<Option<Span>> {
         if self.eat("=") {
             self.skip_spaces();
@@ -238,8 +229,6 @@ impl Matcher<'_> {
         None
     }
 
-    /// Where the checksums of the algorithm and its translation are, from the pattern at the
-    /// cursor.
     fn match_checksums(&mut self) -> Option<(Option<Span>, Option<Span>)> {
         if !self.eat("\\* BEGIN TRANSLATION") || self.skip_spaces() == 0 || !self.eat("(") {
             return None;
@@ -265,8 +254,6 @@ impl Matcher<'_> {
     }
 }
 
-/// Validator.CHECKSUM_PATTERN's first match in the line: where the checksums of the algorithm and
-/// its translation are, each none when the line declares it `\in STRING`.
 fn find_checksum_spans(line: &[char]) -> Option<(Option<Span>, Option<Span>)> {
     (0..line.len()).find_map(|start| {
         Matcher {
@@ -277,7 +264,6 @@ fn find_checksum_spans(line: &[char]) -> Option<(Option<Span>, Option<Span>)> {
     })
 }
 
-/// The checksums `find_checksum_spans` finds in the line.
 fn find_checksums(line: &[char]) -> Option<(Option<String>, Option<String>)> {
     let (pcal, tla) = find_checksum_spans(line)?;
     let text = |span: Option<Span>| span.map(|(start, end)| line[start..end].iter().collect());
@@ -321,7 +307,6 @@ fn remove_tabs(lines: &[&str]) -> Vec<Vec<u16>> {
         .collect()
 }
 
-/// trans.findTokenPair: the first line from start with first followed by second after spaces.
 fn find_token_pair(lines: &[Vec<u16>], start: i64, first: &str, second: &str) -> i64 {
     for (index, line) in lines.iter().enumerate().skip(start.max(0) as usize) {
         let Some(column) = find_units(line, first) else {
@@ -340,7 +325,6 @@ fn find_token_pair(lines: &[Vec<u16>], start: i64, first: &str, second: &str) ->
     -1
 }
 
-/// Where an algorithm starts: just past its "--algorithm" or "--fair".
 struct AlgorithmStart {
     line: usize,
     column: usize,
@@ -366,9 +350,6 @@ fn find_algorithm(lines: &[Vec<u16>]) -> Option<AlgorithmStart> {
         })
 }
 
-/// What `PcalSession::translate_at` makes of an algorithm: the lines of its translation, the text
-/// trans checksums for the algorithm, and whether a variable has no initial value, for which
-/// trans declares defaultInitValue in the .cfg file.
 struct Translated {
     lines: Vec<String>,
     algorithm_text: String,
@@ -380,8 +361,6 @@ struct SearchLocation {
     column: usize,
 }
 
-/// ParseAlgorithm.GotoNextNonSpace: moves the location to the next character that isn't a space,
-/// returning its line, or "" past the last line.
 fn goto_next_non_space<'a>(lines: &'a [Vec<u16>], location: &mut SearchLocation) -> &'a [u16] {
     while location.line < lines.len() {
         let line = &lines[location.line];
@@ -547,8 +526,6 @@ impl PcalSession {
             .push(format!("\nUnrecoverable error:\n -- {message}.\n"));
     }
 
-    /// PcalDebug.reportError: an UnrecoverablePositionedException names its statement's
-    /// position.
     fn report_error(&mut self, message: &str, position: Option<Position>) {
         match position {
             Some(position) if position.line != 0 => self
@@ -578,7 +555,6 @@ impl PcalSession {
         true
     }
 
-    /// The -labelRoot option, whose argument trans.LABEL_ROOT_PATTERN matches.
     fn set_label_root(&mut self, argument: &str) -> bool {
         let mut chars = argument.chars();
         let is_valid = chars.next().is_some_and(|char| char.is_ascii_alphabetic())
@@ -593,7 +569,6 @@ impl PcalSession {
         true
     }
 
-    /// The -version option: PcalParams.ProcessVersion and the error trans adds to its own.
     fn set_version(&mut self, argument: &str) -> bool {
         let version = get_version_number(argument);
         if (0.0..=VERSION_WEIGHT).contains(&version) {
@@ -610,7 +585,6 @@ impl PcalSession {
         false
     }
 
-    /// The -lineWidth option, whose argument Integer.parseInt reads: PcalTLAGen's wrapColumn.
     fn set_line_width(&mut self, argument: Option<&String>) -> bool {
         let text = argument.map_or("", String::as_str);
         let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
@@ -719,7 +693,6 @@ impl PcalSession {
         }
     }
 
-    /// ParseAlgorithm.ProcessOptions: the location is just past "PlusCal".
     fn process_options(&mut self, lines: &[Vec<u16>], location: &mut SearchLocation) {
         goto_next_non_space(lines, location);
         location.column += "options".len();
@@ -753,8 +726,6 @@ impl PcalSession {
         self.process_option_arguments(&args);
     }
 
-    /// trans.performTranslation's search for a "PlusCal options" statement, whose options it
-    /// reads.
     fn find_options(&mut self, lines: &[Vec<u16>]) {
         let mut search_location = SearchLocation { line: 0, column: 0 };
         while find_token(lines, &mut search_location, "PlusCal") {
@@ -788,8 +759,6 @@ impl PcalSession {
             .map(|translated| translated.lines)
     }
 
-    /// Translates the algorithm that starts there in the lines, which hold no tabs, as
-    /// trans.performTranslation does once it has found it.
     fn translate_at(
         &mut self,
         mut lines: Vec<Vec<u16>>,

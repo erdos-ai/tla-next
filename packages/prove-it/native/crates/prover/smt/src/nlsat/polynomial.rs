@@ -1,29 +1,5 @@
 //! Ported from Z3 (src/math/polynomial/polynomial.{h,cpp}, src/math/polynomial/polynomial_cache.cpp),
-//! MIT license, see z3-license.txt. Multivariate polynomials over the integers for nlsat, with
-//! Z3's factorization: univariate through upolynomial-factorization, quadratics through the square
-//! root of the discriminant, and higher degrees through bivariate Hensel lifting. A polynomial
-//! keeps its monomials in the order Z3's som buffers produce, with a monomial of maximal degree in
-//! the maximal variable first, because factorization breaks ties on the order in which variables
-//! occur.
-//!
-//! Deviations from Z3, which only change the order of equal results:
-//! - gcd computes with Z3's subresultant PRS (gcd_prs), not its modular algorithms (mod_gcd,
-//!   uni_mod_gcd). Both return the same polynomial, normalized to a positive leading coefficient,
-//!   but its monomials may come out in another order. Z3's modular gcd can also return a constant
-//!   other than 1 for coprime primitive polynomials, gcd(2x - 3, 2x - 1) = 2
-//!   (polynomial.cpp:4815), where this port returns 1. The callers in scope only test whether
-//!   the gcd is constant.
-//! - Polynomial ids count up from zero. Z3 recycles the ids of deleted polynomials, so where nlsat
-//!   breaks a tie between two root functions on their ids it may pick the other one. Matching Z3
-//!   would take explicit reference counts at its roughly 490 polynomial_ref sites in polynomial,
-//!   algebraic_numbers, explain, levelwise and nra, and every pm routine allocating the same
-//!   temporaries as Z3's, not just returning the same result. Random differential tests hit such
-//!   a tie in about 1 of 300 levelwise and 1 of 3,000 explain programs, and no corpus trace yet.
-//!
-//! In Rust a monomial is an id into the manager's monomial table, which holds its variables and
-//! degrees (`rename` rewrites them in place), and a polynomial is a shared node whose terms sit in
-//! a `RefCell`, because `lex_sort` and `make_first_maximal` reorder a shared polynomial in place,
-//! as the TypeScript and Z3 do.
+//! MIT license, see z3-license.txt.
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -40,12 +16,9 @@ use super::{Int, Rational, SmtError, get_gcd};
 pub type Var = i32;
 pub const NULL_VAR: Var = -1;
 
-// s_factor_eval_values and s_factor_primes: the points multivariate factorization evaluates the
-// other variables at, and the primes it lifts modulo.
 const FACTOR_EVAL_VALUES: [i64; 7] = [0, 1, -1, 2, -2, 3, -3];
 const FACTOR_PRIMES: [i64; 4] = [39103, 104729, 1000003, 100000007];
 
-// mpz div: rounds toward minus infinity.
 fn floor_div(dividend: &Int, divisor: &Int) -> Int {
     let quotient = dividend / divisor;
     if !(dividend % divisor).is_zero() && dividend.is_negative() != divisor.is_negative() {
@@ -64,7 +37,6 @@ pub trait ValueOps<T> {
     fn power(&mut self, base: &T, exponent: u32) -> Result<T, SmtError>;
 }
 
-// RATIONAL_OPS
 struct RationalOps;
 
 impl ValueOps<Rational> for RationalOps {
@@ -89,7 +61,6 @@ impl ValueOps<Rational> for RationalOps {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Monomial(u32);
 
-// vars and degrees change only when the manager renames the variables.
 struct MonomialData {
     vars: Vec<Var>,
     degrees: Vec<u32>,
@@ -128,7 +99,6 @@ impl MonomialData {
             .map_or(0, |index| self.degrees[index])
     }
 
-    // max_smaller_than: the largest variable of the monomial below x.
     fn max_smaller_than(&self, variable: Var) -> Var {
         let mut result = NULL_VAR;
         for current in &self.vars {
@@ -140,8 +110,6 @@ impl MonomialData {
     }
 }
 
-// The manager's monomial table and polynomial id counter, apart from its som buffers so that the
-// buffers can make monomials and polynomials while the manager lends them out.
 struct Tables {
     monomials: Vec<MonomialData>,
     monomial_ids: HashMap<(Vec<Var>, Vec<u32>), Monomial>,
@@ -207,7 +175,6 @@ impl Tables {
         self.mk_monomial(&vars, &degrees)
     }
 
-    // div: m1/m2, or None when m2 does not divide m1.
     fn div_monomials(&mut self, first: Monomial, second: Monomial) -> Option<Monomial> {
         let first_data = self.get(first);
         let second_data = self.get(second);
@@ -238,7 +205,6 @@ impl Tables {
         Some(self.mk_monomial(&vars, &degrees))
     }
 
-    // div_x_k: m/x^k.
     fn div_xk(&mut self, monomial: Monomial, variable: Var, power: u32) -> Monomial {
         let data = self.get(monomial);
         let mut vars = Vec::new();
@@ -258,7 +224,6 @@ impl Tables {
         self.mk_monomial(&vars, &degrees)
     }
 
-    // div_x: m with x removed.
     fn div_x(&mut self, monomial: Monomial, variable: Var) -> Monomial {
         let degree = self.get(monomial).degree_of(variable);
         self.div_xk(monomial, variable, degree)
@@ -275,7 +240,6 @@ impl Tables {
         polynomial
     }
 
-    // lex_compare: the biggest variable dominates, then its degree.
     fn lex_compare(&self, first: Monomial, second: Monomial) -> i32 {
         if first == second {
             return 0;
@@ -314,7 +278,6 @@ impl Tables {
         }
     }
 
-    // po_gt: the order that puts a monomial with the maximal variable at its maximal degree first.
     fn is_po_greater(&self, first: Monomial, second: Monomial) -> bool {
         let first_data = self.get(first);
         let second_data = self.get(second);
@@ -331,7 +294,6 @@ impl Tables {
     }
 }
 
-/// A polynomial's coefficients and monomials, term by term.
 pub struct Terms {
     pub as_: Vec<Int>,
     pub ms: Vec<Monomial>,
@@ -377,7 +339,6 @@ impl PolynomialNode {
         self.terms.borrow()
     }
 
-    // make_first_maximal: a monomial with the maximal variable at its maximal degree first.
     fn make_first_maximal(&self, tables: &Tables) {
         let mut terms = self.terms.borrow_mut();
         if terms.ms.len() <= 1 {
@@ -393,8 +354,6 @@ impl PolynomialNode {
         self.is_lex_sorted.set(false);
     }
 
-    // lex_sort: puts the monomials in decreasing lexicographic order, which Z3 does in place
-    // whenever it hashes the polynomial.
     fn lex_sort(&self, tables: &Tables) {
         if self.is_lex_sorted.get() {
             return;
@@ -419,7 +378,6 @@ impl PolynomialNode {
         terms.ms = ms;
     }
 
-    // graded_lex_max_pos: None (the TS -1) for the zero polynomial.
     fn get_graded_lex_max_pos(&self, tables: &Tables) -> Option<usize> {
         let terms = self.terms.borrow();
         if terms.ms.is_empty() {
@@ -435,8 +393,6 @@ impl PolynomialNode {
     }
 }
 
-// som_buffer: a sum of monomials, each kept at the position where it first appeared. Zero entries
-// stay until mk removes them.
 #[derive(Default)]
 struct SomBuffer {
     as_: Vec<Int>,
@@ -479,7 +435,6 @@ impl SomBuffer {
         }
     }
 
-    // addmul: adds a*m*p.
     fn addmul(
         &mut self,
         tables: &mut Tables,
@@ -506,8 +461,6 @@ impl SomBuffer {
         }
     }
 
-    // addmul(a, m, buffer): adds a*m times each entry of another buffer, zero entries included,
-    // which keeps their monomials at new positions as Z3 does.
     fn addmul_buffer(
         &mut self,
         tables: &mut Tables,
@@ -533,7 +486,6 @@ impl SomBuffer {
         }
     }
 
-    // None for the TS -1: no nonzero entry.
     fn get_graded_lex_max_pos(&self, tables: &Tables) -> Option<usize> {
         let mut max_pos: Option<usize> = None;
         for index in 0..self.as_.len() {
@@ -549,8 +501,6 @@ impl SomBuffer {
         max_pos
     }
 
-    // mk(normalize): the nonzero entries, divided by the gcd of their coefficients when
-    // normalizing.
     fn mk(&mut self, tables: &mut Tables, is_normalized: bool) -> Polynomial {
         let mut as_: Vec<Int> = Vec::new();
         let mut ms = Vec::new();
@@ -577,7 +527,6 @@ impl SomBuffer {
     }
 }
 
-// cheap_som_buffer: each monomial is added at most once, so it needs no position map.
 #[derive(Default)]
 struct CheapSomBuffer {
     as_: Vec<Int>,
@@ -634,7 +583,6 @@ pub struct PolynomialManager {
     unit: Monomial,
     zero: Polynomial,
     one: Polynomial,
-    /// m_limit: the solver's, once set_limit shares it.
     pub limit: NlsatLimit,
     um: UpolynomialManager,
     som: SomBuffer,
@@ -688,8 +636,6 @@ impl PolynomialManager {
         self.one.clone()
     }
 
-    // Monomials.
-
     pub fn monomial_vars(&self, monomial: Monomial) -> &[Var] {
         &self.tables.get(monomial).vars
     }
@@ -710,10 +656,6 @@ impl PolynomialManager {
         self.tables.mk_monomial(vars, degrees)
     }
 
-    // rename: every variable x becomes permutation[x], in place in every monomial, as Z3 renames
-    // its monomial table. Z3 then moves a maximal monomial first in every live polynomial. Here
-    // that is the given polynomials, the ones nlsat keeps in its atoms. Others keep their order,
-    // which matches again once the order is restored.
     pub fn rename<'a>(
         &mut self,
         permutation: &[Var],
@@ -742,7 +684,6 @@ impl PolynomialManager {
         }
     }
 
-    // mk_monomial(x, k): x^k, the unit for k = 0.
     pub fn mk_power(&mut self, variable: Var, power: u32) -> Monomial {
         if power == 0 {
             self.unit
@@ -755,12 +696,9 @@ impl PolynomialManager {
         self.tables.mul_monomials(first, second)
     }
 
-    // div: m1/m2, or None when m2 does not divide m1.
     pub fn div_monomials(&mut self, first: Monomial, second: Monomial) -> Option<Monomial> {
         self.tables.div_monomials(first, second)
     }
-
-    // Construction.
 
     pub fn mk_polynomial_core(&mut self, as_: Vec<Int>, ms: Vec<Monomial>) -> Polynomial {
         self.tables.mk_polynomial_core(as_, ms)
@@ -791,7 +729,6 @@ impl PolynomialManager {
         self.som.mk(&mut self.tables, false)
     }
 
-    // mk_linear: sum of as[i]*xs[i] plus c.
     pub fn mk_linear(&mut self, as_: &[Int], vars: &[Var], constant: &Int) -> Polynomial {
         let mut coeffs = Vec::new();
         let mut ms = Vec::new();
@@ -808,8 +745,6 @@ impl PolynomialManager {
         }
         self.mk_polynomial(&coeffs, &ms)
     }
-
-    // Queries.
 
     pub fn is_zero(&self, polynomial: &Polynomial) -> bool {
         polynomial.size() == 0
@@ -859,7 +794,6 @@ impl PolynomialManager {
         result
     }
 
-    // eq: the same monomials with the same coefficients, in any order.
     pub fn eq(&self, first: &Polynomial, second: &Polynomial) -> bool {
         if Rc::ptr_eq(first, second) {
             return true;
@@ -887,8 +821,6 @@ impl PolynomialManager {
         true
     }
 
-    // The key of the hash-consing table. It lexicographically sorts the polynomial in place, as
-    // Z3's hash does.
     pub fn get_key(&self, polynomial: &Polynomial) -> String {
         polynomial.lex_sort(&self.tables);
         debug_assert!(polynomial.is_lex_sorted.get());
@@ -924,8 +856,6 @@ impl PolynomialManager {
             .collect::<Vec<_>>()
             .join(" + ")
     }
-
-    // Arithmetic.
 
     fn addmul(
         &mut self,
@@ -963,7 +893,6 @@ impl PolynomialManager {
         Ok(self.som.mk(&mut self.tables, false))
     }
 
-    // mul(a, m, p): a*m*p.
     pub fn mul_term(
         &mut self,
         coeff: &Int,
@@ -1004,7 +933,6 @@ impl PolynomialManager {
         Ok(result)
     }
 
-    // coeff: the coefficient of x^k, a polynomial in the other variables.
     pub fn coeff(&mut self, polynomial: &Polynomial, variable: Var, power: u32) -> Polynomial {
         let terms = polynomial.terms();
         for (coeff, monomial) in terms.as_.iter().zip(&terms.ms) {
@@ -1016,7 +944,6 @@ impl PolynomialManager {
         self.cheap.mk(&mut self.tables)
     }
 
-    // const_coeff: the coefficient of x^k when it is a number, else None.
     pub fn get_const_coeff(
         &self,
         polynomial: &Polynomial,
@@ -1055,7 +982,6 @@ impl PolynomialManager {
         self.cheap.mk(&mut self.tables)
     }
 
-    // flip_sign_if_lm_neg: negates p when its graded-lex leading coefficient is negative.
     pub fn flip_sign_if_lm_neg(&mut self, polynomial: &Polynomial) -> Polynomial {
         let Some(max_pos) = polynomial.get_graded_lex_max_pos(&self.tables) else {
             return polynomial.clone();
@@ -1067,7 +993,6 @@ impl PolynomialManager {
         }
     }
 
-    // ic: the integer content, the gcd of the coefficients.
     fn get_ic(&self, polynomial: &Polynomial) -> Int {
         if polynomial.size() == 0 {
             return Int::zero();
@@ -1086,7 +1011,6 @@ impl PolynomialManager {
         result
     }
 
-    // ic(p, a, c): p = a*c, with the coefficients of c coprime.
     fn ic_with_content(&mut self, polynomial: &Polynomial) -> (Int, Polynomial) {
         if polynomial.size() == 0 {
             return (Int::zero(), polynomial.clone());
@@ -1108,7 +1032,6 @@ impl PolynomialManager {
         (content, self.cheap.mk(&mut self.tables))
     }
 
-    // iccp: the integer content, the content and the primitive part of p with respect to x.
     pub fn iccp(
         &mut self,
         polynomial: &Polynomial,
@@ -1125,7 +1048,6 @@ impl PolynomialManager {
             let (integer, content) = self.ic_with_content(polynomial);
             return Ok((integer, content, self.one()));
         }
-        // The quick filter: a power of x that occurs only as a pure power means the content is 1.
         let mut filter = vec![0u32; degree as usize + 1];
         let mut powers: Vec<u32> = Vec::new();
         for monomial in &polynomial.terms().ms {
@@ -1163,8 +1085,6 @@ impl PolynomialManager {
         Ok(self.iccp(polynomial, variable)?.2)
     }
 
-    // square_free: the integer content times the square-free parts of the content and the
-    // primitive part in the maximal variable, or p itself when it is square-free.
     pub fn square_free(&mut self, polynomial: &Polynomial) -> Result<Polynomial, SmtError> {
         if self.is_const(polynomial) {
             return Ok(polynomial.clone());
@@ -1186,7 +1106,6 @@ impl PolynomialManager {
         self.mul(&scaled, &square_free_primitive)
     }
 
-    // normalize: p divided by the gcd of its coefficients.
     pub fn normalize(&mut self, polynomial: &Polynomial) -> Polynomial {
         if polynomial.size() == 0 {
             return polynomial.clone();
@@ -1205,7 +1124,6 @@ impl PolynomialManager {
         self.cheap.mk(&mut self.tables)
     }
 
-    // nonzero_const_coeff: whether the coefficient of x^k is a nonzero number.
     pub fn is_nonzero_const_coeff(
         &self,
         polynomial: &Polynomial,
@@ -1216,7 +1134,6 @@ impl PolynomialManager {
             .is_some_and(|coeff| !coeff.is_zero())
     }
 
-    // exact_div: p/q, where q divides p.
     pub fn exact_div(
         &mut self,
         polynomial: &Polynomial,
@@ -1225,11 +1142,9 @@ impl PolynomialManager {
         if polynomial.size() == 0 {
             return Ok(polynomial.clone());
         }
-        // remainder is som, quotient is som2.
         self.som.reset();
         self.som2.reset();
         self.som.add(polynomial);
-        // The TS reads past the end of a zero divisor and fails on it.
         let max_pos = divisor
             .get_graded_lex_max_pos(&self.tables)
             .ok_or_else(|| SmtError::Invariant("exact_div: division by zero".to_string()))?;
@@ -1256,8 +1171,6 @@ impl PolynomialManager {
         }
     }
 
-    // exact_pseudo_division: Q and R with lc(q)^(deg(p) - deg(q) + 1) * p = Q*q + R. The
-    // quotient is only built when asked for, as in pseudo_division_core.
     pub fn exact_pseudo_division(
         &mut self,
         polynomial: &Polynomial,
@@ -1268,7 +1181,6 @@ impl PolynomialManager {
         self.pseudo_division_core(polynomial, divisor, variable, true, is_quotient)
     }
 
-    // pseudo_remainder: R with lc(q)^d * p = Q*q + R, where d counts the division steps.
     pub fn pseudo_remainder(
         &mut self,
         polynomial: &Polynomial,
@@ -1313,7 +1225,6 @@ impl PolynomialManager {
             self.limit.checkpoint()?;
             let deg_r = self.degree(&remainder, variable);
             if deg_b > deg_r {
-                // exactSteps = degA - degB + 1; steps < exactSteps fails when it is not positive.
                 if let Some(exact_steps) = (deg_a + 1).checked_sub(deg_b)
                     && is_exact
                     && steps < exact_steps
@@ -1376,7 +1287,6 @@ impl PolynomialManager {
             .remainder)
     }
 
-    // The reduct of coeff(p, x, k, reduct): p without its x^k monomials.
     pub fn reduct(&mut self, polynomial: &Polynomial, variable: Var, power: u32) -> Polynomial {
         let terms = polynomial.terms();
         for (coeff, monomial) in terms.as_.iter().zip(&terms.ms) {
@@ -1387,7 +1297,6 @@ impl PolynomialManager {
         self.cheap.mk(&mut self.tables)
     }
 
-    // var_max_degrees, sorted by variable.
     fn get_var_max_degrees(&self, polynomial: &Polynomial) -> Vec<(Var, u32)> {
         let mut degrees: Vec<(Var, u32)> = Vec::new();
         for monomial in &polynomial.terms().ms {
@@ -1403,7 +1312,6 @@ impl PolynomialManager {
         degrees
     }
 
-    // gcd: the greatest common divisor, with a positive integer content and leading coefficient.
     pub fn gcd(&mut self, first: &Polynomial, second: &Polynomial) -> Result<Polynomial, SmtError> {
         if first.size() == 0 {
             return Ok(self.flip_sign_if_lm_neg(second));
@@ -1440,7 +1348,6 @@ impl PolynomialManager {
         self.gcd_prs(first, second, first_degrees[size - 1].0)
     }
 
-    // gcd_content: gcd(content(u, x), v).
     fn gcd_content(
         &mut self,
         polynomial: &Polynomial,
@@ -1452,7 +1359,6 @@ impl PolynomialManager {
         self.gcd(&scaled, other)
     }
 
-    // gcd_prs: Collins' subresultant polynomial remainder sequence.
     fn gcd_prs(
         &mut self,
         first: &Polynomial,
@@ -1503,7 +1409,6 @@ impl PolynomialManager {
         }
     }
 
-    // get_min_degree_var: the first variable, in order of occurrence, of minimal degree.
     fn get_min_degree_var(&self, polynomial: &Polynomial) -> Var {
         let mut degrees: Vec<(Var, u32)> = Vec::new();
         for monomial in &polynomial.terms().ms {
@@ -1534,9 +1439,6 @@ impl PolynomialManager {
         result
     }
 
-    // factor: the constant and the irreducible factors, each with its multiplicity. A
-    // square-free primitive part of degree 2 or more in its variable of minimal degree is out of
-    // scope.
     pub fn factor(&mut self, polynomial: &Polynomial) -> Result<Factors, SmtError> {
         let mut result = Factors {
             constant: Int::one(),
@@ -1587,7 +1489,6 @@ impl PolynomialManager {
         Ok(())
     }
 
-    // factor_sqf_pp: the factors of a primitive square-free p of positive degree in x.
     fn factor_sqf_pp(
         &mut self,
         polynomial: &Polynomial,
@@ -1613,9 +1514,6 @@ impl PolynomialManager {
         result.degrees.push(k);
     }
 
-    // to_numeral_vector: the coefficients of a univariate p by degree. Z3 normalizes p first but
-    // reads the coefficients of p itself.
-    // to_numeral_vector: a univariate p as its coefficients, low to high.
     pub fn to_coeffs(&mut self, polynomial: &Polynomial) -> Upolynomial {
         let mut coeffs = vec![Int::zero(); self.total_degree(polynomial) as usize + 1];
         let terms = polynomial.terms();
@@ -1625,7 +1523,6 @@ impl PolynomialManager {
         self.um.set(&coeffs)
     }
 
-    // to_polynomial, mk_univariate: the monomials from the highest degree down.
     pub fn from_coeffs(&mut self, coeffs: &[Int], variable: Var) -> Polynomial {
         for (power, coeff) in coeffs.iter().enumerate().rev() {
             let monomial = self.mk_power(variable, power as u32);
@@ -1634,7 +1531,6 @@ impl PolynomialManager {
         self.cheap.mk(&mut self.tables)
     }
 
-    // factor_sqf_pp_univ
     fn factor_sqf_pp_univ(
         &mut self,
         polynomial: &Polynomial,
@@ -1663,8 +1559,6 @@ impl PolynomialManager {
         Ok(())
     }
 
-    // factor_2_sqf_pp: a*x^2 + b*x + c splits into the primitive parts of 2*a*x + b -/+
-    // sqrt(disc) when the discriminant b^2 - 4*a*c is a square.
     fn factor_quadratic(
         &mut self,
         polynomial: &Polynomial,
@@ -1705,8 +1599,6 @@ impl PolynomialManager {
         Ok(())
     }
 
-    // is_perfect_square for the monomial at a position: the square root of its coefficient when
-    // the whole term is a square.
     fn get_term_square_root(&self, polynomial: &Polynomial, position: usize) -> Option<Int> {
         let monomial = polynomial.monomial_at(position);
         if self
@@ -1721,7 +1613,6 @@ impl PolynomialManager {
         get_exact_square_root(&polynomial.coeff_at(position))
     }
 
-    // sqrt: the square root of p with a positive graded-lex leading coefficient, or None.
     pub fn sqrt(&mut self, polynomial: &Polynomial) -> Result<Option<Polynomial>, SmtError> {
         if polynomial.size() == 0 {
             return Ok(Some(polynomial.clone()));
@@ -1744,7 +1635,6 @@ impl PolynomialManager {
             .map(|degree| degree / 2)
             .collect();
         let m1 = self.tables.mk_monomial(&vars, &degrees);
-        // root is som, rest is som2.
         self.som.reset();
         self.som2.reset();
         let two_a = &Int::from(2) * &a;
@@ -1788,7 +1678,6 @@ impl PolynomialManager {
         }
     }
 
-    // graded_lex_min_pos
     fn get_graded_lex_min_pos(&self, polynomial: &Polynomial) -> usize {
         let terms = polynomial.terms();
         let mut min_pos = 0;
@@ -1804,8 +1693,6 @@ impl PolynomialManager {
         min_pos
     }
 
-    // vars: the variables of p in order of occurrence.
-    // vars: the variables of p in the order they first occur.
     pub fn get_vars(&self, polynomial: &Polynomial) -> Vec<Var> {
         let mut vars: Vec<Var> = Vec::new();
         for monomial in &polynomial.terms().ms {
@@ -1818,7 +1705,6 @@ impl PolynomialManager {
         vars
     }
 
-    // substitute: p with each xs[i] replaced by the integer values[i].
     pub fn substitute(
         &mut self,
         polynomial: &Polynomial,
@@ -1847,7 +1733,6 @@ impl PolynomialManager {
         self.som.mk(&mut self.tables, false)
     }
 
-    // translate: p(x + v), by Horner on the coefficients of p in x.
     pub fn translate(
         &mut self,
         polynomial: &Polynomial,
@@ -1883,16 +1768,12 @@ impl PolynomialManager {
         Ok(self.som.mk(&mut self.tables, false))
     }
 
-    // substitute(p, x2v): p with the rational values of its assigned variables, each term scaled
-    // by the denominators to the maximal degree of their variable, and the content divided out. p
-    // itself when it has no assigned variable.
     pub fn substitute_rational(
         &mut self,
         polynomial: &Polynomial,
         values: &[Option<Rational>],
     ) -> Polynomial {
         let get_value = |variable: Var| values.get(variable as usize).and_then(Option::as_ref);
-        // The Vec keeps the order in which the variables first occur, as var_max_degree does.
         let mut max_degrees: Vec<(Var, u32)> = Vec::new();
         for monomial in &polynomial.terms().ms {
             let data = self.tables.get(*monomial);
@@ -1949,7 +1830,6 @@ impl PolynomialManager {
         self.som.mk(&mut self.tables, true)
     }
 
-    // muladd: p*q + a.
     fn muladd(
         &mut self,
         first: &Polynomial,
@@ -1971,7 +1851,6 @@ impl PolynomialManager {
         Ok(self.som.mk(&mut self.tables, false))
     }
 
-    // compose: p(q) for a univariate p, by Horner.
     fn compose(
         &mut self,
         polynomial: &Polynomial,
@@ -1996,7 +1875,6 @@ impl PolynomialManager {
         Ok(result)
     }
 
-    // compose_x_minus_y: p(x - y) for a univariate p in x.
     pub fn compose_x_minus_y(
         &mut self,
         polynomial: &Polynomial,
@@ -2010,7 +1888,6 @@ impl PolynomialManager {
         self.compose(polynomial, &linear)
     }
 
-    // compose_x_div_y: y^n * p(x/y) for a univariate p in x of degree n.
     pub fn compose_x_div_y(&mut self, polynomial: &Polynomial, variable: Var) -> Polynomial {
         if self.is_const(polynomial) {
             return polynomial.clone();
@@ -2034,8 +1911,6 @@ impl PolynomialManager {
         self.cheap.mk(&mut self.tables)
     }
 
-    // resultant: Res(p, q) in x, by the subresultant PRS on the primitive parts, times the
-    // contents.
     pub fn resultant(
         &mut self,
         first: &Polynomial,
@@ -2127,10 +2002,6 @@ impl PolynomialManager {
         Ok(self.eq(polynomial, &primitive))
     }
 
-    // factor_n_sqf_pp, try_multivar_factor: reduces p to two variables by evaluating the others,
-    // factors it at a point of the lifting variable, lifts a split of the univariate factors with
-    // Hensel's lemma and keeps it when the lifted factors multiply back to p. Returns false when
-    // no split lifts, leaving p unfactored.
     fn factor_multivariate(
         &mut self,
         polynomial: &Polynomial,
@@ -2318,7 +2189,6 @@ impl PolynomialManager {
         Ok(false)
     }
 
-    // The factors of a lifted part, splitting only linear and quadratic ones further.
     fn push_small_factor(
         &mut self,
         polynomial: &Polynomial,
@@ -2349,10 +2219,6 @@ impl PolynomialManager {
         })
     }
 
-    // try_bivar_hensel_lift: lifts q(x, 0) = lc * h1 * h2 to q = F1 * F2 in Z_p[x][y] by linear
-    // Hensel lifting on the coefficients of y, then reads F1 and F2 back over Z. None when h1 and
-    // h2 are not coprime in Z_p, q is not bivariate, or the product of the lifted factors is not
-    // q.
     #[expect(clippy::too_many_arguments, reason = "the TS function's parameters")]
     fn lift_bivariate(
         &mut self,
@@ -2439,9 +2305,6 @@ impl PolynomialManager {
         })
     }
 
-    // psc_chain: the nonzero principal subresultant coefficients of p and q in x, the resultant
-    // first, or [0] when there are none. psc_chain_optimized: Ducos's subresultant chain with
-    // Lazard's dichotomous S_e.
     pub fn psc_chain(
         &mut self,
         first: &Polynomial,
@@ -2475,7 +2338,6 @@ impl PolynomialManager {
         while b.size() > 0 {
             let d = self.degree(&a, x);
             let e = self.degree(&b, x);
-            // b is S_{d-1}.
             let principal = self.coeff(&b, x, d - 1);
             if principal.size() > 0 {
                 chain.push(principal);
@@ -2498,7 +2360,6 @@ impl PolynomialManager {
         Ok(chain)
     }
 
-    // Se_Lazard: S_e from S_{d-1} and lc(S_d) by dichotomous Lazard.
     fn get_se_lazard(
         &mut self,
         d: u32,
@@ -2528,7 +2389,6 @@ impl PolynomialManager {
         self.exact_div(&product, lc_sd)
     }
 
-    // optimized_S_e_1: S_{e-1} from A = S_{d+1}, S_{d-1}, S_e and s = lc(S_d).
     #[expect(clippy::too_many_arguments, reason = "the TS function's parameters")]
     fn get_optimized_se1(
         &mut self,
@@ -2587,10 +2447,6 @@ impl PolynomialManager {
         })
     }
 
-    // Evaluation.
-
-    // t_eval: p at the values of its variables, by Horner on the lexicographically sorted
-    // monomials, which sorts p in place as Z3 does.
     pub fn evaluate_with<T, O, F>(
         &self,
         polynomial: &Polynomial,
@@ -2618,7 +2474,6 @@ impl PolynomialManager {
         )
     }
 
-    // t_eval_core: the monomials in [start, end), ignoring the variables above x.
     fn evaluate_core<T, O, F>(
         &self,
         polynomial: &Polynomial,
@@ -2632,8 +2487,6 @@ impl PolynomialManager {
         O: ValueOps<T> + ?Sized,
         F: FnMut(Var) -> Result<T, SmtError>,
     {
-        // The terms are read one at a time, not borrowed across the callbacks, as the TS reads
-        // the arrays.
         if end == start + 1 {
             let mut result = ops.from_integer(&polynomial.coeff_at(start));
             let data = self.tables.get(polynomial.monomial_at(start));
@@ -2687,7 +2540,6 @@ impl PolynomialManager {
         Ok(result)
     }
 
-    // max_smaller_than: the largest variable below x in the monomials in [start, end).
     fn max_smaller_than(&self, polynomial: &Polynomial, start: usize, end: usize, x: Var) -> Var {
         let terms = polynomial.terms();
         let mut max = NULL_VAR;
@@ -2789,7 +2641,6 @@ impl PolynomialCache {
         Ok(chain)
     }
 
-    // factor: the distinct factors, without the constant.
     pub fn factor(
         &mut self,
         pm: &mut PolynomialManager,
@@ -2867,8 +2718,6 @@ mod tests {
         );
     }
 
-    // nlsat polynomials: random polynomials of degree 2 or less, with the factors, subresultants
-    // and gcds that Z3's polynomial manager computes for them, monomial order included.
     #[test]
     fn computes_the_polynomial_fixture() {
         check_fixture("polynomial.json");
@@ -2890,10 +2739,6 @@ mod tests {
         );
     }
 
-    // nlsat polynomial factorization: products of random factors in two or three variables, up
-    // to degree 2 in each variable per factor, factored as Z3 does: univariate factorization, the
-    // square root of a discriminant, and bivariate Hensel lifting at evaluation points, monomial
-    // order included.
     #[test]
     fn factors_the_polynomial_factorization_fixture() {
         check_fixture("polynomial-factorization.json");

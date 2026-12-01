@@ -1,8 +1,3 @@
-//! The paths TLC names the files SANY parses by: a module's own file, the root module's file copied
-//! into a directory named for it, or a standard module copied into a directory named for the spec,
-//! from the jar on the class path. It reads the host's file system, which the CLI's host answers
-//! for its own.
-
 use std::path::{Path, PathBuf};
 
 use tla_front::report::ModuleOrigin;
@@ -19,13 +14,10 @@ pub struct FileDescriber<'h> {
     host: &'h dyn Host,
     platform: Platform,
     spec: PathBuf,
-    /// The spec's path as TLC was given it, or as it found it on the library path, which names the
-    /// root module's file.
     given_spec: PathBuf,
     directories: Vec<PathBuf>,
     temporary: PathBuf,
     metadir: Option<PathBuf>,
-    /// The URL TLC names the standard modules in the jar by.
     standard_modules: Option<String>,
     is_174: bool,
 }
@@ -69,7 +61,6 @@ impl<'h> FileDescriber<'h> {
                 .real_path(path)
                 .unwrap_or_else(|| path.to_path_buf());
             let real = self.platform.get_java_real(&real.display().to_string());
-            // Java's Path writes a real path with the host's separator alone.
             self.platform.get_java_path(&real)
         };
         if is_windows && self.is_174 {
@@ -147,15 +138,11 @@ impl FileDescriber<'_> {
         PathBuf::from(self.platform.join(&directory.to_string_lossy(), name))
     }
 
-    /// A path as Java's `Path` writes it on the host.
     fn print(&self, path: &Path) -> String {
         self.platform.get_java_path(&path.display().to_string())
     }
 }
 
-/// Java's Files.createTempDirectory names a directory by a random unsigned long; tla-ts derives it
-/// from TLC's fingerprint of what the directory holds, so that each run of a spec prints the same
-/// files (`getTemporaryName`).
 fn temporary_name(contents: &str) -> String {
     let units: Vec<u16> = contents.encode_utf16().collect();
     let polynomial = Polynomial::get(0);
@@ -202,7 +189,6 @@ mod tests {
 
     #[test]
     fn names_a_directory_as_the_typescript_cli_does() {
-        // getTemporaryName in src/cli/tlc.ts for the same text.
         assert_eq!(temporary_name("/a/Spec.tla"), "2110373863359387791");
         assert_eq!(
             temporary_name("/a/Spec.tla Naturals"),

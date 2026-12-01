@@ -1,5 +1,3 @@
-//! Isabelle's Pure: terms, types, theorems, unification and the tactics built on them.
-
 pub mod bicompose;
 pub mod consts;
 pub mod conv;

@@ -515,7 +515,6 @@ mod tests {
     use super::TLAPS_MODULE;
     use crate::prep::md5::get_md5;
 
-    // The length in UTF-16 code units and the MD5 digest of the TypeScript export, from Bun.
     #[test]
     fn matches_the_typescript_text() {
         assert_eq!(TLAPS_MODULE.encode_utf16().count(), 25524);
