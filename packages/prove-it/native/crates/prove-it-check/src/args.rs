@@ -719,8 +719,7 @@ impl Parsed {
                 // binary reads; TLC deletes `states` in the working directory, which the binary
                 // leaves alone (check.rs).
                 "-cleanup" | "-gzip" => Vec::new(),
-                // `Integer.parseInt(minutes) * 1000 * 60`, which overflows as Java's ints do. A
-                // duration other than zero checkpoints, which the binary doesn't.
+                // `Integer.parseInt(minutes) * 1000 * 60`, which overflows as Java's ints do.
                 "-checkpoint" => {
                     let minutes = take(args, &mut index, "checkpoint interval required.", is_tool)?;
                     if !minutes.is_ascii() {
@@ -741,9 +740,7 @@ impl Parsed {
                             is_tool,
                         ));
                     }
-                    if duration != 0 {
-                        return Err(Stop::NotNative(format!("-checkpoint {minutes}")));
-                    }
+                    // A duration other than zero checkpoints into the metadir (check.rs).
                     vec![minutes]
                 }
                 // The fingerprint set's memory, which changes nothing TLC prints but the notice of

@@ -43,9 +43,11 @@ fn lower(directory: &std::path::Path) -> tla_ir::Ir {
     ir
 }
 
-fn counts(outcome: &SearchOutcome) -> (u64, u64, u64) {
+// The distinct states and the depth: TLC counts the recovered states as generated
+// (`ModelChecker.recover`), so a recovered search generates fewer.
+fn counts(outcome: &SearchOutcome) -> (u64, u64) {
     match outcome {
-        SearchOutcome::Complete { counts, .. } => (counts.generated, counts.distinct, counts.depth),
+        SearchOutcome::Complete { counts, .. } => (counts.distinct, counts.depth),
         SearchOutcome::Declined(reason) => panic!("declined: {reason}"),
         _ => panic!("the search doesn't complete"),
     }
@@ -60,7 +62,7 @@ fn recovers_to_the_distinct_count_tlcget_reads() {
     let run =
         |settings: &Settings| tla_engine::on_nesting_stack(|| search(&ir, settings, &mut Quiet));
     let through = run(&Settings::default());
-    let (_, distinct, _) = counts(&through);
+    let (distinct, _) = counts(&through);
     let saved = directory.join("checkpoint");
     std::fs::create_dir_all(&saved).expect("a checkpoint directory");
     let stopped = run(&Settings {

@@ -293,6 +293,9 @@ pub struct Printer<'o> {
     pub absent_trace_spec_directory: Option<String>,
     /// TLC's coverage report of the run, which comes before the statistics.
     pub coverage: Option<Vec<tla_trace::CoverageMessage>>,
+    /// The metadir a checkpointing or recovered run holds its checkpoint in, which TLC deletes
+    /// once a run finds no error (`ModelChecker.cleanup`).
+    pub metadir: Option<std::path::PathBuf>,
     pub outcome: &'o mut Outcome,
     /// The codes of -suppressMessages, whose messages TLC records but doesn't print.
     pub suppressed: Vec<u32>,
@@ -330,6 +333,7 @@ impl<'o> Printer<'o> {
             trace_spec_decline: None,
             absent_trace_spec_directory: None,
             coverage: None,
+            metadir: None,
             outcome: &mut output.outcome,
             suppressed: Vec::new(),
             as_errors: Vec::new(),

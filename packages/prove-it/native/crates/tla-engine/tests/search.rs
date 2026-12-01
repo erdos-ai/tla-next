@@ -595,9 +595,17 @@ fn recovers_from_a_checkpoint_to_the_same_outcome() {
                     ..through.clone()
                 },
             );
+            // TLC counts the recovered states as generated, then those generated after.
+            let SearchOutcome::Complete { counts: after, .. } = recovered else {
+                panic!("{path}: {}", describe(&recovered));
+            };
             assert_eq!(
-                describe(&recovered),
-                expected,
+                (after.generated, after.distinct, after.depth),
+                (
+                    counts.generated - saved.generated + saved.count() as u64,
+                    counts.distinct,
+                    counts.depth
+                ),
                 "{path} on {threads} threads"
             );
             std::fs::remove_dir_all(&directory).ok();

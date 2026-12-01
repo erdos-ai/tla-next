@@ -345,6 +345,15 @@ pub trait Reporter {
     }
     /// The check part way through the search found the properties hold so far.
     fn liveness_finished(&mut self) {}
+    /// The search starts to write a checkpoint (`Settings::checkpoint`), TLC's
+    /// TLC_CHECKPOINT_START.
+    fn checkpoint_started(&mut self) {}
+    /// The checkpoint is written, TLC_CHECKPOINT_END.
+    fn checkpoint_finished(&mut self) {}
+    /// The search went on from a checkpoint (`Settings::recover`) with `distinct` states found
+    /// and `queued` of them not yet expanded, TLC_CHECKPOINT_RECOVER_END. The initial states it
+    /// reported computing were computed again to check the checkpoint, which TLC doesn't.
+    fn recovered(&mut self, _distinct: u64, _queued: u64) {}
     /// A simulation's progress, every minute (`Simulator.ProgressReport`): the states checked,
     /// the traces started, and TLC's packed mean and squared deviations of their lengths.
     fn simulation_progress(&mut self, _generated: u64, _traces: u64, _lengths: i64) {}
@@ -2049,6 +2058,10 @@ struct Search<'r, T, E = Dense> {
     chosen: Vec<(u32, Id)>,
     generated: u64,
     initial_generated: u64,
+    /// TLCGet("stats").initial after a recovery: TLC sets its count of initial states to the
+    /// states the checkpoint holds (`numberOfInitialStates = theFPSet.size()`), where the
+    /// checkpoint's own check keeps the count of the initial states computed.
+    recovered_initial: Option<u64>,
     depth: u64,
     level: u64,
     successors: u64,
@@ -2147,6 +2160,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
             chosen: Vec::new(),
             generated: 0,
             initial_generated: 0,
+            recovered_initial: None,
             depth: 0,
             level: 1,
             successors: 0,
@@ -2239,7 +2253,10 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
         self.set_distinct(machine, distinct)?;
         for (slot, count) in [
             (crate::compile::GENERATED_SLOT, self.generated),
-            (crate::compile::INITIAL_SLOT, self.initial_generated),
+            (
+                crate::compile::INITIAL_SLOT,
+                self.recovered_initial.unwrap_or(self.initial_generated),
+            ),
             (crate::compile::QUEUE_SLOT, queued as u64),
             (
                 crate::compile::DIAMETER_SLOT,
@@ -6111,9 +6128,16 @@ fn restore_checkpoint(
     search.expanding = saved.expanding as usize;
     search.level = saved.level;
     search.depth = saved.depth;
-    search.generated = saved.generated;
+    // TLC counts the states it recovered as generated, and those its workers generate after
+    // (`ModelChecker.recover` sets numberOfInitialStates to the fingerprint set's size).
+    search.generated = count as u64;
     search.chain_expansions = saved.chain_expansions as usize;
-    *out_degrees = saved.out_degrees;
+    // TLC's workers start their out-degree samples empty on recovery, so the summary counts only
+    // the states expanded after it (`Worker`'s histogram isn't checkpointed).
+    *out_degrees = [0; OUT_DEGREE_BUCKETS];
+    search
+        .reporter
+        .recovered(count as u64, (count - search.expanding) as u64);
     Ok(())
 }
 
@@ -7106,6 +7130,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             // TLCGet("distinct") reads the states the checkpoint holds, not the initial ones
             // just computed, from the first successor the resumed search computes.
             let count = search.states.count();
+            search.recovered_initial = Some(count as u64);
             search.set_distinct(&mut machine, count)?;
         }
         let mut last_checkpoint = Instant::now();
@@ -7120,6 +7145,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     checkpoint_declined = Some(reason);
                     return Err(Bail(reason));
                 }
+                search.reporter.checkpoint_started();
                 let saved =
                     save_checkpoint(&machine, &search, &out_degrees, initial_states.1, model_id);
                 if crate::checkpoint::write(&to.directory, &saved).is_err() {
@@ -7127,6 +7153,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     checkpoint_declined = Some(UNWRITTEN);
                     return Err(Bail(UNWRITTEN));
                 }
+                search.reporter.checkpoint_finished();
                 last_checkpoint = Instant::now();
             }
             if expanding == level_end {

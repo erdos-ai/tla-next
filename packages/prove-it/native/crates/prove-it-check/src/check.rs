@@ -442,10 +442,16 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
                 .alias_decline
                 .take()
                 .filter(|_| exit_code != SUCCESS || parsed.has("-simulate") || parsed.has("-dump"));
-            match printer.trace_spec_decline.take().or(alias_decline) {
+            let exit_code = match printer.trace_spec_decline.take().or(alias_decline) {
                 Some(reason) => report_not_native(&mut printer, &reason),
                 None => exit_code,
+            };
+            // TLC deletes its metadir, checkpoint and all, once a run finds no error, and keeps
+            // it otherwise (`ModelChecker.cleanup`).
+            if let Some(metadir) = printer.metadir.take().filter(|_| exit_code == SUCCESS) {
+                std::fs::remove_dir_all(metadir).ok();
             }
+            exit_code
         });
         printed |= is_printed;
         exit_codes.push(code);
@@ -553,6 +559,11 @@ pub(crate) enum Event {
     /// The relay can't print what TLC prints next, for this reason: the search ends as not
     /// native.
     Declined(String),
+    /// The search starts to write a checkpoint, and has written it.
+    Checkpointing,
+    Checkpointed,
+    /// The search went on from a checkpoint with this many states found and queued.
+    Recovered(u64, u64),
 }
 
 /// A violation TLC reports under -continue and goes on past: its headline, and its trace with
@@ -628,6 +639,8 @@ pub(crate) struct Relay<'ir> {
     /// Whether the configuration substitutes for a name in one module (`<-[M]`), where the frames
     /// of a predicate TLC fails to compute at startup, and checks in the search, aren't followed.
     pub(crate) is_scoped_substituted: bool,
+    /// PROVE_IT_TEST_CHECKPOINT_PAUSE_MS: how long the search waits after each checkpoint.
+    checkpoint_pause: Option<std::time::Duration>,
 }
 
 impl<'ir> Relay<'ir> {
@@ -666,6 +679,7 @@ impl<'ir> Relay<'ir> {
             startup_texts: None,
             undelegated: None,
             is_scoped_substituted: false,
+            checkpoint_pause: None,
         }
     }
 
@@ -855,6 +869,21 @@ impl Reporter for Relay<'_> {
 
     fn initial_states_started(&mut self) {
         let _ = self.sender.send(Event::InitialStatesStarted);
+    }
+
+    fn checkpoint_started(&mut self) {
+        let _ = self.sender.send(Event::Checkpointing);
+    }
+
+    fn checkpoint_finished(&mut self) {
+        let _ = self.sender.send(Event::Checkpointed);
+        if let Some(pause) = self.checkpoint_pause {
+            std::thread::sleep(pause);
+        }
+    }
+
+    fn recovered(&mut self, distinct: u64, queued: u64) {
+        let _ = self.sender.send(Event::Recovered(distinct, queued));
     }
 
     fn initial_states_progress(&mut self, count: u64) {
@@ -1588,6 +1617,41 @@ fn check_spec(
     if recover.is_some() && dump.is_some() {
         return report_not_native(printer, "-recover with -dump");
     }
+    // -checkpoint's minutes, where they aren't zero, and the checkpoint the binary wrote that
+    // -recover names (`tla_engine::checkpoint`), which it goes on from. A directory of TLC's own
+    // checkpoint, which the binary can't read, declines below.
+    // TLC holds the interval in milliseconds as Java's int arithmetic computes them
+    // (`chkptDuration = val * 1000 * 60`), which the command line has checked aren't negative.
+    let checkpoint_millis = args
+        .first("-checkpoint")
+        .and_then(|minutes| minutes.parse::<i32>().ok())
+        .map(|minutes| minutes.wrapping_mul(1000).wrapping_mul(60))
+        .filter(|&millis| millis > 0);
+    let native_recover = recover.filter(|directory| {
+        printer.host.is_file_system()
+            && tla_engine::checkpoint::file_in(&printer.host.current_dir().join(directory))
+                .is_file()
+    });
+    if checkpoint_millis.is_some() || native_recover.is_some() {
+        let why = if !printer.host.is_file_system() {
+            Some("-checkpoint into a host's files")
+        } else if simulation.is_some() {
+            Some("-checkpoint or -recover in a simulation")
+        } else if dfid.is_some() {
+            Some("-checkpoint or -recover with -dfid")
+        } else if args.has("-continue") {
+            Some("-checkpoint or -recover with -continue")
+        } else if native_recover.is_some() && args.has("-coverage") {
+            // TLC's report counts only what it evaluates after recovering, which the coverage
+            // pass, replaying the whole run, doesn't.
+            Some("-recover with -coverage")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return report_not_native(printer, why);
+        }
+    }
     // `-dump dot,...` writes the state graph (`DotStateWriter`), with the options its word holds.
     let dot = match dump {
         Some([word, _]) => Some(DotOptions::parse(word)),
@@ -1669,7 +1733,7 @@ fn check_spec(
     // normalizes; the binary recovers from none, and reports why it can't read the file.
     // The exception escapes into `TLC.process`'s catch, whose finally block still prints
     // EC.TLC_FINISHED.
-    if let Some(directory) = recover {
+    if let Some(directory) = recover.filter(|_| native_recover.is_none()) {
         let start = Instant::now();
         let path = tla_values::java_file_path(&format!("{directory}//vars.chkpt"));
         let reason = match printer.host.platform() {
@@ -2772,6 +2836,97 @@ fn check_spec(
             return report_not_native(printer, reason);
         }
     }
+    // TLC recovers without checking the assumptions again (`ModelChecker.modelCheckImpl`),
+    // which the search does as it starts.
+    if native_recover.is_some() && !ir.model.startup.assumptions.is_empty() {
+        return report_not_native(printer, "-recover of a spec with assumptions");
+    }
+    // The search computes the initial states again to check the checkpoint against, which TLC
+    // doesn't, so what the initial predicate or an initial state's checks print, write, run, set
+    // in a register or draw at random would happen once more.
+    if native_recover.is_some()
+        && ir.builtins.iter().any(|builtin| {
+            [
+                "Print",
+                "PrintT",
+                "AssertEq",
+                "TLCSet",
+                "TLCGetAndSet",
+                "RandomElement",
+                "RandomSubset",
+                "RandomSubsetSet",
+                "RandomSetOfSubsets",
+                "TestRandomSetOfSubsets",
+                "JsonSerialize",
+                "ndJsonSerialize",
+                "Serialize",
+                "CSVWrite",
+                "IOExec",
+                "IOExecTemplate",
+                "IOEnvExec",
+                "IOEnvExecTemplate",
+            ]
+            .contains(&&*ir.texts[builtin.name as usize])
+        })
+    {
+        return report_not_native(
+            printer,
+            "-recover of a spec whose initial states print, write, set registers or draw at random",
+        );
+    }
+    // The directory TLC checkpoints into, its metadir, as it names it in TLC_CHECKPOINT_START:
+    // the directory -recover names, with a separator, or one named for the start time
+    // (`FileUtil.makeMetaDir`) in -metadir, or in `states` in the spec's directory.
+    let checkpoint_run = checkpoint_millis.map(|_| match native_recover {
+        Some(directory) => format!("{directory}/"),
+        None => {
+            let root = match args.first("-metadir") {
+                Some(metadir) => metadir.to_string(),
+                None => match Path::new(spec_path).parent() {
+                    Some(parent) if Path::new(spec_path).is_absolute() => {
+                        format!("{}/states", parent.display())
+                    }
+                    _ => "states".into(),
+                },
+            };
+            // SimpleDateFormat("yy-MM-dd-HH-mm-ss") of the start.
+            let date = printer.date();
+            format!("{root}/{}", date[2..].replace([' ', ':'], "-"))
+        }
+    });
+    let checkpoint = match (&checkpoint_run, checkpoint_millis) {
+        (Some(run), Some(millis)) => {
+            let directory = printer.host.current_dir().join(run);
+            if std::fs::create_dir_all(&directory).is_err() {
+                return report_not_native(printer, "-checkpoint into a directory it can't make");
+            }
+            // PROVE_IT_TEST_CHECKPOINT_EVERY_LEVEL, for tests: a checkpoint as each level
+            // starts, rather than every -checkpoint minutes.
+            let every = if printer
+                .host
+                .get_variable("PROVE_IT_TEST_CHECKPOINT_EVERY_LEVEL")
+                .is_some()
+            {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(millis as u64)
+            };
+            printer.metadir = Some(directory.clone());
+            Some(tla_engine::checkpoint::CheckpointTo { directory, every })
+        }
+        _ => None,
+    };
+    // PROVE_IT_TEST_CHECKPOINT_PAUSE_MS, for tests: how long the search waits after each
+    // checkpoint, so that a test can stop the process with a checkpoint written.
+    let checkpoint_pause = printer
+        .host
+        .get_variable("PROVE_IT_TEST_CHECKPOINT_PAUSE_MS")
+        .and_then(|milliseconds| milliseconds.parse().ok())
+        .map(std::time::Duration::from_millis);
+    if let Some(directory) = native_recover.filter(|_| printer.metadir.is_none()) {
+        printer.metadir = Some(printer.host.current_dir().join(directory));
+    }
+    let recovering = native_recover.map(|directory| format!("{directory}/"));
     let json_files = if printer.host.is_file_system() {
         JsonFiles::System
     } else {
@@ -2818,6 +2973,8 @@ fn check_spec(
         large_region_advice: printer.host.large_region_advice(),
         json_files: json_files.clone(),
         adopter: Some(get_adopter(&ir, workers, printer.is_tool)),
+        checkpoint,
+        recover: native_recover.map(|directory| printer.host.current_dir().join(directory)),
         is_debugged: debugging.is_some(),
         ..Settings::default()
     };
@@ -2835,6 +2992,8 @@ fn check_spec(
     let is_plain = printer.host.is_plain();
     // How many initial states TLC generated, which TLCGet("stats") reports.
     let mut initial_generated = 0;
+    // Whether a recovered search has checked the checkpoint against the initial states.
+    let mut is_recovered = false;
     // When the check of the temporal properties part way through the search that found a
     // counterexample started.
     let mut checking = None;
@@ -2867,6 +3026,7 @@ fn check_spec(
             relay.is_scoped_substituted = is_scoped_substituted;
             relay.dfid = settings.dfid;
             relay.coverage_countdown = coverage::get_countdown(args);
+            relay.checkpoint_pause = checkpoint_pause;
             relay.debugger = session;
             let outcome = search(ir, &settings, &mut relay);
             // Under -dump dot the graph stands for the dump.
@@ -2904,6 +3064,47 @@ fn check_spec(
                 match event {
                     Event::DfidLevel(level, generated, distinct) => {
                         printer.print(2205, Level::None, &format!("Starting level {level}: {generated} states generated, {distinct} distinct states found."));
+                    }
+                    // TLC recovers in place of computing the initial states, which the search
+                    // computes again to check the checkpoint against.
+                    Event::InitialStatesStarted
+                    | Event::InitialStatesProgress(_)
+                    | Event::InitialStates(..)
+                        if recovering.is_some() => {}
+                    // TLC doesn't compute the initial states it recovers in place of, so it
+                    // can't warn of what they evaluate.
+                    Event::Warning(_) if recovering.is_some() && !is_recovered => {
+                        declined.get_or_insert_with(|| {
+                            "-recover of a spec whose initial states TLC would warn of".to_owned()
+                        });
+                    }
+                    Event::Recovered(distinct, queued) => {
+                        is_recovered = true;
+                        initial_generated = distinct;
+                        let directory = recovering.as_deref().unwrap_or_default();
+                        printer.print(
+                            2197,
+                            Level::None,
+                            &format!("Starting recovery from checkpoint {directory}"),
+                        );
+                        printer.print(
+                            2198,
+                            Level::None,
+                            &format!("Recovery completed. {distinct} states examined. {queued} states on queue."),
+                        );
+                    }
+                    Event::Checkpointing => {
+                        let run = checkpoint_run.as_deref().unwrap_or_default();
+                        printer.print(2195, Level::None, &format!("Checkpointing of run {run}"));
+                    }
+                    Event::Checkpointed => {
+                        let date = printer.date();
+                        printer.print(
+                            2196,
+                            Level::None,
+                            &format!("Checkpointing completed at ({date})"),
+                        );
+                        printer.flush();
                     }
                     Event::InitialStatesStarted if dfid.is_some() => {}
                     Event::InitialStatesStarted => printer.print(
@@ -3029,6 +3230,15 @@ fn check_spec(
             "printing a value whose text depends on how TLC built it",
         );
     }
+    // TLCGet("stats").initial in a POSTCONDITION: after a recovery, the states the checkpoint
+    // held, as TLC sets its count of initial states to them (`ModelChecker.recover`).
+    let postcondition_initial = |counts: &tla_engine::search::Counts| {
+        if recovering.is_some() {
+            initial_generated
+        } else {
+            counts.initial_generated
+        }
+    };
     // A search that found no state hands none over, and one that stopped computing its initial
     // states hands over none of those it found.
     let is_stateless = matches!(
@@ -3070,6 +3280,19 @@ fn check_spec(
             ))
     {
         return report_not_native(printer, "-continue to a search that stops");
+    }
+    // TLC takes a checkpoint as it stops at an error with states left on its queue, whatever the
+    // interval (`ModelChecker.cleanup`), which the search doesn't.
+    if checkpoint_millis.is_some()
+        && matches!(
+            &outcome,
+            SearchOutcome::Stopped { violation: Some(violation), .. } if violation.counts.queued > 0
+        )
+    {
+        return report_not_native(
+            printer,
+            "-checkpoint of a search that stops at an error with states queued",
+        );
     }
     // Where an invariant fails to evaluate, TLC expands the state again to print the call stack,
     // and writes the new states it finds then too.
@@ -3225,7 +3448,7 @@ fn check_spec(
                             queued: counts.queued,
                             depth: counts.depth,
                         },
-                        counts.initial_generated,
+                        postcondition_initial(&counts),
                         start,
                     );
                     return print_violation(
@@ -3311,7 +3534,7 @@ fn check_spec(
                         &ir,
                         Some(&possible),
                         &statistics,
-                        counts.initial_generated,
+                        postcondition_initial(&counts),
                         start,
                     ),
                     &statistics,
@@ -3349,7 +3572,7 @@ fn check_spec(
                     &ir,
                     Some(&possible),
                     &statistics,
-                    counts.initial_generated,
+                    postcondition_initial(&counts),
                     start,
                 );
                 let checked = match check_postconditions(&ir, &run, registers.as_deref()) {

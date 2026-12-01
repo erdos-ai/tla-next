@@ -7213,13 +7213,16 @@ violation).
   had reported that no `num` was given), `-invlevel <level>` (a level that isn't plain digits,
   as `-1`, which TLC pastes as written into an expression of its own), `-suppressMessages <code>`
   and `-messagesAsErrors <code>` (a code whose message the binary doesn't control, as `2143`),
-  `-checkpoint <minutes>`, `several codes both suppressed and made errors` (TLC names them in a
+  `several codes both suppressed and made errors` (TLC names them in a
   HashSet's order), `an error in the command line after -fpmem's notice` and `-fpmem's notice with
   several specifications` (TLC prints the notice of an absolute `-fpmem` as it reads the option),
   `-userFile into a file it can't create` (TLC creates the file as it reads the option; the binary
   declines a path that names a directory), `-dump class,` of one of TLC's own `IStateWriter` classes and
   `-dump class, with a class path beyond the jar`, `-dump into the meta directory`, `-dfid with -dump into a file it can't keep`, `-recover with
-  -dump` and `-recover from a checkpoint`, `-view with a VIEW`, `-terse with a value TLC may keep
+  -dump` and `-recover from a checkpoint` (one of TLC's own, whose `vars.chkpt` the binary can't
+  read; it recovers from its own, `prove-it.chkpt`, which `-checkpoint` writes into the metadir as
+  a level starts), `-checkpoint or -recover` in a simulation, with `-dfid` or with `-continue`,
+  `-recover of a spec with assumptions` (TLC recovers without checking them again), `-checkpoint of a search that stops at an error with states queued` (TLC checkpoints then, whatever the interval), `-recover of a spec whose initial states print, write, set registers or draw at random` (the binary computes the initial states again to check the checkpoint, which TLC doesn't; `AssertEq` prints too), `-recover of a spec whose initial states TLC would warn of` (the same replay of them, which a warning like an EXCEPT of a field that isn't there shows), `-recover with -coverage` (TLC's report counts only what it evaluates after recovering; the coverage pass replays the whole run), `-view with a VIEW`, `-terse with a value TLC may keep
   lazy` (`-terse` keeps TLC from expanding such a value as it prints it, `TLCGlobals.expand`),
   `-continue to a search that stops`, `-continue with temporal properties`, `-continue with a
   POSTCONDITION`, `-difftrace in a simulation`, `-teSpecOutDir into a directory that isn't there`
