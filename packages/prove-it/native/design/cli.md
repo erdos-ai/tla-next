@@ -554,8 +554,9 @@ set TLC doesn't enumerate, such as Nat, which keeps an operation on it lazy),
 model without a VIEW as without the option, and declines one with a VIEW),
 `-help` and `-h` (TLC's usage text, as the jar at d8fb231 prints it, exit 1), `-userFile` (TLC
 creates the file as it reads the option, or rejects it with TLC's message where it can't, and
-Print and PrintT write their lines to it in place of the console; the binary declines a
-`-userFile` before an option TLC rejects), `-recover` (the binary recovers from no checkpoint: it
+Print and PrintT write their lines to it in place of the console; before an argument TLC
+rejects, the binary creates the files of the `-userFile` options TLC read first, and reports one
+it can't create in place of the later error, marked only where `-tool` came before it), `-recover` (the binary recovers from no checkpoint: it
 reports TLC's FileNotFoundException where `<directory>/vars.chkpt` can't be read, followed by the
 Finished line that `TLC.process`'s finally block prints, and declines one that can), and `-simulate`, `-generate`, `-depth` and `-aril`
 (below), and `-dfid` (depth-first iterative deepening, with the shapes it declines
@@ -577,11 +578,13 @@ the root module and moves it to TLC's module and line, and reports an expression
 parse as TLC does, after SANY. It declines an expression that fails SANY's analysis or its level
 check, an action or a temporal formula, the name of a definition, one of several lines, one of
 several modules, a root module with LOCAL definitions, `-invlevel` of a sign, and `-inv` under
-DFID, in a simulation, with -dumpTrace, -coverage or the trace exploration spec. A valid
+DFID, in a simulation, with -dumpTrace or -coverage, and an expression with INSTANCE (as
+`-invlevel`'s) beside the trace exploration spec, whose modules TLC then parses in another order. A valid
 `-postCondition module!operator` loads the module beside the root module and checks the operator's body at the end as a POSTCONDITION, before the
 configuration's, even where TLC computed it as it started (`ParameterizedSpecObj`); the binary
 follows one whose operator, without parameters, the root module finds in that module, and
-declines one beside a POSTCONDITION, -dumpTrace or the trace exploration spec's postcondition,
+declines one beside a POSTCONDITION or -dumpTrace, one of another module than the root module
+beside the trace exploration spec's postcondition,
 under DFID or in a simulation.
 TLC only adds these modules to the root module's `ModuleRelatives`
 (`ParameterizedSpecObj.findOrCreateParsedUnit`), which orders SANY's loading and analysis; SANY's

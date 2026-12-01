@@ -233,6 +233,14 @@ fn get_dump_format(flag: &str) -> Option<&'static str> {
 /// How the parsed options mark a code of SANY's.
 const SANY_CODE: &str = "sany:";
 
+/// The file of a -userFile, which TLC creates as it reads the option, and whether `-tool` came
+/// before it, which marks the error of one TLC can't create.
+#[derive(Debug, PartialEq)]
+pub struct UserFile {
+    pub path: String,
+    pub is_tool: bool,
+}
+
 /// The options and specs of a check, as `TLC.handleParameters` reads them.
 #[derive(Debug, Default)]
 pub struct Parsed {
@@ -257,7 +265,14 @@ impl Parsed {
     /// Reads the arguments in order and stops at the first that TLC rejects, as TLC does. With
     /// `is_tlc` the command line is `tlc2.TLC`'s, which takes one spec; without it, Prove It's
     /// own, which takes several without `-config`. Malformed invocations report TLC's first error.
+    #[cfg(test)]
     pub fn parse(args: &[String], is_tlc: bool) -> Result<Self, Stop> {
+        Self::parse_reading(args, is_tlc).map_err(|(stop, _)| stop)
+    }
+
+    /// As `parse`, with the -userFile files TLC read before the argument it stops at, which it
+    /// created as it read them.
+    pub fn parse_reading(args: &[String], is_tlc: bool) -> Result<Self, (Stop, Vec<UserFile>)> {
         let result = Self::parse_options(args, is_tlc);
         if is_tlc {
             return result;
@@ -277,23 +292,36 @@ impl Parsed {
             }
             Err(reason) => match Self::parse_options(args, true) {
                 // TLC may reject the second input before it reaches a later invalid option.
-                Err(error @ Stop::Error { .. }) => Err(error),
+                Err(error @ (Stop::Error { .. }, _)) => Err(error),
                 _ => Err(reason),
             },
             other => other,
         }
     }
 
-    fn parse_options(args: &[String], is_tlc: bool) -> Result<Self, Stop> {
+    fn parse_options(args: &[String], is_tlc: bool) -> Result<Self, (Stop, Vec<UserFile>)> {
         let mut parsed = Self::default();
         match Self::read_options(args, is_tlc, &mut parsed) {
             // TLC prints the notice of an absolute -fpmem before it reports a later option.
-            Err(Stop::Error { .. } | Stop::Usage) if parsed.is_fpmem_absolute() => Err(
+            Err(Stop::Error { .. } | Stop::Usage) if parsed.is_fpmem_absolute() => Err((
                 Stop::NotNative("an error in the command line after -fpmem's notice".into()),
-            ),
-            Err(stop) => Err(stop),
+                Vec::new(),
+            )),
+            Err(stop) => Err((stop, parsed.get_user_files())),
             Ok(()) => Ok(parsed),
         }
+    }
+
+    /// The files of the -userFile options, in the order TLC reads them.
+    pub fn get_user_files(&self) -> Vec<UserFile> {
+        self.options
+            .iter()
+            .filter(|(option, _)| option == "-userFile")
+            .map(|(_, values)| UserFile {
+                path: values[0].clone(),
+                is_tool: values[1] == "true",
+            })
+            .collect()
     }
 
     /// The codes every time the option is given lists.
@@ -992,12 +1020,15 @@ impl Parsed {
                 )?],
                 // The file Print and PrintT write to in place of the console, which TLC creates as
                 // it reads the option (check.rs creates it).
-                "-userFile" => vec![take(
-                    args,
-                    &mut index,
-                    "need to specify the full qualified file.",
-                    is_tool,
-                )?],
+                "-userFile" => vec![
+                    take(
+                        args,
+                        &mut index,
+                        "need to specify the full qualified file.",
+                        is_tool,
+                    )?,
+                    is_tool.to_string(),
+                ],
                 // TLC takes a format and a file, and knows the format in any case; the binary
                 // declines the trace's constraint a known one adds.
                 _ if arg.eq_ignore_ascii_case("-loadTrace") => {

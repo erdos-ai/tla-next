@@ -7164,8 +7164,8 @@ violation).
   `-checkpoint <minutes>`, `several codes both suppressed and made errors` (TLC names them in a
   HashSet's order), `an error in the command line after -fpmem's notice` and `-fpmem's notice with
   several specifications` (TLC prints the notice of an absolute `-fpmem` as it reads the option),
-  `-userFile before an option TLC stops at` and `-userFile into a file it can't create` (TLC creates
-  the file as it reads the option), `-dump class,` of one of TLC's own `IStateWriter` classes and
+  `-userFile into a file it can't create` (TLC creates the file as it reads the option; the binary
+  declines a path that names a directory), `-dump class,` of one of TLC's own `IStateWriter` classes and
   `-dump class, with a class path beyond the jar`, `-dump into the meta directory`, `-dfid with -dump into a file it can't keep`, `-recover with
   -dump` and `-recover from a checkpoint`, `-view with a VIEW`, `-terse with a value TLC may keep
   lazy` (`-terse` keeps TLC from expanding such a value as it prints it, `TLCGlobals.expand`),

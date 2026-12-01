@@ -40,6 +40,98 @@ fn reports_configured_and_missing_inputs_as_tlc() {
     }
 }
 
+// TLC creates the file of a -userFile as it reads the option (`new FileWriter`), so the files of
+// the ones before the argument it rejects are there, empty, and one after it isn't. Recorded from
+// TLC at d8fb231.
+#[test]
+fn creates_the_user_files_tlc_read_before_it_stopped() {
+    const USAGE: &str = "Usage: java tlc2.TLC [-help] [-option] inputfile\n";
+    struct Case {
+        args: &'static [&'static str],
+        error: &'static str,
+        made: &'static [&'static str],
+        absent: &'static [&'static str],
+    }
+    let cases = [
+        Case {
+            args: &["-userFile", "u.txt", "-bogus", "Spec"],
+            error: "Error: Error: unrecognized option: -bogus\n",
+            made: &["u.txt"],
+            absent: &[],
+        },
+        Case {
+            args: &["-bogus", "-userFile", "u.txt"],
+            error: "Error: Error: unrecognized option: -bogus\n",
+            made: &[],
+            absent: &["u.txt"],
+        },
+        Case {
+            args: &[
+                "-userFile",
+                "u.txt",
+                "-userFile",
+                "v.txt",
+                "-fp",
+                "x",
+                "Spec",
+            ],
+            error: "Error: Error: A number for -fp is required. But encountered x\n",
+            made: &["u.txt", "v.txt"],
+            absent: &[],
+        },
+        Case {
+            args: &["-userFile", "u.txt", "-userFile"],
+            error: "Error: Error: need to specify the full qualified file.\n",
+            made: &["u.txt"],
+            absent: &[],
+        },
+        Case {
+            args: &["-userFile", "u.txt"],
+            error: "Error: Error: Missing input TLA+ module.\n",
+            made: &["u.txt"],
+            absent: &[],
+        },
+    ];
+    for (
+        index,
+        Case {
+            args,
+            error,
+            made,
+            absent,
+        },
+    ) in cases.into_iter().enumerate()
+    {
+        let directory = std::env::temp_dir().join(format!(
+            "prove-it-cli-user-file-{}-{index}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("a directory");
+        let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .arg("tlc2.TLC")
+            .args(args)
+            .current_dir(&directory)
+            .output()
+            .expect("the binary runs");
+        let text: String = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.starts_with("TLC2 Version"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(text, format!("{error}{USAGE}"), "{args:?}");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        for name in made {
+            let written = std::fs::read(directory.join(name)).expect("the user file");
+            assert!(written.is_empty(), "{args:?}");
+        }
+        for name in absent {
+            assert!(!directory.join(name).exists(), "{args:?}");
+        }
+        std::fs::remove_dir_all(directory).expect("removed");
+    }
+}
+
 #[test]
 fn keeps_the_native_batch_launcher() {
     let directory = std::env::temp_dir().join(format!("prove-it-cli-batch-{}", std::process::id()));

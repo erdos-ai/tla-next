@@ -232,9 +232,25 @@ fn may_build_lazy_value(ir: &tla_ir::Ir) -> bool {
         })
 }
 
-/// Whether the command line gives -userFile, whose file TLC creates as it reads the option.
-fn is_before_user_file(args: &[String]) -> bool {
-    args.iter().any(|arg| arg == "-userFile")
+/// Creates the files of the -userFile options in the order TLC read them, as `new FileWriter(file)`
+/// does, which creates the file or empties it. TLC reports one it can't create as it reads the
+/// option, before any later argument; the exit code of that report, or of the decline, is the
+/// error.
+fn create_user_files(files: &[crate::args::UserFile], output: &mut Output<'_>) -> Result<(), i32> {
+    for file in files {
+        let path = Path::new(&file.path);
+        if output.host.write_file(path, b"", false) {
+            continue;
+        }
+        if !crate::host::is_directory_there(output.host, path) {
+            return Err(print_command_line_error(
+                &mut Printer::new(file.is_tool, true, output),
+                "Error: Failed to create user output log file.",
+            ));
+        }
+        return Err(not_native(output, "-userFile into a file it can't create"));
+    }
+    Ok(())
 }
 
 pub(crate) fn not_native(output: &mut Output<'_>, what: &str) -> i32 {
@@ -248,16 +264,11 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
     if java.tlc_version == Some(TlcVersion::V1_7_4) {
         return not_native(output, "TLC 1.7.4");
     }
-    let parsed = match Parsed::parse(args, is_tlc) {
+    let parsed = match Parsed::parse_reading(args, is_tlc) {
         Ok(parsed) => parsed,
-        Err(Stop::NotNative(what)) => return not_native(output, &what),
-        // TLC creates the file of a -userFile as it reads the option, before it reads a later
-        // one it rejects, which the binary doesn't follow.
-        Err(Stop::Error { .. } | Stop::Usage) if is_before_user_file(args) => {
-            return not_native(output, "-userFile before an option TLC stops at");
-        }
+        Err((Stop::NotNative(what), _)) => return not_native(output, &what),
         // A class path beyond the jar may hold the -dump class's writer.
-        Err(Stop::Error { message, .. })
+        Err((Stop::Error { message, .. }, _))
             if message.starts_with("Trying to instantiate a custom IStateWriter")
                 && java.origin_profile(
                     java.class_path
@@ -267,11 +278,17 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
         {
             return not_native(output, "-dump class, with a class path beyond the jar");
         }
-        Err(Stop::Error { message, is_tool }) => {
+        Err((Stop::Error { message, is_tool }, user_files)) => {
+            if let Err(code) = create_user_files(&user_files, output) {
+                return code;
+            }
             return print_command_line_error(&mut Printer::new(is_tool, true, output), &message);
         }
         // TLC prints the usage text alone, with no message code even under -tool.
-        Err(Stop::Usage) => {
+        Err((Stop::Usage, user_files)) => {
+            if let Err(code) = create_user_files(&user_files, output) {
+                return code;
+            }
             let _ = output.out.write_all(TLC_USAGE.as_bytes());
             return 1;
         }
@@ -297,25 +314,8 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
             );
         }
     }
-    // `new FileWriter(file)`, which creates the file or empties it; TLC reports one it can't
-    // create as it reads the option, before the other options' checks after the last
-    // (`handleParameters`), which the binary has made.
-    for (option, values) in &parsed.options {
-        if option != "-userFile" {
-            continue;
-        }
-        let path = Path::new(&values[0]);
-        if output.host.write_file(path, b"", false) {
-            continue;
-        }
-        if !crate::host::is_directory_there(output.host, path) {
-            let is_tool = parsed.has("-tool");
-            return print_command_line_error(
-                &mut Printer::new(is_tool, true, output),
-                "Error: Failed to create user output log file.",
-            );
-        }
-        return not_native(output, "-userFile into a file it can't create");
+    if let Err(code) = create_user_files(&parsed.get_user_files(), output) {
+        return code;
     }
     // With -cleanup TLC deletes the `states` directory where it runs (TLC.java:1274), which the
     // binary doesn't.
@@ -1743,10 +1743,18 @@ fn check_spec(
         };
         let why = if dfid.is_some() || simulation.is_some() {
             Some("-postCondition in DFID or a simulation")
-        } else if args.has(crate::args::DUMP_TRACE)
-            || is_trace_recorded(args, spec_path, printer.host.platform())
-        {
+        } else if args.has(crate::args::DUMP_TRACE) {
             Some("-postCondition beside the trace modules' postconditions")
+        // A module TLC adds for the command line is parsed in another order beside the trace
+        // exploration spec's; the root module itself adds none.
+        } else if is_trace_recorded(args, spec_path, printer.host.platform())
+            && post_conditions.iter().any(|(module, _)| {
+                Path::new(spec_path)
+                    .file_stem()
+                    .is_none_or(|root| root.to_string_lossy() != *module)
+            })
+        {
+            Some("-postCondition of another module beside the trace exploration spec")
         } else if post_conditions
             .iter()
             .any(|(module, def)| !is_name(module) || !is_name(def) || module.starts_with('_'))
@@ -1813,11 +1821,16 @@ fn check_spec(
         };
         let why = if dfid.is_some() || simulation.is_some() {
             Some("-inv in DFID or a simulation")
-        } else if args.has(crate::args::DUMP_TRACE)
-            || is_trace_spec_written(args, spec_path, printer.host.platform())
-            || args.has("-coverage")
+        } else if args.has(crate::args::DUMP_TRACE) || args.has("-coverage") {
+            Some("-inv with -dumpTrace or -coverage")
+        // The modules an expression names after INSTANCE, as -invlevel's does, are parsed in
+        // another order beside the trace exploration spec's.
+        } else if is_trace_spec_written(args, spec_path, printer.host.platform())
+            && invariants
+                .iter()
+                .any(|values| values.iter().any(|value| value.contains("INSTANCE")))
         {
-            Some("-inv with -dumpTrace, -coverage or the trace exploration spec")
+            Some("-inv of an expression with INSTANCE beside the trace exploration spec")
         } else if source.contains("LOCAL") || source.contains("__Debugger") {
             Some("-inv of a root module with LOCAL definitions")
         } else if invariants.iter().any(|values| {
