@@ -4,6 +4,8 @@
 //! exit status, with the directory as `{directory}`, recorded with TLC 40a7882, whose
 //! `tla2sany.drivers` and `util` packages are d8fb231's.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -34,7 +36,7 @@ fn get_specs(name: &str) -> PathBuf {
     let directory =
         std::env::temp_dir().join(format!("prove-it-sany-{name}-{}", std::process::id()));
     copy_directory(&fixtures.join("specs"), &directory);
-    std::fs::canonicalize(&directory).expect("a real path")
+    common::get_working_path(&directory)
 }
 
 #[test]
@@ -43,13 +45,23 @@ fn runs_sanys_command_line_as_sany_does() {
     let cases = std::fs::read_to_string(fixtures.join("cases.txt")).expect("the cases");
     let directory = get_specs("cases");
     let read = |name: &str, extension: &str| {
-        std::fs::read_to_string(
+        let recorded = std::fs::read_to_string(
             fixtures
                 .join("recorded")
                 .join(format!("{name}.{extension}")),
         )
-        .unwrap_or_default()
-        .replace("{directory}", &directory.display().to_string())
+        .unwrap_or_default();
+        recorded
+            .split_inclusive('\n')
+            .map(|line| {
+                if line.starts_with("Parsing file ") {
+                    line.replace('/', std::path::MAIN_SEPARATOR_STR)
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<String>()
+            .replace("{directory}", &directory.display().to_string())
     };
     for case in cases.lines() {
         let (name, args) = case.split_once('|').expect("a name and arguments");
@@ -83,13 +95,14 @@ fn names_a_standard_module_as_tlc_does() {
             "",
             "****** SANY2 Version 2.2 created 08 July 2020",
             "",
-            &format!("Parsing file {}/N.tla", directory.display())
+            &format!("Parsing file {}", directory.join("N.tla").display())
         ]
     );
+    let sep = std::path::MAIN_SEPARATOR;
     assert!(
         lines[4].starts_with("Parsing file ")
-            && lines[4].contains("/tlc-")
-            && lines[4].ends_with("/Naturals.tla"),
+            && lines[4].contains(&format!("{sep}tlc-"))
+            && lines[4].ends_with(&format!("{sep}Naturals.tla")),
         "{stdout}"
     );
     assert_eq!(

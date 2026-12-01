@@ -109,8 +109,9 @@ impl Host for ReplHost<'_> {
     fn class_origin(&self, directories: &[&Path], name: &str) -> ClassOrigin {
         self.host.class_origin(directories, name)
     }
-    fn get_file_describer<'h>(&'h self, files: &Files) -> FileDescription<'h> {
-        self.host.get_file_describer(files)
+    fn get_file_describer<'h>(&'h self, _: &Files) -> FileDescription<'h> {
+        // The REPL captures SANY's parsing progress in ToolIO. Only the errors reach the user.
+        Box::new(|name, _| Ok(format!("{name}.tla")))
     }
     fn get_variable(&self, name: &str) -> Option<String> {
         self.host.get_variable(name)

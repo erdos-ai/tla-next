@@ -4,6 +4,8 @@
 
 use std::process::{Command, Output};
 
+const EOL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
 fn repl(arguments: &[&str]) -> Output {
     let directory = std::env::temp_dir().join(format!("prove-it-repl-{}", std::process::id()));
     std::fs::create_dir_all(&directory).expect("a directory");
@@ -69,7 +71,7 @@ fn prints_a_value_as_tlc_words_it() {
         ),
         ("IF 1 < 2 THEN \"y\" ELSE \"n\"", "\"y\""),
     ] {
-        assert_eq!(printed(expression), format!("{value}\n"), "{expression}");
+        assert_eq!(printed(expression), format!("{value}{EOL}"), "{expression}");
     }
 }
 
@@ -86,7 +88,7 @@ fn evaluates_with_the_modules_the_repl_extends() {
         ("ToString(3)", "\"3\""),
         ("-5 % 3", "1"),
     ] {
-        assert_eq!(printed(expression), format!("{value}\n"), "{expression}");
+        assert_eq!(printed(expression), format!("{value}{EOL}"), "{expression}");
     }
 }
 
@@ -108,7 +110,7 @@ fn prints_a_failed_evaluation_on_one_line_without_its_place() {
     ] {
         assert_eq!(
             printed(expression),
-            format!("Error evaluating expression: '{expression}'\n{message}\n")
+            format!("Error evaluating expression: '{expression}'{EOL}{message}{EOL}")
         );
     }
 }
@@ -129,7 +131,7 @@ fn prints_an_eval_exception_as_java_words_it() {
         assert_eq!(
             printed(expression),
             format!(
-                "Error evaluating expression: '{expression}'\ntlc2.tool.EvalException: {message}\n"
+                "Error evaluating expression: '{expression}'{EOL}tlc2.tool.EvalException: {message}{EOL}"
             )
         );
     }
@@ -139,11 +141,15 @@ fn prints_an_eval_exception_as_java_words_it() {
 fn prints_the_errors_of_an_expression_sany_rejects() {
     assert_eq!(
         printed("x + y"),
-        "Error evaluating expression: 'x + y'\n[line 6, col 14 to line 6, col 14 of module tlarepl\n\nUnknown operator: `x'., line 6, col 18 to line 6, col 18 of module tlarepl\n\nUnknown operator: `y'.]\n"
+        format!(
+            "Error evaluating expression: 'x + y'{EOL}[line 6, col 14 to line 6, col 14 of module tlarepl\n\nUnknown operator: `x'., line 6, col 18 to line 6, col 18 of module tlarepl\n\nUnknown operator: `y'.]{EOL}"
+        )
     );
     assert_eq!(
         printed("1 +"),
-        "Error evaluating expression: '1 +'\n[In module tlarepl\n\nCould not parse module tlarepl from file tlarepl.tla]\n"
+        format!(
+            "Error evaluating expression: '1 +'{EOL}[In module tlarepl\n\nCould not parse module tlarepl from file tlarepl.tla]{EOL}"
+        )
     );
 }
 
@@ -185,13 +191,11 @@ fn declines_what_it_does_not_follow() {
 
 #[test]
 fn declines_a_class_path_that_may_hold_the_community_modules() {
+    let class_path = std::env::join_paths(["tla2tools.jar", "CommunityModules-deps.jar"]).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
-        .args([
-            "-cp",
-            "tla2tools.jar:CommunityModules-deps.jar",
-            "tlc2.REPL",
-            "1",
-        ])
+        .arg("-cp")
+        .arg(class_path)
+        .args(["tlc2.REPL", "1"])
         .env_remove("JAVA_TOOL_OPTIONS")
         .env_remove("JDK_JAVA_OPTIONS")
         .env_remove("_JAVA_OPTIONS")
@@ -206,17 +210,29 @@ fn declines_a_class_path_that_may_hold_the_community_modules() {
 
 #[test]
 fn prints_what_the_expression_prints_before_its_value_and_after_its_failure() {
-    assert_eq!(printed("Print(1, 2)"), "1  2\n2\n");
+    assert_eq!(printed("Print(1, 2)"), format!("1  2\n2{EOL}"));
     assert_eq!(
         printed("PrintT(\"hi\") /\\ PrintT({2, 1})"),
-        "\"hi\"\n{1, 2}\nTRUE\n"
+        format!("\"hi\"\n{{1, 2}}\nTRUE{EOL}")
     );
     assert_eq!(
         printed("PrintT(1) /\\ Assert(FALSE, \"x\")"),
-        "Error evaluating expression: 'PrintT(1) /\\ Assert(FALSE, \"x\")'\ntlc2.tool.EvalException: The first argument of Assert evaluated to FALSE; the second argument was:\n\"x\"\n1\n"
+        format!(
+            "Error evaluating expression: 'PrintT(1) /\\ Assert(FALSE, \"x\")'{EOL}tlc2.tool.EvalException: The first argument of Assert evaluated to FALSE; the second argument was:\n\"x\"{EOL}1\n"
+        )
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn declines_a_session_on_windows() {
+    assert_eq!(
+        declined(&[]),
+        "prove-it: not native yet: the REPL's session on Windows\n"
+    );
+}
+
+#[cfg(not(windows))]
 #[test]
 fn reads_a_session_from_input_that_is_no_terminal() {
     use std::io::Write as _;
@@ -278,6 +294,7 @@ fn declines_where_tlc_reads_a_configuration_of_the_working_directory() {
     );
 }
 
+#[cfg(not(windows))]
 #[test]
 fn ends_a_session_at_a_record_whose_fields_the_lines_before_it_may_reorder() {
     use std::io::Write as _;
@@ -316,6 +333,7 @@ fn ends_a_session_at_a_record_whose_fields_the_lines_before_it_may_reorder() {
     assert_eq!(output.status.code(), Some(1));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn runs_a_later_line_whose_records_of_several_fields_never_print() {
     use std::io::Write as _;

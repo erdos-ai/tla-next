@@ -1310,13 +1310,14 @@ fn declines_spass_where_it_isnt_installed() {
         .env_remove("TLAPM_CACHE_DIR")
         .output()
         .expect("the binary runs");
+    let reason = if cfg!(unix) {
+        "SPASS, which isn't on the PATH, where tlapm's report names its PATH"
+    } else {
+        "SPASS, which tlapm runs only on Unix"
+    };
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(
-        (output.status.code(), stderr(&output)),
-        (
-            Some(1),
-            format!(
-                "{NOT_NATIVE}spass declined: SPASS, which isn't on the PATH, where tlapm's report names its PATH\n"
-            )
-        )
+        stderr(&output),
+        format!("{NOT_NATIVE}spass declined: {reason}\n")
     );
 }

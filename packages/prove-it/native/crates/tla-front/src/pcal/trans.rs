@@ -68,7 +68,7 @@ impl PcalSession {
         !self.params.no_old
     }
 
-    /// Whether trans writes its files with Unix line ends whatever the platform's are.
+    /// Whether the command line included -unixEOL.
     pub fn uses_unix_eol(&self) -> bool {
         self.params.unix_eol
     }

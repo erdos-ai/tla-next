@@ -48,11 +48,8 @@ fn translates_each_fixture_as_pcal_trans_does_or_declines() {
         }
         native += 1;
         let expected = fixture.join("expected");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            std::fs::read_to_string(expected.join("stdout")).unwrap(),
-            "{name}"
-        );
+        let log = std::fs::read_to_string(expected.join("stdout")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), log, "{name}");
         let status = std::fs::read_to_string(expected.join("status")).unwrap();
         assert_eq!(output.status.code(), status.trim().parse().ok(), "{name}");
         assert_eq!(
@@ -62,15 +59,24 @@ fn translates_each_fixture_as_pcal_trans_does_or_declines() {
         );
         for file in [format!("{name}.tla"), format!("{name}.cfg")] {
             let written = std::fs::read(directory.join(&file)).ok();
-            let recorded = std::fs::read(expected.join(&file)).ok();
-            match recorded {
-                Some(recorded) => assert_eq!(written, Some(recorded), "{name}: {file}"),
-                // An untranslated module stays as it was, and no .cfg is written.
-                None if file.ends_with(".tla") => {
-                    assert_eq!(written, Some(input.clone()), "{name}: {file}")
+            // The recorder omits a module whose translation was byte-identical to its input on Unix.
+            let recorded = std::fs::read(expected.join(&file))
+                .ok()
+                .or_else(|| file.ends_with(".tla").then(|| input.clone()));
+            let rewrote = log
+                .lines()
+                .any(|line| line == format!("New file {file} written."));
+            let expected = recorded.map(|bytes| {
+                if cfg!(windows) && rewrote {
+                    String::from_utf8(bytes)
+                        .unwrap()
+                        .replace('\n', "\r\n")
+                        .into_bytes()
+                } else {
+                    bytes
                 }
-                None => assert_eq!(written, None, "{name}: {file}"),
-            }
+            });
+            assert_eq!(written, expected, "{name}: {file}");
         }
         std::fs::remove_dir_all(&directory).ok();
     }

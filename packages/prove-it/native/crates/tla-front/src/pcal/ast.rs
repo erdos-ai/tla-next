@@ -76,7 +76,7 @@ pub struct Params {
     pub input_version_number: f64,
     pub no_old: bool,
     pub no_cfg: bool,
-    /// -unixEOL: the files are written with Unix line ends on any platform.
+    /// Whether the command line requested -unixEOL.
     pub unix_eol: bool,
 }
 

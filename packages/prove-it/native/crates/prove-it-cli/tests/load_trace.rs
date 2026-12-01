@@ -1,10 +1,13 @@
 //! `-loadTrace json <file>`, against what TLC built at d8fb231 printed for the specs in
 //! tests/load-trace: `LoadInvariant.out` in TLC's default replaying the trace that `-tool
-//! -dumpTrace json LoadInvariant.json` wrote of an invariant violation, `LoadPartial.tool.out` and
+//! -dumpTrace json LoadInvariant.json` wrote of an invariant violation, `LoadInvariant.noTE.out` replaying it with `-noTE`,
+//! `LoadPartial.tool.out` and
 //! `LoadPartial.workers.out` with `-tool` (and `-workers 2`) replaying a trace of one of the spec's
 //! two variables and of a variable the spec lacks, whose VIEW keeps apart the states of each level
 //! past the trace, and `LevelView.tool.out` with `-tool`, a VIEW of the configuration's that reads
 //! TLCGet("level").
+
+mod common;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -88,6 +91,13 @@ fn replays_a_trace_as_tlc() {
             12,
         ),
         (
+            "invariant-no-te",
+            "LoadInvariant",
+            &["-loadTrace", "json", "LoadInvariant.json", "-noTE"][..],
+            "LoadInvariant.noTE.out",
+            12,
+        ),
+        (
             "partial",
             "LoadPartial",
             &["-tool", "-loadTrace", "JSON", "LoadPartial.json"][..],
@@ -118,6 +128,17 @@ fn replays_a_trace_as_tlc() {
     ] {
         let (actual_code, actual) = run(test, spec, args);
         let tlc = std::fs::read_to_string(fixture(expected)).expect("TLC's output");
+        if cfg!(windows) && test == "invariant" {
+            assert_eq!(actual_code, 1, "{test}");
+            assert_eq!(
+                actual,
+                format!(
+                    "prove-it: not native yet: {}\n",
+                    common::DECLINED_TRACE_SPEC
+                )
+            );
+            continue;
+        }
         assert_eq!(normalize(&actual), normalize(&tlc), "{test}");
         assert_eq!(actual_code, code, "{test}");
     }

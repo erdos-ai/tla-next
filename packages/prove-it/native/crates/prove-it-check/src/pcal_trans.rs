@@ -10,7 +10,6 @@ use tla_front::pcal::{
 };
 
 use crate::host::{FileKind, Host};
-use crate::host_path::Platform;
 use crate::messages::Output;
 use crate::overlay::FileOperation;
 
@@ -57,12 +56,10 @@ fn read_lines(host: &dyn Host, path: &Path) -> Read {
 }
 
 /// trans.WriteStringVectorToFile, whose BufferedWriter ends each line as the platform does.
-fn write_lines(host: &dyn Host, path: &Path, lines: &[String], is_unix_eol: bool) -> bool {
-    let end = match host.platform() {
-        _ if is_unix_eol => "\n",
-        Platform::Unix => "\n",
-        Platform::Windows => "\r\n",
-    };
+fn write_lines(host: &dyn Host, path: &Path, lines: &[String]) -> bool {
+    // -unixEOL sets a system property after JVM startup. BufferedWriter.newLine() still uses
+    // System.lineSeparator(), which Java captured at startup.
+    let end = host.platform().line_end();
     let text: String = lines.iter().flat_map(|line| [line.as_str(), end]).collect();
     host.write_file(path, text.as_bytes(), false)
 }
@@ -145,7 +142,7 @@ pub fn run_pcal_trans(args: &[String], output: &mut Output<'_>) -> Result<i32, S
         }
         host.apply(&FileOperation::Rename(module_path.clone(), old_path));
     }
-    if !write_lines(host, &module_path, &lines, session.uses_unix_eol()) {
+    if !write_lines(host, &module_path, &lines) {
         session.report_failure(&format!("Could not write file {input}.tla"));
         return Ok(finish(&session, output, ERROR));
     }
@@ -157,7 +154,7 @@ pub fn run_pcal_trans(args: &[String], output: &mut Output<'_>) -> Result<i32, S
             )),
             Some(existing) => {
                 let config = session.update_config(&input, existing, has_default_initialization);
-                if !write_lines(host, &config_path, &config, session.uses_unix_eol()) {
+                if !write_lines(host, &config_path, &config) {
                     session.report_failure(&format!("Could not write file {input}.cfg"));
                     return Ok(finish(&session, output, ERROR));
                 }
