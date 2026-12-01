@@ -1380,7 +1380,7 @@
   {
     "id": "spectacle/specs/RaftWithReconfigJointConsensus.cfg",
     "status": "error",
-    "tlcMilliseconds": 303848
+    "tlcMilliseconds": 1957
   },
   {
     "id": "spectacle/specs/RaftWithReconfigSingleServer.cfg",
@@ -2561,7 +2561,7 @@
   {
     "id": "summerset/tla+/bodega/Bodega_MC.cfg",
     "status": "error",
-    "tlcMilliseconds": 300052
+    "tlcMilliseconds": 14675
   },
   {
     "id": "summerset/tla+/bodega_refine_lease/BodegaRefine_MC.cfg",
