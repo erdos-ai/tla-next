@@ -10,12 +10,17 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::error::{Res, error_exn};
+use crate::isar::binds::{
+    DUMMY_PATTERN, TermBinds, expand_binds, is_dummy_pattern, reject_schematic,
+    replace_dummy_patterns,
+};
 use crate::isar::inner_syntax::Ast;
 use crate::pure::interrupt::check_stack;
 use crate::pure::name::bump_string;
 use crate::pure::term::{
-    Name, Term, TermNode, Typ, TypNode, betapplys, empty_sort, fold_atyps, fold_types, fun_t,
-    map_types, mk_abs, mk_app, mk_bound, mk_const, mk_free, mk_tfree, mk_tvar, mk_type, strip_comb,
+    Name, Term, TermNode, Typ, TypNode, betapplys, empty_sort, exists_subterm, fold_atyps,
+    fold_types, fun_t, map_types, mk_abs, mk_app, mk_bound, mk_const, mk_free, mk_tfree, mk_tvar,
+    mk_type, mk_var, strip_comb,
 };
 use crate::tla::logic::ConstInfo;
 
@@ -34,10 +39,23 @@ pub struct PropToCheck {
     pub fixed: Rc<HashSet<Name>>,
 }
 
-struct Inference {
+/// How Proof_Context reads the terms: in pattern mode a schematic variable is one to bind and `_`
+/// a dummy pattern; otherwise a schematic variable stands for the term bound to it.
+#[derive(Clone, Copy)]
+pub struct CheckMode<'binds> {
+    pub pattern: bool,
+    pub binds: &'binds TermBinds,
+    /// The types the context gives its fixed variables (`Variable.def_type`), which a statement's
+    /// propositions fix as they are read together.
+    pub fixed_types: &'binds HashMap<Name, Typ>,
+}
+
+struct Inference<'binds> {
     substitution: HashMap<i32, Typ>,
     free_types: HashMap<Name, Typ>,
+    var_types: HashMap<(Name, i32), Typ>,
     next_param: i32,
+    mode: CheckMode<'binds>,
 }
 
 fn fresh_param(inference: &mut Inference) -> Typ {
@@ -205,11 +223,6 @@ fn elaborate(
             };
             Ok((mk_free(name.clone(), ty.clone()), ty))
         }
-        // Proof.read_statement: a lemma's statement can't hold one. What binds them in a
-        // structured proof, `is` and `let`, isn't ported yet.
-        Ast::Var(name) => Err(error_exn(format!(
-            "Illegal schematic variable(s) in statement: ?{name}"
-        ))),
         Ast::Const(name) => {
             let ty = instantiate_scheme(inference, &const_type(scope, name)?);
             Ok((mk_const(name.clone(), ty.clone()), ty))
@@ -229,6 +242,33 @@ fn elaborate(
             let inner = [vec![(name.clone(), ty.clone())], bound.to_vec()].concat();
             let (body, body_type) = elaborate(scope, inference, fixed, &inner, body)?;
             Ok((mk_abs(name.clone(), ty.clone(), body), fun_t(ty, body_type)))
+        }
+        Ast::Var { name, index } => {
+            let key = (name.clone(), *index);
+            // Variable.def_type: outside a pattern, a bound variable has its term's type.
+            let bound_type = if inference.mode.pattern {
+                None
+            } else {
+                inference.mode.binds.get(&key).map(|bound| bound.0.clone())
+            };
+            let ty = match (bound_type, inference.var_types.get(&key)) {
+                (_, Some(known)) => known.clone(),
+                (Some(declared), None) => {
+                    let ty = instantiate_scheme(inference, &declared);
+                    inference.var_types.insert(key, ty.clone());
+                    ty
+                }
+                (None, None) => {
+                    let ty = fresh_param(inference);
+                    inference.var_types.insert(key, ty.clone());
+                    ty
+                }
+            };
+            Ok((mk_var(name.clone(), *index, ty.clone()), ty))
+        }
+        Ast::Dummy => {
+            let ty = fresh_param(inference);
+            Ok((mk_const(DUMMY_PATTERN, ty.clone()), ty))
         }
         Ast::Constrain { term, ty } => {
             let (term, term_type) = elaborate(scope, inference, fixed, bound, term)?;
@@ -303,16 +343,38 @@ fn expand_abbreviations(scope: &NameScope, term: &Term) -> Term {
 }
 
 pub fn check_props(scope: &NameScope, props: &[PropToCheck]) -> Res<Vec<Term>> {
+    let binds = TermBinds::new();
+    let fixed_types = HashMap::new();
+    let mode = CheckMode {
+        pattern: false,
+        binds: &binds,
+        fixed_types: &fixed_types,
+    };
+    check_terms(scope, props, Some(&mk_type("prop", Vec::new())), mode)
+}
+
+/// Syntax.check_terms: each term is constrained to `ty` where there is one (a proposition, or the
+/// type of the term a `let` pattern matches).
+pub fn check_terms(
+    scope: &NameScope,
+    props: &[PropToCheck],
+    ty: Option<&Typ>,
+    mode: CheckMode,
+) -> Res<Vec<Term>> {
     let mut inference = Inference {
         substitution: HashMap::new(),
-        free_types: HashMap::new(),
+        free_types: mode.fixed_types.clone(),
+        var_types: HashMap::new(),
         next_param: 0,
+        mode,
     };
     let elaborated = props
         .iter()
         .map(|prop| {
-            let (term, ty) = elaborate(scope, &mut inference, &prop.fixed, &[], &prop.ast)?;
-            unify(&mut inference, &ty, &mk_type("prop", Vec::new()))?;
+            let (term, term_type) = elaborate(scope, &mut inference, &prop.fixed, &[], &prop.ast)?;
+            if let Some(ty) = ty {
+                unify(&mut inference, &term_type, ty)?;
+            }
             Ok(term)
         })
         .collect::<Res<Vec<_>>>()?;
@@ -362,8 +424,47 @@ pub fn check_props(scope: &NameScope, props: &[PropToCheck]) -> Res<Vec<Term>> {
             None => ty.clone(),
         }
     }
-    Ok(expanded
+    // In a pattern the open parameters stay schematic, which matching may instantiate.
+    fn fix_pattern_type(names: &HashMap<i32, String>, ty: &Typ) -> Typ {
+        if let TypNode::Type { name, args, .. } = &**ty {
+            return mk_type(
+                name.clone(),
+                args.iter()
+                    .map(|arg| fix_pattern_type(names, arg))
+                    .collect(),
+            );
+        }
+        match param_index(ty) {
+            Some(index) => mk_tvar(
+                names.get(&index).map_or("'a", String::as_str),
+                0,
+                empty_sort(),
+            ),
+            None => ty.clone(),
+        }
+    }
+    let fixed: Vec<_> = expanded
         .iter()
-        .map(|term| map_types(&mut |ty| fix_type(&names, ty), term))
-        .collect())
+        .map(|term| {
+            if mode.pattern {
+                map_types(&mut |ty| fix_pattern_type(&names, ty), term)
+            } else {
+                map_types(&mut |ty| fix_type(&names, ty), term)
+            }
+        })
+        .collect();
+    if mode.pattern {
+        return Ok(replace_dummy_patterns(&fixed));
+    }
+    fixed
+        .iter()
+        .map(|term| {
+            if exists_subterm(&mut is_dummy_pattern, term) {
+                return Err(error_exn("Illegal dummy pattern(s) in term"));
+            }
+            let expanded = expand_binds(mode.binds, term)?;
+            reject_schematic(&expanded)?;
+            Ok(expanded)
+        })
+        .collect()
 }

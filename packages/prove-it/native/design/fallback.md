@@ -9321,8 +9321,15 @@ Runs the deleted TypeScript CLI printed as tlapm does only by chance:
   `~=`, `<=>`, `CHOOSE`, `==`), the numerals `1` to `15`, the integers' operators and schematic
   variables, so 2,054 of the 2,063 propositions of those proofs read; the other 9 hold Zenon's
   ` -.` for arith.minus, which no theory of Isabelle/TLA+ declares, so Isabelle rejects them too.
-  What remains is checking them: binding `is` patterns and `let`, the `of`, `OF` and `where`
-  attributes, and running each step's goal.
+  `is` patterns and `let` bind as Proof_Context's do (`isar/binds.rs`): the pattern is read with
+  `_` as a dummy, unified with the proposition by `Unify.matchers` (a higher-order pattern such as
+  `\\A x : ?P(x)` binds `?P` to an abstraction), and a later `?P(c)` reads the bound term
+  beta-reduced, with a block's bindings ending at `next` and `qed` and a claim's holding inside its
+  proof and after it. A proof reads its lemma's fixed variables at the types the lemma's
+  propositions gave them (`Variable.def_type`), which tlapm's obligations make TLA+'s one type or
+  operators over it. Eighteen of the twenty proofs bind every pattern, each pattern read back as
+  the proposition it matched; the other two stop at ` -.`. What remains is checking them: the
+  `of`, `OF` and `where` attributes, and running each step's goal.
 
 ### Known wrong outputs
 

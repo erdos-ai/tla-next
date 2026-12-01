@@ -19,8 +19,6 @@ fn tla_type() -> Typ {
 /// or a constant; a constant comes from notation.
 pub enum Ast {
     Name(Name),
-    /// A schematic variable, `?x`, which an `is` pattern or a `let` binds in a structured proof.
-    Var(Name),
     Const(Name),
     App {
         fun: Rc<Ast>,
@@ -35,12 +33,20 @@ pub enum Ast {
         term: Rc<Ast>,
         ty: Typ,
     },
+    /// A schematic variable `?name` or `?name.index`: in a pattern, what matching binds; elsewhere,
+    /// a term abbreviation an `is` or `let` bound before.
+    Var {
+        name: Name,
+        index: i32,
+    },
+    /// `_`, the dummy pattern, which matches anything and binds nothing.
+    Dummy,
 }
 
 enum Token {
     Id(String),
-    /// `?name`, without its `?`.
-    Var(String),
+    Var(Name, i32),
+    Dummy,
     Delimiter(String),
     String(String),
     End,
@@ -151,6 +157,29 @@ fn js_prefix(text: &str, length: usize) -> &str {
     &text[..end]
 }
 
+/// Lexicon.scan_vname after the `?` at `start`: an identifier, then `.` and an index, or else the
+/// index its trailing digits spell (`?x12` is `?x.12`). Returns the name, the index and where the
+/// variable ends.
+fn scan_var(text: &str, start: usize) -> (Name, i32, usize) {
+    let bytes = text.as_bytes();
+    let mut end = start + 1;
+    while end < bytes.len() && is_id_char(bytes[end]) {
+        end += 1;
+    }
+    let word = &text[start..end];
+    if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+        let mut index_end = end + 1;
+        while index_end < bytes.len() && bytes[index_end].is_ascii_digit() {
+            index_end += 1;
+        }
+        let index = text[end + 1..index_end].parse().unwrap_or(i32::MAX);
+        return (word.into(), index, index_end);
+    }
+    let name = word.trim_end_matches(|char: char| char.is_ascii_digit());
+    let index = word[name.len()..].parse().unwrap_or(0);
+    (name.into(), index, end)
+}
+
 fn tokenize(text: &str) -> Res<Vec<Token>> {
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
@@ -191,12 +220,18 @@ fn tokenize(text: &str) -> Res<Vec<Token>> {
             )));
         }
         if bytes[position] == b'?' && is_letter(bytes.get(position + 1)) {
-            let mut end = position + 2;
-            while end < bytes.len() && is_id_char(bytes[end]) {
-                end += 1;
-            }
-            tokens.push(Token::Var(text[position + 1..end].to_string()));
+            let (name, index, end) = scan_var(text, position + 1);
+            tokens.push(Token::Var(name, index));
             position = end;
+            continue;
+        }
+        if bytes[position] == b'_'
+            && !bytes
+                .get(position + 1)
+                .is_some_and(|byte| is_id_char(*byte))
+        {
+            tokens.push(Token::Dummy);
+            position += 1;
             continue;
         }
         if is_letter(bytes.get(position)) {
@@ -455,7 +490,8 @@ impl Parser {
             Token::End => "Inner syntax error at: end of input".to_string(),
             Token::String(text) => format!("Inner syntax error at: ''{text}''"),
             Token::Id(text) | Token::Delimiter(text) => format!("Inner syntax error at: {text}"),
-            Token::Var(text) => format!("Inner syntax error at: ?{text}"),
+            Token::Var(name, index) => format!("Inner syntax error at: {}", var_text(name, *index)),
+            Token::Dummy => "Inner syntax error at: _".to_string(),
         })
     }
 
@@ -683,9 +719,14 @@ impl Parser {
             Token::Id(text) => {
                 return Ok(term(Rc::new(Ast::Name(text.as_str().into())), MAX_PRIORITY));
             }
-            Token::Var(text) => {
-                return Ok(term(Rc::new(Ast::Var(text.as_str().into())), MAX_PRIORITY));
+            Token::Var(name, index) => {
+                let var = Ast::Var {
+                    name: name.clone(),
+                    index: *index,
+                };
+                return Ok(term(Rc::new(var), MAX_PRIORITY));
             }
+            Token::Dummy => return Ok(term(Rc::new(Ast::Dummy), MAX_PRIORITY)),
             Token::String(text) => return Ok(term(string_term(text)?, MAX_PRIORITY)),
             Token::Delimiter(text) => text.clone(),
         };
@@ -704,6 +745,16 @@ impl Parser {
                     constant(numeral(digits).expect("a numeral")),
                     MAX_PRIORITY,
                 ));
+            }
+            // Pure's `PROP _`: a variable or a parenthesized term read as a proposition, which
+            // Trueprop doesn't wrap.
+            "PROP" => {
+                let inner = self.expression(MAX_PRIORITY)?;
+                return Ok(Parsed {
+                    ast: inner.ast,
+                    priority: MAX_PRIORITY,
+                    is_prop: true,
+                });
             }
             "{" => {
                 if self.is_delimiter("}") {
@@ -981,6 +1032,23 @@ fn parse_with<Result>(text: &str, parse: impl FnOnce(&mut Parser) -> Res<Result>
 
 pub fn parse_prop(text: &str) -> Res<Rc<Ast>> {
     parse_with(text, |parser| parser.prop(0))
+}
+
+/// A term, as Syntax.parse_term reads `let`'s right side.
+pub fn parse_term(text: &str) -> Res<Rc<Ast>> {
+    parse_with(text, |parser| parser.logic(0))
+}
+
+/// How Isabelle prints a schematic variable: `?x.1` where the name ends in a digit or the index
+/// isn't 0, `?x` otherwise.
+pub fn var_text(name: &str, index: i32) -> String {
+    if index == 0 {
+        format!("?{name}")
+    } else if name.ends_with(|char: char| char.is_ascii_digit()) {
+        format!("?{name}.{index}")
+    } else {
+        format!("?{name}{index}")
+    }
 }
 
 pub fn parse_type(text: &str) -> Res<Typ> {

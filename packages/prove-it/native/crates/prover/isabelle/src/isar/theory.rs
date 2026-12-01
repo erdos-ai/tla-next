@@ -437,7 +437,6 @@ mod tests {
         match ast {
             Ast::Name(name) => name.to_string(),
             Ast::Const(name) => format!("'{name}"),
-            Ast::Var(name) => format!("?{name}"),
             Ast::App { fun, arg } => format!("({} {})", render_ast(fun), render_ast(arg)),
             Ast::Abs { name, ty, body } => format!(
                 "(%{name}{}. {})",
@@ -445,6 +444,8 @@ mod tests {
                     .map_or(String::new(), |ty| format!("::{}", render_typ(ty))),
                 render_ast(body)
             ),
+            Ast::Var { name, index } => crate::isar::inner_syntax::var_text(name, *index),
+            Ast::Dummy => "_".to_string(),
             Ast::Constrain { term, ty } => {
                 format!("({} :: {})", render_ast(term), render_typ(ty))
             }

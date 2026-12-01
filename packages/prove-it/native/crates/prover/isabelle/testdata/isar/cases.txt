@@ -222,7 +222,13 @@ ERROR: Inner lexical error: unterminated string
 prop	0 = succ[0]
 ('PredicateLogic.Trueprop (('PredicateLogic.eq 'Integers.zero) (('Functions.fapply succ) 'Integers.zero)))
 prop	PROP P
-ERROR: Inner syntax error at: PROP
+P
+prop	PROP ?thesis
+?thesis
+prop	_ = ?x1
+('PredicateLogic.Trueprop (('PredicateLogic.eq _) ?x1))
+prop	?x.2 = ?y2.3
+('PredicateLogic.Trueprop (('PredicateLogic.eq ?x2) ?y2.3))
 prop	a b
 ERROR: Inner syntax error: trailing input in a b
 prop	f()
