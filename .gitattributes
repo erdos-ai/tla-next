@@ -8,3 +8,5 @@ packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-monolith-
 packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-monolith-missing-end/tlc.out whitespace=-blank-at-eol
 packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-tab-module-opener/tlc.out whitespace=-blank-at-eol
 packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-monolith-carriage-returns/M.tla -text
+# The PlusCal translator ends lines of its output with spaces.
+packages/prove-it/native/fixtures/pluscal/*/expected/* whitespace=-blank-at-eol

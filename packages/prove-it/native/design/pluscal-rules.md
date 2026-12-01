@@ -1,0 +1,229 @@
+# PlusCal beyond the uniprocess P-syntax
+
+This is the plan for extending the PlusCal translator past its first slice, a uniprocess
+algorithm in P-syntax. It covers C-syntax, processes and process sets, procedures, macros,
+`either` and `with`, and fairness. Each rule names the fixtures in `native/fixtures/pluscal`
+that pin it down; the fixtures are recorded runs of `pcal.trans` (`fixtures/pluscal/README.md`),
+and they, not this text, define correct.
+
+The oracle's source is `tlatools/org.lamport.tlatools/src/pcal` at `TLC_COMMIT`: `ParseAlgorithm`
+parses both syntaxes into one AST, expands macros and adds labels; `PcalFixIDs` and `PcalSymTab`
+rename; `PcalTranslate` explodes the AST into one action per label; `PcalTLAGen` prints TLA+;
+`trans` reads options and rewrites the file. Rules below marked *(source)* were read there, the
+rest are what the fixtures show.
+
+## What is recorded
+
+The whole module after translation, the `.cfg`, standard output and the exit status. The first
+line of the block is
+
+```
+\* BEGIN TRANSLATION (chksum(pcal) = "ff555673" /\ chksum(tla) = "5ee054b3")
+```
+
+`chksum(tla)` hashes the lines of the translation. `chksum(pcal)` hashes `ast.toString()`, the
+printed form of the algorithm's AST *(source: `trans.java`, `Validator.checksum`)*. Byte identity
+therefore needs the AST's printed form for every statement kind below, not only the TLA+ it
+becomes. That is the largest hidden cost of this work: every fixture checks it through this one
+line, and none isolates it.
+
+A `--fair algorithm` is the exception. The source writes `foundFairBegin ? Validator.FAIR : "" +
+ast.toString()`, which Java reads as `foundFairBegin ? Validator.FAIR : ("" + ast.toString())`,
+so every fair algorithm hashes the same constant and has `chksum(pcal) = "7c28162a"`
+(`FairAlgorithmUniprocess`, `FairAlgorithmMultiprocess`, `FairAlgorithmProcedure`,
+`FairAlgorithmFairProcess`, `OmitPcMultiprocess`).
+
+The last line is `\* END TRANSLATION ` with a trailing space.
+
+## C-syntax
+
+C-syntax and P-syntax parse to the same AST, so they share every later rule. The parser decides
+which it is reading from the token after the algorithm's name (`{` is C-syntax). What differs is
+surface only: braces for `begin`/`end`, parenthesised tests, `else if` for `elsif`, parenthesised
+process and `with` headers, and semicolons that separate rather than terminate.
+
+- `CSyntaxBasics`: `while`, `if`/`else if`/`else`, `skip`, `assert`, `print`, `await`, `goto`.
+  `skip` and an absent `else` both become `TRUE`. `assert` becomes `Assert(e, "Failure of
+  assertion at line L, column C.")` with the position of the statement in the file.
+- `CSyntaxAssign`: `x := a || y := b` becomes a nested conjunction; several assignments to parts
+  of one variable in one `||` merge into one `EXCEPT` with one clause per line. A later
+  statement of the same step reads the primed variable (`x' = r'.a`).
+- `CSyntaxWhileNested`: a `while` is an `IF` whose `ELSE` carries the statements up to the next
+  label.
+
+## The step, UNCHANGED and pc
+
+A step is the statements from one label to the next; it becomes one action named after the label.
+
+- Variables a step never assigns go in a final `/\ UNCHANGED << ... >>`, in declaration order;
+  one such variable is written `v' = v`, and none drops the conjunct (`MacroP`).
+- Inside `IF` and `either`, each branch leaves unchanged what another branch assigns, by the
+  same one-or-many rule (`EitherP`, `EitherWithNested`).
+- `pc' = ...` comes where control leaves the step, so inside the branches when they go to
+  different labels and after them otherwise (`EitherP` steps `e1` and `e2`).
+
+`pc` is omitted, with every `pc` conjunct, when every process body (or the uniprocess body) is a
+single labelled `while (TRUE)` with no label inside, and the algorithm has no `goto` and no call
+*(source: `ParseAlgorithm.checkBody`)*: `OmitPcUniprocess`, `OmitPcMultiprocess`, `EitherC`.
+The action is then named after the process, or is `Next` itself in a uniprocess algorithm.
+
+`Terminating`, its disjunct of `Next` and `Termination` are omitted when the uniprocess body, or
+the body of at least one process, is a single `while (TRUE)` and there is no `goto Done`
+*(source: the same method and its caller; the source's comment calls the multiprocess case a
+known inaccuracy kept on purpose)*: `OmitStutteringOnly`, `ProcessSetC`, against `GotoDone`.
+`-noDoneDisjunct` omits `Terminating` and its disjunct but keeps `Termination`
+(`OptionNoDoneDisjunct`).
+
+## Processes and process sets
+
+A process set is `process (P \in S)`, one process per element of `S`, each with its own copy of
+the locals and its own `pc`. A single process is `process (P = id)`.
+
+- `ProcSet` is the union of the sets and the singletons in declaration order, each set
+  parenthesised: `({"p1", "p2"}) \cup {"c"}` (`ProcessSetC`, `ProcessLocalShadow`).
+- `pc` is a function on `ProcSet`. With one process declaration its initial value is the first
+  label; with several it is a `CASE` on `self \in S` and `self = id` (`ProcessSetP` against
+  `ProcessSetC`).
+- A local of a process set is a function on the set: `v = e` becomes `v = [self \in S |-> e]`
+  and `v \in T` becomes `v \in [S -> T]` (`ProcessSetP`). A local of a single process stays a
+  plain variable (`ProcessSetC`'s `got`). Reads become `v[self]`, writes `[v EXCEPT ![self] =
+  ...]`.
+- An action of a process set takes `self`; an action of a single process takes nothing and
+  writes the identifier where `self` would be, as an expression: `pc[3]`, `pc["c"]`,
+  `pc[N + 1]` (`ProcessSingletons`, `FairMinusLabelsMany`).
+- After a process's actions comes `P(self) == l1(self) \/ l2(self)` or `P == l1 \/ l2`.
+- `Next` lists the single processes first, then the procedures as `(\E self \in ProcSet: A(self)
+  \/ B(self))`, then the process sets as `(\E self \in S: P(self))`, then `Terminating`
+  (`FairProcedureTransitive`, `ProcedureMixedProcesses`).
+- `Terminating` and `Termination` quantify `pc[self] = "Done"` over `ProcSet`.
+- Two declarations of one name are renamed apart by appending `_`, the earlier one changing, with
+  a comment line after `BEGIN TRANSLATION` and `Warning: symbols were renamed.` on standard
+  output (`ProcessLocalShadow`, `PcAndStackNames`).
+- An uninitialised variable is initialised to `defaultInitValue`, which adds `CONSTANT
+  defaultInitValue` as the block's first declaration (`ProcessTwoSets`).
+
+## Procedures
+
+A procedure's parameters and locals are variables of the algorithm, and `stack` holds the saved
+frames: a sequence in a uniprocess algorithm, a function from `ProcSet` to sequences otherwise.
+
+- `VARIABLES` lists `pc`, the globals, `stack`, then each procedure's parameters and locals,
+  then the processes' locals (`ProcedureMultiprocess`). In a multiprocess algorithm every
+  procedure variable is a function on `ProcSet`, including for single processes
+  (`ProcedureMixedProcesses`).
+- A parameter without a default starts as `defaultInitValue` (`ProcedureUniprocess`: `a` against
+  `b = 1`). A local's initial value may read a parameter (`PcAndStackNames`).
+- `call P(e1, e2)` assigns the parameters and pushes a record `[procedure |-> "P", pc |-> <label
+  after the call>, <locals>, <parameters>]` holding the old values, in one nested conjunction;
+  it then assigns each local its initial value and sets `pc` to the procedure's first label. The
+  record's field names are padded to one width (`ProcedureUniprocess`, `PcAndStackNames`).
+- `return` sets `pc` to `Head(stack).pc`, restores locals then parameters from the head, and
+  pops (`ProcedureUniprocess` step `add2`).
+- `call` directly followed by `return` is a tail call: it assigns the parameters and jumps,
+  pushing nothing (`ProcedureRecursive` step `f1`). No fixture yet has a tail call in a procedure
+  with locals, or a tail call to a different procedure.
+- `call` followed by `goto L` pushes `L` as the return label (`ProcedureRecursive` step `after`).
+- A call inside `with` is accepted (`CallInsideWith`).
+- After a procedure's actions comes `P(self) == l1(self) \/ ...`, before any process.
+
+## Macros
+
+A macro is expanded where it is called, before labels are added and before anything is
+translated, so the translation never mentions it.
+
+- Each argument replaces its parameter as an expression and is parenthesised when it has more
+  than one token: `Record(a + b)` gives `Append(hist, (a + b))` (`MacroP`).
+- An argument used as an assignment target is substituted as the target (`MacroP`'s `Swap`,
+  `MacroC`'s `P(sem)`).
+- Nothing is simplified: `Mark(self, TRUE)` leaves `IF TRUE` (`MacroC`).
+- A `with` in a macro body is expanded like any other statement (`MacroWith`).
+- Of a macro's errors the fixtures cover only the wrong number of arguments
+  (`ErrorMacroArity`); what a macro body may hold, and whether a macro may call another, are
+  still to be read from `ParseAlgorithm.ExpandMacrosInStmtSeq` and recorded.
+- `assert` inside a macro reports a position; which one (the call's or the body's) is not yet
+  recorded.
+
+## either and with
+
+- `either A or B` is a disjunction of the branches, each a conjunction (`EitherP`, `EitherC`).
+  A branch that holds a label ends the step there, and the disjunct sets `pc` (`EitherP` step
+  `e2`).
+- `with (v \in S)` is `\E v \in S:` and `with (v = e)` is `LET v == e IN`, the body indented two
+  columns under it; several bindings in one `with` nest in order (`WithP`, `WithC`).
+- A label inside `with` is an error (`ErrorLabelInWith`).
+
+## Fairness
+
+Weak fairness of an action, `WF_vars(A)`, says `A` cannot stay enabled forever without
+happening; strong fairness, `SF_vars(A)`, says it cannot be enabled again and again without
+happening. All of the following is `PcalTLAGen.GenSpec` *(source)*.
+
+With no fairness, `Spec == Init /\ [][Next]_vars` is one line. Otherwise `Spec == /\ Init /\
+[][Next]_vars` is followed by one conjunct per line.
+
+The fairness option is `-wf`, `-sf`, `-wfNext` or `-nof`, on the command line or in a `PlusCal
+options (...)` comment in the file (`OptionsInFile`). `-termination` adds `PROPERTY Termination`
+to the `.cfg` and makes `-wf` the default (`OptionTermination`, `OptionTerminationNof`).
+
+- A uniprocess algorithm gets `/\ WF_vars(Next)` under `-wf`, `-sf`, `-wfNext` or `--fair
+  algorithm`, and label modifiers change nothing (`OptionUniWf`, `OptionUniSf`,
+  `FairAlgorithmUniprocess`, `FairAlgorithmProcedure`).
+- A multiprocess algorithm gets `/\ WF_vars(Next)` under `-wfNext` or `--fair algorithm`, and
+  then one conjunct per fair process as well (`OptionWfNext`, `FairAlgorithmFairProcess`).
+- `fair process` is weakly fair and `fair+ process` strongly fair. `-wf` and `-sf` make the
+  processes declared without `fair` weakly or strongly fair and leave the others as declared
+  (`OptionWf`, `OptionSf`, `FairProcessWithOptionSf`).
+- A fair process set's conjunct is `\A self \in S : XF_vars(P(self))`; a single process's is
+  `XF_vars(P)` (`FairProcess`).
+- A label written `l:-` is exempt: the action becomes `(pc[self] # "l") /\ P(self)`, or `(pc[self]
+  \notin {"l", "m"}) /\ P(self)` for several, with the identifier in place of `self` for a single
+  process (`FairLabelModifiers`, `FairMinusLabelsMany`).
+- A label written `l:+` in a weakly fair process adds `SF_vars(l(self))`; in a strongly fair
+  process it adds nothing (`FairLabelModifiers`). On an unfair process both modifiers are
+  accepted and ignored (`LabelModifierOnUnfairProcess`).
+- A fair process also asserts its own kind of fairness of each procedure it can reach through
+  calls, in the order first reached, as `XF_vars(Q(self))` or `XF_vars(Q(3))`, with the
+  procedure's own `-` and `+` labels applied the same way (`FairProcedure`,
+  `FairProcedureTransitive`). A procedure no fair process reaches gets none.
+- A process's conjuncts go on one line when they fit the line width or when there is only the
+  one; otherwise they stack under `\A self \in S : /\`. The stacked form of `FairProcedure` ends
+  with two conjuncts on one line separated by thirty spaces. That is the oracle's output, so the
+  translator reproduces it: read `ProcessFairness.format` rather than guess.
+
+## Labels
+
+A multiprocess algorithm with a missing label is an error unless `-label` is given; a uniprocess
+algorithm with no label at all gets them by default (`ErrorMissingLabel`, `AutoLabelUniprocess`,
+`AutoLabelMultiprocess`). Added labels are `Lbl_1`, `Lbl_2`, ..., or `<root>1`, ... under
+`-labelRoot`; `-reportLabels` lists them on standard output (`AutoLabelRoot`). A uniprocess
+algorithm numbers its procedures' labels before its body's (`AutoLabelUniprocess`); a
+multiprocess algorithm labels its processes before its procedures *(source:
+`ParseAlgorithm.getAlgorithm`)*, which no fixture shows yet.
+
+## Errors
+
+An error prints a blank line, `Unrecoverable error:`, ` -- <message>` and a blank line, exits
+with status 255 and leaves the file untouched. Whether `Parsing completed.` comes first depends
+on the phase that finds it (`ErrorUnknownProcedure` against `ErrorMissingLabel`). The five
+`Error*` fixtures are a sample; `ParseAlgorithm` and `PcalTranslate` hold the rest.
+
+## Order of work
+
+1. The AST's printed form, since `chksum(pcal)` blocks every fixture.
+2. C-syntax, which adds a parser and no translation rule.
+3. Macros, `either` and `with`, which stay inside one step.
+4. Processes: `ProcSet`, `self`, function-valued locals, `Next`.
+5. Procedures, on top of processes.
+6. Fairness and the options, which only change `Spec` and the `.cfg`.
+7. Omitted `pc` and `Terminating`, added labels, renaming, errors.
+
+Until a construct matches, the translator declines it, as everywhere else.
+
+## Not covered yet
+
+- `-lineWidth`, `-version` (below 1.5 nothing is omitted) and the `-spec` family.
+- A single process whose identifier spans lines, which fairness wraps in `LET self == ... IN`.
+- Long expressions that the generator wraps, beyond the two cases that arise here.
+- `define` together with procedures; `DefineBlock` has it with a process set only.
+- Replacing an existing translation, and a module with no `BEGIN TRANSLATION` line, which belong
+  to the first slice.

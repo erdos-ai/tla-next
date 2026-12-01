@@ -1,0 +1,8 @@
+pcal.trans Version 1.12 of 01 July 2024
+The following labels were added:
+  step1 at line 8, column 5
+  step2 at line 9, column 5
+Parsing completed.
+Translation completed.
+New file AutoLabelRoot.tla written.
+New file AutoLabelRoot.cfg written.
