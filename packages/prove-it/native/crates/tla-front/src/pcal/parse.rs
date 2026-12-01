@@ -14,6 +14,8 @@ use super::{PcalError, PcalSession, bug, error, error_at};
 pub struct ParseResult {
     pub ast: Algorithm,
     pub omit_pc: bool,
+    /// ParseAlgorithm.omitStutteringWhenDone, kept only for a uniprocess algorithm.
+    pub omit_stuttering_when_done: bool,
     pub has_default_initialization: bool,
 }
 
@@ -37,6 +39,7 @@ struct Parser<'a> {
     goto_used: bool,
     goto_done_used: bool,
     omit_pc: bool,
+    omit_stuttering_when_done: bool,
 }
 
 /// PcalParams.DefaultVarInit: the value of a variable declared without one.
@@ -1468,6 +1471,7 @@ impl Parser<'_> {
         };
         if body.len() > 1 || !is_kind(labeled, "LabeledStmt") {
             self.omit_pc = false;
+            self.omit_stuttering_when_done = false;
             return;
         }
         let stmts = get_labeled_stmts(labeled);
@@ -1482,14 +1486,17 @@ impl Parser<'_> {
         } = &borrowed.kind
         else {
             self.omit_pc = false;
+            self.omit_stuttering_when_done = false;
             return;
         };
         if stmts.len() > 1 {
             self.omit_pc = false;
+            self.omit_stuttering_when_done = false;
             return;
         }
         if !is_one_token_expr(test) || test.tokens[0][0].borrow().string != "TRUE" {
             self.omit_pc = false;
+            self.omit_stuttering_when_done = false;
             return;
         }
         if !lab_do.is_empty() {
@@ -1656,6 +1663,9 @@ impl Parser<'_> {
         }
         if self.goto_used || self.goto_done_used {
             self.omit_pc = false;
+        }
+        if self.goto_done_used {
+            self.omit_stuttering_when_done = false;
         }
         self.check_body(&labeled_body);
         if let Some(last) = self.procedures.last_mut() {
@@ -1975,6 +1985,7 @@ pub fn parse_algorithm(
         goto_used: false,
         goto_done_used: false,
         omit_pc,
+        omit_stuttering_when_done: omit_pc,
     };
     // HACK: ParseAlgorithm.getAlgorithm turns any RuntimeException, such as an index out of bounds
     // on input it doesn't expect, into a parsing error at the last token.
@@ -1982,6 +1993,7 @@ pub fn parse_algorithm(
         Ok(ast) => Ok(ParseResult {
             ast,
             omit_pc: parser.omit_pc,
+            omit_stuttering_when_done: parser.omit_stuttering_when_done,
             has_default_initialization: parser.has_default_initialization,
         }),
         Err(PcalError::Runtime(_)) => Err(parser.parsing_error("Unknown error at or before")),

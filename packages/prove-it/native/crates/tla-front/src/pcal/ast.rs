@@ -68,6 +68,9 @@ pub struct Params {
     pub label_root: String,
     pub fairness_option: String,
     pub check_termination: bool,
+    pub no_done_disjunct: bool,
+    /// PcalTLAGen.wrapColumn, which -lineWidth sets.
+    pub wrap_column: i64,
     pub spec_option: bool,
     pub myspec_option: bool,
     pub input_version_number: f64,
@@ -83,6 +86,8 @@ impl Default for Params {
             label_root: "Lbl_".to_owned(),
             fairness_option: String::new(),
             check_termination: false,
+            no_done_disjunct: false,
+            wrap_column: 78,
             spec_option: false,
             myspec_option: false,
             input_version_number: VERSION_WEIGHT,

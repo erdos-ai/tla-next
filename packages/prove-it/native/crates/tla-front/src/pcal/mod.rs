@@ -4,6 +4,7 @@
 //! algorithm's AST and of the translation with those the module records.
 
 mod ast;
+mod generate;
 mod parse;
 mod tokenize;
 mod translate;
@@ -47,6 +48,16 @@ impl ValidationResult {
 pub enum PcalFatal {
     Runtime(String),
     Bug(String),
+}
+
+/// Why `PcalSession::translate` gives no translation: the algorithm uses what the native
+/// translator lacks, the translator reports an error, which the session's log holds, or the Java
+/// would throw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranslateFailure {
+    NotNative(String),
+    Error,
+    Fatal(PcalFatal),
 }
 
 /// What the translator's Java throws: a PcalError, with the position of the statement it names, a
@@ -447,6 +458,36 @@ fn uncomment(lines: &mut [Vec<u16>], start_line: usize, start_column: usize) -> 
     None
 }
 
+/// The lines of a module as pcal.trans reads them, with Files.readAllLines: a line ends at "\n",
+/// "\r" or "\r\n", and the text after the last line end is a line only when it isn't empty.
+pub fn split_module_lines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\n' => {
+                lines.push(&text[start..index]);
+                start = index + 1;
+            }
+            b'\r' => {
+                lines.push(&text[start..index]);
+                if bytes.get(index + 1) == Some(&b'\n') {
+                    index += 1;
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if start < bytes.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
 impl PcalSession {
     pub fn new() -> Self {
         PcalSession::default()
@@ -522,7 +563,8 @@ impl PcalSession {
                     index += 1;
                 }
                 "-termination" | "termination" => self.params.check_termination = true,
-                "-noold" | "-nocfg" | "-noDoneDisjunct" | "noDoneDisjunct" => {}
+                "-noold" | "-nocfg" => {}
+                "-noDoneDisjunct" | "noDoneDisjunct" => self.params.no_done_disjunct = true,
                 "-wf" | "wf" | "-sf" | "sf" | "-wfNext" | "wfNext" | "-nof" | "nof" => {
                     if !self.set_fairness(option.trim_start_matches('-'), &mut is_first) {
                         return;
@@ -574,7 +616,6 @@ impl PcalSession {
                     index += 1;
                 }
                 "-lineWidth" => {
-                    // PcalTLAGen's line width only shapes the translation's text.
                     let text = argument.map_or("", String::as_str);
                     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
                     let is_integer =
@@ -584,6 +625,9 @@ impl PcalSession {
                             "Integer value at least 60 must follow `-lineWidth' option",
                         );
                         return;
+                    }
+                    if let Ok(width) = text.parse::<i32>() {
+                        self.params.wrap_column = i64::from(width);
                     }
                     index += 1;
                 }
@@ -635,6 +679,99 @@ impl PcalSession {
             return;
         }
         self.process_option_arguments(&args);
+    }
+
+    /// The TLA+ translation of the module's algorithm, the lines pcal.trans writes between the
+    /// BEGIN TRANSLATION and END TRANSLATION lines. It finds the algorithm and the options as
+    /// Validator does.
+    pub fn translate(
+        &mut self,
+        specification_text: &[&str],
+    ) -> Result<Vec<String>, TranslateFailure> {
+        let mut lines = remove_tabs(specification_text);
+        let mut search_location = SearchLocation { line: 0, column: 0 };
+        while find_token(&lines, &mut search_location, "PlusCal") {
+            let line = goto_next_non_space(&lines, &mut search_location);
+            let rest = get_chars(line, search_location.column);
+            let is_id_char = |char: &char| char.is_alphanumeric() || *char == '_';
+            if rest.starts_with(&['o', 'p', 't', 'i', 'o', 'n', 's'])
+                && !rest.get(7).is_some_and(is_id_char)
+            {
+                self.process_options(&lines, &mut search_location);
+                break;
+            }
+        }
+        let mut begin = None;
+        for (index, line) in lines.iter().enumerate() {
+            if !line.is_empty() && line.iter().all(|unit| *unit == u16::from(b'=')) {
+                break;
+            }
+            if let Some(column) = find_units(line, "--algorithm") {
+                begin = Some((index, column + "--algorithm".len(), false));
+                break;
+            }
+            if let Some(column) = find_units(line, "--fair") {
+                begin = Some((index, column + "--fair".len(), true));
+                break;
+            }
+        }
+        let Some((begin_line, begin_column, is_fair)) = begin else {
+            return Err(TranslateFailure::NotNative(
+                "a module without a PlusCal algorithm".to_owned(),
+            ));
+        };
+        if let Some(message) = uncomment(&mut lines, begin_line, begin_column) {
+            self.report_error(&message, None);
+            return Err(TranslateFailure::Error);
+        }
+        let reader_lines: Vec<Vec<char>> = lines.iter().map(|line| get_chars(line, 0)).collect();
+        let vcolumn = get_chars(
+            &lines[begin_line][..begin_column.min(lines[begin_line].len())],
+            0,
+        )
+        .len();
+        let reader = Reader::new(reader_lines, begin_line, begin_column, vcolumn);
+        let failure = |session: &mut PcalSession, error: PcalError| match error {
+            PcalError::Error { message, position } => {
+                session.report_error(&message, position);
+                TranslateFailure::Error
+            }
+            PcalError::Runtime(message) => TranslateFailure::Fatal(PcalFatal::Runtime(message)),
+            PcalError::Bug(message) => TranslateFailure::Fatal(PcalFatal::Bug(message)),
+        };
+        let mut result = match parse::parse_algorithm(self, reader, is_fair) {
+            Ok(result) => result,
+            Err(error) => return Err(failure(self, error)),
+        };
+        let exploded = match translate::translate_algorithm(
+            &mut result.ast,
+            result.omit_pc,
+            result.has_default_initialization,
+            &mut self.log,
+        ) {
+            Ok(exploded) => exploded,
+            Err(error) => return Err(failure(self, error)),
+        };
+        if exploded.is_renamed {
+            return Err(TranslateFailure::NotNative(
+                "a PlusCal algorithm whose symbols are renamed".to_owned(),
+            ));
+        }
+        let options = generate::GenOptions {
+            omit_pc: result.omit_pc,
+            omit_stuttering_when_done: result.omit_stuttering_when_done,
+            has_default_initialization: result.has_default_initialization,
+            no_done_disjunct: self.params.no_done_disjunct,
+            wrap_column: self.params.wrap_column,
+            fairness_option: &self.params.fairness_option,
+        };
+        match generate::generate(&result.ast, &exploded.bodies, &options) {
+            Ok(code) => Ok(code),
+            Err(generate::GenFailure::NotNative(reason)) => {
+                Err(TranslateFailure::NotNative(reason))
+            }
+            Err(generate::GenFailure::Error(error)) => Err(failure(self, error)),
+        }
     }
 
     /// Validator.validate: checks the PlusCal algorithm of the module whose lines are given, from
@@ -733,7 +870,7 @@ impl PcalSession {
             }
         };
         match outcome {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(PcalError::Error { message, position }) => self.report_error(&message, position),
             Err(PcalError::Runtime(message)) => return Err(PcalFatal::Runtime(message)),
             Err(PcalError::Bug(message)) => return Err(PcalFatal::Bug(message)),

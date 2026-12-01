@@ -1528,6 +1528,14 @@ impl Generator {
     }
 }
 
+/// The exploded algorithm: the labeled statements of the algorithm's body or of each process's,
+/// and whether the symbol table renamed symbols, whose report comments
+/// PCalTLAGenerator puts before the translation.
+pub struct ExplodedAlgorithm {
+    pub bodies: Vec<Vec<StmtRef>>,
+    pub is_renamed: bool,
+}
+
 /// PCalTLAGenerator.removeNameConflicts followed by translate, for what they do to the AST and
 /// the errors they report: the symbol table's renaming, PcalFixIDs, PcalTranslate.Explode and the
 /// checks PcalTLAGen makes while generating the TLA+ translation, which SANY discards.
@@ -1536,9 +1544,10 @@ pub fn translate_algorithm(
     omit_pc: bool,
     has_default_initialization: bool,
     log: &mut Vec<String>,
-) -> Result<(), PcalError> {
+) -> Result<ExplodedAlgorithm, PcalError> {
     let mut table = SymbolTable::create(ast)?;
-    if table.disambiguate() {
+    let is_renamed = table.disambiguate();
+    if is_renamed {
         log.push("Warning: symbols were renamed.".to_owned());
     }
     Fixer {
@@ -1594,5 +1603,5 @@ pub fn translate_algorithm(
     if has_default_initialization {
         table.check_for_default_init_value()?;
     }
-    Ok(())
+    Ok(ExplodedAlgorithm { bodies, is_renamed })
 }
