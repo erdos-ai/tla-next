@@ -6,6 +6,39 @@ same way. [speed.md](speed.md) records the closure-level work before it and
 byte-identical to TLC on every differential run, and nothing that matches today may become a
 decline.
 
+## Model checking, proof reporting and browser startup
+
+The baseline for this audit was `af93432e`. We timed complete model checks and proof runs, then counted the work inside them to test why each got faster. The existing CPU profiles and previous experiments in this document guided the choice of workloads. The pinned TLC oracle (`d8fb231`) supplied the verdicts, state counts and witness order. [Brendan Gregg’s performance analysis methodology](https://www.brendangregg.com/methodology.html)
+
+| Workload | Base | PR | Speedup | Peak RSS, base → PR |
+| --- | ---: | ---: | ---: | ---: |
+| First witness among 2²⁰ subsets | 953.5 ms | 5.7 ms | 167.04× | 126.8 → 14.7 MiB |
+| TLC corpus `AssignmentInitExpensive` | 106.0 ms | 3.9 ms | 26.93× | 41.4 → 15.0 MiB |
+| DFID, 10,000 independent initial states | 801.7 ms | 7.9 ms | 102.09× | 16.1 → 15.9 MiB |
+| DFID, 128-state ring | 15.7 ms | 4.8 ms | 3.25× | 14.6 → 14.6 MiB |
+| Public `prove()`, 512 obligations | 818.4 ms | 279.4 ms | 2.93× | 67.1 → 65.4 MiB |
+| Liveness, 1,024 successors per state | 59.8 ms | 48.0 ms | 1.24× | 28.8 → 29.1 MiB |
+
+On the standard 18-model suite, the geometric mean of base time divided by PR time was 0.990×, about 1% slower. The first comparison measured 1.000×. SimpleRegular took about 10 ms longer in both runs. Paxos_MC went from 540 to 560 ms in the final run and measured 560 ms for both builds in the first. Both builds agreed with TLC on all 18 models. [Final timings and ranges](https://github.com/williamwmarx/prove-it/runs/142813425881) · [First comparison](https://github.com/williamwmarx/prove-it/runs/142806938433)
+
+- **Power sets.** For a normalized finite base, `CHOOSE` can stop at the first matching subset in TLC’s order. On `Choice.tla` it now tries one of the 1,048,576 possible subsets of the first base. The full engine run interned 4,368 values, down from 1,052,936. Its later choices check the first two-element subset and a later witness. The established TLC corpus case `AssignmentInitExpensive` takes the empty set from `SUBSET (1..18)`, where the eager path has 262,144 candidates. An absent or late witness can still require every candidate.
+- **Depth-first iterative deepening.** With 10,000 independent self-looping initial states, the traversal’s fingerprint-status lookups fell from 50,025,000 to 30,000. On a 128-state ring, both versions expanded 8,256 paths across the depth limits. The path-state clones fell from 357,760 to 128 and parent writes from 357,760 to 8,256. The final DFID collision-probability calculation also used to compare every pair, another 49,995,000 comparisons on 10,000 states. It now takes two sorts and examines adjacent values and same-bucket wraparound cases.
+- **Liveness.** A graph with 1,024 successors per state produced the same 1,048,576 ordered edges. Its plain behavior graph previously scanned 270,307,723 prior target entries to establish uniqueness a second time. Direct appends remove those scans. For a tableau the scan starts at the current step’s first edge. Graphs with projected real states retain TLC’s collision handling. The fairness and `VIEW` cases reproduced TLC’s counterexample states and loop starts.
+- **Proof reporting.** Resolving 512 obligations through public `prove()` previously scheduled 513 timers. With no callback or abort signal, one timer remains for the decision round. Callbacks and abort signals retain their scheduling. The recorded proof corpus contains 33,137 obligations, including 4,540 in `tcp_proof.tla`.
+- **Browser startup.** Four concurrent cold `check()` calls in one JavaScript realm now share one engine load. The tested npm WebAssembly file is 15,249,751 bytes. Each worker still has its own engine. On Chromium 156 the shipping module exceeded the size limit for synchronous instantiation on the main thread. Asynchronous instantiation now lets the four checks run there. In concurrent cold and warm batches, the calls that trapped returned errors and the other checks and proofs completed using a replacement instance.
+
+### Other paths examined
+
+| Path | Finding and next measurement |
+| --- | --- |
+| Default breadth-first search, parallel merge, fingerprints and memo tables | The engine already checks for duplicates before invariants, shares claims across workers and reuses values in worker overlays. Earlier Depot comparisons in this document measured the tradeoffs of prefetching, merge and cache changes. The 18-model suite measures the net effect of this PR on the default checker. |
+| Trace reconstruction | `label_path` computes depths for every retained parent before selecting the witness. At 10 million parent entries, the depth vector uses 80 MB even for a short trace. Measure an actual wide search that fails near its end. |
+| Liveness cycle search | Instrumentation on the 1,024-state dense graph counted 523,777 root dequeues. First-enqueue tracking is a candidate for a separate change with counterexample-order checks. |
+| Values with shared children | A `VIEW` model that wraps a value as `<<child, child>>` at each step can make `holds_lazy_function` revisit the same child. The pinned oracle and the native CLI agreed at depth 8. At depth 20 the recursion would visit 2,097,151 tree positions for 20 distinct tuple nodes. Measure its share of end-to-end time and check flag propagation during store imports. |
+| Front end and module loading | The front end already reuses tokens and seeded module answers. The transitive inner-module binding pass is conditional on a binding retry. A plain valid `EXTENDS` chain skips it. |
+
+The measurement harness contains the fixture sources, commands, assertions and raw-sample collection. It checks both release builds on one four-core AMD EPYC 9R45 Depot runner with 16 GB of RAM. Targeted rows use five alternating fresh-process samples per build after warming each build once. The general suite uses its existing five-round interleaved protocol. [Harness and fixture sources](https://github.com/williamwmarx/prove-it/blob/8ef9a04eaedb40e76483c32c57a33cc4bf4534e9/.depot/workflows/compare.yml)
+
 ## The suite
 
 `scripts/perf-suite.json` holds fifteen models, chosen to span the engine's workloads and to run

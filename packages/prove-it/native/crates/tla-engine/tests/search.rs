@@ -490,6 +490,7 @@ fn stops_on_any_number_of_threads_where_one_thread_stops() {
 #[derive(Default)]
 struct Dumped {
     calls: usize,
+    values: usize,
     states: Vec<String>,
 }
 
@@ -501,11 +502,46 @@ impl Reporter for Dumped {
     fn print(&mut self, _store: &tla_values::Store, _prints: &tla_engine::Prints) {}
     fn dumped(&mut self, store: &tla_values::Store, states: &[tla_values::Id], width: usize) {
         self.calls += 1;
+        self.values = store.value_count();
         self.states = states
             .chunks(width)
             .map(|state| format_values(store, state))
             .collect();
     }
+}
+
+#[test]
+fn chooses_the_first_matching_subset_without_interning_the_power_set() {
+    use tla_front::model::{ModelOptions, lower_model};
+
+    let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/choice/Choice.tla");
+    let bytes = lower_model(
+        &spec,
+        include_str!("choice/Choice.cfg"),
+        &ModelOptions {
+            libraries: &[],
+            version: None,
+            is_warning_enabled: false,
+            is_spec_described: false,
+            random_seed: 0,
+            root_extendees: &[],
+        },
+    )
+    .expect("the spec lowers");
+    let ir = tla_ir::decode(&bytes).expect("an IR that decodes");
+    let settings = Settings {
+        is_dumped: true,
+        ..Settings::default()
+    };
+    let mut dumped = Dumped::default();
+    let outcome = tla_engine::on_nesting_stack(|| search(&ir, &settings, &mut dumped));
+    assert_eq!(
+        describe(&outcome),
+        "complete: 5 generated, 4 distinct, depth 4"
+    );
+    assert_eq!(dumped.calls, 1);
+    // The first choice takes the empty set from 2^20 subsets. Allow room for startup values.
+    assert!(dumped.values < 1 << 16, "{} interned values", dumped.values);
 }
 
 fn dump(path: &str, threads: usize) -> (String, Dumped) {

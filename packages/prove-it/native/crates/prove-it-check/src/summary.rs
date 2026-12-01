@@ -241,23 +241,30 @@ pub fn dfid_fingerprint_distance(fingerprints: &[u64]) -> Option<u64> {
             ((fp as usize) & (capacity - 1), high | low)
         })
         .collect();
-    ordered.sort_by_key(|&(bucket, _)| bucket);
-    let mut distance = i64::MAX;
-    for (index, &(bucket, x)) in ordered.iter().enumerate() {
-        for &(other_bucket, y) in &ordered[index + 1..] {
-            let difference = if bucket == other_bucket {
-                x.wrapping_sub(y).wrapping_abs()
-            } else if x > y {
-                x.wrapping_sub(y)
-            } else {
-                y.wrapping_sub(x)
-            };
-            if bucket == other_bucket || difference >= 0 {
-                distance = distance.min(difference);
+    ordered.sort_unstable();
+    let mut distance = i64::MAX as u64;
+    for bucket in ordered.chunk_by(|a, b| a.0 == b.0) {
+        let (first, last) = (bucket[0].1, bucket[bucket.len() - 1].1);
+        let span = first.abs_diff(last);
+        if span >= 1 << 63 {
+            // Within one bucket TLC takes Math.abs(x-y). The widest span gives the
+            // smallest wrapped distance, but Math.abs(Long.MIN_VALUE) stays negative
+            // and wins over every other distance, even for a pair inside the extrema.
+            for &(index, value) in bucket.iter().take_while(|&&(_, value)| value < 0) {
+                if bucket.binary_search(&(index, value ^ i64::MIN)).is_ok() {
+                    return None;
+                }
             }
+            distance = distance.min(span.wrapping_neg());
         }
     }
-    (distance > 0).then_some(distance as u64)
+    // In every bucket pairing, a distance that fits in a signed long counts. The
+    // smallest such distance is between neighbors in the complete signed order.
+    ordered.sort_unstable_by_key(|&(_, value)| value);
+    for pair in ordered.windows(2) {
+        distance = distance.min(pair[0].1.abs_diff(pair[1].1));
+    }
+    (distance > 0).then_some(distance)
 }
 
 #[cfg(test)]
@@ -307,6 +314,52 @@ mod tests {
             assert_eq!(
                 fingerprint_distance(5, 1 << 40, &fingerprints, threads),
                 Some(1)
+            );
+        }
+    }
+
+    #[test]
+    fn dfid_distances_match_tlcs_pairwise_wrapping_arithmetic() {
+        // The low word is signed in MemFPIntSet.checkFPs. These include different
+        // fingerprints that reconstruct as the same long, pairs half the range apart,
+        // and pairs whose distance wraps in the same bucket or overflows across buckets.
+        let fingerprints = [
+            0,
+            1,
+            1 << 63,
+            (1 << 63) + 1,
+            1 << 32,
+            (1 << 63) + (1 << 32),
+            0x7fff_ffff_0000_0000,
+            0x7fff_ffff_0000_0001,
+            0x4000_0000_8000_0001,
+            0x6000_0000_8000_0001,
+            0x8000_1234,
+            u64::MAX,
+        ];
+        for subset in 0usize..1 << fingerprints.len() {
+            let selected: Vec<u64> = fingerprints
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| subset & (1 << i) != 0)
+                .map(|(_, &fp)| fp)
+                .collect();
+            let word = |fp: u64| (fp & 0xffff_ffff_0000_0000) as i64 | i64::from(fp as i32);
+            let mut distance = i64::MAX;
+            for (i, &a) in selected.iter().enumerate() {
+                for &b in &selected[i + 1..] {
+                    let (x, y) = (word(a), word(b));
+                    if a as u16 == b as u16 {
+                        distance = distance.min(x.wrapping_sub(y).wrapping_abs());
+                    } else if let Some(diff) = x.max(y).checked_sub(x.min(y)) {
+                        distance = distance.min(diff);
+                    }
+                }
+            }
+            assert_eq!(
+                dfid_fingerprint_distance(&selected),
+                (distance > 0).then_some(distance as u64),
+                "{selected:x?}"
             );
         }
     }

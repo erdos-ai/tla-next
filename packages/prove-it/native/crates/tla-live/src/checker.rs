@@ -1186,7 +1186,7 @@ impl Checker {
             }
             self.check_state(source, behavior, state)?;
             if self.tableau(behavior).is_none() {
-                self.add_plain_state(behavior, &set, &rows, state);
+                self.add_plain_state(behavior, &set, &rows, state, source.graph.reals.is_some());
                 continue;
             }
             found = self.add_tableau_state(source, behavior, &set, &rows, state)?;
@@ -1198,7 +1198,14 @@ impl Checker {
         Ok(found)
     }
 
-    fn add_plain_state(&mut self, behavior: usize, set: &[Step], rows: &[u32], state: u32) {
+    fn add_plain_state(
+        &mut self,
+        behavior: usize,
+        set: &[Step],
+        rows: &[u32],
+        state: u32,
+        has_reals: bool,
+    ) {
         let behavior = &mut self.behaviors[behavior];
         // A node for the state and each successor, which stays undone until its state is added.
         let last = set.iter().map(|step| step.target).fold(state, u32::max);
@@ -1206,16 +1213,27 @@ impl Checker {
             let next = behavior.node_states.len() as u32;
             behavior.push_node(next, NO_NODE);
         }
-        let mut targets = Vec::with_capacity(set.len());
-        let mut steps = Vec::with_capacity(set.len());
-        for (step, &row) in set.iter().zip(rows) {
-            if behavior.is_written(step.target) && targets.contains(&step.target) {
-                continue;
+        let start = behavior.edge_targets.len();
+        // SetOfStates already made the targets unique unless a VIEW or SYMMETRY maps
+        // distinct real states onto the same target.
+        if has_reals {
+            for (step, &row) in set.iter().zip(rows) {
+                if behavior.is_written(step.target)
+                    && behavior.edge_targets[start..].contains(&step.target)
+                {
+                    continue;
+                }
+                behavior.edge_targets.push(step.target);
+                behavior.edge_steps.push(row);
             }
-            targets.push(step.target);
-            steps.push(row);
+        } else {
+            behavior
+                .edge_targets
+                .extend(set.iter().map(|step| step.target));
+            behavior.edge_steps.extend_from_slice(rows);
         }
-        behavior.write_node(state, &targets, &steps);
+        behavior.edge_starts[state as usize] = start;
+        behavior.edge_counts[state as usize] = (behavior.edge_targets.len() - start) as u32;
         behavior.size += 1;
     }
 
@@ -1280,6 +1298,13 @@ impl Checker {
             targets.clear();
             steps.clear();
             for (position, step) in set.iter().enumerate() {
+                // Without representatives, earlier steps reach other states. Only this
+                // step's own tableau successors can repeat an edge.
+                let from = if source.graph.reals.is_none() {
+                    targets.len()
+                } else {
+                    0
+                };
                 let is_done = self.is_done(behavior, step.target);
                 for &next in &tableau_successors {
                     let next_bit = next as usize;
@@ -1287,7 +1312,7 @@ impl Checker {
                         continue;
                     }
                     let existing = self.node_id(behavior, step.target, next);
-                    if existing.is_some_and(|existing| targets.contains(&existing)) {
+                    if existing.is_some_and(|existing| targets[from..].contains(&existing)) {
                         continue;
                     }
                     let target = match existing {
@@ -2766,7 +2791,29 @@ pub fn finish(
 
 #[cfg(test)]
 mod tests {
-    use super::StepResults;
+    use super::{Checker, StepResults, Terms};
+    use crate::{Term, read_formula};
+
+    #[test]
+    fn writes_projected_successors_as_tlc_encounters_them() {
+        let mut terms = Terms::default();
+        let root = read_formula(
+            &mut terms,
+            &[Term::Not, Term::Always, Term::Eventually, Term::State(0)],
+        )
+        .unwrap();
+        let mut checker = Checker::new(terms, root).unwrap();
+        let first = [Checker::self_step(2, 2), Checker::self_step(0, 0)];
+        checker.add_plain_state(0, &first, &[1, 0], 0, false);
+        // Real states 3 and 4 project onto written state 0 and unwritten state 2.
+        let projected = [(2, 2), (0, 0), (2, 4), (1, 1), (0, 3)]
+            .map(|(target, real)| Checker::self_step(target, real));
+        checker.add_plain_state(0, &projected, &[7, 8, 9, 10, 11], 1, true);
+        let behavior = &checker.behaviors[0];
+        assert_eq!(behavior.successors(0), [2, 0]);
+        assert_eq!(behavior.successors(1), [2, 0, 2, 1]);
+        assert_eq!(behavior.edge_steps, [1, 0, 7, 8, 9, 10]);
+    }
 
     #[test]
     fn keeps_each_steps_results_apart_in_rows_of_any_width() {

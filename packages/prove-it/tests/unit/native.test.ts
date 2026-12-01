@@ -43,6 +43,67 @@ const expectChecked = (run: ReturnType<typeof checkCommit>) => {
 };
 
 describe("the native engine", () => {
+  it.if(WASM !== undefined)(
+    "shares the browser engine among concurrent first checks",
+    () => {
+      const run = spawnSync(
+        "node",
+        [
+          "--input-type=module",
+          "--eval",
+          `
+            import { readFileSync } from "node:fs";
+            import { check, prove } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../../dist/index.js")).href)};
+            const bytes = readFileSync(process.env.PROVE_IT_ENGINE_WASM);
+            delete process.env.PROVE_IT_ENGINE_WASM;
+            process.dlopen = undefined;
+            let fetches = 0;
+            globalThis.fetch = async () => {
+              fetches++;
+              return new Response(bytes, { headers: { "Content-Type": "application/wasm" } });
+            };
+            const options = {
+              source: "---- MODULE Small ----\\nVARIABLE x\\nInit == x = 1\\nNext == x' = x\\n====",
+              config: "INIT Init NEXT Next",
+            };
+            let trapNext = false;
+            let instances = 0;
+            const instantiate = WebAssembly.instantiate.bind(WebAssembly);
+            WebAssembly.instantiate = (module, imports) => {
+              instances++;
+              const now = () => {
+                if (trapNext) {
+                  trapNext = false;
+                  throw new WebAssembly.RuntimeError("test trap");
+                }
+                return imports.env.prove_it_now();
+              };
+              return instantiate(module, { env: { ...imports.env, prove_it_now: now } });
+            };
+            const mixed = async () => {
+              trapNext = true;
+              const results = await Promise.allSettled([
+                check(options).then(r => [r.status, r.distinctStates]),
+                check(options).then(r => [r.status, r.distinctStates]),
+                prove({ source: "---- MODULE P ----\\nEXTENDS TLAPS\\nTHEOREM TRUE BY SMT\\n====" })
+                  .then(r => r.obligations.map(o => o.status)),
+              ]);
+              return results.map(r => r.status === "rejected" ? r.reason.message : r.value);
+            };
+            const cold = await mixed();
+            const warm = await mixed();
+            console.log(JSON.stringify([fetches, instances, cold, warm]));
+          `,
+        ],
+        { encoding: "utf8" },
+      );
+      expect({ status: run.status, stderr: run.stderr }).toMatchObject({ status: 0 });
+      const results = ["test trap", ["success", 1], ["proved", "trivial"]];
+      expect(JSON.parse(run.stdout)).toEqual([1, 3, results, results]);
+    },
+    SPAWN_LIMIT_MS,
+  );
+
   it.each([
     ["PROVE_IT_MEMO", "off"],
     ["PROVE_IT_EPOCH_CHECK", "1"],

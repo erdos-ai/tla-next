@@ -175,7 +175,9 @@ const callExport = (exports: Exports, call: Call, args: Argument[]) => {
 };
 
 // The addon's functions over a compiled module of the engine.
-export const instantiateEngine = (module: WebAssembly.Module): NativeAddon => {
+const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
+  let current: Exports;
+  let trap: unknown;
   const imports = {
     env: {
       prove_it_now: () => performance.now(),
@@ -189,7 +191,7 @@ export const instantiateEngine = (module: WebAssembly.Module): NativeAddon => {
       ) => {
         const fs = globalThis.process?.getBuiltinModule?.("node:fs");
         if (fs === undefined) return;
-        const memory = new Uint8Array(current.exports.memory.buffer);
+        const memory = new Uint8Array(current.memory.buffer);
         const path = new TextDecoder().decode(
           memory.subarray(pathPointer, pathPointer + pathLength),
         );
@@ -207,20 +209,24 @@ export const instantiateEngine = (module: WebAssembly.Module): NativeAddon => {
       prove_it_print: () => undefined,
     },
   };
-  const instantiate = () => new WebAssembly.Instance(module, imports).exports as unknown as Exports;
-  const current = { exports: instantiate() };
+  const use = (instance: WebAssembly.Instance) => {
+    current = instance.exports as unknown as Exports;
+    trap = undefined;
+  };
   const callCurrent = (name: CallName, args: Argument[]) => {
+    if (trap !== undefined) throw trap;
     try {
-      return callExport(current.exports, current.exports[name], args);
+      return callExport(current, current[name], args);
     } catch (error) {
       if (error instanceof WebAssembly.RuntimeError || isStackOverflow(error)) {
-        current.exports = instantiate();
+        trap = error;
+        reset();
       }
       throw error;
     }
   };
-  return {
-    abiVersion: () => current.exports.prove_it_abi_version(),
+  const addon: NativeAddon = {
+    abiVersion: () => current.prove_it_abi_version(),
     // A check that runs out of the host's stack declines, which the library's check throws as
     // WebAssemblyStackError.
     checkSources: (args, known, machine) => {
@@ -267,4 +273,26 @@ export const instantiateEngine = (module: WebAssembly.Module): NativeAddon => {
       callCurrent("prove_it_store_reset_fingerprints", []);
     },
   };
+  return {
+    addon,
+    instantiate: () => use(new WebAssembly.Instance(module, imports)),
+    instantiateAsync: async () => use(await WebAssembly.instantiate(module, imports)),
+  };
+};
+
+export const instantiateEngine = (module: WebAssembly.Module): NativeAddon => {
+  const engine = bindEngine(module, () => engine.instantiate());
+  engine.instantiate();
+  return engine.addon;
+};
+
+// A browser main thread requires asynchronous instantiation for a module this large,
+// including the replacement for an instance that trapped.
+export const instantiateBrowserEngine = async (
+  module: WebAssembly.Module,
+  resetting: (ready: Promise<void>) => void,
+): Promise<NativeAddon> => {
+  const engine = bindEngine(module, () => resetting(engine.instantiateAsync()));
+  await engine.instantiateAsync();
+  return engine.addon;
 };

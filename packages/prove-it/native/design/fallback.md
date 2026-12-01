@@ -1112,10 +1112,10 @@ that holds another value, or an operand with an effect, is computed as before. T
 evaluator's interval comparison counts the same intervals, so `(0..2147483647) = (1..2)` fails as
 TLC does. `Cardinality(a..b)` counts the interval without building it (`IntervalValue.size`), and
 `Cardinality(SUBSET S)` is 2^n for a normalized base of n elements, failing from 31 on
-(`SubsetValue.size`). `CHOOSE s \in SUBSET S : P` over a normalized base of more than 20 elements
-takes the subsets in TLC's normalized order without building the power set
-(`SubsetValue.elementsNormalized`: by size, then by the positions of their elements in S); the
-trace evaluator still builds it, so a trace through one declines. `ToString`, `Print` and `PrintT`
+(`SubsetValue.size`). `CHOOSE s \in SUBSET S : P` over a normalized finite base
+tests subsets in order of size, then by the positions of their elements in S, until the first witness
+(`SubsetValue.elementsNormalized`). The trace evaluator still builds the power set and declines
+when it exceeds its limit. `ToString`, `Print` and `PrintT`
 write Nat, Int and STRING by their names. `TLCEval` leaves Nat, Int and STRING as they are
 (`UserValue.toSetEnum` is null) and stops at any other set the engine only tests where TLCEval
 would enumerate it (`toSetEnum`), for the evaluator of failures to word TLC's failure; one whose

@@ -6876,12 +6876,9 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     limit_now,
                     independent_initials,
                     |path, depth, leaf, statuses| {
-                        let (index, state) = path.last().expect("DFID path");
-                        for (position, (state, _)) in path.iter().enumerate() {
-                            search.states.parents[*state] = position
-                                .checked_sub(1)
-                                .map_or(-1, |parent| path[parent].0 as i32);
-                        }
+                        let ((index, state), prefix) = path.split_last().expect("DFID path");
+                        search.states.parents[*index] =
+                            prefix.last().map_or(-1, |(parent, _)| *parent as i32);
                         let index = *index;
                         search.expanding = index;
                         search.level = u64::from(depth);

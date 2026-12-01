@@ -4,7 +4,7 @@
 
 import { type CheckProgress, type CheckResult, fromNativeOutcome } from "./check-result";
 import { formatConfig, type ModelConfig, parseConfig } from "./config";
-import { checkAllSources, getNativeAddon, loadWasmEngine } from "./engine/native";
+import { checkAllSources, getNativeAddon, loadWasmEngine, withReadyEngine } from "./engine/native";
 import { getCheckLog, getEngineVariables, reportEngine } from "./engine/settings";
 import {
   createSanyError,
@@ -120,6 +120,10 @@ const logCheck = (options: CheckOptions): CheckOptions => {
 
 export const check = async (options: CheckOptions): Promise<CheckResult> => {
   await loadWasmEngine();
+  return withReadyEngine(() => checkLoaded(options));
+};
+
+const checkLoaded = (options: CheckOptions): CheckResult => {
   const logged = logCheck(options);
   // TLC's file name for the spec: its module's.
   const name = /^\s*-{4,}\s*MODULE\s+(\w+)\s*-{4,}/m.exec(logged.source)?.[1];

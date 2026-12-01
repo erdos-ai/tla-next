@@ -106,71 +106,95 @@ pub enum LevelResult<E> {
 /// and returns the successors that were incomplete when generated and whether all were non-leaves.
 pub fn run_level<S: Clone + PartialEq, E>(
     statuses: &mut Statuses,
-    initial: &[(u64, S)],
+    mut initial: &[(u64, S)],
     limit: u32,
     independent_initials: bool,
     mut expand: impl FnMut(&[S], u32, bool, &mut Statuses) -> Result<(Vec<(u64, S)>, bool), E>,
 ) -> LevelResult<E> {
     statuses.next_level();
     let mut more = false;
-    loop {
-        let mut starts = initial
-            .iter()
-            .filter(|(fp, _)| !statuses.completed(statuses.status(*fp)));
-        let Some((fp, state)) = starts.next() else {
-            return LevelResult::Finished { more };
-        };
-        if !independent_initials && starts.any(|(other, value)| other != fp || value != state) {
+    while let Some(((fp, state), rest)) = initial.split_first() {
+        // A completed initial stays completed for this iteration. One whose walk reaches a
+        // leaf may still be incomplete, so try it again before advancing.
+        if statuses.completed(statuses.status(*fp)) {
+            initial = rest;
+            continue;
+        }
+        if !independent_initials
+            && rest.iter().any(|(other, value)| {
+                !statuses.completed(statuses.status(*other)) && (other != fp || value != state)
+            })
+        {
             return LevelResult::Ambiguous;
         }
-        let mut stack = vec![(*fp, state.clone(), Vec::<(u64, S)>::new())];
-        let mut leaf = limit < 2;
-        let (next, nonleaf) = match expand(std::slice::from_ref(state), 1, leaf, statuses) {
-            Ok(v) => v,
-            Err(error) => return LevelResult::Stopped(error),
-        };
-        stack[0].2 = next;
-        more |= !nonleaf;
-        while !leaf {
-            let depth = stack.len() as u32;
-            let frame = stack.last_mut().expect("nonempty stack");
-            frame.2.retain(|(fp, _)| {
-                let status = statuses.status(*fp);
-                !statuses.completed(status) && depth < Statuses::discovery_level(status)
-            });
-            if frame.2.is_empty() {
-                statuses.levelled(frame.0);
-                stack.pop();
-                if stack.is_empty() {
-                    break;
-                }
-                continue;
-            }
-            let fp = frame.2[0].0;
-            if frame
-                .2
-                .iter()
-                .any(|(other, state)| *other != fp || state != &frame.2[0].1)
-            {
-                return LevelResult::Ambiguous;
-            }
-            let (fp, state) = frame.2.swap_remove(0);
-            leaf = depth >= limit - 1;
-            let mut path: Vec<S> = stack.iter().map(|(_, state, _)| state.clone()).collect();
-            path.push(state.clone());
-            let (next, nonleaf) = match expand(&path, depth + 1, leaf, statuses) {
-                Ok(v) => v,
+        let mut path = vec![state.clone()];
+        let mut fingerprints = vec![*fp];
+        loop {
+            let depth = path.len() as u32;
+            let leaf = depth >= limit;
+            let (next, nonleaf) = match expand(&path, depth, leaf, statuses) {
+                Ok(result) => result,
                 Err(error) => return LevelResult::Stopped(error),
             };
             more |= !nonleaf;
-            stack.push((fp, state, next));
+            if leaf {
+                break;
+            }
+            let mut choices = next.into_iter().filter(|(fp, _)| {
+                let status = statuses.status(*fp);
+                !statuses.completed(status) && depth < Statuses::discovery_level(status)
+            });
+            let Some((fp, state)) = choices.next() else {
+                // Every eligible sibling on this path was a duplicate of the chosen child.
+                // Levelling the child leaves its parent with no eligible successors either.
+                for fp in fingerprints.into_iter().rev() {
+                    statuses.levelled(fp);
+                }
+                break;
+            };
+            if choices.any(|(other, value)| other != fp || value != state) {
+                return LevelResult::Ambiguous;
+            }
+            fingerprints.push(fp);
+            path.push(state);
         }
     }
+    LevelResult::Finished { more }
 }
 
 #[cfg(test)]
 mod traversal_tests {
     use super::{LevelResult, Statuses, run_level};
+
+    #[test]
+    fn backtracks_over_duplicate_choices_but_declines_different_states() {
+        for second in [1, 2] {
+            let mut statuses = Statuses::new();
+            statuses.next_level();
+            statuses.insert(0);
+            statuses.insert(1);
+            let mut paths = Vec::new();
+            let result: LevelResult<()> =
+                run_level(&mut statuses, &[(0, 0)], 3, false, |path, _, _, _| {
+                    paths.push(path.to_vec());
+                    let next = if path == [0] {
+                        vec![(1, 1), (1, second)]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((next, true))
+                });
+            if second == 1 {
+                assert_eq!(result, LevelResult::Finished { more: false });
+                assert_eq!(paths, [vec![0], vec![0, 1]]);
+                assert!(statuses.completed(statuses.status(0)));
+                assert!(statuses.completed(statuses.status(1)));
+            } else {
+                assert_eq!(result, LevelResult::Ambiguous);
+                assert_eq!(paths, [vec![0]]);
+            }
+        }
+    }
 
     #[test]
     fn repeats_the_cycle_at_each_limit() {

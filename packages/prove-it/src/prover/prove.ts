@@ -5,6 +5,7 @@ import {
   loadWasmEngine,
   type NativeAddon,
   type NativeProve,
+  withReadyEngine,
 } from "../engine/native";
 import {
   EngineInvariantError,
@@ -62,6 +63,12 @@ export interface ProveOptions {
 
 const getModuleName = (source: string) => /-{4,}\s*MODULE\s+(\w+)/.exec(source)?.[1] ?? "Main";
 
+const getProver = () => {
+  const native = getNativeAddon();
+  if (typeof native === "string") throw new EngineUnavailableError(native);
+  return native;
+};
+
 const BUG_MESSAGE = new TlapmBugError().message;
 
 // The error the Rust driver reports, as the TypeScript would throw it.
@@ -104,16 +111,13 @@ const getAnswer = (decision: Promise<Decision>) =>
 // it needs, which this answers through the engine's decide, in the pool when there is one, and the
 // next starts again from the beginning with them (design/prover.md, section 4c).
 // The engine declines a source or module with a lone surrogate, which its strings can't hold.
-const proveNatively = async (
-  options: ProveOptions,
-  name: string,
-  native: NativeAddon,
-): Promise<ProveResult> => {
+const proveNatively = async (options: ProveOptions, name: string): Promise<ProveResult> => {
   const workerCount = options.workers ?? 1;
   const pool =
     workerCount > 1 && isWorkerSupported() ? await createDecidePool(workerCount) : undefined;
   const decideText: DecidePool["decide"] =
-    pool?.decide ?? (async (prover, text, decideOptions) => decide(prover, text, decideOptions));
+    pool?.decide ??
+    ((prover, text, decideOptions) => withReadyEngine(() => decide(prover, text, decideOptions)));
   const onAbort = () => pool?.terminate(options.signal?.reason);
   options.signal?.addEventListener("abort", onAbort);
   const known = new Map<string, string | undefined>();
@@ -124,6 +128,7 @@ const proveNatively = async (
   let reportedCount = 0;
   // As the TypeScript driver does, each report waits for an abort to land first.
   const report = async (reports: ProofObligation[]) => {
+    if (options.onObligation === undefined && options.signal === undefined) return;
     for (const obligation of reports.slice(reportedCount)) {
       options.signal?.throwIfAborted();
       reportedCount++;
@@ -134,7 +139,9 @@ const proveNatively = async (
   };
   try {
     for (;;) {
-      const result = native.prove(`${name}.tla`, options.source, [...known]);
+      const result = await withReadyEngine(() =>
+        getProver().prove(`${name}.tla`, options.source, [...known]),
+      );
       if (result.kind === "error") {
         // An obligation's error waits for an abort, as the TypeScript driver checks the signal at
         // each obligation; getObligations's has no reports.
@@ -269,9 +276,8 @@ const proveWithTlapm = async (
 export const prove = async (options: ProveOptions): Promise<ProveResult> => {
   const name = getModuleName(options.source);
   await loadWasmEngine();
-  const native = getNativeAddon();
-  if (typeof native === "string") throw new EngineUnavailableError(native);
+  const native = getProver();
   return options.backend === "tlapm"
     ? proveWithTlapm(options, name, native)
-    : proveNatively(options, name, native);
+    : proveNatively(options, name);
 };

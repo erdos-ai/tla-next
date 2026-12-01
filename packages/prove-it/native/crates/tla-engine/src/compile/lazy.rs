@@ -1195,7 +1195,7 @@ fn is_unnormalized(machine: &mut Machine<'_>, elements: &[Id]) -> Outcome<bool> 
 }
 
 // The next combination of `indices.len()` positions below `length`, in lexicographic order.
-fn advance_combination(indices: &mut [usize], length: usize) -> bool {
+pub(super) fn advance_combination(indices: &mut [usize], length: usize) -> bool {
     let count = indices.len();
     for position in (0..count).rev() {
         if indices[position] < length - count + position {

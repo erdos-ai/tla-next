@@ -958,46 +958,36 @@ impl Compiler<'_> {
             .merge(&body.footprint.without_slots(&binder.slots));
         // CHOOSE over SUBSET S takes the subsets in their normalized order without building
         // the power set (`SubsetValue.elementsNormalized`): by size, and each size in the order
-        // of S's elements, which the engine follows where it would build too many.
+        // of S's elements, stopping as soon as the predicate holds.
         let subset_base = set
             .subset_base
             .as_ref()
             .filter(|base| base.is_normalized && base.infinite.is_none() && !base.has_infinite_part)
             .map(|base| base.eval.clone());
-        let bound = set.clone();
-        let (set, body, slots, tuple) = (set.eval, body.eval, binder.slots, binder.tuple);
+        let (body, slots, tuple) = (body.eval, binder.slots, binder.tuple);
+        let evaluate = if let Some(base) = subset_base {
+            eval(move |machine| {
+                let base = evaluate_set(machine, &base, "expected a set")?;
+                choose_subset(machine, base, &slots, tuple, &body)
+            })
+        } else {
+            eval(move |machine| {
+                let id = evaluate_set(machine, &set.eval, "CHOOSE from a non-set")?;
+                let size = machine.store.size_of(id);
+                set.check_enumerated(machine, id, size)?;
+                for index in 0..size {
+                    let element = machine.store.element_at(id, index);
+                    assign_converted(machine, &slots, tuple, element)?;
+                    if body(machine)? == TRUE {
+                        return Ok(element);
+                    }
+                }
+                Err(Bail("CHOOSE found no element"))
+            })
+        };
         Ok(Compiled {
             is_costly: true,
-            ..leaf(
-                eval(move |machine| {
-                    let id = match &subset_base {
-                        Some(base) => {
-                            let base = base(machine)?;
-                            let base = expect_set(machine, base, "expected a set")?;
-                            if machine.store.size_of(base) <= super::builtins::MAXIMUM_POWER_SET {
-                                super::builtins::power_set(machine, base)?
-                            } else {
-                                return choose_subset(machine, base, &slots, tuple, &body);
-                            }
-                        }
-                        None => {
-                            let id = evaluate_set(machine, &set, "CHOOSE from a non-set")?;
-                            let size = machine.store.size_of(id);
-                            bound.check_enumerated(machine, id, size)?;
-                            id
-                        }
-                    };
-                    for index in 0..machine.store.size_of(id) {
-                        let element = machine.store.element_at(id, index);
-                        assign_converted(machine, &slots, tuple, element)?;
-                        if body(machine)? == TRUE {
-                            return Ok(element);
-                        }
-                    }
-                    Err(Bail("CHOOSE found no element"))
-                }),
-                footprint,
-            )
+            ..leaf(evaluate, footprint)
         })
     }
 
@@ -2490,24 +2480,26 @@ fn choose_subset(
     tuple: bool,
     body: &Eval,
 ) -> Outcome<Id> {
-    let elements = machine.store.set_elements(base).to_vec();
-    let n = elements.len();
+    let n = machine.store.size_of(base) as usize;
+    let mut indices = Vec::new();
+    let mut elements = Vec::new();
     for k in 0..=n {
-        let mut indices: Vec<usize> = (0..k).collect();
+        indices.clear();
+        indices.extend(0..k);
         loop {
-            let subset: Vec<Id> = indices.iter().map(|&index| elements[index]).collect();
-            let subset = machine.store.set_of_sorted(&subset);
+            elements.clear();
+            elements.extend(
+                indices
+                    .iter()
+                    .map(|&i| machine.store.element_at(base, i as u32)),
+            );
+            let subset = machine.store.set_of_sorted(&elements);
             assign_converted(machine, slots, tuple, subset)?;
             if body(machine)? == TRUE {
                 return Ok(subset);
             }
-            // The next positions: the last that can move on moves, and those after it follow.
-            let Some(last) = (0..k).rev().find(|&i| indices[i] < n - k + i) else {
+            if !super::lazy::advance_combination(&mut indices, n) {
                 break;
-            };
-            indices[last] += 1;
-            for i in last + 1..k {
-                indices[i] = indices[i - 1] + 1;
             }
         }
     }

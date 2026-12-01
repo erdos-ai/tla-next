@@ -7,7 +7,7 @@ import type { SanyError } from "../errors";
 import type { ProofObligation } from "../prover/prove";
 import type { Statistics, Verdict } from "../prover/verdict";
 import { getEngineAddon, getEngineWasm } from "./settings";
-import { instantiateEngine } from "./wasm";
+import { instantiateBrowserEngine, instantiateEngine } from "./wasm";
 
 // An operation on the files that a check writes, as tlapm's command line writes its cache, which
 // JavaScript applies in order (prove-it-host's files.rs).
@@ -329,7 +329,19 @@ const loadWasm = (wasmPath: string): NativeAddon | string => {
   }
 };
 
-const loaded: { addon?: NativeAddon | string } = {};
+const loaded: { addon?: NativeAddon | string; browserWasm?: Promise<void> } = {};
+
+const setBrowserLoad = (ready: Promise<void>) =>
+  (loaded.browserWasm = ready.finally(() => {
+    loaded.browserWasm = undefined;
+  }));
+
+// A caller that was waiting for the first load can resume after a sibling has trapped.
+// Enter the engine on the same turn that found it ready.
+export const withReadyEngine = async <T>(run: () => T): Promise<T> => {
+  while (loaded.browserWasm !== undefined) await loaded.browserWasm;
+  return run();
+};
 
 const isDlopen = () => typeof globalThis.process?.dlopen === "function";
 
@@ -359,15 +371,24 @@ export const getNativeAddon = () => {
 // which the package ships beside its modules, before getNativeAddon is first called: compiling it
 // takes a promise there. The URL is a literal, as WASM_FILE names it, so that a bundler finds the
 // file and copies it beside the module it bundles this into.
-export const loadWasmEngine = async () => {
-  if (loaded.addon !== undefined || isDlopen() || getEngineWasm() !== undefined) return;
+const loadBrowserWasm = async () => {
   const url = new URL("./prove-it-engine.wasm", import.meta.url);
-  try {
-    loaded.addon = getChecked(
-      instantiateEngine(await WebAssembly.compileStreaming(fetch(url))),
-      url.href,
-    );
-  } catch (error) {
+  const failed = (error: unknown) => {
     loaded.addon = `can't load ${url.href}: ${error instanceof Error ? error.message : String(error)}`;
+  };
+  try {
+    const module = await WebAssembly.compileStreaming(fetch(url));
+    const addon = await instantiateBrowserEngine(module, (ready) => {
+      setBrowserLoad(ready.catch(failed));
+    });
+    loaded.addon = getChecked(addon, url.href);
+  } catch (error) {
+    failed(error);
   }
+};
+
+export const loadWasmEngine = async () => {
+  if (loaded.browserWasm !== undefined) return loaded.browserWasm;
+  if (loaded.addon !== undefined || isDlopen() || getEngineWasm() !== undefined) return;
+  return setBrowserLoad(loadBrowserWasm());
 };

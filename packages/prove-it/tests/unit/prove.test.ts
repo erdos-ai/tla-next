@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -72,6 +72,18 @@ describe("prove follows tlapm's default method", () => {
     });
     expect(reported).toEqual(result.obligations);
     expect(result.obligations).toHaveLength(6);
+  });
+
+  it("returns settled obligations without scheduling a timer for each report", async () => {
+    const source = "---- MODULE M ----\nEXTENDS TLAPS\nTHEOREM TRUE BY Trivial\n====\n";
+    const timer = spyOn(globalThis, "setTimeout");
+    try {
+      const { obligations } = await prove({ source });
+      expect(obligations.map((obligation) => obligation.status)).toEqual(["failed", "trivial"]);
+      expect(timer).not.toHaveBeenCalled();
+    } finally {
+      timer.mockRestore();
+    }
   });
 
   it("stops when its signal aborts", async () => {
