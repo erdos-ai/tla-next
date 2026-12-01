@@ -138,6 +138,13 @@ pub struct Settings {
     /// Computes a constant definition TLC computes as it starts where the engine fails on it
     /// (`Adopter`).
     pub adopter: Option<Adopter>,
+    /// `-checkpoint`: where and how often the search writes what it has found as a level starts
+    /// (`crate::checkpoint`).
+    pub checkpoint: Option<crate::checkpoint::CheckpointTo>,
+    /// `-recover`: the directory of a checkpoint the search goes on from, in place of the
+    /// states the initial predicate gives, which it computes again and checks against the
+    /// checkpoint's.
+    pub recover: Option<std::path::PathBuf>,
 }
 
 /// See [`Settings::large_region_advice`].
@@ -262,6 +269,8 @@ impl Default for Settings {
             large_region_advice: None,
             json_files: JsonFiles::System,
             adopter: None,
+            checkpoint: None,
+            recover: None,
         }
     }
 }
@@ -5978,7 +5987,146 @@ pub(crate) fn start(
 
 /// Searches the model the IR describes. It runs compiled closures, which recurse with the
 /// expressions and values, so its caller runs it on a thread with a deep stack.
+// Why the search can't write or read a checkpoint (`crate::checkpoint`): it keeps something the
+// checkpoint doesn't hold, which a search that went on from it would lack.
+fn checkpoint_unsupported(
+    machine: &Machine<'_>,
+    search: &Search<'_, States>,
+    settings: &Settings,
+) -> Option<&'static str> {
+    if settings.dfid.is_some() {
+        Some("unsupported: -checkpoint or -recover with -dfid")
+    } else if search.graph.is_some() {
+        Some("unsupported: -checkpoint or -recover with temporal properties")
+    } else if !search.possible.is_empty() {
+        Some("unsupported: -checkpoint or -recover with _POSSIBLE")
+    } else if search.is_continued {
+        Some("unsupported: -checkpoint or -recover with -continue")
+    } else if search.is_trace_kept {
+        Some("unsupported: -checkpoint or -recover with TLCExt's Trace")
+    } else if search.dot.is_some() {
+        Some("unsupported: -checkpoint or -recover with -dump dot")
+    } else if !machine.registers.is_empty() {
+        Some("unsupported: -checkpoint or -recover with TLCSet's registers")
+    } else if !machine.tlc_caches.is_empty() {
+        // TLCCache keeps the first value of each expression for the rest of the run, which a
+        // search that went on from the checkpoint would evaluate again.
+        Some("unsupported: -checkpoint or -recover with TLCCache's values")
+    } else {
+        None
+    }
+}
+
+// What the search has found as a level starts, for a checkpoint.
+fn save_checkpoint(
+    machine: &Machine<'_>,
+    search: &Search<'_, States>,
+    out_degrees: &[u64; OUT_DEGREE_BUCKETS],
+    initial_count: u64,
+    model: u64,
+) -> crate::checkpoint::Saved {
+    let states = &search.states;
+    let count = states.count();
+    crate::checkpoint::Saved {
+        model,
+        width: states.width as u64,
+        key_width: states.key_width.map(|width| width as u64),
+        initial_count,
+        expanding: search.expanding as u64,
+        level: search.level,
+        depth: search.depth,
+        generated: search.generated,
+        initial_generated: search.initial_generated,
+        chain_expansions: search.chain_expansions as u64,
+        out_degrees: *out_degrees,
+        parents: states.parents.clone(),
+        fingerprints: states.fingerprints.clone(),
+        states: states.share(&machine.store, &states.ids, states.width, count),
+        keys: states
+            .key_width
+            .map(|width| states.share(&machine.store, &states.keys, width, count)),
+    }
+}
+
+// Goes on from a checkpoint: the initial states just computed must be the checkpoint's first,
+// which tells a checkpoint of another model or configuration; the states found after them are
+// added, and the search's counts are the checkpoint's.
+fn restore_checkpoint(
+    machine: &mut Machine<'_>,
+    search: &mut Search<'_, States>,
+    saved: &crate::checkpoint::Saved,
+    model: u64,
+    out_degrees: &mut [u64; OUT_DEGREE_BUCKETS],
+) -> Result<(), Bail> {
+    const OTHER_MODEL: &str = "unsupported: -recover from a checkpoint of another model";
+    let states = &mut search.states;
+    let initial = states.count();
+    let width = states.width;
+    let count = saved.count();
+    if saved.model != model
+        || saved.width != width as u64
+        || saved.key_width != states.key_width.map(|width| width as u64)
+        || saved.initial_count != initial as u64
+        || saved.initial_generated != search.initial_generated
+        || saved.fingerprints.len() != count
+        || saved.fingerprints[..initial] != states.fingerprints[..]
+    {
+        return Err(Bail(OTHER_MODEL));
+    }
+    const MALFORMED: &str = "unsupported: -recover from a checkpoint it can't read";
+    let ids = tla_values::transfer::decode_shared_states(&mut machine.store, &saved.states, width)
+        .map_err(|_| Bail(MALFORMED))?;
+    let keys = match (&saved.keys, states.key_width) {
+        (Some(keys), Some(key_width)) => Some((
+            tla_values::transfer::decode_shared_states(&mut machine.store, keys, key_width)
+                .map_err(|_| Bail(MALFORMED))?,
+            key_width,
+        )),
+        (None, None) => None,
+        _ => return Err(Bail(OTHER_MODEL)),
+    };
+    if ids.len() != count * width
+        || keys
+            .as_ref()
+            .is_some_and(|(keys, key_width)| keys.len() != count * key_width)
+    {
+        return Err(Bail(MALFORMED));
+    }
+    for index in initial..count {
+        let state = &ids[index * width..(index + 1) * width];
+        let key = match &keys {
+            Some((keys, key_width)) => &keys[index * key_width..(index + 1) * key_width],
+            None => state,
+        };
+        let fingerprint = saved.fingerprints[index];
+        let parent = saved.parents[index];
+        if !(0..index as i64).contains(&i64::from(parent)) {
+            return Err(Bail(MALFORMED));
+        }
+        let Err(slot) = states.set.find(fingerprint) else {
+            return Err(Bail(MALFORMED));
+        };
+        states.add(state, key, fingerprint, slot, parent);
+    }
+    search.expanding = saved.expanding as usize;
+    search.level = saved.level;
+    search.depth = saved.depth;
+    search.generated = saved.generated;
+    search.chain_expansions = saved.chain_expansions as usize;
+    *out_degrees = saved.out_degrees;
+    Ok(())
+}
+
 pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> SearchOutcome {
+    // The DFID search, which returns before the breadth-first one checkpoints, keeps none.
+    if settings.dfid.is_some() && (settings.checkpoint.is_some() || settings.recover.is_some()) {
+        return SearchOutcome::Declined("unsupported: -checkpoint or -recover with -dfid".into());
+    }
+    let model_id = if settings.checkpoint.is_some() || settings.recover.is_some() {
+        crate::checkpoint::identify(ir)
+    } else {
+        0
+    };
     let model = &ir.model;
     let ranked: Vec<Vec<u16>> = (0..ir.ranked_count)
         .map(|text| ir.get_text_units(text))
@@ -5999,6 +6147,22 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     // what the search printed; the native checker never starts over.
     if compiler.is_printing && compiler.is_ranking && !settings.is_violation_reported {
         return SearchOutcome::Declined("unsupported: Print with ToString".into());
+    }
+    // ToString, ToJson and the like rank the strings they make as TLC interns them, an order a
+    // checkpoint doesn't keep: a recovered search would hold those strings unranked.
+    if compiler.is_ranking && (settings.checkpoint.is_some() || settings.recover.is_some()) {
+        return SearchOutcome::Declined(
+            "unsupported: -checkpoint or -recover with strings ranked as the search goes".into(),
+        );
+    }
+    // TLCGet("config") reads the run's settings, such as its workers, which a checkpoint's
+    // identity doesn't hold, so a recovery under others would skip what they change.
+    if ir.may_read_tlc_get("config")
+        && (settings.checkpoint.is_some() || settings.recover.is_some())
+    {
+        return SearchOutcome::Declined(
+            "unsupported: -checkpoint or -recover of a spec that reads TLCGet(\"config\")".into(),
+        );
     }
     // The liveness checker evaluates its atoms in an order of its own.
     if compiler.is_cached && settings.is_live_checked {
@@ -6407,6 +6571,9 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     let is_graph_bounded = Cell::new(model.is_recording_graph && !is_periodic);
     // What the check that found a counterexample answered and found, and the states it took.
     let mut periodic_lasso: Option<(Vec<Table>, Liveness, usize)> = None;
+    // Why the search declines -checkpoint or -recover, which it reports as declined rather than
+    // as a stop the interpreter would go on from without the checkpoint.
+    let mut checkpoint_declined: Option<&'static str> = None;
     let result = (|| -> Outcome<()> {
         // --- initial states ---
         let unassigned = vec![UNASSIGNED; width];
@@ -6913,8 +7080,55 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             }
             return Ok(());
         }
+        if (settings.checkpoint.is_some() || settings.recover.is_some())
+            && let Some(reason) = checkpoint_unsupported(&machine, &search, settings)
+        {
+            checkpoint_declined = Some(reason);
+            return Err(Bail(reason));
+        }
+        if let Some(directory) = &settings.recover {
+            let restored = crate::checkpoint::read(directory)
+                .map_err(|_| Bail("unsupported: -recover from a checkpoint it can't read"))
+                .and_then(|saved| {
+                    restore_checkpoint(
+                        &mut machine,
+                        &mut search,
+                        &saved,
+                        model_id,
+                        &mut out_degrees,
+                    )
+                });
+            if let Err(Bail(reason)) = restored {
+                checkpoint_declined = Some(reason);
+                return Err(Bail(reason));
+            }
+            level_end = search.expanding;
+            // TLCGet("distinct") reads the states the checkpoint holds, not the initial ones
+            // just computed, from the first successor the resumed search computes.
+            let count = search.states.count();
+            search.set_distinct(&mut machine, count)?;
+        }
+        let mut last_checkpoint = Instant::now();
         while search.expanding < search.states.count() {
             let expanding = search.expanding;
+            if expanding == level_end
+                && expanding > 0
+                && let Some(to) = &settings.checkpoint
+                && (to.every.is_zero() || last_checkpoint.elapsed() >= to.every)
+            {
+                if let Some(reason) = checkpoint_unsupported(&machine, &search, settings) {
+                    checkpoint_declined = Some(reason);
+                    return Err(Bail(reason));
+                }
+                let saved =
+                    save_checkpoint(&machine, &search, &out_degrees, initial_states.1, model_id);
+                if crate::checkpoint::write(&to.directory, &saved).is_err() {
+                    const UNWRITTEN: &str = "unsupported: -checkpoint into a file it can't write";
+                    checkpoint_declined = Some(UNWRITTEN);
+                    return Err(Bail(UNWRITTEN));
+                }
+                last_checkpoint = Instant::now();
+            }
             if expanding == level_end {
                 search.level += 1;
                 search.level_first = expanding;
@@ -7210,6 +7424,9 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             symmetry: named_group.clone(),
         }
     };
+    if let Some(reason) = checkpoint_declined {
+        return SearchOutcome::Declined(reason.into());
+    }
     let outcome = match result {
         Err(_)
             if settings.dfid.is_some()

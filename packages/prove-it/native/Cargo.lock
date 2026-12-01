@@ -144,6 +144,7 @@ version = "0.1.0"
 name = "tla-engine"
 version = "0.1.0"
 dependencies = [
+ "tla-front",
  "tla-ir",
  "tla-live",
  "tla-values",

@@ -2,6 +2,9 @@
 //! `tests/conformance/expected.json`: the counts of a model it completes, or where it stops. The
 //! models are the small ones, which a debug build searches in a moment.
 
+use std::time::Duration;
+
+use tla_engine::checkpoint::{self, CheckpointTo};
 use tla_engine::search::{Reporter, SearchOutcome, Settings, search};
 
 struct Quiet;
@@ -540,4 +543,131 @@ fn hands_the_dump_every_state_found_in_order_on_any_number_of_threads() {
         assert_eq!(four.calls, 1, "{path}");
         assert_eq!(four.states, one.states, "{path}");
     }
+}
+
+// A search stopped partway that checkpointed as each level started, then a search that recovers
+// from the last checkpoint: the second ends where a search run through ends, without expanding
+// the states the first did.
+#[test]
+fn recovers_from_a_checkpoint_to_the_same_outcome() {
+    let models = [
+        "examples/specifications/transaction_commit/TCommit",
+        "examples/specifications/transaction_commit/2PCwithBTM",
+        "examples/specifications/byihive/VoucherRedeem",
+    ];
+    for path in models {
+        for threads in [1, 4] {
+            let directory = tempdir(&format!("{}-{threads}", path.replace('/', "-")));
+            let through = Settings {
+                threads,
+                minimum_shared_level: 2,
+                ..Settings::default()
+            };
+            let expected = describe(&run(path, &through));
+            assert!(expected.starts_with("complete"), "{path}: {expected}");
+            let SearchOutcome::Complete { counts, .. } = run(path, &through) else {
+                unreachable!()
+            };
+            // Interrupted most of the way through, past several levels.
+            let stopped = run(
+                path,
+                &Settings {
+                    stop_at: Some(counts.distinct as usize * 3 / 4),
+                    checkpoint: Some(CheckpointTo {
+                        directory: directory.clone(),
+                        every: Duration::ZERO,
+                    }),
+                    ..through.clone()
+                },
+            );
+            assert!(
+                describe(&stopped).starts_with("stopped"),
+                "{path}: {}",
+                describe(&stopped)
+            );
+            let saved = checkpoint::read(&directory).expect("a checkpoint");
+            assert!(saved.expanding > saved.initial_count, "{path}");
+            assert!(saved.expanding < counts.distinct, "{path}");
+            let recovered = run(
+                path,
+                &Settings {
+                    recover: Some(directory.clone()),
+                    ..through.clone()
+                },
+            );
+            assert_eq!(
+                describe(&recovered),
+                expected,
+                "{path} on {threads} threads"
+            );
+            std::fs::remove_dir_all(&directory).ok();
+        }
+    }
+}
+
+#[test]
+fn declines_a_checkpoint_of_another_model() {
+    let directory = tempdir("another-model");
+    run(
+        "examples/specifications/transaction_commit/TCommit",
+        &Settings {
+            stop_at: Some(20),
+            checkpoint: Some(CheckpointTo {
+                directory: directory.clone(),
+                every: Duration::ZERO,
+            }),
+            ..Settings::default()
+        },
+    );
+    let recovered = run(
+        "examples/specifications/transaction_commit/2PCwithBTM",
+        &Settings {
+            recover: Some(directory.clone()),
+            ..Settings::default()
+        },
+    );
+    assert_eq!(
+        describe(&recovered),
+        "declined: unsupported: -recover from a checkpoint of another model"
+    );
+    // The same model checked otherwise, from the same initial states: here without deadlock.
+    let bytes = std::fs::read(format!(
+        "{}/../../../tests/conformance/ir/examples/specifications/transaction_commit/TCommit.ir",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("a golden IR");
+    let mut ir = tla_ir::decode(&bytes).expect("an IR that decodes");
+    ir.model.check_deadlock = !ir.model.check_deadlock;
+    let settings = Settings {
+        recover: Some(directory.clone()),
+        ..Settings::default()
+    };
+    let recovered = tla_engine::on_nesting_stack(|| search(&ir, &settings, &mut Quiet));
+    assert_eq!(
+        describe(&recovered),
+        "declined: unsupported: -recover from a checkpoint of another model"
+    );
+    // A checkpoint cut short, as by a run killed while it wrote it in place.
+    let file = checkpoint::file_in(&directory);
+    let bytes = std::fs::read(&file).expect("the checkpoint");
+    std::fs::write(&file, &bytes[..bytes.len() / 2]).expect("a write");
+    let recovered = run(
+        "examples/specifications/transaction_commit/TCommit",
+        &Settings {
+            recover: Some(directory.clone()),
+            ..Settings::default()
+        },
+    );
+    assert_eq!(
+        describe(&recovered),
+        "declined: unsupported: -recover from a checkpoint it can't read"
+    );
+    std::fs::remove_dir_all(&directory).ok();
+}
+
+fn tempdir(name: &str) -> std::path::PathBuf {
+    let directory =
+        std::env::temp_dir().join(format!("prove-it-checkpoint-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("a temporary directory");
+    directory
 }

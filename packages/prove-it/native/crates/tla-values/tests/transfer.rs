@@ -208,3 +208,26 @@ fn refuses_words_that_are_not_states() {
     // Nothing was interned for the interval function of 2^31 - 1 keys.
     assert_eq!(store.value_count(), count);
 }
+
+#[test]
+fn keeps_a_tuple_built_as_a_function_marked() {
+    let mut store = Store::new();
+    let one = store.int(1).unwrap();
+    let built = store.tuple_of(&[one]);
+    store.mark_built_as_function(built);
+    let tuple = store.tuple_of(&[built, one]);
+    let mut encoder = StateEncoder::new();
+    encoder.encode(&store, &[tuple]).unwrap();
+    let encoded = encoder.finish();
+    assert_eq!(encoded.words, [7, 2, 1, 2, 7, 0, 1, 1, 2, 1, 2, 1]);
+    let mut other = Store::new();
+    let values = decode_states(&mut other, &encoded, 1).unwrap();
+    let mut shared = SharedEncoder::new(&store);
+    shared.encode(&store, &[tuple]).unwrap();
+    let shared = shared.finish();
+    let decoded = decode_shared_states(&mut other, &shared, 1).unwrap();
+    assert_eq!(decoded, values);
+    let inner = other.get_range_value(values[0], 0);
+    assert!(other.is_built_as_function(inner));
+    assert!(!other.is_built_as_function(values[0]));
+}

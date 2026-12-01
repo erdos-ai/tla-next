@@ -94,6 +94,8 @@ pub fn get_settings(words: &[i32], state_log: String) -> Result<Settings, String
         // The interpreter reads and writes the Json module's files.
         json_files: JsonFiles::Declined,
         adopter: None,
+        checkpoint: None,
+        recover: None,
     })
 }
 

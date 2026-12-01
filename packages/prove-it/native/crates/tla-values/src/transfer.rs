@@ -31,6 +31,16 @@ const NO_CLASS: i32 = 0;
 const TUPLE_CLASS: i32 = 2;
 const RECORD_CLASS: i32 = 3;
 
+// A tuple TLC built as a function is the interpreter's function over 1..n rather than its tuple,
+// so it keeps no class, which a reader marks again.
+fn tuple_class(store: &Store, id: Id) -> i32 {
+    if store.is_built_as_function(id) {
+        NO_CLASS
+    } else {
+        TUPLE_CLASS
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct EncodedStates {
     pub words: Vec<i32>,
@@ -105,7 +115,7 @@ impl StateEncoder {
             KIND_TUPLE if size > 0 => {
                 self.encoded.words.extend_from_slice(&[
                     INTERVAL_FUNCTION_TAG,
-                    TUPLE_CLASS,
+                    tuple_class(store, id),
                     1,
                     size as i32,
                 ]);
@@ -243,7 +253,12 @@ impl SharedEncoder {
                 )?;
                 self.push(
                     &[
-                        &[INTERVAL_FUNCTION_TAG, TUPLE_CLASS, 1, size as i32][..],
+                        &[
+                            INTERVAL_FUNCTION_TAG,
+                            tuple_class(store, id),
+                            1,
+                            size as i32,
+                        ][..],
                         &values,
                     ]
                     .concat(),
