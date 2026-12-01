@@ -36,6 +36,29 @@ pub fn format_date(time: SystemTime, zone: &Zone) -> String {
     )
 }
 
+/// The time as `java.util.logging.SimpleFormatter` writes it in the zone
+/// (`%1$tb %1$td, %1$tY %1$tl:%1$tM:%1$tS %1$Tp`): `Dec 01, 2026 4:44:37 AM`.
+pub fn format_logged_date(time: SystemTime, zone: &Zone) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let utc = time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64);
+    let seconds = utc + zone.offset(utc);
+    let (days, second) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(days);
+    let hour = second / 3600;
+    format!(
+        "{} {day:02}, {year} {}:{:02}:{:02} {}",
+        MONTHS[(month - 1) as usize],
+        (hour + 11) % 12 + 1,
+        second / 60 % 60,
+        second % 60,
+        if hour < 12 { "AM" } else { "PM" }
+    )
+}
+
 /// `java.util.Date.toString` in UTC: `EEE MMM dd HH:mm:ss zzz yyyy`.
 pub fn format_java_date(time: SystemTime) -> String {
     const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];

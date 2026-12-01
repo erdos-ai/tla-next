@@ -86,6 +86,10 @@ const XML_EXPORTER_PROPERTIES: [&str; 2] = [
 /// Runs the command line `args` as TLC (or SANY's XMLExporter) would, writing to `output`, and
 /// returns the exit code.
 pub fn run(args: &[String], output: &mut Output<'_>) -> i32 {
+    // The REPL's session prints as it reads, with no output held.
+    if let Some(status) = crate::repl::run_session(args, output) {
+        return status;
+    }
     crate::transaction::run(output, |staged| run_in_place(args, staged))
 }
 
@@ -156,10 +160,17 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
             None => run_xml_exporter(&launch.args, output)
                 .unwrap_or_else(|reason| not_native(output, &reason)),
         },
+        "tlc2.REPL" => match &launch.java.unmodelled_property {
+            Some(property) => not_native(output, &format!("the system property {property}")),
+            None if launch.java.tlc_version == Some(TlcVersion::V1_7_4) => {
+                not_native(output, "TLC 1.7.4")
+            }
+            None => crate::repl::run(&launch.args, &launch.java, output),
+        },
         other => {
             let _ = writeln!(
                 output.err,
-                "Error: tla-ts runs the Java classes tlc2.TLC and tla2sany.xml.XMLExporter, not {other}."
+                "Error: tla-ts runs the Java classes tlc2.TLC, tlc2.REPL and tla2sany.xml.XMLExporter, not {other}."
             );
             1
         }
@@ -421,12 +432,13 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
         .unwrap_or(SUCCESS)
 }
 
+/// TLC's message of its version (`EC.TLC_VERSION`).
+pub(crate) fn version_message() -> String {
+    format!("TLC2 Version {} (rev: tla-ts)", package_version())
+}
+
 fn print_welcome(printer: &mut Printer) {
-    printer.print(
-        code::VERSION,
-        Level::None,
-        &format!("TLC2 Version {} (rev: tla-ts)", package_version()),
-    );
+    printer.print(code::VERSION, Level::None, &version_message());
 }
 
 /// The version of the npm package the binary is built with.

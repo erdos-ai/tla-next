@@ -8817,6 +8817,41 @@ The engine's search doesn't count TLC's cost model; the replay pass in `tla-trac
 TLC with coverage runs 20 to 35 times as long as the engine's search on record-heavy specs, so the
 times of TLC's report part way through can't be bounded from the engine's.
 
+## TLC's REPL
+
+`tlc2.REPL` with one argument evaluates it and prints its value (`prove-it-check/src/repl.rs`).
+TLC writes the expression as `replvalue` of a module `tlarepl` that extends Reals, Sequences,
+Bags, FiniteSets, TLC and Randomization, builds a tool for it and evaluates the definition's body
+with no state. The binary reads that module from memory, names `replvalue` as a POSTCONDITION so
+that the IR holds it, and evaluates it with the trace evaluator after the startup
+(`Rebuilder::reply`). It prints the value's `toString`, or `Error evaluating expression:` with
+SANY's errors, the EvalException or the flattened message, and exits 0, as TLC does.
+
+Without an expression as its one argument the REPL reads a session: an expression a line, each
+value after the prompt `(tla+) `, until the input ends (`run_session`). The binary follows it
+where the input is no terminal, as JLine then reads the lines as they come.
+
+Compared with `tlc2.REPL` built at `TLC_COMMIT` on 88 expressions and a piped session, with no
+difference in what both print; `prove-it-cli/tests/repl.rs` holds a part of them.
+
+Known differences: the binary doesn't write the session's lines to `~/.tlaplus/history.repl`,
+and reports nothing to TLC's statistics.
+
+Declines:
+- a session at a terminal, whose lines JLine edits and draws with the terminal's codes; on
+  Windows; with a JVM options variable set; and, ending the session, a line with `!`, a leading
+  `^` or a control character, which JLine may expand or act on, and a line that names as a
+  record's field a word an earlier line holds, since TLC orders a record's fields by when it
+  first met their names;
+- a class path beyond the jar, which may hold the Community Modules, whose popular modules the
+  REPL extends too;
+- JavaTime, TLCGet, TLCSet and the random operators, and a Print or PrintT of a value TLC's
+  printer breaks over lines, which the REPL's PrintT leaves on one;
+- a failure TLC raises with a message code outside an EvalException, which the REPL prints by its
+  parameters (`1 + "a"`), and one the REPL doesn't catch;
+- a value TLC fails to print (`{1, "a"}`), a module TLC fails to process after SANY accepts it
+  (`3.5`), a `tlarepl.tla` where TLC runs, TLC 1.7.4.
+
 ## tlapm
 
 `prove-it tlapm …` runs natively (`prove-it-check`'s `tlapm.rs`): in the binary, and in the CLI of

@@ -193,6 +193,15 @@ pub trait Host {
     fn spec_files_read(&self) -> Vec<(String, Option<Vec<u8>>)> {
         Vec::new()
     }
+    /// Whether the run's standard input is a terminal. A host without an input has none.
+    fn is_input_terminal(&self) -> bool {
+        false
+    }
+    /// The next line of the run's standard input, without the carriage return or line feed that
+    /// ends it, and whether one ended it; none once the input has ended with nothing more.
+    fn read_line(&self) -> Option<(Vec<u8>, bool)> {
+        None
+    }
     /// Whether the caller reads the outcome (`Outcome`), as only the library's check does: then the
     /// check keeps the spec's prints and each printed state, with its variables as plain data too.
     /// Otherwise it keeps neither, so that a search that prints much holds none of it.
@@ -242,6 +251,24 @@ impl SystemHost {
 }
 
 impl Host for SystemHost {
+    fn is_input_terminal(&self) -> bool {
+        use std::io::IsTerminal as _;
+        std::io::stdin().is_terminal()
+    }
+
+    fn read_line(&self) -> Option<(Vec<u8>, bool)> {
+        use std::io::Read as _;
+        let mut line = Vec::new();
+        for byte in std::io::stdin().lock().bytes() {
+            match byte {
+                Ok(b'\n' | b'\r') => return Some((line, true)),
+                Ok(byte) => line.push(byte),
+                Err(_) => break,
+            }
+        }
+        (!line.is_empty()).then_some((line, false))
+    }
+
     fn modeled_parent_runtime(&self, is_java_launch: bool) -> tla_front::model::ParentRuntime {
         // Bare native invocation defines the supported modeled runtime. An explicit
         // Java launch needs artifact/JDK/manifest attribution that this host lacks.

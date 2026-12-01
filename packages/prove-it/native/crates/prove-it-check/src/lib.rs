@@ -18,6 +18,7 @@ mod messages;
 mod outcome;
 mod overlay;
 mod plain;
+mod repl;
 pub mod resolve;
 mod simulation;
 mod stack;

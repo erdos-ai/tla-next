@@ -37,6 +37,14 @@ impl Platform {
         }
     }
 
+    /// What ends a line Java writes (`System.lineSeparator`).
+    pub fn line_end(self) -> &'static str {
+        match self {
+            Platform::Unix => "\n",
+            Platform::Windows => "\r\n",
+        }
+    }
+
     pub fn is_separator(self, character: char) -> bool {
         character == '/' || self == Platform::Windows && character == '\\'
     }

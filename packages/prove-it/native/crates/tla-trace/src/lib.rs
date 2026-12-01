@@ -21,6 +21,7 @@ mod pretty;
 mod print;
 mod random;
 mod rebuild;
+mod repl;
 mod sets;
 mod split;
 mod value;
@@ -47,6 +48,7 @@ pub use postcondition::{Checked, CounterExample, PostconditionInputs, Stats, Ver
 pub use pretty::pretty_print;
 pub use print::{format_printed, format_units, format_value};
 pub use rebuild::Rebuilder;
+pub use repl::{Replied, Reply};
 pub use split::{Described, SPLIT_BOUND_EFFECTS, SpecDescription, add_actions, add_spec};
 pub use value::RECORD_VALUE_FIELDS;
 pub use value::{Class, LazySet, Set, SetClass, Text, Value, from_store, java_set_class};
