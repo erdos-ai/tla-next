@@ -9182,7 +9182,14 @@ Runs the deleted TypeScript CLI printed as tlapm does only by chance:
   no such theory, as Isabelle answers because the proof is wrong. Winning it back, and the nine
   the Isabelle port now declines beside it, takes the structured Isar proof language (`proof`,
   `assume`, `have`, `show`, `next`, `qed`, `is` patterns, `of` and `OF`) and Isabelle/TLA+'s own
-  theories.
+  theories. The port reads that language and the checking theory (`isar/structured.rs`, on the
+  proofs of `tests/fixtures/zenon/proved` and `setequal-zenon.thy`), and its inner syntax reads
+  the ASCII notation of PredicateLogic, SetTheory, Tuples, Zenon and Pure (`\\in`, `\\A x :`,
+  `~=`, `<=>`, `CHOOSE`, `==`), the numerals `1` to `15`, the integers' operators and schematic
+  variables, so 2,054 of the 2,063 propositions of those proofs read; the other 9 hold Zenon's
+  ` -.` for arith.minus, which no theory of Isabelle/TLA+ declares, so Isabelle rejects them too.
+  What remains is checking them: binding `is` patterns and `let`, the `of`, `OF` and `where`
+  attributes, and running each step's goal.
 
 ### Known wrong outputs
 

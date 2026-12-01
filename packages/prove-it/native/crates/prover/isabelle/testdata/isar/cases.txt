@@ -246,7 +246,7 @@ ERROR: Inner lexical error at: é b
 prop	a # bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 ERROR: Inner lexical error at: # bbbbbbbbbbbbbbbbbb
 prop	a = b (* c *)
-ERROR: Inner lexical error at: * c *)
+ERROR: Inner syntax error at: *
 prop	x.y = a.b.c' & a._b & a.1
 ERROR: Inner lexical error at: _b & a.1
 prop	x'_y1 = z
@@ -256,9 +256,9 @@ ERROR: Inner syntax error at: \<in>
 prop	\\<foo> a
 ERROR: Inner syntax error at: \<foo>
 prop	\\<1>
-ERROR: Inner lexical error at: <1>
+ERROR: Inner lexical error at: \<1>
 prop	\\<
-ERROR: Inner lexical error at: <
+ERROR: Inner lexical error at: \<
 prop	\\a
 ERROR: Inner syntax error at: \
 prop	EXCEPT
@@ -335,3 +335,79 @@ type	=> c
 ERROR: Inner syntax error at: c
 type	'a
 ERROR: Inner lexical error at: 'a
+prop	x \\in S \\cup T
+('PredicateLogic.Trueprop (('SetTheory.in x) (('Zenon.cup S) T)))
+prop	a \\cap b \\cup c
+('PredicateLogic.Trueprop (('Zenon.cup (('Zenon.cap a) b)) c))
+prop	S \\union T \\inter U
+('PredicateLogic.Trueprop (('SetTheory.union S) (('SetTheory.inter T) U)))
+prop	a \\notin S & a \\subseteq b
+('PredicateLogic.Trueprop (('PredicateLogic.conj (('SetTheory.notin a) S)) (('SetTheory.subset a) b)))
+prop	S\\inT
+('PredicateLogic.Trueprop (('SetTheory.in S) T))
+prop	S \\X T \\X U
+('PredicateLogic.Trueprop (('Tuples.prod S) (('Tuples.prod T) U)))
+prop	a ~= b
+('PredicateLogic.Trueprop (('PredicateLogic.not_equal a) b))
+prop	a ~= b ~= c
+ERROR: Inner syntax error: trailing input in a ~= b ~= c
+prop	a <=> b => c
+('PredicateLogic.Trueprop (('PredicateLogic.iff a) (('PredicateLogic.imp b) c)))
+prop	~~a
+('PredicateLogic.Trueprop ('PredicateLogic.not ('PredicateLogic.not a)))
+prop	\\A x : P(x) & Q
+('PredicateLogic.Trueprop ('PredicateLogic.All (%x. (('PredicateLogic.conj (P x)) Q))))
+prop	\\E x, y : P(x, y)
+('PredicateLogic.Trueprop ('PredicateLogic.Ex (%x. ('PredicateLogic.Ex (%y. ((P x) y))))))
+prop	\\E x \\in S : P(x)
+('PredicateLogic.Trueprop (('SetTheory.bEx S) (%x. (P x))))
+prop	\\A x \\<in> S : P(x)
+ERROR: Inner syntax error at: \<in>
+prop	CHOOSE x : P(x) & Q
+('PredicateLogic.Trueprop ('PredicateLogic.Choice (%x. (('PredicateLogic.conj (P x)) Q))))
+prop	CHOOSE x in S : P(x)
+('PredicateLogic.Trueprop (('SetTheory.bChoose S) (%x. (P x))))
+prop	CHOOSE x \\<in> S : x
+('PredicateLogic.Trueprop (('SetTheory.bChoose S) (%x. x)))
+prop	CHOOSE x, y : P(x)
+ERROR: Inner syntax error at: ,
+prop	P(in)
+ERROR: Inner syntax error at: in
+prop	?z_hb ~= ?z_he
+('PredicateLogic.Trueprop (('PredicateLogic.not_equal ?z_hb) ?z_he))
+prop	?z_hl(x)
+('PredicateLogic.Trueprop (?z_hl x))
+prop	(~?z_hb) == ?z_hc
+(('Pure.eq ('PredicateLogic.not ?z_hb)) ?z_hc)
+prop	a == b == c
+ERROR: Inner syntax error: trailing input in a == b == c
+prop	A ==> B ==> C
+(('Pure.imp ('PredicateLogic.Trueprop A)) (('Pure.imp ('PredicateLogic.Trueprop B)) ('PredicateLogic.Trueprop C)))
+prop	a \\<equiv> b
+(('Pure.eq a) b)
+prop	a + b * c - d
+('PredicateLogic.Trueprop (('IntegerArithmetic.subint (('IntegerArithmetic.addint a) (('IntegerArithmetic.multint b) c))) d))
+prop	-a + b
+('PredicateLogic.Trueprop (('IntegerArithmetic.addint ('Integers.uminus a)) b))
+prop	a <= b + 1 & c < 15
+('PredicateLogic.Trueprop (('PredicateLogic.conj (('IntegerArithmetic.leq a) (('IntegerArithmetic.addint b) 'Integers.one))) (('IntegerArithmetic.less c) 'Integers.fifteen)))
+prop	x > 2 => y >= 3 \\<and> z \\<le> 4
+('PredicateLogic.Trueprop (('PredicateLogic.imp (('IntegerArithmetic.greater x) 'Integers.two)) (('PredicateLogic.conj (('IntegerArithmetic.geq y) 'Integers.three)) (('IntegerArithmetic.leq z) 'Integers.four))))
+prop	1..Len(s)
+('PredicateLogic.Trueprop (('IntegerArithmetic.intvl 'Integers.one) (Len s)))
+prop	a .. b .. c
+ERROR: Inner syntax error: trailing input in a .. b .. c
+prop	m div n div p
+('PredicateLogic.Trueprop (('IntegerDivision.div m) (('IntegerDivision.div n) p)))
+prop	m % n
+('PredicateLogic.Trueprop (('IntegerDivision.mod m) n))
+prop	%x. x % 2
+('PredicateLogic.Trueprop (%x. (('IntegerDivision.mod x) 'Integers.two)))
+prop	k dvd n
+('PredicateLogic.Trueprop (('IntegerDivision.dvd k) n))
+prop	16
+ERROR: Inner syntax error at: 16
+prop	0
+('PredicateLogic.Trueprop 'Integers.zero)
+prop	-.(1)
+ERROR: Inner syntax error at: .

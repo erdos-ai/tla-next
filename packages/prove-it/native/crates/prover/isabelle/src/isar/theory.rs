@@ -16,6 +16,8 @@ pub enum OuterTokenKind {
     Word,
     String,
     Symbol,
+    /// The text between `\<open>` and `\<close>`, nested cartouches included.
+    Cartouche,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +116,30 @@ fn skip_comment(text: &str, start: usize) -> Res<usize> {
     }
 }
 
+/// A cartouche's text, and the position after its `\<close>`.
+fn read_cartouche(text: &str, start: usize) -> Res<(String, usize)> {
+    const OPEN: &str = "\\<open>";
+    const CLOSE: &str = "\\<close>";
+    let mut depth = 0;
+    let mut position = start;
+    while position < text.len() {
+        if text[position..].starts_with(OPEN) {
+            depth += 1;
+            position += OPEN.len();
+        } else if text[position..].starts_with(CLOSE) {
+            depth -= 1;
+            position += CLOSE.len();
+            if depth == 0 {
+                let body = &text[start + OPEN.len()..position - CLOSE.len()];
+                return Ok((body.to_string(), position));
+            }
+        } else {
+            position += char_at(text, position).map_or(1, char::len_utf8);
+        }
+    }
+    Err(error_exn("Outer lexical error: unterminated cartouche"))
+}
+
 pub(crate) fn tokenize(text: &str) -> Res<Vec<OuterToken>> {
     let mut tokens = Vec::new();
     let mut position = 0;
@@ -122,6 +148,13 @@ pub(crate) fn tokenize(text: &str) -> Res<Vec<OuterToken>> {
             position += char.len_utf8();
         } else if text[position..].starts_with("(*") {
             position = skip_comment(text, position)?;
+        } else if text[position..].starts_with("\\<open>") {
+            let (cartouche, end) = read_cartouche(text, position)?;
+            tokens.push(OuterToken {
+                kind: OuterTokenKind::Cartouche,
+                text: cartouche,
+            });
+            position = end;
         } else if char == '"' {
             let (string, end) = read_string(text, position)?;
             tokens.push(OuterToken {
@@ -153,26 +186,26 @@ const KEYWORDS: [&str; 11] = [
     "fixes", "assumes", "shows", "lemma", "proof", "show", "using", "by", "qed", "end", "consts",
 ];
 
-struct OuterParser {
-    tokens: Vec<OuterToken>,
-    position: usize,
+pub(crate) struct OuterParser {
+    pub(crate) tokens: Vec<OuterToken>,
+    pub(crate) position: usize,
 }
 
 impl OuterParser {
-    fn peek(&self) -> Option<&OuterToken> {
+    pub(crate) fn peek(&self) -> Option<&OuterToken> {
         self.tokens.get(self.position)
     }
 
-    fn is_kind(&self, kind: OuterTokenKind) -> bool {
+    pub(crate) fn is_kind(&self, kind: OuterTokenKind) -> bool {
         self.peek().is_some_and(|token| token.kind == kind)
     }
 
-    fn is_word(&self, word: &str) -> bool {
+    pub(crate) fn is_word(&self, word: &str) -> bool {
         self.peek()
             .is_some_and(|token| token.kind == OuterTokenKind::Word && token.text == word)
     }
 
-    fn syntax_error(&self) -> Error {
+    pub(crate) fn syntax_error(&self) -> Error {
         error_exn(format!(
             "Outer syntax error at: {}",
             self.peek()
@@ -180,7 +213,7 @@ impl OuterParser {
         ))
     }
 
-    fn expect_word(&mut self, word: &str) -> Res<()> {
+    pub(crate) fn expect_word(&mut self, word: &str) -> Res<()> {
         if !self.is_word(word) {
             return Err(self.syntax_error());
         }
@@ -188,7 +221,7 @@ impl OuterParser {
         Ok(())
     }
 
-    fn expect_symbol(&mut self, symbol: &str) -> Res<()> {
+    pub(crate) fn expect_symbol(&mut self, symbol: &str) -> Res<()> {
         if !self
             .peek()
             .is_some_and(|token| token.kind == OuterTokenKind::Symbol && token.text == symbol)
@@ -199,13 +232,13 @@ impl OuterParser {
         Ok(())
     }
 
-    fn is_name(&self) -> bool {
+    pub(crate) fn is_name(&self) -> bool {
         self.peek().is_some_and(|token| {
             token.kind == OuterTokenKind::Word && !KEYWORDS.contains(&token.text.as_str())
         })
     }
 
-    fn name(&mut self) -> Res<String> {
+    pub(crate) fn name(&mut self) -> Res<String> {
         if !self.is_name() {
             return Err(self.syntax_error());
         }
@@ -213,7 +246,7 @@ impl OuterParser {
         Ok(self.tokens[self.position - 1].text.clone())
     }
 
-    fn string(&mut self) -> Res<String> {
+    pub(crate) fn string(&mut self) -> Res<String> {
         if !self.is_kind(OuterTokenKind::String) {
             return Err(self.syntax_error());
         }
@@ -221,7 +254,7 @@ impl OuterParser {
         Ok(self.tokens[self.position - 1].text.clone())
     }
 
-    fn name_or_string(&mut self) -> Res<String> {
+    pub(crate) fn name_or_string(&mut self) -> Res<String> {
         if self.is_kind(OuterTokenKind::String) {
             self.string()
         } else {
@@ -404,6 +437,7 @@ mod tests {
         match ast {
             Ast::Name(name) => name.to_string(),
             Ast::Const(name) => format!("'{name}"),
+            Ast::Var(name) => format!("?{name}"),
             Ast::App { fun, arg } => format!("({} {})", render_ast(fun), render_ast(arg)),
             Ast::Abs { name, ty, body } => format!(
                 "(%{name}{}. {})",
@@ -466,6 +500,7 @@ mod tests {
                         OuterTokenKind::Word => "word",
                         OuterTokenKind::String => "string",
                         OuterTokenKind::Symbol => "symbol",
+                        OuterTokenKind::Cartouche => "cartouche",
                     };
                     format!("{kind}:{}", escape(&token.text))
                 })

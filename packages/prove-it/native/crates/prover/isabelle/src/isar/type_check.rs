@@ -205,6 +205,11 @@ fn elaborate(
             };
             Ok((mk_free(name.clone(), ty.clone()), ty))
         }
+        // Proof.read_statement: a lemma's statement can't hold one. What binds them in a
+        // structured proof, `is` and `let`, isn't ported yet.
+        Ast::Var(name) => Err(error_exn(format!(
+            "Illegal schematic variable(s) in statement: ?{name}"
+        ))),
         Ast::Const(name) => {
             let ty = instantiate_scheme(inference, &const_type(scope, name)?);
             Ok((mk_const(name.clone(), ty.clone()), ty))

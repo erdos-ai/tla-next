@@ -45,7 +45,7 @@ ERROR: Type unification failed
 theory	theory T imports Constant Zenon begin\nlemma L: shows "P(%x. x)" (is "PROP ?G") proof - show "PROP ?G" by auto qed end
 conclusion: (PredicateLogic.Trueprop::fun(PredicateLogic.c,prop) (P:fun(fun('a,'a),PredicateLogic.c) (%x:'a. B0)))
 theory	theory T imports Constant Zenon begin\nlemma L: shows "a ~= b" (is "PROP ?G") proof - show "PROP ?G" by auto qed end
-ERROR: Inner syntax error: trailing input in a ~= b
+conclusion: (PredicateLogic.Trueprop::fun(PredicateLogic.c,prop) (PredicateLogic.not::fun(PredicateLogic.c,PredicateLogic.c) ((PredicateLogic.eq::fun(PredicateLogic.c,fun(PredicateLogic.c,PredicateLogic.c)) a:PredicateLogic.c) b:PredicateLogic.c)))
 theory	theory T imports Constant Zenon begin\nlemma L: shows "a \\<notin> S" (is "PROP ?G") proof - show "PROP ?G" by auto qed end
 conclusion: (PredicateLogic.Trueprop::fun(PredicateLogic.c,prop) (PredicateLogic.not::fun(PredicateLogic.c,PredicateLogic.c) ((SetTheory.in::fun(PredicateLogic.c,fun(PredicateLogic.c,PredicateLogic.c)) a:PredicateLogic.c) S:PredicateLogic.c)))
 theory	theory T imports Constant Zenon begin\nlemma L: shows "x \\<in> BOOLEAN" (is "PROP ?G") proof - show "PROP ?G" by auto qed end

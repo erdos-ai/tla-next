@@ -19,6 +19,8 @@ fn tla_type() -> Typ {
 /// or a constant; a constant comes from notation.
 pub enum Ast {
     Name(Name),
+    /// A schematic variable, `?x`, which an `is` pattern or a `let` binds in a structured proof.
+    Var(Name),
     Const(Name),
     App {
         fun: Rc<Ast>,
@@ -37,17 +39,96 @@ pub enum Ast {
 
 enum Token {
     Id(String),
+    /// `?name`, without its `?`.
+    Var(String),
     Delimiter(String),
     String(String),
     End,
 }
 
-const DELIMITERS: [&str; 23] = [
-    "::", ":>", "<<", ">>", "@@", "=>", "\\", "(", ")", "[", "]", "{", "}", ",", ":", ".", "%",
-    "=", "&", "|", "~", "!", "0",
+/// Longest first where one is a prefix of another: the lexer takes the first that matches. The
+/// ASCII notation of PredicateLogic, SetTheory, Tuples and Zenon (`notation (ASCII)` and `syntax
+/// (ASCII)`), the integers' notation of Integers, IntegerArithmetic and IntegerDivision, and
+/// Pure's (`==>` and `==`), which Zenon's Isar proofs are written in, is input syntax as much as the symbols.
+const DELIMITERS: [&str; 45] = [
+    "==>",
+    "==",
+    "\\subseteq",
+    "\\notin",
+    "\\union",
+    "\\inter",
+    "\\cup",
+    "\\cap",
+    "\\in",
+    "\\A",
+    "\\E",
+    "\\X",
+    "<=>",
+    "<=",
+    ">=",
+    "..",
+    "~=",
+    "::",
+    ":>",
+    "<<",
+    ">>",
+    "@@",
+    "=>",
+    "<",
+    ">",
+    "+",
+    "-",
+    "*",
+    "\\",
+    "(",
+    ")",
+    "[",
+    "]",
+    "{",
+    "}",
+    ",",
+    ":",
+    ".",
+    "%",
+    "=",
+    "&",
+    "|",
+    "~",
+    "!",
+    "0",
 ];
 
-const KEYWORDS: [&str; 5] = ["EXCEPT", "DOMAIN", "SUBSET", "UNION", "PROP"];
+const KEYWORDS: [&str; 9] = [
+    "EXCEPT", "DOMAIN", "SUBSET", "UNION", "PROP", "CHOOSE", "in", "div", "dvd",
+];
+
+/// Integers.thy's numerals: `1` abbreviates succ[0], and `2` to `15` are constants of their own.
+const NUMERALS: [&str; 15] = [
+    "Integers.one",
+    "Integers.two",
+    "Integers.three",
+    "Integers.four",
+    "Integers.five",
+    "Integers.six",
+    "Integers.seven",
+    "Integers.eight",
+    "Integers.nine",
+    "Integers.ten",
+    "Integers.eleven",
+    "Integers.twelve",
+    "Integers.thirteen",
+    "Integers.fourteen",
+    "Integers.fifteen",
+];
+
+/// The numeral a run of digits names, `1` to `15`.
+fn numeral(digits: &str) -> Option<&'static str> {
+    if digits.starts_with('0') {
+        return None;
+    }
+    let value: usize = digits.parse().ok()?;
+    NUMERALS.get(value.checked_sub(1)?).copied()
+}
 
 fn is_letter(byte: Option<&u8>) -> bool {
     byte.is_some_and(u8::is_ascii_alphabetic)
@@ -101,6 +182,23 @@ fn tokenize(text: &str) -> Res<Vec<Token>> {
             position = end + 1;
             continue;
         }
+        // Symbol.explode reads `\<` without a name as a malformed symbol, which the lexer
+        // rejects, now that `<` is a delimiter of its own.
+        if text[position..].starts_with("\\<") {
+            return Err(error_exn(format!(
+                "Inner lexical error at: {}",
+                js_prefix(&text[position..], 20)
+            )));
+        }
+        if bytes[position] == b'?' && is_letter(bytes.get(position + 1)) {
+            let mut end = position + 2;
+            while end < bytes.len() && is_id_char(bytes[end]) {
+                end += 1;
+            }
+            tokens.push(Token::Var(text[position + 1..end].to_string()));
+            position = end;
+            continue;
+        }
         if is_letter(bytes.get(position)) {
             let mut end = position + 1;
             while end < bytes.len()
@@ -114,6 +212,15 @@ fn tokenize(text: &str) -> Res<Vec<Token>> {
             } else {
                 Token::Id(word.to_string())
             });
+            position = end;
+            continue;
+        }
+        // A numeral is a literal of the grammar, and any other number has no grammar to read it.
+        if bytes[position].is_ascii_digit() && bytes[position] != b'0' {
+            let end = text[position..]
+                .find(|char: char| !char.is_ascii_digit())
+                .map_or(text.len(), |offset| position + offset);
+            tokens.push(Token::Delimiter(text[position..end].to_string()));
             position = end;
             continue;
         }
@@ -198,6 +305,16 @@ fn infixl(name: &'static str, priority: i32) -> Infix {
     }
 }
 
+/// Neither left nor right associative, as `infix` declares.
+fn infix(name: &'static str, priority: i32) -> Infix {
+    Infix {
+        constant: name,
+        left: priority + 1,
+        right: priority + 1,
+        priority,
+    }
+}
+
 fn infixr(name: &'static str, priority: i32) -> Infix {
     Infix {
         constant: name,
@@ -211,20 +328,41 @@ fn infixr(name: &'static str, priority: i32) -> Infix {
 fn get_infix(text: &str) -> Option<Infix> {
     Some(match text {
         "\\<Rightarrow>" | "=>" => infixr("PredicateLogic.imp", 25),
-        "\\<Leftrightarrow>" => infixr("PredicateLogic.iff", 25),
+        "\\<Leftrightarrow>" | "<=>" => infixr("PredicateLogic.iff", 25),
         "\\<or>" | "|" => infixr("PredicateLogic.disj", 30),
         "\\<and>" | "&" => infixr("PredicateLogic.conj", 35),
         "=" => infixl("PredicateLogic.eq", 50),
         "\\<noteq>" => infixl("PredicateLogic.not_equal", 50),
-        "\\<in>" => infixl("SetTheory.in", 50),
-        "\\<notin>" => infixl("SetTheory.notin", 50),
-        "\\<subseteq>" => infixl("SetTheory.subset", 50),
-        "\\<union>" => infixl("SetTheory.union", 65),
+        "~=" => infix("PredicateLogic.not_equal", 50),
+        "\\<in>" | "\\in" => infixl("SetTheory.in", 50),
+        "\\<notin>" | "\\notin" => infixl("SetTheory.notin", 50),
+        "\\<subseteq>" | "\\subseteq" => infixl("SetTheory.subset", 50),
+        "\\<union>" | "\\union" => infixl("SetTheory.union", 65),
+        "\\cup" => infixl("Zenon.cup", 65),
         "\\" => infixl("SetTheory.setminus", 65),
-        "\\<inter>" => infixl("SetTheory.inter", 70),
+        "\\<inter>" | "\\inter" => infixl("SetTheory.inter", 70),
+        "+" => infixl("IntegerArithmetic.addint", 65),
+        "-" => infixl("IntegerArithmetic.subint", 65),
+        "*" => infixl("IntegerArithmetic.multint", 70),
+        "\\<le>" | "<=" => infixl("IntegerArithmetic.leq", 50),
+        "\\<ge>" | ">=" => infixl("IntegerArithmetic.geq", 50),
+        "<" => infixl("IntegerArithmetic.less", 50),
+        ">" => infixl("IntegerArithmetic.greater", 50),
+        // ("(_ .. _)" [90,90] 70)
+        ".." => Infix {
+            constant: "IntegerArithmetic.intvl",
+            left: 90,
+            right: 90,
+            priority: 70,
+        },
+        "dvd" => infixl("IntegerDivision.dvd", 50),
+        "div" => infixr("IntegerDivision.div", 70),
+        // Where a term ends, % is the remainder; where one starts, it is a lambda.
+        "%" => infixr("IntegerDivision.mod", 70),
+        "\\cap" => infixl("Zenon.cap", 70),
         "@@" => infixl("Functions.extend", 70),
         ":>" => infixl("Functions.oneArg", 75),
-        "\\<times>" => infixr("Tuples.prod", 100),
+        "\\<times>" | "\\X" => infixr("Tuples.prod", 100),
         _ => return None,
     })
 }
@@ -239,6 +377,7 @@ struct Prefix {
 fn get_prefix(text: &str) -> Option<Prefix> {
     let (constant, argument, priority) = match text {
         "~" | "\\<not>" => ("PredicateLogic.not", 40, 40),
+        "-" => ("Integers.uminus", 80, 80),
         "SUBSET" => ("SetTheory.SUBSET", 100, 90),
         "UNION" => ("SetTheory.UNION", 100, 90),
         "DOMAIN" => ("Functions.DOMAIN", 100, 90),
@@ -316,6 +455,7 @@ impl Parser {
             Token::End => "Inner syntax error at: end of input".to_string(),
             Token::String(text) => format!("Inner syntax error at: ''{text}''"),
             Token::Id(text) | Token::Delimiter(text) => format!("Inner syntax error at: {text}"),
+            Token::Var(text) => format!("Inner syntax error at: ?{text}"),
         })
     }
 
@@ -444,7 +584,7 @@ impl Parser {
                 return Ok(left);
             };
             let text = text.clone();
-            if text == "\\<Longrightarrow>" {
+            if text == "\\<Longrightarrow>" || text == "==>" {
                 if minimum > 1 || (left.is_prop && left.priority < 2) {
                     return Ok(left);
                 }
@@ -463,6 +603,19 @@ impl Parser {
             }
             if left.is_prop {
                 return Ok(left);
+            }
+            // Pure's meta-equality, infix 2 over any two terms.
+            if text == "\\<equiv>" || text == "==" {
+                if minimum > 2 || left.priority < 3 {
+                    return Ok(left);
+                }
+                self.position += 1;
+                left = Parsed {
+                    ast: apply(constant("Pure.eq"), vec![left.ast, self.logic(3)?]),
+                    priority: 2,
+                    is_prop: true,
+                };
+                continue;
             }
             if text == "::" {
                 if minimum > 3 || left.priority < 4 {
@@ -530,6 +683,9 @@ impl Parser {
             Token::Id(text) => {
                 return Ok(term(Rc::new(Ast::Name(text.as_str().into())), MAX_PRIORITY));
             }
+            Token::Var(text) => {
+                return Ok(term(Rc::new(Ast::Var(text.as_str().into())), MAX_PRIORITY));
+            }
             Token::String(text) => return Ok(term(string_term(text)?, MAX_PRIORITY)),
             Token::Delimiter(text) => text.clone(),
         };
@@ -543,6 +699,12 @@ impl Parser {
                 });
             }
             "0" => return Ok(term(constant("Integers.zero"), MAX_PRIORITY)),
+            digits if numeral(digits).is_some() => {
+                return Ok(term(
+                    constant(numeral(digits).expect("a numeral")),
+                    MAX_PRIORITY,
+                ));
+            }
             "{" => {
                 if self.is_delimiter("}") {
                     self.position += 1;
@@ -574,8 +736,12 @@ impl Parser {
             }
             "[" => return self.bracket(),
             "\\<forall>" | "\\<exists>" => {
-                return Ok(term(self.quantifier(text == "\\<forall>")?, 10));
+                return Ok(term(self.quantifier(text == "\\<forall>", "\\<in>")?, 10));
             }
+            "\\A" | "\\E" => {
+                return Ok(term(self.quantifier(text == "\\A", "\\in")?, 10));
+            }
+            "CHOOSE" => return Ok(term(self.choose()?, 10)),
             "%" | "\\<lambda>" => {
                 if minimum > 3 {
                     return Err(self.syntax_error());
@@ -634,8 +800,46 @@ impl Parser {
         ))
     }
 
-    /// \<forall>x, y : P and \<forall>x, y \<in> S : P, with \<exists> alike.
-    fn quantifier(&mut self, is_forall: bool) -> Res<Rc<Ast>> {
+    /// CHOOSE x : P, and CHOOSE x \<in> S : P or, in ASCII, CHOOSE x in S : P: one variable
+    /// only, as PredicateLogic's and SetTheory's syntax declares.
+    fn choose(&mut self) -> Res<Rc<Ast>> {
+        let name = self.identifier()?;
+        if self.is_delimiter(":") {
+            self.position += 1;
+            let body = self.logic(10)?;
+            return Ok(apply(
+                constant("PredicateLogic.Choice"),
+                vec![Rc::new(Ast::Abs {
+                    name,
+                    ty: None,
+                    body,
+                })],
+            ));
+        }
+        if !self.is_delimiter("\\<in>") {
+            self.expect("in")?;
+        } else {
+            self.position += 1;
+        }
+        let domain = self.logic(0)?;
+        self.expect(":")?;
+        let body = self.logic(0)?;
+        Ok(apply(
+            constant("SetTheory.bChoose"),
+            vec![
+                domain,
+                Rc::new(Ast::Abs {
+                    name,
+                    ty: None,
+                    body,
+                }),
+            ],
+        ))
+    }
+
+    /// \<forall>x, y : P and \<forall>x, y \<in> S : P, with \<exists> alike, and their ASCII
+    /// forms \A and \E, whose bounded form takes \in.
+    fn quantifier(&mut self, is_forall: bool, membership: &str) -> Res<Rc<Ast>> {
         let mut names = vec![self.identifier()?];
         while self.is_delimiter(",") {
             self.position += 1;
@@ -660,7 +864,7 @@ impl Parser {
                 )
             }));
         }
-        self.expect("\\<in>")?;
+        self.expect(membership)?;
         let domain = self.logic(0)?;
         self.expect(":")?;
         let body = self.logic(0)?;
