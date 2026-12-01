@@ -524,8 +524,9 @@ Besides the 15 declines, it does the following in the library:
 
 The interpreter implements none of `-simulate`, `-generate`, `-debug` or `-loadTrace`; the binary
 runs `-simulate` and `-generate` and declines the cases cli.md's "-simulate" lists, and the rest. The binary writes
-`-dumpTrace tlc` and `-dumpTrace json`, and declines the other formats and the cases cli.md's
-"-dumpTrace" lists; the interpreter writes none. A root module that extends `_JsonTrace` or
+`-dumpTrace tlc` and `-dumpTrace json`, prints TLC's failure for the other formats where the
+launch's class path is TLC's jar alone, without the CommunityModules their modules import, and
+declines them elsewhere and the cases cli.md's "-dumpTrace" lists; the interpreter writes none. A root module that extends `_JsonTrace` or
 `_TLCTrace` and whose configuration names its postcondition and assigns its two constants
 (`POSTCONDITION _JsonTrace`, `CONSTANT _JsonTraceFile = "trace.json"` and
 `_JsonTraceInputFile`) checks the postcondition -dumpTrace adds, and the binary writes the file

@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use crate::host::Host;
+use crate::host::{FileKind, Host};
 use crate::host_path::Platform;
 use crate::zip::read_entry;
 
@@ -36,6 +36,48 @@ pub fn is_174(host: &dyn Host, jar: &str) -> Result<bool, String> {
                 .unwrap_or_default()
         });
     Ok(tag == Some("v1.7.4"))
+}
+
+/// Whether a JVM whose class path is this jar alone holds no `<module>.tla` for TLC's resolver,
+/// which looks among the jar's standard modules and at the root of each class path entry
+/// (`SimpleFilenameToStream.getInstallationBasePath`): the jar holds neither, and none of the
+/// jars its manifest's Class-Path adds beside it is there, as TLC's names CommunityModules.jar.
+/// False where that isn't certain.
+pub fn lacks_module(host: &dyn Host, jar: &str, module: &str) -> bool {
+    let jar = Path::new(jar);
+    let (Some(archive), Some(directory)) = (host.read_bytes(jar), jar.parent()) else {
+        return false;
+    };
+    let file = format!("{module}.tla");
+    let is_held = [format!("tla2sany/StandardModules/{file}"), file]
+        .iter()
+        .any(|name| !matches!(read_entry(&archive, name), Ok(None)));
+    let Ok(Some(manifest)) = read_entry(&archive, MANIFEST)
+        .map(|bytes| bytes.and_then(|bytes| String::from_utf8(bytes).ok()))
+    else {
+        return false;
+    };
+    // A line that starts with a space continues the one before.
+    let manifest = manifest
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\n ", "");
+    let name = "Class-Path:";
+    !is_held
+        && manifest
+            .lines()
+            .filter(|line| {
+                line.get(..name.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(name))
+            })
+            .map(|line| &line[name.len()..])
+            .flat_map(str::split_whitespace)
+            .all(|entry| {
+                entry
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+                    && host.kind(&directory.join(entry)) == FileKind::Absent
+            })
 }
 
 /// `jar:file:<absolute path>!/tla2sany/StandardModules/`, with the path written and encoded as

@@ -265,6 +265,27 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
             return 1;
         }
     };
+    // TLC fails as it starts where its class path holds no module of the CommunityModules that
+    // a -dumpTrace format's module imports (`checkDumpTraceModules`), and else writes the
+    // format's file, which the binary doesn't. Which it is, the launch says only where its class
+    // path is TLC's jar alone, with none of the jars its manifest names beside it.
+    if let Some((format, module)) = parsed.get_library_dump() {
+        let jar = java
+            .class_path
+            .as_deref()
+            .filter(|_| java.tlc_version == Some(TlcVersion::Master))
+            .filter(|_| output.host.platform() == Platform::Unix)
+            .filter(|jar| {
+                crate::front::java_profile(java.origin_profile(Some(jar)), output.host, true)
+                    == tla_front::model::JavaProfile::Default
+            });
+        if !jar.is_some_and(|jar| crate::jar::lacks_module(output.host, jar, module)) {
+            return not_native(
+                output,
+                &format!("-dumpTrace {format}, whose module needs the CommunityModules"),
+            );
+        }
+    }
     // `new FileWriter(file)`, which creates the file or empties it; TLC reports one it can't
     // create as it reads the option, before the other options' checks after the last
     // (`handleParameters`), which the binary has made.
@@ -1617,6 +1638,35 @@ fn check_spec(
         );
         print_finished(printer, start);
         return crate::failure::ERROR;
+    }
+    // TLC then looks for the module of the CommunityModules that a -dumpTrace format's module
+    // imports, in the spec's directory and the library path too, and fails where it finds none
+    // (`checkDumpTraceModules`); the launch's class path holds none.
+    if let Some((format, module)) = args.get_library_dump() {
+        let start = Instant::now();
+        let file = format!("{module}.tla");
+        let is_found = get_module_directories(printer.host.platform(), main_file, &java.libraries)
+            .iter()
+            .chain(&java.libraries)
+            .any(|directory| {
+                printer.host.kind(&Path::new(directory).join(&file))
+                    != crate::host::FileKind::Absent
+            });
+        if is_found {
+            return report_not_native(
+                printer,
+                &format!("-dumpTrace {format}, whose module needs the CommunityModules"),
+            );
+        }
+        printer.print(
+            code::PARSING_FAILED_EXCEPTION,
+            Level::Error,
+            &format!(
+                "Parsing or semantic analysis failed.\n-dumpTrace {format} requires the CommunityModules (https://github.com/tlaplus/CommunityModules) on the classpath, but TLC cannot find its module {module}."
+            ),
+        );
+        print_finished(printer, start);
+        return SPEC_PARSE_ERROR;
     }
     match &simulation {
         Some(simulation) => print_banner(printer, simulation.seed, workers),

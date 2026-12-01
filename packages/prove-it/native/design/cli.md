@@ -319,9 +319,23 @@ The binary (`prove-it-check`'s `dump_trace.rs`) does what TLC does with `-dumpTr
 
 - `args.rs` reads `-dumpTrace <format> <file>` as `handleParameters` does: the flag and the format
   in any case, any number of times, the two arguments after the flag whatever they are, with TLC's
-  messages for a missing pair and an unknown format. `tla`, `tlcplain`, `tlcTESpec`, `tlcaction`,
-  `dot` and `cbor` stay not native: their modules import the CommunityModules
-  (`checkDumpTraceModules`).
+  messages for a missing pair and an unknown format.
+- `tla`, `tlcplain`, `tlcTESpec`, `tlcaction`, `dot` and `cbor` are modules that import the
+  CommunityModules (IOUtils, GraphViz, CBOR), which TLC's jar doesn't hold: its manifest names a
+  CommunityModules.jar beside it. As it starts, after it recovers and before it says how it
+  searches, TLC looks for the first such format's module with SANY's resolver and fails where it
+  finds none, exit code 150 (`checkDumpTraceModules`): `Parsing or semantic analysis failed.`
+  and `-dumpTrace <format> requires the CommunityModules
+  (https://github.com/tlaplus/CommunityModules) on the classpath, but TLC cannot find its module
+  <module>.` Where it finds the module it writes the format's file, which the binary doesn't.
+  The binary prints the failure where the launch says TLC finds none: a Java launch on Unix of
+  the master build whose class path is the jar alone (`jar::lacks_module`: the jar holds no
+  `<module>.tla`, and none of the jars its manifest's Class-Path names is beside it), whose JVM
+  reads no option that changes the class path, with no `<module>.tla` in the spec's directory or
+  on the library path. Any other launch stays not native (`-dumpTrace <format>, whose module
+  needs the CommunityModules`), as one without a class path, which doesn't say which TLC it is.
+  Held to TLC at d8fb231 for the six formats, plain and with -tool, after a `-dumpTrace json`
+  too (`tests/dump_trace.rs`).
 - TLC adds each format's module to the root module's EXTENDS in the order of the options, and the
   trace exploration spec's `_TLCTrace` after them where it records the trace
   (`ParameterizedSpecObj`). The binary gives tla-front the same list (`Files::root_extendees`,

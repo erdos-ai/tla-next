@@ -211,9 +211,17 @@ const DUMP_FORMATS: [&str; 8] = [
     "cbor",
 ];
 
-/// The formats whose files the binary writes. TLC's others are modules that import the
-/// CommunityModules, which its jar lacks (`checkDumpTraceModules`).
-const NATIVE_DUMP_FORMATS: [&str; 2] = ["tlc", "json"];
+/// The module of the CommunityModules a format's module imports first, which TLC looks for as it
+/// starts (`DumpTraceFormat.communityModule`); none for the formats whose modules its jar holds
+/// whole, which the binary writes.
+fn get_dump_library(format: &str) -> Option<&'static str> {
+    match format {
+        "tla" | "tlcplain" | "tlcTESpec" | "tlcaction" => Some("IOUtils"),
+        "dot" => Some("GraphViz"),
+        "cbor" => Some("CBOR"),
+        _ => None,
+    }
+}
 
 /// The format -dumpTrace names, by its flag in any case (`DumpTraceFormat.of`).
 fn get_dump_format(flag: &str) -> Option<&'static str> {
@@ -968,11 +976,6 @@ impl Parsed {
                             is_tool,
                         ));
                     };
-                    if !NATIVE_DUMP_FORMATS.contains(&format) {
-                        return Err(Stop::NotNative(format!(
-                            "-dumpTrace {format}, whose module needs the CommunityModules"
-                        )));
-                    }
                     parsed
                         .options
                         .push((DUMP_TRACE.into(), vec![format.into(), file.clone()]));
@@ -1126,6 +1129,15 @@ impl Parsed {
 
     pub fn has(&self, name: &str) -> bool {
         self.options.iter().any(|(option, _)| option == name)
+    }
+
+    /// The first -dumpTrace whose format's module imports the CommunityModules: the format, and
+    /// the module of theirs TLC looks for.
+    pub fn get_library_dump(&self) -> Option<(&str, &'static str)> {
+        self.options
+            .iter()
+            .filter(|(option, _)| option == DUMP_TRACE)
+            .find_map(|(_, values)| Some((values[0].as_str(), get_dump_library(&values[0])?)))
     }
 
     /// The values of the last time the option is given.
@@ -1442,8 +1454,6 @@ mod tests {
             &["-inv"],
             &["-loadTrace", "json", "trace.json", "Spec"],
             &["-dump", "class,tlc2.util.NoopStateWriter", "Spec"],
-            &["-DUMPTRACE", "dot", "out.dot", "Spec"],
-            &["-dumpTrace", "TLCTESPEC", "out.tla", "Spec"],
             &["-dump"],
             &["", "Spec"],
             &["-noTEB\u{131}n", "Spec"],
@@ -1562,6 +1572,41 @@ mod tests {
                 "Naturals"
             ]
         );
+    }
+
+    #[test]
+    fn names_the_library_of_the_first_dump_trace_that_needs_one() {
+        for (args, expected) in [
+            (&["-dumpTrace", "json", "a", "Spec"][..], None),
+            (&["-dumpTrace", "tlc", "a", "Spec"], None),
+            (
+                &["-dumpTrace", "TLA", "a", "Spec"],
+                Some(("tla", "IOUtils")),
+            ),
+            (
+                &["-dumpTrace", "tlcplain", "a", "Spec"],
+                Some(("tlcplain", "IOUtils")),
+            ),
+            (
+                &["-dumpTrace", "TLCTESPEC", "a", "Spec"],
+                Some(("tlcTESpec", "IOUtils")),
+            ),
+            (
+                &["-dumpTrace", "tlcaction", "a", "Spec"],
+                Some(("tlcaction", "IOUtils")),
+            ),
+            (
+                &["-dumpTrace", "json", "a", "-DUMPTRACE", "dot", "b", "Spec"],
+                Some(("dot", "GraphViz")),
+            ),
+            (
+                &["-dumpTrace", "cbor", "a", "-dumpTrace", "tla", "b", "Spec"],
+                Some(("cbor", "CBOR")),
+            ),
+        ] {
+            let parsed = Parsed::parse(&strings(args), true).expect("options");
+            assert_eq!(parsed.get_library_dump(), expected, "{args:?}");
+        }
     }
 
     #[test]

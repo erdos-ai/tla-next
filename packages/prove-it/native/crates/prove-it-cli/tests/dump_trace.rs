@@ -467,3 +467,149 @@ fn dumps_a_failing_alias_as_tlc_with_tool() {
     assert_eq!(compare_values(&expected, &actual), Ok(()));
     std::fs::remove_dir_all(directory).expect("removed");
 }
+
+// The Java launch of `-dumpTrace <format> out Spec` in a directory of its own, with TLC's jar
+// alone on the class path and the files given beside it: the exit code, and what was printed.
+fn launch_with_jar(name: &str, files: &[&str], args: &[&str]) -> (Option<i32>, String) {
+    let directory = std::env::temp_dir().join(format!(
+        "prove-it-cli-dump-library-{name}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).expect("a directory");
+    let write = |file: &str, contents: &[u8]| {
+        std::fs::write(directory.join(file), contents).expect("a file");
+    };
+    write(
+        "Spec.tla",
+        b"---- MODULE Spec ----\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == x = 0\n====\n",
+    );
+    write("Spec.cfg", b"INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    write(
+        "tla2tools.jar",
+        include_bytes!("../../prove-it-check/fixtures/tla2tools.jar"),
+    );
+    for file in files {
+        write(file, b"");
+    }
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_prove-it"));
+    // The variables a JVM reads more options and its class path from.
+    for variable in [
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "_JAVA_OPTIONS",
+        "CLASSPATH",
+    ] {
+        command.env_remove(variable);
+    }
+    let output = command
+        .args(args)
+        .current_dir(&directory)
+        .output()
+        .expect("the binary runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!directory.join("out").exists(), "{name}: {text}");
+    std::fs::remove_dir_all(directory).expect("removed");
+    (output.status.code(), text)
+}
+
+// The formats whose modules import the CommunityModules, each with the module TLC looks for.
+const LIBRARY_FORMATS: [(&str, &str); 6] = [
+    ("tla", "IOUtils"),
+    ("tlcplain", "IOUtils"),
+    ("tlcTESpec", "IOUtils"),
+    ("tlcaction", "IOUtils"),
+    ("dot", "GraphViz"),
+    ("cbor", "CBOR"),
+];
+
+#[cfg(unix)]
+#[test]
+fn fails_as_tlc_where_its_class_path_lacks_the_community_modules() {
+    // TLC's jar alone on the class path, without the CommunityModules.jar its manifest names
+    // beside it: TLC at d8fb231 stops before it parses the spec (`checkDumpTraceModules`), with
+    // exit code 150, plain and with -tool, also where a format the jar holds comes first.
+    for (format, module) in LIBRARY_FORMATS {
+        let message = format!(
+            "Parsing or semantic analysis failed.\n-dumpTrace {format} requires the CommunityModules (https://github.com/tlaplus/CommunityModules) on the classpath, but TLC cannot find its module {module}.\n"
+        );
+        let flag = format.to_uppercase();
+        let launch = |name: &str, options: &[&str]| {
+            let args = [
+                &["-cp", "tla2tools.jar", "tlc2.TLC"],
+                options,
+                &["-dumpTrace", &flag, "out", "Spec"],
+            ]
+            .concat();
+            launch_with_jar(&format!("{name}-{format}"), &[], &args)
+        };
+        let (code, text) = launch("plain", &["-noTE", "-dumpTrace", "json", "a.json"]);
+        assert_eq!(code, Some(150), "{format}: {text}");
+        let (banner, rest) = text.split_once('\n').expect("a banner");
+        assert!(banner.starts_with("TLC2 Version "), "{format}: {text}");
+        let rest = rest
+            .strip_prefix(&format!("Error: {message}Finished in "))
+            .unwrap_or_else(|| panic!("{format}: {text}"));
+        assert_eq!(rest.lines().count(), 1, "{format}: {text}");
+        let (code, text) = launch("tool", &["-tool", "-noTE"]);
+        assert_eq!(code, Some(150), "{format}: {text}");
+        let (_, rest) = text
+            .split_once("@!@!@ENDMSG 2262 @!@!@\n")
+            .expect("a banner");
+        let rest = rest
+            .strip_prefix(&format!(
+                "@!@!@STARTMSG 2171:1 @!@!@\n{message}@!@!@ENDMSG 2171 @!@!@\n@!@!@STARTMSG 2186:0 @!@!@\nFinished in "
+            ))
+            .unwrap_or_else(|| panic!("{format}: {text}"));
+        assert!(
+            rest.ends_with("\n@!@!@ENDMSG 2186 @!@!@\n"),
+            "{format}: {text}"
+        );
+    }
+}
+
+#[test]
+fn declines_a_format_of_the_community_modules_tlc_may_find() {
+    // TLC writes the format's file where it finds the CommunityModules: in the jar its manifest
+    // names beside it, on a class path beyond the jar, beside the spec or on the library path.
+    // Without a Java launch, nothing says which TLC it is.
+    for (format, module) in LIBRARY_FORMATS {
+        let library = format!("{module}.tla");
+        let dump = ["-noTE", "-dumpTrace", format, "out", "Spec"];
+        for (name, files, args) in [
+            (
+                "jar",
+                &["CommunityModules.jar"][..],
+                &["-cp", "tla2tools.jar", "tlc2.TLC"][..],
+            ),
+            (
+                "deps",
+                &["CommunityModules-deps.jar"],
+                &["-cp", "tla2tools.jar", "tlc2.TLC"],
+            ),
+            (
+                "class-path",
+                &[],
+                &["-cp", "tla2tools.jar:classes", "tlc2.TLC"],
+            ),
+            ("beside", &[&library], &["-cp", "tla2tools.jar", "tlc2.TLC"]),
+            ("no-launch", &[], &["tlc"]),
+        ] {
+            let (code, text) = launch_with_jar(
+                &format!("{name}-{format}"),
+                files,
+                &[args, &dump[..]].concat(),
+            );
+            assert_eq!(
+                text,
+                format!(
+                    "prove-it: not native yet: -dumpTrace {format}, whose module needs the CommunityModules\n"
+                ),
+                "{name}: {format}: {code:?}"
+            );
+        }
+    }
+}

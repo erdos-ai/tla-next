@@ -507,7 +507,11 @@ pub const JVM_VARIABLES: [&str; 4] = [
 // other but those that open a module's packages to others, which change no class TLC loads: a
 // class path, an agent or a module patch. A system property of TLC's, or one the command line
 // models, declines as the launch is read.
-fn java_profile(supplied: JavaProfile, host: &dyn Host, has_class_path: bool) -> JavaProfile {
+pub(crate) fn java_profile(
+    supplied: JavaProfile,
+    host: &dyn Host,
+    has_class_path: bool,
+) -> JavaProfile {
     let is_opaque_options = |options: String| {
         let mut options = options.split_whitespace();
         while let Some(option) = options.next() {
