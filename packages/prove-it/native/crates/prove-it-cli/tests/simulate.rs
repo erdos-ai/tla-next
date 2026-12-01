@@ -99,7 +99,18 @@ fn replace_dates(line: &str) -> String {
 // Simulates the spec, returning the exit code and what TLC prints between `Starting...` and
 // `Finished in`.
 fn simulate(test: &str, name: &str, files: (&str, &str), args: &[&str]) -> (Option<i32>, String) {
-    let mut all = vec!["-workers", "1", "-nowarning", "-noTE"];
+    simulate_on(test, name, files, "1", args)
+}
+
+// Simulates the spec on as many workers as given.
+fn simulate_on(
+    test: &str,
+    name: &str,
+    files: (&str, &str),
+    workers: &str,
+    args: &[&str],
+) -> (Option<i32>, String) {
+    let mut all = vec!["-workers", workers, "-nowarning", "-noTE"];
     all.extend_from_slice(args);
     all.push(name);
     let (output, directory) = run_named(test, name, files, &all);
@@ -1082,4 +1093,109 @@ fn simulates_without_end_in_constant_memory() {
             );
         }
     }
+}
+
+const STEPS: &str = "---- MODULE Steps ----
+EXTENDS Naturals
+VARIABLE x, y
+Init == x \\in {0, 1} /\\ y = 0
+A == x' = x + 1 /\\ y' = y
+B == y' = y + 2 /\\ x' = x
+C == x < 5 /\\ x' = x /\\ y' = y
+Next == A \\/ B \\/ C
+Inv == x + y < 1000
+====
+";
+
+const ENDS: &str = "---- MODULE Ends ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \\in 0..3
+Next == x < 30 /\\ x' \\in {x + 1, x + 2, x + 7}
+====
+";
+
+// TLC's workers each draw their seed in turn and generate `num=` traces of their own, so the
+// counts add up whatever their order. The mean and variance of the traces' lengths race in TLC;
+// each expected line is the one TLC printed in four of six runs, where each worker always has a
+// trace under way and they finish theirs in turn.
+#[test]
+fn simulates_on_several_workers_as_tlc() {
+    let (code, text) = simulate_on(
+        "simulate-workers",
+        "Steps",
+        (STEPS, INVARIANT_CONFIG),
+        "3",
+        &["-seed", "7", "-simulate", "num=200", "-depth", "20"],
+    );
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        text,
+        "Computed 2 initial states...
+Finished computing initial states: 2 distinct state generated at _.
+Progress: 12002 states checked, 600 traces generated (trace length: mean=13, var(x)=50, sd=7)
+The number of states generated: 12002
+Simulation using seed 7 and aril 0"
+    );
+    let (code, text) = simulate_on(
+        "simulate-workers-ends",
+        "Ends",
+        (ENDS, "INIT Init\nNEXT Next\n"),
+        "2",
+        &[
+            "-seed",
+            "3",
+            "-simulate",
+            "num=300",
+            "-depth",
+            "50",
+            "-deadlock",
+        ],
+    );
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        text,
+        "Computed 4 initial states...
+Finished computing initial states: 4 distinct state generated at _.
+Progress: 16597 states checked, 600 traces generated (trace length: mean=7, var(x)=16, sd=4)
+The number of states generated: 16597
+Simulation using seed 3 and aril 0"
+    );
+}
+
+// A worker's violation races the others, which go on generating as TLC's main thread prints it;
+// what a worker prints comes in an order that changes from run to run.
+#[test]
+fn declines_what_races_on_several_workers() {
+    let decline = |test: &str, name: &str, files: (&str, &str), args: &[&str]| {
+        let mut all = vec!["-workers", "2", "-noTE"];
+        all.extend_from_slice(args);
+        all.push(name);
+        let (output, directory) = run_named(test, name, files, &all);
+        std::fs::remove_dir_all(directory).expect("removed");
+        assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    assert_eq!(
+        decline(
+            "simulate-workers-violation",
+            "Viol",
+            (VIOL, INVARIANT_CONFIG),
+            &["-seed", "4", "-simulate", "num=5"],
+        ),
+        "prove-it: not native yet: the engine declined: unsupported: a violation, failure or stop \
+         in a simulation on several workers, whose workers race to it\n"
+    );
+    let printing = STEPS.replace("Inv == x + y < 1000", "Inv == PrintT(x) /\\ x + y < 1000");
+    let printing = printing.replace("EXTENDS Naturals", "EXTENDS Naturals, TLC");
+    assert_eq!(
+        decline(
+            "simulate-workers-print",
+            "Steps",
+            (&printing, INVARIANT_CONFIG),
+            &["-seed", "4", "-simulate", "num=5"],
+        ),
+        "prove-it: not native yet: a simulation on several workers that prints, reads TLCGet, \
+         sets registers or draws at random\n"
+    );
 }

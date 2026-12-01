@@ -5757,6 +5757,14 @@ declined, "a postcondition: TLCGet", until the postcondition evaluator read that
 
 #### Known wrong outputs
 
+- `-simulate` on several workers: the mean, variance and standard deviation of the trace lengths
+  in the progress line. TLC's workers finish their traces in an order that changes from run to
+  run, and it folds the lengths in that order, so TLC itself prints different values for the
+  same command (13 and 50 on one run, 14 and 37 on the next). The binary folds them in the order
+  TLC gets when each worker always has a trace in flight and they finish in turn, the most
+  common of TLC's outputs where it was measured; the counts of states and traces add up
+  whatever the order and match. Kept rather than declined, which would decline every simulation
+  on several workers.
 - `-loadTrace json` of a trace whose value can't be compared with the state's (`{"x":[0]}`
   against `Init == x = {0}`, a set that JSON reads back as a tuple) fails inside the constraint
   the binary appends to the root module, and reports that failure at lines past the module's
@@ -7254,7 +7262,7 @@ violation).
   of a temporal property whose failure TLC reports as it checks it), and `the name <name>`, a name
   the engine or the evaluator doesn't resolve (as a constant a configuration assigns an operator's
   table to).
-- The simulator (`-simulate`): `a simulation on several workers`, `a simulation that checks
+- The simulator (`-simulate`): on several workers, `a simulation on several workers that prints, reads TLCGet, sets registers or draws at random`, `a simulation on several workers with a POSTCONDITION`, `a simulation on several workers with a negative -depth`, `a simulation on several workers in WebAssembly`, `a simulation on several workers after the startup kept a function lazy`, `a violation, failure or stop in a simulation on several workers, whose workers race to it` and `a simulation on several workers that prints or warns as it runs` (each worker draws its seed from the run's generator in turn and generates its own `num=` traces, so the counts add up whatever the order; TLC's mean and variance of the trace lengths race between its own runs, and the binary prints the ones TLC gets when its workers finish in turn); `a simulation that checks
   temporal properties with a POSTCONDITION, a VIEW, registers or random draws`, `a simulated
   behavior that violates the temporal properties: <why>`, where the counterexample can't be
   printed as TLC prints it (`<why>` is `a POSTCONDITION or an ALIAS`, `a step whose action the
@@ -9397,5 +9405,4 @@ If a deferred body cannot compile, simulation discards the entire pure compilati
 store, then compiles the model afresh with the earlier constant-TRUE treatment of every
 `TLCDefer`, before startup or any runtime effects. This preserves matching discarded `JavaTime`
 queries without inventing a clock value. Observable callbacks in such a model remain a known
-difference: `TLCDefer(JavaTime) /\ TLCDefer(PrintT("chosen"))` still omits the print. Multiple
-simulation workers remain unsupported.
+difference: `TLCDefer(JavaTime) /\ TLCDefer(PrintT("chosen"))` still omits the print.

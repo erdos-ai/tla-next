@@ -936,7 +936,8 @@ the behavior's next step. The summary and the progress line follow, and the exit
 
 Declined, each with its reason:
 
-- several workers; `file=`, `stats=` and `sched=` (`file=` without `num=` is TLC's
+- several workers where the model prints, reads TLCGet, sets registers or draws at random, or
+  has a POSTCONDITION, all of which TLC's workers race on, or a negative `-depth` other than -1, and any in WebAssembly, which has no threads; `file=`, `stats=` and `sched=` (`file=` without `num=` is TLC's
   usage error);
 - `-coverage`, whose report TLC's simulator prints too (`Simulator.reportCoverage`), where the
   coverage pass replays the model checker's search;

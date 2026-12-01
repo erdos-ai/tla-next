@@ -623,6 +623,29 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// A machine on `store`, an overlay of this one's store, that evaluates as this one would
+    /// from here: what it computed once, its slots, registers and run, but none of its caches,
+    /// which a thread of its own fills again. None where this machine keeps a function lazy,
+    /// which the overlay's ids of it would name in this machine only.
+    pub(crate) fn fork(&self, store: Store) -> Option<Machine<'p>> {
+        if !self.lazy_functions.is_empty() {
+            return None;
+        }
+        let mut fork = Machine::new(self.program, store);
+        fork.locals.clone_from(&self.locals);
+        fork.onces.clone_from(&self.onces);
+        fork.deep_onces.clone_from(&self.deep_onces);
+        fork.random = self.random;
+        fork.startup_random = self.startup_random;
+        fork.startup_values.clone_from(&self.startup_values);
+        fork.registers.clone_from(&self.registers);
+        fork.simulation.clone_from(&self.simulation);
+        fork.tlc_caches.clone_from(&self.tlc_caches);
+        fork.trace_epoch = self.trace_epoch;
+        fork.trace_tuple = self.trace_tuple;
+        Some(fork)
+    }
+
     /// Takes the values another machine on the same store computed once where this one has none.
     pub(crate) fn adopt_onces(&mut self, onces: &[Id], deep_onces: &[(Id, u32)]) {
         for (own, &other) in self.onces.iter_mut().zip(onces) {

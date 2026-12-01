@@ -5,18 +5,20 @@
 //! checked against the invariants as it is generated. The draws follow TLC's `RandomGenerator`
 //! call for call, so a run with the same seed takes the same traces.
 
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use tla_ir::Ir;
 use tla_values::print::is_printable;
 use tla_values::random::{JavaRandom, next_prime};
 use tla_values::store::Outcome;
-use tla_values::{Bail, Id, Store};
+use tla_values::{Bail, Id, NESTING_STACK_BYTES, Store};
 
 use crate::clock::Instant;
 use crate::compile::{Compiler, DIAMETER_SLOT, LEVEL_SLOT, NEXT_LEVEL_SLOT};
 use crate::context::{EngineContext, first_failing_changed, holds, holds_all, holds_all_changed};
-use crate::machine::{Generate, Machine, Registers, UNASSIGNED};
+use crate::machine::{Generate, Machine, Prints, Registers, UNASSIGNED};
 use crate::search::{
     ErrorSite, Reporter, SearchOutcome, Settings, StopCounts, Violation, ViolationKind,
     chosen_values, describe, is_engine_limit, is_noted_failure, report_printed, start,
@@ -25,6 +27,18 @@ use crate::search::{
 
 // TLC reports its progress every minute (`TLCGlobals.progressInterval`).
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
+
+// How often the main thread of a simulation on several workers asks whether the caller cancelled.
+const CANCEL_INTERVAL: Duration = Duration::from_millis(100);
+
+// What a worker of a simulation on several workers did.
+struct Worked {
+    generated: u64,
+    traces: u64,
+    lengths: Vec<u32>,
+    is_stopped: bool,
+    is_noisy: bool,
+}
 
 // What a walk stops at once a successor violates an invariant, which the simulation then reports.
 const VIOLATED: &str = "a simulation's violation";
@@ -230,40 +244,29 @@ pub fn simulate(
         started: Some(Instant::now()),
         ..crate::machine::SimulationRun::default()
     };
-    let mut run = Run {
-        context: &context,
+    let live = (!model.live_formula.is_empty()).then(|| {
+        (
+            crate::search::to_terms(&model.live_formula),
+            model
+                .live_properties
+                .iter()
+                .map(|property| crate::search::to_terms(&property.formula))
+                .collect(),
+        )
+    });
+    let mut run = Run::new(
+        &context,
         reporter,
         simulation,
-        is_diameter_read,
-        order: ir.tlc_order.iter().map(|&index| index as usize).collect(),
-        check_deadlock: model.check_deadlock,
-        generated: 0,
-        traces: 0,
-        lengths: 0,
-        next_states: Vec::new(),
-        deferred: Vec::new(),
-        stopped: None,
-        violated: (Vec::new(), 0),
-        failing: None,
-        failed_action: None,
-        incomplete: None,
-        is_incomplete: false,
-        kept: 0,
-        progressed: Instant::now(),
-        records,
-        walking: 0,
-        incomplete_initial: None,
-        live: (!model.live_formula.is_empty()).then(|| {
-            (
-                crate::search::to_terms(&model.live_formula),
-                model
-                    .live_properties
-                    .iter()
-                    .map(|property| crate::search::to_terms(&property.formula))
-                    .collect(),
-            )
-        }),
-    };
+        Traits {
+            is_diameter_read,
+            order: ir.tlc_order.iter().map(|&index| index as usize).collect(),
+            check_deadlock: model.check_deadlock,
+            records,
+            live,
+        },
+        settings.workers.max(1),
+    );
     let result = run.run(&mut machine, actions);
     let initial = match result {
         Ok(initial) => initial,
@@ -333,13 +336,25 @@ pub fn simulate(
     }))
 }
 
+// What every worker's run of a model reads alike.
+#[derive(Clone)]
+struct Traits {
+    // Whether the model reads TLCGet("diameter").
+    is_diameter_read: bool,
+    // TLC's order of the variables.
+    order: Vec<usize>,
+    check_deadlock: bool,
+    records: ActionRecords,
+    // The temporal properties TLC checks each behavior against (`LiveCheck1`): the formula of
+    // their negations and the fairness, and each property's.
+    live: Option<(Vec<tla_live::Term>, Vec<Vec<tla_live::Term>>)>,
+}
+
 struct Run<'r, 'c> {
     context: &'c EngineContext,
     reporter: &'r mut dyn Reporter,
     simulation: &'c Simulation,
-    // Whether the model reads TLCGet("diameter").
     is_diameter_read: bool,
-    // TLC's order of the variables.
     order: Vec<usize>,
     check_deadlock: bool,
     generated: u64,
@@ -366,13 +381,137 @@ struct Run<'r, 'c> {
     walking: u32,
     // The first initial state the initial predicate left incomplete, once the run reached it.
     incomplete_initial: Option<Vec<Id>>,
-    // The temporal properties TLC checks each behavior against (`LiveCheck1`): the formula of
-    // their negations and the fairness, and each property's.
     live: Option<(Vec<tla_live::Term>, Vec<Vec<tla_live::Term>>)>,
+    // TLC's simulator's workers (`-workers`), each generating `num=` traces of its own.
+    workers: usize,
+    // On one of several workers: what the workers count together, the worker's place among them,
+    // and the length of each trace it finished, in order.
+    tally: Option<(&'c Tally, usize)>,
+    lengths_kept: Vec<u32>,
+}
+
+impl<'r, 'c> Run<'r, 'c> {
+    fn new(
+        context: &'c EngineContext,
+        reporter: &'r mut dyn Reporter,
+        simulation: &'c Simulation,
+        traits: Traits,
+        workers: usize,
+    ) -> Run<'r, 'c> {
+        Run {
+            context,
+            reporter,
+            simulation,
+            is_diameter_read: traits.is_diameter_read,
+            order: traits.order,
+            check_deadlock: traits.check_deadlock,
+            generated: 0,
+            traces: 0,
+            lengths: 0,
+            next_states: Vec::new(),
+            deferred: Vec::new(),
+            stopped: None,
+            violated: (Vec::new(), 0),
+            failing: None,
+            failed_action: None,
+            incomplete: None,
+            is_incomplete: false,
+            kept: 0,
+            progressed: Instant::now(),
+            records: traits.records,
+            walking: 0,
+            incomplete_initial: None,
+            live: traits.live,
+            workers,
+            tally: None,
+            lengths_kept: Vec::new(),
+        }
+    }
+
+    fn traits(&self) -> Traits {
+        Traits {
+            is_diameter_read: self.is_diameter_read,
+            order: self.order.clone(),
+            check_deadlock: self.check_deadlock,
+            records: self.records.clone(),
+            live: self.live.clone(),
+        }
+    }
+}
+
+// What the workers of a simulation on several workers count together, as TLC's `Simulator` does
+// (`numOfGenTraces`, `welfordM2AndMean`, `numOfGenStates`), for the progress it reports as they
+// run, and whether they are to stop.
+struct Tally {
+    traces: AtomicU64,
+    lengths: AtomicI64,
+    // Each worker's states generated, on a cache line of its own.
+    generated: Vec<Padded<AtomicU64>>,
+    stop: AtomicBool,
+}
+
+#[repr(align(128))]
+struct Padded<T>(T);
+
+// The reporter of a worker but the first: what it would print or warn of goes to no one, which
+// the run notes, and it stops once the run is to.
+struct WorkerReporter<'t> {
+    stop: &'t AtomicBool,
+    is_noisy: bool,
+}
+
+impl WorkerReporter<'_> {
+    // What it would print declines the run, so every worker stops rather than run on, as an
+    // endless one would.
+    fn note_noise(&mut self) {
+        self.is_noisy = true;
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Reporter for WorkerReporter<'_> {
+    fn initial_states_started(&mut self) {}
+    fn initial_states_progress(&mut self, _count: u64) {
+        self.note_noise();
+    }
+    fn initial_states(&mut self, _generated: u64, _distinct: u64) {}
+    fn progress(&mut self, _generated: u64, _distinct: u64, _queued: u64, _depth: u64) {}
+    fn print(&mut self, _store: &Store, _prints: &Prints) {
+        self.note_noise();
+    }
+    fn warning(&mut self, _warning: &crate::RuntimeWarning) {
+        self.note_noise();
+    }
+    fn is_cancelled(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+/// Folds the lengths of the traces several workers finished into TLC's packed mean and squared
+/// deviations as TLC's workers do when each always has a trace under way and they finish theirs
+/// in turn: the k-th trace finished then folds in as the `min(k - 1 + workers, all)`-th, since
+/// each worker counts a trace as it starts it (`collectPreTrace`) and folds its length in with
+/// the count so far (`collectPostTrace`). TLC's own order races; this is the one it takes where
+/// the traces take as long.
+pub fn merge_lengths(lengths: &[Vec<u32>]) -> i64 {
+    let workers = lengths.len() as u64;
+    let all: u64 = lengths.iter().map(|lengths| lengths.len() as u64).sum();
+    let longest = lengths.iter().map(Vec::len).max().unwrap_or(0);
+    let mut merged = 0;
+    let mut finished = 0;
+    for round in 0..longest {
+        for &length in lengths.iter().filter_map(|lengths| lengths.get(round)) {
+            finished += 1;
+            let count = (finished - 1 + workers).min(all);
+            merged = add_length(merged, i64::from(length), count);
+        }
+    }
+    merged
 }
 
 // TLC's record of each action (`RecordValue(Action)`), which TLCGet("action") gives of the state
 // it made, as the store holds it: none where the engine doesn't know it.
+#[derive(Clone)]
 struct ActionRecords {
     // The initial predicate's, of an initial state.
     initial: Option<Id>,
@@ -557,15 +696,38 @@ impl Run<'_, '_> {
         for _ in 0..simulation.aril {
             seeding.next_double();
         }
-        let mut random = JavaRandom::seeded(seeding.next_long() as u64);
-        // The worker's thread draws RandomElement from a generator of its own, seeded as the
-        // main thread's was (`RandomEnumerableValues`).
-        machine.seed_random(0);
+        // `Simulator` makes its workers in turn, each drawing its seed.
+        let seeds: Vec<i64> = (0..self.workers).map(|_| seeding.next_long()).collect();
+        if let [seed] = seeds[..] {
+            let mut random = JavaRandom::seeded(seed as u64);
+            // The worker's thread draws RandomElement from a generator of its own, seeded as the
+            // main thread's was (`RandomEnumerableValues`).
+            machine.seed_random(0);
+            self.generate(machine, actions, &states, &mut random)?;
+        } else {
+            self.generate_on_workers(machine, actions, &states, &seeds)?;
+        }
+        Ok((self.generated, kept))
+    }
+
+    // TLC's worker (`SimulationWorker.run`): traces from the states given, until `num=` of them,
+    // a violation, or TLCSet("exit").
+    fn generate(
+        &mut self,
+        machine: &mut Machine<'_>,
+        actions: &[crate::Step],
+        states: &[Vec<Id>],
+        random: &mut JavaRandom,
+    ) -> Outcome<()> {
+        let simulation = self.simulation;
         // The simulation stops at the first violation: TLC's worker goes on as its main thread
         // prints the trace, up to a trace of its own choosing, so only a violation in the last
         // trace leaves counts the caller can report.
         loop {
             self.traces += 1;
+            if let Some((tally, _)) = self.tally {
+                tally.traces.fetch_add(1, Ordering::Relaxed);
+            }
             machine.simulation.traces = self.traces;
             // TLCGet("diameter") on the worker is the number of the trace it generates
             // (`SimulationWorker.getTraceCnt`), up to Java's largest int. The store keeps every
@@ -577,7 +739,7 @@ impl Run<'_, '_> {
                 machine.set_slot(DIAMETER_SLOT, diameter);
             }
             let is_violated = self
-                .simulate_trace(machine, actions, &states, &mut random)
+                .simulate_trace(machine, actions, states, random)
                 .map_err(|bail| {
                     if bail.0 == FAILED {
                         bail
@@ -595,7 +757,140 @@ impl Run<'_, '_> {
                 break;
             }
         }
-        Ok((self.generated, kept))
+        Ok(())
+    }
+
+    // TLC's simulator on several workers (`Simulator.simulate`): each worker, on a thread of its
+    // own and an overlay of the store, generates its own traces from its own seed, as the main
+    // thread reports their progress. A worker's violation, failure or print races the others',
+    // so it declines; otherwise what they generated adds up, whatever their order.
+    fn generate_on_workers(
+        &mut self,
+        machine: &mut Machine<'_>,
+        actions: &[crate::Step],
+        states: &[Vec<Id>],
+        seeds: &[i64],
+    ) -> Outcome<()> {
+        let base = Arc::new(std::mem::replace(&mut machine.store, Store::new()));
+        let forks: Option<Vec<Machine<'_>>> = seeds
+            .iter()
+            .map(|_| machine.fork(Store::overlay(base.clone())))
+            .collect();
+        let Some(forks) = forks else {
+            machine.store = Arc::try_unwrap(base).unwrap_or_else(|_| unreachable!());
+            return Err(Bail(
+                "unsupported: a simulation on several workers after the startup kept a function lazy",
+            ));
+        };
+        let tally = Tally {
+            traces: AtomicU64::new(0),
+            lengths: AtomicI64::new(0),
+            generated: seeds.iter().map(|_| Padded(AtomicU64::new(0))).collect(),
+            stop: AtomicBool::new(false),
+        };
+        let (context, simulation, traits) = (self.context, self.simulation, self.traits());
+        let reporter = &mut *self.reporter;
+        let initial = self.generated;
+        let finished = std::thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel();
+            let threads: Vec<_> = forks
+                .into_iter()
+                .zip(seeds)
+                .enumerate()
+                .map(|(worker, (mut fork, &seed))| {
+                    let (sender, tally, traits) = (sender.clone(), &tally, traits.clone());
+                    std::thread::Builder::new()
+                        .stack_size(NESTING_STACK_BYTES)
+                        .spawn_scoped(scope, move || {
+                            let mut quiet = WorkerReporter {
+                                stop: &tally.stop,
+                                is_noisy: false,
+                            };
+                            let mut run =
+                                Run::new(context, &mut quiet, simulation, traits, seeds.len());
+                            run.tally = Some((tally, worker));
+                            fork.seed_random(0);
+                            let mut random = JavaRandom::seeded(seed as u64);
+                            let generated = run.generate(&mut fork, actions, states, &mut random);
+                            let is_stopped = generated.is_err()
+                                || run.stopped.is_some()
+                                || fork.registers.is_exit;
+                            if is_stopped {
+                                tally.stop.store(true, Ordering::Relaxed);
+                            }
+                            let worked = Worked {
+                                generated: run.generated,
+                                traces: run.traces,
+                                lengths: std::mem::take(&mut run.lengths_kept),
+                                is_stopped,
+                                is_noisy: quiet.is_noisy,
+                            };
+                            let _ = sender.send(());
+                            worked
+                        })
+                        .expect("a simulation worker's thread")
+                })
+                .collect();
+            drop(sender);
+            let mut progressed = Instant::now();
+            let mut running = threads.len();
+            while running > 0 {
+                let wait = PROGRESS_INTERVAL
+                    .saturating_sub(progressed.elapsed())
+                    .min(CANCEL_INTERVAL);
+                match receiver.recv_timeout(wait) {
+                    Ok(()) => running -= 1,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if reporter.is_cancelled() {
+                    tally.stop.store(true, Ordering::Relaxed);
+                }
+                if running > 0 && progressed.elapsed() >= PROGRESS_INTERVAL {
+                    progressed = Instant::now();
+                    let generated: u64 = tally
+                        .generated
+                        .iter()
+                        .map(|generated| generated.0.load(Ordering::Relaxed))
+                        .sum();
+                    reporter.simulation_progress(
+                        initial + generated,
+                        tally.traces.load(Ordering::Relaxed),
+                        tally.lengths.load(Ordering::Relaxed),
+                    );
+                }
+            }
+            threads
+                .into_iter()
+                .map(|thread| {
+                    thread
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<Vec<Worked>>()
+        });
+        machine.store = Arc::try_unwrap(base).unwrap_or_else(|_| unreachable!());
+        if finished.iter().any(|worked| worked.is_noisy) {
+            return Err(Bail(
+                "unsupported: a simulation on several workers that prints or warns as it runs",
+            ));
+        }
+        // A noisy worker stops the others, which may then look stopped too.
+        if finished.iter().any(|worked| worked.is_stopped) {
+            return Err(Bail(
+                "unsupported: a violation, failure or stop in a simulation on several workers, whose workers race to it",
+            ));
+        }
+        for worked in &finished {
+            self.generated += worked.generated;
+            self.traces += worked.traces;
+        }
+        let lengths: Vec<Vec<u32>> = finished.into_iter().map(|worked| worked.lengths).collect();
+        self.lengths = merge_lengths(&lengths);
+        machine.simulation.generated = self.generated;
+        machine.simulation.traces = self.traces;
+        machine.simulation.lengths = self.lengths;
+        Ok(())
     }
 
     // `SimulationWorker.simulateRandomTrace`.
@@ -755,8 +1050,28 @@ impl Run<'_, '_> {
             None => path.length,
         };
         let length = i64::from(self.simulation.depth).min(level as i64);
-        self.lengths = add_length(self.lengths, length, self.traces);
-        machine.simulation.lengths = self.lengths;
+        match self.tally {
+            Some((tally, _)) => {
+                // Only a run with an end prints the lengths' mean, so an endless one keeps none.
+                if self.simulation.traces.is_some() {
+                    let length_kept = u32::try_from(length).expect("a trace no longer than -depth");
+                    self.lengths_kept.push(length_kept);
+                }
+                let _ = tally
+                    .lengths
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |lengths| {
+                        Some(add_length(
+                            lengths,
+                            length,
+                            tally.traces.load(Ordering::Relaxed),
+                        ))
+                    });
+            }
+            None => {
+                self.lengths = add_length(self.lengths, length, self.traces);
+                machine.simulation.lengths = self.lengths;
+            }
+        }
         Ok(false)
     }
 
@@ -989,6 +1304,11 @@ impl Run<'_, '_> {
         }
         self.generated += 1;
         machine.simulation.generated = self.generated;
+        if let Some((tally, worker)) = self.tally {
+            tally.generated[worker]
+                .0
+                .store(self.generated, Ordering::Relaxed);
+        }
         let successor = machine.next().to_vec();
         let deferred = machine.deferred.take().map(|mut deferred| {
             for (value, assigned) in deferred.current.iter_mut().zip(machine.current()) {
@@ -1099,4 +1419,38 @@ fn decline_failure(bail: Bail) -> Bail {
         return bail;
     }
     Bail("unsupported: a failure evaluating the model in a simulation")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{add_length, merge_lengths};
+
+    // The mean and variance a progress line prints of the packed lengths, given the traces.
+    fn printed(lengths: i64, traces: u64) -> (i64, i64) {
+        let mean = lengths & 0xFFFF_FFFF;
+        let squares = (lengths as u64 >> 32) as f64;
+        (mean, (squares / (traces as f64 + 1.0)).round() as i64)
+    }
+
+    #[test]
+    fn merges_one_workers_lengths_as_it_folds_them() {
+        let lengths = [3, 9, 4, 4, 12, 1];
+        let folded = lengths
+            .iter()
+            .zip(1..)
+            .fold(0, |folded, (&length, traces)| {
+                add_length(folded, i64::from(length), traces)
+            });
+        assert_eq!(merge_lengths(&[lengths.to_vec()]), folded);
+    }
+
+    // What TLC printed of three workers' 200 traces of 20 steps each, which a fold in one order
+    // would put at their mean of 20.
+    #[test]
+    fn merges_several_workers_lengths_as_tlc_folds_them() {
+        let lengths = vec![vec![20; 200]; 3];
+        assert_eq!(printed(merge_lengths(&lengths), 600), (13, 50));
+        let lengths = vec![vec![20; 200]; 4];
+        assert_eq!(printed(merge_lengths(&lengths), 800), (12, 64));
+    }
 }

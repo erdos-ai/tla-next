@@ -147,8 +147,20 @@ pub struct Simulating<'s> {
 /// Simulates the model as TLC does and reports it, returning TLC's exit code.
 pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simulating) -> i32 {
     let model = &ir.model;
-    let why = if simulating.workers > 1 {
-        Some("a simulation on several workers")
+    let why = if simulating.workers > 1 && cfg!(target_arch = "wasm32") {
+        // The simulator's workers are threads, which WebAssembly has none of.
+        Some("a simulation on several workers in WebAssembly")
+    } else if simulating.workers > 1 && is_raced_on_workers(ir) {
+        // TLC's workers print, set and read registers, draw and read the run's counts each as
+        // it goes, in an order that changes from run to run.
+        Some(
+            "a simulation on several workers that prints, reads TLCGet, sets registers or draws at random",
+        )
+    } else if simulating.workers > 1 && !model.postconditions.is_empty() {
+        Some("a simulation on several workers with a POSTCONDITION")
+    } else if simulating.workers > 1 && simulating.simulation.depth < 0 {
+        // Each of TLC's workers stops a trace of a negative -depth before its first step.
+        Some("a simulation on several workers with a negative -depth")
     } else if !model.live_formula.is_empty()
         && (!model.postconditions.is_empty() || is_effectful(ir) || model.view.is_some())
     {
@@ -922,6 +934,34 @@ fn is_trace_read_past_actions(ir: &tla_ir::Ir) -> bool {
             _ => false,
         };
         is_state && parent(above).is_some_and(|access| is_variable_field(access, above))
+    })
+}
+
+// Whether what the workers of a simulation on several workers do of the model races: it prints,
+// reads TLCGet or the registers, sets them, or draws at random. A builtin TLC may take from an
+// external class (`Builtin::EXTERNAL_CLASS`), as Naturals' are, is no reason by itself: the
+// binary runs no class.
+fn is_raced_on_workers(ir: &tla_ir::Ir) -> bool {
+    ir.builtins.iter().any(|builtin| {
+        matches!(
+            &*ir.texts[builtin.name as usize],
+            "Print"
+                | "PrintT"
+                | "AssertEq"
+                | "TLCGet"
+                | "TLCGetOrDefault"
+                | "TLCSet"
+                | "TLCGetAndSet"
+                | "TLCCache"
+                | "_Track"
+                | "_Counts"
+                | "_PrintCounts"
+                | "RandomElement"
+                | "RandomSubset"
+                | "RandomSubsetSet"
+                | "RandomSetOfSubsets"
+                | "TestRandomSetOfSubsets"
+        )
     })
 }
 
