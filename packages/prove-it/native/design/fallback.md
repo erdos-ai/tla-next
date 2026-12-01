@@ -8911,17 +8911,27 @@ and reports nothing to TLC's statistics.
 Declines:
 - a session at a terminal, whose lines JLine edits and draws with the terminal's codes; on
   Windows; with a JVM options variable set; and, ending the session, a line with `!`, a leading
-  `^` or a control character, which JLine may expand or act on, and a line that names as a
-  record's field a word an earlier line holds, since TLC orders a record's fields by when it
-  first met their names;
+  `^` or a control character, which JLine may expand or act on, and a line after the first
+  that names several fields: TLC orders a record's fields, and a set's records, by when it
+  first met their names, which for a later line is after every name of the modules the REPL
+  extends, of the lines before it and of the strings they built, where a first line's come
+  before all of them (`1+1` then `PrintT([bb |-> 1, a |-> 2])` prints `[a |-> 2, bb |-> 1]`,
+  and `0` then `{[b |-> 1], [a |-> 2]}` prints `{[a |-> 2], [b |-> 1]}`). A later line of
+  several names runs only where each record written has one field and the line writes nothing
+  else but numerals, strings, TRUE and FALSE, with no brace, `@@` or backslash, as
+  `<<[a |-> 1], [b |-> 2]>>` does; or where a record has several fields but the line writes
+  nothing else but those, selected fields and the same, and neither its value nor its failure
+  prints a record (`[bb |-> 1, a |-> 2].a` prints `2`). To win back:
+  the names TLC holds by then, in its order;
 - a class path beyond the jar, which may hold the Community Modules, whose popular modules the
   REPL extends too;
 - JavaTime, TLCGet, TLCSet and the random operators, and a Print or PrintT of a value TLC's
   printer breaks over lines, which the REPL's PrintT leaves on one;
 - a failure TLC raises with a message code outside an EvalException, which the REPL prints by its
   parameters (`1 + "a"`), and one the REPL doesn't catch;
-- a value TLC fails to print (`{1, "a"}`), a module TLC fails to process after SANY accepts it
-  (`3.5`), a `tlarepl.tla` where TLC runs, TLC 1.7.4.
+- a value TLC fails to print (`{1, "a"}`, `UNION 1`), a module TLC fails to process after SANY
+  accepts it (`3.5`), a `tlarepl.tla` or a `tlarepl.cfg` where TLC runs, which TLC reads in
+  place of the REPL's own, TLC 1.7.4.
 
 ## tlapm
 

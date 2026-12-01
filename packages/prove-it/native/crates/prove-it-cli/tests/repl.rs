@@ -166,6 +166,11 @@ fn declines_what_it_does_not_follow() {
             &["{1, \"a\"}"][..],
             "the REPL on a value TLC fails to print",
         ),
+        (&["UNION 1"][..], "the REPL on a value TLC fails to print"),
+        (
+            &["UNION {Nat}"][..],
+            "the REPL on a value TLC fails to print",
+        ),
         (
             &["1 + \"a\""][..],
             "the REPL on a failure TLC reports by its parameters",
@@ -249,4 +254,103 @@ fn reads_a_session_from_input_that_is_no_terminal() {
         "Warning: ignoring partial line '2'\n"
     );
     assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn declines_where_tlc_reads_a_configuration_of_the_working_directory() {
+    let directory = std::env::temp_dir().join(format!("prove-it-repl-cfg-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("a directory");
+    std::fs::write(directory.join("tlarepl.cfg"), "INIT nope\nNEXT replnext\n")
+        .expect("the configuration");
+    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args(["-cp", "tla2tools.jar", "tlc2.REPL", "1 + 1"])
+        .current_dir(&directory)
+        .env_remove("JAVA_TOOL_OPTIONS")
+        .env_remove("JDK_JAVA_OPTIONS")
+        .env_remove("_JAVA_OPTIONS")
+        .output()
+        .expect("the binary runs");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "prove-it: not native yet: the REPL where a tlarepl.cfg is\n"
+    );
+}
+
+#[test]
+fn ends_a_session_at_a_record_whose_fields_the_lines_before_it_may_reorder() {
+    use std::io::Write as _;
+    let directory = std::env::temp_dir().join(format!("prove-it-repl-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("a directory");
+    let mut session = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args(["-cp", "tla2tools.jar", "tlc2.REPL"])
+        .current_dir(&directory)
+        .env_remove("JAVA_TOOL_OPTIONS")
+        .env_remove("JDK_JAVA_OPTIONS")
+        .env_remove("_JAVA_OPTIONS")
+        .env("TERM", "dumb")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+    // TLC prints `[a |-> 2, bb |-> 1]` for the second line here, and `[bb |-> 1, a |-> 2]` for
+    // it as a session's first.
+    session
+        .stdin
+        .take()
+        .expect("an input")
+        .write_all(b"PrintT([bb |-> 1, a |-> 2])\nPrintT([bb |-> 1, a |-> 2])\n")
+        .expect("the lines");
+    let output = session.wait_with_output().expect("the session ends");
+    let out = String::from_utf8_lossy(&output.stdout);
+    let (_, replies) = out
+        .split_once("Enter a constant-level TLA+ expression.\n")
+        .expect("the welcome");
+    assert_eq!(replies, "(tla+) [bb |-> 1, a |-> 2]\nTRUE\n(tla+) \n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "prove-it: not native yet: the REPL on a record of several fields after a session's first line\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn runs_a_later_line_whose_records_of_several_fields_never_print() {
+    use std::io::Write as _;
+    let directory =
+        std::env::temp_dir().join(format!("prove-it-repl-selected-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("a directory");
+    let mut session = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args(["-cp", "tla2tools.jar", "tlc2.REPL"])
+        .current_dir(&directory)
+        .env_remove("JAVA_TOOL_OPTIONS")
+        .env_remove("JDK_JAVA_OPTIONS")
+        .env_remove("_JAVA_OPTIONS")
+        .env("TERM", "dumb")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+    // A selected field prints the same whatever order TLC holds the fields in; the record itself
+    // doesn't.
+    session
+        .stdin
+        .take()
+        .expect("an input")
+        .write_all(b"0\n[bb |-> 1, a |-> 2].a\n<<[bb |-> 1, a |-> 2]>>\n")
+        .expect("the lines");
+    let output = session.wait_with_output().expect("the session ends");
+    let out = String::from_utf8_lossy(&output.stdout);
+    let (_, replies) = out
+        .split_once("Enter a constant-level TLA+ expression.\n")
+        .expect("the welcome");
+    assert_eq!(replies, "(tla+) 0\n(tla+) 2\n(tla+) \n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "prove-it: not native yet: the REPL on a record of several fields after a session's first line\n"
+    );
+    assert_eq!(output.status.code(), Some(1));
 }

@@ -188,6 +188,10 @@ fn evaluate(expression: &str, java: &Java, host: &dyn Host) -> Result<String, St
     if host.is_file(&host.current_dir().join(format!("{MODULE}.tla"))) {
         return Err("the REPL where a tlarepl.tla is".into());
     }
+    // And so for the configuration, which TLC then reads in place of the REPL's.
+    if host.is_file(&host.current_dir().join(format!("{MODULE}.cfg"))) {
+        return Err("the REPL where a tlarepl.cfg is".into());
+    }
     let host = ReplHost {
         host,
         path: PathBuf::from(&spec_path),
@@ -234,6 +238,7 @@ fn evaluate(expression: &str, java: &Java, host: &dyn Host) -> Result<String, St
                 Some(errors) => Ok(format_failure(
                     expression,
                     &format!("[{}]", errors.join(", ")),
+                    platform.line_end(),
                 )),
                 None => Err("the REPL on a module SANY rejects".into()),
             };
@@ -269,13 +274,18 @@ fn evaluate(expression: &str, java: &Java, host: &dyn Host) -> Result<String, St
         return Err("the REPL on a print of a value TLC's printer breaks".into());
     }
     Ok(match replied.reply {
-        Reply::Value(text) => format!("{printed}{text}\n"),
-        Reply::Failed(text) => format!("{}{printed}", format_failure(expression, &text)),
+        Reply::Value(text) => format!("{printed}{text}{}", platform.line_end()),
+        Reply::Failed(text) => format!(
+            "{}{printed}",
+            format_failure(expression, &text, platform.line_end())
+        ),
     })
 }
 
-fn format_failure(expression: &str, text: &str) -> String {
-    format!("Error evaluating expression: '{expression}'\n{text}\n")
+// `printf("Error evaluating expression: '%s'%n%s%n")`: Java ends each of the two lines as the
+// platform does, and writes the text's own line feeds as they are, as it does a print's.
+fn format_failure(expression: &str, text: &str, line_end: &str) -> String {
+    format!("Error evaluating expression: '{expression}'{line_end}{text}{line_end}")
 }
 
 /// Runs `tlc2.REPL` with one argument, the expression it evaluates. TLC's REPL exits with 0
@@ -319,7 +329,17 @@ fn field_names(line: &str) -> Vec<&str> {
         let word = &rest[start..end];
         let before = line[..offset + start].trim_end();
         let after = rest[end..].trim_start();
-        if after.starts_with("|->") || after.starts_with(':') || before.ends_with('.') {
+        // `[a : S, b : T]` of a set of records: not `:>`, `::` or `:=`, nor the colon after a
+        // quantifier's or a filter's bound.
+        let is_typed = (before.ends_with('[') || before.ends_with(','))
+            && after
+                .strip_prefix(':')
+                .is_some_and(|rest| !rest.starts_with(['>', ':', '=']));
+        // `r.a`, not the end of an interval `m..n`.
+        let is_selected = before.ends_with('.') && !before.ends_with("..");
+        // A name has a letter, which a numeral has none of.
+        let is_name = word.contains(|character: char| character.is_ascii_alphabetic());
+        if is_name && (after.starts_with("|->") || is_typed || is_selected) {
             names.push(word);
         }
         offset += end;
@@ -328,30 +348,152 @@ fn field_names(line: &str) -> Vec<&str> {
     names
 }
 
-// Why the binary doesn't follow TLC on a line of a session whatever the line evaluates to: JLine
-// expands `!` and a leading `^` from the lines before it, and a record's fields print in the
-// order TLC first met their names, which an earlier line of the session may have set.
-fn decline_line(line: &str, earlier: &[String]) -> Option<&'static str> {
+// The line with spaces for what its strings and comments hold, which names no field.
+fn blank_strings_and_comments(line: &str) -> String {
+    let mut code = String::with_capacity(line.len());
+    let mut rest = line;
+    while !rest.is_empty() {
+        let held = if rest.starts_with('"') {
+            let mut end = rest.len();
+            let mut is_escaped = false;
+            for (index, character) in rest.char_indices().skip(1) {
+                match character {
+                    '"' if !is_escaped => {
+                        end = index + 1;
+                        break;
+                    }
+                    '\\' => is_escaped = !is_escaped,
+                    _ => is_escaped = false,
+                }
+            }
+            end
+        } else if rest.starts_with("\\*") {
+            rest.len()
+        } else if rest.starts_with("(*") {
+            // Comments nest.
+            let (mut depth, mut end) = (0usize, 0);
+            while end < rest.len() {
+                if rest[end..].starts_with("(*") {
+                    depth += 1;
+                    end += 2;
+                } else if rest[end..].starts_with("*)") {
+                    depth -= 1;
+                    end += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    end += rest[end..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            end
+        } else {
+            let length = rest.chars().next().map_or(0, char::len_utf8);
+            code.push_str(&rest[..length]);
+            rest = &rest[length..];
+            continue;
+        };
+        code.extend(std::iter::repeat_n(' ', held));
+        rest = &rest[held..];
+    }
+    code
+}
+
+// Why the binary doesn't follow TLC on a line of a session whatever the line evaluates to. JLine
+// expands `!` and a leading `^` from the lines before it. And TLC orders a record's fields by
+// when it first met their names: for the first line, as SANY reads it, before the modules it
+// extends; for a later one, after every name of those modules, of the lines before it and of the
+// strings they built (`"b" \o "b"` before `[c |-> 1, bb |-> 2]`), which the binary doesn't keep.
+// Where that order can show only in a printed record, the line runs and declines only on printing
+// one (`Line::RunsUnlessARecordPrints`).
+fn decline_line(line: &str, is_first: bool) -> Result<Line, &'static str> {
     if line
         .chars()
         .any(|character| character.is_control() && character != '\t')
     {
-        return Some("the REPL on a line with a control character");
+        return Err("the REPL on a line with a control character");
     }
     if line.contains('!') || line.starts_with('^') {
-        return Some("the REPL on a line JLine may expand from its history");
+        return Err("the REPL on a line JLine may expand from its history");
+    }
+    let code = blank_strings_and_comments(line);
+    let mut names = field_names(&code);
+    names.sort_unstable();
+    names.dedup();
+    if is_first || names.len() < 2 || holds_records_apart(&code, false) {
+        return Ok(Line::Runs);
+    }
+    if holds_records_apart(&code, true) {
+        return Ok(Line::RunsUnlessARecordPrints);
+    }
+    Err(SEVERAL_FIELDS)
+}
+
+// Whether a reply prints a record: a `|->` outside the strings it prints and outside the
+// expression a failure echoes.
+fn prints_a_record(reply: &str, line: &str) -> bool {
+    let reply = reply.replacen(&format!("Error evaluating expression: '{line}'"), "", 1);
+    blank_strings_and_comments(&reply).contains("|->")
+}
+
+const SEVERAL_FIELDS: &str = "the REPL on a record of several fields after a session's first line";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Line {
+    Runs,
+    /// The line writes records of several fields, but no set, merge or name that could order
+    /// them, so their fields' order shows only where the value or a failure prints a record.
+    RunsUnlessARecordPrints,
+}
+
+// Whether a line of several field names can only keep each in a record of its own that no set
+// holds and nothing merges: TLC orders the fields of one record, and the records of one set, by
+// when it first met their names. So every record written has one field, and the line writes
+// nothing else but numerals, TRUE, FALSE, strings and what joins them without a set: no brace,
+// no `@@`, no operator after a backslash and no other name. With `is_several_held`, a record may
+// have several fields and a field may be selected (`[a |-> 1, b |-> 2].a`): the order of its
+// fields can then still show where a record prints, but nowhere else.
+fn holds_records_apart(code: &str, is_several_held: bool) -> bool {
+    if code.contains(['{', '@', '\\']) {
+        return false;
     }
     let is_word = |character: char| character.is_ascii_alphanumeric() || character == '_';
-    let is_met = |name: &str| {
-        earlier.iter().any(|line| {
-            line.split(|character| !is_word(character))
-                .any(|word| word == name)
-        })
-    };
-    if field_names(line).into_iter().any(is_met) {
-        return Some("the REPL on a record's field an earlier line of the session names");
+    let mut records: Vec<Option<&str>> = Vec::new();
+    let mut rest = code;
+    while let Some(character) = rest.chars().next() {
+        if character == '[' {
+            records.push(None);
+        } else if character == ']' {
+            records.pop();
+        }
+        if !is_word(character) {
+            rest = &rest[character.len_utf8()..];
+            continue;
+        }
+        let end = rest
+            .find(|character| !is_word(character))
+            .unwrap_or(rest.len());
+        let word = &rest[..end];
+        let before = code[..code.len() - rest.len()].trim_end();
+        let is_selected = before.ends_with('.') && !before.ends_with("..");
+        rest = &rest[end..];
+        if rest.trim_start().starts_with("|->") {
+            match records.last_mut() {
+                Some(field) if is_several_held || field.is_none_or(|name| name == word) => {
+                    *field = Some(word);
+                }
+                _ => return false,
+            }
+        } else if is_several_held && is_selected {
+            continue;
+        } else if word.contains(|character: char| character.is_ascii_alphabetic())
+            && word != "TRUE"
+            && word != "FALSE"
+        {
+            return false;
+        }
     }
-    None
+    true
 }
 
 /// Runs `tlc2.REPL` without an expression as its one argument, where the command line asks for
@@ -424,7 +566,7 @@ pub(crate) fn run_session(args: &[String], output: &mut Output<'_>) -> Option<i3
         "Welcome to the TLA+ REPL!\n{}\nEnter a constant-level TLA+ expression.",
         crate::check::version_message()
     );
-    let mut earlier: Vec<String> = Vec::new();
+    let mut is_first = true;
     loop {
         let _ = write!(output.out, "{PROMPT}");
         let _ = output.out.flush();
@@ -441,9 +583,16 @@ pub(crate) fn run_session(args: &[String], output: &mut Output<'_>) -> Option<i3
             }
             return Some(0);
         }
-        let evaluated = match decline_line(&line, &earlier) {
-            Some(reason) => Err(reason.to_owned()),
-            None => evaluate(&line, java, host),
+        let evaluated = match decline_line(&line, is_first) {
+            Err(reason) => Err(reason.to_owned()),
+            Ok(Line::Runs) => evaluate(&line, java, host),
+            Ok(Line::RunsUnlessARecordPrints) => evaluate(&line, java, host).and_then(|text| {
+                if prints_a_record(&text, &line) {
+                    Err(SEVERAL_FIELDS.to_owned())
+                } else {
+                    Ok(text)
+                }
+            }),
         };
         match evaluated {
             Ok(text) => {
@@ -456,7 +605,7 @@ pub(crate) fn run_session(args: &[String], output: &mut Output<'_>) -> Option<i3
                 return decline(output, &reason);
             }
         }
-        earlier.push(line);
+        is_first = false;
     }
 }
 
@@ -478,7 +627,7 @@ fn get_sany_errors(report: &str) -> Option<Vec<&str>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decline_line, field_names, get_module, get_sany_errors};
+    use super::{Line, decline_line, field_names, get_module, get_sany_errors, prints_a_record};
 
     #[test]
     fn the_module_is_the_one_tlc_writes() {
@@ -509,18 +658,88 @@ mod tests {
     #[test]
     fn the_field_names_are_those_written_as_a_record_s() {
         assert_eq!(
-            field_names("[a |-> 1, bb: {2}].c + r.d + Len(x)"),
+            field_names("[a |-> 1, bb: {2}].c + r.d + Len(x) + 1..2 + m..n"),
             vec!["a", "bb", "c", "d"]
         );
     }
 
     #[test]
     fn a_line_declines_where_the_session_before_it_changes_what_tlc_prints() {
-        let earlier = vec!["[b |-> 1]".to_owned()];
-        assert_eq!(decline_line("{[a |-> 1, c |-> 2]}", &earlier), None);
-        assert!(decline_line("{[a |-> 1, b |-> 2]}", &earlier).is_some());
-        assert!(decline_line("!!", &earlier).is_some());
-        assert!(decline_line("^1^2", &earlier).is_some());
-        assert_eq!(decline_line("1 + 1", &earlier), None);
+        assert_eq!(decline_line("[bb |-> 1, a |-> 2]", true), Ok(Line::Runs));
+        assert_eq!(
+            decline_line("[bb |-> 1, a |-> 2]", false),
+            Ok(Line::RunsUnlessARecordPrints)
+        );
+        assert_eq!(decline_line("[b |-> 1, b |-> 2].b", false), Ok(Line::Runs));
+        assert!(decline_line("!!", true).is_err());
+        assert!(decline_line("^1^2", true).is_err());
+        assert_eq!(decline_line("1 + 1", false), Ok(Line::Runs));
+        assert_eq!(decline_line("\"a: b:\"", false), Ok(Line::Runs));
+        assert_eq!(decline_line("(1 :> 2) @@ (3 :> 4)", false), Ok(Line::Runs));
+        assert_eq!(decline_line("<<1..2, 3..4>>", false), Ok(Line::Runs));
+        assert_eq!(
+            decline_line("LET m == 1 n == 2 IN <<m..n, n..m>>", false),
+            Ok(Line::Runs)
+        );
+        assert_eq!(
+            decline_line("\\A x \\in Nat : \\E y \\in Int : x = y", false),
+            Ok(Line::Runs)
+        );
+        assert!(decline_line("LET r == [a |-> 1] IN r.a + r.b", false).is_err());
+        assert_eq!(
+            decline_line("1 (* outer (* inner *) a: b: *) + 2", false),
+            Ok(Line::Runs)
+        );
+        assert!(decline_line("[a : {1}, b : {2}]", false).is_err());
+        assert_eq!(
+            decline_line("1 (* a: b: *) + 2 \\* c |-> d |->", false),
+            Ok(Line::Runs)
+        );
+        assert_eq!(
+            decline_line("[a |-> \"x\\\"\", b |-> 2]", false),
+            Ok(Line::RunsUnlessARecordPrints)
+        );
+        assert_eq!(
+            decline_line("<<[a |-> 1], [b |-> \"x\"]>>", false),
+            Ok(Line::Runs)
+        );
+        assert_eq!(decline_line("[a |-> [b |-> TRUE]]", false), Ok(Line::Runs));
+        assert!(decline_line("{[a |-> 1], [b |-> 2]}", false).is_err());
+        assert!(decline_line("[a |-> 1] @@ [b |-> 2]", false).is_err());
+        assert!(decline_line("<<[a |-> 1], [b |-> 2]>> \\o <<>>", false).is_err());
+        assert!(decline_line("<<[a |-> 1], [b |-> Nat]>>", false).is_err());
+        assert_eq!(
+            decline_line("<<[a |-> 1].a, [b |-> 2].b>>", false),
+            Ok(Line::RunsUnlessARecordPrints)
+        );
+        assert_eq!(
+            decline_line("[a |-> 1, b |-> 2].a", false),
+            Ok(Line::RunsUnlessARecordPrints)
+        );
+        assert!(decline_line("[a |-> 1, b |-> 2].a + Len(<<>>)", false).is_err());
+        assert_eq!(
+            decline_line("[a |-> 1, b |-> 2]. a", false),
+            Ok(Line::RunsUnlessARecordPrints)
+        );
+        assert_eq!(
+            decline_line("[a |-> 1, b |-> 2].(* c *)a", false),
+            Ok(Line::RunsUnlessARecordPrints)
+        );
+    }
+
+    #[test]
+    fn a_reply_prints_a_record_only_outside_its_strings_and_echo() {
+        let line = "[a |-> 1, b |-> 2].a = TRUE";
+        assert!(!prints_a_record(
+            &format!(
+                "Error evaluating expression: '{line}'\nAttempted to check equality of integer 1 with non-integer:\nTRUE\n"
+            ),
+            line
+        ));
+        assert!(!prints_a_record("\"|->\"\n", "[a |-> \"|->\", b |-> 2].a"));
+        assert!(prints_a_record(
+            "<<[a |-> 1, b |-> 2]>>\n",
+            "<<[a |-> 1, b |-> 2]>>"
+        ));
     }
 }

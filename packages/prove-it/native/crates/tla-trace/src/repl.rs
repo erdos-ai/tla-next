@@ -9,7 +9,7 @@ use crate::Unsupported;
 use crate::eval::Context;
 use crate::print::{
     format_value, holds_any_expansion, holds_install, holds_unknown_key, null_prints,
-    unsorted_prints,
+    unexpanded_prints, unsorted_prints,
 };
 use crate::rebuild::{Rebuilder, run};
 use crate::value::RuntimeException;
@@ -113,7 +113,7 @@ impl Rebuilder<'_> {
         evaluator.printed.clear();
         let writes = evaluator.register_writes;
         let random = evaluator.random.as_ref().map(|random| random.state());
-        let (nulls, unsorted) = (null_prints(), unsorted_prints());
+        let counts = (null_prints(), unsorted_prints(), unexpanded_prints());
         let value = evaluator.evaluate(definition.body, &Context::default());
         evaluator.stop_ranking();
         if evaluator.register_writes != writes
@@ -130,14 +130,14 @@ impl Rebuilder<'_> {
                 }
             }
         }
-        let reply = self.word_reply(value, (nulls, unsorted))?;
+        let reply = self.word_reply(value, counts)?;
         Ok(Replied { reply, printed })
     }
 
     fn word_reply(
         &mut self,
         value: crate::value::Evaluated<crate::Value>,
-        (nulls, unsorted): (usize, usize),
+        counts: (usize, usize, usize),
     ) -> Result<Reply, Unsupported> {
         match value {
             Ok(value) => {
@@ -146,7 +146,7 @@ impl Rebuilder<'_> {
                     return unsupported("a value whose text the evaluator doesn't know");
                 }
                 let text = format_value(&value);
-                if null_prints() != nulls || unsorted_prints() != unsorted {
+                if (null_prints(), unsorted_prints(), unexpanded_prints()) != counts {
                     return unsupported("a value TLC fails to print");
                 }
                 Ok(Reply::Value(text))
