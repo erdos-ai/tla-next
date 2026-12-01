@@ -74,6 +74,10 @@ pub struct Params {
     pub spec_option: bool,
     pub myspec_option: bool,
     pub input_version_number: f64,
+    pub no_old: bool,
+    pub no_cfg: bool,
+    /// -unixEOL: the files are written with Unix line ends on any platform.
+    pub unix_eol: bool,
 }
 
 /// PcalParams.versionWeight.
@@ -91,6 +95,9 @@ impl Default for Params {
             spec_option: false,
             myspec_option: false,
             input_version_number: VERSION_WEIGHT,
+            no_old: false,
+            no_cfg: false,
+            unix_eol: false,
         }
     }
 }

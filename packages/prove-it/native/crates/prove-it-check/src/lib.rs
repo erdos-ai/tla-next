@@ -19,6 +19,7 @@ mod load_trace;
 mod messages;
 mod outcome;
 mod overlay;
+mod pcal_trans;
 mod plain;
 mod repl;
 pub mod resolve;

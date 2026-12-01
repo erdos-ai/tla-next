@@ -8903,6 +8903,26 @@ modules to it, and 292 comment-free modules of the corpus, run through both, gav
 - A decline after the alignment file is written (`latex` can't be started, or writes no log)
   leaves that file, and what LaTeX wrote beside it, after TLATeX's first lines on stdout.
 
+## pcal.trans
+
+`prove-it pcal.trans [options] <Module>` runs the PlusCal translator's own command line
+(`pcal.trans` at `TLC_COMMIT`, in `prove-it-check/src/pcal_trans.rs` and
+`tla-front/src/pcal/trans.rs`): it replaces the module's translation, or adds the
+`BEGIN TRANSLATION` and `END TRANSLATION` lines after the comment that holds the algorithm,
+rewrites the `chksum(pcal)` and `chksum(tla)` checksums, and writes the `.old` and `.cfg` files,
+printing and exiting as the translator does. `fixtures/pluscal` holds 68 recorded runs; 29 run
+natively and match the translator's output, exit status, module and `.cfg` byte for byte
+(`prove-it-cli/tests/pcal_trans.rs`), and the other 39 decline.
+
+### Declines
+
+- An algorithm with processes or procedures, or whose symbols the translator renames.
+- `-spec`, `-myspec`, `-spec2`, `-myspec2`, `-writeAST` and `-reportLabels`.
+- TLC 1.7.4, whose translator is version 1.11.
+- A `.old` file that is a directory, or a `.cfg` file that can't be read.
+- An exception whose stack trace the JVM prints.
+- A host where the module can't be written (the library, WebAssembly).
+
 ## TLC's REPL
 
 `tlc2.REPL` with one argument evaluates it and prints its value (`prove-it-check/src/repl.rs`).

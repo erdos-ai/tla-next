@@ -109,4 +109,5 @@ export const USAGE = [
   "       tla-ts [<JVM option>]... tla2sany.xml.XMLExporter [-I <directory>]... [-o] [-t] [-r] [-u] <Module.tla>",
   "       tla-ts [<JVM option>]... tla2sany.SANY [-error-codes] [-suppressMessages <codes>] [-messagesAsErrors <codes>] <Module.tla>...",
   "       tla-ts [<JVM option>]... tla2tex.TLA <Module.tla>",
+  "       tla-ts [<JVM option>]... pcal.trans [-wf|-sf|-wfNext|-nof] [-termination] [-noDoneDisjunct] [-label] [-labelRoot <name>] [-lineWidth <num>] [-version <num>] [-nocfg] [-noold] [-unixEOL] <Module.tla>",
 ].join("\n");

@@ -7,6 +7,7 @@ mod ast;
 mod generate;
 mod parse;
 mod tokenize;
+mod trans;
 mod translate;
 
 use std::collections::BTreeSet;
@@ -15,6 +16,8 @@ use ast::{Params, Position, VERSION_WEIGHT, format_algorithm, get_version_number
 use tokenize::{Reader, TokenizerState};
 
 use crate::TlcVersion;
+
+pub use trans::{CommandLine, TranslatedModule};
 
 /// Validator.ValidationResult.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -153,6 +156,9 @@ fn get_chars(line: &[u16], start: usize) -> Vec<char> {
         .collect()
 }
 
+/// The characters of a line from the first index up to the second.
+type Span = (usize, usize);
+
 /// A cursor over a line, for Validator.CHECKSUM_PATTERN.
 struct Matcher<'a> {
     chars: &'a [char],
@@ -211,8 +217,8 @@ impl Matcher<'_> {
         self.eat_ignoring_case("ksum(") && names.iter().any(|name| self.eat_ignoring_case(name))
     }
 
-    /// `=\s*"(hex*)"` or `\\in\s*STRING`: the hex digits, or none for the latter.
-    fn eat_value(&mut self) -> Option<Option<String>> {
+    /// `=\s*"(hex*)"` or `\\in\s*STRING`: where the hex digits are, or none for the latter.
+    fn eat_value(&mut self) -> Option<Option<Span>> {
         if self.eat("=") {
             self.skip_spaces();
             if !self.eat("\"") {
@@ -222,8 +228,8 @@ impl Matcher<'_> {
             while self.peek().is_some_and(|char| char.is_ascii_hexdigit()) {
                 self.index += 1;
             }
-            let hex: String = self.chars[start..self.index].iter().collect();
-            return self.eat("\"").then_some(Some(hex));
+            let end = self.index;
+            return self.eat("\"").then_some(Some((start, end)));
         }
         if self.eat("\\in") {
             self.skip_spaces();
@@ -232,8 +238,9 @@ impl Matcher<'_> {
         None
     }
 
-    /// The checksums of the algorithm and its translation, from the pattern at the cursor.
-    fn match_checksums(&mut self) -> Option<(Option<String>, Option<String>)> {
+    /// Where the checksums of the algorithm and its translation are, from the pattern at the
+    /// cursor.
+    fn match_checksums(&mut self) -> Option<(Option<Span>, Option<Span>)> {
         if !self.eat("\\* BEGIN TRANSLATION") || self.skip_spaces() == 0 || !self.eat("(") {
             return None;
         }
@@ -258,9 +265,9 @@ impl Matcher<'_> {
     }
 }
 
-/// Validator.CHECKSUM_PATTERN's first match in the line: the checksums of the algorithm and its
-/// translation, each none when the line declares it `\in STRING`.
-fn find_checksums(line: &[char]) -> Option<(Option<String>, Option<String>)> {
+/// Validator.CHECKSUM_PATTERN's first match in the line: where the checksums of the algorithm and
+/// its translation are, each none when the line declares it `\in STRING`.
+fn find_checksum_spans(line: &[char]) -> Option<(Option<Span>, Option<Span>)> {
     (0..line.len()).find_map(|start| {
         Matcher {
             chars: line,
@@ -268,6 +275,13 @@ fn find_checksums(line: &[char]) -> Option<(Option<String>, Option<String>)> {
         }
         .match_checksums()
     })
+}
+
+/// The checksums `find_checksum_spans` finds in the line.
+fn find_checksums(line: &[char]) -> Option<(Option<String>, Option<String>)> {
+    let (pcal, tla) = find_checksum_spans(line)?;
+    let text = |span: Option<Span>| span.map(|(start, end)| line[start..end].iter().collect());
+    Some((text(pcal), text(tla)))
 }
 
 /// Validator.checksum: CRC32 of the string's bytes, in Long.toHexString's unpadded lowercase hex.
@@ -324,6 +338,41 @@ fn find_token_pair(lines: &[Vec<u16>], start: i64, first: &str, second: &str) ->
         }
     }
     -1
+}
+
+/// Where an algorithm starts: just past its "--algorithm" or "--fair".
+struct AlgorithmStart {
+    line: usize,
+    column: usize,
+    is_fair: bool,
+}
+
+/// The first "--algorithm" or "--fair" of the lines, as trans.performTranslation finds it.
+/// It looks no further than the module's end, a line of `=` alone.
+fn find_algorithm(lines: &[Vec<u16>]) -> Option<AlgorithmStart> {
+    lines
+        .iter()
+        .take_while(|units| units.is_empty() || !units.iter().all(|unit| *unit == u16::from(b'=')))
+        .enumerate()
+        .find_map(|(line, units)| {
+            let found = |text: &str, is_fair| {
+                find_units(units, text).map(|column| AlgorithmStart {
+                    line,
+                    column: column + text.len(),
+                    is_fair,
+                })
+            };
+            found("--algorithm", false).or_else(|| found("--fair", true))
+        })
+}
+
+/// What `PcalSession::translate_at` makes of an algorithm: the lines of its translation, the text
+/// trans checksums for the algorithm, and whether a variable has no initial value, for which
+/// trans declares defaultInitValue in the .cfg file.
+struct Translated {
+    lines: Vec<String>,
+    algorithm_text: String,
+    has_default_initialization: bool,
 }
 
 struct SearchLocation {
@@ -529,6 +578,55 @@ impl PcalSession {
         true
     }
 
+    /// The -labelRoot option, whose argument trans.LABEL_ROOT_PATTERN matches.
+    fn set_label_root(&mut self, argument: &str) -> bool {
+        let mut chars = argument.chars();
+        let is_valid = chars.next().is_some_and(|char| char.is_ascii_alphabetic())
+            && chars.all(|char| char.is_ascii_alphanumeric() || char == '_');
+        if !is_valid {
+            self.report_command_line_error(
+                "Label root must be a valid PlusCal identifier (must start with a letter and contain only letters, numbers, and underscores)",
+            );
+            return false;
+        }
+        self.params.label_root = argument.to_owned();
+        true
+    }
+
+    /// The -version option: PcalParams.ProcessVersion and the error trans adds to its own.
+    fn set_version(&mut self, argument: &str) -> bool {
+        let version = get_version_number(argument);
+        if (0.0..=VERSION_WEIGHT).contains(&version) {
+            self.params.input_version_number = version;
+            return true;
+        }
+        let message = if version < 0.0 {
+            format!("Illegal version {argument} specified.")
+        } else {
+            format!("Specified version {argument} later than current version 1.12")
+        };
+        self.report_unrecoverable_error(&message);
+        self.report_command_line_error("Bad version number");
+        false
+    }
+
+    /// The -lineWidth option, whose argument Integer.parseInt reads: PcalTLAGen's wrapColumn.
+    fn set_line_width(&mut self, argument: Option<&String>) -> bool {
+        let text = argument.map_or("", String::as_str);
+        let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+        let is_integer = !digits.is_empty() && digits.chars().all(|char| char.is_ascii_digit());
+        if !is_integer || text.parse::<f64>().is_ok_and(|width| width < 60.0) {
+            self.report_command_line_error(
+                "Integer value at least 60 must follow `-lineWidth' option",
+            );
+            return false;
+        }
+        if let Ok(width) = text.parse::<i32>() {
+            self.params.wrap_column = i64::from(width);
+        }
+        true
+    }
+
     /// trans.parseAndProcessArguments for the options of a "PlusCal options" statement, which set
     /// the translator's options for the rest of SANY's run.
     fn process_option_arguments(&mut self, args: &[String]) {
@@ -563,7 +661,8 @@ impl PcalSession {
                     index += 1;
                 }
                 "-termination" | "termination" => self.params.check_termination = true,
-                "-noold" | "-nocfg" => {}
+                "-noold" => self.params.no_old = true,
+                "-nocfg" => self.params.no_cfg = true,
                 "-noDoneDisjunct" | "noDoneDisjunct" => self.params.no_done_disjunct = true,
                 "-wf" | "wf" | "-sf" | "sf" | "-wfNext" | "wfNext" | "-nof" | "nof" => {
                     if !self.set_fairness(option.trim_start_matches('-'), &mut is_first) {
@@ -581,16 +680,9 @@ impl PcalSession {
                         );
                         return;
                     };
-                    let mut chars = argument.chars();
-                    let is_valid = chars.next().is_some_and(|char| char.is_ascii_alphabetic())
-                        && chars.all(|char| char.is_ascii_alphanumeric() || char == '_');
-                    if !is_valid {
-                        self.report_command_line_error(
-                            "Label root must be a valid PlusCal identifier (must start with a letter and contain only letters, numbers, and underscores)",
-                        );
+                    if !self.set_label_root(argument) {
                         return;
                     }
-                    self.params.label_root = argument.clone();
                     index += 1;
                 }
                 "-version" | "version" => {
@@ -600,34 +692,14 @@ impl PcalSession {
                         );
                         return;
                     };
-                    // PcalParams.ProcessVersion.
-                    let version = get_version_number(argument);
-                    if !(0.0..=VERSION_WEIGHT).contains(&version) {
-                        let message = if version < 0.0 {
-                            format!("Illegal version {argument} specified.")
-                        } else {
-                            format!("Specified version {argument} later than current version 1.12")
-                        };
-                        self.report_unrecoverable_error(&message);
-                        self.report_command_line_error("Bad version number");
+                    if !self.set_version(argument) {
                         return;
                     }
-                    self.params.input_version_number = version;
                     index += 1;
                 }
                 "-lineWidth" => {
-                    let text = argument.map_or("", String::as_str);
-                    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-                    let is_integer =
-                        !digits.is_empty() && digits.chars().all(|char| char.is_ascii_digit());
-                    if !is_integer || text.parse::<f64>().is_ok_and(|width| width < 60.0) {
-                        self.report_command_line_error(
-                            "Integer value at least 60 must follow `-lineWidth' option",
-                        );
+                    if !self.set_line_width(argument) {
                         return;
-                    }
-                    if let Ok(width) = text.parse::<i32>() {
-                        self.params.wrap_column = i64::from(width);
                     }
                     index += 1;
                 }
@@ -681,6 +753,23 @@ impl PcalSession {
         self.process_option_arguments(&args);
     }
 
+    /// trans.performTranslation's search for a "PlusCal options" statement, whose options it
+    /// reads.
+    fn find_options(&mut self, lines: &[Vec<u16>]) {
+        let mut search_location = SearchLocation { line: 0, column: 0 };
+        while find_token(lines, &mut search_location, "PlusCal") {
+            let line = goto_next_non_space(lines, &mut search_location);
+            let rest = get_chars(line, search_location.column);
+            let is_id_char = |char: &char| char.is_alphanumeric() || *char == '_';
+            if rest.starts_with(&['o', 'p', 't', 'i', 'o', 'n', 's'])
+                && !rest.get(7).is_some_and(is_id_char)
+            {
+                self.process_options(lines, &mut search_location);
+                break;
+            }
+        }
+    }
+
     /// The TLA+ translation of the module's algorithm, the lines pcal.trans writes between the
     /// BEGIN TRANSLATION and END TRANSLATION lines. It finds the algorithm and the options as
     /// Validator does.
@@ -688,38 +777,25 @@ impl PcalSession {
         &mut self,
         specification_text: &[&str],
     ) -> Result<Vec<String>, TranslateFailure> {
-        let mut lines = remove_tabs(specification_text);
-        let mut search_location = SearchLocation { line: 0, column: 0 };
-        while find_token(&lines, &mut search_location, "PlusCal") {
-            let line = goto_next_non_space(&lines, &mut search_location);
-            let rest = get_chars(line, search_location.column);
-            let is_id_char = |char: &char| char.is_alphanumeric() || *char == '_';
-            if rest.starts_with(&['o', 'p', 't', 'i', 'o', 'n', 's'])
-                && !rest.get(7).is_some_and(is_id_char)
-            {
-                self.process_options(&lines, &mut search_location);
-                break;
-            }
-        }
-        let mut begin = None;
-        for (index, line) in lines.iter().enumerate() {
-            if !line.is_empty() && line.iter().all(|unit| *unit == u16::from(b'=')) {
-                break;
-            }
-            if let Some(column) = find_units(line, "--algorithm") {
-                begin = Some((index, column + "--algorithm".len(), false));
-                break;
-            }
-            if let Some(column) = find_units(line, "--fair") {
-                begin = Some((index, column + "--fair".len(), true));
-                break;
-            }
-        }
-        let Some((begin_line, begin_column, is_fair)) = begin else {
+        let lines = remove_tabs(specification_text);
+        self.find_options(&lines);
+        let Some(start) = find_algorithm(&lines) else {
             return Err(TranslateFailure::NotNative(
                 "a module without a PlusCal algorithm".to_owned(),
             ));
         };
+        self.translate_at(lines, &start)
+            .map(|translated| translated.lines)
+    }
+
+    /// Translates the algorithm that starts there in the lines, which hold no tabs, as
+    /// trans.performTranslation does once it has found it.
+    fn translate_at(
+        &mut self,
+        mut lines: Vec<Vec<u16>>,
+        start: &AlgorithmStart,
+    ) -> Result<Translated, TranslateFailure> {
+        let (begin_line, begin_column, is_fair) = (start.line, start.column, start.is_fair);
         if let Some(message) = uncomment(&mut lines, begin_line, begin_column) {
             self.report_error(&message, None);
             return Err(TranslateFailure::Error);
@@ -743,6 +819,7 @@ impl PcalSession {
             Ok(result) => result,
             Err(error) => return Err(failure(self, error)),
         };
+        self.log.push("Parsing completed.".to_owned());
         let exploded = match translate::translate_algorithm(
             &mut result.ast,
             result.omit_pc,
@@ -765,13 +842,28 @@ impl PcalSession {
             wrap_column: self.params.wrap_column,
             fairness_option: &self.params.fairness_option,
         };
-        match generate::generate(&result.ast, &exploded.bodies, &options) {
-            Ok(code) => Ok(code),
+        let lines = match generate::generate(&result.ast, &exploded.bodies, &options) {
+            Ok(code) => code,
             Err(generate::GenFailure::NotNative(reason)) => {
-                Err(TranslateFailure::NotNative(reason))
+                return Err(TranslateFailure::NotNative(reason));
             }
-            Err(generate::GenFailure::Error(error)) => Err(failure(self, error)),
-        }
+            Err(generate::GenFailure::Error(error)) => return Err(failure(self, error)),
+        };
+        // The Java checksums the string "fair" for a --fair algorithm, whose AST it doesn't read.
+        let algorithm_text = if is_fair {
+            "fair".to_owned()
+        } else {
+            format_algorithm(
+                &result.ast,
+                self.params.input_version_number,
+                TlcVersion::Master,
+            )
+        };
+        Ok(Translated {
+            lines,
+            algorithm_text,
+            has_default_initialization: result.has_default_initialization,
+        })
     }
 
     /// Validator.validate: checks the PlusCal algorithm of the module whose lines are given, from
@@ -789,18 +881,7 @@ impl PcalSession {
             return only(ValidationResult::NoPluscalExists);
         }
         let mut lines = remove_tabs(specification_text);
-        let mut search_location = SearchLocation { line: 0, column: 0 };
-        while find_token(&lines, &mut search_location, "PlusCal") {
-            let line = goto_next_non_space(&lines, &mut search_location);
-            let rest = get_chars(line, search_location.column);
-            let is_id_char = |char: &char| char.is_alphanumeric() || *char == '_';
-            if rest.starts_with(&['o', 'p', 't', 'i', 'o', 'n', 's'])
-                && !rest.get(7).is_some_and(is_id_char)
-            {
-                self.process_options(&lines, &mut search_location);
-                break;
-            }
-        }
+        self.find_options(&lines);
         let mut begin_line = 0;
         let mut begin_column = 0;
         let mut is_found = false;

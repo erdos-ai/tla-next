@@ -13,14 +13,16 @@ pub const USAGE: &str = "Usage: tla-ts <Spec.tla|Spec.cfg|glob>... [-config <Spe
        (-cp tla2tools.jar or -Dtla-ts.tlc=1.7.4 picks the TLC to reproduce)
        tla-ts [<JVM option>]... tla2sany.xml.XMLExporter [-I <directory>]... [-o] [-t] [-r] [-u] <Module.tla>
        tla-ts [<JVM option>]... tla2sany.SANY [-error-codes] [-suppressMessages <codes>] [-messagesAsErrors <codes>] <Module.tla>...
-       tla-ts [<JVM option>]... tla2tex.TLA <Module.tla>";
+       tla-ts [<JVM option>]... tla2tex.TLA <Module.tla>
+       tla-ts [<JVM option>]... pcal.trans [-wf|-sf|-wfNext|-nof] [-termination] [-noDoneDisjunct] [-label] [-labelRoot <name>] [-lineWidth <num>] [-version <num>] [-nocfg] [-noold] [-unixEOL] <Module.tla>";
 
-const JAVA_MAIN_CLASSES: [&str; 5] = [
+const JAVA_MAIN_CLASSES: [&str; 6] = [
     "tlc2.TLC",
     "tlc2.REPL",
     "tla2sany.xml.XMLExporter",
     "tla2sany.SANY",
     "tla2tex.TLA",
+    "pcal.trans",
 ];
 
 /// What the JVM options in front of TLC's set.

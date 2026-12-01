@@ -29,6 +29,7 @@ use crate::host::{Files, Host};
 use crate::jar::{get_tools_jar, is_174};
 use crate::messages::{self as code, Level, Output, Printer};
 use crate::outcome::{Counts, Reported, ReportedState, Thrown};
+use crate::pcal_trans::run_pcal_trans;
 use crate::resolve::{Config, find_config, find_spec, get_module_directories};
 use crate::sany::run_sany;
 use crate::simulation::{Simulating, check_simulation, get_simulation, print_banner};
@@ -177,10 +178,19 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
             None => crate::repl::run(&launch.args, &launch.java, output),
         },
         "tla2tex.TLA" => crate::tla2tex::run(&launch.args, output),
+        "pcal.trans" => match &launch.java.unmodelled_property {
+            Some(property) => not_native(output, &format!("the system property {property}")),
+            // TLC 1.7.4's translator is 1.11, and only master's is ported.
+            None if launch.java.tlc_version == Some(TlcVersion::V1_7_4) => {
+                not_native(output, "TLC 1.7.4")
+            }
+            None => run_pcal_trans(&launch.args, output)
+                .unwrap_or_else(|reason| not_native(output, &reason)),
+        },
         other => {
             let _ = writeln!(
                 output.err,
-                "Error: tla-ts runs the Java classes tlc2.TLC, tlc2.REPL, tla2sany.SANY, tla2sany.xml.XMLExporter and tla2tex.TLA, not {other}."
+                "Error: tla-ts runs the Java classes tlc2.TLC, tlc2.REPL, tla2sany.SANY, tla2sany.xml.XMLExporter, tla2tex.TLA and pcal.trans, not {other}."
             );
             1
         }
