@@ -38,8 +38,12 @@
   },
   {
     "id": "ccf/tla/consistency/MCMultiNodeReads.cfg",
-    "status": "error",
-    "tlcMilliseconds": 300081
+    "status": "success",
+    "generatedStates": 6962866,
+    "distinctStates": 2793475,
+    "depth": 15,
+    "fingerprintProbability": "1.8E-7",
+    "tlcMilliseconds": 153804
   },
   {
     "id": "ccf/tla/consistency/MCMultiNodeReadsAlt.cfg",
@@ -114,8 +118,12 @@
   },
   {
     "id": "examples/specifications/Bakery-Boulangerie/MCBoulanger.cfg",
-    "status": "error",
-    "tlcMilliseconds": 304974
+    "status": "success",
+    "generatedStates": 63482135,
+    "distinctStates": 7866982,
+    "depth": 84,
+    "fingerprintProbability": "2.8E-7",
+    "tlcMilliseconds": 259306
   },
   {
     "id": "examples/specifications/Chameneos/Chameneos.cfg",
@@ -274,8 +282,12 @@
   },
   {
     "id": "examples/specifications/Huang/Huang.cfg",
-    "status": "error",
-    "tlcMilliseconds": 305873
+    "status": "success",
+    "generatedStates": 1165101,
+    "distinctStates": 81256,
+    "depth": 21,
+    "fingerprintProbability": "8.3E-10",
+    "tlcMilliseconds": 313585
   },
   {
     "id": "examples/specifications/KeyValueStore/MCKVsnap.cfg",
@@ -1083,8 +1095,9 @@
   },
   {
     "id": "pingcap/CollapseRollbacks/Test1.cfg",
-    "status": "error",
-    "tlcMilliseconds": 300057
+    "status": "deadlock",
+    "traceLength": 26,
+    "tlcMilliseconds": 112097
   },
   {
     "id": "pingcap/CollapseRollbacks/Test2.cfg",
@@ -1094,8 +1107,9 @@
   },
   {
     "id": "pingcap/ConcurrentPercolator/Test1.cfg",
-    "status": "error",
-    "tlcMilliseconds": 300040
+    "status": "deadlock",
+    "traceLength": 26,
+    "tlcMilliseconds": 110232
   },
   {
     "id": "pingcap/ConcurrentPercolator/Test2.cfg",
