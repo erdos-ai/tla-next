@@ -3862,7 +3862,12 @@ Outside the corpus, a correctness fix declines where main printed other than TLC
   is TRUE, which TLC drops and the search finds holding everywhere. Where the evaluator can't
   compute the rest, as `Inv == TLCSet("pause", FALSE) /\ 3`, it declines, though main matches
   there because TLC fails on `3` as it starts and checks the invariant in each state; main is
-  wrong on the neighbour `TLCSet("pause", FALSE) /\ TRUE`, which TLC warns of.
+  wrong on the neighbour `TLCSet("pause", FALSE) /\ TRUE`, which TLC warns of. It declines
+  `POSTCONDITION Post` with `Post == PrintT(IF TLCSet("exit", FALSE) THEN 1 ELSE 0)`, where TLC
+  prints `1` as it starts and fails after the search with `The post condition Post cannot be a
+  constant.` (exit 255), and which an earlier main printed twice and passed
+  (`tests/trace_reports/PostconditionConstantPrint`); `Post == TLCSet(1, 2)`, which fails as TLC
+  starts, it checks as TLC does.
 - a print (Print, PrintT, AssertEq's) or a ToString of a value that holds the install of
   TLCGet("config"), in a model that may read it ("printing TLC's install, where its jar is").
   TLC writes the path of its jar there (`TLCGlobals.Version.installLocation`), which a native
@@ -4906,6 +4911,16 @@ does, and where its domain is what fails (`[i \in {n \in Nat : n < k} |-> i]` co
 itself, or inside a record), that failure is placed as it converts, as TLC reports it.
 
 #### Earlier wrong outputs
+
+A PROPERTY the configuration substitutes a constant definition for whose value is TRUE (`CONSTANT
+C <- D`, `D == \A i \in {} : FALSE`, `PROPERTY C`) passed, as the front end took the property as
+D's value. `processConfig` puts D's OpDefNode under C (`defns.put(lhs, myVal)`), and
+`processConstantDefns` replaces a definition by its value only under its own name, so
+`processConfigProps` walks D's body and stops at a \A over the empty set, also nested in a
+conjunct or in another \A ("Temporal formula is a tautology", exit 77). The front end now walks
+the substitute's body as TLC does (`get_config_predicate`), so the run reports the tautology or,
+where the \A's emptiness isn't certified for TLC's context, declines with that reason
+(`live-startup-grid/Live116` to `Live118`).
 
 An earlier build of the native checker printed output the jar doesn't for each of these; each now
 matches TLC or declines exactly.
@@ -6439,10 +6454,8 @@ found these on main, which the branch prints alike:
 | Shape | Repro | TLC | Native |
 |---|---|---|---|
 | A failing conjunct of the specification that is an operator applied to arguments, or an inline LET or LAMBDA | `P(n) == n = 1 /\ Assert(FALSE, "x")`, `Spec == P(1) /\ Init /\ [][Next]_x` | the frames of the body TLC inlines | adds the application's frames first |
-| A POSTCONDITION that sets a register | `Post == PrintT(IF TLCSet("exit", FALSE) THEN 1 ELSE 0)` | prints `1` once, then `The post condition Post cannot be a constant.` | prints `1` twice and passes |
 | An ALIAS the configuration substitutes a constant definition for | `D == TRUE` (or a record, a set, a tuple, `-1`, a LET), `CONSTANT C <- D`, `ALIAS C` | the alias's value | `_ALIASEvalError = "The alias C cannot be a constant."` (the TRUE case is fixed on the ALIAS branch, alias-trace-fixes) |
 | An ALIAS or a POSTCONDITION that is a literal, or that the configuration substitutes one for | `Alias == 3`, `ALIAS Alias`; `Post == "a"`, `POSTCONDITION Post` | `The alias Alias cannot be a constant.` or TLC's message for the postcondition | runs it as a definition (the constant-alias branch's `Definition::LITERAL` fixes it) |
-| A PROPERTY the configuration substitutes an empty `\A` for | `C <- D`, `D == \A i \in {} : FALSE`, `PROPERTY C` | `Temporal formula is a tautology` | passes |
 | A violated invariant of an instance inside a PROPERTY | `PROPERTY Prop`, `Prop == [](I!IInv)` | `Invariant I!IInv is violated.` | `Invariant IInv is violated.` |
 | An INVARIANT the configuration substitutes a temporal formula for | `INVARIANT C`, `C <- D`, `D == [](x > 0)` | names D, or fails at run time where another invariant reads C | names C, or fails as it starts |
 | A tuple or a lexing error in a configuration's value | `CONSTANT K = <<"a">>`, an unclosed string | a lexical error | a parse error, or another position |

@@ -4340,6 +4340,15 @@ fn get_config_predicate<'a>(
     };
     match value {
         None => Ok(definition),
+        // `processConfig` puts the substitute's OpDefNode under a declared constant's name
+        // (`defns.put(lhs, myVal)`), which `processConstantDefns` replaces only under the
+        // substitute's own name, so `processConfigProps` walks its body: it unrolls a \A and
+        // stops at one over the empty set (`EC.TLC_LIVE_FORMULA_TAUTOLOGY`).
+        Some(ConfigValue::Boolean(true))
+            if kind == "property" && environment.substitutions.contains_key(name) =>
+        {
+            Ok(definition)
+        }
         Some(ConfigValue::Boolean(true)) => Ok(None),
         Some(value) => Err(FrontError::Config(format!(
             "The {kind} of {name} is equal to {}",
