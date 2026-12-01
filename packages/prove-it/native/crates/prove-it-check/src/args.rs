@@ -207,6 +207,9 @@ const MODELLED_FP_BITS: i32 = 8;
 
 pub const DUMP_TRACE: &str = "-dumpTrace";
 
+/// `-loadTrace <format> <file>`, its format lowercased.
+pub const LOAD_TRACE: &str = "-loadTrace";
+
 /// The formats of -dumpTrace, as `TLC.DumpTraceFormat` names them.
 const DUMP_FORMATS: [&str; 8] = [
     "json",
@@ -1041,10 +1044,10 @@ impl Parsed {
                     )?,
                     is_tool.to_string(),
                 ],
-                // TLC takes a format and a file, and knows the format in any case; the binary
-                // declines the trace's constraint a known one adds.
-                _ if arg.eq_ignore_ascii_case("-loadTrace") => {
-                    let [format, _] = args.get(index..index + 2).unwrap_or_default() else {
+                // TLC takes a format and a file, and knows the format in any case; each adds a
+                // constraint of the trace's module and its VIEW (check.rs).
+                _ if arg.eq_ignore_ascii_case(LOAD_TRACE) => {
+                    let [format, file] = args.get(index..index + 2).unwrap_or_default() else {
                         return Err(error(
                             "Error: A format and a file name for loading traces required.".into(),
                             is_tool,
@@ -1056,7 +1059,12 @@ impl Parsed {
                             is_tool,
                         ));
                     }
-                    return Err(Stop::NotNative(format!("the TLC option {arg}")));
+                    index += 2;
+                    parsed.options.push((
+                        LOAD_TRACE.into(),
+                        vec![format.to_ascii_lowercase(), file.clone()],
+                    ));
+                    continue;
                 }
                 _ if UNMODELLED.contains(&arg) => {
                     return Err(Stop::NotNative(format!("the TLC option {arg}")));
@@ -1504,7 +1512,6 @@ mod tests {
             &["-invlevel", "+3", "Spec"],
             &["-invlevel"],
             &["-inv"],
-            &["-loadTrace", "json", "trace.json", "Spec"],
             &["-dump", "class,tlc2.util.NoopStateWriter", "Spec"],
             &["-dump"],
             &["", "Spec"],

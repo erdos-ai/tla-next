@@ -1642,7 +1642,9 @@ impl EngineContext {
         let view = match &model.view {
             Some(view) => {
                 let compiled = compiler.compile_root(Root::Definition(named("view", ir, view)?))?;
-                if compiled.reads_search() {
+                // TLCGet("level") of the state the VIEW is of, which the search sets before it
+                // computes each key (`compute_key`): TLC's level of the state it fingerprints.
+                if compiled.reads_search() && !compiled.reads_only_level() {
                     if !compiler.is_native {
                         return Err(CompileError::Bail(VIEW_SEARCH_READ.into()));
                     }

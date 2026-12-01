@@ -1909,6 +1909,70 @@ fn check_spec(
             }));
         }
     }
+    // `-loadTrace json <file>`: TLC adds `_JsonTrace` to the root module's EXTENDS, its
+    // `_JsonTraceConstraint` to the constraints and, where nothing else names one, its
+    // `_JsonTraceView` as the VIEW (`TLC.handleParameters`, `ParameterizedSpecObj`), both reading
+    // the file through `JsonDeserialize`. The binary appends the module's definitions to the root
+    // module, `_TLCState(level)` as `Trace[level]` (the state TLC's override gives), and names them
+    // in the configuration.
+    let load_traces: Vec<&[String]> = args
+        .options
+        .iter()
+        .filter(|(option, _)| option == crate::args::LOAD_TRACE)
+        .map(|(_, values)| values.as_slice())
+        .collect();
+    let mut load_trace_extendees: Vec<&str> = Vec::new();
+    let mut load_trace_drawn = None;
+    let mut loaded_trace = None;
+    if let Some(values) = load_traces.first() {
+        let (format, file) = (values[0].as_str(), values[1].as_str());
+        let source = printer
+            .host
+            .read_text(Path::new(spec_path))
+            .unwrap_or_default();
+        let config = config_text
+            .as_deref()
+            .map(|text| parse_config(text, TlcVersion::Master));
+        loaded_trace = printer
+            .host
+            .read_text(Path::new(file))
+            .and_then(|text| crate::load_trace::LoadedTrace::parse(&text));
+        let why = if format != "json" {
+            Some("-loadTrace tlc, whose file the evaluator doesn't read")
+        } else if load_traces.len() > 1 {
+            Some("-loadTrace of several traces")
+        } else if dfid.is_some() || simulation.is_some() {
+            Some("-loadTrace in DFID or a simulation")
+        } else if args.has(crate::args::DUMP_TRACE)
+            || !post_conditions.is_empty()
+            || !invariants.is_empty()
+            || args.has("-coverage")
+            || args.has("-view")
+        {
+            Some("-loadTrace with -dumpTrace, -postCondition, -inv, -coverage or -view")
+        } else if source.contains("LOCAL") || source.contains("__LoadTrace") {
+            Some("-loadTrace of a root module with LOCAL definitions")
+        } else if file.is_empty()
+            || !file
+                .chars()
+                .all(|character| character.is_ascii_graphic() || character == ' ')
+            || file.contains(['"', '\\'])
+        {
+            Some("-loadTrace of a file name TLC's string escapes")
+        } else if loaded_trace.is_none() {
+            Some("-loadTrace of a file that isn't a JSON trace of values the binary writes")
+        } else {
+            match config {
+                Some(Ok(config)) if config.view.is_some() => Some("-loadTrace with a VIEW"),
+                Some(Ok(_)) => None,
+                _ => Some("-loadTrace without a configuration the binary reads"),
+            }
+        };
+        if let Some(why) = why {
+            return report_not_native(printer, why);
+        }
+        load_trace_extendees.push("_JsonTrace");
+    }
     // A root module that extends one of TLC's trace modules and names its postcondition in the
     // configuration, with the module's two constants (`EXTENDS _JsonTrace`, `POSTCONDITION
     // _JsonTrace`, `CONSTANT _JsonTraceFile = "trace.json"`), checks the postcondition -dumpTrace
@@ -2077,6 +2141,7 @@ fn check_spec(
                     .map(|(module, _)| *module)
                     .chain(dumps.get_root_extendees())
                     .chain(invariant_extendees.iter().copied())
+                    .chain(load_trace_extendees.iter().copied())
                     .collect::<Vec<_>>(),
                 appended,
                 lint_codes: tla_front::report::LintCodes {
@@ -2094,6 +2159,33 @@ fn check_spec(
         )
     };
     let mut read_result = read(config_text.as_deref().unwrap_or_default(), &appended);
+    // The loaded trace's constraint and VIEW read the whole state, `_TLCState(level)`, as a record
+    // of the spec's variables, which the binary learns from the spec read without them.
+    if let Some(trace) = &loaded_trace {
+        let first = match &read_result {
+            Ok(Read::Model(front)) => tla_ir::decode(&front.ir).ok(),
+            _ => None,
+        };
+        // The definitions instance TLC, whose builtins the IR then holds, all of them.
+        load_trace_drawn = first.as_ref().map(crate::dump_trace::is_drawing);
+        let variables = first.map(|ir| {
+            ir.variables
+                .iter()
+                .map(|variable| ir.texts[*variable as usize].to_string())
+                .collect::<Vec<_>>()
+        });
+        let Some(text) = variables.and_then(|variables| trace.get_definitions(&variables)) else {
+            return report_not_native(
+                printer,
+                "-loadTrace of a trace whose variables the binary doesn't compare",
+            );
+        };
+        appended.push_str(&text);
+        config_text = config_text.map(|text| {
+            format!("{text}\nCONSTRAINT __LoadTraceConstraint\nVIEW __LoadTraceView\n")
+        });
+        read_result = read(config_text.as_deref().unwrap_or_default(), &appended);
+    }
     // A command-line invariant SANY's generator rejects, which TLC reports as it processes the
     // configuration, as it does one that fails to parse: the run goes on reading the spec without
     // the invariants for what TLC computed before.
@@ -2166,6 +2258,9 @@ fn check_spec(
         Ok(Read::UnknownInInvariant(_)) => {
             return report_not_native(printer, "-inv of an expression that fails to parse");
         }
+        Ok(Read::Failed(_)) if !load_traces.is_empty() => {
+            return report_not_native(printer, "-loadTrace of a spec that fails to parse");
+        }
         Ok(Read::Failed(_)) if !appended.is_empty() => {
             return report_not_native(printer, "-inv of an expression that fails to parse");
         }
@@ -2198,6 +2293,9 @@ fn check_spec(
     // Everything the check reads, it has read by now: a host still missing some answers it first.
     if !printer.host.is_complete() {
         return NOT_NATIVE;
+    }
+    if let Some(is_drawn) = load_trace_drawn {
+        dumps.set_drawn(is_drawn);
     }
     let mut ir = match tla_ir::decode(&front.ir) {
         Ok(ir) => ir,

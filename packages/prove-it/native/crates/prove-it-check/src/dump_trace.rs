@@ -30,6 +30,9 @@ pub struct TraceDumps {
     /// Whether the dumps are the postcondition of a trace module the root module extends, which
     /// TLC adds to no EXTENDS of its own.
     is_extended: bool,
+    /// Whether the spec may draw at random, where the binary knows it from the spec read without
+    /// the instance of TLC that -loadTrace's definitions add, which holds every builtin of TLC.
+    is_drawn: Option<bool>,
 }
 
 /// A file a dump writes, and what TLC prints as it writes it.
@@ -70,7 +73,14 @@ impl TraceDumps {
             is_trace_recorded,
             trace_file: trace_file.filter(|_| is_trace_recorded),
             is_extended: false,
+            is_drawn: None,
         }
+    }
+
+    /// Says whether the spec itself may draw at random (`is_drawing`), as the spec read without
+    /// -loadTrace's definitions knows.
+    pub fn set_drawn(&mut self, is_drawn: bool) {
+        self.is_drawn = Some(is_drawn);
     }
 
     /// The configuration's postcondition of a trace module the root module extends
@@ -140,12 +150,7 @@ impl TraceDumps {
         }
         // TLC finds the trace again for the postconditions, which a random draw may not find, and
         // then writes nothing.
-        if ir.builtins.iter().any(|builtin| {
-            matches!(
-                &*ir.texts[builtin.name as usize],
-                "RandomElement" | "RandomSubset"
-            )
-        }) {
+        if self.is_drawn.unwrap_or_else(|| is_drawing(ir)) {
             return Err(Unsupported(
                 "-dumpTrace of a trace TLC may not find again for a random draw".into(),
             ));
@@ -206,4 +211,14 @@ pub fn write(host: &dyn Host, files: &[DumpedFile]) -> bool {
     files
         .iter()
         .all(|file| host.write_file(Path::new(&file.path), &file.bytes, false))
+}
+
+/// Whether the IR holds TLC's random draws.
+pub fn is_drawing(ir: &Ir) -> bool {
+    ir.builtins.iter().any(|builtin| {
+        matches!(
+            &*ir.texts[builtin.name as usize],
+            "RandomElement" | "RandomSubset"
+        )
+    })
 }

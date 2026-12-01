@@ -5757,6 +5757,12 @@ declined, "a postcondition: TLCGet", until the postcondition evaluator read that
 
 #### Known wrong outputs
 
+- `-loadTrace json` of a trace whose value can't be compared with the state's (`{"x":[0]}`
+  against `Init == x = {0}`, a set that JSON reads back as a tuple) fails inside the constraint
+  the binary appends to the root module, and reports that failure at lines past the module's
+  end, where TLC reports it in `_JsonTraceConstraint` of `_JsonTrace`. To win back: place the
+  appended definitions in `_JsonTrace`'s lines, as `-inv`'s move to TLC's module of their own, or
+  decline a failure inside them.
 - TLC reports a POSTCONDITION, an INVARIANT, a CONSTRAINT, an ACTION_CONSTRAINT or a PROPERTY that
   names an INSTANCE's copy with substitutions, and fails at the copy's body, at the INSTANCE: the
   copy's body is a `SubstInNode` written there ("Evaluating postcondition Post at line 5, col 1 to
@@ -7194,8 +7200,14 @@ violation).
   is the replay of a failing assumption; Y may itself be `a startup definition that failed where
   TLC may fail otherwise: Z`, with the replay's reason Z.
 - The command line (each an option TLC follows that the binary doesn't model, or an order of its
-  effects it doesn't): `the TLC option <option>` (`-maxSetSize` of a valid bound below the default, `-loadTrace` and
-  the rest of the options `args.rs` names), `-simulate <setting>` (`stats=basic`, `stats=full`,
+  effects it doesn't): `the TLC option <option>` (`-maxSetSize` of a valid bound below the default and the rest
+  of the options `args.rs` names); `-loadTrace` (`load_trace.rs`): `-loadTrace tlc, whose file the
+  evaluator doesn't read`, `-loadTrace of several traces`, `-loadTrace in DFID or a simulation`,
+  `-loadTrace with -dumpTrace, -postCondition, -inv, -coverage or -view` (the loaded trace adds a VIEW, which -view prints states through), `-loadTrace of a root module
+  with LOCAL definitions`, `-loadTrace of a file name TLC's string escapes`, `-loadTrace of a file
+  that isn't a JSON trace of values the binary writes`, `-loadTrace with a VIEW`, `-loadTrace
+  without a configuration the binary reads`, `-loadTrace of a trace whose variables the binary
+  doesn't compare`, `-loadTrace of a spec that fails to parse`; `-simulate <setting>` (`stats=basic`, `stats=full`,
   `sched=rl`, `sched=rlaction`, `file=...`; a `file=` whose number of traces an earlier
   `-simulate num=` gave, which `TLC.traceNum` keeps across options, declines too, where the binary
   had reported that no `num` was given), `-invlevel <level>` (a level that isn't plain digits,

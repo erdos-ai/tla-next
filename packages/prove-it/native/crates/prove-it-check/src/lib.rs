@@ -14,6 +14,7 @@ mod host;
 pub mod host_path;
 mod inflate;
 mod jar;
+mod load_trace;
 mod messages;
 mod outcome;
 mod overlay;

@@ -462,6 +462,14 @@ impl Compiled {
             .any(|slot| SEARCH_SLOTS.contains(slot))
     }
 
+    /// Whether the only part of the search the expression reads is TLCGet("level") of the state.
+    pub fn reads_only_level(&self) -> bool {
+        self.footprint
+            .slots
+            .iter()
+            .all(|slot| !SEARCH_SLOTS.contains(slot) || *slot == LEVEL_SLOT)
+    }
+
     /// Whether the expression reads TLCGet("level"), of the state or, primed, of the next.
     pub fn reads_level(&self) -> bool {
         self.footprint

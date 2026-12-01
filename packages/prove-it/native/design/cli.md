@@ -567,7 +567,18 @@ a dot in either name), and `-loadTrace` without a format and a file or with a fo
 `tlc` and `json`, print as TLC's, and so does the second input TLC finds where an option
 took `-config` for its value, on Prove It's form too; `-maxSetSize 1000000`, TLC's default,
 checks as without it, and a larger bound checks at the default and declines where a run reaches it
-(`fallback.md`, "-maxSetSize"); a smaller valid `-maxSetSize`, or a valid `-loadTrace`, declines, as does `-invlevel` last, where TLC throws.
+(`fallback.md`, "-maxSetSize"); a smaller valid `-maxSetSize` declines, as does `-invlevel` last, where TLC throws.
+`-loadTrace json <file>` adds `_JsonTrace` to the root module's EXTENDS, `_JsonTraceConstraint`
+to the constraints and, where nothing names a VIEW, `_JsonTraceView` (`TLC.handleParameters`).
+The engine doesn't evaluate `JsonDeserialize`, so the binary reads the file itself
+(`load_trace.rs`), learns the spec's variables from a first read, and appends the two definitions
+to the root module with the trace's values as literals and `_TLCState(level)` as the record of the
+variables (TLC's override, `RecordValue(s0)`), named as CONSTRAINT and VIEW. The VIEW reads
+TLCGet("level"), which the search sets to the level of each state it fingerprints, as TLC's is.
+The instance of TLC the definitions make holds TLC's random draws, so whether a dump may not find
+its trace again is asked of the first read. `-loadTrace tlc` declines (the evaluator doesn't read
+TLC's `.bin`), as do the cases fallback.md lists. `tests/load_trace.rs` holds the binary to what
+the jar (tlaplus d8fb231) printed.
 `-inv expr` and `-invlevel n` add an invariant TLC parses on its own
 (`TLCDebuggerExpression.process`): `__DebuggerExpr__<millis> == expr` on the fourth line of a
 module `__DebuggerModule__<millis>` that extends the root module, where `-invlevel n` is
