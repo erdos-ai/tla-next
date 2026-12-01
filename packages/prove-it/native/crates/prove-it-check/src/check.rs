@@ -303,6 +303,14 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
             return 1;
         }
     };
+    let is_raised = parsed
+        .get_codes("-maxSetSize")
+        .iter()
+        .any(|&bound| bound as usize > tla_values::SET_BOUND);
+    let _raised = match is_raised.then(tla_values::raise_set_bound) {
+        Some(None) => return not_native(output, "a -maxSetSize past the default outside a check"),
+        raised => raised,
+    };
     // TLC fails as it starts where its class path holds no module of the CommunityModules that
     // a -dumpTrace format's module imports (`checkDumpTraceModules`), and else writes the
     // format's file, which the binary doesn't. Which it is, the launch says only where its class
@@ -414,7 +422,13 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
                 printer.line(&format!("Checking {name} with {stem}.cfg"));
             }
             let main_file = given.strip_suffix(".tla").unwrap_or(given);
+            let reached = tla_values::count_default_set_bound_reached();
             let exit_code = check_spec(path, main_file, &parsed, java, is_tlc, &mut printer);
+            // Reaching the default bound under a larger one declines, even where a failure TLC
+            // catches at the default bound was caught.
+            if tla_values::count_default_set_bound_reached() != reached {
+                return report_not_native(&mut printer, tla_values::PAST_DEFAULT_SET_BOUND.0);
+            }
             // A run with an error TLC may have checked `_TLCTrace`'s postcondition on, which fails
             // to write its file, other than the report of a safety violation's trace.
             if exit_code != SUCCESS && printer.unplaced_trace_file.take().is_some() {

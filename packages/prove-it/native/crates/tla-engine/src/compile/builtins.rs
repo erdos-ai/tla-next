@@ -4391,7 +4391,7 @@ impl Compiler<'_> {
                             && machine.store.size_of(id) as usize > tla_values::SET_BOUND
                         {
                             return Err(if is_enumerated {
-                                tla_values::SET_BOUND_EXCEEDED
+                                tla_values::set_bound_reached()
                             } else {
                                 Bail(UNKNOWN_OPERATION_PAST_SET_BOUND)
                             });
@@ -5194,7 +5194,7 @@ impl Compiler<'_> {
                 && machine.store.size_of(id) as usize > tla_values::SET_BOUND
             {
                 return Err(if is_reduced {
-                    tla_values::SET_BOUND_EXCEEDED
+                    tla_values::set_bound_reached()
                 } else {
                     Bail(UNKNOWN_OPERATION_PAST_SET_BOUND)
                 });
@@ -5385,6 +5385,9 @@ impl Compiler<'_> {
                         }
                         // `cap` and `diff` collect what they keep, which fails past TLC's bound.
                         if kept.len() > tla_values::SET_BOUND {
+                            if tla_values::is_past_default_declined() {
+                                return Err(tla_values::PAST_DEFAULT_SET_BOUND);
+                            }
                             return Err(Bail(super::lazy::COLLECTED_PAST_BOUND));
                         }
                         Ok(machine.store.set_of_sorted(&kept))

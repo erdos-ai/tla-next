@@ -850,8 +850,9 @@ impl Parsed {
                     index += count;
                     rest[..count].to_vec()
                 }
-                // TLC rejects a bound that isn't a positive int (`TLCGlobals.isValidSetSize`); the
-                // binary declines a valid one, whose bound it doesn't model.
+                // TLC rejects a bound that isn't a positive int (`TLCGlobals.isValidSetSize`). The
+                // binary declines a bound below the default, where TLC's limit depends on each
+                // vector's capacity; a larger one checks at the default (`raise_set_bound`).
                 "-maxSetSize" => {
                     let bound = take(args, &mut index, "maxSetSize required.", is_tool)?;
                     if !bound.is_ascii() {
@@ -874,7 +875,10 @@ impl Parsed {
                             is_tool,
                         ));
                     }
-                    return Err(Stop::NotNative(format!("the TLC option {arg}")));
+                    if (number as usize) < tla_values::SET_BOUND {
+                        return Err(Stop::NotNative(format!("the TLC option {arg}")));
+                    }
+                    vec![number.to_string()]
                 }
                 // `Integer.parseInt` of the level, where TLC throws past the last argument; the
                 // binary declines a valid one, whose runtime invariant it doesn't model.
@@ -1314,6 +1318,13 @@ mod tests {
         assert_eq!(parsed.first("-coverage"), Some("+3"));
         // 71583 minutes overflow into a positive int, which TLC takes.
         assert!(parse(&["-coverage", "71583", "Spec"]).is_ok());
+        // TLC's default bound, however `Integer.parseInt` reads it, leaves TLC as it was.
+        for bound in ["1000000", "+1000000", "001000000", "1000001", "2147483647"] {
+            assert!(parse(&["-maxSetSize", bound, "Spec"]).is_ok(), "{bound}");
+        }
+        assert!(parse(&["-maxSetSize", "10", "-maxSetSize", "1000000", "Spec"]).is_err());
+        let raised = parse(&["-maxSetSize", "+05000000", "Spec"]).expect("options");
+        assert_eq!(raised.first("-maxSetSize"), Some("5000000"));
         let dotted = parse(&["Spec", "-config", "Model.cfg", "-dump", "dot"]).expect("options");
         assert_eq!(dotted.first("-config"), Some("Model.cfg"));
         assert_eq!(dotted.get("-dump"), Some(strings(&["dot"]).as_slice()));
@@ -1488,6 +1499,8 @@ mod tests {
             &["-simulate", "stats=basic", "Spec"],
             &["-simulate", "num=x", "Spec"],
             &["-maxSetSize", "10", "Spec"],
+            &["-maxSetSize", "999999", "Spec"],
+            &["-maxSetSize", "1000000", "-maxSetSize", "10", "Spec"],
             &["-invlevel", "+3", "Spec"],
             &["-invlevel"],
             &["-inv"],

@@ -3121,8 +3121,11 @@ decline. No other run changes. `tests/trace` holds TLC's output beside its specs
 
 #### -maxSetSize
 
-`-maxSetSize` of a valid bound declines ("the TLC option -maxSetSize", 14 runs of the `tlc`
-suite of aidenybai/tla-ts at 0341dbe5), and stays declined: TLC's limit isn't the bound alone.
+`-maxSetSize` of TLC's default bound, 1000000, checks as no bound given does, since TLC sets
+`TLCGlobals.setBound` to the value it already holds. A larger bound checks at the default and
+declines where the run reaches it (below). A smaller bound declines ("the TLC option -maxSetSize",
+14 runs of the `tlc` suite of aidenybai/tla-ts at 0341dbe5), and stays declined: TLC's limit isn't
+the bound alone.
 `ValueVec.ensureCapacity` throws ("Attempted to construct a set with too many elements") only
 when a vector whose array already holds `setBound` elements must grow, and caps its growth at
 `setBound`, so a vector's real limit is the larger of its initial capacity and the bound: `new
@@ -3134,6 +3137,23 @@ The engine models only the default bound, 1,000,000 (`TLCGlobals.setBound`). Ans
 one takes each of those sites' capacities, matched to the engine's set builders; a single
 configurable bound would answer the upstream tests that set one (`filter_within_default_capacity`,
 `presized_function_set_ignores_bound`) otherwise than TLC.
+
+A larger bound, the one users give to get past "Attempted to construct a set with too many
+elements", is answered. `setBound` is read only by `ValueVec.ensureCapacity` and `StateVec.grow`
+(and `TLCApp`'s copy of the option), and only to throw or to cap a vector's growth, so raising it
+changes no value TLC builds: a vector's limit, the larger of its capacity and the bound, only
+grows. A run in which TLC at the default bound never throws for it is the same run at any larger
+bound. So the binary checks at the default bound (`tla_values::raise_set_bound`), and every site
+that models the throw (`set_bound_reached`, `check_set_insertion`, the evaluator's
+`set_bound_exceeded`, `COLLECTED_PAST_BOUND` and the evaluator's filter TLC keeps lazy past the
+bound) stops with "a set past TLC's default bound under a larger -maxSetSize" and counts it. A
+failure the engine or the evaluator catches as TLC catches the throw still counts, and a run whose
+count grew declines (`check_specs`). The raised bound and the count are the check's own, held by
+its journal (`tla_values::written`), which every thread of the check takes, so checks a host runs
+side by side keep their own; a thread outside any check's journal declines at the bound while any
+check holds a raised one. The engine models no `StateVec` limit on a state's successors
+at the default bound either, so a state with more successors than a larger bound is answered as
+otherwise TLC would be at the default.
 
 #### -dump dot
 
@@ -7174,7 +7194,7 @@ violation).
   is the replay of a failing assumption; Y may itself be `a startup definition that failed where
   TLC may fail otherwise: Z`, with the replay's reason Z.
 - The command line (each an option TLC follows that the binary doesn't model, or an order of its
-  effects it doesn't): `the TLC option <option>` (`-maxSetSize` of a valid bound, `-loadTrace` and
+  effects it doesn't): `the TLC option <option>` (`-maxSetSize` of a valid bound below the default, `-loadTrace` and
   the rest of the options `args.rs` names), `-simulate <setting>` (`stats=basic`, `stats=full`,
   `sched=rl`, `sched=rlaction`, `file=...`; a `file=` whose number of traces an earlier
   `-simulate num=` gave, which `TLC.traceNum` keeps across options, declines too, where the binary

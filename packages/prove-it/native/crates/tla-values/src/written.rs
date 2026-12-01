@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 enum Before {
@@ -22,9 +23,17 @@ enum Before {
 }
 
 /// What one top-level check wrote, each file and directory as it was before, shared by the threads
-/// of that check.
+/// of that check, which also share through it the check's `-maxSetSize` past the default bound
+/// ([`crate::raise_set_bound`]).
 #[derive(Clone, Default)]
-pub struct Journal(Arc<Mutex<Vec<Before>>>);
+pub struct Journal(Arc<Kept>);
+
+#[derive(Default)]
+struct Kept {
+    befores: Mutex<Vec<Before>>,
+    is_set_bound_raised: AtomicBool,
+    set_bound_reached: AtomicUsize,
+}
 
 thread_local! {
     /// The journal of the check this thread runs for.
@@ -33,7 +42,28 @@ thread_local! {
 
 impl Journal {
     fn lock(&self) -> MutexGuard<'_, Vec<Before>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0
+            .befores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_set_bound_raised(&self, is_raised: bool) {
+        self.0
+            .is_set_bound_raised
+            .store(is_raised, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_set_bound_raised(&self) -> bool {
+        self.0.is_set_bound_raised.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_set_bound_reached(&self) {
+        self.0.set_bound_reached.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_set_bound_reached(&self) -> usize {
+        self.0.set_bound_reached.load(Ordering::Relaxed)
     }
 
     /// Makes this the journal of the thread until what it returns is dropped.

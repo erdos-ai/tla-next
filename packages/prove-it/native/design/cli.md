@@ -565,8 +565,9 @@ that TLC's worker may not have the memory for its stacks). TLC's rejections of `
 and `-postCondition` (no `!`, not two pieces as `String.split("!")` cuts them, an empty module, or
 a dot in either name), and `-loadTrace` without a format and a file or with a format other than
 `tlc` and `json`, print as TLC's, and so does the second input TLC finds where an option
-took `-config` for its value, on Prove It's form too; a valid `-maxSetSize` or `-loadTrace`
-declines, as does `-invlevel` last, where TLC throws.
+took `-config` for its value, on Prove It's form too; `-maxSetSize 1000000`, TLC's default,
+checks as without it, and a larger bound checks at the default and declines where a run reaches it
+(`fallback.md`, "-maxSetSize"); a smaller valid `-maxSetSize`, or a valid `-loadTrace`, declines, as does `-invlevel` last, where TLC throws.
 `-inv expr` and `-invlevel n` add an invariant TLC parses on its own
 (`TLCDebuggerExpression.process`): `__DebuggerExpr__<millis> == expr` on the fourth line of a
 module `__DebuggerModule__<millis>` that extends the root module, where `-invlevel n` is

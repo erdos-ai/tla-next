@@ -177,6 +177,9 @@ pub(crate) fn check_set_bound(length: usize) -> Evaluated<()> {
 
 /// `ValueVec.ensureCapacity`'s failure, given an element past `TLCGlobals.setBound`.
 pub(crate) fn set_bound_exceeded() -> EvalError {
+    if tla_values::is_past_default_declined() {
+        return fail::<()>(tla_values::PAST_DEFAULT_SET_BOUND.0).unwrap_err();
+    }
     EvalError {
         reason: tla_values::SET_BOUND_EXCEEDED.0.into(),
         message: Some(TlcMessage {

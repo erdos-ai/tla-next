@@ -236,7 +236,7 @@ fn random_coin_subsets(
         Source::Interval(low, high) => {
             let size = (high - low + 1).max(0) as usize;
             if size > tla_values::SET_BOUND {
-                return Err(tla_values::SET_BOUND_EXCEEDED);
+                return Err(tla_values::set_bound_reached());
             }
             (0..size)
                 .map(|index| machine.store.int(low + index as i64))

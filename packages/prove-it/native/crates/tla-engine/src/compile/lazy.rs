@@ -65,6 +65,9 @@ pub(crate) fn collected(
     if machine.store.size_of(result) as usize > tla_values::SET_BOUND
         && !(operator == Operator::Union && machine.store.size_of(left) == 0)
     {
+        if tla_values::is_past_default_declined() {
+            return Err(tla_values::PAST_DEFAULT_SET_BOUND);
+        }
         return Err(Bail(COLLECTED_PAST_BOUND));
     }
     Ok(result)

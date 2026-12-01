@@ -13511,6 +13511,9 @@ impl<'ir> Evaluator<'ir> {
                 .and_then(|inner| self.boolean(predicate, &inner));
             match test {
                 Ok(true) if kept.len() >= tla_values::SET_BOUND => {
+                    if tla_values::is_past_default_declined() {
+                        return fail(tla_values::PAST_DEFAULT_SET_BOUND.0);
+                    }
                     self.call_stack = call_stack;
                     is_failed = true;
                     break;

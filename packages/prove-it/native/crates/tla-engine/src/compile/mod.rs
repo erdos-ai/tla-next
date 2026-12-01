@@ -572,7 +572,7 @@ impl Compiled {
             };
         }
         if is_past {
-            return Err(tla_values::SET_BOUND_EXCEEDED);
+            return Err(tla_values::set_bound_reached());
         }
         if self.is_in_order {
             return Ok(());
@@ -586,7 +586,7 @@ impl Compiled {
             return Ok(());
         }
         if lazy.stream(machine)?.len() > tla_values::SET_BOUND {
-            return Err(tla_values::SET_BOUND_EXCEEDED);
+            return Err(tla_values::set_bound_reached());
         }
         Ok(())
     }

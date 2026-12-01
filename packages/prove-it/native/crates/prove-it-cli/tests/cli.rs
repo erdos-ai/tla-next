@@ -207,6 +207,13 @@ fn reads_the_command_line_as_tlc() {
         &["tlc2.TLC", "-config", "TCommit", "TCommit"],
     );
     assert_eq!(configured.status.code(), Some(0), "{}", stdout(&configured));
+    // TLC's default bound on the elements of a set checks as no bound given does.
+    let bounded = run_ir(
+        &directory,
+        "TCommit",
+        &["tlc2.TLC", "-maxSetSize", "1000000", "TCommit"],
+    );
+    assert_eq!(bounded.status.code(), Some(0), "{}", stdout(&bounded));
     // With -lncheck off TLC skips the check on the complete state graph alone.
     let unchecked = run_ir(
         &directory,
