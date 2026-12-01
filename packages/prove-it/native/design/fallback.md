@@ -9179,6 +9179,18 @@ Runs the deleted TypeScript CLI printed as tlapm does only by chance:
 - A method Prove It can't encode the obligation for (`smt can't encode …`) or has no back end for:
   the TypeScript left the method out, which printed what tlapm prints only where tlapm's attempt
   also failed and nothing printed it, as outside toolbox mode.
+- A function constructor of several arguments sent to SMT or Z3, as `[<<ab, c>> \in {1} \X {4},
+  <<a, bc>> \in {2} \X {3} |-> ab]` of `tlapm/test/fast/language/parse_function_comma_args.tla`
+  #2 (`smt can't encode a function constructor of several arguments, whose LET tlapm misprints`).
+  tlapm's `Rewrite.elim_multiarg` makes it a function of one tuple `t` whose body is a LET of each
+  argument as `t[i]`, after `Elab.let_normalize` has run, so the LET reaches
+  `Smtlib.pp_print_expr`, which prints the definitions in the context outside the LET, and Z3
+  rejects the input: tlapm fails #2 (`failed`, Z3's `unknown`). The encoder wrote the arguments
+  as `t[i]` in the body, without a LET, and the SMT back end proved #2: the verdict differed there,
+  and matched elsewhere only where Z3 decides tlapm's text as it would the text without the LET.
+  A function of one argument or of one tuple of arguments (`[<<m, n>> \in {1} \X {2} |-> m]`,
+  #1, whose input is tlapm's byte for byte) still encodes. Winning it back takes tlapm's input
+  for such a function, recorded from tlapm, and the SMT back end answering it as Z3 does.
 - A byte that isn't UTF-8 in a string the obligations hold but neither print nor prove, such as a
   theorem of a module the module extends: read as U+FFFD, the theorem was never read.
 - A script under a logic Z3 decides with a tactic other than UFNIA's, whose surviving assertions
@@ -9202,16 +9214,13 @@ Runs the deleted TypeScript CLI printed as tlapm does only by chance:
 
 ### Known wrong outputs
 
-- `tlapm/test/fast/language/parse_function_comma_args.tla` #2: Prove It's SMT encoder writes the LET
-  definitions inside the LET, and the SMT back end proves the obligation, where tlapm's
-  `Smtlib.pp_print_expr` writes them outside it and Z3 rejects its input
-  (`scripts/tlapm-deviations.ts`). tlapm reports a failure and Prove It a proof.
 - An obligation a back end decides otherwise than tlapm's, within the same time limit, prints the
   other status. Run with `--threads 1 --toolbox 0 0` on the 248 modules of `proofs.json` with at
   most 120 obligations, against the statuses tlapm recorded there (measured 2026-11-12): 242 give
   every obligation tlapm's status, 5 decline (two `smt can't encode a temporal formula`, one `smt
-  can't encode the operator Print`, cvc3 and Cooper, which Prove It now fails as tlapm does), and 1 differs,
-  `parse_function_comma_args.tla` #2 above. With more threads, a module where two decisions are in
+  can't encode the operator Print`, cvc3 and Cooper, which Prove It now fails as tlapm does), and 1
+  differed, `parse_function_comma_args.tla` #2, which declines since (see "Declines to win back").
+  With more threads, a module where two decisions are in
   flight together declines in toolbox mode.
 - A carriage return alone ends a `\*` comment for tlapm's lexer (`alexer.mll`'s `newline`), and
   not for the front end's, which reads the rest of the line as the comment.

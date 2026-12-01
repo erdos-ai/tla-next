@@ -603,7 +603,9 @@ impl Encoder<'_> {
         Ok(idv_term(call(&symbol, &args)))
     }
 
-    // Rewrite.elim_multiarg: a function of several arguments is a function of a tuple.
+    // Rewrite.elim_multiarg: a function of several arguments is a function of a tuple. tlapm
+    // binds the arguments in a LET that Smtlib.pp_print_expr misprints, so Z3 reads another
+    // problem than the one written here, and may answer otherwise.
     fn encode_function(
         &mut self,
         bounds: &[Bound],
@@ -612,6 +614,11 @@ impl Encoder<'_> {
         mode: &Mode,
     ) -> Result<Term> {
         let domains = self.get_domains(bounds, env, mode, "a function")?;
+        if domains.len() > 1 {
+            return Err(ObligationError::unsupported(
+                "a function constructor of several arguments, whose LET tlapm misprints",
+            ));
+        }
         let domain = if domains.len() == 1 {
             domains[0].clone()
         } else {

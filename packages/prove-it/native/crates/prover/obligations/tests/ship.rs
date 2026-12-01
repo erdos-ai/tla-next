@@ -505,3 +505,33 @@ fn an_instanced_fairness_is_lambdified_through_its_enabled() {
     );
     println!("TEXT: {text}");
 }
+
+// tlapm writes such a function's arguments in a LET Z3 rejects (parse_function_comma_args.tla #2),
+// so it fails an obligation the encoding without the LET proves.
+#[test]
+fn smt_has_no_encoding_of_a_function_constructor_of_several_arguments() {
+    let source = [
+        "---- MODULE M ----",
+        "EXTENDS TLAPS",
+        "g == [<<ab, c>> \\in {1} \\X {4}, <<a, bc>> \\in {2} \\X {3} |-> ab]",
+        "THEOREM g[<<<<1, 4>>, <<2, 3>>>>] = 1",
+        "BY SMT DEF g",
+        "k == [<<m, n>> \\in {1} \\X {2} |-> m]",
+        "THEOREM k[<<1, 2>>] = 1",
+        "BY SMT DEF k",
+        "====",
+    ]
+    .join("\n");
+    let obligations = get_module_obligations("M", source, &mut |module| {
+        (module == "TLAPS").then(|| ObligationSource {
+            file: "TLAPS.tla".to_owned(),
+            source: TLAPS_MODULE.to_owned(),
+        })
+    });
+    let error = encode(find_obligation(&obligations, 1), "smt").expect_err("no encoding");
+    assert_eq!(
+        error.to_string(),
+        "a function constructor of several arguments, whose LET tlapm misprints"
+    );
+    encode(find_obligation(&obligations, 3), "smt").expect("one tuple of arguments encodes");
+}
