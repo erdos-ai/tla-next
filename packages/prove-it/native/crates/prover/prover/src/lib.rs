@@ -7,13 +7,15 @@ pub mod tlapm_cache;
 
 pub use prove_decide::{Cancel, DecideError, Decision, Limits, Statistic, Verdict};
 
-/// Decides `text` with the backend `prover` names. A backend not ported yet declines.
+/// Decides `text` with the backend `prover` names: a port, or for CVC4 (`cvc3`), Yices and veriT
+/// the solver installed on the machine. A prover without a backend declines.
 pub fn decide(prover: &str, text: &str, limits: &Limits) -> Result<Decision, DecideError> {
     match prover {
         "smt" | "z3" => prove_smt::decide(text, limits),
         "zenon" => prove_zenon::decide(text, limits),
         "isabelle" => prove_isabelle::decide(text, limits),
         "ls4" => prove_ptl::decide(text, limits),
+        "cvc3" | "yices" | "verit" => prove_solver::decide(prover, text, limits),
         "spass" => spass::decide(text, limits),
         _ => Err(DecideError::Declined(format!("the {prover} backend"))),
     }

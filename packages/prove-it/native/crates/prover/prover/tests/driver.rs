@@ -249,7 +249,7 @@ fn the_trivial_method_leaves_the_obligation_untreated() {
     // The methods before it keep their results: one that failed, which tlapm reports, and one
     // Prove It couldn't try, which it declines over.
     let obligations = get_module_obligations(&get_pragma_module(
-        "THEOREM ASSUME NEW P, NEW Q, P /\\ Q PROVE Q /\\ P\n  BY ONLY Zenon, Trivial\nTHEOREM ASSUME NEW R PROVE R\n  BY ONLY CVC3, Trivial",
+        "THEOREM ASSUME NEW P, NEW Q, P /\\ Q PROVE Q /\\ P\n  BY ONLY Zenon, Trivial\nTHEOREM ASSUME NEW R PROVE R\n  BY ONLY Zipper, Trivial",
     ));
     let (round, requested) = prove(&obligations, |_| decided(Verdict::Sat));
     assert_eq!(
@@ -265,7 +265,7 @@ fn the_trivial_method_leaves_the_obligation_untreated() {
         .flat_map(|report| &report.attempts)
         .map(|attempt| (attempt.attempt.method.prover.as_str(), attempt.is_skipped))
         .collect();
-    assert_eq!(attempts, [("zenon", false), ("cvc3", true)]);
+    assert_eq!(attempts, [("zenon", false), ("zipper", true)]);
     assert!(
         reports
             .iter()
@@ -314,4 +314,38 @@ fn holds_a_back_end_to_the_scheduler_wait_at_least() {
             (5_000.0, Some("timeout"))
         ]
     );
+}
+
+// tlapm tries CVC4 (the methods CVC3 and CVC4), Yices and veriT as it tries the default solver:
+// each is asked to decide its text, without the budget only Z3 reads.
+#[test]
+fn the_other_smt_solvers_are_asked_to_decide() {
+    for (pragma, prover, logic) in [
+        ("CVC3", "cvc3", "UFNIA"),
+        ("CVC4", "cvc3", "UFNIA"),
+        ("Yices", "yices", "UFNIA"),
+        ("veriT", "verit", "UFLIA"),
+    ] {
+        let obligations = get_module_obligations(&get_pragma_module(&format!(
+            "THEOREM ASSUME NEW P, NEW Q, P /\\ Q PROVE Q /\\ P\n  BY ONLY {pragma}"
+        )));
+        let (round, requested) = prove(&obligations, |_| decided(Verdict::Unsat));
+        assert_eq!(requested.len(), 1, "{pragma}");
+        assert_eq!(requested[0].prover, prover);
+        assert!(
+            requested[0]
+                .text
+                .starts_with(&format!("(set-logic {logic})\n")),
+            "{pragma}: {}",
+            requested[0].text
+        );
+        let reports = get_decided(&round);
+        assert_eq!(
+            reports[0].status,
+            Status::Proved {
+                prover: prover.to_owned()
+            }
+        );
+        assert!(!reports[0].attempts[0].is_skipped);
+    }
 }

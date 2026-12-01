@@ -283,7 +283,7 @@ describe("the Rust driver", () => {
 describe("prove with the Rust driver", () => {
   it.each([1, 2])("stops after %i reports when the signal aborts", async (abortAfter) => {
     const source = getModule(
-      [1, 2, 3, 4].map((value) => `THEOREM ${value} = ${value} BY CVC4`).join("\n"),
+      [1, 2, 3, 4].map((value) => `THEOREM ${value} = ${value} BY Zipper`).join("\n"),
     );
     expect<unknown>(await proveWithRust({ source }, abortAfter)).toEqual(
       EXPECTED[`stops after ${abortAfter} reports`],

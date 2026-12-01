@@ -13,4 +13,5 @@ prove-isabelle = { path = "../isabelle" }
 prove-obligations = { path = "../obligations" }
 prove-ptl = { path = "../ptl" }
 prove-smt = { path = "../smt" }
+prove-solver = { path = "../solver" }
 prove-zenon = { path = "../zenon" }

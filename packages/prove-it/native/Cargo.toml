@@ -12,6 +12,7 @@ members = [
   "crates/prover/prover",
   "crates/prover/ptl",
   "crates/prover/smt",
+  "crates/prover/solver",
   "crates/prover/zenon",
   "crates/tla-engine",
   "crates/tla-front",

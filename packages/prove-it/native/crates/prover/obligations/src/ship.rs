@@ -27,6 +27,17 @@ fn ship_first_order(sequent: &Sequent) -> Result<Sequent> {
     flatten(&process_obligation(sequent)?)
 }
 
+// Params.smt_logic.
+const SMT_LOGIC: &str = "UFNIA";
+
+/// Whether `prover` receives Smtlib.pp_print_obligation's text, as the methods of Prep's
+/// gen_smt_solve that Prove It encodes for do: the default solver, Z3, CVC4 (the method `cvc3`),
+/// Yices and veriT. Each of their encodings runs Encode.Standardize, which numbers the CASE
+/// errors of a run.
+pub fn is_smt_lib(prover: &str) -> bool {
+    matches!(prover, "smt" | "z3" | "cvc3" | "yices" | "verit")
+}
+
 // Prep.gen_smt_solve writes the resource budget before the encoding.
 fn encode_smt_problem(
     _id: usize,
@@ -38,7 +49,28 @@ fn encode_smt_problem(
         None => String::new(),
         Some(rlimit) => format!("(set-option :rlimit {rlimit})\n"),
     };
-    Ok(budget + &encode_smt(&ship_first_order(sequent)?, session)?)
+    Ok(budget + &encode_smt(&ship_first_order(sequent)?, SMT_LOGIC, session)?)
+}
+
+// Prep's cvc3_solve and yices_solve: the text the default solver receives, without a budget, which
+// only Z3 reads.
+fn encode_solver_problem(
+    _id: usize,
+    sequent: &Sequent,
+    _method: &Method,
+    session: &mut EncodingSession,
+) -> Result<String> {
+    encode_smt(&ship_first_order(sequent)?, SMT_LOGIC, session)
+}
+
+// Prep.verit_solve: Smtlib.pp_print_obligation sets veriT's logic to UFLIA.
+fn encode_verit_problem(
+    _id: usize,
+    sequent: &Sequent,
+    _method: &Method,
+    session: &mut EncodingSession,
+) -> Result<String> {
+    encode_smt(&ship_first_order(sequent)?, "UFLIA", session)
 }
 
 fn encode_zenon_problem(
@@ -77,7 +109,7 @@ fn encode_spass_problem(
 ) -> Result<String> {
     let shipped = ship_first_order(sequent)?;
     let start = session.case_errors;
-    let script = encode_smt(&shipped, session)?;
+    let script = encode_smt(&shipped, SMT_LOGIC, session)?;
     if session.case_errors != start {
         return Err(ObligationError::unsupported(
             "an incomplete CASE, which the encoding for SPASS numbers",
@@ -108,6 +140,8 @@ fn encode_ls4_problem(
 fn get_encoder(prover: &str) -> Result<Encoder> {
     match prover {
         "smt" | "z3" => Ok(encode_smt_problem),
+        "cvc3" | "yices" => Ok(encode_solver_problem),
+        "verit" => Ok(encode_verit_problem),
         "zenon" => Ok(encode_zenon_problem),
         "isabelle" => Ok(encode_isabelle_problem),
         "ls4" => Ok(encode_ls4_problem),

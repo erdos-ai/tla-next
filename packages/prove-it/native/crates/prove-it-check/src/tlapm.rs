@@ -35,7 +35,7 @@ use prove_obligations::prep::methods::is_frontend;
 use prove_obligations::prep::normalize::{expand_defs, normalize_expand, normalize_sequent};
 use prove_obligations::printer::{format_obligation, print_sequent};
 use prove_obligations::proof::ObligationKind;
-use prove_obligations::ship::{ProofAttempt, encode_proof_theory};
+use prove_obligations::ship::{ProofAttempt, encode_proof_theory, is_smt_lib};
 use prove_obligations::tlaps_module::TLAPS_MODULE;
 use tla_engine::clock::Instant;
 
@@ -1535,6 +1535,10 @@ fn decide(job: Job, cancel: &Cancel) -> Decided {
             // It sends Isabelle's stdout to a file (Prep.isabelle_prove), and Isabelle writes
             // nothing to stderr for a proof it doesn't find.
             let note = match (job.prover.as_str(), decision.verdict, stop) {
+                ("cvc3" | "yices" | "verit", verdict, stop) => {
+                    check_solver_output(&job.prover, verdict, stop, &decision.statistics)
+                        .map(|()| None)
+                }
                 // tlapm runs SPASS with its stderr on tlapm's stdout.
                 ("spass", _, _) => Ok(decision
                     .statistics
@@ -1575,6 +1579,43 @@ fn decide(job: Job, cancel: &Cancel) -> Decided {
         Err(DecideError::Declined(reason)) => Err(format!("{} declined: {reason}", job.prover)),
     };
     (job.key, decided)
+}
+
+// Whether what an installed solver wrote leaves tlapm's output what Prove It prints for the
+// verdict. tlapm copies the solver's stderr to its own stdout as the solver writes it, and quotes
+// the whole of a `sat` or `unknown` output in the failure's message (Prep.gen_smt_solve's `SMT
+// failed with status`), which Prove It words for the status alone; an output that is neither
+// fails without that message.
+fn check_solver_output(
+    prover: &str,
+    verdict: Verdict,
+    stop: Option<&str>,
+    statistics: &[(&'static str, Statistic)],
+) -> Result<(), String> {
+    let get_text = |name: &str| {
+        statistics
+            .iter()
+            .find(|(known, _)| *known == name)
+            .and_then(|(_, statistic)| match statistic {
+                Statistic::Text(text) => Some(text.as_str()),
+                Statistic::Count(_) => None,
+            })
+            .unwrap_or_default()
+    };
+    if !get_text("errors").is_empty() {
+        return Err(format!(
+            "what {prover} writes to stderr, which tlapm copies to its stdout"
+        ));
+    }
+    if verdict == Verdict::Unsat || stop == Some("time limit") || stop == Some("canceled") {
+        return Ok(());
+    }
+    if get_text("output") == format!("{}\n", verdict.name()) {
+        return Ok(());
+    }
+    Err(format!(
+        "what tlapm prints where {prover} answers more than a status"
+    ))
 }
 
 /// Where the driver's decisions are made: `submit` hands one over, and `receive` waits for one
@@ -2055,7 +2096,7 @@ impl Race {
             let provers = &self.heads[*position].1;
             if !provers[(*next).min(provers.len())..]
                 .iter()
-                .any(|later| matches!(later.as_str(), "smt" | "z3"))
+                .any(|later| is_smt_lib(later))
             {
                 continue;
             }
@@ -2256,7 +2297,7 @@ fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<Stri
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("; ");
-    let is_smt = matches!(method.prover.as_str(), "smt" | "z3");
+    let is_smt = is_smt_lib(&method.prover);
     let note = match (is_smt, attempt.reason.as_deref(), attempt.verdict) {
         (true, Some("false"), Some(verdict)) => {
             format!("(* SMT failed with status = {}\n *)\n", verdict.name())
@@ -2267,7 +2308,12 @@ fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<Stri
     let is_reused = attempt.attempt.is_reused;
     // A frontend's only result is a refusal (Prep.normalize_expand's NotTried).
     let is_refused = is_frontend(&method.prover);
-    let mut fields = vec![format!("prover:{}", method.prover)];
+    // Method.prover_meth_of_tac names the method `cvc3` selects (Cvc33) after the solver it runs.
+    let name = match method.prover.as_str() {
+        "cvc3" => "cvc4",
+        prover => prover,
+    };
+    let mut fields = vec![format!("prover:{name}")];
     if !meth.is_empty() {
         fields.push(format!("meth:{meth}"));
     }

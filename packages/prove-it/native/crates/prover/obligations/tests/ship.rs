@@ -356,8 +356,7 @@ fn ptl_writes_the_inputs_the_typescript_decides() {
     }
 }
 
-// tlapm's comments name its version and the obligation, so only the commands are compared.
-fn encode_smt_fixture(name: &str, id: usize) -> String {
+fn encode_fixture(name: &str, id: usize, prover: &str) -> String {
     let directory = get_fixtures("prove");
     let load = |module: &str| {
         let path = directory.join(format!("{module}.tla"));
@@ -372,8 +371,12 @@ fn encode_smt_fixture(name: &str, id: usize) -> String {
                 source,
             })
     });
-    let text = encode(find_obligation(&obligations, id), "smt").expect("the obligation encodes");
-    collapse_whitespace(&remove_line_comments(&text))
+    encode(find_obligation(&obligations, id), prover).expect("the obligation encodes")
+}
+
+// tlapm's comments name its version and the obligation, so only the commands are compared.
+fn encode_smt_fixture(name: &str, id: usize) -> String {
+    collapse_whitespace(&remove_line_comments(&encode_fixture(name, id, "smt")))
 }
 
 #[test]
@@ -391,6 +394,26 @@ fn smt_flattens_functions_and_shares_the_ones_with_the_same_body() {
     assert_eq!(
         encode_smt_fixture("Simple_proof", 7),
         collapse_whitespace(&remove_line_comments(&expected))
+    );
+}
+
+// Prep's cvc3_solve, yices_solve and verit_solve print the obligation as smt_solve does
+// (Smtlib.pp_print_obligation), which sets veriT's logic to UFLIA, and none writes Z3's budget.
+#[test]
+fn the_other_solvers_receive_the_smt_text_under_their_logic() {
+    let encode = |prover: &str| encode_fixture("Simple_proof", 7, prover);
+    let smt = encode("smt");
+    let problem = smt
+        .strip_prefix("(set-option :rlimit ")
+        .and_then(|budgeted| budgeted.split_once('\n'))
+        .map_or(smt.as_str(), |(_, problem)| problem);
+    assert!(problem.starts_with("(set-logic UFNIA)\n"));
+    for prover in ["cvc3", "yices"] {
+        assert_eq!(encode(prover), problem);
+    }
+    assert_eq!(
+        encode("verit"),
+        problem.replacen("(set-logic UFNIA)", "(set-logic UFLIA)", 1)
     );
 }
 

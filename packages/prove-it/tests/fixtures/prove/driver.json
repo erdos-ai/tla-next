@@ -1421,9 +1421,9 @@
       {
         "id": 1,
         "location": "3:15:3:17",
-        "text": "ASSUME CVC4 \nPROVE  1 = 1\n",
+        "text": "ASSUME Zipper \nPROVE  1 = 1\n",
         "status": "unsupported",
-        "reason": "tla-ts has no cvc3 backend"
+        "reason": "tla-ts has no zipper backend"
       }
     ]
   },
@@ -1437,14 +1437,14 @@
       {
         "id": 1,
         "location": "3:15:3:17",
-        "text": "ASSUME CVC4 \nPROVE  1 = 1\n",
+        "text": "ASSUME Zipper \nPROVE  1 = 1\n",
         "status": "unsupported",
-        "reason": "tla-ts has no cvc3 backend"
+        "reason": "tla-ts has no zipper backend"
       },
       {
         "id": 2,
-        "location": "3:18:3:22",
-        "text": "CVC4\n",
+        "location": "3:18:3:24",
+        "text": "Zipper\n",
         "status": "trivial"
       }
     ]

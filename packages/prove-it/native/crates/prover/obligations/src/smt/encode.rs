@@ -463,8 +463,13 @@ fn has_idv_word(line: &str) -> bool {
 
 // Smtlib.pp_print_obligation: the logic, the sort, the builtin symbols by name, their axioms,
 // then the hypotheses in order, the goal last. It fails with an unsupported error for what the
-// encoding can't express, where tlapm's encoder fails.
-pub fn encode_smt(prepared: &Sequent, session: &mut EncodingSession) -> Result<String> {
+// encoding can't express, where tlapm's encoder fails. The logic is the only part of the text
+// that depends on the solver: Axiomatize's is_native holds the same symbols for each of them.
+pub fn encode_smt(
+    prepared: &Sequent,
+    logic: &str,
+    session: &mut EncodingSession,
+) -> Result<String> {
     let simplified = sort_record_fields(&simplify_record_equalities(&expr(ExprCore::Sequent {
         sequent: prepared.clone(),
     }))?)?;
@@ -534,7 +539,7 @@ pub fn encode_smt(prepared: &Sequent, session: &mut EncodingSession) -> Result<S
             }
             _ => false,
         });
-    let mut header = vec!["(set-logic UFNIA)".to_string()];
+    let mut header = vec![format!("(set-logic {logic})")];
     if is_idv_used {
         header.push("(declare-sort Idv 0)".to_string());
     }
@@ -1182,9 +1187,11 @@ mod tests {
         };
         // The TypeScript's own errors, such as BigInt's SyntaxError, are bugs here.
         let encoded =
-            encode_smt(&to_sequent(&items[1]), &mut session).unwrap_or_else(|error| match error {
-                ObligationError::Proof { exception, .. } => exception,
-                other => format!("{}: {}", other.name(), other.message()),
+            encode_smt(&to_sequent(&items[1]), "UFNIA", &mut session).unwrap_or_else(|error| {
+                match error {
+                    ObligationError::Proof { exception, .. } => exception,
+                    other => format!("{}: {}", other.name(), other.message()),
+                }
             });
         assert_eq!(encoded, items[3].text());
         assert_eq!(session.case_errors, items[2].number() as usize);

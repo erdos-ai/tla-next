@@ -9149,6 +9149,22 @@ scripts whose survivors Z3 runs through its default tactic (`UF`, `UFLIA` and `B
   (`format_obligation`): no recording of tlapm with SPASS checks that the two break the same
   obligation into the same lines yet. SPASS whose stdout starts with `sat` or `unknown`, which
   tlapm then prints, declines, as does SPASS on a system other than Unix.
+- **CVC4, Yices and veriT** (the methods `cvc3` and `cvc33`, `yices` and `yices3`, `verit`):
+  Prove It has no port of them and runs the solver installed on the machine as tlapm does
+  (`crates/prover/solver`; `Params.cvc4`, `Params.yices` and `Params.verit`'s command lines on a
+  file with `Prep`'s suffix, the text `Smtlib.pp_print_obligation` writes, under `UFLIA` for
+  veriT and without Z3's budget), killing it at the deadline `Schedule` gives it. The native
+  command declines where the solver isn't installed (`cvc3 declined: cvc4, which isn't
+  installed`: the error tlapm prints holds the machine's PATH), where the solver writes to
+  stderr, which tlapm copies to its own stdout as it comes (`what cvc3 writes to stderr, which
+  tlapm copies to its stdout`), and where an unproved obligation's output is more than `sat` or
+  `unknown` on a line, since tlapm quotes the whole output in the failure's message or, for an
+  output that starts with neither, leaves the message out (`what tlapm prints where cvc3 answers
+  more than a status`). WebAssembly runs no program and declines each (`cvc4, which WebAssembly
+  can't run`). tlapm looks in its own `lib/tlapm/backends/bin` before the PATH, which Prove It,
+  with no such directory, doesn't. These three are checked against tlapm's source and against
+  stand-ins for the solvers, not yet against a tlapm recorded with each solver installed: no
+  conformance corpus holds such a run.
 - **Command lines it doesn't model:** an option outside `src/cli/options.ts`'s list,
   `--printallobs` where tlapm proves (tlapm then prints each proved obligation's text too), an
   option without its arguments or without an integer (as OCaml's `int_of_string` reads one, with

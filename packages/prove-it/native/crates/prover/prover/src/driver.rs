@@ -24,7 +24,7 @@ use prove_obligations::prep::normalize::{
     expand_defs, is_trivial, normalize_expand, normalize_sequent,
 };
 use prove_obligations::proof::ObligationKind;
-use prove_obligations::ship::{ProofAttempt, encode_normalized};
+use prove_obligations::ship::{ProofAttempt, encode_normalized, is_smt_lib};
 use prove_obligations::smt::rewrite::EncodingSession;
 
 use crate::tlapm_cache::{KnownAttempt, KnownAttempts, KnownResults};
@@ -128,7 +128,9 @@ struct MethodFailure {
 }
 
 // The backends ENCODERS has.
-const ENCODED: [&str; 6] = ["smt", "z3", "zenon", "isabelle", "ls4", "spass"];
+const ENCODED: [&str; 9] = [
+    "smt", "z3", "cvc3", "yices", "verit", "zenon", "isabelle", "ls4", "spass",
+];
 
 /// What tlapm warns, on stderr and before the obligation in its toolbox message, where a method
 /// is Cooper's.
@@ -165,7 +167,7 @@ fn is_incomplete_case_hyp(hyp: &Hyp) -> Result<bool> {
 }
 
 fn is_case_numbered(prover: &str, sequent: &Sequent) -> Result<bool> {
-    if !matches!(prover, "smt" | "z3") {
+    if !is_smt_lib(prover) {
         return Ok(false);
     }
     for hyp in &sequent.context {
@@ -591,7 +593,7 @@ impl Run<'_> {
             }
         }
         let (sequent, is_numbering) = self.get_prepared(position, &methods, true)?;
-        let is_numbered_for = |prover: &str| is_numbering && matches!(prover, "smt" | "z3");
+        let is_numbered_for = |prover: &str| is_numbering && is_smt_lib(prover);
         while task.next < methods.provers.len() {
             let index = task.next;
             let method = &methods.provers[index];
@@ -885,7 +887,7 @@ impl Run<'_> {
                         self.is_count_open |= is_numbering
                             && methods.provers[index..]
                                 .iter()
-                                .any(|later| matches!(later.prover.as_str(), "smt" | "z3"));
+                                .any(|later| is_smt_lib(&later.prover));
                         self.waiting_fingerprints.push(fingerprint);
                         return Ok(Proving::Waiting);
                     }
