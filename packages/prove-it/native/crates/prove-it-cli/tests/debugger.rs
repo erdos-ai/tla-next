@@ -105,6 +105,9 @@ fn halts_at_next_and_shows_the_states() {
         "continue",
         Json::object([("threadId", Json::int(0))]),
     );
+    // Launch and the initial halt can both send `stopped`. Only a halt after the
+    // continue response belongs to the breakpoint.
+    response(&mut reader, 4);
     until(&mut reader, |m| {
         m.get("event").and_then(Json::as_str) == Some("stopped")
     });
