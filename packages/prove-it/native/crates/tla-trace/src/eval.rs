@@ -16461,12 +16461,18 @@ impl<'ir> Evaluator<'ir> {
                     &mut vec![false; elements.len()],
                     &mut permutations,
                 );
-                set_of(
-                    permutations
-                        .into_iter()
-                        .map(|image| Value::function(elements.to_vec(), image, Class::Plain))
-                        .collect(),
-                )?
+                let functions: Vec<Value> = permutations
+                    .into_iter()
+                    .map(|image| Value::function(elements.to_vec(), image, Class::Plain))
+                    .collect();
+                let set = set_of(functions.clone())?;
+                // TLC holds the permutations of a nonempty set unnormalized, in the order it
+                // made them (`new SetEnumValue(fcns, false)`), so membership in them asks each
+                // whether it `equals` the value.
+                if !elements.is_empty() {
+                    crate::value::mark_unnormalized(&set, functions);
+                }
+                set
             }
             other => return fail(format!("the builtin {other}")),
         })
