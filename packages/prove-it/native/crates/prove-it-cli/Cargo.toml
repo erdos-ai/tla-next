@@ -15,6 +15,7 @@ path = "src/main.rs"
 prove-it-check = { path = "../prove-it-check" }
 
 [dev-dependencies]
+tla-dap = { path = "../tla-dap" }
 prove-obligations = { path = "../prover/obligations" }
 tla-front = { path = "../tla-front" }
 tla-ir = { path = "../tla-ir" }

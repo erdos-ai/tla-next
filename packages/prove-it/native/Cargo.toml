@@ -14,6 +14,7 @@ members = [
   "crates/prover/smt",
   "crates/prover/solver",
   "crates/prover/zenon",
+  "crates/tla-dap",
   "crates/tla-engine",
   "crates/tla-front",
   "crates/tla-ir",

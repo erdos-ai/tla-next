@@ -61,6 +61,8 @@ pub struct Front {
     /// The name and place TLC's simulator records as an initial state's action
     /// (`LoweredModel::initial_action`).
     pub initial_action: Option<(String, String, [i32; 4])>,
+    /// `LoweredModel::next_action`.
+    pub next_action: Option<(String, String, [i32; 4])>,
     /// SANY's warnings as the library's check prints them (`LoweredModel::sany_warnings`).
     pub sany_warnings: Vec<String>,
     /// `LoweredModel::is_tlcext_declined`.
@@ -219,6 +221,7 @@ pub fn read_front(
                 startup_messages: Vec::new(),
                 initial_label: None,
                 initial_action: None,
+                next_action: None,
                 sany_warnings: Vec::new(),
                 is_tlcext_declined: false,
                 alias_decline: None,
@@ -427,6 +430,7 @@ pub fn read_front(
                     override_messages: lowered.override_messages,
                     initial_label: lowered.initial_label,
                     initial_action: lowered.initial_action,
+                    next_action: lowered.next_action,
                     sany_warnings: lowered.sany_warnings,
                     is_tlcext_declined: lowered.is_tlcext_declined,
                     alias_decline: lowered.alias_decline,

@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 prove-it-prover = { path = "../prover/prover" }
 prove-obligations = { path = "../prover/obligations" }
+tla-dap = { path = "../tla-dap" }
 tla-engine = { path = "../tla-engine" }
 tla-ir = { path = "../tla-ir" }
 tla-values = { path = "../tla-values" }

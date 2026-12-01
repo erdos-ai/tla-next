@@ -94,6 +94,9 @@ pub struct LoweredModel {
     /// column, end line and column), which TLC's simulator records as the action of an initial
     /// state (`TLCGet("action")`). None where the front end can't tell.
     pub initial_action: Option<(String, String, [i32; 4])>,
+    /// The configuration's NEXT: its name, the module it is written in and where its body is,
+    /// as `initial_action` gives Init's, for `-debugger`. None for a SPECIFICATION's.
+    pub next_action: Option<(String, String, [i32; 4])>,
     /// SANY's warnings as the library's check prints them where its caller didn't print SANY's
     /// report (`formatSanyWarnings`), or none.
     pub sany_warnings: Vec<String>,
@@ -1588,6 +1591,20 @@ fn lower_ranked(
                 ],
             ))
         });
+        let next_action = description.as_ref().and_then(|description| {
+            let next = description.next.as_ref()?;
+            let range = next.location.range.as_ref()?;
+            Some((
+                next.name.to_string(),
+                range.module.to_string(),
+                [
+                    range.start.line as i32,
+                    range.start.column as i32,
+                    range.end.line as i32,
+                    range.end.column as i32,
+                ],
+            ))
+        });
         let ir = match description {
             Some(description) if options.is_spec_described && reads_spec(&ir) => {
                 tla_trace::add_spec(&ir, &to_spec_description(&ir, description)).unwrap_or(ir)
@@ -1691,6 +1708,7 @@ fn lower_ranked(
                     .collect(),
                 initial_label,
                 initial_action,
+                next_action,
             },
             startup,
         ))

@@ -127,6 +127,8 @@ pub struct Settings {
     /// `-continue`: the search reports each invariant violated to [`Reporter::continued`] and goes
     /// on, on one thread, in the order TLC's worker finds them.
     pub is_continued: bool,
+    /// `-debugger`: the search hands each state it finds to [`Reporter::debug_state`].
+    pub is_debugged: bool,
     /// What the caller tells the system of a large region of memory the search has just allocated
     /// and not yet touched, its address and length in bytes: the state table, from 32 MB, whose
     /// probes land anywhere in it. The CLI asks Linux to back it with huge pages.
@@ -256,6 +258,7 @@ impl Default for Settings {
             is_dumped: false,
             is_dot_dumped: false,
             is_continued: false,
+            is_debugged: false,
             large_region_advice: None,
             json_files: JsonFiles::System,
             adopter: None,
@@ -338,6 +341,10 @@ pub trait Reporter {
     fn simulation_progress(&mut self, _generated: u64, _traces: u64, _lengths: i64) {}
     /// What Print or PrintT printed: the values, as ids of the search's store.
     fn print(&mut self, store: &Store, prints: &Prints);
+    /// `-debugger`: a state the search found, initial or a successor of `previous`, where TLC's
+    /// debugger reports the states Init and Next generate (`pushInitStatesFrame`,
+    /// `pushNextStatesFrame`). It returns once the front end resumes the search.
+    fn debug_state(&mut self, _store: &Store, _state: &[Id], _previous: Option<&[Id]>) {}
     /// What Print or PrintT printed while TLC started: as the substitutes and constant
     /// definitions were evaluated, before [`Reporter::startup_done`], then as the assumptions
     /// were. The interpreter printed it already where it handed the search over.
@@ -2024,6 +2031,8 @@ struct Search<'r, T, E = Dense> {
     trace_lists: Vec<Id>,
     // `-continue`: report each invariant violated and go on.
     is_continued: bool,
+    // `-debugger`: hand each state found to the reporter.
+    is_debugged: bool,
     is_dfid: bool,
     // Under `-continue`, the values the startup definitions computed, once a trace needs them,
     // and then those the constant CHOOSEs computed.
@@ -2123,6 +2132,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
             is_dot_labelled: false,
             trace_lists: Vec::new(),
             is_continued: false,
+            is_debugged: false,
             is_dfid: false,
             startup: None,
             chosen: Vec::new(),
@@ -2309,6 +2319,10 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
         }
         if machine.current().contains(&UNASSIGNED) {
             return Err(Bail("an initial state that isn't complete"));
+        }
+        if self.is_debugged {
+            self.reporter
+                .debug_state(&machine.store, machine.current(), None);
         }
         let one = machine.store.int(1)?;
         machine.set_slot(LEVEL_SLOT, one);
@@ -2500,6 +2514,10 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
         machine: &mut Machine<'_>,
         context: &EngineContext,
     ) -> Outcome<()> {
+        if self.is_debugged && !machine.next().contains(&UNASSIGNED) {
+            self.reporter
+                .debug_state(&machine.store, machine.next(), Some(machine.current()));
+        }
         if !self.is_pipelined {
             return self.check_successor(machine, context, None);
         }
@@ -6082,7 +6100,10 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         .threads
         .min(std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
     // ToString ranks the strings it makes as it evaluates, which threads would do in no order.
+    // A debugged search shows each state it expands to the debugger, which the shared levels'
+    // threads don't.
     let is_shared = thread_count > 1
+        && !settings.is_debugged
         && !is_ranking
         && !is_picking
         && !is_printing_on
@@ -6160,6 +6181,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         program.polynomial(),
     );
     search.is_continued = settings.is_continued;
+    search.is_debugged = settings.is_debugged;
     search.is_dfid = settings.dfid.is_some();
     search.is_contest_tracked = settings.workers > 1;
     search.is_counted = is_count_read;

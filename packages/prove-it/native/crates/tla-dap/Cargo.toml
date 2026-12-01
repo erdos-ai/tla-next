@@ -1,0 +1,8 @@
+[package]
+name = "tla-dap"
+description = "The Debug Adapter Protocol server of Prove It, as TLC's -debugger serves it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true

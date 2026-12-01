@@ -574,6 +574,8 @@ pub(crate) struct ContinuedReport {
 
 pub(crate) struct Relay<'ir> {
     sender: mpsc::Sender<Event>,
+    /// `-debugger`: where the search's states go to be shown, and halted at.
+    pub(crate) debugger: Option<crate::debug::Session>,
     /// Whether something printed has a text TLC's isn't known to be, which ends the search.
     is_misprinted: bool,
     /// Whether the configuration names a `_PERIODIC` expression, which TLC evaluates as it prints
@@ -639,6 +641,7 @@ impl<'ir> Relay<'ir> {
     ) -> Self {
         Relay {
             sender,
+            debugger: None,
             is_misprinted: false,
             is_periodic: false,
             is_periodic_reached: false,
@@ -723,11 +726,22 @@ impl<'ir> Relay<'ir> {
 }
 
 impl Reporter for Relay<'_> {
+    fn debug_state(&mut self, store: &Store, state: &[Id], previous: Option<&[Id]>) {
+        if let Some(session) = &self.debugger {
+            session.report(store, state, previous);
+        }
+    }
+
     fn is_cancelled(&self) -> bool {
         self.is_misprinted
             || self.is_periodic_reached
             || self.is_coverage_reached
             || self.is_declined
+            // The front end's `terminate` stops the search, not only the halt it was in.
+            || self
+                .debugger
+                .as_ref()
+                .is_some_and(|session| session.debugger.is_terminated())
     }
 
     // TLC prints each violation with its trace as it finds it under -continue (`printTrace`).
@@ -2641,6 +2655,33 @@ fn check_spec(
     // Shared with the engine's computation of a constant definition it fails on
     // (`Settings::adopter`).
     let ir = Arc::new(ir);
+    // -debugger is native behind PROVE_IT_DEBUGGER=1 until a Parity recording of TLC's output
+    // under it holds.
+    let mut debugging = match args.get("-debugger") {
+        None => None,
+        Some(_) if printer.host.get_variable("PROVE_IT_DEBUGGER").as_deref() != Some("1") => {
+            return report_not_native(printer, "the TLC option -debugger");
+        }
+        Some(values) => {
+            let variables = ir
+                .variables
+                .iter()
+                .map(|id| ir.texts[*id as usize].to_string())
+                .collect();
+            match crate::debug::prepare(
+                values,
+                spec_path,
+                variables,
+                (front.initial_action.as_ref(), front.next_action.as_ref()),
+                simulation.is_some(),
+                workers,
+                printer.host.is_file_system(),
+            ) {
+                Ok(debugging) => Some(debugging),
+                Err(why) => return report_not_native(printer, &why),
+            }
+        }
+    };
     if let Some(mut simulation) = simulation {
         simulation.initial_action =
             crate::simulation::get_initial_action(&ir, front.initial_action.as_ref());
@@ -2777,8 +2818,17 @@ fn check_spec(
         large_region_advice: printer.host.large_region_advice(),
         json_files: json_files.clone(),
         adopter: Some(get_adopter(&ir, workers, printer.is_tool)),
+        is_debugged: debugging.is_some(),
         ..Settings::default()
     };
+    let session = debugging.take().map(|debugging| {
+        tla_dap::server::serve(
+            debugging.listener,
+            debugging.session.debugger.clone(),
+            std::io::stdout(),
+        );
+        debugging.session
+    });
     let threads = settings.threads;
     let (sender, receiver) = mpsc::channel();
     let is_tool = printer.is_tool;
@@ -2817,6 +2867,7 @@ fn check_spec(
             relay.is_scoped_substituted = is_scoped_substituted;
             relay.dfid = settings.dfid;
             relay.coverage_countdown = coverage::get_countdown(args);
+            relay.debugger = session;
             let outcome = search(ir, &settings, &mut relay);
             // Under -dump dot the graph stands for the dump.
             let (dumped, dotted) = match relay.dotted {

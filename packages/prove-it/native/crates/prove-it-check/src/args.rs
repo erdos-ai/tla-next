@@ -180,15 +180,8 @@ pub enum Stop {
     Usage,
 }
 
-/// The options TLC reads that the binary doesn't model. TLC reads the last three in any case.
-const UNMODELLED: [&str; 6] = [
-    "-generate",
-    "-terse",
-    "-view",
-    "-debug",
-    "-inv",
-    "-debugger",
-];
+/// The options TLC reads that the binary doesn't model. TLC reads the last two in any case.
+const UNMODELLED: [&str; 5] = ["-generate", "-terse", "-view", "-debug", "-inv"];
 
 /// `String.split(",")`: the pieces between commas, without the empty ones at the end, and no
 /// piece of an empty text but itself.
@@ -394,6 +387,15 @@ impl Parsed {
                 | "-difftrace"
                 | "-noGenerateSpecTE"
                 | "-noGenerateSpecTEBin" => Vec::new(),
+                // TLC takes the next argument as -debugger's where it names one of its words
+                // (`TLC.handleParameters`), and leaves it for the next option otherwise.
+                "-debugger" => match args.get(index) {
+                    Some(next) if tla_dap::parse_argument(next).is_some() => {
+                        index += 1;
+                        vec![next.clone()]
+                    }
+                    _ => Vec::new(),
+                },
                 "-generateSpecTE" => {
                     if args.get(index).is_some_and(|next| next == "nomonolith") {
                         index += 1;

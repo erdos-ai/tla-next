@@ -23,6 +23,7 @@ version = "0.1.0"
 dependencies = [
  "prove-it-prover",
  "prove-obligations",
+ "tla-dap",
  "tla-engine",
  "tla-front",
  "tla-ir",
@@ -38,6 +39,7 @@ version = "0.1.0"
 dependencies = [
  "prove-it-check",
  "prove-obligations",
+ "tla-dap",
  "tla-front",
  "tla-ir",
 ]
@@ -133,6 +135,10 @@ dependencies = [
  "tla-ir",
  "tla-values",
 ]
+
+[[package]]
+name = "tla-dap"
+version = "0.1.0"
 
 [[package]]
 name = "tla-engine"

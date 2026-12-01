@@ -28,6 +28,9 @@ pub struct Part {
 #[derive(Default)]
 pub struct Description {
     pub inits: Vec<Part>,
+    /// The configuration's NEXT, whose body TLC's debugger halts at after it generated a state's
+    /// successors (`TLCNextStatesStackFrame`); none for a SPECIFICATION's.
+    pub next: Option<Part>,
     pub temporals: Vec<Part>,
     pub invariants: Vec<Part>,
     pub implied_inits: Vec<Part>,
@@ -85,6 +88,12 @@ pub fn describe(
     {
         let init = part(name, &definition.body);
         describer.description.inits.push(init);
+    }
+    if let Some(name) = &config.next
+        && let Some(definition) = get_definition(name, environment)
+        && matches!(definition.kind, DefinitionKind::Operator { .. })
+    {
+        describer.description.next = Some(part(name, &definition.body));
     }
     // `-inv` and `-invlevel` invariants (`__DebuggerExpr__…`) are added through
     // `ParameterizedSpecObj`'s `RuntimeInvariantTemplate`s, not the config, so
