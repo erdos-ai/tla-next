@@ -2,6 +2,7 @@
 //! maps them, deciding the text tlapm would send that prover.
 
 pub mod driver;
+pub mod spass;
 pub mod tlapm_cache;
 
 pub use prove_decide::{Cancel, DecideError, Decision, Limits, Statistic, Verdict};
@@ -13,6 +14,7 @@ pub fn decide(prover: &str, text: &str, limits: &Limits) -> Result<Decision, Dec
         "zenon" => prove_zenon::decide(text, limits),
         "isabelle" => prove_isabelle::decide(text, limits),
         "ls4" => prove_ptl::decide(text, limits),
+        "spass" => spass::decide(text, limits),
         _ => Err(DecideError::Declined(format!("the {prover} backend"))),
     }
 }

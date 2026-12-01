@@ -128,7 +128,11 @@ struct MethodFailure {
 }
 
 // The backends ENCODERS has.
-const ENCODED: [&str; 5] = ["smt", "z3", "zenon", "isabelle", "ls4"];
+const ENCODED: [&str; 6] = ["smt", "z3", "zenon", "isabelle", "ls4", "spass"];
+
+/// What tlapm warns, on stderr and before the obligation in its toolbox message, where a method
+/// is Cooper's.
+pub const COOPER_WARNING: &str = "Cooper's method is not available any more.";
 
 /// Params.wait: the seconds tlapm's scheduler lets a back end run before it reports the
 /// obligation as being proved and starts to hold it to the method's time limit (Schedule.run's
@@ -628,6 +632,29 @@ impl Run<'_> {
                     },
                     attempts,
                 )));
+            }
+            // Prep.prove_with: Cooper's method is gone from tlapm, which warns and saves a failure
+            // without running anything.
+            if method.prover == "cooper" {
+                let attempt = Attempt {
+                    attempt: ProofAttempt {
+                        method: method.clone(),
+                        is_proved: false,
+                        is_reused: false,
+                    },
+                    reason: None,
+                    verdict: None,
+                    time_used_ms: None,
+                    is_skipped: false,
+                };
+                task.attempts.push(attempt.clone());
+                task.failures.push(MethodFailure {
+                    reason: format!("cooper failed: {COOPER_WARNING}"),
+                    is_decided: true,
+                });
+                self.save(fingerprint.clone(), attempt);
+                task.next += 1;
+                continue;
             }
             if !ENCODED.contains(&method.prover.as_str()) {
                 skip(

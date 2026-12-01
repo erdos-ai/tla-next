@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 
 use prove_it_prover::driver::{
-    Answer, Attempt, Cache, Prover, Report, Settings, Status, Step, Task,
+    Answer, Attempt, COOPER_WARNING, Cache, Prover, Report, Settings, Status, Step, Task,
 };
 use prove_it_prover::tlapm_cache::{FingerprintTable, KnownResults, LocalTime, load_fingerprints};
 use prove_it_prover::{Cancel, DecideError, Limits, Statistic, Verdict};
@@ -1514,7 +1514,7 @@ struct Job {
 
 /// A decision made: the answer, and what tlapm copies to stdout of what the backend wrote to
 /// stderr; or why Prove It can't say what tlapm prints for it.
-type Decided = (String, Result<(Answer, Option<&'static str>), String>);
+type Decided = (String, Result<(Answer, Option<String>), String>);
 
 fn decide(job: Job, cancel: &Cancel) -> Decided {
     let started = Instant::now();
@@ -1535,12 +1535,21 @@ fn decide(job: Job, cancel: &Cancel) -> Decided {
             // It sends Isabelle's stdout to a file (Prep.isabelle_prove), and Isabelle writes
             // nothing to stderr for a proof it doesn't find.
             let note = match (job.prover.as_str(), decision.verdict, stop) {
+                // tlapm runs SPASS with its stderr on tlapm's stdout.
+                ("spass", _, _) => Ok(decision
+                    .statistics
+                    .iter()
+                    .find(|(name, _)| *name == prove_it_prover::spass::STDERR)
+                    .and_then(|(_, statistic)| match statistic {
+                        Statistic::Text(text) if !text.is_empty() => Some(text.clone()),
+                        _ => None,
+                    })),
                 (_, Verdict::Unsat, _) => Ok(None),
                 ("zenon", _, Some("exhausted")) => Ok(Some(
-                    "Zenon error: exhausted search space without finding a proof\n",
+                    "Zenon error: exhausted search space without finding a proof\n".to_owned(),
                 )),
                 ("zenon", _, Some("memory limit")) => Ok(Some(
-                    "Zenon error: could not find a proof within the memory size limit\n",
+                    "Zenon error: could not find a proof within the memory size limit\n".to_owned(),
                 )),
                 ("zenon", _, Some("time limit")) => Ok(None),
                 ("zenon", _, stop) => Err(format!(
@@ -1875,8 +1884,8 @@ fn prove_scheduled(
             ..
         } = running.remove(index);
         let (answer, note) = decided.map_err(Decline)?;
-        if let Some(note) = note {
-            io.out(note.to_owned());
+        if let Some(note) = &note {
+            io.out(note.clone());
         }
         race.record(&task, &fingerprint, &name, &answer, note);
         let position = task.position;
@@ -1949,6 +1958,10 @@ fn print_attempts(
                 "a method Prove It can't try as tlapm does: {reason}"
             ));
         }
+        // Errors.warn writes the warning on stderr before the toolbox message.
+        if attempt.attempt.method.prover == "cooper" && !attempt.attempt.is_reused {
+            io.err(format!("{COOPER_WARNING}\n\n"));
+        }
         if is_toolbox {
             io.err(format_attempt(obligation, attempt)?);
         }
@@ -1985,8 +1998,8 @@ struct Race {
     // Each obligation's fingerprint and provers, once a race needs them.
     heads: Vec<(String, Vec<String>)>,
     numbering: HashMap<usize, bool>,
-    // What Zenon wrote that tlapm copies, and the tasks that wrote it.
-    notes: HashMap<&'static str, HashSet<usize>>,
+    // What Zenon and SPASS wrote that tlapm copies, and the tasks that wrote it.
+    notes: HashMap<String, HashSet<usize>>,
     // The tasks whose Isabelle proof tlapm writes to the theory as it comes back.
     theorems: HashSet<usize>,
     // What decisions in flight together concluded for one fingerprint and prover.
@@ -2082,7 +2095,7 @@ impl Race {
         fingerprint: &str,
         prover: &str,
         answer: &Answer,
-        note: Option<&'static str>,
+        note: Option<String>,
     ) {
         let position = task.position;
         if let Some(note) = note {
@@ -2104,7 +2117,7 @@ impl Race {
             .push((position, is_proved));
     }
 
-    // Where decisions were ever in flight together: Zenon's notes of different texts, which tlapm
+    // Where decisions were ever in flight together: back ends' notes of different texts, which tlapm
     // copies as they come, Isabelle's proofs, which it writes to the theory as they come, and
     // different results of one fingerprint and prover, of which the fingerprints file keeps the
     // last.
@@ -2115,7 +2128,7 @@ impl Race {
         let tasks: HashSet<usize> = self.notes.values().flatten().copied().collect();
         if self.notes.len() > 1 && tasks.len() > 1 {
             return decline(
-                "Zenon's notes, which tlapm copies in the order decisions come back in",
+                "back ends' notes, which tlapm copies in the order decisions come back in",
             );
         }
         if self.theorems.len() > 1 {
@@ -2216,7 +2229,13 @@ fn format_normalized(
 // Toolbox.print_res_aux.
 fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<String> {
     let method = &attempt.attempt.method;
-    let timeout = method.time_limit_ms / 1000.0;
+    let is_cooper = method.prover == "cooper";
+    // Method.timeout: Cooper's method has no time limit.
+    let timeout = if is_cooper {
+        f64::INFINITY
+    } else {
+        method.time_limit_ms / 1000.0
+    };
     let times = if timeout == 0.0 {
         String::new()
     } else {
@@ -2267,6 +2286,8 @@ fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<Stri
                 ),
                 Normalized::Refused,
             )
+        } else if is_cooper {
+            (format!("\n\\* {COOPER_WARNING}\n\n"), Normalized::Expanded)
         } else {
             (format!("\n{note}"), Normalized::Expanded)
         };

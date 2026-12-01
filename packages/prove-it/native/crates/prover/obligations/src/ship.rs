@@ -11,6 +11,7 @@ use crate::isabelle::encode::{
 use crate::prep::action::process_obligation;
 use crate::prep::methods::{Method, find_methods};
 use crate::prep::normalize::{flatten, normalize_expand};
+use crate::printer::format_obligation;
 use crate::ptl::encode::encode_ptl;
 use crate::smt::encode::encode_smt;
 use crate::smt::rewrite::EncodingSession;
@@ -63,6 +64,36 @@ fn encode_isabelle_problem(
     )
 }
 
+// Prep.spass_solve: Prep.pp_print_ob's comment, the obligation as Proof.Fmt prints it with each
+// line marked `%%\t`, and then Smtlib.pp_print_obligation's script for the solver `fof`. That is
+// SMT-LIB, whose first line is a `;;` comment, which SPASS's TPTP parser rejects; what follows
+// the comment changes nothing SPASS answers, so this writes the SMT encoder's script there, which
+// fails where `fof`'s would.
+fn encode_spass_problem(
+    id: usize,
+    sequent: &Sequent,
+    _method: &Method,
+    session: &mut EncodingSession,
+) -> Result<String> {
+    let shipped = ship_first_order(sequent)?;
+    let start = session.case_errors;
+    let script = encode_smt(&shipped, session)?;
+    if session.case_errors != start {
+        return Err(ObligationError::unsupported(
+            "an incomplete CASE, which the encoding for SPASS numbers",
+        ));
+    }
+    let printed = format_obligation(&shipped, false)?;
+    let mut text = String::from("%% Proof obligation:\n");
+    for line in printed.split('\n') {
+        text.push_str("%%\t");
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(&format!(";; Proof obligation #{id}\n\n{script}"));
+    Ok(text)
+}
+
 // Pltl.process_obligation is LS4's frontend.
 fn encode_ls4_problem(
     _id: usize,
@@ -80,6 +111,7 @@ fn get_encoder(prover: &str) -> Result<Encoder> {
         "zenon" => Ok(encode_zenon_problem),
         "isabelle" => Ok(encode_isabelle_problem),
         "ls4" => Ok(encode_ls4_problem),
+        "spass" => Ok(encode_spass_problem),
         _ => Err(ObligationError::unsupported(format!(
             "the {prover} backend"
         ))),

@@ -1237,3 +1237,86 @@ fn prints_a_proof_isabelle_doesnt_find_as_any_failure() {
     );
     assert!(stderr(&output).contains("@!!reason:false\n"));
 }
+
+// tlapm b91fb6c has no Cooper's method left: Prep.prove_with warns on stderr, saves a failure
+// whose time limit is Method.timeout's infinity, and prints the warning before the obligation.
+#[test]
+fn fails_coopers_method_as_tlapm_does() {
+    let output = run(
+        "tlapm-methods",
+        &["--threads", "1", "--toolbox", "0", "0", "Cooper.tla"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let failure = "Cooper's method is not available any more.\n\n@!!BEGIN\n@!!type:obligation\n@!!id:2\n@!!loc:9:1:9:3\n@!!status:failed\n@!!prover:cooper\n@!!meth:time-limit: inf\n@!!already:false\n@!!obl:\n\\* Cooper's method is not available any more.\n\nASSUME NEW CONSTANT XXX,\n       NEW CONSTANT i \\in Int\nPROVE  XXX \\in Int\n\n@!!END\n";
+    assert!(stderr(&output).contains(failure), "{}", stderr(&output));
+    // A reused failure prints neither the warning nor tlapm's note of it.
+    let directory = copy_fixtures("tlapm-methods");
+    run_in(&directory, &["--threads", "1", "Cooper.tla"]);
+    let output = run_in(
+        &directory,
+        &["--threads", "1", "--toolbox", "0", "0", "Cooper.tla"],
+    );
+    assert!(
+        !stderr(&output).contains("not available any more"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("@!!prover:cooper\n@!!meth:time-limit: inf\n@!!already:true\n")
+    );
+}
+
+fn has_spass() -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| directory.join("SPASS").is_file())
+    })
+}
+
+// tlapm b91fb6c writes SPASS SMT-LIB under `-TPTP` (Prep.spass_solve), which SPASS rejects at the
+// first `;;` comment, on stderr, which tlapm copies to its stdout; the method fails.
+#[test]
+fn fails_spass_as_tlapm_does() {
+    if !has_spass() {
+        eprintln!("SPASS isn't on the PATH: skipped");
+        return;
+    }
+    let output = run(
+        "tlapm-methods",
+        &["--threads", "1", "--toolbox", "0", "0", "Spass.tla"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("\nsyntax error on line 3 at item \";\".\n(* created new"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(
+        stderr(&output)
+            .contains("@!!status:failed\n@!!prover:spass\n@!!meth:time-limit: 5; time-used: "),
+        "{}",
+        stderr(&output)
+    );
+}
+
+// Where SPASS isn't on the PATH, tlapm's report of that names the PATH.
+#[test]
+fn declines_spass_where_it_isnt_installed() {
+    let directory = copy_fixtures("tlapm-methods");
+    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args(["tlapm", "--threads", "1", "Spass.tla"])
+        .current_dir(&directory)
+        .env("PATH", &directory)
+        .env("TZ", "UTC")
+        .env_remove("TLAPM_CACHE_DIR")
+        .output()
+        .expect("the binary runs");
+    assert_eq!(
+        (output.status.code(), stderr(&output)),
+        (
+            Some(1),
+            format!(
+                "{NOT_NATIVE}spass declined: SPASS, which isn't on the PATH, where tlapm's report names its PATH\n"
+            )
+        )
+    );
+}

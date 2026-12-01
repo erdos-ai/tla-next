@@ -7535,7 +7535,7 @@ met it (`<...>` stands for a name or a value the reason prints).
   `a fingerprints file tlapm moves aside: <...>`, `toolbox messages of two decisions in flight at
   once, whose order depends on timing`, `a method Prove It can't try as tlapm does: <...>`, `two
   obligations with one fingerprint, where the order decisions come back in decides what one reuses`,
-  `CASE errors the SMT encoder numbers in the order decisions come back in`, `Zenon's notes, which
+  `CASE errors the SMT encoder numbers in the order decisions come back in`, `back ends' notes, which
   tlapm copies in the order decisions come back in`, `Isabelle's proofs, which tlapm writes in the
   order decisions come back in`, `results of one fingerprint, of which the fingerprints file keeps
   the one that comes back last`, `an obligation Prove It can't prove as tlapm does: <...>`.
@@ -9113,8 +9113,17 @@ scripts whose survivors Z3 runs through its default tactic (`UF`, `UFLIA` and `B
   Prep reports the failure's message as the attempt's reason (`Method.NotTried`, a `Cantwork`),
   which the port prints. tlapm
   has no back end for Cooper either: it fails the method and warns `Cooper's method is not
-  available any more.` on stderr (`Prep.prove_with`), which Prove It doesn't print yet. Where
-  tlapm can't run cvc3, the error it prints holds the machine's PATH.
+  available any more.` on stderr and in the toolbox message (`Prep.prove_with`), which Prove It
+  does too. Where tlapm can't run cvc3, or SPASS, the error it prints holds the machine's PATH
+  (`spass declined: SPASS, which isn't on the PATH, …`).
+- **SPASS** has no port: Prove It runs the `SPASS` on the PATH as tlapm does
+  (`Params.spass_tptp`), on what `Prep.spass_solve` writes it, which at b91fb6c is SMT-LIB under
+  `-TPTP`, so SPASS rejects it at the first `;;` line and the method fails, with SPASS's
+  `syntax error on line N at item ";".` copied to stdout. N counts the lines of the obligation
+  `Prep.pp_print_ob` writes before it, which Prove It prints with the toolbox's printer
+  (`format_obligation`): no recording of tlapm with SPASS checks that the two break the same
+  obligation into the same lines yet. SPASS whose stdout starts with `sat` or `unknown`, which
+  tlapm then prints, declines, as does SPASS on a system other than Unix.
 - **Command lines it doesn't model:** an option outside `src/cli/options.ts`'s list,
   `--printallobs` where tlapm proves (tlapm then prints each proved obligation's text too), an
   option without its arguments or without an integer (as OCaml's `int_of_string` reads one, with
@@ -9201,7 +9210,7 @@ Runs the deleted TypeScript CLI printed as tlapm does only by chance:
   other status. Run with `--threads 1 --toolbox 0 0` on the 248 modules of `proofs.json` with at
   most 120 obligations, against the statuses tlapm recorded there (measured 2026-11-12): 242 give
   every obligation tlapm's status, 5 decline (two `smt can't encode a temporal formula`, one `smt
-  can't encode the operator Print`, cvc3 and Cooper), and 1 differs,
+  can't encode the operator Print`, cvc3 and Cooper, which Prove It now fails as tlapm does), and 1 differs,
   `parse_function_comma_args.tla` #2 above. With more threads, a module where two decisions are in
   flight together declines in toolbox mode.
 - A carriage return alone ends a `\*` comment for tlapm's lexer (`alexer.mll`'s `newline`), and

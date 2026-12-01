@@ -31,14 +31,16 @@ const MAGIC_NUMBER: i64 = 20210223;
 const RECORD_SIZE: usize = 23;
 
 // Each prover's field in V13.str and constructor in V13.meth, in the order the TypeScript's
-// `PROVERS` lists them, then the frontends whose refusal Prep.normalize_expand saves, whose
-// constructors carry no argument.
-const PROVERS: [(&str, usize, u8, bool); 10] = [
+// `PROVERS` lists them, then SPASS and Cooper, then the frontends whose refusal
+// Prep.normalize_expand saves. Cooper's constructor and the frontends' carry no argument.
+const PROVERS: [(&str, usize, u8, bool); 12] = [
     ("zenon", 1, 1, false),
     ("isabelle", 2, 0, false),
     ("smt", 10, 8, false),
     ("z3", 11, 9, false),
     ("ls4", 17, 16, false),
+    ("spass", 15, 14, false),
+    ("cooper", 4, 3, true),
     ("expandenabled", 18, 6, true),
     ("expandcdot", 19, 8, true),
     ("lambdify", 20, 9, true),

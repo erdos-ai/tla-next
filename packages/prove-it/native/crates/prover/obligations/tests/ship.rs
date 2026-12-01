@@ -397,9 +397,9 @@ fn smt_flattens_functions_and_shares_the_ones_with_the_same_body() {
 #[test]
 fn an_unknown_prover_has_no_encoder() {
     let obligations = get_isabelle_obligations("Level_test");
-    let error = encode(&obligations[0], "spass").expect_err("no spass backend");
+    let error = encode(&obligations[0], "zipper").expect_err("no zipper backend");
     assert_eq!(error.name(), "TlaUnsupportedError");
-    assert_eq!(error.message(), "the spass backend");
+    assert_eq!(error.message(), "the zipper backend");
 }
 
 // tlapm's Prep.compute_meth fails a prover it does not know with "Unknown prover", whatever the
