@@ -27,6 +27,7 @@ dependencies = [
  "tla-front",
  "tla-ir",
  "tla-live",
+ "tla-tex",
  "tla-trace",
  "tla-values",
 ]
@@ -149,6 +150,10 @@ version = "0.1.0"
 
 [[package]]
 name = "tla-live"
+version = "0.1.0"
+
+[[package]]
+name = "tla-tex"
 version = "0.1.0"
 
 [[package]]

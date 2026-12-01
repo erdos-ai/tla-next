@@ -1,0 +1,8 @@
+[package]
+name = "tla-tex"
+description = "TLATeX's tla2tex.TLA: typesets a TLA+ module as LaTeX, as the TLA+ tools do"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true

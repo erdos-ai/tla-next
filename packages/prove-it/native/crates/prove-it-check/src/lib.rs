@@ -25,6 +25,7 @@ mod stack;
 mod summary;
 mod te_spec;
 mod time;
+mod tla2tex;
 mod tlapm;
 mod trace;
 mod transaction;

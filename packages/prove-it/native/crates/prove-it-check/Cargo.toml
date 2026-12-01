@@ -15,4 +15,5 @@ tla-ir = { path = "../tla-ir" }
 tla-values = { path = "../tla-values" }
 tla-front = { path = "../tla-front" }
 tla-live = { path = "../tla-live" }
+tla-tex = { path = "../tla-tex" }
 tla-trace = { path = "../tla-trace" }

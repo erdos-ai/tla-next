@@ -8817,6 +8817,31 @@ The engine's search doesn't count TLC's cost model; the replay pass in `tla-trac
 TLC with coverage runs 20 to 35 times as long as the engine's search on record-heavy specs, so the
 times of TLC's report part way through can't be bounded from the engine's.
 
+## TLATeX
+
+`prove-it tla2tex.TLA <Module>` typesets a module as TLATeX does (`tla2tex.TLA` at `TLC_COMMIT`,
+ported in `native/crates/tla-tex`), running `latex` on the alignment file and on the typeset
+module as TLATeX does. Its `.tex` matches TLATeX's byte for byte: the golden tests hold four
+modules to it, and 292 comment-free modules of the corpus, run through both, gave the same file.
+
+### Declines
+
+- Any option: `-shade`, `-ps`, `-out`, `-alignOut`, `-ptSize`, `-number`, `-style`, `-metadir`
+  and the rest.
+- A comment, and so a PlusCal algorithm, which starts in one: TLATeX's comment formatter
+  (`CommentToken`, `TokenizeComment`, `FormatComments`, about 3,500 lines) isn't ported.
+- Text before or after the module, which TLATeX sets with the same formatter.
+- A module with characters outside ASCII, whose columns Java counts in UTF-16 units.
+- A module TLATeX reports as malformed, whose error isn't ported.
+- A symbol TLATeX backs over the end of a line to find, which it reports as a bug.
+- A host without a file system (the library, WebAssembly).
+
+### Known wrong outputs
+
+- TLATeX's `Total execution time` line is Prove It's own time.
+- A decline after the alignment file is written (`latex` can't be started, or writes no log)
+  leaves that file, and what LaTeX wrote beside it, after TLATeX's first lines on stdout.
+
 ## TLC's REPL
 
 `tlc2.REPL` with one argument evaluates it and prints its value (`prove-it-check/src/repl.rs`).

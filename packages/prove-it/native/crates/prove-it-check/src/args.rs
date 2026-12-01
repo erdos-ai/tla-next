@@ -11,9 +11,15 @@ pub const USAGE: &str = "Usage: tla-ts <Spec.tla|Spec.cfg|glob>... [-config <Spe
        tla-ts tlapm [-N] [--summary] [--strict] [--toolbox <start> <end>] [--line <num>] [--printallobs] [--threads <num>] [--version] [-I <directory>]... [-k] [--noproving] [--nofp] [--nofpl <start> <end>] [--safefp] [--cleanfp] [--usefp <file>] [--cache-dir <directory>] <Module.tla|glob>...
        tla-ts [<JVM option>]... tlc2.TLC <TLC option>... <Spec>
        (-cp tla2tools.jar or -Dtla-ts.tlc=1.7.4 picks the TLC to reproduce)
-       tla-ts [<JVM option>]... tla2sany.xml.XMLExporter [-I <directory>]... [-o] [-t] [-r] [-u] <Module.tla>";
+       tla-ts [<JVM option>]... tla2sany.xml.XMLExporter [-I <directory>]... [-o] [-t] [-r] [-u] <Module.tla>
+       tla-ts [<JVM option>]... tla2tex.TLA <Module.tla>";
 
-const JAVA_MAIN_CLASSES: [&str; 3] = ["tlc2.TLC", "tlc2.REPL", "tla2sany.xml.XMLExporter"];
+const JAVA_MAIN_CLASSES: [&str; 4] = [
+    "tlc2.TLC",
+    "tlc2.REPL",
+    "tla2sany.xml.XMLExporter",
+    "tla2tex.TLA",
+];
 
 /// What the JVM options in front of TLC's set.
 #[derive(Debug, Default, PartialEq)]

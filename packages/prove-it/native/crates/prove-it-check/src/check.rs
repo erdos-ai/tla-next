@@ -167,10 +167,11 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
             }
             None => crate::repl::run(&launch.args, &launch.java, output),
         },
+        "tla2tex.TLA" => crate::tla2tex::run(&launch.args, output),
         other => {
             let _ = writeln!(
                 output.err,
-                "Error: tla-ts runs the Java classes tlc2.TLC, tlc2.REPL and tla2sany.xml.XMLExporter, not {other}."
+                "Error: tla-ts runs the Java classes tlc2.TLC, tlc2.REPL, tla2sany.xml.XMLExporter and tla2tex.TLA, not {other}."
             );
             1
         }

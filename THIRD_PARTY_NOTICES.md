@@ -6,7 +6,7 @@ Prove It is distributed under the MIT license in `LICENSE`, except seven files p
 
 <https://github.com/tlaplus/tlaplus>
 
-Prove It reproduces the behavior and messages of TLC, SANY and the PlusCal translator, ports parts of them, includes TLC's Reals.tla, RealTime.tla and Toolbox.tla verbatim (`src/bundled-modules.ts`), and includes data copied from `tla2tools.jar` (`src/tlc/jar-data.ts`).
+Prove It reproduces the behavior and messages of TLC, SANY and the PlusCal translator, ports parts of them, includes TLC's Reals.tla, RealTime.tla and Toolbox.tla verbatim (`src/bundled-modules.ts`), includes data copied from `tla2tools.jar` (`src/tlc/jar-data.ts`), and includes TLATeX's `tlatex.sty` verbatim (`native/crates/tla-tex/src/tlatex.sty`).
 
 ```
 MIT License
