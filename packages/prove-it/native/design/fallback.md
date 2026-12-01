@@ -239,7 +239,8 @@ which the analysis here doesn't follow, and declines (case 50).
 Seven adversarial runs against TLC at d8fb231 (about 1,440 runs of 620 specs, 680 more specs,
 2,149 runs of handwritten and corpus-mutated specs, 1,876 more inputs, 6,571 more, 951 of a
 spec's paths and files, then 4,350 more, in TLC's default mode and with `-noGenerateSpecTE`) and review found the
-report wrong or declining for 2,113; each is a case of tla-front's `tests/sany-cases`, recorded in
+report wrong or declining for 2,113, and an eighth, of about 1,300 handwritten and mutated
+malformed specs, for 10 more; each is a case of tla-front's `tests/sany-cases`, recorded in
 `sany-cases.json`, whose `case.json` gives the reason where the front end declines it.
 Twenty-five more cases (`tlc-*`) are specs of the upstream conformance suite whose messages, such as "The
 operator + requires 2 arguments." or "Symbol = is a built-in operator, and cannot be redefined.",
@@ -271,6 +272,12 @@ what TLC prints but these, which decline:
   SANY's `\land(A, B)` and `\lor(A, B)`, LOCAL in a LET, and a subscript of `]_` or `>>_` that is
   a set, a function, a record or an EXCEPT, or a name whose arguments SANY leaves out of the tree
   (`[A]_V(x)` is `[A]_V`), which won 23 of the 36;
+- a fairness expression with more than one argument, `WF_v(A, 1)` or `SF_v(A, 1)`, for which
+  SANY's parser pushes "Error in fairness expression at 3: 6" (`FairnessExpr` in
+  TLAplusParser.java) and reads on, which the port of its parser, which stops at the first
+  ParseException, doesn't write (2 cases). The eighth run's other 8 print what TLC prints: a LET
+  without a definition (`LET IN 1`) and an EXCEPT's `!` without a field or an index
+  (`[f EXCEPT ! = 2]`), which the parser took and checked, are SANY's parse errors;
 - a definition's prefix operator parameter written `~ _`, `\neg _`, `¬ _`, `□ _` or `◇ _`, which
   the parser rejects so the report declines: SANY names it by its image as written (`getUS` in
   `processOperator`, which resolves the synonyms of infix parameters only), so `\neg _` is

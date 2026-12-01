@@ -1137,6 +1137,10 @@ impl Parser {
                     path.push(ExceptPathStep::Index(args));
                     parser.expect("]")?;
                 }
+                // SANY's ExceptComponent takes one field or index at least.
+                if path.is_empty() && !parser.is_tlapm() {
+                    return Err(parser.unexpected("Expected a field or an index after !"));
+                }
                 parser.expect("=")?;
                 let value = Rc::new(parser.parse_expression(0)?);
                 Ok(ExceptUpdate { path, value })
@@ -1808,6 +1812,10 @@ impl Parser {
                 let mut definitions = Vec::new();
                 let mut instances = Vec::new();
                 let mut recursive = Vec::new();
+                // SANY's LetDefinitions takes one definition or RECURSIVE at least.
+                if !self.is_tlapm() && self.is_at("IN", 0) {
+                    return Err(self.unexpected("Expected a definition after LET"));
+                }
                 self.recursive_scopes.push(FastSet::default());
                 while !self.accept("IN") {
                     if self.is_tlapm() && self.is_at("RECURSIVE", 0) {
