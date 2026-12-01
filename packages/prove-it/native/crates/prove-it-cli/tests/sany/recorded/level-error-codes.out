@@ -1,0 +1,15 @@
+
+****** SANY2 Version 2.2 created 08 July 2020
+
+Parsing file {directory}/L.tla
+Semantic processing of module L
+Semantic errors:
+
+*** Errors: 1
+
+line 3, col 6 to line 3, col 10 of module L
+
+Level error in applying operator ':
+The level of argument 1 exceeds the maximum level allowed by the operator.
+
+

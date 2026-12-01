@@ -83,6 +83,9 @@ pub struct SanyText {
     pub report: Option<SanyReport>,
     /// Whether SANY printed a warning, of its semantic analysis or of its linter.
     pub is_warned: bool,
+    /// Whether SANY's parsing phase fails, where `SANY.frontEndParse` throws its ParseException,
+    /// rather than its semantic analysis or its linter.
+    pub is_parse_failed: bool,
 }
 
 /// How the run reads and names the spec's modules.
@@ -105,6 +108,27 @@ pub struct ReportOptions<'a> {
     pub is_xml_export: bool,
     /// What -suppressMessages and -messagesAsErrors make of the linter's warnings.
     pub lint_codes: LintCodes,
+    /// The phases SANY runs after parsing, which its own command line's -s, -l and -g turn off.
+    pub phases: SanyPhases,
+}
+
+/// `SanySettings`' `doSemanticAnalysis`, `doLevelChecking` and `doLinting`: SANY levels and lints
+/// only what its semantic analysis accepts, and lints only what it level-checks (`SANY.parse`).
+#[derive(Clone, Copy, Debug)]
+pub struct SanyPhases {
+    pub is_analyzed: bool,
+    pub is_level_checked: bool,
+    pub is_linted: bool,
+}
+
+impl Default for SanyPhases {
+    fn default() -> SanyPhases {
+        SanyPhases {
+            is_analyzed: true,
+            is_level_checked: true,
+            is_linted: true,
+        }
+    }
 }
 
 /// `SANY.filterVisibleMessages` and `isMessageElevated` of the linter's warnings, all of which
@@ -327,13 +351,13 @@ impl Loader<'_> {
         if let Some(parse_error) = parse_error {
             self.push_progress(parsing_line);
             // TLC and XMLExporter give SANY the file they are asked for, which SANY names for the
-            // root.
+            // root, dropping an extension `.tla` in any case (`FileUtil.createNamedInputStream`).
             let file = match self.options.file_name {
                 Some(file_name) if self.loaded.is_empty() => {
-                    format!(
-                        "{}.tla",
-                        file_name.strip_suffix(".tla").unwrap_or(file_name)
-                    )
+                    let end = file_name.len().saturating_sub(4);
+                    let is_tla = file_name.is_char_boundary(end)
+                        && file_name[end..].eq_ignore_ascii_case(".tla");
+                    format!("{}.tla", if is_tla { &file_name[..end] } else { file_name })
                 }
                 _ => format!("{name}.tla"),
             };
@@ -837,7 +861,7 @@ impl Loader<'_> {
 
 /// The modules of `lib/CommunityModules.jar`, which TLC's jar bundles and finds after the spec's
 /// directory and the library path, and `_CBORTrace`, a module of TLC's that extends one of them.
-const COMMUNITY_MODULES: &[&str] = &[
+pub const COMMUNITY_MODULES: &[&str] = &[
     "_CBORTrace",
     "BagsExt",
     "Bitwise",
@@ -952,6 +976,7 @@ fn get_root_text(
             exception: loader.exception,
             report: loader.report,
             is_warned: loader.is_warned,
+            is_parse_failed: false,
         }),
         Err(Stop::Front(error)) => Err(error),
         Err(Stop::Rejected) => Ok(SanyText {
@@ -960,6 +985,7 @@ fn get_root_text(
             exception: None,
             report: None,
             is_warned: false,
+            is_parse_failed: true,
         }),
         // SANY.frontEndParse turns a Java exception of its validation of PlusCal into a fatal
         // error, printing the exception and its messages so far, which are warnings here.
@@ -975,6 +1001,7 @@ fn get_root_text(
             exception: None,
             report: None,
             is_warned: false,
+            is_parse_failed: true,
         }),
         // The fatal error follows the messages of the parsing phase.
         Err(Stop::Fatal { .. })
@@ -1067,6 +1094,7 @@ fn get_root_text(
                 exception: None,
                 report,
                 is_warned: false,
+                is_parse_failed: true,
             })
         }
     }
@@ -1115,6 +1143,7 @@ pub fn get_missing_root_text(name: &str, root: &str) -> SanyText {
         exception: None,
         report: None,
         is_warned: false,
+        is_parse_failed: true,
     }
 }
 
@@ -1269,7 +1298,7 @@ fn link_messages(
                 config: &config,
                 is_unconfigured: true,
                 version: options.version,
-                is_level_checked: true,
+                is_level_checked: options.phases.is_level_checked,
                 load_class: None,
             },
             order,
@@ -1407,6 +1436,9 @@ fn write_sany_text(loader: &mut Loader, root: &Rc<str>) -> Result<()> {
         .iter()
         .any(|name| loader.read(name).1 != ModuleOrigin::Standard);
     loader.report_parse_messages(options.file_name.unwrap_or(&root))?;
+    if !options.phases.is_analyzed {
+        return Ok(());
+    }
     // SANY's generator throws on the root module before it reports its messages, and
     // `SANY.parse` prints the exception. The standard modules before it have none.
     // Where the shapes `get_generator_exception` reads don't decide whether SANY's generator
@@ -1433,6 +1465,7 @@ fn write_sany_text(loader: &mut Loader, root: &Rc<str>) -> Result<()> {
             &|name| loader.read_text(name),
             options.root_extendees,
             &order,
+            options.phases.is_level_checked,
         ),
         TlcVersion::V1_7_4 => Err(FrontError::NotYet(
             "SANY's generator of TLC 1.7.4".to_owned(),
@@ -1555,7 +1588,12 @@ fn write_sany_text(loader: &mut Loader, root: &Rc<str>) -> Result<()> {
     loader.is_failed = !errors.is_empty();
     // SANY.frontEndLinting: when SANY accepts the spec, it lints the modules. TLC 1.7.4's SANY
     // has no linter.
-    if !loader.is_failed && options.version != TlcVersion::V1_7_4 && !options.is_xml_export {
+    let is_linted = options.phases.is_level_checked && options.phases.is_linted;
+    if !loader.is_failed
+        && is_linted
+        && options.version != TlcVersion::V1_7_4
+        && !options.is_xml_export
+    {
         let linted: Vec<&Rc<str>> = order
             .iter()
             .filter(|name| !UNLINTED_MODULES.contains(&&***name))

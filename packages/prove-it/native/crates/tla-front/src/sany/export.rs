@@ -41,6 +41,7 @@ pub fn export_xml(
             root_extendees: &[],
             is_xml_export: true,
             lint_codes: Default::default(),
+            phases: Default::default(),
         },
     )?;
     // XMLExporter then prints the exception's Java stack trace, which isn't written.

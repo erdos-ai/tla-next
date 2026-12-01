@@ -621,6 +621,7 @@ fn native_sany(
         root_extendees,
         is_xml_export: false,
         lint_codes,
+        phases: Default::default(),
     };
     get_sany_text_of(root, sources.source, &options)
 }

@@ -1,0 +1,9 @@
+
+****** SANY2 Version 2.2 created 08 July 2020
+
+Parsing file {directory}/U.tla
+Parsing file {directory}/lib/Lib.tla
+Semantic processing of module Lib
+Semantic processing of module U
+Linting of module Lib
+Linting of module U

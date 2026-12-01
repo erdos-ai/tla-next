@@ -2511,6 +2511,7 @@ front door that falls back to a JS process: nothing it meets is handed to JavaSc
 | Several specs in one run (`Checking X.tla with X.cfg`), the first non-zero exit code | `checkSpecs` | `prove-it-cli` |
 | `tlapm` | `cli/tlapm.ts`, which now runs the native one through `checkSources` | `prove-it-check`'s `tlapm.rs` over the prover's driver and back ends (design/prover.md, P6c) |
 | `tla2sany.xml.XMLExporter` (`-o`, `-t`, `-r`, `-u`, `-I`) | `cli/xml-exporter.ts` (arguments; the export is the engine's `sanyXml`) | `prove-it-check`'s `xml_exporter.rs` over `tla-front`'s `sany` module (design/front.md, "SANY's XMLExporter") |
+| `tla2sany.SANY` (`-error-codes`, `-suppressMessages`, `-messagesAsErrors`, `-s`, `-l`, `-g`, `-stat`, `-help`, TLA-Library) | none | `prove-it-check`'s `sany.rs` over `tla-front`'s `report.rs` (design/front.md, "SANY's command line") |
 
 ### 13.2 Seams to the other stages
 

@@ -1,0 +1,18 @@
+
+****** SANY2 Version 2.2 created 08 July 2020
+
+Parsing file {directory}/U.tla
+
+Fatal errors while parsing TLA+ spec in file U
+
+In module U
+
+Cannot find source file for module Lib imported in module U.
+*** Errors: 1
+
+In module U
+
+Cannot find source file for module Lib imported in module U.
+
+
+

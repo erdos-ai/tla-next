@@ -1,0 +1,16 @@
+
+****** SANY2 Version 2.2 created 08 July 2020
+
+Parsing file {directory}/R.tla
+Semantic processing of module R
+Linting of module R
+Warning treated as error: line 3, col 7 to line 3, col 7 of module R
+
+The field name "a" in the record constructor is identical to the existing definition or declaration
+named a, located at line 2, col 1 to line 2, col 6 of module R.
+The field in the record will not take the value of the a definition or declaration.
+In TLA+, field names in records are strings, regardless of any similarly named declarations or definitions.
+Therefore, DOMAIN [a |-> ...] = {"a"} holds true.
+
+
+

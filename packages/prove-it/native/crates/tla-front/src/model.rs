@@ -2150,6 +2150,7 @@ mod configuration_table_unlinked_footprint_tests {
                 root_extendees: &[],
                 is_xml_export: false,
                 lint_codes: Default::default(),
+                phases: Default::default(),
             },
         )
         .unwrap();
@@ -2256,6 +2257,7 @@ mod pinned_standard_source_prefix_tests {
                 root_extendees: &[],
                 is_xml_export: false,
                 lint_codes: Default::default(),
+                phases: Default::default(),
             },
         )
         .unwrap();

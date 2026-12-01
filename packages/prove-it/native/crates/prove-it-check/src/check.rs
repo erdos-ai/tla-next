@@ -30,6 +30,7 @@ use crate::jar::{get_tools_jar, is_174};
 use crate::messages::{self as code, Level, Output, Printer};
 use crate::outcome::{Counts, Reported, ReportedState, Thrown};
 use crate::resolve::{Config, find_config, find_spec, get_module_directories};
+use crate::sany::run_sany;
 use crate::simulation::{Simulating, check_simulation, get_simulation, print_banner};
 use crate::stack::{alongside, on_search_stack};
 use crate::summary::{
@@ -160,6 +161,14 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
             None => run_xml_exporter(&launch.args, output)
                 .unwrap_or_else(|reason| not_native(output, &reason)),
         },
+        "tla2sany.SANY" => match &launch.java.unmodelled_property {
+            Some(property) => not_native(output, &format!("the system property {property}")),
+            None if launch.java.tlc_version == Some(TlcVersion::V1_7_4) => {
+                not_native(output, "TLC 1.7.4")
+            }
+            None => run_sany(&launch.args, &launch.java, output)
+                .unwrap_or_else(|reason| not_native(output, &reason)),
+        },
         "tlc2.REPL" => match &launch.java.unmodelled_property {
             Some(property) => not_native(output, &format!("the system property {property}")),
             None if launch.java.tlc_version == Some(TlcVersion::V1_7_4) => {
@@ -171,7 +180,7 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
         other => {
             let _ = writeln!(
                 output.err,
-                "Error: tla-ts runs the Java classes tlc2.TLC, tlc2.REPL, tla2sany.xml.XMLExporter and tla2tex.TLA, not {other}."
+                "Error: tla-ts runs the Java classes tlc2.TLC, tlc2.REPL, tla2sany.SANY, tla2sany.xml.XMLExporter and tla2tex.TLA, not {other}."
             );
             1
         }

@@ -414,10 +414,11 @@ pub fn get_generator_messages(
     load_module: &dyn Fn(&str) -> Option<String>,
     root_extendees: &[&str],
     order: &[Name],
+    is_level_checked: bool,
 ) -> Result<Generated> {
     let ends = RefCell::new(Vec::new());
     let check_levels = |graph: &mut Graph, module: NodeId, messages: &mut Vec<SanyMessage>| {
-        if messages.iter().all(|message| message.is_warning) {
+        if is_level_checked && messages.iter().all(|message| message.is_warning) {
             check_module_levels(graph, module, &mut LevelCheck { messages });
         }
         ends.borrow_mut().push(messages.len());

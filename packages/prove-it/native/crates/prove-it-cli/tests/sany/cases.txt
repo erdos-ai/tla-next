@@ -1,0 +1,42 @@
+usage|tla2sany.SANY
+help|tla2sany.SANY -help
+invalid-option|tla2sany.SANY -x M.tla
+no-file|tla2sany.SANY -error-codes
+codes-missing|tla2sany.SANY -suppressMessages
+codes-not-integer|tla2sany.SANY -suppressMessages abc M.tla
+codes-unknown|tla2sany.SANY -suppressMessages 9999 M.tla
+codes-error-suppressed|tla2sany.SANY -suppressMessages 4200 M.tla
+codes-both|tla2sany.SANY -suppressMessages 4802 -messagesAsErrors 4802 M.tla
+accepted|tla2sany.SANY M.tla
+stat-without-extension|tla2sany.SANY -STAT M
+parse-error|tla2sany.SANY P.tla
+parse-error-codes|tla2sany.SANY -error-codes P.tla
+semantic-error|tla2sany.SANY S.tla
+semantic-error-codes|tla2sany.SANY -ERROR-CODES S.tla
+level-error|tla2sany.SANY L.tla
+level-error-codes|tla2sany.SANY -error-codes L.tla
+lint-warning|tla2sany.SANY R.tla
+lint-as-error|tla2sany.SANY -messagesAsErrors 4802 R.tla
+lint-as-error-codes|tla2sany.SANY -error-codes -messagesaserrors 4802, R.tla
+lint-suppressed|tla2sany.SANY -suppressMessages 4802 R.tla
+missing|tla2sany.SANY Nope
+missing-after-accepted|tla2sany.SANY -error-codes M.tla Nope.tla
+stops-at-parse-error|tla2sany.SANY M.tla S.tla P.tla M.tla
+stops-at-semantic-error-codes|tla2sany.SANY -error-codes S.tla M.tla
+import-missing|tla2sany.SANY d/U.tla
+library|-DTLA-Library=lib tla2sany.SANY U
+no-analysis|tla2sany.SANY -s S.tla
+no-analysis-codes|tla2sany.SANY -s -error-codes S.tla
+no-analysis-parse-error|tla2sany.SANY -s P.tla
+no-analysis-import-missing|tla2sany.SANY -s U
+no-analysis-twice|tla2sany.SANY -s -S -error-codes S.tla
+no-levels|tla2sany.SANY -l -error-codes L.tla
+no-levels-semantic-error|tla2sany.SANY -L -error-codes S.tla
+no-levels-lint|tla2sany.SANY -l -messagesAsErrors 4802 -error-codes R.tla
+no-lint|tla2sany.SANY -g R.tla
+no-lint-as-error|tla2sany.SANY -G -error-codes -messagesAsErrors 4802 R.tla
+no-lint-level-error|tla2sany.SANY -g -error-codes L.tla
+library-relative-path|-DTLA-Library=lib tla2sany.SANY sub/M.tla
+extension-in-capitals|tla2sany.SANY M.TLA
+parse-error-extension-in-capitals|tla2sany.SANY P.Tla
+missing-extension-in-capitals|tla2sany.SANY Nope.TLA

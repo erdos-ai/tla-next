@@ -107,5 +107,6 @@ export const USAGE = [
   "       tla-ts [<JVM option>]... tlc2.TLC <TLC option>... <Spec>",
   "       (-cp tla2tools.jar or -Dtla-ts.tlc=1.7.4 picks the TLC to reproduce)",
   "       tla-ts [<JVM option>]... tla2sany.xml.XMLExporter [-I <directory>]... [-o] [-t] [-r] [-u] <Module.tla>",
+  "       tla-ts [<JVM option>]... tla2sany.SANY [-error-codes] [-suppressMessages <codes>] [-messagesAsErrors <codes>] <Module.tla>...",
   "       tla-ts [<JVM option>]... tla2tex.TLA <Module.tla>",
 ].join("\n");

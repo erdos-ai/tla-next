@@ -1,0 +1,28 @@
+
+****** SANY2 Version 2.2 created 08 July 2020
+
+Parsing file {directory}/P.tla
+***Parse Error***
+Encountered "====" at line 4, column 1 and token "=" 
+
+Residual stack trace follows:
+ExtendableExpr starting at line 4, column 1.
+ExtendableExpr starting at line 3, column 9.
+Expression starting at line 3, column 9.
+Definition starting at line 3, column 1.
+Module body starting at line 2, column 1.
+
+
+Fatal errors while parsing TLA+ spec in file P.Tla
+
+In module P
+
+Could not parse module P from file P.tla
+*** Errors: 1
+
+In module P
+
+Could not parse module P from file P.tla
+
+
+

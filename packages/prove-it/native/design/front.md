@@ -892,3 +892,29 @@ yet: <reason>` and exits 1, as the binary does, and without an engine it fails a
 elsewhere. TLC 1.7.4's XMLExporter (`-cp` its jar, or `-Dtla-ts.tlc=1.7.4`) declines. The rest
 of `src/sany` stays while the TypeScript report uses it (the CLI's fallback where tla-front
 declines SANY's report, TLC 1.7.4's report); the front end's session retires it.
+
+## SANY's command line (`tla2sany.SANY`)
+
+Editors and scripts run SANY alone, `java -cp tla2tools.jar tla2sany.SANY [-error-codes] <Module.tla>...`,
+to parse and check a module without TLC. `prove-it [<JVM option>]... tla2sany.SANY ...` is
+`tla2sany.drivers.SANY.SANYmain`, in `prove-it-check`'s `sany.rs`: it reads the switches as
+`SANYmain0` does (each of `-s`, `-l`, `-g` and `-d` toggles; `-error-codes`, `-suppressMessages`
+and `-messagesAsErrors` are matched without case; the first argument without a `-` starts the file
+names), prints `SANY.printUsage` as recorded in `sany_usage.txt`, and for each file prints the
+banner, then the report `report.rs` writes as TLC's SANY prints it, which is the same `SANY.parse`
+with the same settings. SANY looks for each module in the working directory and then TLA-Library's
+directories, not the root module's directory as TLC does, and names a standard module's copy as
+the binary names TLC's (`files.rs`). It stops at the first file that fails: a failed parse
+(`SanyText::is_parse_failed`) and a missing file exit 255, `SanyExitCode.ERROR`; errors of the
+semantic analysis or the linter go on to the next file, unless `-error-codes` asks for 4.
+
+`-s`, `-l` and `-g` turn off `ReportOptions::phases`, `SanySettings`' phases: without semantic
+analysis the report ends after parsing; without level-checking the generator's port skips
+`check_module_levels` (and linking skips its level check), and SANY doesn't lint; without linting
+it prints no "Linting of module" lines.
+
+It declines `-d`, SANY's explorer, which reads commands from stdin and prompts forever at its
+end; message codes other than the linter's 4802; the generator's exceptions, whose Java
+stack trace `SANYmain0` prints; a missing file named with a directory; TLC 1.7.4; and system
+properties of TLC's, such as `tla2sany.SANY.errors2stderr`. The tests (`prove-it-cli`'s
+`tests/sany.rs`) compare each case against SANY's recorded stdout, stderr and exit status.

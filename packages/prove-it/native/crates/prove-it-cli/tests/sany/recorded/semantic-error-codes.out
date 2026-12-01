@@ -1,0 +1,14 @@
+
+****** SANY2 Version 2.2 created 08 July 2020
+
+Parsing file {directory}/S.tla
+Semantic processing of module S
+Semantic errors:
+
+*** Errors: 1
+
+line 3, col 9 to line 3, col 9 of module S
+
+Unknown operator: `y'.
+
+

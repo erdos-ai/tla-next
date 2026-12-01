@@ -56,6 +56,7 @@ fn get_report_with(
             root_extendees: &[],
             is_xml_export: false,
             lint_codes: Default::default(),
+            phases: Default::default(),
         },
     );
     std::fs::remove_dir_all(&directory).expect("a removed directory");
@@ -99,6 +100,7 @@ fn reports_every_recursive_shape_as_sany_does() {
                 root_extendees: &[],
                 is_xml_export: false,
                 lint_codes: Default::default(),
+                phases: Default::default(),
             },
         )
         .unwrap_or_else(|error| panic!("{name}: {error:?}"));
@@ -229,6 +231,7 @@ fn check_recorded_cases_here(cases: &str, recordings: &BTreeMap<String, String>)
                 root_extendees,
                 is_xml_export: false,
                 lint_codes: Default::default(),
+                phases: Default::default(),
             },
         );
         let expected = get_recorded_report(&recordings[&format!("{cases}/{name}")]);

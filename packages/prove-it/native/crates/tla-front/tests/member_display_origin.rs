@@ -206,6 +206,7 @@ fn member_display_needs_actual_pinned_standard_source_reads() {
                 root_extendees: &[],
                 is_xml_export: false,
                 lint_codes: Default::default(),
+                phases: Default::default(),
             },
         )
         .unwrap();

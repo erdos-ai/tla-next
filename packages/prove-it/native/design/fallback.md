@@ -7649,6 +7649,12 @@ met it (`<...>` stands for a name or a value the reason prints).
   doesn't read`, `a Java override class that isn't a plain class`, `a Java override class that
   implements an interface`, `a Java override class TLC may load through a TLCOverrides index`, `a
   Java method descriptor without parameters`.
+- SANY's command line, `tla2sany.SANY` (design/front.md, "SANY's command line"): `SANY's -d, its
+  semantic graph explorer`, `SANY's message codes of -suppressMessages
+  or -messagesAsErrors other than its linter's`, `several codes both suppressed and made errors`,
+  `SANY's exception on an empty argument`, `SANY's message for a missing file named with a
+  directory`, `SANY's modules on a class path other than the tools jar`, `the stack trace SANY prints of its generator's exception`, and the reasons of
+  SANY's report below.
 - SANY's semantic generator, linter and XML exporter: shapes of a module whose report SANY writes
   from its own data structures, which the front end doesn't rebuild. `the stack trace of SANY's
   generator exception`, `an error of SANY's generator that its report doesn't print`, `the stack

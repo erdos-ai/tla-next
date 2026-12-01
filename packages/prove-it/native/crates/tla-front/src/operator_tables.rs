@@ -537,6 +537,7 @@ mod unknown_global_prefix_json_tests {
                 root_extendees: &[],
                 is_xml_export: false,
                 lint_codes: Default::default(),
+                phases: Default::default(),
             },
         )
         .unwrap();
