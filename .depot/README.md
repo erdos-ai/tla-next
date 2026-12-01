@@ -1,17 +1,27 @@
-# Depot CI
+# CI Workflows
 
-Every CI workflow runs on Depot CI. GitHub Actions runs none.
+Linux verification, parity, benchmarking, corpus recording, and releases run on Depot CI (`.depot/workflows/`). macOS (arm64 and x64 under Rosetta) and Windows x64 builds and tests run on GitHub Actions (`.github/workflows/platforms.yml`).
 
 - `workflows/verification.yml` builds, typechecks, lints, tests and scans the
   history for credentials on every pull request and push to `main`. It holds no
   credential. Its Gate job reports Verification / Gate, the check a `main`
   ruleset should require. Depot CI doesn't run pull requests from forks yet.
-- `workflows/release.yml` publishes `@atemp/prove-it` to npm when a commit on
-  `main` changes the version in `packages/prove-it/package.json`, then tags the
-  commit `v<version>`. A version npm already has publishes nothing, so running
-  it by hand retries a failed release.
+- `workflows/parity.yml` compares Prove It against recorded TLC output across
+  the conformance corpora (`workflow_dispatch`).
+- `workflows/compare.yml` benchmarks a branch against `main` on one machine
+  (`workflow_dispatch`).
 - `workflows/benchmark.yml` times Prove It against other TLA+ model checkers,
   by hand or weekly, never on a pull request ("Benchmark" below).
+- `workflows/record-tlc.yml` and `workflows/record-tlapm.yml` record reference
+  outputs from pinned TLC and `tlapm` builds (`workflow_dispatch`).
+- `workflows/release.yml` publishes `@atemp/prove-it` and its platform packages
+  to npm (pulling macOS and Windows packages from `platforms.yml`) when a commit
+  on `main` changes the version in `packages/prove-it/package.json`, then tags
+  the commit `v<version>`. A version npm already has publishes nothing, so
+  running it by hand retries a failed release.
+- `.github/workflows/platforms.yml` builds, tests, and packs the macOS (arm64
+  and x64) and Windows x64 platform packages on pushes to `main` and on
+  `workflow_dispatch`.
 
 Tools come from `scripts/ci/bootstrap.sh`, pinned by URL and sha256, not from
 setup actions. Only `actions/checkout` and `actions/upload-artifact` are used,
@@ -78,7 +88,7 @@ checkers:
 | `tla-ts` | tla-ts 0.0.10 under Node | `scripts/ci/tla-ts/package-lock.json` |
 | `tla-rs` | tla-rs 0.24.11 (crate `tla-checker`), built with Rust 1.99.1 | the workflow's `cargo install --locked`; Rust in `bootstrap.sh` |
 | `prove-it` | Prove It's compiled binary, from the commit the run checks out | |
-| `prove-it-aot` | Prove It compiled to machine code by Bun's ahead-of-time compiler (`build-binary.ts --aot`), which runs actions as closures since it interprets code made with `new Function` | the Bun canary in `bootstrap.sh` (`bun-canary`) |
+| `prove-it-aot` | Prove It compiled ahead of time by Bun (`build-binary.ts --aot`), embedding the native engine | the Bun canary in `bootstrap.sh` (`bun-canary`) |
 | `prove-it-node` | `dist/cli.js` under Node, as an npm user runs it | |
 | `prove-it-bun` | `dist/cli.js` under Bun, off by default | |
 

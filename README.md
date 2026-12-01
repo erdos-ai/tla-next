@@ -1,6 +1,6 @@
 # Prove It
 
-Prove It checks TLA+ specs and TLAPS proofs without the JVM. It is a drop-in for TLC, SANY and tlapm: it takes their options and prints what they print, byte for byte. On one worker it runs 4 to 31 times faster than TLC.
+Prove It is a dependency-free, blazingly fast TLA+ toolkit without the JVM. It is a drop-in replacement for TLC, SANY, `tlapm`, PlusCal (`pcal.trans`), TLATeX, and TLC's REPL: it takes their options and prints what they print, byte for byte. On one worker it runs 4 to 31 times faster than TLC.
 
 ```shell
 bun add @atemp/prove-it
@@ -97,7 +97,7 @@ bun run lint
 bun run format:check
 ```
 
-[`AGENTS.md`](https://github.com/williamwmarx/prove-it/blob/main/AGENTS.md) says what matters when changing the code, and [`DESIGN.md`](https://github.com/williamwmarx/prove-it/blob/main/packages/prove-it/native/DESIGN.md) explains how it is built.
+[`AGENTS.md`](https://github.com/williamwmarx/prove-it/blob/main/AGENTS.md) explains the project's goals, oracle rules, and principles.
 
 ## Credits
 

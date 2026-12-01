@@ -1,37 +1,40 @@
 # Prove It
 
-Prove It checks TLA+ specs and TLAPS proofs without the JVM. It is a drop-in for TLC, SANY and tlapm: same options, same output, byte for byte. People trust a model checker's verdict without re-deriving it, so a wrong answer is worse than no answer.
+Prove It is a dependency-free, blazingly fast replacement for the entire TLA+ toolkit. The goal is to make formal verification fast, portable, and frictionless enough for agents and engineers iterating rapidly.
 
-## Layout
+## North Star
 
-`packages/prove-it/native` is the Rust workspace and the product: the front end (`tla-front`), the engine (`tla-engine`, `tla-live`, `tla-trace`), the provers (`crates/prover/`) and the `prove-it` binary. `native/DESIGN.md` and `native/design/` explain each part. `packages/prove-it/src` is the TypeScript npm package that wraps the engine as a native addon and as WebAssembly. What TypeScript remains beyond that wrapper is being ported to Rust; do not add to it.
+- **Full TLA+ toolkit parity.** Drop-in parity with the whole TLA+ ecosystem — TLC, SANY, `tlapm` (TLAPS), PlusCal (`pcal.trans`), TLATeX, TLC's REPL, the DAP debugger, and distributed checking: same options, same output, byte for byte.
+- **Runs everywhere.** First-class native binaries for Linux (x64/arm64, glibc/musl), macOS (arm64/x64), and Windows (x64), plus WebAssembly so everything runs in the browser and on any host.
+- **Zero runtime dependencies.** No JVM, no external solver binaries required, Rust `std` only (no third-party crates), and zero runtime npm dependencies.
+- **Blazingly fast, after correctness.** Speed is a core product goal once semantics match. Always measure before and after on Depot CI (`.depot/workflows/benchmark.yml` or `compare.yml`), never on a development machine.
 
-## The oracle
+## The Oracle
 
-TLC, SANY and tlapm define correct. Before implementing anything, read their source (`tlaplus/tlaplus`, at the commit `TLC_COMMIT` names in `.depot/workflows/benchmark.yml`) and run the real tool on the spec. Never work from memory of TLA+ semantics.
+People and agents trust a verifier's verdict without re-deriving it, so a wrong answer is worse than no answer.
 
-Output either matches the reference byte for byte or the binary declines with `prove-it: not native yet: <reason>`. Something that matches today must never become a decline, unless it matched only by chance; such a run declines and is listed under "Declines to win back" in `native/design/fallback.md`. `native/design/fallback.md` lists every decline and every known wrong output; keep it true.
-
-The one exception to byte identity is TLC's binary trace file (the `.bin` of `-dumpTrace tlc` and of the trace exploration spec): its strings carry TLC's intern numbers of that run, which depend on the order the JVM's `getDeclaredMethods` gives, so it is identical when TLC's `-loadTrace` reads it back to the same trace, which Parity checks.
+- Upstream `tlaplus/tlaplus` (pinned at `TLC_COMMIT` in `.depot/workflows/benchmark.yml`) and `tlapm` define correct. Read their source and run the real tools on specs — never work from memory of TLA+ semantics.
+- Output either matches the reference byte for byte or declines cleanly with `prove-it: not native yet: <reason>` (restoring any files written before the decline).
+- Never regress a working match into a decline unless it only matched by chance.
+- Never weaken a test, recorded output, or known-differences list to get green. Fix the cause.
+- The one exception to byte identity is TLC's binary trace file (`.bin` from `-dumpTrace tlc` and trace exploration specs): its string intern numbers depend on JVM method order, so parity means TLC's `-loadTrace` reads it back to the same trace.
 
 ## Principles
 
-Build for the long run. Judge a change by whether it improves the architecture, not by how small its diff is.
+- **Build for the long run.** Judge a change by whether it improves the architecture, not by how small its diff is.
+- **Rust owns the product.** Do not add new logic to TypeScript beyond the thin JS/WASM wrapper.
+- **No timeouts.** A check runs until it finishes or the user stops it.
+- **Minimal comments.** Only comment on a constraint the code cannot express.
+- **Minimal docs.** Do not write session diaries, handoff notes, or docs that duplicate what the codebase already shows. Git history holds the record.
 
-Rust uses the standard library only, and the npm package has no runtime dependencies.
+## Verification
 
-No timeouts. A check runs until it finishes or the user stops it.
+Before handing work back:
 
-Never weaken a test, a recorded output or the known-differences list to get green. Fix the cause.
-
-Speed matters, after correctness. Measure before and after on Depot with the benchmark `.depot/README.md` describes, never on a development machine.
-
-Only comment on a constraint the code cannot express.
-
-## Verifying
-
-Bun 1.4.4 is the toolchain for everything outside `native`; the Rust toolchain is pinned in `rust-toolchain.toml`. Before handing work back, run `bun run typecheck`, `bun run lint`, `bun run format:check` and `bun run test`, and for Rust `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` in `packages/prove-it/native`. A change to the front end, the engine or traces also needs a clean Parity run (`.depot/workflows/parity.yml`), which compares the whole corpus against recorded TLC output.
+- Run the JS/TS checks (`bun run typecheck`, `bun run lint`, `bun run format:check`, `bun run test`) and Rust checks (`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` in `packages/prove-it/native`).
+- Changes to the front end, engine, or traces also need a clean Depot Parity run (`.depot/workflows/parity.yml`).
+- Changes affecting OS behavior, CLI/packaging, or bindings should also be verified with `.github/workflows/platforms.yml` (macOS and Windows).
 
 ## Commits
 
-Conventional commits, `type(scope): summary`, one concern per commit and PR. Branch names are at most three hyphenated words with no prefix. Commits, PRs and code name no model and carry no co-author trailer.
+Conventional commits (`type(scope): summary`), one concern per commit and PR. Branch names are at most three hyphenated words with no prefix. Commits, PRs, and code name no model and carry no co-author trailer.

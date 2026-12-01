@@ -1,7 +1,7 @@
 {
   "name": "@atemp/prove-it",
   "version": "0.4.0",
-  "description": "A TLA+ interpreter, model checker and proof checker in TypeScript",
+  "description": "A dependency-free, fast TLA+ toolkit (TLC, SANY, tlapm, PlusCal, TLATeX) in Rust and WebAssembly",
   "keywords": [
     "formal verification",
     "model checker",

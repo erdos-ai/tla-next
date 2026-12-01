@@ -87,8 +87,7 @@ first two proposed and the third declined:
    determined exactly, and checks the rest for membership: the reported trace is a real
    counterexample of the same invariant, and the generated count is one TLC's formula gives for
    some schedule. Whether the one-worker order's generated count is reachable by TLC's formula is
-   the open question a recording answers; if it is not, the run declines the count's line and
-   that is listed in `fallback.md`.
+   the open question a recording answers; if it is not, the run declines the count's line.
 3. **Not the same wire.** A Prove It worker cannot serve a Java `TLCServer`, nor the reverse.
    RMI's wire format is Java object serialization of `TLCState`, of TLC's `Value` classes, and of
    the `IFPSetManager` object itself, which the server ships to the workers as code-carrying
@@ -102,7 +101,7 @@ The features TLC leaves out stay out, with TLC's messages: a spec with a livenes
 
 ## 3. Partitioning the work
 
-The engine's search is already level-synchronous (`parallel.md`): the states at depth `d` are all
+The engine's search is already level-synchronous: the states at depth `d` are all
 expanded before any at `d + 1`. Threads claim *runs* (contiguous slices) of the level, expand them
 against a frozen store, and keep their *candidates*, the successors not found before the level, in
 the order found. At the *barrier*, the end of the level, the coordinator walks the runs in the
@@ -148,12 +147,12 @@ itself for the trace, as the threaded search does at `stop`.
 ids mean nothing across processes. States travel in `tla_values::transfer`'s encoding, the one
 checkpoints and the state log use, which already round-trips to the same ids in interning order.
 What it has no tag for (a function TLC keeps lazy, `Nat`, `Int`, `STRING` as values of a
-variable) is a decline of the distributed run, listed in `fallback.md` until the encoding grows.
+variable) is a decline of the distributed run until the encoding grows.
 Fingerprints are computed on the worker and trusted by the coordinator; all processes must hold
 the same irreducible polynomial (`-fp`), which the coordinator sends at registration as TLC's
 `getIrredPolyForFP` does.
 
-**What runs on the coordinator alone.** The cases `parallel.md` lists as one-thread levels run on
+**What runs on the coordinator alone.** The cases the parallel search keeps on one thread run on
 the coordinator without workers: levels under 2,048 states, anything that prints or reads a
 register once TLC has started, ToString's ranking. The initial states are the coordinator's, as
 `doInit` is the server's.
@@ -231,7 +230,7 @@ the same purpose.
   worker takes them. Expansion is a function of the run's states, so the second answer is the
   first's, and the merge is unchanged. The coordinator prints TLC's `TLC worker connection lost`
   line. With no workers left the coordinator expands the rest itself, where TLC waits for one to
-  register; that difference is listed in `fallback.md`.
+  register.
 - **A worker joins mid-run.** It gets `Welcome` and starts claiming runs at once. Nothing else
   changes.
 - **A shard is lost.** Here the design departs from TLC on purpose. TLC's `reassign` lets the
@@ -247,9 +246,9 @@ the same purpose.
   protocol like `stateQueue.suspendAll`: the coordinator writes the level and the trace, sends
   `Checkpoint` to every shard, and commits when each answers `Committed`. Recovery with `-recover`
   restarts the coordinator, which waits for the same number of shards to register and recover
-  their ranges, or rebuilds them by `Load` from its trace if a shard's files are gone. `-checkpoint`
-  and `-recover` decline in the one-machine binary today (`args.rs`), so the one-machine
-  checkpoint has to land first; the distributed one is that plus the two frames.
+  their ranges, or rebuilds them by `Load` from its trace if a shard's files are gone. One-machine
+  `-checkpoint` and `-recover` are already native; the distributed checkpoint extends them with
+  those two frames.
 - **A violation or an evaluation error on a worker** is a reply, not a failure, as TLC's
   `WorkerException` is.
 
@@ -264,11 +263,11 @@ and `Rcvd` figures, which count what each worker was sent.
    generated count (section 2).
 2. `Expand`/`Expanded` behind `expand_level`, the remote worker as a third kind of `Reached`
    beside the thread's `Candidates`. Parity: the state log with two local worker processes is
-   byte-identical to the one-thread log, the acceptance `parallel.md` used for threads.
+   byte-identical to the one-thread log, the same acceptance used for multi-threaded search.
 3. Worker loss and joining, tested by killing worker processes at fixed states (the
    `PROVE_IT_STOP_AT` pattern).
 4. Shards: `PutBlock` in place of `fill`'s threads, then `Load`.
-5. One-machine `-checkpoint` and `-recover`, then the distributed checkpoint.
+5. Distributed checkpoint (`Checkpoint` / `Committed` over the native `-checkpoint` / `-recover`).
 6. `ContainsBlock` from workers, if step 2's measurements show duplicates of earlier levels
    dominate the traffic.
 
@@ -276,7 +275,7 @@ and `Rcvd` figures, which count what each worker was sent.
 
 - **The generated count** distributed TLC prints, against the one-worker count (section 2).
 - **Whether the barrier costs too much across machines.** A level's merge is serial on the
-  coordinator, 10 to 25% of a level on Commit at four threads (`parallel.md`). With remote
+  coordinator (10 to 25% of a level on Commit at four threads). With remote
   workers the expansion side scales and the merge does not. Shards parallelize its lookups; the
   import of values does not move. To be measured on Depot before step 4 is planned in detail.
 - **Coordinator memory.** It holds every state's values for the trace, where TLC holds a queue on
