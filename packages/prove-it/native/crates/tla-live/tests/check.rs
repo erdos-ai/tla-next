@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 
 use tla_live::{
-    Answers, Declined, Event, Graph, Online, Slot, Source, Term, Unanswered, Verdict, atom_order,
-    check, find_accepted, violated_on_lasso,
+    Answers, Declined, Event, Graph, Online, Slot, Source, SpillTo, Term, Unanswered, Verdict,
+    atom_order, check, check_with_spill, find_accepted, violated_on_lasso,
 };
 
 const PARENTS: [i32; 2] = [-1, 0];
@@ -245,9 +245,9 @@ fn asks_each_atom_as_the_search_adds_its_state() {
     // The search adds a state once it has expanded it, when the graph holds the state's steps
     // and no later state's: the checker asks the state's predicate then, each time TLC evaluates
     // it, which for this formula is twice, as a predicate that counts in a register shows of TLC.
-    let check_online = |answers: &[bool]| {
-        let mut online =
-            Online::new(&NOT_INFINITELY_OFTEN, &[&INFINITELY_OFTEN]).expect("a checker");
+    let check_online = |answers: &[bool], spill| {
+        let mut online = Online::new_with_spill(&NOT_INFINITELY_OFTEN, &[&INFINITELY_OFTEN], spill)
+            .expect("a checker");
         assert!(!online.asks_initial_states());
         let asked = Asked {
             answers,
@@ -288,6 +288,9 @@ fn asks_each_atom_as_the_search_adds_its_state() {
                 ]
             );
             asked_by_state.push(std::mem::take(&mut *asked.asked.borrow_mut()));
+            if expanded == 0 {
+                assert_eq!(online.finish(&source), Ok(Verdict::Holds));
+            }
         }
         assert_eq!(
             asked_by_state,
@@ -302,8 +305,17 @@ fn asks_each_atom_as_the_search_adds_its_state() {
             answers: &asked,
         })
     };
-    assert_eq!(check_online(&[true, true]), Ok(Verdict::Holds));
-    assert_eq!(check_online(&[true, false]), Ok(verdict(Some(&[1, 0]))));
+    let disk = SpillTo {
+        directory: std::env::temp_dir(),
+        states: Some(1),
+    };
+    for spill in [None, Some(&disk)] {
+        assert_eq!(check_online(&[true, true], spill), Ok(Verdict::Holds));
+        assert_eq!(
+            check_online(&[true, false], spill),
+            Ok(verdict(Some(&[1, 0])))
+        );
+    }
     assert_eq!(online_unanswered(), None);
 }
 
@@ -373,6 +385,10 @@ fn finds_on_several_threads_what_it_finds_on_one() {
         .chain([Term::Not, Term::Always, Term::State(1)])
         .collect();
     let answers = [0u8, 1, 2];
+    let disk = SpillTo {
+        directory: std::env::temp_dir(),
+        states: Some(1),
+    };
     for p in answers
         .iter()
         .flat_map(|&first| answers.map(|second| [first, second]))
@@ -381,18 +397,22 @@ fn finds_on_several_threads_what_it_finds_on_one() {
             .iter()
             .flat_map(|&first| answers.map(|second| [first, second]))
         {
-            let on = |threads: usize| {
-                check(
+            let on = |threads, spill| {
+                check_with_spill(
                     &formula,
                     &[&INFINITELY_OFTEN, &always_q],
                     &graph(),
                     &[Some(&p), Some(&q)],
                     false,
                     threads,
+                    spill,
                 )
             };
-            let (one, one_size) = on(1);
-            let (two, two_size) = on(2);
+            let (one, one_size) = on(1, None);
+            let (two, two_size) = on(2, None);
+            let (spilled, spilled_size) = on(2, Some(&disk));
+            assert_eq!(spilled, two, "spilled P {p:?}, Q {q:?}");
+            assert_eq!(spilled_size, two_size);
             assert_eq!(one.branches, Some(2));
             assert_eq!(two, one, "P {p:?}, Q {q:?}");
             // Where every state was added, the graphs have as many states.

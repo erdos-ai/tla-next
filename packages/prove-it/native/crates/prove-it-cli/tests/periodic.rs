@@ -121,3 +121,85 @@ fn counts_the_successor_left_on_the_queue_of_a_chain() {
         "{text}"
     );
 }
+
+#[test]
+fn checks_periodic_and_final_liveness_with_spilled_graphs() {
+    let spec = r#"---- MODULE Cycle ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \/ x' = (x + 1) % 20
+        \/ x = 5 /\ x' = 3
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Pass == []<>(x = 5)
+Miss == []<>(x = 0)
+====
+"#;
+    let directory =
+        std::env::temp_dir().join(format!("prove-it-cli-spilled-cycle-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("a directory");
+    std::fs::write(directory.join("Cycle.tla"), spec).expect("a spec");
+    for (property, exit) in [("Pass", 0), ("Miss", 13)] {
+        std::fs::write(
+            directory.join("Cycle.cfg"),
+            format!("SPECIFICATION Spec\nPROPERTY {property}\n"),
+        )
+        .expect("a configuration");
+        for mode in ["default", "final"] {
+            let run = |threshold| {
+                let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+                    .args(["-workers", "1", "-fp", "0", "-seed", "0"])
+                    .args(["-nowarning", "-noTE", "-lncheck", mode, "Cycle"])
+                    .current_dir(&directory)
+                    .env("PROVE_IT_TEST_LIVE_CHECK_AT", "8")
+                    .env("PROVE_IT_SPILL_AT", threshold)
+                    .output()
+                    .expect("the binary runs");
+                let text = stdout(&output);
+                assert_eq!(output.status.code(), Some(exit), "{text}");
+                assert_eq!(
+                    text.contains("current state space"),
+                    mode == "default",
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("complete state space"),
+                    mode == "final" || exit == 0,
+                    "{text}"
+                );
+                let checks = text
+                    .lines()
+                    .filter(|line| line.starts_with("Checking "))
+                    .map(|line| line.split_once(" at (").expect("the check's time").0)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let trace = if exit == 13 {
+                    let (_, violation) = text
+                        .split_once("Error: Temporal property Miss was violated.")
+                        .expect("violated property");
+                    let (trace, _) = violation
+                        .split_once("Finished checking temporal properties")
+                        .expect("completed liveness check");
+                    assert!(trace.contains("Back to state 4: "), "{text}");
+                    trace.to_owned()
+                } else {
+                    assert!(
+                        text.contains("Model checking completed. No error has been found."),
+                        "{text}"
+                    );
+                    String::new()
+                };
+                (checks, trace, output.stderr)
+            };
+            let memory = run("1000");
+            for threshold in ["1", "6"] {
+                assert_eq!(
+                    run(threshold),
+                    memory,
+                    "{property}, {mode}, spill after {threshold}"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(directory).expect("removed");
+}

@@ -1,0 +1,328 @@
+use std::borrow::Cow;
+use std::ops::Range;
+use std::path::PathBuf;
+
+use crate::Declined;
+
+#[derive(Clone, Debug)]
+pub struct SpillTo {
+    /// Must point to an existing directory.
+    pub directory: PathBuf,
+    /// Maximum BFS states or liveness graph nodes in memory before spilling.
+    /// `None` budgets [`SPILL_BYTES`] for state values or for graph node and edge records.
+    pub states: Option<usize>,
+}
+
+pub const SPILL_BYTES: usize = 1 << 30;
+
+type Record = [u32; 2];
+
+pub(crate) struct Records(Storage);
+
+enum Storage {
+    Memory(Vec<Record>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Disk(Box<disk::Pages>),
+}
+
+impl Default for Records {
+    fn default() -> Self {
+        Self(Storage::Memory(Vec::new()))
+    }
+}
+
+impl Records {
+    pub(crate) fn len(&self) -> usize {
+        match &self.0 {
+            Storage::Memory(records) => records.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(pages) => pages.len(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn spill(&mut self, directory: &std::path::Path) -> Result<(), Declined> {
+        if let Storage::Memory(records) = &self.0 {
+            self.0 = Storage::Disk(Box::new(disk::Pages::new(directory, records)?));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push(&mut self, record: Record) -> Result<(), Declined> {
+        match &mut self.0 {
+            Storage::Memory(records) => records.push(record),
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(pages) => pages.extend(std::iter::once(record))?,
+        }
+        Ok(())
+    }
+
+    pub(crate) fn extend(
+        &mut self,
+        records: impl ExactSizeIterator<Item = Record>,
+    ) -> Result<(), Declined> {
+        match &mut self.0 {
+            Storage::Memory(values) => values.extend(records),
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(pages) => pages.extend(records)?,
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Result<Record, Declined> {
+        match &self.0 {
+            Storage::Memory(records) => Ok(records[index]),
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(pages) => pages.get(index),
+        }
+    }
+
+    pub(crate) fn read(&self, range: Range<usize>) -> Result<Cow<'_, [Record]>, Declined> {
+        match &self.0 {
+            Storage::Memory(records) => Ok(Cow::Borrowed(&records[range])),
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(pages) => pages.read(range),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod disk {
+    use super::{Cow, Declined, PathBuf, Range, Record};
+    use std::cell::RefCell;
+    use std::collections::hash_map::RandomState;
+    use std::fs::{File, OpenOptions};
+    use std::hash::{BuildHasher, Hasher};
+    use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+    use std::path::Path;
+
+    pub(super) const PAGE: usize = 4096;
+    const WIDTH: usize = size_of::<Record>();
+
+    pub(super) struct Pages {
+        written: usize,
+        tail: Vec<Record>,
+        file: RefCell<PageFile>,
+        path: Removed,
+    }
+
+    struct Removed(PathBuf);
+
+    #[cfg(not(any(unix, windows)))]
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    struct PageFile {
+        file: File,
+        bytes: Vec<u8>,
+        page: Option<usize>,
+    }
+
+    impl PageFile {
+        fn write(&mut self, start: usize, records: &[Record]) -> io::Result<()> {
+            self.page = None;
+            self.file
+                .seek(SeekFrom::Start(start as u64 * WIDTH as u64))?;
+            for chunk in records.chunks(PAGE) {
+                self.bytes.clear();
+                self.bytes
+                    .extend(chunk.iter().flatten().flat_map(|word| word.to_le_bytes()));
+                self.file.write_all(&self.bytes)?;
+            }
+            Ok(())
+        }
+
+        fn load(&mut self, index: usize, written: usize) -> io::Result<&[[u8; WIDTH]]> {
+            let page = index / PAGE;
+            if self.page != Some(page) {
+                let start = page * PAGE;
+                self.page = None;
+                self.file
+                    .seek(SeekFrom::Start(start as u64 * WIDTH as u64))?;
+                self.bytes.resize((written - start).min(PAGE) * WIDTH, 0);
+                self.file.read_exact(&mut self.bytes)?;
+                self.page = Some(page);
+            }
+            Ok(&self.bytes.as_chunks::<WIDTH>().0[index % PAGE..])
+        }
+    }
+
+    fn decode(bytes: &[u8; WIDTH]) -> Record {
+        let [a, b, c, d, e, f, g, h] = *bytes;
+        [
+            u32::from_le_bytes([a, b, c, d]),
+            u32::from_le_bytes([e, f, g, h]),
+        ]
+    }
+
+    fn failure(path: &Path, error: io::Error) -> Declined {
+        Declined(format!(
+            "accessing liveness graph {}: {error}",
+            path.display()
+        ))
+    }
+
+    impl Pages {
+        pub(super) fn new(directory: &Path, records: &[Record]) -> Result<Self, Declined> {
+            let mut name = RandomState::new().build_hasher().finish();
+            let (file, path) = loop {
+                let path = directory.join(format!("prove-it-{name:016x}.live"));
+                let mut options = OpenOptions::new();
+                options.read(true).write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+                    options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+                }
+                match options.open(&path) {
+                    Ok(file) => {
+                        #[cfg(unix)]
+                        std::fs::remove_file(&path).map_err(|error| failure(&path, error))?;
+                        break (file, Removed(path));
+                    }
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        name = name.wrapping_add(1)
+                    }
+                    Err(error) => return Err(failure(&path, error)),
+                }
+            };
+            let mut pages = Self {
+                written: records.len(),
+                tail: Vec::new(),
+                file: RefCell::new(PageFile {
+                    file,
+                    page: None,
+                    bytes: Vec::new(),
+                }),
+                path,
+            };
+            pages
+                .file
+                .get_mut()
+                .write(0, records)
+                .map_err(|error| failure(&pages.path.0, error))?;
+            Ok(pages)
+        }
+
+        pub(super) fn len(&self) -> usize {
+            self.written + self.tail.len()
+        }
+
+        pub(super) fn extend(
+            &mut self,
+            mut records: impl ExactSizeIterator<Item = Record>,
+        ) -> Result<(), Declined> {
+            let before = self.len();
+            while records.len() > 0 {
+                let room = PAGE - self.len() % PAGE;
+                self.tail.extend(records.by_ref().take(room));
+                if self.len().is_multiple_of(PAGE) {
+                    let file = self.file.get_mut();
+                    if let Err(error) = file.write(self.written, &self.tail) {
+                        self.tail.truncate(before.saturating_sub(self.written));
+                        self.written = self.written.min(before);
+                        return Err(failure(&self.path.0, error));
+                    }
+                    self.written += self.tail.len();
+                    self.tail.clear();
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn get(&self, index: usize) -> Result<Record, Declined> {
+            if index >= self.written {
+                return Ok(self.tail[index - self.written]);
+            }
+            let mut file = self.file.borrow_mut();
+            let records = file
+                .load(index, self.written)
+                .map_err(|error| failure(&self.path.0, error))?;
+            Ok(decode(&records[0]))
+        }
+
+        pub(super) fn read(&self, range: Range<usize>) -> Result<Cow<'_, [Record]>, Declined> {
+            if range.start >= self.written {
+                return Ok(Cow::Borrowed(
+                    &self.tail[range.start - self.written..range.end - self.written],
+                ));
+            }
+            let mut values = Vec::with_capacity(range.len());
+            let mut index = range.start;
+            let end = range.end.min(self.written);
+            let mut file = self.file.borrow_mut();
+            while index < end {
+                let records = file
+                    .load(index, self.written)
+                    .map_err(|error| failure(&self.path.0, error))?;
+                let count = records.len().min(end - index);
+                values.extend(records[..count].iter().map(decode));
+                index += count;
+            }
+            values.extend_from_slice(&self.tail[..range.end.saturating_sub(self.written)]);
+            Ok(Cow::Owned(values))
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn record(index: usize) -> Record {
+        [index as u32, !(index as u32)]
+    }
+
+    #[test]
+    fn reads_nodes_and_edges_across_pages_and_removes_files_on_drop() {
+        let directory =
+            std::env::temp_dir().join(format!("prove-it-live-pages-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let mut records = Records::default();
+        let split = disk::PAGE - 1;
+        let count = 4 * disk::PAGE + 17;
+        records.extend((0..split).map(record)).unwrap();
+        assert!(matches!(records.read(1..4).unwrap(), Cow::Borrowed(_)));
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        records.spill(&directory).unwrap();
+        assert!(matches!(records.0, Storage::Disk(_)));
+        assert!(matches!(records.read(1..4).unwrap(), Cow::Owned(_)));
+        #[cfg(unix)]
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        records.push(record(split)).unwrap();
+        records.extend((split + 1..count).map(record)).unwrap();
+        assert_eq!(records.len(), count);
+        for index in (0..count).rev().step_by(67) {
+            assert_eq!(records.get(index).unwrap(), record(index));
+        }
+        for range in [0..0, split..split + 2, 3..count, count..count] {
+            assert_eq!(
+                &*records.read(range.clone()).unwrap(),
+                range.map(record).collect::<Vec<_>>()
+            );
+        }
+        drop(records);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn keeps_records_if_migration_fails() {
+        let mut records = Records::default();
+        records.push(record(5)).unwrap();
+        let missing =
+            std::env::temp_dir().join(format!("prove-it-live-missing-{}/none", std::process::id()));
+        assert!(records.spill(&missing).is_err());
+        assert_eq!(records.get(0).unwrap(), record(5));
+    }
+}

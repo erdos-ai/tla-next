@@ -8,17 +8,9 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+pub use tla_live::{SPILL_BYTES, SpillTo};
 use tla_values::Id;
 
-#[derive(Clone, Debug)]
-pub struct SpillTo {
-    /// Must point to an existing directory.
-    pub directory: PathBuf,
-    /// Maximum in-memory state count before spilling. `None` uses the [`SPILL_BYTES`] budget.
-    pub states: Option<usize>,
-}
-
-pub const SPILL_BYTES: usize = 1 << 30;
 const PAGE_BYTES: usize = 1 << 20;
 const ID_BYTES: usize = size_of::<Id>();
 

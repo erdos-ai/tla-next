@@ -1,6 +1,8 @@
 mod checker;
+mod spill;
 mod tableau;
 
+pub use spill::{SPILL_BYTES, SpillTo};
 use tableau::{TermId, Terms};
 
 /// A term of the formula, in prefix order: each junction is followed by its operands and each
@@ -219,13 +221,17 @@ pub fn find_accepted(
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
 ) -> Result<Option<Verdict>, Declined> {
-    let mut terms = Terms::default();
-    let root = read_formula(&mut terms, formula)?;
-    let properties = properties
-        .iter()
-        .map(|property| read_formula(&mut terms, property))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut checker = checker::Checker::new(terms, root)?;
+    find_accepted_with_spill(formula, properties, graph, tables, None)
+}
+
+pub fn find_accepted_with_spill(
+    formula: &[Term],
+    properties: &[&[Term]],
+    graph: &Graph<'_>,
+    tables: &[Option<&[u8]>],
+    spill: Option<&SpillTo>,
+) -> Result<Option<Verdict>, Declined> {
+    let (mut checker, properties) = build_checker(formula, properties, spill)?;
     let answers = Tables { tables, graph };
     let source = Source {
         graph,
@@ -245,9 +251,16 @@ pub fn added_events(
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
 ) -> Result<Vec<Event>, Declined> {
-    let mut terms = Terms::default();
-    let root = read_formula(&mut terms, formula)?;
-    let mut checker = checker::Checker::new(terms, root)?;
+    added_events_with_spill(formula, graph, tables, None)
+}
+
+pub fn added_events_with_spill(
+    formula: &[Term],
+    graph: &Graph<'_>,
+    tables: &[Option<&[u8]>],
+    spill: Option<&SpillTo>,
+) -> Result<Vec<Event>, Declined> {
+    let (mut checker, _) = build_checker(formula, &[], spill)?;
     checker.log_effects();
     let answers = Tables { tables, graph };
     let source = Source {
@@ -265,15 +278,35 @@ pub struct Online {
     properties: Vec<TermId>,
 }
 
+fn build_checker(
+    formula: &[Term],
+    properties: &[&[Term]],
+    spill: Option<&SpillTo>,
+) -> Result<(checker::Checker, Vec<TermId>), Declined> {
+    let mut terms = Terms::default();
+    let root = read_formula(&mut terms, formula)?;
+    let properties = properties
+        .iter()
+        .map(|property| read_formula(&mut terms, property))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut checker = checker::Checker::new(terms, root)?;
+    if let Some(spill) = spill {
+        checker.configure_spill(spill);
+    }
+    Ok((checker, properties))
+}
+
 impl Online {
     pub fn new(formula: &[Term], properties: &[&[Term]]) -> Result<Online, Declined> {
-        let mut terms = Terms::default();
-        let root = read_formula(&mut terms, formula)?;
-        let properties = properties
-            .iter()
-            .map(|property| read_formula(&mut terms, property))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut checker = checker::Checker::new(terms, root)?;
+        Self::new_with_spill(formula, properties, None)
+    }
+
+    pub fn new_with_spill(
+        formula: &[Term],
+        properties: &[&[Term]],
+        spill: Option<&SpillTo>,
+    ) -> Result<Online, Declined> {
+        let (mut checker, properties) = build_checker(formula, properties, spill)?;
         checker.log_effects();
         Ok(Online {
             checker,
@@ -344,9 +377,16 @@ pub fn find_unanswered(
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
 ) -> Option<Unanswered> {
-    let mut terms = Terms::default();
-    let root = read_formula(&mut terms, formula).ok()?;
-    let mut checker = checker::Checker::new(terms, root).ok()?;
+    find_unanswered_with_spill(formula, graph, tables, None)
+}
+
+pub fn find_unanswered_with_spill(
+    formula: &[Term],
+    graph: &Graph<'_>,
+    tables: &[Option<&[u8]>],
+    spill: Option<&SpillTo>,
+) -> Option<Unanswered> {
+    let (mut checker, _) = build_checker(formula, &[], spill).ok()?;
     let answers = Tables { tables, graph };
     checker::find_unanswered(
         &mut checker,
@@ -645,19 +685,31 @@ pub fn check(
     is_effectful: bool,
     threads: usize,
 ) -> (Liveness, u64) {
+    check_with_spill(
+        formula,
+        properties,
+        graph,
+        tables,
+        is_effectful,
+        threads,
+        None,
+    )
+}
+
+pub fn check_with_spill(
+    formula: &[Term],
+    properties: &[&[Term]],
+    graph: &Graph<'_>,
+    tables: &[Option<&[u8]>],
+    is_effectful: bool,
+    threads: usize,
+    spill: Option<&SpillTo>,
+) -> (Liveness, u64) {
     let mut branches = None;
     let mut size = 0;
     let mut events = Vec::new();
     let mut unanswered = None;
-    let build = || -> Result<(checker::Checker, Vec<TermId>), Declined> {
-        let mut terms = Terms::default();
-        let root = read_formula(&mut terms, formula)?;
-        let properties = properties
-            .iter()
-            .map(|property| read_formula(&mut terms, property))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((checker::Checker::new(terms, root)?, properties))
-    };
+    let build = || build_checker(formula, properties, spill);
     let mut run = || {
         if graph.edge_offsets.is_empty() {
             return Err(Declined::from("a graph without its steps"));

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -5,6 +6,9 @@ use std::sync::Arc;
 
 pub(crate) mod trace;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::spill::SPILL_BYTES;
+use crate::spill::{Records, SpillTo};
 use crate::tableau::{Kind, Model, Solution, Tableau, TermId, Terms};
 use crate::{Answers, Declined, Event, Graph, Slot, Source, Unanswered, Verdict};
 
@@ -57,8 +61,7 @@ enum Partial {
 struct Scratch {
     consistency: Vec<u64>,
     successors: Vec<u32>,
-    targets: Vec<u32>,
-    steps: Vec<u32>,
+    edges: Vec<[u32; 2]>,
     rows: Vec<u32>,
     order: Vec<u32>,
 }
@@ -217,12 +220,10 @@ struct Behavior {
     solution: usize,
     action_ids: Vec<usize>,
     action_mask: Vec<u64>,
-    node_states: Vec<u32>,
-    node_tableaux: Vec<u32>,
+    nodes: Records,
     edge_starts: Vec<usize>,
     edge_counts: Vec<u32>,
-    edge_targets: Vec<u32>,
-    edge_steps: Vec<u32>,
+    edges: Records,
     state_results: Vec<u8>,
     state_checked: Vec<bool>,
     is_covered: bool,
@@ -249,22 +250,41 @@ impl Behavior {
             .is_some_and(|&start| start != UNWRITTEN)
     }
 
-    fn successors(&self, node: u32) -> &[u32] {
+    fn successors(&self, node: u32) -> Result<Cow<'_, [[u32; 2]]>, Declined> {
         let start = self.edge_starts[node as usize];
-        &self.edge_targets[start..start + self.edge_counts[node as usize] as usize]
+        self.edges
+            .read(start..start + self.edge_counts[node as usize] as usize)
     }
 
-    fn push_node(&mut self, state: u32, tableau_node: u32) -> u32 {
-        self.node_states.push(state);
-        self.node_tableaux.push(tableau_node);
+    fn state(&self, node: u32) -> Result<u32, Declined> {
+        Ok(self.nodes.get(node as usize)?[0])
+    }
+
+    fn tableau(&self, node: u32) -> Result<u32, Declined> {
+        Ok(self.nodes.get(node as usize)?[1])
+    }
+
+    fn states_of(&self, nodes: impl Iterator<Item = u32>) -> Result<Vec<u32>, Declined> {
+        let mut path = Vec::new();
+        for node in nodes {
+            let state = self.state(node)?;
+            if path.last() != Some(&state) {
+                path.push(state);
+            }
+        }
+        Ok(path)
+    }
+
+    fn push_node(&mut self, state: u32, tableau_node: u32) -> Result<u32, Declined> {
+        self.nodes.push([state, tableau_node])?;
         self.edge_starts.push(UNWRITTEN);
         self.edge_counts.push(0);
         self.next_siblings.push(NO_NODE);
-        (self.node_states.len() - 1) as u32
+        Ok((self.nodes.len() - 1) as u32)
     }
 
-    fn record_node(&mut self, state: u32, tableau_node: u32) -> u32 {
-        let node = self.push_node(state, tableau_node);
+    fn record_node(&mut self, state: u32, tableau_node: u32) -> Result<u32, Declined> {
+        let node = self.push_node(state, tableau_node)?;
         let state = state as usize;
         if self.last_nodes.len() <= state {
             self.last_nodes.resize(state + 1, NO_NODE);
@@ -278,21 +298,36 @@ impl Behavior {
             last => self.next_siblings[last as usize] = node,
         }
         self.last_nodes[state] = node;
-        node
+        Ok(node)
     }
 
-    fn write_node(&mut self, node: u32, targets: &[u32], steps: &[u32]) {
-        self.edge_starts[node as usize] = self.edge_targets.len();
-        self.edge_counts[node as usize] = targets.len() as u32;
-        self.edge_targets.extend_from_slice(targets);
-        self.edge_steps.extend_from_slice(steps);
+    fn write_node(
+        &mut self,
+        node: u32,
+        edges: impl ExactSizeIterator<Item = [u32; 2]>,
+    ) -> Result<(), Declined> {
+        let start = self.edges.len();
+        let count = edges.len();
+        self.edges.extend(edges)?;
+        self.edge_starts[node as usize] = start;
+        self.edge_counts[node as usize] = count as u32;
+        Ok(())
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SpillBudget {
+    directory: std::path::PathBuf,
+    limit: usize,
+    count_edges: bool,
 }
 
 pub struct Checker {
     terms: Terms,
     solutions: Vec<Solution>,
     behaviors: Vec<Behavior>,
+    #[cfg(not(target_arch = "wasm32"))]
+    spill: Option<SpillBudget>,
     steps: StepResults,
     action_terms: Vec<TermId>,
     shared: Option<Arc<Shared>>,
@@ -336,12 +371,10 @@ impl Checker {
                 solution: position,
                 action_mask: Vec::new(),
                 action_ids: ids,
-                node_states: Vec::new(),
-                node_tableaux: Vec::new(),
+                nodes: Records::default(),
                 edge_starts: Vec::new(),
                 edge_counts: Vec::new(),
-                edge_targets: Vec::new(),
-                edge_steps: Vec::new(),
+                edges: Records::default(),
                 state_results: Vec::new(),
                 state_checked: Vec::new(),
                 is_covered,
@@ -382,6 +415,8 @@ impl Checker {
             terms,
             solutions,
             behaviors,
+            #[cfg(not(target_arch = "wasm32"))]
+            spill: None,
             steps,
             action_terms: {
                 let mut terms = vec![0; action_ids.len()];
@@ -404,6 +439,40 @@ impl Checker {
             global,
             at: Cell::new((false, 0, 0)),
         })
+    }
+
+    pub fn configure_spill(&mut self, spill: &SpillTo) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = spill;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.spill = Some(SpillBudget {
+                directory: spill.directory.clone(),
+                limit: spill.states.unwrap_or(SPILL_BYTES / size_of::<[u32; 2]>()),
+                count_edges: spill.states.is_none(),
+            });
+        }
+    }
+
+    fn spill_if_needed(&mut self, index: usize, total: &mut usize) -> Result<(), Declined> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = (index, total);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(budget) = &self.spill {
+            let behavior = &self.behaviors[index];
+            *total += behavior.nodes.len();
+            if budget.count_edges {
+                *total += behavior.edges.len();
+            }
+            if *total > budget.limit {
+                for behavior in &mut self.behaviors {
+                    behavior.nodes.spill(&budget.directory)?;
+                    behavior.edges.spill(&budget.directory)?;
+                }
+                self.spill = None;
+            }
+        }
+        Ok(())
     }
 
     fn answer(&self, source: &Source<'_>, atom: u32, slot: Slot) -> Result<bool, Declined> {
@@ -985,13 +1054,22 @@ impl Checker {
             })
     }
 
-    fn node_id(&self, behavior: usize, state: u32, tableau_node: u32) -> Option<u32> {
+    fn node_id(
+        &self,
+        behavior: usize,
+        state: u32,
+        tableau_node: u32,
+    ) -> Result<Option<u32>, Declined> {
         let graph = &self.behaviors[behavior];
-        let mut node = *graph.first_nodes.get(state as usize)?;
-        while node != NO_NODE && graph.node_tableaux[node as usize] != tableau_node {
+        let mut node = graph
+            .first_nodes
+            .get(state as usize)
+            .copied()
+            .unwrap_or(NO_NODE);
+        while node != NO_NODE && graph.tableau(node)? != tableau_node {
             node = graph.next_siblings[node as usize];
         }
-        (node != NO_NODE).then_some(node)
+        Ok((node != NO_NODE).then_some(node))
     }
 
     /// TLC collects a state's successors and the state itself in a SetOfStates, a hash set it
@@ -1040,6 +1118,7 @@ impl Checker {
     fn add_initial_state(&mut self, source: &Source<'_>, state: u32) -> Result<(), Declined> {
         self.log(Event::Initial(state));
         self.diameter.set(1);
+        let mut records = 0;
         for behavior in 0..self.behaviors.len() {
             self.at.set((false, state, self.global[behavior]));
             let Some(initial_count) = self.tableau(behavior).map(|tableau| tableau.initial_count)
@@ -1051,12 +1130,13 @@ impl Checker {
                 if !self.is_consistent(source, behavior, node, state)? {
                     continue;
                 }
-                let target = match self.node_id(behavior, state, node) {
+                let target = match self.node_id(behavior, state, node)? {
                     Some(existing) => existing,
-                    None => self.behaviors[behavior].record_node(state, node),
+                    None => self.behaviors[behavior].record_node(state, node)?,
                 };
                 self.behaviors[behavior].initial.push(target);
             }
+            self.spill_if_needed(behavior, &mut records)?;
         }
         Ok(())
     }
@@ -1075,6 +1155,7 @@ impl Checker {
             self.share_rows(source.graph, &set, &mut rows);
         }
         let mut found = None;
+        let mut records = 0;
         for behavior in 0..self.behaviors.len() {
             self.at.set((true, state, self.global[behavior]));
             if is_effectful {
@@ -1087,10 +1168,11 @@ impl Checker {
             }
             self.check_state(source, behavior, state)?;
             if self.tableau(behavior).is_none() {
-                self.add_plain_state(behavior, &set, &rows, state, source.graph.reals.is_some());
-                continue;
+                self.add_plain_state(behavior, &set, &rows, state, source.graph.reals.is_some())?;
+            } else {
+                found = self.add_tableau_state(source, behavior, &set, &rows, state)?;
             }
-            found = self.add_tableau_state(source, behavior, &set, &rows, state)?;
+            self.spill_if_needed(behavior, &mut records)?;
             if found.is_some() {
                 break;
             }
@@ -1106,40 +1188,36 @@ impl Checker {
         rows: &[u32],
         state: u32,
         has_reals: bool,
-    ) {
+    ) -> Result<(), Declined> {
         let behavior = &mut self.behaviors[behavior];
         let last = set.iter().map(|step| step.target).fold(state, u32::max);
-        while behavior.node_states.len() <= last as usize {
-            let next = behavior.node_states.len() as u32;
-            behavior.push_node(next, NO_NODE);
+        while behavior.nodes.len() <= last as usize {
+            let next = behavior.nodes.len() as u32;
+            behavior.push_node(next, NO_NODE)?;
         }
-        let start = behavior.edge_targets.len();
+        let successors = set.iter().zip(rows).map(|(step, &row)| [step.target, row]);
         // SetOfStates already made the targets unique unless a VIEW or SYMMETRY maps
         // distinct real states onto the same target.
         if has_reals {
-            for (step, &row) in set.iter().zip(rows) {
-                if behavior.is_written(step.target)
-                    && behavior.edge_targets[start..].contains(&step.target)
-                {
+            let edges = &mut self.scratch.edges;
+            edges.clear();
+            for [target, row] in successors {
+                if behavior.is_written(target) && has_target(edges, target) {
                     continue;
                 }
-                behavior.edge_targets.push(step.target);
-                behavior.edge_steps.push(row);
+                edges.push([target, row]);
             }
+            behavior.write_node(state, edges.iter().copied())?;
         } else {
-            behavior
-                .edge_targets
-                .extend(set.iter().map(|step| step.target));
-            behavior.edge_steps.extend_from_slice(rows);
+            behavior.write_node(state, successors)?;
         }
-        behavior.edge_starts[state as usize] = start;
-        behavior.edge_counts[state as usize] = (behavior.edge_targets.len() - start) as u32;
         behavior.size += 1;
+        Ok(())
     }
 
-    fn tableau_successors(&self, behavior: usize, node: u32) -> &[u32] {
+    fn tableau_successors(&self, behavior: usize, node: u32) -> Result<&[u32], Declined> {
         let tableau = self.tableau(behavior).expect("a tableau");
-        &tableau.nodes[self.behaviors[behavior].node_tableaux[node as usize] as usize].successors
+        Ok(&tableau.nodes[self.behaviors[behavior].tableau(node)? as usize].successors)
     }
 
     fn add_tableau_state(
@@ -1178,8 +1256,7 @@ impl Checker {
             }
         }
         let mut tableau_successors = std::mem::take(&mut self.scratch.successors);
-        let mut targets = std::mem::take(&mut self.scratch.targets);
-        let mut steps = std::mem::take(&mut self.scratch.steps);
+        let mut edges = std::mem::take(&mut self.scratch.edges);
         self.set_done(behavior, state);
         // TLC expands the nodes recorded before the loop, not the ones the loop records.
         let last = self.behaviors[behavior]
@@ -1194,12 +1271,11 @@ impl Checker {
         };
         while node != NO_NODE {
             tableau_successors.clear();
-            tableau_successors.extend_from_slice(self.tableau_successors(behavior, node));
-            targets.clear();
-            steps.clear();
+            tableau_successors.extend_from_slice(self.tableau_successors(behavior, node)?);
+            edges.clear();
             for (position, step) in set.iter().enumerate() {
                 let from = if source.graph.reals.is_none() {
-                    targets.len()
+                    edges.len()
                 } else {
                     0
                 };
@@ -1209,22 +1285,21 @@ impl Checker {
                     if consistency[position * words + next_bit / 64] >> (next_bit % 64) & 1 == 0 {
                         continue;
                     }
-                    let existing = self.node_id(behavior, step.target, next);
-                    if existing.is_some_and(|existing| targets[from..].contains(&existing)) {
+                    let existing = self.node_id(behavior, step.target, next)?;
+                    if existing.is_some_and(|existing| has_target(&edges[from..], existing)) {
                         continue;
                     }
                     let target = match existing {
                         Some(existing) => existing,
-                        None => self.behaviors[behavior].record_node(step.target, next),
+                        None => self.behaviors[behavior].record_node(step.target, next)?,
                     };
-                    targets.push(target);
-                    steps.push(rows[position]);
+                    edges.push([target, rows[position]]);
                     if existing.is_none() && is_done {
                         self.expand_late(source, behavior, step.target, step.real, target)?;
                     }
                 }
             }
-            self.behaviors[behavior].write_node(node, &targets, &steps);
+            self.behaviors[behavior].write_node(node, edges.iter().copied())?;
             node = if node == last {
                 NO_NODE
             } else {
@@ -1233,18 +1308,13 @@ impl Checker {
         }
         self.scratch.consistency = consistency;
         self.scratch.successors = tableau_successors;
-        self.scratch.targets = targets;
-        self.scratch.steps = steps;
+        self.scratch.edges = edges;
         let Some(error_node) = self.behaviors[behavior].error_node else {
             return Ok(None);
         };
         let path = self.path(behavior, error_node)?;
         let behavior = &self.behaviors[behavior];
-        Ok(Some(remove_repeats(
-            path.iter()
-                .rev()
-                .map(|&node| behavior.node_states[node as usize]),
-        )))
+        behavior.states_of(path.into_iter().rev()).map(Some)
     }
 
     /// TLC's TableauLiveChecker#addNextState for a node it finds after it expanded the node's
@@ -1271,9 +1341,8 @@ impl Checker {
             self.behaviors[behavior].node_reals.insert(node, real);
         }
         self.check_state(source, behavior, real)?;
-        let tableau_successors = self.tableau_successors(behavior, node).to_vec();
-        let mut targets = Vec::new();
-        let mut steps = Vec::new();
+        let tableau_successors = self.tableau_successors(behavior, node)?.to_vec();
+        let mut edges = Vec::new();
         let self_step = if tableau_successors.is_empty() {
             u32::MAX
         } else {
@@ -1290,16 +1359,15 @@ impl Checker {
                 self.behaviors[behavior].error_node = Some(node);
                 return Ok(());
             }
-            let existing = self.node_id(behavior, state, next);
-            if existing.is_some_and(|existing| targets.contains(&existing)) {
+            let existing = self.node_id(behavior, state, next)?;
+            if existing.is_some_and(|existing| has_target(&edges, existing)) {
                 continue;
             }
             let target = match existing {
                 Some(existing) => existing,
-                None => self.behaviors[behavior].record_node(state, next),
+                None => self.behaviors[behavior].record_node(state, next)?,
             };
-            targets.push(target);
-            steps.push(self_step);
+            edges.push([target, self_step]);
             if existing.is_none() {
                 self.expand_late(source, behavior, state, real, target)?;
             }
@@ -1315,23 +1383,22 @@ impl Checker {
                 if !self.is_reached_consistent(source, behavior, next, &step)? {
                     continue;
                 }
-                let existing = self.node_id(behavior, step.target, next);
-                if existing.is_some_and(|existing| targets.contains(&existing)) {
+                let existing = self.node_id(behavior, step.target, next)?;
+                if existing.is_some_and(|existing| has_target(&edges, existing)) {
                     continue;
                 }
                 let target = match existing {
                     Some(existing) => existing,
-                    None => self.behaviors[behavior].record_node(step.target, next),
+                    None => self.behaviors[behavior].record_node(step.target, next)?,
                 };
-                targets.push(target);
-                steps.push(successor_step);
+                edges.push([target, successor_step]);
                 if existing.is_none() && is_done {
                     self.expand_late(source, behavior, step.target, step.real, target)?;
                 }
             }
         }
-        if !targets.is_empty() {
-            self.behaviors[behavior].write_node(node, &targets, &steps);
+        if !edges.is_empty() {
+            self.behaviors[behavior].write_node(node, edges.into_iter())?;
         }
         Ok(())
     }
@@ -1357,7 +1424,7 @@ impl Checker {
         while position < queue.len() {
             let current = queue[position];
             position += 1;
-            for &next in graph.successors(current) {
+            for &[next, _] in graph.successors(current)?.iter() {
                 if next == current && is_tableau {
                     continue;
                 }
@@ -1533,6 +1600,11 @@ impl Checker {
     }
 
     fn keep(&mut self, positions: Vec<usize>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(budget) = &mut self.spill {
+            budget.limit = ((budget.limit as u128 * positions.len() as u128)
+                / self.behaviors.len().max(1) as u128) as usize;
+        }
         let mut kept: Vec<Behavior> = Vec::with_capacity(positions.len());
         for (position, mut behavior) in std::mem::take(&mut self.behaviors).into_iter().enumerate()
         {
@@ -1558,6 +1630,10 @@ impl Checker {
             behavior.is_read = reads.is_read;
         }
     }
+}
+
+fn has_target(edges: &[[u32; 2]], target: u32) -> bool {
+    edges.iter().any(|&[next, _]| next == target)
 }
 
 fn is_covered(before: &[Behavior], ids: &[usize]) -> bool {
@@ -1860,7 +1936,6 @@ fn read_consistency_row(
 fn read_states(
     terms: &Terms,
     solutions: &[Solution],
-    behaviors: &[Behavior],
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
     threads: usize,
@@ -1869,10 +1944,9 @@ fn read_states(
         .count()
         .max(graph.edge_offsets.len().saturating_sub(1));
     let runs: Vec<Vec<StateReads>> = on_runs(count, threads, |start, end| {
-        behaviors
+        solutions
             .iter()
-            .map(|behavior| {
-                let solution = &solutions[behavior.solution];
+            .map(|solution| {
                 let checks = solution.state_checks.len();
                 let tableau = solution.tableau.as_ref();
                 let words = tableau.map_or(0, |tableau| tableau.nodes.len().div_ceil(64).max(1));
@@ -1905,7 +1979,7 @@ fn read_states(
             })
             .collect()
     });
-    let mut all: Vec<StateReads> = behaviors.iter().map(|_| StateReads::default()).collect();
+    let mut all: Vec<StateReads> = solutions.iter().map(|_| StateReads::default()).collect();
     for run in runs {
         for (all, part) in all.iter_mut().zip(run) {
             all.results.extend(part.results);
@@ -1997,16 +2071,6 @@ fn edge_step(graph: &Graph<'_>, state: u32, edge: usize) -> Step {
     }
 }
 
-fn remove_repeats(states: impl Iterator<Item = u32>) -> Vec<u32> {
-    let mut path: Vec<u32> = Vec::new();
-    for state in states {
-        if path.last() != Some(&state) {
-            path.push(state);
-        }
-    }
-    path
-}
-
 struct Search<'s> {
     checker: &'s Checker,
     index: usize,
@@ -2027,7 +2091,7 @@ impl<'s> Search<'s> {
     fn new(checker: &'s Checker, behavior: usize, model: &'s Model) -> Self {
         let graph = &checker.behaviors[behavior];
         let solution = &checker.solutions[graph.solution];
-        let node_count = graph.node_states.len();
+        let node_count = graph.nodes.len();
         let fulfilling = solution
             .tableau
             .iter()
@@ -2066,78 +2130,72 @@ impl<'s> Search<'s> {
         }
     }
 
-    fn row(&self, node: u32, edge: usize) -> usize {
-        let behavior = self.behavior;
-        behavior.edge_steps[behavior.edge_starts[node as usize] + edge] as usize
-    }
-
-    fn is_action(&self, node: u32, edge: usize, position: usize) -> bool {
+    fn is_action(&self, row: u32, position: usize) -> bool {
         self.checker
-            .step_value(self.row(node, edge), self.behavior.action_ids[position])
+            .step_value(row as usize, self.behavior.action_ids[position])
     }
 
-    fn is_allowed(&self, node: u32, edge: usize) -> bool {
-        let row = self.row(node, edge);
-        self.allowed
-            .iter()
-            .enumerate()
-            .all(|(word, &mask)| mask == 0 || self.checker.step_word(row, word) & mask == mask)
+    fn is_allowed(&self, row: u32) -> bool {
+        self.allowed.iter().enumerate().all(|(word, &mask)| {
+            mask == 0 || self.checker.step_word(row as usize, word) & mask == mask
+        })
     }
 
     fn is_member(&self, node: u32) -> bool {
         self.member_marks[node as usize] == self.mark
     }
 
-    fn state_result(&self, node: u32, position: usize) -> bool {
+    fn state_result(&self, node: u32, position: usize) -> Result<bool, Declined> {
         let count = self.solution.state_checks.len();
-        let real = self.behavior.node_reals.get(&node).copied();
-        let state = real.unwrap_or(self.behavior.node_states[node as usize]);
-        self.behavior.state_results[state as usize * count + position] == 1
+        let state = match self.behavior.node_reals.get(&node) {
+            Some(&state) => state,
+            None => self.behavior.state(node)?,
+        };
+        Ok(self.behavior.state_results[state as usize * count + position] == 1)
     }
 
-    fn is_fulfilled(&self, node: u32, promise: usize) -> bool {
-        self.solution.tableau.is_some()
-            && self.fulfilling[self.behavior.node_tableaux[node as usize] as usize
-                * self.solution.promises.len()
-                + promise]
+    fn is_fulfilled(&self, node: u32, promise: usize) -> Result<bool, Declined> {
+        Ok(self.solution.tableau.is_some()
+            && self.fulfilling
+                [self.behavior.tableau(node)? as usize * self.solution.promises.len() + promise])
     }
 
-    fn is_stuttering(&self, node: u32) -> bool {
-        self.behavior
-            .successors(node)
+    fn is_stuttering(&self, node: u32) -> Result<bool, Declined> {
+        Ok(self
+            .behavior
+            .successors(node)?
             .iter()
-            .position(|&next| next == node)
-            .is_some_and(|edge| self.is_allowed(node, edge))
+            .find(|&&[next, _]| next == node)
+            .is_some_and(|&[_, row]| self.is_allowed(row)))
     }
 
-    fn is_action_satisfied(&self) -> bool {
+    fn is_action_satisfied(&self) -> Result<bool, Declined> {
         let mut satisfied = vec![0u64; self.required.len()];
         let is_done = |satisfied: &[u64]| satisfied == self.required.as_slice();
         if is_done(&satisfied) {
-            return true;
+            return Ok(true);
         }
         for &node in &self.members {
-            for (edge, &next) in self.behavior.successors(node).iter().enumerate() {
-                if !self.is_member(next) || !self.is_allowed(node, edge) {
+            for &[next, row] in self.behavior.successors(node)?.iter() {
+                if !self.is_member(next) || !self.is_allowed(row) {
                     continue;
                 }
-                let row = self.row(node, edge);
                 for (word, (satisfied, mask)) in
                     satisfied.iter_mut().zip(&self.required).enumerate()
                 {
-                    *satisfied |= self.checker.step_word(row, word) & mask;
+                    *satisfied |= self.checker.step_word(row as usize, word) & mask;
                 }
                 if is_done(&satisfied) {
-                    return true;
+                    return Ok(true);
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     fn check_component(&mut self, root: u32) -> Result<Option<Lasso>, Declined> {
         let top = self.components.pop().unwrap_or(root);
-        if top == root && !self.is_stuttering(top) {
+        if top == root && !self.is_stuttering(top)? {
             self.links[top as usize] = MAXIMUM_LINK;
             return Ok(None);
         }
@@ -2153,34 +2211,39 @@ impl<'s> Search<'s> {
             }
             member = self.components.pop().unwrap_or(root);
         }
-        let is_state_satisfied = self.model.infinitely_often_states.iter().all(|&position| {
-            self.members
-                .iter()
-                .any(|&node| self.state_result(node, position))
-        });
-        if !is_state_satisfied || !self.is_action_satisfied() {
+        for &position in &self.model.infinitely_often_states {
+            if !self.any_member(|node| self.state_result(node, position))? {
+                return Ok(None);
+            }
+        }
+        if !self.is_action_satisfied()? {
             return Ok(None);
         }
-        let is_promised = (0..self.solution.promises.len()).all(|promise| {
-            self.members
-                .iter()
-                .any(|&node| self.is_fulfilled(node, promise))
-        });
-        if !is_promised {
-            return Ok(None);
+        for promise in 0..self.solution.promises.len() {
+            if !self.any_member(|node| self.is_fulfilled(node, promise))? {
+                return Ok(None);
+            }
         }
         let mut members_by_state: IntegerMap<u32, Vec<u32>> = IntegerMap::default();
         for &member in &self.members {
             members_by_state
-                .entry(self.behavior.node_states[member as usize])
+                .entry(self.behavior.state(member)?)
                 .or_default()
                 .push(member);
         }
         self.lasso(root, &members_by_state).map(Some)
     }
 
-    fn states_of(&self, nodes: impl Iterator<Item = u32>) -> Vec<u32> {
-        remove_repeats(nodes.map(|node| self.behavior.node_states[node as usize]))
+    fn any_member(
+        &self,
+        mut test: impl FnMut(u32) -> Result<bool, Declined>,
+    ) -> Result<bool, Declined> {
+        for &node in &self.members {
+            if test(node)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     // TLC's LiveWorker#printTrace: a prefix to the root, a greedy walk through the component
@@ -2193,7 +2256,7 @@ impl<'s> Search<'s> {
         let failed = || Declined::from("a liveness counterexample TLC failed to build");
         let behavior = self.behavior;
         let model = self.model;
-        let prefix = self.states_of(self.checker.path(self.index, root)?.into_iter().rev());
+        let prefix = behavior.states_of(self.checker.path(self.index, root)?.into_iter().rev())?;
         let mut cycle_stack: Vec<u32> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::from([root]);
         let mut state_done = vec![false; model.infinitely_often_states.len()];
@@ -2205,13 +2268,13 @@ impl<'s> Search<'s> {
             let count_at_start = remaining;
             loop {
                 for (slot, &position) in model.infinitely_often_states.iter().enumerate() {
-                    if !state_done[slot] && self.state_result(current, position) {
+                    if !state_done[slot] && self.state_result(current, position)? {
                         state_done[slot] = true;
                         remaining -= 1;
                     }
                 }
                 for (position, done) in promise_done.iter_mut().enumerate() {
-                    if !*done && self.is_fulfilled(current, position) {
+                    if !*done && self.is_fulfilled(current, position)? {
                         *done = true;
                         remaining -= 1;
                     }
@@ -2223,14 +2286,14 @@ impl<'s> Search<'s> {
                 let mut unvisited = None;
                 let count_before_actions = remaining;
                 let mut taken = None;
-                for (edge, &next) in behavior.successors(current).iter().enumerate() {
-                    if members_by_state.contains_key(&behavior.node_states[next as usize]) {
-                        if !self.is_member(next) || !self.is_allowed(current, edge) {
+                for &[next, row] in behavior.successors(current)?.iter() {
+                    if members_by_state.contains_key(&behavior.state(next)?) {
+                        if !self.is_member(next) || !self.is_allowed(row) {
                             continue;
                         }
                         last = Some(next);
                         for (slot, &position) in model.infinitely_often_actions.iter().enumerate() {
-                            if !action_done[slot] && self.is_action(current, edge, position) {
+                            if !action_done[slot] && self.is_action(row, position) {
                                 action_done[slot] = true;
                                 remaining -= 1;
                             }
@@ -2260,9 +2323,9 @@ impl<'s> Search<'s> {
                     let previous = cycle_stack.pop().ok_or_else(failed)?;
                     current = previous;
                     unvisited = behavior
-                        .successors(previous)
+                        .successors(previous)?
                         .iter()
-                        .copied()
+                        .map(|&[next, _]| next)
                         .find(|&next| self.is_member(next) && !seen.contains(&next));
                 }
                 let next = unvisited.ok_or_else(failed)?;
@@ -2273,7 +2336,7 @@ impl<'s> Search<'s> {
         }
         let mut postfix = self.closing_path(root, current, members_by_state)?;
         for &node in cycle_stack.iter().rev() {
-            let state = behavior.node_states[node as usize];
+            let state = behavior.state(node)?;
             if postfix.last() != Some(&state) {
                 postfix.push(state);
             }
@@ -2298,7 +2361,7 @@ impl<'s> Search<'s> {
             return Ok(Vec::new());
         }
         let behavior = self.behavior;
-        let start = behavior.node_states[end as usize];
+        let start = behavior.state(end)?;
         let mut parents: IntegerMap<u32, u32> = IntegerMap::default();
         let mut seen: HashSet<u32> = HashSet::from([start]);
         let mut queue: Vec<(u32, u32)> = Vec::new();
@@ -2306,8 +2369,8 @@ impl<'s> Search<'s> {
         let mut position = 0;
         loop {
             for &node in members_by_state.get(&state).map_or(&[][..], Vec::as_slice) {
-                for (edge, &next) in behavior.successors(node).iter().enumerate() {
-                    if next == node || !self.is_allowed(node, edge) {
+                for &[next, row] in behavior.successors(node)?.iter() {
+                    if next == node || !self.is_allowed(row) {
                         continue;
                     }
                     if next == root {
@@ -2321,7 +2384,7 @@ impl<'s> Search<'s> {
                         path.push(start);
                         return Ok(path);
                     }
-                    let next_state = behavior.node_states[next as usize];
+                    let next_state = behavior.state(next)?;
                     if !members_by_state.contains_key(&next_state) || !seen.insert(next_state) {
                         continue;
                     }
@@ -2374,11 +2437,11 @@ impl<'s> Search<'s> {
                 self.components.push(node);
                 let mut next_low_link = counter;
                 counter += 1;
-                for (edge, &next) in behavior.successors(node).iter().enumerate() {
+                for &[next, row] in behavior.successors(node)?.iter() {
                     if !behavior.is_written(next) {
                         continue;
                     }
-                    if !self.is_allowed(node, edge) {
+                    if !self.is_allowed(row) {
                         if self.links[next as usize] == UNVISITED {
                             queue.push(next);
                         }
@@ -2510,14 +2573,7 @@ pub fn check_shared(
     let shared = &shared;
     let mut reads: Vec<Vec<StateReads>> = (0..groups).map(|_| Vec::new()).collect();
     if let Some(tables) = answers.tables() {
-        let read = read_states(
-            &checker.terms,
-            &checker.solutions,
-            &checker.behaviors,
-            graph,
-            tables,
-            threads,
-        );
+        let read = read_states(&checker.terms, &checker.solutions, graph, tables, threads);
         for (behavior, read) in read.into_iter().enumerate() {
             reads[behavior % groups].push(read);
         }
@@ -2635,14 +2691,66 @@ mod tests {
         .unwrap();
         let mut checker = Checker::new(terms, root).unwrap();
         let first = [Checker::self_step(2, 2), Checker::self_step(0, 0)];
-        checker.add_plain_state(0, &first, &[1, 0], 0, false);
+        checker
+            .add_plain_state(0, &first, &[1, 0], 0, false)
+            .unwrap();
         let projected = [(2, 2), (0, 0), (2, 4), (1, 1), (0, 3)]
             .map(|(target, real)| Checker::self_step(target, real));
-        checker.add_plain_state(0, &projected, &[7, 8, 9, 10, 11], 1, true);
+        checker
+            .add_plain_state(0, &projected, &[7, 8, 9, 10, 11], 1, true)
+            .unwrap();
         let behavior = &checker.behaviors[0];
-        assert_eq!(behavior.successors(0), [2, 0]);
-        assert_eq!(behavior.successors(1), [2, 0, 2, 1]);
-        assert_eq!(behavior.edge_steps, [1, 0, 7, 8, 9, 10]);
+        assert_eq!(*behavior.successors(0).unwrap(), [[2, 1], [0, 0]]);
+        assert_eq!(
+            *behavior.successors(1).unwrap(),
+            [[2, 7], [0, 8], [2, 9], [1, 10]]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn spills_nodes_and_edges_only_above_the_configured_node_count() {
+        use crate::{Graph, Source, SpillTo, Tables};
+        use std::borrow::Cow;
+
+        let graph = Graph {
+            parents: &[-1, 0, 1],
+            edge_offsets: &[0, 1, 2, 2],
+            edges: &[1, 2],
+            fingerprints: &[3, 5, 7],
+            reals: None,
+            diameters: None,
+            levels: None,
+        };
+        let source = Source {
+            graph: &graph,
+            answers: &Tables {
+                graph: &graph,
+                tables: &[Some(&[0, 0, 0])],
+            },
+        };
+        let mut terms = Terms::default();
+        let root = read_formula(
+            &mut terms,
+            &[Term::Not, Term::Always, Term::Eventually, Term::State(0)],
+        )
+        .unwrap();
+        let mut checker = Checker::new(terms, root).unwrap();
+        checker.configure_spill(&SpillTo {
+            directory: std::env::temp_dir(),
+            states: Some(2),
+        });
+        checker.add_initial_state(&source, 0).unwrap();
+        checker.add_state(&source, 0).unwrap();
+        let graph = &checker.behaviors[0];
+        assert_eq!(graph.nodes.len(), 2);
+        assert!(matches!(graph.nodes.read(0..1).unwrap(), Cow::Borrowed(_)));
+        assert!(matches!(graph.successors(0).unwrap(), Cow::Borrowed(_)));
+        checker.add_state(&source, 1).unwrap();
+        let graph = &checker.behaviors[0];
+        assert_eq!(graph.nodes.len(), 3);
+        assert!(matches!(graph.nodes.read(0..1).unwrap(), Cow::Owned(_)));
+        assert!(matches!(graph.successors(0).unwrap(), Cow::Owned(_)));
     }
 
     #[test]

@@ -1146,6 +1146,7 @@ const MAXIMUM_GRAPH_STATES: usize = 4_000_000;
 
 #[derive(Default)]
 struct Graph {
+    spill: Option<SpillTo>,
     successor_counts: Vec<u32>,
     new_counts: Vec<u32>,
     edge_offsets: Vec<u32>,
@@ -6069,8 +6070,9 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     search.is_lambda_built = is_lambda_built;
     search.is_picking = is_picking;
     search.held = (model.is_recording_graph && is_printing_on).then(Vec::new);
-    search.graph = model.is_recording_graph.then(|| {
-        Graph::for_search(
+    search.graph = model.is_recording_graph.then(|| Graph {
+        spill: settings.spill.clone(),
+        ..Graph::for_search(
             &context,
             model.is_labelled,
             search.states.key_width.is_some(),
@@ -6085,7 +6087,11 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             .map(|property| to_terms(&property.formula))
             .collect();
         let property_terms: Vec<&[Term]> = properties.iter().map(Vec::as_slice).collect();
-        let checker = tla_live::Online::new(&to_terms(&model.live_formula), &property_terms);
+        let checker = tla_live::Online::new_with_spill(
+            &to_terms(&model.live_formula),
+            &property_terms,
+            settings.spill.as_ref(),
+        );
         let declined = match &checker {
             Err(declined) => Some(declined.0.as_str()),
             Ok(_) if search.states.key_width.is_some() || is_symmetric => {
@@ -8702,7 +8708,7 @@ fn accepted_at(
         .map(|property| to_terms(&property.formula))
         .collect();
     let property_terms: Vec<&[Term]> = properties.iter().map(Vec::as_slice).collect();
-    tla_live::find_accepted(
+    tla_live::find_accepted_with_spill(
         &to_terms(&model.live_formula),
         &property_terms,
         &tla_live::Graph {
@@ -8718,6 +8724,7 @@ fn accepted_at(
                 .then_some(&context.level_atoms[..]),
         },
         &answers,
+        graph.spill.as_ref(),
     )
     .ok()
 }
@@ -8850,7 +8857,7 @@ fn unanswered_at(
         .iter()
         .map(|table| table.unknown.is_none().then_some(&table.answers[..]))
         .collect();
-    tla_live::find_unanswered(
+    tla_live::find_unanswered_with_spill(
         &to_terms(&model.live_formula),
         &tla_live::Graph {
             parents: &search.states.parents[..count],
@@ -8862,6 +8869,7 @@ fn unanswered_at(
             levels,
         },
         &answers,
+        graph.spill.as_ref(),
     )
 }
 
@@ -8883,7 +8891,7 @@ fn replayed_unanswered(
         .enumerate()
         .map(|(state, &parent)| if state < found { 0 } else { parent })
         .collect();
-    tla_live::find_unanswered(
+    tla_live::find_unanswered_with_spill(
         &to_terms(&model.live_formula),
         &tla_live::Graph {
             parents: &parents,
@@ -8895,6 +8903,7 @@ fn replayed_unanswered(
             levels,
         },
         &answers,
+        graph.spill.as_ref(),
     )
 }
 
@@ -9217,7 +9226,7 @@ fn place_held_prints(
         .iter()
         .map(|table| table.unknown.is_none().then_some(&table.answers[..]))
         .collect();
-    let events = tla_live::added_events(
+    let events = tla_live::added_events_with_spill(
         &to_terms(&model.live_formula),
         &tla_live::Graph {
             parents: &search.states.parents[..count],
@@ -9229,6 +9238,7 @@ fn place_held_prints(
             levels: None,
         },
         &answers,
+        graph.spill.as_ref(),
     )
     .map_err(|_| "a stop the liveness checker doesn't follow in a model that prints")?;
     let stop = events
@@ -9637,7 +9647,7 @@ fn check_liveness(
         .iter()
         .map(|table| table.unknown.is_none().then_some(&table.answers[..]))
         .collect();
-    tla_live::check(
+    tla_live::check_with_spill(
         &to_terms(&model.live_formula),
         &property_terms,
         &tla_live::Graph {
@@ -9656,6 +9666,7 @@ fn check_liveness(
         &answers,
         is_effectful,
         threads,
+        graph.spill.as_ref(),
     )
 }
 
