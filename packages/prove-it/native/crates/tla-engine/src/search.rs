@@ -1320,6 +1320,32 @@ impl FingerprintSet {
         }
         self.reserve(count, Some(pool));
         let threads = pool.threads().min(count.div_ceil(FILL_PART)).max(1);
+        let is_indexed = self.indices.is_some();
+        let is_resolved = is_resolved && is_indexed;
+        if threads == 1 {
+            let mut statuses = Vec::with_capacity(count);
+            let mut indices = Vec::with_capacity(if is_resolved { count } else { 0 });
+            let mut next = first_index;
+            for &fingerprint in runs.iter().flat_map(|run| run.iter()) {
+                match self.find(fingerprint) {
+                    Ok(slot) => {
+                        statuses.push(FILL_SEEN);
+                        if is_resolved {
+                            indices.push(self.index(slot));
+                        }
+                    }
+                    Err(slot) => {
+                        self.insert(slot, fingerprint, next);
+                        statuses.push(FILL_NEW);
+                        if is_resolved {
+                            indices.push(next);
+                        }
+                        next += 1;
+                    }
+                }
+            }
+            return (statuses, indices);
+        }
         let shards = threads
             .next_power_of_two()
             .min(self.fingerprints.len())
@@ -1327,8 +1353,6 @@ impl FingerprintSet {
         let span = self.fingerprints.len() / shards;
         let span_bits = span.trailing_zeros();
         let shift = self.shift;
-        let is_indexed = self.indices.is_some();
-        let is_resolved = is_resolved && is_indexed;
         let part_length = count.div_ceil(threads);
         let parts = split_runs(runs, part_length);
 
@@ -3642,13 +3666,14 @@ impl Search<'_, States> {
         let signal = Signal::default();
         let reporter = &mut *self.reporter;
         let (generated, depth) = (self.generated, self.depth);
+        let stored = self.states.count();
         let report = |reporter: &mut dyn Reporter| {
             let found = counts
                 .iter()
                 .map(|counts| counts.found.load(Ordering::Relaxed))
                 .max()
                 .unwrap_or(0);
-            let distinct = (level.end + found) as u64;
+            let distinct = (stored + found) as u64;
             let expanded: usize = counts
                 .iter()
                 .map(|counts| counts.expanded.load(Ordering::Relaxed))
@@ -6435,6 +6460,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         let mut level_end = 0;
         search.level = 0;
         let mut level_start = (0, Instant::now(), 1);
+        let mut sample_at = None;
         let started_at = Instant::now();
         let mut progress_at = started_at + FIRST_PROGRESS;
         // TLC's check of the temporal properties on the graph of the states expanded so far, where
@@ -6540,10 +6566,13 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 search.reporter.checkpoint_finished();
                 last_checkpoint = Instant::now();
             }
-            if expanding == level_end {
+            let starts_level = expanding == level_end;
+            if starts_level {
                 search.level += 1;
                 search.level_first = expanding;
                 level_end = search.states.count();
+            }
+            if starts_level || sample_at == Some(expanding) {
                 let states = level_end - expanding;
                 let (previous_start, previous_at, previous_threads) = level_start;
                 let per_state = (expanding > previous_start).then(|| {
@@ -6561,11 +6590,15 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     1
                 };
                 let threads = thread_count.min(by_count.max(by_work)).min(states);
-                level_start = (
-                    expanding,
-                    Instant::now(),
-                    if is_shared { threads.max(1) as u32 } else { 1 },
-                );
+                sample_at = (is_shared && per_state.is_none() && threads == 1 && states > 2)
+                    .then_some(expanding + 1);
+                if starts_level || threads > 1 {
+                    level_start = (
+                        expanding,
+                        Instant::now(),
+                        if is_shared { threads.max(1) as u32 } else { 1 },
+                    );
+                }
                 if is_shared && threads > 1 {
                     debug_assert!(online.is_none() && search.held.is_none());
                     threads_used = threads_used.max(threads);
@@ -9448,6 +9481,36 @@ mod tests {
                 .count() as u64
                 <= capacity
         );
+    }
+
+    #[test]
+    fn fills_a_single_partition_in_run_order() {
+        let pool = Pool::new(4, 1 << 20);
+        let runs: &[&[u64]] = &[&[], &[91, 0, 7], &[0, 91, 12], &[]];
+        for indexed in [false, true] {
+            for resolve in [false, true] {
+                let mut set = FingerprintSet::new(indexed, None);
+                let slot = set.find(7).unwrap_err();
+                set.insert(slot, 7, 6);
+                let (statuses, indices) = set.fill(runs, &pool, 7, resolve);
+                assert_eq!(
+                    statuses,
+                    [
+                        FILL_NEW, FILL_NEW, FILL_SEEN, FILL_SEEN, FILL_SEEN, FILL_NEW
+                    ]
+                );
+                if indexed && resolve {
+                    assert_eq!(indices, [7, 8, 6, 8, 7, 9]);
+                } else {
+                    assert!(indices.is_empty());
+                }
+                if indexed {
+                    for (fingerprint, index) in [(7, 6), (91, 7), (0, 8), (12, 9)] {
+                        assert_eq!(set.index(set.find(fingerprint).unwrap()), index);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

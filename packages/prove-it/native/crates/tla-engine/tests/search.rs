@@ -18,13 +18,21 @@ impl Reporter for Quiet {
 }
 
 fn run(path: &str, settings: &Settings) -> SearchOutcome {
+    run_reported(path, settings, &mut Quiet)
+}
+
+fn run_reported(
+    path: &str,
+    settings: &Settings,
+    reporter: &mut (impl Reporter + Send),
+) -> SearchOutcome {
     let bytes = std::fs::read(format!(
         "{}/../../../tests/conformance/ir/{path}.ir",
         env!("CARGO_MANIFEST_DIR")
     ))
     .expect("a golden IR");
     let ir = tla_ir::decode(&bytes).expect("an IR that decodes");
-    tla_engine::on_nesting_stack(|| search(&ir, settings, &mut Quiet))
+    tla_engine::on_nesting_stack(|| search(&ir, settings, reporter))
 }
 
 // What a search found: its generated and distinct counts and depth, or where it stopped.
@@ -420,6 +428,61 @@ fn search_on_threads(
     let written = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_file(&log);
     (found, written)
+}
+
+#[test]
+fn shares_the_unexpanded_initial_states_after_a_costly_first_parent() {
+    struct Progress(Vec<[u64; 4]>);
+
+    impl Reporter for Progress {
+        fn initial_states_started(&mut self) {}
+        fn initial_states_progress(&mut self, _: u64) {}
+        fn initial_states(&mut self, _: u64, _: u64) {}
+        fn print(&mut self, _: &tla_values::Store, _: &tla_engine::Prints) {}
+        fn progress(&mut self, generated: u64, distinct: u64, queued: u64, depth: u64) {
+            self.0.push([generated, distinct, queued, depth]);
+        }
+        fn is_cancelled(&self) -> bool {
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        }
+    }
+
+    if std::thread::available_parallelism().map_or(1, std::num::NonZero::get) < 2 {
+        return;
+    }
+    let path = "examples/specifications/acp/ACP_SB_TLC";
+    let directory = tempdir("initial-frontier");
+    let mut progress = Progress(Vec::new());
+    let logs = [1, 4].map(|threads| {
+        let log = directory.join(format!("{threads}.ndjson"));
+        let settings = Settings {
+            threads,
+            stop_at: Some(2),
+            test_progress_at: Some(1),
+            state_log: Some(log.to_string_lossy().into_owned()),
+            ..Settings::default()
+        };
+        let outcome = run_reported(path, &settings, &mut progress);
+        let SearchOutcome::Stopped {
+            reason,
+            checkpoint: Some(checkpoint),
+            ..
+        } = outcome
+        else {
+            panic!("ACP did not stop at the second parent");
+        };
+        assert_eq!(reason, "stopped where PROVE_IT_STOP_AT asked");
+        assert_eq!(
+            (checkpoint.expanding, checkpoint.generated, checkpoint.count),
+            (2, 22, 22)
+        );
+        assert_eq!(checkpoint.out_degrees[7], 2);
+        std::fs::read(&log).expect("the state log")
+    });
+    assert_eq!(progress.0, [[15, 15, 14, 2]]);
+    assert_eq!(logs[0], logs[1]);
+    std::fs::remove_dir_all(directory).expect("remove the state logs");
 }
 
 // Threads sharing a level find the states one thread finds, in its order, with its counts, and

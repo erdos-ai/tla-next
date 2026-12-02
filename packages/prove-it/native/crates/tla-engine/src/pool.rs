@@ -20,7 +20,7 @@ struct Shared {
     posted: Mutex<Posted>,
     number: AtomicU64,
     is_posted: Condvar,
-    done: AtomicUsize,
+    remaining: AtomicUsize,
     finished: Condvar,
     finished_lock: Mutex<()>,
 }
@@ -37,7 +37,7 @@ impl Pool {
             posted: Mutex::new(Posted::default()),
             number: AtomicU64::new(0),
             is_posted: Condvar::new(),
-            done: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(0),
             finished: Condvar::new(),
             finished_lock: Mutex::new(()),
         });
@@ -87,7 +87,6 @@ impl Pool {
         };
         let scope = Scope {
             pool: self,
-            posted: Cell::new(0),
             is_posting: Cell::new(false),
             _scoped: scoped,
             scope: PhantomData,
@@ -100,7 +99,6 @@ impl Pool {
 /// A scope that posts rounds of jobs to a pool ([`Pool::scope`]).
 pub struct Scope<'scope, 'env: 'scope> {
     pool: &'scope Pool,
-    posted: Cell<usize>,
     is_posting: Cell<bool>,
     _scoped: MutexGuard<'scope, ()>,
     scope: PhantomData<&'scope mut &'env ()>,
@@ -158,17 +156,17 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         );
         self.wait();
         let shared = &self.pool.shared;
-        shared.done.store(0, Ordering::Release);
-        {
+        if count != 0 {
             let mut queue = shared
                 .posted
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             queue.jobs = posted;
+            shared.remaining.store(count, Ordering::Release);
             shared.number.fetch_add(1, Ordering::Release);
+            drop(queue);
+            shared.is_posted.notify_all();
         }
-        shared.is_posted.notify_all();
-        self.posted.set(count);
         self.is_posting.set(false);
         Round {
             scope: self,
@@ -176,25 +174,19 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         }
     }
 
-    fn is_done(&self) -> bool {
-        self.pool.shared.done.load(Ordering::Acquire) >= self.posted.get()
-    }
-
     fn wait(&self) {
         let shared = &self.pool.shared;
-        while !self.is_done() {
+        if shared.remaining.load(Ordering::Acquire) != 0 {
             let guard = shared
                 .finished_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !self.is_done() {
-                drop(
-                    shared
-                        .finished
-                        .wait_timeout(guard, Duration::from_millis(1))
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-            }
+            drop(
+                shared
+                    .finished
+                    .wait_while(guard, |_| shared.remaining.load(Ordering::Acquire) != 0)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
         }
     }
 }
@@ -282,12 +274,13 @@ fn serve(shared: &Shared, index: usize, threads: usize) {
             };
             if let Some(job) = job {
                 job();
-                shared.done.fetch_add(1, Ordering::AcqRel);
-                let _guard = shared
-                    .finished_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                shared.finished.notify_all();
+                if shared.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _guard = shared
+                        .finished_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    shared.finished.notify_one();
+                }
             }
         }
     }
@@ -439,6 +432,19 @@ mod tests {
             totals.push(total);
         }
         assert_eq!(totals, vec![39, 739, 1439]);
+    }
+
+    #[test]
+    fn an_empty_round_still_waits_for_the_previous_round() {
+        let pool = Pool::new(2, 1 << 20);
+        let completed = AtomicUsize::new(0);
+        pool.scope(|scope| {
+            let first = scope.post((0..5).map(|_| || completed.fetch_add(1, Ordering::Relaxed)));
+            assert!(scope.run(std::iter::empty::<fn()>()).is_empty());
+            assert_eq!(completed.load(Ordering::Relaxed), 5);
+            assert_eq!(scope.run([|| 7]), vec![7]);
+            assert_eq!(first.join().len(), 5);
+        });
     }
 
     #[test]
