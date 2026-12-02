@@ -106,10 +106,12 @@ fn builtin_flags(environment: &Environment, name: &str) -> u32 {
         .builtins
         .get(name)
         .map_or(0, |builtin| builtin.flags);
-    // TLCExt's Java TLCGetOrDefault has no minimum level, so `getLevelBound` counts it constant
-    // and `processConstantDefns` computes a definition that reads it as TLC starts, when it reads
-    // no register yet and gives the default.
-    if name == "TLCGetOrDefault" && flags & tla_ir::Builtin::TABLE as u32 == 0 {
+    // TLCGetOrDefault and the operators _Track calls have no minimum level. TLC computes
+    // their constant-level definitions before it constructs the checker and its workers.
+    if flags & tla_ir::Builtin::TABLE as u32 == 0
+        && (name == "TLCGetOrDefault"
+            || name == "_Track" && flags & tla_ir::Builtin::EXTERNAL_CLASS as u32 == 0)
+    {
         flags & !BUILTIN_STATE_LEVEL
     } else {
         flags

@@ -363,6 +363,7 @@ pub enum DotWrite {
 
 pub trait Reporter {
     fn dfid_level(&mut self, _level: u32, _generated: u64, _distinct: u64) {}
+    fn dfid_expanded(&mut self, _depth: u32, _fingerprint: u64) {}
     fn initial_states_started(&mut self);
     fn initial_states_progress(&mut self, count: u64);
     fn initial_states(&mut self, generated: u64, distinct: u64);
@@ -668,6 +669,9 @@ pub enum SearchOutcome {
         /// again at each use.
         failed_startup: Vec<bool>,
     },
+    DfidAssumptionRegisterFailure {
+        name: String,
+    },
     DfidViolation(Box<Violation>),
     DfidNextFailure(Box<Violation>),
     DfidInvariantFailure(Box<Violation>),
@@ -676,6 +680,14 @@ pub enum SearchOutcome {
     /// show (`DFIDModelChecker.modelCheckImpl` reports it as an exception it didn't expect).
     DfidInitialFailure(Box<Violation>),
     DfidActionFailure(Box<Violation>),
+    DfidInitialRegisterFailure {
+        state: Option<Vec<Id>>,
+        store: Box<Store>,
+        replay_output: Vec<Printed>,
+        replay_failed: bool,
+        generated: u64,
+        distinct: u64,
+    },
     DfidInitialIncomplete {
         state: Vec<Id>,
         store: Box<Store>,
@@ -966,6 +978,7 @@ pub(crate) const SEQ_COMPARED: &str = "compared Seq(S) with a non-overridden val
 
 const TLC_FAILURES: &[&str] = &[
     crate::machine::TRACE_OF_INCOMPLETE_STATE,
+    crate::dfid::NO_WORKER.0,
     "a temporal formula in a state",
     "enumerated ANY",
     tla_values::fingerprint::ANY_FINGERPRINT.0,
@@ -2252,6 +2265,28 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
             .get_state(&machine.store, &self.key, self.states.order())
     }
 
+    fn dfid_init(
+        &mut self,
+        machine: &mut Machine<'_>,
+        context: &EngineContext,
+        generated: &mut usize,
+    ) -> Outcome<()> {
+        let mut initial = Vec::new();
+        (context.init)(machine, &mut |machine: &mut Machine<'_>| {
+            machine.is_before_initial_state = false;
+            initial.push(machine.current().to_vec());
+            Ok(())
+        })?;
+        machine.is_before_initial_state = false;
+        *generated = initial.len();
+        for state in initial {
+            let epoch = machine.next_epoch();
+            machine.set_current(&state, epoch);
+            self.visit_initial(machine, context)?;
+        }
+        Ok(())
+    }
+
     fn visit_initial(&mut self, machine: &mut Machine<'_>, context: &EngineContext) -> Outcome<()> {
         let count = self.initial_generated;
         if count > 1 && count.is_power_of_two() {
@@ -2344,6 +2379,18 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                 self.set_distinct(machine, self.states.count() + 1)?;
                 self.set_counts(machine, count + 1, count + 1, 1)?;
             }
+            // DFID inserts the fingerprint before checking properties. Its replay skips that state.
+            let note_property_error = |search: &mut Self, machine: &Machine<'_>, site, bail| {
+                let distinct = (search.states.count() + usize::from(is_in_model)) as u64;
+                if bail == crate::dfid::NO_WORKER
+                    && let Some((fingerprint, Err(slot))) = found
+                {
+                    search
+                        .states
+                        .add(machine.current(), &search.key, fingerprint, slot, -1);
+                }
+                search.note_initial_error(machine, site, distinct, bail)
+            };
             let mut failing = None;
             let mut violated_owner = None;
             for (position, invariant) in context.initial_invariants.iter().enumerate() {
@@ -2373,9 +2420,8 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                     }
                     Err(bail) => {
                         let owner = context.initial_invariant_owners[position] as u32;
-                        let distinct = (self.states.count() + usize::from(is_in_model)) as u64;
                         let site = ErrorSite::InitialInvariant(owner);
-                        return Err(self.note_initial_error(machine, site, distinct, bail));
+                        return Err(note_property_error(self, machine, site, bail));
                     }
                 }
             }
@@ -2418,9 +2464,8 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                         return Err(Bail("a property violated in an initial state"));
                     }
                     Err(bail) => {
-                        let distinct = (self.states.count() + usize::from(is_in_model)) as u64;
                         let site = ErrorSite::InitialPredicate(position as u32);
-                        return Err(self.note_initial_error(machine, site, distinct, bail));
+                        return Err(note_property_error(self, machine, site, bail));
                     }
                 }
             }
@@ -5072,6 +5117,7 @@ fn run_startup(
             machine.set_slot(TRACE_SLOT, tla_values::store::EMPTY_TUPLE);
             machine.trace_epoch = Some(u64::MAX);
         }
+        machine.dfid_waiting_for_worker = settings.dfid.is_some();
         let assumed = check_assumptions(machine, startup, 0, is_native);
         machine.trace_epoch = kept;
         assumed?
@@ -5706,7 +5752,13 @@ pub(crate) fn start(
             if let Some(name) = assumed.violated {
                 return Err(Box::new(SearchOutcome::AssumptionViolated { name }));
             }
-            if let Some((position, _)) = assumed.failed {
+            if let Some((position, bail)) = assumed.failed {
+                if bail == crate::dfid::NO_WORKER {
+                    let (_, name, _) = &context.startup.assumptions[position as usize];
+                    return Err(Box::new(SearchOutcome::DfidAssumptionRegisterFailure {
+                        name: name.clone(),
+                    }));
+                }
                 return Err(Box::new(SearchOutcome::AssumptionFailed {
                     position,
                     failed_startup: started
@@ -5889,6 +5941,7 @@ fn search_compiler<'a>(ir: &'a Ir, store: &'a mut Store, settings: &Settings) ->
     let mut compiler = Compiler::new(ir, store, settings.compile);
     compiler.workers = settings.workers;
     compiler.is_native = settings.is_violation_reported;
+    compiler.is_dfid = settings.dfid.is_some();
     compiler.json_files = settings.json_files.clone();
     compiler.adopter = settings.adopter.clone();
     compiler.terse_printer = settings.terse_printer.clone();
@@ -6158,6 +6211,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     let mut checkpoint_possible = search.possible.clone();
     let mut initial_states = (0, 0);
     let mut dfid_initial_count = 0usize;
+    let mut dfid_register_failure = None;
     let mut is_past_initial = false;
     let mut workers: Vec<Worker<'_>> = Vec::new();
     let mut pool: Option<Pool> = None;
@@ -6309,19 +6363,30 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         machine.is_before_initial_state = true;
         let generation = machine.begin_generation(true);
         if settings.dfid.is_some() {
-            let mut initial = Vec::new();
-            (context.init)(&mut machine, &mut |machine: &mut Machine<'_>| {
-                machine.is_before_initial_state = false;
-                initial.push(machine.current().to_vec());
-                Ok(())
-            })?;
-            machine.is_before_initial_state = false;
-            dfid_initial_count = initial.len();
-            for state in initial {
-                let epoch = machine.next_epoch();
-                machine.set_current(&state, epoch);
-                search.visit_initial(&mut machine, &context)?;
+            let result = search.dfid_init(&mut machine, &context, &mut dfid_initial_count);
+            if result == Err(crate::dfid::NO_WORKER) {
+                let state = search.violation.take().and_then(|found| found.last);
+                if state.is_some() && machine.program.holds_collapsed() {
+                    return Err(Bail("DFID initial failure has an unrenderable value"));
+                }
+                search.flush(&mut machine);
+                machine.set_current(&unassigned, 0);
+                machine.set_next(&unassigned);
+                machine.reset_assigned();
+                machine.set_slot(LEVEL_SLOT, zero);
+                machine.is_before_initial_state = true;
+                search.generated = 0;
+                search.initial_generated = 0;
+                dfid_initial_count = 0;
+                let replay = search.dfid_init(&mut machine, &context, &mut dfid_initial_count);
+                if let Err(bail) = replay
+                    && bail != crate::dfid::NO_WORKER
+                {
+                    return Err(bail);
+                }
+                dfid_register_failure = Some((state, replay.is_err()));
             }
+            result?;
         } else if distributed_safety {
             let mut stopped = None;
             let walk = (context.init)(&mut machine, &mut |machine: &mut Machine<'_>| {
@@ -6592,6 +6657,8 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     search.expanding = search.states.count();
                     return Ok(());
                 }
+                machine.dfid_waiting_for_worker = false;
+                machine.registers.named.clear();
                 search.dfid_level = limit_now;
                 search.reporter.dfid_level(
                     limit_now,
@@ -6616,6 +6683,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         search.current.clear();
                         search.current.extend_from_slice(state);
                         let fingerprint = search.states.fingerprints[index];
+                        search.reporter.dfid_expanded(depth, fingerprint);
                         search.dfid_leaf = leaf;
                         search.dfid_statuses =
                             Some(std::mem::replace(statuses, crate::dfid::Statuses::new()));
@@ -7254,6 +7322,16 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             symmetry: named_group.clone(),
         }
     };
+    if let Some((state, replay_failed)) = dfid_register_failure {
+        return SearchOutcome::DfidInitialRegisterFailure {
+            state,
+            store: Box::new(machine.store),
+            replay_output: machine.output,
+            replay_failed,
+            generated: dfid_initial_count as u64,
+            distinct: search.states.count() as u64,
+        };
+    }
     if machine.declined_worker_print {
         return SearchOutcome::Declined(DISTRIBUTED_WORKER_PRINT.0.into());
     }

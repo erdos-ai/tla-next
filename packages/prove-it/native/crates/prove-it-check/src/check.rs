@@ -724,6 +724,8 @@ pub(crate) struct Relay<'ir> {
     /// With -coverage, how many more progress reports TLC prints before the one it follows with
     /// a coverage report (`count` in `AbstractChecker.runTLC`).
     coverage_countdown: Option<i32>,
+    dfid_iteration: u32,
+    dfid_expansions: Option<Vec<tla_trace::DfidExpansion>>,
     is_coverage_reached: bool,
     is_declined: bool,
     dfid: Option<u32>,
@@ -769,6 +771,8 @@ impl<'ir> Relay<'ir> {
             is_periodic: false,
             is_periodic_reached: false,
             coverage_countdown: None,
+            dfid_iteration: 0,
+            dfid_expansions: None,
             is_coverage_reached: false,
             is_declined: false,
             dfid: None,
@@ -950,7 +954,22 @@ impl Reporter for Relay<'_> {
         }
     }
 
+    fn dfid_expanded(&mut self, depth: u32, fingerprint: u64) {
+        if let Some(expansions) = &mut self.dfid_expansions {
+            if expansions.len() == tla_engine::MAX_COVERAGE_STEPS {
+                self.dfid_expansions = None;
+            } else {
+                expansions.push(tla_trace::DfidExpansion {
+                    iteration: self.dfid_iteration,
+                    depth,
+                    fingerprint,
+                });
+            }
+        }
+    }
+
     fn dfid_level(&mut self, level: u32, generated: u64, distinct: u64) {
+        self.dfid_iteration = level;
         let _ = self
             .sender
             .send(Event::DfidLevel(level, generated, distinct));
@@ -1841,36 +1860,23 @@ fn check_spec(
         fingerprint_index: fingerprint_index as u64,
         workers: workers as u64,
     };
+    let simulation = get_simulation(args);
+    let dfid = args
+        .first("-dfid")
+        .filter(|_| simulation.is_none())
+        .and_then(|value| value.parse::<u32>().ok());
     // With several workers TLC's counts depend on how the workers interleave.
-    if args.has("-coverage") && workers > 1 {
+    if args.has("-coverage") && workers > 1 && dfid.is_none() {
         return report_not_native(
             printer,
             "coverage on more than one worker is timing-dependent in TLC",
         );
     }
-    let dfid = args
-        .first("-dfid")
-        .and_then(|value| value.parse::<u32>().ok());
-    if dfid.is_some() && args.has("-coverage") {
-        return report_not_native(printer, "DFID with coverage");
-    }
-    let simulation = get_simulation(args);
-    if dfid.is_some() && simulation.is_some() {
-        return report_not_native(printer, "DFID with simulation");
-    }
-    if args.has("-coverage") {
-        match &simulation {
-            Some(simulation) if simulation.traces.is_none() => {
-                return report_not_native(
-                    printer,
-                    "coverage of a simulation without end, which TLC reports part way through",
-                );
-            }
-            Some(simulation) if simulation.is_generated => {
-                return report_not_native(printer, "coverage of a generated simulation");
-            }
-            _ => {}
-        }
+    if args.has("-coverage") && simulation.as_ref().is_some_and(|sim| sim.traces.is_none()) {
+        return report_not_native(
+            printer,
+            "coverage of a simulation without end, which TLC reports part way through",
+        );
     }
     // -difftrace changes how TLC prints a trace, which the binary follows for the model
     // checker's traces alone: the simulator also leaves out stuttering steps, DFID diffs the
@@ -2583,6 +2589,7 @@ fn check_spec(
                 root_extendees: &root_extendees,
                 appended,
                 runtime: tla_front::model::RuntimeOptions {
+                    dfid_coverage: dfid.is_some() && args.has("-coverage"),
                     debug: printer.is_debug,
                     invariants: &debugger_modules
                         .iter()
@@ -2877,21 +2884,10 @@ fn check_spec(
             }
         }
     }
-    // The front end gives a spec without variables FALSE for Init and Next, whether or not the
-    // specification has a next-state relation, but DFIDModelChecker reports success right after
-    // the initial states only where TLC has no action (`getActions().length == 0`).
+    // Variable-free lowering can substitute FALSE for an absent Next. DFIDModelChecker
+    // returns after Init when getActions() is empty.
     if dfid.is_some() && ir.variables.is_empty() && !front.has_next {
         ir.model.next = None;
-    }
-    // DFIDModelChecker keeps no worker of its own in `workers` before it searches, which
-    // TLCGetOrDefault, as _Track applies it, then fails to read.
-    if dfid.is_some()
-        && ir
-            .builtins
-            .iter()
-            .any(|builtin| &*ir.texts[builtin.name as usize] == "_Track")
-    {
-        return report_not_native(printer, "DFID of a spec that applies _Track");
     }
     if let Some(run) = tla_values::written::current() {
         run.set_terse(args.has("-terse") && may_build_lazy_value(&ir));
@@ -3201,6 +3197,12 @@ fn check_spec(
     if printer.is_debug && ir.model.actions.is_empty() {
         return report_not_native(printer, "-debug for a model without a next-state action");
     }
+    if (dfid.is_some() || simulation.is_some())
+        && args.has("-coverage")
+        && coverage::repeats_constraint(&ir)
+    {
+        return report_not_native(printer, "coverage of a repeated constraint");
+    }
     let ir = Arc::new(ir);
     let (_debug_server, session) = match args.get("-debugger") {
         None => (None, None),
@@ -3289,14 +3291,9 @@ fn check_spec(
             Some("-continue with a POSTCONDITION")
         } else if dumps.has_command_line_dumps() {
             Some("-continue with -dumpTrace")
-        } else if is_built_in(&[
-            "Print",
-            "PrintT",
-            "AssertEq",
-            "TLCSet",
-            "TLCGetAndSet",
-            "_Track",
-        ]) {
+        } else if is_built_in(&["Print", "PrintT", "AssertEq", "TLCSet", "TLCGetAndSet"])
+            || (dfid.is_none() && is_built_in(&["_Track"]))
+        {
             // TLC prints what the spec prints as it evaluates, before the violation it then
             // reports, and sets its registers again as it rebuilds each trace (`printTrace`),
             // which the search goes on reading.
@@ -3499,7 +3496,7 @@ fn check_spec(
     let dump_line_end = printer.host.platform().line_end();
     let mut waiting_initial = 0;
     let mut last_progress = (0, 0);
-    let (outcome, assumed_printed, (dumped, dotted)) = alongside(
+    let (outcome, assumed_printed, (dumped, dotted), dfid_expansions) = alongside(
         move || {
             let ir = ir_ref;
             let mut relay = Relay::new(
@@ -3519,6 +3516,8 @@ fn check_spec(
             relay.is_scoped_substituted = is_scoped_substituted;
             relay.dfid = settings.dfid;
             relay.coverage_countdown = coverage::get_countdown(args);
+            relay.dfid_expansions =
+                (settings.dfid.is_some() && relay.coverage_countdown.is_some()).then(Vec::new);
             relay.checkpoint_pause = checkpoint_pause;
             relay.debugger = session;
             relay.is_mp_debug = args.has("-debug");
@@ -3533,7 +3532,12 @@ fn check_spec(
                 None if dot.is_some() => (None, None),
                 None => (relay.dumped, None),
             };
-            (outcome, relay.assumed_printed, (dumped, dotted))
+            (
+                outcome,
+                relay.assumed_printed,
+                (dumped, dotted),
+                relay.dfid_expansions,
+            )
         },
         || {
             loop {
@@ -3881,6 +3885,7 @@ fn check_spec(
     let is_stateless = matches!(
         outcome,
         SearchOutcome::Declined(_)
+            | SearchOutcome::DfidAssumptionRegisterFailure { .. }
             | SearchOutcome::AssumptionViolated { .. }
             | SearchOutcome::ConfigError { .. }
             | SearchOutcome::StartupException { .. }
@@ -3890,7 +3895,9 @@ fn check_spec(
         match &outcome {
             SearchOutcome::Complete { .. }
             | SearchOutcome::DfidLimited { .. }
-            | SearchOutcome::DfidUnsupported { .. } => {}
+            | SearchOutcome::DfidUnsupported { .. }
+            | SearchOutcome::DfidInitialRegisterFailure { .. }
+            | SearchOutcome::DfidAssumptionRegisterFailure { .. } => {}
             SearchOutcome::Stopped {
                 violation: Some(violation),
                 ..
@@ -3999,7 +4006,7 @@ fn check_spec(
     }
     // TLC counts into its cost model as it rebuilds the trace of each violation -continue carries
     // it past, which the coverage pass doesn't count.
-    if args.has("-coverage") && is_continued_past {
+    if args.has("-coverage") && dfid.is_none() && is_continued_past {
         return report_not_native(
             printer,
             "coverage of a run -continue carried past a violation",
@@ -4007,14 +4014,27 @@ fn check_spec(
     }
     if args.has("-coverage") {
         let directories: Vec<&Path> = directories.iter().map(Path::new).collect();
-        match coverage::compute(
-            &ir,
-            &outcome,
-            printer.host,
-            &directories,
-            args.has("-fp").then_some(fingerprint_index),
-            invariants.len(),
-        ) {
+        let report = if dfid.is_some() {
+            coverage::compute_dfid(
+                &ir,
+                &outcome,
+                printer,
+                &directories,
+                fingerprint_index,
+                invariants.len(),
+                dfid_expansions.as_deref(),
+            )
+        } else {
+            coverage::compute(
+                &ir,
+                &outcome,
+                printer.host,
+                &directories,
+                args.has("-fp").then_some(fingerprint_index),
+                invariants.len(),
+            )
+        };
+        match report {
             Ok(messages) => printer.coverage = Some(messages),
             Err(why) => return report_not_native(printer, &why),
         }
@@ -4259,6 +4279,16 @@ fn check_spec(
         }
         SearchOutcome::Declined(reason) => {
             return report_not_native(printer, &format!("the engine declined: {reason}"));
+        }
+        SearchOutcome::DfidAssumptionRegisterFailure { name } => {
+            printer.outcome.status = Some("assumption-violation");
+            let message = dfid_register_error(printer.is_tool);
+            printer.report(
+                2105,
+                &format!("Evaluating assumption {name} failed.\n{message}"),
+            );
+            print_finished(printer, start);
+            return ASSUMPTION_VIOLATION;
         }
         SearchOutcome::AssumptionFailed {
             position,
@@ -4646,6 +4676,57 @@ fn check_spec(
         SearchOutcome::Invariant(reason) => {
             return report_not_native(printer, &format!("an engine invariant failed: {reason}"));
         }
+        SearchOutcome::DfidInitialRegisterFailure {
+            state,
+            store,
+            replay_output,
+            replay_failed,
+            generated,
+            distinct,
+        } => {
+            use tla_engine::machine::Printed;
+            let message = dfid_register_error(printer.is_tool);
+            printer.outcome.status = Some("error");
+            if let Some(state) = state {
+                let text = match crate::trace::incomplete_initial_text(&ir, &store, &state) {
+                    Ok(text) => text,
+                    Err(tla_trace::Unsupported(reason)) => {
+                        return report_not_native(printer, &reason);
+                    }
+                };
+                printer.report(
+                    2102,
+                    &format!("{message}\nWhile working on the initial state:\n{text}"),
+                );
+            } else {
+                print_dfid_initial_exception(printer, "tlc2.tool.EvalException", &message);
+            }
+            for printed in replay_output {
+                match printed {
+                    Printed::Values(prints) => match format_printed(&store, &prints) {
+                        Some(text) => printer.printed(&text),
+                        None => {
+                            return report_not_native(
+                                printer,
+                                "printing a value whose text depends on how TLC built it",
+                            );
+                        }
+                    },
+                    Printed::Warning(warning) => {
+                        if let Err(reason) = printer.runtime_warning(&ir, &warning) {
+                            return report_not_native(printer, reason);
+                        }
+                    }
+                    Printed::InitialStates(_) => {}
+                }
+            }
+            if replay_failed {
+                print_dfid_nested_tool(printer);
+            }
+            print_dfid_summary(printer, generated, distinct);
+            print_finished(printer, start);
+            return if replay_failed { 75 } else { SUCCESS };
+        }
         SearchOutcome::DfidInitialIncomplete {
             state,
             store,
@@ -4683,10 +4764,6 @@ fn check_spec(
                     "DFID incomplete trace holds a value whose printed shape is not retained",
                 );
             }
-            // TLC trace exploration ignores TLC_STATE_PRINT1, and DFID skips the postcondition that writes the trace .bin.
-            if dumps.has_command_line_dumps() {
-                return report_not_native(printer, "DFID incomplete trace with -dumpTrace");
-            }
             return print_dfid_incomplete(
                 printer,
                 &ir,
@@ -4711,7 +4788,6 @@ fn check_spec(
                             | "TestRandomSetOfSubsets"
                             | "TLCSet"
                             | "TLCGetAndSet"
-                            | "_Track"
                     )
                 })
             {
@@ -4761,7 +4837,6 @@ fn check_spec(
                             | "TestRandomSetOfSubsets"
                             | "TLCSet"
                             | "TLCGetAndSet"
-                            | "_Track"
                     )
                 })
             {
@@ -4786,7 +4861,6 @@ fn check_spec(
                             | "TestRandomSetOfSubsets"
                             | "TLCSet"
                             | "TLCGetAndSet"
-                            | "_Track"
                     )
                 })
             {
@@ -4812,7 +4886,6 @@ fn check_spec(
                             | "TestRandomSetOfSubsets"
                             | "TLCSet"
                             | "TLCGetAndSet"
-                            | "_Track"
                     )
                 })
             {
@@ -4838,15 +4911,7 @@ fn check_spec(
             generated,
             distinct,
         } => {
-            if printer.is_tool {
-                let date = printer.date();
-                printer.print(2206, Level::None, &format!("Progress(-1) at {date}: {generated} states generated, {distinct} distinct states found, -1 states left on queue."));
-            }
-            printer.print(
-                2204,
-                Level::None,
-                &format!("{generated} states generated, {distinct} distinct states found."),
-            );
+            print_dfid_summary(printer, generated, distinct);
             print_finished(printer, start);
             return if dfid.is_some_and(|limit| limit >= 2) {
                 SUCCESS
@@ -4866,19 +4931,11 @@ fn check_spec(
             threads,
         ))
     } else if dfid.is_some() {
-        match crate::summary::dfid_fingerprint_distance(&fingerprints) {
-            Some(distance) if distance > 0 => Some(distance as u64),
-            // `reportSuccess` divides 1 by the distance, which throws before it reports success.
-            Some(0) if counts.generated > 0 => {
-                return print_dfid_division_by_zero(
-                    printer,
-                    counts.generated,
-                    counts.distinct,
-                    start,
-                );
-            }
-            _ => return report_not_native(printer, "DFID fingerprint distance is negative"),
+        let distance = crate::summary::dfid_fingerprint_distance(&fingerprints);
+        if distance == 0 && counts.generated > 0 {
+            return print_dfid_division_by_zero(printer, counts.generated, counts.distinct, start);
         }
+        Some(distance)
     } else {
         fingerprint_distance(counts.distinct, counts.generated, &fingerprints, threads)
     };
@@ -4919,18 +4976,7 @@ fn check_spec(
     };
     if dfid.is_some() {
         printer.outcome.counts = statistics.counts();
-        if printer.is_tool {
-            let date = printer.date();
-            printer.print(2206, Level::None, &format!("Progress(-1) at {date}: {} states generated, {} distinct states found, -1 states left on queue.", counts.generated, counts.distinct));
-        }
-        printer.print(
-            2204,
-            Level::None,
-            &format!(
-                "{} states generated, {} distinct states found.",
-                counts.generated, counts.distinct
-            ),
-        );
+        print_dfid_summary(printer, counts.generated, counts.distinct);
         print_finished(printer, start);
         return SUCCESS;
     }
@@ -5035,6 +5081,21 @@ pub(crate) fn print_statistics(printer: &mut Printer, statistics: &Statistics, s
     );
 }
 
+fn print_dfid_summary(printer: &mut Printer, generated: u64, distinct: u64) {
+    if let Some(messages) = printer.coverage.take() {
+        coverage::print(printer, &messages);
+    }
+    if printer.is_tool {
+        let date = printer.date();
+        printer.print(2206, Level::None, &format!("Progress(-1) at {date}: {generated} states generated, {distinct} distinct states found, -1 states left on queue."));
+    }
+    printer.print(
+        2204,
+        Level::None,
+        &format!("{generated} states generated, {distinct} distinct states found."),
+    );
+}
+
 // `DFIDModelChecker.modelCheckImpl`: where computing the initial states throws before TLC has a
 // state (`errState`), TLC reports the exception as one it didn't expect, replays the initial
 // states with its call stack and, as that throws again, reports its `Tool` in place of the
@@ -5052,13 +5113,30 @@ fn print_dfid_initial_failure(
         &failure.text
     };
     printer.outcome.status = Some("error");
+    print_dfid_initial_exception(printer, failure.class_name, message);
+    print_dfid_nested_tool(printer);
+    print_dfid_summary(printer, 0, 0);
+    print_finished(printer, start);
+    Ok(75)
+}
+
+fn print_dfid_initial_exception(printer: &mut Printer, class_name: &str, message: &str) {
     printer.report(
         code::GENERAL,
-        &format!(
-            "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nThe error occurred when TLC was computing initial states.\nThe exception was a {}\n: {message}",
-            failure.class_name
-        ),
+        &format!("TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nThe error occurred when TLC was computing initial states.\nThe exception was a {class_name}\n: {message}"),
     );
+}
+
+fn dfid_register_error(is_tool: bool) -> String {
+    const FAILURE: &str = "Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.module.TLCExt.tlcGetOrDefault(tlc2.value.impl.Value,tlc2.value.impl.Value),\nbut it produced the following error:\nCannot invoke \"tlc2.util.IdThread.getNamedRegister(util.UniqueString)\" because \"this.workers[i]\" is null";
+    if is_tool {
+        format!("@!@!@STARTMSG 2154:0 @!@!@\n{FAILURE}\n@!@!@ENDMSG 2154 @!@!@")
+    } else {
+        FAILURE.to_owned()
+    }
+}
+
+fn print_dfid_nested_tool(printer: &mut Printer) {
     // `Object.toString` of TLC's `Tool`: its class and identity hash.
     let identity = (std::process::id() as u64)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -5071,21 +5149,6 @@ fn print_dfid_initial_failure(
             "The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\ntlc2.tool.impl.FastTool@{identity:x}"
         ),
     );
-    if printer.is_tool {
-        let date = printer.date();
-        printer.print(
-            2206,
-            Level::None,
-            &format!("Progress(-1) at {date}: 0 states generated, 0 distinct states found, -1 states left on queue."),
-        );
-    }
-    printer.print(
-        2204,
-        Level::None,
-        "0 states generated, 0 distinct states found.",
-    );
-    print_finished(printer, start);
-    Ok(75)
 }
 
 fn print_dfid_division_by_zero(
@@ -5099,15 +5162,7 @@ fn print_dfid_division_by_zero(
         code::GENERAL,
         "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.ArithmeticException\n: Division by zero",
     );
-    if printer.is_tool {
-        let date = printer.date();
-        printer.print(2206, Level::None, &format!("Progress(-1) at {date}: {generated} states generated, {distinct} distinct states found, -1 states left on queue."));
-    }
-    printer.print(
-        2204,
-        Level::None,
-        &format!("{generated} states generated, {distinct} distinct states found."),
-    );
+    print_dfid_summary(printer, generated, distinct);
     print_finished(printer, start);
     255
 }
@@ -5159,18 +5214,7 @@ fn print_dfid_initial_invariant_failure(
         ),
     );
     let counts = &violation.counts;
-    if printer.is_tool {
-        let date = printer.date();
-        printer.print(2206, Level::None, &format!("Progress(-1) at {date}: {} states generated, {} distinct states found, -1 states left on queue.", counts.generated, counts.distinct));
-    }
-    printer.print(
-        2204,
-        Level::None,
-        &format!(
-            "{} states generated, {} distinct states found.",
-            counts.generated, counts.distinct
-        ),
-    );
+    print_dfid_summary(printer, counts.generated, counts.distinct);
     print_finished(printer, start);
     Ok(0)
 }
@@ -5241,18 +5285,7 @@ fn print_dfid_action_failure(
         print_call_stack(printer, ir, &stack);
     }
     let counts = &violation.counts;
-    if printer.is_tool {
-        let date = printer.date();
-        printer.print(2206, Level::None, &format!("Progress(-1) at {date}: {} states generated, {} distinct states found, -1 states left on queue.", counts.generated, counts.distinct));
-    }
-    printer.print(
-        2204,
-        Level::None,
-        &format!(
-            "{} states generated, {} distinct states found.",
-            counts.generated, counts.distinct
-        ),
-    );
+    print_dfid_summary(printer, counts.generated, counts.distinct);
     print_finished(printer, start);
     Ok(13)
 }
@@ -5346,18 +5379,7 @@ fn print_dfid_next_failure(
         print_call_stack(printer, ir, &failure.call_stack);
     }
     let counts = &violation.counts;
-    if printer.is_tool {
-        let date = printer.date();
-        printer.print(2206, Level::None, &format!("Progress(-1) at {date}: {} states generated, {} distinct states found, -1 states left on queue.", counts.generated, counts.distinct));
-    }
-    printer.print(
-        2204,
-        Level::None,
-        &format!(
-            "{} states generated, {} distinct states found.",
-            counts.generated, counts.distinct
-        ),
-    );
+    print_dfid_summary(printer, counts.generated, counts.distinct);
     print_finished(printer, start);
     Ok(255)
 }
@@ -5439,15 +5461,7 @@ fn print_dfid_incomplete(
             });
         }
     }
-    if printer.is_tool {
-        let date = printer.date();
-        printer.print(2206, Level::None, &format!("Progress(-1) at {date}: {generated} states generated, {distinct} distinct states found, -1 states left on queue."));
-    }
-    printer.print(
-        2204,
-        Level::None,
-        &format!("{generated} states generated, {distinct} distinct states found."),
-    );
+    print_dfid_summary(printer, generated, distinct);
     print_finished(printer, start);
     Ok(75)
 }
@@ -5540,18 +5554,7 @@ fn print_dfid_violation(
         }
     }
     let counts = &violation.counts;
-    if printer.is_tool {
-        let date = printer.date();
-        printer.print(2206, Level::None, &format!("Progress(-1) at {date}: {} states generated, {} distinct states found, -1 states left on queue.", counts.generated, counts.distinct));
-    }
-    printer.print(
-        2204,
-        Level::None,
-        &format!(
-            "{} states generated, {} distinct states found.",
-            counts.generated, counts.distinct
-        ),
-    );
+    print_dfid_summary(printer, counts.generated, counts.distinct);
     print_finished(printer, start);
     Ok(exit)
 }

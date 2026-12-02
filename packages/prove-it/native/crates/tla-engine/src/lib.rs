@@ -17,6 +17,8 @@ pub mod simulate;
 pub mod spill;
 pub mod symmetry;
 
+pub const MAX_COVERAGE_STEPS: usize = 1 << 24;
+
 pub use compile::{CompileError, Compiled, Compiler, Options, Root};
 pub use machine::{
     Continue, Eval, Machine, Printed, Prints, Program, Registers, RuntimeWarning, Step, UNASSIGNED,

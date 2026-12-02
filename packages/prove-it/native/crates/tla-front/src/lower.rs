@@ -3334,6 +3334,7 @@ pub struct Lowering<'a> {
     node_ids: FastMap<usize, (Expr, NodeId)>,
     definition_ids: FastMap<usize, Index>,
     definition_queue: Vec<Rc<Definition>>,
+    definition_offset: Index,
     builtins: Vec<IrBuiltin>,
     builtin_ids: FastMap<Name, Index>,
     next_substitution: Option<Location>,
@@ -3440,6 +3441,7 @@ impl<'a> Lowering<'a> {
             node_ids: FastMap::default(),
             definition_ids: FastMap::default(),
             definition_queue: Vec::new(),
+            definition_offset: 0,
             builtins: Vec::new(),
             builtin_ids: FastMap::default(),
             constants: Vec::new(),
@@ -3573,7 +3575,7 @@ impl<'a> Lowering<'a> {
         if let Some(index) = self.definition_ids.get(&address) {
             return *index;
         }
-        let index = self.definition_queue.len() as Index;
+        let index = self.definition_offset + self.definition_queue.len() as Index;
         self.definition_ids.insert(address, index);
         self.definition_queue.push(definition.clone());
         index
@@ -3674,7 +3676,7 @@ impl<'a> Lowering<'a> {
             return Some(*index);
         }
         let builtin = self.environment.builtins.get(name)?.clone();
-        let index = self.builtin_ids.len() as Index;
+        let index = self.builtins.len() as Index;
         self.builtin_ids.insert(name.clone(), index);
         let is_packaged_json = self.environment.pinned_standard_sources
             && self.environment.operator_objects.is_complete
@@ -6343,6 +6345,67 @@ impl<'a> Lowering<'a> {
         };
         Ok((ir, startup))
     }
+}
+
+/// CostModel walks the TLA+ definition of _Track, which the search evaluates as a builtin.
+pub fn expand_dfid_track(
+    ir: &Ir,
+    class_origin: &dyn Fn(&str) -> crate::model::ClassOrigin,
+) -> Result<Option<Ir>> {
+    let Some(index) = ir.builtins.iter().position(|builtin| {
+        &*ir.texts[builtin.name as usize] == "_Track"
+            && builtin.arity == 2
+            && builtin.flags & (IrBuiltin::TABLE | IrBuiltin::EXTERNAL_CLASS | IrBuiltin::DECLINED)
+                == 0
+    }) else {
+        return Ok(None);
+    };
+    let environment = crate::environment::link_track_cost_model(class_origin)?;
+    let track = environment
+        .definitions
+        .get("_Track")
+        .ok_or_else(|| FrontError::NotYet("the bundled _Track definition is missing".into()))?;
+    let texts: Vec<Name> = ir.texts.iter().map(|s| Rc::from(&**s)).collect();
+    let wide = FastMap::default();
+    let mut lower = Lowering::new(
+        &environment,
+        RankedTexts {
+            texts: &texts,
+            ranks: texts
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (name.clone(), i as TextId))
+                .collect(),
+            wide: &wide,
+        },
+    );
+    let mut ir = ir.clone();
+    lower.definition_offset = ir.definitions.len() as Index;
+    let target = lower.get_definition_index(track);
+    for node in &mut ir.nodes.arena {
+        if let NodeKind::Apply { name, .. } | NodeKind::OperatorReference(name) = &mut node.kind
+            && !name.is_local
+            && name.resolution == Resolution::Builtin(index as Index)
+        {
+            name.resolution = Resolution::Definition(target);
+        }
+    }
+    lower.arena = std::mem::take(&mut ir.nodes.arena);
+    lower.builtins = std::mem::take(&mut ir.builtins);
+    let mut next = 0;
+    while let Some(definition) = lower.definition_queue.get(next).cloned() {
+        let id = lower.write_definition(&definition)?;
+        ir.definitions.push(id);
+        ir.nodes.top.push(id);
+        next += 1;
+    }
+    ir.texts
+        .extend(lower.extra_texts.iter().map(|s| Box::from(&**s)));
+    ir.nodes.arena = lower.arena;
+    ir.nodes.junctions.extend(lower.junctions);
+    ir.nodes.numerals.extend(lower.numerals);
+    ir.builtins = lower.builtins;
+    Ok(Some(ir))
 }
 
 const EFFECTS_OTHER_THAN_DRAWS: [&str; 6] = [

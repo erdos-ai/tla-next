@@ -130,6 +130,35 @@ fn simulate_on(
 }
 
 #[test]
+fn simulation_ignores_the_dfid_limit_in_either_argument_order() {
+    for modes in [
+        ["-simulate", "num=2", "-dfid", "1"],
+        ["-dfid", "1", "-generate", "num=2"],
+    ] {
+        let mut args = vec!["-seed", "4", "-fp", "0", "-depth", "4"];
+        args.extend(modes);
+        let (code, text) = simulate(
+            "simulate-dfid",
+            "M",
+            (
+                include_str!("dfid/cycle.tla"),
+                include_str!("dfid/cycle.cfg"),
+            ),
+            &args,
+        );
+        assert_eq!(code, Some(0), "{text}");
+        assert_eq!(
+            text,
+            "Computed 1 initial states...
+Finished computing initial states: 1 distinct state generated at _.
+Progress: 9 states checked, 2 traces generated (trace length: mean=4, var(x)=0, sd=0)
+The number of states generated: 9
+Simulation using seed 4 and aril 0"
+        );
+    }
+}
+
+#[test]
 fn prints_a_violated_invariants_trace_as_tlc() {
     let (code, text) = simulate(
         "simulate-invariant",
@@ -1839,4 +1868,156 @@ Next == x' = RandomElement({x + 1, x + 2})
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn reports_coverage_of_generated_disjuncts_and_bindings() {
+    let spec = r"---- MODULE Gen ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == IF x = 0
+        THEN \/ x' \in {1, 2}
+             \/ \E i \in 1..3 : x' = i
+        ELSE x' \in 0..1
+Limit == x <= 1
+====
+";
+    let (code, text) = simulate(
+        "generate-coverage-orders",
+        "Gen",
+        (spec, "INIT Init\nNEXT Next\nCONSTRAINT Limit\n"),
+        &[
+            "-seed",
+            "7",
+            "-simulate",
+            "num=2",
+            "-generate",
+            "-depth",
+            "8",
+            "-coverage",
+            "3",
+        ],
+    );
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        text,
+        r"Computed 1 initial states...
+Finished computing initial states: 1 distinct state generated at _.
+Progress: 23 states checked, 2 traces generated (trace length: mean=8, var(x)=0, sd=0)
+The coverage statistics at _ (see https://explain.tlapl.us/module-coverage-statistics for how to interpret the following statistics).
+<x line 3, col 10 to line 3, col 10 of module Gen>: 0
+<Init line 4, col 1 to line 4, col 4 of module Gen>: 1:1
+  line 4, col 9 to line 4, col 13 of module Gen: 1
+<Next line 5, col 1 to line 5, col 4 of module Gen>: 16:22
+  line 5, col 12 to line 5, col 16 of module Gen: 16
+  line 6, col 17 to line 6, col 29 of module Gen: 6
+  |line 6, col 24 to line 6, col 29 of module Gen: 4
+  line 7, col 33 to line 7, col 38 of module Gen: 7
+  line 7, col 26 to line 7, col 29 of module Gen: 3
+  line 8, col 14 to line 8, col 24 of module Gen: 9
+<Limit line 9, col 1 to line 9, col 5 of module Gen>: 17:23
+  line 9, col 10 to line 9, col 15 of module Gen: 23
+End of statistics.
+The number of states generated: 23
+Simulation using seed 7 and aril 0"
+    );
+}
+
+#[test]
+fn reports_coverage_of_both_passes_over_rejected_generated_successors() {
+    let spec = r"---- MODULE Reject ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = {}
+Next == x' \subseteq ({1, 2} \cup x)
+Keep == x = {}
+Step == x' # x
+====
+";
+    let (code, text) = simulate(
+        "generate-coverage-reject",
+        "Reject",
+        (
+            spec,
+            "INIT Init\nNEXT Next\nCONSTRAINT Keep\nACTION_CONSTRAINT Step\n",
+        ),
+        &[
+            "-seed",
+            "4",
+            "-generate",
+            "num=1",
+            "-depth",
+            "2",
+            "-coverage",
+            "3",
+        ],
+    );
+    assert_eq!(code, Some(11), "{text}");
+    assert_eq!(
+        text,
+        r"Computed 1 initial states...
+Finished computing initial states: 1 distinct state generated at _.
+Error: Deadlock reached.
+Error: The behavior up to this point is:
+State 1: <Init line 4, col 9 to line 4, col 14 of module Reject>
+x = {}
+
+The coverage statistics at _ (see https://explain.tlapl.us/module-coverage-statistics for how to interpret the following statistics).
+<x line 3, col 10 to line 3, col 10 of module Reject>: 0
+<Init line 4, col 1 to line 4, col 4 of module Reject>: 1:1
+  line 4, col 9 to line 4, col 14 of module Reject: 1
+  |line 4, col 13 to line 4, col 14 of module Reject: 1:1
+<Next line 5, col 1 to line 5, col 4 of module Reject>: 0:8
+  line 5, col 9 to line 5, col 36 of module Reject: 8:4
+  |line 5, col 23 to line 5, col 35 of module Reject: 1
+<Step line 7, col 1 to line 7, col 4 of module Reject>: 0:2
+  line 7, col 9 to line 7, col 14 of module Reject: 2
+<Keep line 6, col 1 to line 6, col 4 of module Reject>: 3:9
+  line 6, col 9 to line 6, col 14 of module Reject: 9
+End of statistics.
+The number of states generated: 9
+Simulation using seed 4 and aril 0
+Progress: 9 states checked, 1 traces generated (trace length: mean=0, var(x)=0, sd=0)"
+    );
+}
+
+#[test]
+fn declines_simulation_coverage_when_a_constraint_shadows_a_called_operator() {
+    let spec = r"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Bound == x <= 3
+Next == Bound /\ x' = x + 1
+====
+";
+    for option in ["-simulate", "-generate"] {
+        let (output, directory) = run_named(
+            "simulation-coverage-constraint-call",
+            "M",
+            (spec, "INIT Init\nNEXT Next\nCONSTRAINT Bound\n"),
+            &[
+                option,
+                "num=1",
+                "-coverage",
+                "1",
+                "-seed",
+                "12",
+                "-depth",
+                "2",
+                "-workers",
+                "1",
+                "-noTE",
+                "M",
+            ],
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{option}: {error}");
+        assert_eq!(
+            error,
+            "prove-it: not native yet: coverage: TLC resolves the operator Bound to its coverage constraint\n"
+        );
+    }
 }

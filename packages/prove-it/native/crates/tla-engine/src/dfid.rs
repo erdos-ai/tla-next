@@ -5,6 +5,9 @@
 
 use std::collections::HashMap;
 
+pub(crate) const NO_WORKER: tla_values::Bail =
+    tla_values::Bail("DFID read of an uninitialized worker register");
+
 const DONE: u32 = 1;
 const LEVELED: u32 = 2;
 

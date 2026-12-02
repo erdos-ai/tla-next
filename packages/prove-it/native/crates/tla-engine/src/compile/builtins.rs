@@ -3489,7 +3489,7 @@ impl Compiler<'_> {
         if !context.can_print {
             return unsupported("_Track");
         }
-        if self.workers > 1 {
+        if self.workers > 1 && !self.is_dfid {
             return unsupported("_Track on several workers");
         }
         if !self.ir.model.possible.is_empty()
@@ -3505,7 +3505,10 @@ impl Compiler<'_> {
         let [condition, name] = operands else {
             return unsupported("an operator applied to the wrong number of arguments");
         };
-        self.note_effect();
+        // DFID does not check postconditions. The counter write itself has no output.
+        if !self.is_dfid {
+            self.note_effect();
+        }
         let condition = self.operand(condition)?;
         let name = self.operand(&Operand {
             context: name.context.without_print(),
@@ -3515,7 +3518,7 @@ impl Compiler<'_> {
         // minimum level: TLC computes a definition without parameters that applies it as it
         // starts (`processConstantDefns`), on its main thread, which counts in no worker's
         // register.
-        if condition.footprint.width() == 0 && name.footprint.width() == 0 {
+        if !self.is_dfid && condition.footprint.width() == 0 && name.footprint.width() == 0 {
             return unsupported("_Track of constants, which TLC may compute as it starts");
         }
         let footprint = condition
@@ -3537,9 +3540,18 @@ impl Compiler<'_> {
                             ));
                         }
                     };
+                    if !holds && machine.dfid_waiting_for_worker {
+                        return Err(crate::dfid::NO_WORKER);
+                    }
                     let name = name(machine)?;
+                    if machine.dfid_waiting_for_worker {
+                        return Err(crate::dfid::NO_WORKER);
+                    }
                     if machine.store.kind_of(name) != KIND_STRING {
                         return Err(Bail("unsupported: _Track of a name that isn't a string"));
+                    }
+                    if machine.is_processing_constants {
+                        return Ok(TRUE);
                     }
                     let register: Vec<u16> = "s:_possible".encode_utf16().collect();
                     let register = machine.store.str(&register);

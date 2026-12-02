@@ -98,17 +98,18 @@ pub fn format_probability(value: f64) -> String {
 }
 
 /// 1 divided by the distance, rounded half up to two significant digits like Java's BigDecimal.
-pub fn actual_probability(distance: u64) -> f64 {
-    let distance = u128::from(distance);
+pub fn actual_probability(distance: i64) -> f64 {
+    let magnitude = u128::from(distance.unsigned_abs());
     let mut exponent = 0;
-    while 10u128.pow(exponent + 1) < distance * 10 {
+    while 10u128.pow(exponent + 1) < magnitude * 10 {
         exponent += 1;
     }
     let scale = 10u128.pow(exponent + 1);
-    let quotient = scale / distance + u128::from((scale % distance) * 2 >= distance);
+    let quotient = scale / magnitude + u128::from((scale % magnitude) * 2 >= magnitude);
     format!("{quotient}e-{}", exponent + 1)
-        .parse()
+        .parse::<f64>()
         .expect("a number")
+        .copysign(distance as f64)
 }
 
 /// TLC splits its fingerprints into two sets by their top bit and reports the smallest distance
@@ -120,14 +121,14 @@ pub fn fingerprint_distance(
     generated: u64,
     fingerprints: &[u64],
     threads: usize,
-) -> Option<u64> {
+) -> Option<i64> {
     if optimistic_probability(distinct, generated) < ACTUAL_PROBABILITY_THRESHOLD {
         return None;
     }
     Some(minimum_fingerprint_distance(fingerprints, threads))
 }
 
-pub fn minimum_fingerprint_distance(fingerprints: &[u64], threads: usize) -> u64 {
+pub fn minimum_fingerprint_distance(fingerprints: &[u64], threads: usize) -> i64 {
     let ranges = threads.next_power_of_two();
     let shift = u64::BITS - ranges.trailing_zeros();
     let sorted = map_on_threads(0..ranges, |range| {
@@ -144,8 +145,8 @@ pub fn minimum_fingerprint_distance(fingerprints: &[u64], threads: usize) -> u64
         .clone()
         .zip(sorted.skip(1))
         .filter(|(low, high)| (*low < 0) == (*high < 0))
-        .map(|(low, high)| (high - low) as u64)
-        .fold(i64::MAX as u64, u64::min)
+        .map(|(low, high)| high - low)
+        .fold(i64::MAX, i64::min)
 }
 
 const RADIX_BITS: u32 = 16;
@@ -259,11 +260,12 @@ pub fn format_count(count: u64) -> String {
 
 /// DFID's `MemFPIntSet.checkFPs` reconstructs the low word as a signed int and compares the
 /// resulting longs in bucket order using Java's wrapping subtraction and absolute value.
-pub fn dfid_fingerprint_distance(fingerprints: &[u64]) -> Option<i64> {
-    let mut capacity = 1usize << 16;
-    while fingerprints.len() > capacity * 20 {
-        capacity = capacity.checked_mul(2)?;
-    }
+pub fn dfid_fingerprint_distance(fingerprints: &[u64]) -> i64 {
+    let capacity = fingerprints
+        .len()
+        .div_ceil(20)
+        .next_power_of_two()
+        .max(1 << 16);
     let mut ordered: Vec<(usize, i64)> = fingerprints
         .iter()
         .map(|&fp| {
@@ -283,7 +285,7 @@ pub fn dfid_fingerprint_distance(fingerprints: &[u64]) -> Option<i64> {
             // and wins over every other distance, even for a pair inside the extrema.
             for &(index, value) in bucket.iter().take_while(|&&(_, value)| value < 0) {
                 if bucket.binary_search(&(index, value ^ i64::MIN)).is_ok() {
-                    return Some(i64::MIN);
+                    return i64::MIN;
                 }
             }
             distance = distance.min(span.wrapping_neg());
@@ -295,7 +297,7 @@ pub fn dfid_fingerprint_distance(fingerprints: &[u64]) -> Option<i64> {
     for pair in ordered.windows(2) {
         distance = distance.min(pair[0].1.abs_diff(pair[1].1));
     }
-    Some(distance as i64)
+    distance as i64
 }
 
 #[cfg(test)]
@@ -336,7 +338,7 @@ mod tests {
             assert_eq!(fingerprint_distance(5, 10, &fingerprints, threads), None);
             assert_eq!(
                 fingerprint_distance(1, 1 << 40, &[7], threads),
-                Some(i64::MAX as u64)
+                Some(i64::MAX)
             );
         }
         let fingerprints = [u64::MAX - 1, (1 << 62) - 1, 1 << 62, 0, 5];
@@ -388,7 +390,7 @@ mod tests {
             }
             assert_eq!(
                 dfid_fingerprint_distance(&selected),
-                Some(distance),
+                distance,
                 "{selected:x?}"
             );
         }

@@ -8,6 +8,8 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
+use tla_values::random::{JavaRandom, get_subset_indices, next_prime};
+
 use super::FastMap;
 use super::model::{Cm, Model, NO_CM};
 use super::sem::{Code, DefId, Op, SBound, SId, SKind, Sem, Sym};
@@ -18,7 +20,20 @@ use crate::value::{
     sorted_function,
 };
 
-pub(crate) type St = Vec<Option<Value>>;
+#[derive(Clone)]
+pub(crate) struct St {
+    pub values: Vec<Option<Value>>,
+    level: i32,
+}
+
+impl St {
+    pub fn empty(width: usize) -> Self {
+        Self {
+            values: vec![None; width],
+            level: 1,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum Halt {
@@ -258,7 +273,25 @@ struct NextWalk<'w, 'a, 'ir> {
     functor: &'w mut NextFunctor<'w, 'a, 'ir>,
 }
 
+pub(crate) struct Generation {
+    worker: JavaRandom,
+    sets: JavaRandom,
+    pub kept: bool,
+}
+
+impl Generation {
+    pub fn new((worker, sets): (u64, u64)) -> Self {
+        Self {
+            worker: JavaRandom::from_state(worker),
+            sets: JavaRandom::from_state(sets),
+            kept: false,
+        }
+    }
+}
+
 pub(crate) struct Tool<'a, 'ir> {
+    pub generate: Option<Generation>,
+    pub dfid_worker_started: Option<bool>,
     pub sem: &'a Sem<'ir>,
     pub model: Model,
     pub old: Evaluator<'ir>,
@@ -266,6 +299,7 @@ pub(crate) struct Tool<'a, 'ir> {
     pub is_warning_enabled: bool,
     empty: Rc<St>,
     constants: FastMap<DefId, Option<Value>>,
+    pub constraint_objects: Vec<DefId>,
     /// The enumeration counts of values built at startup aren't counted.
     pub width: usize,
 }
@@ -278,13 +312,16 @@ impl<'a, 'ir> Tool<'a, 'ir> {
     pub fn new(sem: &'a Sem<'ir>, old: Evaluator<'ir>, is_warning_enabled: bool) -> Self {
         let width = sem.ir.variables.len();
         Tool {
+            generate: None,
+            dfid_worker_started: None,
             sem,
             model: Model::new(),
             old,
             tags: Tags::default(),
             is_warning_enabled,
-            empty: Rc::new(vec![None; width]),
+            empty: Rc::new(St::empty(width)),
             constants: FastMap::default(),
+            constraint_objects: Vec::new(),
             width,
         }
     }
@@ -328,6 +365,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
     ) -> R<CVal> {
         match &self.sem.node(expr).kind {
             SKind::Num(int) => Ok(CVal::V(Value::Int(*int))),
+            SKind::OperatorArgument { .. } => no("an operator passed as a value"),
             SKind::Str(text) => Ok(CVal::V(Value::Str(self.old.text(*text)))),
             SKind::At => match c.lookup(Key::At) {
                 Some(Bind::Val(value)) => Ok(value),
@@ -389,9 +427,9 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         let Some(cached) = cached else {
             return Some(true);
         };
-        for (index, held) in cached.iter().enumerate() {
+        for (index, held) in cached.values.iter().enumerate() {
             let Some(held) = held else { continue };
-            let Some(value) = state.and_then(|state| state[index].as_ref()) else {
+            let Some(value) = state.and_then(|state| state.values[index].as_ref()) else {
                 return Some(false);
             };
             match equals(value, held) {
@@ -426,6 +464,12 @@ impl<'a, 'ir> Tool<'a, 'ir> {
     }
 
     fn constant(&mut self, def: DefId) -> R<Option<Value>> {
+        if self.constraint_objects.contains(&def) {
+            let name = self.sem.text(self.sem.def(def).name);
+            return no(format!(
+                "TLC resolves the operator {name} to its coverage constraint"
+            ));
+        }
         if !self.sem.def(def).is_constant {
             return Ok(None);
         }
@@ -446,23 +490,53 @@ impl<'a, 'ir> Tool<'a, 'ir> {
 
     // `getOpContext`: the arguments as lazy values in the caller's context.
     fn op_context(&mut self, def: DefId, args: &[Option<SId>], c: &Ctx, cm: Cm) -> Ctx {
+        self.bind_arguments(&self.sem.def(def).params, args, c, cm)
+    }
+
+    fn bind_arguments(&mut self, params: &[Sym], args: &[Option<SId>], c: &Ctx, cm: Cm) -> Ctx {
         let mut c1 = c.clone();
-        for (index, arg) in args.iter().enumerate() {
-            let arg = arg.expect("an argument");
-            let lazy = self.lazy(arg, c, cm);
-            c1 = c1.cons(Key::Sym(self.sem.def(def).params[index]), Bind::Lazy(lazy));
+        for (&param, arg) in params.iter().zip(args) {
+            let lazy = self.lazy(arg.expect("an argument"), c, cm);
+            c1 = c1.cons(Key::Sym(param), Bind::Lazy(lazy));
         }
         c1
     }
 
-    fn builtin(&mut self, index: tla_ir::Index, values: Vec<Value>) -> R<Value> {
-        let name = self.sem.text(self.sem.ir.builtins[index as usize].name);
+    fn builtin(&mut self, index: tla_ir::Index, values: Vec<Value>, level: i32) -> R<Value> {
+        use tla_ir::Builtin;
+        let builtin = &self.sem.ir.builtins[index as usize];
+        let name = self.sem.text(builtin.name);
+        let packaged = builtin.flags
+            & (Builtin::TABLE
+                | Builtin::DECLINED
+                | Builtin::EXTERNAL_CLASS
+                | Builtin::INDEX_REPLACED)
+            == 0;
         match (name, &values[..]) {
+            ("TLCGet", [Value::Str(key)])
+                if self.dfid_worker_started.is_some()
+                    && packaged
+                    && builtin.arity == 1
+                    && builtin.flags & (Builtin::STATE_LEVEL | Builtin::LAZY)
+                        == Builtin::STATE_LEVEL | Builtin::LAZY
+                    && key.units.iter().copied().eq("level".encode_utf16()) =>
+            {
+                return Ok(Value::Int(level));
+            }
             ("Print", [_, value]) => return Ok(value.clone()),
             ("PrintT", [_]) => return Ok(Value::Bool(true)),
             _ => {}
         }
-        if !is_overridden(name) {
+        let is_named_register = packaged
+            && builtin.arity == 2
+            && matches!(name, "TLCSet" | "TLCGetOrDefault")
+            && matches!(values.first(), Some(Value::Str(key))
+                if key.units.starts_with(&[u16::from(b's'), u16::from(b':')]));
+        let worker = self.dfid_worker_started.filter(|_| is_named_register);
+        if worker == Some(false) {
+            return fail("the DFID worker's named registers are not initialized");
+        }
+        if !is_overridden(name) && worker != Some(true) {
             return no(format!(
                 "the builtin {name}, which TLC may not override in Java"
             ));
@@ -536,6 +610,18 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             Op::Code(code) => code,
             Op::Sym(sym) => {
                 return match c.lookup(Key::Sym(sym)) {
+                    Some(Bind::Lazy(lazy)) if !args.is_empty() => {
+                        let SKind::OperatorArgument { params, body } =
+                            &self.sem.node(lazy.expr).kind
+                        else {
+                            return no("a non-operator parameter applied to arguments");
+                        };
+                        if params.len() != args.len() {
+                            return no("an operator argument applied with the wrong arity");
+                        }
+                        let c1 = self.bind_arguments(params, args, c, cm);
+                        self.eval(*body, &c1, s0, s1, control, cm)
+                    }
                     Some(Bind::Val(value)) => Ok(value),
                     Some(Bind::Lazy(lazy)) => {
                         if s1.is_none() {
@@ -549,7 +635,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 };
             }
             Op::Var(index) => {
-                return match &s0[index as usize] {
+                return match &s0.values[index as usize] {
                     Some(value) => Ok(CVal::V(value.clone())),
                     None => fail("a variable TLC reads unassigned"),
                 };
@@ -572,7 +658,8 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                         cm,
                     )?);
                 }
-                return Ok(CVal::V(self.builtin(index, values)?));
+                let level = if control & INIT != 0 { 0 } else { s0.level };
+                return Ok(CVal::V(self.builtin(index, values, level)?));
             }
             Op::Def(def) => {
                 if let Some(bind) = c.lookup(Key::Def(def)) {
@@ -617,7 +704,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             }
             Code::BoundedExists | Code::BoundedForall => {
                 let is_exists = code == Code::BoundedExists;
-                let mut contexts = self.contexts(bounds, c, s0, s1, control, cm)?;
+                let mut contexts = self.contexts(bounds, c, (s0, s1), control, cm, false)?;
                 while let Some(c1) = self.next_context(&mut contexts)? {
                     if self.eval_bool(arg(0), &c1, s0, s1, control, cm)? == is_exists {
                         return Ok(CVal::V(Value::Bool(is_exists)));
@@ -766,7 +853,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             }
             Code::SetOfAll => {
                 let mut values = Vec::new();
-                let mut contexts = self.contexts(bounds, c, s0, s1, control, cm)?;
+                let mut contexts = self.contexts(bounds, c, (s0, s1), control, cm, false)?;
                 while let Some(c1) = self.next_context(&mut contexts)? {
                     values.push(self.eval_value(arg(0), &c1, s0, s1, control, cm)?);
                 }
@@ -1285,6 +1372,27 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             }
             _ => no("an enumeration of a value that isn't a set"),
         }
+    }
+
+    fn has_generated(&self) -> bool {
+        self.generate.as_ref().is_some_and(|generate| generate.kept)
+    }
+
+    fn randomized_elements(&mut self, set: &Value) -> R<Enumeration> {
+        let values = match set {
+            Value::Interval(..) | Value::Set(_) => elements(set)?,
+            Value::Lazy(lazy) if matches!(&***lazy, Lazy::Subset(_)) => {
+                elements(&self.set_enum_of(set)?)?
+            }
+            _ => return no("a randomized enumeration of a set TLC keeps lazy"),
+        };
+        let size = values.len() as u64;
+        let generate = self.generate.as_mut().expect("a generated step");
+        let elements = get_subset_indices(size, size, &mut generate.sets, false)
+            .into_iter()
+            .map(|index| values[index as usize].clone())
+            .collect();
+        Ok(Enumeration::List { elements, index: 0 })
     }
 
     fn has_tagged_parts(&self, lazy: &Lazy) -> bool {
@@ -1880,22 +1988,30 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         &mut self,
         bounds: &[SBound],
         c: &Ctx,
-        s0: &St,
-        s1: Option<&St>,
+        states: (&St, Option<&St>),
         control: u8,
         cm: Cm,
+        randomized: bool,
     ) -> R<Contexts> {
+        let (s0, s1) = states;
+        let enumerate = |tool: &mut Self, set: &Value| {
+            if randomized {
+                tool.randomized_elements(set)
+            } else {
+                tool.elements(set, true)
+            }
+        };
         let mut vars = Vec::new();
         let mut enums = Vec::new();
         for bound in bounds {
             let set = self.eval_value(bound.set, c, s0, s1, control, cm)?;
             if bound.is_tuple {
                 vars.push((bound.syms.clone(), true));
-                enums.push(self.elements(&set, true)?);
+                enums.push(enumerate(self, &set)?);
             } else {
                 for &sym in &bound.syms {
                     vars.push((vec![sym], false));
-                    enums.push(self.elements(&set, true)?);
+                    enums.push(enumerate(self, &set)?);
                 }
             }
         }
@@ -1975,7 +2091,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         for action in rest.iter().rev() {
             acts = acts.cons(action.pred, action.ctx.clone(), action.cm, Kind::Pred);
         }
-        let mut ps: St = vec![None; self.width];
+        let mut ps = St::empty(self.width);
         self.init_walk(
             first.pred,
             &acts,
@@ -2015,7 +2131,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             self.model.increment(root);
             return functor(self, ps);
         };
-        if ps.iter().all(Option::is_some) {
+        if ps.values.iter().all(Option::is_some) {
             let mut acts = acts.clone();
             let empty = Rc::clone(&self.empty);
             while let Some(item) = acts.0.clone() {
@@ -2117,9 +2233,9 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                                 cm,
                             )?);
                         }
-                        CVal::V(self.builtin(index, values)?)
+                        CVal::V(self.builtin(index, values, 0)?)
                     }
-                    Op::Var(index) => match &ps[index as usize] {
+                    Op::Var(index) => match &ps.values[index as usize] {
                         Some(value) => CVal::V(value.clone()),
                         None => return fail("a variable TLC reads unassigned"),
                     },
@@ -2162,14 +2278,14 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 self.init_walk(arg(0), &acts1, c, ps, functor, cm)
             }
             Code::BoundedExists => {
-                let mut contexts = self.contexts(bounds, c, ps, Some(&empty), INIT, cm)?;
+                let mut contexts = self.contexts(bounds, c, (ps, Some(&empty)), INIT, cm, false)?;
                 while let Some(c1) = self.next_context(&mut contexts)? {
                     self.init_walk(arg(0), acts, &c1, ps, functor, cm)?;
                 }
                 Ok(())
             }
             Code::BoundedForall => {
-                let mut contexts = self.contexts(bounds, c, ps, Some(&empty), INIT, cm)?;
+                let mut contexts = self.contexts(bounds, c, (ps, Some(&empty)), INIT, cm, false)?;
                 let Some(first) = self.next_context(&mut contexts)? else {
                     return self.init_rest(acts, ps, functor, cm);
                 };
@@ -2225,11 +2341,11 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 let index = variable as usize;
                 let right = self.eval_value(arg(1), c, ps, Some(&empty), INIT, cm)?;
                 if code == Code::Eq {
-                    match ps[index].clone() {
+                    match ps.values[index].clone() {
                         None => {
-                            ps[index] = Some(right);
+                            ps.values[index] = Some(right);
                             let result = self.init_rest(acts, ps, functor, cm);
-                            ps[index] = None;
+                            ps.values[index] = None;
                             result
                         }
                         Some(held) => {
@@ -2240,13 +2356,13 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                         }
                     }
                 } else {
-                    match ps[index].clone() {
+                    match ps.values[index].clone() {
                         None => {
                             let mut enumeration = self.elements(&right, false)?;
                             while let Some(element) = self.next(&mut enumeration)? {
-                                ps[index] = Some(element);
+                                ps.values[index] = Some(element);
                                 let result = self.init_rest(acts, ps, functor, cm);
-                                ps[index] = None;
+                                ps.values[index] = None;
                                 result?;
                             }
                             Ok(())
@@ -2394,7 +2510,10 @@ impl<'a, 'ir> Tool<'a, 'ir> {
     ) -> R<bool> {
         let mut walk = NextWalk {
             current: s0,
-            successor: vec![None; self.width],
+            successor: St {
+                level: s0.level + 1,
+                ..St::empty(self.width)
+            },
             functor,
         };
         self.next_walk(
@@ -2440,7 +2559,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             (walk.functor)(self, &walk.successor)?;
             return Ok(true);
         };
-        if self.is_warning_enabled && walk.successor.iter().all(Option::is_some) {
+        if self.is_warning_enabled && walk.successor.values.iter().all(Option::is_some) {
             return self.next_all_assigned(acts, walk);
         }
         let c = item.ctx.clone();
@@ -2564,9 +2683,9 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                                 cm,
                             )?);
                         }
-                        CVal::V(self.builtin(index, values)?)
+                        CVal::V(self.builtin(index, values, walk.current.level)?)
                     }
-                    Op::Var(index) => match &walk.current[index as usize] {
+                    Op::Var(index) => match &walk.current.values[index as usize] {
                         Some(value) => CVal::V(value.clone()),
                         None => return no("a variable TLC reads unassigned"),
                     },
@@ -2599,26 +2718,47 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 self.next_walk(arg(0), &acts1, c, walk, cm)
             }
             Code::DisjList | Code::Lor => {
+                let count = args.len();
+                let (mut index, stride) = match &mut self.generate {
+                    Some(generate) => (
+                        generate.worker.next_index(count),
+                        next_prime(&mut generate.worker) as usize,
+                    ),
+                    None => (0, 1),
+                };
                 let mut added = false;
-                for operand in args.iter().flatten() {
-                    added |= self.next_walk(*operand, acts, c, walk, cm)?;
+                for _ in 0..count {
+                    added |= self.next_walk(arg(index), acts, c, walk, cm)?;
+                    if self.has_generated() {
+                        break;
+                    }
+                    index = (index + stride) % count;
                 }
                 Ok(added)
             }
             Code::BoundedExists => {
                 let next = walk.successor.clone();
-                let mut contexts =
-                    self.contexts(bounds, c, walk.current, Some(&next), CLEAR, cm)?;
+                let mut contexts = self.contexts(
+                    bounds,
+                    c,
+                    (walk.current, Some(&next)),
+                    CLEAR,
+                    cm,
+                    self.generate.is_some(),
+                )?;
                 let mut added = false;
                 while let Some(c1) = self.next_context(&mut contexts)? {
                     added |= self.next_walk(arg(0), acts, &c1, walk, cm)?;
+                    if self.has_generated() {
+                        break;
+                    }
                 }
                 Ok(added)
             }
             Code::BoundedForall => {
                 let next = walk.successor.clone();
                 let mut contexts =
-                    self.contexts(bounds, c, walk.current, Some(&next), CLEAR, cm)?;
+                    self.contexts(bounds, c, (walk.current, Some(&next)), CLEAR, cm, false)?;
                 let Some(first) = self.next_context(&mut contexts)? else {
                     return self.next_rest(acts, walk, cm);
                 };
@@ -2701,7 +2841,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                     None => no("a CASE with no condition true"),
                 }
             }
-            Code::Eq | Code::In => {
+            Code::Eq | Code::In | Code::Subseteq => {
                 let variable = self.get_primed_var(arg(0), c)?;
                 let next = walk.successor.clone();
                 let Some(variable) = variable else {
@@ -2714,21 +2854,40 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 };
                 let index = variable as usize;
                 let right = self.eval_value(arg(1), c, walk.current, Some(&next), CLEAR, cm)?;
-                match walk.successor[index].clone() {
+                let right = if code == Code::Subseteq {
+                    let set = Value::lazy(Lazy::Subset(right));
+                    self.tags.tag(&set, cm);
+                    set
+                } else {
+                    right
+                };
+                match walk.successor.values[index].clone() {
                     None if code == Code::Eq => {
-                        walk.successor[index] = Some(right);
+                        walk.successor.values[index] = Some(right);
                         let added = self.next_rest(acts, walk, cm);
-                        walk.successor[index] = None;
+                        walk.successor.values[index] = None;
                         added
                     }
                     None => {
-                        let mut enumeration = self.elements(&right, false)?;
                         let mut added = false;
-                        while let Some(element) = self.next(&mut enumeration)? {
-                            walk.successor[index] = Some(element);
-                            let result = self.next_rest(acts, walk, cm);
-                            walk.successor[index] = None;
-                            added |= result?;
+                        for randomized in [true, false] {
+                            let mut enumeration = if randomized {
+                                if self.generate.is_none() {
+                                    continue;
+                                }
+                                self.randomized_elements(&right)?
+                            } else {
+                                self.elements(&right, false)?
+                            };
+                            while let Some(element) = self.next(&mut enumeration)? {
+                                walk.successor.values[index] = Some(element);
+                                let result = self.next_rest(acts, walk, cm);
+                                walk.successor.values[index] = None;
+                                added |= result?;
+                                if randomized && self.has_generated() {
+                                    return Ok(added);
+                                }
+                            }
                         }
                         Ok(added)
                     }
@@ -2745,7 +2904,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                     }
                 }
             }
-            Code::Subseteq => no("x' \\subseteq S in the next-state relation"),
             Code::Implies => {
                 let next = walk.successor.clone();
                 if self.eval_bool(arg(0), c, walk.current, Some(&next), CLEAR, cm)? {
@@ -2784,7 +2942,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
 
     /// `TLCState.equals`, the wanted state's values first.
     pub(crate) fn states_equal(&mut self, candidate: &St, wanted: &St) -> R<bool> {
-        for (wanted, candidate) in wanted.iter().zip(candidate) {
+        for (wanted, candidate) in wanted.values.iter().zip(&candidate.values) {
             let (Some(wanted), Some(candidate)) = (wanted, candidate) else {
                 return Ok(false);
             };
@@ -2884,12 +3042,12 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         self.mismatch()?;
         if let Some(variable) = self.get_var(expr, c, false)? {
             let index = variable as usize;
-            let before = walk.current[index].clone().expect("a current state");
-            return match walk.successor[index].clone() {
+            let before = walk.current.values[index].clone().expect("a current state");
+            return match walk.successor.values[index].clone() {
                 None => {
-                    walk.successor[index] = Some(before);
+                    walk.successor.values[index] = Some(before);
                     let added = self.next_rest(acts, walk, cm);
-                    walk.successor[index] = None;
+                    walk.successor.values[index] = None;
                     added
                 }
                 Some(after) => {

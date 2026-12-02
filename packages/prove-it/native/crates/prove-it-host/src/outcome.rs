@@ -262,7 +262,9 @@ pub fn get_outcome(outcome: &SearchOutcome) -> HostValue {
     };
     match outcome {
         SearchOutcome::Declined(reason) => declined(reason),
-        SearchOutcome::DfidInitialIncomplete { .. } => {
+        SearchOutcome::DfidAssumptionRegisterFailure { .. }
+        | SearchOutcome::DfidInitialIncomplete { .. }
+        | SearchOutcome::DfidInitialRegisterFailure { .. } => {
             declined("DFID is not requested through this host")
         }
         SearchOutcome::DfidIncomplete { .. } => declined("DFID is not requested through this host"),

@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
 use tla_engine::search::{SearchOutcome, ViolationKind};
 use tla_engine::simulate::Simulated;
 use tla_ir::Ir;
-use tla_trace::{CoverageMessage, Rebuilder, Walk, WalkStep};
+use tla_trace::{CoverageMessage, DfidEnd, DfidExpansion, Rebuilder, Walk, WalkStep};
 
 use crate::args::Parsed;
 use crate::host::Host;
@@ -13,6 +13,20 @@ use crate::messages::{Level, Printer};
 use crate::stack::on_search_stack;
 
 pub(crate) const CUT: Duration = Duration::from_secs(60);
+
+pub(crate) fn repeats_constraint(ir: &Ir) -> bool {
+    let mut seen = HashSet::new();
+    ir.model
+        .action_constraints
+        .iter()
+        .chain(&ir.model.constraints)
+        .filter_map(|constraint| constraint.definition)
+        .any(|index| {
+            let node = ir.definitions[index as usize];
+            matches!(&ir.nodes.arena[node as usize].kind, tla_ir::NodeKind::Definition(def)
+                if def.flags & tla_ir::Definition::NORMALIZED == 0 && !seen.insert(def.body))
+        })
+}
 
 /// With -coverage, how many progress reports TLC prints before the one it follows with a
 /// coverage report: `coverageInterval / progressInterval`, -coverage's minutes as milliseconds in
@@ -79,6 +93,120 @@ pub(crate) fn compute(
     Ok(report.messages)
 }
 
+pub(crate) fn compute_dfid(
+    ir: &Ir,
+    outcome: &SearchOutcome,
+    printer: &Printer,
+    directories: &[&Path],
+    polynomial: usize,
+    internal_invariants: usize,
+    expansions: Option<&[DfidExpansion]>,
+) -> Result<Vec<CoverageMessage>, String> {
+    let (end, generated, distinct) = match outcome {
+        SearchOutcome::Complete { counts, .. } => {
+            (DfidEnd::Complete, counts.generated, counts.distinct)
+        }
+        SearchOutcome::DfidLimited {
+            generated,
+            distinct,
+        } => (DfidEnd::Complete, *generated, *distinct),
+        SearchOutcome::DfidViolation(v) => {
+            let end = match v.kind {
+                ViolationKind::Invariant(_) => DfidEnd::Invariant,
+                ViolationKind::Deadlock { .. } => DfidEnd::Deadlock,
+                ViolationKind::ActionProperty(_) => DfidEnd::ActionProperty,
+                _ => return Err("coverage of an unrecognized DFID violation".into()),
+            };
+            (end, v.counts.generated, v.counts.distinct)
+        }
+        SearchOutcome::Stopped {
+            violation: Some(v), ..
+        } if matches!(
+            v.kind,
+            ViolationKind::InitialInvariant(_) | ViolationKind::InitialPredicate(_)
+        ) && (!ir.model.constraints.is_empty() || !ir.model.action_constraints.is_empty()) =>
+        {
+            (
+                DfidEnd::InitialViolation,
+                v.counts.generated,
+                v.counts.distinct,
+            )
+        }
+        SearchOutcome::DfidIncomplete {
+            generated,
+            distinct,
+            ..
+        } => (DfidEnd::Incomplete, *generated, *distinct),
+        SearchOutcome::DfidInitialRegisterFailure {
+            generated,
+            distinct,
+            ..
+        } => (DfidEnd::InitialFailure, *generated, *distinct),
+        SearchOutcome::DfidInitialFailure(v) | SearchOutcome::DfidInitialInvariantFailure(v) => (
+            DfidEnd::InitialFailure,
+            v.counts.generated,
+            v.counts.distinct,
+        ),
+        SearchOutcome::DfidNextFailure(v)
+            if crate::failure::dfid_next_failure(ir, v)?.is_none() =>
+        {
+            return Err("coverage counters at TLC's stack overflow depend on the JVM stack".into());
+        }
+        SearchOutcome::DfidNextFailure(v)
+        | SearchOutcome::DfidInvariantFailure(v)
+        | SearchOutcome::DfidActionFailure(v) => (
+            DfidEnd::Failure {
+                replay: v.counts.is_dfid_replayed,
+            },
+            v.counts.generated,
+            v.counts.distinct,
+        ),
+        _ => return Ok(Vec::new()),
+    };
+    if ir.model.next.is_none() {
+        return Ok(Vec::new());
+    }
+    let expansions = expansions.ok_or("coverage of a DFID search longer than the pass follows")?;
+    let expanded = tla_front::lower::expand_dfid_track(ir, &|name| {
+        printer.host.class_origin(directories, name)
+    })
+    .map_err(|why| format!("coverage: lowering the bundled _Track definition: {why:?}"))?;
+    let ir = expanded.as_ref().unwrap_or(ir);
+    let mut sources = load_sources(ir, printer.host, directories);
+    if expanded.is_some() {
+        let bundled = tla_front::get_standard_module("_Possible", tla_front::TlcVersion::Master)
+            .expect("expanded bundled module");
+        if sources
+            .get("_Possible")
+            .is_some_and(|source| source != bundled)
+        {
+            return Err("coverage of a user replacement for _Possible".into());
+        }
+        sources.insert("_Possible".to_owned(), bundled.to_owned());
+    }
+    let is_continued = printer.is_continued;
+    let report = on_search_stack(|| {
+        Rebuilder::new(ir)?.dfid_coverage(
+            &|name| sources.get(name).cloned(),
+            polynomial,
+            internal_invariants,
+            expansions,
+            end,
+            is_continued,
+        )
+    })
+    .map_err(|unsupported| format!("coverage: {}", unsupported.0))?;
+    if end != DfidEnd::InitialViolation
+        && (report.generated, report.distinct) != (generated, distinct)
+    {
+        return Err(format!(
+            "coverage: TLC's DFID search counted {} states generated and {} distinct where the engine counted {generated} and {distinct}",
+            report.generated, report.distinct
+        ));
+    }
+    Ok(report.messages)
+}
+
 pub(crate) fn compute_simulation(
     ir: &Ir,
     simulated: &Simulated,
@@ -97,6 +225,7 @@ pub(crate) fn compute_simulation(
                 .steps
                 .iter()
                 .map(|step| WalkStep {
+                    generators: step.generators,
                     tried: step.tried.clone(),
                     kept: step.kept,
                     chosen: step.chosen,

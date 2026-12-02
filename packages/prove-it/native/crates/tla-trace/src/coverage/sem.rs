@@ -95,6 +95,10 @@ pub(crate) enum SKind {
     Num(i32),
     Str(TextId),
     At,
+    OperatorArgument {
+        params: Vec<Sym>,
+        body: SId,
+    },
     Appl {
         op: Op,
         args: Vec<Option<SId>>,
@@ -134,11 +138,13 @@ pub(crate) struct SDef {
 #[derive(Clone, Copy)]
 enum Scoped {
     Sym(Sym),
+    Operator(Sym, i32),
     Def(DefId),
 }
 
 pub(crate) struct Sem<'ir> {
     pub ir: &'ir Ir,
+    pub higher_order: bool,
     pub nodes: Vec<SNode>,
     pub defs: Vec<SDef>,
     pub sym_count: u32,
@@ -171,6 +177,7 @@ impl<'ir> Sem<'ir> {
         }
         Sem {
             ir,
+            higher_order: false,
             nodes: Vec::new(),
             defs: Vec::new(),
             sym_count: 0,
@@ -251,11 +258,16 @@ impl<'ir> Sem<'ir> {
             DefinitionForm::Operator(params) => {
                 let mut syms = Vec::new();
                 for param in params {
-                    if param.arity != 0 {
+                    if param.arity != 0 && !self.higher_order {
                         return unsupported("an operator that takes an operator");
                     }
                     let sym = self.new_sym(param.name);
-                    self.scope.push((param.name, Scoped::Sym(sym)));
+                    let scoped = if param.arity == 0 {
+                        Scoped::Sym(sym)
+                    } else {
+                        Scoped::Operator(sym, param.arity)
+                    };
+                    self.scope.push((param.name, scoped));
                     syms.push(sym);
                 }
                 self.defs[id as usize].params = syms;
@@ -368,7 +380,13 @@ impl<'ir> Sem<'ir> {
         if name.is_local {
             return match self.lookup(name.text) {
                 Some(Scoped::Sym(sym)) if arity == 0 => Ok(Op::Sym(sym)),
+                Some(Scoped::Operator(sym, expected)) if arity as i32 == expected => {
+                    Ok(Op::Sym(sym))
+                }
                 Some(Scoped::Sym(_)) => unsupported("an operator's parameter applied to arguments"),
+                Some(Scoped::Operator(..)) => {
+                    unsupported("an operator parameter applied with the wrong arity")
+                }
                 Some(Scoped::Def(def)) => Ok(Op::Def(def)),
                 None => unsupported("a name bound outside the expression, as by an INSTANCE"),
             };
@@ -801,6 +819,24 @@ impl<'ir> Sem<'ir> {
             NodeKind::Label { body, .. } => return self.expression(*body),
             NodeKind::WideNumber(_) => return unsupported("an integer outside 32 bits"),
             NodeKind::Decimal(_) => return unsupported("a real number"),
+            NodeKind::Lambda { params, body } if self.higher_order => {
+                let depth = self.scope.len();
+                let mut formals = Vec::with_capacity(params.len());
+                for &name in params {
+                    let sym = self.new_sym(name);
+                    self.scope.push((name, Scoped::Sym(sym)));
+                    formals.push(sym);
+                }
+                let body = self.expression(*body);
+                self.scope.truncate(depth);
+                self.push(
+                    range,
+                    SKind::OperatorArgument {
+                        params: formals,
+                        body: body?,
+                    },
+                )
+            }
             NodeKind::OperatorReference(_) | NodeKind::Lambda { .. } => {
                 return unsupported("an operator passed as an argument");
             }

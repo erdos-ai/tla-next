@@ -88,6 +88,8 @@ pub struct Walk {
 /// `chosen` indexes those successors, or is `None` at trace end.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WalkStep {
+    /// Worker and set-enumeration RNG states before the first action of a generated step.
+    pub generators: Option<(u64, u64)>,
     pub tried: Vec<usize>,
     pub kept: usize,
     pub chosen: Option<usize>,
@@ -367,7 +369,7 @@ pub fn simulate_with_files(
         violation,
         failed_action: run.failed_action,
         successor_failure: run.successor_failure,
-        walks: (simulation.is_walked && run.walked <= MOST_WALKED)
+        walks: (simulation.is_walked && run.walked <= crate::MAX_COVERAGE_STEPS)
             .then(|| std::mem::take(&mut run.walks)),
     }))
 }
@@ -414,8 +416,6 @@ struct Run<'r, 'c> {
     walks: Vec<Walk>,
     walked: usize,
 }
-
-const MOST_WALKED: usize = 1 << 24;
 
 impl<'r, 'c> Run<'r, 'c> {
     fn new(
@@ -997,7 +997,7 @@ impl Run<'_, '_> {
         let is_walked = self.simulation.is_walked
             && !is_exploring
             && self.tally.is_none()
-            && self.walked <= MOST_WALKED;
+            && self.walked <= crate::MAX_COVERAGE_STEPS;
         if is_walked {
             self.walks.push(Walk {
                 initial: start,
@@ -1052,6 +1052,8 @@ impl Run<'_, '_> {
                 machine.next.fill(UNASSIGNED);
             }
             let generation = machine.begin_generation(false);
+            let generators = (is_walked && self.simulation.is_generated)
+                .then(|| (random.state(), machine.random.state()));
             let mut tried = Vec::new();
             for _ in 0..count {
                 tried.push(index);
@@ -1091,7 +1093,7 @@ impl Run<'_, '_> {
                     Ok(()) => {}
                     Err(Bail(reason @ (VIOLATED | ACTION_VIOLATED))) => {
                         if is_walked {
-                            self.walk(tried, None);
+                            self.walk(generators, tried, None);
                         }
                         let (successor, owner) = std::mem::take(&mut self.violated);
                         path.push(&successor, index as u32);
@@ -1182,7 +1184,7 @@ impl Run<'_, '_> {
             }
             if self.next_states.is_empty() {
                 if is_walked {
-                    self.walk(tried, None);
+                    self.walk(generators, tried, None);
                 }
                 if self.check_deadlock {
                     let kind = ViolationKind::Deadlock {
@@ -1206,7 +1208,7 @@ impl Run<'_, '_> {
                 index = actions_of_states[chosen];
             }
             if is_walked {
-                self.walk(tried, Some(chosen));
+                self.walk(generators, tried, Some(chosen));
             }
             if let Some(deferred) = self.deferred[chosen].take() {
                 machine.simulation.action = None;
@@ -1279,15 +1281,16 @@ impl Run<'_, '_> {
         Ok(false)
     }
 
-    fn walk(&mut self, tried: Vec<usize>, chosen: Option<usize>) {
+    fn walk(&mut self, generators: Option<(u64, u64)>, tried: Vec<usize>, chosen: Option<usize>) {
         self.walked += 1;
-        if self.walked > MOST_WALKED {
+        if self.walked > crate::MAX_COVERAGE_STEPS {
             self.walks = Vec::new();
             return;
         }
         let kept = self.next_states.len();
         if let Some(walk) = self.walks.last_mut() {
             walk.steps.push(WalkStep {
+                generators,
                 tried,
                 kept,
                 chosen,

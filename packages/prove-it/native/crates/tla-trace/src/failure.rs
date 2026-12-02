@@ -2641,19 +2641,10 @@ fn replay_failed(
     })
 }
 
-// Whether the action property at `position` holds of the evaluator's step, as TLC's
-// `Tool.isValid` evaluates its `[A]_v` (`OPCODE_sa`): the box action's node is the call stack's
-// first frame. `Unsupported` where the IR doesn't place that node.
-fn action_property_holds(
-    evaluator: &mut Evaluator<'_>,
-    position: u32,
-) -> Result<Evaluated<bool>, Unsupported> {
-    let ir = evaluator.ir;
-    let Some(property) = ir.model.action_properties.get(position as usize) else {
-        return Err(Unsupported(
-            "an action property the model doesn't have".into(),
-        ));
-    };
+pub(crate) fn action_property_wrapper(
+    ir: &tla_ir::Ir,
+    property: &tla_ir::ActionProperty,
+) -> Result<NodeId, Unsupported> {
     let nodes = &ir.nodes.arena;
     let (action_range, subscript_range) = (
         nodes[property.action as usize].range,
@@ -2682,6 +2673,23 @@ fn action_property_holds(
             "an action property whose box action has two places".into(),
         ));
     }
+    Ok(wrapper)
+}
+
+// Whether the action property at `position` holds of the evaluator's step, as TLC's
+// `Tool.isValid` evaluates its `[A]_v` (`OPCODE_sa`): the box action's node is the call stack's
+// first frame. `Unsupported` where the IR doesn't place that node.
+fn action_property_holds(
+    evaluator: &mut Evaluator<'_>,
+    position: u32,
+) -> Result<Evaluated<bool>, Unsupported> {
+    let ir = evaluator.ir;
+    let Some(property) = ir.model.action_properties.get(position as usize) else {
+        return Err(Unsupported(
+            "an action property the model doesn't have".into(),
+        ));
+    };
+    let wrapper = action_property_wrapper(ir, property)?;
     let context = match evaluator.scope_context(property.scope) {
         Ok(context) => context,
         Err(error) => return Ok(Err(error)),

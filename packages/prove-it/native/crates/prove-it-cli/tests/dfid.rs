@@ -6,6 +6,12 @@
 
 use std::process::Command;
 
+#[path = "dfid/track.rs"]
+mod track;
+
+#[path = "dfid/incomplete_dump.rs"]
+mod incomplete_dump;
+
 // TLC's output but its version and the line that describes the machine (messages 2262 and 2271),
 // the files SANY parses, which name where the jar unpacks its standard modules, the dates and
 // times, and the identity hash of TLC's tool.
@@ -34,6 +40,10 @@ fn transcript(text: &str) -> String {
         } else if line.starts_with("tlc2.tool.impl.FastTool@") {
             // `Object.toString` of TLC's tool, its identity hash.
             "tlc2.tool.impl.FastTool@<id>".to_owned()
+        } else if let Some(suffix) = line.strip_prefix("The coverage statistics at ")
+            && let Some((_, rest)) = suffix.split_once(" (")
+        {
+            format!("The coverage statistics at <date> ({rest}")
         } else if line.starts_with("Finished in ") {
             "Finished in <time>".to_owned()
         } else if let Some((progress, rest)) = line
@@ -53,12 +63,10 @@ fn transcript(text: &str) -> String {
     result
 }
 
-// Runs the binary on the fixture `name` with `-dfid limit` and the mode given, if any, and
-// compares its exit code and transcript with TLC's, recorded as `recorded`.
-fn check_against_tlc(name: &str, recorded: &str, workers: &str, mode: Option<&str>, limit: &str) {
+fn prepare(name: &str, case: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dfid");
     let directory =
-        std::env::temp_dir().join(format!("prove-it-dfid-{recorded}-{}", std::process::id()));
+        std::env::temp_dir().join(format!("prove-it-dfid-{case}-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     for extension in ["tla", "cfg"] {
         std::fs::copy(
@@ -67,9 +75,28 @@ fn check_against_tlc(name: &str, recorded: &str, workers: &str, mode: Option<&st
         )
         .unwrap();
     }
+    (fixtures, directory)
+}
+
+// Runs the binary on the fixture `name` with `-dfid limit` and the mode given, if any, and
+// compares its exit code and transcript with TLC's, recorded as `recorded`.
+fn check_against_tlc(name: &str, recorded: &str, workers: &str, mode: Option<&str>, limit: &str) {
+    check_run(name, recorded, workers, mode, limit, false);
+}
+
+fn check_run(
+    name: &str,
+    recorded: &str,
+    workers: &str,
+    mode: Option<&str>,
+    limit: &str,
+    coverage: bool,
+) {
+    let (fixtures, directory) = prepare(name, &format!("{recorded}-{coverage}"));
     let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
         .args(["-tool", "-workers", workers])
         .args(["-fp", "0", "-seed", "4", "-noGenerateSpecTE"])
+        .args(coverage.then_some(["-coverage", "0"]).into_iter().flatten())
         .args(mode)
         .args(["-dfid", limit, "M"])
         .current_dir(&directory)
@@ -86,12 +113,131 @@ fn check_against_tlc(name: &str, recorded: &str, workers: &str, mode: Option<&st
         "{recorded}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let mut expected = std::fs::read_to_string(fixtures.join(format!("{recorded}.out"))).unwrap();
+    if coverage && let Some(summary) = expected.find("@!@!@STARTMSG 2206:") {
+        let report =
+            std::fs::read_to_string(fixtures.join(format!("{recorded}.coverage"))).unwrap();
+        expected.insert_str(summary, &report);
+    }
     assert_eq!(
         transcript(&String::from_utf8_lossy(&output.stdout)),
-        std::fs::read_to_string(fixtures.join(format!("{recorded}.out"))).unwrap(),
+        expected,
         "{recorded}"
     );
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn declines_dfid_coverage_that_depends_on_a_workers_random_choice() {
+    let (_, directory) = prepare("duplicate-costs", "duplicate-costs");
+    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args([
+            "-dfid",
+            "10",
+            "-coverage",
+            "1",
+            "-fp",
+            "0",
+            "-seed",
+            "4",
+            "-noGenerateSpecTE",
+            "M",
+        ])
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "prove-it: not native yet: coverage: a DFID worker chooses between equal successors carrying different cost models\n"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn declines_a_dfid_property_that_calls_a_coverage_constraint() {
+    let (_, directory) = prepare("mixed-properties", "constraint-as-operator");
+    let spec = directory.join("M.tla");
+    let source = std::fs::read_to_string(&spec).unwrap();
+    let source = source.replace("[](x <= 2)", "[]Bound");
+    for initial in ["(x = 0)", "(x = 1)"] {
+        std::fs::write(&spec, source.replace("(x = 0)", initial)).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .args([
+                "-dfid",
+                "10",
+                "-coverage",
+                "0",
+                "-fp",
+                "0",
+                "-noGenerateSpecTE",
+                "M",
+            ])
+            .current_dir(&directory)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "prove-it: not native yet: coverage: TLC resolves the operator Bound to its coverage constraint\n"
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn declines_a_repeated_dfid_coverage_constraint() {
+    let (_, directory) = prepare("mixed-properties", "repeated-constraint");
+    let config = directory.join("M.cfg");
+    let source = std::fs::read_to_string(&config).unwrap();
+    for extra in ["CONSTRAINT Bound", "ACTION_CONSTRAINT Bound"] {
+        std::fs::write(&config, format!("{source}\n{extra}\n")).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .args(["-dfid", "10", "-coverage", "0", "M"])
+            .current_dir(&directory)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            b"prove-it: not native yet: coverage of a repeated constraint\n"
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn reports_dfid_coverage_before_the_final_statistics() {
+    for name in [
+        "cycle",
+        "print",
+        "levels",
+        "limit",
+        "incomplete",
+        "deadlock",
+        "invariant",
+        "action",
+        "mixed-properties",
+        "error-action",
+        "error-next",
+        "error-initial-invariant",
+        "continue-init",
+        "continue-invariant",
+        "continue-action",
+        "initial-incomplete",
+        "workers",
+        "post",
+        "no-variables",
+        "no-variables-next",
+    ] {
+        let mode = name.starts_with("continue-").then_some("-continue");
+        let limit = if name == "limit" { "3" } else { "10" };
+        let workers = if name == "workers" { "4" } else { "1" };
+        check_run(name, name, workers, mode, limit, true);
+    }
 }
 
 #[test]
@@ -133,6 +279,11 @@ fn iterative_deepening_without_variables_or_fingerprint_distance() {
     for name in ["no-variables", "no-variables-next", "zero-distance"] {
         check_against_tlc(name, name, "1", Some("-modelcheck"), "10");
     }
+}
+
+#[test]
+fn reports_a_negative_fingerprint_distance() {
+    check_against_tlc("negative-distance", "negative-distance", "1", None, "10");
 }
 
 #[test]

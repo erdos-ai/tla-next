@@ -40,6 +40,10 @@ fn run_reported(
 fn describe(outcome: &SearchOutcome) -> String {
     match outcome {
         SearchOutcome::Declined(reason) => format!("declined: {reason}"),
+        SearchOutcome::DfidAssumptionRegisterFailure { .. }
+        | SearchOutcome::DfidInitialRegisterFailure { .. } => {
+            "DFID initial register failure".into()
+        }
         SearchOutcome::DfidInitialIncomplete { .. } => "DFID incomplete initial state".into(),
         SearchOutcome::DfidIncomplete { .. } => "DFID incomplete successor".into(),
         SearchOutcome::DfidActionFailure(_) => "DFID action failure".into(),

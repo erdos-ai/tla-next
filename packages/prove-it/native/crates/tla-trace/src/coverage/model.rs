@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use tla_ir::SourceRange;
 
 use super::FastMap;
-use super::sem::{Code, DefId, Op, SId, SKind, Sem};
+use super::sem::{Code, DefId, Op, SId, SKind, Sem, Sym};
 use crate::Unsupported;
 
 pub(crate) type Cm = u32;
@@ -178,6 +178,8 @@ pub(crate) struct Creator<'m, 's, 'ir> {
     /// The locations of the primed nodes (`getPrimedLocs`), which mark a wrapper primed.
     pub primed: &'s HashSet<Place>,
     lets: HashMap<SId, SId>,
+    operators: FastMap<Sym, SId>,
+    applications: FastMap<SId, Vec<Cm>>,
     stack: Vec<Cm>,
     root: Cm,
     is_substitution: bool,
@@ -202,6 +204,8 @@ impl<'m, 's, 'ir> Creator<'m, 's, 'ir> {
             sem,
             primed,
             lets: HashMap::new(),
+            operators: FastMap::default(),
+            applications: FastMap::default(),
             stack: vec![root],
             root,
             is_substitution: false,
@@ -214,6 +218,7 @@ impl<'m, 's, 'ir> Creator<'m, 's, 'ir> {
     fn walk(&mut self, id: SId) -> Result<(), Unsupported> {
         match &self.sem.node(id).kind {
             SKind::Num(_) | SKind::Str(_) | SKind::At => Ok(()),
+            SKind::OperatorArgument { body, .. } => self.walk(*body),
             SKind::Let { defs, body } => {
                 for &def in defs {
                     let def_body = self.sem.def(def).body.expect("a translated definition");
@@ -284,6 +289,8 @@ impl<'m, 's, 'ir> Creator<'m, 's, 'ir> {
                 sem: self.sem,
                 primed: self.primed,
                 lets: HashMap::new(),
+                operators: FastMap::default(),
+                applications: FastMap::default(),
                 stack: Vec::new(),
                 root: self.root,
                 is_substitution: true,
@@ -311,6 +318,27 @@ impl<'m, 's, 'ir> Creator<'m, 's, 'ir> {
                 })
             });
             self.model.nodes[wrapper as usize].recursive = recursive;
+        }
+        // SANY visits the definition before its operator arguments. The formal application
+        // shares the lambda's wrapper when the walk reaches the actual argument.
+        if let Op::Def(def) = op {
+            for (&param, arg) in self.sem.def(*def).params.iter().zip(args) {
+                if let Some(arg) = arg
+                    && let SKind::OperatorArgument { body, .. } = self.sem.node(*arg).kind
+                {
+                    self.operators.insert(param, body);
+                }
+            }
+        }
+        if let Op::Sym(sym) = op
+            && let Some(&body) = self.operators.get(sym)
+        {
+            self.applications.entry(body).or_default().push(wrapper);
+        }
+        if let Some(applications) = self.applications.get(&id) {
+            for &application in applications {
+                self.model.add_child(application, id, wrapper);
+            }
         }
         let parent = *self.stack.last().expect("a parent");
         self.model.add_child(parent, id, wrapper);

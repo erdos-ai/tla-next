@@ -124,7 +124,14 @@ fn restores_user_output_on_a_decline_and_commits_it_on_a_tlc_error() {
     fs::create_dir_all(&directory).unwrap();
     for flags in [
         &["-debug"][..],
-        &["-generate", "num=1,file=sim", "-coverage", "1"],
+        &[
+            "-generate",
+            "num=1,file=sim",
+            "-coverage",
+            "1",
+            "-workers",
+            "2",
+        ],
         &["-terse", "-workers", "2", "-dump", "dot", "out.dot"],
         &["-view", "-workers", "2", "-dump", "dot", "out.dot"],
         &["-inv", "TRUE", "-workers", "2", "-dump", "dot", "out.dot"],
@@ -154,5 +161,28 @@ fn restores_user_output_on_a_decline_and_commits_it_on_a_tlc_error() {
     assert!(output.stderr.is_empty());
     assert!(fs::read(directory.join("out")).unwrap().is_empty());
     assert!(!directory.join("new").exists());
+    fs::write(directory.join("out"), b"keep").unwrap();
+    let output = run(
+        &directory,
+        &[
+            "-userFile",
+            "out",
+            "-userFile",
+            "new",
+            "-generate",
+            "num=1,file=sim",
+            "-coverage",
+            "1",
+            "M",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(151));
+    assert!(common::stdout(&output).ends_with(
+        "Error: TLC encountered the following error when trying to read the configuration file M.cfg:\nFile not found.\n"
+    ));
+    assert!(output.stderr.is_empty());
+    for file in ["out", "new"] {
+        assert!(fs::read(directory.join(file)).unwrap().is_empty());
+    }
     fs::remove_dir_all(directory).unwrap();
 }

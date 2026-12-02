@@ -1,3 +1,4 @@
+mod dfid;
 mod hll;
 mod model;
 mod sem;
@@ -8,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tla_ir::{Index, NodeKind, Resolution, SourceRange};
 use tla_values::fingerprint::{Fingerprints, Polynomial};
 
+pub use self::dfid::{DfidEnd, DfidExpansion};
 use self::model::{Cm, Creator, Model, Place, Printer, Relation, Root, describe, place};
 use self::sem::{Code, DefId, Op, SId, SKind, Sem};
 use self::tool::{Action, Ctx, Halt, St, Tool, no};
@@ -60,12 +62,33 @@ impl Rebuilder<'_> {
         internal_invariants: usize,
     ) -> Result<CoverageReport, Unsupported> {
         let ir = self.evaluator().ir;
-        decline_unported(ir)?;
+        decline_unported(ir, false)?;
         let old = std::mem::replace(self.evaluator(), crate::eval::Evaluator::new(ir));
         let mut sem = Sem::new(ir, sources);
         let result = Plan::new(&mut sem, internal_invariants).and_then(|plan| {
             let mut tool = Tool::new(&sem, old, ir.model.is_warning_enabled);
             run(&mut tool, &plan, polynomial)
+        });
+        result.map_err(to_unsupported)
+    }
+
+    pub fn dfid_coverage(
+        &mut self,
+        sources: &dyn Fn(&str) -> Option<String>,
+        polynomial: usize,
+        internal_invariants: usize,
+        expansions: &[DfidExpansion],
+        end: DfidEnd,
+        is_continued: bool,
+    ) -> Result<CoverageReport, Unsupported> {
+        let ir = self.evaluator().ir;
+        decline_unported(ir, true)?;
+        let old = std::mem::replace(self.evaluator(), crate::eval::Evaluator::new(ir));
+        let mut sem = Sem::new(ir, sources);
+        sem.higher_order = true;
+        let result = Plan::new(&mut sem, internal_invariants).and_then(|plan| {
+            let mut tool = Tool::new(&sem, old, ir.model.is_warning_enabled);
+            dfid::replay(&mut tool, &plan, polynomial, expansions, end, is_continued)
         });
         result.map_err(to_unsupported)
     }
@@ -78,7 +101,7 @@ impl Rebuilder<'_> {
         walks: &[Walk],
     ) -> Result<CoverageReport, Unsupported> {
         let ir = self.evaluator().ir;
-        decline_unported(ir)?;
+        decline_unported(ir, false)?;
         let old = std::mem::replace(self.evaluator(), crate::eval::Evaluator::new(ir));
         let mut sem = Sem::new(ir, sources);
         let result = Plan::new(&mut sem, internal_invariants).and_then(|plan| {
@@ -108,6 +131,8 @@ pub struct Walk {
 /// `chosen` indexes those successors, or is `None` at trace end.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WalkStep {
+    /// Worker and set-enumeration RNG states before the first action of a generated step.
+    pub generators: Option<(u64, u64)>,
     pub tried: Vec<usize>,
     pub kept: usize,
     pub chosen: Option<usize>,
@@ -143,7 +168,7 @@ impl std::hash::Hasher for FastHasher {
 
 pub(crate) type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
 
-fn decline_unported(ir: &tla_ir::Ir) -> Result<(), Unsupported> {
+fn decline_unported(ir: &tla_ir::Ir, dfid: bool) -> Result<(), Unsupported> {
     let model = &ir.model;
     let why = if model.view.is_some() {
         Some("a VIEW")
@@ -151,14 +176,15 @@ fn decline_unported(ir: &tla_ir::Ir) -> Result<(), Unsupported> {
         Some("a SYMMETRY")
     } else if !model.live_formula.is_empty() || !model.atoms.is_empty() {
         Some("temporal properties")
-    } else if !model.property_invariants.is_empty()
-        || !model.action_properties.is_empty()
-        || !model.initial_predicates.is_empty()
+    } else if !dfid
+        && (!model.property_invariants.is_empty()
+            || !model.action_properties.is_empty()
+            || !model.initial_predicates.is_empty())
     {
         Some("properties TLC checks as invariants or actions")
     } else if !model.possible.is_empty() {
         Some("a _POSSIBLE predicate")
-    } else if !model.postconditions.is_empty() {
+    } else if !dfid && !model.postconditions.is_empty() {
         Some("a POSTCONDITION")
     } else if !model.startup.definitions.is_empty() {
         Some("a constant definition with effects")
@@ -166,7 +192,7 @@ fn decline_unported(ir: &tla_ir::Ir) -> Result<(), Unsupported> {
         Some("an INSTANCE's scope")
     } else if model.next.is_none() {
         Some("no next-state relation")
-    } else if ir.variables.is_empty() {
+    } else if !dfid && ir.variables.is_empty() {
         Some("no variables")
     } else {
         None
@@ -182,12 +208,25 @@ struct Plan {
     next: SId,
     invariants: Vec<(SId, DefId)>,
     internal_invariants: Vec<(SId, DefId)>,
+    property_invariants: Vec<SId>,
+    initial_predicates: Vec<SId>,
+    action_properties: Vec<SId>,
     action_constraints: Vec<(SId, DefId)>,
     constraints: Vec<(SId, DefId)>,
     variables: Vec<SourceRange>,
 }
 
 impl Plan {
+    fn install_constraint_objects(&self, tool: &mut Tool) {
+        // CostModelCreator replaces each constraint body's tool object with an Action.
+        tool.constraint_objects.extend(
+            self.constraints
+                .iter()
+                .chain(&self.action_constraints)
+                .map(|&(_, def)| def),
+        );
+    }
+
     fn new(sem: &mut Sem, internal_invariants: usize) -> Result<Plan, Halt> {
         let ir = sem.ir;
         let mut inits = Vec::new();
@@ -225,6 +264,36 @@ impl Plan {
         let (configured, internal) = invariants.split_at(configured_count);
         let invariants = named(configured, sem, false)?;
         let internal_invariants = named(internal, sem, true)?;
+        if ir
+            .model
+            .property_invariant_scopes
+            .iter()
+            .chain(&ir.model.initial_predicate_scopes)
+            .any(Option::is_some)
+        {
+            return no("a property in an instance");
+        }
+        let property_invariants = ir
+            .model
+            .property_invariants
+            .iter()
+            .map(|prop| sem.expression(prop.root).map_err(unsupported))
+            .collect::<Result<_, _>>()?;
+        let initial_predicates = ir
+            .model
+            .initial_predicates
+            .iter()
+            .map(|&pred| sem.expression(pred).map_err(unsupported))
+            .collect::<Result<_, _>>()?;
+        let mut action_properties = Vec::new();
+        for property in &ir.model.action_properties {
+            if property.scope.is_some() {
+                return no("an action property in an instance");
+            }
+            let wrapper =
+                crate::failure::action_property_wrapper(ir, property).map_err(unsupported)?;
+            action_properties.push(sem.expression(wrapper).map_err(unsupported)?);
+        }
         let action_constraints = named(&ir.model.action_constraints, sem, false)?;
         let constraints = named(&ir.model.constraints, sem, false)?;
         let variables = sem.variable_places().map_err(unsupported)?;
@@ -233,6 +302,9 @@ impl Plan {
             next,
             invariants,
             internal_invariants,
+            property_invariants,
+            initial_predicates,
+            action_properties,
             action_constraints,
             constraints,
             variables,
@@ -262,6 +334,12 @@ fn init_definitions(
                 let def = definition_named(sem, index, name.text)?;
                 let body = sem.def(def).body.expect("a body");
                 inits.push((body, label(sem, def, body)?));
+                Ok(())
+            }
+            _ if ir.variables.is_empty()
+                && ir.nodes.arena[node as usize].range.is_none()
+                && sem.text(name.text) == "FALSE" =>
+            {
                 Ok(())
             }
             _ => no("an initial predicate that isn't a definition"),
@@ -334,13 +412,11 @@ impl Queue {
             // The values TLC reads back hold no cost model.
             let written = std::mem::take(&mut self.added)
                 .into_iter()
-                .map(|queued| Queued {
-                    state: queued
-                        .state
-                        .iter()
-                        .map(|value| value.as_ref().map(copied))
-                        .collect(),
-                    record: queued.record,
+                .map(|mut queued| {
+                    for value in queued.state.values.iter_mut().flatten() {
+                        *value = copied(value);
+                    }
+                    queued
                 })
                 .collect();
             self.written.push_back(written);
@@ -396,6 +472,8 @@ struct Roots {
     inits: Vec<Action>,
     actions: Vec<Action>,
     invariants: Vec<Action>,
+    initial_predicates: Vec<Action>,
+    action_properties: Vec<Action>,
     action_constraints: Vec<Action>,
     constraints: Vec<Action>,
     report: Vec<Cm>,
@@ -462,10 +540,11 @@ fn run(tool: &mut Tool, plan: &Plan, polynomial: Option<usize>) -> Result<Covera
 fn replay(tool: &mut Tool, plan: &Plan, walks: &[Walk]) -> Result<CoverageReport, Halt> {
     let sem = tool.sem;
     let roots = make_roots(tool, plan)?;
+    plan.install_constraint_objects(tool);
     if roots.actions.len() != sem.ir.model.actions.len() {
         return no("actions the pass splits otherwise than the engine");
     }
-    let empty: St = vec![None; tool.width];
+    let empty = St::empty(tool.width);
     let mut initial = Vec::new();
     tool.init_states(&roots.inits, &mut |_: &mut Tool, state: &St| {
         initial.push(state.clone());
@@ -474,7 +553,7 @@ fn replay(tool: &mut Tool, plan: &Plan, walks: &[Walk]) -> Result<CoverageReport
     let mut generated = initial.len() as u64;
     let mut in_model = Vec::new();
     for state in initial {
-        if state.iter().any(Option::is_none) {
+        if state.values.iter().any(Option::is_none) {
             return no("an initial state TLC finds incomplete");
         }
         for invariant in &roots.invariants {
@@ -498,6 +577,7 @@ fn replay(tool: &mut Tool, plan: &Plan, walks: &[Walk]) -> Result<CoverageReport
         };
         let mut current = state.clone();
         for step in &walk.steps {
+            tool.generate = step.generators.map(tool::Generation::new);
             let mut kept = Vec::new();
             for (position, &index) in step.tried.iter().enumerate() {
                 let Some(action) = roots.actions.get(index) else {
@@ -508,7 +588,7 @@ fn replay(tool: &mut Tool, plan: &Plan, walks: &[Walk]) -> Result<CoverageReport
                 let mut functor = |tool: &mut Tool, next: &St| -> Result<(), Halt> {
                     tool.count_root(action.cm);
                     generated += 1;
-                    if next.iter().any(Option::is_none) {
+                    if next.values.iter().any(Option::is_none) {
                         return no("a successor TLC finds incomplete");
                     }
                     for invariant in &roots.invariants {
@@ -521,6 +601,9 @@ fn replay(tool: &mut Tool, plan: &Plan, walks: &[Walk]) -> Result<CoverageReport
                         && is_in(tool, &roots.action_constraints, &current, Some(next))?
                     {
                         tool.count_distinct(action.cm);
+                        if let Some(generate) = &mut tool.generate {
+                            generate.kept = true;
+                        }
                         kept.push(next.clone());
                     }
                     Ok(())
@@ -600,6 +683,8 @@ fn make_roots(tool: &mut Tool, plan: &Plan) -> Result<Roots, Halt> {
         inits: Vec::new(),
         actions: Vec::new(),
         invariants: Vec::new(),
+        initial_predicates: Vec::new(),
+        action_properties: Vec::new(),
         action_constraints: Vec::new(),
         constraints: Vec::new(),
         report: Vec::new(),
@@ -661,8 +746,26 @@ fn make_roots(tool: &mut Tool, plan: &Plan) -> Result<Roots, Halt> {
         let cm = make(&mut model, pred, def, Relation::Constraint)?;
         roots.constraints.push(root(pred, cm));
     }
+    for (predicates, actions) in [
+        (&plan.property_invariants, &mut roots.invariants),
+        (&plan.initial_predicates, &mut roots.initial_predicates),
+        (&plan.action_properties, &mut roots.action_properties),
+    ] {
+        for &pred in predicates {
+            let Some(range) = sem.node(pred).range else {
+                return no("a property without a place in the source");
+            };
+            let label = format!("<Action {}>", describe(sem, Some(range)));
+            let prop = Root {
+                relation: Relation::Prop,
+                label,
+            };
+            let cm = Creator::create(&mut model, sem, &primed, pred, prop).map_err(unsupported)?;
+            actions.push(root(pred, cm));
+        }
+    }
     // The order of the report: the initial predicates, the actions by their place, each once,
-    // the invariants, the action constraints and the state constraints.
+    // the invariants, the action and state constraints, the implied inits and the implied actions.
     roots
         .report
         .extend(roots.inits.iter().map(|action| action.cm));
@@ -711,6 +814,13 @@ fn make_roots(tool: &mut Tool, plan: &Plan) -> Result<Roots, Halt> {
     roots
         .report
         .extend(roots.constraints.iter().map(|action| action.cm));
+    roots.report.extend(
+        roots
+            .initial_predicates
+            .iter()
+            .chain(&roots.action_properties)
+            .map(|action| action.cm),
+    );
     // CostModelCreator skips internal actions when it creates and reports cost models.
     roots.invariants.extend(
         plan.internal_invariants
@@ -798,11 +908,11 @@ fn split_actions(
         }
         Op::Code(Code::BoundedExists) => {
             let count = out.len();
-            let empty: St = vec![None; tool.width];
+            let empty = St::empty(tool.width);
             let mut bindings = Vec::new();
             let enumerated = (|| -> Result<(), Halt> {
                 let mut contexts =
-                    tool.contexts(bounds, ctx, &empty, Some(&empty), 0, model::NO_CM)?;
+                    tool.contexts(bounds, ctx, (&empty, Some(&empty)), 0, model::NO_CM, false)?;
                 while let Some(binding) = tool.next_context(&mut contexts)? {
                     bindings.push(binding);
                 }
@@ -834,6 +944,15 @@ fn split_actions(
                 Err(halt) => Err(halt),
             }
         }
+        Op::Builtin(index)
+            if matches!(
+                sem.text(sem.ir.builtins[index as usize].name),
+                "TRUE" | "FALSE"
+            ) =>
+        {
+            out.push((node, ctx.clone(), name));
+            Ok(())
+        }
         Op::Code(_) => {
             out.push((node, ctx.clone(), name));
             Ok(())
@@ -847,7 +966,7 @@ fn split_actions(
                 .flatten()
                 .all(|&arg| level(sem, arg, &mut Vec::new()) == 0);
             if is_constant {
-                let empty: St = vec![None; tool.width];
+                let empty = St::empty(tool.width);
                 let mut ctx1 = ctx.clone();
                 let mut failed = false;
                 for (index, arg) in args.iter().flatten().enumerate() {
@@ -883,6 +1002,7 @@ fn split_actions(
 fn level(sem: &Sem, node: SId, visiting: &mut Vec<DefId>) -> u8 {
     match &sem.node(node).kind {
         SKind::Num(_) | SKind::Str(_) | SKind::At => 0,
+        SKind::OperatorArgument { body, .. } => level(sem, *body, visiting),
         SKind::Let { defs, body } => {
             let mut result = level(sem, *body, visiting);
             for &def in defs {
@@ -1054,24 +1174,27 @@ enum Successor {
     Violation { state: St, record: Option<usize> },
 }
 
-impl Search<'_> {
-    fn fingerprint(&mut self, state: &St) -> Result<u64, Halt> {
-        let values: Option<Vec<&Value>> = self
-            .order
-            .iter()
-            .map(|&position| state[position].as_ref())
-            .collect();
-        let Some(values) = values else {
-            return no("a state TLC finds incomplete");
-        };
-        // TLC fingerprints a lazy set by converting it, which counts into its cost model.
-        if values.iter().any(|value| holds_lazy(value)) {
-            return no("a state that holds a set TLC keeps lazy");
-        }
-        state_fingerprint(&mut self.fingerprints, &values)
-            .ok_or_else(|| Halt::No("a state the port can't fingerprint as TLC does".into()))
+fn fingerprint_state(
+    fingerprints: &mut Fingerprints,
+    order: &[usize],
+    state: &St,
+) -> Result<u64, Halt> {
+    let values: Option<Vec<&Value>> = order
+        .iter()
+        .map(|&position| state.values[position].as_ref())
+        .collect();
+    let Some(values) = values else {
+        return no("a state TLC finds incomplete");
+    };
+    // TLC fingerprints a lazy set by converting it, which counts into its cost model.
+    if values.iter().any(|value| holds_lazy(value)) {
+        return no("a state that holds a set TLC keeps lazy");
     }
+    state_fingerprint(fingerprints, &values)
+        .ok_or_else(|| Halt::No("a state the port can't fingerprint as TLC does".into()))
+}
 
+impl Search<'_> {
     fn run(&mut self, tool: &mut Tool) -> Result<Ending, Halt> {
         let inits = self.roots.inits.clone();
         let mut violation = false;
@@ -1079,7 +1202,7 @@ impl Search<'_> {
             let search = &mut *self;
             let mut functor = |tool: &mut Tool, state: &St| -> Result<(), Halt> {
                 search.generated += 1;
-                if state.iter().any(Option::is_none) {
+                if state.values.iter().any(Option::is_none) {
                     return no("an initial state TLC finds incomplete");
                 }
                 let mut is_in = true;
@@ -1091,7 +1214,8 @@ impl Search<'_> {
                 }
                 let mut seen = false;
                 if is_in {
-                    let fingerprint = search.fingerprint(state)?;
+                    let fingerprint =
+                        fingerprint_state(&mut search.fingerprints, &search.order, state)?;
                     seen = !search.seen.insert(fingerprint);
                     if !seen {
                         search.records.push(Record {
@@ -1107,7 +1231,7 @@ impl Search<'_> {
                 }
                 if !seen {
                     for invariant in &search.roots.invariants {
-                        if !tool.is_valid(invariant, state, Some(&vec![None; state.len()]))? {
+                        if !tool.is_valid(invariant, state, Some(&St::empty(tool.width)))? {
                             return Err(Halt::Stop);
                         }
                     }
@@ -1166,7 +1290,7 @@ impl Search<'_> {
     ) -> Result<Successor, Halt> {
         tool.count_root(action.cm);
         self.generated += 1;
-        if next.iter().any(Option::is_none) {
+        if next.values.iter().any(Option::is_none) {
             return no("a successor TLC finds incomplete");
         }
         let mut is_in = true;
@@ -1187,7 +1311,7 @@ impl Search<'_> {
         let mut unseen = true;
         let mut record = None;
         if is_in {
-            let fingerprint = self.fingerprint(next)?;
+            let fingerprint = fingerprint_state(&mut self.fingerprints, &self.order, next)?;
             unseen = self.seen.insert(fingerprint);
             if unseen {
                 self.records.push(Record {
@@ -1200,7 +1324,7 @@ impl Search<'_> {
         }
         if unseen {
             for invariant in &self.roots.invariants {
-                if !tool.is_valid(invariant, next, Some(&vec![None; next.len()]))? {
+                if !tool.is_valid(invariant, next, Some(&St::empty(tool.width)))? {
                     return Ok(Successor::Violation {
                         state: next.clone(),
                         record,
@@ -1209,7 +1333,7 @@ impl Search<'_> {
             }
         }
         if let Some(record) = record {
-            self.distinct.add(next).ok_or_else(|| {
+            self.distinct.add(&next.values).ok_or_else(|| {
                 Halt::No("a value whose fingerprint the port doesn't compute".into())
             })?;
             self.queue.enqueue(Queued {
@@ -1252,7 +1376,9 @@ impl Search<'_> {
         let mut found = None;
         let search = &mut *self;
         let mut functor = |_: &mut Tool, state: &St| -> Result<(), Halt> {
-            if found.is_none() && search.fingerprint(state)? == fingerprint {
+            if found.is_none()
+                && fingerprint_state(&mut search.fingerprints, &search.order, state)? == fingerprint
+            {
                 found = Some(state.clone());
             }
             Ok(())
@@ -1276,7 +1402,8 @@ impl Search<'_> {
             for successor in successors {
                 let is_it = match &target {
                     Target::Fingerprint(fingerprint) => {
-                        self.fingerprint(&successor)? == *fingerprint
+                        fingerprint_state(&mut self.fingerprints, &self.order, &successor)?
+                            == *fingerprint
                     }
                     Target::State(wanted) => tool.states_equal(&successor, wanted)?,
                 };

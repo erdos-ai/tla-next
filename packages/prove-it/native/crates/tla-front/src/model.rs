@@ -108,7 +108,7 @@ pub struct LoweredModel {
     /// The configuration's NEXT: its name, the module it is written in and where its body is,
     /// as `initial_action` gives Init's, for `-debugger`. None for a SPECIFICATION's.
     pub next_action: Option<(String, String, [i32; 4])>,
-    /// The IR uses FALSE for Next in variable-free specs even when a next-state relation exists.
+    /// Whether the source contains a next-state relation before variable-free lowering.
     pub has_next: bool,
     /// SANY's warnings as the library's check prints them where its caller didn't print SANY's
     /// report (`formatSanyWarnings`), or none.
@@ -513,6 +513,7 @@ pub fn lower_front_ranking_with_origin(
 
 #[derive(Default, Clone, Copy)]
 pub struct RuntimeOptions<'a> {
+    pub dfid_coverage: bool,
     /// TLC looks up the generated name before parsing the expression.
     pub invariants: &'a [(&'a str, &'a str)],
     /// `MP.getMessage` logs failures even when TLC catches them while precomputing constants.
@@ -1348,7 +1349,7 @@ fn lower_ranked(
         )
         .map_err(printed_first)?;
         let mut read_subscripts = Vec::new();
-        let specification = read_specification(
+        let mut specification = read_specification(
             &config,
             &environment,
             &facts,
@@ -1616,9 +1617,9 @@ fn lower_ranked(
                 "what TLC evaluates before a formal next-state action's cast fails".to_owned(),
             ));
         }
-        // TLC searches no states of a spec without variables, which `check.ts` lowers with FALSE for
-        // Init and Next.
-        let mut model = if environment.variables.is_empty() {
+        // The shared IR uses FALSE for Init and Next of variable-free specs. DFID coverage
+        // needs the original actions and their source locations even when none were evaluated.
+        let mut model = if environment.variables.is_empty() && !runtime.dfid_coverage {
             let no_behavior = Some(create_identifier("FALSE"));
             let constant = Specification {
                 next_cast: None,
@@ -1639,6 +1640,9 @@ fn lower_ranked(
                 Vec::new(),
             )?
         } else {
+            if environment.variables.is_empty() && specification.init.is_none() {
+                specification.init = Some(create_identifier("FALSE"));
+            }
             lowering
                 .write_model(
                     &config,

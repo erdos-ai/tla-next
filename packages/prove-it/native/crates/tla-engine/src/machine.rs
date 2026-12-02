@@ -388,6 +388,7 @@ pub struct Machine<'p> {
     /// as it processes the spec (`SpecProcessor.processConstantDefns`), before it has made its
     /// checker or simulator (`TLCGlobals.mainChecker`), whose registers TLCExt reads.
     pub(crate) is_processing_constants: bool,
+    pub(crate) dfid_waiting_for_worker: bool,
     pub(crate) is_probing_registers: bool,
     pub(crate) has_probed_unset_register: bool,
     /// Whether TLCSet("pause", TRUE) prompts, as TLC's breadth-first model checker does from its
@@ -509,6 +510,7 @@ impl<'p> Machine<'p> {
             trace_tuple: (UNASSIGNED, UNASSIGNED),
             generate: None,
             is_processing_constants: false,
+            dfid_waiting_for_worker: false,
             is_probing_registers: false,
             has_probed_unset_register: false,
             is_pause_prompted: false,

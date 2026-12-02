@@ -1,0 +1,9 @@
+@!@!@STARTMSG 2201:0 @!@!@
+The coverage statistics at <date> (see https://explain.tlapl.us/module-coverage-statistics for how to interpret the following statistics).
+@!@!@ENDMSG 2201 @!@!@
+@!@!@STARTMSG 2772:0 @!@!@
+<Action line 2, col 12 to line 2, col 15 of module M>: 0:0
+@!@!@ENDMSG 2772 @!@!@
+@!@!@STARTMSG 2202:0 @!@!@
+End of statistics.
+@!@!@ENDMSG 2202 @!@!@

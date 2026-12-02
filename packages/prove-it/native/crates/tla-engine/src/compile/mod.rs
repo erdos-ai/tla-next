@@ -1162,6 +1162,7 @@ pub struct Compiler<'a> {
     /// take a search over with, such as TLC's registers, and otherwise declines it as the
     /// TypeScript engine does.
     pub is_native: bool,
+    pub(crate) is_dfid: bool,
     /// Where the Json module's operators read and write their files (`Settings::json_files`).
     pub json_files: crate::search::JsonFiles,
     /// How many workers TLC runs with (`-workers`), which TLCGet("config") reports.
@@ -1334,6 +1335,7 @@ impl<'a> Compiler<'a> {
             pruning: None,
             unsorted_slots: HashMap::new(),
             is_native: false,
+            is_dfid: false,
             json_files: crate::search::JsonFiles::System,
             workers: 1,
             adopter: None,

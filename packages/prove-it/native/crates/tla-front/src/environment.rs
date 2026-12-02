@@ -4158,12 +4158,44 @@ pub fn link_environment(options: &EnvironmentOptions) -> Result<Environment> {
     link_environment_with_aliases(options, true, &TargetFacts::default())
 }
 
+pub(crate) fn link_track_cost_model(
+    class_origin: &dyn Fn(&str) -> crate::model::ClassOrigin,
+) -> Result<Environment> {
+    let version = TlcVersion::Master;
+    let source = crate::get_standard_module("_Possible", version)
+        .ok_or_else(|| FrontError::NotYet("the bundled _Possible module is missing".into()))?;
+    let options = EnvironmentOptions {
+        source,
+        load_module: &|_| None,
+        config: &ModelConfig::default(),
+        is_unconfigured: true,
+        version,
+        is_level_checked: false,
+        load_class: None,
+        origin: Some(&crate::model::ModelOrigin::new(
+            crate::model::JavaProfile::Default,
+            class_origin,
+        )),
+        linked_extendees: &[],
+    };
+    link_environment_once(
+        &options,
+        true,
+        &TargetFacts::default(),
+        FastSet::default(),
+        true,
+    )?
+    .break_value()
+    .ok_or_else(|| FrontError::NotYet("a configuration for the bundled _Possible module".into()))
+}
+
 fn link_environment_with_aliases(
     options: &EnvironmentOptions,
     allow_native_aliases: bool,
     failed_targets: &TargetFacts,
 ) -> Result<Environment> {
-    let link = |keys| link_environment_once(options, allow_native_aliases, failed_targets, keys);
+    let link =
+        |keys| link_environment_once(options, allow_native_aliases, failed_targets, keys, false);
     let keys = match link(FastSet::default())? {
         ControlFlow::Break(environment) => return Ok(environment),
         ControlFlow::Continue(keys) => keys,
@@ -4180,6 +4212,7 @@ fn link_environment_once(
     allow_native_aliases: bool,
     failed_targets: &TargetFacts,
     let_aliased_keys: FastSet<Name>,
+    is_cost_model: bool,
 ) -> Result<ControlFlow<Environment, FastSet<Name>>> {
     let mut parsed =
         parse_module_tokens(options.source, &tokenize(options.source)?, options.version)?;
@@ -6452,7 +6485,9 @@ fn link_environment_once(
         is_scoped_selection_let_instanced: false,
         level_bounds: Default::default(),
     };
-    reject_class_overrides(&environment, &root, config, options.version)?;
+    if !is_cost_model {
+        reject_class_overrides(&environment, &root, config, options.version)?;
+    }
     reject_index_builtins(&environment, config, &index_builtins)?;
     check_body_evaluated_keys(&mut environment, config, &body_evaluated_keys)?;
     if is_copy_scoped {

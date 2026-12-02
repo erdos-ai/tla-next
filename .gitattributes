@@ -8,6 +8,8 @@ packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-monolith-
 packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-monolith-missing-end/tlc.out whitespace=-blank-at-eol
 packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-tab-module-opener/tlc.out whitespace=-blank-at-eol
 packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-monolith-carriage-returns/M.tla -text
+# TLC's DFID state headers end with a space in tool mode.
+packages/prove-it/native/crates/prove-it-cli/tests/dfid/track-violation.out whitespace=-blank-at-eol
 # The PlusCal translator ends lines of its output with spaces.
 packages/prove-it/native/fixtures/pluscal/*/expected/* whitespace=-blank-at-eol
 # TLATeX keeps trailing spaces in its help, verbatim TeX, and reconstructed TLA+ source.
