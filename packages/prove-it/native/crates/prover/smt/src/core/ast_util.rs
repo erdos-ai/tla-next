@@ -1,10 +1,9 @@
 //! Ported from Z3 (src/ast/ast_util.cpp), MIT license.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::core::ast::{AstManager, Expr, OP_AND, OP_IMPLIES, OP_NOT, OP_OR};
 use crate::core::ref_vector::RefVector;
-use crate::core::rewriter_tpl::MAX_RECURSION_DEPTH;
 use crate::util::error::SmtError;
 
 pub fn mk_not(m: &mut AstManager, expr: Expr) -> Result<Expr, SmtError> {
@@ -116,30 +115,35 @@ pub fn flatten_or_vector(m: &mut AstManager, result: &mut RefVector) -> Result<(
 
 /// push_not with Z3's references: the result comes with a reference, which the caller releases.
 pub fn push_not_owned(m: &mut AstManager, expr: Expr) -> Result<Expr, SmtError> {
-    push_not_owned_at(m, expr, 0)
-}
-
-fn push_not_owned_at(m: &mut AstManager, expr: Expr, depth: usize) -> Result<Expr, SmtError> {
-    let op = m.get_op(expr);
-    if op != OP_AND && op != OP_OR {
-        let result = mk_not(m, expr)?;
-        m.inc_ref(result);
-        return Ok(result);
-    }
-    if depth >= MAX_RECURSION_DEPTH {
-        return Err(SmtError::Unsupported("push_not nests too deeply".into()));
-    }
+    let mut frames = vec![(expr, 0, 0)];
+    let mut cache = HashMap::new();
     let mut args = RefVector::new();
-    for index in 0..m.get_num_args(expr) {
-        let arg = m.get_arg(expr, index);
-        args.push_owned(push_not_owned_at(m, arg, depth + 1)?);
+    while let Some((current, next, start)) = frames.last_mut() {
+        let op = m.get_op(*current);
+        let result = if let Some(&cached) = cache.get(current) {
+            cached
+        } else if op != OP_AND && op != OP_OR {
+            mk_not(m, *current)?
+        } else if *next < m.get_num_args(*current) {
+            let arg = m.get_arg(*current, *next);
+            *next += 1;
+            frames.push((arg, 0, args.len()));
+            continue;
+        } else if op == OP_AND {
+            m.mk_or(&args.items[*start..])?
+        } else {
+            m.mk_and(&args.items[*start..])?
+        };
+        if m.get_ref_count(*current) > 1 && (op == OP_AND || op == OP_OR) {
+            cache.insert(*current, result);
+        }
+        m.inc_ref(result);
+        args.shrink(m, *start)?;
+        frames.pop();
+        if frames.is_empty() {
+            return Ok(result);
+        }
+        args.push_owned(result);
     }
-    let result = if op == OP_AND {
-        m.mk_or(&args.items)?
-    } else {
-        m.mk_and(&args.items)?
-    };
-    m.inc_ref(result);
-    args.reset(m)?;
-    Ok(result)
+    unreachable!("the root frame returns its result")
 }

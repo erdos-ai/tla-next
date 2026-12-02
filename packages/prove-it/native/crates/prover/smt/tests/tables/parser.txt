@@ -4477,45 +4477,7 @@ decl 33 p 2 30 :0 146
 asts 225
 nodes 46 3875949042 2517771596
 script nullary-connectives "(assert (=))(assert (and))(assert (or))(check-sat)"
-check-sat true
-assert 2 22 690448201 and
-assert 2 22 690448201 and
-assert 3 23 46607150 or
-sort 0 Bool
-sort 1 Int
-sort 2 Real
-decl 0 true 0 0 :0 1
-decl 1 false 0 1 :0 2
-decl 2 = 0 2 :0 -1
-decl 3 distinct 0 3 :0 -1
-decl 4 ite 0 4 :-1 -1
-decl 5 and 0 5 :0 3
-decl 6 or 0 6 :0 4
-decl 7 xor 0 7 :0 5
-decl 8 not 0 8 :0 6
-decl 9 => 0 9 :0 7
-decl 10 num 1 10 :1 -1
-decl 11 <= 1 11 :0 17
-decl 12 >= 1 12 :0 18
-decl 13 < 1 13 :0 19
-decl 14 > 1 14 :0 20
-decl 15 + 1 15 :1 36
-decl 16 - 1 16 :1 37
-decl 17 - 1 17 :1 42
-decl 18 * 1 18 :1 38
-decl 19 div 1 19 :1 39
-decl 20 mod 1 20 :1 41
-decl 21 abs 1 21 :1 50
-decl 22 pattern 0 22 :0 -1
-decl 23 / 1 23 :2 24
-decl 24 to_real 1 24 :2 43
-decl 25 to_int 1 25 :1 45
-decl 26 is_int 1 26 :0 47
-decl 27 /0 1 27 :2 -1
-decl 28 div0 1 28 :1 -1
-decl 29 mod0 1 29 :1 -1
-asts 167
-nodes 4 926452129 3587626630
+error SmtParseError ill-sorted application of =
 script sorts-and-funcs "(declare-sort U 0)(declare-sort V)(declare-fun f (U V) Int)(declare-fun g (Int) U)\n(declare-fun c () V)(declare-const d U)(assert (= (f (g 1) c) (f d c)))\n(declare-fun f (U) Bool)(assert (f d))(check-sat)"
 check-sat true
 assert 11 28 2653971151 (= (f (g 1) c) (f d c))
@@ -4602,7 +4564,7 @@ decl 30 a b 2 30 :1 143
 decl 31 12 2 30 :1 144
 asts 172
 nodes 5 267390385 2582664021
-script quantifiers "(declare-sort U 0)(declare-fun f (U) U)(declare-fun g (U U) Bool)(declare-fun c () U)\n(assert (forall ((x U) (y U)) (! (=> (g x y) (= (f x) y)) :pattern ((g x y)) :pattern ((f x)) :qid ax1 :weight 3)))\n(assert (forall ((x U)) (! (g x (f x)) :pattern (f x) :pattern (c) :pattern (true) :pattern ((not (g x x))) :pattern ((f x) (g c x)))))\n(assert (exists ((x U)) (forall ((y U)) (! (g x y) :pattern ((g x y)) :weight 0x10))))\n(assert (forall ((x U) (y Int)) (! (exists ((z U)) (= (f z) x)) :pattern ((f x)) :pattern ((g (f x) (f x))))))\n(assert (forall ((x Int)) (! (> x 0) :weight 2 :pattern ((+ x 1)) :pattern ((forall ((y Int)) (> y x))))))\n(check-sat)"
+script quantifiers "(declare-sort U 0)(declare-fun f (U) U)(declare-fun g (U U) Bool)(declare-fun c () U)\n(assert (forall ((x U) (y U)) (! (=> (g x y) (= (f x) y)) :pattern ((g x y)) :pattern ((f x)) :qid ax1 :weight 3)))\n(assert (forall ((x U)) (! (g x (f x)) :pattern (f x) :pattern (c) :pattern (true) :pattern ((not (g x x))) :pattern ((f x) (g c x)))))\n(assert (exists ((x U)) (forall ((y U)) (! (g x y) :pattern ((g x y)) :weight 16))))\n(assert (forall ((x U) (y Int)) (! (exists ((z U)) (= (f z) x)) :pattern ((f x)) :pattern ((g (f x) (f x))))))\n(assert (forall ((x Int)) (! (> x 0) :weight 2 :pattern ((+ x 1)) :pattern ((forall ((y Int)) (> y x))))))\n(check-sat)"
 check-sat true
 assert 10 29 900877214 (forall (2) (=> (g (:var 1) (:var 0)) (= (f (:var 1)) (:var 0))))
 assert 20 33 3579543498 (forall (1) (g (:var 0) (f (:var 0))))
@@ -4771,8 +4733,9 @@ decl 30 p 2 30 :0 143
 decl 31 q 2 30 :0 144
 decl 32 both 2 30 :0 145
 decl 33 n1 2 30 :0 147
-asts 174
-nodes 5 267390385 610716706
+decl 34 n2 2 30 :0 149
+asts 176
+nodes 5 267390385 2829179291
 script unterminated-quoted-symbol "(assert |x)"
 error SmtParseError unterminated quoted symbol
 script unbalanced-close "(assert true))"
@@ -4780,7 +4743,7 @@ error SmtParseError unbalanced parentheses
 script unbalanced-open "(assert true"
 error SmtParseError unbalanced parentheses
 script unbalanced-quoted-paren "(assert |(|)"
-error SmtParseError unbalanced parentheses
+error SmtParseError unknown function (
 script top-level-symbol "foo"
 error SmtParseError expected a list
 script declare-fun-without-domain "(declare-fun f Int Int)"
@@ -4798,7 +4761,7 @@ error SmtParseError expected a symbol
 script declare-const-without-sort "(declare-const x)"
 error SmtParseError expected a symbol
 script sort-not-a-symbol "(declare-const x (Array Int Int))"
-error SmtParseError expected a symbol
+error SmtParseError unknown sort Array
 script empty-application "(assert ())"
 error SmtParseError expected a symbol
 script application-head-list "(assert ((f) 1))"
@@ -4838,17 +4801,157 @@ error SmtParseError expected a formula
 script expected-formula-body "(assert (forall ((x Int)) x))"
 error SmtParseError expected a formula
 script parametric-sort "(declare-sort S 1)"
-error SmtUnsupportedError parametric sorts are not supported
+check-sat false
+sort 0 Bool
+sort 1 Int
+sort 2 Real
+decl 0 true 0 0 :0 1
+decl 1 false 0 1 :0 2
+decl 2 = 0 2 :0 -1
+decl 3 distinct 0 3 :0 -1
+decl 4 ite 0 4 :-1 -1
+decl 5 and 0 5 :0 3
+decl 6 or 0 6 :0 4
+decl 7 xor 0 7 :0 5
+decl 8 not 0 8 :0 6
+decl 9 => 0 9 :0 7
+decl 10 num 1 10 :1 -1
+decl 11 <= 1 11 :0 17
+decl 12 >= 1 12 :0 18
+decl 13 < 1 13 :0 19
+decl 14 > 1 14 :0 20
+decl 15 + 1 15 :1 36
+decl 16 - 1 16 :1 37
+decl 17 - 1 17 :1 42
+decl 18 * 1 18 :1 38
+decl 19 div 1 19 :1 39
+decl 20 mod 1 20 :1 41
+decl 21 abs 1 21 :1 50
+decl 22 pattern 0 22 :0 -1
+decl 23 / 1 23 :2 24
+decl 24 to_real 1 24 :2 43
+decl 25 to_int 1 25 :1 45
+decl 26 is_int 1 26 :0 47
+decl 27 /0 1 27 :2 -1
+decl 28 div0 1 28 :1 -1
+decl 29 mod0 1 29 :1 -1
+asts 165
+nodes 2 3778907910 3762130291
 script parametric-sort-list "(declare-sort S (1))"
-error SmtUnsupportedError parametric sorts are not supported
+error SmtParseError expected a numeral
 script push "(push 1)"
-error SmtUnsupportedError the command push is not supported
+check-sat false
+sort 0 Bool
+sort 1 Int
+sort 2 Real
+decl 0 true 0 0 :0 1
+decl 1 false 0 1 :0 2
+decl 2 = 0 2 :0 -1
+decl 3 distinct 0 3 :0 -1
+decl 4 ite 0 4 :-1 -1
+decl 5 and 0 5 :0 3
+decl 6 or 0 6 :0 4
+decl 7 xor 0 7 :0 5
+decl 8 not 0 8 :0 6
+decl 9 => 0 9 :0 7
+decl 10 num 1 10 :1 -1
+decl 11 <= 1 11 :0 17
+decl 12 >= 1 12 :0 18
+decl 13 < 1 13 :0 19
+decl 14 > 1 14 :0 20
+decl 15 + 1 15 :1 36
+decl 16 - 1 16 :1 37
+decl 17 - 1 17 :1 42
+decl 18 * 1 18 :1 38
+decl 19 div 1 19 :1 39
+decl 20 mod 1 20 :1 41
+decl 21 abs 1 21 :1 50
+decl 22 pattern 0 22 :0 -1
+decl 23 / 1 23 :2 24
+decl 24 to_real 1 24 :2 43
+decl 25 to_int 1 25 :1 45
+decl 26 is_int 1 26 :0 47
+decl 27 /0 1 27 :2 -1
+decl 28 div0 1 28 :1 -1
+decl 29 mod0 1 29 :1 -1
+asts 165
+nodes 2 3778907910 3762130291
 script pop "(pop 1)"
-error SmtUnsupportedError the command pop is not supported
+error SmtParseError scope underflow
 script define-fun "(define-fun f () Int 1)"
-error SmtUnsupportedError the command define-fun is not supported
+check-sat false
+sort 0 Bool
+sort 1 Int
+sort 2 Real
+decl 0 true 0 0 :0 1
+decl 1 false 0 1 :0 2
+decl 2 = 0 2 :0 -1
+decl 3 distinct 0 3 :0 -1
+decl 4 ite 0 4 :-1 -1
+decl 5 and 0 5 :0 3
+decl 6 or 0 6 :0 4
+decl 7 xor 0 7 :0 5
+decl 8 not 0 8 :0 6
+decl 9 => 0 9 :0 7
+decl 10 num 1 10 :1 -1
+decl 11 <= 1 11 :0 17
+decl 12 >= 1 12 :0 18
+decl 13 < 1 13 :0 19
+decl 14 > 1 14 :0 20
+decl 15 + 1 15 :1 36
+decl 16 - 1 16 :1 37
+decl 17 - 1 17 :1 42
+decl 18 * 1 18 :1 38
+decl 19 div 1 19 :1 39
+decl 20 mod 1 20 :1 41
+decl 21 abs 1 21 :1 50
+decl 22 pattern 0 22 :0 -1
+decl 23 / 1 23 :2 24
+decl 24 to_real 1 24 :2 43
+decl 25 to_int 1 25 :1 45
+decl 26 is_int 1 26 :0 47
+decl 27 /0 1 27 :2 -1
+decl 28 div0 1 28 :1 -1
+decl 29 mod0 1 29 :1 -1
+asts 167
+nodes 3 436359106 3042742445
 script define-sort "(define-sort S () Int)"
-error SmtUnsupportedError the command define-sort is not supported
+check-sat false
+sort 0 Bool
+sort 1 Int
+sort 2 Real
+decl 0 true 0 0 :0 1
+decl 1 false 0 1 :0 2
+decl 2 = 0 2 :0 -1
+decl 3 distinct 0 3 :0 -1
+decl 4 ite 0 4 :-1 -1
+decl 5 and 0 5 :0 3
+decl 6 or 0 6 :0 4
+decl 7 xor 0 7 :0 5
+decl 8 not 0 8 :0 6
+decl 9 => 0 9 :0 7
+decl 10 num 1 10 :1 -1
+decl 11 <= 1 11 :0 17
+decl 12 >= 1 12 :0 18
+decl 13 < 1 13 :0 19
+decl 14 > 1 14 :0 20
+decl 15 + 1 15 :1 36
+decl 16 - 1 16 :1 37
+decl 17 - 1 17 :1 42
+decl 18 * 1 18 :1 38
+decl 19 div 1 19 :1 39
+decl 20 mod 1 20 :1 41
+decl 21 abs 1 21 :1 50
+decl 22 pattern 0 22 :0 -1
+decl 23 / 1 23 :2 24
+decl 24 to_real 1 24 :2 43
+decl 25 to_int 1 25 :1 45
+decl 26 is_int 1 26 :0 47
+decl 27 /0 1 27 :2 -1
+decl 28 div0 1 28 :1 -1
+decl 29 mod0 1 29 :1 -1
+asts 165
+nodes 2 3778907910 3762130291
 script missing-assertion "(assert)"
 error TypeError
 script missing-named-term "(assert (!))"

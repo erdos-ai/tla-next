@@ -16,8 +16,8 @@ use crate::core::ast_lt::is_ast_less;
 use crate::core::der::Der;
 use crate::core::poly_rewriter::{ArithRewriterOptions, get_reduced_expr};
 use crate::core::rewriter_tpl::{
-    LastResult, MAX_RECURSION_DEPTH, Reduced, Rewrite, RewriterConfig, RewriterEngine,
-    UNBOUNDED_DEPTH, get_rewrite_depth,
+    LastResult, Reduced, Rewrite, RewriterConfig, RewriterEngine, UNBOUNDED_DEPTH,
+    get_rewrite_depth,
 };
 use crate::core::var_subst::UnusedVarsEliminator;
 use crate::util::error::SmtError;
@@ -61,8 +61,26 @@ struct ReduceFrame {
     spos: usize,
 }
 
-fn mk_recursion_error() -> SmtError {
-    SmtError::Unsupported("the rewriter nests too deeply".into())
+enum BoolStep {
+    Not(Expr),
+    Equal(Expr, Expr),
+    Reduced(Reduced),
+}
+
+enum BoolFrame {
+    NegatedEqual(Expr),
+    PlainEqual(Expr, Expr),
+    Branch {
+        op: Decl,
+        condition: Expr,
+        negate: bool,
+    },
+    ValueIte {
+        condition: Expr,
+        other: Expr,
+        value: Expr,
+        then_branch: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -324,7 +342,7 @@ impl ThRewriterCfg {
             let mut terms = Vec::new();
             for index in 0..m.get_num_args(*pattern) {
                 let arg = m.get_arg(*pattern, index);
-                terms.push(self.replace_in_pattern(m, &mut cache, arg, 0)?);
+                terms.push(self.replace_in_pattern(m, &mut cache, arg)?);
             }
             result.push(m.mk_pattern(&terms)?);
         }
@@ -336,28 +354,29 @@ impl ThRewriterCfg {
         m: &mut AstManager,
         cache: &mut HashMap<Expr, Expr>,
         expr: Expr,
-        depth: usize,
     ) -> Result<Expr, SmtError> {
-        if let Some(replacement) = self.substitution.get(&expr) {
-            return Ok(*replacement);
+        let mut todo = vec![(expr, 0)];
+        while let Some((term, index)) = todo.last_mut() {
+            if let Some(replacement) = self.substitution.get(term) {
+                cache.insert(*term, *replacement);
+            } else if !cache.contains_key(term) {
+                if m.kinds[*term as usize] != KIND_APP || m.get_num_args(*term) == 0 {
+                    cache.insert(*term, *term);
+                } else if *index < m.get_num_args(*term) {
+                    let arg = m.get_arg(*term, *index);
+                    *index += 1;
+                    todo.push((arg, 0));
+                    continue;
+                } else {
+                    let args = m.map_args(*term, |arg, _| cache[&arg]);
+                    let result =
+                        m.mk_app(m.decls[*term as usize], &args, m.sorts[*term as usize])?;
+                    cache.insert(*term, result);
+                }
+            }
+            todo.pop();
         }
-        if m.kinds[expr as usize] != KIND_APP || m.get_num_args(expr) == 0 {
-            return Ok(expr);
-        }
-        if let Some(cached) = cache.get(&expr) {
-            return Ok(*cached);
-        }
-        if depth >= MAX_RECURSION_DEPTH {
-            return Err(mk_recursion_error());
-        }
-        let mut args = Vec::new();
-        for index in 0..m.get_num_args(expr) {
-            let arg = m.get_arg(expr, index);
-            args.push(self.replace_in_pattern(m, cache, arg, depth + 1)?);
-        }
-        let result = m.mk_app(m.decls[expr as usize], &args, m.sorts[expr as usize])?;
-        cache.insert(expr, result);
-        Ok(result)
+        Ok(cache[&expr])
     }
 
     /// th_rewriter::mk_app: one reduction, without rewriting what it returns.
@@ -560,7 +579,7 @@ impl ThRewriterCfg {
                         return Ok(reduced);
                     }
                 }
-                self.mk_eq_core(m, last_result, args[0], args[1], 0)
+                self.reduce_bool(m, last_result, BoolStep::Equal(args[0], args[1]))
             }
             OP_DISTINCT => self.mk_distinct(m, last_result, args),
             OP_ITE => self.mk_ite(m, last_result, args[0], args[1], args[2]),
@@ -589,27 +608,90 @@ impl ThRewriterCfg {
         last_result: &mut LastResult,
         arg: Expr,
     ) -> Result<Expr, SmtError> {
-        self.mk_not_at(m, last_result, arg, 0)
+        let reduced = self.reduce_bool(m, last_result, BoolStep::Not(arg))?;
+        Ok(get_reduced_expr(reduced).expect("negation produces an expression"))
     }
 
-    fn mk_not_at(
-        &mut self,
+    fn reduce_bool(
+        &self,
         m: &mut AstManager,
         last_result: &mut LastResult,
-        arg: Expr,
-        depth: usize,
-    ) -> Result<Expr, SmtError> {
-        if m.is_not(arg) {
-            return Ok(m.get_arg(arg, 0));
+        mut step: BoolStep,
+    ) -> Result<Reduced, SmtError> {
+        let mut frames = Vec::new();
+        loop {
+            step = match step {
+                BoolStep::Not(arg) => {
+                    if m.is_not(arg) {
+                        BoolStep::Reduced(Reduced::Done(m.get_arg(arg, 0)))
+                    } else if m.get_op(arg) == OP_EQ
+                        && m.sorts[m.get_arg(arg, 0) as usize] == SORT_BOOL
+                    {
+                        frames.push(BoolFrame::NegatedEqual(m.get_arg(arg, 1)));
+                        BoolStep::Not(m.get_arg(arg, 0))
+                    } else {
+                        BoolStep::Reduced(Reduced::Done(m.mk_not(arg)?))
+                    }
+                }
+                BoolStep::Equal(left, right) => {
+                    self.reduce_equal(m, last_result, left, right, &mut frames)?
+                }
+                BoolStep::Reduced(reduced) => match frames.pop() {
+                    None => return Ok(reduced),
+                    Some(BoolFrame::PlainEqual(left, right)) => {
+                        let expr = match get_reduced_expr(reduced) {
+                            Some(expr) => expr,
+                            None => m.mk_eq(left, right)?,
+                        };
+                        BoolStep::Reduced(Reduced::Done(expr))
+                    }
+                    Some(BoolFrame::NegatedEqual(right)) => {
+                        let left =
+                            get_reduced_expr(reduced).expect("negation produces an expression");
+                        frames.push(BoolFrame::PlainEqual(left, right));
+                        BoolStep::Equal(left, right)
+                    }
+                    Some(BoolFrame::Branch {
+                        op,
+                        condition,
+                        negate,
+                    }) => {
+                        let eq = get_reduced_expr(reduced)
+                            .expect("branch equality produces an expression");
+                        last_result.set(m, -1)?;
+                        let literal = if negate {
+                            m.mk_not(condition)?
+                        } else {
+                            condition
+                        };
+                        let expr = m.mk_app(op, &[eq, literal], SORT_BOOL)?;
+                        BoolStep::Reduced(Reduced::Rewrite(Rewrite { expr, depth: 2 }))
+                    }
+                    Some(BoolFrame::ValueIte {
+                        condition,
+                        other,
+                        value,
+                        then_branch,
+                    }) => {
+                        let eq = get_reduced_expr(reduced).expect("an ite of values reduces");
+                        let other_eq = if other == value {
+                            m.true_expr
+                        } else if self.are_distinct(m, other, value) {
+                            m.false_expr
+                        } else {
+                            m.mk_eq(other, value)?
+                        };
+                        let args = if then_branch {
+                            [condition, eq, other_eq]
+                        } else {
+                            [condition, other_eq, eq]
+                        };
+                        let expr = m.mk_app(OP_ITE, &args, SORT_BOOL)?;
+                        BoolStep::Reduced(Reduced::Rewrite(Rewrite { expr, depth: 2 }))
+                    }
+                },
+            };
         }
-        if m.get_op(arg) == OP_EQ && m.sorts[m.get_arg(arg, 0) as usize] == SORT_BOOL {
-            if depth >= MAX_RECURSION_DEPTH {
-                return Err(mk_recursion_error());
-            }
-            let negation = self.mk_not_at(m, last_result, m.get_arg(arg, 0), depth + 1)?;
-            return self.mk_eq_at(m, last_result, negation, m.get_arg(arg, 1), depth + 1);
-        }
-        m.mk_not(arg)
     }
 
     /// bool_rewriter::mk_flat_or_core and mk_nflat_or_core: lifts the disjuncts of nested
@@ -766,20 +848,12 @@ impl ThRewriterCfg {
         first != second && m.is_unique_value(first) && m.is_unique_value(second)
     }
 
-    fn mk_ite_value_eq(
-        &mut self,
+    fn reduce_value_ites(
+        &self,
         m: &mut AstManager,
-        last_result: &mut LastResult,
         left: Expr,
         right: Expr,
-        depth: usize,
     ) -> Result<Reduced, SmtError> {
-        if self.is_ite(m, left) && m.is_unique_value(right) {
-            return self.try_ite_value(m, last_result, left, right, depth);
-        }
-        if self.is_ite(m, right) && m.is_unique_value(left) {
-            return self.try_ite_value(m, last_result, right, left, depth);
-        }
         if !self.is_ite(m, left)
             || !self.is_ite(m, right)
             || ![
@@ -812,99 +886,75 @@ impl ThRewriterCfg {
     }
 
     fn try_ite_value(
-        &mut self,
+        &self,
         m: &mut AstManager,
         last_result: &mut LastResult,
-        ite: Expr,
+        mut ite: Expr,
         value: Expr,
-        depth: usize,
-    ) -> Result<Reduced, SmtError> {
-        if depth >= MAX_RECURSION_DEPTH {
-            return Err(mk_recursion_error());
-        }
-        let condition = m.get_arg(ite, 0);
-        let then_expr = m.get_arg(ite, 1);
-        let else_expr = m.get_arg(ite, 2);
-        // An equality of a branch is the first write to the result: write releases m_r after the
-        // equality is made.
-        // Z3 rewrites the equality of a branch only below depth 500.
-        let mk_branch_eq =
-            |this: &mut Self, m: &mut AstManager, last_result: &mut LastResult, branch: Expr| {
-                let eq = if m.depths[branch as usize] < 500 {
-                    this.mk_eq_at(m, last_result, branch, value, depth + 1)?
-                } else {
-                    m.mk_eq(branch, value)?
-                };
-                last_result.set(m, -1)?;
-                Ok::<_, SmtError>(eq)
-            };
-        let mk_plain_eq = |this: &Self, m: &mut AstManager, branch: Expr| {
-            if branch == value {
-                Ok(m.true_expr)
-            } else if this.are_distinct(m, branch, value) {
-                Ok(m.false_expr)
+        frames: &mut Vec<BoolFrame>,
+    ) -> Result<Option<BoolStep>, SmtError> {
+        loop {
+            let condition = m.get_arg(ite, 0);
+            let then_expr = m.get_arg(ite, 1);
+            let else_expr = m.get_arg(ite, 2);
+            let branch = if self.are_distinct(m, value, else_expr) {
+                Some((then_expr, OP_AND, false))
+            } else if self.are_distinct(m, value, then_expr) {
+                Some((else_expr, OP_AND, true))
+            } else if value == then_expr {
+                if value == else_expr {
+                    return Ok(Some(BoolStep::Reduced(Reduced::Done(m.true_expr))));
+                }
+                Some((else_expr, OP_OR, false))
+            } else if value == else_expr {
+                Some((then_expr, OP_OR, true))
             } else {
-                m.mk_eq(branch, value)
+                None
+            };
+            if let Some((branch, op, negate)) = branch {
+                frames.push(BoolFrame::Branch {
+                    op,
+                    condition,
+                    negate,
+                });
+                // Z3 only simplifies a disjoint branch's equality below depth 500.
+                return if op == OP_AND && m.depths[branch as usize] >= 500 {
+                    Ok(Some(BoolStep::Reduced(Reduced::Done(
+                        m.mk_eq(branch, value)?,
+                    ))))
+                } else {
+                    frames.push(BoolFrame::PlainEqual(branch, value));
+                    Ok(Some(BoolStep::Equal(branch, value)))
+                };
             }
-        };
-        if self.are_distinct(m, value, else_expr) {
-            let eq = mk_branch_eq(self, m, last_result, then_expr)?;
-            let expr = m.mk_app(OP_AND, &[eq, condition], SORT_BOOL)?;
-            return Ok(Reduced::Rewrite(Rewrite { expr, depth: 2 }));
-        }
-        if self.are_distinct(m, value, then_expr) {
-            let eq = mk_branch_eq(self, m, last_result, else_expr)?;
-            let negation = m.mk_not(condition)?;
-            let expr = m.mk_app(OP_AND, &[eq, negation], SORT_BOOL)?;
-            return Ok(Reduced::Rewrite(Rewrite { expr, depth: 2 }));
-        }
-        if value == then_expr {
-            if value == else_expr {
-                return Ok(Reduced::Done(m.true_expr));
+            let is_value_ite = |expr| {
+                self.is_ite(m, expr)
+                    && m.is_unique_value(m.get_arg(expr, 1))
+                    && m.is_unique_value(m.get_arg(expr, 2))
+            };
+            if is_value_ite(then_expr) {
+                frames.push(BoolFrame::ValueIte {
+                    condition,
+                    value,
+                    other: else_expr,
+                    then_branch: true,
+                });
+                ite = then_expr;
+            } else if is_value_ite(else_expr) {
+                frames.push(BoolFrame::ValueIte {
+                    condition,
+                    value,
+                    other: then_expr,
+                    then_branch: false,
+                });
+                ite = else_expr;
+            } else {
+                last_result.set(m, -1)?;
+                return Ok(self
+                    .is_disjoint_from(m, ite, value)
+                    .then_some(BoolStep::Reduced(Reduced::Done(m.false_expr))));
             }
-            let eq = self.mk_eq_at(m, last_result, else_expr, value, depth + 1)?;
-            last_result.set(m, -1)?;
-            let expr = m.mk_app(OP_OR, &[eq, condition], SORT_BOOL)?;
-            return Ok(Reduced::Rewrite(Rewrite { expr, depth: 2 }));
         }
-        if value == else_expr {
-            let eq = self.mk_eq_at(m, last_result, then_expr, value, depth + 1)?;
-            last_result.set(m, -1)?;
-            let negation = m.mk_not(condition)?;
-            let expr = m.mk_app(OP_OR, &[eq, negation], SORT_BOOL)?;
-            return Ok(Reduced::Rewrite(Rewrite { expr, depth: 2 }));
-        }
-        let is_value_ite = |this: &Self, m: &AstManager, expr: Expr| {
-            this.is_ite(m, expr)
-                && m.is_unique_value(m.get_arg(expr, 1))
-                && m.is_unique_value(m.get_arg(expr, 2))
-        };
-        let then_eq = if is_value_ite(self, m, then_expr) {
-            self.try_ite_value(m, last_result, then_expr, value, depth + 1)?
-        } else {
-            Reduced::Failed
-        };
-        if let Some(then_eq) = get_reduced_expr(then_eq) {
-            let else_eq = mk_plain_eq(self, m, else_expr)?;
-            let expr = m.mk_app(OP_ITE, &[condition, then_eq, else_eq], SORT_BOOL)?;
-            return Ok(Reduced::Rewrite(Rewrite { expr, depth: 2 }));
-        }
-        let else_eq = if is_value_ite(self, m, else_expr) {
-            self.try_ite_value(m, last_result, else_expr, value, depth + 1)?
-        } else {
-            Reduced::Failed
-        };
-        if let Some(else_eq) = get_reduced_expr(else_eq) {
-            let then_eq = mk_plain_eq(self, m, then_expr)?;
-            let expr = m.mk_app(OP_ITE, &[condition, then_eq, else_eq], SORT_BOOL)?;
-            return Ok(Reduced::Rewrite(Rewrite { expr, depth: 2 }));
-        }
-        last_result.set(m, -1)?;
-        Ok(if self.is_disjoint_from(m, ite, value) {
-            Reduced::Done(m.false_expr)
-        } else {
-            Reduced::Failed
-        })
     }
 
     fn is_disjoint_from(&self, m: &AstManager, ite: Expr, value: Expr) -> bool {
@@ -933,54 +983,52 @@ impl ThRewriterCfg {
         left: Expr,
         right: Expr,
     ) -> Result<Expr, SmtError> {
-        self.mk_eq_at(m, last_result, left, right, 0)
-    }
-
-    fn mk_eq_at(
-        &mut self,
-        m: &mut AstManager,
-        last_result: &mut LastResult,
-        left: Expr,
-        right: Expr,
-        depth: usize,
-    ) -> Result<Expr, SmtError> {
-        match self.mk_eq_core(m, last_result, left, right, depth)? {
-            Reduced::Failed => m.mk_eq(left, right),
-            Reduced::Done(result) => Ok(result),
-            Reduced::Rewrite(rewrite) => Ok(rewrite.expr),
+        match get_reduced_expr(self.reduce_bool(m, last_result, BoolStep::Equal(left, right))?) {
+            Some(expr) => Ok(expr),
+            None => m.mk_eq(left, right),
         }
     }
 
-    fn mk_eq_core(
-        &mut self,
+    fn reduce_equal(
+        &self,
         m: &mut AstManager,
         last_result: &mut LastResult,
         input_left: Expr,
         input_right: Expr,
-        depth: usize,
-    ) -> Result<Reduced, SmtError> {
-        if depth >= MAX_RECURSION_DEPTH {
-            return Err(mk_recursion_error());
-        }
+        frames: &mut Vec<BoolFrame>,
+    ) -> Result<BoolStep, SmtError> {
         if input_left == input_right {
-            return Ok(Reduced::Done(m.true_expr));
+            return Ok(BoolStep::Reduced(Reduced::Done(m.true_expr)));
         }
         if m.is_unique_value(input_left) && m.is_unique_value(input_right) {
-            return Ok(Reduced::Done(m.false_expr));
+            return Ok(BoolStep::Reduced(Reduced::Done(m.false_expr)));
         }
         let ite_eq = match self.try_ite_eq(m, input_left, input_right)? {
             Some(ite_eq) => Some(ite_eq),
             None => self.try_ite_eq(m, input_right, input_left)?,
         };
         if let Some(ite_eq) = ite_eq {
-            return Ok(Reduced::Rewrite(ite_eq));
+            return Ok(BoolStep::Reduced(Reduced::Rewrite(ite_eq)));
         }
-        let ite_value_eq = self.mk_ite_value_eq(m, last_result, input_left, input_right, depth)?;
-        if ite_value_eq != Reduced::Failed {
-            return Ok(ite_value_eq);
+        let value_ite = if self.is_ite(m, input_left) && m.is_unique_value(input_right) {
+            Some((input_left, input_right))
+        } else if self.is_ite(m, input_right) && m.is_unique_value(input_left) {
+            Some((input_right, input_left))
+        } else {
+            None
+        };
+        if let Some((ite, value)) = value_ite {
+            if let Some(step) = self.try_ite_value(m, last_result, ite, value, frames)? {
+                return Ok(step);
+            }
+        } else {
+            let reduced = self.reduce_value_ites(m, input_left, input_right)?;
+            if reduced != Reduced::Failed {
+                return Ok(BoolStep::Reduced(reduced));
+            }
         }
         if m.sorts[input_left as usize] != SORT_BOOL {
-            return Ok(Reduced::Failed);
+            return Ok(BoolStep::Reduced(Reduced::Failed));
         }
         let is_unfolded = m.is_not(input_left) && m.is_not(input_right);
         let left = if is_unfolded {
@@ -994,45 +1042,35 @@ impl ThRewriterCfg {
             input_right
         };
         if m.is_true(left) {
-            return Ok(Reduced::Done(right));
+            return Ok(BoolStep::Reduced(Reduced::Done(right)));
         }
         if m.is_false(left) {
-            return Ok(Reduced::Done(self.mk_not_at(
-                m,
-                last_result,
-                right,
-                depth + 1,
-            )?));
+            return Ok(BoolStep::Not(right));
         }
         if m.is_true(right) {
-            return Ok(Reduced::Done(left));
+            return Ok(BoolStep::Reduced(Reduced::Done(left)));
         }
         if m.is_false(right) {
-            return Ok(Reduced::Done(self.mk_not_at(
-                m,
-                last_result,
-                left,
-                depth + 1,
-            )?));
+            return Ok(BoolStep::Not(left));
         }
         if m.is_complement(left, right) {
-            return Ok(Reduced::Done(m.false_expr));
+            return Ok(BoolStep::Reduced(Reduced::Done(m.false_expr)));
         }
         let is_swapped = m.is_not(right);
         let lhs = if is_swapped { right } else { left };
         let rhs = if is_swapped { left } else { right };
         if m.is_not(lhs) {
             let eq = m.mk_eq(m.get_arg(lhs, 0), rhs)?;
-            return Ok(Reduced::Rewrite(Rewrite {
+            return Ok(BoolStep::Reduced(Reduced::Rewrite(Rewrite {
                 expr: m.mk_not(eq)?,
                 depth: 2,
-            }));
+            })));
         }
         if is_unfolded {
-            return Ok(Reduced::Rewrite(Rewrite {
+            return Ok(BoolStep::Reduced(Reduced::Rewrite(Rewrite {
                 expr: m.mk_eq(lhs, rhs)?,
                 depth: 1,
-            }));
+            })));
         }
         if m.get_op(lhs) == OP_EQ && m.get_op(rhs) == OP_EQ {
             let is_negation_of =
@@ -1042,10 +1080,10 @@ impl ThRewriterCfg {
             if (lhs0 == rhs0 && (is_negation_of(rhs1, lhs1) || is_negation_of(lhs1, rhs1)))
                 || (lhs1 == rhs1 && (is_negation_of(rhs0, lhs0) || is_negation_of(lhs0, rhs0)))
             {
-                return Ok(Reduced::Done(m.false_expr));
+                return Ok(BoolStep::Reduced(Reduced::Done(m.false_expr)));
             }
         }
-        Ok(Reduced::Failed)
+        Ok(BoolStep::Reduced(Reduced::Failed))
     }
 
     // bool_rewriter::mk_distinct_core: two arguments become a disequality, which the main loop

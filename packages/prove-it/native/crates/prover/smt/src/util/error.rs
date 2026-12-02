@@ -4,12 +4,12 @@ use std::fmt;
 pub enum SmtError {
     /// `SmtCanceledError`: the limits stopped the work in the middle of a rewrite or a search.
     Canceled,
-    /// `SmtUnsupportedError`: input outside the subset tlapm emits.
+    /// The solver cannot interpret this input or represent its result.
     Unsupported(String),
     UnsoundTactic(&'static str),
     Invariant(String),
     Parse(String),
-    /// `NlsatUnsupportedError`: what nlsat does not implement, which nra_solver answers unknown on.
+    /// An unsupported nonlinear arithmetic operation.
     NlsatUnsupported(String),
     /// `PddMemoryOutError`: the pdd manager ran out of nodes; Grobner gives up on the round.
     PddMemoryOut,

@@ -50,6 +50,7 @@ pub mod rewriter;
 pub mod rewriter_tpl;
 pub mod script_subset;
 pub mod smtlib_parser;
+mod smtlib_sorts;
 mod solve_eqs;
 pub mod solver;
 pub mod sort;

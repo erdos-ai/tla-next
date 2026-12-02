@@ -9,8 +9,8 @@ use crate::core::context::{Context, SmtParams};
 use crate::core::quant_tactics::{
     apply_default_tactic, apply_quantified_tactic, apply_ufnia_tactic, initial_goal,
 };
-use crate::core::script_subset::{Tactic, check_script};
-use crate::core::smtlib_parser::parse_smtlib;
+use crate::core::script_subset::{Tactic, check_first_query, check_script};
+use crate::core::smtlib_parser::parse_solver_script;
 use crate::util::error::SmtError;
 use crate::util::lbool::LBool;
 use crate::util::rlimit::{ResourceLimit, StopReason};
@@ -24,13 +24,17 @@ pub struct SmtCheck {
 /// The verdict, and the number of quantifier instances the search made. `limit` is the resource
 /// limit of the manager, which the caller may keep a clone of to read its count.
 pub fn check_smt(text: &str, limit: ResourceLimit) -> Result<SmtCheck, SmtError> {
-    check_with_tactic(text, limit, true)
+    match check_first_query(text) {
+        Ok(script) => check_with_tactic(&script.text, limit, true, false),
+        Err(_) => check_with_tactic(text, limit, true, true),
+    }
 }
 
 fn check_with_tactic(
     text: &str,
     limit: ResourceLimit,
     try_small_goal: bool,
+    validate_logic: bool,
 ) -> Result<SmtCheck, SmtError> {
     let mut manager = AstManager::new(limit.clone());
     // combined_solver gives each assertion to the incremental smt kernel as well, which rewrites
@@ -39,7 +43,7 @@ fn check_with_tactic(
     // solver::assert_expr counts one for each assertion.
     let mut incremental = AssertedFormulas::new(&manager);
     manager.limit.inc();
-    let problem = parse_smtlib(text, &mut manager, |manager, assertion| {
+    let problem = parse_solver_script(text, &mut manager, validate_logic, |manager, assertion| {
         manager.limit.inc();
         incremental.assert_expr(manager, assertion)
     })?;
@@ -98,7 +102,7 @@ fn check_with_tactic(
     let result = context.search()?;
     if context.qmanager.qi_queue.zero_cost && result == LBool::Undef {
         drop(context);
-        return check_with_tactic(text, limit, false);
+        return check_with_tactic(text, limit, false, validate_logic);
     }
     Ok(SmtCheck {
         verdict: match result {
@@ -155,7 +159,7 @@ pub fn decide_smt(text: &str, limits: &Limits) -> Result<Decision, SmtError> {
             .rlimit
             .map_or_else(|| limits.clone(), |steps| limits.with_step_limit(steps)),
     );
-    let verdict = match check_smt(&script.text, limit.clone()) {
+    let verdict = match check_with_tactic(&script.text, limit.clone(), true, false) {
         Ok(check) => {
             set_statistic(
                 &mut statistics,
@@ -223,7 +227,7 @@ mod tests {
     #[test]
     fn unsupported_input_is_unknown_and_says_so_before_the_steps() {
         for script in [
-            "(declare-sort U 0)\n(push 1)\n(check-sat)\n",
+            "(declare-sort U 0)\n(pop 1)\n(check-sat)\n",
             "(set-logic UFNIA)(declare-fun smt__p () Bool)(assert smt__p)\n",
         ] {
             let decision = decide(script, None, None);

@@ -9,7 +9,7 @@ use crate::core::ast::{
     OP_IDIV, OP_MOD, OP_MUL, OP_TRUE,
 };
 use crate::core::ref_vector::RefVector;
-use crate::core::rewriter_tpl::{InvVarShifter, MAX_RECURSION_DEPTH};
+use crate::core::rewriter_tpl::InvVarShifter;
 use crate::util::error::SmtError;
 use crate::util::ordered_map::OrderedSet;
 
@@ -89,26 +89,40 @@ impl PatternInference {
 
     fn collect(&mut self, m: &mut AstManager, body: Expr) -> Result<(), SmtError> {
         let mut cache = HashMap::new();
-        self.visit(m, &mut cache, body, 0, 0)?;
+        let mut todo = vec![(body, 0, false)];
+        while let Some((expr, delta, children_visited)) = todo.pop() {
+            if cache.contains_key(&(expr, delta)) {
+                continue;
+            }
+            if !children_visited {
+                todo.push((expr, delta, true));
+                match m.kinds[expr as usize] {
+                    KIND_APP => {
+                        for i in (0..m.get_num_args(expr)).rev() {
+                            todo.push((m.get_arg(expr, i), delta, false));
+                        }
+                    }
+                    KIND_QUANTIFIER => {
+                        let q = m.get_quantifier(expr)?;
+                        todo.push((q.body, delta + q.sorts.len() as i32, false));
+                    }
+                    _ => {}
+                }
+            } else {
+                let info = self.candidate_info(m, &cache, expr, delta)?;
+                cache.insert((expr, delta), info);
+            }
+        }
         Ok(())
     }
 
-    fn visit(
+    fn candidate_info(
         &mut self,
         m: &mut AstManager,
-        cache: &mut HashMap<(Expr, i32), Option<Rc<CandidateInfo>>>,
+        cache: &HashMap<(Expr, i32), Option<Rc<CandidateInfo>>>,
         expr: Expr,
         delta: i32,
-        depth: usize,
     ) -> Result<Option<Rc<CandidateInfo>>, SmtError> {
-        if let Some(info) = cache.get(&(expr, delta)) {
-            return Ok(info.clone());
-        }
-        if depth >= MAX_RECURSION_DEPTH {
-            return Err(SmtError::Unsupported(
-                "pattern inference nests too deeply".into(),
-            ));
-        }
         let mut info = None;
         let kind = m.kinds[expr as usize];
         if kind == KIND_VAR {
@@ -126,11 +140,6 @@ impl PatternInference {
                 size: 1.0,
             }));
         } else if kind == KIND_APP {
-            let mut child_infos = Vec::with_capacity(m.get_num_args(expr));
-            for index in 0..m.get_num_args(expr) {
-                let arg = m.get_arg(expr, index);
-                child_infos.push(self.visit(m, cache, arg, delta, depth + 1)?);
-            }
             if self.is_forbidden(m, expr) {
                 info = None;
             } else if m.get_num_args(expr) == 0 {
@@ -139,11 +148,14 @@ impl PatternInference {
                     bound_vars: OrderedSet::new(),
                     size: 1.0,
                 }));
-            } else if child_infos.iter().all(Option::is_some) {
+            } else {
                 let mut free_vars = OrderedSet::new();
                 let mut bound_vars = OrderedSet::new();
                 let mut size = 1.0;
-                for child_info in child_infos.iter().flatten() {
+                for index in 0..m.get_num_args(expr) {
+                    let Some(child_info) = &cache[&(m.get_arg(expr, index), delta)] else {
+                        return Ok(None);
+                    };
                     for element in child_info.free_vars.iter() {
                         free_vars.insert(*element);
                     }
@@ -174,7 +186,7 @@ impl PatternInference {
             let data = m.get_quantifier(expr)?;
             let count = data.sorts.len() as i32;
             let body = data.body;
-            if let Some(body_info) = self.visit(m, cache, body, delta + count, depth + 1)? {
+            if let Some(body_info) = &cache[&(body, delta + count)] {
                 let mut bound_vars = OrderedSet::new();
                 for element in body_info.bound_vars.iter() {
                     if *element >= count {
@@ -188,7 +200,6 @@ impl PatternInference {
                 }));
             }
         }
-        cache.insert((expr, delta), info.clone());
         Ok(info)
     }
 

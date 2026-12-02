@@ -154,9 +154,9 @@ fn quantifier_probes(m: &AstManager, goal: &Goal) -> Result<GoalProbes, SmtError
         if !seen.insert(expr) {
             continue;
         }
-        num_exprs += 1;
         match m.kinds[expr as usize] {
             KIND_QUANTIFIER => {
+                num_exprs += 1;
                 let quantifier = m.get_quantifier(expr)?;
                 has_patterns |= !quantifier.patterns.is_empty();
                 todo.push(quantifier.body);
@@ -165,11 +165,13 @@ fn quantifier_probes(m: &AstManager, goal: &Goal) -> Result<GoalProbes, SmtError
             KIND_APP => {
                 // expr_counter_proc counts the binary applications in a flattened associative term.
                 if matches!(m.get_op(expr), OP_AND | OP_OR | OP_XOR | OP_ADD | OP_MUL) {
-                    num_exprs += m.get_num_args(expr) - 2;
+                    num_exprs += m.get_num_args(expr).saturating_sub(1);
+                } else {
+                    num_exprs += 1;
                 }
                 m.push_args(expr, &mut todo);
             }
-            _ => {}
+            _ => num_exprs += 1,
         }
     }
     Ok(GoalProbes {
@@ -208,16 +210,10 @@ pub(super) fn apply_quantified_tactic(
     Ok((goal, zero_cost))
 }
 
-enum DefaultBranch {
-    Preamble,
-    GroundBool,
-    Specialist,
-}
-
 // default_tactic.cpp probes the simplified goal. On the encoder's sorts, a user sort
 // excludes all specialists. Otherwise QF_AUFLIA, QF_NIA and LIRA cover all the arithmetic
 // branches that can match. The pure Boolean case is complete in the kernel too.
-fn default_branch(m: &AstManager, goal: &Goal) -> Result<DefaultBranch, SmtError> {
+fn needs_default_preamble(m: &AstManager, goal: &Goal) -> Result<bool, SmtError> {
     let mut todo = goal.forms.items.clone();
     let mut seen = HashSet::new();
     let mut ground_bools = true;
@@ -231,10 +227,10 @@ fn default_branch(m: &AstManager, goal: &Goal) -> Result<DefaultBranch, SmtError
         }
         let sort = m.sorts[expr as usize];
         if sort > SORT_REAL {
-            return Ok(DefaultBranch::Preamble);
+            return Ok(true);
         }
         if sort == SORT_REAL {
-            return Ok(DefaultBranch::Specialist);
+            return Ok(false);
         }
         ground_bools &= sort == SORT_BOOL;
         if m.kinds[expr as usize] == KIND_QUANTIFIER {
@@ -279,30 +275,15 @@ fn default_branch(m: &AstManager, goal: &Goal) -> Result<DefaultBranch, SmtError
             _ => qfauflia = false,
         }
     }
-    Ok(if ground_bools {
-        DefaultBranch::GroundBool
-    } else if qfauflia || (qfnia && nonlinear) || lira {
-        DefaultBranch::Specialist
-    } else {
-        DefaultBranch::Preamble
-    })
+    Ok(!(ground_bools || qfauflia || (qfnia && nonlinear) || lira))
 }
 
 /// Z3 4.8.9's default_tactic.cpp and qflia_tactic.cpp, up to the SMT kernel.
 pub fn apply_default_tactic(m: &mut AstManager, assertions: &[Expr]) -> Result<Goal, SmtError> {
     let mut goal = initial_goal(m, assertions)?;
     simplify(m, &mut goal, TACTIC_REWRITER_OPTIONS)?;
-    if goal.is_decided() {
+    if goal.is_decided() || !needs_default_preamble(m, &goal)? {
         return Ok(goal);
-    }
-    match default_branch(m, &goal)? {
-        DefaultBranch::Preamble => {}
-        DefaultBranch::GroundBool => return Ok(goal),
-        DefaultBranch::Specialist => {
-            return Err(SmtError::Unsupported(
-                "the default tactic selected a specialist solver".into(),
-            ));
-        }
     }
     preamble(
         m,
@@ -345,6 +326,15 @@ mod tests {
     use crate::core::smtlib_parser::parse_smtlib;
     use crate::util::rlimit::ResourceLimit;
     use prove_decide::Limits;
+
+    #[test]
+    fn unary_associative_terms_add_no_binary_applications_to_the_probe() {
+        let mut m = AstManager::new(ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)));
+        let term = m.mk_app(OP_OR, &[m.true_expr], SORT_BOOL).unwrap();
+        let mut goal = Goal::new();
+        goal.forms.push(&mut m, term);
+        assert_eq!(quantifier_probes(&m, &goal).unwrap().num_exprs, 1);
+    }
 
     #[test]
     fn auflia_probes_the_preprocessed_goal() {

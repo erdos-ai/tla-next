@@ -6,7 +6,7 @@ use crate::core::ast::{
     AstManager, Expr, KIND_APP, KIND_QUANTIFIER, KIND_VAR, QuantifierData, Sort,
 };
 use crate::core::expr_safe_replace::ExprSafeReplace;
-use crate::core::rewriter_tpl::{BetaReducer, MAX_RECURSION_DEPTH};
+use crate::core::rewriter_tpl::BetaReducer;
 use crate::util::error::SmtError;
 
 /// var_subst: substitutes args for the free variables, args[n - 1 - i] for (:var i) in standard
@@ -16,19 +16,13 @@ use crate::util::error::SmtError;
 pub struct VarSubst {
     reducer: BetaReducer,
     is_std_order: bool,
-    depth: usize,
 }
 
 impl VarSubst {
     pub fn new(m: &AstManager, is_std_order: bool) -> VarSubst {
-        VarSubst::with_depth(m, is_std_order, 0)
-    }
-
-    pub(crate) fn with_depth(m: &AstManager, is_std_order: bool, depth: usize) -> VarSubst {
         VarSubst {
             reducer: BetaReducer::new(m),
             is_std_order,
-            depth,
         }
     }
 
@@ -44,12 +38,7 @@ impl VarSubst {
             return Ok(expr);
         }
         if m.has_quantifier_flags[expr as usize] != 0 {
-            if self.depth >= MAX_RECURSION_DEPTH {
-                return Err(SmtError::Unsupported(
-                    "the substitution nests too deeply".into(),
-                ));
-            }
-            let mut replace = ExprSafeReplace::with_depth(self.depth + 1);
+            let mut replace = ExprSafeReplace::new();
             for (index, arg) in args.iter().enumerate() {
                 if *arg != -1 {
                     let variable = m.mk_var(
@@ -113,10 +102,6 @@ struct ReplaceFrame {
     next: usize,
 }
 
-fn get_shift_key(expr: Expr, shift: i32) -> i64 {
-    i64::from(expr) * 64 + i64::from(shift)
-}
-
 /// Rebuilds expr with each free variable replaced. replace gets the variable, its de Bruijn index
 /// relative to expr, and the number of binders above it. Like Z3's rewriter_tpl, it keeps its own
 /// stack, so deep terms do not exhaust the call stack.
@@ -125,13 +110,13 @@ pub fn replace_free_vars(
     expr: Expr,
     mut replace: impl FnMut(&mut AstManager, Expr, i32, i32) -> Result<Expr, SmtError>,
 ) -> Result<Expr, SmtError> {
-    let mut cache: HashMap<i64, Expr> = HashMap::new();
+    let mut cache: HashMap<(Expr, i32), Expr> = HashMap::new();
     let mut frames: Vec<ReplaceFrame> = Vec::new();
     let mut results: Vec<Expr> = Vec::new();
     let mut visit = |m: &mut AstManager,
                      frames: &mut Vec<ReplaceFrame>,
                      results: &mut Vec<Expr>,
-                     cache: &mut HashMap<i64, Expr>,
+                     cache: &mut HashMap<(Expr, i32), Expr>,
                      current: Expr,
                      shift: i32|
      -> Result<(), SmtError> {
@@ -139,7 +124,7 @@ pub fn replace_free_vars(
             results.push(current);
             return Ok(());
         }
-        let key = get_shift_key(current, shift);
+        let key = (current, shift);
         if let Some(cached) = cache.get(&key) {
             results.push(*cached);
         } else if m.kinds[current as usize] != KIND_VAR {
@@ -209,7 +194,7 @@ pub fn replace_free_vars(
             )?
         };
         frames.pop();
-        cache.insert(get_shift_key(current, shift), result);
+        cache.insert((current, shift), result);
         results.push(result);
     }
     results
@@ -229,13 +214,13 @@ pub fn get_free_var_sorts(
     let mut sorts: Vec<Option<Sort>> = vec![None; count];
     let mut exprs = vec![expr];
     let mut deltas = vec![0];
-    let mut visited: HashSet<i64> = HashSet::new();
+    let mut visited: HashSet<(Expr, i32)> = HashSet::new();
     while let Some(current) = exprs.pop() {
         let delta = deltas.pop().unwrap_or(0);
         if m.free_var_bounds[current as usize] <= delta {
             continue;
         }
-        if m.get_ref_count(current) > 1 && !visited.insert(get_shift_key(current, delta)) {
+        if m.get_ref_count(current) > 1 && !visited.insert((current, delta)) {
             continue;
         }
         let kind = m.kinds[current as usize];

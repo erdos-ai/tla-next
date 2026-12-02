@@ -12,7 +12,6 @@ use crate::core::ast::{
 use crate::core::proto_model::{FuncInterp, ProtoModelRef};
 use crate::core::quantifier_analyzer::QuantifierInfo;
 use crate::core::rewriter::Rewriter;
-use crate::core::rewriter_tpl::MAX_RECURSION_DEPTH;
 use crate::core::var_subst::replace_free_vars;
 use crate::util::error::SmtError;
 use crate::util::ordered_map::{OrderedMap, OrderedSet};
@@ -41,10 +40,6 @@ fn get_info_mut(infos: &mut Infos, quantifier: Expr) -> Result<&mut QuantifierIn
     infos
         .get_mut(&quantifier)
         .ok_or_else(|| SmtError::Invariant("the quantifier has no info".into()))
-}
-
-fn too_deep() -> SmtError {
-    SmtError::Unsupported("the macro solver nests too deeply".into())
 }
 
 fn is_user_app(m: &AstManager, expr: Expr) -> bool {
@@ -130,67 +125,44 @@ fn get_hint_head_vars(m: &AstManager, expr: Expr) -> Vec<Expr> {
     vars
 }
 
-fn is_vars_of_subset(m: &AstManager, expr: Expr, vars: &[Expr]) -> Result<bool, SmtError> {
+fn is_vars_of_subset(m: &AstManager, expr: Expr, vars: &[Expr]) -> bool {
     let mut visited = HashSet::new();
-    visit_vars_of_subset(m, expr, vars, &mut visited, 0)
-}
-
-fn visit_vars_of_subset(
-    m: &AstManager,
-    current: Expr,
-    vars: &[Expr],
-    visited: &mut HashSet<Expr>,
-    depth: usize,
-) -> Result<bool, SmtError> {
-    if m.is_ground(current) || visited.contains(&current) {
-        return Ok(true);
-    }
-    if depth >= MAX_RECURSION_DEPTH {
-        return Err(too_deep());
-    }
-    visited.insert(current);
-    let kind = m.kinds[current as usize];
-    if kind == KIND_VAR {
-        return Ok(vars.contains(&current));
-    }
-    if kind == KIND_QUANTIFIER {
-        return Ok(false);
-    }
-    for index in 0..m.get_num_args(current) {
-        if !visit_vars_of_subset(m, m.get_arg(current, index), vars, visited, depth + 1)? {
-            return Ok(false);
+    let mut todo = vec![expr];
+    while let Some(current) = todo.pop() {
+        if m.is_ground(current) || !visited.insert(current) {
+            continue;
+        }
+        match m.kinds[current as usize] {
+            KIND_VAR if vars.contains(&current) => {}
+            KIND_VAR | KIND_QUANTIFIER => return false,
+            _ => todo.extend(m.get_arg_slice(current).iter().rev()),
         }
     }
-    Ok(true)
+    true
 }
 
-fn is_hint_atom(m: &AstManager, lhs: Expr, rhs: Expr) -> Result<bool, SmtError> {
+fn is_hint_atom(m: &AstManager, lhs: Expr, rhs: Expr) -> bool {
     let vars = get_hint_head_vars(m, lhs);
-    Ok(!vars.is_empty()
+    !vars.is_empty()
         && !m.is_occurring(m.decls[lhs as usize], rhs)
-        && is_vars_of_subset(m, rhs, &vars)?)
+        && is_vars_of_subset(m, rhs, &vars)
 }
 
-fn is_poly_hint(
-    m: &AstManager,
-    poly: Expr,
-    head: Expr,
-    exception: Option<Expr>,
-) -> Result<bool, SmtError> {
+fn is_poly_hint(m: &AstManager, poly: Expr, head: Expr, exception: Option<Expr>) -> bool {
     let vars = get_hint_head_vars(m, head);
     if vars.is_empty() {
-        return Ok(false);
+        return false;
     }
     let decl = m.decls[head as usize];
     for arg in get_poly_args(m, poly) {
         if Some(arg) == exception {
             continue;
         }
-        if m.is_occurring(decl, arg) || !is_vars_of_subset(m, arg, &vars)? {
-            return Ok(false);
+        if m.is_occurring(decl, arg) || !is_vars_of_subset(m, arg, &vars) {
+            return false;
         }
     }
-    Ok(true)
+    true
 }
 
 /// quantifier_macro_info::collect_macro_candidates, with an empty forbidden set. Each candidate
@@ -528,7 +500,7 @@ impl Collector<'_> {
                 .any(|arg| *arg != monomial && m.is_occurring(decl, *arg))
             && !m.is_occurring(decl, arith.rhs)
             && !self.is_rest_containing_decl(m, decl, arith.atom);
-        let is_hint = !is_arith_macro && is_poly_hint(m, arith.lhs, head, Some(monomial))?;
+        let is_hint = !is_arith_macro && is_poly_hint(m, arith.lhs, head, Some(monomial));
         if !is_arith_macro && !is_hint {
             return Ok(false);
         }
@@ -545,7 +517,7 @@ impl Collector<'_> {
             } else {
                 collector.mk_sub(m, arith.rhs, rest)?
             };
-            if is_hint && !is_poly_hint(m, def, head, None)? {
+            if is_hint && !is_poly_hint(m, def, head, None) {
                 return Ok(());
             }
             if is_hint {
@@ -578,7 +550,7 @@ impl Collector<'_> {
     }
 
     fn insert_hint(&mut self, m: &mut AstManager, lhs: Expr, rhs: Expr) -> Result<(), SmtError> {
-        if is_hint_atom(m, lhs, rhs)? {
+        if is_hint_atom(m, lhs, rhs) {
             self.insert_quasi_macro(m, lhs, rhs, None, false, true)?;
         }
         Ok(())
@@ -739,71 +711,45 @@ struct HintSearch<'a> {
 }
 
 impl HintSearch<'_> {
-    fn is_cyclic(&self, m: &AstManager) -> Result<bool, SmtError> {
+    fn is_cyclic(&self, m: &AstManager) -> bool {
         let mut acyclic = HashSet::new();
         loop {
             let size = acyclic.len();
             if size == self.fs.len() {
-                return Ok(false);
+                return false;
             }
             for (decl, def) in self.fs.iter() {
-                if !acyclic.contains(decl) && self.is_acyclic(m, &acyclic, *def)? {
+                if !acyclic.contains(decl) && self.is_acyclic(m, &acyclic, *def) {
                     acyclic.insert(*decl);
                 }
             }
             if size == acyclic.len() {
-                return Ok(true);
+                return true;
             }
         }
     }
 
-    fn is_acyclic(
-        &self,
-        m: &AstManager,
-        acyclic: &HashSet<Decl>,
-        def: Expr,
-    ) -> Result<bool, SmtError> {
+    fn is_acyclic(&self, m: &AstManager, acyclic: &HashSet<Decl>, def: Expr) -> bool {
         let mut visited = HashSet::new();
-        self.visit_acyclic(m, acyclic, &mut visited, def, 0)
-    }
-
-    fn visit_acyclic(
-        &self,
-        m: &AstManager,
-        acyclic: &HashSet<Decl>,
-        visited: &mut HashSet<Expr>,
-        current: Expr,
-        depth: usize,
-    ) -> Result<bool, SmtError> {
-        if !visited.insert(current) {
-            return Ok(true);
-        }
-        if depth >= MAX_RECURSION_DEPTH {
-            return Err(too_deep());
-        }
-        let kind = m.kinds[current as usize];
-        if kind == KIND_VAR {
-            return Ok(true);
-        }
-        if kind == KIND_QUANTIFIER {
-            let body = m.get_quantifier(current)?.body;
-            return self.visit_acyclic(m, acyclic, visited, body, depth + 1);
-        }
-        let decl = m.decls[current as usize];
-        if self.fs.contains_key(&decl) && !acyclic.contains(&decl) {
-            return Ok(false);
-        }
-        for index in 0..m.get_num_args(current) {
-            if !self.visit_acyclic(m, acyclic, visited, m.get_arg(current, index), depth + 1)? {
-                return Ok(false);
+        let mut todo = vec![def];
+        while let Some(current) = todo.pop() {
+            if !visited.insert(current) {
+                continue;
             }
+            if m.is_app(current) {
+                let decl = m.decls[current as usize];
+                if self.fs.contains_key(&decl) && !acyclic.contains(&decl) {
+                    return false;
+                }
+            }
+            todo.extend(m.get_arg_slice(current).iter().rev());
         }
-        Ok(true)
+        true
     }
 
     fn greedy(&mut self, m: &AstManager, depth: usize) -> Result<bool, SmtError> {
         if self.residue.is_empty() {
-            return Ok(!self.is_cyclic(m)?);
+            return Ok(!self.is_cyclic(m));
         }
         let mut candidates = OrderedSet::new();
         for quantifier in self.residue.iter() {
@@ -965,37 +911,26 @@ fn hint_macro_solver(
     Ok(false)
 }
 
-fn collect_ng_func_decls(m: &AstManager, expr: Expr) -> Result<OrderedSet<Decl>, SmtError> {
+fn collect_ng_func_decls(m: &AstManager, expr: Expr) -> OrderedSet<Decl> {
     let mut decls = OrderedSet::new();
     let mut visited = HashSet::new();
-    visit_ng_func_decls(m, expr, &mut decls, &mut visited, 0)?;
-    Ok(decls)
-}
-
-fn visit_ng_func_decls(
-    m: &AstManager,
-    current: Expr,
-    decls: &mut OrderedSet<Decl>,
-    visited: &mut HashSet<Expr>,
-    depth: usize,
-) -> Result<(), SmtError> {
-    if !visited.insert(current) {
-        return Ok(());
+    let mut todo = vec![(expr, false)];
+    while let Some((current, expanded)) = todo.pop() {
+        if expanded {
+            if is_user_app(m, current) {
+                decls.insert(m.decls[current as usize]);
+            }
+        } else if m.is_app(current) && !m.is_ground(current) && visited.insert(current) {
+            todo.push((current, true));
+            todo.extend(
+                m.get_arg_slice(current)
+                    .iter()
+                    .rev()
+                    .map(|arg| (*arg, false)),
+            );
+        }
     }
-    if depth >= MAX_RECURSION_DEPTH {
-        return Err(too_deep());
-    }
-    let kind = m.kinds[current as usize];
-    if kind == KIND_VAR || kind == KIND_QUANTIFIER {
-        return Ok(());
-    }
-    for index in 0..m.get_num_args(current) {
-        visit_ng_func_decls(m, m.get_arg(current, index), decls, visited, depth + 1)?;
-    }
-    if m.get_num_args(current) > 0 && !m.is_ground(current) && is_user_app(m, current) {
-        decls.insert(m.decls[current as usize]);
-    }
-    Ok(())
+    decls
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1004,30 +939,26 @@ enum Color {
     Closed,
 }
 
-fn is_cycle(
-    dependencies: &HashMap<Decl, OrderedSet<Decl>>,
-    colors: &mut HashMap<Decl, Color>,
-    current: Decl,
-    depth: usize,
-) -> Result<bool, SmtError> {
-    match colors.get(&current) {
-        Some(Color::Closed) => return Ok(false),
-        Some(Color::Progress) => return Ok(true),
-        None => {}
-    }
-    if depth >= MAX_RECURSION_DEPTH {
-        return Err(too_deep());
-    }
-    colors.insert(current, Color::Progress);
-    if let Some(children) = dependencies.get(&current) {
-        for child in children.iter() {
-            if is_cycle(dependencies, colors, *child, depth + 1)? {
-                return Ok(true);
-            }
+fn is_cycle(dependencies: &HashMap<Decl, OrderedSet<Decl>>, root: Decl) -> bool {
+    let mut colors = HashMap::new();
+    let mut todo = vec![(root, false)];
+    while let Some((current, expanded)) = todo.pop() {
+        if expanded {
+            colors.insert(current, Color::Closed);
+            continue;
+        }
+        match colors.get(&current) {
+            Some(Color::Closed) => continue,
+            Some(Color::Progress) => return true,
+            None => {}
+        }
+        colors.insert(current, Color::Progress);
+        todo.push((current, true));
+        if let Some(children) = dependencies.get(&current) {
+            todo.extend(children.iter().rev().map(|child| (*child, false)));
         }
     }
-    colors.insert(current, Color::Closed);
-    Ok(false)
+    false
 }
 
 fn add_macro(
@@ -1039,10 +970,9 @@ fn add_macro(
     if solve.dependencies.contains_key(&decl) {
         return Ok(false);
     }
-    let decls = collect_ng_func_decls(m, else_expr)?;
+    let decls = collect_ng_func_decls(m, else_expr);
     solve.dependencies.insert(decl, decls);
-    let mut colors = HashMap::new();
-    if is_cycle(&solve.dependencies, &mut colors, decl, 0)? {
+    if is_cycle(&solve.dependencies, decl) {
         solve.dependencies.remove(&decl);
         return Ok(false);
     }
@@ -1190,4 +1120,23 @@ pub fn solve_macros(
         run_macro_solver(m, &mut solve, MacroSolver::NonAuf, after_hint, &mut residue)?;
     result.extend(residue);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_a_back_edge_in_deep_shared_macro_dependencies() {
+        let mut dependencies = HashMap::new();
+        for decl in 0..8_192 {
+            let mut children = OrderedSet::new();
+            children.insert(decl + 1);
+            children.insert(decl + 2);
+            dependencies.insert(decl, children);
+        }
+        assert!(!is_cycle(&dependencies, 0));
+        dependencies.get_mut(&8_191).unwrap().insert(1);
+        assert!(is_cycle(&dependencies, 0));
+    }
 }

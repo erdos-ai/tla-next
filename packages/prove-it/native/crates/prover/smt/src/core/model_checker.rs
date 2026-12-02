@@ -12,7 +12,6 @@ use crate::core::enode::EnodeId;
 use crate::core::model_finder::ModelFinder;
 use crate::core::proto_model::ProtoModelRef;
 use crate::core::ref_vector::RefVector;
-use crate::core::rewriter_tpl::MAX_RECURSION_DEPTH;
 use crate::core::var_subst::VarSubst;
 use crate::util::error::SmtError;
 use crate::util::lbool::LBool;
@@ -213,45 +212,51 @@ impl ModelChecker {
         context: &mut Context,
         root2value: &OrderedMap<EnodeId, Expr>,
         value: Expr,
-        depth: usize,
     ) -> Result<Expr, SmtError> {
-        if depth >= MAX_RECURSION_DEPTH {
-            return Err(SmtError::Unsupported(
-                "the model checker's value nests too deeply".into(),
-            ));
-        }
-        let fresh_term = if context.m.kinds[value as usize] == KIND_APP
-            && context.m.get_num_args(value) > 0
-        {
-            let mut args = Vec::with_capacity(context.m.get_num_args(value));
-            for index in 0..context.m.get_num_args(value) {
-                let arg = context.m.get_arg(value, index);
-                args.push(self.get_type_compatible_term(context, root2value, arg, depth + 1)?);
-            }
-            let decl = context.m.decls[value as usize];
+        let mut todo = vec![(value, false)];
+        let mut terms = Vec::new();
+        while let Some((value, children_visited)) = todo.pop() {
             let sort = context.m.sorts[value as usize];
-            context.m.mk_app(decl, &args, sort)?
-        } else {
-            if let Some(term) = self.get_value2expr(context, root2value).get(&value) {
-                return Ok(*term);
-            }
-            let sort = context.m.sorts[value as usize];
-            if let Some(existing) = self
-                .fresh_exprs
-                .iter()
-                .find(|fresh| context.m.sorts[**fresh as usize] == sort)
+            let term = if context.m.kinds[value as usize] == KIND_APP
+                && context.m.get_num_args(value) > 0
             {
-                return Ok(*existing);
+                let n = context.m.get_num_args(value);
+                if !children_visited {
+                    todo.push((value, true));
+                    for i in (0..n).rev() {
+                        todo.push((context.m.get_arg(value, i), false));
+                    }
+                    continue;
+                }
+                let start = terms.len() - n;
+                let decl = context.m.decls[value as usize];
+                let term = context.m.mk_app(decl, &terms[start..], sort)?;
+                terms.truncate(start);
+                term
+            } else {
+                if let Some(&term) = self.get_value2expr(context, root2value).get(&value) {
+                    terms.push(term);
+                    continue;
+                }
+                if let Some(&existing) = self
+                    .fresh_exprs
+                    .iter()
+                    .find(|fresh| context.m.sorts[**fresh as usize] == sort)
+                {
+                    terms.push(existing);
+                    continue;
+                }
+                context
+                    .m
+                    .mk_fresh_const(Some(&SmtSymbol::Name("sk".into())), sort)?
+            };
+            self.fresh_exprs.push(term);
+            if !context.is_e_internalized(term) {
+                context.internalize(term, false)?;
             }
-            context
-                .m
-                .mk_fresh_const(Some(&SmtSymbol::Name("sk".into())), sort)?
-        };
-        self.fresh_exprs.push(fresh_term);
-        if !context.is_e_internalized(fresh_term) {
-            context.internalize(fresh_term, false)?;
+            terms.push(term);
         }
-        Ok(fresh_term)
+        Ok(terms[0])
     }
 
     fn assert_neg_q_m(
@@ -325,7 +330,7 @@ impl ModelChecker {
                 sk_value = *term;
             }
             if context.m.contains_model_value(sk_value) {
-                sk_value = self.get_type_compatible_term(context, root2value, sk_value, 0)?;
+                sk_value = self.get_type_compatible_term(context, root2value, sk_value)?;
             }
             bindings[num_decls - index - 1] = sk_value;
         }
@@ -681,6 +686,36 @@ mod tests {
             }
             assert_eq!(out.len(), expected.len(), "{name}: the number of lines");
         }
+    }
+
+    #[test]
+    fn reconstructs_a_deep_model_value_in_argument_order() {
+        let mut p = Problem::new();
+        let u = p.u;
+        let f = p.func("f", &[u, u], u);
+        let a = p.constant("a");
+        let b = p.constant("b");
+        p.context.internalize(a, false).unwrap();
+        p.context.internalize(b, false).unwrap();
+        let node_a = p.context.get_enode(a).unwrap();
+        let node_b = p.context.get_enode(b).unwrap();
+        let mut mapping = crate::util::ordered_map::OrderedMap::new();
+        mapping.insert(node_a, b);
+        mapping.insert(node_b, a);
+        let mut value = a;
+        for _ in 0..50_001 {
+            value = p.app(f, &[value, b], u);
+        }
+        let mut checker = super::ModelChecker::default();
+        let mut result = checker
+            .get_type_compatible_term(&mut p.context, &mapping, value)
+            .unwrap();
+        for _ in 0..50_001 {
+            assert_eq!(p.context.m.decls[result as usize], f);
+            assert_eq!(p.context.m.get_arg(result, 1), a);
+            result = p.context.m.get_arg(result, 0);
+        }
+        assert_eq!(result, b);
     }
 
     #[test]

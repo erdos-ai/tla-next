@@ -115,3 +115,38 @@ fn declines_z3s_unsound_nested_modulo_substitution() {
         ))
     );
 }
+
+#[test]
+fn solves_specialist_arithmetic_goals_with_the_kernel() {
+    use prove_decide::Verdict;
+    use prove_smt::core::solver::check_smt;
+
+    for (logic, sort, constraints, expected) in [
+        (
+            "QF_UFLRA",
+            "Real",
+            "(assert (> x 0.0))(assert (< x 1.0))",
+            Verdict::Sat,
+        ),
+        (
+            "UFLIA",
+            "Int",
+            "(assert (> x 0))(assert (< x 1))",
+            Verdict::Unsat,
+        ),
+        (
+            "UFLIA",
+            "Int",
+            "(assert (> x 0))(assert (<= x 1))",
+            Verdict::Sat,
+        ),
+    ] {
+        let input = format!("(set-logic {logic})(declare-fun x () {sort}){constraints}(check-sat)");
+        let limit = ResourceLimit::new(&Limits::new(f64::INFINITY, None, None));
+        assert_eq!(
+            check_smt(&input, limit).unwrap().verdict,
+            expected,
+            "{input}"
+        );
+    }
+}

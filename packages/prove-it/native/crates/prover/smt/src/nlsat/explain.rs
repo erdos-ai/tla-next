@@ -1002,8 +1002,7 @@ impl Explain {
         outcome
     }
 
-    /// compute_linear_explanation: the literals of a linear cell around a sample of every
-    /// variable.
+    /// Uses linear cell bounds where possible and exact sections for irrational roots.
     pub fn compute_linear_explanation(
         &mut self,
         ctx: &mut ExplainContext<'_>,
@@ -1265,20 +1264,30 @@ mod tests {
     }
 
     #[test]
-    fn throws_a_named_error_for_a_linear_cell_around_an_irrational_section() {
-        let program = [
-            "vars 2",
-            "root 0 2 -2 0 1",
-            "set 0 0",
-            "q 1 10/2",
-            "set 1 1",
-            "ineq EQ 1 0 -2: 1:0^2",
-            "explain 1 0 0",
-        ]
-        .join("\n");
-        assert!(matches!(
-            run_explain_program(&program),
-            Err(SmtError::NlsatUnsupported(_))
-        ));
+    fn keeps_the_exact_irrational_section_in_an_assignment_explanation() {
+        for (index, expected_sign) in [(1, "LT"), (2, "GT")] {
+            let program = format!(
+                "vars 1\nroot 0 {index} -2 0 1\nset 0 0\nineq EQ 1 0 -2: 1:0^2\nexplain 1 0 0"
+            );
+            let output = run_explain_program(&program).expect("an algebraic section");
+            assert_eq!(
+                output.lines().last().unwrap(),
+                format!("explain 5 b2 {expected_sign} 0 o[1:0^1] 3 b1 EQ 0 o[1:0^2 -2:]")
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_the_root_index_for_higher_degree_assignment_sections() {
+        for index in 1..=3 {
+            let program = format!(
+                "vars 1\nroot 0 {index} 1 -3 0 1\nset 0 0\nineq EQ 1 0 1: -3:0^1 1:0^3\nexplain 1 0 0"
+            );
+            let output = run_explain_program(&program).expect("an indexed algebraic section");
+            assert_eq!(
+                output.lines().last().unwrap(),
+                format!("explain 5 b2 ROOT_EQ 0 i{index} [1:0^3 -3:0^1 1:]")
+            );
+        }
     }
 }

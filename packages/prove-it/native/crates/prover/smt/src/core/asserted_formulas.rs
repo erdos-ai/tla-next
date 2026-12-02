@@ -10,13 +10,9 @@ use crate::core::pattern_inference::PatternInference;
 use crate::core::pull_quant::{PullQuant, PullQuantConfig};
 use crate::core::ref_vector::RefVector;
 use crate::core::rewriter::{KERNEL_REWRITER_OPTIONS, Rewriter};
-use crate::core::rewriter_tpl::{MAX_RECURSION_DEPTH, RewriterConfig, RewriterTpl};
+use crate::core::rewriter_tpl::{RewriterConfig, RewriterTpl};
 use crate::util::error::SmtError;
 use crate::util::ordered_map::OrderedMap;
-
-fn mk_recursion_error() -> SmtError {
-    SmtError::Unsupported("the asserted formulas nest too deeply".into())
-}
 
 #[derive(Clone, Debug)]
 pub struct PatternInferenceRwCfg {
@@ -89,44 +85,35 @@ impl RewriterConfig for PatternInferenceRwCfg {
     }
 }
 
-fn is_greater(m: &AstManager, left: Expr, right: Expr, depth: usize) -> Result<bool, SmtError> {
-    if left == right {
-        return Ok(false);
-    }
-    let is_left_value = m.is_unique_value(left);
-    let is_right_value = m.is_unique_value(right);
-    if !is_left_value && is_right_value {
-        return Ok(true);
-    }
-    if is_left_value && !is_right_value {
-        return Ok(false);
-    }
-    if m.depths[left as usize] != m.depths[right as usize] {
-        return Ok(m.depths[left as usize] > m.depths[right as usize]);
-    }
-    if m.kinds[left as usize] != KIND_APP || m.kinds[right as usize] != KIND_APP {
-        return Ok(false);
-    }
-    let left_decl_id = m.get_decl_id(left)?;
-    let right_decl_id = m.get_decl_id(right)?;
-    if left_decl_id != right_decl_id {
-        return Ok(left_decl_id > right_decl_id);
-    }
-    if m.get_num_args(left) != m.get_num_args(right) {
-        return Ok(m.get_num_args(left) > m.get_num_args(right));
-    }
-    for index in 0..m.get_num_args(left) {
-        if m.get_arg(left, index) != m.get_arg(right, index) {
-            if depth >= MAX_RECURSION_DEPTH {
-                return Err(mk_recursion_error());
-            }
-            return is_greater(
-                m,
-                m.get_arg(left, index),
-                m.get_arg(right, index),
-                depth + 1,
-            );
+fn is_greater(m: &AstManager, mut left: Expr, mut right: Expr) -> Result<bool, SmtError> {
+    while left != right {
+        let left_value = m.is_unique_value(left);
+        if left_value != m.is_unique_value(right) {
+            return Ok(!left_value);
         }
+        if m.depths[left as usize] != m.depths[right as usize] {
+            return Ok(m.depths[left as usize] > m.depths[right as usize]);
+        }
+        if m.kinds[left as usize] != KIND_APP || m.kinds[right as usize] != KIND_APP {
+            return Ok(false);
+        }
+        let left_decl_id = m.get_decl_id(left)?;
+        let right_decl_id = m.get_decl_id(right)?;
+        if left_decl_id != right_decl_id {
+            return Ok(left_decl_id > right_decl_id);
+        }
+        let left_args = m.get_arg_slice(left);
+        let right_args = m.get_arg_slice(right);
+        if left_args.len() != right_args.len() {
+            return Ok(left_args.len() > right_args.len());
+        }
+        let Some((&next_left, &next_right)) =
+            left_args.iter().zip(right_args).find(|(l, r)| l != r)
+        else {
+            return Ok(false);
+        };
+        left = next_left;
+        right = next_right;
     }
     Ok(false)
 }
@@ -199,11 +186,11 @@ impl Substitution {
         if m.is_ground(expr) && m.get_op(expr) == OP_EQ {
             let left = m.get_arg(expr, 0);
             let right = m.get_arg(expr, 1);
-            if is_greater(m, left, right, 0)? {
+            if is_greater(m, left, right)? {
                 self.insert(m, map, left, right);
                 return Ok(());
             }
-            if is_greater(m, right, left, 0)? {
+            if is_greater(m, right, left)? {
                 self.insert(m, map, right, left);
                 return Ok(());
             }
@@ -329,7 +316,7 @@ impl AssertedFormulas {
             self.has_quantifiers = true;
         }
         let mut formulas = std::mem::take(&mut self.formulas);
-        let pushed = self.push_assertion(m, rewritten, &mut formulas, 0);
+        let pushed = self.push_assertion(m, rewritten, &mut formulas);
         self.formulas = formulas;
         pushed?;
         m.dec_ref(rewritten)?;
@@ -408,39 +395,55 @@ impl AssertedFormulas {
         m: &mut AstManager,
         expr: Expr,
         result: &mut RefVector,
-        depth: usize,
     ) -> Result<(), SmtError> {
-        if self.is_inconsistent || m.is_true(expr) {
-            return Ok(());
+        enum Step {
+            Assert(Expr),
+            Negate(Expr),
+            Release(Expr),
         }
-        m.limit.check_time()?;
-        if m.is_false(expr) {
-            result.push(m, expr);
-            self.is_inconsistent = true;
-            return Ok(());
-        }
-        if depth >= MAX_RECURSION_DEPTH {
-            return Err(mk_recursion_error());
-        }
-        let op = m.get_op(expr);
-        if op == OP_AND {
-            for index in 0..m.get_num_args(expr) {
-                let arg = m.get_arg(expr, index);
-                self.push_assertion(m, arg, result, depth + 1)?;
+        let mut todo = vec![Step::Assert(expr)];
+        while let Some(step) = todo.pop() {
+            let expr = match step {
+                Step::Assert(expr) => expr,
+                Step::Negate(arg) => {
+                    let negation = mk_not(m, arg)?;
+                    m.inc_ref(negation);
+                    todo.push(Step::Release(negation));
+                    negation
+                }
+                Step::Release(expr) => {
+                    m.dec_ref(expr)?;
+                    continue;
+                }
+            };
+            if self.is_inconsistent || m.is_true(expr) {
+                continue;
             }
-            return Ok(());
-        }
-        if op == OP_NOT && m.get_op(m.get_arg(expr, 0)) == OP_OR {
-            let disjunction = m.get_arg(expr, 0);
-            for index in 0..m.get_num_args(disjunction) {
-                let negation = mk_not(m, m.get_arg(disjunction, index))?;
-                m.inc_ref(negation);
-                self.push_assertion(m, negation, result, depth + 1)?;
-                m.dec_ref(negation)?;
+            m.limit.check_time()?;
+            if m.is_false(expr) {
+                result.push(m, expr);
+                self.is_inconsistent = true;
+            } else if m.get_op(expr) == OP_AND {
+                todo.extend(
+                    m.get_arg_slice(expr)
+                        .iter()
+                        .rev()
+                        .copied()
+                        .map(Step::Assert),
+                );
+            } else if m.is_not(expr) && m.get_op(m.get_arg(expr, 0)) == OP_OR {
+                let disjunction = m.get_arg(expr, 0);
+                todo.extend(
+                    m.get_arg_slice(disjunction)
+                        .iter()
+                        .rev()
+                        .copied()
+                        .map(Step::Negate),
+                );
+            } else {
+                result.push(m, expr);
             }
-            return Ok(());
         }
-        result.push(m, expr);
         Ok(())
     }
 
@@ -491,7 +494,7 @@ impl AssertedFormulas {
             if result == formula {
                 formulas.push(m, formula);
             } else {
-                self.push_assertion(m, result, &mut formulas, 0)?;
+                self.push_assertion(m, result, &mut formulas)?;
                 is_changed = true;
             }
             m.dec_ref(result)?;
@@ -568,7 +571,7 @@ impl AssertedFormulas {
                 let rewritten = self.rewriter.rewrite(m, todo.items[position])?;
                 m.dec_ref(result)?;
                 result = rewritten;
-                self.push_assertion(m, result, &mut formulas, 0)?;
+                self.push_assertion(m, result, &mut formulas)?;
             }
             m.dec_ref(result)?;
         }
@@ -645,8 +648,9 @@ impl AssertedFormulas {
 mod tests {
     use prove_decide::Limits;
 
-    use super::AssertedFormulas;
+    use super::{AssertedFormulas, is_greater};
     use crate::core::ast::{AstManager, Expr, OP_NOT, OP_OR, SORT_BOOL};
+    use crate::core::ref_vector::RefVector;
     use crate::util::rlimit::ResourceLimit;
 
     fn mk_or(manager: &mut AstManager, first: Expr, second: Expr) -> Expr {
@@ -688,6 +692,40 @@ mod tests {
         let not_q = mk_not(manager, q);
         let not_r = mk_not(manager, r);
         [mk_or(manager, other, not_q), mk_or(manager, other, not_r)]
+    }
+
+    #[test]
+    fn orders_deep_terms_and_splits_assertions_left_to_right() {
+        let mut m = AstManager::new(ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)));
+        let p = m.mk_fresh_const(None, SORT_BOOL).unwrap();
+        let q = m.mk_fresh_const(None, SORT_BOOL).unwrap();
+        let (mut left, mut right) = (p, q);
+        let mut nested = m.mk_and(&[p, q]).unwrap();
+        for _ in 0..4096 {
+            left = mk_not(&mut m, left);
+            right = mk_not(&mut m, right);
+            let negated = mk_not(&mut m, nested);
+            let clause = mk_or(&mut m, p, negated);
+            nested = mk_not(&mut m, clause);
+        }
+        assert_eq!(
+            is_greater(&m, left, right).unwrap(),
+            is_greater(&m, p, q).unwrap()
+        );
+        assert_eq!(
+            is_greater(&m, right, left).unwrap(),
+            is_greater(&m, q, p).unwrap()
+        );
+        let mut asserted = AssertedFormulas::new(&m);
+        let mut flattened = RefVector::new();
+        asserted
+            .push_assertion(&mut m, nested, &mut flattened)
+            .unwrap();
+        let not_p = mk_not(&mut m, p);
+        assert_eq!(flattened.len(), 4098);
+        assert!(flattened.items[..4096].iter().all(|leaf| *leaf == not_p));
+        assert_eq!(flattened.items[4096..], [p, q]);
+        flattened.reset(&mut m).unwrap();
     }
 
     #[test]

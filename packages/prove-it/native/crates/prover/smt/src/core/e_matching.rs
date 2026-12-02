@@ -4,14 +4,13 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::mem;
 
-use crate::core::ast::{Decl, Expr, KIND_VAR};
+use crate::core::ast::{Decl, Expr, KIND_APP, KIND_VAR};
 use crate::core::context::{Context, TrailClosure};
 use crate::core::enode::EnodeId;
 use crate::core::mam_compiler::{
     CodeTrees, Compiler, InstrId, LabelHasher, TreeId, has_hash, set_at, set_hash,
 };
 use crate::core::mam_interpreter::Interpreter;
-use crate::core::rewriter_tpl::MAX_RECURSION_DEPTH;
 use crate::util::error::SmtError;
 use crate::util::hash::{hash_u, mk_mix};
 use crate::util::ordered_map::OrderedMap;
@@ -457,98 +456,109 @@ impl Context {
         path: usize,
         mp: &MultiPattern,
     ) -> Result<PathTreeId, SmtError> {
-        let tree = self.qmanager.mam_mut(mam).mk_path_tree_node(&paths[path]);
-        let hash = self.get_label_hash(mam, paths[path].label) as i32;
-        let node = self.qmanager.mam_mut(mam).path_tree_mut(tree);
-        set_hash(&mut node.filter, &mut node.filter_high, hash);
-        match paths[path].child {
-            None => {
-                let code = self.mam_mk_code(mam, mp, paths[path].pattern_index)?;
+        let mut head = None;
+        let mut parent = None;
+        let mut current = path;
+        loop {
+            let step = paths[current];
+            let tree = self.qmanager.mam_mut(mam).mk_path_tree_node(&step);
+            let hash = self.get_label_hash(mam, step.label) as i32;
+            let matcher = self.qmanager.mam_mut(mam);
+            let node = matcher.path_tree_mut(tree);
+            set_hash(&mut node.filter, &mut node.filter_high, hash);
+            if let Some(parent) = parent {
+                matcher.path_tree_mut(parent).first_child = Some(tree);
+            }
+            let head = *head.get_or_insert(tree);
+            let Some(child) = step.child else {
+                let code = self.mam_mk_code(mam, mp, step.pattern_index)?;
                 self.qmanager.mam_mut(mam).path_tree_mut(tree).code = Some(code);
-            }
-            Some(child) => {
-                let first_child = self.mam_mk_path_tree(mam, paths, child, mp)?;
-                self.qmanager.mam_mut(mam).path_tree_mut(tree).first_child = Some(first_child);
-            }
+                return Ok(head);
+            };
+            parent = Some(tree);
+            current = child;
         }
-        Ok(tree)
     }
 
     fn mam_insert_path(
         &mut self,
         mam: MamKind,
-        head: PathTreeId,
+        mut head: PathTreeId,
         paths: &[Path],
-        path: usize,
+        mut path: usize,
         mp: &MultiPattern,
     ) -> Result<(), SmtError> {
-        let current = paths[path];
-        let mut is_label_found = false;
-        let mut last = head;
-        let mut tree = Some(head);
-        while let Some(found) = tree {
-            last = found;
-            let node = self.qmanager.mam(mam).path_tree(found).clone();
-            tree = node.sibling;
-            if node.label != current.label {
-                continue;
+        'descend: loop {
+            let current = paths[path];
+            let mut is_label_found = false;
+            let mut last = head;
+            let mut tree = Some(head);
+            while let Some(found) = tree {
+                last = found;
+                let node = self.qmanager.mam(mam).path_tree(found).clone();
+                tree = node.sibling;
+                if node.label != current.label {
+                    continue;
+                }
+                is_label_found = true;
+                if node.arg_index != current.arg_index
+                    || node.ground_arg != current.ground_arg
+                    || node.ground_arg_index != current.ground_arg_index
+                {
+                    continue;
+                }
+                match (current.child, node.first_child, node.code) {
+                    (Some(child), Some(first_child), _) => {
+                        head = first_child;
+                        path = child;
+                        continue 'descend;
+                    }
+                    (Some(child), None, _) => {
+                        let first_child = self.mam_mk_path_tree(mam, paths, child, mp)?;
+                        let matcher = self.qmanager.mam_mut(mam);
+                        matcher.path_tree_mut(found).first_child = Some(first_child);
+                        matcher.trail.push(MamTrail::FirstChild(found));
+                    }
+                    (None, _, Some(code)) => {
+                        self.compiler_insert(
+                            mam,
+                            code,
+                            mp.quantifier,
+                            &mp.patterns,
+                            current.pattern_index,
+                            false,
+                        )?;
+                    }
+                    (None, _, None) => {
+                        let code = self.mam_mk_code(mam, mp, current.pattern_index)?;
+                        let matcher = self.qmanager.mam_mut(mam);
+                        matcher.path_tree_mut(found).code = Some(code);
+                        matcher.trail.push(MamTrail::Code(found));
+                    }
+                }
+                return Ok(());
             }
-            is_label_found = true;
-            if node.arg_index != current.arg_index
-                || node.ground_arg != current.ground_arg
-                || node.ground_arg_index != current.ground_arg_index
-            {
-                continue;
+            let sibling = self.mam_mk_path_tree(mam, paths, path, mp)?;
+            let matcher = self.qmanager.mam_mut(mam);
+            matcher.path_tree_mut(last).sibling = Some(sibling);
+            matcher.trail.push(MamTrail::Sibling(last));
+            if is_label_found {
+                return Ok(());
             }
-            match (current.child, node.first_child, node.code) {
-                (Some(child), Some(first_child), _) => {
-                    self.mam_insert_path(mam, first_child, paths, child, mp)?;
-                }
-                (Some(child), None, _) => {
-                    let first_child = self.mam_mk_path_tree(mam, paths, child, mp)?;
-                    let matcher = self.qmanager.mam_mut(mam);
-                    matcher.path_tree_mut(found).first_child = Some(first_child);
-                    matcher.trail.push(MamTrail::FirstChild(found));
-                }
-                (None, _, Some(code)) => {
-                    self.compiler_insert(
-                        mam,
-                        code,
-                        mp.quantifier,
-                        &mp.patterns,
-                        current.pattern_index,
-                        false,
-                    )?;
-                }
-                (None, _, None) => {
-                    let code = self.mam_mk_code(mam, mp, current.pattern_index)?;
-                    let matcher = self.qmanager.mam_mut(mam);
-                    matcher.path_tree_mut(found).code = Some(code);
-                    matcher.trail.push(MamTrail::Code(found));
-                }
-            }
+            let (low, high) = {
+                let node = matcher.path_tree(head);
+                (node.filter, node.filter_high)
+            };
+            matcher.trail.push(MamTrail::PathFilter {
+                tree: head,
+                low,
+                high,
+            });
+            let hash = self.get_label_hash(mam, current.label) as i32;
+            let node = self.qmanager.mam_mut(mam).path_tree_mut(head);
+            set_hash(&mut node.filter, &mut node.filter_high, hash);
             return Ok(());
         }
-        let sibling = self.mam_mk_path_tree(mam, paths, path, mp)?;
-        let matcher = self.qmanager.mam_mut(mam);
-        matcher.path_tree_mut(last).sibling = Some(sibling);
-        matcher.trail.push(MamTrail::Sibling(last));
-        if is_label_found {
-            return Ok(());
-        }
-        let (low, high) = {
-            let node = matcher.path_tree(head);
-            (node.filter, node.filter_high)
-        };
-        matcher.trail.push(MamTrail::PathFilter {
-            tree: head,
-            low,
-            high,
-        });
-        let hash = self.get_label_hash(mam, current.label) as i32;
-        let node = self.qmanager.mam_mut(mam).path_tree_mut(head);
-        set_hash(&mut node.filter, &mut node.filter_high, hash);
-        Ok(())
     }
 
     fn mam_update_pc(
@@ -633,75 +643,72 @@ impl Context {
         &mut self,
         mam: MamKind,
         pattern: Expr,
-        parent_path: Option<usize>,
         pattern_index: usize,
         paths: &mut PatternPaths,
         mp: &MultiPattern,
     ) -> Result<(), SmtError> {
-        let num_args = self.m.get_num_args(pattern);
-        let mut ground_arg_index: i64 = -1;
-        let mut index = 0;
-        while index < num_args && ground_arg_index == -1 {
-            if self.m.is_ground(self.m.get_arg(pattern, index)) {
-                ground_arg_index = index as i64;
-            }
-            index += 1;
-        }
-        let ground_arg = if ground_arg_index == -1 {
-            None
-        } else {
-            let arg = self.m.get_arg(pattern, ground_arg_index as usize);
-            self.get_ground_enode(mam, arg, mp.quantifier)?
-        };
-        let label = self.m.decls[pattern as usize];
-        for index in 0..num_args {
-            let child = self.m.get_arg(pattern, index);
-            paths.steps.push(Path {
-                label,
-                arg_index: index as u32,
-                ground_arg_index: if ground_arg_index == -1 {
-                    0
-                } else {
-                    ground_arg_index as u32
-                },
-                ground_arg,
-                pattern_index,
-                child: parent_path,
-            });
-            let path = paths.steps.len() - 1;
-            if self.m.kinds[child as usize] == KIND_VAR {
-                let var_index = self.m.values[child as usize] as usize;
-                let mut is_found = false;
-                for &existing in &paths.by_var[var_index] {
-                    if is_equal_path(&paths.steps, path, existing) {
-                        is_found = true;
+        let mut todo: Vec<(Expr, Option<Path>)> = vec![(pattern, None)];
+        while let Some((pattern, edge)) = todo.pop() {
+            let parent = if let Some(step) = edge {
+                let label = step.label;
+                paths.steps.push(step);
+                let path = paths.steps.len() - 1;
+                if self.m.kinds[pattern as usize] == KIND_VAR {
+                    let var_index = self.m.values[pattern as usize] as usize;
+                    let mut is_found = false;
+                    for &existing in &paths.by_var[var_index] {
+                        if is_equal_path(&paths.steps, path, existing) {
+                            is_found = true;
+                        }
+                        self.mam_update_plbls(mam, paths.steps[existing].label);
+                        self.mam_update_plbls(mam, paths.steps[path].label);
+                        self.mam_update_pp(mam, existing, path, &paths.steps, mp)?;
                     }
-                    self.mam_update_plbls(mam, paths.steps[existing].label);
-                    self.mam_update_plbls(mam, paths.steps[path].label);
-                    self.mam_update_pp(mam, existing, path, &paths.steps, mp)?;
-                }
-                if !is_found {
-                    paths.by_var[var_index].push(path);
-                }
-                continue;
-            }
-            if self.m.is_ground(child) {
-                let Some(node) = self.get_ground_enode(mam, child, mp.quantifier)? else {
+                    if !is_found {
+                        paths.by_var[var_index].push(path);
+                    }
                     continue;
-                };
+                }
+                if self.m.is_ground(pattern) {
+                    let Some(node) = self.get_ground_enode(mam, pattern, mp.quantifier)? else {
+                        continue;
+                    };
+                    self.mam_update_plbls(mam, label);
+                    let label_hash = self.get_label_hash(mam, label);
+                    let node_hash = self.get_lbl_hash(mam, node) as u32;
+                    self.mam_update_pc(mam, label_hash, node_hash, &paths.steps, path, mp)?;
+                    continue;
+                }
+                let child_label = self.m.decls[pattern as usize];
                 self.mam_update_plbls(mam, label);
+                self.mam_update_clbls(mam, child_label);
                 let label_hash = self.get_label_hash(mam, label);
-                let node_hash = self.get_lbl_hash(mam, node) as u32;
-                self.mam_update_pc(mam, label_hash, node_hash, &paths.steps, path, mp)?;
-                continue;
+                let child_hash = self.get_label_hash(mam, child_label);
+                self.mam_update_pc(mam, label_hash, child_hash, &paths.steps, path, mp)?;
+                Some(path)
+            } else {
+                None
+            };
+
+            let args = self.m.get_arg_slice(pattern);
+            let ground_index = args.iter().position(|&arg| self.m.is_ground(arg));
+            let ground_arg = match ground_index {
+                None => None,
+                Some(index) => self.get_ground_enode(mam, args[index], mp.quantifier)?,
+            };
+            for (index, &child) in self.m.get_arg_slice(pattern).iter().enumerate().rev() {
+                todo.push((
+                    child,
+                    Some(Path {
+                        label: self.m.decls[pattern as usize],
+                        arg_index: index as u32,
+                        ground_arg_index: ground_index.unwrap_or(0) as u32,
+                        ground_arg,
+                        pattern_index,
+                        child: parent,
+                    }),
+                ));
             }
-            let child_label = self.m.decls[child as usize];
-            self.mam_update_plbls(mam, label);
-            self.mam_update_clbls(mam, child_label);
-            let label_hash = self.get_label_hash(mam, label);
-            let child_hash = self.get_label_hash(mam, child_label);
-            self.mam_update_pc(mam, label_hash, child_hash, &paths.steps, path, mp)?;
-            self.mam_update_filters(mam, child, Some(path), pattern_index, paths, mp)?;
         }
         Ok(())
     }
@@ -715,17 +722,11 @@ impl Context {
         if patterns.iter().all(|pattern| self.m.is_ground(*pattern)) {
             return Ok(());
         }
-        if patterns
-            .iter()
-            .any(|pattern| self.m.has_quantifier_flags[*pattern as usize] != 0)
-        {
+        if patterns.iter().any(|pattern| {
+            self.m.kinds[*pattern as usize] != KIND_APP
+                || self.m.has_quantifier_flags[*pattern as usize] != 0
+        }) {
             return Ok(());
-        }
-        if patterns
-            .iter()
-            .any(|pattern| self.m.depths[*pattern as usize] as usize >= MAX_RECURSION_DEPTH)
-        {
-            return Err(SmtError::Unsupported("a pattern nests too deeply".into()));
         }
         let mp = MultiPattern {
             quantifier,
@@ -736,16 +737,15 @@ impl Context {
             .iter()
             .any(|pattern| self.m.free_var_bounds[*pattern as usize] as usize > num_decls)
         {
-            return Err(SmtError::Unsupported(
-                "a pattern has a variable of an outer quantifier".into(),
-            ));
+            // The matcher can bind only this quantifier's variables. MBQI still checks its body.
+            return Ok(());
         }
         let mut paths = PatternPaths {
             steps: Vec::new(),
             by_var: vec![Vec::new(); num_decls],
         };
         for (index, pattern) in patterns.iter().enumerate() {
-            self.mam_update_filters(mam, *pattern, None, index, &mut paths, &mp)?;
+            self.mam_update_filters(mam, *pattern, index, &mut paths, &mp)?;
         }
         self.mam_collect_ground_exprs(mam, quantifier, patterns)?;
         self.qmanager.mam_mut(mam).new_patterns.push(mp);

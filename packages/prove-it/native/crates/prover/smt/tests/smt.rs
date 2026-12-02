@@ -406,6 +406,75 @@ fn finds_a_real_x_with_x_times_x_plus_1_below_0() {
 }
 
 #[test]
+fn resolves_parametric_sorts_and_scoped_aliases_as_z3_does() {
+    let cases = [
+        (
+            "(declare-sort Pair 2)(define-sort Flip (X Y) (Pair Y X))\
+             (define-sort Box (T) (Flip T Bool))(declare-const p (Box Int))\
+             (declare-fun pred ((Pair Bool Int)) Bool)(assert (pred p))(assert (not (pred p)))",
+            Verdict::Unsat,
+        ),
+        (
+            "(define-sort Identity (X) X)(declare-sort X 0)(declare-const a (Identity Bool))\
+             (assert a)(assert (not a))",
+            Verdict::Unsat,
+        ),
+        (
+            "(declare-sort D 0)(define-sort F (D) D)(declare-const d (F Bool))\
+             (declare-fun pred (D) Bool)(assert (pred d))(assert (not (pred d)))",
+            Verdict::Unsat,
+        ),
+        (
+            "(declare-sort Box 1)(push 1)(define-sort T () (Box Bool))(declare-const a T)\
+             (assert false)(pop 1)(define-sort T () (Box Int))(declare-const b T)\
+             (declare-fun pred ((Box Int)) Bool)(assert (pred b))",
+            Verdict::Sat,
+        ),
+    ];
+    for (commands, expected) in cases {
+        let input = format!("(set-logic ALL){commands}(check-sat)");
+        let decision = decide_with(&input, None).unwrap();
+        assert_eq!(decision.verdict, expected, "{input}");
+        assert!(
+            !decision
+                .statistics
+                .iter()
+                .any(|(key, _)| *key == prove_smt::SMT_PARSER_ERRORS)
+        );
+    }
+    for commands in [
+        "(declare-sort Pair 2)(declare-const a (Pair Int Bool))(declare-const b (Pair Bool Int))\
+         (assert (= a b))",
+        "(declare-sort Pair 2)(define-sort T (X) (Pair X))(assert false)",
+        "(set-logic QF_NRA)(define-sort K () Int)(assert false)",
+        "(declare-sort Array 2)(assert false)",
+    ] {
+        assert!(
+            check_script(&format!("{commands}(check-sat)")).is_err(),
+            "{commands}"
+        );
+    }
+}
+
+#[test]
+fn matches_z3_on_integral_and_irrational_square_roots() {
+    use Verdict::{Sat, Unsat};
+    for (bound, real, int) in [
+        ("(- 1)", Unsat, Unsat),
+        ("0", Sat, Sat),
+        ("1", Sat, Sat),
+        ("2", Sat, Unsat),
+        ("3", Sat, Unsat),
+        ("4", Sat, Sat),
+    ] {
+        for (sort, expected) in [("Real", real), ("Int", int)] {
+            let input = format!("(declare-const x {sort})(assert (= (* x x) {bound}))(check-sat)");
+            assert_eq!(decide(&input), Ok(expected), "{input}");
+        }
+    }
+}
+
+#[test]
 fn refutes_a_negative_square() {
     assert_eq!(
         decide_lines(&["(declare-fun x () Real)", "(assert (< (* x x) 0.0))"]),
@@ -485,10 +554,8 @@ fn releases_a_builtin_declaration_of_a_model_as_the_typescript_does() {
     );
 }
 
-/// Scripts outside the SMT-LIB that tlapm's encoder writes: attributes, symbols, numerals,
-/// connectives, commands and logics it never writes, and scripts that misuse what it does write.
-/// Z3 answers some with an error and some with a verdict; the port declines each before any step.
-const OUTSIDE_THE_ENCODER: [&str; 49] = [
+/// Inputs outside the validated fragment, including malformed and ambiguous commands.
+const UNSUPPORTED_SCRIPTS: &[&str] = &[
     r"(declare-const i Int)(declare-fun p (Int) Bool)(assert (! (p i) :named a))(assert (forall ((z Int)) (! (=> a (p z)) :pattern (a))))(assert (not (p 7)))(check-sat)",
     r"(declare-const x Bool)(assert (! x :named a))(assert (not (a)))(check-sat)",
     r"(declare-const x Bool)(assert (! (not x) :foo))(assert x)(check-sat)",
@@ -531,13 +598,10 @@ const OUTSIDE_THE_ENCODER: [&str; 49] = [
     r"(declare-const x Bool)(assert x)(check-sat)(exit 1)(assert false)(check-sat)",
     r#"(declare-const x Bool)(assert x)(check-sat)(echo "unsat")"#,
     r"(declare-fun a (Int) Bool)(declare-const i Int)(assert (let ((c a)) (< i 1)))(assert (> i 1))(check-sat)",
-    r"(set-logic QF_UF)(declare-const x Bool)(assert x)(assert (not x))(check-sat)",
     r"(declare-const true Bool)(assert false)(check-sat)",
     r"(declare-fun f (Int) Int)(declare-fun f (Int) Bool)(assert false)(check-sat)",
     r"(declare-const x Bool)(assert x)(check-sat)(assert (not x))(check-sat)",
     r"(assert (and))(assert false)(check-sat)",
-    r"(set-logic UFNIA)(declare-fun smt__i () Int)(assert (let ((smt__n0 (+ smt__i 1))) (let ((smt__n1 (* smt__n0 smt__n0))) (< smt__n1 0))))(check-sat)",
-    r"(set-logic UFNIA)(declare-fun smt__a () Int)(declare-fun smt__b () Int)(declare-fun smt__c () Int)(assert (= smt__a smt__b smt__c))(assert (not (= smt__a smt__c)))(check-sat)",
 ];
 
 /// Scripts inside the commands and symbols the encoder writes on which Z3 4.8.9 reports an error or
@@ -588,8 +652,8 @@ fn stops_at_the_rlimit() {
 }
 
 #[test]
-fn declines_what_tlapm_does_not_write() {
-    for script in OUTSIDE_THE_ENCODER {
+fn declines_unvalidated_scripts() {
+    for script in UNSUPPORTED_SCRIPTS {
         let decision = decide_with(script, None).map(|decision| get_decision_text(&decision));
         assert_eq!(
             decision,
@@ -597,6 +661,121 @@ fn declines_what_tlapm_does_not_write() {
             "{script}"
         );
     }
+}
+
+#[test]
+fn decides_standard_scripts_as_z3_does() {
+    for (script, expected) in [
+        (
+            r"(set-logic QF_UF)(declare-const x Bool)(assert x)(assert (not x))(check-sat)",
+            Verdict::Unsat,
+        ),
+        (
+            r"(set-logic UFNIA)(declare-fun smt__i () Int)(assert (let ((smt__n0 (+ smt__i 1))) (let ((smt__n1 (* smt__n0 smt__n0))) (< smt__n1 0))))(check-sat)",
+            Verdict::Unsat,
+        ),
+        (
+            r"(set-logic UFNIA)(declare-fun smt__a () Int)(declare-fun smt__b () Int)(declare-fun smt__c () Int)(assert (= smt__a smt__b smt__c))(assert (not (= smt__a smt__c)))(check-sat)",
+            Verdict::Unsat,
+        ),
+        (
+            "(set-info :smt-lib-version 2.6)(set-info :source |line one\nline two|)(set-logic QF_NRA)(declare-const x Real)(assert (< (* x x) 0))(check-sat)",
+            Verdict::Unsat,
+        ),
+        (
+            "(set-logic QF_NRA)(declare-const x Real)(assert (= (* x x) 2))(check-sat)",
+            Verdict::Sat,
+        ),
+        (
+            "(set-logic QF_NIA)(declare-const x Int)(assert (= (* x x) 2))(check-sat)",
+            Verdict::Unsat,
+        ),
+        (
+            "(set-logic QF_LRA)(declare-const x Real)(assert (let ((a (+ x 0.5))) (and (> a 1.0) (< a 2.0))))(check-sat)",
+            Verdict::Sat,
+        ),
+        (
+            "(set-logic ALL)(declare-fun f (Real) Bool)(assert (let ((x 1)) (and (f x) (not (f x)))))(check-sat)",
+            Verdict::Unsat,
+        ),
+        (
+            "(set-logic ALL)(declare-fun f (Int) Bool)(assert (let ((x 0.5)) (and (f x) (not (f x)))))(check-sat)",
+            Verdict::Unsat,
+        ),
+        (
+            "(set-logic UF)(declare-sort Person 0)(define-sort P () Person)(declare-const a P)(declare-fun f (Person) Bool)(assert (forall ((p P)) (! (f p) :pattern ((f p)) :qid coverage :weight 2)))(assert (not (f a)))(check-sat)",
+            Verdict::Unsat,
+        ),
+    ] {
+        let decision = decide_with(script, None).expect(script);
+        assert_eq!(decision.verdict, expected, "{script}");
+        assert!(
+            decision
+                .statistics
+                .iter()
+                .all(|(key, _)| *key != prove_smt::SMT_PARSER_ERRORS),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn distinguishes_builtin_sorts_and_checks_mixed_distinct() {
+    for script in [
+        "(set-logic ALL)(assert (distinct 0 0.0))(check-sat)",
+        "(set-logic ALL)(declare-sort Set 0)(declare-const a Set)(assert (distinct a a))(check-sat)",
+        "(set-logic ALL)(declare-sort RegEx 0)(declare-const a RegEx)(assert (distinct a a))(check-sat)",
+    ] {
+        assert_eq!(
+            decide_with(script, None).unwrap().verdict,
+            Verdict::Unknown,
+            "{script}"
+        );
+    }
+    let script = "(set-logic NRA)(assert (forall ((x Int)) false))(check-sat)";
+    let decision = decide_with(script, None).unwrap();
+    assert_eq!(decision.verdict, Verdict::Sat);
+    assert!(
+        decision
+            .statistics
+            .contains(&(prove_smt::SMT_PARSER_ERRORS, Statistic::Count(1)))
+    );
+}
+
+#[test]
+fn checks_linear_coefficients_after_integer_to_real_coercions() {
+    for operator in ["*", "/"] {
+        for (factor, dropped, expected) in [
+            ("(- 2)", true, Verdict::Sat),
+            ("(- 2.0)", false, Verdict::Unsat),
+        ] {
+            let text = format!(
+                "(set-logic AUFLIRA)(declare-const x Real)(assert (distinct ({operator} x {factor}) ({operator} x {factor})))(check-sat)"
+            );
+            let decision = decide_with(&text, None).unwrap();
+            assert_eq!(decision.verdict, expected, "{text}");
+            assert_eq!(
+                decision
+                    .statistics
+                    .contains(&(prove_smt::SMT_PARSER_ERRORS, Statistic::Count(1))),
+                dropped
+            );
+        }
+    }
+}
+
+#[test]
+fn reports_the_verdict_before_model_queries() {
+    let script = "(set-option :produce-models true)(set-logic QF_LIA)(declare-const x Int)\
+                  (assert (= x 6))(check-sat)(get-value (x))(get-model)(exit)";
+    assert_eq!(decide_with(script, None).unwrap().verdict, Verdict::Sat);
+}
+
+#[test]
+fn preserves_a_contradiction_with_an_unused_out_of_logic_binding() {
+    let text = "(set-logic UFNIA)(assert (let ((x 1.0)) false))(check-sat)";
+    // Z3 expands the let before checking the logic.
+    assert_eq!(decide_with(text, None).unwrap().verdict, Verdict::Unknown);
 }
 
 // What the encoder writes is decided: a goal named |Goal|, a pattern, a negative numeral as
@@ -902,10 +1081,14 @@ fn default_logics_read_arithmetic_names_before_choosing_a_tactic() {
         assert_eq!(check_script(&text).unwrap().dropped.len(), dropped);
         assert_eq!(decide_with(&text, None).unwrap().verdict, verdict);
     }
-    assert_eq!(
-        decide_with("(set-logic UF)(assert (= 0 1))(check-sat)", None)
-            .unwrap()
-            .verdict,
-        Verdict::Unsat
-    );
+    for (logic, expected) in [("UF", Verdict::Unsat), ("QF_UF", Verdict::Sat)] {
+        for equality in ["(= 0 1)", "(= 0.0 0.5)"] {
+            let script = format!("(set-logic {logic})(assert {equality})(check-sat)");
+            assert_eq!(
+                decide_with(&script, None).unwrap().verdict,
+                expected,
+                "{script}"
+            );
+        }
+    }
 }

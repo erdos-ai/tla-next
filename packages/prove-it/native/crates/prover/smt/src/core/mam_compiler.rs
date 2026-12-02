@@ -216,50 +216,24 @@ fn mk_init(num_args: u32) -> Instruction {
     instr
 }
 
-fn get_stats(m: &AstManager, vars: &[i32], expr: Expr) -> (u32, u32) {
+fn pattern_stats(m: &AstManager, vars: &[i32], expr: Expr) -> (u32, u32, u32) {
     let mut size = 0;
-    let mut num_unbound_vars = 0;
-    fn visit(m: &AstManager, vars: &[i32], term: Expr, size: &mut u32, num_unbound: &mut u32) {
-        *size += 1;
-        if m.is_ground(term) {
-            return;
-        }
-        for index in 0..m.get_num_args(term) {
-            let arg = m.get_arg(term, index);
-            if m.kinds[arg as usize] == KIND_VAR {
-                *size += 1;
-                if vars[m.values[arg as usize] as usize] == -1 {
-                    *num_unbound += 1;
-                }
+    let mut bound = 0;
+    let mut unbound = 0;
+    let mut todo = vec![expr];
+    while let Some(term) = todo.pop() {
+        size += 1;
+        if m.kinds[term as usize] == KIND_VAR {
+            if vars[m.values[term as usize] as usize] == -1 {
+                unbound += 1;
             } else {
-                visit(m, vars, arg, size, num_unbound);
+                bound += 1;
             }
+        } else if !m.is_ground(term) {
+            m.push_args(term, &mut todo);
         }
     }
-    visit(m, vars, expr, &mut size, &mut num_unbound_vars);
-    (size, num_unbound_vars)
-}
-
-fn get_num_bound_vars(m: &AstManager, vars: &[i32], expr: Expr) -> (u32, bool) {
-    let mut count = 0;
-    let mut has_unbound_vars = false;
-    fn visit(m: &AstManager, vars: &[i32], term: Expr, count: &mut u32, has_unbound: &mut bool) {
-        if m.is_ground(term) {
-            return;
-        }
-        for index in 0..m.get_num_args(term) {
-            let arg = m.get_arg(term, index);
-            if m.kinds[arg as usize] != KIND_VAR {
-                visit(m, vars, arg, count, has_unbound);
-            } else if vars[m.values[arg as usize] as usize] != -1 {
-                *count += 1;
-            } else {
-                *has_unbound = true;
-            }
-        }
-    }
-    visit(m, vars, expr, &mut count, &mut has_unbound_vars);
-    (count, has_unbound_vars)
+    (size, bound, unbound)
 }
 
 /// The patterns are the terms of a multi-pattern, and first_index picks the one the tree starts
@@ -442,22 +416,24 @@ impl Context {
             if first_app == -1 {
                 first_app = pattern;
                 first_app_reg = reg;
-                let stats = get_stats(&self.m, &self.compiler_ref(mam).vars, pattern);
-                first_app_size = stats.0;
-                first_app_num_unbound_vars = stats.1;
+                let (size, _, unbound) =
+                    pattern_stats(&self.m, &self.compiler_ref(mam).vars, pattern);
+                first_app_size = size;
+                first_app_num_unbound_vars = unbound;
             } else if first_app_num_unbound_vars == 0 {
                 self.compiler(mam).aux.push(reg);
             } else {
-                let stats = get_stats(&self.m, &self.compiler_ref(mam).vars, pattern);
-                if stats.1 == 0
-                    || stats.0 > first_app_size
-                    || (stats.0 == first_app_size && stats.1 < first_app_num_unbound_vars)
+                let (size, _, unbound) =
+                    pattern_stats(&self.m, &self.compiler_ref(mam).vars, pattern);
+                if unbound == 0
+                    || size > first_app_size
+                    || (size == first_app_size && unbound < first_app_num_unbound_vars)
                 {
                     self.compiler(mam).aux.push(first_app_reg);
                     first_app = pattern;
                     first_app_reg = reg;
-                    first_app_size = stats.0;
-                    first_app_num_unbound_vars = stats.1;
+                    first_app_size = size;
+                    first_app_num_unbound_vars = unbound;
                 } else {
                     self.compiler(mam).aux.push(reg);
                 }
@@ -505,36 +481,48 @@ impl Context {
 
     fn compiler_gen_mp_filter(&mut self, mam: MamKind, expr: Expr) -> Result<u32, SmtError> {
         let tree = self.compiler_ref(mam).tree;
-        if self.m.is_ground(expr) {
+        let mut todo = vec![(expr, false)];
+        let mut regs = Vec::new();
+        while let Some((term, children_visited)) = todo.pop() {
+            if self.m.is_var(term) {
+                regs.push(
+                    self.compiler_ref(mam).vars[self.m.values[term as usize] as usize] as u32,
+                );
+                continue;
+            }
+            let mut instr = if self.m.is_ground(term) {
+                let mut instr = Instruction::new(OP_GET_ENODE);
+                let quantifier = self.compiler_ref(mam).quantifier;
+                instr.enode = self.get_ground_enode(mam, term, quantifier)?;
+                instr
+            } else {
+                if !children_visited {
+                    todo.push((term, true));
+                    todo.extend(
+                        self.m
+                            .get_arg_slice(term)
+                            .iter()
+                            .rev()
+                            .map(|&arg| (arg, false)),
+                    );
+                    continue;
+                }
+                let mut instr = Instruction::new(OP_GET_CGR);
+                instr.label = self.m.decls[term as usize];
+                let count = self.m.get_num_args(term);
+                instr.num_args = count as u32;
+                instr.regs = regs.split_off(regs.len() - count);
+                let hash = self.get_label_hash(mam, instr.label);
+                set_hash(&mut instr.lbl_low, &mut instr.lbl_high, hash as i32);
+                instr
+            };
             let oreg = self.code_ref(mam).tree(tree).num_regs;
             self.code(mam).tree_mut(tree).num_regs += 1;
-            let mut instr = Instruction::new(OP_GET_ENODE);
             instr.oreg = oreg;
-            let quantifier = self.compiler_ref(mam).quantifier;
-            instr.enode = self.get_ground_enode(mam, expr, quantifier)?;
             self.compiler_push_seq(mam, instr);
-            return Ok(oreg);
+            regs.push(oreg);
         }
-        let mut iregs = Vec::new();
-        for index in 0..self.m.get_num_args(expr) {
-            let arg = self.m.get_arg(expr, index);
-            iregs.push(if self.m.kinds[arg as usize] == KIND_VAR {
-                self.compiler_ref(mam).vars[self.m.values[arg as usize] as usize] as u32
-            } else {
-                self.compiler_gen_mp_filter(mam, arg)?
-            });
-        }
-        let oreg = self.code_ref(mam).tree(tree).num_regs;
-        self.code(mam).tree_mut(tree).num_regs += 1;
-        let mut instr = Instruction::new(OP_GET_CGR);
-        instr.label = self.m.decls[expr as usize];
-        instr.num_args = iregs.len() as u32;
-        instr.oreg = oreg;
-        instr.regs = iregs;
-        let hash = self.get_label_hash(mam, instr.label);
-        set_hash(&mut instr.lbl_low, &mut instr.lbl_high, hash as i32);
-        self.compiler_push_seq(mam, instr);
-        Ok(oreg)
+        Ok(regs[0])
     }
 
     fn compiler_linearise_multi_pattern(&mut self, mam: MamKind) -> Result<(), SmtError> {
@@ -549,16 +537,17 @@ impl Context {
                 if self.compiler_ref(mam).is_mp_already_processed[index] {
                     continue;
                 }
-                let counted = get_num_bound_vars(&self.m, &self.compiler_ref(mam).vars, *pattern);
-                if !counted.1 {
+                let (_, bound, unbound) =
+                    pattern_stats(&self.m, &self.compiler_ref(mam).vars, *pattern);
+                if unbound == 0 {
                     best = *pattern;
                     best_index = index;
                     is_found_bounded_mp = true;
                     break;
                 }
-                if best == -1 || counted.0 > best_num_bound_vars {
+                if best == -1 || bound > best_num_bound_vars {
                     best = *pattern;
-                    best_num_bound_vars = counted.0;
+                    best_num_bound_vars = bound;
                     best_index = index;
                 }
             }

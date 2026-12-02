@@ -2,10 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use prove_num::{Int, Rational};
+use prove_num::Rational;
 
 use crate::core::ast::{
     Expr, FAMILY_ARITH, FAMILY_BASIC, OP_DIV, OP_DIV0, OP_IDIV, OP_IDIV0, OP_ITE, OP_MOD, OP_MOD0,
+    SORT_INT, SORT_REAL,
 };
 use crate::core::context::{Context, TrailClosure};
 use crate::core::enode::EnodeId;
@@ -17,7 +18,7 @@ use crate::lp::nla_core::Nla;
 use crate::lp::nra_solver::NraSolver;
 use crate::lp::numeric_pair::Impq;
 use crate::lp::random_updater::random_update;
-use crate::nlsat::algebraic::{Anum, AnumValue};
+use crate::nlsat::algebraic::{AlgebraicManager, Anum, AnumValue};
 use crate::util::error::SmtError;
 
 impl Context {
@@ -209,19 +210,13 @@ impl Context {
         {
             return Ok(Some(self.lra_get_value_expr(th_var)));
         }
-        let anum = self.lra_with_nra_model(|nla| get_nl_value(nla, th_var))?;
-        let value = anum.value();
-        if self.lra_is_int_var(th_var) {
-            let numeral = match &*value {
-                AnumValue::Rational(value) if value.is_int() => value.num().clone(),
-                _ => Int::zero(),
-            };
-            return Ok(Some(self.m.mk_numeral(&numeral)));
-        }
-        match &*value {
-            AnumValue::Rational(value) => Ok(Some(self.m.mk_real_numeral(value))),
-            AnumValue::Cell(_) => Err(SmtError::Unsupported("an irrational model value".into())),
-        }
+        let is_int = self.lra_is_int_var(th_var);
+        let numeral = self.lra_with_nra_model(|nla| {
+            let value = get_nl_value(nla, th_var)?;
+            nra_numeral(nla.nra.am(), &value, is_int)
+        })?;
+        let sort = if is_int { SORT_INT } else { SORT_REAL };
+        Ok(Some(self.m.mk_numeral_of_sort(&numeral, sort)))
     }
 
     fn lra_is_eq(&mut self, first: i32, second: i32) -> Result<bool, SmtError> {
@@ -326,6 +321,27 @@ impl Context {
     }
 }
 
+fn nra_numeral(
+    am: &mut AlgebraicManager,
+    value: &Anum,
+    is_int: bool,
+) -> Result<Rational, SmtError> {
+    if is_int && !am.is_int(value)? {
+        return Err(SmtError::Unsupported(
+            "a non-integral integer model value".into(),
+        ));
+    }
+    if !is_int && !am.is_rational(value)? {
+        return Err(SmtError::Unsupported("an irrational model value".into()));
+    }
+    match &*value.value() {
+        AnumValue::Rational(rational) => Ok(rational.clone()),
+        AnumValue::Cell(_) => Err(SmtError::Invariant(
+            "expected a normalized rational model value".into(),
+        )),
+    }
+}
+
 fn get_nl_value(nla: &mut Nla<'_, '_>, th_var: i32) -> Result<Anum, SmtError> {
     let column = nla.lra.external_to_local_column(th_var as usize);
     if !nla.lra.has_term(column) {
@@ -363,6 +379,35 @@ mod tests {
     use crate::core::context::{Context, SmtParams};
     use crate::core::smtlib_parser::parse_smtlib;
     use crate::util::rlimit::ResourceLimit;
+
+    #[test]
+    fn normalizes_integral_algebraic_values_and_rejects_nonintegral_integers() {
+        use super::{AlgebraicManager, Anum, AnumValue, Rational, SmtError, nra_numeral};
+        use crate::nlsat::{algebraic::AlgebraicCell, mpbq::Mpbq};
+        use prove_num::Int;
+
+        let mut am = AlgebraicManager::new();
+        let value = Anum::new(Rational::zero());
+        value.set(AnumValue::Cell(AlgebraicCell {
+            p: vec![Int::from(-4), Int::zero(), Int::one()],
+            lower: Mpbq::of(Int::one(), 0),
+            upper: Mpbq::of(Int::from(3), 0),
+            is_minimal: false,
+            is_sign_lower_neg: true,
+            is_not_rational: false,
+            root_index: 2,
+        }));
+        assert_eq!(nra_numeral(&mut am, &value, true), Ok(Rational::from(2)));
+        let fraction = Anum::new(Rational::of(Int::one(), Int::from(2)));
+        assert!(matches!(
+            nra_numeral(&mut am, &fraction, true),
+            Err(SmtError::Unsupported(_))
+        ));
+        assert_eq!(
+            nra_numeral(&mut am, &fraction, false),
+            Ok(Rational::of(Int::one(), Int::from(2)))
+        );
+    }
 
     #[test]
     fn asks_again_whether_a_class_is_shared() {

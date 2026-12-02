@@ -12,11 +12,9 @@ use crate::core::proto_model::{FuncInterp, ProtoModel};
 use crate::core::rewriter::{Rewriter, TACTIC_REWRITER_OPTIONS};
 use crate::core::rewriter_tpl::{
     LastResult, Reduced, Rewrite, RewriterConfig, RewriterEngine, UNBOUNDED_DEPTH,
-    rewrite_nested_with,
 };
 use crate::core::var_subst::VarSubst;
 use crate::util::error::SmtError;
-use crate::util::ordered_map::OrderedSet;
 
 fn get_by_zero_op(op: i32) -> Option<i32> {
     match op {
@@ -82,6 +80,7 @@ impl ModelEvaluator {
         let mut cfg = EvaluatorCfg {
             model,
             state: &mut self.state,
+            parents: Vec::new(),
         };
         self.engine.rewrite(m, &mut cfg, expr)
     }
@@ -95,6 +94,7 @@ impl ModelEvaluator {
 pub struct EvaluatorCfg<'a> {
     model: &'a mut ProtoModel,
     state: &'a mut EvaluatorState,
+    parents: Vec<EvaluatorState>,
 }
 
 impl RewriterConfig for EvaluatorCfg<'_> {
@@ -168,19 +168,20 @@ impl RewriterConfig for EvaluatorCfg<'_> {
         Ok(result)
     }
 
-    fn rewrite_nested(
+    fn push_nested(
         &mut self,
         m: &mut AstManager,
-        blocked: &OrderedSet<Expr>,
-        expr: Expr,
-        target: Expr,
-    ) -> Result<Expr, SmtError> {
-        let mut state = EvaluatorState::new(m, self.state.is_model_completion);
-        let nested = EvaluatorCfg {
-            model: &mut *self.model,
-            state: &mut state,
-        };
-        rewrite_nested_with(m, nested, blocked, expr, target)
+        _configs: &mut Vec<Self>,
+    ) -> Result<bool, SmtError> {
+        let nested = EvaluatorState::new(m, self.state.is_model_completion);
+        self.parents.push(std::mem::replace(self.state, nested));
+        Ok(true)
+    }
+
+    fn pop_nested(&mut self, m: &mut AstManager, _configs: &mut Vec<Self>) -> Result<(), SmtError> {
+        self.release(m)?;
+        *self.state = self.parents.pop().expect("active nested evaluator");
+        Ok(())
     }
 
     fn release(&mut self, m: &mut AstManager) -> Result<(), SmtError> {

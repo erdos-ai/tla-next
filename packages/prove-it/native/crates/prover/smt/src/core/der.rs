@@ -7,7 +7,6 @@ use crate::core::ast::{
 };
 use crate::core::ast_util::{flatten_and_vector, flatten_or_vector};
 use crate::core::ref_vector::RefVector;
-use crate::core::rewriter_tpl::MAX_RECURSION_DEPTH;
 use crate::core::var_subst::{VarSubst, collect_used_vars, elim_unused_vars};
 use crate::util::error::SmtError;
 
@@ -111,60 +110,71 @@ pub fn is_occurring(m: &AstManager, index: usize, expr: Expr) -> Result<bool, Sm
 }
 
 struct EliminationOrder<'a> {
-    definitions: &'a mut [Option<Expr>],
+    definitions: &'a mut [Expr],
     order: Vec<usize>,
     visiting: HashSet<Expr>,
     done: HashSet<Expr>,
 }
 
 impl EliminationOrder<'_> {
-    fn visit(&mut self, m: &AstManager, expr: Expr, depth: usize) -> Result<(), SmtError> {
-        if self.done.contains(&expr) {
-            return Ok(());
+    fn visit(&mut self, m: &AstManager, expr: Expr) {
+        enum Step {
+            Visit(Expr),
+            Finish(Expr),
+            FinishVariable(Expr, usize),
         }
-        if depth >= MAX_RECURSION_DEPTH {
-            return Err(SmtError::Unsupported(
-                "der's definitions nest too deeply".into(),
-            ));
-        }
-        if m.kinds[expr as usize] == KIND_VAR {
-            let index = m.values[expr as usize] as usize;
-            let definition = self.definitions.get(index).copied().flatten();
-            if let Some(definition) = definition {
-                if self.visiting.contains(&expr) {
-                    self.visiting.remove(&expr);
-                    self.definitions[index] = None;
-                } else {
-                    self.visiting.insert(expr);
-                    self.visit(m, definition, depth + 1)?;
-                    if self.definitions[index].is_some() {
+        let mut todo = vec![Step::Visit(expr)];
+        while let Some(step) = todo.pop() {
+            match step {
+                Step::Visit(expr) => {
+                    if self.done.contains(&expr) {
+                        continue;
+                    }
+                    if m.kinds[expr as usize] == KIND_VAR {
+                        let index = m.values[expr as usize] as usize;
+                        let definition = self.definitions.get(index).copied().unwrap_or(-1);
+                        if definition != -1 {
+                            if self.visiting.insert(expr) {
+                                todo.push(Step::FinishVariable(expr, index));
+                                todo.push(Step::Visit(definition));
+                                continue;
+                            }
+                            self.visiting.remove(&expr);
+                            self.definitions[index] = -1;
+                        }
+                        self.done.insert(expr);
+                    } else {
+                        todo.push(Step::Finish(expr));
+                        todo.extend(m.get_arg_slice(expr).iter().rev().copied().map(Step::Visit));
+                    }
+                }
+                Step::Finish(expr) => {
+                    self.done.insert(expr);
+                }
+                Step::FinishVariable(expr, index) => {
+                    if self.definitions[index] != -1 {
                         self.visiting.remove(&expr);
                         self.order.push(index);
                     }
+                    self.done.insert(expr);
                 }
             }
-            self.done.insert(expr);
-            return Ok(());
         }
-        for index in 0..m.get_num_args(expr) {
-            let arg = m.get_arg(expr, index);
-            self.visit(m, arg, depth + 1)?;
-        }
-        self.done.insert(expr);
-        Ok(())
     }
 }
 
-fn get_elimination_order(
+pub(super) fn get_elimination_order(
     m: &mut AstManager,
-    definitions: &mut [Option<Expr>],
+    definitions: &mut [Expr],
+    variable: impl Fn(&mut AstManager, usize, Expr) -> Expr,
 ) -> Result<Vec<usize>, SmtError> {
     for (index, slot) in definitions.iter_mut().enumerate() {
-        if let Some(definition) = *slot
+        let definition = *slot;
+        if definition != -1
             && (m.has_quantifier_flags[definition as usize] != 0
                 || is_occurring(m, index, definition)?)
         {
-            *slot = None;
+            *slot = -1;
         }
     }
     let mut state = EliminationOrder {
@@ -174,9 +184,10 @@ fn get_elimination_order(
         done: HashSet::new(),
     };
     for index in 0..state.definitions.len() {
-        if let Some(definition) = state.definitions[index] {
-            let variable = m.mk_var(index as i32, m.sorts[definition as usize]);
-            state.visit(m, variable, 0)?;
+        let definition = state.definitions[index];
+        if definition != -1 {
+            let root = variable(m, index, definition);
+            state.visit(m, root);
         }
     }
     Ok(state.order)
@@ -286,15 +297,12 @@ impl Der {
         if positions.iter().all(Option::is_none) {
             return Ok(expr);
         }
-        let mut definitions: Vec<Option<Expr>> = self
-            .map
-            .items
-            .iter()
-            .map(|definition| (*definition != -1).then_some(*definition))
-            .collect();
-        let order = get_elimination_order(m, &mut definitions)?;
+        let mut definitions = self.map.items.clone();
+        let order = get_elimination_order(m, &mut definitions, |m, index, definition| {
+            m.mk_var(index as i32, m.sorts[definition as usize])
+        })?;
         for (index, definition) in definitions.iter().enumerate() {
-            if definition.is_none() && self.map.items[index] != -1 {
+            if *definition == -1 && self.map.items[index] != -1 {
                 self.map.set(m, index, -1)?;
             }
         }
@@ -346,5 +354,32 @@ impl Der {
         m.release_later(body)?;
         m.dec_ref(combined)?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ast::OP_NOT;
+    use crate::util::rlimit::ResourceLimit;
+    use prove_decide::Limits;
+
+    #[test]
+    fn cuts_a_cycle_through_a_deep_definition() {
+        let mut m = AstManager::new(ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)));
+        let x = m.mk_var(0, SORT_BOOL);
+        let y = m.mk_var(1, SORT_BOOL);
+        let mut term = y;
+        for _ in 0..50_001 {
+            term = m.mk_app(OP_NOT, &[term], SORT_BOOL).unwrap();
+        }
+        let mut definitions = [term, x, y];
+        assert_eq!(
+            get_elimination_order(&mut m, &mut definitions, |m, index, _| m
+                .mk_var(index as i32, SORT_BOOL))
+            .unwrap(),
+            [1, 2]
+        );
+        assert_eq!(definitions, [-1, x, y]);
     }
 }

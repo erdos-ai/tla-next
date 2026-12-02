@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/qe/lite/qe_lite_tactic.cpp, src/qe/mbp/mbp_solve_plugin.cpp), MIT license.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use prove_num::Int;
 
@@ -9,16 +9,12 @@ use crate::core::ast::{
     OP_UMINUS, SORT_BOOL, SORT_INT,
 };
 use crate::core::ast_util::{flatten_and_vector, mk_not};
-use crate::core::der::is_occurring;
+use crate::core::der::{get_elimination_order, is_occurring};
 use crate::core::expr_ref::{assign, assign_owned, release};
 use crate::core::ref_vector::RefVector;
 use crate::core::rewriter::{Rewriter, TACTIC_REWRITER_OPTIONS};
-use crate::core::rewriter_tpl::{BetaReducer, MAX_RECURSION_DEPTH};
+use crate::core::rewriter_tpl::BetaReducer;
 use crate::util::error::SmtError;
-
-fn mk_recursion_error() -> SmtError {
-    SmtError::Unsupported("qe-lite's solver nests too deeply".into())
-}
 
 #[derive(Clone, Copy, Debug)]
 struct SignedExpr {
@@ -111,7 +107,8 @@ impl EqDer {
         let mut is_reduced = false;
         let found = self.find_definitions(m, &conjs.items.clone())?;
         if found.num_defs > 0 {
-            self.sort_vars(m)?;
+            self.order =
+                get_elimination_order(m, &mut self.map, |_, index, _| self.inx2var[index])?;
             if !self.order.is_empty() {
                 let conjunction = m.mk_app(OP_AND, &conjs.items, SORT_BOOL)?;
                 m.inc_ref(conjunction);
@@ -223,7 +220,7 @@ impl EqDer {
             self.solve_arith_eq(m, expr)?
         } else {
             let atom = if is_negated { m.get_arg(expr, 0) } else { expr };
-            self.solve_basic(m, atom, !is_negated, 0)?
+            self.solve_basic(m, atom, !is_negated)?
         };
         let is_found = solved != expr
             && m.get_op(solved) == OP_EQ
@@ -236,55 +233,40 @@ impl EqDer {
         Ok(is_found)
     }
 
-    fn get_invertible_const(
-        &self,
-        m: &AstManager,
-        expr: Expr,
-        depth: usize,
-    ) -> Result<Option<Int>, SmtError> {
-        if m.get_op(expr) == OP_UMINUS {
-            if depth >= MAX_RECURSION_DEPTH {
-                return Err(mk_recursion_error());
-            }
-            let inner = self.get_invertible_const(m, m.get_arg(expr, 0), depth + 1)?;
-            return Ok(inner.map(|value| -value));
+    fn get_invertible_const(m: &AstManager, mut expr: Expr) -> Option<Int> {
+        let mut negative = false;
+        while m.get_op(expr) == OP_UMINUS {
+            negative = !negative;
+            expr = m.get_arg(expr, 0);
         }
-        Ok(m.get_numeral(expr)
+        m.get_numeral(expr)
             .filter(|value| **value == 1 || **value == -1)
-            .cloned())
+            .map(|value| if negative { -value } else { value.clone() })
     }
 
-    fn get_invertible_mul(
-        &self,
-        m: &AstManager,
-        expr: Expr,
-    ) -> Result<Option<InvertibleMul>, SmtError> {
+    fn get_invertible_mul(&self, m: &AstManager, expr: Expr) -> Option<InvertibleMul> {
         if self.is_variable(m, expr) {
-            return Ok(Some(InvertibleMul {
+            return Some(InvertibleMul {
                 variable: expr,
                 coefficient: Int::from(1),
-            }));
+            });
         }
         if m.get_op(expr) != OP_MUL || m.get_num_args(expr) != 2 {
-            return Ok(None);
+            return None;
         }
         let first = m.get_arg(expr, 0);
         let second = m.get_arg(expr, 1);
-        let second_value = self.get_invertible_const(m, second, 0)?;
-        if let Some(coefficient) = second_value.filter(|_| self.is_variable(m, first)) {
-            return Ok(Some(InvertibleMul {
-                variable: first,
-                coefficient,
-            }));
+        for (variable, factor) in [(first, second), (second, first)] {
+            if self.is_variable(m, variable)
+                && let Some(coefficient) = Self::get_invertible_const(m, factor)
+            {
+                return Some(InvertibleMul {
+                    variable,
+                    coefficient,
+                });
+            }
         }
-        let first_value = self.get_invertible_const(m, first, 0)?;
-        if let Some(coefficient) = first_value.filter(|_| self.is_variable(m, second)) {
-            return Ok(Some(InvertibleMul {
-                variable: second,
-                coefficient,
-            }));
-        }
-        Ok(None)
+        None
     }
 
     fn solve_linear(
@@ -333,7 +315,7 @@ impl EqDer {
                     expr: m.get_arg(item.expr, 0),
                 });
             } else {
-                let Some(mul) = self.get_invertible_mul(m, item.expr)? else {
+                let Some(mul) = self.get_invertible_mul(m, item.expr) else {
                     done.push(item);
                     continue;
                 };
@@ -486,50 +468,88 @@ impl EqDer {
         m: &mut AstManager,
         atom: Expr,
         is_positive: bool,
-        depth: usize,
     ) -> Result<Expr, SmtError> {
-        if depth >= MAX_RECURSION_DEPTH {
-            return Err(mk_recursion_error());
+        enum Task {
+            Visit(Expr),
+            Join(Expr),
         }
-        let mut result = assign(m, -1, atom)?;
+        let mut tasks = vec![Task::Visit(atom)];
+        let mut results = Vec::new();
+        let mut shared = HashMap::new();
+        let mut pinned = RefVector::new();
+        while let Some(task) = tasks.pop() {
+            m.limit.check_time()?;
+            match task {
+                Task::Visit(expr) if m.get_op(expr) == OP_ITE => {
+                    if let Some(&result) = shared.get(&expr) {
+                        m.inc_ref(result);
+                        results.push(result);
+                        continue;
+                    }
+                    tasks.push(Task::Join(expr));
+                    tasks.push(Task::Visit(m.get_arg(expr, 2)));
+                    tasks.push(Task::Visit(m.get_arg(expr, 1)));
+                }
+                Task::Visit(expr) => {
+                    results.push(self.solve_basic_leaf(m, expr, is_positive || expr != atom)?);
+                }
+                Task::Join(expr) => {
+                    let else_solved = results.pop().unwrap();
+                    let then_solved = results.pop().unwrap();
+                    let result = if m.get_op(then_solved) == OP_EQ
+                        && m.get_op(else_solved) == OP_EQ
+                        && m.get_arg(then_solved, 0) == m.get_arg(else_solved, 0)
+                    {
+                        let then_term = m.get_arg(then_solved, 1);
+                        let ite = m.mk_app(
+                            OP_ITE,
+                            &[m.get_arg(expr, 0), then_term, m.get_arg(else_solved, 1)],
+                            m.sorts[then_term as usize],
+                        )?;
+                        m.mk_eq(m.get_arg(then_solved, 0), ite)?
+                    } else {
+                        expr
+                    };
+                    if m.get_ref_count(expr) > 1 {
+                        shared.insert(expr, result);
+                        pinned.push(m, result);
+                    }
+                    m.inc_ref(result);
+                    m.dec_ref(else_solved)?;
+                    m.dec_ref(then_solved)?;
+                    results.push(result);
+                }
+            }
+        }
+        pinned.reset(m)?;
+        let result = results.pop().unwrap();
+        if is_positive || self.is_variable(m, atom) {
+            Ok(result)
+        } else {
+            let negated = mk_not(m, result)?;
+            assign(m, result, negated)
+        }
+    }
+
+    fn solve_basic_leaf(
+        &self,
+        m: &mut AstManager,
+        atom: Expr,
+        is_positive: bool,
+    ) -> Result<Expr, SmtError> {
+        let mut result = atom;
         if m.get_op(atom) == OP_EQ {
             let lhs = m.get_arg(atom, 0);
             let rhs = m.get_arg(atom, 1);
             if m.is_not(lhs) && self.is_variable(m, m.get_arg(lhs, 0)) {
                 let negated = mk_not(m, rhs)?;
-                let eq = m.mk_eq(m.get_arg(lhs, 0), negated)?;
-                result = assign(m, result, eq)?;
+                result = m.mk_eq(m.get_arg(lhs, 0), negated)?;
             } else if m.is_not(rhs) && self.is_variable(m, m.get_arg(rhs, 0)) {
                 let negated = mk_not(m, lhs)?;
-                let eq = m.mk_eq(m.get_arg(rhs, 0), negated)?;
-                result = assign(m, result, eq)?;
+                result = m.mk_eq(m.get_arg(rhs, 0), negated)?;
             } else if self.is_variable(m, rhs) && !self.is_variable(m, lhs) {
-                let eq = m.mk_eq(rhs, lhs)?;
-                result = assign(m, result, eq)?;
+                result = m.mk_eq(rhs, lhs)?;
             }
-        }
-        if m.get_op(atom) == OP_ITE {
-            let condition = m.get_arg(atom, 0);
-            let then_expr = m.get_arg(atom, 1);
-            let else_expr = m.get_arg(atom, 2);
-            let then_solved = self.solve_basic(m, then_expr, true, depth + 1)?;
-            let else_solved = self.solve_basic(m, else_expr, true, depth + 1)?;
-            if m.get_op(then_solved) == OP_EQ
-                && m.get_op(else_solved) == OP_EQ
-                && m.get_arg(then_solved, 0) == m.get_arg(else_solved, 0)
-            {
-                let then_term = m.get_arg(then_solved, 1);
-                let sort = m.sorts[then_term as usize];
-                let ite = m.mk_app(
-                    OP_ITE,
-                    &[condition, then_term, m.get_arg(else_solved, 1)],
-                    sort,
-                )?;
-                let eq = m.mk_eq(m.get_arg(then_solved, 0), ite)?;
-                result = assign(m, result, eq)?;
-            }
-            m.dec_ref(else_solved)?;
-            m.dec_ref(then_solved)?;
         }
         if self.is_variable(m, atom) && m.sorts[atom as usize] == SORT_BOOL {
             let value = if is_positive {
@@ -537,88 +557,10 @@ impl EqDer {
             } else {
                 m.false_expr
             };
-            let eq = m.mk_eq(atom, value)?;
-            return assign(m, result, eq);
+            result = m.mk_eq(atom, value)?;
         }
-        if is_positive {
-            return Ok(result);
-        }
-        let not_result = mk_not(m, result)?;
-        let negated = assign(m, -1, not_result)?;
-        m.dec_ref(result)?;
-        Ok(negated)
-    }
-
-    fn sort_vars(&mut self, m: &AstManager) -> Result<(), SmtError> {
-        self.order = Vec::new();
-        let mut is_found = false;
-        for index in 0..self.map.len() {
-            let definition = self.map[index];
-            if definition == -1
-                || m.has_quantifier_flags[definition as usize] != 0
-                || is_occurring(
-                    m,
-                    m.values[self.inx2var[index] as usize] as usize,
-                    definition,
-                )?
-            {
-                self.map[index] = -1;
-            } else {
-                is_found = true;
-            }
-        }
-        if !is_found {
-            return Ok(());
-        }
-        let mut visiting = HashSet::new();
-        let mut done = HashSet::new();
-        for index in 0..self.map.len() {
-            if get_at(&self.map, index) == -1 {
-                continue;
-            }
-            let mut todo: Vec<(Expr, usize)> = vec![(self.inx2var[index], 0)];
-            while let Some(&(expr, child)) = todo.last() {
-                let top = todo.len() - 1;
-                if done.contains(&expr) {
-                    todo.pop();
-                    continue;
-                }
-                if m.kinds[expr as usize] == KIND_VAR {
-                    let var_index = m.values[expr as usize] as usize;
-                    if child == 0 && get_at(&self.map, var_index) != -1 {
-                        if !visiting.contains(&expr) {
-                            visiting.insert(expr);
-                            todo[top].1 = 1;
-                            todo.push((get_at(&self.map, var_index), 0));
-                            continue;
-                        }
-                        visiting.remove(&expr);
-                        self.map[var_index] = -1;
-                    } else if child == 1 {
-                        visiting.remove(&expr);
-                        if get_at(&self.map, var_index) != -1 {
-                            self.order.push(var_index);
-                        }
-                    }
-                } else {
-                    let mut is_pushed = false;
-                    while todo[top].1 < m.get_num_args(expr) && !is_pushed {
-                        let arg = m.get_arg(expr, todo[top].1);
-                        todo[top].1 += 1;
-                        if !done.contains(&arg) {
-                            todo.push((arg, 0));
-                            is_pushed = true;
-                        }
-                    }
-                    if is_pushed {
-                        continue;
-                    }
-                }
-                done.insert(expr);
-                todo.pop();
-            }
-        }
-        Ok(())
+        m.inc_ref(result);
+        Ok(result)
     }
 
     fn create_substitution(&mut self, m: &mut AstManager, size: usize) -> Result<(), SmtError> {
@@ -689,5 +631,64 @@ impl EqDer {
             }
         }
         Ok(is_reduced)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::rlimit::ResourceLimit;
+    use prove_decide::Limits;
+
+    #[test]
+    fn solves_deep_boolean_branches_and_unit_coefficients() {
+        let mut m = AstManager::new(ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)));
+        let mut der = EqDer::new(&m);
+        der.num_vars = 1;
+        let var = m.mk_var(0, SORT_BOOL);
+        let condition = m.mk_fresh_const(None, SORT_BOOL).unwrap();
+        let mut atom = var;
+        let mut unit = m.mk_numeral(&Int::from(1));
+        for _ in 0..50_001 {
+            atom = m
+                .mk_app(OP_ITE, &[condition, atom, var], SORT_BOOL)
+                .unwrap();
+            unit = m.mk_app(OP_UMINUS, &[unit], SORT_INT).unwrap();
+        }
+        m.inc_ref(atom);
+        m.inc_ref(unit);
+        let solved = der.solve_basic(&mut m, atom, false).unwrap();
+        assert!(m.is_not(solved));
+        let equation = m.get_arg(solved, 0);
+        assert_eq!(m.get_arg(equation, 0), var);
+        let mut rhs = m.get_arg(equation, 1);
+        for _ in 0..50_001 {
+            assert_eq!(m.get_arg(rhs, 0), condition);
+            assert_eq!(m.get_arg(rhs, 2), m.true_expr);
+            rhs = m.get_arg(rhs, 1);
+        }
+        assert_eq!(rhs, m.true_expr);
+        assert_eq!(EqDer::get_invertible_const(&m, unit), Some(Int::from(-1)));
+        let mut shared = var;
+        for _ in 0..100 {
+            shared = m
+                .mk_app(OP_ITE, &[condition, shared, shared], SORT_BOOL)
+                .unwrap();
+        }
+        m.inc_ref(shared);
+        let shared_result = der.solve_basic(&mut m, shared, true).unwrap();
+        assert_eq!(m.get_arg(shared_result, 0), var);
+        let mut value = m.get_arg(shared_result, 1);
+        for _ in 0..100 {
+            assert_eq!(m.get_arg(value, 1), m.get_arg(value, 2));
+            value = m.get_arg(value, 1);
+        }
+        assert_eq!(value, m.true_expr);
+        m.dec_ref(shared_result).unwrap();
+        m.dec_ref(shared).unwrap();
+        m.dec_ref(solved).unwrap();
+        m.dec_ref(unit).unwrap();
+        m.dec_ref(atom).unwrap();
+        der.release(&mut m).unwrap();
     }
 }

@@ -575,3 +575,147 @@ fn the_rewriters_rewrite_as_the_typescript_does() {
         }
     }
 }
+
+#[test]
+fn negation_rewrites_deep_junctions_and_equalities() {
+    use prove_smt::core::rewriter::{Rewriter, TACTIC_REWRITER_OPTIONS};
+
+    let limits = Limits::new(f64::INFINITY, None, None);
+    let mut m = AstManager::new(ResourceLimit::new(&limits));
+    let p = m.mk_fresh_const(None, SORT_BOOL).unwrap();
+    let not_p = m.mk_not(p).unwrap();
+    let mut term = p;
+    let mut wanted = not_p;
+    let mut eq = p;
+    for _ in 0..50_001 {
+        term = m.mk_and(&[term, term]).unwrap();
+        wanted = m.mk_or(&[wanted, wanted]).unwrap();
+        eq = m.mk_eq(eq, m.true_expr).unwrap();
+    }
+    assert_eq!(push_not_owned(&mut m, term).unwrap(), wanted);
+    let mut rewriter = Rewriter::new(&m, TACTIC_REWRITER_OPTIONS, false);
+    assert_eq!(rewriter.mk_not(&mut m, eq).unwrap(), not_p);
+}
+
+#[test]
+fn nested_substitution_shifts_free_variables_in_bodies_and_patterns() {
+    let limits = Limits::new(f64::INFINITY, None, None);
+    let mut m = AstManager::new(ResourceLimit::new(&limits));
+    let depth = 2048;
+    let outer = m.mk_var(depth, SORT_BOOL);
+    let bound = m.mk_var(0, SORT_BOOL);
+    let replacement = m.mk_var(1, SORT_BOOL);
+    let predicate = m.mk_fresh_func_decl(None, &[SORT_BOOL, SORT_BOOL], SORT_BOOL, false);
+    let inner = m.mk_app(predicate, &[bound, outer], SORT_BOOL).unwrap();
+    let pattern = m.mk_pattern(&[inner]).unwrap();
+    let mut expr = inner;
+    for index in 0..depth {
+        expr = m
+            .mk_quantifier(QuantifierData {
+                is_forall: true,
+                names: vec![SmtSymbol::Number(0)],
+                sorts: vec![SORT_BOOL],
+                body: expr,
+                patterns: if index == 0 {
+                    vec![pattern]
+                } else {
+                    Vec::new()
+                },
+                weight: 1,
+                qid: String::new(),
+            })
+            .unwrap();
+    }
+    let mut subst = VarSubst::new(&m, false);
+    let mut result = subst.apply(&mut m, expr, &[replacement]).unwrap();
+    for _ in 1..depth {
+        result = m.get_quantifier(result).unwrap().body;
+    }
+    let data = m.get_quantifier(result).unwrap();
+    assert_eq!(m.get_arg(data.patterns[0], 0), data.body);
+    assert_eq!(m.get_arg(data.body, 0), bound);
+    assert_eq!(m.values[m.get_arg(data.body, 1) as usize], depth + 1);
+}
+
+#[test]
+fn free_variable_caches_distinguish_binder_offsets_above_sixty_three() {
+    let limits = Limits::new(f64::INFINITY, None, None);
+    let mut m = AstManager::new(ResourceLimit::new(&limits));
+    let deep = m.mk_var(65, SORT_BOOL);
+    let shallow = m.mk_var(7, SORT_BOOL);
+    assert_eq!(shallow, deep + 1);
+    let repeated = m.mk_and(&[deep, deep]).unwrap();
+    let under = m
+        .mk_quantifier(QuantifierData {
+            is_forall: true,
+            sorts: vec![SORT_BOOL; 64],
+            names: vec![SmtSymbol::Number(0); 64],
+            body: repeated,
+            patterns: vec![],
+            qid: String::new(),
+            weight: 1,
+        })
+        .unwrap();
+    let term = m.mk_and(&[shallow, under, shallow]).unwrap();
+    let sorts = get_free_var_sorts(&m, term, 8).unwrap();
+    assert_eq!(sorts[1], Some(SORT_BOOL));
+    assert_eq!(sorts[7], Some(SORT_BOOL));
+    let result = replace_free_vars(&mut m, term, |m, _, index, _| {
+        Ok(if index == 7 {
+            m.true_expr
+        } else {
+            m.false_expr
+        })
+    })
+    .unwrap();
+    assert_eq!(m.get_arg(result, 0), m.true_expr);
+    assert_eq!(
+        m.get_arg(m.get_quantifier(m.get_arg(result, 1)).unwrap().body, 0),
+        m.false_expr
+    );
+}
+
+#[test]
+fn evaluates_deeply_nested_constant_interpretations() {
+    use prove_smt::core::model_evaluator::ModelEvaluator;
+    use prove_smt::core::proto_model::ProtoModel;
+
+    let limits = Limits::new(f64::INFINITY, None, None);
+    let mut m = AstManager::new(ResourceLimit::new(&limits));
+    let mut model = ProtoModel::new(&m);
+    let mut expr = m.true_expr;
+    for _ in 0..2048 {
+        let body = m.mk_eq(expr, m.true_expr).unwrap();
+        expr = m.mk_fresh_const(None, SORT_BOOL).unwrap();
+        let decl = m.decls[expr as usize];
+        model.register_const(&mut m, decl, body).unwrap();
+    }
+    let mut evaluator = ModelEvaluator::new(&m);
+    assert_eq!(
+        evaluator.rewrite(&mut m, &mut model, expr).unwrap(),
+        m.true_expr
+    );
+    evaluator.release(&mut m).unwrap();
+}
+
+#[test]
+fn compares_deep_conditionals_with_a_value() {
+    use prove_smt::core::ast::{OP_ITE, SORT_INT};
+    use prove_smt::core::rewriter::{Rewriter, TACTIC_REWRITER_OPTIONS};
+
+    let limits = Limits::new(f64::INFINITY, None, None);
+    let mut m = AstManager::new(ResourceLimit::new(&limits));
+    let condition = m.mk_fresh_const(None, SORT_BOOL).unwrap();
+    let x = m.mk_fresh_const(None, SORT_INT).unwrap();
+    let value = m.mk_numeral(&Int::from(1));
+    let mut term = x;
+    let mut wanted = m.mk_eq(x, value).unwrap();
+    for _ in 0..50_001 {
+        term = m
+            .mk_app(OP_ITE, &[condition, value, term], SORT_INT)
+            .unwrap();
+        wanted = m.mk_or(&[wanted, condition]).unwrap();
+    }
+    let mut rewriter = Rewriter::new(&m, TACTIC_REWRITER_OPTIONS, false);
+    assert_eq!(rewriter.mk_eq(&mut m, term, value).unwrap(), wanted);
+}

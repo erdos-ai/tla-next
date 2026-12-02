@@ -731,15 +731,10 @@ impl Levelwise<'_> {
     fn add_linear_approximations(&mut self, value: &Anum) -> Result<(), SmtError> {
         let level = self.get_level();
         if self.intervals[level].is_section {
-            if !self.am.is_rational(value)? {
-                return Err(SmtError::NlsatUnsupported(
-                    "a linear cell around an irrational section".to_string(),
-                ));
-            }
             let lower = self.intervals[level].lower.clone().ok_or_else(|| {
                 SmtError::Invariant("a section without its polynomial".to_string())
             })?;
-            if self.pm.total_degree(&lower) > 1 {
+            if self.pm.total_degree(&lower) > 1 && self.am.is_rational(value)? {
                 let polynomial = self.add_linear_poly_from_root(value, true)?;
                 let root_function = self.mk_linear_root_function(polynomial, value);
                 let lower_rf = get_set_rf(self.lower_rf)?;

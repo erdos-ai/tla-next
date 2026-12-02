@@ -7,8 +7,6 @@ use crate::core::ast::{
 use crate::util::error::SmtError;
 use crate::util::ordered_map::OrderedSet;
 
-pub const MAX_RECURSION_DEPTH: usize = 50_000;
-
 /// The depth of a rewrite without a bound, the TypeScript's `Infinity`.
 pub const UNBOUNDED_DEPTH: u32 = u32::MAX;
 
@@ -126,11 +124,25 @@ pub trait RewriterConfig: Sized {
         Ok(None)
     }
 
-    /// mkNested and its use: a rewriter like this one rewrites target, the result of the constant
-    /// expr, with blocked and expr blocked, and is released. The default runs `mk_nested`'s
-    /// configuration with [`rewrite_nested_with`]; a configuration that borrows what its nested one
-    /// must borrow too (the model evaluator's model) overrides this instead. The result comes with
-    /// a reference.
+    fn push_nested(
+        &mut self,
+        m: &mut AstManager,
+        parents: &mut Vec<Self>,
+    ) -> Result<bool, SmtError> {
+        if let Some(nested) = self.mk_nested(m)? {
+            parents.push(std::mem::replace(self, nested));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn pop_nested(&mut self, m: &mut AstManager, parents: &mut Vec<Self>) -> Result<(), SmtError> {
+        self.release(m)?;
+        *self = parents.pop().expect("active nested configuration");
+        Ok(())
+    }
+
     fn rewrite_nested(
         &mut self,
         m: &mut AstManager,
@@ -705,6 +717,7 @@ pub struct RewriterEngine {
     inv_shifter: InvVarShifter,
     /// m_blocked: the constants that a nested rewriter does not expand.
     pub blocked: OrderedSet<Expr>,
+    pending_const: Option<Expr>,
 }
 
 impl RewriterEngine {
@@ -717,6 +730,7 @@ impl RewriterEngine {
             shifter: VarShifter::new(m),
             inv_shifter: InvVarShifter::new(m),
             blocked: OrderedSet::new(),
+            pending_const: None,
         }
     }
 
@@ -790,37 +804,82 @@ impl RewriterEngine {
             self.core.scopes = Vec::new();
             self.core.caches[0].reset(m)?;
         }
-        self.core.root = expr;
-        self.core.num_qvars = 0;
-        m.limit.checkpoint()?;
-        if !self.visit(m, cfg, expr, UNBOUNDED_DEPTH)? {
-            while self.core.num_frames > 0 {
+        self.pending_const = None;
+        let mut parents = Vec::new();
+        let mut configs = Vec::new();
+        let mut root = Some(expr);
+        let mut resume = false;
+        let result = (|| loop {
+            if let Some(expr) = root.take() {
+                self.core.root = expr;
+                self.core.num_qvars = 0;
                 m.limit.checkpoint()?;
-                let top = self.core.num_frames - 1;
-                let frame = self.core.frames[top];
-                let curr = frame.curr;
-                if frame.child_index == 0
-                    && frame.state == PROCESS_CHILDREN
-                    && frame.is_caching
-                    && let Some(cached) = self.core.cache().find(m, curr, 0)
-                {
-                    self.core.push_result(m, cached);
-                    self.core.num_frames -= 1;
-                    self.core.set_new_child_flag(curr, cached);
+                self.visit(m, cfg, expr, UNBOUNDED_DEPTH)?;
+                continue;
+            }
+            if let Some(constant) = self.pending_const.take() {
+                let target = self.last_result.get();
+                if cfg.push_nested(m, &mut configs)? {
+                    let mut child = Self::new(m);
+                    std::mem::swap(&mut child.blocked, &mut self.blocked);
+                    child.blocked.insert(constant);
+                    parents.push((std::mem::replace(self, child), constant));
+                    root = Some(target);
                     continue;
                 }
-                let kind = m.kinds[curr as usize];
-                if kind == KIND_APP {
-                    self.process_app(m, cfg, curr, top)?;
-                } else if kind == KIND_QUANTIFIER {
-                    self.process_quantifier(m, cfg, curr, top)?;
-                } else {
-                    self.core.num_frames -= 1;
-                    self.process_var(m, curr)?;
-                }
+                let result = cfg.rewrite_nested(m, &self.blocked, constant, target)?;
+                resume = self.resume_const(m, constant, result)?;
+                continue;
             }
+            if self.core.num_frames == 0 {
+                let result = self.core.pop_result()?;
+                let Some((mut parent, constant)) = parents.pop() else {
+                    break Ok(result);
+                };
+                cfg.pop_nested(m, &mut configs)?;
+                self.release(m)?;
+                self.blocked.remove(&constant);
+                std::mem::swap(&mut parent.blocked, &mut self.blocked);
+                *self = parent;
+                resume = self.resume_const(m, constant, result)?;
+                continue;
+            }
+            if !resume {
+                m.limit.checkpoint()?;
+            }
+            resume = false;
+            let top = self.core.num_frames - 1;
+            let frame = self.core.frames[top];
+            let curr = frame.curr;
+            if frame.child_index == 0
+                && frame.state == PROCESS_CHILDREN
+                && frame.is_caching
+                && let Some(cached) = self.core.cache().find(m, curr, 0)
+            {
+                self.core.push_result(m, cached);
+                self.core.num_frames -= 1;
+                self.core.set_new_child_flag(curr, cached);
+                continue;
+            }
+            let kind = m.kinds[curr as usize];
+            if kind == KIND_APP {
+                self.process_app(m, cfg, curr, top)?;
+            } else if kind == KIND_QUANTIFIER {
+                self.process_quantifier(m, cfg, curr, top)?;
+            } else {
+                self.core.num_frames -= 1;
+                self.process_var(m, curr)?;
+            }
+        })();
+        while let Some((mut parent, constant)) = parents.pop() {
+            cfg.pop_nested(m, &mut configs)?;
+            self.core.shrink_results(m, 0)?;
+            self.release(m)?;
+            self.blocked.remove(&constant);
+            std::mem::swap(&mut parent.blocked, &mut self.blocked);
+            *self = parent;
         }
-        self.core.pop_result()
+        result
     }
 
     /// operator() with bindings: resets the rewriter and substitutes bindings[n - 1 - i] for
@@ -884,7 +943,11 @@ impl RewriterEngine {
         }
         if kind == KIND_APP && m.get_num_args(expr) == 0 {
             if !self.process_const(m, cfg, expr)? {
-                self.rewrite_const_result(m, cfg, expr)?;
+                if !self.blocked.contains(&expr) {
+                    self.pending_const = Some(expr);
+                    return Ok(false);
+                }
+                self.finish_const(m, expr);
             }
             return Ok(true);
         }
@@ -950,26 +1013,30 @@ impl RewriterEngine {
         }
     }
 
-    fn rewrite_const_result<C: RewriterConfig>(
+    fn finish_const(&mut self, m: &mut AstManager, expr: Expr) {
+        self.core.set_new_child_flag(expr, -1);
+        self.core.push_result(m, self.last_result.get());
+    }
+
+    fn resume_const(
         &mut self,
         m: &mut AstManager,
-        cfg: &mut C,
         expr: Expr,
-    ) -> Result<(), SmtError> {
-        if !self.blocked.contains(&expr) {
-            if self.blocked.len() >= MAX_RECURSION_DEPTH {
-                return Err(SmtError::Unsupported(
-                    "the rewriter nests too deeply".into(),
-                ));
+        result: Expr,
+    ) -> Result<bool, SmtError> {
+        self.last_result.set(m, result)?;
+        m.dec_ref(result)?;
+        self.finish_const(m, expr);
+        if let Some(top) = self.core.num_frames.checked_sub(1) {
+            let frame = self.core.frames[top];
+            if frame.state == REWRITE_BUILTIN {
+                self.finish_rewrite_builtin(m, frame.curr, top)?;
+                self.last_result.set(m, -1)?;
+                return Ok(false);
             }
-            let result = cfg.rewrite_nested(m, &self.blocked, expr, self.last_result.get())?;
-            self.last_result.set(m, result)?;
-            m.dec_ref(result)?;
+            return Ok(true);
         }
-        self.core.set_new_child_flag(expr, -1);
-        let last = self.last_result.get();
-        self.core.push_result(m, last);
-        Ok(())
+        Ok(false)
     }
 
     fn process_var(&mut self, m: &mut AstManager, variable: Expr) -> Result<(), SmtError> {
@@ -1048,7 +1115,9 @@ impl RewriterEngine {
                 if self.visit(m, cfg, rewrite.expr, get_rewrite_depth(&rewrite))? {
                     self.finish_rewrite_builtin(m, expr, top)?;
                 }
-                self.last_result.set(m, -1)?;
+                if self.pending_const.is_none() {
+                    self.last_result.set(m, -1)?;
+                }
                 return Ok(());
             }
             Reduced::Done(result) => result,
@@ -1171,7 +1240,9 @@ impl RewriterEngine {
         if self.visit(m, cfg, arg, frame.max_depth)? {
             self.finish_rewrite_builtin(m, expr, top)?;
         }
-        self.last_result.set(m, -1)?;
+        if self.pending_const.is_none() {
+            self.last_result.set(m, -1)?;
+        }
         Ok(true)
     }
 

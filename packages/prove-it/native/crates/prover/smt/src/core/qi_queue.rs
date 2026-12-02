@@ -11,7 +11,6 @@ use crate::core::context::Context;
 use crate::core::enode::EnodeId;
 use crate::core::mam_compiler::set_at;
 use crate::core::ref_vector::RefVector;
-use crate::core::rewriter_tpl::MAX_RECURSION_DEPTH;
 use crate::core::var_subst::VarSubst;
 use crate::util::error::SmtError;
 use crate::util::lbool::LBool;
@@ -41,8 +40,6 @@ pub struct Checker {
     check_results: Vec<i32>,
     enode_stamps: Vec<i32>,
     enode_results: Vec<Option<EnodeId>>,
-    arg_buffers: Vec<Vec<EnodeId>>,
-    arg_depth: usize,
 }
 
 impl Checker {
@@ -74,27 +71,156 @@ impl Checker {
         self.bindings.clear();
         self.bindings.extend_from_slice(bindings);
         self.stamp = self.stamp.wrapping_add(1);
-        self.check(context, body, 0, is_true)
-    }
-
-    fn check(
-        &mut self,
-        context: &mut Context,
-        expr: Expr,
-        depth: u32,
-        is_true: bool,
-    ) -> Result<bool, SmtError> {
-        let key = expr as usize * 2 + usize::from(is_true);
-        if key >= self.check_stamps.len() {
-            grow(&mut self.check_stamps, key);
-            grow(&mut self.check_results, key);
+        if self.stamp == 0 {
+            self.check_stamps.fill(0);
+            self.enode_stamps.fill(0);
+            self.stamp = 1;
         }
-        if self.check_stamps[key] == self.stamp {
-            return Ok(self.check_results[key] == 1);
+        enum Step {
+            Check(Expr, bool),
+            Save(usize),
+            Args {
+                expr: Expr,
+                index: usize,
+                polarity: bool,
+                any: bool,
+            },
+            WhenTrue(Expr, bool),
+            IffElse(Expr, Expr, bool),
         }
-        let result = self.check_core(context, expr, depth, is_true)?;
-        self.check_stamps[key] = self.stamp;
-        self.check_results[key] = i32::from(result);
+        let mut todo = vec![Step::Check(body, is_true)];
+        let mut result = false;
+        while let Some(step) = todo.pop() {
+            let (expr, polarity) = match step {
+                Step::Check(expr, polarity) => (expr, polarity),
+                Step::Save(key) => {
+                    self.check_stamps[key] = self.stamp;
+                    self.check_results[key] = i32::from(result);
+                    continue;
+                }
+                Step::Args {
+                    expr,
+                    index,
+                    polarity,
+                    any,
+                } => {
+                    if result != any && index < context.m.get_num_args(expr) {
+                        todo.push(Step::Args {
+                            expr,
+                            index: index + 1,
+                            polarity,
+                            any,
+                        });
+                        todo.push(Step::Check(context.m.get_arg(expr, index), polarity));
+                    }
+                    continue;
+                }
+                Step::WhenTrue(expr, polarity) => {
+                    if result {
+                        todo.push(Step::Check(expr, polarity));
+                    }
+                    continue;
+                }
+                Step::IffElse(first, second, polarity) => {
+                    if !result {
+                        todo.push(Step::WhenTrue(second, !polarity));
+                        todo.push(Step::Check(first, false));
+                    }
+                    continue;
+                }
+            };
+            let key = expr as usize * 2 + usize::from(polarity);
+            if key >= self.check_stamps.len() {
+                grow(&mut self.check_stamps, key);
+                grow(&mut self.check_results, key);
+            }
+            if self.check_stamps[key] == self.stamp {
+                result = self.check_results[key] == 1;
+                continue;
+            }
+            todo.push(Step::Save(key));
+            if context.is_b_internalized(expr) && context.is_relevant(expr) {
+                result = self.is_assigned(context, expr, polarity)?;
+                continue;
+            }
+            if context.m.kinds[expr as usize] != KIND_APP {
+                result = false;
+                continue;
+            }
+            match context.m.get_op(expr) {
+                OP_TRUE => result = polarity,
+                OP_FALSE => result = !polarity,
+                OP_NOT => todo.push(Step::Check(context.m.get_arg(expr, 0), !polarity)),
+                op @ (OP_OR | OP_AND) => {
+                    let any = (op == OP_OR) == polarity;
+                    result = !any;
+                    todo.push(Step::Args {
+                        expr,
+                        index: 0,
+                        polarity,
+                        any,
+                    });
+                }
+                OP_EQ => {
+                    let first = context.m.get_arg(expr, 0);
+                    let second = context.m.get_arg(expr, 1);
+                    if context.m.is_bool(first) {
+                        todo.push(Step::IffElse(first, second, polarity));
+                        todo.push(Step::WhenTrue(second, polarity));
+                        todo.push(Step::Check(first, true));
+                    } else {
+                        let lhs = self.get_enode_eq_to(context, first);
+                        let rhs = self.get_enode_eq_to(context, second);
+                        result = match (lhs, rhs) {
+                            (Some(lhs), Some(rhs))
+                                if context.is_relevant(context.node(lhs).owner)
+                                    && context.is_relevant(context.node(rhs).owner) =>
+                            {
+                                if polarity {
+                                    context.root(lhs) == context.root(rhs)
+                                } else {
+                                    context.is_diseq(lhs, rhs)?
+                                }
+                            }
+                            _ => false,
+                        };
+                    }
+                }
+                OP_ITE => {
+                    let condition = context.m.get_arg(expr, 0);
+                    let atom = if context.m.is_not(condition) {
+                        context.m.get_arg(condition, 0)
+                    } else {
+                        condition
+                    };
+                    let then_branch = context.m.get_arg(expr, 1);
+                    let else_branch = context.m.get_arg(expr, 2);
+                    if condition != context.m.false_expr
+                        && (!context.is_b_internalized(atom) || !context.is_relevant(condition))
+                    {
+                        todo.push(Step::WhenTrue(else_branch, polarity));
+                        todo.push(Step::Check(then_branch, polarity));
+                    } else {
+                        match context.get_assignment(context.get_literal(condition)?) {
+                            LBool::True => todo.push(Step::Check(then_branch, polarity)),
+                            LBool::False => todo.push(Step::Check(else_branch, polarity)),
+                            LBool::Undef => result = false,
+                        }
+                    }
+                }
+                _ => {
+                    result = match self.get_enode_eq_to(context, expr) {
+                        Some(node)
+                            if context.m.is_bool(context.node(node).owner)
+                                && context.is_relevant(context.node(node).owner) =>
+                        {
+                            self.is_assigned(context, context.node(node).owner, polarity)?
+                        }
+                        _ => false,
+                    };
+                }
+            }
+        }
         Ok(result)
     }
 
@@ -107,203 +233,49 @@ impl Checker {
         Ok(value != LBool::Undef && is_true == (value == LBool::True))
     }
 
-    fn check_any(
-        &mut self,
-        context: &mut Context,
-        expr: Expr,
-        depth: u32,
-        is_true: bool,
-    ) -> Result<bool, SmtError> {
-        for index in 0..context.m.get_num_args(expr) {
-            let arg = context.m.get_arg(expr, index);
-            if self.check(context, arg, depth, is_true)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn check_all(
-        &mut self,
-        context: &mut Context,
-        expr: Expr,
-        depth: u32,
-        is_true: bool,
-    ) -> Result<bool, SmtError> {
-        for index in 0..context.m.get_num_args(expr) {
-            let arg = context.m.get_arg(expr, index);
-            if !self.check(context, arg, depth, is_true)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    fn check_core(
-        &mut self,
-        context: &mut Context,
-        expr: Expr,
-        depth: u32,
-        is_true: bool,
-    ) -> Result<bool, SmtError> {
-        if depth > 600 {
-            return Ok(false);
-        }
-        if context.is_b_internalized(expr) && context.is_relevant(expr) {
-            return self.is_assigned(context, expr, is_true);
-        }
-        if context.m.kinds[expr as usize] != KIND_APP {
-            return Ok(false);
-        }
-        let next = depth + 1;
-        match context.m.get_op(expr) {
-            OP_TRUE => return Ok(is_true),
-            OP_FALSE => return Ok(!is_true),
-            OP_NOT => {
-                let arg = context.m.get_arg(expr, 0);
-                return self.check(context, arg, next, !is_true);
-            }
-            OP_OR => {
-                return if is_true {
-                    self.check_any(context, expr, next, true)
-                } else {
-                    self.check_all(context, expr, next, false)
-                };
-            }
-            OP_AND => {
-                return if is_true {
-                    self.check_all(context, expr, next, true)
-                } else {
-                    self.check_any(context, expr, next, false)
-                };
-            }
-            OP_EQ => {
-                let first = context.m.get_arg(expr, 0);
-                let second = context.m.get_arg(expr, 1);
-                if !context.m.is_bool(first) {
-                    let lhs = self.get_enode_eq_to(context, first)?;
-                    let rhs = self.get_enode_eq_to(context, second)?;
-                    let (Some(lhs), Some(rhs)) = (lhs, rhs) else {
-                        return Ok(false);
-                    };
-                    if !context.is_relevant(context.node(lhs).owner)
-                        || !context.is_relevant(context.node(rhs).owner)
-                    {
-                        return Ok(false);
-                    }
-                    return if is_true {
-                        Ok(context.root(lhs) == context.root(rhs))
-                    } else {
-                        context.is_diseq(lhs, rhs)
-                    };
-                }
-                return Ok((self.check(context, first, next, true)?
-                    && self.check(context, second, next, is_true)?)
-                    || (self.check(context, first, next, false)?
-                        && self.check(context, second, next, !is_true)?));
-            }
-            OP_ITE => {
-                let condition = context.m.get_arg(expr, 0);
-                let atom = if context.m.is_not(condition) {
-                    context.m.get_arg(condition, 0)
-                } else {
-                    condition
-                };
-                let then_branch = context.m.get_arg(expr, 1);
-                let else_branch = context.m.get_arg(expr, 2);
-                if condition != context.m.false_expr
-                    && (!context.is_b_internalized(atom) || !context.is_relevant(condition))
-                {
-                    return Ok(self.check(context, then_branch, next, is_true)?
-                        && self.check(context, else_branch, next, is_true)?);
-                }
-                let value = context.get_assignment(context.get_literal(condition)?);
-                if value == LBool::Undef {
-                    return Ok(false);
-                }
-                let branch = if value == LBool::True {
-                    then_branch
-                } else {
-                    else_branch
-                };
-                return self.check(context, branch, next, is_true);
-            }
-            _ => {}
-        }
-        let node = self.get_enode_eq_to(context, expr)?;
-        let Some(node) = node else {
-            return Ok(false);
-        };
-        let owner = context.node(node).owner;
-        if !context.m.is_bool(owner) || !context.is_relevant(owner) {
-            return Ok(false);
-        }
-        self.is_assigned(context, owner, is_true)
-    }
-
-    fn get_enode_eq_to(
-        &mut self,
-        context: &Context,
-        expr: Expr,
-    ) -> Result<Option<EnodeId>, SmtError> {
+    fn get_enode_eq_to(&mut self, context: &Context, mut expr: Expr) -> Option<EnodeId> {
         let m = &context.m;
-        if m.kinds[expr as usize] == KIND_VAR {
-            let index = m.values[expr as usize] as usize;
-            return Ok(if index < self.bindings.len() {
-                Some(self.bindings[self.bindings.len() - index - 1])
-            } else {
+        let mut frames = Vec::new();
+        let mut args = Vec::new();
+        loop {
+            let mut result = if m.kinds[expr as usize] == KIND_VAR {
+                let index = m.values[expr as usize] as usize;
+                self.bindings.iter().rev().nth(index).copied()
+            } else if let Some(existing) = context.get_enode(expr)
+                && context.is_relevant(expr)
+            {
+                Some(existing)
+            } else if m.kinds[expr as usize] != KIND_APP || m.get_num_args(expr) == 0 {
                 None
-            });
-        }
-        let existing = context.get_enode(expr);
-        if let Some(existing) = existing
-            && context.is_relevant(expr)
-        {
-            return Ok(Some(existing));
-        }
-        if m.kinds[expr as usize] != KIND_APP || m.get_num_args(expr) == 0 {
-            return Ok(None);
-        }
-        if expr as usize >= self.enode_stamps.len() {
-            grow(&mut self.enode_stamps, expr as usize);
-        }
-        if self.enode_stamps[expr as usize] == self.stamp {
-            return Ok(self.enode_results.get(expr as usize).copied().flatten());
-        }
-        let depth = self.arg_depth;
-        if depth >= MAX_RECURSION_DEPTH {
-            return Err(SmtError::Unsupported(
-                "the checker's term nests too deeply".into(),
-            ));
-        }
-        if depth == self.arg_buffers.len() {
-            self.arg_buffers.push(Vec::new());
-        }
-        self.arg_buffers[depth].clear();
-        self.arg_depth = depth + 1;
-        for index in 0..m.get_num_args(expr) {
-            let arg = m.get_arg(expr, index);
-            let node = match self.get_enode_eq_to(context, arg) {
-                Ok(node) => node,
-                Err(error) => {
-                    self.arg_depth = depth;
-                    return Err(error);
+            } else if self.enode_stamps.get(expr as usize) == Some(&self.stamp) {
+                self.enode_results[expr as usize]
+            } else {
+                frames.push((expr, args.len()));
+                expr = m.get_arg(expr, 0);
+                continue;
+            };
+
+            loop {
+                let Some(&(parent, start)) = frames.last() else {
+                    return result;
+                };
+                if let Some(node) = result {
+                    args.push(node);
+                    let next = args.len() - start;
+                    if next < m.get_num_args(parent) {
+                        expr = m.get_arg(parent, next);
+                        break;
+                    }
+                    result = context
+                        .find_congruent(m.decls[parent as usize], &args[start..])
+                        .filter(|node| context.is_relevant(context.node(*node).owner));
                 }
-            };
-            let Some(node) = node else {
-                self.arg_depth = depth;
-                self.enode_stamps[expr as usize] = self.stamp;
-                set_at(&mut self.enode_results, expr as usize, None, None);
-                return Ok(None);
-            };
-            self.arg_buffers[depth].push(node);
+                frames.pop();
+                args.truncate(start);
+                set_at(&mut self.enode_stamps, parent as usize, self.stamp, 0);
+                set_at(&mut self.enode_results, parent as usize, result, None);
+            }
         }
-        self.arg_depth = depth;
-        let found = context.find_congruent(m.decls[expr as usize], &self.arg_buffers[depth]);
-        let result = found.filter(|found| context.is_relevant(context.node(*found).owner));
-        self.enode_stamps[expr as usize] = self.stamp;
-        set_at(&mut self.enode_results, expr as usize, result, None);
-        Ok(result)
     }
 }
 

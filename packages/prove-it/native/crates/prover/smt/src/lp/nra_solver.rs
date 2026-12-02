@@ -10,11 +10,12 @@ use crate::lp::lar_solver::LarSolver;
 use crate::lp::lar_term::LarTerm;
 use crate::lp::nla_core::{Nla, get_val};
 use crate::lp::nla_emonics::Emonics;
-use crate::lp::nla_types::{LemmaBuilder, mk_term_ineq};
+use crate::lp::nla_types::{Ineq, LemmaBuilder, mk_term_ineq};
 use crate::nlsat::algebraic::{AlgebraicManager, Anum};
-use crate::nlsat::polynomial::{Polynomial, Var};
+use crate::nlsat::atoms::FALSE_LITERAL;
+use crate::nlsat::polynomial::{Monomial, Polynomial, PolynomialManager, Var};
 use crate::nlsat::solver::NlsatSolver;
-use crate::nlsat::types::{Atom, IneqKind};
+use crate::nlsat::types::{Atom, IneqAtom, IneqKind};
 use crate::util::error::SmtError;
 use crate::util::lbool::LBool;
 use crate::util::ordered_map::OrderedSet;
@@ -126,9 +127,57 @@ struct Definitions {
     denominators: Vec<Int>,
 }
 
-struct AssignmentClause {
-    clause: Vec<u32>,
-    literal_constraints: HashMap<u32, usize>,
+impl Definitions {
+    fn monomial_columns(&self) -> HashMap<Monomial, (usize, Rational)> {
+        let mut columns = HashMap::new();
+        for (column, definition) in self.definitions.iter().enumerate() {
+            if let Some(poly) = definition
+                && poly.size() == 1
+            {
+                columns.entry(poly.monomial_at(0)).or_insert_with(|| {
+                    (
+                        column,
+                        Rational::of(self.denominators[column].clone(), poly.coeff_at(0)),
+                    )
+                });
+            }
+        }
+        columns
+    }
+}
+
+fn atom_term(
+    pm: &mut PolynomialManager,
+    atom: &IneqAtom,
+    columns: &HashMap<Monomial, (usize, Rational)>,
+) -> Result<Option<(LarTerm, Rational)>, SmtError> {
+    let mut product: Option<Polynomial> = None;
+    for (polynomial, &even) in atom.polynomials.iter().zip(&atom.is_even) {
+        let factor = if even {
+            pm.mul(polynomial, polynomial)?
+        } else {
+            polynomial.clone()
+        };
+        product = Some(match product {
+            None => factor,
+            Some(previous) => pm.mul(&previous, &factor)?,
+        });
+    }
+    let polynomial = product.unwrap_or_else(|| pm.one());
+    let mut term = LarTerm::new();
+    let mut bound = Rational::zero();
+    for index in 0..polynomial.size() {
+        let monomial = polynomial.monomial_at(index);
+        let coeff = Rational::from_int(polynomial.coeff_at(index));
+        if monomial == pm.unit() {
+            bound = bound.sub(&coeff);
+        } else if let Some((column, scale)) = columns.get(&monomial) {
+            term.add_monomial(&coeff.mul(scale), *column);
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some((term, bound)))
 }
 
 pub struct NraSolver {
@@ -276,21 +325,20 @@ impl NraSolver {
             )?;
             polynomial = solver.pm.add(&polynomial, &product);
         }
-        let kind = constraint.kind;
-        let literal = if kind == KIND_LE {
-            solver.mk_ineq_literal(IneqKind::Gt, &[polynomial], &[false]) ^ 1
-        } else if kind == KIND_GE {
-            solver.mk_ineq_literal(IneqKind::Lt, &[polynomial], &[false]) ^ 1
-        } else {
-            let ineq_kind = if kind == KIND_LT {
-                IneqKind::Lt
-            } else if kind == KIND_GT {
-                IneqKind::Gt
-            } else {
-                IneqKind::Eq
-            };
-            solver.mk_ineq_literal(ineq_kind, &[polynomial], &[false])
+        let (kind, negated) = match constraint.kind {
+            KIND_LE => (IneqKind::Gt, true),
+            KIND_GE => (IneqKind::Lt, true),
+            KIND_LT => (IneqKind::Lt, false),
+            KIND_GT => (IneqKind::Gt, false),
+            KIND_EQ => (IneqKind::Eq, false),
+            KIND_NE => (IneqKind::Eq, true),
+            kind => {
+                return Err(SmtError::Invariant(format!(
+                    "unknown LP constraint kind {kind}"
+                )));
+            }
         };
+        let literal = solver.mk_ineq_literal(kind, &[polynomial], &[false]) ^ u32::from(negated);
         solver.mk_external_clause(&[literal], Some(constraint_index as u32));
         Ok(literal)
     }
@@ -300,9 +348,9 @@ impl NraSolver {
         max_conflicts: Option<u64>,
         budget: Option<u64>,
     ) -> Result<LBool, SmtError> {
-        let result = NraSolver::check_in_scope(nla, max_conflicts, budget)?;
+        let result = NraSolver::check_in_scope(nla, max_conflicts, budget);
         nla.core.nra.solver.limit.detach();
-        Ok(result)
+        result
     }
 
     fn check_in_scope(
@@ -323,7 +371,26 @@ impl NraSolver {
         let definitions = core
             .nra
             .mk_definitions(&core.emons, lra, |lp_var| cone.vars.contains(&lp_var))?;
-        let mut skipped = HashSet::new();
+        for monic in &core.emons.monics {
+            if cone.monics.contains(&monic.variable)
+                && lra.is_int(monic.variable)
+                && monic.vars.iter().any(|&column| !lra.is_int(column))
+            {
+                let column = monic.variable;
+                let solver = &mut core.nra.solver;
+                let variable = solver.pm.mk_var(core.nra.lp2nl[&column], 1);
+                let scaled = solver
+                    .pm
+                    .mul_const(&definitions.denominators[column], &variable);
+                let def = definitions.definitions[column]
+                    .as_ref()
+                    .expect("a monomial in the cone has a definition");
+                let difference = solver.pm.sub(&scaled, def);
+                let equality = solver.mk_ineq_literal(IneqKind::Eq, &[difference], &[false]);
+                solver.mk_external_clause(&[equality], None);
+            }
+        }
+        let mut skipped = OrderedSet::new();
         for constraint_index in cone.constraints.iter() {
             if is_dyadic_artifact(lra, &lra.constraints.constraints[*constraint_index]) {
                 skipped.insert(*constraint_index);
@@ -332,58 +399,93 @@ impl NraSolver {
             core.nra
                 .add_constraint(lra, *constraint_index, &definitions)?;
         }
-        let result = match core.nra.solver.check() {
-            Err(SmtError::NlsatUnsupported(_)) => LBool::Undef,
-            result => result?,
-        };
-        if result == LBool::True {
-            nla.core.nra.solver.restore_order();
-            nla.set_use_nra_model(true);
-            nla.lra.init_model();
-            let core = &mut *nla.core;
-            let lra = &*nla.lra;
-            for (constraint_index, constraint) in lra.constraints.constraints.iter().enumerate() {
-                if !constraint.is_active
-                    || core
-                        .nra
-                        .is_constraint_satisfied(&core.emons, lra, constraint)?
-                {
-                    continue;
+        loop {
+            match nla.nra.solver.check()? {
+                LBool::False => {
+                    let mut explanation = Explanation::new();
+                    for constraint_index in nla.nra.solver.get_core() {
+                        explanation.push(constraint_index as usize);
+                    }
+                    LemmaBuilder::new(nla).add_explanation(nla, &explanation);
+                    nla.set_use_nra_model(true);
+                    return Ok(LBool::False);
                 }
-                if cone.constraints.contains(&constraint_index)
-                    && !skipped.contains(&constraint_index)
-                {
-                    return Err(SmtError::Invariant(format!(
-                        "nlsat's model violates constraint {constraint_index}"
-                    )));
+                LBool::True => {
+                    nla.nra.solver.restore_order();
+                    if NraSolver::validate_model(nla, Some((&cone, &skipped)))? == LBool::True {
+                        return Ok(LBool::True);
+                    }
+                    if skipped.is_empty() {
+                        break;
+                    }
+                    let nra = &mut nla.core.nra;
+                    nra.values.clear();
+                    for &index in skipped.iter() {
+                        nra.add_constraint(nla.lra, index, &definitions)?;
+                    }
+                    skipped.clear();
                 }
-                return Ok(LBool::Undef);
+                LBool::Undef => break,
             }
-            for monic in &core.emons.monics {
-                if core
+        }
+        NraSolver::validate_lp_assignment(nla)
+    }
+
+    fn validate_lp_assignment(nla: &mut Nla<'_, '_>) -> Result<LBool, SmtError> {
+        nla.core.nra.lp2nl.clear();
+        nla.core.nra.values.clear();
+        NraSolver::validate_model(nla, None)
+    }
+
+    fn validate_model(
+        nla: &mut Nla<'_, '_>,
+        enforced: Option<(&Cone, &OrderedSet<usize>)>,
+    ) -> Result<LBool, SmtError> {
+        nla.lra.init_model();
+        let core = &mut *nla.core;
+        let lra = &*nla.lra;
+        for (constraint_index, constraint) in lra.constraints.constraints.iter().enumerate() {
+            if !constraint.is_active
+                || core
                     .nra
-                    .is_monic_satisfied(&core.emons, lra, monic.variable, &monic.vars)?
-                {
-                    continue;
+                    .is_constraint_satisfied(&core.emons, lra, constraint)?
+            {
+                continue;
+            }
+            if enforced.is_some_and(|(cone, skipped)| {
+                cone.constraints.contains(&constraint_index) && !skipped.contains(&constraint_index)
+            }) {
+                return Err(SmtError::Invariant(format!(
+                    "nlsat's model violates constraint {constraint_index}"
+                )));
+            }
+            return Ok(LBool::Undef);
+        }
+        for monic in &core.emons.monics {
+            if core
+                .nra
+                .is_monic_satisfied(&core.emons, lra, monic.variable, &monic.vars)?
+            {
+                continue;
+            }
+            if enforced.is_some_and(|(cone, _)| cone.monics.contains(&monic.variable)) {
+                return Err(SmtError::Invariant(format!(
+                    "nlsat's model violates monomial {}",
+                    monic.variable
+                )));
+            }
+            return Ok(LBool::Undef);
+        }
+        for column in 0..lra.get_column_count() {
+            if lra.is_int(column) {
+                let value = core.nra.get_value(&core.emons, lra, column)?;
+                if !core.nra.am().is_int(&value)? {
+                    return Ok(LBool::Undef);
                 }
-                if cone.monics.contains(&monic.variable) {
-                    return Err(SmtError::Invariant(format!(
-                        "nlsat's model violates monomial {}",
-                        monic.variable
-                    )));
-                }
-                return Ok(LBool::Undef);
             }
         }
-        if result == LBool::False {
-            let mut explanation = Explanation::new();
-            for constraint_index in nla.nra.solver.get_core() {
-                explanation.push(constraint_index as usize);
-            }
-            LemmaBuilder::new(nla).add_explanation(nla, &explanation);
-            nla.set_use_nra_model(true);
-        }
-        Ok(result)
+        nla.set_use_nra_model(true);
+        Ok(LBool::True)
     }
 
     pub fn value(nla: &mut Nla<'_, '_>, lp_var: usize) -> Result<Anum, SmtError> {
@@ -455,21 +557,28 @@ impl NraSolver {
             sum = self.solver.am.add(&sum, &product)?;
         }
         let sign = self.solver.am.compare(&sum, &Anum::new(Rational::zero()))?;
-        let kind = constraint.kind;
-        Ok(if kind == KIND_LE {
-            sign <= 0
-        } else if kind == KIND_GE {
-            sign >= 0
-        } else if kind == KIND_LT {
-            sign < 0
-        } else if kind == KIND_GT {
-            sign > 0
-        } else {
-            sign == 0
+        Ok(match constraint.kind {
+            KIND_LE => sign <= 0,
+            KIND_GE => sign >= 0,
+            KIND_LT => sign < 0,
+            KIND_GT => sign > 0,
+            KIND_EQ => sign == 0,
+            KIND_NE => sign != 0,
+            kind => {
+                return Err(SmtError::Invariant(format!(
+                    "unknown LP constraint kind {kind}"
+                )));
+            }
         })
     }
 
-    fn get_clause(nla: &mut Nla<'_, '_>) -> Result<Option<AssignmentClause>, SmtError> {
+    pub fn check_assignment(nla: &mut Nla<'_, '_>) -> Result<LBool, SmtError> {
+        let result = NraSolver::check_assignment_in_scope(nla);
+        nla.core.nra.solver.limit.detach();
+        result
+    }
+
+    fn check_assignment_in_scope(nla: &mut Nla<'_, '_>) -> Result<LBool, SmtError> {
         let cone = {
             let nra = &mut nla.core.nra;
             nra.solver = NlsatSolver::new(Some(nla.limit), None);
@@ -479,49 +588,67 @@ impl NraSolver {
         let core = &mut *nla.core;
         let lra = &*nla.lra;
         let definitions = core.nra.mk_definitions(&core.emons, lra, |_| true)?;
-        let values: Vec<Anum> = (0..lra.columns.len())
-            .map(|lp_var| Anum::new(get_val(lra, lp_var).clone()))
-            .collect();
-        core.nra.values = values.clone();
+        core.nra.values.clear();
+        let assignment = (0..lra.columns.len())
+            .map(|lp_var| Some(Anum::new(get_val(lra, lp_var).clone())))
+            .collect::<Vec<_>>();
         let mut literal_constraints = HashMap::new();
         for constraint_index in cone.constraints.iter() {
             let literal = core
                 .nra
                 .add_constraint(lra, *constraint_index, &definitions)?;
+            if literal == FALSE_LITERAL {
+                let mut explanation = Explanation::new();
+                explanation.push(*constraint_index);
+                LemmaBuilder::new(nla).add_explanation(nla, &explanation);
+                nla.is_check_feasible = true;
+                return Ok(LBool::False);
+            }
             literal_constraints.insert(literal, *constraint_index);
         }
-        let assignment: Vec<Option<Anum>> = values.into_iter().map(Some).collect();
-        let result = core.nra.solver.check_assignment(&assignment)?;
-        if result.0 != LBool::False {
-            return Ok(None);
+        match core.nra.solver.check_assignment(&assignment)? {
+            (LBool::False, clause) => NraSolver::add_lemma(
+                nla,
+                &clause,
+                &literal_constraints,
+                &definitions.monomial_columns(),
+            ),
+            (LBool::True, _) => NraSolver::validate_lp_assignment(nla),
+            (LBool::Undef, _) => Ok(LBool::Undef),
         }
-        Ok(Some(AssignmentClause {
-            clause: result.1,
-            literal_constraints,
-        }))
     }
 
-    pub fn check_assignment(nla: &mut Nla<'_, '_>) -> Result<LBool, SmtError> {
-        let result = NraSolver::check_assignment_in_scope(nla)?;
-        nla.core.nra.solver.limit.detach();
-        Ok(result)
-    }
-
-    fn check_assignment_in_scope(nla: &mut Nla<'_, '_>) -> Result<LBool, SmtError> {
-        let clause = match NraSolver::get_clause(nla) {
-            Err(SmtError::NlsatUnsupported(_)) => None,
-            clause => clause?,
+    fn literal_ineq(
+        &mut self,
+        literal: u32,
+        columns: &HashMap<Monomial, (usize, Rational)>,
+    ) -> Result<Option<Ineq>, SmtError> {
+        let atom = self
+            .solver
+            .get_atom(literal)
+            .ok_or_else(|| SmtError::Invariant(format!("nlsat literal {literal} has no atom")))?;
+        let Atom::Ineq(atom) = &*atom else {
+            return Ok(None);
         };
-        let Some(clause) = clause else {
-            return Ok(LBool::Undef);
+        let Some((term, bound)) = atom_term(&mut self.solver.pm, atom, columns)? else {
+            return Ok(None);
         };
-        NraSolver::add_lemma(nla, &clause.clause, &clause.literal_constraints)
+        let kind = match (atom.kind, literal & 1 == 1) {
+            (IneqKind::Eq, true) => KIND_NE,
+            (IneqKind::Eq, false) => KIND_EQ,
+            (IneqKind::Lt, true) => KIND_GE,
+            (IneqKind::Lt, false) => KIND_LT,
+            (IneqKind::Gt, true) => KIND_LE,
+            (IneqKind::Gt, false) => KIND_GT,
+        };
+        Ok(Some(mk_term_ineq(term, kind, bound)))
     }
 
     fn add_lemma(
         nla: &mut Nla<'_, '_>,
         clause: &[u32],
         literal_constraints: &HashMap<u32, usize>,
+        columns: &HashMap<Monomial, (usize, Rational)>,
     ) -> Result<LBool, SmtError> {
         let lemma = LemmaBuilder::new(nla);
         for literal in clause {
@@ -531,47 +658,15 @@ impl NraSolver {
                 lemma.add_explanation(nla, &explanation);
                 continue;
             }
-            let Some(atom) = nla.nra.solver.get_atom(*literal) else {
-                return Err(SmtError::Invariant(format!(
-                    "nlsat literal {literal} has no atom"
-                )));
-            };
-            let Atom::Ineq(atom) = &*atom else {
-                nla.lemmas.pop();
-                return Ok(LBool::Undef);
-            };
-            if atom.polynomials.len() != 1
-                || nla.nra.solver.pm.total_degree(&atom.polynomials[0]) > 1
-            {
-                nla.lemmas.pop();
-                return Ok(LBool::Undef);
-            }
-            let polynomial = &atom.polynomials[0];
-            let mut term = LarTerm::new();
-            let mut bound = Rational::zero();
-            for index in 0..polynomial.size() {
-                let monomial = polynomial.monomial_at(index);
-                let coeff = Rational::from_int(polynomial.coeff_at(index));
-                match nla.nra.solver.pm.monomial_vars(monomial).first() {
-                    None => bound = bound.sub(&coeff),
-                    Some(variable) => term.add_monomial(&coeff, *variable as usize),
+            match nla.nra.literal_ineq(*literal, columns) {
+                Ok(Some(ineq)) if !nla.ineq_holds(&ineq) => {
+                    lemma.add_ineq(nla, ineq);
+                }
+                result => {
+                    nla.lemmas.pop();
+                    return result.map(|_| LBool::Undef);
                 }
             }
-            let is_negated = literal & 1 == 1;
-            let kind = match (atom.kind, is_negated) {
-                (IneqKind::Eq, true) => KIND_NE,
-                (IneqKind::Eq, false) => KIND_EQ,
-                (IneqKind::Lt, true) => KIND_GE,
-                (IneqKind::Lt, false) => KIND_LT,
-                (IneqKind::Gt, true) => KIND_LE,
-                (IneqKind::Gt, false) => KIND_GT,
-            };
-            let ineq = mk_term_ineq(term, kind, bound);
-            if nla.ineq_holds(&ineq) {
-                nla.lemmas.pop();
-                return Ok(LBool::Undef);
-            }
-            lemma.add_ineq(nla, ineq);
         }
         nla.is_check_feasible = true;
         Ok(LBool::False)
@@ -727,6 +822,133 @@ mod tests {
                 matches!(&*value.value(), AnumValue::Rational(value) if *value == Rational::from(2))
             );
         });
+    }
+
+    #[test]
+    fn rechecks_skipped_dyadic_bounds_before_returning_a_verdict() {
+        let small = Rational::of(Int::one(), Int::one() << 24);
+        for (bound, expected) in [(0, LBool::True), (1, LBool::False)] {
+            let mut fixture = NlaFixture::new();
+            let x = fixture.lra.add_var(0, false);
+            let m = fixture.lra.add_var(1, false);
+            fixture.with_nla(|nla| nla.add_monic(m, &[x, x]));
+            fixture.lra.constraints.is_auxiliary_mode = true;
+            let fixed = fixture.lra.mk_var_bound(x, KIND_EQ, &small);
+            fixture.lra.constraints.is_auxiliary_mode = false;
+            fixture.lra.activate(fixed);
+            let bounds = activate_bounds(&mut fixture, &[(m, KIND_GE, bound)]);
+            fixture.with_nla(|nla| {
+                assert!(nla.to_refine.has(m));
+                assert_eq!(NraSolver::check(nla, None, None), Ok(expected));
+                if expected == LBool::True {
+                    let value = NraSolver::value(nla, m).unwrap();
+                    assert_eq!(
+                        nla.nra.am().compare(&value, &Anum::new(small.mul(&small))),
+                        Ok(0)
+                    );
+                } else {
+                    let explanation = &nla.lemmas[0].expl;
+                    assert!(explanation.iter().any(|index| index == fixed));
+                    assert!(explanation.iter().any(|index| index == bounds[0]));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn rejects_a_fractional_assignment_to_an_integer_column() {
+        let mut fixture = NlaFixture::new();
+        let x = fixture.lra.add_var(0, false);
+        let m = fixture.lra.add_var(1, true);
+        fixture.with_nla(|nla| nla.add_monic(m, &[x, x]));
+        let half = Rational::of(Int::one(), Int::from(2));
+        let fixed = fixture.lra.mk_var_bound(x, KIND_EQ, &half);
+        fixture.lra.activate(fixed);
+        activate_bounds(&mut fixture, &[(m, KIND_GE, 0)]);
+        assert_eq!(
+            fixture.with_nla(NraSolver::validate_lp_assignment),
+            Ok(LBool::Undef)
+        );
+        assert!(!fixture.core.is_using_nra_model);
+        assert_eq!(
+            fixture.with_nla(|nla| NraSolver::check(nla, None, None)),
+            Ok(LBool::False)
+        );
+    }
+
+    #[test]
+    fn explains_a_strict_bound_on_identical_monomials() {
+        let mut fixture = NlaFixture::new();
+        let x = fixture.lra.add_var(0, false);
+        let first = fixture.lra.add_var(1, false);
+        let second = fixture.lra.add_var(2, false);
+        fixture.with_nla(|nla| {
+            nla.add_monic(first, &[x, x]);
+            nla.add_monic(second, &[x, x]);
+        });
+        let diff = fixture.lra.add_term(
+            &[(first, Rational::one()), (second, Rational::minus_one())],
+            3,
+        );
+        let bounds = activate_bounds(&mut fixture, &[(diff, KIND_GE, 1)]);
+        assert_eq!(
+            fixture.with_nla(NraSolver::check_assignment),
+            Ok(LBool::False)
+        );
+        assert_eq!(fixture.core.lemmas.len(), 1);
+        assert!(fixture.core.lemmas[0].ineqs.is_empty());
+        assert_eq!(
+            fixture.core.lemmas[0].expl.iter().collect::<Vec<_>>(),
+            bounds
+        );
+    }
+
+    #[test]
+    fn distinguishes_integral_squares_from_real_roots() {
+        for (bound, expected) in [(2, LBool::False), (4, LBool::True)] {
+            let mut fixture = NlaFixture::new();
+            let x = fixture.lra.add_var(0, true);
+            let m = fixture.lra.add_var(1, true);
+            fixture.with_nla(|nla| nla.add_monic(m, &[x, x]));
+            activate_bounds(&mut fixture, &[(x, KIND_GE, 1), (m, KIND_EQ, bound)]);
+            assert_eq!(
+                fixture.with_nla(|nla| NraSolver::check(nla, None, None)),
+                Ok(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn translates_factored_inequalities_with_multiplicities_and_scaled_columns() {
+        let mut fixture = NlaFixture::new();
+        let x = fixture.lra.add_var(0, false);
+        let half_x = fixture
+            .lra
+            .add_term(&[(x, Rational::of(Int::one(), Int::from(2)))], 1);
+        let m = fixture.lra.add_var(2, false);
+        fixture.with_nla(|nla| nla.add_monic(m, &[half_x, half_x]));
+        let nra = &mut fixture.core.nra;
+        let definitions = nra
+            .mk_definitions(&fixture.core.emons, &fixture.lra, |_| true)
+            .unwrap();
+        let pm = &mut nra.solver.pm;
+        let x_minus_one = pm.mk_linear(&[Int::one()], &[0], &-Int::one());
+        let x_plus_one = pm.mk_linear(&[Int::one()], &[0], &Int::one());
+        for (factors, even, constant, linear) in [
+            (vec![x_minus_one.clone()], vec![true], -1, Some(-2)),
+            (vec![x_plus_one, x_minus_one], vec![false, false], 1, None),
+        ] {
+            let literal = nra.solver.mk_ineq_literal(IneqKind::Gt, &factors, &even);
+            let atom = nra.solver.get_atom(literal).unwrap();
+            let Atom::Ineq(atom) = &*atom else { panic!() };
+            let (term, bound) =
+                atom_term(&mut nra.solver.pm, atom, &definitions.monomial_columns())
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(bound, Rational::from(constant));
+            assert_eq!(term.get(m), Some(&Rational::from(4)));
+            assert_eq!(term.get(x), linear.map(Rational::from).as_ref());
+        }
     }
 
     #[test]

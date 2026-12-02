@@ -1,5 +1,7 @@
 //! Ported from Z3 (src/qe/lite/qe_lite_tactic.cpp, src/qe/mbp/mbp_solve_plugin.cpp), MIT license.
 
+use std::collections::HashSet;
+
 use prove_num::Int;
 
 use crate::core::ast::{
@@ -15,20 +17,37 @@ use crate::core::qe_lite_der::EqDer;
 use crate::core::qe_lite_fm::Fm;
 use crate::core::ref_vector::RefVector;
 use crate::core::rewriter::{Rewriter, TACTIC_REWRITER_OPTIONS};
-use crate::core::rewriter_tpl::{InvVarShifter, MAX_RECURSION_DEPTH, RewriterConfig, RewriterTpl};
+use crate::core::rewriter_tpl::{InvVarShifter, RewriterConfig, RewriterTpl};
 use crate::core::var_subst::{VarSubst, collect_used_vars};
 use crate::util::error::SmtError;
 use crate::util::hashtable::ObjHashtable;
 
 const EXPAND_BOUND_LIMIT: i64 = 10000;
 
-fn mk_recursion_error() -> SmtError {
-    SmtError::Unsupported("qe-lite nests too deeply".into())
-}
-
 struct Bound {
     is_lower: bool,
     value: Int,
+}
+
+struct FormulaFrame {
+    formula: Expr,
+    disjs: RefVector,
+    conjs: RefVector,
+    next: usize,
+}
+
+impl FormulaFrame {
+    fn new(m: &mut AstManager, formula: Expr) -> Result<Self, SmtError> {
+        let mut disjs = RefVector::new();
+        disjs.push(m, formula);
+        flatten_or_vector(m, &mut disjs)?;
+        Ok(Self {
+            formula,
+            disjs,
+            conjs: RefVector::new(),
+            next: 0,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -74,7 +93,7 @@ impl ElimCfg {
             let negation = m.mk_app(OP_NOT, &[result], SORT_BOOL)?;
             result = assign(m, result, negation)?;
         }
-        result = self.reduce_formula(m, data.sorts.len() as i32, result, 0)?;
+        result = self.reduce_formula(m, data.sorts.len() as i32, result)?;
         result = self.eliminate_diseq_vars(m, &data.sorts, result)?;
         let mut expanded = self.try_expand_bounded_quantifier(m, &data.sorts, result)?;
         if expanded != -1 {
@@ -107,133 +126,112 @@ impl ElimCfg {
         m: &mut AstManager,
         num_vars: i32,
         formula: Expr,
-        depth: usize,
     ) -> Result<Expr, SmtError> {
-        if depth >= MAX_RECURSION_DEPTH {
-            return Err(mk_recursion_error());
+        let mut parents = Vec::<(FormulaFrame, usize)>::new();
+        let mut frame = FormulaFrame::new(m, formula)?;
+        loop {
+            if frame.next < frame.disjs.len() {
+                frame.conjs.reset(m)?;
+                frame.conjs.push(m, frame.disjs.items[frame.next]);
+                flatten_and_vector(m, &mut frame.conjs)?;
+                let mut non_ground = frame
+                    .conjs
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, expr)| !m.is_ground_app(**expr));
+                if frame.conjs.len() > 1
+                    && let Some((index, &child)) = non_ground.next()
+                    && non_ground.next().is_none()
+                {
+                    m.inc_ref(child);
+                    parents.push((frame, index));
+                    frame = FormulaFrame::new(m, child)?;
+                    continue;
+                }
+                self.der.num_vars = num_vars;
+                self.fm.num_vars = num_vars;
+                self.der.apply(m, &mut frame.conjs)?;
+                self.fm.apply(m, &mut frame.conjs)?;
+                for _ in 0..frame.conjs.len() {
+                    m.limit.checkpoint()?;
+                }
+            } else {
+                let disjunction = self.mk_or(m, &frame.disjs.items)?;
+                release(m, frame.formula)?;
+                frame.conjs.reset(m)?;
+                frame.disjs.reset(m)?;
+                let Some((parent, index)) = parents.pop() else {
+                    return Ok(disjunction);
+                };
+                frame = parent;
+                frame.conjs.set_owned(m, index, disjunction)?;
+            }
+            let conjunction = self.mk_and(m, &frame.conjs.items)?;
+            release(m, std::mem::replace(&mut frame.formula, -1))?;
+            frame.disjs.set_owned(m, frame.next, conjunction)?;
+            frame.next += 1;
         }
-        let mut disjs = RefVector::new();
-        let mut conjs = RefVector::new();
-        disjs.push(m, formula);
-        flatten_or_vector(m, &mut disjs)?;
-        let mut result = formula;
-        let size = disjs.len();
-        for index in 0..size {
-            conjs.reset(m)?;
-            conjs.push(m, disjs.items[index]);
-            self.reduce_conjs(m, num_vars, &mut conjs, depth)?;
-            let conjunction = self.mk_and(m, &conjs.items)?;
-            result = assign_owned(m, result, conjunction)?;
-            disjs.set_owned(m, index, result)?;
-            result = -1;
-        }
-        let disjunction = self.mk_or(m, &disjs.items)?;
-        result = assign_owned(m, result, disjunction)?;
-        conjs.reset(m)?;
-        disjs.reset(m)?;
-        Ok(result)
-    }
-
-    fn reduce_conjs(
-        &mut self,
-        m: &mut AstManager,
-        num_vars: i32,
-        fmls: &mut RefVector,
-        depth: usize,
-    ) -> Result<(), SmtError> {
-        flatten_and_vector(m, fmls)?;
-        let non_ground: Vec<usize> = fmls
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, fml)| !m.is_ground_app(**fml))
-            .map(|(index, _)| index)
-            .collect();
-        if fmls.len() > 1 && non_ground.len() == 1 {
-            let index = non_ground[0];
-            let formula = assign(m, -1, fmls.items[index])?;
-            let reduced = self.reduce_formula(m, num_vars, formula, depth + 1)?;
-            fmls.set(m, index, reduced)?;
-            m.dec_ref(reduced)?;
-            return Ok(());
-        }
-        self.der.num_vars = num_vars;
-        self.fm.num_vars = num_vars;
-        self.der.apply(m, fmls)?;
-        self.fm.apply(m, fmls)?;
-        for _ in 0..fmls.len() {
-            m.limit.checkpoint()?;
-        }
-        Ok(())
     }
 
     fn collect_negative_equalities(
-        &self,
         m: &AstManager,
-        expr: Expr,
+        body: Expr,
         index: usize,
-        is_positive: bool,
         equalities: &mut ObjHashtable,
-        depth: usize,
     ) -> Result<bool, SmtError> {
-        if depth >= MAX_RECURSION_DEPTH {
-            return Err(mk_recursion_error());
-        }
-        if m.is_ground_app(expr) {
-            return Ok(true);
-        }
-        let kind = m.kinds[expr as usize];
-        if kind == KIND_VAR {
-            return Ok(m.values[expr as usize] as usize != index);
-        }
-        if kind == KIND_QUANTIFIER {
-            let data = m.get_quantifier(expr)?;
-            return Ok(!is_occurring(m, index + data.sorts.len(), data.body)?);
-        }
-        let op = m.get_op(expr);
-        if m.is_not(expr) {
-            return self.collect_negative_equalities(
-                m,
-                m.get_arg(expr, 0),
-                index,
-                !is_positive,
-                equalities,
-                depth + 1,
-            );
-        }
-        if op == OP_AND || op == OP_OR {
-            for arg_index in 0..m.get_num_args(expr) {
-                if !self.collect_negative_equalities(
-                    m,
-                    m.get_arg(expr, arg_index),
-                    index,
-                    is_positive,
-                    equalities,
-                    depth + 1,
-                )? {
+        let mut todo = vec![(body, true)];
+        let mut visited = HashSet::new();
+        while let Some((expr, positive)) = todo.pop() {
+            if m.is_ground_app(expr) || !visited.insert((expr, positive)) {
+                continue;
+            }
+            if m.kinds[expr as usize] == KIND_VAR {
+                if m.values[expr as usize] as usize == index {
                     return Ok(false);
                 }
+                continue;
             }
-            return Ok(true);
-        }
-        if op == OP_EQ {
-            let is_var_at = |term: Expr| {
-                m.kinds[term as usize] == KIND_VAR && m.values[term as usize] as usize == index
-            };
-            let is_left_var = is_var_at(m.get_arg(expr, 0));
-            if is_left_var != is_var_at(m.get_arg(expr, 1)) {
-                let value = if is_left_var {
-                    m.get_arg(expr, 1)
-                } else {
-                    m.get_arg(expr, 0)
+            if m.kinds[expr as usize] == KIND_QUANTIFIER {
+                let data = m.get_quantifier(expr)?;
+                if is_occurring(m, index + data.sorts.len(), data.body)? {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let op = m.get_op(expr);
+            if op == OP_NOT {
+                todo.push((m.get_arg(expr, 0), !positive));
+                continue;
+            }
+            if op == OP_AND || op == OP_OR {
+                todo.extend(
+                    m.get_arg_slice(expr)
+                        .iter()
+                        .rev()
+                        .map(|arg| (*arg, positive)),
+                );
+                continue;
+            }
+            if !positive && op == OP_EQ {
+                let is_var_at = |term: Expr| {
+                    m.kinds[term as usize] == KIND_VAR && m.values[term as usize] as usize == index
                 };
-                if !is_positive && !is_occurring(m, index, value)? {
-                    equalities.insert(expr as u32, m.hashes[expr as usize]);
-                    return Ok(true);
+                let lhs = m.get_arg(expr, 0);
+                let rhs = m.get_arg(expr, 1);
+                if is_var_at(lhs) != is_var_at(rhs) {
+                    let value = if is_var_at(lhs) { rhs } else { lhs };
+                    if !is_occurring(m, index, value)? {
+                        equalities.insert(expr as u32, m.hashes[expr as usize]);
+                        continue;
+                    }
                 }
             }
+            if is_occurring(m, index, expr)? {
+                return Ok(false);
+            }
         }
-        Ok(!is_occurring(m, index, expr)?)
+        Ok(true)
     }
 
     fn eliminate_diseq_vars(
@@ -246,7 +244,7 @@ impl ElimCfg {
         let mut is_changed = false;
         for index in 0..sorts.len() {
             let mut equalities = ObjHashtable::new();
-            if self.collect_negative_equalities(m, body, index, true, &mut equalities, 0)?
+            if Self::collect_negative_equalities(m, body, index, &mut equalities)?
                 && !equalities.is_empty()
                 && sorts[sorts.len() - index - 1] == SORT_INT
             {
@@ -523,4 +521,45 @@ pub fn apply_qe_lite(m: &mut AstManager, goal: &mut Goal) -> Result<(), SmtError
     goal.elim_redundancies(m)?;
     qe.release(m)?;
     release(m, dep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::rlimit::ResourceLimit;
+    use prove_decide::Limits;
+
+    #[test]
+    fn eliminates_a_variable_under_alternating_ground_guards() {
+        let mut m = AstManager::new(ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)));
+        let p = m.mk_fresh_const(None, SORT_BOOL).unwrap();
+        let mut term = m.mk_var(0, SORT_BOOL);
+        for _ in 0..4096 {
+            let choice = m.mk_or(&[term, p]).unwrap();
+            term = m.mk_and(&[choice, p]).unwrap();
+        }
+        m.inc_ref(term);
+        let mut qe = QeLite::new(&m);
+        let reduced = qe.elim_star.cfg.reduce_formula(&mut m, 1, term).unwrap();
+        assert_eq!(reduced, p);
+        m.dec_ref(reduced).unwrap();
+        qe.release(&mut m).unwrap();
+    }
+
+    #[test]
+    fn checks_both_polarities_of_a_shared_equality() {
+        let mut m = AstManager::new(ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)));
+        let x = m.mk_var(0, SORT_INT);
+        let c = m.mk_fresh_const(None, SORT_INT).unwrap();
+        let eq = m.mk_eq(x, c).unwrap();
+        let mut negative = eq;
+        for _ in 0..50_001 {
+            negative = m.mk_app(OP_NOT, &[negative], SORT_BOOL).unwrap();
+        }
+        let mut equalities = ObjHashtable::new();
+        assert!(ElimCfg::collect_negative_equalities(&m, negative, 0, &mut equalities).unwrap());
+        assert!(equalities.contains(eq as u32, m.hashes[eq as usize]));
+        let both = m.mk_and(&[negative, eq]).unwrap();
+        assert!(!ElimCfg::collect_negative_equalities(&m, both, 0, &mut equalities).unwrap());
+    }
 }

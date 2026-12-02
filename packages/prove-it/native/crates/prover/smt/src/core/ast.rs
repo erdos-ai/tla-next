@@ -1489,8 +1489,13 @@ impl AstManager {
         );
         let id = self.create(KIND_QUANTIFIER, -1, &[data.body], SORT_BOOL, 0, hash);
         self.table.insert(key, id);
-        let body_bound = self.free_var_bounds[data.body as usize];
-        self.free_var_bounds[id as usize] = (body_bound - data.sorts.len() as i32).max(0);
+        let bound = data
+            .patterns
+            .iter()
+            .fold(self.free_var_bounds[data.body as usize], |bound, pat| {
+                bound.max(self.free_var_bounds[*pat as usize])
+            });
+        self.free_var_bounds[id as usize] = (bound - data.sorts.len() as i32).max(0);
         self.quantifiers.insert(id, data);
         self.register_node(id);
         Ok(id)
