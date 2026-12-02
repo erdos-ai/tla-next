@@ -42,29 +42,41 @@ fn translates_each_fixture_as_pcal_trans_does() {
             std::fs::read_to_string(expected.join("stderr")).unwrap_or_default(),
             "{name}"
         );
-        for file in [format!("{name}.tla"), format!("{name}.cfg")] {
+        let module = format!("{name}.tla");
+        for file in [module.clone(), format!("{name}.cfg"), "AST.tla".to_owned()] {
             let written = std::fs::read(directory.join(&file)).ok();
             // The recorder omits a module whose translation was byte-identical to its input on Unix.
             let recorded = std::fs::read(expected.join(&file))
                 .ok()
-                .or_else(|| file.ends_with(".tla").then(|| input.clone()));
-            let rewrote = log
-                .lines()
-                .any(|line| line == format!("New file {file} written."));
+                .or_else(|| (file == module).then(|| input.clone()));
+            let rewrote = log.lines().any(|line| {
+                line == format!("New file {file} written.") || line == format!("Wrote file {file}.")
+            });
             let expected = recorded.map(|bytes| {
-                if cfg!(windows) && rewrote {
-                    String::from_utf8(bytes)
-                        .unwrap()
-                        .replace('\n', "\r\n")
-                        .into_bytes()
+                let text = String::from_utf8(bytes).unwrap();
+                if !cfg!(windows) || !rewrote {
+                    text.into_bytes()
+                } else if file == "AST.tla" {
+                    windows_ast(&text).into_bytes()
                 } else {
-                    bytes
+                    text.replace('\n', "\r\n").into_bytes()
                 }
             });
             assert_eq!(written, expected, "{name}: {file}");
         }
         std::fs::remove_dir_all(&directory).ok();
     }
+}
+
+// On Windows, pcal.trans uses CRLF between AST.tla fields and preserves LF within the AST.
+fn windows_ast(text: &str) -> String {
+    let lines: Vec<&str> = text.split_terminator('\n').collect();
+    let (head, rest) = lines.split_at(5);
+    let (ast, tail) = rest.split_at(rest.len() - 1);
+    let mut elements: Vec<String> = head.iter().map(|line| (*line).to_owned()).collect();
+    elements.push(ast.join("\n"));
+    elements.push(tail[0].to_owned());
+    elements.iter().map(|line| format!("{line}\r\n")).collect()
 }
 
 #[test]
@@ -134,4 +146,66 @@ fn retranslates_with_a_user_config_and_preserves_the_requested_backup() {
     );
     assert_eq!(std::fs::read(&cfg).unwrap(), [0xff]);
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn ends_ast_lines_as_windows_does() {
+    let text = "a\nb\nc\n \nast == \n[x |-> 1,\n y |-> 2]\n===\n";
+    assert_eq!(
+        windows_ast(text),
+        "a\r\nb\r\nc\r\n \r\nast == \r\n[x |-> 1,\n y |-> 2]\r\n===\r\n"
+    );
+}
+
+#[test]
+fn declines_the_spec_options_that_run_tlc_and_writes_nothing() {
+    let name = "VersionOmitPc";
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/pluscal")
+        .join(name);
+    let input = std::fs::read(fixture.join(format!("input/{name}.tla"))).unwrap();
+    for (options, reason) in [
+        (&["-myspec", "Mine"][..], "-myspec"),
+        (&["-myspec2", "Mine"][..], "-myspec2"),
+        (
+            &["-spec", "/tla2sany/StandardModules/Naturals"][..],
+            "-spec",
+        ),
+        (&["-spec2", "../PlusCal2"][..], "-spec2"),
+    ] {
+        let directory = std::env::temp_dir().join(format!(
+            "prove-it-pcal-spec-{reason}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(format!("{name}.tla")), &input).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .arg("pcal.trans")
+            .args(options)
+            .arg(name)
+            .current_dir(&directory)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{options:?}");
+        assert!(output.stdout.is_empty(), "{options:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!(
+                "prove-it: not native yet: pcal.trans's {reason}, which translates by running TLC\n"
+            )
+        );
+        let mut files: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        assert_eq!(files, [format!("{name}.tla")], "{options:?}");
+        assert_eq!(
+            std::fs::read(directory.join(format!("{name}.tla"))).unwrap(),
+            input
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }

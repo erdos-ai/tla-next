@@ -67,10 +67,41 @@ pub struct Params {
     pub wrap_column: i64,
     pub spec_option: bool,
     pub myspec_option: bool,
+    pub spec2_option: bool,
+    pub myspec2_option: bool,
+    pub write_ast: bool,
+    pub spec_file: String,
     pub input_version_number: f64,
     pub no_old: bool,
     pub no_cfg: bool,
     pub unix_eol: bool,
+}
+
+impl Params {
+    pub fn tlc_translation(&self) -> Option<&'static str> {
+        [
+            (self.spec_option, "-spec"),
+            (self.myspec_option, "-myspec"),
+            (self.spec2_option, "-spec2"),
+            (self.myspec2_option, "-myspec2"),
+        ]
+        .into_iter()
+        .find_map(|(is_set, option)| is_set.then_some(option))
+    }
+
+    pub fn has_conflicting_spec_options(&self) -> bool {
+        [
+            self.spec_option,
+            self.myspec_option,
+            self.spec2_option,
+            self.myspec2_option,
+            self.write_ast,
+        ]
+        .into_iter()
+        .filter(|is_set| *is_set)
+        .count()
+            > 1
+    }
 }
 
 pub const VERSION_WEIGHT: f64 = 1903.0;
@@ -87,6 +118,10 @@ impl Default for Params {
             wrap_column: 78,
             spec_option: false,
             myspec_option: false,
+            spec2_option: false,
+            myspec2_option: false,
+            write_ast: false,
+            spec_file: String::new(),
             input_version_number: VERSION_WEIGHT,
             no_old: false,
             no_cfg: false,

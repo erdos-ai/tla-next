@@ -65,8 +65,10 @@ const record = (name: string) => {
   if (translated !== input) {
     writeFileSync(join(expected, `${name}.tla`), translated);
   }
-  if (existsSync(join(work, `${name}.cfg`))) {
-    cpSync(join(work, `${name}.cfg`), join(expected, `${name}.cfg`));
+  for (const written of [`${name}.cfg`, "AST.tla"]) {
+    if (existsSync(join(work, written))) {
+      cpSync(join(work, written), join(expected, written));
+    }
   }
   rmSync(work, { recursive: true });
 };

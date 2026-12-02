@@ -33,6 +33,8 @@ so every fair algorithm hashes the same constant and has `chksum(pcal) = "7c2816
 
 The last line is `\* END TRANSLATION ` with a trailing space.
 
+`-writeAST` and the `-spec` family also write `AST.tla`, recorded as `expected/AST.tla`.
+
 ## C-syntax
 
 C-syntax and P-syntax parse to the same AST, so they share every later rule. The parser decides
@@ -97,6 +99,11 @@ the locals and its own `pc`. A single process is `process (P = id)`.
 - Two declarations of one name are renamed apart by appending `_`, the earlier one changing, with
   a comment line after `BEGIN TRANSLATION` and `Warning: symbols were renamed.` on standard
   output (`ProcessLocalShadow`, `PcAndStackNames`).
+- A `define` block splits the declarations: `pc`, the globals and `stack` come first, then
+  `(* define statement *)` and the definitions, then the procedures' and processes' variables in
+  a second `VARIABLES`, or `VARIABLE` for one *(source: `PcalTLAGen.GenVarsAndDefs`)*. A
+  definition may therefore read `pc` and `stack` but no procedure or process variable
+  (`DefineBlock`, `DefineProcedure`, `DefineProcedureProcesses`, `DefineProcedureStack`).
 - An uninitialised variable is initialised to `defaultInitValue`, which adds `CONSTANT
   defaultInitValue` as the block's first declaration (`ProcessTwoSets`).
 
@@ -197,7 +204,7 @@ algorithm with no label at all gets them by default (`ErrorMissingLabel`, `AutoL
 `-labelRoot`; `-reportLabels` lists them on standard output (`AutoLabelRoot`). A uniprocess
 algorithm numbers its procedures' labels before its body's (`AutoLabelUniprocess`); a
 multiprocess algorithm labels its processes before its procedures *(source:
-`ParseAlgorithm.getAlgorithm`)*, which no fixture shows yet.
+`ParseAlgorithm.getAlgorithm`)* (`AutoLabelProcedures`).
 
 ## Errors
 
@@ -206,8 +213,40 @@ with status 255 and leaves the file untouched. Whether `Parsing completed.` come
 on the phase that finds it (`ErrorUnknownProcedure` against `ErrorMissingLabel`). The five
 `Error*` fixtures are a sample; `ParseAlgorithm` and `PcalTranslate` hold the rest.
 
-## Not covered yet
+## Line wrapping
 
-- `-version` and the `-spec` family.
-- Line wrapping beyond the cases in `CliLineWidth`, `ProcessSetWrapping` and the fairness fixtures.
-- `define` together with procedures; `DefineBlock` has it with a process set only.
+`-lineWidth` (78 by default) is where `PcalTLAGen` starts a new line: in a step's conjunctions,
+`UNCHANGED` lists, `Assert`, the disjunctions that define a process or procedure and `Next`, and
+the fairness conjuncts. Each place has its own measure, some with offsets the source calls
+empirical, and a wrapped `Next` can hold an empty disjunct (`WrapManyActions`). `CliLineWidth`,
+`ProcessSetWrapping`, `WrapLong`, `WrapProcesses`, `WrapManyActions` and the fairness fixtures
+pin it down.
+
+## Versions
+
+`-version` (or `version` in an options statement) takes the PlusCal version an algorithm was
+written for. A malformed version, or one later than the translator's own such as 2.0, is a
+command-line error (`CliVersionIllegal`, `CliVersionLater`).
+
+- Before 1.5, `pc` and `Terminating` are never omitted (`VersionOmitPc`), and procedures and
+  processes print in their old form in the AST, so `chksum(pcal)` differs while the translation
+  does not (`VersionOldAst`) *(source: `ParseAlgorithm.getAlgorithm`, `AST.Procedure.toString`,
+  `AST.Process.toString`)*.
+- Exactly 1.5 accepts `fair` before a uniprocess body's `begin`, which then is weakly fair
+  (`VersionFairUniprocess`); other versions report it (`ErrorFairBeforeVersion15`).
+
+## AST.tla and the -spec family
+
+`-writeAST` writes `AST.tla`, which defines `fairness` as the fairness option and `ast` as the
+algorithm's AST as parsed, before names are made unique, prints `Wrote file AST.tla.` and stops
+with status 255, leaving the module alone (`CliWriteAst`, `CliWriteAstOldVersion`).
+
+`-spec`, `-myspec`, `-spec2` and `-myspec2` translate by writing `AST.tla`, this time after
+names are made unique, and running TLC on a spec. At most one of them and `-writeAST` may be
+given; an options statement that adds one is reported and translation goes on
+(`CliSpecConflict`, `OptionsInFileSpec`, `CliSpecName`). `-spec` and `-spec2` first copy the
+spec from the jar's `pcal` resources, which the tla2tools.jar build leaves out, so they report
+the missing resource file after writing `AST.tla` (`CliSpecResource`). The translator declines a
+name starting with `/` or holding `..`, which can reach the jar's other resources, and `-myspec`
+and `-myspec2`, which run `java tlc2.TLC` as a separate process whose output depends on the
+host.

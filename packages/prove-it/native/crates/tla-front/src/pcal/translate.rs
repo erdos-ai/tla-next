@@ -1545,12 +1545,15 @@ impl ExplodedAlgorithm {
     }
 }
 
-pub fn translate_algorithm(
+pub struct Renamed {
+    table: SymbolTable,
+    renaming_report: Vec<String>,
+}
+
+pub fn remove_name_conflicts(
     ast: &mut Algorithm,
-    omit_pc: bool,
-    has_default_initialization: bool,
     log: &mut Vec<String>,
-) -> Result<ExplodedAlgorithm, PcalError> {
+) -> Result<Renamed, PcalError> {
     let mut table = SymbolTable::create(ast)?;
     let renaming_report = table.disambiguate();
     if !renaming_report.is_empty() {
@@ -1561,6 +1564,22 @@ pub fn translate_algorithm(
         log,
     }
     .fix(ast)?;
+    Ok(Renamed {
+        table,
+        renaming_report,
+    })
+}
+
+pub fn translate_algorithm(
+    ast: &mut Algorithm,
+    renamed: Renamed,
+    omit_pc: bool,
+    has_default_initialization: bool,
+) -> Result<ExplodedAlgorithm, PcalError> {
+    let Renamed {
+        table,
+        renaming_report,
+    } = renamed;
     let mut exploder = Exploder {
         table: &table,
         ast,

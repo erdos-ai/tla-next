@@ -1,0 +1,8 @@
+pcal.trans Version 1.12 of 01 July 2024
+
+Unrecoverable error:
+ -- Command-line error: 
+Can have at most one of the options -spec, -myspec, -spec2, -myspec2, writeAST..
+
+Parsing completed.
+Wrote file AST.tla.

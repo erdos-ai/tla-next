@@ -1,0 +1,10 @@
+pcal.trans Version 1.12 of 01 July 2024
+Parsing completed.
+Warning: symbols were renamed.
+Wrote file AST.tla.
+
+Unrecoverable error:
+ -- Could not find resource file PlusCal.tla.
+    There is probably something wrong with the way
+    the +cal translator is installed.
+

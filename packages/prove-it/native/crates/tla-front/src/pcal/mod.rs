@@ -60,6 +60,11 @@ pub enum TranslateFailure {
     NotNative(String),
     Error,
     Fatal(PcalFatal),
+    /// pcal.trans writes AST.tla and exits with an error status, even for successful -writeAST.
+    Ast {
+        lines: Vec<String>,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -540,6 +545,16 @@ impl PcalSession {
         self.report_unrecoverable_error(&format!("Command-line error: {message}."));
     }
 
+    fn check_spec_options(&mut self) -> bool {
+        let has_conflict = self.params.has_conflicting_spec_options();
+        if has_conflict {
+            self.report_command_line_error(
+                "\nCan have at most one of the options -spec, -myspec, -spec2, -myspec2, writeAST",
+            );
+        }
+        has_conflict
+    }
+
     fn set_fairness(&mut self, option: &str, is_first: &mut bool) -> bool {
         if *is_first {
             self.params.fairness_option = String::new();
@@ -619,19 +634,17 @@ impl PcalSession {
                     } else {
                         self.params.spec_option = true;
                     }
-                    if self.params.spec_option && self.params.myspec_option {
-                        self.report_command_line_error(
-                            "\nCan have at most one of the options -spec, -myspec, -spec2, -myspec2, writeAST",
-                        );
+                    if self.check_spec_options() {
                         return;
                     }
-                    if argument.is_none() {
+                    let Some(argument) = argument else {
                         let name = if is_myspec { "myspec" } else { "spec" };
                         self.report_command_line_error(&format!(
                             "Specification name must follow `-{name}' option"
                         ));
                         return;
-                    }
+                    };
+                    self.params.spec_file.clone_from(argument);
                     index += 1;
                 }
                 "-termination" | "termination" => self.params.check_termination = true,
@@ -789,11 +802,38 @@ impl PcalSession {
             Err(error) => return Err(failure(self, error)),
         };
         self.log.push("Parsing completed.".to_owned());
+        if self.params.write_ast {
+            return Err(TranslateFailure::Ast {
+                lines: self.ast_module(&result.ast),
+                error: None,
+            });
+        }
+        let renamed = match translate::remove_name_conflicts(&mut result.ast, &mut self.log) {
+            Ok(renamed) => renamed,
+            Err(error) => return Err(failure(self, error)),
+        };
+        if let Some(option) = self.params.tlc_translation() {
+            // -spec copies the resource pcal/<name>.tla, which the tla2tools.jar build leaves
+            // out; a name starting with / or holding .. may reach the jar's other resources.
+            let file = &self.params.spec_file;
+            let copies_resource = matches!(option, "-spec" | "-spec2");
+            if copies_resource && !file.starts_with('/') && !file.contains("..") {
+                return Err(TranslateFailure::Ast {
+                    lines: self.ast_module(&result.ast),
+                    error: Some(format!(
+                        "Could not find resource file {file}.tla.\n    There is probably something wrong with the way\n    the +cal translator is installed"
+                    )),
+                });
+            }
+            return Err(TranslateFailure::NotNative(format!(
+                "pcal.trans's {option}, which translates by running TLC"
+            )));
+        }
         let exploded = match translate::translate_algorithm(
             &mut result.ast,
+            renamed,
             result.omit_pc,
             result.has_default_initialization,
-            &mut self.log,
         ) {
             Ok(exploded) => exploded,
             Err(error) => return Err(failure(self, error)),
@@ -824,6 +864,18 @@ impl PcalSession {
             algorithm_text,
             has_default_initialization: result.has_default_initialization,
         })
+    }
+
+    fn ast_module(&self, ast: &ast::Algorithm) -> Vec<String> {
+        vec![
+            "------ MODULE AST -------".to_owned(),
+            "EXTENDS TLC".to_owned(),
+            format!("fairness == \"{}\"", self.params.fairness_option),
+            " ".to_owned(),
+            "ast == ".to_owned(),
+            format_algorithm(ast, self.params.input_version_number, TlcVersion::Master),
+            "==========================".to_owned(),
+        ]
     }
 
     /// Validator.validate: checks the PlusCal algorithm of the module whose lines are given, from
@@ -900,12 +952,15 @@ impl PcalSession {
         let outcome = match parse::parse_algorithm(self, reader, is_fair) {
             Err(error) => Err(error),
             Ok(mut result) => {
-                let outcome = translate::translate_algorithm(
-                    &mut result.ast,
-                    result.omit_pc,
-                    result.has_default_initialization,
-                    &mut self.log,
-                );
+                let outcome = translate::remove_name_conflicts(&mut result.ast, &mut self.log)
+                    .and_then(|renamed| {
+                        translate::translate_algorithm(
+                            &mut result.ast,
+                            renamed,
+                            result.omit_pc,
+                            result.has_default_initialization,
+                        )
+                    });
                 ast = Some(result.ast);
                 outcome
             }

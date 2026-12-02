@@ -1,0 +1,11 @@
+pcal.trans Version 1.12 of 01 July 2024
+The following labels were added:
+  Lbl_1 at line 24, column 3
+  Lbl_2 at line 25, column 3
+  Lbl_3 at line 31, column 3
+  Lbl_4 at line 9, column 3
+  Lbl_5 at line 18, column 3
+Parsing completed.
+Translation completed.
+New file AutoLabelProcedures.tla written.
+New file AutoLabelProcedures.cfg written.

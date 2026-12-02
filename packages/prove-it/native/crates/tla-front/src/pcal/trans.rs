@@ -17,7 +17,6 @@ pub enum CommandLine {
     Help,
     /// An error, which the session's log holds.
     Error,
-    NotNative(String),
 }
 
 /// A module trans translated: its lines, and whether a variable of its algorithm has no initial
@@ -78,7 +77,6 @@ impl PcalSession {
         if file.starts_with('-') {
             return CommandLine::Help;
         }
-        let not_native = |what: &str| CommandLine::NotNative(format!("pcal.trans's {what}"));
         let mut is_first = false;
         let mut is_explicit_nof = false;
         let mut index = 0;
@@ -88,9 +86,31 @@ impl PcalSession {
             index += 1;
             match option {
                 "-help" => return CommandLine::Help,
-                "-writeAST" => return not_native("-writeAST, which writes AST.tla"),
+                "-writeAST" => {
+                    self.params.write_ast = true;
+                    if self.check_spec_options() {
+                        return CommandLine::Error;
+                    }
+                }
                 "-spec" | "-myspec" | "-spec2" | "-myspec2" => {
-                    return not_native(&format!("{option}, which translates by running TLC"));
+                    match option {
+                        "-spec" => self.params.spec_option = true,
+                        "-myspec" => self.params.myspec_option = true,
+                        "-spec2" => self.params.spec2_option = true,
+                        _ => self.params.myspec2_option = true,
+                    }
+                    if self.check_spec_options() {
+                        return CommandLine::Error;
+                    }
+                    let Some(argument) = argument else {
+                        let name = option.trim_end_matches('2');
+                        self.report_command_line_error(&format!(
+                            "Specification name must follow `{name}' option"
+                        ));
+                        return CommandLine::Error;
+                    };
+                    self.params.spec_file.clone_from(argument);
+                    index += 1;
                 }
                 "-debug" => {}
                 "-unixEOL" => self.params.unix_eol = true,
@@ -184,11 +204,6 @@ impl PcalSession {
             .map(|line| (*line).to_owned())
             .collect();
         self.find_options(&lines);
-        if self.params.spec_option || self.params.myspec_option {
-            return Err(TranslateFailure::NotNative(
-                "pcal.trans's -spec and -myspec, which translate by running TLC".to_owned(),
-            ));
-        }
         let found = find_token_pair(&lines, 0, "BEGIN", "TRANSLATION");
         let mut translation_line = usize::try_from(found).ok();
         if let Some(begin) = translation_line {

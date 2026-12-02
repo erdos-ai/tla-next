@@ -73,7 +73,6 @@ pub fn run_pcal_trans(args: &[String], output: &mut Output<'_>) -> Result<i32, S
             return Ok(finish(&session, output, 0));
         }
         CommandLine::Error => return Ok(finish(&session, output, ERROR)),
-        CommandLine::NotNative(reason) => return Err(reason),
     };
     if !host.is_file_system() {
         return Err("pcal.trans where it can't write the module".to_owned());
@@ -97,6 +96,17 @@ pub fn run_pcal_trans(args: &[String], output: &mut Output<'_>) -> Result<i32, S
     } = match session.translate_module(&text) {
         Ok(module) => module,
         Err(TranslateFailure::Error) => return Ok(finish(&session, output, ERROR)),
+        Err(TranslateFailure::Ast { lines, error }) => {
+            if write_lines(host, Path::new("AST.tla"), &lines) {
+                session.report_info("Wrote file AST.tla.");
+            } else {
+                session.report_failure("Could not write file AST.tla");
+            }
+            if let Some(error) = error {
+                session.report_failure(&error);
+            }
+            return Ok(finish(&session, output, ERROR));
+        }
         Err(TranslateFailure::NotNative(reason)) => return Err(reason),
         Err(TranslateFailure::Fatal(_)) => {
             return Err("the stack trace pcal.trans prints of its exception".to_owned());
