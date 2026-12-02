@@ -108,6 +108,18 @@ first two proposed and the third declined:
 
 The native server declines liveness and unsupported register operations. Fingerprint servers and
 distributed checkpoint and recovery requests also decline until those milestones are implemented.
+A fingerprint server is declined once it would reach its server (a port or host it can't look up
+fails as TLC's does), and so is a server told to wait for one. Stock TLC at `d8fb231` can't
+complete either: its `MultiFPSet` isn't exported. With an exported one, a shard's count of seen
+states, its cache misses and its optimistic collision estimate all enter the server's summary,
+which the coordinator's one set doesn't model.
+
+The server's `.port` and `.report` properties are TLC's: a port past 65535 fails as the registry
+opens, a report of 0 prints no progress, and a negative one fails as the server first waits. A
+worker's `.threadCount` of 0 finds the server, says it's ready and exits; a negative one throws.
+TLC's worker never reads the server's `-maxSetSize`, so it builds sets to the default bound. A
+native worker stops at the failing state and the coordinator re-expands it under the raised bound,
+which declines a set past the default bound as the one-machine checker does.
 
 ## 3. Partitioning the work
 
@@ -287,8 +299,9 @@ and `Rcvd` figures, which count what each worker was sent.
   states' arrays moving to disk becomes the next bound; it is the same work one-machine runs need
   for large models and is not specific to this design.
 - **Symmetry and VIEW** under distribution follow the threaded rules (each occurrence carries its
-  own state), but the worker's cache must key on the same key the coordinator merges on. Covered
-  by the state-log acceptance, not yet thought through beyond that.
+  own state). The worker's cache keys on the same key the coordinator merges on: the fingerprint
+  of the VIEW of the symmetry's canonical state, as `TLCStateMut.fingerPrint` gives TLC's
+  `SimpleCache`.
 
 ## 9. The prototype
 

@@ -657,6 +657,7 @@ pub(crate) struct Relay<'ir> {
     sender: mpsc::Sender<Event>,
     is_mp_debug: bool,
     server: Option<Arc<tla_engine::distributed::Coordinator>>,
+    is_report_negative: bool,
     pub(crate) debugger: Option<Arc<crate::debug::Session>>,
     is_misprinted: bool,
     is_periodic: bool,
@@ -701,6 +702,7 @@ impl<'ir> Relay<'ir> {
         Relay {
             sender,
             server: None,
+            is_report_negative: false,
             debugger: None,
             is_mp_debug: false,
             is_misprinted: false,
@@ -933,7 +935,9 @@ impl Reporter for Relay<'_> {
 
     fn initial_states(&mut self, generated: u64, distinct: u64) {
         let _ = self.sender.send(Event::InitialStates(generated, distinct));
-        if let Some(server) = &self.server
+        if self.server.is_some() && self.is_report_negative {
+            self.is_declined = true;
+        } else if let Some(server) = &self.server
             && let Err(error) = server.wait_for_workers(1)
         {
             self.is_declined = true;
@@ -2789,6 +2793,9 @@ fn check_spec(
                 "TLCSet & TLCGet operators not supported by distributed TLC.",
             );
         }
+        if let Some(exit_code) = crate::distributed::begin(printer, java) {
+            return exit_code;
+        }
         printer.print(
             code::COMPUTING_INIT,
             Level::None,
@@ -3080,12 +3087,14 @@ fn check_spec(
     } else {
         JsonFiles::Host(Arc::new(HostFiles::new(printer.host.spec_files_read())))
     };
+    let report = args.distributed.then(|| crate::distributed::report(java));
     let mut settings = Settings {
         dfid,
-        progress_interval: args
-            .distributed
-            .then(|| crate::distributed::report_interval(java))
-            .flatten(),
+        progress_interval: match report {
+            Some(crate::distributed::Report::Every(interval)) => Some(interval),
+            Some(_) => Some(NEVER),
+            None => None,
+        },
         state_log: printer
             .host
             .is_file_system()
@@ -3133,6 +3142,9 @@ fn check_spec(
     let (sender, receiver) = mpsc::channel();
     let mut ready_host = None;
     if args.distributed {
+        if let Some(exit_code) = crate::distributed::begin(printer, java) {
+            return exit_code;
+        }
         let port = crate::distributed::port(java).expect("checked server port");
         let notices = sender.clone();
         let server = match tla_engine::distributed::Coordinator::listen(
@@ -3172,7 +3184,12 @@ fn check_spec(
         .iter()
         .any(|substitution| substitution.module.is_some());
     let ir_ref: &tla_ir::Ir = &ir;
-    let report_interval = settings.progress_interval;
+    let report_interval = match report {
+        Some(crate::distributed::Report::Every(interval)) => Some(interval),
+        _ => None,
+    };
+    let is_report_negative = matches!(report, Some(crate::distributed::Report::Negative));
+    let mut is_report_thrown = false;
     let mut waiting_since: Option<Instant> = None;
     let mut waiting_initial = 0;
     let mut last_progress = (0, 0);
@@ -3188,6 +3205,7 @@ fn check_spec(
                 front.startup_messages,
             );
             relay.server = settings.distributed.clone();
+            relay.is_report_negative = is_report_negative;
             relay.is_periodic = is_periodic;
             relay.is_dumped = is_dumped && dot.is_none();
             relay.dot = dot;
@@ -3324,6 +3342,10 @@ fn check_spec(
                             );
                             crate::transaction::stream_now();
                             printer.flush();
+                            if is_report_negative {
+                                is_report_thrown = true;
+                                break;
+                            }
                         } else if dfid.is_some() {
                             printer.print(2208, Level::None, &format!("Finished computing initial states: {generated} states generated, with {distinct} of them distinct."));
                         } else {
@@ -3339,7 +3361,10 @@ fn check_spec(
                             queued,
                             depth,
                         };
-                        if let Some(interval) = report_interval {
+                        if args.distributed {
+                            let Some(interval) = report_interval else {
+                                continue;
+                            };
                             statistics.generated =
                                 generated.saturating_sub(initial_generated) + queued;
                             crate::distributed::periodic_progress(
@@ -3423,6 +3448,16 @@ fn check_spec(
         for (path, bytes) in files.take_written() {
             printer.host.write_file(Path::new(&path), &bytes, false);
         }
+    }
+    if is_report_thrown {
+        let thrown = crate::distributed::NEGATIVE_REPORT;
+        printer.print(
+            code::GENERAL,
+            Level::Error,
+            &format!("{}{thrown}", tla_front::errors::UNEXPECTED_HEAD),
+        );
+        crate::distributed::completed(printer);
+        return SUCCESS;
     }
     if let Some(reason) = declined {
         return report_not_native(printer, &reason);
@@ -4179,6 +4214,9 @@ fn check_spec(
             return printed.unwrap_or_else(|why| {
                 report_not_native(printer, &format!("the engine stopped: {reason}: {why}"))
             });
+        }
+        SearchOutcome::Stopped { reason, .. } if reason == tla_values::PAST_DEFAULT_SET_BOUND.0 => {
+            return NOT_NATIVE;
         }
         SearchOutcome::Stopped { reason, .. } => {
             return report_not_native(printer, &format!("the engine stopped: {reason}"));
@@ -6353,6 +6391,8 @@ pub(crate) fn print_finished(printer: &mut Printer, start: Instant) {
     );
     te_spec::write_after_finish(printer);
 }
+
+const NEVER: std::time::Duration = std::time::Duration::from_secs(1 << 32);
 
 pub(crate) fn report_not_native(printer: &mut Printer, what: &str) -> i32 {
     crate::transaction::mark_declined(what);

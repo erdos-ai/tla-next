@@ -54,14 +54,28 @@ fn integer(java: &Java, name: &str, default: i32) -> i32 {
         .unwrap_or(default)
 }
 
-pub fn port(java: &Java) -> Option<u16> {
-    u16::try_from(integer(java, PORT, 10997)).ok()
+pub fn port(java: &Java) -> Result<u16, i32> {
+    let port = integer(java, PORT, 10997);
+    u16::try_from(port).map_err(|_| port)
 }
 
-pub fn report_interval(java: &Java) -> Option<std::time::Duration> {
-    let millis = integer(java, REPORT, 60000);
-    (millis > 0).then(|| std::time::Duration::from_millis(millis as u64))
+/// TLC disables progress reports with `wait(0)` and throws on a negative interval.
+#[derive(Clone, Copy)]
+pub enum Report {
+    Every(std::time::Duration),
+    Never,
+    Negative,
 }
+
+pub fn report(java: &Java) -> Report {
+    match integer(java, REPORT, 60000) {
+        0 => Report::Never,
+        millis if millis < 0 => Report::Negative,
+        millis => Report::Every(std::time::Duration::from_millis(millis as u64)),
+    }
+}
+
+pub const NEGATIVE_REPORT: &str = "java.lang.IllegalArgumentException\n: timeout value is negative";
 
 pub fn keep_metadir(java: &Java) -> bool {
     property(java, VETO_CLEANUP).is_some_and(|value| value.eq_ignore_ascii_case("true"))
@@ -100,18 +114,8 @@ pub fn run(role: &str, args: &[String], java: &Java, output: &mut Output<'_>) ->
                 unreachable!("TLCApp accepts neither -help nor -inv")
             }
         };
-        if parsed
-            .get_codes("-maxSetSize")
-            .into_iter()
-            .any(|bound| bound as usize > tla_values::SET_BOUND)
-        {
-            return not_native(output, "distributed expansion with a raised -maxSetSize");
-        }
-        if integer(java, SHARDS, 0) > 0 {
+        if integer(java, SHARDS, 0) > 0 && port(java).is_ok() {
             return not_native(output, "distributed fingerprint servers");
-        }
-        if port(java).is_none() || report_interval(java).is_none() {
-            return not_native(output, "the distributed server port or progress interval");
         }
         if parsed.has("-recover")
             || parsed
@@ -135,21 +139,143 @@ pub fn run(role: &str, args: &[String], java: &Java, output: &mut Output<'_>) ->
         );
         return 0;
     };
+    let threads = integer(java, THREADS, output.host.machine().cores as i32);
+    if role == WORKER && threads < 0 {
+        let _ = write!(
+            output.err,
+            "Exception in thread \"main\" java.lang.IllegalArgumentException: count < 0\n\tat java.base/java.util.concurrent.CountDownLatch.<init>(CountDownLatch.java:198)\n\tat tlc2.tool.distributed.TLCWorker.main(TLCWorker.java:306)\n"
+        );
+        return 1;
+    }
+    let (kind, name) = if role == WORKER {
+        ("worker", "TLCServerWORKER")
+    } else {
+        ("FPSet", "TLCServer")
+    };
+    let port = integer(java, PORT, 10997);
+    let thrown = match lookup_error(host, port) {
+        Lookup::Valid => None,
+        Lookup::OutOfRange => Some((
+            "java.lang.IllegalArgumentException",
+            format!("port out of range:{port}"),
+        )),
+        Lookup::Malformed => Some((
+            "java.net.MalformedURLException",
+            format!("invalid authority: //{host}:{port}/{name}"),
+        )),
+        Lookup::Unmodelled => {
+            return not_native(output, "a distributed server host name TLC may not parse");
+        }
+    };
+    if let Some((exception, message)) = thrown {
+        let mut printer = Printer::new(false, true, output);
+        printer.print(
+            code::GENERAL,
+            Level::Error,
+            &format!(
+                "{}{exception}\n: {message}",
+                tla_front::errors::UNEXPECTED_HEAD
+            ),
+        );
+        printer.line(&format!(
+            "Error: Failed to start {kind}  for server {host}.\n{message}"
+        ));
+        printer.flush();
+        return 0;
+    }
     if role == FP_SET {
         return not_native(output, "distributed fingerprint servers");
     }
-    let Some(port) = port(java) else {
-        return not_native(output, "the distributed server port");
-    };
-    let threads = integer(java, THREADS, output.host.machine().cores as i32);
-    if threads < 1 {
-        return not_native(output, "a nonpositive distributed worker thread count");
+    let port = port as u16;
+    // TLC workers with zero threads announce readiness immediately after registry lookup.
+    if threads == 0 && Printer::new(false, true, output).java_date().is_none() {
+        return not_native(output, "the date a distributed worker starts outside UTC");
     }
     crate::transaction::stream_now();
     let _ = output.out.flush();
-    match crate::distributed_worker::run(host, port, threads as usize, output.out) {
+    let result = if threads == 0 {
+        crate::distributed_worker::connect(host, port, output.out).and_then(|_| {
+            let date = Printer::new(false, true, output)
+                .java_date()
+                .unwrap_or_default();
+            writeln!(output.out, "TLC worker with 0 threads ready at: {date}")
+        })
+    } else {
+        crate::distributed_worker::run(host, port, threads as usize, output.out)
+    };
+    match result {
         Ok(()) => 0,
         Err(reason) => not_native(output, &format!("distributed worker: {reason}")),
+    }
+}
+
+enum Lookup {
+    Valid,
+    OutOfRange,
+    Malformed,
+    Unmodelled,
+}
+
+// `Naming.lookup` parses "//host:port/name" as a java.net.URI: an authority that isn't a server's
+// (a hostname or IPv4 address and an unsigned port) is a registry's, which it refuses.
+fn lookup_error(host: &str, port: i32) -> Lookup {
+    const REGISTRY: &[u8] = b"-_.!~*'()$,;&=+";
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || REGISTRY.contains(&byte))
+    {
+        return Lookup::Unmodelled;
+    }
+    let is_ipv4 = || {
+        let parts = host.split('.').collect::<Vec<_>>();
+        parts.len() == 4
+            && parts.iter().all(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|byte| byte.is_ascii_digit())
+                    && part.parse::<u64>().is_ok_and(|byte| byte <= 255)
+            })
+    };
+    let is_hostname = || {
+        let labels = host
+            .strip_suffix('.')
+            .unwrap_or(host)
+            .split('.')
+            .collect::<Vec<_>>();
+        labels.iter().all(|label| {
+            label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && label.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && !label.ends_with('-')
+        }) && (labels.len() == 1
+            || labels[labels.len() - 1].starts_with(|c: char| c.is_ascii_alphabetic()))
+    };
+    if port < 0 || !(is_ipv4() || is_hostname()) {
+        Lookup::Malformed
+    } else if port > 65535 {
+        Lookup::OutOfRange
+    } else {
+        Lookup::Valid
+    }
+}
+
+/// TLC creates its registry after model processing and before computing initial states.
+pub fn begin(printer: &mut Printer, java: &Java) -> Option<i32> {
+    match port(java) {
+        Ok(_) => None,
+        Err(port) => {
+            printer.print(
+                code::GENERAL,
+                Level::Error,
+                &format!(
+                    "{}java.lang.IllegalArgumentException\n: Port value out of range: {port}",
+                    tla_front::errors::UNEXPECTED_HEAD
+                ),
+            );
+            completed(printer);
+            Some(0)
+        }
     }
 }
 

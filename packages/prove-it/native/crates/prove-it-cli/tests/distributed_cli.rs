@@ -104,6 +104,22 @@ fn run_counter(case: &str, args: &[&str], cfg: &str) -> String {
 }
 
 fn run_cluster(case: &str, args: &[&str], module: &str, spec: &str, cfg: &str) -> String {
+    let (text, server, worker) = cluster(case, &[], args, module, spec, cfg);
+    assert!(
+        server.success() && worker.success(),
+        "{server} {worker}: {text}"
+    );
+    text
+}
+
+fn cluster(
+    case: &str,
+    properties: &[&str],
+    args: &[&str],
+    module: &str,
+    spec: &str,
+    cfg: &str,
+) -> (String, std::process::ExitStatus, std::process::ExitStatus) {
     use std::io::{BufRead, BufReader, Read};
     use std::process::Stdio;
 
@@ -116,11 +132,15 @@ fn run_cluster(case: &str, args: &[&str], module: &str, spec: &str, cfg: &str) -
     std::fs::write(root.join(format!("{module}.cfg")), cfg).unwrap();
     let mut server = common::Process::run(
         Command::new(env!("CARGO_BIN_EXE_prove-it"))
-            .args(["-Dtlc2.tool.distributed.TLCServer.port=0", SERVER])
+            .arg("-Dtlc2.tool.distributed.TLCServer.port=0")
+            .args(properties)
+            .arg(SERVER)
             .args(args)
             .arg(module)
             .current_dir(&root)
-            .stdout(Stdio::piped()),
+            .env("PROVE_IT_SHARED_LEVEL", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
     );
     let mut reader = BufReader::new(server.0.stdout.take().unwrap());
     let mut text = String::new();
@@ -146,10 +166,17 @@ fn run_cluster(case: &str, args: &[&str], module: &str, spec: &str, cfg: &str) -
             .stdout(Stdio::null()),
     );
     reader.read_to_string(&mut text).unwrap();
-    server.finish();
-    worker.finish();
+    server
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    let server = server.0.wait().unwrap();
+    let worker = worker.0.wait().unwrap();
     std::fs::remove_dir_all(root).unwrap();
-    text
+    (text, server, worker)
 }
 
 #[test]
@@ -329,5 +356,247 @@ Inv == PrintT(<<"inv", x>>) /\ x = 1
             "the engine stopped: the rest of Init after a distributed initial violation",
             case,
         );
+    }
+}
+
+fn run_client(properties: &[&str], role: &str, host: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args(properties)
+        .args([role, host])
+        .env("TZ", "UTC")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_negative_worker_thread_count_throws_before_the_lookup() {
+    let output = run_client(
+        &[&format!("-D{WORKER}.threadCount=-1")],
+        WORKER,
+        "localhost",
+    );
+    let text = common::stdout(&output);
+    assert!(text.starts_with("TLC Worker Version "), "{text}");
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert_eq!(
+        common::stderr(&output),
+        concat!(
+            "Exception in thread \"main\" java.lang.IllegalArgumentException: count < 0\n",
+            "\tat java.base/java.util.concurrent.CountDownLatch.<init>(CountDownLatch.java:198)\n",
+            "\tat tlc2.tool.distributed.TLCWorker.main(TLCWorker.java:306)\n",
+        )
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn clients_report_a_server_they_cannot_look_up() {
+    for (role, kind, name) in [
+        (WORKER, "worker", "TLCServerWORKER"),
+        (FP_SET, "FPSet", "TLCServer"),
+    ] {
+        for (host, port, exception, message) in [
+            (
+                "localhost",
+                "70000",
+                "java.lang.IllegalArgumentException",
+                "port out of range:70000".to_string(),
+            ),
+            (
+                "10.0.0.1",
+                "-1",
+                "java.net.MalformedURLException",
+                format!("invalid authority: //10.0.0.1:-1/{name}"),
+            ),
+            (
+                "my_host",
+                "70000",
+                "java.net.MalformedURLException",
+                format!("invalid authority: //my_host:70000/{name}"),
+            ),
+            (
+                "a-.b",
+                "10997",
+                "java.net.MalformedURLException",
+                format!("invalid authority: //a-.b:10997/{name}"),
+            ),
+        ] {
+            let output = run_client(&[&format!("-D{SERVER}.port={port}")], role, host);
+            let text = common::stdout(&output);
+            let (_, rest) = text.split_once('\n').unwrap();
+            assert_eq!(
+                rest,
+                format!(
+                    "Error: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a {exception}\n: {message}\nError: Failed to start {kind}  for server {host}.\n{message}\n"
+                ),
+                "{role} {host}:{port}"
+            );
+            assert!(output.stderr.is_empty(), "{}", common::stderr(&output));
+            assert_eq!(output.status.code(), Some(0));
+        }
+    }
+}
+
+#[test]
+fn a_fingerprint_server_that_finds_its_server_declines() {
+    let output = run_client(&[], FP_SET, "localhost");
+    common::assert_declined(&output, "distributed fingerprint servers", "fp-set");
+}
+
+#[test]
+fn a_worker_without_threads_is_ready_once_it_finds_the_server() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let output = run_client(
+        &[
+            &format!("-D{SERVER}.port={port}"),
+            &format!("-D{WORKER}.threadCount=0"),
+        ],
+        WORKER,
+        "127.0.0.1",
+    );
+    let text = common::stdout(&output);
+    let (_, rest) = text.split_once('\n').unwrap();
+    let date = rest
+        .strip_prefix("TLC worker with 0 threads ready at: ")
+        .and_then(|date| date.strip_suffix('\n'))
+        .unwrap_or_else(|| panic!("{text}"));
+    let fields = date.split(' ').collect::<Vec<_>>();
+    assert!(fields.len() == 6 && fields[4] == "UTC", "{text}");
+    assert!(output.stderr.is_empty(), "{}", common::stderr(&output));
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn the_server_throws_where_tlc_meets_its_port_and_report_interval() {
+    let spec = "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====\n";
+    for (case, properties, before) in [
+        (
+            "port",
+            &["-Dtlc2.tool.distributed.TLCServer.port=70000"][..],
+            "Starting... (",
+        ),
+        (
+            "report",
+            &[
+                "-Dtlc2.tool.distributed.TLCServer.port=0",
+                "-Dtlc2.tool.distributed.TLCServer.report=-5",
+            ],
+            "TLC server at ",
+        ),
+    ] {
+        let (output, directory) = common::run_named(
+            &format!("distributed-throws-{case}"),
+            "M",
+            (spec, "INIT Init\nNEXT Next\n"),
+            &[properties, &[SERVER, "M"]].concat(),
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+        let text = common::stdout(&output);
+        let message = if case == "port" {
+            "java.lang.IllegalArgumentException\n: Port value out of range: 70000"
+        } else {
+            "java.lang.IllegalArgumentException\n: timeout value is negative"
+        };
+        let (head, tail) = text
+            .split_once("Error: TLC threw an unexpected exception.\n")
+            .unwrap_or_else(|| panic!("{case}: {text}"));
+        assert!(
+            head.lines().last().unwrap().starts_with(before),
+            "{case}: {text}"
+        );
+        let (thrown, host) = tail
+            .strip_suffix(", work completed. Thank you!\n")
+            .and_then(|tail| tail.rsplit_once('\n'))
+            .unwrap_or_else(|| panic!("{case}: {text}"));
+        assert_eq!(
+            thrown,
+            format!(
+                "This was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a {message}"
+            ),
+            "{case}"
+        );
+        assert!(!host.contains('\n'), "{case}: {text}");
+        assert!(output.stderr.is_empty(), "{}", common::stderr(&output));
+        assert_eq!(output.status.code(), Some(0), "{case}");
+    }
+}
+
+#[test]
+fn workers_keep_tlcs_default_set_bound_under_a_raised_one() {
+    let text = run_counter("raised", &["-deadlock", "-maxSetSize", "2000000"], "");
+    assert!(
+        text.contains("Model checking completed. No error has been found.\n"),
+        "{text}"
+    );
+    // TLC's workers never read -maxSetSize, so a set they build past the default bound fails there.
+    let spec = "---- MODULE Big ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ Cardinality({n \\in 1..1500000 : TRUE}) > 0 /\\ x' = x + 1\n====\n";
+    let (text, server, _) = cluster(
+        "raised-past",
+        &[],
+        &["-deadlock", "-maxSetSize", "2000000"],
+        "Big",
+        spec,
+        "INIT Init\nNEXT Next\n",
+    );
+    assert_eq!(server.code(), Some(1), "{text}");
+    assert_eq!(
+        text.matches("prove-it: not native yet: unsupported: a set past TLC's default bound under a larger -maxSetSize\n")
+            .count(),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn a_zero_report_interval_waits_for_the_run_without_progress() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures/counter");
+    let (text, server, worker) = cluster(
+        "report-zero",
+        &["-Dtlc2.tool.distributed.TLCServer.report=0"],
+        &["-deadlock"],
+        "Counter",
+        &std::fs::read_to_string(fixture.join("Counter.tla")).unwrap(),
+        &std::fs::read_to_string(fixture.join("Counter.cfg")).unwrap(),
+    );
+    assert!(server.success() && worker.success(), "{text}");
+    assert!(!text.contains("Progress("), "{text}");
+    assert!(
+        text.contains("Model checking completed. No error has been found.\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn workers_fingerprint_states_under_symmetry_and_a_view() {
+    let spec = r#"---- MODULE Sym ----
+EXTENDS Naturals, TLC
+CONSTANTS P
+VARIABLES pc, n
+Perms == Permutations(P)
+Init == pc = [p \in P |-> 0] /\ n = 0
+Next == \E p \in P : /\ pc[p] < 3
+                     /\ pc' = [pc EXCEPT ![p] = pc[p] + 1]
+                     /\ n' = (n + 1) % 5
+Key == <<pc>>
+====
+"#;
+    for (case, view) in [("symmetry", ""), ("symmetry-view", "VIEW Key\n")] {
+        let text = run_cluster(
+            case,
+            &["-deadlock"],
+            "Sym",
+            spec,
+            &format!(
+                "CONSTANT P = {{a, b, c, d, e}}\nINIT Init\nNEXT Next\nSYMMETRY Perms\n{view}"
+            ),
+        );
+        for line in [
+            "210 states generated, 56 distinct states found, 0 states left on queue.",
+            "The depth of the complete state graph search is 16.",
+        ] {
+            assert!(text.lines().any(|s| s == line), "{case}: {text}");
+        }
     }
 }

@@ -54,16 +54,11 @@ fn worker(bytes: &[u8]) -> io::Result<RemoteWorker> {
     RemoteWorker::new(&ir, &settings)
 }
 
-pub(crate) fn run(
-    host: &str,
-    port: u16,
-    threads: usize,
-    out: &mut dyn io::Write,
-) -> io::Result<()> {
+pub(crate) fn connect(host: &str, port: u16, out: &mut dyn io::Write) -> io::Result<TcpStream> {
     let mut attempt = 1u32;
-    let first = loop {
+    loop {
         match TcpStream::connect((host, port)) {
-            Ok(stream) => break stream,
+            Ok(stream) => return Ok(stream),
             Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
                 let seconds = attempt.isqrt();
                 writeln!(
@@ -76,7 +71,16 @@ pub(crate) fn run(
             }
             Err(error) => return Err(error),
         }
-    };
+    }
+}
+
+pub(crate) fn run(
+    host: &str,
+    port: u16,
+    threads: usize,
+    out: &mut dyn io::Write,
+) -> io::Result<()> {
+    let first = connect(host, port, out)?;
     let serve = |stream| {
         serve_worker(stream, |bytes| {
             let mut worker = worker(bytes)?;
