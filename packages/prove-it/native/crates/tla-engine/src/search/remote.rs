@@ -131,7 +131,7 @@ impl RemoteWorker {
         let context = EngineContext::build(&mut compiler, ir)
             .map_err(|error| io::Error::other(describe(error)))?;
         let portable = !compiler.is_printing && compiler.adopted.is_empty();
-        let inputs = States::new(ir, &context, settings, false);
+        let inputs = States::new(ir, &context, settings, false, None);
         Ok(Self {
             program: compiler.finish(),
             context,
@@ -185,7 +185,10 @@ impl RemoteWorker {
         before.fingerprints = (0..count)
             .map(|_| read_u64(&mut input))
             .collect::<io::Result<_>>()?;
-        before.ids = read_states(&mut input, &mut machine.store, before.width, count)?;
+        before.ids = Values::from_ids(
+            before.width,
+            read_states(&mut input, &mut machine.store, before.width, count)?,
+        );
         if !input.is_empty() {
             return Err(invalid());
         }
@@ -207,7 +210,7 @@ impl RemoteWorker {
             search.current.clear();
             search
                 .current
-                .extend_from_slice(before.state(parent as u32));
+                .extend_from_slice(&before.state(parent as u32));
             if search
                 .expand(
                     &mut machine,
@@ -293,7 +296,7 @@ impl Search<'_, States> {
             write_states(
                 &mut bytes,
                 &machine.store,
-                &self.states.ids[start * width..run.end * width],
+                &self.states.ids.memory()[start * width..run.end * width],
                 width,
                 length,
             )?;

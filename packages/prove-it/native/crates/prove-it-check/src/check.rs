@@ -3234,6 +3234,13 @@ fn check_spec(
         checkpoint,
         recover: native_recover.map(|directory| printer.host.current_dir().join(directory)),
         is_debugged: session.is_some(),
+        spill: printer
+            .host
+            .is_file_system()
+            .then(|| tla_engine::spill::SpillTo {
+                directory: printer.host.temp_dir(),
+                states: get_number(printer.host, "PROVE_IT_SPILL_AT"),
+            }),
         ..Settings::default()
     };
     let threads = settings.threads;

@@ -1,6 +1,7 @@
 mod remote;
 pub use remote::RemoteWorker;
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -40,6 +41,7 @@ use crate::machine::{
 };
 use crate::memo::{EMPTY, MAXIMUM_ENTRIES};
 use crate::pool::Pool;
+use crate::spill::{SpillTo, Values};
 use crate::symmetry::{
     Canonicalizer, Group, NOT_MODEL_VALUES, NamedGroup, close_group, get_permutations, name_group,
 };
@@ -157,6 +159,8 @@ pub struct Settings {
     /// states the initial predicate gives, which it computes again and checks against the
     /// checkpoint's.
     pub recover: Option<std::path::PathBuf>,
+    /// Spill is supported only for single-threaded search.
+    pub spill: Option<SpillTo>,
 }
 
 /// See [`Settings::large_region_advice`].
@@ -279,6 +283,7 @@ impl Default for Settings {
             terse_printer: None,
             checkpoint: None,
             recover: None,
+            spill: None,
         }
     }
 }
@@ -1714,8 +1719,8 @@ const LARGE_TABLE_BYTES: usize = 32 << 20;
 struct States {
     width: usize,
     key_width: Option<usize>,
-    ids: Vec<Id>,
-    keys: Vec<Id>,
+    ids: Values,
+    keys: Values,
     parents: Vec<i32>,
     fingerprints: Vec<u64>,
     set: FingerprintSet,
@@ -1726,21 +1731,28 @@ struct States {
 }
 
 impl States {
-    fn new(ir: &Ir, context: &EngineContext, settings: &Settings, is_symmetric: bool) -> Self {
+    fn new(
+        ir: &Ir,
+        context: &EngineContext,
+        settings: &Settings,
+        is_symmetric: bool,
+        spill: Option<&SpillTo>,
+    ) -> Self {
         let order: Vec<usize> = if context.view.is_some() {
             vec![0]
         } else {
             ir.tlc_order.iter().map(|&index| index as usize).collect()
         };
+        let key_width = if context.view.is_some() {
+            Some(1)
+        } else {
+            is_symmetric.then_some(context.width)
+        };
         Self {
             width: context.width,
-            key_width: if context.view.is_some() {
-                Some(1)
-            } else {
-                is_symmetric.then_some(context.width)
-            },
-            ids: Vec::new(),
-            keys: Vec::new(),
+            key_width,
+            ids: Values::new(context.width, spill),
+            keys: Values::new(key_width.unwrap_or(0), spill),
             parents: Vec::new(),
             fingerprints: Vec::new(),
             set: FingerprintSet::new(
@@ -1770,15 +1782,14 @@ impl States {
         path
     }
 
-    fn state(&self, index: u32) -> &[Id] {
-        let index = index as usize;
-        &self.ids[index * self.width..(index + 1) * self.width]
+    fn state(&self, index: u32) -> Cow<'_, [Id]> {
+        self.ids.read(index as usize)
     }
 
-    fn key_of(&self, index: usize) -> &[Id] {
+    fn key_of(&self, index: usize) -> Cow<'_, [Id]> {
         match self.key_width {
-            Some(width) => &self.keys[index * width..(index + 1) * width],
-            None => &self.ids[index * self.width..(index + 1) * self.width],
+            Some(_) => self.keys.read(index),
+            None => self.ids.read(index),
         }
     }
 
@@ -1786,7 +1797,7 @@ impl States {
         let found = self.set.find(fingerprint);
         if self.is_verified
             && let Ok(slot) = found
-            && self.key_of(self.set.index(slot) as usize) != key
+            && *self.key_of(self.set.index(slot) as usize) != *key
         {
             self.collisions += 1;
         }
@@ -1800,10 +1811,8 @@ impl States {
     }
 
     fn truncate(&mut self, count: usize) {
-        self.ids.truncate(count * self.width);
-        if let Some(width) = self.key_width {
-            self.keys.truncate(count * width);
-        }
+        self.ids.truncate(count);
+        self.keys.truncate(count);
         self.parents.truncate(count);
         self.fingerprints.truncate(count);
         let answers = self.atom_answers.get_mut();
@@ -1817,9 +1826,9 @@ impl States {
     }
 
     fn push(&mut self, state: &[Id], key: &[Id], fingerprint: u64, parent: i32) {
-        self.ids.extend_from_slice(state);
+        self.ids.push(state);
         if self.key_width.is_some() {
-            self.keys.extend_from_slice(key);
+            self.keys.push(key);
         }
         self.parents.push(parent);
         self.fingerprints.push(fingerprint);
@@ -3338,7 +3347,7 @@ impl Reached for Candidates<'_> {
     fn find(&mut self, key: &[Id], fingerprint: u64) -> Result<usize, usize> {
         let before = self.before;
         if let Ok(slot) = before.set.find(fingerprint) {
-            if before.is_verified && before.key_of(before.set.index(slot) as usize) != key {
+            if before.is_verified && *before.key_of(before.set.index(slot) as usize) != *key {
                 self.collisions += 1;
             }
             return Ok(if slot == ZERO_SLOT { BEFORE_ZERO } else { slot });
@@ -3694,9 +3703,9 @@ fn expand_claimed(
             search.expanding = expanding;
             search.states.claimed.clear();
             search.current.clear();
-            search
-                .current
-                .extend_from_slice(&before.ids[expanding * width..(expanding + 1) * width]);
+            search.current.extend_from_slice(
+                &before.ids.memory()[expanding * width..(expanding + 1) * width],
+            );
             let fingerprint = before.fingerprints[expanding];
             let machine = &mut worker.machine;
             let context = shared.context;
@@ -4318,14 +4327,14 @@ impl Search<'_, States> {
             depths,
         };
         let states = &mut self.states;
-        states.ids.resize(count * width, 0);
+        states.ids.memory_mut().resize(count * width, 0);
         states.parents.resize(count, 0);
         states.fingerprints.resize(count, 0);
-        let mut ids = &mut states.ids[before * width..];
+        let mut ids = &mut states.ids.memory_mut()[before * width..];
         let mut keys = match key_width {
             Some(key_width) => {
-                states.keys.resize(count * key_width, 0);
-                &mut states.keys[before * key_width..]
+                states.keys.memory_mut().resize(count * key_width, 0);
+                &mut states.keys.memory_mut()[before * key_width..]
             }
             None => &mut [][..],
         };
@@ -4416,12 +4425,12 @@ impl Search<'_, States> {
                 let at = place + offset;
                 import(
                     &found.ids[index * width..][..width],
-                    &mut self.states.ids[at * width..][..width],
+                    &mut self.states.ids.memory_mut()[at * width..][..width],
                 );
                 if let Some(key_width) = key_width {
                     import(
                         &found.keys[index * key_width..][..key_width],
-                        &mut self.states.keys[at * key_width..][..key_width],
+                        &mut self.states.keys.memory_mut()[at * key_width..][..key_width],
                     );
                 }
             }
@@ -5702,10 +5711,10 @@ fn save_checkpoint(
         out_degrees: *out_degrees,
         parents: states.parents.clone(),
         fingerprints: states.fingerprints.clone(),
-        states: states.share(&machine.store, &states.ids, states.width, count),
+        states: states.share(&machine.store, &states.ids.all(count), states.width, count),
         keys: states
             .key_width
-            .map(|width| states.share(&machine.store, &states.keys, width, count)),
+            .map(|width| states.share(&machine.store, &states.keys.all(count), width, count)),
     }
 }
 
@@ -5981,7 +5990,11 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         Canonicalizer::new(&machine.store, group, order)
     });
     let width = context.width;
-    let states = States::new(ir, &context, settings, is_symmetric);
+    let spill = settings
+        .spill
+        .as_ref()
+        .filter(|_| !is_shared && distributed.is_none());
+    let states = States::new(ir, &context, settings, is_symmetric, spill);
     let mut search = Search::new(
         states,
         reporter,
@@ -6110,6 +6123,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     .collect();
             }
         }
+        let found = search.states.ids.all(count);
         let live = match reals {
             Some(reals) => LiveGraph {
                 states: &reals.states,
@@ -6129,7 +6143,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 asked,
             },
             None => LiveGraph {
-                states: &search.states.ids[..count * width],
+                states: &found,
                 width,
                 count,
                 expanded,
@@ -6978,10 +6992,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             {
                 return Err(Bail(GRAPH_TOO_LARGE));
             }
-            search.current.clear();
-            search
-                .current
-                .extend_from_slice(&search.states.ids[expanding * width..(expanding + 1) * width]);
+            search.states.ids.expand(expanding, &mut search.current);
             let fingerprint = search.states.fingerprints[expanding];
             let expanded = search.expand(
                 &mut machine,
@@ -7152,7 +7163,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             generated: search.initial_generated,
             initial_generated: search.initial_generated,
             out_degrees: [0; OUT_DEGREE_BUCKETS],
-            states: states.share(&machine.store, &states.ids, width, count),
+            states: states.share(&machine.store, &states.ids.all(count), width, count),
             parents: states.parents[..count].to_vec(),
             keys: None,
             graph: Some(GraphCheckpoint {
@@ -7360,7 +7371,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 dump(
                     &machine,
                     search.reporter,
-                    &search.states.ids[recovered * width..count * width],
+                    &search.states.ids.all(count)[recovered * width..],
                     width,
                 );
             }
@@ -7438,7 +7449,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 dump(
                     &machine,
                     search.reporter,
-                    &search.states.ids[recovered * width..count * width],
+                    &search.states.ids.all(count)[recovered * width..],
                     width,
                 );
             }
@@ -7805,7 +7816,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 // found too, and the state that stopped it where TLC counted that one as found.
                 let found = search.states.count();
                 let mut states =
-                    search.states.ids[search.recovered() * width..found * width].to_vec();
+                    search.states.ids.all(found)[search.recovered() * width..].to_vec();
                 if let Some(Found {
                     last: Some(last),
                     counts,
@@ -7829,11 +7840,11 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     generated: checkpoint_generated,
                     initial_generated: search.initial_generated,
                     out_degrees,
-                    states: states.share(store, &states.ids, width, count),
+                    states: states.share(store, &states.ids.all(count), width, count),
                     parents: states.parents[..count].to_vec(),
                     keys: states.key_width.map(|key_width| {
                         (
-                            states.share(store, &states.keys, key_width, count),
+                            states.share(store, &states.keys.all(count), key_width, count),
                             key_width as u32,
                         )
                     }),
@@ -8423,11 +8434,11 @@ fn write_state_log(
             "[{index},{},{action},\"{:016x}\",",
             states.parents[index], states.fingerprints[index]
         );
-        let encoded = states.encode(store, &states.ids[index * width..], width, 1);
+        let encoded = states.encode(store, &states.ids.read(index), width, 1);
         write_encoded(&mut line, &encoded);
         if let Some(key_width) = states.key_width {
             line.push(',');
-            let encoded = states.encode(store, &states.keys[index * key_width..], key_width, 1);
+            let encoded = states.encode(store, &states.keys.read(index), key_width, 1);
             write_encoded(&mut line, &encoded);
         }
         line.push_str("]\n");
@@ -9430,7 +9441,7 @@ fn real_states(search: &Search<'_, States>, width: usize) -> Option<Reals> {
     let depths = get_depths(&states.parents);
     let mut reals = Reals {
         width,
-        states: states.ids[..count * width].to_vec(),
+        states: states.ids.all(count).into_owned(),
         levels: Vec::new(),
         positions: HashMap::new(),
         offsets: graph.edge_offsets.clone(),
@@ -9444,7 +9455,7 @@ fn real_states(search: &Search<'_, States>, width: usize) -> Option<Reals> {
         for edge in start..end {
             let target = graph.edges[edge];
             let real = &reached[edge * width..(edge + 1) * width];
-            let position = reals.position(states.state(target), target, real, depth + 1);
+            let position = reals.position(&states.state(target), target, real, depth + 1);
             reals.edges.push(position);
         }
     }
@@ -9509,7 +9520,7 @@ fn expand_reals(
                 .map_err(|_| Bail("a step to a state the search didn't find"))?;
             let target = search.states.index(slot);
             let position =
-                reals.position(search.states.state(target), target, &successor, depth + 1);
+                reals.position(&search.states.state(target), target, &successor, depth + 1);
             reals.targets.push(target);
             reals.edges.push(position);
             if let Some(labels) = &mut reals.labels {
@@ -9615,8 +9626,8 @@ mod tests {
         States {
             width: 1,
             key_width: None,
-            ids: Vec::new(),
-            keys: Vec::new(),
+            ids: Values::new(1, None),
+            keys: Values::new(0, None),
             parents: Vec::new(),
             fingerprints: Vec::new(),
             set: FingerprintSet::new(true, None),
@@ -9660,7 +9671,7 @@ mod tests {
             assert_eq!(states.set.index(slot), index);
         }
         assert_eq!(states.collisions, 0);
-        assert_eq!(states.ids.len(), 10_000);
+        assert_eq!(states.ids.memory().len(), 10_000);
     }
 
     #[test]
@@ -9715,6 +9726,7 @@ mod tests {
     fn compares_the_key_when_it_isnt_the_state() {
         let mut states = verified_states();
         states.key_width = Some(1);
+        states.keys = Values::new(1, None);
         let Err(slot) = states.find(&[70], 42) else {
             panic!("an empty set found a state");
         };
@@ -9724,7 +9736,10 @@ mod tests {
         assert!(states.find(&[80], 42).is_ok());
         assert_eq!(states.collisions, 1);
         assert_eq!(
-            (states.ids.as_slice(), states.keys.as_slice()),
+            (
+                states.ids.memory().as_slice(),
+                states.keys.memory().as_slice()
+            ),
             (&[7][..], &[70][..])
         );
     }

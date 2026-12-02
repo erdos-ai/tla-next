@@ -1433,6 +1433,7 @@ impl Run<'_, '_> {
         };
         let (formula, properties) = self.live.as_ref().expect("the temporal properties");
         let properties: Vec<&[tla_live::Term]> = properties.iter().map(Vec::as_slice).collect();
+        let states = crate::spill::Values::from_ids(width, states);
         let found = {
             let answers = crate::live::LiveAnswers {
                 machine: std::cell::RefCell::new(&mut *machine),

@@ -14,6 +14,7 @@ pub mod oracle;
 pub mod pool;
 pub mod search;
 pub mod simulate;
+pub mod spill;
 pub mod symmetry;
 
 pub use compile::{CompileError, Compiled, Compiler, Options, Root};

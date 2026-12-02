@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tla_engine::checkpoint::{self, CheckpointTo};
 use tla_engine::search::{Reporter, SearchOutcome, Settings, search};
+use tla_engine::spill::SpillTo;
 
 struct Quiet;
 
@@ -369,34 +370,67 @@ fn search_on_threads(
     stop_at: Option<usize>,
     is_fingerprint_verified: bool,
 ) -> (String, String) {
+    search_logged(
+        path,
+        &format!("{threads}-{stop_at:?}-{is_fingerprint_verified}"),
+        Settings {
+            threads,
+            minimum_shared_level: 1,
+            stop_at,
+            is_fingerprint_verified,
+            ..Settings::default()
+        },
+    )
+}
+
+fn search_logged(path: &str, name: &str, settings: Settings) -> (String, String) {
     let log = std::env::temp_dir().join(format!(
-        "prove-it-{}-{threads}-{stop_at:?}-{is_fingerprint_verified}-{}.ndjson",
+        "prove-it-{}-{name}-{}.ndjson",
         std::process::id(),
         path.replace('/', "-")
     ));
     let settings = Settings {
-        threads,
-        minimum_shared_level: 1,
-        stop_at,
-        is_fingerprint_verified,
         state_log: Some(log.to_string_lossy().into_owned()),
-        ..Settings::default()
+        ..settings
     };
     let outcome = run(path, &settings);
+    let traced = |violation: &Option<Box<tla_engine::search::Violation>>| {
+        violation.as_ref().map_or_else(String::new, |violation| {
+            let counts = &violation.counts;
+            format!(
+                "{:?} {:?} {:?}",
+                violation.states,
+                violation.labels,
+                [
+                    counts.generated,
+                    counts.distinct,
+                    counts.queued,
+                    counts.depth
+                ]
+            )
+        })
+    };
     let found = match &outcome {
         SearchOutcome::Complete {
             counts,
             fingerprints,
             collisions,
+            liveness,
+            lasso_actions,
+            violation,
             ..
-        } => format!("{counts:?} {fingerprints:?} {collisions}"),
+        } => format!(
+            "{counts:?} {fingerprints:?} {collisions} {liveness:?} {lasso_actions:?} {}",
+            traced(violation)
+        ),
         SearchOutcome::Stopped {
             reason,
             checkpoint,
             collisions,
-            ..
+            violation,
         } => format!(
-            "{reason} {collisions} {:?}",
+            "{reason} {collisions} {} {:?}",
+            traced(violation),
             checkpoint.as_ref().map(|checkpoint| (
                 checkpoint.expanding,
                 checkpoint.count,
@@ -547,6 +581,55 @@ fn stops_on_any_number_of_threads_where_one_thread_stops() {
             }
         }
     }
+}
+
+#[test]
+fn finds_with_its_states_on_disk_what_it_finds_in_memory() {
+    let directory = tempdir("spill");
+    let models = [
+        "examples/specifications/transaction_commit/2PCwithBTM",
+        "tla-rs/test_cases/should_pass/view_symmetry",
+        "examples/specifications/acp/ACP_NB_WRONG_TLC",
+        "tlc/tlatools/org.lamport.tlatools/test-model/suite/test57",
+        "tlc/tlatools/org.lamport.tlatools/test-model/TLCGetLevel",
+        "tlc/tlatools/org.lamport.tlatools/test-model/EWD840/MC02",
+        "tlc/tlatools/org.lamport.tlatools/test-model/examples/SpecifyingSystems/Liveness/LiveHourClock",
+        "tlc/tlatools/org.lamport.tlatools/test-model/examples/SpecifyingSystems/TLC/ABCorrectness",
+        "tlc/tlatools/org.lamport.tlatools/test-model/examples/ewd998/AsyncTerminationDetection",
+    ];
+    for path in models {
+        for (stop_at, is_fingerprint_verified) in [(None, false), (None, true), (Some(100), false)]
+        {
+            let settings = |spill| Settings {
+                stop_at,
+                is_fingerprint_verified,
+                is_violation_reported: true,
+                spill,
+                ..Settings::default()
+            };
+            let memory = search_logged(path, "memory", settings(None));
+            for states in [2, 40] {
+                let disk = search_logged(
+                    path,
+                    "disk",
+                    settings(Some(SpillTo {
+                        directory: directory.clone(),
+                        states: Some(states),
+                    })),
+                );
+                assert_eq!(
+                    disk, memory,
+                    "{path} stopped at {stop_at:?}, verified: {is_fingerprint_verified}, \
+                     on disk past {states} states"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(&directory).expect("a directory").count(),
+        0
+    );
+    std::fs::remove_dir_all(&directory).ok();
 }
 
 // What a search hands its reporter for -dump: how often, and each state it found as printed.

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -9,6 +10,7 @@ use tla_values::{Id, NESTING_STACK_BYTES, Store};
 use crate::compile::{DIAMETER_SLOT, LEVEL_SLOT, NEXT_LEVEL_SLOT};
 use crate::context::{Atom, EnabledSteps, Split, SubscriptKey};
 use crate::machine::{Eval, Machine, Printed, UNASSIGNED};
+use crate::spill::Values;
 
 pub const UNKNOWN: u8 = 2;
 
@@ -1264,20 +1266,20 @@ pub struct LiveAnswers<'m, 'p, 'g> {
     pub machine: RefCell<&'m mut Machine<'p>>,
     pub atoms: &'g [Atom],
     /// The states found so far, `width` ids each, and the steps taken.
-    pub states: &'g [Id],
+    pub states: &'g Values,
     pub width: usize,
     pub edges: &'g [u32],
 }
 
 impl LiveAnswers<'_, '_, '_> {
-    fn state(&self, index: u32) -> &[Id] {
-        &self.states[index as usize * self.width..(index as usize + 1) * self.width]
+    fn state(&self, index: u32) -> Cow<'_, [Id]> {
+        self.states.read(index as usize)
     }
 
     fn of_state(&self, index: u32, eval: &Eval) -> Outcome<Id> {
         let machine = &mut **self.machine.borrow_mut();
         let epoch = machine.next_epoch();
-        machine.set_current(self.state(index), epoch);
+        machine.set_current(&self.state(index), epoch);
         machine.set_next(&vec![UNASSIGNED; self.width]);
         eval(machine)
     }
@@ -1300,8 +1302,8 @@ impl LiveAnswers<'_, '_, '_> {
         }
         let machine = &mut **self.machine.borrow_mut();
         let epoch = machine.next_epoch();
-        machine.set_current(self.state(index), epoch);
-        machine.set_next(self.state(next));
+        machine.set_current(&self.state(index), epoch);
+        machine.set_next(&self.state(next));
         action(machine)
     }
 }

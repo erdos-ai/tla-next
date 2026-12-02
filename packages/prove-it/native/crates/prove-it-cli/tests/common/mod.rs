@@ -188,7 +188,7 @@ const VARYING: &[&str] = &[
     "Picked up JAVA_TOOL_OPTIONS",
 ];
 
-fn fixed(text: &str) -> String {
+pub fn fixed(text: &str) -> String {
     text.lines()
         .filter(|line| !VARYING.iter().any(|prefix| line.starts_with(prefix)))
         .collect::<Vec<_>>()

@@ -91,6 +91,7 @@ pub fn get_settings(words: &[i32], state_log: String) -> Result<Settings, String
         terse_printer: None,
         checkpoint: None,
         recover: None,
+        spill: None,
     })
 }
 
