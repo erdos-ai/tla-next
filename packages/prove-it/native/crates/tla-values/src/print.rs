@@ -591,6 +591,12 @@ fn write_normalized(
 /// character that is neither; elsewhere it depends on Unicode's general categories, which the
 /// standard library doesn't give, and is `None`.
 pub fn get_field_name(text: &[u16]) -> Option<bool> {
+    if text.len() > 3
+        && (text.starts_with(&[u16::from(b'W'), u16::from(b'F'), u16::from(b'_')])
+            || text.starts_with(&[u16::from(b'S'), u16::from(b'F'), u16::from(b'_')]))
+    {
+        return Some(false);
+    }
     let mut is_known = true;
     let mut has_letter = false;
     for &unit in text {
@@ -616,12 +622,7 @@ pub fn get_field_name(text: &[u16]) -> Option<bool> {
         }
         has_letter |= is_letter;
     }
-    is_known.then(|| {
-        has_letter
-            && (text.len() < 4
-                || !(text.starts_with(&[u16::from(b'W'), u16::from(b'F'), u16::from(b'_')])
-                    || text.starts_with(&[u16::from(b'S'), u16::from(b'F'), u16::from(b'_')])))
-    })
+    is_known.then_some(has_letter)
 }
 
 /// Whether [`get_field_name`] knows the text for a field name.

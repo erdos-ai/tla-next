@@ -992,9 +992,20 @@ describe("the CLI fails a membership where TLC does", () => {
 });
 
 describe("the CLI takes several specs and globs", () => {
-  it.each(["cli-output", "tlc-spec"])("declines a glob of the specs in %s", (directory) => {
-    expectDeclined(runCliWith(directory, ["*.tla"]), "globs");
+  it("expands brace alternatives to the same spec as its literal name", () => {
+    const glob = runCliWith("cli-output", ["{Success,Missing}.tla"]);
+    const literal = runCliWith("cli-output", ["Success.tla"]);
+    expect(glob.status).toBe(0);
+    expect(glob.stderr).toBe("");
+    expect(getSteadyLines(glob.stdout)).toEqual(getSteadyLines(literal.stdout));
   });
+
+  it.each(["cli-output", "tlc-spec"])(
+    "declines directory globs on the source host in %s",
+    (directory) => {
+      expectDeclined(runCliWith(directory, ["*.tla"]), "directory globs on this host");
+    },
+  );
 
   it("checks the spec beside a configuration", () => {
     const [, , lines] = TLC_REPORTS.find((report) => report[0] === "Success") ?? [];

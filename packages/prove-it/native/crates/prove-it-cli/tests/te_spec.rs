@@ -35,7 +35,7 @@ fn run(test: &str, name: &str, module: &str, args: &[&str]) -> (Output, PathBuf)
     let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
         .args(["-workers", "1"].iter().chain(args).chain([&module]))
         .env("PROVE_IT_TEST_NOW", NOW_MILLISECONDS)
-        .env_remove("TZ")
+        .env("TZ", "UTC")
         .current_dir(&directory)
         .output()
         .expect("the binary runs");

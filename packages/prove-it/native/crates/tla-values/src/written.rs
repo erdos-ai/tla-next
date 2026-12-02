@@ -9,12 +9,15 @@
 //! decline ([`release`]).
 
 use std::cell::RefCell;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 enum Before {
     File(PathBuf, Option<Vec<u8>>),
+    LargeFile(PathBuf, Backup),
+    Replaced(PathBuf, PathBuf),
     Directory(PathBuf),
     Deleted(PathBuf, PathBuf),
     Mark,
@@ -155,7 +158,7 @@ pub fn keep_file(path: &Path) -> std::io::Result<()> {
         Ok(bytes) => (path.to_path_buf(), Some(bytes)),
         // `read` follows a link: where the link is there and its target isn't, the run makes the
         // target, through the link, and the link stays. What a decline removes is the target.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             (get_destination(path)?, None)
         }
         Err(error) => return Err(error),
@@ -164,13 +167,51 @@ pub fn keep_file(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+struct Backup(PathBuf);
+
+impl Drop for Backup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Keeps a large file on disk through a possible rollback.
+pub fn keep_large_file(path: &Path) -> std::io::Result<()> {
+    let journal =
+        current().ok_or_else(|| std::io::Error::other("a write outside a check's journal"))?;
+    let mut source = std::fs::File::open(path)?;
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    for index in 0.. {
+        let backup =
+            std::env::temp_dir().join(format!(".prove-it-dump-{}-{index}", std::process::id()));
+        let mut copy = match options.open(&backup) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            result => result?,
+        };
+        let backup = Backup(backup);
+        std::io::copy(&mut source, &mut copy)?;
+        journal
+            .lock()
+            .push(Before::LargeFile(path.to_owned(), backup));
+        return Ok(());
+    }
+    unreachable!()
+}
+
 fn get_destination(path: &Path) -> std::io::Result<PathBuf> {
     // As many links as Linux follows (`MAXSYMLINKS`).
     const MOST_LINKS: usize = 40;
     let mut destination = path.to_path_buf();
     for _ in 0..=MOST_LINKS {
         match std::fs::symlink_metadata(&destination) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(destination),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Ok(destination);
+            }
             Err(error) => return Err(error),
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 let target = std::fs::read_link(&destination)?;
@@ -209,11 +250,29 @@ pub fn create_dir_all(path: &Path) -> std::io::Result<()> {
     result
 }
 
+/// Creates one directory exclusively and journals it only if this call created it.
+pub fn create_dir(path: &Path, options: &std::fs::DirBuilder) -> std::io::Result<()> {
+    let Some(journal) = current() else {
+        return Err(std::io::Error::other("a write outside a check's journal"));
+    };
+    options.create(path)?;
+    journal.lock().push(Before::Directory(path.to_path_buf()));
+    Ok(())
+}
+
 /// Defers TLC-style recursive deletion until release. Restoring the journal cancels deletion.
 pub fn delete_tree(path: &Path) -> std::io::Result<()> {
     let Some(journal) = current() else {
         return Err(std::io::Error::other("a write outside a check's journal"));
     };
+    let aside = move_aside(path)?;
+    journal
+        .lock()
+        .push(Before::Deleted(path.to_path_buf(), aside));
+    Ok(())
+}
+
+fn move_aside(path: &Path) -> std::io::Result<PathBuf> {
     let name = path
         .file_name()
         .ok_or_else(|| std::io::Error::other("a path without a name"))?;
@@ -228,10 +287,38 @@ pub fn delete_tree(path: &Path) -> std::io::Result<()> {
         .find(|aside| std::fs::symlink_metadata(aside).is_err())
         .expect("a free name");
     std::fs::rename(path, &aside)?;
+    Ok(aside)
+}
+
+/// Keeps the actual destination entry of Files.copy(REPLACE_EXISTING) until commit.
+pub fn replace_existing(path: &Path) -> std::io::Result<()> {
+    let journal =
+        current().ok_or_else(|| std::io::Error::other("a write outside a check's journal"))?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() && std::fs::read_dir(path)?.next().transpose()?.is_some() {
+        return Err(ErrorKind::DirectoryNotEmpty.into());
+    }
+    #[cfg(windows)]
+    if meta.is_file() && meta.permissions().readonly() {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    let aside = move_aside(path)?;
     journal
         .lock()
-        .push(Before::Deleted(path.to_path_buf(), aside));
+        .push(Before::Replaced(path.to_owned(), aside));
     Ok(())
+}
+
+fn remove_entry(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type()) {
+        return std::fs::remove_dir(path);
+    }
+    if meta.is_dir() {
+        std::fs::remove_dir(path)
+    } else {
+        std::fs::remove_file(path)
+    }
 }
 
 // TLC deletes entries in filesystem order and stops on the first failure.
@@ -240,7 +327,7 @@ fn delete_as_tlc(path: &Path) -> bool {
         return true;
     };
     if !metadata.is_dir() {
-        return std::fs::remove_file(path).is_ok();
+        return remove_entry(path, &metadata).is_ok();
     }
     let Ok(entries) = std::fs::read_dir(path) else {
         return false;
@@ -325,8 +412,15 @@ pub fn restore(mark: Mark) -> Vec<Unrestored> {
             }
             Some(Before::File(path, None)) => {
                 let result = std::fs::remove_file(&path).or_else(|error| match error.kind() {
-                    std::io::ErrorKind::NotFound => Ok(()),
+                    ErrorKind::NotFound | ErrorKind::NotADirectory => Ok(()),
                     _ => Err(error),
+                });
+                (path, result)
+            }
+            Some(Before::LargeFile(path, backup)) => {
+                let result = std::fs::File::open(&backup.0).and_then(|mut saved| {
+                    let mut file = std::fs::File::create(&path)?;
+                    std::io::copy(&mut saved, &mut file).map(|_| ())
                 });
                 (path, result)
             }
@@ -337,7 +431,7 @@ pub fn restore(mark: Mark) -> Vec<Unrestored> {
                 });
                 (path, result)
             }
-            Some(Before::Deleted(path, aside)) => {
+            Some(Before::Deleted(path, aside) | Before::Replaced(path, aside)) => {
                 let result = std::fs::rename(&aside, &path);
                 (path, result)
             }
@@ -357,6 +451,11 @@ pub fn release(mark: Mark) {
     let mut journal = mark.journal.lock();
     if mark.entered.is_some() {
         for before in std::mem::take(&mut *journal) {
+            if let Before::Replaced(_, aside) = before {
+                let _ =
+                    std::fs::symlink_metadata(&aside).and_then(|meta| remove_entry(&aside, &meta));
+                continue;
+            }
             if let Before::Deleted(path, aside) = before
                 && !delete_as_tlc(&aside)
                 && std::fs::rename(&aside, &path).is_err()
@@ -384,6 +483,20 @@ mod tests {
 
     fn held(journal: &Journal) -> usize {
         journal.lock().len()
+    }
+
+    #[test]
+    fn restores_a_failed_write_beneath_a_regular_file() {
+        let root = directory("not-directory");
+        let parent = root.join("file");
+        std::fs::write(&parent, b"original").unwrap();
+        let mark = mark();
+        let child = parent.join("child");
+        keep_file(&child).unwrap();
+        assert!(std::fs::write(&child, b"data").is_err());
+        assert!(restore(mark).is_empty());
+        assert_eq!(std::fs::read(parent).unwrap(), b"original");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

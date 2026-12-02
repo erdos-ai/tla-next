@@ -2,7 +2,7 @@
 //! evaluator's values: a record in the order written until TLC sorts it, an interval as `1..3`,
 //! and a lazy set expanded where TLC enumerates it to print it.
 
-use tla_values::print::{get_field_name, is_field_name, java_text};
+use tla_values::print::{get_field_name, java_text};
 
 use crate::sets::cardinality;
 use crate::value::{Class, Function, Lazy, Value, normalize};
@@ -14,16 +14,19 @@ const MAXIMUM_EXPANDED_SUBSET_BASE: usize = 6;
 
 /// A value's text as TLC's Java string holds it, in UTF-16, a lone surrogate kept.
 #[derive(Default)]
-struct Units(Vec<u16>);
+struct Units {
+    text: Vec<u16>,
+    unknown_key: bool,
+}
 
 impl Units {
     fn push_str(&mut self, text: &str) {
-        self.0.extend(text.encode_utf16());
+        self.text.extend(text.encode_utf16());
     }
 
     fn push(&mut self, character: char) {
         let mut buffer = [0; 2];
-        self.0
+        self.text
             .extend_from_slice(character.encode_utf16(&mut buffer));
     }
 }
@@ -52,13 +55,25 @@ pub fn format_printed(value: &Value) -> String {
 }
 
 pub(crate) fn value_units(value: &Value, printed: bool) -> Vec<u16> {
+    render(value, printed).text
+}
+
+pub(crate) fn format_repl_value(value: &Value) -> Option<String> {
+    if holds_any_expansion_unless(value, crate::sets::product_in_print_order) {
+        return None;
+    }
+    let out = render(value, false);
+    (!out.unknown_key).then(|| java_text(&out.text))
+}
+
+fn render(value: &Value, printed: bool) -> Units {
     let mut out = Units::default();
     crate::sets::unordered(|| write_value(value, printed, printed, &mut out));
-    out.0
+    out
 }
 
 fn write_text(units: &[u16], out: &mut Units) {
-    out.0.extend_from_slice(units);
+    out.text.extend_from_slice(units);
 }
 
 fn write_string(units: &[u16], out: &mut Units) {
@@ -71,7 +86,7 @@ fn write_string(units: &[u16], out: &mut Units) {
             Ok(b'\n') => out.push_str("\\n"),
             Ok(0x0c) => out.push_str("\\f"),
             Ok(b'\r') => out.push_str("\\r"),
-            _ => out.0.push(unit),
+            _ => out.text.push(unit),
         }
     }
     out.push('"');
@@ -221,10 +236,7 @@ fn expand(lazy: &Lazy) -> Option<Vec<Value>> {
     if size > MAXIMUM_EXPANDED_PRODUCT {
         return None;
     }
-    // TLC expands a set of this size to print it, where the evaluator may fail to, as for a
-    // function set over a domain of ANY (`[{Any} -> {1, 2}]`, which TLC prints as
-    // `{(ANY :> 1), (ANY :> 2)}`): the text the evaluator falls back to isn't TLC's.
-    let expanded = crate::sets::enumerate(lazy).ok();
+    let expanded = crate::sets::enumerate_printed_product(lazy).ok();
     if expanded.is_none() {
         UNEXPANDED_PRINTS.with(|prints| prints.set(prints.get() + 1));
     }
@@ -361,6 +373,24 @@ fn write_lazy(lazy: &Lazy, is_strict: bool, is_normalized: bool, out: &mut Units
     }
 }
 
+fn prints_as_record(function: &Function) -> Option<bool> {
+    if function.class.get() == Class::Record {
+        return Some(true);
+    }
+    let mut result = Some(true);
+    for key in &function.domain {
+        let Value::Str(text) = key else {
+            return Some(false);
+        };
+        match get_field_name(&text.units) {
+            Some(false) => return Some(false),
+            None => result = None,
+            Some(true) => {}
+        }
+    }
+    result
+}
+
 fn write_function(function: &Function, is_strict: bool, is_normalized: bool, out: &mut Units) {
     // TLC normalizes a lambda's domain to print it, but evaluates its body afterward.
     let is_range_normalized = is_normalized && function.class.get() != Class::Lambda;
@@ -379,11 +409,10 @@ fn write_function(function: &Function, is_strict: bool, is_normalized: bool, out
             out,
         );
     }
-    let is_record = function.class.get() == Class::Record
-        || function
-            .domain
-            .iter()
-            .all(|key| matches!(key, Value::Str(text) if is_field_name(&text.units)));
+    let is_record = prints_as_record(function).unwrap_or_else(|| {
+        out.unknown_key = true;
+        false
+    });
     let order = print_order(function, is_normalized || !is_record);
     let (open, arrow, separator, close) = if is_record {
         ("[", " |-> ", ", ", "]")
@@ -443,29 +472,28 @@ pub fn holds_unknown_key(value: &Value) -> bool {
     }
 }
 
-/// Whether a value holds the string TLCGet("config") gives for TLC's install, which the
-/// evaluator words "unknown" and TLC as where its jar is (`TLCGlobals.Version.installLocation`).
-/// Whether a value holds a set of functions, of records or of tuples that TLC expands to print
-/// into two elements or more, one of whose component sets holds ANY: TLC writes the expansion in
-/// the order it builds it (`{(ANY :> 1), (ANY :> 2)}`), where the evaluator, normalizing it,
-/// compares ANY with itself and fails.
+/// Whether printing may compare ANY while normalizing a product whose enumeration order is unknown.
 pub fn holds_any_expansion(value: &Value) -> bool {
+    holds_any_expansion_unless(value, |_| false)
+}
+
+fn holds_any_expansion_unless(value: &Value, known_order: fn(&Lazy) -> bool) -> bool {
+    let nested = |value: &Value| holds_any_expansion_unless(value, known_order);
     if tla_values::written::is_terse() {
         return false;
     }
     let Value::Lazy(lazy) = value else {
-        return held_values(value).iter().any(holds_any_expansion);
+        return held_values(value).iter().any(nested);
     };
     let components: Vec<&Value> = match &***lazy {
         Lazy::FunctionSet(domain, range) => vec![domain, range],
         Lazy::RecordSet(fields, _) => fields.iter().map(|(_, set)| set).collect(),
         Lazy::Product(factors) => factors.iter().collect(),
-        _ => return held_values(value).iter().any(holds_any_expansion),
+        _ => return held_values(value).iter().any(nested),
     };
-    components
-        .iter()
-        .any(|component| holds_any_expansion(component))
-        || components.iter().any(|component| holds_any(component))
+    components.iter().any(|component| nested(component))
+        || !known_order(lazy)
+            && components.iter().any(|component| holds_any(component))
             && !matches!(expansion_size(lazy), Some(0 | 1))
 }
 

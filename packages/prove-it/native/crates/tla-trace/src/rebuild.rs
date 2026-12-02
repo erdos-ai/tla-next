@@ -27,6 +27,7 @@ pub struct Rebuilder<'ir> {
     startup_random: u64,
     violation_random: Option<u64>,
     pub(crate) fingerprints: Option<Vec<u64>>,
+    pub is_continued: bool,
     is_lost_successor_kept: bool,
 }
 
@@ -147,6 +148,7 @@ impl<'ir> Rebuilder<'ir> {
             startup_random: JavaRandom::seeded(ir.model.random_seed).state(),
             violation_random: None,
             fingerprints: None,
+            is_continued: false,
             is_lost_successor_kept: false,
         })
     }

@@ -1,6 +1,85 @@
 use tla_engine::search::{DotLog, DotWrite};
 use tla_ir::{DefinitionForm, Ir, NodeId, NodeKind, Resolution};
 
+pub(crate) fn has_single_initial_assignment(
+    ir: &Ir,
+    config: &tla_front::config::ModelConfig,
+) -> bool {
+    if config.init.is_none()
+        || !config.properties.is_empty()
+        || !config.invariants.is_empty()
+        || !config.constraints.is_empty()
+        || !config.substitutions.is_empty()
+    {
+        return false;
+    }
+    let kind = |node: NodeId| &ir.nodes.arena[node as usize].kind;
+    let init = match kind(ir.model.init) {
+        NodeKind::Identifier(name) if let Resolution::Definition(index) = name.resolution => {
+            let NodeKind::Definition(def) = kind(ir.definitions[index as usize]) else {
+                return false;
+            };
+            kind(def.body)
+        }
+        init => init,
+    };
+    let NodeKind::Apply { name, args } = init else {
+        return false;
+    };
+    let [variable, value] = args[..] else {
+        return false;
+    };
+    &*ir.texts[name.text as usize] == "="
+        && matches!(kind(variable), NodeKind::Identifier(name) if matches!(name.resolution, Resolution::Variable(_)))
+        && matches!(kind(value), NodeKind::Number(_) | NodeKind::String(_))
+}
+
+// DotStateWriter prints the IOException's JDK stack before ModelChecker reports it.
+pub(crate) fn snapshot_exception(
+    path: &str,
+    error: std::io::ErrorKind,
+) -> Option<(String, String)> {
+    let (exception, copying) = match error {
+        std::io::ErrorKind::DirectoryNotEmpty => (
+            "DirectoryNotEmptyException",
+            "\tat java.base/sun.nio.fs.UnixFileSystem.copy(UnixFileSystem.java:1067)",
+        ),
+        std::io::ErrorKind::NotFound => (
+            "NoSuchFileException",
+            "\tat java.base/sun.nio.fs.UnixException.translateToIOException(UnixException.java:92)\n\
+            \tat java.base/sun.nio.fs.UnixException.rethrowAsIOException(UnixException.java:106)\n\
+            \tat java.base/sun.nio.fs.UnixException.rethrowAsIOException(UnixException.java:111)\n\
+            \tat java.base/sun.nio.fs.UnixFileSystem.copyFile(UnixFileSystem.java:673)\n\
+            \tat java.base/sun.nio.fs.UnixFileSystem.copy(UnixFileSystem.java:1084)",
+        ),
+        _ => return None,
+    };
+    let path = tla_values::java_file_path(path);
+    Some((
+        format!("java.nio.file.{exception}: {path}"),
+        format!(
+            "{copying}\n\
+        \tat java.base/sun.nio.fs.UnixFileSystemProvider.copy(UnixFileSystemProvider.java:300)\n\
+        \tat java.base/java.nio.file.Files.copy(Files.java:1305)\n\
+        \tat util.FileUtil.copyFile(FileUtil.java:209)\n\
+        \tat util.FileUtil.copyFile(FileUtil.java:204)\n\
+        \tat tlc2.util.DotStateWriter.snapshot(DotStateWriter.java:435)\n\
+        \tat tlc2.util.DotStateWriter.writeState(DotStateWriter.java:177)\n\
+        \tat tlc2.tool.ModelChecker$DoInitFunctor.addElement(ModelChecker.java:1206)\n\
+        \tat tlc2.tool.impl.Tool.getInitStates(Tool.java:535)\n\
+        \tat tlc2.tool.impl.Tool.getInitStatesAppl(Tool.java:771)\n\
+        \tat tlc2.tool.impl.Tool.getInitStates(Tool.java:479)\n\
+        \tat tlc2.tool.impl.Tool.getInitStates(Tool.java:452)\n\
+        \tat tlc2.tool.ModelChecker.doInit(ModelChecker.java:392)\n\
+        \tat tlc2.tool.ModelChecker.doInit(ModelChecker.java:369)\n\
+        \tat tlc2.tool.ModelChecker.modelCheckImpl(ModelChecker.java:159)\n\
+        \tat tlc2.tool.AbstractChecker.modelCheck(AbstractChecker.java:619)\n\
+        \tat tlc2.TLC.process(TLC.java:1415)\n\
+        \tat tlc2.TLC.main(TLC.java:364)"
+        ),
+    ))
+}
+
 /// The options of `-dump dot,...`, which TLC finds anywhere in the word it lowercases
 /// (`TLC.handleParameters`).
 #[derive(Clone, Copy)]
@@ -22,6 +101,18 @@ impl DotOptions {
             constrained: word.contains("constrained"),
             strict: word.contains("strict"),
         }
+    }
+
+    pub(crate) fn header(&self) -> String {
+        let mut text = String::from("strict digraph DiskGraph {\n");
+        text.push_str("node [shape=box,style=rounded]\n");
+        if self.colorize {
+            text.push_str("edge [colorscheme=\"paired12\"]\n");
+        }
+        text.push_str("nodesep=0.35;\n");
+        text.push_str("subgraph cluster_graph {\n");
+        text.push_str("color=\"white\";\n");
+        text
     }
 
     pub(crate) fn is_labelled(&self) -> bool {
@@ -174,14 +265,7 @@ pub(crate) fn format(
     action_names: &[String],
     state_text: &mut dyn FnMut(&[tla_values::Id]) -> Result<String, &'static str>,
 ) -> Result<String, &'static str> {
-    let mut text = String::from("strict digraph DiskGraph {\n");
-    text.push_str("node [shape=box,style=rounded]\n");
-    if options.colorize {
-        text.push_str("edge [colorscheme=\"paired12\"]\n");
-    }
-    text.push_str("nodesep=0.35;\n");
-    text.push_str("subgraph cluster_graph {\n");
-    text.push_str("color=\"white\";\n");
+    let mut text = options.header();
     let mut ranks: JavaMap<i32, JavaMap<i64, ()>> = JavaMap::new();
     let mut colors: JavaMap<String, i32> = JavaMap::new();
     let mut color_count = 1;

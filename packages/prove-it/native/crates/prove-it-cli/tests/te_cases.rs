@@ -133,7 +133,7 @@ fn checks_around_the_trace_exploration_spec_as_tlc() {
         let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
             .args(properties.into_iter().chain(class).chain(rest))
             .env("PROVE_IT_TEST_NOW", NOW_MILLISECONDS)
-            .env_remove("TZ")
+            .env("TZ", "UTC")
             .current_dir(root.join(directory))
             .output()
             .expect("the binary runs");

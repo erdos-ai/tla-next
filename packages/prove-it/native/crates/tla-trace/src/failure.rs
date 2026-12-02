@@ -170,11 +170,21 @@ pub struct Failure {
     pub replay: Replay,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerError {
+    pub code: u32,
+    pub text: String,
+    pub tool_text: String,
+    pub exit_code: i32,
+}
+
 /// TLC's replay of an expansion after an invariant failed to evaluate
 /// (`doNext(cTool, predErrState)`), which goes on past the successor that failed, and what its
 /// worker generated before the next-state relation failed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Replay {
+    /// The underlying exception Worker.run reports after a successor check under -continue.
+    pub rethrown: Option<Box<WorkerError>>,
     /// Whether TLC's worker generated a successor of the state it was expanding before the
     /// next-state relation failed: it then doesn't check the state for deadlock, nor the
     /// postconditions on the trace it rebuilds for them (`Worker.run`).
@@ -1081,6 +1091,7 @@ impl<'ir> Rebuilder<'ir> {
         site: Site,
         is_successor_generated: &mut bool,
     ) -> Result<Failure, Unsupported> {
+        let is_continued = self.is_continued;
         // TLC 1.7.4 streams the lazy bounds of a quantifier rather than enumerating them in order,
         // and words some messages apart, neither of which is ported.
         if self.evaluator().is_174() {
@@ -2291,6 +2302,19 @@ impl<'ir> Rebuilder<'ir> {
                 }
                 Some(ReplayFailure::Nested(call_stack, exit_code)) => (call_stack, None, exit_code),
             };
+            let rethrown = is_continued.then(|| {
+                let (code, text, tool_text) = report(&message, true, error.runtime_exception);
+                Box::new(WorkerError {
+                    code,
+                    text,
+                    tool_text,
+                    exit_code: match code {
+                        ASSERT_FAILED => VIOLATION_ASSERT,
+                        UNDEFINED_IDENTIFIER => ERROR_CONFIG_PARSE,
+                        _ => FAILURE_ERROR,
+                    },
+                })
+            });
             return Ok(Failure {
                 code,
                 message: format!("{headline}\n{}", message.text),
@@ -2300,7 +2324,10 @@ impl<'ir> Rebuilder<'ir> {
                 printed,
                 fingerprint,
                 state: None,
-                replay: replayed.replay,
+                replay: Replay {
+                    rethrown,
+                    ..replayed.replay
+                },
             });
         }
         // TLC reports an error adding a state to the behavior graphs as one in the next states

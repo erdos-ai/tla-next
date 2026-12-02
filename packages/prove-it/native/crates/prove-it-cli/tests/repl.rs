@@ -76,6 +76,33 @@ fn prints_a_value_as_tlc_words_it() {
 }
 
 #[test]
+fn prints_products_of_enumerations_without_comparing_any() {
+    for (expression, value) in [
+        ("[{Any} -> {2, 1}]", "{(ANY :> 1), (ANY :> 2)}"),
+        ("{Any} \\X {2, 1}", "{<<ANY, 1>>, <<ANY, 2>>}"),
+        (
+            "[x: {Any}, y: {2, 1}]",
+            "{[x |-> ANY, y |-> 1], [x |-> ANY, y |-> 2]}",
+        ),
+        ("[{Any} -> 1..2000]", "[{ANY} -> 1..2000]"),
+        (r#"[{} -> {"λ" :> 2}]"#, "{<<>>}"),
+    ] {
+        assert_eq!(printed(expression), format!("{value}{EOL}"), "{expression}");
+    }
+}
+
+#[test]
+fn prints_functions_whose_non_field_names_are_known() {
+    for (expression, value) in [
+        (r#"("λ" :> 2) @@ ("!" :> 1)"#, r#"("λ" :> 2 @@ "!" :> 1)"#),
+        (r#""WF_λ" :> 2"#, r#"("WF_λ" :> 2)"#),
+        (r#""SF_λ" :> 2"#, r#"("SF_λ" :> 2)"#),
+    ] {
+        assert_eq!(printed(expression), format!("{value}{EOL}"), "{expression}");
+    }
+}
+
+#[test]
 fn evaluates_with_the_modules_the_repl_extends() {
     for (expression, value) in [
         // Sequences, FiniteSets, Bags and TLC, and the Integers that Reals extends.
@@ -159,6 +186,10 @@ fn declines_what_it_does_not_follow() {
         (
             &["PrintT([i \\in 1..40 |-> i * 1000000])"][..],
             "the REPL on a print of a value TLC's printer breaks",
+        ),
+        (
+            &[r#"[{Any} -> {"λ" :> 2}]"#][..],
+            "the REPL on a value whose text the evaluator doesn't know",
         ),
         (&["UNION 1"][..], "the REPL on a value TLC fails to print"),
         (

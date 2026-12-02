@@ -151,6 +151,20 @@ impl Host for SourcesHost {
         self.sources.get_bytes(format!("bytes:{}", path.display()))
     }
 
+    fn glob_entry_exists(&self, path: &Path) -> Option<bool> {
+        if self.is_library {
+            return None;
+        }
+        match self
+            .get(format!("class-origin:{}", path.display()))
+            .as_deref()
+        {
+            Some("present") => Some(true),
+            Some("absent") => Some(false),
+            _ => None,
+        }
+    }
+
     fn list_directory(&self, path: &Path) -> Option<Vec<Entry>> {
         parse_entries(&self.get(format!("entries:{}", path.display()))?)
     }

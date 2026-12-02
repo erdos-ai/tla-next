@@ -494,6 +494,9 @@ pub trait Reporter {
     /// In place of `dumped`, where the store may hold a value of a state that it prints otherwise
     /// than TLC writes it: why.
     fn undumped(&mut self, _reason: &'static str) {}
+    fn first_dot_state(&mut self, _store: &Store, _log: &DotLog) -> Result<(), &'static str> {
+        Ok(())
+    }
     /// What TLC's `DotStateWriter` wrote as the search went, for `-dump dot`: once, as the search
     /// ends, where `Settings::is_dot_dumped`, with the states in ids of `store`.
     fn dotted(&mut self, _store: &Store, _log: &DotLog) {}
@@ -2320,6 +2323,11 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                 fingerprint,
                 state: machine.current().to_vec(),
             });
+            if dot.writes.len() == 1 && !machine.program.holds_collapsed() {
+                self.reporter
+                    .first_dot_state(&machine.store, dot)
+                    .map_err(Bail)?;
+            }
         }
         if !matches!(found, Some((_, Ok(_)))) {
             if is_in_model {

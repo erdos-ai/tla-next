@@ -77,11 +77,80 @@ pub struct Entry {
     pub modified: f64,
 }
 
+pub(crate) fn same_file(first: &Path, second: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let a = std::fs::metadata(first)?;
+        let b = std::fs::metadata(second)?;
+        Ok(a.dev() == b.dev() && a.ino() == b.ino())
+    }
+    #[cfg(windows)]
+    {
+        Ok(file_id(first)? == file_id(second)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (first, second);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(windows)]
+fn file_id(path: &Path) -> std::io::Result<[u64; 3]> {
+    use std::ffi::c_void;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            len: u32,
+        ) -> i32;
+    }
+    let file = std::fs::File::options().access_mode(0x80).open(path)?;
+    // FILE_ID_INFO has the 64-bit volume serial number followed by the 128-bit file ID.
+    let mut id = [0u64; 3];
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            18,
+            id.as_mut_ptr().cast(),
+            std::mem::size_of_val(&id) as u32,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(id)
+    }
+}
+
 pub fn is_directory_there<H: Host + ?Sized>(host: &H, path: &Path) -> bool {
     let text = path.to_string_lossy();
     host.platform()
         .last_separator(&text)
         .is_none_or(|end| host.is_file(Path::new(&text[..end.max(1)])))
+}
+
+struct HostWriter<'a, H: ?Sized> {
+    host: &'a H,
+    path: PathBuf,
+}
+
+impl<H: Host + ?Sized> std::io::Write for HostWriter<'_, H> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.host.write_file(&self.path, bytes, true) {
+            Ok(bytes.len())
+        } else {
+            Err(std::io::Error::other("host write failed"))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 pub trait Host {
@@ -145,6 +214,29 @@ pub trait Host {
     fn write_file(&self, _path: &Path, _bytes: &[u8], _is_appended: bool) -> bool {
         false
     }
+    /// Opens a writer, truncating the destination. A host without an OS error returns Err(None).
+    fn create_file(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn std::io::Write + '_>, Option<std::io::Error>> {
+        if self.write_file(path, &[], false) {
+            Ok(Box::new(HostWriter {
+                host: self,
+                path: path.to_owned(),
+            }))
+        } else {
+            Err(None)
+        }
+    }
+
+    fn write_snapshot(&self, _graph: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        if self.write_file(path, bytes, false) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("host snapshot write failed"))
+        }
+    }
+
     fn keep_file(&self, path: &Path) -> bool {
         !self.is_file_system() || tla_values::written::keep_file(path).is_ok()
     }
@@ -169,6 +261,14 @@ pub trait Host {
     fn list_directory(&self, _path: &Path) -> Option<Vec<Entry>> {
         None
     }
+    /// Whether the entry exists, including a dangling link (Node's glob uses lstat).
+    fn glob_entry_exists(&self, _path: &Path) -> Option<bool> {
+        None
+    }
+    /// A glob descends only into directory entries that are not symbolic links.
+    fn glob_entries(&self, _path: &Path) -> Option<Vec<(String, std::fs::FileType)>> {
+        None
+    }
     /// Applies an operation on the files tlapm's command line held back until its run ended;
     /// whether it could.
     fn apply(&self, _operation: &FileOperation) -> bool {
@@ -178,6 +278,10 @@ pub trait Host {
     /// do (`Settings::json_files`).
     fn is_file_system(&self) -> bool {
         true
+    }
+    /// Whether std::fs operates on this host's files directly, including during a staged check.
+    fn has_direct_file_access(&self) -> bool {
+        false
     }
     /// For a host that answers for the files itself, the bytes of a file the spec reads, as the
     /// Json module's operators do, or none where there is none; it learns of one it hasn't read
@@ -247,6 +351,10 @@ impl SystemHost {
 }
 
 impl Host for SystemHost {
+    fn has_direct_file_access(&self) -> bool {
+        true
+    }
+
     fn is_input_terminal(&self) -> bool {
         use std::io::IsTerminal as _;
         std::io::stdin().is_terminal()
@@ -309,6 +417,47 @@ impl Host for SystemHost {
             .is_ok()
     }
 
+    fn create_file(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn std::io::Write + '_>, Option<std::io::Error>> {
+        Ok(Box::new(std::fs::File::create(path).map_err(Some)?))
+    }
+
+    fn write_snapshot(&self, graph: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        use tla_values::written;
+        let source = std::fs::metadata(graph)?;
+        if !source.is_file() {
+            return Err(std::io::Error::other("cannot snapshot a special file"));
+        }
+        let mark = written::mark();
+        let result = (|| {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_file() && same_file(graph, path)? => {
+                    return Err(std::io::Error::other(
+                        "graph and snapshot are the same file",
+                    ));
+                }
+                Ok(_) => written::replace_existing(path)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            written::keep_file(path)?;
+            let mut options = std::fs::File::options();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                options.mode(source.permissions().mode());
+            }
+            std::io::Write::write_all(&mut options.open(path)?, bytes)?;
+            // DotStateWriter reopens the copied file to append its closing ranks and legend.
+            std::fs::File::options().append(true).open(path).map(|_| ())
+        })();
+        written::release(mark);
+        result
+    }
+
     fn read_bytes(&self, path: &Path) -> Option<Vec<u8>> {
         std::fs::read(path).ok()
     }
@@ -340,6 +489,25 @@ impl Host for SystemHost {
                     name: entry.file_name().to_string_lossy().into_owned(),
                     modified: get_modified(&entry.path())?,
                 })
+            })
+            .collect()
+    }
+
+    fn glob_entry_exists(&self, path: &Path) -> Option<bool> {
+        Some(std::fs::symlink_metadata(path).is_ok())
+    }
+
+    fn glob_entries(&self, path: &Path) -> Option<Vec<(String, std::fs::FileType)>> {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return Some(Vec::new());
+        };
+        entries
+            .map(|entry| {
+                let entry = entry.ok()?;
+                Some((
+                    entry.file_name().into_string().ok()?,
+                    entry.file_type().ok()?,
+                ))
             })
             .collect()
     }

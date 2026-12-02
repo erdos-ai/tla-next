@@ -65,14 +65,42 @@ pub(crate) fn combination_sort_failures() -> usize {
 }
 
 pub fn enumerate(lazy: &Lazy) -> Evaluated<Vec<Value>> {
-    let elements = enumerate_lazy(lazy)?;
+    let elements = enumerate_lazy(lazy, sorted)?;
     if matches!(lazy, Lazy::Subset(_)) {
         count_ordered_walk();
     }
     Ok(elements)
 }
 
-fn enumerate_lazy(lazy: &Lazy) -> Evaluated<Vec<Value>> {
+pub(crate) fn product_in_print_order(lazy: &Lazy) -> bool {
+    // After size() normalizes each SetEnumValue, toSetEnum() marks the product normalized.
+    let normalized = |set: &Value| {
+        matches!(set, Value::Set(_) | Value::Interval(..))
+            && crate::value::has_java_set_representation(set)
+    };
+    match lazy {
+        Lazy::FunctionSet(domain, range) => normalized(domain) && normalized(range),
+        Lazy::RecordSet(fields, _) => fields.iter().all(|(_, set)| normalized(set)),
+        Lazy::Product(factors) => factors.iter().all(normalized),
+        _ => false,
+    }
+}
+
+pub(crate) fn enumerate_printed_product(lazy: &Lazy) -> Evaluated<Vec<Value>> {
+    enumerate_lazy(
+        lazy,
+        if product_in_print_order(lazy) {
+            Ok
+        } else {
+            sorted
+        },
+    )
+}
+
+fn enumerate_lazy(
+    lazy: &Lazy,
+    finish_product: fn(Vec<Value>) -> Evaluated<Vec<Value>>,
+) -> Evaluated<Vec<Value>> {
     // The Enumerators of `SetOfFcnsValue`, `SetOfRcdsValue` and `SetOfTuplesValue` take each
     // range's or component's first element, and a null one, an INSTANCE's THEOREM or ASSUME
     // literal TLC did not initialize, ends the enumeration: TLC enumerates nothing where the
@@ -174,7 +202,7 @@ fn enumerate_lazy(lazy: &Lazy) -> Evaluated<Vec<Value>> {
                     function
                 }
             };
-            sorted(tuples.into_iter().map(build).collect())
+            finish_product(tuples.into_iter().map(build).collect())
         }
         Lazy::RecordSet(fields, _) => {
             let sets = component_elements(fields.iter().map(|(_, set)| set), |index, set| {
@@ -188,7 +216,7 @@ fn enumerate_lazy(lazy: &Lazy) -> Evaluated<Vec<Value>> {
                 .iter()
                 .map(|(name, _)| Value::Str(Rc::clone(name)))
                 .collect();
-            sorted(
+            finish_product(
                 product(&sets)?
                     .into_iter()
                     .map(|values| Value::function(domain.clone(), values, Class::Record))
@@ -202,7 +230,7 @@ fn enumerate_lazy(lazy: &Lazy) -> Evaluated<Vec<Value>> {
                     format_value(factor)
                 )
             })?;
-            sorted(product(&sets)?.into_iter().map(Value::tuple).collect())
+            finish_product(product(&sets)?.into_iter().map(Value::tuple).collect())
         }
         // An intersection, a union or a difference TLC normalizes as it collects what its
         // Enumerator streams (`toSetEnum`), as it does a filter's.

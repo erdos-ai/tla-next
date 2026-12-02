@@ -355,14 +355,21 @@ impl Parsed {
         }
     }
 
-    pub fn get_user_files(&self) -> Vec<UserFile> {
+    pub fn resolve_user_files(&mut self, platform: Platform) -> Vec<UserFile> {
         self.options
-            .iter()
+            .iter_mut()
             .filter(|(option, _)| option == "-userFile")
-            .map(|(_, values)| UserFile {
-                path: values[0].clone(),
-                is_tool: values[1] == "true",
-                is_debug: values[2] == "true",
+            .map(|(_, values)| {
+                let path = &mut values[0];
+                *path = match platform {
+                    Platform::Windows => platform.get_java_path(path),
+                    Platform::Unix => tla_values::java_file_path(path),
+                };
+                UserFile {
+                    path: values[0].clone(),
+                    is_tool: values[1] == "true",
+                    is_debug: values[2] == "true",
+                }
             })
             .collect()
     }

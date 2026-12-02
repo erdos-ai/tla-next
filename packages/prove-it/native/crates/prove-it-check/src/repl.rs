@@ -128,6 +128,12 @@ impl Host for ReplHost<'_> {
     fn write_file(&self, path: &Path, bytes: &[u8], is_appended: bool) -> bool {
         self.host.write_file(path, bytes, is_appended)
     }
+    fn create_file(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn std::io::Write + '_>, Option<std::io::Error>> {
+        self.host.create_file(path)
+    }
     fn keep_file(&self, path: &Path) -> bool {
         self.host.keep_file(path)
     }
@@ -145,6 +151,9 @@ impl Host for ReplHost<'_> {
     }
     fn apply(&self, operation: &FileOperation) -> bool {
         self.host.apply(operation)
+    }
+    fn has_direct_file_access(&self) -> bool {
+        self.host.has_direct_file_access()
     }
     fn is_file_system(&self) -> bool {
         self.host.is_file_system()
@@ -261,17 +270,13 @@ fn evaluate(
         Err(reason) => return Err(reason),
     };
     let ir = tla_ir::decode(&front.ir).map_err(|error| format!("the REPL's IR: {error:?}"))?;
-    let Some(definition) = ir.model.alias.as_ref().and_then(|alias| alias.definition) else {
-        return Err("the REPL on an expression the model doesn't hold".into());
-    };
     // `TLC.JavaTime`, which drops the sign bit of the seconds since the epoch.
     let java_time = host
         .now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| (since.as_secs() as i32) & i32::MAX);
     let replied = on_search_stack(|| {
-        Rebuilder::new(&ir)
-            .and_then(|mut rebuilder| rebuilder.reply(definition, held, java_time, is_first))
+        Rebuilder::new(&ir).and_then(|mut rebuilder| rebuilder.reply(held, java_time, is_first))
     })
     .map_err(|unsupported| unsupported.0)?;
     // `TLC.OUTPUT`, which the REPL flushes once the evaluation ends: after the text of a

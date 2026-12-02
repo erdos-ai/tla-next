@@ -69,8 +69,6 @@ const NOT_NATIVE: i32 = 1;
 const INCOMPLETE_INITIAL_STATE: &str = "an initial state that isn't complete";
 const DUMP_PART_BYTES: usize = 1 << 20;
 
-const GLOB_CHARACTERS: [char; 4] = ['*', '?', '[', '{'];
-
 /// The system properties that change what SANY's XMLExporter prints: SemanticNode's plain
 /// formulae and SANY's errors on stderr. XMLExporter reads no other property of TLC's.
 const XML_EXPORTER_PROPERTIES: [&str; 2] = [
@@ -249,28 +247,33 @@ fn may_build_lazy_value(ir: &tla_ir::Ir) -> bool {
 /// does, which creates the file or empties it. TLC reports one it can't create as it reads the
 /// option, before any later argument; the exit code of that report, or of the decline, is the
 /// error.
-fn create_user_files(parsed: &Parsed, java: &Java, output: &mut Output<'_>) -> Result<(), i32> {
-    for file in parsed.get_user_files() {
+fn create_user_files(parsed: &mut Parsed, java: &Java, output: &mut Output<'_>) -> Result<(), i32> {
+    for file in parsed.resolve_user_files(output.host.platform()) {
         let path = Path::new(&file.path);
-        if !output.host.keep_file(path) {
+        if output.host.keep_file(path) {
+            match output.host.create_file(path).map(drop) {
+                Ok(()) => continue,
+                Err(None) if output.host.can_write(path) => {
+                    return Err(not_native(
+                        output,
+                        "-userFile on a host without file writes",
+                    ));
+                }
+                Err(_) => {}
+            }
+        } else if !fails_to_open_for_writing(output.host, path) {
             return Err(not_native(
                 output,
                 "-userFile into a file it cannot restore",
             ));
         }
-        if output.host.write_file(path, b"", false) {
-            continue;
-        }
-        if !crate::host::is_directory_there(output.host, path) {
-            let mut printer = Printer::new(file.is_tool, true, output);
-            printer.is_debug = file.is_debug;
-            return Err(print_command_line_error(
-                &mut printer,
-                java,
-                "Error: Failed to create user output log file.",
-            ));
-        }
-        return Err(not_native(output, "-userFile into a file it can't create"));
+        let mut printer = Printer::new(file.is_tool, true, output);
+        printer.is_debug = file.is_debug;
+        return Err(print_command_line_error(
+            &mut printer,
+            java,
+            "Error: Failed to create user output log file.",
+        ));
     }
     Ok(())
 }
@@ -289,8 +292,8 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
     let parsed = match Parsed::parse_reading(args, is_tlc) {
         Ok(parsed) => parsed,
         Err((Stop::NotNative(what), _)) => return not_native(output, &what),
-        Err((Stop::MissingInvariant { index }, parsed)) => {
-            if let Err(code) = create_user_files(&parsed, java, output) {
+        Err((Stop::MissingInvariant { index }, mut parsed)) => {
+            if let Err(code) = create_user_files(&mut parsed, java, output) {
                 return code;
             }
             let _ = writeln!(
@@ -310,8 +313,8 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
         {
             return not_native(output, "-dump class, with a class path beyond the jar");
         }
-        Err((Stop::Error { message, is_tool }, parsed)) => {
-            if let Err(code) = create_user_files(&parsed, java, output) {
+        Err((Stop::Error { message, is_tool }, mut parsed)) => {
+            if let Err(code) = create_user_files(&mut parsed, java, output) {
                 return code;
             }
             let mut printer = Printer::new(is_tool, true, output);
@@ -322,8 +325,8 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
             return print_command_line_error(&mut printer, java, &message);
         }
         // TLC prints the usage text alone, with no message code even under -tool.
-        Err((Stop::Usage, parsed)) => {
-            if let Err(code) = create_user_files(&parsed, java, output) {
+        Err((Stop::Usage, mut parsed)) => {
+            if let Err(code) = create_user_files(&mut parsed, java, output) {
                 return code;
             }
             if parsed.has("-debug") && java.class_path.is_some() {
@@ -349,13 +352,13 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
 }
 
 pub(crate) fn check_parsed(
-    parsed: Parsed,
+    mut parsed: Parsed,
     args: &[String],
     java: &Java,
     is_tlc: bool,
     output: &mut Output<'_>,
 ) -> i32 {
-    if let Err(code) = create_user_files(&parsed, java, output) {
+    if let Err(code) = create_user_files(&mut parsed, java, output) {
         return code;
     }
     if let Some(run) = tla_values::written::current() {
@@ -390,38 +393,25 @@ pub(crate) fn check_parsed(
             );
         }
     }
-    // With -cleanup TLC deletes the `states` directory where it runs (TLC.java:1274), which the
-    // binary supports for a single spec on the filesystem.
+    // TLC takes Spec.cfg for a module of that name.
+    if is_tlc && parsed.positionals.iter().any(|path| path.ends_with(".cfg")) {
+        return not_native(output, "a module named as a configuration file");
+    }
+    let is_configured = parsed.has("-config");
+    let spec_paths =
+        match crate::glob::spec_paths(&parsed.positionals, is_tlc, is_configured, output.host) {
+            Ok(paths) => paths,
+            Err(reason) => return not_native(output, reason),
+        };
+    // TLC deletes the states directory on -cleanup before starting a single run.
     if parsed.has("-cleanup")
         && !parsed.has("-recover")
-        && (!output.host.is_file_system() || parsed.positionals.len() > 1)
+        && (!output.host.is_file_system() || spec_paths.len() > 1)
         && output.host.kind(&output.host.current_dir().join("states"))
             != crate::host::FileKind::Absent
     {
         return not_native(output, "-cleanup with a states directory to delete");
     }
-    // TLC takes Spec.cfg for a module of that name.
-    if is_tlc && parsed.positionals.iter().any(|path| path.ends_with(".cfg")) {
-        return not_native(output, "a module named as a configuration file");
-    }
-    if parsed
-        .positionals
-        .iter()
-        .any(|path| path.contains(GLOB_CHARACTERS))
-    {
-        return not_native(output, "globs");
-    }
-    let is_configured = parsed.has("-config");
-    // Like TLC, a spec named without an extension is the .tla file of that name.
-    let spec_paths: Vec<String> = parsed
-        .positionals
-        .iter()
-        .map(|path| match path.strip_suffix(".cfg") {
-            Some(stem) => format!("{stem}.tla"),
-            None if path.ends_with(".tla") => path.clone(),
-            None => format!("{path}.tla"),
-        })
-        .collect();
     if spec_paths.is_empty() {
         let _ = writeln!(output.err, "{USAGE}");
         return 1;
@@ -568,6 +558,57 @@ pub(crate) fn package_version() -> &'static str {
         .map_or("0.0.0", |(version, _)| version)
 }
 
+fn fails_to_open_for_writing(host: &dyn Host, path: &Path) -> bool {
+    host.is_file_system()
+        && host.kind(path) != crate::host::FileKind::Other
+        && std::fs::File::options()
+            .write(true)
+            .open(path)
+            .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
+}
+
+fn same_output_file(host: &dyn Host, first: &Path, second: &Path) -> bool {
+    if first == second {
+        return true;
+    }
+    if host.is_file_system()
+        && let Ok(same) = crate::host::same_file(first, second)
+    {
+        return same;
+    }
+    match (host.real_path(first), host.real_path(second)) {
+        (Some(first), Some(second)) => first == second,
+        _ => {
+            let current = host.current_dir();
+            let resolved = |path: &Path| {
+                host.platform()
+                    .resolve(&current.to_string_lossy(), &path.to_string_lossy())
+            };
+            resolved(first) == resolved(second)
+        }
+    }
+}
+
+fn discards_writes(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        std::fs::metadata(path).is_ok_and(|meta| {
+            meta.file_type().is_char_device()
+                && ["/dev/null", "/dev/full"].iter().any(|device| {
+                    std::fs::metadata(device).is_ok_and(|other| {
+                        other.file_type().is_char_device() && other.rdev() == meta.rdev()
+                    })
+                })
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 // TLC treats failure to open a dump file as a command-line error.
 fn print_unopenable_dump(printer: &mut Printer, java: &Java, path: &str) -> i32 {
     printer.line(&format!("Error: Unable to write to file {path}"));
@@ -643,6 +684,11 @@ pub(crate) enum Event {
     CoverageReported,
     SimulationProgress(u64, u64, i64),
     SimulationFile(String, String, mpsc::Sender<bool>),
+    InitialSnapshot {
+        graph: String,
+        state: String,
+        written: mpsc::Sender<bool>,
+    },
     Dumped(String),
     Continued(Box<ContinuedReport>),
     Declined(String),
@@ -682,6 +728,7 @@ pub(crate) struct Relay<'ir> {
     is_declined: bool,
     dfid: Option<u32>,
     is_dumped: bool,
+    dump_line_end: &'static str,
     dumped: Option<Result<usize, &'static str>>,
     dot: Option<DotOptions>,
     dotted: Option<Result<(String, bool), &'static str>>,
@@ -726,6 +773,7 @@ impl<'ir> Relay<'ir> {
             is_declined: false,
             dfid: None,
             is_dumped: false,
+            dump_line_end: Platform::NATIVE.line_end(),
             dumped: None,
             dot: None,
             dotted: None,
@@ -1343,6 +1391,34 @@ impl Reporter for Relay<'_> {
         }
     }
 
+    fn first_dot_state(
+        &mut self,
+        store: &Store,
+        log: &tla_engine::search::DotLog,
+    ) -> Result<(), &'static str> {
+        let Some(options) = self
+            .dot
+            .filter(|options| options.snapshot && !cfg!(target_arch = "wasm32"))
+        else {
+            return Ok(());
+        };
+        let [tla_engine::search::DotWrite::Initial { state, .. }] = &log.writes[..] else {
+            return Err("a snapshot before the first initial state");
+        };
+        let state = format_dot_state(self.ir, store, state)?;
+        let graph = crate::dot::format(log, &options, &[], &mut |_| Ok(state.clone()))?;
+        let (written, reply) = mpsc::channel();
+        let _ = self.sender.send(Event::InitialSnapshot {
+            graph,
+            state,
+            written,
+        });
+        match reply.recv() {
+            Ok(true) => Ok(()),
+            _ => Err("writing the first DOT snapshot"),
+        }
+    }
+
     fn dotted(&mut self, store: &Store, log: &tla_engine::search::DotLog) {
         let Some(options) = self.dot else {
             return;
@@ -1354,18 +1430,9 @@ impl Reporter for Relay<'_> {
             .iter()
             .map(|action| ir.texts[action.name as usize].to_string())
             .collect();
-        let mut state_text = |state: &[Id]| -> Result<String, &'static str> {
-            if state.len() != ir.variables.len() {
-                return Err("-dump dot of states other than the variables' values");
-            }
-            let texts = state
-                .iter()
-                .map(|&id| get_dumped_text(store, id))
-                .collect::<Option<Vec<_>>>()
-                .ok_or("dumping a value whose text depends on how TLC built it")?;
-            Ok(format_texts(ir, &texts))
-        };
-        let dotted = crate::dot::format(log, &options, &names, &mut state_text);
+        let dotted = crate::dot::format(log, &options, &names, &mut |state| {
+            format_dot_state(ir, store, state)
+        });
         if let Ok(text) = &dotted {
             let _ = self.sender.send(Event::Dumped(text.clone()));
         }
@@ -1394,9 +1461,10 @@ impl Reporter for Relay<'_> {
                     .collect::<Option<Vec<_>>>()
                     .ok_or("dumping a value whose text depends on how TLC built it")?;
                 text.push_str(&format!(
-                    "State {}:\n{}\n",
+                    "State {}:{eol}{}{eol}",
                     index + 1,
-                    format_texts(ir, &texts)
+                    format_texts(ir, &texts),
+                    eol = self.dump_line_end
                 ));
                 if text.len() >= DUMP_PART_BYTES {
                     let _ = self.sender.send(Event::Dumped(std::mem::take(&mut text)));
@@ -1408,6 +1476,18 @@ impl Reporter for Relay<'_> {
         }
         self.dumped = Some(written.map(|()| states.len() / width));
     }
+}
+
+fn format_dot_state(ir: &tla_ir::Ir, store: &Store, state: &[Id]) -> Result<String, &'static str> {
+    if state.len() != ir.variables.len() {
+        return Err("-dump dot of states other than the variables' values");
+    }
+    let texts = state
+        .iter()
+        .map(|&id| get_dumped_text(store, id))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("dumping a value whose text depends on how TLC built it")?;
+    Ok(format_texts(ir, &texts))
 }
 
 fn get_dumped_text(store: &Store, id: Id) -> Option<String> {
@@ -1634,6 +1714,82 @@ fn print_initial_states(printer: &mut Printer, generated: u64, distinct: u64) {
     }
 }
 
+fn create_unique_metadir(current: &Path, run: &str) -> std::io::Result<String> {
+    use std::fs::DirBuilder;
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    use std::io::ErrorKind;
+
+    let path = current.join(run);
+    let parent = path.parent().expect("a timestamped directory has a parent");
+    tla_values::written::create_dir_all(parent)?;
+    let mut options = DirBuilder::new();
+    match tla_values::written::create_dir(&path, options.recursive(false)) {
+        Ok(()) => return Ok(run.to_owned()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    // Files.createTempDirectory returns an absolute path with an unsigned decimal suffix.
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut options, 0o700);
+    let mut suffix = RandomState::new().build_hasher().finish();
+    loop {
+        let candidate = current.join(format!("{run}{suffix}"));
+        match tla_values::written::create_dir(&candidate, &options) {
+            Ok(()) => return Ok(candidate.to_string_lossy().into_owned()),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                suffix = suffix.wrapping_add(1)
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn make_metadir(
+    printer: &mut Printer<'_>,
+    metadir: Option<&str>,
+    main_file: &str,
+    started: std::time::SystemTime,
+) -> Result<String, i32> {
+    let platform = printer.host.platform();
+    let root = match metadir {
+        Some(metadir) => format!("{metadir}{}", std::path::MAIN_SEPARATOR),
+        None => match Path::new(main_file).parent() {
+            Some(parent) if Path::new(main_file).is_absolute() => {
+                parent.join("states").display().to_string()
+            }
+            _ => "states".into(),
+        },
+    };
+    let name = crate::time::format_metadir_date(started, printer.host.zone());
+    let run = platform.join(&root, &name);
+    let run = match platform {
+        Platform::Unix => tla_values::java_file_path(&run),
+        Platform::Windows => platform.get_java_path(&run),
+    };
+    create_unique_metadir(&printer.host.current_dir(), &run).map_err(|error| {
+        if printer.is_debug
+            || (platform == Platform::Windows && matches!(error.raw_os_error(), Some(123 | 161)))
+        {
+            return report_not_native(printer, "a directory it can't make as TLC's metadir");
+        }
+        let message =
+            format!("TLC could not make a directory {run} for the disk files it needs to write.");
+        let message = if printer.is_tool {
+            format!("@!@!@STARTMSG 2163:0 @!@!@\n{message}\n@!@!@ENDMSG 2163 @!@!@")
+        } else {
+            message
+        };
+        printer.note_java_lines(&[
+            &format!("Exception in thread \"main\" util.Assert$TLCRuntimeException: {message}"),
+            "\tat util.Assert.fail(Assert.java:86)",
+            "\tat util.FileUtil.makeMetaDir(FileUtil.java:300)",
+            "\tat tlc2.TLC.handleParameters(TLC.java:1283)",
+            "\tat tlc2.TLC.main(TLC.java:320)",
+        ]);
+        1
+    })
+}
+
 fn check_spec(
     spec_path: &str,
     main_file: &str,
@@ -1754,56 +1910,21 @@ fn check_spec(
     {
         return report_not_native(printer, reason);
     }
-    // TLC reports the recovery directory with a trailing separator.
-    let checkpoint_run = match (checkpoint_millis, native_recover) {
-        (None, _) => None,
-        (Some(_), Some(directory)) => Some(format!("{directory}/")),
-        (Some(_), None) => {
-            let root = match args.first("-metadir") {
-                Some(metadir) => metadir.to_string(),
-                None => match Path::new(spec_path).parent() {
-                    Some(parent) if Path::new(spec_path).is_absolute() => {
-                        format!("{}/states", parent.display())
-                    }
-                    _ => "states".into(),
-                },
-            };
-            let name = crate::time::format_metadir_date(started, printer.host.zone());
-            let run = if root.is_empty() {
-                name
-            } else {
-                tla_values::java_file_path(&format!("{root}/{name}"))
-            };
-            let directory = printer.host.current_dir().join(&run);
-            // TLC makes a directory of another name beside one that is there already.
-            if std::fs::symlink_metadata(&directory).is_ok() {
-                return report_not_native(printer, "-checkpoint into a metadir already there");
-            }
-            if tla_values::written::create_dir_all(&directory).is_err() {
-                if printer.is_debug || printer.host.platform() == Platform::Windows {
-                    return report_not_native(
-                        printer,
-                        "-checkpoint into a directory it can't make",
-                    );
-                }
-                let message = format!(
-                    "TLC could not make a directory {run} for the disk files it needs to write."
-                );
-                let message = if printer.is_tool {
-                    format!("@!@!@STARTMSG 2163:0 @!@!@\n{message}\n@!@!@ENDMSG 2163 @!@!@")
-                } else {
-                    message
-                };
-                printer.note(&format!(
-                    "Exception in thread \"main\" util.Assert$TLCRuntimeException: {message}\n\
-                     \tat util.Assert.fail(Assert.java:86)\n\
-                     \tat util.FileUtil.makeMetaDir(FileUtil.java:300)\n\
-                     \tat tlc2.TLC.handleParameters(TLC.java:1283)\n\
-                     \tat tlc2.TLC.main(TLC.java:320)"
-                ));
-                return 1;
-            }
-            Some(run)
+    let needs_dump_metadir = dump
+        .and_then(|values| values.last())
+        .is_some_and(|file| file.starts_with("${metadir}"));
+    if needs_dump_metadir && !printer.host.has_direct_file_access() {
+        return report_not_native(printer, "-dump into the meta directory on a host's files");
+    }
+    let recovering = recover.map(|directory| format!("{directory}{}", std::path::MAIN_SEPARATOR));
+    let metadir = if checkpoint_millis.is_none() && !needs_dump_metadir {
+        None
+    } else if let Some(directory) = &recovering {
+        Some(directory.clone())
+    } else {
+        match make_metadir(printer, args.first("-metadir"), main_file, started) {
+            Ok(run) => Some(run),
+            Err(status) => return status,
         }
     };
     // TLC opens dumps before printing its version or recovering, after expanding `${metadir}`.
@@ -1811,40 +1932,85 @@ fn check_spec(
         Some([word, _]) => Some(DotOptions::parse(word)),
         _ => None,
     };
+    let dot_header = dot.map(|options| options.header());
+    let mut dump_writer = None;
     let dump = match dump {
         None => None,
-        Some([.., file]) if file.starts_with("${metadir}") => {
-            return report_not_native(printer, "-dump into the meta directory");
-        }
         Some(values) => {
             let (file, suffix) = match values {
                 [file] => (file, ".dump"),
                 [_, file] => (file, ".dot"),
                 _ => return report_not_native(printer, "-dump"),
             };
-            let path = if file.ends_with(suffix) {
+            let mut path = if file.ends_with(suffix) {
                 file.clone()
             } else {
                 format!("{file}{suffix}")
             };
-            let is_unopenable = !printer.host.is_plain()
-                && (!crate::host::is_directory_there(printer.host, Path::new(&path))
-                    || printer.host.kind(Path::new(&path)) == crate::host::FileKind::Directory);
-            if is_unopenable {
+            if needs_dump_metadir && let Some(directory) = &metadir {
+                path = path.replace("${metadir}", directory);
+                if simulation.is_none() {
+                    printer.metadir = Some(printer.host.current_dir().join(directory));
+                }
+            }
+            let file = Path::new(&path);
+            if !printer.host.is_plain()
+                && (!crate::host::is_directory_there(printer.host, file)
+                    || printer.host.kind(file) == crate::host::FileKind::Directory)
+            {
                 return print_unopenable_dump(printer, java, &path);
             }
-            if let [word, _] = values {
-                // TLC's workers, its depth-first search and its simulator write the graph in
-                // orders of their own.
+            const KEPT_DUMP_BYTES: u64 = 64 << 20;
+            if printer.host.has_direct_file_access() {
+                let large = std::fs::metadata(file)
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() > KEPT_DUMP_BYTES);
+                let kept = !large && (printer.host.keep_file(file) || discards_writes(file));
+                if !kept {
+                    if fails_to_open_for_writing(printer.host, file) {
+                        return print_unopenable_dump(printer, java, &path);
+                    }
+                    let reason = if dfid.is_some() {
+                        "-dfid with -dump into a file it can't keep"
+                    } else if native_recover.is_some() {
+                        "-recover with -dump into a file it can't keep"
+                    } else {
+                        "-dump into a file it cannot restore"
+                    };
+                    if !large
+                        || dfid.is_some()
+                        || native_recover.is_some()
+                        || tla_values::written::keep_large_file(file).is_err()
+                    {
+                        return report_not_native(printer, reason);
+                    }
+                }
+            }
+            dump_writer = match printer.host.create_file(file) {
+                Ok(mut writer) => {
+                    if let Some(header) = &dot_header {
+                        let _ = writer.write_all(header.as_bytes());
+                    }
+                    Some(writer)
+                }
+                Err(Some(_)) => return print_unopenable_dump(printer, java, &path),
+                Err(None) if !printer.host.can_write(file) => {
+                    return print_unopenable_dump(printer, java, &path);
+                }
+                Err(None) => {
+                    return report_not_native(printer, "-dump on a host without writable files");
+                }
+            };
+            if dot.is_some() {
                 let why = if workers > 1 {
                     Some("-dump dot with several workers")
                 } else if dfid.is_some() {
                     Some("-dump dot with -dfid")
                 } else if simulation.is_some() {
                     Some("-dump dot in a simulation")
-                } else if DotOptions::parse(word).snapshot && path.matches(".dot").count() > 1 {
-                    // TLC names the snapshot by replacing every ".dot" of the path.
-                    Some("-dump dot,snapshot into a path with .dot before its suffix")
+                } else if dot.is_some_and(|options| options.snapshot)
+                    && printer.host.kind(file) == crate::host::FileKind::Other
+                {
+                    Some("a DOT snapshot of a graph written to a special file")
                 } else {
                     None
                 };
@@ -1852,43 +2018,17 @@ fn check_spec(
                     return report_not_native(printer, why);
                 }
             }
-            const KEPT_DUMP_BYTES: u64 = 64 << 20;
-            if printer.host.is_file_system() {
-                let is_keepable = std::fs::metadata(&path)
-                    .map_or(true, |metadata| metadata.len() <= KEPT_DUMP_BYTES);
-                let is_kept = is_keepable && printer.host.keep_file(Path::new(&path));
-                if !is_kept
-                    && [
-                        "-debug",
-                        "-terse",
-                        "-view",
-                        "-generate",
-                        crate::args::INVARIANT,
-                    ]
-                    .iter()
-                    .any(|flag| args.has(flag))
-                {
-                    return report_not_native(printer, "-dump into a file it cannot restore");
-                }
-                if !is_kept && dfid.is_some() {
-                    return report_not_native(
-                        printer,
-                        "-dfid with -dump into a file it can't keep",
-                    );
-                }
-                // Recovery can decline after writing the dump, so the original dump must be restorable.
-                if !is_kept && native_recover.is_some() {
-                    return report_not_native(
-                        printer,
-                        "-recover with -dump into a file it can't keep",
-                    );
-                }
-            }
-            if !printer.host.write_file(Path::new(&path), b"", false) {
-                if printer.host.open_failure(Path::new(&path), true).is_some() {
-                    return print_unopenable_dump(printer, java, &path);
-                }
-                return report_not_native(printer, "-dump into a file it can't create");
+            if let Some(user) = &printer.user_file
+                && (same_output_file(printer.host, user, file)
+                    || dot.is_some_and(|options| options.snapshot)
+                        && same_output_file(
+                            printer.host,
+                            user,
+                            Path::new(&path.replace(".dot", "_snapshot.dot")),
+                        ))
+            {
+                printer.user_file_is_dump = true;
+                crate::transaction::hold_until_end();
             }
             Some(path)
         }
@@ -3108,10 +3248,6 @@ fn check_spec(
     // still adds each state to the behavior graphs and stops at a tableau node that accepts every
     // behavior as it searches.
     let is_liveness_off = lncheck.as_deref() == Some("off");
-    // Where TLC's workers stop at an accepting node depends on how they interleave.
-    if is_liveness_off && workers > 1 && !ir.model.live_formula.is_empty() {
-        return report_not_native(printer, "-lncheck off with several workers");
-    }
     let is_dumped = dump.is_some();
     // Under -continue TLC reports each invariant and action property violated with its trace and
     // goes on. Where it checks more than those, the binary doesn't follow.
@@ -3195,7 +3331,7 @@ fn check_spec(
             "-recover of a spec whose initial states print, write, set registers or draw at random",
         );
     }
-    let checkpoint = match (&checkpoint_run, checkpoint_millis) {
+    let checkpoint = match (&metadir, checkpoint_millis) {
         (Some(run), Some(millis)) => {
             let directory = printer.host.current_dir().join(run);
             let every = if printer
@@ -3224,7 +3360,6 @@ fn check_spec(
     if let Some(directory) = native_recover.filter(|_| printer.metadir.is_none()) {
         printer.metadir = Some(printer.host.current_dir().join(directory));
     }
-    let recovering = native_recover.map(|directory| format!("{directory}/"));
     let json_files = if printer.host.is_file_system() {
         JsonFiles::System
     } else {
@@ -3326,7 +3461,6 @@ fn check_spec(
     let mut is_periodic_reached = false;
     let mut is_continued_past = false;
     let mut is_coverage_reached = false;
-    let mut is_dump_unwritten = false;
     let mut declined = None;
     let is_periodic = config.periodic.is_some();
     let is_scoped_substituted = config
@@ -3341,6 +3475,8 @@ fn check_spec(
     let is_report_negative = matches!(report, Some(crate::distributed::Report::Negative));
     let mut is_report_thrown = false;
     let mut waiting_since: Option<Instant> = None;
+    let mut snapshot_failure = None;
+    let dump_line_end = printer.host.platform().line_end();
     let mut waiting_initial = 0;
     let mut last_progress = (0, 0);
     let (outcome, assumed_printed, (dumped, dotted)) = alongside(
@@ -3358,6 +3494,7 @@ fn check_spec(
             relay.is_report_negative = is_report_negative;
             relay.is_periodic = is_periodic;
             relay.is_dumped = is_dumped && dot.is_none();
+            relay.dump_line_end = dump_line_end;
             relay.dot = dot;
             relay.is_scoped_substituted = is_scoped_substituted;
             relay.dfid = settings.dfid;
@@ -3469,7 +3606,7 @@ fn check_spec(
                         );
                     }
                     Event::Checkpointing => {
-                        let run = checkpoint_run.as_deref().unwrap_or_default();
+                        let run = metadir.as_deref().unwrap_or_default();
                         printer.print(2195, Level::None, &format!("Checkpointing of run {run}"));
                     }
                     Event::Checkpointed => {
@@ -3602,9 +3739,31 @@ fn check_spec(
                         declined = Some(reason);
                         break;
                     }
+                    Event::InitialSnapshot {
+                        graph,
+                        state,
+                        written,
+                    } => {
+                        let path = dump.as_deref().expect("the open DOT graph");
+                        let snapshot = path.replace(".dot", "_snapshot.dot");
+                        let result = printer.host.write_snapshot(
+                            Path::new(path),
+                            Path::new(&snapshot),
+                            graph.as_bytes(),
+                        );
+                        let _ = written.send(result.is_ok());
+                        if let Err(error) = result {
+                            snapshot_failure = Some((graph, state, snapshot, error.kind()));
+                        }
+                    }
                     Event::Dumped(text) => {
-                        let path = Path::new(dump.as_deref().unwrap_or_default());
-                        is_dump_unwritten |= !printer.host.write_file(path, text.as_bytes(), true);
+                        if let Some(writer) = &mut dump_writer {
+                            // StateWriter's PrintWriter suppresses I/O errors after opening.
+                            let body = dot_header
+                                .as_ref()
+                                .map_or(&*text, |header| &text[header.len()..]);
+                            let _ = writer.write_all(body.as_bytes());
+                        }
                     }
                 }
             }
@@ -3619,6 +3778,46 @@ fn check_spec(
             printer.host.write_file(Path::new(&path), &bytes, false);
         }
     }
+    if let Some((graph, state, path, error)) = snapshot_failure {
+        if printer.host.modeled_parent_runtime(is_java_launch)
+            != tla_front::model::ParentRuntime::ModeledTlcMasterJdk21
+            || printer.host.machine().system != "Linux"
+            || printer.is_debug
+            || args.has("-coverage")
+            || (error == std::io::ErrorKind::NotFound
+                && !dump
+                    .as_deref()
+                    .is_some_and(|name| Path::new(name).is_file()))
+            || !crate::dot::has_single_initial_assignment(&ir, &config)
+        {
+            return report_not_native(printer, "the Java stack for a failed DOT snapshot");
+        }
+        let Some((message, frames)) = crate::dot::snapshot_exception(&path, error) else {
+            return report_not_native(printer, "the Java stack for a failed DOT snapshot");
+        };
+        if let Some(writer) = &mut dump_writer {
+            let header = dot_header.as_ref().expect("the open DOT graph");
+            let _ = writer.write_all(&graph.as_bytes()[header.len()..]);
+        }
+        printer.note(&format!("{message}\n{frames}"));
+        printer.outcome.status = Some("error");
+        printer.report(
+            2102,
+            &format!("{message}\nWhile working on the initial state:\n{state}"),
+        );
+        print_statistics(
+            printer,
+            &Statistics {
+                generated: 1,
+                distinct: 1,
+                queued: 0,
+                depth: 1,
+            },
+            start,
+        );
+        print_finished(printer, start);
+        return 255;
+    }
     if is_report_thrown {
         let thrown = crate::distributed::NEGATIVE_REPORT;
         printer.print(
@@ -3631,9 +3830,6 @@ fn check_spec(
     }
     if let Some(reason) = declined {
         return report_not_native(printer, &reason);
-    }
-    if is_dump_unwritten {
-        return report_not_native(printer, "-dump into a file it can't write");
     }
     if is_periodic_reached {
         return report_not_native(
@@ -3670,37 +3866,61 @@ fn check_spec(
             | SearchOutcome::StartupException { .. }
             | SearchOutcome::AssumptionFailed { .. }
     );
-    // Under -continue TLC reports an error or a deadlock otherwise than it does without it, with
-    // other traces and exit codes, which the binary doesn't follow.
-    // WebAssembly's recursion bound stops the search as it would without -continue.
-    if is_continued
-        && !(dfid.is_some()
-            && matches!(
-                &outcome,
-                SearchOutcome::DfidLimited { .. } | SearchOutcome::DfidUnsupported { .. }
-            ))
-        && !matches!(
-            &outcome,
-            SearchOutcome::Complete { .. } | SearchOutcome::Declined(_)
-        )
-        && !matches!(&outcome, SearchOutcome::Stopped { reason, .. } if reason == tla_engine::machine::WEBASSEMBLY_TOO_DEEP)
-        // A deadlock and an initial state that violates a property's state predicate stop TLC
-        // under -continue too, as they do without it, where it went on past nothing before
-        // (`doNextSetErr` keeps no error state, `DoInitFunctor` throws).
-        && !(!is_continued_past
-            && matches!(
-                &outcome,
-                SearchOutcome::Stopped { violation: Some(violation), .. }
-                    if matches!(
-                        violation.kind,
-                        tla_engine::search::ViolationKind::Deadlock {
-                            accepted: None,
-                            atom: None
-                        } | tla_engine::search::ViolationKind::InitialPredicate(_)
-                    )
-            ))
-    {
-        return report_not_native(printer, "-continue to a search that stops");
+    if is_continued && dfid.is_some() && !is_stateless {
+        match &outcome {
+            SearchOutcome::Complete { .. }
+            | SearchOutcome::DfidLimited { .. }
+            | SearchOutcome::DfidUnsupported { .. } => {}
+            SearchOutcome::Stopped {
+                violation: Some(violation),
+                ..
+            } if matches!(
+                violation.kind,
+                ViolationKind::InitialPredicate(_)
+                    | ViolationKind::Deadlock {
+                        accepted: None,
+                        atom: None
+                    }
+            ) => {}
+            SearchOutcome::Stopped { reason, .. }
+                if reason == tla_engine::machine::WEBASSEMBLY_TOO_DEEP => {}
+            _ => return report_not_native(printer, "a DFID stop under -continue"),
+        }
+    }
+    if is_liveness_off && workers > 1 && !ir.model.live_formula.is_empty() {
+        let can_race = match &outcome {
+            SearchOutcome::Complete {
+                liveness: Some(live),
+                violation,
+                counts,
+                ..
+            } => match live.verdict {
+                // Another worker can expand an enqueued successor before a peer stops.
+                Verdict::Accepted { .. } => violation
+                    .as_ref()
+                    .is_none_or(|stop| stop.counts.distinct > 1),
+                Verdict::Holds | Verdict::Lasso { .. } => {
+                    // In a chain or a forest of unique successors, the discovery counts and
+                    // outdegrees do not depend on which worker takes each state.
+                    counts.distinct != counts.depth
+                        && (is_dumped
+                            || counts.generated - counts.initial_generated
+                                != counts.distinct - counts.initial_distinct)
+                }
+                _ => false,
+            },
+            SearchOutcome::Stopped {
+                violation: Some(stop),
+                ..
+            } => stop.counts.distinct > 1,
+            _ => false,
+        };
+        if can_race {
+            return report_not_native(
+                printer,
+                "a temporal search whose workers can race under -lncheck off",
+            );
+        }
     }
     // TLC takes a checkpoint as it stops at an error with states left on its queue, whatever the
     // interval (`ModelChecker.cleanup`), which the search doesn't.
@@ -3746,16 +3966,15 @@ fn check_spec(
         && dot.snapshot
     {
         let snapshot = path.replace(".dot", "_snapshot.dot");
-        if printer.host.is_file_system()
-            && tla_values::written::keep_file(Path::new(&snapshot)).is_err()
-        {
-            return report_not_native(printer, "-dump dot,snapshot into a file it can't keep");
-        }
-        if !printer
+        if printer
             .host
-            .write_file(Path::new(&snapshot), text.as_bytes(), false)
+            .write_snapshot(Path::new(path), Path::new(&snapshot), text.as_bytes())
+            .is_err()
         {
-            return report_not_native(printer, "-dump dot,snapshot into a file it can't create");
+            return report_not_native(
+                printer,
+                "-dump dot,snapshot whose copy failed while writing a state",
+            );
         }
     }
     // TLC counts into its cost model as it rebuilds the trace of each violation -continue carries
@@ -4142,6 +4361,9 @@ fn check_spec(
                     print_finished(printer, start);
                     Ok(NO_NEXT_ACTION)
                 }
+                _ if workers > 1 && is_continued_past => {
+                    Err("a stop after violations that workers can report out of order".into())
+                }
                 // With several workers, TLC's others take the states left on its queue and expand
                 // them as they race to the stop, and whichever worker adds a state two of a
                 // level step to is its parent in the trace: its trace and counts then differ
@@ -4272,6 +4494,9 @@ fn check_spec(
                             .to_string(),
                     )
                 }
+                ViolationKind::Error { site } if is_continued_past && is_initial_site(site) => {
+                    Err("a failure that replays continued initial-state violations".into())
+                }
                 ViolationKind::Error { site } => 'failure: {
                     let added = match violation.added.as_ref().map(|_| format_added(&violation)) {
                         Some(Err(why)) => break 'failure Err(why.to_string()),
@@ -4282,10 +4507,10 @@ fn check_spec(
                     let stop = ErrorStop {
                         added,
                         workers,
-                        dump: dump.as_deref().zip(match dumped {
+                        dumped: match dumped {
                             Some(Ok(written)) if dot.is_none() => Some(written),
                             _ => None,
-                        }),
+                        },
                         reason: &reason,
                         startup: &violation.startup,
                         store: &violation.store,
@@ -4348,7 +4573,7 @@ fn check_spec(
                                 )
                             }),
                     };
-                    print_failure(printer, &ir, &stop, start)
+                    print_failure(printer, &ir, &stop, start, dump_writer.as_mut())
                 }
                 // DFIDModelChecker checks no postcondition after an initial state's violation,
                 // which `print_violation` checks as the breadth-first model checker does.

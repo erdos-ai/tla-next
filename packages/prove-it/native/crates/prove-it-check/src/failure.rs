@@ -1,4 +1,3 @@
-use std::path::Path;
 use tla_engine::clock::Instant;
 
 use tla_engine::search::{DeadlockAtom, Violation};
@@ -42,8 +41,7 @@ pub struct ErrorStop<'a> {
     /// graphs, which comes after the trace and before the replay of the expansion.
     pub added: Option<Vec<String>>,
     pub workers: usize,
-    /// Dump path and state count before TLC appends replay successors.
-    pub dump: Option<(&'a str, usize)>,
+    pub dumped: Option<usize>,
 }
 
 struct Report {
@@ -102,6 +100,7 @@ pub fn print_failure(
     ir: &Ir,
     stop: &ErrorStop<'_>,
     start: Instant,
+    dump: Option<&mut Box<dyn std::io::Write + '_>>,
 ) -> Result<i32, String> {
     // TLC's worker adds the state to the behavior graph before it replays a failure in its next
     // states, which can fail or print in turn.
@@ -135,6 +134,14 @@ pub fn print_failure(
     if !ir.model.live_properties.is_empty() && !is_followed {
         return Err("a failure in a model with temporal properties".into());
     }
+    if printer.is_continued
+        && !is_initial
+        && (!matches!(stop.site, Site::Next | Site::Invariant(_))
+            || stop.reason == TOO_DEEP
+            || stop.reason == "a successor that isn't complete")
+    {
+        return Err("a worker failure -continue reports again while checking its successor".into());
+    }
     if stop.site == Site::Next && stop.reason == "a successor that isn't complete" {
         return print_incomplete(printer, ir, stop, start);
     }
@@ -148,18 +155,23 @@ pub fn print_failure(
             "an incomplete initial state the trace exploration spec's postcondition reads".into(),
         );
     }
-    let report = evaluate(
-        ir,
-        stop,
-        printer.is_tool,
-        printer.host.is_plain(),
-        printer
-            .host
-            .is_file_system()
-            .then(|| printer.made_paths.clone()),
-    )?;
+    let report = evaluate(ir, stop, printer)?;
     let failure = &report.failure;
-    if let Some((path, written)) = stop.dump
+    let continued_worker = printer.is_continued && !is_initial;
+    if continued_worker
+        && (failure.fingerprint.is_some()
+            || failure.replay.is_successor_generated
+            || failure.replay.is_failed
+            || matches!(stop.site, Site::Invariant(_)) && failure.replay.rethrown.is_none()
+            || !report.after.is_empty()
+            || report
+                .states
+                .iter()
+                .any(|state| !state.output.is_empty() || !state.alias_output.is_empty()))
+    {
+        return Err("a worker failure under -continue with an additional failure, effects or earlier successors".into());
+    }
+    if let (Some(writer), Some(written)) = (dump, stop.dumped)
         && !failure.replay.states.is_empty()
     {
         if failure.replay.is_state_unsorted {
@@ -172,18 +184,14 @@ pub fn print_failure(
             .enumerate()
             .map(|(index, texts)| {
                 format!(
-                    "State {}:\n{}\n",
+                    "State {}:{eol}{}{eol}",
                     written + index + 1,
-                    format_texts(ir, texts)
+                    format_texts(ir, texts),
+                    eol = printer.host.platform().line_end()
                 )
             })
             .collect();
-        if !printer
-            .host
-            .write_file(Path::new(path), text.as_bytes(), true)
-        {
-            return Err("-dump into a file it can't write".into());
-        }
+        let _ = writer.write_all(text.as_bytes());
     }
     if stop.replayed.is_some() && failure.fingerprint.is_some() {
         return Err("a state TLC fails to fingerprint with an ALIAS or a POSTCONDITION".into());
@@ -273,26 +281,31 @@ pub fn print_failure(
     // TLC prints the trace to the state it was expanding, and none for the initial predicate:
     // what the spec printed as it rebuilt the first state after the error, and each later state's
     // before the state (`printTrace`).
-    if let Some(first) = report.states.first() {
-        for line in &first.output {
-            printer.replayed(ir, line)?;
+    print_error_trace(printer, ir, &report.states)?;
+    let mut exit_code = failure.exit_code;
+    if continued_worker {
+        // Worker.run checks for deadlock after getNextStates throws. Otherwise the
+        // CallStackTool replay reports the error and its trace again under -continue.
+        if stop.site == Site::Next && ir.model.check_deadlock {
+            printer.outcome.status = Some("deadlock");
+            printer.report(code::DEADLOCK_REACHED, "Deadlock reached.");
+            print_error_trace(printer, ir, &report.states)?;
+            print_statistics(printer, &stop.statistics, start);
+            print_finished(printer, start);
+            return Ok(crate::check::DEADLOCK);
         }
-        printer.print(
-            code::BEHAVIOR_UP_TO_THIS_POINT,
-            Level::Error,
-            "The behavior up to this point is:",
-        );
-        for (position, step) in report.states.iter().enumerate() {
-            if position > 0 {
-                for line in &step.output {
-                    printer.replayed(ir, line)?;
-                }
-            }
-            for output in &step.alias_output {
-                printer.replayed(ir, output)?;
-            }
-            print_step(printer, &report.states, position, report.states.len())?;
+        if let Some(rethrown) = &failure.replay.rethrown {
+            let text = if printer.is_tool {
+                &rethrown.tool_text
+            } else {
+                &rethrown.text
+            };
+            printer.report(rethrown.code, text);
+            exit_code = rethrown.exit_code;
+        } else {
+            printer.report(failure.code, message);
         }
+        print_error_trace(printer, ir, &report.states)?;
     }
     // A successor TLC can't fingerprint fails again as TLC prints it with the trace.
     let is_replayed = failure
@@ -471,7 +484,32 @@ pub fn print_failure(
         summary.print(printer);
     }
     print_finished(printer, start);
-    Ok(failure.exit_code)
+    Ok(exit_code)
+}
+
+fn print_error_trace(printer: &mut Printer, ir: &Ir, steps: &[PrintedStep]) -> Result<(), String> {
+    if let Some(first) = steps.first() {
+        for line in &first.output {
+            printer.replayed(ir, line)?;
+        }
+        printer.print(
+            code::BEHAVIOR_UP_TO_THIS_POINT,
+            Level::Error,
+            "The behavior up to this point is:",
+        );
+        for (position, step) in steps.iter().enumerate() {
+            if position > 0 {
+                for line in &step.output {
+                    printer.replayed(ir, line)?;
+                }
+            }
+            for output in &step.alias_output {
+                printer.replayed(ir, output)?;
+            }
+            print_step(printer, steps, position, steps.len())?;
+        }
+    }
+    Ok(())
 }
 
 fn atoms_print(ir: &Ir) -> bool {
@@ -740,16 +778,18 @@ fn print_overflow(
     Ok(ERROR)
 }
 
-fn evaluate(
-    ir: &Ir,
-    stop: &ErrorStop<'_>,
-    is_tool: bool,
-    is_plain: bool,
-    reads_files: Option<Option<Vec<std::path::PathBuf>>>,
-) -> Result<Report, String> {
+fn evaluate(ir: &Ir, stop: &ErrorStop<'_>, printer: &Printer) -> Result<Report, String> {
+    let is_tool = printer.is_tool;
+    let is_plain = printer.host.is_plain();
+    let is_continued = printer.is_continued;
+    let reads_files = printer
+        .host
+        .is_file_system()
+        .then(|| printer.made_paths.clone());
     evaluate_on_search_stack(|| {
         let mut rebuilder = Rebuilder::new(ir)?;
-        if let Some(made_paths) = reads_files.clone() {
+        rebuilder.is_continued = is_continued;
+        if let Some(made_paths) = reads_files {
             rebuilder.set_reads_files(made_paths);
         }
         rebuilder.set_fingerprints(stop.fingerprints);

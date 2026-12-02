@@ -310,6 +310,7 @@ pub struct Printer<'o> {
     pub is_diff_trace: bool,
     pub alias_decline: Option<String>,
     pub user_file: Option<std::path::PathBuf>,
+    pub user_file_is_dump: bool,
     /// The trace's file of the trace exploration spec, where the directory -teSpecOutDir names
     /// isn't there as the check starts: `_TLCTrace`'s postcondition fails to write it, which only
     /// the report of a safety violation's trace follows, and takes it.
@@ -347,6 +348,7 @@ impl<'o> Printer<'o> {
             is_diff_trace: false,
             alias_decline: None,
             user_file: None,
+            user_file_is_dump: false,
             unplaced_trace_file: None,
         }
     }
@@ -713,6 +715,9 @@ impl<'o> Printer<'o> {
     /// writes to that file (`OUTPUT.write`), which it flushes as it ends.
     pub fn user_print(&mut self, text: &str) {
         match &self.user_file {
+            Some(_) if self.user_file_is_dump => {
+                self.decline("Print into a -userFile shared with a state dump");
+            }
             Some(path) => {
                 self.host
                     .write_file(path, format!("{text}\n").as_bytes(), true);
@@ -731,6 +736,13 @@ impl<'o> Printer<'o> {
     pub fn flush(&mut self) {
         let _ = self.out.flush();
         let _ = self.err.flush();
+    }
+
+    pub fn note_java_lines(&mut self, lines: &[&str]) {
+        self.flush();
+        for line in lines {
+            let _ = write!(self.err, "{line}{}", self.host.platform().line_end());
+        }
     }
 
     pub fn note(&mut self, text: &str) {

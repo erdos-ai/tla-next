@@ -9,6 +9,7 @@ mod dump_trace;
 mod failure;
 mod files;
 mod front;
+mod glob;
 mod host;
 pub mod host_path;
 mod inflate;

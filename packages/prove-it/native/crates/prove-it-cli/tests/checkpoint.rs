@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{MAIN_SEPARATOR, Path};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -42,11 +42,12 @@ fn ending(output: &str) -> Vec<&str> {
 // The checkpoint directory under `meta` the run made, once it holds a checkpoint.
 fn find_checkpoint(meta: &Path) -> Option<String> {
     let entry = std::fs::read_dir(meta).ok()?.flatten().next()?;
-    entry
-        .path()
-        .join("prove-it.chkpt")
-        .is_file()
-        .then(|| format!("meta/{}", entry.file_name().to_string_lossy()))
+    entry.path().join("prove-it.chkpt").is_file().then(|| {
+        Path::new("meta")
+            .join(entry.file_name())
+            .display()
+            .to_string()
+    })
 }
 
 // Wait past `transaction::HOLD` so checkpoint output has streamed before killing the run.
@@ -111,7 +112,9 @@ fn recovers_a_killed_run_from_its_checkpoint() {
 
     let (checkpoint, killed) = checkpoint_and_kill(&directory, "Grid");
     assert!(
-        killed.contains(&format!("Checkpointing of run {checkpoint}\n")),
+        killed
+            .lines()
+            .any(|line| line == format!("Checkpointing of run {checkpoint}")),
         "{killed}"
     );
     assert!(killed.contains("Checkpointing completed at ("), "{killed}");
@@ -121,9 +124,8 @@ fn recovers_a_killed_run_from_its_checkpoint() {
         &["-noTE", "-recover", &checkpoint, "Grid"],
     ));
     assert!(
-        recovered.contains(&format!(
-            "Starting recovery from checkpoint {checkpoint}/\n"
-        )),
+        recovered.lines().any(|line| line
+            == format!("Starting recovery from checkpoint {checkpoint}{MAIN_SEPARATOR}")),
         "{recovered}"
     );
     let Some((examined, queued)) = recovered_counts(&recovered) else {
@@ -165,7 +167,11 @@ fn recovers_as_tlc_with_assumptions_a_dump_and_other_settings() {
     let expected = ending(&through);
 
     let (checkpoint, _) = checkpoint_and_kill(&directory, "Grid");
-    let name = checkpoint.strip_prefix("meta/").expect("a run in meta");
+    let name = Path::new(&checkpoint)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert!(is_metadir_name(name), "{name}");
     let saved =
         std::fs::read(directory.join(&checkpoint).join("prove-it.chkpt")).expect("the checkpoint");
@@ -190,7 +196,7 @@ fn recovers_as_tlc_with_assumptions_a_dump_and_other_settings() {
     let (examined, _) = recovered_counts(&dumped).expect("a recovery");
     let distinct = distinct_found(&dumped).expect("a count of states");
     let dump = std::fs::read_to_string(directory.join("states.dump")).expect("the dump");
-    assert!(dump.starts_with("State 1:\n"), "{dump}");
+    assert_eq!(dump.lines().next(), Some("State 1:"), "{dump}");
     assert_eq!(
         dump.lines()
             .filter(|line| line.starts_with("State "))
@@ -216,7 +222,7 @@ fn recovers_as_tlc_with_assumptions_a_dump_and_other_settings() {
     ));
     assert!(
         reseeded.contains(&format!(
-            "Starting recovery from checkpoint {checkpoint}/\nWarning: {warning}\n\
+            "Starting recovery from checkpoint {checkpoint}{MAIN_SEPARATOR}\nWarning: {warning}\n\
              (Use the -nowarning option to disable this warning.)\nRecovery completed. "
         )),
         "{reseeded}"
@@ -292,6 +298,17 @@ fn recovers_as_tlc_with_assumptions_a_dump_and_other_settings() {
     std::fs::remove_dir_all(&directory).ok();
 }
 
+const EPOCH_METADIR: &str = "70-01-01-00-00-00.000";
+
+fn at_epoch(directory: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_prove-it"));
+    command
+        .current_dir(directory)
+        .env("TZ", "UTC")
+        .env("PROVE_IT_TEST_NOW", "0");
+    command
+}
+
 #[test]
 fn reports_a_metadir_it_cant_make_as_tlc() {
     let directory =
@@ -301,41 +318,98 @@ fn reports_a_metadir_it_cant_make_as_tlc() {
     std::fs::write(directory.join("Grid.tla"), SPEC).expect("a spec");
     std::fs::write(directory.join("Grid.cfg"), CONFIG).expect("a configuration");
     std::fs::write(directory.join("afile"), "").expect("a file in the metadir's way");
-    const STACK: &str = "\tat util.Assert.fail(Assert.java:86)\n\
-                         \tat util.FileUtil.makeMetaDir(FileUtil.java:300)\n\
-                         \tat tlc2.TLC.handleParameters(TLC.java:1283)\n\
-                         \tat tlc2.TLC.main(TLC.java:320)\n";
-    for (is_tool, message) in [
-        (
-            false,
-            "TLC could not make a directory afile/x/{name} for the disk files it needs to write.\n",
-        ),
-        (
-            true,
-            "@!@!@STARTMSG 2163:0 @!@!@\nTLC could not make a directory afile/x/{name} for the \
-             disk files it needs to write.\n@!@!@ENDMSG 2163 @!@!@\n",
-        ),
-    ] {
+    let path = Path::new("afile").join("x").join(EPOCH_METADIR);
+    let end = if cfg!(windows) { "\r\n" } else { "\n" };
+    for is_tool in [false, true] {
         let mut args = vec!["-noTE", "-checkpoint", "1", "-metadir", "afile//x/"];
         if is_tool {
             args.push("-tool");
         }
         args.push("Grid");
-        let output = run(&directory, &args);
+        let output = at_epoch(&directory).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty(), "{}", stdout(&output));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let (_, rest) = stderr.split_once("afile/x/").expect("the metadir");
-        let name = &rest[..21.min(rest.len())];
-        assert!(is_metadir_name(name), "{stderr}");
+        let message = format!(
+            "TLC could not make a directory {} for the disk files it needs to write.",
+            path.display()
+        );
+        let message = if is_tool {
+            format!("@!@!@STARTMSG 2163:0 @!@!@\n{message}\n@!@!@ENDMSG 2163 @!@!@")
+        } else {
+            message
+        };
         assert_eq!(
-            stderr.replace(name, "{name}"),
+            stderr,
             format!(
-                "Exception in thread \"main\" util.Assert$TLCRuntimeException: {message}{STACK}"
+                "Exception in thread \"main\" util.Assert$TLCRuntimeException: {message}{end}\
+                 \tat util.Assert.fail(Assert.java:86){end}\
+                 \tat util.FileUtil.makeMetaDir(FileUtil.java:300){end}\
+                 \tat tlc2.TLC.handleParameters(TLC.java:1283){end}\
+                 \tat tlc2.TLC.main(TLC.java:320){end}"
             )
         );
     }
     std::fs::remove_dir_all(&directory).ok();
+}
+
+#[test]
+fn checkpoints_beside_an_existing_run() {
+    let directory = std::env::temp_dir().join(format!(
+        "prove-it-cli-metadir-collision-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    let meta = directory.join("meta");
+    let original = meta.join(EPOCH_METADIR);
+    std::fs::create_dir_all(&original).unwrap();
+    std::fs::write(original.join("keep"), "previous run").unwrap();
+    std::fs::write(directory.join("Grid.tla"), SPEC).unwrap();
+    std::fs::write(directory.join("Grid.cfg"), CONFIG.replace("60", "3")).unwrap();
+    let args = ["-noTE", "-checkpoint", "1", "-metadir", "meta"];
+    let output = at_epoch(&directory)
+        .args(args)
+        .arg("Grid")
+        .env("PROVE_IT_TEST_CHECKPOINT_EVERY_LEVEL", "1")
+        .output()
+        .unwrap();
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let run = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Checkpointing of run "))
+        .expect("a checkpoint");
+    let reported = Path::new(run);
+    assert_eq!(
+        reported.parent().unwrap(),
+        common::get_working_path(&directory).join("meta")
+    );
+    let name = reported.file_name().unwrap().to_str().unwrap();
+    assert!(
+        name.strip_prefix(EPOCH_METADIR)
+            .and_then(|suffix| suffix.parse::<u64>().ok())
+            .is_some(),
+        "{name}"
+    );
+    assert_eq!(std::fs::read_dir(&meta).unwrap().count(), 1);
+
+    let declined = at_epoch(&directory)
+        .args(args)
+        .args(["-workers", "2", "-dump", "dot", "graph", "Grid"])
+        .output()
+        .unwrap();
+    common::assert_declined(
+        &declined,
+        "-dump dot with several workers",
+        "after the collision",
+    );
+    assert_eq!(std::fs::read_dir(&meta).unwrap().count(), 1);
+    assert!(!directory.join("graph.dot").exists());
+    assert_eq!(
+        std::fs::read_to_string(original.join("keep")).unwrap(),
+        "previous run"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

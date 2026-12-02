@@ -267,3 +267,21 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
+
+// StateWriter.println uses the platform separator around the LF-delimited state.
+pub fn expected_dump(text: &str) -> String {
+    if cfg!(windows) && text.starts_with("State ") {
+        text.lines()
+            .map(|line| {
+                let eol = if line.starts_with("State ") || line.is_empty() {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
+                format!("{line}{eol}")
+            })
+            .collect()
+    } else {
+        text.to_owned()
+    }
+}

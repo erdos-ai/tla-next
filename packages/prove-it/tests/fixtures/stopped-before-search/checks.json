@@ -7324,7 +7324,11 @@
       "config": "INIT Init\n",
       "isContinued": true
     },
-    "declined": "-continue to a search that stops"
+    "error": {
+      "name": "TlaEvaluationError",
+      "message": "No next state actions defined to generate successor states from."
+    },
+    "prints": []
   },
   {
     "test": "x = 0 / INIT Init|PROPERTY Inv|{}",

@@ -1,5 +1,7 @@
 //! The binary's order of strings against TLC built at d8fb231.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -156,7 +158,7 @@ fn orders_strings_by_the_tokens_of_the_modules_tlc_parses() {
         assert_eq!(untimed, read("trace-modules-recorded.txt"), "{workers}");
         assert_eq!(
             dump.as_deref(),
-            Some(read("trace-modules-recorded.dump").as_str()),
+            Some(common::expected_dump(&read("trace-modules-recorded.dump")).as_str()),
             "{workers}"
         );
     }

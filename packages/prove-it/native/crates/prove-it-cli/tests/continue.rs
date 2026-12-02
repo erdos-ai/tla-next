@@ -150,8 +150,96 @@ fn reports_an_action_property_violated_as_tlc() {
 }
 
 #[test]
+fn reports_a_stopping_error_after_a_continued_violation() {
+    let spec = "---- MODULE Stop ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = IF x = 0 THEN 1 ELSE 1 \\div (x - 1)\nInv == x = 0\n====\n";
+    let trace = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next line 5, col 9 to line 5, col 48 of module Stop>\nx = 1\n\n";
+    let error = "Error: The second argument of \\div is 0.\n";
+    for deadlock in [true, false] {
+        let config = format!(
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK {}\n",
+            if deadlock { "TRUE" } else { "FALSE" }
+        );
+        let (output, directory) = run_spec_with(
+            &format!("continue-failure-{deadlock}"),
+            spec,
+            &config,
+            &["-continue"],
+        );
+        let text = stdout(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(if deadlock { 11 } else { 255 }),
+            "{text}"
+        );
+        assert!(output.stderr.is_empty(), "{}", stderr(&output));
+        let second = if deadlock {
+            "Error: Deadlock reached.\n"
+        } else {
+            error
+        };
+        let stack = if deadlock {
+            ""
+        } else {
+            "Error: The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n0. Line 5, column 9 to line 5, column 48 in Stop\n1. Line 5, column 14 to line 5, column 48 in Stop\n2. Line 5, column 35 to line 5, column 48 in Stop\n\n\n"
+        };
+        let expected = format!(
+            "Error: Invariant Inv is violated.\n{trace}{error}{trace}{second}{trace}{stack}2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n"
+        );
+        assert_eq!(
+            text.split_once("Error: ")
+                .unwrap()
+                .1
+                .split_once("Finished in ")
+                .unwrap()
+                .0,
+            expected.strip_prefix("Error: ").unwrap()
+        );
+        let marked = run(&directory, &["-continue", "-tool", "-noTE", "Stop"]);
+        assert_eq!(marked.status.code(), output.status.code());
+        let marked_text = stdout(&marked);
+        let errors: Vec<_> = marked_text
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("@!@!@STARTMSG ")?
+                    .strip_suffix(":1 @!@!@")
+            })
+            .collect();
+        if deadlock {
+            assert_eq!(errors, ["2110", "2121", "2179", "2121", "2114", "2121"]);
+        } else {
+            assert_eq!(
+                errors,
+                ["2110", "2121", "2179", "2121", "2179", "2121", "2103"]
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[test]
+fn reports_the_exception_rethrown_by_a_failing_invariant_under_continue() {
+    let spec = "---- MODULE Stop ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == x = 0 \\/ 0 \\div 0 = 0\n====\n";
+    let (output, directory) = run_spec_with(
+        "continue-inv-error",
+        spec,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &["-continue"],
+    );
+    let text = stdout(&output);
+    let trace = "Error: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next line 5, col 9 to line 5, col 14 of module Stop>\nx = 1\n\n";
+    let error = "The second argument of \\div is 0.";
+    let expected = format!(
+        "Error: Evaluating invariant Inv failed.\n{error}\n{trace}Error: {error}\n{trace}2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\nThe average outdegree of the complete state graph is 1 (minimum is 1, the maximum 1 and the 95th percentile is 1).\nFinished in "
+    );
+    assert_eq!(output.status.code(), Some(255), "{text}");
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+    assert!(text.contains(&expected), "{text}");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn declines_continue_where_the_binary_doesnt_follow_tlc() {
-    let spec = "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == <>(x = 2)\nPost == TLCGet(\"distinct\") > 0\nView == x\nFail == x' = 1 \\div x\n====\n";
+    let spec = "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == <>(x = 2)\nPost == TLCGet(\"distinct\") > 0\nView == x\n====\n";
     for (test, config, reason) in [
         (
             "continue-temporal",
@@ -167,11 +255,6 @@ fn declines_continue_where_the_binary_doesnt_follow_tlc() {
             "continue-postcondition",
             "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
             "-continue with a POSTCONDITION",
-        ),
-        (
-            "continue-failure",
-            "INIT Init\nNEXT Fail\n",
-            "-continue to a search that stops",
         ),
     ] {
         let (output, directory) = run_spec_with(test, spec, config, &["-continue"]);
@@ -370,7 +453,7 @@ fn reports_invariants_sharing_a_conjunct_under_continue_as_tlc() {
 // TLC printed it at d8fb231 with `-workers 1`.
 #[test]
 fn reports_a_deadlock_under_continue_as_tlc() {
-    let spec = "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == <>(x = 2)\nPost == TLCGet(\"distinct\") > 0\nView == x\n====\n";
+    let spec = "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == <>(x = 2)\nPost == TLCGet(\"distinct\") > 0\nView == x\nInv == x # 2\n====\n";
     let (output, directory) = run_spec_with(
         "continue-deadlock",
         spec,
@@ -380,5 +463,18 @@ fn reports_a_deadlock_under_continue_as_tlc() {
     assert_eq!(output.status.code(), Some(11), "{}", stderr(&output));
     let expected = "Starting... (_)\nComputing initial states...\nFinished computing initial states: 1 distinct state generated at _.\nError: Deadlock reached.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next line 5, col 9 to line 5, col 27 of module Stop>\nx = 1\n\nState 3: <Next line 5, col 9 to line 5, col 27 of module Stop>\nx = 2\n\n3 states generated, 3 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 3.\nFinished in _ at (_)\n";
     assert_eq!(steady_lines(&stdout(&output)), steady_lines(expected));
+    std::fs::write(
+        directory.join("Stop.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    let continued = run(&directory, &["-continue", "-noTE", "Stop"]);
+    let (before, stopped) = expected.split_once("Error: Deadlock reached.\n").unwrap();
+    let (trace, _) = stopped.split_once("3 states generated,").unwrap();
+    let twice = format!(
+        "{before}Error: Invariant Inv is violated.\n{trace}Error: Deadlock reached.\n{stopped}"
+    );
+    assert_eq!(continued.status.code(), Some(11), "{}", stdout(&continued));
+    assert_eq!(steady_lines(&stdout(&continued)), steady_lines(&twice));
     std::fs::remove_dir_all(directory).expect("removed");
 }

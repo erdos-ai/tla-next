@@ -7,10 +7,7 @@ use tla_ir::DefinitionForm;
 
 use crate::Unsupported;
 use crate::eval::{Context, JAVA_METHOD_FAILED, ReplLine};
-use crate::print::{
-    format_value, holds_any_expansion, holds_unknown_key, null_prints, unexpanded_prints,
-    unsorted_prints,
-};
+use crate::print::{format_repl_value, null_prints, unexpanded_prints, unsorted_prints};
 use crate::rebuild::{Rebuilder, run};
 use crate::value::{RuntimeException, TlcMessage, Value, print_failure};
 
@@ -135,23 +132,28 @@ fn word_failure(message: &TlcMessage) -> Result<Reply, Unsupported> {
 }
 
 impl Rebuilder<'_> {
-    /// Evaluates the body of the definition at `index` of the IR's definitions as the REPL does,
+    /// Evaluates the expression retained as the IR's alias as the REPL does,
     /// `is_first` accounts for names SANY interned on earlier lines. `java_time` is the
     /// epoch seconds with the sign bit cleared. Returns `Err` for unsupported evaluations
     /// or exceptions that escape the REPL.
     pub fn reply(
         &mut self,
-        index: u32,
         held: &mut Held,
         java_time: i32,
         is_first: bool,
     ) -> Result<Replied, Unsupported> {
         let evaluator = self.evaluator();
         let ir = evaluator.ir;
-        let Some(&node) = ir.definitions.get(index as usize) else {
-            return unsupported("a definition the IR doesn't have");
+        let Some(&node) = ir
+            .model
+            .alias
+            .as_ref()
+            .and_then(|alias| alias.definition)
+            .and_then(|index| ir.definitions.get(index as usize))
+        else {
+            return unsupported("an expression the model doesn't hold");
         };
-        let definition = evaluator.definition(node).clone();
+        let definition = evaluator.definition(node);
         if !matches!(&definition.form, DefinitionForm::Operator(params) if params.is_empty()) {
             return unsupported("a definition with parameters");
         }
@@ -218,10 +220,9 @@ impl Rebuilder<'_> {
     ) -> Result<Reply, Unsupported> {
         match value {
             Ok(value) => {
-                if holds_unknown_key(&value) || holds_any_expansion(&value) {
+                let Some(text) = format_repl_value(&value) else {
                     return unsupported("a value whose text the evaluator doesn't know");
-                }
-                let text = format_value(&value);
+                };
                 let (nulls, unsorted, unexpanded) = counts;
                 if (null_prints(), unexpanded_prints()) != (nulls, unexpanded) {
                     return unsupported("a value TLC fails to print");

@@ -3,6 +3,8 @@
 
 mod common;
 
+use common::expected_dump;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -131,6 +133,86 @@ fn reports_what_tlc_reports_before_the_search() {
     assert_eq!(usage.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&usage.stderr).starts_with("Usage: tla-ts "));
     std::fs::remove_dir_all(directory).expect("removed");
+}
+
+#[test]
+fn reports_the_first_user_file_it_cannot_create() {
+    let directory = commit_directory("user-file-create");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("loop", directory.join("loop")).unwrap();
+    for path in [
+        ".",
+        "earlier/child",
+        #[cfg(unix)]
+        "loop",
+    ] {
+        std::fs::write(directory.join("earlier"), b"old contents").unwrap();
+        let output = run(
+            &directory,
+            &[
+                "tlc2.TLC",
+                "-userFile",
+                "earlier///",
+                "-tool",
+                "-userFile",
+                path,
+                "-userFile",
+                "later",
+                "-bogus",
+                "TCommit",
+            ],
+        );
+        let actual = stdout(&output);
+        assert_eq!(output.status.code(), Some(1), "{actual}");
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        assert_eq!(
+            actual
+                .lines()
+                .filter(|line| !line.starts_with("TLC2 Version "))
+                .collect::<Vec<_>>(),
+            [
+                "@!@!@STARTMSG 2262:0 @!@!@",
+                "@!@!@ENDMSG 2262 @!@!@",
+                "@!@!@STARTMSG 1102:1 @!@!@",
+                "Error: Failed to create user output log file.",
+                "Usage: java tlc2.TLC [-help] [-option] inputfile",
+                "@!@!@ENDMSG 1102 @!@!@",
+            ]
+        );
+        assert_eq!(std::fs::read(directory.join("earlier")).unwrap(), b"");
+        assert!(!directory.join("later").exists());
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn distinguishes_an_unwritable_user_file_from_one_it_cannot_restore() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = commit_directory("unreadable-user-file");
+    let log = directory.join("log");
+    for (mode, writable) in [(0o000, false), (0o200, true)] {
+        std::fs::write(&log, b"original").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(mode)).unwrap();
+        let unreadable = std::fs::File::open(&log).is_err();
+        let output = run(&directory, &["tlc2.TLC", "-userFile", "log", "-bogus"]);
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if unreadable {
+            assert_eq!(output.status.code(), Some(1));
+            if writable {
+                assert!(output.stdout.is_empty());
+                assert_eq!(
+                    stderr(&output),
+                    "prove-it: not native yet: -userFile into a file it cannot restore\n"
+                );
+            } else {
+                assert!(output.stderr.is_empty());
+                assert!(stdout(&output).ends_with("Error: Error: Failed to create user output log file.\nUsage: java tlc2.TLC [-help] [-option] inputfile\n"));
+            }
+            assert_eq!(std::fs::read(&log).unwrap(), b"original");
+        }
+    }
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 // Each output is what TLC at d8fb231 prints for the command line.
@@ -5101,7 +5183,7 @@ fn read_dump(directory: &Path, name: &str) -> String {
 fn dumps_every_state_found_as_tlc_writes_them() {
     let directory = commit_directory("dump");
     // TLC's own `-dump` of TCommit, at d8fb231 with `-workers 1`.
-    let expected = include_str!("tcommit.dump");
+    let expected = expected_dump(include_str!("tcommit.dump"));
     let output = run_ir(
         &directory,
         "TCommit",
@@ -5150,7 +5232,11 @@ fn dumps_the_state_that_stops_the_search_as_tlc() {
             "{test}: {}",
             stdout(&output)
         );
-        assert_eq!(read_dump(&directory, "states.dump"), counted, "{test}");
+        assert_eq!(
+            read_dump(&directory, "states.dump"),
+            expected_dump(counted),
+            "{test}"
+        );
         std::fs::remove_dir_all(directory).expect("removed");
     }
 }
@@ -5167,7 +5253,9 @@ fn dumps_a_state_of_several_variables_as_tlc() {
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
     assert_eq!(
         read_dump(&directory, "states.dump"),
-        "State 1:\n/\\ r = [b |-> 0, a |-> \"s\"]\n/\\ x = 0\n\nState 2:\n/\\ r = [b |-> 1, a |-> \"s\"]\n/\\ x = 1\n\nState 3:\n/\\ r = [b |-> 2, a |-> \"s\"]\n/\\ x = 2\n\n"
+        expected_dump(
+            "State 1:\n/\\ r = [b |-> 0, a |-> \"s\"]\n/\\ x = 0\n\nState 2:\n/\\ r = [b |-> 1, a |-> \"s\"]\n/\\ x = 1\n\nState 3:\n/\\ r = [b |-> 2, a |-> \"s\"]\n/\\ x = 2\n\n"
+        )
     );
     std::fs::remove_dir_all(directory).expect("removed");
 }
@@ -5185,7 +5273,205 @@ fn opens_the_dump_before_it_reads_the_configuration() {
     );
     assert_eq!(output.status.code(), Some(151), "{}", stdout(&output));
     assert_eq!(read_dump(&directory, "states.dump"), "");
+    let dot = run(
+        &directory,
+        &["-noTE", "-dump", "dot,colorize,snapshot", "graph", "Stop"],
+    );
+    assert_eq!(dot.status.code(), Some(151));
+    assert_eq!(
+        read_dump(&directory, "graph.dot"),
+        "strict digraph DiskGraph {\nnode [shape=box,style=rounded]\nedge [colorscheme=\"paired12\"]\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n"
+    );
+    assert!(!directory.join("graph_snapshot.dot").exists());
     std::fs::remove_dir_all(directory).expect("removed");
+}
+
+#[test]
+fn dumps_in_the_run_metadir_and_removes_it_only_after_success() {
+    let spec =
+        "---- MODULE Stop ----\nVARIABLE x\nInit == x = 0\nNext == /\\ x = 0 /\\ x' = 1\n====\n";
+    let config = "INIT Init\nNEXT Next\n";
+    let (failed, dir) = run_spec_with(
+        "dump-metadir",
+        spec,
+        config,
+        &["-metadir", "meta", "-dump", "${metadir}/states"],
+    );
+    assert_eq!(failed.status.code(), Some(11), "{}", stderr(&failed));
+    let meta = dir.join("meta");
+    let entries = || {
+        std::fs::read_dir(&meta)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>()
+    };
+    let runs = entries();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(runs[0].join("states.dump")).unwrap(),
+        expected_dump("State 1:\nx = 0\n\nState 2:\nx = 1\n\n")
+    );
+    let success = run(
+        &dir,
+        &[
+            "-deadlock",
+            "-noTE",
+            "-metadir",
+            "meta",
+            "-dump",
+            "dot,snapshot",
+            "${metadir}/graph",
+            "Stop",
+        ],
+    );
+    assert_eq!(success.status.code(), Some(0), "{}", stderr(&success));
+    assert_eq!(entries(), runs);
+    let declined = run(
+        &dir,
+        &[
+            "-deadlock",
+            "-noTE",
+            "-metadir",
+            "meta",
+            "-workers",
+            "2",
+            "-dump",
+            "dot",
+            "${metadir}/graph",
+            "Stop",
+        ],
+    );
+    assert_eq!(declined.status.code(), Some(1));
+    assert_eq!(
+        stderr(&declined),
+        "prove-it: not native yet: -dump dot with several workers\n"
+    );
+    assert_eq!(entries(), runs);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn replaces_snapshot_destinations_as_tlc_copies_the_graph() {
+    let dir = commit_directory("replace-snapshot");
+    std::fs::create_dir(dir.join("old.dot")).unwrap();
+    std::fs::create_dir(dir.join("old_snapshot.dot")).unwrap();
+    let graph = dir.join("old.dot/graph.dot");
+    let snapshot = dir.join("old_snapshot.dot/graph_snapshot.dot");
+    std::fs::create_dir(&snapshot).unwrap();
+    let write = || {
+        run_ir(
+            &dir,
+            "TCommit",
+            &[
+                "-fp",
+                "7",
+                "-noTE",
+                "-dump",
+                "dot,snapshot",
+                "old.dot/graph",
+                "TCommit",
+            ],
+        )
+    };
+    let first = write();
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    assert_eq!(
+        std::fs::read(&snapshot).unwrap(),
+        std::fs::read(&graph).unwrap()
+    );
+    std::fs::remove_file(&snapshot).unwrap();
+    let original = dir.join("original");
+    std::fs::write(&original, b"keep me").unwrap();
+    std::fs::hard_link(&original, &snapshot).unwrap();
+    let second = write();
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    assert_eq!(std::fs::read(original).unwrap(), b"keep me");
+    assert_eq!(
+        std::fs::read(&snapshot).unwrap(),
+        std::fs::read(&graph).unwrap()
+    );
+    std::fs::remove_file(&snapshot).unwrap();
+    std::fs::write(&graph, b"linked graph").unwrap();
+    std::fs::hard_link(&graph, &snapshot).unwrap();
+    let linked = write();
+    assert_eq!(linked.status.code(), Some(1));
+    assert!(stderr(&linked).starts_with("prove-it: not native yet: "));
+    assert_eq!(std::fs::read(&graph).unwrap(), b"linked graph");
+    std::fs::write(&snapshot, b"same file").unwrap();
+    assert_eq!(std::fs::read(&graph).unwrap(), b"same file");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reports_dump_open_failures_before_the_search() {
+    let dir = commit_directory("dump-create");
+    std::fs::write(dir.join("file"), "original").unwrap();
+    for (options, suffix) in [(&[][..], "dump"), (&["dot,snapshot"][..], "dot")] {
+        let output = run(
+            &dir,
+            &[&["-dump"], options, &["file/states", "TCommit"]].concat(),
+        );
+        let path = format!("file/states.{suffix}");
+        assert_eq!(output.status.code(), Some(1));
+        let text = stdout(&output);
+        assert!(
+            text.contains(&format!("Error: Unable to write to file {path}\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "Error: Error: Given file name {path} for dumping states invalid.\n"
+            )),
+            "{text}"
+        );
+        assert!(stderr(&output).is_empty());
+    }
+    assert_eq!(std::fs::read(dir.join("file")).unwrap(), b"original");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_io_error_after_opening_a_state_dump_leaves_the_verdict_alone() {
+    let dir = commit_directory("dump-write");
+    std::os::unix::fs::symlink("/dev/full", dir.join("states.dump")).unwrap();
+    let output = run_ir(&dir, "TCommit", &["-noTE", "-dump", "states", "TCommit"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        stdout(&output)
+            .contains("94 states generated, 34 distinct states found, 0 states left on queue.")
+    );
+    assert!(stderr(&output).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restores_a_large_dump_on_a_late_decline() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let dir = commit_directory("large-dump-decline");
+    let path = dir.join("states.dump");
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.seek(SeekFrom::Start(64 << 20)).unwrap();
+    file.write_all(b"sentinel").unwrap();
+    drop(file);
+    let spec =
+        "---- MODULE Stop ----\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == x = 1\n====\n";
+    std::fs::write(dir.join("Stop.tla"), spec).unwrap();
+    std::fs::write(
+        dir.join("Stop.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    let output = run(&dir, &["-noTE", "-dump", "states", "Stop"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("-dump of a search stopped computing its initial states"));
+    let mut file = std::fs::File::open(path).unwrap();
+    assert_eq!(file.seek(SeekFrom::End(-8)).unwrap(), 64 << 20);
+    let mut tail = [0; 8];
+    file.read_exact(&mut tail).unwrap();
+    assert_eq!(&tail, b"sentinel");
+    drop(file);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // tests/dump-dot: `-dump dot` with the options in each spec's `.args`, TLC's output beside each at
@@ -5251,6 +5537,127 @@ fn writes_the_state_graph_as_tlc() {
 }
 
 #[test]
+fn restores_a_dump_shared_with_a_user_file_that_printed() {
+    let spec = "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\nASSUME PrintT(\"first user message\")\nInit == x = 0\nNext == x < 1 /\\ x' = x + 1\n====\n";
+    for (user, dump) in [
+        ("out.dump", &["-dump", "out"][..]),
+        ("link", &["-dump", "out"][..]),
+        ("out_snapshot.dot", &["-dump", "dot,snapshot", "out"][..]),
+    ] {
+        let directory = commit_directory(&format!("printed-dump-{user}"));
+        std::fs::write(directory.join("M.tla"), spec).unwrap();
+        std::fs::write(directory.join("M.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+        std::fs::write(directory.join(user), b"original contents").unwrap();
+        if user == "link" {
+            std::fs::hard_link(directory.join(user), directory.join("out.dump")).unwrap();
+        }
+        let args = [
+            &[
+                "-noTE",
+                "-deadlock",
+                "-workers",
+                "1",
+                "-fp",
+                "0",
+                "-userFile",
+                user,
+            ][..],
+            dump,
+            &["M"],
+        ]
+        .concat();
+        let output = run(&directory, &args);
+        assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+        assert!(output.stdout.is_empty(), "{}", stdout(&output));
+        assert_eq!(
+            stderr(&output),
+            "prove-it: not native yet: Print into a -userFile shared with a state dump\n"
+        );
+        assert_eq!(
+            std::fs::read(directory.join(user)).unwrap(),
+            b"original contents"
+        );
+        if user == "link" {
+            assert_eq!(
+                std::fs::read(directory.join("out.dump")).unwrap(),
+                b"original contents"
+            );
+        }
+        assert!(!directory.join("out.dot").exists());
+        if user == "out.dump" {
+            std::fs::write(
+                directory.join("M.tla"),
+                spec.replace("ASSUME PrintT(\"first user message\")\n", ""),
+            )
+            .unwrap();
+            let output = run(&directory, &args);
+            assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+            assert_eq!(
+                read_dump(&directory, user),
+                "State 1:\nx = 0\n\nState 2:\nx = 1\n\n"
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reports_a_dot_snapshot_it_cannot_copy_after_the_first_state() {
+    let directory =
+        std::env::temp_dir().join(format!("prove-it-dot-snapshot-{}", std::process::id()));
+    let snapshot = directory.join("graph_snapshot.dot");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::write(snapshot.join("keep"), b"existing").unwrap();
+    std::fs::create_dir(directory.join("sub.dot")).unwrap();
+    std::fs::write(
+        directory.join("Stop.tla"),
+        "---- MODULE Stop ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n",
+    ).unwrap();
+    std::fs::write(
+        directory.join("Stop.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    for (graph, stack) in [
+        ("graph", include_str!("dump-dot/SnapshotDirectory.stderr")),
+        (
+            "sub.dot/graph",
+            include_str!("dump-dot/SnapshotMissing.stderr"),
+        ),
+    ] {
+        let output = run(
+            &directory,
+            &[
+                "-noTE",
+                "-fp",
+                "1",
+                "-seed",
+                "1",
+                "-tool",
+                "-dump",
+                "dot,snapshot",
+                graph,
+                "Stop",
+            ],
+        );
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(255), "{graph}: {text}");
+        assert_eq!(stderr(&output), stack);
+        let exception = stack.lines().next().unwrap();
+        assert!(text.contains(&format!("@!@!@STARTMSG 2102:1 @!@!@\n{exception}\nWhile working on the initial state:\nx = 0\n\n@!@!@ENDMSG 2102 @!@!@\n")), "{text}");
+        assert!(text.contains("@!@!@STARTMSG 2199:0 @!@!@\n1 states generated, 1 distinct states found, 0 states left on queue.\n@!@!@ENDMSG 2199 @!@!@\n@!@!@STARTMSG 2194:0 @!@!@\nThe depth of the complete state graph search is 1.\n@!@!@ENDMSG 2194 @!@!@\n"), "{text}");
+        assert_eq!(
+            read_dump(&directory, &format!("{graph}.dot")),
+            include_str!("dump-dot/SnapshotInitial.dot")
+        );
+        assert_eq!(std::fs::read(snapshot.join("keep")).unwrap(), b"existing");
+        assert!(!directory.join("sub_snapshot.dot").exists());
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn declines_a_dump_whose_contents_tlc_writes_otherwise() {
     let spec = "---- MODULE Stop ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nLive == <>(x = 2)\nInv == x > 0\n====\n";
     for (test, config, args, reason) in [
@@ -5260,12 +5667,6 @@ fn declines_a_dump_whose_contents_tlc_writes_otherwise() {
             "SPECIFICATION Spec\nPROPERTY Live\n",
             &["-dump", "dot", "states"][..],
             "-dump dot with temporal properties",
-        ),
-        (
-            "dump-metadir",
-            "INIT Init\nNEXT Next\n",
-            &["-dump", "${metadir}/states"],
-            "-dump into the meta directory",
         ),
         // TLC returns without closing the dump, which holds what Java's buffers flushed.
         (
@@ -5354,7 +5755,11 @@ fn dumps_states_under_symmetry_and_a_view_as_tlc() {
     ] {
         let (output, directory) = run_spec_with(test, spec, config, args);
         assert_eq!(output.status.code(), Some(0), "{test}: {}", stderr(&output));
-        assert_eq!(read_dump(&directory, file), expected, "{test}");
+        assert_eq!(
+            read_dump(&directory, file),
+            expected_dump(expected),
+            "{test}"
+        );
         std::fs::remove_dir_all(directory).expect("removed");
     }
 }
@@ -5412,7 +5817,11 @@ fn dumps_each_state_again_where_tlc_checks_temporal_properties() {
             "{test}: {}",
             stderr(&output)
         );
-        assert_eq!(read_dump(&directory, "states.dump"), expected, "{test}");
+        assert_eq!(
+            read_dump(&directory, "states.dump"),
+            expected_dump(expected),
+            "{test}"
+        );
         std::fs::remove_dir_all(directory).expect("removed");
     }
 }
@@ -5462,7 +5871,11 @@ fn dumps_the_states_tlc_finds_as_it_replays_a_step() {
             "{test}: {}",
             stderr(&output)
         );
-        assert_eq!(read_dump(&directory, "states.dump"), expected, "{test}");
+        assert_eq!(
+            read_dump(&directory, "states.dump"),
+            expected_dump(expected),
+            "{test}"
+        );
         std::fs::remove_dir_all(directory).expect("removed");
     }
     let (output, directory) = run_spec_with(
@@ -5476,6 +5889,16 @@ fn dumps_the_states_tlc_finds_as_it_replays_a_step() {
         stderr(&output),
         "prove-it: not native yet: -dump dot of states TLC finds as it replays a step\n"
     );
+    assert!(!directory.join("states.dot").exists());
+    let snapshot = directory.join("states_snapshot.dot");
+    std::fs::create_dir(&snapshot).unwrap();
+    let rolled_back = run(
+        &directory,
+        &["-noTE", "-dump", "dot,snapshot", "states", "Stop"],
+    );
+    assert_eq!(rolled_back.status.code(), Some(1));
+    assert_eq!(stderr(&rolled_back), stderr(&output));
+    assert!(snapshot.is_dir());
     assert!(!directory.join("states.dot").exists());
     std::fs::remove_dir_all(directory).expect("removed");
 }
@@ -6643,4 +7066,81 @@ fn a_termination_request_stops_a_run_blocked_on_its_output() {
     std::fs::remove_dir_all(&directory).unwrap();
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(status.and_then(|status| status.signal()), Some(15));
+}
+
+#[test]
+fn expands_spec_globs_in_order_and_filters_unconfigured_modules() {
+    let directory = std::env::temp_dir().join(format!("prove-it-cli-globs-{}", std::process::id()));
+    for (subdir, name) in [
+        ("", "Zulu"),
+        ("", "Alpha"),
+        ("nested", "Nested"),
+        (".hidden", "Hidden"),
+    ] {
+        let path = directory.join(subdir);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join(format!("{name}.tla")),
+            format!("---- MODULE {name} ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x # 0\n====\n"),
+        )
+        .unwrap();
+        std::fs::write(path.join(format!("{name}.cfg")), "INIT Init\nNEXT Next\n").unwrap();
+    }
+    std::fs::write(
+        directory.join("Zulu.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("Imported.tla"),
+        "---- MODULE Imported ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+    )
+    .unwrap();
+    let output = run(&directory, &["-noTE", "Z*.tla", "./**/*.{cfg,tla}"]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(12), "{text} {:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("Checking "))
+            .collect::<Vec<_>>(),
+        [
+            "Checking Zulu.tla with Zulu.cfg",
+            "Checking Alpha.tla with Alpha.cfg",
+            "Checking Nested.tla with Nested.cfg",
+        ]
+    );
+    let configured = run(
+        &directory,
+        &["-noTE", "-config", "Alpha.cfg", "[A-I]m?orted.tla"],
+    );
+    assert_eq!(configured.status.code(), Some(0), "{}", stdout(&configured));
+    let several = run(&directory, &["-config", "Alpha.cfg", "*.tla"]);
+    assert_eq!(several.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&several.stderr),
+        "Error: -config applies to one specification, but several were given.\n"
+    );
+    let none = run(&directory, &["Absent*.tla"]);
+    assert_eq!(none.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&none.stderr).starts_with("Usage: tla-ts "));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn an_explicit_tlc_launch_takes_a_glob_as_a_literal_module_name() {
+    let directory = commit_directory("literal-glob");
+    let output = run(&directory, &["tlc2.TLC", "-tool", "-noTE", "*.tla"]);
+    if cfg!(windows) {
+        common::assert_declined(
+            &output,
+            "an invalid wildcard in a Windows TLC module path",
+            "literal wildcard",
+        );
+    } else {
+        assert_eq!(output.status.code(), Some(151));
+        assert!(stdout(&output).contains("@!@!@STARTMSG 5001:1 @!@!@\nTLC encountered the following error when trying to read the configuration file *.cfg:\nFile not found.\n@!@!@ENDMSG 5001 @!@!@"));
+        assert!(output.stderr.is_empty());
+    }
+    std::fs::remove_dir_all(directory).unwrap();
 }

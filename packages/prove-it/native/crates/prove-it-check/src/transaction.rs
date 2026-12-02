@@ -18,6 +18,7 @@ enum Decline {
 struct ScopeState {
     decline: Option<Decline>,
     interactive: bool,
+    hold_until_end: bool,
 }
 
 thread_local! {
@@ -100,11 +101,26 @@ pub(crate) fn start_interactive_output() {
     });
 }
 
+pub(crate) fn hold_until_end() {
+    DECLINES.with(|stack| {
+        if let Some(scope) = stack.borrow_mut().last_mut() {
+            scope.hold_until_end = true;
+        }
+    });
+}
+
 pub(crate) fn get_hold_left() -> Option<Duration> {
     if cfg!(target_arch = "wasm32") {
         return None;
     }
-    if LOWERING.with(Cell::get) > 0 {
+    if LOWERING.with(Cell::get) > 0
+        || DECLINES.with(|stack| {
+            stack
+                .borrow()
+                .last()
+                .is_some_and(|scope| scope.hold_until_end)
+        })
+    {
         return HELD_SINCE.with(Cell::get).map(|_| HOLD);
     }
     if DECLINES.with(|stack| stack.borrow().last().is_some_and(|scope| scope.interactive)) {

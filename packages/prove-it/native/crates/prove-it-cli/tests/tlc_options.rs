@@ -22,6 +22,67 @@ Next == x' = IF x < 3 THEN x + 1 ELSE x
 ";
 
 #[test]
+fn skips_the_final_liveness_check_with_multiple_workers() {
+    let spec = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nLive == <>(x = 3)\n====\n";
+    let config = "INIT Init\nNEXT Next\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
+    let (output, directory) = run_named(
+        "lncheck-off-workers",
+        "M",
+        (spec, config),
+        &["-lncheck", "off", "-workers", "3", "-noTE", "M"],
+    );
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+    let (_, progress) = text.split_once("Progress(3) at ").unwrap();
+    assert_eq!(
+        progress
+            .split_once(": 3 states")
+            .unwrap()
+            .1
+            .split_once("Finished in ")
+            .unwrap()
+            .0,
+        " generated, 3 distinct states found, 0 states left on queue.\nModel checking completed. No error has been found.\n  Estimates of the probability that TLC did not check all reachable states\n  because two distinct states had the same fingerprint:\n  calculated (optimistic):  val = 0.0\n3 states generated, 3 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 3.\nThe average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).\n"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn reports_an_accepting_node_under_lncheck_off_with_one_state_and_multiple_workers() {
+    let spec = "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == [](x = 0 => [](x # 0))\n====\n";
+    let (output, directory) = run_named(
+        "lncheck-off-single-state",
+        "M",
+        (spec, "SPECIFICATION Spec\nPROPERTY Prop\n"),
+        &["-lncheck", "off", "-workers", "3", "-noTE", "M"],
+    );
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(12), "{text}");
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+    assert!(text.contains("Error: Temporal property Prop was violated.\n\nError: The following behavior constitutes a counter-example:\n\nState 1: <Initial predicate>\nx = 0\n\n2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\nFinished in "), "{text}");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn declines_competing_workers_whose_outdegrees_depend_on_their_schedule() {
+    let spec = "---- MODULE M ----\nVARIABLE x\nInit == x \\in {0, 1}\nNext == IF x = 0 THEN x' \\in {2,3,4} ELSE IF x = 1 THEN x' = 2 ELSE x' = x\nLive == <>(x = 5)\n====\n";
+    let (output, directory) = run_named(
+        "lncheck-off-competing",
+        "M",
+        (spec, "INIT Init\nNEXT Next\nPROPERTY Live\n"),
+        &["-lncheck", "off", "-workers", "3", "-noTE", "M"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    assert_eq!(
+        stderr(&output),
+        "prove-it: not native yet: a temporal search whose workers can race under -lncheck off\n"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn checks_runtime_invariants_in_simulation_and_dfid() {
     let cases: &[(&str, &[&str], &str)] = &[
         (
