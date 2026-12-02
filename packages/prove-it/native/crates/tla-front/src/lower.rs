@@ -300,33 +300,38 @@ const PARAMETER_BOUND: u64 = 1 << 26;
 /// `TLC_MODULE_OVERFLOW` (`Naturals.Plus` and `Naturals.Times`).
 const INT_BOUND: u64 = i32::MAX as u64;
 
+#[derive(Clone, Default)]
+struct DurationScope {
+    stats: Vec<Name>,
+    durations: Vec<(Name, u64)>,
+    aliases: Vec<(Name, usize, usize)>,
+    functions: Vec<Name>,
+}
+
 fn is_duration_read(
     expression: &Expression,
     environment: &Environment,
-    stats: &[Name],
-    durations: &[(Name, u64)],
-    aliases: &[(Name, usize, usize)],
+    scope: &DurationScope,
     depth: usize,
 ) -> bool {
-    get_duration_bound(expression, environment, stats, durations, aliases, depth).is_some()
+    get_duration_bound(expression, environment, scope, depth).is_some()
 }
 
 fn get_duration_bound(
     expression: &Expression,
     environment: &Environment,
-    stats: &[Name],
-    durations: &[(Name, u64)],
-    aliases: &[(Name, usize, usize)],
+    scope: &DurationScope,
     depth: usize,
 ) -> Option<u64> {
     let is_tlc_get_of = |expression: &Expression, key: &str| {
         matches!(&expression.kind, ExpressionKind::Apply { args, .. } if args.len() == 1)
-            && get_tlc_get_index(expression, environment, aliases).is_some_and(
+            && get_tlc_get_index(expression, environment, &scope.aliases).is_some_and(
                 |index| matches!(&index.kind, ExpressionKind::String { value } if &**value == key),
             )
     };
     let get_bound = |name: &Name| {
-        durations
+        scope
+            .durations
             .iter()
             .rev()
             .find(|(duration, _)| duration == name)
@@ -335,7 +340,7 @@ fn get_duration_bound(
     match &expression.kind {
         ExpressionKind::FieldAccess { record, field } => (&**field == "duration"
             && match &record.kind {
-                ExpressionKind::Identifier { name, .. } if stats.contains(name) => true,
+                ExpressionKind::Identifier { name, .. } if scope.stats.contains(name) => true,
                 _ => is_tlc_get_of(record, "stats"),
             })
         .then_some(DURATION_BOUND),
@@ -352,7 +357,7 @@ fn get_duration_bound(
                 {
                     Some(*value as u64)
                 }
-                _ => get_duration_bound(operand, environment, stats, durations, aliases, depth + 1),
+                _ => get_duration_bound(operand, environment, scope, depth + 1),
             };
             let builtin = get_plain_builtin(expression, environment);
             if let (Some(operation @ ("+" | "*")), [left, right]) = (builtin, args.as_slice()) {
@@ -364,9 +369,9 @@ fn get_duration_bound(
                     left_bound.checked_mul(right_bound)?
                 };
                 return (bound <= INT_BOUND
-                    && args.iter().any(|operand| {
-                        is_duration_read(operand, environment, stats, durations, aliases, depth + 1)
-                    }))
+                    && args
+                        .iter()
+                        .any(|operand| is_duration_read(operand, environment, scope, depth + 1)))
                 .then_some(bound);
             }
             let bound = get_bound(operator)?;
@@ -385,7 +390,12 @@ fn get_duration_bound(
             {
                 return None;
             }
-            get_duration_bound(&definition.body, environment, &[], &[], &[], depth + 1)
+            get_duration_bound(
+                &definition.body,
+                environment,
+                &DurationScope::default(),
+                depth + 1,
+            )
         }
         _ => None,
     }
@@ -411,25 +421,21 @@ fn may_name(expressions: &[&Expression], name: &Name) -> bool {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn may_read_duration(
     expression: &Expression,
     environment: &Environment,
     is_final: bool,
-    stats: &mut Vec<Name>,
-    durations: &mut Vec<(Name, u64)>,
-    aliases: &mut Vec<(Name, usize, usize)>,
-    functions: &mut Vec<Name>,
+    scope: &mut DurationScope,
     seen: &mut FastSet<usize>,
 ) -> bool {
-    let is_stats = |expression: &Expression, stats: &[Name], aliases: &[(Name, usize, usize)]| {
-        match &expression.kind {
-        ExpressionKind::Apply { .. } => get_tlc_get_index(expression, environment, aliases).is_some_and(|index| {
-            matches!(&index.kind, ExpressionKind::String { value } if &**value == "stats")
-        }),
-        ExpressionKind::Identifier { name, .. } => stats.contains(name),
-        _ => false,
-    }
+    let reads_stats = |expression: &Expression, scope: &DurationScope| {
+        get_tlc_get_index(expression, environment, &scope.aliases).is_some_and(
+            |index| matches!(&index.kind, ExpressionKind::String { value } if &**value == "stats"),
+        )
+    };
+    let is_stats = |expression: &Expression| {
+        reads_stats(expression, scope)
+            || matches!(&expression.kind, ExpressionKind::Identifier { name, .. } if scope.stats.contains(name))
     };
     let is_tlc_get_name = |expression: &Expression, aliases: &[(Name, usize, usize)]| {
         let (ExpressionKind::Identifier { name, .. }
@@ -448,26 +454,20 @@ fn may_read_duration(
                         })
             })
     };
-    let get_value = |expression: &Expression,
-                     stats: &[Name],
-                     durations: &[(Name, u64)],
-                     aliases: &[_],
-                     functions: &[Name]| {
+    let get_value = |expression: &Expression, scope: &DurationScope| {
         get_value_for_any_duration(
             expression,
             environment,
-            |operand| is_duration_read(operand, environment, stats, durations, aliases, 0),
+            |operand| is_duration_read(operand, environment, scope, 0),
             |function| {
                 matches!(&function.kind, ExpressionKind::Identifier { name, .. }
-                    if function.is_locally_resolved() && functions.contains(name))
+                    if function.is_locally_resolved() && scope.functions.contains(name))
             },
         )
     };
     match &expression.kind {
-        _ if get_value(expression, stats, durations, aliases, functions).is_some() => false,
-        ExpressionKind::FieldAccess { record, field } if is_stats(record, stats, aliases) => {
-            &**field == "duration"
-        }
+        _ if get_value(expression, scope).is_some() => false,
+        ExpressionKind::FieldAccess { record, field } if is_stats(record) => &**field == "duration",
         // TLC evaluates a junction's operands in order and stops at the first that decides it
         // (`Tool.evalAppl` of `OPCODE_cl` and `OPCODE_dl`).
         ExpressionKind::Junction {
@@ -479,9 +479,8 @@ fn may_read_duration(
                 };
                 let is_number =
                     |operand: &Expression| matches!(operand.kind, ExpressionKind::Number { .. });
-                let is_natural = |operand: &Expression| {
-                    is_duration_read(operand, environment, stats, durations, aliases, 0)
-                };
+                let is_natural =
+                    |operand: &Expression| is_duration_read(operand, environment, scope, 0);
                 matches!(
                     get_plain_builtin(operand, environment),
                     Some("=" | "#" | "/=" | "<" | ">" | "<=" | ">=" | "=<" | "\\leq" | "\\geq")
@@ -494,7 +493,7 @@ fn may_read_duration(
                 .collect();
             let mut is_undecided = false;
             for (operand, is_compared) in operands.iter().zip(compared) {
-                let value = get_value(operand, stats, durations, aliases, functions);
+                let value = get_value(operand, scope);
                 if value == Some(!*is_and) {
                     return false;
                 }
@@ -506,16 +505,7 @@ fn may_read_duration(
                     is_undecided = true;
                     continue;
                 }
-                if may_read_duration(
-                    operand,
-                    environment,
-                    is_final,
-                    stats,
-                    durations,
-                    aliases,
-                    functions,
-                    seen,
-                ) {
+                if may_read_duration(operand, environment, is_final, scope, seen) {
                     return true;
                 }
             }
@@ -533,48 +523,29 @@ fn may_read_duration(
                     };
                     let mut largest = None;
                     for element in elements {
-                        let bound =
-                            get_duration_bound(element, environment, stats, durations, aliases, 0)?;
+                        let bound = get_duration_bound(element, environment, scope, 0)?;
                         largest = largest.max(Some(bound));
                     }
                     Some((name.clone(), largest?))
                 })
                 .collect::<Option<Vec<_>>>() =>
         {
-            let outer = durations.len();
-            durations.extend(names);
-            let reads = may_read_duration(
-                body,
-                environment,
-                is_final,
-                stats,
-                durations,
-                aliases,
-                functions,
-                seen,
-            );
-            durations.truncate(outer);
+            let outer = scope.durations.len();
+            scope.durations.extend(names);
+            let reads = may_read_duration(body, environment, is_final, scope, seen);
+            scope.durations.truncate(outer);
             reads
         }
         ExpressionKind::If {
             condition,
             consequent,
             alternative,
-        } if let Some(value) = get_value(condition, stats, durations, aliases, functions) => {
+        } if let Some(value) = get_value(condition, scope) => {
             let taken = if value { consequent } else { alternative };
-            may_read_duration(
-                taken,
-                environment,
-                is_final,
-                stats,
-                durations,
-                aliases,
-                functions,
-                seen,
-            )
+            may_read_duration(taken, environment, is_final, scope, seen)
         }
         ExpressionKind::Apply { operator, args, .. }
-            if &**operator == "DOMAIN" && args.len() == 1 && is_stats(&args[0], stats, aliases) =>
+            if &**operator == "DOMAIN" && args.len() == 1 && is_stats(&args[0]) =>
         {
             false
         }
@@ -585,14 +556,13 @@ fn may_read_duration(
                     Some("=" | "#" | "/=")
                 )
                 && matches!(args.as_slice(), [left, right]
-                    if is_stats(left, stats, aliases) && is_stats(right, stats, aliases)) =>
+                    if is_stats(left) && is_stats(right)) =>
         {
             false
         }
         ExpressionKind::Apply { args, .. }
-            if get_tlc_get_index(expression, environment, aliases).is_some() =>
+            if let Some(index) = get_tlc_get_index(expression, environment, &scope.aliases) =>
         {
-            let index = get_tlc_get_index(expression, environment, aliases).expect("checked above");
             let reads = match &index.kind {
                 ExpressionKind::String { value } => matches!(&**value, "stats" | "duration"),
                 ExpressionKind::Number { .. } => false,
@@ -601,88 +571,66 @@ fn may_read_duration(
             reads
                 || args.iter().any(|arg| {
                     !std::ptr::eq(arg, index)
-                        && may_read_duration(
-                            arg,
-                            environment,
-                            is_final,
-                            stats,
-                            durations,
-                            aliases,
-                            functions,
-                            seen,
-                        )
+                        && may_read_duration(arg, environment, is_final, scope, seen)
                 })
         }
         ExpressionKind::Identifier { name, .. }
-            if stats.contains(name)
-                || durations.iter().any(|(duration, _)| duration == name)
-                || functions.contains(name) =>
+            if scope.stats.contains(name)
+                || scope.durations.iter().any(|(duration, _)| duration == name)
+                || scope.functions.contains(name) =>
         {
             true
         }
         ExpressionKind::Apply { operator, .. }
-            if durations.iter().any(|(duration, _)| duration == operator) =>
+            if scope
+                .durations
+                .iter()
+                .any(|(duration, _)| duration == operator) =>
         {
             true
         }
-        _ if is_tlc_get_name(expression, aliases) => true,
+        _ if is_tlc_get_name(expression, &scope.aliases) => true,
         ExpressionKind::Let {
             definitions, body, ..
         } => {
-            let outer = stats.clone();
-            let outer_durations = durations.clone();
-            let outer_aliases = aliases.clone();
-            let outer_functions = functions.clone();
+            let mut inner = scope.clone();
             let mut reads = false;
             for (position, definition) in definitions.iter().enumerate() {
-                stats.retain(|name| *name != definition.name);
-                durations.retain(|(name, _)| *name != definition.name);
-                aliases.retain(|(name, ..)| *name != definition.name);
-                functions.retain(|name| *name != definition.name);
+                inner.stats.retain(|name| *name != definition.name);
+                inner.durations.retain(|(name, _)| *name != definition.name);
+                inner.aliases.retain(|(name, ..)| *name != definition.name);
+                inner.functions.retain(|name| *name != definition.name);
                 let is_constant = matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty());
-                if is_constant && is_stats(&definition.body, &[], aliases) {
-                    stats.push(definition.name.clone());
+                if is_constant && reads_stats(&definition.body, &inner) {
+                    inner.stats.push(definition.name.clone());
                 } else if is_constant
-                    && let Some(bound) = get_duration_bound(
-                        &definition.body,
-                        environment,
-                        stats,
-                        durations,
-                        aliases,
-                        0,
-                    )
+                    && let Some(bound) =
+                        get_duration_bound(&definition.body, environment, &inner, 0)
                 {
-                    durations.push((definition.name.clone(), bound));
+                    inner.durations.push((definition.name.clone(), bound));
                 } else if let DefinitionKind::Operator { params, .. } = &definition.kind
                     && !params.is_empty()
                     && params.iter().all(|param| param.arity == 0)
                     && let Some(bound) = {
-                        let outer = durations.len();
-                        durations.extend(
+                        let outer = inner.durations.len();
+                        inner.durations.extend(
                             params
                                 .iter()
                                 .map(|param| (param.name.clone(), PARAMETER_BOUND)),
                         );
-                        let bound = get_duration_bound(
-                            &definition.body,
-                            environment,
-                            stats,
-                            durations,
-                            aliases,
-                            0,
-                        );
-                        durations.truncate(outer);
+                        let bound = get_duration_bound(&definition.body, environment, &inner, 0);
+                        inner.durations.truncate(outer);
                         bound
                     }
                 {
-                    durations.push((definition.name.clone(), bound));
+                    inner.durations.push((definition.name.clone(), bound));
                 } else if is_final
                     && let DefinitionKind::Function { bounds } = &definition.kind
                     && is_filled_domain(bounds, &definition.body, &|operand: &Expression| {
-                        is_duration_read(operand, environment, stats, durations, aliases, 0)
+                        is_duration_read(operand, environment, &inner, 0)
                     })
                 {
-                    functions.push(definition.name.clone());
+                    inner.functions.push(definition.name.clone());
                 } else if !may_name(
                     &(definitions[position + 1..].iter())
                         .map(|later| &*later.body)
@@ -701,7 +649,9 @@ fn may_read_duration(
                 } else if let DefinitionKind::Operator { params, .. } = &definition.kind
                     && let Some(position) = get_tlc_get_alias(definition, environment)
                 {
-                    aliases.push((definition.name.clone(), position, params.len()));
+                    inner
+                        .aliases
+                        .push((definition.name.clone(), position, params.len()));
                 } else {
                     if let DefinitionKind::Function { bounds } = &definition.kind {
                         for bound in bounds {
@@ -709,10 +659,7 @@ fn may_read_duration(
                                 &bound.set,
                                 environment,
                                 is_final,
-                                stats,
-                                durations,
-                                aliases,
-                                functions,
+                                &mut inner,
                                 seen,
                             );
                         }
@@ -721,28 +668,12 @@ fn may_read_duration(
                         &definition.body,
                         environment,
                         is_final,
-                        stats,
-                        durations,
-                        aliases,
-                        functions,
+                        &mut inner,
                         seen,
                     );
                 }
             }
-            reads |= may_read_duration(
-                body,
-                environment,
-                is_final,
-                stats,
-                durations,
-                aliases,
-                functions,
-                seen,
-            );
-            *stats = outer;
-            *durations = outer_durations;
-            *aliases = outer_aliases;
-            *functions = outer_functions;
+            reads |= may_read_duration(body, environment, is_final, &mut inner, seen);
             reads
         }
         _ => {
@@ -757,10 +688,7 @@ fn may_read_duration(
                         &definition.body,
                         environment,
                         is_final,
-                        &mut Vec::new(),
-                        &mut Vec::new(),
-                        &mut Vec::new(),
-                        &mut Vec::new(),
+                        &mut DurationScope::default(),
                         seen,
                     )
                 {
@@ -781,31 +709,14 @@ fn may_read_duration(
                 {
                     return params.iter().zip(args).any(|(param, arg)| {
                         (param.arity != 0 || may_name(&[&definition.body], &param.name))
-                            && may_read_duration(
-                                arg,
-                                environment,
-                                is_final,
-                                stats,
-                                durations,
-                                aliases,
-                                functions,
-                                seen,
-                            )
+                            && may_read_duration(arg, environment, is_final, scope, seen)
                     });
                 }
             }
-            expression.children().iter().any(|child| {
-                may_read_duration(
-                    child,
-                    environment,
-                    is_final,
-                    stats,
-                    durations,
-                    aliases,
-                    functions,
-                    seen,
-                )
-            })
+            expression
+                .children()
+                .iter()
+                .any(|child| may_read_duration(child, environment, is_final, scope, seen))
         }
     }
 }
@@ -854,10 +765,7 @@ fn are_run_unknowns_unread(environment: &Environment) -> bool {
             expression,
             environment,
             false,
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut Vec::new(),
+            &mut DurationScope::default(),
             &mut seen,
         ) || may_read_revision(expression, environment)
     };
@@ -2088,8 +1996,12 @@ fn sets_nothing_walked(
     {
         return true;
     }
-    if let Some(body) = aliased_body(expression, environment) {
-        return sets_nothing_within(&body, environment, evaluator, depth + 1, walks);
+    match aliased_body(expression, environment, depth) {
+        AliasBody::Resolved { body, depth } => {
+            return sets_nothing_within(&body, environment, evaluator, depth, walks);
+        }
+        AliasBody::Unresolved(body) => return is_pure(&body),
+        AliasBody::Unaliased => {}
     }
     let sets_nothing = |expression: &Expr| {
         sets_nothing_within(expression, environment, evaluator, depth + 1, walks)
@@ -2256,18 +2168,35 @@ fn count_spec_draws(environment: &Environment) -> usize {
         .sum()
 }
 
-fn aliased_body(expression: &Expr, environment: &Environment) -> Option<Expr> {
-    let mut body = nullary_body(expression, environment)?;
-    for _ in 0..STARTUP_ALIAS_STEPS {
-        match nullary_body(&body, environment) {
-            Some(next) => body = next,
-            None => break,
-        }
-    }
-    Some(body)
+enum AliasBody {
+    Unaliased,
+    Resolved { body: Expr, depth: u32 },
+    Unresolved(Expr),
 }
 
-const STARTUP_ALIAS_STEPS: usize = 4096;
+fn aliased_body(expression: &Expr, environment: &Environment, depth: u32) -> AliasBody {
+    const ALIASES_PER_LEVEL: u32 = 4097;
+    let Some(mut body) = nullary_body(expression, environment) else {
+        return AliasBody::Unaliased;
+    };
+    if depth == STARTUP_WALK_DEPTH {
+        return AliasBody::Unresolved(expression.clone());
+    }
+    let limit = (STARTUP_WALK_DEPTH - depth) * ALIASES_PER_LEVEL;
+    let mut seen = FastSet::default();
+    let mut steps = 1;
+    while let Some(next) = nullary_body(&body, environment) {
+        if steps == limit || !seen.insert(Rc::as_ptr(&body)) {
+            return AliasBody::Unresolved(body);
+        }
+        steps += 1;
+        body = next;
+    }
+    AliasBody::Resolved {
+        body,
+        depth: depth + steps.div_ceil(ALIASES_PER_LEVEL),
+    }
+}
 
 fn nullary_body(expression: &Expr, environment: &Environment) -> Option<Expr> {
     if expression.is_locally_resolved() {
@@ -2542,8 +2471,12 @@ fn is_failing_lazy_union(expression: &Expr, environment: &Environment, depth: u3
     if depth > STARTUP_WALK_DEPTH {
         return false;
     }
-    if let Some(body) = aliased_body(expression, environment) {
-        return is_failing_lazy_union(&body, environment, depth + 1);
+    match aliased_body(expression, environment, depth) {
+        AliasBody::Resolved { body, depth } => {
+            return is_failing_lazy_union(&body, environment, depth);
+        }
+        AliasBody::Unresolved(_) => return false,
+        AliasBody::Unaliased => {}
     }
     match &expression.kind {
         ExpressionKind::Apply { args, .. }
@@ -2608,8 +2541,12 @@ fn fails_first_walked(
     if depth > STARTUP_WALK_DEPTH {
         return false;
     }
-    if let Some(body) = aliased_body(expression, environment) {
-        return fails_first_evaluated(&body, environment, evaluator, depth + 1, walks);
+    match aliased_body(expression, environment, depth) {
+        AliasBody::Resolved { body, depth } => {
+            return fails_first_evaluated(&body, environment, evaluator, depth, walks);
+        }
+        AliasBody::Unresolved(_) => return false,
+        AliasBody::Unaliased => {}
     }
     if let Some(evaluator) = evaluator
         && !reaches_in(expression, environment, &STARTUP_VALUE_EFFECTS, None)
@@ -4904,10 +4841,7 @@ impl<'a> Lowering<'a> {
                         &definition.body,
                         self.environment,
                         true,
-                        &mut Vec::new(),
-                        &mut Vec::new(),
-                        &mut Vec::new(),
-                        &mut Vec::new(),
+                        &mut DurationScope::default(),
                         &mut FastSet::default(),
                     )
                 })
@@ -6418,6 +6352,57 @@ mod effect_precheck_tests {
     use crate::environment::{EnvironmentOptions, create_environment};
 
     #[test]
+    fn startup_aliases_respect_cycles_and_the_remaining_depth() {
+        use std::fmt::Write;
+
+        let mut source = String::from(
+            "---- MODULE M ----\nRECURSIVE A\nB == A\nA == B\nPrintT == A\nRoot == PrintT\nD0 == {x \\in 1 : TRUE}\n",
+        );
+        for index in 1..=4098 {
+            writeln!(source, "D{index} == D{}", index - 1).unwrap();
+        }
+        source.push_str("====");
+        let config = parse_config("", TlcVersion::Master).unwrap();
+        let environment = create_environment(&EnvironmentOptions {
+            linked_extendees: &[],
+            origin: None,
+            source: &source,
+            load_module: &|_| None,
+            config: &config,
+            is_unconfigured: true,
+            version: TlcVersion::Master,
+            is_level_checked: false,
+            load_class: None,
+        })
+        .unwrap();
+        let fails = |name: &str, remaining: u32| {
+            let body = &environment.definitions.get(name).unwrap().body;
+            is_failing_lazy_union(body, &environment, STARTUP_WALK_DEPTH - remaining)
+        };
+        assert!(!fails("A", STARTUP_WALK_DEPTH));
+        assert!(fails("D4097", 1));
+        assert!(!fails("D4098", 1));
+        assert!(fails("D4098", 2));
+
+        let root = &environment.definitions.get("Root").unwrap().body;
+        let walks = StartupWalks::default();
+        assert!(sets_nothing_within(
+            root,
+            &environment,
+            None,
+            STARTUP_WALK_DEPTH - 1,
+            &walks
+        ));
+        assert!(!sets_nothing_within(
+            root,
+            &environment,
+            None,
+            STARTUP_WALK_DEPTH,
+            &walks
+        ));
+    }
+
+    #[test]
     fn agrees_with_original_effect_walk() {
         let bodies = [
             "Use(1)",
@@ -6612,6 +6597,11 @@ mod configuration_table_phase_producer_tests {
     }
 }
 
+enum CallResult {
+    Known(bool),
+    Pending { ancestor_depth: usize },
+}
+
 struct CallReach<'a> {
     arena: &'a [Node],
     definitions: &'a [NodeId],
@@ -6642,23 +6632,25 @@ impl<'a> CallReach<'a> {
     }
 
     fn calls(&mut self, node: NodeId) -> bool {
-        self.visit(node).0
+        matches!(self.visit(node), CallResult::Known(true))
     }
-    fn visit(&mut self, node: NodeId) -> (bool, usize) {
+    fn visit(&mut self, node: NodeId) -> CallResult {
         if let Some(&known) = self.known.get(&node) {
-            return (known, usize::MAX);
+            return CallResult::Known(known);
         }
-        if let Some(&depth) = self.open.get(&node).or_else(|| self.waiting.get(&node)) {
-            return (false, depth);
+        if let Some(&ancestor_depth) = self.open.get(&node).or_else(|| self.waiting.get(&node)) {
+            return CallResult::Pending { ancestor_depth };
         }
         let depth = self.open.len();
         self.open.insert(node, depth);
         let mark = self.pending.len();
-        let mut low = usize::MAX;
-        let mut follow = |reach: &mut Self, child: NodeId| {
-            let (calls, rests_on) = reach.visit(child);
-            low = low.min(rests_on);
-            calls
+        let mut low = depth;
+        let mut follow = |reach: &mut Self, child: NodeId| match reach.visit(child) {
+            CallResult::Known(calls) => calls,
+            CallResult::Pending { ancestor_depth } => {
+                low = low.min(ancestor_depth);
+                false
+            }
         };
         let kind = &self.arena[node as usize].kind;
         let named = match kind {
@@ -6698,20 +6690,22 @@ impl<'a> CallReach<'a> {
                 self.waiting.remove(&unknown);
             }
             self.known.insert(node, true);
-            (true, usize::MAX)
-        } else if low >= depth {
+            CallResult::Known(true)
+        } else if low == depth {
             for finished in self.pending.drain(mark..) {
                 self.waiting.remove(&finished);
                 self.known.insert(finished, false);
             }
             self.known.insert(node, false);
-            (false, usize::MAX)
+            CallResult::Known(false)
         } else {
             self.pending.push(node);
             for &waiting in &self.pending[mark..] {
                 self.waiting.insert(waiting, low);
             }
-            (false, low)
+            CallResult::Pending {
+                ancestor_depth: low,
+            }
         }
     }
     fn given_named(&self, node: NodeId, seen: &mut FastSet<NodeId>, found: &mut FastSet<NodeId>) {

@@ -103,20 +103,8 @@ pub struct Startup {
     /// Whether the one register probe is read once, by the first assumption, after a startup
     /// with no other effect (`tla_ir::Startup::is_probe_assumed_once`).
     pub is_probe_assumed_once: bool,
-    /// The constant definitions the configuration names, with how TLC rejects each one's value
-    /// and the configuration error's words for it, and the position among `definitions` of the
-    /// startup definition it names, if it is one, the definition it names among the IR's, and
-    /// whether TLC takes it for a state's (`tla_ir::StartupPredicate::is_state_level`).
-    #[allow(clippy::type_complexity)]
-    pub predicates: Vec<(
-        Eval,
-        PredicateForm,
-        String,
-        String,
-        Option<usize>,
-        Index,
-        bool,
-    )>,
+    /// The constant definitions the configuration names, in TLC's order.
+    pub predicates: Vec<StartupPredicate>,
     pub symmetry: Option<StartupSymmetry>,
     /// The exception `Tool.getActions` throws as TLC builds its `Tool`, after the symmetry, on a
     /// literal it reaches as an action (`get_next_literal`), as TLC reports it after
@@ -131,6 +119,20 @@ pub struct Startup {
     /// which the engine declines.
     pub is_next_application_cast: bool,
     pub assumptions: Vec<(Eval, String)>,
+}
+
+/// A compiled configuration predicate, with the kind and name TLC prints in its diagnostics.
+pub struct StartupPredicate {
+    pub evaluate: Eval,
+    pub form: PredicateForm,
+    pub kind: String,
+    pub name: String,
+    /// Position in `Startup::definitions` when TLC computes this definition at startup.
+    pub startup_position: Option<usize>,
+    /// The definition's index in the IR.
+    pub definition: Index,
+    /// Whether TLC checks this predicate in each state (`tla_ir::StartupPredicate::is_state_level`).
+    pub is_state_level: bool,
 }
 
 /// A constant definition TLC computes at startup and may evaluate again where it is used.
@@ -1364,20 +1366,18 @@ impl EngineContext {
                 .map(|predicate| {
                     compiler
                         .compile_root_printing(Root::Definition(predicate.definition), true)
-                        .map(|compiled| {
-                            (
-                                compiled.eval,
-                                predicate.form,
-                                ir.texts[predicate.kind as usize].to_string(),
-                                ir.texts[predicate.name as usize].to_string(),
-                                model
-                                    .startup
-                                    .definitions
-                                    .iter()
-                                    .position(|&index| index == predicate.definition),
-                                predicate.definition,
-                                predicate.is_state_level,
-                            )
+                        .map(|compiled| StartupPredicate {
+                            evaluate: compiled.eval,
+                            form: predicate.form,
+                            kind: ir.texts[predicate.kind as usize].to_string(),
+                            name: ir.texts[predicate.name as usize].to_string(),
+                            startup_position: model
+                                .startup
+                                .definitions
+                                .iter()
+                                .position(|&index| index == predicate.definition),
+                            definition: predicate.definition,
+                            is_state_level: predicate.is_state_level,
                         })
                 })
                 .collect::<Result<_, CompileError>>()?,

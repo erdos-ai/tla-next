@@ -39,6 +39,21 @@ pub(crate) struct WalkOptions {
     pub is_shortcut: bool,
 }
 
+#[derive(Clone, Copy)]
+struct WalkContext<'c> {
+    context: &'c Context,
+    options: WalkOptions,
+}
+
+impl WalkContext<'_> {
+    fn with_context(self, context: &Context) -> WalkContext<'_> {
+        WalkContext {
+            context,
+            options: self.options,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ActionOptions {
     pub is_init: bool,
@@ -523,18 +538,45 @@ fn deferred_eval(deferred: Deferred) -> Eval {
     }
 }
 
-#[derive(Clone)]
 enum Shape {
     Assign(u32, NodeId),
-    Unchanged(Rc<[(u32, NodeId)]>),
+    Unchanged(Vec<(u32, NodeId)>),
     Guard,
     Branch,
 }
 
-#[derive(Clone)]
 struct Item {
     node: NodeId,
     shape: Shape,
+}
+
+#[derive(Clone, Copy)]
+struct ConjunctCursor<'i> {
+    items: &'i [Item],
+    index: usize,
+    first_variable: usize,
+}
+
+impl<'i> ConjunctCursor<'i> {
+    fn start(items: &'i [Item]) -> Self {
+        Self {
+            items,
+            index: 0,
+            first_variable: 0,
+        }
+    }
+
+    fn remaining(self) -> &'i [Item] {
+        &self.items[self.index..]
+    }
+
+    fn next(self) -> Self {
+        Self {
+            index: self.index + 1,
+            first_variable: 0,
+            ..self
+        }
+    }
 }
 
 struct WalkedForall {
@@ -987,10 +1029,10 @@ impl<'a> Compiler<'a> {
     fn compile_printing(
         &mut self,
         node: NodeId,
-        context: &Context,
-        options: WalkOptions,
+        walk: WalkContext<'_>,
         known: &Known,
     ) -> Compiling<Compiled> {
+        let WalkContext { context, options } = walk;
         let sources = PrintSources {
             item: node,
             is_init: options.is_init,
@@ -1141,11 +1183,11 @@ impl<'a> Compiler<'a> {
         &mut self,
         lazy: &LazyApplication<'a>,
         args: &[NodeId],
-        context: &Context,
-        options: WalkOptions,
+        walk: WalkContext<'_>,
         known: &Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
+        let WalkContext { context, options } = walk;
         let ([bound], [argument]) = (lazy.bounds, args) else {
             return unsupported("walking a recursive function of several arguments");
         };
@@ -1191,8 +1233,10 @@ impl<'a> Compiler<'a> {
                 });
                 let body = self.walk(
                     lazy.body,
-                    &binder.context,
-                    options,
+                    WalkContext {
+                        context: &binder.context,
+                        options,
+                    },
                     known,
                     &mut |_, after: &Known| {
                         if after == known {
@@ -1338,11 +1382,11 @@ impl<'a> Compiler<'a> {
         &mut self,
         recursive: &RecursiveApplication,
         args: &[NodeId],
-        context: &Context,
-        options: WalkOptions,
+        walk: WalkContext<'_>,
         known: &Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
+        let WalkContext { context, options } = walk;
         if recursive.params.len() != args.len() {
             return unsupported("an operator applied to the wrong number of arguments");
         }
@@ -1449,8 +1493,10 @@ impl<'a> Compiler<'a> {
                 });
                 let body = self.walk(
                     recursive.body,
-                    &recursive.base.with_scope(scope),
-                    options,
+                    WalkContext {
+                        context: &recursive.base.with_scope(scope),
+                        options,
+                    },
                     &body_known,
                     &mut |_, _| Ok(None),
                 );
@@ -1841,7 +1887,7 @@ impl<'a> Compiler<'a> {
     ) -> Compiling<Step> {
         let outer = std::mem::replace(&mut self.specialisations, 0);
         let binders = std::mem::take(&mut self.binders);
-        let step = self.compile_step_from(node, context, options, &Known::start());
+        let step = self.compile_step_from(node, WalkContext { context, options }, &Known::start());
         self.specialisations = outer;
         self.binders = binders;
         step
@@ -1850,26 +1896,24 @@ impl<'a> Compiler<'a> {
     fn compile_step_from(
         &mut self,
         node: NodeId,
-        context: &Context,
-        options: WalkOptions,
+        walk: WalkContext<'_>,
         known: &Known,
     ) -> Compiling<Step> {
-        let rest = self.walk(node, context, options, known, &mut |_, _| Ok(None))?;
+        let rest = self.walk(node, walk, known, &mut |_, _| Ok(None))?;
         Ok(rest.unwrap_or_else(|| step(|machine, on_complete| on_complete(machine))))
     }
 
     fn walk(
         &mut self,
         node: NodeId,
-        context: &Context,
-        options: WalkOptions,
+        walk: WalkContext<'_>,
         known: &Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
         self.depth += 1;
         let result = self
             .walk_depth()
-            .and_then(|()| self.walk_kind(node, context, options, known, then));
+            .and_then(|()| self.walk_kind(node, walk, known, then));
         self.depth -= 1;
         let mut bits = 0u64;
         let mut pinned: Vec<(u64, Pins)> = Vec::new();
@@ -1878,7 +1922,7 @@ impl<'a> Compiler<'a> {
             let found: Option<Vec<_>> = piece
                 .reads
                 .iter()
-                .map(|read| self.get_read_slot(context, read.name))
+                .map(|read| self.get_read_slot(walk.context, read.name))
                 .collect();
             let Some(found) = found else {
                 continue;
@@ -2018,16 +2062,14 @@ impl<'a> Compiler<'a> {
     fn walk_kind(
         &mut self,
         node: NodeId,
-        context: &Context,
-        options: WalkOptions,
+        walk: WalkContext<'_>,
         known: &Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
+        let WalkContext { context, options } = walk;
         let is_init = options.is_init;
         match self.node(node).1 {
-            NodeKind::And(operands) => {
-                self.walk_conjunction(operands, context, options, known, then)
-            }
+            NodeKind::And(operands) => self.walk_conjunction(operands, walk, known, then),
             NodeKind::Or(operands) => {
                 // A disjunction of more than two the IR doesn't say how is written may be a
                 // nest of binary ones or not, which TLC generating draws for differently.
@@ -2035,11 +2077,11 @@ impl<'a> Compiler<'a> {
                     Some(junction) => Some(!junction.is_bulleted),
                     None => (operands.len() <= 2).then_some(false),
                 };
-                self.walk_disjunction(operands, is_nested, context, options, known, then)
+                self.walk_disjunction(operands, is_nested, walk, known, then)
             }
             NodeKind::Exists { bounds, body } => {
                 let depth = self.binders.len();
-                let walked = self.walk_exists(node, bounds, *body, context, options, known, then);
+                let walked = self.walk_exists(node, bounds, *body, walk, known, then);
                 self.binders.truncate(depth);
                 walked
             }
@@ -2066,7 +2108,7 @@ impl<'a> Compiler<'a> {
                     levels.push((set, binder.slots[0]));
                 }
                 let after = known.opaque();
-                let walk = self.compile_step_from(*body, &inner, options, &after)?;
+                let walk = self.compile_step_from(*body, walk.with_context(&inner), &after)?;
                 let guard = is_init.then(|| deferred(self.compile(*body, &inner)));
                 let forall = WalkedForall {
                     levels,
@@ -2091,8 +2133,8 @@ impl<'a> Compiler<'a> {
                 let mut shared = Shared::new(then);
                 let mut then =
                     |compiler: &mut Compiler<'a>, known: &Known| shared.call(compiler, known);
-                let consequent = self.walk(*consequent, context, options, known, &mut then)?;
-                let alternative = self.walk(*alternative, context, options, known, &mut then)?;
+                let consequent = self.walk(*consequent, walk, known, &mut then)?;
+                let alternative = self.walk(*alternative, walk, known, &mut then)?;
                 Ok(Some(step(move |machine, on_complete| {
                     let value = condition(machine)?;
                     if value == TRUE {
@@ -2111,13 +2153,10 @@ impl<'a> Compiler<'a> {
                 let mut compiled = Vec::with_capacity(arms.len());
                 for &(condition, body) in arms {
                     let condition = self.compile(condition, context)?.eval;
-                    compiled.push((
-                        condition,
-                        self.walk(body, context, options, known, &mut then)?,
-                    ));
+                    compiled.push((condition, self.walk(body, walk, known, &mut then)?));
                 }
                 let other = match other {
-                    Some(other) => Some(self.walk(*other, context, options, known, &mut then)?),
+                    Some(other) => Some(self.walk(*other, walk, known, &mut then)?),
                     None => None,
                 };
                 Ok(Some(step(move |machine, on_complete| {
@@ -2143,7 +2182,7 @@ impl<'a> Compiler<'a> {
                 definitions, body, ..
             } => {
                 let inner = self.bind_let_definitions(definitions, *body, context, false)?;
-                self.walk(*body, &inner, options, known, then)
+                self.walk(*body, walk.with_context(&inner), known, then)
             }
             NodeKind::Unchanged(expression) => {
                 // TLC evaluates UNCHANGED e of the initial predicate as an expression: e in the
@@ -2167,7 +2206,7 @@ impl<'a> Compiler<'a> {
                         run_rest(&rest, machine, on_complete)
                     })));
                 }
-                self.walk_unchanged(*expression, context, options, known, then)
+                self.walk_unchanged(*expression, walk, known, then)
             }
             NodeKind::AngleAction { action, subscript } => {
                 // TLC evaluates the subscript as an expression, which the engine doesn't evaluate
@@ -2191,7 +2230,7 @@ impl<'a> Compiler<'a> {
                     })))
                 };
                 let mut checked = Shared::new(&mut then);
-                self.walk(*action, context, options, known, &mut |compiler, known| {
+                self.walk(*action, walk, known, &mut |compiler, known| {
                     checked.call(compiler, known)
                 })
             }
@@ -2199,15 +2238,14 @@ impl<'a> Compiler<'a> {
                 let mut shared = Shared::new(then);
                 let mut then =
                     |compiler: &mut Compiler<'a>, known: &Known| shared.call(compiler, known);
-                let action = self.walk(*action, context, options, known, &mut then)?;
-                let unchanged =
-                    self.walk_unchanged(*subscript, context, options, known, &mut then)?;
+                let action = self.walk(*action, walk, known, &mut then)?;
+                let unchanged = self.walk_unchanged(*subscript, walk, known, &mut then)?;
                 Ok(Some(step(move |machine, on_complete| {
                     run_rest(&action, machine, on_complete)?;
                     run_rest(&unchanged, machine, on_complete)
                 })))
             }
-            NodeKind::Label { body, .. } => self.walk(*body, context, options, known, then),
+            NodeKind::Label { body, .. } => self.walk(*body, walk, known, then),
             NodeKind::FunctionApplication { args, .. } => {
                 let Some(lazy) = self.resolve_lazy_application(node, context)? else {
                     return self.guard_step(node, context, known, then);
@@ -2221,8 +2259,7 @@ impl<'a> Compiler<'a> {
                     return self.guard_step(node, context, known, then);
                 }
                 if lazy.is_recursive {
-                    return self
-                        .walk_recursive_application(&lazy, args, context, options, known, then);
+                    return self.walk_recursive_application(&lazy, args, walk, known, then);
                 }
                 // TLC binds each name to its argument once every argument is in its bound's
                 // set (`getFcnContext`).
@@ -2244,7 +2281,7 @@ impl<'a> Compiler<'a> {
                     inner = binder.context;
                     parameters.push((argument, member, binder.slots[0]));
                 }
-                let walk = self.walk(lazy.body, &inner, options, known, then)?;
+                let walk = self.walk(lazy.body, walk.with_context(&inner), known, then)?;
                 Ok(Some(step(move |machine, on_complete| {
                     let at = machine.stack.len();
                     for (argument, ..) in &parameters {
@@ -2272,24 +2309,23 @@ impl<'a> Compiler<'a> {
                 self.guard_step(node, context, known, then)
             }
             NodeKind::Identifier(_) => match self.resolve_action(node, context)? {
-                Some((body, inner)) => self.walk(body, &inner, options, known, then),
+                Some((body, inner)) => self.walk(body, walk.with_context(&inner), known, then),
                 None => self.guard_step(node, context, known, then),
             },
             NodeKind::Apply { name, args } => {
                 let operator = self.text(name.text);
                 if !name.is_local && operator == "$Nop" && args.len() == 1 {
-                    return self.walk(args[0], context, options, known, then);
+                    return self.walk(args[0], walk, known, then);
                 }
                 if !name.is_local && matches!(operator, "=" | "\\in" | "\\subseteq") {
                     if let Some(variable) = self.get_assignable_index(args[0], context, is_init)? {
                         return match operator {
-                            "=" => self.walk_conjunction(&[node], context, options, known, then),
+                            "=" => self.walk_conjunction(&[node], walk, known, then),
                             _ => self.walk_membership(
                                 variable,
                                 (args[1], operator == "\\subseteq"),
                                 node,
-                                context,
-                                options,
+                                walk,
                                 known,
                                 then,
                             ),
@@ -2307,7 +2343,7 @@ impl<'a> Compiler<'a> {
                     let mut shared = Shared::new(then);
                     let mut then =
                         |compiler: &mut Compiler<'a>, known: &Known| shared.call(compiler, known);
-                    let right = self.walk(args[1], context, options, known, &mut then)?;
+                    let right = self.walk(args[1], walk, known, &mut then)?;
                     let left = then(self, known)?;
                     return Ok(Some(step(move |machine, on_complete| {
                         let value = condition(machine)?;
@@ -2321,19 +2357,18 @@ impl<'a> Compiler<'a> {
                     })));
                 }
                 if !name.is_local && operator == "/\\" {
-                    return self.walk_conjunction(args, context, options, known, then);
+                    return self.walk_conjunction(args, walk, known, then);
                 }
                 if !name.is_local && operator == "\\/" {
-                    return self.walk_disjunction(args, Some(true), context, options, known, then);
+                    return self.walk_disjunction(args, Some(true), walk, known, then);
                 }
                 if let Some((body, inner)) = self.resolve_action(node, context)? {
-                    return self.walk(body, &inner, options, known, then);
+                    return self.walk(body, walk.with_context(&inner), known, then);
                 }
                 if let Some(recursive) = self.resolve_recursive_operator(node, context)
                     && self.is_recursive_walk(node, context, is_init)?
                 {
-                    return self
-                        .walk_recursive_operator(&recursive, args, context, options, known, then);
+                    return self.walk_recursive_operator(&recursive, args, walk, known, then);
                 }
                 self.guard_step(node, context, known, then)
             }
@@ -2341,17 +2376,16 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn walk_exists(
         &mut self,
         node: NodeId,
         bounds: &[Bound],
         body: NodeId,
-        context: &Context,
-        options: WalkOptions,
+        walk: WalkContext<'_>,
         known: &Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
+        let context = walk.context;
         let exists = self.node(node).0;
         let depth = self.binders.len();
         let mut inner = context.clone();
@@ -2378,7 +2412,7 @@ impl<'a> Compiler<'a> {
             compiler.binders.extend(inside);
             rest
         };
-        let body = self.walk(body, &inner, options, known, &mut then)?;
+        let body = self.walk(body, walk.with_context(&inner), known, &mut then)?;
 
         let reject = match (&levels[..], &body) {
             ([(_, slots, false)], Some(step)) => self
@@ -2396,8 +2430,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         operands: &[NodeId],
         is_nested: Option<bool>,
-        context: &Context,
-        options: WalkOptions,
+        walk: WalkContext<'_>,
         known: &Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
@@ -2405,7 +2438,7 @@ impl<'a> Compiler<'a> {
         let mut then = |compiler: &mut Compiler<'a>, known: &Known| shared.call(compiler, known);
         let branches = operands
             .iter()
-            .map(|&operand| self.walk(operand, context, options, known, &mut then))
+            .map(|&operand| self.walk(operand, walk, known, &mut then))
             .collect::<Compiling<Vec<Rest>>>()?;
         let switch = self.switch(&branches);
         Ok(Some(step(move |machine, on_complete| {
@@ -2484,31 +2517,31 @@ impl<'a> Compiler<'a> {
     fn walk_unchanged(
         &mut self,
         expression: NodeId,
-        context: &Context,
-        options: WalkOptions,
+        walk: WalkContext<'_>,
         known: &Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
+        let context = walk.context;
         if let Some(indices) = self.get_unchanged_indices(expression, context, 0)? {
-            let items: Rc<[Item]> = Rc::new([Item {
+            let items = [Item {
                 node: expression,
-                shape: Shape::Unchanged(indices.into()),
-            }]);
-            return self.conjunction(&items, context, options, 0, 0, known.clone(), then);
+                shape: Shape::Unchanged(indices),
+            }];
+            return self.conjunction(ConjunctCursor::start(&items), walk, known.clone(), then);
         }
         // TLC goes through a tuple element by element (processUnchanged), assigning a variable
         // and comparing anything else's values in the two states, and through an operator's
         // argument, as the interpreter does.
         match self.node(expression).1 {
             NodeKind::Tuple(elements) => {
-                return self.walk_unchanged_elements(elements, context, options, known, then);
+                return self.walk_unchanged_elements(elements, walk, known, then);
             }
             NodeKind::Identifier(_) => {
                 if let Some((body, inner)) = self.resolve_action(expression, context)? {
                     self.depth += 1;
-                    let result = self
-                        .walk_depth()
-                        .and_then(|()| self.walk_unchanged(body, &inner, options, known, then));
+                    let result = self.walk_depth().and_then(|()| {
+                        self.walk_unchanged(body, walk.with_context(&inner), known, then)
+                    });
                     self.depth -= 1;
                     return result;
                 }
@@ -2535,25 +2568,20 @@ impl<'a> Compiler<'a> {
     fn walk_unchanged_elements(
         &mut self,
         elements: &[NodeId],
-        context: &Context,
-        options: WalkOptions,
+        walk: WalkContext<'_>,
         known: &Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
         let [first, rest @ ..] = elements else {
             return then(self, known);
         };
-        self.walk_unchanged(*first, context, options, known, &mut |compiler, known| {
-            compiler.walk_unchanged_elements(rest, context, options, known, then)
+        self.walk_unchanged(*first, walk, known, &mut |compiler, known| {
+            compiler.walk_unchanged_elements(rest, walk, known, then)
         })
     }
 
-    fn shape_of(
-        &mut self,
-        operand: NodeId,
-        context: &Context,
-        options: WalkOptions,
-    ) -> Compiling<Shape> {
+    fn shape_of(&mut self, operand: NodeId, walk: WalkContext<'_>) -> Compiling<Shape> {
+        let WalkContext { context, options } = walk;
         if let Some(("=", args, false)) = self.operator_text(operand)
             && let Some(variable) = self.get_assignable_index(args[0], context, options.is_init)?
         {
@@ -2563,7 +2591,7 @@ impl<'a> Compiler<'a> {
             && let NodeKind::Unchanged(expression) = self.node(operand).1
             && let Some(indices) = self.get_unchanged_indices(*expression, context, 0)?
         {
-            return Ok(Shape::Unchanged(indices.into()));
+            return Ok(Shape::Unchanged(indices));
         }
         if self.is_guard(operand, context, options.is_init)? {
             return Ok(Shape::Guard);
@@ -2574,8 +2602,7 @@ impl<'a> Compiler<'a> {
     fn walk_conjunction(
         &mut self,
         operands: &[NodeId],
-        context: &Context,
-        options: WalkOptions,
+        walk: WalkContext<'_>,
         known: &Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
@@ -2584,55 +2611,44 @@ impl<'a> Compiler<'a> {
             .map(|&operand| {
                 Ok(Item {
                     node: operand,
-                    shape: self.shape_of(operand, context, options)?,
+                    shape: self.shape_of(operand, walk)?,
                 })
             })
-            .collect::<Compiling<Rc<[Item]>>>()?;
-        self.conjunction(&items, context, options, 0, 0, known.clone(), then)
+            .collect::<Compiling<Vec<Item>>>()?;
+        self.conjunction(ConjunctCursor::start(&items), walk, known.clone(), then)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn conjunction(
         &mut self,
-        items: &Rc<[Item]>,
-        context: &Context,
-        options: WalkOptions,
-        start: usize,
-        start_variable: usize,
+        mut cursor: ConjunctCursor<'_>,
+        walk: WalkContext<'_>,
         mut known: Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
+        let WalkContext { context, options } = walk;
         let is_init = options.is_init;
         let width = self.ir.variables.len() as u32;
         let mut ops = Vec::new();
-        let mut index = start;
-        let mut first_variable = start_variable;
         let mut leading = None;
         let mut first_guard = None;
-        while index < items.len() {
-            if index > 0 && first_variable == 0 && options.is_shortcut {
+        while let Some(item) = cursor.remaining().first() {
+            if cursor.index > 0 && cursor.first_variable == 0 && options.is_shortcut {
                 match known.shortcut(width) {
                     Shortcut::Never => {}
                     Shortcut::Always => {
-                        ops.extend(self.shortcut_guards(items, context, options, index, &known)?);
+                        ops.extend(self.shortcut_guards(cursor.remaining(), walk, &known)?);
                         let rest = then(self, &known)?;
                         return Ok(self.led(segment(ops, rest, is_init), leading, &first_guard));
                     }
                     Shortcut::Maybe => {
-                        let guards =
-                            self.shortcut_guards(items, context, options, index, &known)?;
+                        let guards = self.shortcut_guards(cursor.remaining(), walk, &known)?;
                         let mut shared = Shared::new(then);
                         let guarded = shared.call(self, &known)?;
                         let guarded = segment(guards, guarded, is_init);
-                        let walked = self.conjunct(
-                            items,
-                            context,
-                            options,
-                            index,
-                            0,
-                            known,
-                            &mut |compiler, known| shared.call(compiler, known),
-                        )?;
+                        let walked =
+                            self.conjunct(cursor, walk, known, &mut |compiler, known| {
+                                shared.call(compiler, known)
+                            })?;
                         let shortcut = step(move |machine, on_complete| {
                             if machine.assigned == width {
                                 run_rest(&guarded, machine, on_complete)
@@ -2648,11 +2664,10 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
-            let item = &items[index];
             match &item.shape {
                 Shape::Guard => {
-                    let compiled = self.compile_printing(item.node, context, options, &known)?;
-                    if index == 0 && ops.is_empty() {
+                    let compiled = self.compile_printing(item.node, walk, &known)?;
+                    if cursor.index == 0 && ops.is_empty() {
                         leading = Leading::of(&compiled);
                         first_guard = compiled.predicate.as_deref().cloned();
                     }
@@ -2695,15 +2710,7 @@ impl<'a> Compiler<'a> {
                         SET => ops.push(Op::Test(variable, value)),
                         _ => {
                             let after = known.with(variable, SET);
-                            let rest = self.conjunction(
-                                items,
-                                context,
-                                options,
-                                index + 1,
-                                0,
-                                after,
-                                then,
-                            )?;
+                            let rest = self.conjunction(cursor.next(), walk, after, then)?;
                             let either = either_step(variable, value, rest, is_init, None);
                             return Ok(self.led(
                                 segment(ops, Some(either), is_init),
@@ -2715,7 +2722,7 @@ impl<'a> Compiler<'a> {
                 }
                 Shape::Unchanged(variables) => {
                     for (position, &(variable, node)) in
-                        variables.iter().enumerate().skip(first_variable)
+                        variables.iter().enumerate().skip(cursor.first_variable)
                     {
                         match known.get(variable) {
                             UNSET => {
@@ -2731,11 +2738,11 @@ impl<'a> Compiler<'a> {
                             _ => {
                                 let after = known.with(variable, SET);
                                 let rest = self.conjunction(
-                                    items,
-                                    context,
-                                    options,
-                                    index,
-                                    position + 1,
+                                    ConjunctCursor {
+                                        first_variable: position + 1,
+                                        ..cursor
+                                    },
+                                    walk,
                                     after,
                                     then,
                                 )?;
@@ -2754,68 +2761,52 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 Shape::Branch => {
-                    let rest = self.conjunct(items, context, options, index, 0, known, then)?;
+                    let rest = self.conjunct(cursor, walk, known, then)?;
                     return Ok(self.led(segment(ops, rest, is_init), leading, &first_guard));
                 }
             }
-            first_variable = 0;
-            index += 1;
+            cursor = cursor.next();
         }
         let rest = then(self, &known)?;
         Ok(self.led(segment(ops, rest, is_init), leading, &first_guard))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn conjunct(
         &mut self,
-        items: &Rc<[Item]>,
-        context: &Context,
-        options: WalkOptions,
-        index: usize,
-        first_variable: usize,
+        cursor: ConjunctCursor<'_>,
+        walk: WalkContext<'_>,
         known: Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
-        if !matches!(items[index].shape, Shape::Branch) {
-            return self.conjunction_from(
-                items,
-                context,
-                options,
-                index,
-                first_variable,
-                known,
-                then,
-            );
+        let (item, following) = cursor.remaining().split_first().expect("a conjunct");
+        if !matches!(item.shape, Shape::Branch) {
+            return self.conjunction_from(cursor, walk, known, then);
         }
-        let pruning = self.get_conjunct_pruning(items, index, context, options, &known);
-        self.pruning = pruning.map(|pruning| (items[index].node, pruning));
+        let pruning = self.get_conjunct_pruning(item.node, following, walk, &known);
+        self.pruning = pruning.map(|pruning| (item.node, pruning));
         let mut rest = |compiler: &mut Compiler<'a>, known: &Known| {
-            compiler.conjunction(items, context, options, index + 1, 0, known.clone(), then)
+            compiler.conjunction(cursor.next(), walk, known.clone(), then)
         };
         let mut shared = Shared::new(&mut rest);
-        let walked = self.walk(
-            items[index].node,
-            context,
-            options,
-            &known,
-            &mut |compiler, known| shared.call(compiler, known),
-        );
+        let walked = self.walk(item.node, walk, &known, &mut |compiler, known| {
+            shared.call(compiler, known)
+        });
         self.pruning = None;
         walked
     }
 
     fn get_conjunct_pruning(
         &mut self,
-        items: &Rc<[Item]>,
-        index: usize,
-        context: &Context,
-        options: WalkOptions,
+        node: NodeId,
+        following_items: &[Item],
+        walk: WalkContext<'_>,
         known: &Known,
     ) -> Option<pruned::Pruning> {
+        let WalkContext { context, options } = walk;
         if options.is_init {
             return None;
         }
-        let NodeKind::Apply { name, args } = self.node(items[index].node).1 else {
+        let NodeKind::Apply { name, args } = self.node(node).1 else {
             return None;
         };
         if name.is_local || self.text(name.text) != "\\in" {
@@ -2831,12 +2822,14 @@ impl<'a> Compiler<'a> {
         if known.get(variable) != UNSET {
             return None;
         }
-        let following: Vec<NodeId> = items[index + 1..].iter().map(|item| item.node).collect();
+        let following: Vec<NodeId> = following_items.iter().map(|item| item.node).collect();
         let (length, keys) = self.get_pruned_prefix(variable, *set, &following, context)?;
-        let prefix: Rc<[Item]> = items[index + 1..index + 1 + length].into();
+        let prefix = &following_items[..length];
         let after = known.with(variable, SET);
         let walk = self
-            .conjunction(&prefix, context, options, 0, 0, after, &mut |_, _| Ok(None))
+            .conjunction(ConjunctCursor::start(prefix), walk, after, &mut |_, _| {
+                Ok(None)
+            })
             .ok()?;
         let walk = walk.unwrap_or_else(|| step(|machine, on_complete| on_complete(machine)));
         self.compile_pruning(
@@ -2851,31 +2844,31 @@ impl<'a> Compiler<'a> {
         .flatten()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn conjunction_from(
         &mut self,
-        items: &Rc<[Item]>,
-        context: &Context,
-        options: WalkOptions,
-        index: usize,
-        first_variable: usize,
+        cursor: ConjunctCursor<'_>,
+        walk: WalkContext<'_>,
         known: Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
         let unchecked = WalkOptions {
             is_shortcut: false,
-            ..options
+            ..walk.options
         };
         let mut rest = |compiler: &mut Compiler<'a>, known: &Known| {
-            compiler.conjunction(items, context, options, index + 1, 0, known.clone(), then)
+            compiler.conjunction(cursor.next(), walk, known.clone(), then)
         };
-        let head: Rc<[Item]> = Rc::new([items[index].clone()]);
+        let head = ConjunctCursor {
+            items: &cursor.remaining()[..1],
+            index: 0,
+            ..cursor
+        };
         self.conjunction(
-            &head,
-            context,
-            unchecked,
-            0,
-            first_variable,
+            head,
+            WalkContext {
+                options: unchecked,
+                ..walk
+            },
             known,
             &mut rest,
         )
@@ -2883,21 +2876,16 @@ impl<'a> Compiler<'a> {
 
     fn shortcut_guards(
         &mut self,
-        items: &Rc<[Item]>,
-        context: &Context,
-        options: WalkOptions,
-        index: usize,
+        items: &[Item],
+        walk: WalkContext<'_>,
         known: &Known,
     ) -> Compiling<Vec<Op>> {
-        let mut guards = Vec::with_capacity(items.len() - index + 1);
-        if !options.is_init
-            && items[index..]
-                .iter()
-                .any(|item| matches!(item.shape, Shape::Branch))
-        {
+        let WalkContext { context, options } = walk;
+        let mut guards = Vec::with_capacity(items.len() + 1);
+        if !options.is_init && items.iter().any(|item| matches!(item.shape, Shape::Branch)) {
             guards.push(Op::PastWalk);
         }
-        for item in &items[index..] {
+        for item in items {
             match &item.shape {
                 Shape::Assign(_, value) => {
                     self.compile(*value, context)?;
@@ -2908,7 +2896,7 @@ impl<'a> Compiler<'a> {
                 Shape::Guard | Shape::Unchanged(_) => {}
             }
             guards.push(match &item.shape {
-                Shape::Guard => guard(self.compile_printing(item.node, context, options, known)?),
+                Shape::Guard => guard(self.compile_printing(item.node, walk, known)?),
                 _ => Op::Check(
                     deferred_eval(deferred(self.compile(item.node, context))),
                     "a conjunct that isn't a boolean",
@@ -2940,17 +2928,16 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn walk_membership(
         &mut self,
         variable: u32,
         (set, is_power_set): (NodeId, bool),
         guard: NodeId,
-        context: &Context,
-        options: WalkOptions,
+        walk: WalkContext<'_>,
         known: &Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
+        let WalkContext { context, options } = walk;
         let is_init = options.is_init;
         let index = variable as usize;
         let state = known.get(variable);

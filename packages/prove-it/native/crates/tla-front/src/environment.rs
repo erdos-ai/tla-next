@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use crate::TlcVersion;
@@ -101,16 +102,35 @@ impl ConfigOpDefHeader {
 struct ScopedTargetCheck {
     key: Name,
     definition: Rc<Definition>,
-    is_constant: bool,
-    /// Whether TLC computes Y's body as it starts, through a declared constant at any level.
-    is_attempted: bool,
-    is_hidden: bool,
-    cached: Vec<Rc<Definition>>,
-    /// Whether each of `cached` may fail as TLC computes it, reading the entry, rather than
-    /// succeed, and whether it must: TLC swallows the failure and computes the definition again
-    /// at each use, after it computed Y, so that every read finds Y's computed body.
-    may_fail: bool,
-    must_fail: bool,
+    state: ScopedTargetState,
+}
+
+#[derive(Clone, Debug)]
+enum ScopedTargetState {
+    FailedConstant,
+    /// TLC attempts the body at any level through a declared constant.
+    NonConstant {
+        is_declared: bool,
+    },
+    Constant(ScopedEntry),
+}
+
+#[derive(Clone, Debug)]
+enum ScopedEntry {
+    Hidden,
+    ReadBeforeTarget {
+        readers: Vec<Rc<Definition>>,
+        outcomes: ReaderOutcomes,
+    },
+}
+
+/// In TLC, a reader that fails without effects at startup rereads the computed target at each use.
+#[derive(Clone, Copy, Debug)]
+enum ReaderOutcomes {
+    Cached,
+    Reread,
+    Either,
+    Neither,
 }
 
 #[derive(Default)]
@@ -361,6 +381,16 @@ struct ModuleScope {
     errors: ErrorList,
     warnings: ErrorList,
     level_checks: LevelChecks,
+}
+
+struct ContextBindings<'a> {
+    parsed: &'a Rc<Module>,
+    bound: &'a Rc<Symbols>,
+    get_key: &'a GetKey,
+    instanced: &'a Rc<RefCell<FastMap<usize, Symbols>>>,
+    facts: &'a Rc<RefCell<FastSet<Name>>>,
+    reports: &'a Rc<RefCell<Vec<ModuleReport>>>,
+    warnings: &'a ErrorList,
 }
 
 type ModuleLevelChecks = Vec<(Rc<LinkedModule>, Vec<InstanceCheck>)>;
@@ -1643,21 +1673,24 @@ impl Linker<'_> {
                 std::cmp::Ordering::Greater
             }
         });
+        let bindings = ContextBindings {
+            parsed,
+            bound: &bound,
+            get_key: &get_key,
+            instanced: &instanced,
+            facts: &facts,
+            reports: &reports,
+            warnings: &scope.warnings,
+        };
         for (_, item) in items {
             let visible_modules = merge_modules(&scope.modules, &modules);
             match item {
                 LinkItem::Instance(instance) => {
                     let context = self.create_context(
-                        parsed,
+                        &bindings,
                         parsed,
                         &visible,
-                        &bound,
-                        &get_key,
-                        &instanced,
                         &imported_at,
-                        &facts,
-                        &reports,
-                        &scope.warnings,
                         &visible_modules,
                     );
                     let symbols = self.instantiate(
@@ -1768,19 +1801,8 @@ impl Linker<'_> {
             })
             .collect();
         let module = resolve_module_subexpressions(&expanded, &available, &self.tables)?;
-        let context = self.create_context(
-            parsed,
-            &module,
-            &visible,
-            &bound,
-            &get_key,
-            &instanced,
-            &imported_at,
-            &facts,
-            &reports,
-            &scope.warnings,
-            &visible_modules,
-        );
+        let context =
+            self.create_context(&bindings, &module, &visible, &imported_at, &visible_modules);
         let errors = resolve_module(&module, &context)?;
         scope.errors.borrow_mut().extend(errors);
         for definition in &module.definitions {
@@ -1848,22 +1870,15 @@ impl Linker<'_> {
         Ok(linked)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn create_context<'b>(
         &'b self,
-        parsed: &Rc<Module>,
+        bindings: &ContextBindings,
         module: &Module,
         visible: &Symbols,
-        bound: &Rc<Symbols>,
-        get_key: &GetKey,
-        instanced: &Rc<RefCell<FastMap<usize, Symbols>>>,
         imported_at: &FastMap<Name, Position>,
-        facts: &Rc<RefCell<FastSet<Name>>>,
-        reports: &Rc<RefCell<Vec<ModuleReport>>>,
-        warnings: &ErrorList,
         visible_modules: &OrderedMap<Name, Rc<LinkedModule>>,
     ) -> ModuleContext<'b> {
-        let parsed_for_instances = parsed.clone();
+        let parsed_for_instances = bindings.parsed.clone();
         let modules_for_instances = visible_modules.clone();
         // SANY keeps the first of two definitions of a name.
         let definitions: OrderedMap<Name, Rc<Definition>> = module
@@ -1910,14 +1925,14 @@ impl Linker<'_> {
                     instancer: parsed.name.clone(),
                 })
             }),
-            bound: bound.clone(),
+            bound: bindings.bound.clone(),
             definitions: Rc::new(definitions),
-            get_key: get_key.clone(),
-            instanced: instanced.clone(),
+            get_key: bindings.get_key.clone(),
+            instanced: bindings.instanced.clone(),
             imported_at: Rc::new(imported_at.clone()),
-            facts: facts.clone(),
-            reports: reports.clone(),
-            warnings: warnings.clone(),
+            facts: bindings.facts.clone(),
+            reports: bindings.reports.clone(),
+            warnings: bindings.warnings.clone(),
             tables: self.tables.clone(),
         }
     }
@@ -3972,24 +3987,16 @@ fn link_environment_with_aliases(
     allow_native_aliases: bool,
     failed_targets: &TargetFacts,
 ) -> Result<Environment> {
-    let let_aliased_keys = RefCell::new(None);
-    let linked = link_environment_once(
-        options,
-        allow_native_aliases,
-        failed_targets,
-        FastSet::default(),
-        &let_aliased_keys,
-    );
-    match (linked, let_aliased_keys.take()) {
-        (Err(_), Some(keys)) => link_environment_once(
-            options,
-            allow_native_aliases,
-            failed_targets,
-            keys,
-            &RefCell::new(None),
-        ),
-        (linked, _) => linked,
-    }
+    let link = |keys| link_environment_once(options, allow_native_aliases, failed_targets, keys);
+    let keys = match link(FastSet::default())? {
+        ControlFlow::Break(environment) => return Ok(environment),
+        ControlFlow::Continue(keys) => keys,
+    };
+    link(keys)?.break_value().ok_or_else(|| {
+        FrontError::NotYet(
+            "a module-scoped configuration entry for a module an INSTANCE in a LET copies".into(),
+        )
+    })
 }
 
 fn link_environment_once(
@@ -3997,8 +4004,7 @@ fn link_environment_once(
     allow_native_aliases: bool,
     failed_targets: &TargetFacts,
     let_aliased_keys: FastSet<Name>,
-    wanted_let_aliases: &RefCell<Option<FastSet<Name>>>,
-) -> Result<Environment> {
+) -> Result<ControlFlow<Environment, FastSet<Name>>> {
     let mut parsed =
         parse_module_tokens(options.source, &tokenize(options.source)?, options.version)?;
     parsed.extends.extend(
@@ -4527,12 +4533,7 @@ fn link_environment_once(
                     scoped_target_checks.push(ScopedTargetCheck {
                         key: key.clone(),
                         definition,
-                        is_constant: true,
-                        is_attempted: false,
-                        is_hidden: false,
-                        cached: Vec::new(),
-                        may_fail: false,
-                        must_fail: false,
+                        state: ScopedTargetState::FailedConstant,
                     });
                     continue;
                 }
@@ -4545,12 +4546,7 @@ fn link_environment_once(
                     scoped_target_checks.push(ScopedTargetCheck {
                         key: key.clone(),
                         definition,
-                        is_constant: true,
-                        is_attempted: true,
-                        is_hidden: true,
-                        cached: Vec::new(),
-                        may_fail: false,
-                        must_fail: false,
+                        state: ScopedTargetState::Constant(ScopedEntry::Hidden),
                     });
                     continue;
                 }
@@ -4562,12 +4558,7 @@ fn link_environment_once(
                     scoped_target_checks.push(ScopedTargetCheck {
                         key: key.clone(),
                         definition,
-                        is_constant: false,
-                        is_attempted: is_declared,
-                        is_hidden: false,
-                        cached: Vec::new(),
-                        may_fail: false,
-                        must_fail: false,
+                        state: ScopedTargetState::NonConstant { is_declared },
                     });
                     continue;
                 }
@@ -4715,12 +4706,7 @@ fn link_environment_once(
                     scoped_target_checks.push(ScopedTargetCheck {
                         key: key.clone(),
                         definition,
-                        is_constant: true,
-                        is_attempted: true,
-                        is_hidden: true,
-                        cached: Vec::new(),
-                        may_fail: false,
-                        must_fail: false,
+                        state: ScopedTargetState::Constant(ScopedEntry::Hidden),
                     });
                     continue;
                 }
@@ -4751,15 +4737,13 @@ fn link_environment_once(
                     scoped_target_checks.push(ScopedTargetCheck {
                         key: key.clone(),
                         definition,
-                        is_constant: true,
-                        is_attempted: true,
-                        is_hidden: false,
-                        cached: shown_early
-                            .into_iter()
-                            .filter(|reader| !is_deferred(reader))
-                            .collect(),
-                        may_fail: true,
-                        must_fail: true,
+                        state: ScopedTargetState::Constant(ScopedEntry::ReadBeforeTarget {
+                            readers: shown_early
+                                .into_iter()
+                                .filter(|reader| !is_deferred(reader))
+                                .collect(),
+                            outcomes: ReaderOutcomes::Reread,
+                        }),
                     });
                     continue;
                 }
@@ -4843,18 +4827,23 @@ fn link_environment_once(
                     .into_iter()
                     .filter(|reader| !is_deferred(reader))
                     .collect();
+                let may_reread = cached
+                    .iter()
+                    .all(|reader| is_rereadable(&definitions, &reader.body));
+                let outcomes = match (may_reread, has_deferred || is_read_otherwise) {
+                    (true, true) => ReaderOutcomes::Reread,
+                    (true, false) => ReaderOutcomes::Either,
+                    (false, true) => ReaderOutcomes::Neither,
+                    (false, false) => ReaderOutcomes::Cached,
+                };
                 body_read_targets.insert(key.clone());
                 scoped_target_checks.push(ScopedTargetCheck {
                     key: key.clone(),
                     definition,
-                    is_constant: true,
-                    is_attempted: true,
-                    is_hidden: false,
-                    may_fail: cached
-                        .iter()
-                        .all(|reader| is_rereadable(&definitions, &reader.body)),
-                    cached,
-                    must_fail: has_deferred || is_read_otherwise,
+                    state: ScopedTargetState::Constant(ScopedEntry::ReadBeforeTarget {
+                        readers: cached,
+                        outcomes,
+                    }),
                 });
             }
         }
@@ -6095,11 +6084,7 @@ fn link_environment_once(
             ));
         }
         if read != linker.let_aliased_keys {
-            *wanted_let_aliases.borrow_mut() = Some(read);
-            return Err(FrontError::NotYet(
-                "a module-scoped configuration entry for a module an INSTANCE in a LET copies"
-                    .into(),
-            ));
+            return Ok(ControlFlow::Continue(read));
         }
     }
     let get_override = |key: &Name, prefix: usize| -> Option<(Name, usize)> {
@@ -6339,7 +6324,7 @@ fn link_environment_once(
             }
         }
     }
-    Ok(environment)
+    Ok(ControlFlow::Break(environment))
 }
 
 /// A scoped `K = [M] v` for a definition K without parameters that INIT, NEXT, an INVARIANT, a
@@ -6696,52 +6681,58 @@ fn check_constant_substitutes(
     };
     let mut facts = TargetFacts::default();
     for check in &environment.scoped_target_checks {
-        if is_constant(&check.definition)? != check.is_constant {
-            return not_yet();
-        }
-        if check.is_attempted {
-            if matches!(check.definition.kind, DefinitionKind::Function { .. }) {
-                if !check.is_constant || !certainly_computes_definition(&check.definition) {
+        let entry = match (&check.state, is_constant(&check.definition)?) {
+            (ScopedTargetState::FailedConstant, true) => continue,
+            (ScopedTargetState::NonConstant { is_declared }, false) => {
+                // If TLC computes a declared constant's substitute, Y reads its body.
+                if *is_declared
+                    && (matches!(check.definition.kind, DefinitionKind::Function { .. })
+                        || evaluator.evaluate(&check.definition.body, None).is_ok())
+                {
                     return not_yet();
                 }
-            } else {
-                let result = evaluator.evaluate(&check.definition.body, None);
-                if check.is_constant {
-                    // Where computing the body fails, TLC swallows the failure and leaves Y the
-                    // entry, which the linking gives Y where it doesn't leave the entry out.
-                    match result {
-                        Ok(_) => {}
-                        Err(FrontError::Evaluation(_)) => {
-                            if check.is_hidden {
-                                facts.failed.insert(check.key.clone());
-                            }
-                        }
-                        Err(_) => {
-                            if !certainly_computes_definition(&check.definition)
-                                && !(check.is_hidden
-                                    && is_drawn_alike(environment, &evaluator, &check.definition))
-                            {
-                                return not_yet();
-                            }
-                        }
+                continue;
+            }
+            (ScopedTargetState::Constant(entry), true) => entry,
+            _ => return not_yet(),
+        };
+        let hidden = matches!(entry, ScopedEntry::Hidden);
+        if matches!(check.definition.kind, DefinitionKind::Function { .. }) {
+            if !certainly_computes_definition(&check.definition) {
+                return not_yet();
+            }
+        } else {
+            match evaluator.evaluate(&check.definition.body, None) {
+                Ok(_) => {}
+                // TLC swallows the failure and leaves Y the entry.
+                Err(FrontError::Evaluation(_)) => {
+                    if hidden {
+                        facts.failed.insert(check.key.clone());
                     }
-                } else if result.is_ok() {
-                    // TLC computes the body of a declared constant's substitute at any level, and
-                    // where that succeeds, Y reads it rather than the entry.
-                    return not_yet();
+                }
+                Err(_) => {
+                    if !certainly_computes_definition(&check.definition)
+                        && !(hidden && is_drawn_alike(environment, &evaluator, &check.definition))
+                    {
+                        return not_yet();
+                    }
                 }
             }
         }
+        let ScopedEntry::ReadBeforeTarget { readers, outcomes } = entry else {
+            continue;
+        };
         let mut failures = 0;
-        for cached in &check.cached {
+        let may_reread = matches!(outcomes, ReaderOutcomes::Reread | ReaderOutcomes::Either);
+        for cached in readers {
             if !is_constant(cached)? || matches!(cached.kind, DefinitionKind::Function { .. }) {
                 return not_yet();
             }
             match evaluator.evaluate(&cached.body, None) {
                 Ok(_) => {}
-                Err(FrontError::Evaluation(_)) if check.may_fail => failures += 1,
+                Err(FrontError::Evaluation(_)) if may_reread => failures += 1,
                 Err(_)
-                    if check.may_fail
+                    if may_reread
                         && (fails_building(&evaluator, &cached.body)
                             || fails_without_effects(
                                 &environment.definitions,
@@ -6754,11 +6745,12 @@ fn check_constant_substitutes(
                 Err(_) => return not_yet(),
             }
         }
-        if check.must_fail || failures > 0 {
-            if failures != check.cached.len() {
-                return not_yet();
+        match outcomes {
+            ReaderOutcomes::Cached | ReaderOutcomes::Either if failures == 0 => {}
+            ReaderOutcomes::Reread | ReaderOutcomes::Either if failures == readers.len() => {
+                facts.reread.insert(check.key.clone());
             }
-            facts.reread.insert(check.key.clone());
+            _ => return not_yet(),
         }
     }
     Ok(facts)

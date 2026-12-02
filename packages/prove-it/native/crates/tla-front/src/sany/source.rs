@@ -233,6 +233,23 @@ pub fn is_box_token(file: &SourceFile, index: usize) -> bool {
         && next.column == token.end_column + 1
 }
 
+/// Blank only the box, keeping the following keyword at its original UTF-16 column.
+fn blank_box_tokens(file: &SourceFile) -> String {
+    let mut unboxed = String::with_capacity(file.source.len());
+    let mut copied = 0;
+    for (index, token) in file.tokens.iter().enumerate() {
+        if is_box_token(file, index) {
+            let offset = get_offset(file, token.line, token.column);
+            let spelling = token.spelling.as_deref().unwrap_or(&token.text);
+            unboxed.push_str(&file.source[copied..offset]);
+            unboxed.extend(spelling.encode_utf16().map(|_| ' '));
+            copied = offset + spelling.len();
+        }
+    }
+    unboxed.push_str(&file.source[copied..]);
+    unboxed
+}
+
 pub fn get_unboxed_source(source: &str) -> Result<String, SyntaxError> {
     let is_spelled = ["[]ASSUME", "[]PROVE", "□ASSUME", "□PROVE"]
         .iter()
@@ -241,26 +258,7 @@ pub fn get_unboxed_source(source: &str) -> Result<String, SyntaxError> {
         return Ok(source.to_owned());
     }
     let file = create_source_file(Rc::from(""), source, &tokenize(source)?);
-    let mut unboxed = String::with_capacity(source.len());
-    let mut copied = 0;
-    for (index, token) in file.tokens.iter().enumerate() {
-        if !is_box_token(&file, index) {
-            continue;
-        }
-        let offset = get_offset(&file, token.line, token.column);
-        let mut units = 0;
-        let end = source[offset..]
-            .char_indices()
-            .find_map(|(position, character)| {
-                units += character.len_utf16();
-                (units >= 2).then(|| offset + position + character.len_utf8())
-            })
-            .unwrap_or(source.len());
-        unboxed.push_str(&source[copied..offset]);
-        unboxed.push_str("  ");
-        copied = end;
-    }
-    unboxed.push_str(&source[copied..]);
+    let unboxed = blank_box_tokens(&file);
     if unboxed != source && get_sany_parse_error(source, TlcVersion::Master).is_some() {
         return Err(SyntaxError::new(
             "SANY rejects a []ASSUME or []PROVE outside an ASSUME/PROVE",
@@ -381,8 +379,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::{
-        SanyReadings, create_source_file, get_pre_comments, get_token_source, get_unboxed_source,
-        read_sany_text,
+        SanyReadings, blank_box_tokens, create_source_file, get_pre_comments, get_token_source,
+        get_unboxed_source, read_sany_text,
     };
     use crate::lexer::tokenize;
 
@@ -429,7 +427,17 @@ mod tests {
     }
 
     #[test]
-    fn blanks_two_code_units_of_a_box_symbol() {
+    fn blanks_only_the_box_and_preserves_keyword_columns() {
+        let text = "---- MODULE M ----\nTHEOREM T ==\t[]ASSUME □ASSUME TRUE □PROVE TRUE []PROVE TRUE\n====\n";
+        let file = create_source_file(Rc::from("M"), text, &tokenize(text).unwrap());
+        assert_eq!(
+            blank_box_tokens(&file),
+            "---- MODULE M ----\nTHEOREM T ==\t  ASSUME  ASSUME TRUE  PROVE TRUE   PROVE TRUE\n====\n"
+        );
+    }
+
+    #[test]
+    fn sany_rejects_unicode_box_assume() {
         let text = "---- MODULE M ----\nTHEOREM T == ASSUME NEW x, □ASSUME TRUE PROVE TRUE PROVE TRUE\n====\n";
         assert_eq!(
             get_unboxed_source(text).unwrap_err().message,

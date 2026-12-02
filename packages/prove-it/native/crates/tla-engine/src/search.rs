@@ -4574,12 +4574,9 @@ fn run_startup(
             Some(&mut || reporter.computes_startup_print(position)),
         );
         if machine.effects() != before
-            && startup
-                .predicates
-                .iter()
-                .any(|(.., predicate, _, is_state_level)| {
-                    *is_state_level && *predicate == Some(position)
-                })
+            && startup.predicates.iter().any(|predicate| {
+                predicate.is_state_level && predicate.startup_position == Some(position)
+            })
         {
             return Err(Bail(STATE_LEVEL_PREDICATE));
         }
@@ -4658,11 +4655,13 @@ fn run_startup(
     machine.startup_values = Some(startup_values);
     // `getConstantValue`: TLC keeps a definition that fails to evaluate as an operator.
     let mut holding = Vec::with_capacity(startup.predicates.len());
-    for (evaluate, form, kind, name, position, index, is_state_level) in &startup.predicates {
+    for predicate in &startup.predicates {
         // A dependent that failed as TLC computed it, printing or drawing, is kept as an operator,
         // which `processConfigInvariants` and its kin take without evaluating it again, so without
         // the prints of the failed definition it names, which the engine doesn't follow.
-        if failed_dependents.contains(index) && *form != PredicateForm::Conjunct {
+        if failed_dependents.contains(&predicate.definition)
+            && predicate.form != PredicateForm::Conjunct
+        {
             return Err(Bail(
                 "unsupported: a definition TLC computes at startup that fails there, named in the configuration",
             ));
@@ -4670,15 +4669,15 @@ fn run_startup(
         // `processConfigInvariants` and its kin read the value `processConstantDefns` kept: of a
         // definition that failed there, the OpDefNode, which they take as an action without
         // evaluating it again, so without its prints.
-        if let Some(position) = *position
+        if let Some(position) = predicate.startup_position
             && failed_startup[position]
-            && *form != PredicateForm::Conjunct
+            && predicate.form != PredicateForm::Conjunct
         {
             // TLC's report of a failure in the initial predicate or the next-state relation such
             // a definition prints in heads its call stack with the conjunct that printed, which
             // the evaluator of failures doesn't place.
             if matches!(
-                form,
+                predicate.form,
                 PredicateForm::Definition | PredicateForm::Specification
             ) && startup_effects[position] != (0, false)
             {
@@ -4693,39 +4692,39 @@ fn run_startup(
         // as the engine computes it, a failure, which TLC swallows where it computes one, and
         // TRUE, which TLC skips but for an invariant, it warns of, read the same, without an
         // effect TLC would have in each state (`tla_ir::StartupPredicate::is_state_level`).
-        if *is_state_level {
-            if let Some(position) = *position
+        if predicate.is_state_level {
+            if let Some(position) = predicate.startup_position
                 && (failed_startup[position] || !startup_without_effects[position])
             {
                 return Err(Bail(STATE_LEVEL_PREDICATE));
             }
             let before = machine.effects();
-            let result = evaluate(machine);
+            let result = (predicate.evaluate)(machine);
             if machine.effects() != before {
                 return Err(Bail(STATE_LEVEL_PREDICATE));
             }
             match result {
-                Ok(value) if value == TRUE && kind != "invariant" => holding.push(true),
+                Ok(value) if value == TRUE && predicate.kind != "invariant" => holding.push(true),
                 Err(bail) if !is_engine_limit(bail.0) => holding.push(false),
                 Err(bail) if bail.0 != crate::machine::TOO_DEEP => return Err(bail),
                 _ => return Err(Bail(STATE_LEVEL_PREDICATE)),
             }
             continue;
         }
-        let value = match evaluate(machine) {
+        let value = match (predicate.evaluate)(machine) {
             Ok(value) => value,
             // A recursion past the engine's depth, which TLC computes or overflows on: it
             // swallows the StackOverflowError as it computes its constants (a `Throwable`) and
             // keeps the definition as an operator, which the engine evaluates where it is used,
             // and stops at again, where the evaluator of failures finds whether it ends.
-            Err(Bail(crate::machine::TOO_DEEP)) if *form != PredicateForm::Conjunct => {
+            Err(Bail(crate::machine::TOO_DEEP)) if predicate.form != PredicateForm::Conjunct => {
                 holding.push(false);
                 continue;
             }
             Err(bail) if is_engine_limit(bail.0) => return Err(bail),
             // TLC takes a conjunct of the specification it fails to compute as part of the
             // initial predicate.
-            Err(_) if *form == PredicateForm::Conjunct => {
+            Err(_) if predicate.form == PredicateForm::Conjunct => {
                 return Err(Bail(
                     "unsupported: a constant conjunct of the specification that fails at startup",
                 ));
@@ -4746,7 +4745,9 @@ fn run_startup(
                 ))
             }
         };
-        let message = match form {
+        let name = &predicate.name;
+        let kind = &predicate.kind;
+        let message = match predicate.form {
             PredicateForm::Predicate | PredicateForm::Conjunct if value == TRUE => {
                 holding.push(true);
                 continue;
@@ -4986,7 +4987,7 @@ fn evaluate_dependents(
         let is_configured = startup
             .predicates
             .iter()
-            .any(|(.., index, _)| *index == dependent.index);
+            .any(|predicate| predicate.definition == dependent.index);
         if dependent.position != position
             || !dependent.named.iter().any(|&named| {
                 failed_startup.get(named) == Some(&true)
