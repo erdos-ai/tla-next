@@ -1,22 +1,20 @@
 import { MissingBuildFileError } from "./errors";
 
 const WORKER_THREADS_MODULE = "node:worker_threads";
-const BUN_JSC_MODULE = "bun:jsc";
 
-export interface Port {
-  postMessage: (message: unknown, transfer?: unknown[]) => void;
+interface Port {
+  postMessage: (message: unknown) => void;
   addEventListener: (type: "message", listener: (event: { data: unknown }) => void) => void;
-  removeEventListener?: (type: "message", listener: (event: { data: unknown }) => void) => void;
   start?: () => void;
 }
 
 export interface WorkerHandle {
-  postMessage: (message: unknown, transfer?: unknown[]) => void;
+  postMessage: (message: unknown) => void;
   terminate: () => void;
 }
 
 interface WebWorker {
-  postMessage: (message: unknown, transfer?: unknown[]) => void;
+  postMessage: (message: unknown) => void;
   addEventListener: (type: string, listener: (event: { data: unknown }) => void) => void;
   terminate: () => void;
 }
@@ -63,8 +61,7 @@ export const spawnWorker = async (
   worker.on("message", onMessage);
   worker.on("error", onError);
   return {
-    postMessage: (message, transfer) =>
-      worker.postMessage(message, transfer as Parameters<typeof worker.postMessage>[1]),
+    postMessage: (message) => worker.postMessage(message),
     terminate: () => void worker.terminate(),
   };
 };
@@ -77,19 +74,4 @@ export const getParentPort = async () => {
     /* @vite-ignore */ /* webpackIgnore: true */ WORKER_THREADS_MODULE
   );
   return threads.parentPort as unknown as Port;
-};
-
-// A break runs an eden collection on Bun, then lets the event loop turn, where JavaScriptCore's
-// timers give back the memory the collection freed.
-export const createBreak = () => {
-  const jsc: Promise<{ edenGC: () => void }> | undefined =
-    "Bun" in globalThis
-      ? import(/* @vite-ignore */ /* webpackIgnore: true */ BUN_JSC_MODULE)
-      : undefined;
-  return async () => {
-    (await jsc)?.edenGC();
-    await new Promise((resolve) =>
-      typeof setImmediate === "function" ? setImmediate(resolve) : setTimeout(resolve, 0),
-    );
-  };
 };

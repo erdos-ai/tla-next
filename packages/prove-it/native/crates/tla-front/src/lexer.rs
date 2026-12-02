@@ -1,6 +1,4 @@
-//! TLA+'s tokens, as `src/lexer.ts` reads them. Lines count from 1, and columns count UTF-16 code
-//! units from 1 with a tab reaching the next multiple of eight, so every position equals the
-//! TypeScript one.
+//! TLA+ tokens with one-based lines and UTF-16 columns. Tab stops are eight columns apart.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -436,13 +434,16 @@ pub(crate) fn is_js_whitespace(character: char) -> bool {
     )
 }
 
-fn find_module_header(source: &str) -> Option<usize> {
+/// The npm parser accepts tabs before MODULE.
+fn find_module_header(source: &str, allow_tabs: bool) -> Option<usize> {
     let bytes = source.as_bytes();
     let mut index = 0;
     while let Some(offset) = source[index..].find("----") {
         let start = index + offset;
         let dashes_end = skip_bytes(bytes, start, |byte| byte == b'-');
-        let module = skip_bytes(bytes, dashes_end, |byte| byte == b' ');
+        let module = skip_bytes(bytes, dashes_end, |byte| {
+            byte == b' ' || (allow_tabs && byte == b'\t')
+        });
         if source[module..].starts_with("MODULE")
             && !bytes
                 .get(module + 6)
@@ -464,7 +465,7 @@ fn get_width_after(width: u32, character: Option<char>) -> u32 {
 
 fn utf16_length(text: &str) -> u32 {
     text.chars()
-        .map(|character| character.len_utf16() as u32)
+        .map(|character| crate::utf16::width(character) as u32)
         .sum()
 }
 
@@ -491,7 +492,7 @@ impl<'a> Lexer<'a> {
         }
         for character in self.source[self.scan_position..self.index].chars() {
             // A character outside the BMP is two UTF-16 code units, each a column.
-            self.scan_width = if character.len_utf16() == 2 {
+            self.scan_width = if crate::utf16::width(character) == 2 {
                 self.scan_width + 2
             } else {
                 get_width_after(self.scan_width, Some(character))
@@ -721,9 +722,8 @@ impl<'a> Lexer<'a> {
                 // first surrogate.
                 let mut quoted = String::new();
                 if character.len_utf16() == 2 {
-                    let mut units = [0; 2];
-                    character.encode_utf16(&mut units);
-                    quoted.push_str(&format!("\"\\u{:x}\"", units[0]));
+                    let unit = crate::utf16::first_unit(rest).expect("the character being quoted");
+                    quoted.push_str(&format!("\"\\u{unit:x}\""));
                 } else {
                     write_js_string(&mut quoted, character.encode_utf8(&mut [0; 4]));
                 }
@@ -779,7 +779,7 @@ pub fn tokenize(source: &str) -> Result<Rc<[Token]>, SyntaxError> {
     if let Some(tokens) = known {
         return Ok(tokens);
     }
-    let tokens: Rc<[Token]> = Rc::from(tokenize_text(source)?);
+    let tokens: Rc<[Token]> = Rc::from(tokenize_text(source, false)?);
     TOKENS.with(|known| {
         if let Some(known) = known.borrow_mut().as_mut() {
             known.insert(source.into(), tokens.clone());
@@ -788,8 +788,12 @@ pub fn tokenize(source: &str) -> Result<Rc<[Token]>, SyntaxError> {
     Ok(tokens)
 }
 
-fn tokenize_text(source: &str) -> Result<Vec<Token>, SyntaxError> {
-    let header = find_module_header(source).ok_or_else(|| SyntaxError {
+pub fn tokenize_library(source: &str) -> Result<Vec<Token>, SyntaxError> {
+    tokenize_text(source, true)
+}
+
+fn tokenize_text(source: &str, allow_header_tabs: bool) -> Result<Vec<Token>, SyntaxError> {
+    let header = find_module_header(source, allow_header_tabs).ok_or_else(|| SyntaxError {
         message: "Expected a module header such as ---- MODULE Name ----".to_string(),
         failure: None,
         sany: None,

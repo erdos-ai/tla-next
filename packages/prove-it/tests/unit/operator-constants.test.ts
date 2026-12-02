@@ -3,8 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { TlaConfigError } from "../../src";
-import { UNEXPECTED_EXCEPTION } from "../../src/errors";
-import { checkOnEngine } from "../native-check";
+import { checkOnEngine, UNEXPECTED_EXCEPTION } from "../native-check";
 
 const DIRECTORY = join(import.meta.dirname, "../fixtures/operator-constants");
 

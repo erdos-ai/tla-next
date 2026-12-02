@@ -303,6 +303,23 @@ describe("check's result", () => {
     expect(entries.filter((entry) => entry.module === "Helper").length).toBeGreaterThan(0);
   });
 
+  it("delivers structured initialization events in order among the spec's prints", async () => {
+    const events: (CheckProgress | string)[] = [];
+    await checkOnEngine({
+      source:
+        '---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0 /\\ PrintT("init")\nNext == UNCHANGED x\n====',
+      config: "INIT Init\nNEXT Next",
+      onPrint: (line) => events.push(line),
+      onProgress: (event) => events.push(event),
+    });
+    expect(events).toEqual([
+      { kind: "parsed" },
+      { kind: "initial-states-started" },
+      '"init"',
+      { kind: "initial-states-computed", initialStates: { generated: 1, distinct: 1 } },
+    ]);
+  });
+
   // TLC reports the search's progress every minute, and the native check reports one event for
   // each report its search made, with the counts it printed, once the check ends.
   // PROVE_IT_TEST_PROGRESS_AT has the native search report it once, at the level's state it

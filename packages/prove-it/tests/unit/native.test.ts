@@ -117,6 +117,65 @@ describe("the native engine", () => {
     SPAWN_LIMIT_MS,
   );
 
+  it.if(WASM !== undefined)(
+    "exposes synchronous parsers immediately after browser import and during checker recovery",
+    () => {
+      const run = spawnSync(
+        "node",
+        [
+          "--input-type=module",
+          "--eval",
+          `
+            import { readFileSync } from "node:fs";
+            import assert from "node:assert/strict";
+            const bytes = readFileSync(process.env.PROVE_IT_ENGINE_WASM);
+            delete globalThis.process;
+            let fetches = 0;
+            globalThis.fetch = async () => {
+              fetches++;
+              return new Response(bytes, { headers: { "Content-Type": "application/wasm" } });
+            };
+            let trap = false;
+            let overflow = false;
+            const instantiate = WebAssembly.instantiate.bind(WebAssembly);
+            WebAssembly.instantiate = async (module, { env }) => {
+              const { exports } = await instantiate(module, {
+                env: { ...env, prove_it_now: () => {
+                  if (!trap) return env.prove_it_now();
+                  trap = false;
+                  throw new WebAssembly.RuntimeError("test trap");
+                } },
+              });
+              return { exports: { ...exports, prove_it_format_config: (...args) => {
+                if (!overflow) return exports.prove_it_format_config(...args);
+                overflow = false;
+                throw new RangeError("Maximum call stack size exceeded");
+              } } };
+            };
+            const api = await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../../dist/index.js")).href)});
+            const source = "---- MODULE Small ----\\nVARIABLE x\\nInit == x = 1\\nNext == x' = x\\n====";
+            const config = api.parseConfig("INIT Init NEXT Next");
+            assert.equal(config.next, "Next");
+            assert.equal(api.parseModule(source).name, "Small");
+            assert.throws(() => api.parseConfig("NEXT"), api.TlaConfigError);
+            assert.throws(() => api.parseModule("---- MODULE M ----\\nX == (\\n===="), api.TlaSyntaxError);
+            trap = true;
+            await assert.rejects(api.check({ source, config }), /test trap/);
+            assert.equal(api.parseModule(source).name, "Small");
+            overflow = true;
+            await assert.rejects(api.check({ source, config }), api.WebAssemblyStackError);
+            assert.equal(api.parseConfig("NEXT Next").next, "Next");
+            assert.equal((await api.check({ source, config })).distinctStates, 1);
+            assert.equal(fetches, 1);
+          `,
+        ],
+        { encoding: "utf8" },
+      );
+      expect({ status: run.status, stderr: run.stderr }).toMatchObject({ status: 0 });
+    },
+    SPAWN_LIMIT_MS,
+  );
+
   it.each([
     ["PROVE_IT_MEMO", "off"],
     ["PROVE_IT_EPOCH_CHECK", "1"],

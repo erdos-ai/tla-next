@@ -1,12 +1,15 @@
 pub mod check;
+pub mod config;
 pub mod files;
 pub mod hooks;
 pub mod obligations;
 pub mod outcome;
+pub mod parser;
 pub mod prove;
 pub mod prover;
 pub mod sany;
 pub mod sources;
+pub mod toolbox;
 pub mod value;
 
 use tla_engine::Prints;
@@ -15,8 +18,8 @@ use tla_values::Store;
 use tla_values::transfer::{EncodedStates, StateEncoder};
 
 /// The version of the contract between the loader and the addon: the exports, their arguments
-/// and the engine IR. The loader uses the TypeScript engine when it expects another.
-pub const ABI_VERSION: i32 = 27;
+/// and the engine IR. The loader rejects incompatible engines.
+pub const ABI_VERSION: i32 = 28;
 
 #[cfg(not(target_arch = "wasm32"))]
 const SEARCH_STACK_BYTES: usize = if cfg!(debug_assertions) {

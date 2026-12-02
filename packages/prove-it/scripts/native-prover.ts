@@ -1,16 +1,11 @@
 import {
-  getNativeAddon,
   type NativeDecideRequest,
   type NativeObligationError,
+  requireNativeAddon,
 } from "../src/engine/native";
-import {
-  EngineUnavailableError,
-  TlapmBugError,
-  TlaProofError,
-  TlaProverError,
-  TlaSyntaxError,
-  TlaUnsupportedError,
-} from "../src/errors";
+import { getObligationError } from "../src/prover/prove";
+
+export { getObligationError };
 
 interface LoadedModule {
   file: string;
@@ -23,27 +18,6 @@ interface Needed {
   kind: "needed";
   keys: string[];
 }
-
-const BUG_MESSAGE = new TlapmBugError().message;
-
-export const getObligationError = (error: NativeObligationError) => {
-  if (error.name === "TlaProofError")
-    return error.message === BUG_MESSAGE
-      ? new TlapmBugError(error.exception)
-      : new TlaProofError(
-          error.message,
-          error.failure === undefined ? { exception: error.exception } : { failure: error.failure },
-        );
-  if (error.name === "TlaSyntaxError") return new TlaSyntaxError(error.message);
-  if (error.name === "TlaUnsupportedError") return new TlaUnsupportedError(error.message);
-  return new TlaProverError(error.message);
-};
-
-const getAddon = () => {
-  const addon = getNativeAddon();
-  if (typeof addon === "string") throw new EngineUnavailableError(addon);
-  return addon;
-};
 
 const readModules = <Result extends { kind: string }>(
   call: (known: [string, string | undefined][]) => Result | Needed | NativeObligationError,
@@ -73,7 +47,7 @@ export const getObligations = (
   encode: [number, string][] = [],
 ) => {
   const result = readModules(
-    (known) => getAddon().obligations(file, source, known, encode),
+    (known) => requireNativeAddon().obligations(file, source, known, encode),
     loadModule,
   );
   return {
@@ -101,15 +75,16 @@ export const encodeForBackend = (
 };
 
 export const getFingerprints = (file: string, source: string, loadModule: ModuleLoader) =>
-  readModules((known) => getAddon().fingerprint(file, source, known), loadModule).fingerprints.map(
-    (entry) => ({
-      id: entry.id,
-      fingerprint:
-        typeof entry.fingerprint === "string"
-          ? entry.fingerprint
-          : getObligationError(entry.fingerprint),
-    }),
-  );
+  readModules(
+    (known) => requireNativeAddon().fingerprint(file, source, known),
+    loadModule,
+  ).fingerprints.map((entry) => ({
+    id: entry.id,
+    fingerprint:
+      typeof entry.fingerprint === "string"
+        ? entry.fingerprint
+        : getObligationError(entry.fingerprint),
+  }));
 
 export const proveInRounds = (
   file: string,
@@ -119,7 +94,7 @@ export const proveInRounds = (
 ) => {
   const known = new Map<string, string | undefined>();
   for (;;) {
-    const result = getAddon().prove(file, source, [...known]);
+    const result = requireNativeAddon().prove(file, source, [...known]);
     if (result.kind !== "needed") return result;
     result.keys.forEach((key) =>
       known.set(key, loadModule(key.slice("module:".length, key.lastIndexOf("#")))),

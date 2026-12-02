@@ -1,29 +1,33 @@
-import { getNativeAddon } from "../engine/native";
-import { EngineUnavailableError, TlaProverError } from "../errors";
-import type { DecideOptions, Decision } from "./verdict";
+import type { NativeAddon, Verdict } from "../engine/native";
+import { TlaProverError } from "../errors";
 
-const BACKENDS: readonly string[] = ["smt", "z3", "zenon", "isabelle", "ls4"];
+export interface Decision {
+  verdict: Verdict;
+  timeUsedMs: number;
+}
 
-export const isBackend = (prover: string) => BACKENDS.includes(prover);
+export interface DecideOptions {
+  timeLimitMs: number;
+  signal?: AbortSignal;
+  // The backend on another thread checks this cell for cancellation.
+  cancel?: Int32Array;
+}
 
 export const decide = (
+  addon: NativeAddon,
   prover: string,
   text: string,
   options: DecideOptions,
-  stepLimit?: number,
 ): Decision => {
   const start = performance.now();
   if (options.signal?.aborted === true)
-    return { verdict: "unknown", timeUsedMs: performance.now() - start, statistics: {} };
-  const addon = getNativeAddon();
-  if (typeof addon === "string") throw new EngineUnavailableError(addon);
-  const decision = addon.decide(prover, text, options.timeLimitMs, stepLimit, options.cancel);
+    return { verdict: "unknown", timeUsedMs: performance.now() - start };
+  const decision = addon.decide(prover, text, options.timeLimitMs, undefined, options.cancel);
   if (decision.kind === "error") throw new TlaProverError(decision.message);
   if (decision.kind === "declined")
     throw new TlaProverError(`${prover} declined: ${decision.reason}`);
   return {
     verdict: decision.verdict,
     timeUsedMs: performance.now() - start,
-    statistics: decision.statistics,
   };
 };

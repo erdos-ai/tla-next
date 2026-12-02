@@ -57,6 +57,16 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
+    pub(crate) fn clear_constants(&mut self) {
+        let mut values = PendingValues::default();
+        for assignment in self.constants.drain(..) {
+            if let Some(mut args) = assignment.args {
+                values.0.append(&mut args);
+            }
+            values.0.push(assignment.value);
+        }
+    }
+
     /// The model values in the order TLC makes them as it parses the configuration
     /// (`ModelValue.make` in `ModelConfig.parse`): each constant's arguments, then its value.
     pub fn get_model_values(&self) -> Vec<&str> {
@@ -98,11 +108,21 @@ enum Kind {
     Error,
 }
 
-fn token_image(kind: Kind, text: String) -> String {
-    if kind == Kind::String {
-        format!("\"{text}\"")
-    } else {
-        text
+/// The npm parser exposes string contents and JS numbers.
+/// The checker uses SANY token images and TLC's integer and model-value limits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Tlc,
+    Library,
+}
+
+impl Dialect {
+    fn token_image(self, kind: Kind, text: String) -> String {
+        if self == Self::Tlc && kind == Kind::String {
+            format!("\"{text}\"")
+        } else {
+            text
+        }
     }
 }
 
@@ -156,7 +176,7 @@ fn is_keyword(word: &str, version: TlcVersion) -> bool {
 /// message, a UTF-16 code unit at a time.
 pub fn escape_lexeme(text: &str) -> String {
     let mut escaped = String::new();
-    for unit in text.encode_utf16() {
+    for unit in crate::utf16::to_units(text) {
         match unit {
             0 => {}
             0x08 => escaped.push_str("\\b"),
@@ -196,10 +216,13 @@ pub fn format_lexical_error(line: u32, column: u32, character: Option<u16>, afte
 }
 
 fn utf16_length(text: &str) -> u32 {
-    text.encode_utf16().count() as u32
+    text.chars()
+        .map(|character| crate::utf16::width(character) as u32)
+        .sum()
 }
 
 struct Tokenizer<'a> {
+    dialect: Dialect,
     source: &'a str,
     index: usize,
     line: u32,
@@ -223,7 +246,7 @@ impl Tokenizer<'_> {
 
     fn lexical_error(&mut self, after: &str) {
         let column = utf16_length(&self.source[self.line_start..self.index]) + 1;
-        let character = self.source[self.index..].encode_utf16().next();
+        let character = crate::utf16::first_unit(&self.source[self.index..]);
         let text = format_lexical_error(self.line, column, character, after);
         self.push(Kind::Error, text, self.line);
     }
@@ -264,6 +287,15 @@ impl Tokenizer<'_> {
                 continue;
             }
             if rest.starts_with("(*") {
+                if self.dialect == Dialect::Library {
+                    let Some(end) = rest.find("*)") else {
+                        self.skip(rest.len());
+                        self.end_of_input_error("");
+                        return self.tokens;
+                    };
+                    self.skip(end + 2);
+                    continue;
+                }
                 let mut depth = 1;
                 self.skip(2);
                 while self.index < self.source.len() && depth > 0 {
@@ -287,7 +319,7 @@ impl Tokenizer<'_> {
             let line = self.line;
             let bytes = rest.as_bytes();
             let based = match_based_number(bytes, 0);
-            if based > 0 {
+            if self.dialect == Dialect::Tlc && based > 0 {
                 self.push(Kind::Number, rest[..based].to_string(), line);
                 self.skip(based);
                 continue;
@@ -335,11 +367,28 @@ impl Tokenizer<'_> {
                 self.skip(length);
                 continue;
             }
+            // The npm lexer gives CFG punctuation precedence over longer TLA+ operators.
+            const PUNCTUATION: &[&str] = &[
+                "<-", "<<", ">>", "=", "{", "}", ",", "[", "]", "(", ")", "!",
+            ];
+            if self.dialect == Dialect::Library
+                && let Some(symbol) = PUNCTUATION.iter().find(|symbol| rest.starts_with(**symbol))
+            {
+                self.push(Kind::Word, (*symbol).to_string(), line);
+                self.skip(symbol.len());
+                continue;
+            }
             let operator = match_unicode_token(self.source, self.index)
                 .map(|token| (token.to_string(), token.len()))
                 .or_else(|| {
-                    match_operator(self.source, self.index)
-                        .map(|operator| (rest[..operator.length].to_string(), operator.length))
+                    match_operator(self.source, self.index).map(|operator| {
+                        let image = if self.dialect == Dialect::Library {
+                            operator.text
+                        } else {
+                            &rest[..operator.length]
+                        };
+                        (image.to_string(), operator.length)
+                    })
                 });
             let Some((text, length)) = operator else {
                 self.lexical_error("");
@@ -368,6 +417,7 @@ fn duplicate_keyword_error(line: u32, keyword: &str) -> ConfigError {
 type Parsed<T> = Result<T, ConfigError>;
 
 struct Parser {
+    dialect: Dialect,
     tokens: Vec<ConfigToken>,
     has_lone_return: bool,
     index: usize,
@@ -383,6 +433,32 @@ const MAX_MODEL_VALUES: usize = 32768;
 /// The start of TLC's message for the model value past that limit, `EC.TLC_FEATURE_UNSUPPORTED`,
 /// which TLC exits with as any general error.
 pub const TOO_MANY_MODEL_VALUES: &str = "TLC supports at most 32768 model values, but model value ";
+
+/// Dropping partially parsed values recursively can overflow the WebAssembly stack.
+#[derive(Default)]
+struct PendingValues(Vec<ConfigValue>);
+
+impl PendingValues {
+    fn take(&mut self) -> Vec<ConfigValue> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for PendingValues {
+    fn drop(&mut self) {
+        while let Some(value) = self.0.pop() {
+            if let ConfigValue::Set(mut elements) = value {
+                self.0.append(&mut elements);
+            }
+        }
+    }
+}
+
+impl Drop for Parser {
+    fn drop(&mut self) {
+        self.config.clear_constants();
+    }
+}
 
 impl Parser {
     fn advance(&mut self) -> Parsed<(Kind, String, u32)> {
@@ -416,12 +492,12 @@ impl Parser {
         self.config.raw_constants.push(entry);
     }
 
-    fn parse_value(&mut self, token: (Kind, String, u32)) -> Parsed<ConfigValue> {
+    fn parse_scalar(&mut self, token: (Kind, String, u32)) -> Parsed<ConfigValue> {
         let (kind, text, line) = token;
         if kind == Kind::Number {
             // `Integer.parseInt` throws on a number past TLC's integers, which TLC reports as
             // an exception it didn't expect.
-            if text.parse::<i32>().is_err() {
+            if self.dialect == Dialect::Tlc && text.parse::<i32>().is_err() {
                 return Err(ConfigError {
                     message: format!(
                         "{}java.lang.NumberFormatException\n: For input string: \"{text}\"",
@@ -433,7 +509,7 @@ impl Parser {
             return Ok(ConfigValue::Number(text.parse().unwrap_or(f64::NAN)));
         }
         // TLC reads a string's contents as written, and rejects a backslash in them.
-        if kind == Kind::String && text.contains('\\') {
+        if self.dialect == Dialect::Tlc && kind == Kind::String && text.contains('\\') {
             return Err(ConfigError {
                 message: format!(
                     "TLC found an error in the configuration file:\nescape sequences are not supported in strings at line {line}"
@@ -447,31 +523,10 @@ impl Parser {
         if text == "TRUE" || text == "FALSE" {
             return Ok(ConfigValue::Boolean(text == "TRUE"));
         }
-        if text == "{" {
-            let mut elements = Vec::new();
-            let mut current = self.advance()?;
-            if current.1 != "}" {
-                loop {
-                    elements.push(self.parse_value(current)?);
-                    current = self.advance()?;
-                    if current.1 != "," {
-                        break;
-                    }
-                    current = self.advance()?;
-                }
-            }
-            if current.1 != "}" {
-                return Err(syntax_error(
-                    current.2,
-                    "It was expecting }, but did not find it.",
-                ));
-            }
-            return Ok(ConfigValue::Set(elements));
-        }
         if kind != Kind::End {
             // `ModelValue.make` makes a value for a name it hasn't made one for, and its
             // constructor fails past the limit, as the configuration is read.
-            if !self.model_values.contains(&text) {
+            if self.dialect == Dialect::Tlc && !self.model_values.contains(&text) {
                 if self.model_values.len() >= MAX_MODEL_VALUES {
                     return Err(ConfigError {
                         message: format!("{TOO_MANY_MODEL_VALUES}{text} exceeds this limit."),
@@ -486,6 +541,42 @@ impl Parser {
             line,
             "It was expecting a value, but did not find it.",
         ))
+    }
+
+    fn parse_value(&mut self, mut token: (Kind, String, u32)) -> Parsed<ConfigValue> {
+        let mut sets = Vec::<PendingValues>::new();
+        loop {
+            let mut value = if token.0 != Kind::String && token.1 == "{" {
+                token = self.advance()?;
+                if token.1 != "}" {
+                    sets.push(PendingValues::default());
+                    continue;
+                }
+                ConfigValue::Set(Vec::new())
+            } else {
+                self.parse_scalar(token)?
+            };
+            loop {
+                let Some(elements) = sets.last_mut() else {
+                    return Ok(value);
+                };
+                elements.0.push(value);
+                let separator = self.advance()?;
+                match separator.1.as_str() {
+                    "," => {
+                        token = self.advance()?;
+                        break;
+                    }
+                    "}" => value = ConfigValue::Set(sets.pop().expect("an open set").take()),
+                    _ => {
+                        return Err(syntax_error(
+                            separator.2,
+                            "It was expecting }, but did not find it.",
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     /// A module name in brackets after `=` or `<-`, which applies the assignment in that module.
@@ -514,12 +605,14 @@ impl Parser {
                 self.record_raw_constant(start);
             }
             let first = self.advance()?;
-            if first.0 == Kind::End || self.is_keyword(&token_image(first.0, first.1.clone())) {
+            if first.0 == Kind::End
+                || self.is_keyword(&self.dialect.token_image(first.0, first.1.clone()))
+            {
                 return Ok(first);
             }
-            self.entry_start = Some(self.index - 1);
+            self.entry_start = (self.dialect == Dialect::Tlc).then_some(self.index - 1);
             let mut current = self.advance()?;
-            let mut name = token_image(first.0, first.1);
+            let mut name = self.dialect.token_image(first.0, first.1);
             while current.1 == "!" {
                 name = format!("{name}!{}", self.advance()?.1);
                 current = self.advance()?;
@@ -537,7 +630,7 @@ impl Parser {
                     }
                     self.config.substitutions.push(Substitution {
                         name,
-                        target: token_image(target.0, target.1),
+                        target: self.dialect.token_image(target.0, target.1),
                         module: Some(module),
                     });
                     continue;
@@ -547,17 +640,17 @@ impl Parser {
                 }
                 self.config.substitutions.push(Substitution {
                     name,
-                    target: token_image(current.0, current.1),
+                    target: self.dialect.token_image(current.0, current.1),
                     module: None,
                 });
                 continue;
             }
-            let mut args = Vec::new();
+            let mut args = PendingValues::default();
             let has_args = current.1 == "(";
             if has_args {
                 loop {
                     let token = self.advance()?;
-                    args.push(self.parse_value(token)?);
+                    args.0.push(self.parse_value(token)?);
                     current = self.advance()?;
                     if current.1 != "," {
                         break;
@@ -589,7 +682,7 @@ impl Parser {
             self.config.constants.push(ConstantAssignment {
                 name,
                 value,
-                args: has_args.then_some(args),
+                args: has_args.then(|| args.take()),
                 module,
             });
         }
@@ -601,10 +694,12 @@ impl Parser {
     ) -> Parsed<(Kind, String, u32)> {
         loop {
             let token = self.advance()?;
-            if token.0 == Kind::End || self.is_keyword(&token_image(token.0, token.1.clone())) {
+            if token.0 == Kind::End
+                || self.is_keyword(&self.dialect.token_image(token.0, token.1.clone()))
+            {
                 return Ok(token);
             }
-            list(&mut self.config).push(token_image(token.0, token.1));
+            list(&mut self.config).push(self.dialect.token_image(token.0, token.1));
         }
     }
 }
@@ -649,7 +744,16 @@ fn get_unworded_string(text: &str, has_lone_return: bool) -> Option<&'static str
 }
 
 pub fn parse_config(source: &str, version: TlcVersion) -> Result<ModelConfig, ConfigError> {
+    parse(source, version, Dialect::Tlc)
+}
+
+pub fn parse_library_config(source: &str) -> Result<ModelConfig, ConfigError> {
+    parse(source, TlcVersion::Master, Dialect::Library)
+}
+
+fn parse(source: &str, version: TlcVersion, dialect: Dialect) -> Result<ModelConfig, ConfigError> {
     let tokens = Tokenizer {
+        dialect,
         source,
         index: 0,
         line: 1,
@@ -658,6 +762,7 @@ pub fn parse_config(source: &str, version: TlcVersion) -> Result<ModelConfig, Co
     }
     .run();
     let mut parser = Parser {
+        dialect,
         tokens,
         has_lone_return: source
             .char_indices()
@@ -675,7 +780,7 @@ pub fn parse_config(source: &str, version: TlcVersion) -> Result<ModelConfig, Co
     let mut type_keywords: Vec<String> = Vec::new();
     let mut current = parser.advance()?;
     while current.0 != Kind::End {
-        let keyword = token_image(current.0, current.1.clone());
+        let keyword = dialect.token_image(current.0, current.1.clone());
         let line = current.2;
         let is_known = parser.is_keyword(&keyword);
         let advance_to_argument = |parser: &mut Parser| {
@@ -694,7 +799,7 @@ pub fn parse_config(source: &str, version: TlcVersion) -> Result<ModelConfig, Co
             if slot.is_some() {
                 return Err(duplicate_keyword_error(line, &keyword));
             }
-            *slot = Some(token_image(name.0, name.1));
+            *slot = Some(dialect.token_image(name.0, name.1));
             current = parser.advance()?;
             continue;
         }
@@ -735,5 +840,5 @@ pub fn parse_config(source: &str, version: TlcVersion) -> Result<ModelConfig, Co
         type_keywords.push(keyword);
         current = parser.advance()?;
     }
-    Ok(parser.config)
+    Ok(std::mem::take(&mut parser.config))
 }

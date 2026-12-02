@@ -1,4 +1,3 @@
-//! TLC's messages, as `src/tlc/messages.ts` prints them: a message has a code from tlc2.output.EC
 //! and a level from tlc2.output.MP. With -tool, TLC wraps each in markers that name both, and
 //! otherwise starts it with the prefix of its level.
 
@@ -6,7 +5,7 @@ use std::collections::HashSet;
 use std::io::{BufWriter, Write};
 
 use crate::host::Host;
-use crate::outcome::{Outcome, Reported, ReportedState, Thrown};
+use crate::outcome::{Outcome, Progress, Reported, ReportedState, Thrown};
 use crate::plain::Variable;
 use crate::te_spec::{RecordedTrace, TraceSpec};
 use crate::time::{format_date, format_java_date};
@@ -271,6 +270,10 @@ pub fn is_controlled_code(code: i32) -> bool {
 pub struct Printer<'o> {
     pub(crate) debugger: Option<tla_dap::Debugger>,
     pub is_tool: bool,
+    pub is_continued: bool,
+    continued_violations: usize,
+    last_message: Option<u32>,
+    temporal_violation: bool,
     pub distributed_workers: Option<Vec<tla_engine::distributed::WorkerStats>>,
     is_warning_enabled: bool,
     warnings: HashSet<String>,
@@ -301,6 +304,10 @@ impl<'o> Printer<'o> {
     pub fn new(is_tool: bool, is_warning_enabled: bool, output: &'o mut Output<'_>) -> Self {
         Self {
             is_tool,
+            is_continued: false,
+            continued_violations: 0,
+            last_message: None,
+            temporal_violation: false,
             distributed_workers: None,
             is_warning_enabled,
             warnings: HashSet::new(),
@@ -478,6 +485,16 @@ impl<'o> Printer<'o> {
     }
 
     pub fn print(&mut self, code: u32, level: Level, text: &str) {
+        self.print_with_progress(code, level, text, || None);
+    }
+
+    pub fn print_with_progress(
+        &mut self,
+        code: u32,
+        level: Level,
+        text: &str,
+        progress: impl FnOnce() -> Option<Progress>,
+    ) {
         let is_warning = level == Level::Warning;
         // `MP.printWarning` fails with a code of -messagesAsErrors before it consults -nowarning.
         if is_warning && self.as_errors.contains(&code) {
@@ -523,13 +540,7 @@ impl<'o> Printer<'o> {
             return;
         }
         if self.host.is_plain() {
-            self.outcome.messages.push(crate::outcome::Message {
-                code,
-                level: level as u8,
-                text: text.to_string(),
-                prints_before: self.outcome.prints.len(),
-                counts: None,
-            });
+            self.record_progress(code, level, text, progress());
         }
         if is_suppressed && level != Level::Error {
             return;
@@ -542,10 +553,61 @@ impl<'o> Printer<'o> {
             .get_or_insert_with(|| reason.to_owned());
     }
 
-    pub fn count_message(&mut self, counts: crate::outcome::Counts) {
-        if let Some(message) = self.outcome.messages.last_mut() {
-            message.counts = Some(counts);
+    fn record_progress(&mut self, code: u32, level: Level, text: &str, detail: Option<Progress>) {
+        let previous = self.last_message.replace(code);
+        if code == CHECKING_TEMPORAL {
+            if previous == Some(PROGRESS) {
+                self.outcome.progress.pop();
+            }
+            self.temporal_violation = false;
         }
+        let progress = match (code, detail) {
+            (_, Some(progress)) => progress,
+            (STARTING, _) => Progress::Parsed,
+            (COMPUTING_INIT, _) => Progress::InitialStatesStarted,
+            (TEMPORAL_PROPERTY_VIOLATED, _) => {
+                self.temporal_violation = true;
+                return;
+            }
+            (CHECKING_TEMPORAL_END, _) if !self.temporal_violation => Progress::LivenessFinished,
+            (
+                INVARIANT_VIOLATED_INITIAL
+                | INVARIANT_VIOLATED_BEHAVIOR
+                | PROPERTY_VIOLATED_INITIAL
+                | ACTION_PROPERTY_VIOLATED_BEHAVIOR,
+                _,
+            ) if self.is_continued => {
+                let index = self.continued_violations;
+                self.continued_violations += 1;
+                let status = if matches!(
+                    code,
+                    INVARIANT_VIOLATED_INITIAL | INVARIANT_VIOLATED_BEHAVIOR
+                ) {
+                    "invariant-violation"
+                } else {
+                    "liveness-violation"
+                };
+                Progress::Violation { status, index }
+            }
+            (NO_SPECIFICATION_BUT_PROPERTY | NO_FAIRNESS_BUT_PROPERTY | 2279 | 2284, _) => return,
+            (_, _) if level == Level::Warning => Progress::Warning {
+                code,
+                text: text.to_owned(),
+            },
+            _ => return,
+        };
+        self.outcome
+            .progress
+            .push((self.outcome.prints.len(), progress));
+    }
+
+    pub fn print_initial_progress(&mut self, count: u64) {
+        self.print_with_progress(
+            COMPUTING_INIT_PROGRESS,
+            Level::None,
+            &format!("Computed {count} initial states..."),
+            || Some(Progress::InitialStatesCount(count)),
+        );
     }
 
     pub fn line(&mut self, text: &str) {

@@ -1,5 +1,5 @@
-//! The report SANY's parser, TLAplusParser, gives for a module it fails to parse, as
-//! `src/sany/parse-error.ts` emulates it. This interprets the grammar of javacc/tla+.jj the way
+//! The report SANY's TLAplusParser gives for a module it fails to parse.
+//! This interprets the grammar of javacc/tla+.jj the way
 //! the code JavaCC generates from it runs: the productions, their lookahead specifications, and
 //! the semantic actions that steer parsing or set the `expecting` message.
 //! TLAplusParser.msgStackToString prints that message, the token the parser failed at, and the
@@ -447,7 +447,13 @@ impl State {
             first.begin_line,
             first.begin_column,
             last.begin_line,
-            last.begin_column + last.image.encode_utf16().count() as i64 - 1,
+            last.begin_column
+                + last
+                    .image
+                    .chars()
+                    .map(|c| crate::utf16::width(c) as i64)
+                    .sum::<i64>()
+                - 1,
             self.module_name.as_deref().unwrap_or("undefined")
         )
     }

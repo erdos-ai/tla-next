@@ -1,8 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
 import { check, TlaEvaluationError } from "../../src";
-import { UNEXPECTED_EXCEPTION } from "../../src/errors";
-import { getErrors, runOnEngine, runTlcNatively } from "../native-check";
+import { getErrors, runOnEngine, runTlcNatively, UNEXPECTED_EXCEPTION } from "../native-check";
 
 const STEP = "Init == x = 0\nNext == x < 2 /\\ x' = x + 1";
 

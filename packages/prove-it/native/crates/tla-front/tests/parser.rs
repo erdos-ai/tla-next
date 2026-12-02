@@ -1,6 +1,3 @@
-//! The parser's results and errors on cases `src/parser.ts` decides in its own way.
-//! `scripts/front-differential.ts ast` holds the two to the same AST on every corpus module.
-
 use tla_front::ast::{ExpressionKind, ModuleUnit};
 use tla_front::dump;
 use tla_front::parser::{extract_module, get_numeral_value, parse_module};
@@ -140,4 +137,14 @@ fn extracts_unterminated_modules_with_java_reader_line_endings() {
             );
         }
     }
+}
+
+#[test]
+fn the_npm_parser_preserves_its_existing_grammar() {
+    let source = "----\tMODULE M ----\nLocal == LET IN [f EXCEPT ! = @]\n====";
+    let tokens = tla_front::lexer::tokenize_library(source).unwrap();
+    let module = tla_front::parser::parse_library_module(source, &tokens).unwrap();
+    assert_eq!(&*module.definitions[0].name, "Local");
+    assert!(parse_module(source).is_err());
+    assert!(parse_module(&source.replace('\t', " ")).is_err());
 }

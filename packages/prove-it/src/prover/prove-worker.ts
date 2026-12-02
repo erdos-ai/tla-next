@@ -1,12 +1,12 @@
-import { loadWasmEngine } from "../engine/native";
+import { type NativeAddon, withReadyEngine } from "../engine/native";
 import { TlaProverError } from "../errors";
 import { getParentPort } from "../worker";
 import { type DecideRequest, type DecideResponse, WORKER_READY } from "./decide-pool";
 import { decide } from "./deciders";
 
-const getResponse = (request: DecideRequest): DecideResponse => {
+const getResponse = (addon: NativeAddon, request: DecideRequest): DecideResponse => {
   try {
-    return decide(request.prover, request.text, {
+    return decide(addon, request.prover, request.text, {
       timeLimitMs: request.timeLimitMs,
       cancel: request.cancel,
     });
@@ -16,10 +16,12 @@ const getResponse = (request: DecideRequest): DecideResponse => {
   }
 };
 
-void Promise.all([getParentPort(), loadWasmEngine()]).then(([parent]) => {
-  parent.addEventListener("message", (event) =>
-    parent.postMessage(getResponse(event.data as DecideRequest)),
-  );
-  parent.start?.();
-  parent.postMessage(WORKER_READY);
-});
+void getParentPort().then((parent) =>
+  withReadyEngine((addon) => {
+    parent.addEventListener("message", (event) =>
+      parent.postMessage(getResponse(addon, event.data as DecideRequest)),
+    );
+    parent.start?.();
+    parent.postMessage(WORKER_READY);
+  }),
+);

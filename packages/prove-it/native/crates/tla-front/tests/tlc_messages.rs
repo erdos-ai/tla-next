@@ -1,5 +1,3 @@
-//! TLC's message codes for the front end's errors, as `src/tlc/messages.ts` finds them.
-
 use tla_front::errors::FrontError;
 use tla_front::tlc_messages::CodedError;
 

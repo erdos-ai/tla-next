@@ -362,3 +362,52 @@ describe("parseModule reads proofs like SANY", () => {
     expect(() => parseProof(proof)).toThrow(TlaSyntaxError);
   });
 });
+
+it("returns a mutable graph with shared declarations, definitions and expression nodes", () => {
+  const module = parseModule(
+    "---- MODULE M ----\nCONSTANT S\nTHEOREM T == \\A x, y \\in S : TRUE\nOBVIOUS\n====",
+  );
+  const constants = module.units[0];
+  expect(constants.kind === "Constants" && constants.declarations[0]).toBe(module.constants[0]);
+  const theorem = module.theorems[0];
+  expect(theorem.statement).toBe(module.definitions[0].body);
+  const statement = theorem.statement;
+  expect(statement.kind === "Forall" && statement.bounds[0].set === statement.bounds[1].set).toBe(
+    true,
+  );
+  const proof = theorem.proof;
+  expect(proof?.kind === "Obvious" && proof.keyword === proof.location.range).toBe(true);
+});
+
+it("keeps the numeric value and spelling of a numeral too large for a finite JS number", () => {
+  const numeral = "9".repeat(400);
+  const body = parseModule(`---- MODULE M ----\nX == ${numeral}\n====`).definitions[0].body;
+  expect(body).toMatchObject({ kind: "Number", value: Infinity, text: numeral });
+});
+
+describe("parseModule proof diagnostics and ranges", () => {
+  it("locates an unnumbered named step as a syntax failure", () => {
+    const source = "---- MODULE M ----\nTHEOREM TRUE\n<*>name. TRUE\n<1> QED\n====";
+    const reason = "<*> and <+> cannot be used for a named step";
+    let caught: unknown;
+    try {
+      parseModule(source);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(TlaSyntaxError);
+    expect(caught).toMatchObject({
+      message: `${reason} at line 3, column 1`,
+      failure: { reason, line: 3, column: 1, isEnd: false },
+      sany: undefined,
+    });
+  });
+
+  it("locates a parenthesized DEF entry at its operator", () => {
+    const module = parseModule("---- MODULE M ----\nOp == TRUE\nUSE DEF (Op)\n====");
+    expect(module.uses[0].defs[0].location.range).toMatchObject({
+      start: { line: 3, column: 10 },
+      end: { line: 3, column: 11 },
+    });
+  });
+});

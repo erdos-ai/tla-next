@@ -1,8 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { getNativeAddon, type NativeDecision } from "../src/engine/native";
-import { EngineUnavailableError } from "../src/errors";
+import { type NativeDecision, requireNativeAddon } from "../src/engine/native";
 import { CORPORA_DIRECTORY, getOption } from "./corpora";
 import { appendJournal, readJournal, repairJournal } from "./journal";
 import { runModuleWorkers } from "./module-workers";
@@ -34,8 +33,7 @@ const records: Record<string, InputRecord> =
     ? {}
     : readInputRecords();
 
-const addon = getNativeAddon();
-if (typeof addon === "string") throw new EngineUnavailableError(addon);
+const addon = requireNativeAddon();
 
 const getError = (prover: string, decision: Exclude<NativeDecision, { kind: "decided" }>) =>
   decision.kind === "error" ? decision.message : `${prover} declined: ${decision.reason}`;

@@ -38,6 +38,7 @@ pub mod subexpressions;
 #[rustfmt::skip]
 pub mod tlc_data;
 pub mod tlc_messages;
+pub mod utf16;
 pub mod values;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

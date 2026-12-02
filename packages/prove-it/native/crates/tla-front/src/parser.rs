@@ -245,6 +245,7 @@ pub fn extract_module(source: &str, name: &str) -> Option<String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Tlc,
+    Library,
     Sany,
     Tlapm,
 }
@@ -359,6 +360,21 @@ impl Parser {
 
     fn is_tlapm(&self) -> bool {
         self.mode == Mode::Tlapm
+    }
+
+    fn is_library(&self) -> bool {
+        self.mode == Mode::Library
+    }
+
+    fn uses_sany_grammar(&self) -> bool {
+        matches!(self.mode, Mode::Sany | Mode::Tlc)
+    }
+
+    fn spelling(&self, token: &Token) -> Option<Name> {
+        token
+            .spelling
+            .clone()
+            .or_else(|| self.is_library().then(|| token.text.clone()))
     }
 
     /// tlapm locates a string at its closing quote.
@@ -492,7 +508,7 @@ impl Parser {
         if is_rule(b'=') {
             return "====".to_string();
         }
-        if token.kind == TokenKind::Step && text.starts_with("<*>") {
+        if !self.is_library() && token.kind == TokenKind::Step && text.starts_with("<*>") {
             return "<*>".to_string();
         }
         if is_tlapm_punctuation(text)
@@ -717,7 +733,7 @@ impl Parser {
         // SANY's parser takes `<<>>` for a tuple of no names, where the generator takes every
         // other token of the tuple from its second for a name (`Generator.processQuantBound`),
         // which is the `>>`: a tuple of one name, `>>`, that no expression can name.
-        if self.is_at(">>", 0) {
+        if !self.is_library() && self.is_at(">>", 0) {
             let start = self.index;
             self.index += 1;
             return Ok(BoundPattern::Tuple {
@@ -750,7 +766,7 @@ impl Parser {
         let token = self.peek(0);
         // SANY's FairnessExpr reads WF_B(A)(Act) with the subscript B(A).
         if token.kind == TokenKind::Identifier
-            && !self.is_tlapm()
+            && self.uses_sany_grammar()
             && self.is_application_subscript_ahead()
         {
             let start = self.index;
@@ -766,7 +782,7 @@ impl Parser {
                 names.push(self.expect_identifier()?);
             }
             // SANY reads a subscript @ as the value an EXCEPT changes.
-            if names.len() == 1 && &*names[0] == "@" {
+            if !self.is_library() && names.len() == 1 && &*names[0] == "@" {
                 let at = located(ExpressionKind::ExceptAt, location);
                 return Ok(self.with_range(at, start));
             }
@@ -791,7 +807,7 @@ impl Parser {
             // SANY's `ReducedExpression` after ]_ or >>_ reads the arguments of the last name
             // (`OpArgs` in `NoOpExtension`) and leaves them out of the tree, so that only the name
             // remains: [A]_V(x) is [A]_V.
-            if self.fairness_subscripts == 0 && !self.is_tlapm() && self.is_at("(", 0) {
+            if self.fairness_subscripts == 0 && self.uses_sany_grammar() && self.is_at("(", 0) {
                 self.parse_arguments()?;
             }
             return Ok(identifier);
@@ -800,6 +816,9 @@ impl Parser {
         if self.is_at("<<", 0) {
             let start = self.index;
             let tuple = self.parse_primary(None)?;
+            if self.is_library() {
+                return Ok(tuple);
+            }
             return Ok(self.with_range(tuple, start));
         }
         if self.is_at("(", 0) {
@@ -807,7 +826,7 @@ impl Parser {
         }
         // SANY's `ReducedExpression` also takes `BraceCases` and `SBracketCases`: a set, a
         // function, a record, a set of functions or records, an EXCEPT, or a [A]_v.
-        if !self.is_tlapm() && (self.is_at("{", 0) || self.is_at("[", 0)) {
+        if self.uses_sany_grammar() && (self.is_at("{", 0) || self.is_at("[", 0)) {
             let start = self.index;
             let expression = self.parse_primary(None)?;
             return Ok(self.with_range(expression, start));
@@ -885,7 +904,7 @@ impl Parser {
         }
         // SANY's parser rejects the operator by its image, `\X` or `\times`, but not `×`.
         let image = raw.spelling.as_deref().unwrap_or(&raw.text);
-        if is_operator_alone && (image == "\\X" || image == "\\times") {
+        if !self.is_library() && is_operator_alone && (image == "\\X" || image == "\\times") {
             return Err(self.error_at(
                 "\\X may not be used as an infix operator",
                 token.line,
@@ -897,7 +916,7 @@ impl Parser {
             let reference = located(
                 ExpressionKind::OperatorReference {
                     operator: token.text,
-                    spelling: raw.spelling.clone(),
+                    spelling: self.spelling(&raw),
                 },
                 self.location_of(&raw),
             );
@@ -913,7 +932,7 @@ impl Parser {
                 let reference = located(
                     ExpressionKind::OperatorReference {
                         operator: token.text,
-                        spelling: raw.spelling.clone(),
+                        spelling: self.spelling(&raw),
                     },
                     location,
                 );
@@ -1108,7 +1127,7 @@ impl Parser {
                                 parser.describe(&token)
                             )));
                         }
-                        if &*token.text == "@" {
+                        if !parser.is_library() && &*token.text == "@" {
                             return Err(parser.unexpected("@ used in !.@"));
                         }
                         path.push(ExceptPathStep::Field(parser.advance()?.text));
@@ -1120,7 +1139,7 @@ impl Parser {
                     path.push(ExceptPathStep::Index(args));
                     parser.expect("]")?;
                 }
-                if path.is_empty() && !parser.is_tlapm() {
+                if path.is_empty() && parser.uses_sany_grammar() {
                     return Err(parser.unexpected("Expected a field or an index after !"));
                 }
                 parser.expect("=")?;
@@ -1309,7 +1328,7 @@ impl Parser {
     fn parse_case(&mut self, start: &Token) -> Parsed<Expression> {
         let mut arms = Vec::new();
         loop {
-            if !arms.is_empty() && self.accept("OTHER") {
+            if (self.is_library() || !arms.is_empty()) && self.accept("OTHER") {
                 self.expect("->")?;
                 let other = Some(Rc::new(self.parse_expression(0)?));
                 return Ok(located(
@@ -1368,7 +1387,7 @@ impl Parser {
                         || is_prefix_operator_reference(&next.text)))
                 // SANY's parser reads a prefix operator or the prime as a selector's name too,
                 // which names no operator a module defines.
-                || (next.kind != TokenKind::String
+                || (!self.is_library() && next.kind != TokenKind::String
                     && (is_definable_prefix(&next.text) || &*next.text == "'")))
     }
 
@@ -1669,7 +1688,7 @@ impl Parser {
         }
         // SANY reads the prime as a primary expression too: `'(e)` is `e'`, and the prime alone
         // or given other arguments is its generator's error of the prime's arity.
-        if token.kind == TokenKind::Operator && &*token.text == "'" && !self.is_tlapm() {
+        if token.kind == TokenKind::Operator && &*token.text == "'" && self.uses_sany_grammar() {
             if self.is_selector_after_arguments() {
                 return self.parse_name_rest(token.text, start, location);
             }
@@ -1694,8 +1713,8 @@ impl Parser {
             }
             return Ok(located(
                 ExpressionKind::Apply {
+                    spelling: self.spelling(&token),
                     operator: token.text,
-                    spelling: token.spelling,
                     args,
                     argument_counts: None,
                     arguments_range: Some(range),
@@ -1710,13 +1729,14 @@ impl Parser {
         let is_operator_name = token.kind == TokenKind::Operator && is_operator_name(&token.text);
         // A selector after an operator's name, with its arguments or without, which SANY's
         // generator takes as it takes one after an identifier.
-        if is_operator_name && !self.is_tlapm() && self.is_selector_after_arguments() {
+        if is_operator_name && self.uses_sany_grammar() && self.is_selector_after_arguments() {
             return self.parse_name_rest(token.text, start, location);
         }
         if is_operator_name && self.is_at("(", 0) {
             let (args, range) = self.parse_arguments()?;
             // \land(A, B) and \lor(A, B) are SANY's node of the infix A /\ B and A \/ B.
-            if matches!(&*token.text, "/\\" | "\\/")
+            if !self.is_library()
+                && matches!(&*token.text, "/\\" | "\\/")
                 && args.len() == 2
                 && args.iter().all(|arg| {
                     !matches!(
@@ -1737,8 +1757,8 @@ impl Parser {
             }
             return Ok(located(
                 ExpressionKind::Apply {
+                    spelling: self.spelling(&token),
                     operator: token.text,
-                    spelling: token.spelling,
                     args,
                     argument_counts: None,
                     arguments_range: None,
@@ -1751,8 +1771,8 @@ impl Parser {
         if is_operator_name && !self.is_tlapm() {
             return Ok(located(
                 ExpressionKind::Identifier {
+                    spelling: self.spelling(&token),
                     name: token.text,
-                    spelling: token.spelling,
                     selector_ranges: None,
                 },
                 location,
@@ -1790,7 +1810,7 @@ impl Parser {
                 let mut instances = Vec::new();
                 let mut recursive = Vec::new();
                 // SANY's LetDefinitions takes one definition or RECURSIVE at least.
-                if !self.is_tlapm() && self.is_at("IN", 0) {
+                if self.uses_sany_grammar() && self.is_at("IN", 0) {
                     return Err(self.unexpected("Expected a definition after LET"));
                 }
                 self.recursive_scopes.push(FastSet::default());
@@ -1813,7 +1833,7 @@ impl Parser {
                     }
                     // SANY's LetDefinitions takes OperatorOrFunctionDefinition, LOCAL included.
                     let start = self.index;
-                    let is_local = !self.is_tlapm() && self.accept("LOCAL");
+                    let is_local = self.uses_sany_grammar() && self.accept("LOCAL");
                     let unit = self.parse_definition_unit(is_local)?;
                     match self.with_unit_range(unit, start) {
                         DefinitionUnit::Instance(instance) => instances.push(instance),
@@ -1930,7 +1950,8 @@ impl Parser {
         // a junction list; \land and \lor are the infix operators op_23 and op_27.
         if token.kind == TokenKind::Operator
             && matches!(&*token.text, "/\\" | "\\/")
-            && !matches!(self.raw(0).spelling.as_deref(), Some("\\land" | "\\lor"))
+            && (self.is_library()
+                || !matches!(self.raw(0).spelling.as_deref(), Some("\\land" | "\\lor")))
         {
             return self.parse_junction_list();
         }
@@ -2019,7 +2040,7 @@ impl Parser {
                 self.last = Some(POSTFIX_PRECEDENCE);
                 let apply = ExpressionKind::Apply {
                     operator: token.text.clone(),
-                    spelling: raw.spelling.clone(),
+                    spelling: self.spelling(&raw),
                     args: vec![Rc::new(left)],
                     argument_counts: None,
                     arguments_range: None,
@@ -2140,7 +2161,7 @@ impl Parser {
                 _ => located(
                     ExpressionKind::Apply {
                         operator: token.text.clone(),
-                        spelling: raw.spelling.clone(),
+                        spelling: self.spelling(&raw),
                         args: vec![Rc::new(left), right],
                         argument_counts: None,
                         arguments_range: None,
@@ -2166,7 +2187,7 @@ impl Parser {
         // (`getUS` in `Generator.processOperator`, which resolves the synonyms of infix ones
         // only), so that `~ _`, `\neg _`, `¬ _`, `□ _` and `◇ _` declare names other than the
         // front end's. The front end follows only `\lnot _`, `[] _` and `<> _`.
-        if !self.is_tlapm()
+        if self.uses_sany_grammar()
             && let Some(position) = self.tokens[start..self.index].windows(2).position(|pair| {
                 let (operator, placeholder) = (&pair[0], &pair[1]);
                 operator.kind == TokenKind::Operator
@@ -2288,7 +2309,7 @@ impl Parser {
             token.kind != TokenKind::String && is_definable_prefix(&token.text);
         // SANY's parser reads a definition of the prime too, which its generator rejects.
         let is_postfix_definition = token.kind == TokenKind::Identifier
-            && (is_postfix(&next.text) || &*next.text == "'")
+            && (is_postfix(&next.text) || (!self.is_library() && &*next.text == "'"))
             && self.is_at("==", 2);
         if is_prefix_definition || is_postfix_definition {
             let operator = if is_prefix_definition {
@@ -2386,19 +2407,24 @@ impl Parser {
 
     fn parse_declaration_unit(&mut self) -> Parsed<Declaration> {
         let location = self.peek_location();
-        if self.is_at("_", 0) {
+        if self.is_at("_", 0) && (!self.is_library() || self.peek_kind(1) == TokenKind::Operator) {
             self.advance()?;
             let operator = self.peek(0);
             let is_infix = operator.kind == TokenKind::Operator && is_infix(&operator.text);
             let is_postfix = operator.kind == TokenKind::Operator
                 && (is_postfix(&operator.text) || &*operator.text == "'");
-            if !(is_infix || is_postfix) {
+            if !self.is_library() && !(is_infix || is_postfix) {
                 return Err(self.error("Expected an infix or postfix operator"));
             }
             let name = self.advance()?.text;
-            if is_infix {
-                self.expect("_")?;
-            }
+            let is_infix = if self.is_library() {
+                self.accept("_")
+            } else {
+                if is_infix {
+                    self.expect("_")?;
+                }
+                is_infix
+            };
             return Ok(Declaration {
                 name,
                 arity: if is_infix { 2 } else { 1 },
@@ -2407,13 +2433,19 @@ impl Parser {
         }
         // A keyword such as SUBSET is a prefix operator SANY's parser reads here too, which its
         // generator rejects as a built-in.
-        let is_prefix_keyword =
-            self.peek_kind(0) == TokenKind::Keyword && is_definable_prefix(&self.peek(0).text);
+        let is_prefix_keyword = !self.is_library()
+            && self.peek_kind(0) == TokenKind::Keyword
+            && is_definable_prefix(&self.peek(0).text);
         if (self.peek_kind(0) == TokenKind::Operator || is_prefix_keyword) && self.is_at("_", 1) {
-            if !is_definable_prefix(&self.peek(0).text) {
+            if !self.is_library() && !is_definable_prefix(&self.peek(0).text) {
                 return Err(self.error("Expected a prefix operator"));
             }
-            let name = self.advance()?.text;
+            let operator = self.advance()?.text;
+            let name = if self.is_library() && &*operator == "-" {
+                Rc::from("-.")
+            } else {
+                operator
+            };
             self.advance()?;
             return Ok(Declaration {
                 name,
@@ -2423,7 +2455,7 @@ impl Parser {
         }
         let name = self.expect_identifier()?;
         // SANY's lexer reads `__` as two `_`, which name nothing.
-        if name.chars().all(|character| character == '_') {
+        if !self.is_library() && name.chars().all(|character| character == '_') {
             return Err(self.error("Expected a name"));
         }
         if !self.accept("(") {
@@ -2598,7 +2630,7 @@ impl Parser {
             let reference = located(
                 ExpressionKind::OperatorReference {
                     operator: token.text.clone(),
-                    spelling: token.spelling.clone(),
+                    spelling: self.spelling(&token),
                 },
                 self.location_of(&token),
             );
@@ -2671,7 +2703,7 @@ impl Parser {
         // A DEF entry in parentheses keeps them in its range, as SANY's parser rejects them.
         let defs = self.separated(|parser| {
             let start = parser.index;
-            let is_parenthesized = parser.is_at("(", 0);
+            let is_parenthesized = !parser.is_library() && parser.is_at("(", 0);
             Ok(match parser.parse_fact()? {
                 Fact::Expression(expression) if is_parenthesized => {
                     Fact::Expression(Rc::new(parser.with_range((*expression).clone(), start)))
@@ -2679,7 +2711,7 @@ impl Parser {
                 fact => fact,
             })
         })?;
-        if self.mode != Mode::Tlc {
+        if !matches!(self.mode, Mode::Tlc | Mode::Library) {
             return Ok(defs);
         }
         let is_invalid = |def: &Fact| match def {
@@ -2729,7 +2761,7 @@ impl Parser {
         let is_only = !is_hide && self.accept("ONLY");
         let keyword_range = self.get_range(start);
         let (facts, defs) = self.parse_facts()?;
-        if is_hide && self.mode == Mode::Tlc {
+        if is_hide && matches!(self.mode, Mode::Tlc | Mode::Library) {
             let errors: Vec<SanyError> = facts
                 .iter()
                 .filter(|fact| !self.is_hide_fact(fact))
@@ -2829,7 +2861,8 @@ impl Parser {
         let keyword = self.expect("ASSUME")?;
         let mut location = self.location_of(&keyword);
         let assumptions = self.separated(|parser| {
-            if parser.peek_kind(0) == TokenKind::Identifier
+            if !parser.is_library()
+                && parser.peek_kind(0) == TokenKind::Identifier
                 && parser.is_at("::", 1)
                 && parser.is_at("ASSUME", 2)
             {
@@ -2998,7 +3031,7 @@ impl Parser {
         }
         let is_named_unnumbered =
             Self::get_step_level(&step.text) < 0 && self.get_step_name(&step.text).is_some();
-        if is_named_unnumbered && self.is_tlapm() {
+        if is_named_unnumbered && (self.is_tlapm() || self.is_library()) {
             return Err(self.error_at(
                 "<*> and <+> cannot be used for a named step",
                 step.line,
@@ -3117,7 +3150,7 @@ impl Parser {
         let start = self.index;
         self.proof_levels.push(-1);
         // TLAplusParser.pushProofLevel: SANY's parser stops at MaxProofDepth, 100, proofs.
-        if self.proof_levels.len() > 100 {
+        if !self.is_library() && self.proof_levels.len() > 100 {
             return Err(self.error("Proofs nested more than 100deep."));
         }
         let mut proof = self.with_proof_scope(Self::parse_proof_body)?;
@@ -3494,7 +3527,7 @@ fn parse_collecting(
     };
     let module = parser.parse_module_body()?;
     if parser.is_keyword_module_name
-        || (mode != Mode::Tlapm
+        || (matches!(mode, Mode::Tlc | Mode::Sany)
             && (keyword_field || set_tuple)
             && !crate::standard_modules::is_standard_text(source))
     {
@@ -3512,6 +3545,10 @@ fn parse_collecting(
 
 pub fn parse_module(source: &str) -> Parsed<Module> {
     parse(source, Mode::Tlc, None, TlcVersion::Master)
+}
+
+pub fn parse_library_module(source: &str, tokens: &[Token]) -> Parsed<Module> {
+    parse(source, Mode::Library, Some(tokens), TlcVersion::Master)
 }
 
 /// Parses a module as `parse_module_tokens` does, and collects the errors of SANY's semantic

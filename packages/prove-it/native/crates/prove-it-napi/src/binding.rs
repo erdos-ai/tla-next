@@ -218,6 +218,32 @@ unsafe fn export(
     unsafe { set_property(env, exports, name, function) }
 }
 
+unsafe fn frontend_call(
+    env: napi_env,
+    info: napi_callback_info,
+    function: fn(&[crate::value::HostValue]) -> crate::hooks::HookResult,
+) -> napi_value {
+    unsafe {
+        guard(env, || {
+            let [source] = store::get_arguments::<1>(env, info)?;
+            let argument = store::get_host(env, source)?;
+            store::create_result(env, function(&[argument]))
+        })
+    }
+}
+
+unsafe extern "C" fn parse_module(env: napi_env, info: napi_callback_info) -> napi_value {
+    unsafe { frontend_call(env, info, crate::parser::parse_module) }
+}
+
+unsafe extern "C" fn parse_config(env: napi_env, info: napi_callback_info) -> napi_value {
+    unsafe { frontend_call(env, info, crate::parser::parse_config) }
+}
+
+unsafe extern "C" fn format_config(env: napi_env, info: napi_callback_info) -> napi_value {
+    unsafe { frontend_call(env, info, crate::config::format_config) }
+}
+
 unsafe extern "C" fn sany_text(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -306,6 +332,16 @@ unsafe extern "C" fn prove(env: napi_env, info: napi_callback_info) -> napi_valu
     }
 }
 
+unsafe extern "C" fn read_toolbox(env: napi_env, info: napi_callback_info) -> napi_value {
+    unsafe {
+        guard(env, || {
+            let [text] = store::get_arguments::<1>(env, info)?;
+            let text = store::get_host(env, text)?;
+            store::create_result(env, prove_it_host::toolbox::read_toolbox(&text))
+        })
+    }
+}
+
 unsafe extern "C" fn obligations(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         guard(env, || {
@@ -350,10 +386,14 @@ pub unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_va
         guard(env, || {
             export(env, exports, c"abiVersion", abi_version)?;
             export(env, exports, c"check", check::check_model)?;
+            export(env, exports, c"parseModule", parse_module)?;
+            export(env, exports, c"parseConfig", parse_config)?;
+            export(env, exports, c"formatConfig", format_config)?;
             export(env, exports, c"sanyText", sany_text)?;
             export(env, exports, c"resolveFiles", resolve_files)?;
             export(env, exports, c"decide", decide)?;
             export(env, exports, c"prove", prove)?;
+            export(env, exports, c"readToolbox", read_toolbox)?;
             export(env, exports, c"obligations", obligations)?;
             export(env, exports, c"fingerprint", fingerprint)?;
             export(env, exports, c"checkSources", check_sources)?;

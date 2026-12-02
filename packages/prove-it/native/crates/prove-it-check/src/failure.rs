@@ -312,11 +312,7 @@ pub fn print_failure(
         return Err("TLC's progress as it computes the initial states again, in a spec that prints or with a state it can't fingerprint".into());
     }
     for count in progress {
-        printer.print(
-            code::COMPUTING_INIT_PROGRESS,
-            Level::None,
-            &format!("Computed {count} initial states..."),
-        );
+        printer.print_initial_progress(count);
     }
     if !initial_atom_prints_before_error {
         for line in &report.after {

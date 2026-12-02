@@ -67,3 +67,22 @@ fn reports_errors_as_tlc_does() {
         "TLC found an error in the configuration file:\nLexical error at line 2, column 3.  Encountered: \"\\ud83d\" (55357), after : \"\""
     );
 }
+
+#[test]
+fn preserves_the_npm_configuration_dialect() {
+    use tla_front::config::parse_library_config;
+
+    let source =
+        r#"INIT "Init" INVARIANTS [] "Next" CONSTANTS A <- "Target" N = 4294967296 S = "a\"b" "#;
+    let model = parse_library_config(source).unwrap();
+    assert_eq!(model.init.as_deref(), Some("Init"));
+    assert_eq!(model.invariants, ["[", "]", "Next"]);
+    assert_eq!(model.substitutions[0].target, "Target");
+    assert_eq!(model.constants[0].value, ConfigValue::Number(4294967296.0));
+    assert_eq!(
+        model.constants[1].value,
+        ConfigValue::String(r#"a\"b"#.into())
+    );
+    assert!(parse_library_config("(* outer (* inner *) *) INIT Init").is_err());
+    assert!(parse_config("(* outer (* inner *) *) INIT Init", TlcVersion::Master).is_ok());
+}

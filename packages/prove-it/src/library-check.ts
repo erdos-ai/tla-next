@@ -1,17 +1,15 @@
 import { type CheckProgress, type CheckResult, fromNativeOutcome } from "./check-result";
-import { formatConfig, type ModelConfig, parseConfig } from "./config";
-import { checkAllSources, getNativeAddon, loadWasmEngine, withReadyEngine } from "./engine/native";
+import { formatConfig, type ModelConfig } from "./config";
+import { checkAllSources, type NativeAddon, withReadyEngine } from "./engine/native";
 import { getCheckLog, getEngineVariables, reportEngine } from "./engine/settings";
 import {
   createSanyError,
-  EngineUnavailableError,
   TlaConfigError,
   TlaEvaluationError,
   TlaStackOverflowError,
   TlaUnsupportedError,
   WebAssemblyStackError,
 } from "./errors";
-import { getNativeProgress } from "./native-progress";
 
 interface StateDump {
   path: string;
@@ -38,15 +36,6 @@ export interface CheckOptions {
   isSanyReported?: boolean;
   onProgress?: (progress: CheckProgress) => void;
 }
-
-const BUILT_IN_MODULES = new Set(["Naturals", "Integers", "Sequences", "FiniteSets", "TLC"]);
-
-// Whether the engine as WebAssembly declined a recursion its stack doesn't hold: it trapped
-// (src/engine/wasm.ts), or stopped at its bound (WEBASSEMBLY_TOO_DEEP in machine.rs), as it
-// searched or as it started.
-const isWebAssemblyStack = (reason: string) =>
-  reason === "WebAssembly ran out of stack" ||
-  reason.endsWith(": recursion deeper than WebAssembly's stack holds");
 
 const logCheck = (options: CheckOptions): CheckOptions => {
   const append = getCheckLog();
@@ -99,22 +88,20 @@ const logCheck = (options: CheckOptions): CheckOptions => {
 };
 
 export const check = async (options: CheckOptions): Promise<CheckResult> => {
-  await loadWasmEngine();
-  return withReadyEngine(() => checkLoaded(options));
-};
-
-const checkLoaded = (options: CheckOptions): CheckResult => {
   const logged = logCheck(options);
   const name = /^\s*-{4,}\s*MODULE\s+(\w+)\s*-{4,}/m.exec(logged.source)?.[1];
   if (name === undefined)
     throw new TlaUnsupportedError("not native yet: a spec without a module header");
   if (logged.dump?.dot) throw new TlaUnsupportedError("not native yet: -dump dot");
-  const config = typeof logged.config === "string" ? logged.config : formatConfig(logged.config);
+  return withReadyEngine((addon) => checkLoaded(logged, name, addon));
+};
+
+const checkLoaded = (logged: CheckOptions, name: string, addon: NativeAddon): CheckResult => {
+  const config =
+    typeof logged.config === "string" ? logged.config : formatConfig(logged.config, addon);
   if (config === undefined) {
     throw new TlaUnsupportedError("not native yet: a ModelConfig no configuration file holds");
   }
-  const addon = getNativeAddon();
-  if (typeof addon === "string") throw new EngineUnavailableError(addon);
   // The system properties go in front of TLC's class as a Java launch's -D, as the binary reads
   // them.
   const launch = logged.systemProperties
@@ -139,26 +126,6 @@ const checkLoaded = (options: CheckOptions): CheckResult => {
     [`${name}.tla`, logged.source],
     [`${name}.cfg`, config],
   ]);
-  const read = (key: string) => {
-    const [kind, ...rest] = key.split(":");
-    const path = rest.join(":");
-    if (key === "class-space") return logged.loadClass === undefined ? "absent" : "unknown";
-    return kind === "text"
-      ? texts.get(path)
-      : kind === "bytes"
-        ? undefined
-        : kind === "module"
-          ? BUILT_IN_MODULES.has(path)
-            ? undefined
-            : logged.loadModule?.(path)
-          : kind === "class"
-            ? logged.loadClass?.(path)
-            : kind === "read"
-              ? logged.readFile?.(path)
-              : kind === "file"
-                ? ""
-                : undefined;
-  };
   const result = checkAllSources(
     addon,
     args,
@@ -174,16 +141,17 @@ const checkLoaded = (options: CheckOptions): CheckResult => {
       getEngineVariables(),
       true,
     ],
-    read,
-    [...texts.keys()]
-      .map((path) => `text:${path}`)
-      .concat(
-        [...BUILT_IN_MODULES].map((module) => `module:${module}`),
-        ["class-space"],
-      ),
+    {
+      text: (path) => texts.get(path),
+      module: (name) => logged.loadModule?.(name),
+      class: (name) => logged.loadClass?.(name),
+      read: (path) => logged.readFile?.(path),
+      "class-space": () => (logged.loadClass === undefined ? "absent" : "unknown"),
+    },
+    [...texts.keys()].map((path) => `text:${path}`).concat("class-space"),
   );
   if (result.kind === "declined") {
-    if (isWebAssemblyStack(result.reason)) throw new WebAssemblyStackError();
+    if (result.wasmStack) throw new WebAssemblyStackError();
     reportEngine(`native: check declined: ${result.reason}`);
     throw new TlaUnsupportedError(`not native yet: ${result.reason}`);
   }
@@ -242,19 +210,18 @@ const checkLoaded = (options: CheckOptions): CheckResult => {
   const prints = outcome.prints;
   const checked = fromNativeOutcome(outcome);
   const onProgress = logged.onProgress;
-  const events = onProgress
-    ? getNativeProgress(
-        outcome,
-        checked.violations,
-        parseConfig(config),
-        logged.isContinued ?? false,
-      )
-    : [];
-  const printed = events.reduce((count, event) => {
-    prints.slice(count, event.printsBefore).forEach((text) => print(text));
-    onProgress?.(event.progress);
-    return Math.max(count, event.printsBefore);
-  }, 0);
+  let printed = 0;
+  if (onProgress) {
+    for (const [printsBefore, event] of outcome.progress) {
+      prints.slice(printed, printsBefore).forEach((text) => print(text));
+      printed = printsBefore;
+      onProgress(
+        event.kind === "violation"
+          ? { kind: event.kind, status: event.status, violation: checked.violations[event.index] }
+          : event,
+      );
+    }
+  }
   prints.slice(printed).forEach((text) => print(text));
   return checked;
 };

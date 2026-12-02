@@ -2,7 +2,7 @@
 // a new one. The engine runs on the host's call stack, which is shallower than the addon's search
 // thread's, so a check that exhausts it declines.
 
-import { isStackOverflow } from "../errors";
+import { isStackOverflow, WebAssemblyStackError } from "../errors";
 import type { NativeAddon } from "./native";
 
 const UNDEFINED = 0;
@@ -37,8 +37,12 @@ interface Exports {
   prove_it_alloc: (length: number) => number;
   prove_it_free: (pointer: number, length: number) => void;
   prove_it_abi_version: () => number;
+  prove_it_parse_module: Call;
+  prove_it_parse_config: Call;
+  prove_it_format_config: Call;
   prove_it_decide: Call;
   prove_it_prove: Call;
+  prove_it_read_toolbox: Call;
   prove_it_obligations: Call;
   prove_it_fingerprint: Call;
   prove_it_check_sources: Call;
@@ -214,6 +218,20 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
   };
   const addon: NativeAddon = {
     abiVersion: () => current.prove_it_abi_version(),
+    parseModule: (source) =>
+      callCurrent("prove_it_parse_module", [source]) as ReturnType<NativeAddon["parseModule"]>,
+    parseConfig: (source) =>
+      callCurrent("prove_it_parse_config", [source]) as ReturnType<NativeAddon["parseConfig"]>,
+    formatConfig: (serialized) => {
+      try {
+        return callCurrent("prove_it_format_config", [serialized]) as ReturnType<
+          NativeAddon["formatConfig"]
+        >;
+      } catch (error) {
+        if (isStackOverflow(error)) throw new WebAssemblyStackError();
+        throw error;
+      }
+    },
     checkSources: (args, known, machine) => {
       try {
         return callCurrent("prove_it_check_sources", [args, known, machine]) as ReturnType<
@@ -221,7 +239,7 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
         >;
       } catch (error) {
         if (!isStackOverflow(error)) throw error;
-        return { kind: "declined", reason: "WebAssembly ran out of stack" };
+        return { kind: "declined", reason: "WebAssembly ran out of stack", wasmStack: true };
       }
     },
     decide: (prover, text, timeLimitMs, stepLimit) =>
@@ -230,6 +248,8 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
       >,
     prove: (file, source, known) =>
       callCurrent("prove_it_prove", [file, source, known]) as ReturnType<NativeAddon["prove"]>,
+    readToolbox: (text) =>
+      callCurrent("prove_it_read_toolbox", [text]) as ReturnType<NativeAddon["readToolbox"]>,
     obligations: (file, source, known, encode) =>
       callCurrent("prove_it_obligations", [file, source, known, encode]) as ReturnType<
         NativeAddon["obligations"]

@@ -2,7 +2,20 @@ use std::fmt::Write;
 
 pub fn write_js_string(out: &mut String, text: &str) {
     out.push('"');
-    for character in text.chars() {
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if let Some(unit) = crate::utf16::surrogate(character) {
+            if unit < 0xdc00
+                && let Some(low) = characters
+                    .next_if(|next| crate::utf16::surrogate(*next).is_some_and(|u| u >= 0xdc00))
+            {
+                out.push(character);
+                out.push(low);
+                continue;
+            }
+            let _ = write!(out, "\\u{unit:04x}");
+            continue;
+        }
         match character {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),

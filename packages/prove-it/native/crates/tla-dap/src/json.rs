@@ -130,6 +130,7 @@ fn write_string(text: &str, out: &mut String) {
 
 pub fn parse(text: &str) -> Result<Json, String> {
     let mut parser = Parser {
+        text,
         bytes: text.as_bytes(),
         at: 0,
     };
@@ -142,6 +143,7 @@ pub fn parse(text: &str) -> Result<Json, String> {
 }
 
 struct Parser<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     at: usize,
 }
@@ -241,9 +243,7 @@ impl Parser<'_> {
         self.expect("\"")?;
         let mut out = String::new();
         loop {
-            let rest = std::str::from_utf8(&self.bytes[self.at..]).map_err(|e| e.to_string())?;
-            let mut chars = rest.chars();
-            match chars.next() {
+            match self.text[self.at..].chars().next() {
                 None => return Err("unterminated string".to_owned()),
                 Some('"') => {
                     self.at += 1;

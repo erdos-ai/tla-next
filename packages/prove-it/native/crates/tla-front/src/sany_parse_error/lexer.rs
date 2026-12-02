@@ -640,7 +640,7 @@ fn get_positions(source: &str) -> (Vec<i64>, Vec<i64>) {
     let mut columns = Vec::new();
     let (mut line, mut column, mut is_after_cr, mut is_after_lf) = (1i64, 0i64, false, false);
     for character in source.chars() {
-        for _ in 0..character.len_utf16() {
+        for _ in 0..crate::utf16::width(character) {
             column += 1;
             if is_after_lf {
                 is_after_lf = false;
@@ -728,7 +728,7 @@ impl Lexer {
     pub fn new(source: &str) -> Lexer {
         let (lines, columns) = get_positions(source);
         Lexer {
-            source: source.encode_utf16().collect(),
+            source: crate::utf16::to_units(source),
             lines,
             columns,
             offset: 0,
@@ -744,7 +744,7 @@ impl Lexer {
     fn create_token(&self, kind: usize, start: usize, length: usize) -> Token {
         Token {
             kind,
-            image: String::from_utf16_lossy(slice_units(&self.source, start, start + length)),
+            image: crate::utf16::from_units(slice_units(&self.source, start, start + length)),
             begin_line: self.lines.get(start).copied().unwrap_or(0),
             begin_column: self.columns.get(start).copied().unwrap_or(0),
             next: None,
@@ -943,7 +943,7 @@ pub fn get_sany_174_lexical_error(source: &str) -> Option<String> {
         if token.kind == get_kind("EOF") {
             return None;
         }
-        let units: Vec<u16> = token.image.encode_utf16().collect();
+        let units = crate::utf16::to_units(&token.image);
         let Some(index) = units
             .iter()
             .position(|unit| *unit > 0xff && (unit & 0xff) < 0x80)

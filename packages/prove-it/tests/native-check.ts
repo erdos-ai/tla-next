@@ -8,6 +8,21 @@ import { join } from "node:path";
 
 import { getSteadyLines } from "../scripts/normalize-output";
 import { check, type CheckOptions, TlaUnsupportedError } from "../src";
+import type { SourceRange } from "../src/ast";
+import { createSanyError } from "../src/errors";
+
+const getUnexpectedException = (exceptionClass: string) =>
+  `TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a ${exceptionClass}\n: `;
+
+export const UNEXPECTED_EXCEPTION = getUnexpectedException("java.lang.RuntimeException");
+
+export const UNEXPECTED_EVAL_EXCEPTION = getUnexpectedException("tlc2.tool.EvalException");
+
+const formatRange = (range: SourceRange) =>
+  `line ${range.start.line}, col ${range.start.column} to line ${range.end.line}, col ${range.end.column} of module ${range.module}`;
+
+export const createSemanticError = (message: string, range: SourceRange) =>
+  createSanyError([{ location: formatRange(range), message }]);
 
 export const checkOnEngine = (options: CheckOptions) => check(options);
 

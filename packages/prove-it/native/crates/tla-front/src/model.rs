@@ -61,6 +61,7 @@ pub fn load_module(spec_path: &Path, libraries: &[&Path], name: &str) -> Option<
 /// before it checks the assumptions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartupMessage {
+    pub progress: Option<StartupProgress>,
     pub code: u32,
     pub is_warning: bool,
     pub text: String,
@@ -68,6 +69,18 @@ pub struct StartupMessage {
     /// the value the engine computes for it at startup is TRUE; none for a message TLC prints
     /// whatever the startup computes.
     pub predicate: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupProgress {
+    ConstantInvariant(String),
+    StateProperty(String),
+    JavaOverride(crate::java_overrides::JavaOverride),
+    Liveness {
+        branches: usize,
+        is_symmetric: bool,
+        is_constrained: bool,
+    },
 }
 
 /// A model's IR, and what TLC prints as it starts the model besides SANY's report and what the
@@ -1314,6 +1327,7 @@ fn lower_ranked(
             };
             if let (Some(property_range), Some(spec_range)) = (range(property), range(spec)) {
                 subscript_warnings.push(StartupMessage {
+                    progress: None,
                     code: 2258,
                     is_warning: true,
                     predicate: None,
@@ -1834,6 +1848,7 @@ fn get_override_messages(
                 return Err("the URL of a Java class whose path a URL escapes".to_owned());
             }
             Ok(StartupMessage {
+                progress: Some(StartupProgress::JavaOverride(java_override.clone())),
                 code: if java_override.is_matched { 2168 } else { 2400 },
                 is_warning: !java_override.is_matched,
                 predicate: None,
@@ -1876,6 +1891,12 @@ fn get_startup_messages(
             messages.push(get_liveness_symmetry_warning());
         }
         messages.push(StartupMessage {
+            progress: Some(StartupProgress::Liveness {
+                branches,
+                is_symmetric: config.symmetry.is_some(),
+                is_constrained: !config.constraints.is_empty()
+                    || !config.action_constraints.is_empty(),
+            }),
             code: 2212,
             is_warning: false,
             predicate: None,
@@ -1920,6 +1941,7 @@ fn get_subscript_warnings(
     variable_order: &[Rc<str>],
 ) -> Vec<StartupMessage> {
     let warning = |code: u32, text: String| StartupMessage {
+        progress: None,
         code,
         is_warning: true,
         text,
@@ -1955,17 +1977,23 @@ pub(crate) fn get_search_warnings(
     subscript_warnings: &[StartupMessage],
     state_level_properties: &[Rc<str>],
 ) -> Vec<StartupMessage> {
-    let warning = |code: u32, text: String| StartupMessage {
-        code,
+    let invariants = constant_invariants.iter().map(|(name, predicate)| StartupMessage {
+        code: 2149,
         is_warning: true,
-        text,
+        predicate: *predicate,
+        progress: Some(StartupProgress::ConstantInvariant(name.to_string())),
+        text: format!("The invariant {name} is a constant-level formula (i.e., it contains no variables, primes, or temporal operators) and evaluates to TRUE. To assert constant-level formulas in your spec, use ASSUME ConstInv. If you optionally want to give the assumption a name, write ASSUME YourAssumption == ConstInv instead. See https://explain.tlapl.us/assumptions-and-invariants for additional details."),
+    });
+    let properties = state_level_properties.iter().map(|name| StartupMessage {
+        code: 2255,
+        is_warning: true,
         predicate: None,
-    };
-    constant_invariants
-        .iter()
-        .map(|(name, predicate)| StartupMessage { predicate: *predicate, ..warning(2149, format!("The invariant {name} is a constant-level formula (i.e., it contains no variables, primes, or temporal operators) and evaluates to TRUE. To assert constant-level formulas in your spec, use ASSUME ConstInv. If you optionally want to give the assumption a name, write ASSUME YourAssumption == ConstInv instead. See https://explain.tlapl.us/assumptions-and-invariants for additional details.")) })
+        progress: Some(StartupProgress::StateProperty(name.to_string())),
+        text: format!("The formula {name} is a state-level formula, but it was used as a PROPERTY (or PROPERTIES), where a temporal formula is typically expected. State-level formulas used as PROPERTY or PROPERTIES are only checked in the initial state. To verify that the formula {name} holds in all states of every behavior, use INVARIANT {name} instead. Alternatively, applying the \"always\" temporal operator ([]) to the state-level formula {name} changes it into a temporal formula, asserting that {name} holds in all states of every behavior. See https://explain.tlapl.us/invariants-and-properties for additional details."),
+    });
+    invariants
         .chain(subscript_warnings.iter().cloned())
-        .chain(state_level_properties.iter().map(|name| warning(2255, format!("The formula {name} is a state-level formula, but it was used as a PROPERTY (or PROPERTIES), where a temporal formula is typically expected. State-level formulas used as PROPERTY or PROPERTIES are only checked in the initial state. To verify that the formula {name} holds in all states of every behavior, use INVARIANT {name} instead. Alternatively, applying the \"always\" temporal operator ([]) to the state-level formula {name} changes it into a temporal formula, asserting that {name} holds in all states of every behavior. See https://explain.tlapl.us/invariants-and-properties for additional details."))))
+        .chain(properties)
         .collect()
 }
 
@@ -1973,6 +2001,7 @@ pub(crate) fn get_search_warnings(
 /// (`createLivenessChecker`).
 pub fn get_liveness_symmetry_warning() -> StartupMessage {
     StartupMessage {
+        progress: None,
         code: 2279,
         is_warning: true,
         predicate: None,

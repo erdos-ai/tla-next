@@ -42,7 +42,7 @@ pub use host::{
     Entry, FileDescription, FileKind, Files, Host, Machine, SystemHost, is_directory_there,
 };
 pub use messages::Output;
-pub use outcome::{Counts, Outcome, Reported, ReportedState, Thrown};
+pub use outcome::{Counts, Outcome, Progress, Reported, ReportedState, Thrown};
 pub use overlay::FileOperation;
 pub use plain::Variable;
 pub use stack::RUN_STACK_BYTES;

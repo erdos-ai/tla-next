@@ -131,6 +131,39 @@ pub unsafe extern "C" fn prove_it_check(pointer: *mut u8, length: usize) -> *mut
     }
 }
 
+/// # Safety
+/// As for `prove_it_check`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prove_it_parse_module(pointer: *mut u8, length: usize) -> *mut u8 {
+    unsafe {
+        call(pointer, length, |args| {
+            prove_it_host::parser::parse_module(&args)
+        })
+    }
+}
+
+/// # Safety
+/// As for `prove_it_check`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prove_it_parse_config(pointer: *mut u8, length: usize) -> *mut u8 {
+    unsafe {
+        call(pointer, length, |args| {
+            prove_it_host::parser::parse_config(&args)
+        })
+    }
+}
+
+/// # Safety
+/// As for `prove_it_check`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prove_it_format_config(pointer: *mut u8, length: usize) -> *mut u8 {
+    unsafe {
+        call(pointer, length, |args| {
+            prove_it_host::config::format_config(&args)
+        })
+    }
+}
+
 /// `sanyText(root, source, fileName, version, rootExtendees, known)`, as prove-it-host's `sany`
 /// describes it.
 ///
@@ -199,6 +232,19 @@ pub unsafe extern "C" fn prove_it_prove(pointer: *mut u8, length: usize) -> *mut
     unsafe {
         call(pointer, length, |arguments| {
             prove_it_host::prove::prove(&get::<3>(arguments))
+        })
+    }
+}
+
+/// # Safety
+///
+/// As for `prove_it_check`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prove_it_read_toolbox(pointer: *mut u8, length: usize) -> *mut u8 {
+    unsafe {
+        call(pointer, length, |arguments| {
+            let [text] = get::<1>(arguments);
+            prove_it_host::toolbox::read_toolbox(&text)
         })
     }
 }

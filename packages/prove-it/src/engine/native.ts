@@ -1,7 +1,9 @@
-import type { CheckStatus } from "../check-result";
-import type { SanyError } from "../errors";
+import type { CheckProgress, CheckStatus } from "../check-result";
+import type { NativeParseConfig } from "../config";
+import { EngineUnavailableError, type SanyError } from "../errors";
+import type { NativeParseModule } from "../parser";
 import type { ProofObligation } from "../prover/prove";
-import type { Statistics, Verdict } from "../prover/verdict";
+import type { TlapmResult } from "../prover/tlapm/tlapm";
 import { getEngineAddon, getEngineWasm } from "./settings";
 import { instantiateBrowserEngine, instantiateEngine } from "./wasm";
 
@@ -21,10 +23,10 @@ export type NativeCheckSources =
       thrown: NativeThrown | undefined;
       outcome: NativeCheckOutcome | undefined;
       writes: { path: string; bytes: Uint8Array; isAppended: boolean }[];
-      files: NativeFileOperation[];
+      files: [operation: NativeFileOperation, failure: string][];
     }
   | { kind: "needed"; keys: string[] }
-  | { kind: "declined"; reason: string };
+  | { kind: "declined"; reason: string; wasmStack: boolean };
 
 export type NativeThrown = { prints: string[] } & (
   | {
@@ -48,13 +50,13 @@ export interface NativeCheckOutcome {
   queuedStates: number;
   depth: number;
   prints: string[];
+  // SANY's warnings, which the library prints first.
   sanyWarnings: string[];
-  messages: [
-    code: number,
-    level: number,
-    text: string,
+  progress: [
     printsBefore: number,
-    counts: [number, number, number, number] | undefined,
+    event:
+      | Exclude<CheckProgress, { kind: "violation" }>
+      | { kind: "violation"; status: CheckStatus; index: number },
   ][];
   violations: {
     code: number;
@@ -64,23 +66,51 @@ export interface NativeCheckOutcome {
   }[];
 }
 
+type SourceValue = string | Uint8Array | undefined;
+type ReadText = (path: string) => string | undefined;
+type ReadBytes = (path: string) => Uint8Array | undefined;
+
+// Each request from prove-it-host's SourcesHost has one response type. An omitted reader
+// answers undefined, as for a host without a file system.
+export type SourceReaders = {
+  text?: ReadText;
+  module?: ReadText;
+  class?: ReadBytes;
+  read?: ReadText;
+  "class-space"?: () => "absent" | "unknown";
+  "class-origin"?: (path: string) => "absent" | "present" | "unknown";
+  bytes?: ReadBytes;
+  realpath?: ReadText;
+  stat?: (path: string) => "file" | "directory" | "other" | undefined;
+  writable?: (path: string) => "file" | undefined;
+  entries?: ReadText;
+  variable?: ReadText;
+  cwd?: () => string;
+  tmpdir?: () => string;
+  platform?: () => string;
+};
+
+// Every source request restarts the check from the beginning.
 export const checkAllSources = (
-  addon: NativeAddon,
+  addon: Pick<NativeAddon, "checkSources">,
   args: string[],
   machine: NativeMachine,
-  read: (key: string) => string | Uint8Array | undefined,
+  readers: SourceReaders,
   seeded: readonly string[] = [],
 ) => {
-  const known = new Map<string, string | Uint8Array | undefined>(
-    seeded.map((key) => [key, read(key)]),
-  );
-  const check = (): Exclude<NativeCheckSources, { kind: "needed" }> => {
+  const handlers = new Map<string, (path: string) => SourceValue>(Object.entries(readers));
+  const known = new Map<string, SourceValue>();
+  const answer = (key: string) => {
+    const colon = key.indexOf(":");
+    const kind = colon < 0 ? key : key.slice(0, colon);
+    known.set(key, handlers.get(kind)?.(colon < 0 ? "" : key.slice(colon + 1)));
+  };
+  seeded.forEach(answer);
+  for (;;) {
     const result = addon.checkSources(args, [...known], machine);
     if (result.kind !== "needed") return result;
-    result.keys.forEach((key) => known.set(key, read(key)));
-    return check();
-  };
-  return check();
+    result.keys.forEach(answer);
+  }
 };
 
 export type NativeMachine = [
@@ -96,8 +126,10 @@ export type NativeMachine = [
   isLibrary: boolean,
 ];
 
+export type Verdict = "unsat" | "sat" | "unknown";
+
 export type NativeDecision =
-  | { kind: "decided"; verdict: Verdict; statistics: Statistics }
+  | { kind: "decided"; verdict: Verdict; statistics: Record<string, number | string> }
   | { kind: "error"; message: string }
   | { kind: "declined"; reason: string };
 
@@ -186,6 +218,9 @@ interface NativeStoreHooks {
 
 export interface NativeAddon extends NativeStoreHooks {
   abiVersion: () => number;
+  parseModule: (source: string) => NativeParseModule;
+  parseConfig: (source: string) => NativeParseConfig;
+  formatConfig: (serialized: string) => string | undefined;
   decide: (
     prover: string,
     text: string,
@@ -194,6 +229,7 @@ export interface NativeAddon extends NativeStoreHooks {
     cancel: Int32Array | undefined,
   ) => NativeDecision;
   prove: (file: string, source: string, known: [string, string | undefined][]) => NativeProve;
+  readToolbox: (text: string) => { results: [number, TlapmResult][]; pending: string };
   obligations: (
     file: string,
     source: string,
@@ -207,12 +243,12 @@ export interface NativeAddon extends NativeStoreHooks {
   ) => NativeFingerprints;
   checkSources: (
     args: string[],
-    known: [string, string | Uint8Array | undefined][],
+    known: [string, SourceValue][],
     machine: NativeMachine,
   ) => NativeCheckSources;
 }
 
-const ABI_VERSION = 27;
+const ABI_VERSION = 28;
 
 export const ADDON_FILE = "prove-it-engine.node";
 export const WASM_FILE = "prove-it-engine.wasm";
@@ -287,17 +323,18 @@ const loadWasm = (wasmPath: string): NativeAddon | string => {
   }
 };
 
-const loaded: { addon?: NativeAddon | string; browserWasm?: Promise<void> } = {};
+interface EngineState {
+  addon?: NativeAddon | string;
+  browserWasm?: Promise<void>;
+}
 
-const setBrowserLoad = (ready: Promise<void>) =>
-  (loaded.browserWasm = ready.finally(() => {
-    loaded.browserWasm = undefined;
+const loaded: EngineState = {};
+const browserParser: EngineState = {};
+
+const setBrowserLoad = (state: EngineState, ready: Promise<void>) =>
+  (state.browserWasm = ready.finally(() => {
+    state.browserWasm = undefined;
   }));
-
-export const withReadyEngine = async <T>(run: () => T): Promise<T> => {
-  while (loaded.browserWasm !== undefined) await loaded.browserWasm;
-  return run();
-};
 
 const isDlopen = () => typeof globalThis.process?.dlopen === "function";
 
@@ -319,28 +356,47 @@ export const getNativeAddon = () => {
   return loaded.addon;
 };
 
-// Where there is no process.dlopen, as in a browser, fetches and compiles the engine as WebAssembly,
-// which the package ships beside its modules, before getNativeAddon is first called: compiling it
-// takes a promise there. The URL is a literal, as WASM_FILE names it, so that a bundler finds the
-// file and copies it beside the module it bundles this into.
-const loadBrowserWasm = async () => {
+let compiled: Promise<WebAssembly.Module> | undefined;
+
+const loadBrowserWasm = async (state: EngineState) => {
+  // Bundlers use this literal URL to copy the module beside the entry point.
   const url = new URL("./prove-it-engine.wasm", import.meta.url);
   const failed = (error: unknown) => {
-    loaded.addon = `can't load ${url.href}: ${error instanceof Error ? error.message : String(error)}`;
+    state.addon = `can't load ${url.href}: ${error instanceof Error ? error.message : String(error)}`;
   };
   try {
-    const module = await WebAssembly.compileStreaming(fetch(url));
-    const addon = await instantiateBrowserEngine(module, (ready) => {
-      setBrowserLoad(ready.catch(failed));
+    compiled ??= WebAssembly.compileStreaming(fetch(url));
+    const addon = await instantiateBrowserEngine(await compiled, (ready) => {
+      setBrowserLoad(state, ready.catch(failed));
     });
-    loaded.addon = getChecked(addon, url.href);
+    state.addon = getChecked(addon, url.href);
   } catch (error) {
     failed(error);
   }
 };
 
-export const loadWasmEngine = async () => {
-  if (loaded.browserWasm !== undefined) return loaded.browserWasm;
-  if (loaded.addon !== undefined || isDlopen() || getEngineWasm() !== undefined) return;
-  return setBrowserLoad(loadBrowserWasm());
+const prepareEngine = (state: EngineState) => {
+  if (state.browserWasm !== undefined) return state.browserWasm;
+  if (state.addon !== undefined || isDlopen() || getEngineWasm() !== undefined) return;
+  return setBrowserLoad(state, loadBrowserWasm(state));
+};
+
+// A checker trap replaces its instance asynchronously. Keep the synchronous parsers callable
+// during recovery, sharing the compiled module with the checker.
+export const prepareBrowserParser = () => prepareEngine(browserParser);
+
+const requireAddon = (addon: NativeAddon | string) => {
+  if (typeof addon === "string") throw new EngineUnavailableError(addon);
+  return addon;
+};
+
+export const requireNativeAddon = () => requireAddon(getNativeAddon());
+export const getParserAddon = () => requireAddon(browserParser.addon ?? getNativeAddon());
+
+// A sibling can trap while this call waits for the initial load or a previous reset.
+// Check for its replacement and enter the engine on the same turn.
+export const withReadyEngine = async <T>(run: (addon: NativeAddon) => T): Promise<T> => {
+  await prepareEngine(loaded);
+  while (loaded.browserWasm !== undefined) await loaded.browserWasm;
+  return run(requireNativeAddon());
 };

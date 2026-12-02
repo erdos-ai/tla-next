@@ -1,8 +1,8 @@
-//! TLC's message codes for the errors the front end raises, as `src/tlc/messages.ts` finds them
-//! from a message's text, and how TLC prints such an error with its code.
+//! TLC's message codes for the errors the front end raises, matched by message text.
 
 use crate::errors::FrontError;
 
+/// TLC exit statuses from EC.ExitStatus.
 const SPEC_EVALUATION_FAILURE: i32 = 75;
 const SAFETY_EVALUATION_FAILURE: i32 = 76;
 const LIVENESS_EVALUATION_FAILURE: i32 = 77;
@@ -31,7 +31,7 @@ pub const GENERAL: u32 = 1000;
 
 // The messages that TLC builds from a message code, from tlc2.output.MP, by their code and
 // template, with whether TLC throws them as an EvalException rather than a TLCRuntimeException.
-// Generated from CODED_MESSAGES in src/tlc/messages.ts.
+// Message templates from tlc2.output.MP, indexed by their EC code.
 #[rustfmt::skip]
 const CODED_MESSAGES: &[(u32, &str, bool)] = &[
     (1005, "This was a Java StackOverflowError. It was probably the result\nof an incorrect recursive function definition that caused TLC to enter\nan infinite loop when trying to compute the function or its application\nto an element in its putative domain.", false),

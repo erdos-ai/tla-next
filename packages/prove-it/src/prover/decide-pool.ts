@@ -1,6 +1,6 @@
 import { TlaProverError } from "../errors";
 import { spawnWorker, type WorkerHandle } from "../worker";
-import type { DecideOptions, Decision } from "./verdict";
+import type { DecideOptions, Decision } from "./deciders";
 
 // cancel is the worker's cell, which the pool sets when it stops: a native backend can't be
 // stopped by terminating its worker, but reads the cell as it runs.
@@ -72,24 +72,24 @@ export const createDecidePool = async (workerCount: number): Promise<DecidePool>
     cells.forEach((cell) => cell && Atomics.store(cell, 0, 1));
     workers.forEach((worker) => worker.terminate());
   };
-  workers.push(
-    ...(await Promise.all(
-      Array.from({ length: workerCount }, (_, index) =>
-        spawnWorker(
+  try {
+    await Promise.all(
+      Array.from({ length: workerCount }, async (_, index) => {
+        const worker = await spawnWorker(
           new URL("./prove-worker.js", import.meta.url),
           (message) => onResponse(index, message),
           terminate,
-        ),
-      ),
-    )),
-  );
-  cells.push(
-    ...workers.map(() =>
-      typeof SharedArrayBuffer === "undefined"
-        ? undefined
-        : new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)),
-    ),
-  );
+        );
+        if (state.failure) return worker.terminate();
+        workers[index] = worker;
+        if (typeof SharedArrayBuffer !== "undefined")
+          cells[index] = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+      }),
+    );
+  } catch (error) {
+    terminate(error);
+    throw error;
+  }
   return {
     decide: (prover, text, options, priority) =>
       new Promise((resolve, reject) => {

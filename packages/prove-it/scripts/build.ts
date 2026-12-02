@@ -1,3 +1,6 @@
+// Keep the library, CLI, worker and their shared chunks side by side: the browser finds the
+// engine and the proof worker relative to the chunk that requests them.
+
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 
@@ -16,8 +19,8 @@ const LICENSE_BANNER = `/**
 rmSync(OUT_DIRECTORY, { recursive: true, force: true });
 
 const result = await Bun.build({
-  entrypoints: ["src/index.ts", "src/cli.ts", "src/prover/prove-worker.ts"].map((entry) =>
-    join(PACKAGE_DIRECTORY, entry),
+  entrypoints: ["src/index.ts", "src/api.ts", "src/cli.ts", "src/prover/prove-worker.ts"].map(
+    (entry) => join(PACKAGE_DIRECTORY, entry),
   ),
   outdir: OUT_DIRECTORY,
   naming: { entry: "[name].[ext]", chunk: "[name]-[hash].[ext]" },

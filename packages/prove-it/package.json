@@ -33,14 +33,18 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "type": "module",
-  "sideEffects": false,
-  "main": "./dist/index.js",
+  "sideEffects": [
+    "./dist/index.js",
+    "./src/index.ts"
+  ],
+  "main": "./dist/api.js",
   "module": "./dist/index.js",
   "types": "./dist/types/index.d.ts",
   "exports": {
     "./package.json": "./package.json",
     ".": {
       "types": "./dist/types/index.d.ts",
+      "node": "./dist/api.js",
       "default": "./dist/index.js"
     }
   },

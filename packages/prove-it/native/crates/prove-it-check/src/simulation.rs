@@ -231,20 +231,17 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
         || {
             for event in receiver.iter() {
                 match event {
-                    Event::InitialStatesProgress(count) => printer.print(
-                        code::COMPUTING_INIT_PROGRESS,
-                        Level::None,
-                        &format!("Computed {count} initial states..."),
-                    ),
+                    Event::InitialStatesProgress(count) => printer.print_initial_progress(count),
                     // TLC words the count of a simulation's initial states with no plural.
                     Event::InitialStates(_, kept) => {
                         let date = printer.date();
-                        printer.print(
+                        printer.print_with_progress(
                             code::INIT_GENERATED_1,
                             Level::None,
                             &format!(
                                 "Finished computing initial states: {kept} distinct state generated at {date}."
                             ),
+                            || Some(crate::Progress::InitialStatesComputed { generated: kept, distinct: kept }),
                         );
                     }
                     Event::SimulationProgress(generated, traces, lengths) => {

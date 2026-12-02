@@ -12,7 +12,7 @@
 //!   everything before it searches or proves, so a round never does either; tlapm's command line
 //!   learns whether the history's new directory, named by the time, is there from the history's
 //!   entries, and asks for it alone where a run of the same second left one;
-//! - `{ kind: "declined", reason }`, where the binary prints `not native yet`, without what it
+//! - `{ kind: "declined", reason, wasmStack }`, where the binary prints `not native yet`, without what it
 //!   printed before, or where the library's check can't throw the error TLC reports as TLC does.
 //!
 //! The CLI answers for the machine's files, which the check finds as the binary does: `stat:<path>`,
@@ -35,6 +35,8 @@
 //! it reads each printed state's plain data, which the CLI doesn't, so only it has the check write
 //! them.
 
+mod progress;
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -48,6 +50,7 @@ use prove_it_check::{
 };
 use tla_engine::clock::Instant;
 use tla_front::errors::SanyError;
+use tla_front::standard_builtins::REPLACEABLE_TLC_MODULES;
 
 use crate::files::{get_journal, parse_entries};
 use crate::hooks::HookResult;
@@ -159,6 +162,10 @@ impl Host for SourcesHost {
 
     fn load_module(&self, directories: &[&Path], name: &str) -> Result<Option<String>, PathBuf> {
         if self.is_library {
+            // The library always supplies the engine's own copy of these modules.
+            if REPLACEABLE_TLC_MODULES.contains(&name) {
+                return Ok(None);
+            }
             return Ok(self.get(format!("module:{name}")));
         }
         resolve::load_module(self, directories, name)
@@ -214,7 +221,11 @@ impl Host for SourcesHost {
             .iter()
             .find(|(variable, _)| variable == name)
             .map(|(_, value)| value.clone());
-        if passed.is_some() || self.is_library || !prove_it_check::JVM_VARIABLES.contains(&name) {
+        if passed.is_some()
+            || self.is_library
+            || !(prove_it_check::JVM_VARIABLES.contains(&name)
+                || matches!(name, "PATH" | "TLAPM_CACHE_DIR"))
+        {
             return passed;
         }
         self.get(format!("variable:{name}"))
@@ -393,9 +404,13 @@ fn check(arguments: &[HostValue]) -> HookResult {
             .filter(|_| exit_code == 1),
     };
     if let Some(reason) = declined {
+        let wasm_stack = reason
+            .rsplit_once(": ")
+            .is_some_and(|(_, detail)| detail == tla_engine::machine::WEBASSEMBLY_TOO_DEEP);
         return Ok(HostValue::Object(vec![
             ("kind", HostValue::text("declined")),
             ("reason", HostValue::text(reason)),
+            ("wasmStack", HostValue::Bool(wasm_stack)),
         ]));
     }
     Ok(HostValue::Object(vec![
@@ -494,6 +509,7 @@ fn get_outcome(outcome: Outcome) -> HostValue {
         return HostValue::Undefined;
     };
     let counts = outcome.counts;
+    let progress = progress::progress(&outcome);
     let violations = outcome.violations.into_iter().map(|reported| {
         let states = reported.states.into_iter().map(|state| {
             let variables = state.variables.into_iter().map(|variable| {
@@ -550,35 +566,7 @@ fn get_outcome(outcome: Outcome) -> HostValue {
             ),
         ),
         ("violations", HostValue::Array(violations.collect())),
-        (
-            "messages",
-            HostValue::Array(
-                outcome
-                    .messages
-                    .iter()
-                    .map(|message| {
-                        HostValue::Array(vec![
-                            HostValue::Number(f64::from(message.code)),
-                            HostValue::Number(f64::from(message.level)),
-                            HostValue::text(&message.text),
-                            HostValue::Number(message.prints_before as f64),
-                            message.counts.map_or(HostValue::Undefined, |counts| {
-                                HostValue::Array(
-                                    [
-                                        counts.generated,
-                                        counts.distinct,
-                                        counts.queued,
-                                        counts.depth,
-                                    ]
-                                    .map(|count| HostValue::Number(count as f64))
-                                    .into(),
-                                )
-                            }),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ),
+        ("progress", progress),
     ])
 }
 

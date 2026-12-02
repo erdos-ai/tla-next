@@ -22,9 +22,8 @@ pub struct Outcome {
     /// Where TLC stops before it searches, the error the library throws, as the TypeScript check
     /// throws it.
     pub thrown: Option<Thrown>,
-    /// TLC's messages as the check printed them, the library's progress events: each one's code,
-    /// level and text, and how many of `prints` came before it.
-    pub messages: Vec<Message>,
+    /// Each library event with the number of spec prints that precede it.
+    pub progress: Vec<(usize, Progress)>,
 }
 
 /// `TlaSyntaxError` for the errors SANY reports, `TlaConfigError`, `TlaEvaluationError`, or
@@ -40,14 +39,30 @@ pub enum Thrown {
 }
 
 #[derive(Clone)]
-pub struct Message {
-    pub code: u32,
-    pub level: u8,
-    pub text: String,
-    pub prints_before: usize,
-    /// The search's counts when TLC checks the temporal properties part way through it, which
-    /// the message doesn't print.
-    pub counts: Option<Counts>,
+pub enum Progress {
+    Parsed,
+    Startup(tla_front::model::StartupProgress),
+    InitialStatesStarted,
+    InitialStatesCount(u64),
+    InitialStatesComputed {
+        generated: u64,
+        distinct: u64,
+    },
+    Search(Counts),
+    LivenessStarted {
+        branches: u64,
+        states: u64,
+        current_counts: Option<Counts>,
+    },
+    LivenessFinished,
+    Warning {
+        code: u32,
+        text: String,
+    },
+    Violation {
+        status: &'static str,
+        index: usize,
+    },
 }
 
 #[derive(Clone, Copy, Default)]

@@ -51,6 +51,7 @@ dependencies = [
  "prove-it-check",
  "prove-it-prover",
  "prove-obligations",
+ "tla-dap",
  "tla-engine",
  "tla-front",
  "tla-ir",

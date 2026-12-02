@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { check, TlaEvaluationError } from "../../src";
-import { UNEXPECTED_EVAL_EXCEPTION } from "../../src/errors";
+import { UNEXPECTED_EVAL_EXCEPTION } from "../native-check";
 
 const DIRECTORY = join(import.meta.dirname, "../fixtures/liveness");
 

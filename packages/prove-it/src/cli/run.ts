@@ -1,22 +1,37 @@
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { checkAllSources, getAddonPath, getNativeAddon, loadWasmEngine } from "../engine/native";
+import {
+  checkAllSources,
+  getAddonPath,
+  type NativeFileOperation,
+  withReadyEngine,
+} from "../engine/native";
 import { EngineUnavailableError } from "../errors";
-import { EXIT_STATUS } from "../exit-codes";
-import { getMachine, readFileKey, reportErrors } from "./shared";
+import { fileReaders, getMachine } from "./shared";
 
-const NOT_NATIVE_EXIT_CODE = 1;
-
-const isWritten = (path: string, bytes: Uint8Array, isAppended: boolean) => {
-  try {
-    if (isAppended) appendFileSync(path, bytes);
-    else writeFileSync(path, bytes);
-    return true;
-  } catch {
-    return false;
+const applyFileOperation = (operation: NativeFileOperation) => {
+  switch (operation[0]) {
+    case "mkdir":
+      return void mkdirSync(operation[1], { recursive: true });
+    case "write":
+      return writeFileSync(operation[1], operation[2]);
+    case "remove":
+      return rmSync(operation[1], { recursive: true, force: true });
+    case "rename":
+      return renameSync(operation[1], operation[2]);
+    case "copy":
+      return cpSync(operation[1], operation[2], { preserveTimestamps: true });
   }
 };
 
@@ -32,6 +47,11 @@ const getSeededKeys = (args: string[]) => {
     "platform",
     `realpath:${tmpdir()}`,
   ];
+};
+
+const decline = (reason: string) => {
+  console.error(`prove-it: not native yet: ${reason}`);
+  return 1;
 };
 
 const spawnNativeBinary = (binary: string, args: string[]) =>
@@ -61,15 +81,15 @@ const spawnNativeBinary = (binary: string, args: string[]) =>
         process.kill(process.pid, signal);
         return;
       }
-      resolve(code ?? NOT_NATIVE_EXIT_CODE);
+      resolve(code ?? 1);
     });
   });
 
-const runNatively = async (args: string[]) => {
-  await loadWasmEngine();
-  const addon = getNativeAddon();
-  if (typeof addon === "string") throw new EngineUnavailableError(addon);
-  const result = checkAllSources(addon, args, getMachine(), readFileKey, getSeededKeys(args));
+const run = async (args: string[]) => {
+  const seeded = args[0] === "tlapm" ? [] : getSeededKeys(args);
+  const result = await withReadyEngine((addon) =>
+    checkAllSources(addon, args, getMachine(), fileReaders, seeded),
+  );
   if (
     result.kind === "declined" &&
     result.reason === "distributed checking requires the native binary"
@@ -86,31 +106,31 @@ const runNatively = async (args: string[]) => {
       return spawnNativeBinary(binary, args);
     }
   }
-  const unwritten =
-    result.kind === "checked"
-      ? result.writes.find((write) => !isWritten(write.path, write.bytes, write.isAppended))
-      : undefined;
-  if (result.kind === "declined" || unwritten !== undefined) {
-    console.error(
-      `prove-it: not native yet: ${result.kind === "declined" ? result.reason : `a file it can't write: ${unwritten?.path}`}`,
-    );
-    return NOT_NATIVE_EXIT_CODE;
+  if (result.kind === "declined") return decline(result.reason);
+  for (const { path, bytes, isAppended } of result.writes) {
+    try {
+      if (isAppended) appendFileSync(path, bytes);
+      else writeFileSync(path, bytes);
+    } catch {
+      return decline(`a file it can't write: ${path}`);
+    }
+  }
+  for (const [operation, failure] of result.files) {
+    try {
+      applyFileOperation(operation);
+    } catch {
+      return decline(failure);
+    }
   }
   process.stdout.write(result.out);
   process.stderr.write(result.err);
   return result.exitCode;
 };
 
-const run = async (args: string[]) => {
-  if (args[0] !== "tlapm") return runNatively(args);
-  const tlapm = await import("./tlapm");
-  return reportErrors(() => tlapm.runTlapm(args.slice(1)));
-};
-
 export const runCli = async () => {
   process.exitCode = await run(process.argv.slice(2)).catch((error: unknown) => {
     if (!(error instanceof EngineUnavailableError)) throw error;
     console.error(error.message);
-    return EXIT_STATUS.error;
+    return 255;
   });
 };

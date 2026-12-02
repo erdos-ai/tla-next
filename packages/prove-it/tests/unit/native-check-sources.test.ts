@@ -19,8 +19,13 @@ import { dirname, join, resolve } from "node:path";
 
 import { getTranscript } from "../../scripts/normalize-output";
 import { getBuiltAddon } from "../../scripts/platform-packages";
-import { readFileKey } from "../../src/cli/shared";
-import { checkAllSources, getNativeAddon } from "../../src/engine/native";
+import { fileReaders, getMachine } from "../../src/cli/shared";
+import {
+  checkAllSources,
+  type NativeAddon,
+  requireNativeAddon,
+  type SourceReaders,
+} from "../../src/engine/native";
 
 const FIXTURES = join(import.meta.dirname, "..", "fixtures");
 
@@ -29,22 +34,55 @@ const FIXTURES = join(import.meta.dirname, "..", "fixtures");
 describe("checkAllSources", () => {
   it("answers the seeded keys before the first round", () => {
     const rounds: string[][] = [];
-    const addon = {
-      checkSources: (_args: string[], known: [string, unknown][]) => {
+    const addon: Pick<NativeAddon, "checkSources"> = {
+      checkSources: (_args, known) => {
         rounds.push(known.map(([key]) => key));
         return known.some(([key]) => key === "text:M.cfg")
-          ? { kind: "checked" as const }
-          : { kind: "needed" as const, keys: ["text:M.cfg"] };
+          ? {
+              kind: "checked",
+              exitCode: 0,
+              out: "",
+              err: "",
+              files: [],
+              writes: [],
+              outcome: undefined,
+              thrown: undefined,
+            }
+          : { kind: "needed", keys: ["text:M.cfg"] };
       },
-    } as unknown as Parameters<typeof checkAllSources>[0];
-    const read = (key: string) => `answer to ${key}`;
-    checkAllSources(addon, [], [] as never, read, ["text:M.tla", "cwd"]);
+    };
+    const readers = { text: (path: string) => `answer to ${path}`, cwd: () => "." };
+    const machine = getMachine();
+    expect(checkAllSources(addon, [], machine, readers, ["text:M.tla", "cwd"]).kind).toBe(
+      "checked",
+    );
     expect(rounds).toEqual([
       ["text:M.tla", "cwd"],
       ["text:M.tla", "cwd", "text:M.cfg"],
     ]);
-    checkAllSources(addon, [], [] as never, read, ["text:M.cfg"]);
+    checkAllSources(addon, [], machine, readers, ["text:M.cfg"]);
     expect(rounds.at(-1)).toEqual(["text:M.cfg"]);
+  });
+  it("delivers paths with colons intact and preserves byte and missing responses", () => {
+    const bytes = Uint8Array.of(1, 2, 3);
+    const keys = ["read:C:/a:b", "bytes:empty", "class:missing", "class-space"];
+    const addon: Pick<NativeAddon, "checkSources"> = {
+      checkSources: (_args, known) => {
+        if (!known.length) return { kind: "needed", keys };
+        expect(known).toEqual([
+          [keys[0], "C:/a:b"],
+          [keys[1], bytes],
+          [keys[2], undefined],
+          [keys[3], "absent"],
+        ]);
+        return { kind: "declined", reason: "done", wasmStack: false };
+      },
+    };
+    checkAllSources(addon, [], getMachine(), {
+      read: (path) => path,
+      bytes: () => bytes,
+      "class-space": () => "absent",
+    });
   });
 });
 const BINARY = join(dirname(getBuiltAddon() ?? ""), "bin", "prove-it");
@@ -120,33 +158,29 @@ const getDirectory = (test: Case) => {
 
 const getSpecPath = (directory: string, args: string[]) => resolve(directory, args.at(-1) ?? "");
 
-// What the engine reads of the files, by the keys check.rs names them by, as the CLI answers them
-// from the directory the binary runs in.
-const readKey = (directory: string, key: string) => {
-  const [kind, ...rest] = key.split(":");
-  if (kind === "cwd") return directory;
-  return readFileKey(rest.length === 0 ? kind : `${kind}:${resolve(directory, rest.join(":"))}`);
-};
+const getFileReaders = (directory: string): SourceReaders => ({
+  ...fileReaders,
+  cwd: () => directory,
+  bytes: (path) => fileReaders.bytes(resolve(directory, path)),
+  stat: (path) => fileReaders.stat(resolve(directory, path)),
+  realpath: (path) => fileReaders.realpath(resolve(directory, path)),
+  writable: (path) => fileReaders.writable(resolve(directory, path)),
+  entries: (path) => fileReaders.entries(resolve(directory, path)),
+  "class-origin": (path) => fileReaders["class-origin"](resolve(directory, path)),
+});
 
 // What the library answers: the spec's text, and a module beside it by its name.
-const readLibraryKey = (directory: string, key: string) => {
-  const [kind, ...rest] = key.split(":");
-  const name = rest.join(":");
-  const path = kind === "module" ? join(directory, `${name}.tla`) : resolve(directory, name);
-  return ["text", "module"].includes(kind) && existsSync(path)
-    ? readFileSync(path, "utf8")
-    : undefined;
-};
-
-const getAddon = () => {
-  const addon = getNativeAddon();
-  if (typeof addon === "string") throw new Error(addon);
-  return addon;
+const getLibraryReaders = (directory: string): SourceReaders => {
+  const text = (path: string) => {
+    const file = resolve(directory, path);
+    return existsSync(file) ? readFileSync(file, "utf8") : undefined;
+  };
+  return { text, module: (name) => text(`${name}.tla`) };
 };
 
 const checkInProcess = (directory: string, args: string[]) => {
   const result = checkAllSources(
-    getAddon(),
+    requireNativeAddon(),
     args.map((arg) => (arg.endsWith(".tla") ? getSpecPath(directory, [arg]) : arg)),
     [
       type(),
@@ -160,7 +194,7 @@ const checkInProcess = (directory: string, args: string[]) => {
       [],
       false,
     ],
-    (key) => readKey(directory, key),
+    getFileReaders(directory),
   );
   return result.kind === "declined"
     ? `declined: ${result.reason}`
@@ -191,10 +225,10 @@ describe("checkSources", () => {
     const getOutcome = (test: Case) => {
       const directory = getDirectory(test);
       const result = checkAllSources(
-        getAddon(),
+        requireNativeAddon(),
         ["-noGenerateSpecTE", getSpecPath(directory, test.args)],
         ["", "", "", 1, 0, 0, 0, "UTC0", [], true],
-        (key) => readLibraryKey(directory, key),
+        getLibraryReaders(directory),
       );
       rmSync(directory, { recursive: true, force: true });
       if (result.kind === "declined") throw new Error(result.reason);
@@ -221,7 +255,7 @@ describe("checkSources", () => {
       const directory = getDirectory({ name: "", fixture: "water-jugs", args: [] });
       mkdirSync(join(directory, "out"));
       const getRounds = (args: string[]) => {
-        const addon = getAddon();
+        const addon = requireNativeAddon();
         const files = readdirSync(directory).sort();
         const rounds: string[] = [];
         const result = checkAllSources(
@@ -235,7 +269,7 @@ describe("checkSources", () => {
           },
           [...args, getSpecPath(directory, ["WaterJugs.tla"])],
           [type(), release(), process.arch, 1, 1024, process.pid, Date.now(), "UTC0", [], false],
-          (key) => readKey(directory, key),
+          getFileReaders(directory),
         );
         expect(result.kind).toBe("checked");
         expect(readdirSync(directory).sort()).toEqual(files);
@@ -253,10 +287,10 @@ describe("checkSources", () => {
     const directory = getDirectory(test);
     const dumped = join(directory, "states.dump");
     const result = checkAllSources(
-      getAddon(),
+      requireNativeAddon(),
       ["-noGenerateSpecTE", "-deadlock", "-dump", dumped, getSpecPath(directory, test.args)],
       ["", "", "", 1, 0, 0, 0, "UTC0", [], true],
-      (key) => readLibraryKey(directory, key),
+      getLibraryReaders(directory),
     );
     if (result.kind !== "checked") throw new Error(JSON.stringify(result));
     const written = result.writes.reduce(

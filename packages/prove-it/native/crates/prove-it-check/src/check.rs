@@ -26,7 +26,7 @@ use crate::front::{Failure, Read, read_front};
 use crate::host::{Files, Host};
 use crate::jar::{get_tools_jar, is_174};
 use crate::messages::{self as code, Level, Output, Printer};
-use crate::outcome::{Counts, Reported, ReportedState, Thrown};
+use crate::outcome::{Counts, Progress, Reported, ReportedState, Thrown};
 use crate::pcal_trans::run_pcal_trans;
 use crate::resolve::{Config, find_config, find_spec, get_module_directories};
 use crate::sany::run_sany;
@@ -1422,7 +1422,7 @@ fn print_progress(printer: &mut Printer, statistics: &Statistics, start: Option<
             )
         })
     };
-    printer.print(
+    printer.print_with_progress(
         code::PROGRESS,
         Level::None,
         &format!(
@@ -1435,28 +1435,31 @@ fn print_progress(printer: &mut Printer, statistics: &Statistics, start: Option<
             rate(statistics.distinct, "ds"),
             format_count(statistics.queued),
         ),
+        || Some(Progress::Search(Counts { depth: statistics.depth.max(1), ..statistics.counts() })),
     );
 }
 
 fn print_initial_states(printer: &mut Printer, generated: u64, distinct: u64) {
     let date = printer.date();
     if generated == distinct {
-        printer.print(
+        printer.print_with_progress(
             code::INIT_GENERATED_1,
             Level::None,
             &format!(
                 "Finished computing initial states: {distinct} distinct state{} generated at {date}.",
                 if distinct == 1 { "" } else { "s" }
             ),
+            || Some(Progress::InitialStatesComputed { generated, distinct }),
         );
     } else {
-        printer.print(
+        printer.print_with_progress(
             code::INIT_GENERATED_2,
             Level::None,
             &format!(
                 "Finished computing initial states: {generated} state{} generated, with {distinct} of them distinct at {date}.",
                 if generated == 1 { "" } else { "s" }
             ),
+            || Some(Progress::InitialStatesComputed { generated, distinct }),
         );
     }
 }
@@ -1469,6 +1472,7 @@ fn check_spec(
     is_java_launch: bool,
     printer: &mut Printer,
 ) -> i32 {
+    printer.is_continued = args.has("-continue");
     let started = printer.host.now();
     let seed = args
         .first("-seed")
@@ -3125,11 +3129,7 @@ fn check_spec(
                         "Computing initial states...",
                     ),
                     Event::InitialStatesProgress(_) if dfid.is_some() => {}
-                    Event::InitialStatesProgress(count) => printer.print(
-                        code::COMPUTING_INIT_PROGRESS,
-                        Level::None,
-                        &format!("Computed {count} initial states..."),
-                    ),
+                    Event::InitialStatesProgress(count) => printer.print_initial_progress(count),
                     Event::InitialStates(generated, distinct) => {
                         initial_generated = generated;
                         if let Some(host) = &ready_host {
@@ -3172,8 +3172,12 @@ fn check_spec(
                         printer.flush();
                     }
                     Event::LivenessStarted(branches, states, statistics) => {
-                        checking = Some(print_liveness_check(printer, branches, states, "current"));
-                        printer.count_message(statistics.counts());
+                        checking = Some(print_liveness_check(
+                            printer,
+                            branches,
+                            states,
+                            Some(statistics.counts()),
+                        ));
                     }
                     Event::LivenessFinished => {
                         if let Some(checking) = checking.take() {
@@ -4331,31 +4335,37 @@ fn print_liveness_started(
 ) -> Instant {
     print_progress(printer, statistics, None);
     let branches = branches as u64;
-    print_liveness_check(
-        printer,
-        branches,
-        branches * statistics.distinct,
-        "complete",
-    )
+    print_liveness_check(printer, branches, branches * statistics.distinct, None)
 }
 
 /// TLC checks the temporal properties of its branches on behavior graphs of `states` states in
 /// all, summed over the branches, of the complete or the current state space: returns when it
 /// started.
-fn print_liveness_check(printer: &mut Printer, branches: u64, states: u64, space: &str) -> Instant {
+fn print_liveness_check(
+    printer: &mut Printer,
+    branches: u64,
+    states: u64,
+    current_counts: Option<Counts>,
+) -> Instant {
+    let space = if current_counts.is_some() {
+        "current"
+    } else {
+        "complete"
+    };
     let checking = Instant::now();
     let branch_text = if branches > 1 {
         format!("{branches} branches of ")
     } else {
         String::new()
     };
-    printer.print(
+    printer.print_with_progress(
         code::CHECKING_TEMPORAL,
         Level::None,
         &format!(
             "Checking {branch_text}temporal properties for the {space} state space with {states} total distinct states at ({})",
             printer.date()
         ),
+        || Some(Progress::LivenessStarted { branches: branches.max(1), states, current_counts }),
     );
     checking
 }
@@ -6034,7 +6044,9 @@ pub(crate) fn print_startup_message(printer: &mut Printer, message: &StartupMess
     } else {
         Level::None
     };
-    printer.print(message.code, level, &message.text);
+    printer.print_with_progress(message.code, level, &message.text, || {
+        message.progress.clone().map(Progress::Startup)
+    });
 }
 
 pub(crate) const SMALL_SET_UNNAMED: &str =

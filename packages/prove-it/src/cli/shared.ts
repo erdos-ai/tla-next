@@ -2,56 +2,41 @@ import {
   accessSync,
   constants,
   existsSync,
-  globSync,
   lstatSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   statSync,
 } from "node:fs";
 import { arch, availableParallelism, release, tmpdir, totalmem, type } from "node:os";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
-import type { NativeMachine } from "../engine/native";
+import type { NativeMachine, SourceReaders } from "../engine/native";
 import { getEngineVariables } from "../engine/settings";
-import { getErrorExitCode, TlaError } from "../errors";
 
-export const NOT_NATIVE_EXIT_CODE = 1;
-
-const GLOB_CHARACTERS = /[*?[{]/;
-
-interface InputPath {
-  path: string;
-  isGlobbed: boolean;
-}
-
-export const getInputPaths = (paths: string[]): InputPath[] =>
-  paths.flatMap((arg): InputPath[] =>
-    GLOB_CHARACTERS.test(arg)
-      ? globSync(arg)
-          .sort()
-          .map((path) => ({ path, isGlobbed: true }))
-      : [{ path: arg, isGlobbed: false }],
-  );
-
-const isWritable = (path: string) => {
+const isFileWritable = (path: string) => {
+  let target = path;
+  if (existsSync(path)) {
+    if (statSync(path).isDirectory()) return false;
+  } else {
+    target = dirname(path);
+    if (!existsSync(target) || !statSync(target).isDirectory()) return false;
+  }
   try {
-    accessSync(path, constants.W_OK);
+    accessSync(target, constants.W_OK);
     return true;
   } catch {
     return false;
   }
 };
 
-const isFileWritable = (path: string) => {
-  if (existsSync(path)) return !statSync(path).isDirectory() && isWritable(path);
-  const directory = dirname(path);
-  return existsSync(directory) && statSync(directory).isDirectory() && isWritable(directory);
-};
-
-export const readFileKey = (key: string) => {
-  const [kind, ...rest] = key.split(":");
-  const path = rest.join(":");
-  if (kind === "class-origin") {
+export const fileReaders = {
+  cwd: () => process.cwd(),
+  tmpdir,
+  platform: () => process.platform,
+  variable: (name) => process.env[name],
+  writable: (path) => (isFileWritable(path) ? "file" : undefined),
+  "class-origin": (path) => {
     try {
       lstatSync(path);
       return "present";
@@ -63,33 +48,25 @@ export const readFileKey = (key: string) => {
         ? "absent"
         : "unknown";
     }
-  }
-  if (kind === "variable") return process.env[path];
-  if (kind === "platform") return process.platform;
-  if (kind === "cwd") return process.cwd();
-  if (kind === "tmpdir") return tmpdir();
-  if (kind === "writable") return isFileWritable(path) ? "file" : undefined;
-  if (!existsSync(path)) return undefined;
-  const isDirectory = statSync(path).isDirectory();
-  if (kind === "stat") return isDirectory ? "directory" : "file";
-  if (kind === "realpath") return realpathSync.native(path);
-  if (kind !== "bytes" || isDirectory) return undefined;
-  try {
-    return new Uint8Array(readFileSync(path));
-  } catch {
-    return undefined;
-  }
-};
-
-export const reportErrors = async (run: () => number | Promise<number>) => {
-  try {
-    return await run();
-  } catch (error) {
-    if (!(error instanceof TlaError)) throw error;
-    console.error(`${error.name}: ${error.message}`);
-    return getErrorExitCode(error);
-  }
-};
+  },
+  stat: (path) =>
+    existsSync(path) ? (statSync(path).isDirectory() ? "directory" : "file") : undefined,
+  realpath: (path) => (existsSync(path) ? realpathSync.native(path) : undefined),
+  bytes: (path) => {
+    try {
+      return statSync(path).isDirectory() ? undefined : new Uint8Array(readFileSync(path));
+    } catch {
+      return undefined;
+    }
+  },
+  // The host reads alternating NUL-terminated mtimes and names.
+  entries: (path) =>
+    statSync(path, { throwIfNoEntry: false })?.isDirectory()
+      ? readdirSync(path)
+          .map((name) => `${statSync(join(path, name)).mtimeMs}\0${name}\0`)
+          .join("")
+      : undefined,
+} satisfies SourceReaders;
 
 const getZoneRule = () => {
   const offset = -new Date().getTimezoneOffset();
@@ -98,7 +75,7 @@ const getZoneRule = () => {
   return `<${offset < 0 ? "-" : "+"}${String(hours).padStart(2, "0")}${minutes}>${offset > 0 ? "-" : ""}${hours}:${minutes}`;
 };
 
-export const getMachine = (variables: [string, string][] = []): NativeMachine => [
+export const getMachine = (): NativeMachine => [
   type(),
   release(),
   arch(),
@@ -107,6 +84,6 @@ export const getMachine = (variables: [string, string][] = []): NativeMachine =>
   process.pid,
   Date.now(),
   getZoneRule(),
-  [...getEngineVariables(), ...variables],
+  getEngineVariables(),
   false,
 ];

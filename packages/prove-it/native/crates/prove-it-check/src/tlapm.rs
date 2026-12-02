@@ -2346,6 +2346,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_each_option_with_its_values_and_keeps_repeated_options_in_order() {
+        let args = [
+            "-I",
+            "a",
+            "--toolbox",
+            "-1",
+            "3",
+            "A.tla",
+            "-N",
+            "-I",
+            "b",
+            "B.tla",
+        ];
+        let parsed = Parsed::parse(&args.map(String::from));
+        assert!(parsed.stop.is_none() && parsed.has("-N"));
+        assert_eq!(parsed.positionals, ["A.tla", "B.tla"]);
+        assert_eq!(parsed.get_integers("--toolbox"), Some(vec![-1, 3]));
+        assert_eq!(parsed.get("-I"), Some(["b".to_owned()].as_slice()));
+        let directories: Vec<_> = parsed
+            .options
+            .iter()
+            .filter(|(key, _)| key == "-I")
+            .map(|(_, values)| values[0].as_str())
+            .collect();
+        assert_eq!(directories, ["a", "b"]);
+
+        let incomplete = Parsed::parse(&["A.tla", "--toolbox", "3"].map(String::from));
+        assert!(matches!(incomplete.stop, Some(Stop::Decline(_))));
+        assert_eq!(incomplete.get_integers("--toolbox"), Some(vec![3]));
+    }
+
+    #[test]
     fn formats_a_number_as_c_does_with_g() {
         let cases = [
             (5.0, "5"),

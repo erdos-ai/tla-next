@@ -11,6 +11,7 @@ publish.workspace = true
 prove-it-prover = { path = "../prover/prover" }
 prove-obligations = { path = "../prover/obligations" }
 prove-it-check = { path = "../prove-it-check" }
+tla-dap = { path = "../tla-dap" }
 tla-engine = { path = "../tla-engine" }
 tla-front = { path = "../tla-front" }
 tla-ir = { path = "../tla-ir" }

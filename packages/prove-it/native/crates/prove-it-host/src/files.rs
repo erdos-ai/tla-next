@@ -14,7 +14,7 @@ pub fn get_journal(operations: &[FileOperation]) -> HostValue {
         operations
             .iter()
             .map(|operation| {
-                HostValue::Array(match operation {
+                let fields = match operation {
                     FileOperation::MakeDirectory(target) => {
                         vec![HostValue::text("mkdir"), path(target)]
                     }
@@ -30,7 +30,11 @@ pub fn get_journal(operations: &[FileOperation]) -> HostValue {
                     FileOperation::Copy(from, to) => {
                         vec![HostValue::text("copy"), path(from), path(to)]
                     }
-                })
+                };
+                HostValue::Array(vec![
+                    HostValue::Array(fields),
+                    HostValue::text(&operation.get_failure()),
+                ])
             })
             .collect(),
     )
@@ -68,28 +72,43 @@ mod tests {
                 FileOperation::Remove("cache/old".into()),
                 FileOperation::Copy("Spec.tla".into(), "cache/new/Spec.tla".into()),
             ]),
-            HostValue::Array(vec![
-                HostValue::Array(vec![HostValue::text("mkdir"), HostValue::text("cache/new")]),
-                HostValue::Array(vec![
-                    HostValue::text("write"),
-                    HostValue::text("cache/new/f"),
-                    HostValue::Uint8s(b"x".to_vec())
-                ]),
-                HostValue::Array(vec![
-                    HostValue::text("rename"),
-                    HostValue::text("cache/new/f"),
-                    HostValue::text("cache/new/g")
-                ]),
-                HostValue::Array(vec![
-                    HostValue::text("remove"),
-                    HostValue::text("cache/old")
-                ]),
-                HostValue::Array(vec![
-                    HostValue::text("copy"),
-                    HostValue::text("Spec.tla"),
-                    HostValue::text("cache/new/Spec.tla")
-                ]),
-            ])
+            HostValue::Array(
+                vec![
+                    HostValue::Array(vec![HostValue::text("mkdir"), HostValue::text("cache/new")]),
+                    HostValue::Array(vec![
+                        HostValue::text("write"),
+                        HostValue::text("cache/new/f"),
+                        HostValue::Uint8s(b"x".to_vec())
+                    ]),
+                    HostValue::Array(vec![
+                        HostValue::text("rename"),
+                        HostValue::text("cache/new/f"),
+                        HostValue::text("cache/new/g")
+                    ]),
+                    HostValue::Array(vec![
+                        HostValue::text("remove"),
+                        HostValue::text("cache/old")
+                    ]),
+                    HostValue::Array(vec![
+                        HostValue::text("copy"),
+                        HostValue::text("Spec.tla"),
+                        HostValue::text("cache/new/Spec.tla")
+                    ]),
+                ]
+                .into_iter()
+                .zip([
+                    "a directory tlapm can't make: cache/new",
+                    "a file tlapm can't write: cache/new/f",
+                    "a file tlapm can't write: cache/new/g",
+                    "a file tlapm can't remove: cache/old",
+                    "a file tlapm can't copy into its history: Spec.tla",
+                ])
+                .map(|(operation, failure)| HostValue::Array(vec![
+                    operation,
+                    HostValue::text(failure)
+                ]))
+                .collect()
+            ),
         );
     }
 

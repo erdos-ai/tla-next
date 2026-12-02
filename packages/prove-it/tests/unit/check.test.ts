@@ -14,15 +14,13 @@ import {
 } from "../../src";
 import {
   createSanyError,
-  createSemanticError,
   STACK_OVERFLOW_MESSAGE,
   TlaEvaluationError,
   TlaStackOverflowError,
-  UNEXPECTED_EVAL_EXCEPTION,
-  UNEXPECTED_EXCEPTION,
 } from "../../src/errors";
 import {
   checkOnEngine,
+  createSemanticError,
   expectDeclined,
   findError,
   getAssumptionFailure,
@@ -31,6 +29,8 @@ import {
   getStatistics,
   runOnEngine,
   type TlcRunOptions,
+  UNEXPECTED_EVAL_EXCEPTION,
+  UNEXPECTED_EXCEPTION,
 } from "../native-check";
 
 const FIXTURES = join(import.meta.dirname, "../fixtures");
@@ -1076,7 +1076,25 @@ ASSUME TLCFP(a) = -887695703
   });
 
   it("checks liveness on the symmetry-reduced graph", async () => {
-    const result = await checkFixture("symmetry", "SymmetricLiveness");
+    const events: CheckProgress[] = [];
+    const result = await checkOnEngine({
+      ...getFixtureOptions("symmetry", "SymmetricLiveness"),
+      onProgress: (event) => events.push(event),
+    });
+    expect(events).toEqual([
+      { kind: "parsed" },
+      { kind: "liveness-initializing", isSymmetric: true, isConstrained: false },
+      { kind: "liveness-prepared", branches: 1 },
+      { kind: "initial-states-started" },
+      { kind: "initial-states-computed", initialStates: { generated: 2, distinct: 1 } },
+      {
+        kind: "liveness-started",
+        branches: 1,
+        isComplete: true,
+        states: 1,
+        statistics: { generatedStates: 4, distinctStates: 1, queuedStates: 0, depth: 1 },
+      },
+    ]);
     expect(result.status).toBe("liveness-violation");
     expect(result.violations[0]?.headline).toBe("Temporal property Live was violated.\n");
     expect(result.violations[0]?.states.map((step) => step.variables.x?.value)).toEqual([

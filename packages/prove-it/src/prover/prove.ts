@@ -1,13 +1,6 @@
-import {
-  getNativeAddon,
-  loadWasmEngine,
-  type NativeAddon,
-  type NativeProve,
-  withReadyEngine,
-} from "../engine/native";
+import { type NativeAddon, type NativeObligationError, withReadyEngine } from "../engine/native";
 import {
   EngineInvariantError,
-  EngineUnavailableError,
   TlapmBugError,
   TlaProofError,
   TlaProverError,
@@ -16,9 +9,8 @@ import {
 } from "../errors";
 import { isWorkerSupported } from "../worker";
 import { createDecidePool, type DecidePool } from "./decide-pool";
-import { decide } from "./deciders";
+import { decide, type Decision } from "./deciders";
 import type { TlapmResult } from "./tlapm/tlapm";
-import type { Decision } from "./verdict";
 
 interface ObligationBase {
   id: number;
@@ -61,15 +53,9 @@ export interface ProveOptions {
 
 const getModuleName = (source: string) => /-{4,}\s*MODULE\s+(\w+)/.exec(source)?.[1] ?? "Main";
 
-const getProver = () => {
-  const native = getNativeAddon();
-  if (typeof native === "string") throw new EngineUnavailableError(native);
-  return native;
-};
-
 const BUG_MESSAGE = new TlapmBugError().message;
 
-const getDriverError = (result: Extract<NativeProve, { kind: "error" }>) => {
+export const getObligationError = (result: NativeObligationError) => {
   if (result.name === "TlaProofError")
     return result.message === BUG_MESSAGE
       ? new TlapmBugError(result.exception)
@@ -108,7 +94,8 @@ const proveNatively = async (options: ProveOptions, name: string): Promise<Prove
     workerCount > 1 && isWorkerSupported() ? await createDecidePool(workerCount) : undefined;
   const decideText: DecidePool["decide"] =
     pool?.decide ??
-    ((prover, text, decideOptions) => withReadyEngine(() => decide(prover, text, decideOptions)));
+    ((prover, text, decideOptions) =>
+      withReadyEngine((addon) => decide(addon, prover, text, decideOptions)));
   const onAbort = () => pool?.terminate(options.signal?.reason);
   options.signal?.addEventListener("abort", onAbort);
   const known = new Map<string, string | undefined>();
@@ -126,15 +113,15 @@ const proveNatively = async (options: ProveOptions, name: string): Promise<Prove
   };
   try {
     for (;;) {
-      const result = await withReadyEngine(() =>
-        getProver().prove(`${name}.tla`, options.source, [...known]),
+      const result = await withReadyEngine((addon) =>
+        addon.prove(`${name}.tla`, options.source, [...known]),
       );
       if (result.kind === "error") {
         if (result.reports !== undefined) {
           await report(result.reports);
           options.signal?.throwIfAborted();
         }
-        throw getDriverError(result);
+        throw getObligationError(result);
       }
       await report(result.reports);
       if (result.kind === "proved")
@@ -200,7 +187,7 @@ const proveWithTlapm = async (
   const known = new Map<string, string | undefined>();
   for (;;) {
     const result = native.obligations(`${name}.tla`, options.source, [...known], []);
-    if (result.kind === "error") throw getDriverError(result);
+    if (result.kind === "error") throw getObligationError(result);
     if (result.kind === "needed") {
       for (const key of result.keys) {
         if (!key.startsWith("module:")) {
@@ -229,6 +216,7 @@ const proveWithTlapm = async (
       name,
       new Map([[name, options.source], ...modules]),
       {
+        readToolbox: native.readToolbox,
         signal: options.signal,
         onResult: (id, tlapmResult) => {
           const obligation = byId.get(id);
@@ -248,9 +236,9 @@ const proveWithTlapm = async (
 
 export const prove = async (options: ProveOptions): Promise<ProveResult> => {
   const name = getModuleName(options.source);
-  await loadWasmEngine();
-  const native = getProver();
-  return options.backend === "tlapm"
-    ? proveWithTlapm(options, name, native)
-    : proveNatively(options, name);
+  return withReadyEngine((addon) =>
+    options.backend === "tlapm"
+      ? proveWithTlapm(options, name, addon)
+      : proveNatively(options, name),
+  );
 };
