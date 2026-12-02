@@ -439,6 +439,14 @@ pub trait Reporter {
     fn fails_register_probe(&mut self, _position: usize) -> bool {
         false
     }
+    fn failing_startup_dependent(
+        &mut self,
+        _order: usize,
+        _prints: usize,
+        _random: u64,
+    ) -> Option<LeftStartup> {
+        None
+    }
     fn computes_left_startup(
         &mut self,
         _position: usize,
@@ -543,6 +551,7 @@ const LEFT_STARTUP: &str = "unsupported: a startup definition the engine doesn't
 /// What TLC has as it computes a startup definition the engine left to its reporter
 /// (`Reporter::computes_left_startup`).
 pub struct LeftStartup {
+    pub failed: bool,
     /// How many prints it makes.
     pub prints: usize,
     /// The state it leaves TLC's generator in.
@@ -4723,6 +4732,7 @@ fn run_startup(
             position,
             &definitions,
             &mut failed_dependents,
+            reporter,
         )?;
         if definition.left.is_some() {
             let before = machine.effects();
@@ -4743,13 +4753,18 @@ fn run_startup(
             );
             machine.random = JavaRandom::from_state(left.random);
             definitions.push(StartupEvaluation {
-                check: StartupCheck::None,
+                check: if left.failed {
+                    StartupCheck::Failing
+                } else {
+                    StartupCheck::None
+                },
                 unworded: false,
+                warnings: Vec::new(),
                 prints: left.prints,
                 drew: left.random != before.1,
                 has_effects: machine.effects() != before,
             });
-            startup_values.push(TRUE);
+            startup_values.push(if left.failed { NO_VALUE } else { TRUE });
             continue;
         }
         let is_retried = definition.is_retried && settings.is_failed_startup_retried;
@@ -4815,6 +4830,13 @@ fn run_startup(
         definitions.push(StartupEvaluation {
             check,
             unworded,
+            warnings: machine.output[output_at..]
+                .iter()
+                .filter_map(|event| match event {
+                    Printed::Warning(warning) => Some(warning.clone()),
+                    _ => None,
+                })
+                .collect(),
             prints: machine.output[output_at..]
                 .iter()
                 .filter(|event| matches!(event, Printed::Values(_)))
@@ -4837,6 +4859,7 @@ fn run_startup(
         startup.definitions.len(),
         &definitions,
         &mut failed_dependents,
+        reporter,
     )?;
     probe_registers(machine, startup, reporter)?;
     machine.is_processing_constants = false;
@@ -4872,13 +4895,12 @@ fn run_startup(
             && definitions[position].failed()
             && predicate.form != PredicateForm::Conjunct
         {
-            // TLC's report of a failure in the initial predicate or the next-state relation such
-            // a definition prints in heads its call stack with the conjunct that printed, which
-            // the evaluator of failures doesn't place.
+            // Initial-state replay walks the conjuncts and retains each active guard on the stack.
             if matches!(
                 predicate.form,
                 PredicateForm::Definition | PredicateForm::Specification
-            ) && (definitions[position].prints > 0 || definitions[position].drew)
+            ) && (definitions[position].drew
+                || definitions[position].prints > 0 && predicate.kind != "initial predicate")
             {
                 return Err(Bail(
                     "unsupported: a definition TLC computes at startup that prints or draws and fails there, named as the initial predicate, the next-state relation or the specification",
@@ -5003,16 +5025,10 @@ fn run_startup(
         unreachable!("a symmetry that failed has been reported")
     };
     // `Tool.getActions` follows `TLCStateMut.setTool`, which builds the group.
-    if startup.is_next_declaration {
-        return Err(Bail(crate::context::NEXT_DECLARATION));
-    }
-    if startup.is_next_application_cast {
-        return Err(Bail(crate::context::NEXT_APPLICATION_CAST));
-    }
-    if let Some(failure) = &startup.next_failure {
+    if let Some(failure) = startup.next_failure.as_ref().map_err(|&bail| bail)? {
         return Ok(Unconfirmed::new(Started {
             printed: take(machine),
-            small_sets: Vec::new(),
+            small_sets,
             holding,
             group: None,
             assumed: Vec::new(),
@@ -5162,10 +5178,11 @@ fn evaluate_dependents(
     position: usize,
     definitions: &[StartupEvaluation],
     failed_dependents: &mut Vec<Index>,
+    reporter: &mut dyn Reporter,
 ) -> Outcome<()> {
     const FAILED_AGAIN: Bail =
         Bail("unsupported: a definition TLC computes at startup that fails there");
-    for dependent in &startup.dependents {
+    for (order, dependent) in startup.dependents.iter().enumerate() {
         let is_configured = startup
             .predicates
             .iter()
@@ -5183,17 +5200,25 @@ fn evaluate_dependents(
             return Err(FAILED_AGAIN);
         };
         let before = machine.effects();
+        let output_at = machine.output.len();
         // A startup definition that failed, looked up again for a later module (`lookup` finds
-        // no value of it), fails again with the prints it had: one that draws or sets a register
-        // again, which the trace's evaluator doesn't follow, or computes this time, which TLC
-        // keeps from then on, the engine doesn't follow.
+        // no value of it), draws and prints again. A value computed this time must be cached.
         if dependent.is_repeat {
-            match evaluate(machine) {
-                Err(Bail(reason))
-                    if !is_engine_limit(reason)
-                        && machine.effects().1 == before.1
-                        && machine.effects().2 == before.2 => {}
-                _ => return Err(FAILED_AGAIN),
+            let Err(Bail(reason)) = evaluate(machine) else {
+                return Err(FAILED_AGAIN);
+            };
+            let after = machine.effects();
+            if is_engine_limit(reason) || after.2 != before.2 {
+                return Err(FAILED_AGAIN);
+            }
+            if after.1 != before.1
+                && !reporter
+                    .failing_startup_dependent(order, before.0, before.1)
+                    .is_some_and(|retry| {
+                        retry.random == after.1 && retry.prints == after.0 - before.0
+                    })
+            {
+                return Err(FAILED_AGAIN);
             }
             continue;
         }
@@ -5205,7 +5230,18 @@ fn evaluate_dependents(
                         || UNSURE_COMPARISONS.contains(&reason)
                         || LAZY_OPERAND_FAILURES.contains(&reason)) =>
             {
-                return Err(FAILED_AGAIN);
+                if machine.output.len() != output_at {
+                    return Err(FAILED_AGAIN);
+                }
+                let Some(left) = reporter.failing_startup_dependent(order, before.0, before.1)
+                else {
+                    return Err(FAILED_AGAIN);
+                };
+                machine.output.extend(
+                    (0..left.prints).map(|_| Printed::Values(crate::machine::Prints::unworded())),
+                );
+                machine.random = JavaRandom::from_state(left.random);
+                failed_dependents.push(dependent.index);
             }
             Err(Bail(reason)) if !is_engine_limit(reason) && machine.effects().2 == before.2 => {
                 let has_effects = machine.effects() != before
@@ -5286,7 +5322,7 @@ fn symmetry_group(
     }
     let store = &machine.store;
     if store.kind_of(value) != KIND_SET {
-        return Err(Bail("a symmetry that isn't a set of functions"));
+        return Ok(Err(crate::context::NOT_A_SET_OF_FUNCTIONS));
     }
     let count = store.size_of(value);
     // An empty set TLC may hold otherwise than as a set enumeration, as `2..1`, which TLC rejects
@@ -5486,7 +5522,10 @@ fn evaluate_retried(
             if is_retried
                 && (!is_engine_limit(reason)
                     || definition.has_failing_set_print
-                    || !definition.is_warning_only)
+                    || !definition.is_warning_only
+                    || machine.output[output_at..]
+                        .iter()
+                        .any(|event| matches!(event, Printed::Warning(_))))
                 && (machine.effects() == before
                     || machine.effects().2 == before.2 && !definition.is_named_at_startup) =>
         {
@@ -5588,11 +5627,11 @@ pub(crate) fn start(
             if let Some(message) = started.config_error {
                 return Err(Box::new(SearchOutcome::ConfigError { message }));
             }
-            if let Some(message) = started.exception {
-                return Err(Box::new(SearchOutcome::StartupException { message }));
-            }
             if !started.small_sets.is_empty() {
                 reporter.symmetry_sets_too_small(&started.small_sets);
+            }
+            if let Some(message) = started.exception {
+                return Err(Box::new(SearchOutcome::StartupException { message }));
             }
             reporter.startup_done();
             if let Some(multiple_workers) = dfid_rejection {

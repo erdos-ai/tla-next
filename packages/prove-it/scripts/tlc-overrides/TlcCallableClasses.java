@@ -6,7 +6,7 @@ import tlc2.overrides.*;
 // Writes the rows of native/crates/tla-front/src/tlc_callable_classes.tsv: for each operator a
 // Java method of the pinned jar overrides, the module, the operator, the Java value class TLC
 // builds for it (Method, EagerValue or Evaluating), its minimum level, the declaring class, the
-// method, its arity and how TLC installed it. Legacy class methods are considered first; only the
+// method, its arity, how TLC installed it and its reflected signature. Legacy class methods are considered first; only the
 // actual packaged ITLCOverrides provider list contributes annotated replacements. Multiple
 // distinct final providers for one receiver are explicitly Unknown.
 //
@@ -23,7 +23,7 @@ public final class TlcCallableClasses {
     String key = module + "\t" + operator;
     if (!event.equals("Legacy") && annotated.add(key)) selected.remove(key);
     if (kind.equals("Method") && m.getParameterCount() == 0 && Modifier.isFinal(m.getModifiers())) kind = "EagerValue";
-    String descriptor = kind + "\t" + level + "\t" + m.getDeclaringClass().getName() + "\t" + m.getName() + "\t" + m.getParameterCount() + "\t" + event;
+    String descriptor = kind + "\t" + level + "\t" + m.getDeclaringClass().getName() + "\t" + m.getName() + "\t" + m.getParameterCount() + "\t" + event + "\t" + m.toString();
     selected.computeIfAbsent(key, k -> new TreeSet<>()).add(descriptor);
   }
   public static void main(String[] args) throws Exception {
@@ -58,7 +58,7 @@ public final class TlcCallableClasses {
     for (Map.Entry<String, Set<String>> e : selected.entrySet()) {
       if (e.getValue().size() == 1) System.out.println(e.getKey() + "\t" + e.getValue().iterator().next());
       else {
-        System.out.println(e.getKey() + "\tUnknown\t0\tambiguous\tambiguous\t0\tUnknown");
+        System.out.println(e.getKey() + "\tUnknown\t0\tambiguous\tambiguous\t0\tUnknown\tUnknown");
         System.err.println("Unknown ambiguous constructor: " + e.getKey() + " " + e.getValue());
       }
     }

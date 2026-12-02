@@ -284,6 +284,7 @@ pub fn read_front(
             origin.java_profile,
         );
         origin.resolved_class = Some(&load_class);
+        origin.single_class_directory = directories.len() == 1;
         origin.module_source_reads = Some(&module_source_reads);
         let requested_modules: Vec<_> = sany
             .text
@@ -421,7 +422,11 @@ pub fn read_front(
             Err,
         ) {
             Ok(Some(lowered)) => {
-                if has_standard_reports {
+                if has_standard_reports
+                    && !standard_classes
+                        .iter()
+                        .all(|(name, _)| lowered.standard_override_module.as_deref() == Some(*name))
+                {
                     return Err(
                         "the reports of a user class overriding a standard module".to_owned()
                     );

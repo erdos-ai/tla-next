@@ -9,6 +9,9 @@ use crate::ordered_map::OrderedMap;
 use crate::resolve::{Result, SymbolKind, Symbols};
 use crate::values::ValueOrder;
 
+pub(crate) const UNKNOWN_INITIALIZER: &str =
+    "an unsupported value initialized before a configuration operator table is evaluated";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CallableClass {
     Method,
@@ -23,6 +26,7 @@ pub(crate) struct PackagedMethod {
     pub provider: Name,
     pub method: Name,
     pub installation: Name,
+    pub signature: &'static str,
     pub builtin: Builtin,
 }
 
@@ -43,7 +47,7 @@ impl PackagedMethod {
             .filter(|line| !line.starts_with('#'))
             .find_map(|line| {
                 let fields: Vec<_> = line.split('\t').collect();
-                (fields.len() == 8 && fields[0] == module && fields[1] == &*builtin.name)
+                (fields.len() == 9 && fields[0] == module && fields[1] == &*builtin.name)
                     .then_some(fields)
             })?;
         let class = match row[2] {
@@ -61,6 +65,7 @@ impl PackagedMethod {
             provider: Rc::from(row[4]),
             method: Rc::from(row[5]),
             installation: Rc::from(row[7]),
+            signature: row[8],
             builtin,
         })
     }
@@ -131,6 +136,22 @@ impl TableObjects {
             .insert(key.clone(), Object::Method(method.clone()));
     }
 
+    pub fn resolve_trace_integers(&mut self, packaged: bool) {
+        for object in self.defns.values_mut() {
+            if let Object::Method(method) = object
+                && &*method.module == "Naturals"
+            {
+                *object = if packaged {
+                    PackagedMethod::registered("Integers", method.builtin.clone())
+                        .map(Object::Method)
+                } else {
+                    None
+                }
+                .unwrap_or(Object::Unknown);
+            }
+        }
+    }
+
     pub fn unknown_global(&mut self, name: Name) {
         self.defns.insert(name, Object::Unknown);
     }
@@ -195,7 +216,7 @@ impl TableObjects {
             Some(Object::OpDef { semantic_arity, .. }) => {
                 // A nullary replacement evaluates its original semantic body and can change
                 // subsequent startup objects. Native code-view parameter lists are not its arity.
-                if *semantic_arity == 0 {
+                if *semantic_arity == 0 || *semantic_arity != declaration.arity {
                     self.is_complete = false;
                 }
             }
@@ -203,9 +224,9 @@ impl TableObjects {
         }
     }
 
-    pub fn admit(&mut self, order: &ValueOrder<'_>, closed: bool) -> Result<()> {
+    pub fn admit(&mut self, order: &ValueOrder<'_>, closed: bool) -> Result<Option<String>> {
         if !closed || !self.is_complete || self.attachments.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         fn normalized(value: &ConfigValue, order: &ValueOrder<'_>) -> Result<ConfigValue> {
             let value = match value {
@@ -225,25 +246,47 @@ impl TableObjects {
             };
             order.normalize(&value)
         }
-        let check = |value| {
-            normalized(value, order).map(|_| ()).map_err(|_| FrontError::NotYet(
-            "an unsupported value initialized before a configuration operator table is evaluated".into()))
+        let unknown = || FrontError::NotYet(UNKNOWN_INITIALIZER.into());
+        let check = |value: &ConfigValue| {
+            if normalized(value, order).is_ok() {
+                return Ok(None);
+            }
+            match order.get_initialize_failure(value) {
+                Ok(Some(message)) => Ok(Some(message)),
+                _ => Err(unknown()),
+            }
         };
+        let mut failure = None;
         for object in &self.initializers {
-            match object {
+            let error = match object {
                 Object::Table(rows) => {
-                    for (arguments, result) in rows.iter() {
-                        for value in arguments.iter().chain([result]) {
-                            check(value)?;
+                    let mut error = None;
+                    for value in rows
+                        .iter()
+                        .flat_map(|(args, result)| args.iter().chain([result]))
+                    {
+                        error = check(value)?;
+                        if error.is_some() {
+                            break;
                         }
                     }
+                    error
                 }
                 Object::Value(value) => check(value)?,
                 _ => unreachable!("only actual value constructor events initialize here"),
+            };
+            if let Some(message) = error {
+                if failure
+                    .as_ref()
+                    .is_some_and(|previous| previous != &message)
+                {
+                    return Err(unknown());
+                }
+                failure = Some(message);
             }
         }
-        self.is_admitted = self.is_complete;
-        Ok(())
+        self.is_admitted = failure.is_none();
+        Ok(failure)
     }
 
     pub fn knows_table(&self, rows: &Rc<OperatorTable>) -> bool {

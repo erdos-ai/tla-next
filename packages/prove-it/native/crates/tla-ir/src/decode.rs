@@ -859,8 +859,12 @@ impl Decoder<'_> {
                 })
             })
             .collect::<Decoded<_>>()?;
-        let is_next_constant_cast = self.words.get(self.at) == Some(&-2);
-        if is_next_constant_cast {
+        let next_cast = match self.words.get(self.at) {
+            Some(-2) => Some(crate::NextCast::Declaration),
+            Some(-3) => Some(crate::NextCast::Parameter),
+            _ => None,
+        };
+        if next_cast.is_some() {
             self.at += 1;
         }
         let symmetry = match self.next()? {
@@ -966,7 +970,7 @@ impl Decoder<'_> {
                 is_probe_assumed_once,
                 predicates,
                 symmetry,
-                is_next_constant_cast,
+                next_cast,
                 assumptions,
             },
             next_substitution,

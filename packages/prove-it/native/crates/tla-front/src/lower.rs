@@ -3656,6 +3656,19 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    fn table_argument(&self, value: &ConfigValue, phase_known: bool) -> Option<ConfigValue> {
+        if let Ok(normalized) = self.normalize(value) {
+            return Some(normalized);
+        }
+        let ConfigValue::Set(elements) = value else {
+            return None;
+        };
+        let flat = elements
+            .iter()
+            .all(|element| !matches!(element, ConfigValue::Set(_) | ConfigValue::Record(_)));
+        (phase_known && flat).then(|| value.clone())
+    }
+
     fn get_builtin_index(&mut self, name: &Name) -> Option<Index> {
         if let Some(index) = self.builtin_ids.get(name) {
             return Some(*index);
@@ -3663,11 +3676,38 @@ impl<'a> Lowering<'a> {
         let builtin = self.environment.builtins.get(name)?.clone();
         let index = self.builtin_ids.len() as Index;
         self.builtin_ids.insert(name.clone(), index);
+        let is_packaged_json = self.environment.pinned_standard_sources
+            && self.environment.operator_objects.is_complete
+            && self
+                .environment
+                .modules
+                .iter()
+                .all(|module| !crate::model::has_unlinked_instances(module))
+            && builtin.flags & !(IrBuiltin::STATE_LEVEL as u32) == 0
+            && builtin.arity == 1
+            && builtin.table.is_none()
+            && self.environment.has_json_source_opcode(name, &builtin.name);
+        let pinned_json_definitions = || {
+            let Some(Some(source)) = self.environment.module_texts.get("Json") else {
+                return false;
+            };
+            let pinned = crate::get_standard_module("Json", crate::TlcVersion::Master)
+                .expect("the pinned Json module");
+            let (definitions, _) = pinned
+                .trim_end()
+                .rsplit_once('\n')
+                .expect("the module terminator");
+            source.starts_with(definitions)
+        };
         let builtin_name = (match builtin.intrinsic {
+            _ if is_packaged_json && (name == &builtin.name || pinned_json_definitions()) => {
+                &builtin.name
+            }
             Some(crate::environment::Intrinsic::Any) => "Any",
             Some(
                 crate::environment::Intrinsic::DefnsBuiltin
-                | crate::environment::Intrinsic::StandardMethod,
+                | crate::environment::Intrinsic::StandardMethod
+                | crate::environment::Intrinsic::IndexedBoolean,
             ) => &builtin.name,
             None => self
                 .environment
@@ -3679,11 +3719,20 @@ impl<'a> Lowering<'a> {
         })
         .to_owned();
         let text = self.get_text(&builtin_name);
+        let phase_known = builtin.table.as_ref().is_some_and(|rows| {
+            builtin.flags == 0
+                && builtin.arity > 0
+                && !rows.is_empty()
+                && rows.iter().all(|(arguments, _)| !arguments.is_empty())
+                && self.environment.operator_objects.knows_table(rows)
+        });
         let table = builtin.table.as_ref().map(|rows| {
             rows.iter()
                 .map(|(args, value)| {
-                    let args: Option<Vec<ConfigValue>> =
-                        args.iter().map(|arg| self.normalize(arg).ok()).collect();
+                    let args: Option<Vec<_>> = args
+                        .iter()
+                        .map(|arg| self.table_argument(arg, phase_known))
+                        .collect();
                     let tuple = args.map(|args| {
                         let range = args.iter().map(|arg| self.write_value(arg)).collect();
                         self.push_value(Value::IntervalFunction {
@@ -3701,34 +3750,17 @@ impl<'a> Lowering<'a> {
                 .collect::<Vec<_>>()
         });
         let mut flags = builtin.flags as i32
-            | (if self.environment.pinned_standard_sources
-                && self.environment.operator_objects.is_complete
-                && self
-                    .environment
-                    .modules
-                    .iter()
-                    .all(|module| !crate::model::has_unlinked_instances(module))
-                && builtin.flags & !(IrBuiltin::STATE_LEVEL as u32) == 0
-                && builtin.arity == 1
-                && table.is_none()
-                && self.environment.has_json_source_opcode(name, &builtin_name)
-            {
+            | (if is_packaged_json && self.environment.has_json_source_opcode(name, &builtin_name) {
                 IrBuiltin::PINNED_STANDARD_SOURCES
             } else {
                 0
             })
             | table.as_ref().map_or(0, |_| IrBuiltin::TABLE)
-            | builtin
-                .table
-                .as_ref()
-                .filter(|rows| {
-                    builtin.flags == 0
-                        && builtin.arity > 0
-                        && !rows.is_empty()
-                        && rows.iter().all(|(arguments, _)| !arguments.is_empty())
-                        && self.environment.operator_objects.knows_table(rows)
-                })
-                .map_or(0, |_| IrBuiltin::TABLE_PHASE_KNOWN);
+            | if phase_known {
+                IrBuiltin::TABLE_PHASE_KNOWN
+            } else {
+                0
+            };
         if name.as_ref() != "TLCDefer"
             || builtin.arity != 1
             || flags & (IrBuiltin::TABLE | IrBuiltin::DECLINED | IrBuiltin::EXTERNAL_CLASS) != 0
@@ -4869,11 +4901,11 @@ impl<'a> Lowering<'a> {
             .as_deref()
             .and_then(|name| crate::spec::get_definition(name, self.environment))
             .cloned();
-        let is_next_constant_cast = specification.has_action_constant_cast;
+        let next_cast = specification.next_cast;
         let specification =
             definition.and_then(|definition| self.write_range(definition.location.range.as_ref()));
         let mut startup = self.write_startup(config, is_warning_enabled)?;
-        startup.is_next_constant_cast = is_next_constant_cast;
+        startup.next_cast = next_cast;
         Ok(Model {
             init,
             next,
@@ -5784,7 +5816,7 @@ impl<'a> Lowering<'a> {
             is_probe_assumed_once,
             predicates,
             symmetry,
-            is_next_constant_cast: false,
+            next_cast: None,
             assumptions,
         })
     }
@@ -5835,7 +5867,24 @@ impl<'a> Lowering<'a> {
             ExpressionKind::Identifier { .. }
             | ExpressionKind::Number { .. }
             | ExpressionKind::String { .. } => Vec::new(),
-            ExpressionKind::SetEnumeration(elements) => elements.clone(),
+            ExpressionKind::SetEnumeration(elements) | ExpressionKind::Tuple(elements) => {
+                elements.clone()
+            }
+            ExpressionKind::Let { .. }
+                if !self
+                    .facts
+                    .is_impure_definition(&definition, self.environment)
+                    && self.evaluator.is_some_and(|evaluator| {
+                        matches!(
+                            evaluator.evaluate(&definition.body, None),
+                            Ok(ConfigValue::Number(_)
+                                | ConfigValue::Boolean(_)
+                                | ConfigValue::String(_))
+                        )
+                    }) =>
+            {
+                Vec::new()
+            }
             ExpressionKind::SetFilter { predicate, .. } => vec![predicate.clone()],
             ExpressionKind::SetMap { expression, .. } => vec![expression.clone()],
             _ => {

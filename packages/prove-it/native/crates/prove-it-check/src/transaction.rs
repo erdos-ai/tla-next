@@ -748,7 +748,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_slow_lowering_that_declines_prints_the_decline_alone() {
+    fn a_slow_lowering_prints_the_result_of_the_configured_builtin() {
         let directory = std::env::temp_dir().join(format!("hold-lowering-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
@@ -756,32 +756,46 @@ mod tests {
             "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
         )
         .unwrap();
-        std::fs::write(
-            directory.join("M.cfg"),
-            "INIT Init\nNEXT Next\nINVARIANT Nat\n",
-        )
-        .unwrap();
         let host = SystemHost::new(None);
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let mut output = Output {
-            out: &mut stdout,
-            err: &mut stderr,
-            host: &host,
-            outcome: Outcome::default(),
+        let run = |name: &str, generate_trace: bool| {
+            std::fs::write(
+                directory.join("M.cfg"),
+                format!("INIT Init\nNEXT Next\nINVARIANT {name}\n"),
+            )
+            .unwrap();
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let mut output = Output {
+                out: &mut stdout,
+                err: &mut stderr,
+                host: &host,
+                outcome: Outcome::default(),
+            };
+            let mut args = vec!["-workers".to_owned(), "1".to_owned()];
+            if !generate_trace {
+                args.push("-noGenerateSpecTE".to_owned());
+            }
+            args.push(directory.join("M.tla").to_string_lossy().into_owned());
+            super::IS_LOWERING_SLOW.with(|slow| slow.set(true));
+            let status = crate::check::run(&args, &mut output);
+            super::IS_LOWERING_SLOW.with(|slow| slow.set(false));
+            (
+                status,
+                String::from_utf8(stdout).unwrap(),
+                String::from_utf8(stderr).unwrap(),
+            )
         };
-        super::IS_LOWERING_SLOW.with(|slow| slow.set(true));
-        let args = [
-            "-workers".to_owned(),
-            "1".to_owned(),
-            directory.join("M.tla").to_string_lossy().into_owned(),
-        ];
-        let status = crate::check::run(&args, &mut output);
-        super::IS_LOWERING_SLOW.with(|slow| slow.set(false));
+        for (trace, module) in [(true, "Integers"), (false, "Naturals")] {
+            let (status, stdout, stderr) = run("Nat", trace);
+            assert_eq!(status, 151, "{stdout}{stderr}");
+            assert!(stderr.is_empty(), "{stderr}");
+            assert!(stdout.lines().any(|line| line == format!("Error: The invariant of Nat is equal to <Java Method: public static tlc2.value.impl.Value tlc2.module.{module}.Nat()>")), "{stdout}");
+        }
+        let (status, stdout, stderr) = run("BOOLEAN", true);
         std::fs::remove_dir_all(&directory).unwrap();
-        assert_eq!(status, 1, "{}", String::from_utf8_lossy(&stderr));
-        assert_eq!(String::from_utf8_lossy(&stdout), "");
+        assert_eq!(status, 1, "{stderr}");
+        assert_eq!(stdout, "");
         assert_eq!(
-            String::from_utf8_lossy(&stderr),
+            stderr,
             "prove-it: not native yet: a name the configuration gives that is an operator of a standard module\n"
         );
     }

@@ -1,0 +1,6 @@
+exit 151
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module M
+Linting of module M
+Error: The value of Seq is equal to <Java Method: public static tlc2.value.impl.Value tlc2.module.Sequences.Seq(tlc2.value.impl.Value)>

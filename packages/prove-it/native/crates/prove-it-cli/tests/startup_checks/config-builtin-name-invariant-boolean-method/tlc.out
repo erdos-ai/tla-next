@@ -1,0 +1,7 @@
+exit 151
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module M
+Linting of module M
+Error: The invariant of IsFiniteSet is equal to <Java Method: public static tlc2.value.IBoolValue tlc2.module.FiniteSets.IsFiniteSet(tlc2.value.impl.Value)>

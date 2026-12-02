@@ -655,15 +655,7 @@ pub struct Specification {
     pub is_fairness_tautology: bool,
     pub init: Option<Expr>,
     pub next: Option<Expr>,
-    /// Whether Tool.getActions reaches a formal parameter where it casts its symbol to OpDefNode.
-    pub has_action_parameter_cast: bool,
-    /// Whether Tool.getActions reaches a variable where it casts its declaration to OpDefNode, in
-    /// a `[][A]_v` the engine doesn't see the scope of (`ActionSplitFailure::Variable`).
-    pub has_action_variable_cast: bool,
-    /// Whether the first failure Tool.getActions meets is a declared constant the configuration
-    /// substitutes a definition for, whose declaration it casts to OpDefNode
-    /// (`ActionSplitFailure::Constant`), which the engine declines where TLC fails so.
-    pub has_action_constant_cast: bool,
+    pub next_cast: Option<tla_ir::NextCast>,
     /// Why the front end can't tell whether the first failure Tool.getActions may meet, a
     /// substituted constant applied to an argument TLC evaluates as it splits the action, fails
     /// or shows (`ActionSplitFailure::UnknownArgument`).
@@ -1750,11 +1742,42 @@ fn get_config_operator<'a>(
     let definition = environment
         .config_opdef_header(name)
         .map(crate::environment::ConfigOpDefHeader::definition)
-        .or_else(|| get_definition(name, environment));
+        .or_else(|| get_definition(name, environment))
+        .filter(|_| {
+            !environment
+                .root_symbols
+                .get(name)
+                .is_some_and(|symbol| symbol.kind == crate::resolve::SymbolKind::Theorem)
+        });
     let Some(definition) = definition else {
         // `defns` holds a standard module's operator too: the Java method that overrides it, which
         // TLC reports as the value of the name (`<Java Method: ...>`), or its definition.
         if environment.builtins.contains_key(name) {
+            if !environment.has_java_override_index
+                && let Some(crate::operator_tables::Object::Method(method)) =
+                    environment.operator_objects.defns.get(name)
+                && method.class == crate::operator_tables::CallableClass::Method
+            {
+                let value = format!("<Java Method: {}>", method.signature);
+                match kind {
+                    "name" => {
+                        return Err(FrontError::Config(format!(
+                            "The value of {name} is equal to {value}"
+                        )));
+                    }
+                    "invariant" | "property" | "constraint" | "action constraint" => {
+                        return Err(FrontError::Config(format!(
+                            "The {kind} of {name} is equal to {value}"
+                        )));
+                    }
+                    "initial predicate" | "next state action" => {
+                        return Err(FrontError::Config(format!(
+                            "The {kind} {name} cannot be a constant."
+                        )));
+                    }
+                    _ => {}
+                }
+            }
             return Err(not_yet(
                 "a name the configuration gives that is an operator of a standard module",
             ));
@@ -1966,13 +1989,57 @@ fn format_config_value(
         ConfigValue::Number(number) if number.fract() == 0.0 => return Ok(format(value)),
         _ => {}
     }
-    match evaluator {
-        // `SetEnumValue#toString` normalizes the set first.
-        Some(evaluator) if is_plain(value) && expression.is_none_or(is_literal) => {
-            Ok(format(&evaluator.order.normalize(value)?))
+    let unfollowed = || not_yet("a configuration error that shows a value");
+    let evaluator = evaluator.ok_or_else(unfollowed)?;
+    if let Some(expression) = expression {
+        match (&expression.kind, value) {
+            (
+                ExpressionKind::Record {
+                    is_set: false,
+                    fields,
+                },
+                ConfigValue::Record(values),
+            ) if fields.len() == values.len()
+                && fields
+                    .iter()
+                    .zip(values)
+                    .all(|(field, (name, _))| &*field.name == name) =>
+            {
+                let entries = fields
+                    .iter()
+                    .zip(values)
+                    .map(|(field, (name, value))| {
+                        let text = format_config_value(value, Some(&field.value), Some(evaluator))?;
+                        Ok(format!("{name} |-> {text}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                return Ok(format!("[{}]", entries.join(", ")));
+            }
+            (ExpressionKind::Apply { args, .. }, ConfigValue::Set(elements)) => {
+                let builtin = get_standard_builtin(
+                    expression,
+                    evaluator.environment,
+                    &["Naturals", "Integers"],
+                );
+                match (builtin.as_deref(), args.as_slice()) {
+                    (Some(".."), [_, _]) => return match (elements.first(), elements.last()) {
+                        (None, None) => Ok("{}".to_owned()),
+                        (Some(ConfigValue::Number(low)), Some(ConfigValue::Number(high))) => Ok(format!("{low}..{high}")),
+                        _ => Err(unfollowed()),
+                    },
+                    (Some("\\cup"), [left, right]) if [left, right].iter().all(|operand|
+                        matches!(&operand.kind, ExpressionKind::SetEnumeration(items) if items.iter().all(is_literal))
+                    ) && is_plain(value) => return Ok(format(&evaluator.order.normalize(value)?)),
+                    _ => {}
+                }
+            }
+            _ => {}
         }
-        _ => Err(not_yet("a configuration error that shows a value")),
     }
+    if is_plain(value) && expression.is_none_or(is_literal) {
+        return Ok(format(&evaluator.order.normalize(value)?));
+    }
+    Err(unfollowed())
 }
 
 fn reaches_name(expression: &Expr, name: &str, environment: &Environment) -> bool {
@@ -2479,9 +2546,10 @@ pub fn read_specification(
                 action_split_failure(&definition.body, None, environment, evaluator, 0)
             });
         return Ok(Specification {
-            has_action_parameter_cast: false,
-            has_action_variable_cast: false,
-            has_action_constant_cast: matches!(failure, Some(ActionSplitFailure::Constant)),
+            next_cast: match failure {
+                Some(ActionSplitFailure::Constant) => Some(tla_ir::NextCast::Declaration),
+                _ => None,
+            },
             action_unknown_argument: match failure {
                 Some(ActionSplitFailure::UnknownArgument(reason)) => Some(reason),
                 _ => None,
@@ -2579,9 +2647,7 @@ pub fn read_specification(
     };
     let mut init_conjuncts = Vec::new();
     let mut next_actions = Vec::new();
-    let mut has_action_parameter_cast = false;
-    let mut has_action_variable_cast = false;
-    let mut has_action_constant_cast = false;
+    let mut next_cast = None;
     let mut action_unknown_argument = None;
     let mut temporals = Vec::new();
     let startup = crate::startup::get_startup_model(environment);
@@ -2746,12 +2812,11 @@ pub fn read_specification(
                         action,
                         subscript,
                     } => {
-                        let collector = SubscriptCollector {
+                        let mut collector = SubscriptCollector {
                             environment,
                             startup: &startup,
                             evaluator,
-                            depth: std::cell::Cell::default(),
-                            is_overflowed: std::cell::Cell::default(),
+                            active: Vec::new(),
                         };
                         subscripts.push(collector.check(subscript, item.scope.as_ref())?);
                         if !item.has_substitutions {
@@ -2763,12 +2828,11 @@ pub fn read_specification(
                                     evaluator,
                                     0,
                                 );
-                            has_action_parameter_cast |=
-                                matches!(failure, Some(ActionSplitFailure::FormalParameter));
-                            has_action_variable_cast |= item.scope.is_some()
-                                && matches!(failure, Some(ActionSplitFailure::Variable));
-                            has_action_constant_cast |=
-                                matches!(failure, Some(ActionSplitFailure::Constant));
+                            next_cast = match failure {
+                                Some(ActionSplitFailure::FormalParameter) => Some(tla_ir::NextCast::Parameter),
+                                Some(ActionSplitFailure::Variable | ActionSplitFailure::Constant) => Some(tla_ir::NextCast::Declaration),
+                                _ => None,
+                            };
                             if let Some(ActionSplitFailure::UnknownArgument(reason)) = failure {
                                 action_unknown_argument.get_or_insert(reason);
                             }
@@ -2862,9 +2926,7 @@ pub fn read_specification(
             item.is_property_fairness && !matches!(item.expression.kind, ExpressionKind::Always(_))
         });
     Ok(Specification {
-        has_action_parameter_cast,
-        has_action_variable_cast,
-        has_action_constant_cast,
+        next_cast,
         action_unknown_argument,
         is_fairness_tautology,
         init: (!init_conjuncts.is_empty()).then(|| {
@@ -3018,29 +3080,30 @@ fn substituted_constant_split_failure(
             && !is_named_in(&definition.body, &param.name)
             && count_all_draws(environment) == count_hidden_draws(environment)
     };
-    if args.iter().any(|arg| {
-        evaluator.is_some_and(|evaluator| {
-            evaluator
-                .evaluate(arg, scope)
-                .is_err_and(|error| !matches!(error, FrontError::NotYet(_)))
-        })
-    }) {
-        return cast;
-    }
-    if params.iter().zip(args).any(|(param, arg)| {
-        !is_unread_draw(param, arg)
-            && crate::lower::reaches_in(arg, environment, &crate::lower::SHOWN_EFFECTS, None)
-    }) {
-        return Some(Some(ActionSplitFailure::UnknownArgument(SHOWN_ARGUMENT)));
-    }
-    if params.iter().zip(args).any(|(param, arg)| {
-        !is_unread_draw(param, arg)
-            && !is_unfailing_argument(arg, scope, environment, &[], &[], 0)
-            && evaluator.is_none_or(|evaluator| {
-                matches!(evaluator.evaluate(arg, scope), Err(FrontError::NotYet(_)))
-            })
-    }) {
-        return Some(Some(ActionSplitFailure::UnknownArgument(UNKNOWN_ARGUMENT)));
+    for (param, arg) in params.iter().zip(args) {
+        if is_unread_draw(param, arg) {
+            continue;
+        }
+        if crate::lower::reaches_in(arg, environment, &crate::lower::SHOWN_EFFECTS, None) {
+            return Some(Some(ActionSplitFailure::UnknownArgument(SHOWN_ARGUMENT)));
+        }
+        if let ExpressionKind::FunctionApplication { function, args } = &arg.kind
+            && let ExpressionKind::Tuple(elements) = &function.kind
+            && let [index] = args.as_slice()
+            && get_written_integer(index, environment)
+                .is_some_and(|index| index < 1.0 || index > elements.len() as f64)
+            && elements
+                .iter()
+                .all(|item| is_unfailing_argument(item, scope, environment, &[], &[], 0))
+        {
+            return cast;
+        }
+        match evaluator.map(|evaluator| evaluator.evaluate(arg, scope)) {
+            Some(Ok(_)) => {}
+            Some(Err(error)) if !matches!(error, FrontError::NotYet(_)) => return cast,
+            _ if is_unfailing_argument(arg, scope, environment, &[], &[], 0) => {}
+            _ => return Some(Some(ActionSplitFailure::UnknownArgument(UNKNOWN_ARGUMENT))),
+        }
     }
     let bound = match bind_operator_arguments(params, args, None, scope, environment) {
         Ok(bound) => bound,
@@ -3742,31 +3805,57 @@ impl SubscriptCheck {
     }
 }
 
-struct Unfollowed(&'static str);
+enum SubscriptError {
+    Unfollowed(&'static str),
+    TooDeep,
+    Cycle,
+}
 
 const MAXIMUM_SUBSCRIPT_DEPTH: usize = 256;
-
-/// Why the collector stops where an operator leads back to itself: TLC's collector reads it again
-/// and again, overflowing its stack, a StackOverflowError it doesn't catch, whatever -nowarning
-/// says.
-const RECURSIVE_SUBSCRIPT: &str = "a subscript of [][Next]_v that an operator leads back to itself, which TLC reads until its stack overflows";
 
 struct SubscriptCollector<'a, 'b> {
     environment: &'a Environment,
     startup: &'a crate::startup::StartupModel,
     evaluator: Option<&'a Evaluator<'b>>,
-    depth: std::cell::Cell<usize>,
-    is_overflowed: std::cell::Cell<bool>,
+    active: Vec<(Expr, Option<Rc<Scope>>)>,
+}
+
+fn same_subscript_scope(mut left: Option<&Rc<Scope>>, mut right: Option<&Rc<Scope>>) -> bool {
+    while let (Some(a), Some(b)) = (left, right) {
+        if Rc::ptr_eq(a, b) {
+            return true;
+        }
+        if a.name != b.name
+            || !match (&a.binding, &b.binding) {
+                (
+                    Binding::Literal { expression: x, .. },
+                    Binding::Literal { expression: y, .. },
+                ) => Rc::ptr_eq(x, y),
+                (Binding::Value(x), Binding::Value(y)) => x == y,
+                _ => false,
+            }
+        {
+            return false;
+        }
+        left = a.parent.as_ref();
+        right = b.parent.as_ref();
+    }
+    left.is_none() && right.is_none()
 }
 
 impl SubscriptCollector<'_, '_> {
-    fn check(&self, subscript: &Expr, scope: Option<&Rc<Scope>>) -> Result<SubscriptCheck> {
+    fn check(&mut self, subscript: &Expr, scope: Option<&Rc<Scope>>) -> Result<SubscriptCheck> {
         let mut found = Vec::new();
         match self.enter(subscript, scope, &mut found) {
             Ok(true) => {}
             Ok(false) => return Ok(SubscriptCheck::Undetermined),
-            Err(Unfollowed(RECURSIVE_SUBSCRIPT)) => return Err(not_yet(RECURSIVE_SUBSCRIPT)),
-            Err(Unfollowed(reason)) => return Ok(SubscriptCheck::Unknown(reason)),
+            Err(SubscriptError::TooDeep) => {
+                return Err(not_yet(
+                    "a subscript of [][Next]_v nested more deeply than the front end can follow",
+                ));
+            }
+            Err(SubscriptError::Cycle) => return Err(FrontError::StackOverflow),
+            Err(SubscriptError::Unfollowed(reason)) => return Ok(SubscriptCheck::Unknown(reason)),
         }
         Ok(SubscriptCheck::Missing(
             self.environment
@@ -3778,36 +3867,22 @@ impl SubscriptCollector<'_, '_> {
         ))
     }
 
-    fn is_total(&self, expression: &Expr) -> bool {
-        if self.depth.get() >= MAXIMUM_SUBSCRIPT_DEPTH {
-            self.is_overflowed.set(true);
+    fn is_total(&self, expression: &Expr, depth: usize) -> bool {
+        if depth >= MAXIMUM_SUBSCRIPT_DEPTH {
             return false;
         }
-        self.depth.set(self.depth.get() + 1);
-        let is_total = self.is_total_once(expression);
-        self.depth.set(self.depth.get() - 1);
-        is_total
-    }
-
-    fn total(&self, expression: &Expr) -> std::result::Result<bool, Unfollowed> {
-        let is_total = self.is_total(expression);
-        if self.is_overflowed.get() {
-            return Err(Unfollowed(RECURSIVE_SUBSCRIPT));
-        }
-        Ok(is_total)
-    }
-
-    fn is_total_once(&self, expression: &Expr) -> bool {
         match &expression.kind {
             ExpressionKind::Number { .. } | ExpressionKind::String { .. } => true,
             ExpressionKind::Tuple(items) | ExpressionKind::SetEnumeration(items) => {
-                items.iter().all(|item| self.is_total(item))
+                items.iter().all(|item| self.is_total(item, depth + 1))
             }
             ExpressionKind::Record {
                 is_set: false,
                 fields,
-            } => fields.iter().all(|field| self.is_total(&field.value)),
-            ExpressionKind::Label { body, .. } => self.is_total(body),
+            } => fields
+                .iter()
+                .all(|field| self.is_total(&field.value, depth + 1)),
+            ExpressionKind::Label { body, .. } => self.is_total(body, depth + 1),
             ExpressionKind::Identifier { .. } | ExpressionKind::Apply { .. } => {
                 if expression.is_locally_resolved() {
                     return false;
@@ -3822,16 +3897,16 @@ impl SubscriptCollector<'_, '_> {
                 if self.environment.builtins.contains_key(&name) {
                     return match (&*name, args) {
                         ("TRUE" | "FALSE", []) => true,
-                        ("Print", [_, _]) | ("PrintT", [_]) => {
-                            args.iter().all(|argument| self.is_total(argument))
-                        }
+                        ("Print", [_, _]) | ("PrintT", [_]) => args
+                            .iter()
+                            .all(|argument| self.is_total(argument, depth + 1)),
                         _ => false,
                     };
                 }
                 args.is_empty()
                     && get_definition(&name, self.environment).is_some_and(|definition| {
                         matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
-                            && self.is_total(&definition.body)
+                            && self.is_total(&definition.body, depth + 1)
                     })
             }
             _ => false,
@@ -3839,26 +3914,31 @@ impl SubscriptCollector<'_, '_> {
     }
 
     fn enter(
-        &self,
+        &mut self,
         expression: &Expr,
         scope: Option<&Rc<Scope>>,
         found: &mut Vec<Name>,
-    ) -> std::result::Result<bool, Unfollowed> {
-        if self.depth.get() >= MAXIMUM_SUBSCRIPT_DEPTH {
-            return Err(Unfollowed(RECURSIVE_SUBSCRIPT));
+    ) -> std::result::Result<bool, SubscriptError> {
+        if self.active.iter().any(|(ancestor, context)| {
+            Rc::ptr_eq(ancestor, expression) && same_subscript_scope(context.as_ref(), scope)
+        }) {
+            return Err(SubscriptError::Cycle);
         }
-        self.depth.set(self.depth.get() + 1);
+        if self.active.len() >= MAXIMUM_SUBSCRIPT_DEPTH {
+            return Err(SubscriptError::TooDeep);
+        }
+        self.active.push((expression.clone(), scope.cloned()));
         let entered = self.enter_once(expression, scope, found);
-        self.depth.set(self.depth.get() - 1);
+        self.active.pop();
         entered
     }
 
     fn enter_once(
-        &self,
+        &mut self,
         expression: &Expr,
         scope: Option<&Rc<Scope>>,
         found: &mut Vec<Name>,
-    ) -> std::result::Result<bool, Unfollowed> {
+    ) -> std::result::Result<bool, SubscriptError> {
         let environment = self.environment;
         if environment.tables.selection_location(expression).is_some() {
             return Ok(true);
@@ -3921,7 +4001,7 @@ impl SubscriptCollector<'_, '_> {
             }
             ExpressionKind::Label { body, .. } => return self.enter(body, scope, found),
             ExpressionKind::Subexpression { .. } => {
-                return Err(Unfollowed(
+                return Err(SubscriptError::Unfollowed(
                     "a subexpression name in the subscript of [][Next]_v",
                 ));
             }
@@ -3978,7 +4058,7 @@ impl SubscriptCollector<'_, '_> {
                 // OpDefNode of what substitutes it (`processConstants`), which the collector
                 // enters as an operator, whatever TLC computed of either as it started.
                 // The node is the substitute's own, never the value of its body, a literal too.
-                let unfollowed = Unfollowed(
+                let unfollowed = SubscriptError::Unfollowed(
                     "a subscript of [][Next]_v that names what the configuration substitutes",
                 );
                 // A builtin, which TLC holds as its Java method's value, the collector ignores, as
@@ -4001,7 +4081,9 @@ impl SubscriptCollector<'_, '_> {
                 }
                 let bound = bind_operator_arguments(params, args, None, scope, environment)
                     .map_err(|_| {
-                        Unfollowed("an operator's arguments the front end doesn't bind")
+                        SubscriptError::Unfollowed(
+                            "an operator's arguments the front end doesn't bind",
+                        )
                     })?;
                 return self.enter(&definition.body, bound.as_ref(), found);
             }
@@ -4014,7 +4096,7 @@ impl SubscriptCollector<'_, '_> {
             {
                 return Ok(true);
             }
-            return Err(Unfollowed(
+            return Err(SubscriptError::Unfollowed(
                 "a name in the subscript of [][Next]_v that the front end doesn't follow",
             ));
         };
@@ -4046,14 +4128,14 @@ impl SubscriptCollector<'_, '_> {
                         return match computed {
                             Some(true) => Ok(true),
                             Some(false) => self.enter(&body, closure_scope.as_ref(), found),
-                            None if self.total(&body)? => Ok(true),
+                            None if self.is_total(&body, self.active.len()) => Ok(true),
                             None => {
                                 match self.enter(&body, closure_scope.as_ref(), &mut Vec::new()) {
                                     Ok(true) => Ok(true),
-                                    Err(Unfollowed(RECURSIVE_SUBSCRIPT)) => {
-                                        Err(Unfollowed(RECURSIVE_SUBSCRIPT))
-                                    }
-                                    _ => Err(Unfollowed(
+                                    Err(
+                                        error @ (SubscriptError::Cycle | SubscriptError::TooDeep),
+                                    ) => Err(error),
+                                    _ => Err(SubscriptError::Unfollowed(
                                         "a definition in the subscript of [][Next]_v that TLC may compute as it starts",
                                     )),
                                 }
@@ -4072,7 +4154,9 @@ impl SubscriptCollector<'_, '_> {
             return Ok(true);
         }
         let bound = bind_operator_arguments(&params, args, closure_scope, scope, environment)
-            .map_err(|_| Unfollowed("an operator's arguments the front end doesn't bind"))?;
+            .map_err(|_| {
+                SubscriptError::Unfollowed("an operator's arguments the front end doesn't bind")
+            })?;
         self.enter(&body, bound.as_ref(), found)
     }
 }

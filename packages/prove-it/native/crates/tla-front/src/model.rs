@@ -92,6 +92,7 @@ pub struct LoweredModel {
     /// What TLC prints of the Java overrides it loads, right after `Starting...`, before it
     /// computes the constant definitions.
     pub override_messages: Vec<StartupMessage>,
+    pub standard_override_module: Option<String>,
     /// The names TLC's `Defns` holds: the definitions, the standard modules' operators and the
     /// declared constants.
     pub defined_names: Vec<String>,
@@ -203,6 +204,7 @@ pub struct ModelOrigin<'a> {
     pub parent_runtime: ParentRuntime,
     /// Path/byte attribution is consulted only after the active early-error boundary.
     pub resolved_class: Option<&'a ClassLoader<'a>>,
+    pub single_class_directory: bool,
     /// Passive results of module reads already performed by the source resolver.
     pub module_source_reads: Option<&'a crate::source_reads::ModuleSourceReads>,
     pub(crate) legacy_metadata: bool,
@@ -216,6 +218,7 @@ impl<'a> ModelOrigin<'a> {
         Self {
             parent_runtime: ParentRuntime::Unknown,
             resolved_class: None,
+            single_class_directory: false,
             module_source_reads: None,
             legacy_metadata: false,
             java_profile,
@@ -240,6 +243,22 @@ impl<'a> ModelOrigin<'a> {
         .fold(true, |closed, name| {
             ((self.class_origin)(name) == ClassOrigin::Absent) & closed
         })
+    }
+
+    pub(crate) fn is_closed_except<'m>(
+        &self,
+        modules: impl IntoIterator<Item = &'m str>,
+        inspected: &[&str],
+    ) -> bool {
+        let remaining = |name: &str| {
+            if inspected.contains(&name) {
+                ClassOrigin::Absent
+            } else {
+                (self.class_origin)(name)
+            }
+        };
+        !self.legacy_metadata
+            && ModelOrigin::new(self.java_profile, &remaining).is_closed_for(modules)
     }
 
     pub fn is_closed_for<'m>(&self, modules: impl IntoIterator<Item = &'m str>) -> bool {
@@ -431,6 +450,7 @@ fn with_files<T>(
                 JavaProfile::Default,
             ),
             resolved_class: Some(&load_class),
+            single_class_directory: false,
             module_source_reads: None,
             legacy_metadata: false,
             java_profile: JavaProfile::Default,
@@ -537,6 +557,7 @@ pub fn probe_legacy_error(
     let legacy = ModelOrigin {
         parent_runtime: ParentRuntime::Unknown,
         resolved_class: origin.resolved_class,
+        single_class_directory: false,
         module_source_reads: None,
         legacy_metadata: true,
         java_profile: origin.java_profile,
@@ -1137,6 +1158,21 @@ fn lower_ranked(
             .iter()
             .any(|name| is_trace_module(name))
     {
+        let trace_modules = options
+            .root_extendees
+            .iter()
+            .copied()
+            .chain(extended_trace_modules.iter().map(String::as_str))
+            .filter(|name| is_trace_module(name));
+        let packaged = origin.is_some_and(|origin| origin.is_closed_for(["Integers"]))
+            && trace_modules.chain(["TLCExt", "Integers"]).all(|module| {
+                load(module).is_none_or(|source| {
+                    crate::get_standard_module(module, version) == Some(source.as_str())
+                })
+            });
+        environment
+            .operator_objects
+            .resolve_trace_integers(packaged);
         for builtin in environment.builtins.values_mut() {
             builtin.flags &=
                 !(tla_ir::Builtin::NATURALS_GEQ | tla_ir::Builtin::NATURALS_METHOD) as u32;
@@ -1187,6 +1223,28 @@ fn lower_ranked(
         .collect();
     environment.pinned_standard_sources =
         origin.is_some_and(|origin| environment.has_pinned_standard_sources(origin, version));
+    let standard_override_module = if !is_java_origin_closed
+        && let Some(report) = origin.and_then(|origin| {
+            environment.unused_standard_override(origin, &config, version, &load_class)
+        })
+        && (options.is_warning_enabled || report.is_matched)
+    {
+        // The packaged TLCBuiltInOverrides index installs Json's annotated methods last.
+        if report.module == "Json"
+            && report.operator == "ToJson"
+            && report.is_matched
+            && let Some(builtin) = environment.builtins.get_mut("ToJson")
+            && builtin.table.is_none()
+            && builtin.name.as_ref() == "ToJson"
+        {
+            builtin.flags &= !(tla_ir::Builtin::DECLINED as u32);
+        }
+        let module = report.module.clone();
+        environment.java_overrides.push(report);
+        Some(module)
+    } else {
+        None
+    };
     let table_phase_profile = environment.pinned_standard_sources
         && is_java_origin_closed
         && environment
@@ -1200,7 +1258,7 @@ fn lower_ranked(
                 .in_profile(version, origin.java_profile)
                 == ParentRuntime::ModeledTlcMasterJdk21
         });
-    environment
+    let initialization_failure = environment
         .operator_objects
         .admit(&ValueOrder { ranks: &ranks }, table_phase_profile)?;
     if environment.operator_objects.is_admitted {
@@ -1215,6 +1273,22 @@ fn lower_ranked(
         }
     }
     let facts = create_definition_facts(&environment);
+    if let Some(message) = initialization_failure {
+        if !environment.java_overrides.is_empty()
+            || environment.startup_definitions.iter().any(|definition| {
+                facts.is_impure_definition(definition, &environment)
+                    || facts.may_warn_definition(definition, &environment)
+            })
+        {
+            return Err(FrontError::NotYet(
+                crate::operator_tables::UNKNOWN_INITIALIZER.into(),
+            ));
+        }
+        return Err(FrontError::Evaluation(format!(
+            "{}{message}",
+            crate::errors::UNEXPECTED_EXCEPTION
+        )));
+    }
     crate::eval::take_membership_too_deep();
     let evaluator = Evaluator::new(&environment, ValueOrder { ranks: &ranks }, version, true);
     check_constant_values(&config, &environment, &facts, &ValueOrder { ranks: &ranks })?;
@@ -1239,8 +1313,22 @@ fn lower_ranked(
                 })
             });
         let printed_first = |error| match error {
-            FrontError::Config(_) | FrontError::Evaluation(_) if prints_first => {
+            FrontError::Config(_) | FrontError::Evaluation(_) | FrontError::StackOverflow
+                if prints_first =>
+            {
                 FrontError::NotYet("what the spec prints as TLC computes its constants".to_owned())
+            }
+            FrontError::Config(_) | FrontError::StackOverflow
+                if options.is_warning_enabled
+                    && environment.startup_definitions.iter().any(|definition| {
+                        facts.may_warn_definition(definition, &environment)
+                            && is_startup_definition(definition, &environment, &facts)
+                            && evaluator.evaluate(&definition.body, None).is_err()
+                    }) =>
+            {
+                FrontError::NotYet(
+                    "a configuration check after a startup definition that may warn".to_owned(),
+                )
             }
             error => error,
         };
@@ -1279,14 +1367,14 @@ fn lower_ranked(
                 .iter()
                 .any(|check| matches!(check, SubscriptCheck::Unknown(_)));
             match error {
-                FrontError::Config(_) | FrontError::Evaluation(_)
+                FrontError::Config(_) | FrontError::Evaluation(_) | FrontError::StackOverflow
                     if options.is_warning_enabled && is_unknown =>
                 {
                     FrontError::NotYet(
                         "an error in the specification after a subscript TLC warns of".to_owned(),
                     )
                 }
-                error @ FrontError::Config(_)
+                error @ (FrontError::Config(_) | FrontError::StackOverflow)
                     if options.is_warning_enabled
                         && !(invariants.is_empty()
                             && read_subscripts.iter().all(|check| !check.is_warned())) =>
@@ -1512,80 +1600,28 @@ fn lower_ranked(
                 error => error,
             }
         })?;
-        // `Tool.getActions` fails casting a variable's declaration to OpDefNode as TLC builds its
-        // `Tool` (a ClassCastException), which the native checker doesn't report.
-        if specification.has_action_variable_cast {
-            return Err(FrontError::NotYet(
-                "a variable or a constant TLC's splitting of the next-state relation reaches, which it fails to cast to a definition as it starts".to_owned(),
-            ));
-        }
         // A substituted constant's argument TLC evaluates as it splits the next-state action,
         // which may fail there, where TLC casts the constant's declaration.
         if let Some(reason) = specification.action_unknown_argument {
             return Err(FrontError::NotYet(reason.to_owned()));
         }
-        if specification.has_action_parameter_cast {
-            let has_effect = config
+        if specification.next_cast.is_some()
+            && config
                 .specification
                 .as_deref()
                 .and_then(|name| crate::spec::get_definition(name, &environment))
-                .is_some_and(|definition| facts.is_impure_definition(definition, &environment));
-            let unknown_startup = environment.startup_definitions.iter().any(|definition| {
-                is_startup_definition(definition, &environment, &facts)
-                    && matches!(
-                        evaluator.evaluate(&definition.body, None),
-                        Err(FrontError::NotYet(_))
-                    )
-            });
-            if may_print
-                || has_effect
-                || unknown_startup
-                || (options.is_warning_enabled
-                    && specification
-                        .subscripts
-                        .iter()
-                        .any(|check| matches!(check, SubscriptCheck::Unknown(_))))
-                || environment.has_java_override_index
-                || environment
-                    .builtins
-                    .values()
-                    .any(|builtin| builtin.flags & tla_ir::Builtin::EXTERNAL_CLASS as u32 != 0)
-            {
-                return Err(FrontError::NotYet(
-                    "what TLC evaluates before a formal next-state action's cast fails".to_owned(),
-                ));
-            }
-            let error = FrontError::Evaluation(format!(
-                "{}java.lang.ClassCastException\n: class tla2sany.semantic.FormalParamNode cannot be cast to class tla2sany.semantic.OpDefNode (tla2sany.semantic.FormalParamNode and tla2sany.semantic.OpDefNode are in unnamed module of loader 'app')",
-                crate::errors::UNEXPECTED_HEAD,
+                .is_some_and(|definition| facts.is_impure_definition(definition, &environment))
+        {
+            return Err(FrontError::NotYet(
+                "what TLC evaluates before a formal next-state action's cast fails".to_owned(),
             ));
-            let warnings = if options.is_warning_enabled {
-                get_search_warnings(
-                    &constant_invariants
-                        .iter()
-                        .flatten()
-                        .map(|name| (name.clone(), None))
-                        .collect::<Vec<_>>(),
-                    &subscript_warnings,
-                    &properties.state_level,
-                )
-            } else {
-                Vec::new()
-            };
-            return Err(if warnings.is_empty() {
-                error
-            } else {
-                FrontError::Warned(warnings, Box::new(error))
-            });
         }
         // TLC searches no states of a spec without variables, which `check.ts` lowers with FALSE for
         // Init and Next.
         let mut model = if environment.variables.is_empty() {
             let no_behavior = Some(create_identifier("FALSE"));
             let constant = Specification {
-                has_action_parameter_cast: false,
-                has_action_variable_cast: false,
-                has_action_constant_cast: false,
+                next_cast: None,
                 action_unknown_argument: None,
                 init: no_behavior.clone(),
                 next: no_behavior,
@@ -1808,6 +1844,7 @@ fn lower_ranked(
             | tla_ir::Builtin::CLOSED_JAVA_CONTEXT;
         if environment.pinned_standard_sources
             && (environment.operator_objects.is_admitted
+                || standard_override_module.is_some()
                 || ir
                     .builtins
                     .iter()
@@ -1824,6 +1861,7 @@ fn lower_ranked(
                 sany_warnings: environment.printed.clone(),
                 is_tlcext_declined,
                 alias_decline,
+                standard_override_module,
                 override_messages,
                 ir: tla_ir::encode(&ir),
                 startup_messages,
@@ -2215,6 +2253,7 @@ mod origin_index_tests {
                     parent_runtime: ParentRuntime::Unknown,
                     legacy_metadata: false,
                     resolved_class: None,
+                    single_class_directory: false,
                     module_source_reads: None,
                     java_profile: profile,
                     class_origin: &witness,
@@ -2243,6 +2282,7 @@ mod origin_index_tests {
                 parent_runtime: ParentRuntime::Unknown,
                 legacy_metadata: false,
                 resolved_class: None,
+                single_class_directory: false,
                 module_source_reads: None,
                 java_profile: JavaProfile::Default,
                 class_origin: &witness,

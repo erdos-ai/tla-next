@@ -30,6 +30,7 @@ struct JavaMethod {
     arity: usize,
     signature: String,
     code: Option<Vec<u8>>,
+    is_quiet: bool,
 }
 
 const CLASS_MAGIC: u32 = 0xcafe_babe;
@@ -261,7 +262,11 @@ fn read_pool(reader: &mut Reader) -> Result<Vec<PoolEntry>> {
     Ok(pool)
 }
 
-fn read_class_file(bytes: &[u8], has_index: bool) -> Result<(Vec<PoolEntry>, Vec<JavaMethod>)> {
+fn read_class_file(
+    bytes: &[u8],
+    has_index: bool,
+    standard: Option<&str>,
+) -> Result<(Vec<PoolEntry>, Vec<JavaMethod>)> {
     let mut reader = Reader { bytes, offset: 0 };
     if reader.u32()? != CLASS_MAGIC {
         return Err(not_yet("a module override that isn't a class file"));
@@ -275,10 +280,14 @@ fn read_class_file(bytes: &[u8], has_index: bool) -> Result<(Vec<PoolEntry>, Vec
     let pool = read_pool(&mut reader)?;
     // Java runs a class's static initializer, its fields' and its superclasses', before it calls
     // an override, which the front end doesn't run: it reads only a plain class with none.
-    if reader.u16()? & UNPLAIN_CLASS != 0 {
+    let access = reader.u16()?;
+    if access & UNPLAIN_CLASS != 0 || standard.is_some() && access & ACCESS_PUBLIC == 0 {
         return Err(not_yet("a Java override class that isn't a plain class"));
     }
     let class_name = get_class_name(&pool, reader.u16()?)?.replace('/', ".");
+    if standard.is_some_and(|name| name != class_name) {
+        return Err(not_yet("a Java class file with a different binary name"));
+    }
     if get_class_name(&pool, reader.u16()?)? != "java/lang/Object" {
         return Err(not_yet("a Java override class with a superclass"));
     }
@@ -299,6 +308,7 @@ fn read_class_file(bytes: &[u8], has_index: bool) -> Result<(Vec<PoolEntry>, Vec
             return Err(not_yet("a Java override class with a static initializer"));
         }
         let mut code = None;
+        let mut is_quiet = false;
         let mut exceptions = Vec::new();
         let mut is_annotated = false;
         let mut is_skipped = false;
@@ -318,6 +328,16 @@ fn read_class_file(bytes: &[u8], has_index: bool) -> Result<(Vec<PoolEntry>, Vec
             if attribute.contains("Annotation") {
                 is_annotated = true;
             } else if attribute == "Code" {
+                if standard.is_some() {
+                    is_quiet = is_quiet_code(
+                        &mut Reader {
+                            bytes: body.bytes,
+                            offset: 0,
+                        },
+                        &pool,
+                    )
+                    .unwrap_or(false);
+                }
                 // max_stack and max_locals come before the length of the bytecode.
                 body.bytes(4)?;
                 let length = body.u32()? as usize;
@@ -352,6 +372,24 @@ fn read_class_file(bytes: &[u8], has_index: bool) -> Result<(Vec<PoolEntry>, Vec
             .into_iter()
             .next()
             .unwrap_or_default();
+        if standard.is_some()
+            && (parameters.is_empty() && access & ACCESS_FINAL != 0
+                || !exceptions.is_empty()
+                || parameters.iter().chain([&returned]).any(|name| {
+                    !matches!(
+                        name.as_str(),
+                        "tlc2.value.IValue"
+                            | "tlc2.value.impl.Value"
+                            | "tlc2.value.impl.IntValue"
+                            | "tlc2.value.impl.BoolValue"
+                            | "tlc2.value.impl.StringValue"
+                    )
+                }))
+        {
+            return Err(not_yet(
+                "a Java override method whose loading is not modeled",
+            ));
+        }
         let modifiers: Vec<&str> = METHOD_MODIFIERS
             .iter()
             .filter(|(flag, _)| access & flag != 0)
@@ -371,6 +409,7 @@ fn read_class_file(bytes: &[u8], has_index: bool) -> Result<(Vec<PoolEntry>, Vec
             ),
             name,
             code,
+            is_quiet,
         });
     }
     for _ in 0..reader.u16()? {
@@ -390,7 +429,9 @@ fn read_class_file(bytes: &[u8], has_index: bool) -> Result<(Vec<PoolEntry>, Vec
         {
             return Err(not_yet("a Java override class with methods of one name"));
         }
-        if REGISTERED_NAMES.contains(&method.name.as_str()) {
+        if REGISTERED_NAMES.contains(&method.name.as_str())
+            && !(standard == Some("Integers") && method.name == "Neg")
+        {
             return Err(not_yet(
                 "a Java override of a name TLC maps to an operator's",
             ));
@@ -421,6 +462,15 @@ enum Item {
 
 fn literal(kind: ExpressionKind, location: &Location) -> Expr {
     Rc::new(Expression::new(kind, location.clone()))
+}
+
+fn get_boolean_field(pool: &[PoolEntry], index: u16) -> Result<Option<bool>> {
+    let (class, field) = get_member(pool, index)?;
+    Ok(match (class.strip_prefix(VALUE_PACKAGE), field.as_str()) {
+        (Some("BoolValue"), "ValTrueLtlc2/value/impl/BoolValue;") => Some(true),
+        (Some("BoolValue"), "ValFalseLtlc2/value/impl/BoolValue;") => Some(false),
+        _ => None,
+    })
 }
 
 fn get_returned_literal(
@@ -485,11 +535,10 @@ fn get_returned_literal(
             }
             // getstatic
             0xb2 => {
-                let (class, field) = get_member(pool, index()?)?;
-                let name = match (class.strip_prefix(VALUE_PACKAGE), field.as_str()) {
-                    (Some("BoolValue"), "ValTrueLtlc2/value/impl/BoolValue;") => "TRUE",
-                    (Some("BoolValue"), "ValFalseLtlc2/value/impl/BoolValue;") => "FALSE",
-                    _ => return Err(unsupported()),
+                let name = if get_boolean_field(pool, index()?)?.ok_or_else(unsupported)? {
+                    "TRUE"
+                } else {
+                    "FALSE"
                 };
                 stack.push(Item::Literal(literal(
                     ExpressionKind::Identifier {
@@ -594,6 +643,7 @@ pub struct IndexTarget {
     /// Whether the method only makes a value or throws (`is_quiet_code`), so that a call TLC
     /// makes as it starts, whose value or exception it then drops, shows nothing.
     pub is_quiet: bool,
+    pub(crate) returned_boolean: Option<bool>,
 }
 
 const INDEX_CALLS: [(&str, &str); 7] = [
@@ -636,11 +686,26 @@ pub fn get_index_targets(load_class: &ClassLoader) -> Result<Vec<IndexTarget>> {
     let Some(bytes) = load_class("tlc2/overrides/TLCOverrides") else {
         return Ok(targets);
     };
-    for (class, is_initialized) in read_index_classes(&bytes)?.unwrap_or_default() {
+    let Some(index) = read_index_classes(&bytes)? else {
+        return Ok(targets);
+    };
+    let direct = index.direct && jdk21_class(&bytes);
+    for (class, is_initialized) in index.classes {
         let bytes = load_class(&class.replace('.', "/")).ok_or_else(|| {
             not_yet("a class a TLCOverrides index names that isn't beside the spec")
         })?;
-        targets.extend(read_index_targets(&bytes, is_initialized)?);
+        targets.extend(read_index_targets(
+            &bytes,
+            is_initialized,
+            (direct
+                && jdk21_class(&bytes)
+                && crate::java_parent::class_origin(
+                    crate::java_parent::ParentProfile::ModeledTlcMasterJdk21,
+                    crate::TlcVersion::Master,
+                    &class,
+                ) == crate::model::ClassOrigin::Absent)
+                .then_some(class.as_str()),
+        )?);
     }
     Ok(targets)
 }
@@ -662,8 +727,9 @@ fn read_index_header<'a>(bytes: &'a [u8]) -> Result<(Reader<'a>, Vec<PoolEntry>)
     Ok((reader, pool))
 }
 
-fn skip_fields(reader: &mut Reader) -> Result<()> {
-    for _ in 0..reader.u16()? {
+fn skip_fields(reader: &mut Reader) -> Result<u16> {
+    let count = reader.u16()?;
+    for _ in 0..count {
         reader.bytes(6)?;
         for _ in 0..reader.u16()? {
             reader.u16()?;
@@ -671,7 +737,12 @@ fn skip_fields(reader: &mut Reader) -> Result<()> {
             reader.bytes(length)?;
         }
     }
-    Ok(())
+    Ok(count)
+}
+
+struct IndexClasses {
+    classes: Vec<(String, bool)>,
+    direct: bool,
 }
 
 // The names of the classes an index class's code loads: each class literal and each string
@@ -679,14 +750,14 @@ fn skip_fields(reader: &mut Reader) -> Result<()> {
 // initializer: a class literal doesn't, nor `forName(name, false, loader)`. Any other
 // instruction or call declines. None for a plain class that implements no interface, which TLC
 // skips as an index (`ITLCOverrides.class.isAssignableFrom`).
-fn read_index_classes(bytes: &[u8]) -> Result<Option<Vec<(String, bool)>>> {
+fn read_index_classes(bytes: &[u8]) -> Result<Option<IndexClasses>> {
     let unread = || not_yet("a TLCOverrides index whose classes the front end doesn't read");
     let (mut reader, pool) = read_index_header(bytes)?;
     let access = reader.u16()?;
     if access & UNPLAIN_CLASS != 0 {
         return Err(unread());
     }
-    reader.u16()?;
+    let mut direct = get_class_name(&pool, reader.u16()?)? == "tlc2/overrides/TLCOverrides";
     if get_class_name(&pool, reader.u16()?)? != "java/lang/Object" {
         return Err(unread());
     }
@@ -703,12 +774,14 @@ fn read_index_classes(bytes: &[u8]) -> Result<Option<Vec<(String, bool)>>> {
     if !is_index || access & ACCESS_PUBLIC == 0 {
         return Err(unread());
     }
-    skip_fields(&mut reader)?;
+    direct &= skip_fields(&mut reader)? == 0;
     let mut classes = Vec::new();
     let mut names = Vec::new();
     let mut is_initializing = false;
     let mut is_constructed = false;
-    for _ in 0..reader.u16()? {
+    let method_count = reader.u16()?;
+    direct &= interfaces == 1 && method_count == 2;
+    for _ in 0..method_count {
         let method_access = reader.u16()?;
         let method_name = get_entry(&pool, reader.u16()?)?.text.clone();
         let descriptor = get_entry(&pool, reader.u16()?)?.text.clone();
@@ -727,6 +800,36 @@ fn read_index_classes(bytes: &[u8]) -> Result<Option<Vec<(String, bool)>>> {
             body.bytes(4)?;
             let length = body.u32()? as usize;
             let code = body.bytes(length)?;
+            direct &= match (method_name.as_str(), descriptor.as_str(), code) {
+                ("<init>", "()V", [0x2a, 0xb7, hi, lo, 0xb1]) => {
+                    body.u16()? == 0
+                        && get_member(&pool, u16::from_be_bytes([*hi, *lo]))?
+                            == ("java/lang/Object".into(), "<init>()V".into())
+                }
+                (
+                    "get",
+                    "()[Ljava/lang/Class;",
+                    [0x04, 0xbd, hi, lo, 0x59, 0x03, 0x12, class, tail @ ..],
+                ) => {
+                    let tag = get_entry(&pool, u16::from(*class))?.tag;
+                    method_access & ACCESS_PUBLIC != 0
+                        && get_class_name(&pool, u16::from_be_bytes([*hi, *lo]))?
+                            == "java/lang/Class"
+                        && match tail {
+                            [0x53, 0xb0] => tag == CLASS,
+                            [0xb8, hi, lo, 0x53, 0xb0, ..] => {
+                                tag == STRING
+                                    && get_member(&pool, u16::from_be_bytes([*hi, *lo]))?
+                                        == (
+                                            "java/lang/Class".into(),
+                                            "forName(Ljava/lang/String;)Ljava/lang/Class;".into(),
+                                        )
+                            }
+                            _ => false,
+                        }
+                }
+                _ => false,
+            };
             let mut offset = 0;
             while offset < code.len() {
                 let opcode = code[offset];
@@ -795,7 +898,10 @@ fn read_index_classes(bytes: &[u8]) -> Result<Option<Vec<(String, bool)>>> {
         return Err(unread());
     }
     classes.extend(names.into_iter().map(|name| (name, is_initializing)));
-    Ok(Some(classes))
+    Ok(Some(IndexClasses {
+        direct: direct && classes.len() == 1,
+        classes,
+    }))
 }
 
 // The operators the annotated methods of a class an index lists replace. `getDeclaredMethods`
@@ -804,31 +910,41 @@ fn read_index_classes(bytes: &[u8]) -> Result<Option<Vec<(String, bool)>>> {
 // `warn = false`, each prints a warning for a module or operator SANY didn't load. Where one
 // replaces an operator, an `@Evaluation` reports itself unless `silent`, and a
 // `@TLAPlusCallable` always does.
-fn read_index_targets(bytes: &[u8], is_initialized: bool) -> Result<Vec<IndexTarget>> {
+fn read_index_targets(
+    bytes: &[u8],
+    is_initialized: bool,
+    direct_class: Option<&str>,
+) -> Result<Vec<IndexTarget>> {
     let unread = |reason: &str| not_yet(&format!("a class a TLCOverrides index names {reason}"));
     let (mut reader, pool) = read_index_header(bytes)?;
     let access = reader.u16()?;
     if access & UNPLAIN_CLASS != 0 {
         return Err(unread("that isn't a plain class"));
     }
-    reader.u16()?;
+    let class_name = get_class_name(&pool, reader.u16()?)?.replace('/', ".");
+    let mut direct = direct_class == Some(class_name.as_str());
     if get_class_name(&pool, reader.u16()?)? != "java/lang/Object" {
         return Err(unread("with a superclass"));
     }
     if reader.u16()? != 0 {
         return Err(unread("that implements an interface"));
     }
-    skip_fields(&mut reader)?;
+    direct &= skip_fields(&mut reader)? == 0;
     let mut targets = Vec::new();
-    for _ in 0..reader.u16()? {
+    let methods = reader.u16()?;
+    direct &= methods == 2;
+    for _ in 0..methods {
         let method_access = reader.u16()?;
         let name = get_entry(&pool, reader.u16()?)?.text.clone();
         let descriptor = get_entry(&pool, reader.u16()?)?.text.clone();
         if name == "<clinit>" && is_initialized {
             return Err(unread("with a static initializer that Class.forName runs"));
         }
+        direct &= name != "<clinit>";
         let first = targets.len();
         let mut is_quiet = false;
+        let mut returned = None;
+        let mut constant_operator = false;
         for _ in 0..reader.u16()? {
             let attribute = get_entry(&pool, reader.u16()?)?.text.clone();
             let length = reader.u32()? as usize;
@@ -837,6 +953,21 @@ fn read_index_targets(bytes: &[u8], is_initialized: bool) -> Result<Vec<IndexTar
                 offset: 0,
             };
             if attribute == "Code" {
+                if direct
+                    && descriptor == "()Ltlc2/value/impl/Value;"
+                    && method_access & ACCESS_STATIC != 0
+                {
+                    let mut code = Reader {
+                        bytes: body.bytes,
+                        offset: 4,
+                    };
+                    let len = code.u32()? as usize;
+                    if let [0xb2, hi, lo, 0xb0] = code.bytes(len)?
+                        && code.u16()? == 0
+                    {
+                        returned = get_boolean_field(&pool, u16::from_be_bytes([*hi, *lo]))?;
+                    }
+                }
                 is_quiet = is_quiet_code(&mut body, &pool).unwrap_or(false);
                 continue;
             }
@@ -849,10 +980,11 @@ fn read_index_targets(bytes: &[u8], is_initialized: bool) -> Result<Vec<IndexTar
                 let mut identifier = None;
                 let mut warn = true;
                 let mut silent = false;
+                let mut constant = true;
                 for _ in 0..body.u16()? {
                     let element = get_entry(&pool, body.u16()?)?.text.clone();
                     let tag = body.u8()?;
-                    if matches!(tag, b's' | b'Z') {
+                    if matches!(tag, b's' | b'Z' | b'I') {
                         let entry = get_entry(&pool, body.u16()?)?;
                         match (element.as_str(), tag) {
                             ("module", b's') => module = Some(entry.text.clone()),
@@ -860,6 +992,7 @@ fn read_index_targets(bytes: &[u8], is_initialized: bool) -> Result<Vec<IndexTar
                                 identifier = Some(entry.text.clone());
                             }
                             ("warn", b'Z') => warn = entry.value != 0,
+                            ("minLevel", b'I') => constant = entry.value == 0,
                             ("silent", b'Z') => silent = entry.value != 0,
                             _ => {}
                         }
@@ -880,6 +1013,7 @@ fn read_index_targets(bytes: &[u8], is_initialized: bool) -> Result<Vec<IndexTar
                     .find(')')
                     .map(|end| get_type_names(&descriptor[1..end]).map(|types| types.len()))
                     .ok_or_else(|| not_yet("a Java method descriptor without parameters"))??;
+                constant_operator = constant && is_operator;
                 targets.push(IndexTarget {
                     module,
                     identifier,
@@ -889,11 +1023,18 @@ fn read_index_targets(bytes: &[u8], is_initialized: bool) -> Result<Vec<IndexTar
                         && method_access & ACCESS_PUBLIC != 0
                         && (arity > 0 || method_access & ACCESS_FINAL == 0),
                     is_quiet: false,
+                    returned_boolean: None,
                 });
             }
         }
         for target in &mut targets[first..] {
             target.is_quiet = is_quiet;
+            target.returned_boolean = returned.filter(|_| constant_operator);
+        }
+    }
+    if !direct || targets.len() != 1 {
+        for target in &mut targets {
+            target.returned_boolean = None;
         }
     }
     Ok(targets)
@@ -967,8 +1108,14 @@ fn is_quiet_code(body: &mut Reader, pool: &[PoolEntry]) -> Result<bool> {
             // invokestatic: IntValue.gen
             0xb8 => {
                 let (class, member) = get_member(pool, index()?)?;
-                class.strip_prefix(VALUE_PACKAGE) == Some("IntValue")
-                    && member == "gen(I)Ltlc2/value/impl/IntValue;"
+                matches!(
+                    (class.strip_prefix(VALUE_PACKAGE), member.as_str()),
+                    (Some("IntValue"), "gen(I)Ltlc2/value/impl/IntValue;")
+                        | (
+                            Some("SetEnumValue"),
+                            "ints([I)Ltlc2/value/impl/SetEnumValue;"
+                        )
+                )
             }
             // new, which initializes the class
             0xbb => {
@@ -983,6 +1130,32 @@ fn is_quiet_code(body: &mut Reader, pool: &[PoolEntry]) -> Result<bool> {
         offset += size;
     }
     Ok(true)
+}
+
+fn jdk21_class(bytes: &[u8]) -> bool {
+    matches!(bytes.get(4..8), Some([0, 0, 0, 45..=65]))
+}
+
+pub(crate) fn unused_standard_override(
+    bytes: &[u8],
+    module: &str,
+    superseded: impl Fn(&str) -> bool,
+    visible: impl Fn(&str, usize) -> bool,
+) -> Option<JavaOverride> {
+    if !jdk21_class(bytes) {
+        return None;
+    }
+    let (_, methods) = read_class_file(bytes, false, Some(module)).ok()?;
+    let [method] = methods.as_slice() else {
+        return None;
+    };
+    let is_matched = visible(&method.name, method.arity);
+    (!is_matched || superseded(&method.name) || method.is_quiet).then(|| JavaOverride {
+        module: module.to_owned(),
+        operator: method.name.clone(),
+        signature: method.signature.clone(),
+        is_matched,
+    })
 }
 
 /// Whether a user class for a standard module can cause TLC to print an override report.
@@ -1103,7 +1276,7 @@ pub fn override_definitions(
     is_root: bool,
     load_class: &ClassLoader,
 ) -> Result<(Rc<Module>, Vec<JavaOverride>)> {
-    let (pool, methods) = read_class_file(bytes, has_index(load_class))?;
+    let (pool, methods) = read_class_file(bytes, has_index(load_class), None)?;
     let get_arity = |name: &str| {
         module
             .definitions

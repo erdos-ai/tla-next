@@ -1815,6 +1815,10 @@ impl Compiler<'_> {
         updates: &[Update],
         context: &Context,
     ) -> Compiling<Compiled> {
+        let empty_domain_array = matches!(self.node(function).1,
+            NodeKind::FunctionConstruction { bounds, is_recursive: false, .. }
+                if matches!(bounds.as_slice(), [bound] if matches!(self.node(bound.set).1,
+                    NodeKind::SetEnumeration(elements) if elements.is_empty())));
         let warning = self.ir.model.is_warning_enabled.then_some(function);
         self.is_warning |= warning.is_some();
         let function = self.compile(function, context)?;
@@ -1884,7 +1888,17 @@ impl Compiler<'_> {
                     )
                 })
                 .collect();
-            if flat.len() > 1 {
+            if empty_domain_array {
+                // FcnRcdValue.select searches the empty domain array for any key.
+                eval(move |machine| {
+                    let function = base(machine)?;
+                    for (key, ..) in &flat {
+                        key(machine)?;
+                        except_warning(machine, warning)?;
+                    }
+                    Ok(function)
+                })
+            } else if flat.len() > 1 {
                 except_many(base, flat, warning)
             } else if let (Shape::Current(variable), [(key, value, None)]) =
                 (function.shape, &flat[..])

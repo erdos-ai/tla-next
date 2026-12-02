@@ -174,3 +174,33 @@ fn checks_models_at_startup_as_tlc() {
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
+
+#[test]
+fn declines_an_action_cast_after_an_except_warning() {
+    let header = "---- MODULE Stop ----\nVARIABLE x\nCONSTANT c\nInit == x = 0\nOp(v) == x' = x\n";
+    for (action, config) in [
+        (
+            r"Next == Op([[a |-> 1] EXCEPT !.b = 2]) \/ c",
+            "INIT Init\nNEXT Next",
+        ),
+        (
+            r"Next == x' = x
+Machine(i,n,w) == i /\ [][Op(w) \/ n]_x
+Spec == Machine(Init, Next, [[a |-> 1] EXCEPT !.b = 2])",
+            "SPECIFICATION Spec",
+        ),
+    ] {
+        let (output, directory) = common::run_spec(
+            "next-cast-after-warning",
+            &format!("{header}{action}\n====\n"),
+            &format!("CONSTANT c = TRUE\n{config}\n"),
+        );
+        std::fs::remove_dir_all(directory).expect("removed");
+        assert!(output.stdout.is_empty());
+        common::assert_declined(
+            &output,
+            "the engine declined: effects before a next-state action fails to cast to a definition",
+            action,
+        );
+    }
+}

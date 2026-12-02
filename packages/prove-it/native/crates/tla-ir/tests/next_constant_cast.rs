@@ -11,12 +11,14 @@ fn bytes() -> Vec<u8> {
 #[test]
 fn a_next_state_relation_failing_at_a_substituted_constant_round_trips() {
     let mut ir = decode(&bytes()).unwrap();
-    assert!(!ir.model.startup.is_next_constant_cast);
-    ir.model.startup.is_next_constant_cast = true;
-    let decoded = decode(&encode(&ir)).unwrap();
-    assert!(decoded.model.startup.is_next_constant_cast);
-    assert_eq!(decoded.model.startup, ir.model.startup);
-    assert_eq!(decoded.model.next_substitution, ir.model.next_substitution);
+    assert_eq!(ir.model.startup.next_cast, None);
+    for cast in [tla_ir::NextCast::Declaration, tla_ir::NextCast::Parameter] {
+        ir.model.startup.next_cast = Some(cast);
+        let decoded = decode(&encode(&ir)).unwrap();
+        assert_eq!(decoded.model.startup.next_cast, Some(cast));
+        assert_eq!(decoded.model.startup, ir.model.startup);
+        assert_eq!(decoded.model.next_substitution, ir.model.next_substitution);
+    }
 }
 
 #[test]

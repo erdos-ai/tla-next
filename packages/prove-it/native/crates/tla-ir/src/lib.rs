@@ -72,6 +72,7 @@ pub struct StartupEvaluation {
     pub check: StartupCheck,
     /// The trace evaluator must supply the text of a print the engine could not compute.
     pub unworded: bool,
+    pub warnings: Vec<RuntimeWarning>,
     pub prints: usize,
     pub drew: bool,
     /// Includes register writes as well as prints and random draws.
@@ -367,6 +368,24 @@ pub enum Value {
     },
 }
 
+impl Value {
+    pub fn scalar_set_elements(&self) -> Option<&[Self]> {
+        match self {
+            Self::Set(elements)
+                if elements.iter().all(|value| {
+                    matches!(
+                        value,
+                        Self::Bool(_) | Self::Int(_) | Self::String(_) | Self::ModelValue(_)
+                    )
+                }) =>
+            {
+                Some(elements)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A name the configuration gives, and the definition it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigName {
@@ -621,12 +640,16 @@ pub struct Startup {
     pub predicates: Vec<StartupPredicate>,
     /// The SYMMETRY definition, which TLC evaluates to its group as it builds its `Tool`.
     pub symmetry: Option<Symmetry>,
-    /// Whether `Tool.getActions`, which follows the symmetry as TLC builds its `Tool`, fails first
-    /// casting the declaration of a constant the configuration substitutes a definition for
-    /// (`C <- Op`) to OpDefNode, which the engine declines.
-    pub is_next_constant_cast: bool,
+    /// The symbol that Tool.getActions fails to cast to OpDefNode after computing symmetry.
+    pub next_cast: Option<NextCast>,
     /// The assumptions that aren't axioms, each with the name TLC reports it by.
     pub assumptions: Vec<(NodeId, TextId)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextCast {
+    Declaration,
+    Parameter,
 }
 
 /// A constant definition the configuration names, which TLC rejects for its value. A definition

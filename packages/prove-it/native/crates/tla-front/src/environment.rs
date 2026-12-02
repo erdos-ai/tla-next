@@ -41,6 +41,7 @@ use crate::values::ValueOrder;
 pub enum Intrinsic {
     Any,
     DefnsBuiltin,
+    IndexedBoolean,
     /// The Java method of a standard module TLC's jar holds, bound to the definition of a file
     /// of the user's that replaces the module (`processModuleOverrides`).
     StandardMethod,
@@ -255,6 +256,80 @@ impl Environment {
         direct
             .or(alias)
             .is_some_and(|opcode| opcode.name() == shown)
+    }
+
+    pub(crate) fn unused_standard_override(
+        &self,
+        origin: &crate::model::ModelOrigin<'_>,
+        config: &ModelConfig,
+        version: TlcVersion,
+        load_class: &ClassLoader<'_>,
+    ) -> Option<crate::java_overrides::JavaOverride> {
+        use crate::model::ClassOrigin;
+        if !self.java_overrides.is_empty()
+            || !self.has_pinned_standard_sources(origin, version)
+            || !config.constants.is_empty()
+            || !config.substitutions.is_empty()
+        {
+            return None;
+        }
+        let mut external = self
+            .standard_shortcut_modules
+            .iter()
+            .filter(|name| (origin.class_origin)(name) == ClassOrigin::Present);
+        let module = external.next()?;
+        if external.next().is_some() {
+            return None;
+        }
+        if !origin.is_closed_except(self.module_texts.keys().map(|name| &**name), &[module]) {
+            return None;
+        }
+        let superseded = |method: &str| match (&**module, method) {
+            ("Json", "ToJson") => true,
+            ("Naturals", "Nat") => self
+                .standard_shortcut_modules
+                .iter()
+                .any(|name| &**name == "Integers"),
+            _ => false,
+        };
+        let report = crate::java_overrides::unused_standard_override(
+            &load_class(module)?,
+            module,
+            superseded,
+            |name, arity| {
+                self.root_symbols.get(name).is_some_and(|symbol| {
+                    symbol.arity == arity
+                        && symbol
+                            .range
+                            .as_ref()
+                            .is_some_and(|range| range.module == *module)
+                })
+            },
+        )?;
+        if superseded(&report.operator) && report.is_matched {
+            return Some(report);
+        }
+        // The missing packaged methods can also be called by other standard modules.
+        let keys = self
+            .builtins
+            .iter()
+            .filter(|(_, builtin)| {
+                !CORE_OPERATORS
+                    .iter()
+                    .any(|(op, _, _)| *op == &*builtin.name)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let expressions = self
+            .definitions
+            .values()
+            .chain(&self.startup_definitions)
+            .flat_map(get_definition_expressions)
+            .collect();
+        if get_reached_key(self, Some(config), &keys, Roots::Expressions(expressions)).is_some() {
+            return None;
+        }
+        Some(report)
     }
 
     /// Source evidence for the exact successful standard shortcuts and their dependencies.
@@ -3116,6 +3191,26 @@ fn decline_index_overrides(
     root_visible: &Symbols,
 ) -> Result<IndexReplaced> {
     let mut replaced_index = IndexReplaced::default();
+    let allows_literal = || {
+        linker.options.origin.is_some_and(|origin| {
+            origin
+                .parent_runtime
+                .in_profile(linker.options.version, origin.java_profile)
+                == crate::model::ParentRuntime::ModeledTlcMasterJdk21
+                && origin.single_class_directory
+                && (origin.class_origin)("tlc2/overrides/TLCOverrides")
+                    == crate::model::ClassOrigin::Present
+                && origin.is_closed_except(
+                    linker
+                        .linked_modules
+                        .borrow()
+                        .keys()
+                        .map(|name| &**name)
+                        .chain([&*root.name]),
+                    &["tlc2/overrides/TLCOverrides"],
+                )
+        })
+    };
     for target in crate::java_overrides::get_index_targets(load_class)? {
         let is_arity = |arity: usize| target.arity.is_none_or(|target| target == arity);
         let label = format!("{}!{}", target.module, target.identifier);
@@ -3307,18 +3402,26 @@ fn decline_index_overrides(
                 .builtins
                 .insert(key, (label.clone(), target.is_quiet));
         }
+        let returned = target.returned_boolean.filter(|_| allows_literal());
         for (key, arity) in replaced {
             definitions.remove(&key);
             replaced_index
                 .definitions
                 .insert(key.clone(), (label.clone(), target.is_quiet));
+            let (name, flags) = match returned {
+                Some(value) => (Rc::from(if value { "TRUE" } else { "FALSE" }), 0),
+                None => (
+                    key.clone(),
+                    (tla_ir::Builtin::DECLINED | tla_ir::Builtin::INDEX_REPLACED) as u32,
+                ),
+            };
             linker.construct_builtin(
-                key.clone(),
+                key,
                 Builtin {
-                    intrinsic: None,
-                    name: key,
+                    intrinsic: returned.map(|_| Intrinsic::IndexedBoolean),
+                    name,
                     arity,
-                    flags: (tla_ir::Builtin::DECLINED | tla_ir::Builtin::INDEX_REPLACED) as u32,
+                    flags,
                     table: None,
                 },
             );
@@ -3418,6 +3521,51 @@ fn reject_index_builtins(
         ))),
         None => Ok(()),
     }
+}
+
+fn cached_scoped_read(
+    environment: &Environment,
+    startup: &crate::startup::StartupModel,
+    definition: &Rc<Definition>,
+    constrained: &FastSet<Name>,
+) -> Option<(Expr, Name)> {
+    if startup.read(definition) != crate::startup::Read::Attempted {
+        return None;
+    }
+    let read = match &definition.body.kind {
+        ExpressionKind::Identifier { .. } => &definition.body,
+        ExpressionKind::Apply { args, .. }
+            if args.len() == 1
+                && definition.body.reference().as_deref() == Some("PrintT")
+                && !definition.body.is_locally_resolved()
+                && environment.builtins.get("PrintT").is_some_and(|builtin| {
+                    builtin.table.is_none()
+                        && builtin.flags
+                            & (tla_ir::Builtin::DECLINED | tla_ir::Builtin::EXTERNAL_CLASS) as u32
+                            == 0
+                })
+                && !environment.substitutions.contains_key("PrintT") =>
+        {
+            &args[0]
+        }
+        _ => return None,
+    };
+    if read.is_locally_resolved() || !matches!(read.kind, ExpressionKind::Identifier { .. }) {
+        return None;
+    }
+    let key = read.reference()?;
+    let target = environment.substitutions.get(&key)?;
+    let body = &environment.definitions.get(target)?.body;
+    if !constrained.contains(&key)
+        || environment.substitutions.contains_key(target)
+        || environment.constants.contains_key(target)
+        || !(matches!(body.kind, ExpressionKind::Number { value, .. } if value.fract() == 0.0 && value >= i32::MIN as f64 && value <= i32::MAX as f64)
+            || matches!(body.kind, ExpressionKind::String { .. })
+            || get_literal_boolean(body).is_some())
+    {
+        return None;
+    }
+    Some((read.clone(), target.clone()))
 }
 
 fn check_body_evaluated_keys(
@@ -3522,6 +3670,7 @@ fn check_body_evaluated_keys(
     // effect TLC would show computing it there, and the configuration has no SPECIFICATION or
     // PROPERTY, every reference reads K's body. A K nothing else reads is a selection as any
     // other.
+    let startup_model = crate::startup::get_startup_model(environment);
     let constrained: FastSet<Name> = {
         let analyzer = environment.create_unsubstituted_level_analyzer();
         selected
@@ -3550,6 +3699,12 @@ fn check_body_evaluated_keys(
                     )
                 })
                 .is_some()
+                    || config.specification.is_none()
+                        && config.properties.is_empty()
+                        && startup_model.attempted.iter().any(|(definition, _)| {
+                            cached_scoped_read(environment, &startup_model, definition, &single)
+                                .is_some()
+                        })
             })
             .filter(|(_, key)| {
                 environment.definitions.get(key).is_some_and(|definition| {
@@ -3634,12 +3789,30 @@ fn check_body_evaluated_keys(
                     environment,
                     None,
                     &effects,
-                    Roots::Expressions(early.into_iter().map(|(_, body)| body).collect()),
+                    Roots::Expressions(early.iter().map(|(_, body)| body.clone()).collect()),
                 )
                 .is_some());
         let is_substitute_shown =
             get_reached_key(environment, None, &effects, Roots::Expressions(substitutes)).is_some();
-        let reached = (is_walked || is_early_shown || is_substitute_shown)
+        // These readers cache the substitute before processModelConstraints restores the
+        // constraint's own body. Keep their eager read bound to its startup target.
+        let kept = is_early_shown
+            .then(|| {
+                early
+                    .iter()
+                    .map(|(key, _)| {
+                        let definition = environment.definitions.get(key)?;
+                        if get_configured_names(config)
+                            .any(|name| root_key(environment, name) == *key)
+                        {
+                            return None;
+                        }
+                        cached_scoped_read(environment, &startup_model, definition, &constrained)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
+        let reached = (is_walked || is_early_shown && kept.is_none() || is_substitute_shown)
             .then(|| constrained.iter().next().cloned())
             .flatten();
         if let Some(key) = reached {
@@ -3648,6 +3821,9 @@ fn check_body_evaluated_keys(
                 .find(|(_, selected)| *selected == key)
                 .map_or(&*key, |(name, _)| *name);
             return decline(name);
+        }
+        for (read, target) in kept.into_iter().flatten() {
+            *read.resolved.key.borrow_mut() = Some(target);
         }
     }
     if let Some(key) = get_reached_key(
@@ -4904,11 +5080,11 @@ fn link_environment_once(
     // copy's own body (`def.getBody()`, a SubstInNode over the body an OpApplNode ignores the
     // substitute on), where every reference to it, the copy's too, reads the substitute
     // (`lookup` follows a SubstInNode's body to its tool object).
-    let is_copy_substituted = config
+    let copied_substitutions: Vec<_> = config
         .substitutions
         .iter()
         .filter(|substitution| substitution.module.is_some())
-        .any(|substitution| {
+        .filter(|substitution| {
             get_scoped_keys(&substitution.name, substitution.module.as_deref())
                 .iter()
                 .any(|key| {
@@ -4922,7 +5098,9 @@ fn link_environment_once(
                     .is_some_and(|symbol| {
                         selected_keys.contains(&symbol.key) && symbol.key.contains('#')
                     })
-        });
+        })
+        .map(|substitution| substitution.name.as_str())
+        .collect();
     for assignment in assignments {
         for key in get_scoped_keys(&assignment.name, assignment.module.as_deref()) {
             if assignment.module.is_some() && hidden_scoped_keys.contains(&key) {
@@ -5424,7 +5602,6 @@ fn link_environment_once(
         .iter()
         .chain(&config.next)
         .chain(&config.specification)
-        .chain(&config.invariants)
         .chain(&config.properties)
         .chain(&config.constraints)
         .chain(&config.action_constraints)
@@ -6283,10 +6460,42 @@ fn link_environment_once(
             "a module-scoped configuration value of a definition an unnamed INSTANCE copies under a name the configuration selects".to_owned(),
         ));
     }
-    if is_copy_substituted {
-        return Err(FrontError::NotYet(
-            "a module-scoped substitution of a definition an unnamed INSTANCE copies under a name the configuration selects".to_owned(),
-        ));
+    for name in copied_substitutions {
+        let selected = &linked_root
+            .visible
+            .get(name)
+            .expect("selected root name")
+            .key;
+        let original = environment.pre_override_headers.get(selected);
+        let constraint = config
+            .constraints
+            .iter()
+            .chain(&config.action_constraints)
+            .filter(|entry| entry.as_str() == name)
+            .count();
+        let is_constraint_only = constraint > 0
+            && constraint
+                == get_configured_names(config)
+                    .filter(|entry| *entry == name)
+                    .count();
+        if is_constraint_only
+            && get_override(selected, 0)
+                .is_some_and(|(target, _)| body_operators.contains_key(&target))
+            && let Some(original) = original
+            && matches!(&original.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
+            && environment
+                .create_unsubstituted_level_analyzer()
+                .analyze_definition(original, &crate::levels::Scope::default())
+                .is_ok_and(|levels| levels.data.level > crate::levels::CONSTANT_LEVEL)
+        {
+            environment
+                .definitions
+                .insert(Rc::from(name), original.clone());
+        } else {
+            return Err(FrontError::NotYet(
+                "a module-scoped substitution of a definition an unnamed INSTANCE copies under a name the configuration selects".to_owned(),
+            ));
+        }
     }
     match check_selected_scoped_values(&environment, config, &selected_scoped_keys)? {
         ScopedSelection::Kept { is_let_instanced } => {
@@ -8441,6 +8650,7 @@ mod deferred_origin_tests {
                             let origin = ModelOrigin {
                                 parent_runtime,
                                 resolved_class: None,
+                                single_class_directory: false,
                                 module_source_reads: None,
                                 legacy_metadata,
                                 java_profile,

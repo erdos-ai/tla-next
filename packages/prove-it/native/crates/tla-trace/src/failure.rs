@@ -359,6 +359,7 @@ pub struct StartupUntil {
     pub random: u64,
     /// Whether it computed the last of them, which it keeps, rather than failed on it.
     pub is_last_computed: bool,
+    pub is_last_failed: bool,
 }
 
 /// An assumption as TLC checks it, where the engine checked those before it.
@@ -715,7 +716,7 @@ impl<'ir> Rebuilder<'ir> {
             evaluator.current = vec![None; width];
             evaluator.next = vec![None; width];
             evaluator.level = 0;
-            evaluator.startup_limit = Some(count);
+            evaluator.startup_limit = Some((count, usize::MAX));
             let computed = run(evaluator.compute_startup_drawing());
             evaluator.startup_limit = None;
             computed?;
@@ -724,12 +725,12 @@ impl<'ir> Rebuilder<'ir> {
                 .as_ref()
                 .ok_or_else(|| Unsupported("the startup's generator".into()))?
                 .state();
-            let is_last_computed = count
+            let last = count
                 .checked_sub(1)
                 .and_then(|last| ir.model.startup.definitions.get(last))
-                .is_some_and(|&index| {
-                    evaluator.is_startup_computed(ir.definitions[index as usize])
-                });
+                .map(|&index| ir.definitions[index as usize]);
+            let is_last_computed = last.is_some_and(|node| evaluator.is_startup_computed(node));
+            let is_last_failed = last.is_some_and(|node| evaluator.failed_startup.contains(&node));
             let warnings = evaluator
                 .printed
                 .iter()
@@ -741,8 +742,55 @@ impl<'ir> Rebuilder<'ir> {
                 writes: evaluator.register_writes,
                 random,
                 is_last_computed,
+                is_last_failed,
             })
         })
+    }
+
+    pub fn failing_startup_dependent(
+        &mut self,
+        order: usize,
+        prints: usize,
+        random: u64,
+    ) -> Option<(usize, u64)> {
+        let evaluator = self.evaluator();
+        let &(before, index) = evaluator.ir.model.startup.dependents.get(order)?;
+        evaluator.startup_limit = Some((before as usize, order));
+        evaluator.level = 0;
+        evaluator.compute_startup_drawing().ok()?;
+        let node = evaluator.ir.definitions[index as usize];
+        let definition = evaluator.definition(node);
+        if !matches!(&definition.form, DefinitionForm::Operator(params) if params.is_empty()) {
+            return None;
+        }
+        let body = definition.body;
+        if evaluator.may_reach_unseen_effects(body)
+            || evaluator.random?.state() != random
+            || evaluator
+                .printed
+                .iter()
+                .filter(|event| matches!(event, crate::OutputEvent::Print(_)))
+                .count()
+                != prints
+        {
+            return None;
+        }
+        let output = evaluator.printed.len();
+        let writes = evaluator.register_writes;
+        let unfollowed = evaluator.unfollowed_print_normalizations;
+        evaluator.is_processing_constants = true;
+        evaluator.is_starting = true;
+        let error = evaluator.evaluate_startup_dependent(body).err()?;
+        if error.message.is_none()
+            || evaluator.register_writes != writes
+            || evaluator.unfollowed_print_normalizations != unfollowed
+            || evaluator.printed[output..]
+                .iter()
+                .any(|event| matches!(event, crate::OutputEvent::Warning(_)))
+        {
+            return None;
+        }
+        Some((evaluator.printed.len() - output, evaluator.random?.state()))
     }
 
     /// Evaluates the startup's definitions as TLC does, to confirm each the search found failing

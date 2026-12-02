@@ -98,6 +98,13 @@ const EAGER_ARGUMENT_BUILTINS: &[&str] = &[
     "Cardinality",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repeatability {
+    ActionWalk,
+    ObservedEffects,
+    ActionSplit,
+}
+
 const EFFECT_BUILTINS: &[&str] = &[
     "Print",
     "PrintT",
@@ -1432,7 +1439,7 @@ impl<'a> Compiler<'a> {
         is_enumerated
     }
 
-    fn is_plain_builtin(&self, name: &Name, builtin: &str) -> bool {
+    pub(crate) fn is_plain_builtin(&self, name: &Name, builtin: &str) -> bool {
         !name.is_local
             && matches!(name.resolution, Resolution::Builtin(index)
                 if self.builtin_name(index) == builtin
@@ -2556,6 +2563,10 @@ impl<'a> Compiler<'a> {
                                 self.are_arguments_effect_free(args, context)
                             }
                     }
+                    Resolution::Builtin(_) if self.is_eager_json_print(node) => true,
+                    Resolution::Builtin(index)
+                        if self.ir.builtins[index as usize].flags & Builtin::TABLE != 0
+                            && matches!(args.as_slice(), [arg] if self.is_eager_print_operand(*arg)) => true,
                     Resolution::Builtin(index) => match self.builtin_name(index) {
                         // TLC evaluates the operands of a builtin it implements in Java once
                         // each, in order, before it computes (`OpValue.eval`), as the engine
@@ -3137,7 +3148,11 @@ impl<'a> Compiler<'a> {
                     Resolution::Builtin(index) if self.builtin_name(index) == "PrintT"));
         matches!(&definition.form, DefinitionForm::Operator(params) if params.is_empty())
             && definition.flags & Definition::SUBSTITUTED == 0
-            && self.is_repeatable(definition.body, &mut HashSet::new(), true)
+            && self.is_repeatable(
+                definition.body,
+                &mut HashSet::new(),
+                Repeatability::ObservedEffects,
+            )
             && !self.may_read_state(definition.body, &mut HashSet::new())
             && (self.has_failing_set_print(index)
                 || !self.may_be_lazy_or_print(definition.body, &mut HashSet::new(), true)
@@ -3739,20 +3754,47 @@ impl<'a> Compiler<'a> {
     /// TLC computes as it starts, and no builtin whose value depends on when or how often TLC
     /// evaluates it.
     pub(crate) fn is_walk_repeatable(&self, node: NodeId, seen: &mut HashSet<NodeId>) -> bool {
-        self.is_repeatable(node, seen, false)
+        self.is_repeatable(node, seen, Repeatability::ActionWalk)
     }
 
-    fn is_repeatable(
-        &self,
-        node: NodeId,
-        seen: &mut HashSet<NodeId>,
-        is_effect_seen: bool,
-    ) -> bool {
+    pub(crate) fn is_action_split_quiet(&self) -> bool {
+        let model = &self.ir.model;
+        let mut seen = HashSet::new();
+        let mut quiet = |node| self.is_repeatable(node, &mut seen, Repeatability::ActionSplit);
+        if model.next.is_some_and(|node| !quiet(node)) {
+            return false;
+        }
+        let mut pending: Vec<_> = model.scope.into_iter().collect();
+        let mut scopes = HashSet::new();
+        while let Some(index) = pending.pop() {
+            if !scopes.insert(index) {
+                continue;
+            }
+            let entry = &self.ir.scopes[index as usize];
+            pending.extend(entry.parent);
+            match entry.binding {
+                tla_ir::ScopeBinding::Value(_) => {}
+                tla_ir::ScopeBinding::Thunk { expression, scope }
+                | tla_ir::ScopeBinding::Closure {
+                    body: expression,
+                    scope,
+                    ..
+                } if quiet(expression) => pending.extend(scope),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn is_repeatable(&self, node: NodeId, seen: &mut HashSet<NodeId>, mode: Repeatability) -> bool {
         let (node, kind) = self.node(node);
         if !seen.insert(node) {
             return true;
         }
         let is_repeatable = match kind {
+            NodeKind::Except { .. } if mode == Repeatability::ActionSplit => {
+                !self.ir.model.is_warning_enabled
+            }
             NodeKind::Enabled(_)
             | NodeKind::BoxAction { .. }
             | NodeKind::AngleAction { .. }
@@ -3761,8 +3803,22 @@ impl<'a> Compiler<'a> {
             | NodeKind::WeakFairness { .. }
             | NodeKind::StrongFairness { .. }
             | NodeKind::Subexpression(_) => false,
-            NodeKind::Identifier(name) | NodeKind::Apply { name, .. } if !name.is_local => {
+            NodeKind::Identifier(name)
+            | NodeKind::Apply { name, .. }
+            | NodeKind::OperatorReference(name)
+                if !name.is_local
+                    && (mode == Repeatability::ActionSplit
+                        || !matches!(kind, NodeKind::OperatorReference(_))) =>
+            {
                 match name.resolution {
+                    Resolution::Builtin(index)
+                        if mode == Repeatability::ActionSplit
+                            && self.ir.builtins[index as usize].flags
+                                & (Builtin::DECLINED | Builtin::EXTERNAL_CLASS)
+                                != 0 =>
+                    {
+                        false
+                    }
                     Resolution::Builtin(index) => match self.builtin_name(index) {
                         "Print"
                         | "PrintT"
@@ -3772,7 +3828,8 @@ impl<'a> Compiler<'a> {
                         | "RandomSubsetSet"
                         | "RandomSetOfSubsets"
                         | "TestRandomSetOfSubsets"
-                        | "TLCSet" => is_effect_seen,
+                        | "TLCSet" => mode == Repeatability::ObservedEffects,
+                        "Serialize" | "Deserialize" if mode == Repeatability::ActionSplit => false,
                         name => !matches!(
                             name,
                             "\\cdot"
@@ -3794,19 +3851,26 @@ impl<'a> Compiler<'a> {
                     // TLC computes a constant definition once, as it starts.
                     Resolution::Definition(index) => {
                         let definition = self.definition(self.ir.definitions[index as usize]);
-                        definition.flags & Definition::NORMALIZED != 0
-                            || self.is_repeatable(definition.body, seen, is_effect_seen)
+                        (mode != Repeatability::ActionSplit
+                            && definition.flags & Definition::NORMALIZED != 0)
+                            || self.is_repeatable(definition.body, seen, mode)
                     }
                     _ => true,
                 }
             }
             _ => true,
         };
+        if mode == Repeatability::ActionSplit
+            && let NodeKind::SetFilter { bound, .. } = kind
+            && !self.is_repeatable(bound.set, seen, mode)
+        {
+            return false;
+        }
         is_repeatable
             && kind
                 .children()
                 .into_iter()
-                .all(|child| self.is_repeatable(child, seen, is_effect_seen))
+                .all(|child| self.is_repeatable(child, seen, mode))
     }
 
     // Whether TLC may keep the value of an expression lazy, a set it enumerates in its own order

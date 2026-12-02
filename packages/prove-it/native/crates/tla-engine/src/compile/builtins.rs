@@ -622,6 +622,9 @@ impl Compiler<'_> {
             self.is_ranking = true;
             let operand = self.operand(&operands[0])?;
             let construction = self.construction_of(&operands[0]);
+            let combined = name == "ToJsonArray"
+                && operands[0].slot.is_none()
+                && matches!(self.node(operands[0].node).1, NodeKind::Apply { name, .. } if self.is_plain_builtin(name, "@@"));
             // `Json.getNode` writes a RecordValue and a FcnRcdValue as `getObjectNode` does, as
             // ToJsonObject writes them.
             if name == "ToJson"
@@ -639,7 +642,7 @@ impl Compiler<'_> {
                 ..leaf(
                     eval(move |machine| {
                         let value = evaluate(machine)?;
-                        to_json_conversion(machine, value, &construction, is_object)
+                        to_json_conversion(machine, value, &construction, is_object, combined)
                     }),
                     operand.footprint.clone(),
                 )
@@ -1260,23 +1263,59 @@ impl Compiler<'_> {
             .into_iter()
             .map(|argument| argument.eval)
             .collect();
+        enum Key {
+            Value(Id),
+            UnsortableSet,
+            Unknown,
+        }
         let mut rows = Vec::new();
         let phase_known = ir.builtins[index as usize].flags & Builtin::TABLE_PHASE_KNOWN != 0;
-        for &(arguments, value) in &ir.builtins[index as usize].table {
-            if phase_known {
-                rows.push((
-                    arguments.and_then(|index| self.intern_value(index).ok()),
-                    value.and_then(|index| self.intern_value(index).ok()),
-                ));
+        let missing = "unsupported: a value of an operator's table the IR can't hold";
+        for &(arguments, result) in &ir.builtins[index as usize].table {
+            if !phase_known && (arguments.is_none() || result.is_none()) {
+                return unsupported("a value of an operator's table the IR can't hold");
+            }
+            let arguments = arguments.map(|index| &ir.values.list[index as usize]);
+            let keys = match arguments {
+                Some(tla_ir::Value::IntervalFunction {
+                    class: 2,
+                    low: 1,
+                    range,
+                }) => {
+                    let mut keys = Vec::with_capacity(range.len());
+                    for argument in range {
+                        keys.push(match self.intern(argument) {
+                            Ok(id) => Key::Value(id),
+                            Err(error) if !phase_known => return Err(error),
+                            Err(_) if argument.scalar_set_elements().is_some() => {
+                                Key::UnsortableSet
+                            }
+                            Err(_) => Key::Unknown,
+                        });
+                    }
+                    Ok(keys)
+                }
+                None => Err(missing),
+                Some(value) => {
+                    let tuple = self.intern(value)?;
+                    if self.store.kind_of(tuple) == KIND_TUPLE {
+                        Ok((0..self.store.size_of(tuple))
+                            .map(|i| Key::Value(self.store.get_range_value(tuple, i)))
+                            .collect())
+                    } else {
+                        Err("unsupported: an operator table without an argument tuple")
+                    }
+                }
+            };
+            let result = if phase_known {
+                result.and_then(|index| self.intern_value(index).ok())
             } else {
-                let (Some(arguments), Some(value)) = (arguments, value) else {
+                let Some(index) = result else {
                     return unsupported("a value of an operator's table the IR can't hold");
                 };
-                rows.push((
-                    Some(self.intern_value(arguments)?),
-                    Some(self.intern_value(value)?),
-                ));
-            }
+                Some(self.intern_value(index)?)
+            };
+            rows.push((keys, result));
         }
         Ok(leaf(
             eval(move |machine| {
@@ -1284,26 +1323,31 @@ impl Compiler<'_> {
                     .iter()
                     .map(|evaluate| evaluate(machine))
                     .collect::<Outcome<Vec<Id>>>()?;
-                let tuple = machine.store.tuple_of(&values);
-                for &(key, value) in &rows {
-                    let key = key.ok_or(Bail(
-                        "unsupported: a value of an operator's table the IR can't hold",
-                    ))?;
-                    if machine.store.kind_of(key) != KIND_TUPLE {
-                        return Err(Bail(
-                            "unsupported: an operator table without an argument tuple",
-                        ));
-                    }
-                    if machine.store.size_of(key) as usize != values.len() {
+                'rows: for (keys, result) in &rows {
+                    let keys = keys.as_ref().map_err(|&reason| Bail(reason))?;
+                    if keys.len() != values.len() {
                         return Err(Bail(
                             "an operator's table applied to the wrong number of arguments",
                         ));
                     }
-                    if machine.store.equals(key, tuple)? {
-                        return value.ok_or(Bail(
-                            "unsupported: a value of an operator's table the IR can't hold",
-                        ));
+                    for (key, &value) in keys.iter().zip(&values) {
+                        match key {
+                            Key::Value(key) if machine.store.equals(*key, value)? => {}
+                            Key::Value(_) => continue 'rows,
+                            Key::UnsortableSet
+                                if value == TRUE
+                                    || value == FALSE
+                                    || matches!(
+                                        machine.store.kind_of(value),
+                                        KIND_INT | KIND_STRING | KIND_SET
+                                    ) =>
+                            {
+                                return Err(Bail("values TLC can't compare"));
+                            }
+                            _ => return Err(Bail(missing)),
+                        }
                     }
+                    return result.ok_or(Bail(missing));
                 }
                 Err(Bail("an operator's table applied outside its rows"))
             }),
@@ -1524,7 +1568,15 @@ impl Compiler<'_> {
         ))
     }
 
-    fn is_eager_print_operand(&self, node: NodeId) -> bool {
+    pub(super) fn is_eager_json_print(&self, node: NodeId) -> bool {
+        matches!(self.node(node).1, NodeKind::Apply { name, args }
+            if !name.is_local && matches!(name.resolution, Resolution::Builtin(index)
+                if matches!(self.builtin_name(index), "ToJson" | "ToJsonArray" | "ToJsonObject")
+                    && self.ir.builtins[index as usize].flags & Builtin::PINNED_STANDARD_SOURCES != 0)
+                && matches!(args.as_slice(), [arg] if self.is_eager_print_operand(*arg)))
+    }
+
+    pub(super) fn is_eager_print_operand(&self, node: NodeId) -> bool {
         let is_quiet = |node: NodeId| self.is_walk_repeatable(node, &mut HashSet::new());
         let is_direct_print = |node: NodeId| match self.node(node).1 {
             NodeKind::Apply { name, args, .. } if !name.is_local => {
@@ -1756,7 +1808,8 @@ impl Compiler<'_> {
             .iter()
             .map(|operand| {
                 let mut inner = operand.context.without_print();
-                if self.is_random_element_print_operand(operand.node)
+                if self.is_eager_json_print(operand.node)
+                    || self.is_random_element_print_operand(operand.node)
                     || self.is_kept_draw_print_operand(operand.node, &operand.context)
                     || self.is_random_set_cardinality(operand.node)
                     || self.is_applied_test_draws(operand.node)
@@ -4482,13 +4535,37 @@ impl Compiler<'_> {
                 } else {
                     compiled
                 };
+                // UnionValue.member visits the outer enumeration in normalized order and stops
+                // at the first member set that contains the element.
+                let literal_sets = |node| {
+                    self.is_total_merge_literal_set(node)
+                        || matches!(self.node(node).1, NodeKind::Apply { name, args }
+                            if !name.is_local && matches!(name.resolution, Resolution::Builtin(i)
+                                if self.builtin_name(i) == "..")
+                            && args.iter().all(|&arg| self.merge_scalar_kind(arg) == Some(KIND_INT)))
+                };
+                let union_member = if only.is_none()
+                    && !is_enumerated
+                    && !operands[0].is_param
+                    && matches!(self.node(operands[0].node).1, NodeKind::SetEnumeration(sets)
+                        if sets.iter().copied().all(literal_sets))
+                {
+                    reference.clone().map(|union| {
+                        member(move |machine, element| union(machine)?.contains(machine, element))
+                    })
+                } else {
+                    None
+                };
                 Compiled {
                     is_normalized: is_enumerated,
                     is_enumerated,
                     are_elements_in_order: outer.are_elements_of_elements_in_order,
                     is_reference_exact: reference.is_some(),
                     reference,
-                    member: only.as_ref().map(|only| self.member_test(only)),
+                    member: only
+                        .as_ref()
+                        .map(|only| self.member_test(only))
+                        .or(union_member),
                     parts: only.as_ref().map(Self::parts_of),
                     ..compiled
                 }
@@ -5752,6 +5829,7 @@ fn to_json_conversion(
     value: Id,
     construction: &Construction,
     is_object: bool,
+    combined: bool,
 ) -> Outcome<Id> {
     match construction {
         Construction::Tuple(_) if is_object => {
@@ -5815,9 +5893,9 @@ fn to_json_conversion(
         // A FcnRcdValue holds its keys in their sorted order, as the store does where they are of
         // one kind, whose texts differ, so only the values' own keys may be held otherwise
         // (`getObjectNode`; a JsonObject keeps one member of a text).
-        Construction::Function(..)
-            if machine.store.kind_of(value) == tla_values::store::KIND_FUNCTION
-                && machine.store.size_of(value) > 1 =>
+        _ if (combined || matches!(construction, Construction::Function(..)))
+            && machine.store.kind_of(value) == KIND_FUNCTION
+            && machine.store.size_of(value) > 1 =>
         {
             json::check_json_string_value(&machine.store, value)?;
             let store = &machine.store;

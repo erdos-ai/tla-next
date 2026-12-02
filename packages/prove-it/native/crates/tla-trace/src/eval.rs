@@ -996,8 +996,9 @@ pub struct Evaluator<'ir> {
     /// at a limit of its own, which TLC may compute and warn on as it starts.
     searched_unwarned: HashSet<NodeId>,
     searched_effects: HashMap<NodeId, (usize, bool)>,
+    searched_warnings: HashMap<NodeId, Vec<tla_ir::RuntimeWarning>>,
     searched_unworded: HashSet<NodeId>,
-    pub(crate) startup_limit: Option<usize>,
+    pub(crate) startup_limit: Option<(usize, usize)>,
     chosen: HashMap<NodeId, Value>,
     pub current: Vec<Option<Value>>,
     pub next: Vec<Option<Value>>,
@@ -2629,6 +2630,7 @@ impl<'ir> Evaluator<'ir> {
             searched_unwarned: HashSet::new(),
             varying_tlc_gets: 0,
             searched_effects: HashMap::new(),
+            searched_warnings: HashMap::new(),
             searched_unworded: HashSet::new(),
             startup_limit: None,
             chosen: HashMap::new(),
@@ -6717,6 +6719,23 @@ impl<'ir> Evaluator<'ir> {
         computed
     }
 
+    pub(crate) fn evaluate_startup_dependent(&mut self, body: NodeId) -> Evaluated<Value> {
+        let outer = self.call_stack.replace(CallStack {
+            is_unsourced: true,
+            ..CallStack::default()
+        });
+        let counts = self.startup_failure_counts();
+        let result = self.evaluate(body, &Context::default());
+        let unsure = result
+            .as_ref()
+            .is_err_and(|error| self.is_unsure_startup_failure(error, counts));
+        self.call_stack = outer;
+        if unsure {
+            return fail("a dependent of a failed startup definition whose failure is uncertain");
+        }
+        result
+    }
+
     fn compute_startup_definitions(&mut self) -> Evaluated<()> {
         let ir = self.ir;
         // TLC seeds its main-thread generator once for the entire REPL session.
@@ -6725,17 +6744,40 @@ impl<'ir> Evaluator<'ir> {
             None => JavaRandom::seeded(ir.model.random_seed),
         });
         let substitutes = ir.model.startup.substitutes.iter().map(|&(_, index)| index);
-        let limit = self
+        let definitions = &ir.model.startup.definitions;
+        let (count, through) = self
             .startup_limit
-            .map(|count| ir.model.startup.substitutes.len() + count);
-        for (at, index) in substitutes
-            .chain(ir.model.startup.definitions.iter().copied())
-            .enumerate()
-        {
-            if limit.is_some_and(|limit| at >= limit) {
-                break;
+            .unwrap_or((definitions.len(), usize::MAX));
+        let mut dependents = ir.model.startup.dependents.iter().take(through).peekable();
+        let mut order: Vec<_> = substitutes.map(|index| (index, false)).collect();
+        for position in 0..=count.min(definitions.len()) {
+            while let Some(&(_, index)) = dependents.next_if(|&&(at, _)| at as usize == position) {
+                order.push((index, true));
             }
+            if position < count
+                && let Some(&index) = definitions.get(position)
+            {
+                order.push((index, false));
+            }
+        }
+        for (index, dependent) in order {
             let node = ir.definitions[index as usize];
+            if dependent {
+                if self.failed_startup.is_empty() || self.cache.contains_key(&(node, false)) {
+                    continue;
+                }
+                let definition = self.definition(node);
+                if matches!(&definition.form, DefinitionForm::Operator(params) if params.is_empty())
+                {
+                    let body = definition.body;
+                    let result = self.evaluate_startup_dependent(body);
+                    if let Ok(value) = result {
+                        self.cache.insert((node, false), value.clone());
+                        self.cache.insert((node, true), value);
+                    }
+                }
+                continue;
+            }
             // `processConstantDefns`: TLC swallows whatever a constant definition throws and keeps
             // it as an operator, evaluated again, and failing again, where it is used: before the
             // same effects, none where it printed, drew and set no register before it failed here.
@@ -6768,6 +6810,17 @@ impl<'ir> Evaluator<'ir> {
                 _ => self.evaluate(definition.body, &Context::default()),
             };
             let is_searched_failing = self.searched_failing.contains(&node);
+            if let Some(warnings) = self.searched_warnings.get(&node)
+                && self.printed[output_start..]
+                    .iter()
+                    .filter_map(|output| match output {
+                        crate::OutputEvent::Warning(warning) => Some(warning),
+                        _ => None,
+                    })
+                    .ne(warnings)
+            {
+                return fail("a failed startup definition that replayed with different warnings");
+            }
             // A print the search couldn't compute is one TLC computes, as PrintT's TRUE, only
             // where the evaluator computes it.
             if self.searched_unworded.contains(&node) && !matches!(evaluated, Ok(Value::Bool(true)))
@@ -7129,6 +7182,8 @@ impl<'ir> Evaluator<'ir> {
                 StartupCheck::None => {}
                 StartupCheck::Failing => {
                     self.searched_failing.insert(node);
+                    self.searched_warnings
+                        .insert(node, definition.warnings.clone());
                 }
                 StartupCheck::Limited => {
                     self.searched_limited.insert(node);
@@ -13718,6 +13773,40 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
+    fn table_key(&mut self, index: Index, phase_known: bool) -> Evaluated<Value> {
+        match self.value(index) {
+            Err(error) if phase_known => {
+                let tla_ir::Value::IntervalFunction {
+                    class: 2,
+                    low: 1,
+                    range,
+                } = &self.ir.values.list[index as usize]
+                else {
+                    return Err(error);
+                };
+                let mut keys = Vec::with_capacity(range.len());
+                for key in range {
+                    keys.push(match self.convert(key) {
+                        Err(error) => {
+                            let Some(elements) = key.scalar_set_elements() else {
+                                return Err(error);
+                            };
+                            Value::unsorted(
+                                elements
+                                    .iter()
+                                    .map(|v| self.convert(v))
+                                    .collect::<Evaluated<_>>()?,
+                            )
+                        }
+                        Ok(key) => key,
+                    });
+                }
+                Ok(Value::tuple(keys))
+            }
+            result => result,
+        }
+    }
+
     // An operator's table as `OpRcdValue.toString` prints it, pretty printed: `{ <0, 1>, <2, 3>}`,
     // each row its arguments and then its value.
     fn table_text(&mut self, table: &[(Option<Index>, Option<Index>)]) -> Evaluated<String> {
@@ -13841,17 +13930,16 @@ impl<'ir> Evaluator<'ir> {
             for operand in operands {
                 arguments.push(self.operand(operand)?);
             }
-            let arguments = Value::tuple(arguments);
-            for &(row, value) in &builtin.table {
+            'rows: for &(row, value) in &builtin.table {
                 if builtin.flags & Builtin::TABLE_PHASE_KNOWN == 0 && value.is_none() {
                     return fail("a value of an operator's table the IR can't hold");
                 }
                 let Some(row) = row else {
                     return fail("a value of an operator's table the IR can't hold");
                 };
-                let row = self.value(row)?;
+                let row = self.table_key(row, builtin.flags & Builtin::TABLE_PHASE_KNOWN != 0)?;
                 // `OpRcdValue.eval` tests the number of arguments at each row.
-                if as_tuple(&row).map(<[Value]>::len) != Some(operands.len()) {
+                let Some(keys) = as_tuple(&row).filter(|keys| keys.len() == operands.len()) else {
                     return fail_runtime(
                         "an operator's table applied to the wrong number of arguments",
                         format!(
@@ -13859,21 +13947,30 @@ impl<'ir> Evaluator<'ir> {
                             self.table_text(&builtin.table)?
                         ),
                     );
+                };
+                for (key, arg) in keys.iter().zip(&arguments) {
+                    // The raw configured set has no source for a FingerprintException when
+                    // SetEnumValue.equals prints it in an error about a scalar argument.
+                    if let Value::Unsorted(set) = key
+                        && matches!(arg, Value::Bool(_) | Value::Int(_) | Value::Str(_))
+                    {
+                        return Err(crate::value::unsorted_failure(set));
+                    }
+                    if !equals(key, arg)? {
+                        continue 'rows;
+                    }
                 }
-                if equals(&row, &arguments)? {
-                    let Some(value) = value else {
-                        return fail("a value of an operator's table the IR can't hold");
-                    };
-                    return self.configuration_value(value);
-                }
+                let Some(value) = value else {
+                    return fail("a value of an operator's table the IR can't hold");
+                };
+                return self.configuration_value(value);
             }
             return fail_runtime(
                 "an operator's table applied outside its rows",
                 format!(
                     "Attempted to apply operator:\n{}\nto arguments ({}), which is undefined.",
                     self.table_text(&builtin.table)?,
-                    as_tuple(&arguments)
-                        .unwrap_or_default()
+                    arguments
                         .iter()
                         .map(format_value)
                         .collect::<Vec<_>>()

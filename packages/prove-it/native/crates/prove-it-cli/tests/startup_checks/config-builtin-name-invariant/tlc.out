@@ -1,0 +1,6 @@
+exit 151
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module M
+Linting of module M
+Error: The invariant of Nat is equal to <Java Method: public static tlc2.value.impl.Value tlc2.module.Integers.Nat()>

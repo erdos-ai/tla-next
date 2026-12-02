@@ -135,18 +135,8 @@ pub struct Startup {
     /// The constant definitions the configuration names, in TLC's order.
     pub predicates: Vec<StartupPredicate>,
     pub symmetry: Option<StartupSymmetry>,
-    /// The exception `Tool.getActions` throws as TLC builds its `Tool`, after the symmetry, on a
-    /// literal it reaches as an action (`get_next_literal`), as TLC reports it after
-    /// `UNEXPECTED_HEAD`.
-    pub next_failure: Option<String>,
-    /// Whether `Tool.getActions` reaches a variable or a constant as it builds its `Tool`, after
-    /// the symmetry, where it fails casting its declaration to a definition
-    /// (`reaches_next_declaration`), which the engine declines.
-    pub is_next_declaration: bool,
-    /// Whether `Tool.getActions` takes an operator's application with arguments whole, where it
-    /// catches the cast of a variable or a constant in its body (`reaches_application_cast`),
-    /// which the engine declines.
-    pub is_next_application_cast: bool,
+    /// The exception Tool.getActions throws after computing symmetry, or an unsupported split.
+    pub next_failure: Outcome<Option<String>>,
     pub assumptions: Vec<(Eval, String, NodeId)>,
 }
 
@@ -209,7 +199,7 @@ pub struct StartupSymmetry {
     pub definition: Eval,
     pub permuted_sets: Vec<(String, Option<Eval>)>,
     /// The exception `Tool.getSymmetryPerms` throws on a body whose value's class the engine
-    /// knows, a number or a string, which isn't a set: its class and message, as TLC reports them
+    /// knows isn't a set enumeration: its class and message, as TLC reports them
     /// after `UNEXPECTED_HEAD`.
     pub failure: Option<&'static str>,
     /// How TLC holds the elements of the body's value, which it requires to be function records.
@@ -260,9 +250,33 @@ fn get_next_literal(ir: &Ir) -> Option<String> {
     }
 }
 
-/// Why the engine declines a next-state relation `Tool.getActions` fails on with a
-/// ClassCastException.
-pub const NEXT_DECLARATION: &str = "a variable or a constant TLC's splitting of the next-state relation reaches, which it fails to cast to a definition as it starts";
+fn next_split_failure(compiler: &Compiler<'_>, ir: &Ir) -> Outcome<Option<String>> {
+    let cast = ir
+        .model
+        .startup
+        .next_cast
+        .or_else(|| reaches_next_declaration(ir).then_some(tla_ir::NextCast::Declaration));
+    if let Some(cast) = cast {
+        if !compiler.is_action_split_quiet() {
+            return Err(Bail(
+                "effects before a next-state action fails to cast to a definition",
+            ));
+        }
+        let class = match cast {
+            tla_ir::NextCast::Declaration => "OpDeclNode",
+            tla_ir::NextCast::Parameter => "FormalParamNode",
+        };
+        return Ok(Some(format!(
+            "java.lang.ClassCastException\n: class tla2sany.semantic.{class} cannot be cast to class tla2sany.semantic.OpDefNode (tla2sany.semantic.{class} and tla2sany.semantic.OpDefNode are in unnamed module of loader 'app')"
+        )));
+    }
+    if reaches_application_cast(ir) {
+        return Err(Bail(NEXT_APPLICATION_CAST));
+    }
+    Ok(get_next_literal(ir).map(|image| format!(
+        "java.lang.RuntimeException\n: The next state relation is not a boolean expression.\n{image}"
+    )))
+}
 
 // Whether `Tool.getActions` reaches a variable or a constant on its way through the body of the
 // definition the configuration's NEXT names, or through the action of a SPECIFICATION's
@@ -1437,7 +1451,9 @@ impl EngineContext {
                         _ => unreachable!("a definition's node"),
                     };
                     let failure = match &ir.nodes.arena[body as usize].kind {
-                        NodeKind::Number(_) | NodeKind::String(_) => {
+                        NodeKind::Apply { name, args }
+                            if args.len() == 2 && compiler.is_plain_builtin(name, "..") =>
+                        {
                             Some(NOT_A_SET_OF_FUNCTIONS)
                         }
                         _ => None,
@@ -1466,14 +1482,7 @@ impl EngineContext {
                     })
                 })
                 .transpose()?,
-            next_failure: get_next_literal(ir).map(|image| {
-                format!(
-                    "java.lang.RuntimeException\n: The next state relation is not a boolean expression.\n{image}"
-                )
-            }),
-            is_next_declaration: reaches_next_declaration(ir)
-                || model.startup.is_next_constant_cast,
-            is_next_application_cast: reaches_application_cast(ir),
+            next_failure: next_split_failure(compiler, ir),
             assumptions: model
                 .startup
                 .assumptions
@@ -1784,6 +1793,7 @@ impl EngineContext {
         };
         let next = model
             .next
+            .filter(|_| !matches!(startup.next_failure, Ok(Some(_))))
             .map(|next| {
                 compiler.compile_action(
                     next,

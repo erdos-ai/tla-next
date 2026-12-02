@@ -1249,6 +1249,25 @@ impl Reporter for Relay<'_> {
         })
     }
 
+    fn failing_startup_dependent(
+        &mut self,
+        order: usize,
+        prints: usize,
+        random: u64,
+    ) -> Option<LeftStartup> {
+        if self.is_mp_debug || self.ir.model.startup.symmetry.is_some() {
+            return None;
+        }
+        let mut rebuilder = Rebuilder::new(self.ir).ok()?;
+        rebuilder.set_workers(self.workers);
+        let (prints, random) = rebuilder.failing_startup_dependent(order, prints, random)?;
+        Some(LeftStartup {
+            failed: true,
+            prints,
+            random,
+        })
+    }
+
     fn computes_left_startup(
         &mut self,
         position: usize,
@@ -1267,10 +1286,11 @@ impl Reporter for Relay<'_> {
         let after = compute(position + 1)?;
         (before.prints == printed
             && before.random == random
-            && after.is_last_computed
+            && (after.is_last_computed || after.is_last_failed)
             && after.warnings == before.warnings
             && after.writes == before.writes)
             .then(|| LeftStartup {
+                failed: after.is_last_failed,
                 prints: after.prints - before.prints,
                 random: after.random,
             })

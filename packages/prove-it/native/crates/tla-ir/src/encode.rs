@@ -257,8 +257,11 @@ fn encode_here(ir: &Ir) -> Vec<u8> {
             predicate.definition as i32,
         ]);
     }
-    if startup.is_next_constant_cast {
-        words.push(-2);
+    if let Some(cast) = startup.next_cast {
+        words.push(match cast {
+            crate::NextCast::Declaration => -2,
+            crate::NextCast::Parameter => -3,
+        });
     }
     match &startup.symmetry {
         None => words.push(-1),
