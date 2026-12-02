@@ -1157,6 +1157,19 @@ struct Graph {
     stopped: Option<u64>,
 }
 
+impl Graph {
+    fn for_search(context: &EngineContext, is_labelled: bool, has_keys: bool) -> Self {
+        Self {
+            edge_offsets: vec![0],
+            labels: (is_labelled && context.actions.is_some()).then(Vec::new),
+            pieces: (context.piece_width > 0 && !has_keys).then(Vec::new),
+            piece_width: context.piece_width,
+            reals: has_keys.then(Vec::new),
+            ..Self::default()
+        }
+    }
+}
+
 struct FingerprintSet {
     fingerprints: Vec<u64>,
     indices: Option<Vec<u32>>,
@@ -3671,16 +3684,9 @@ struct Shared<'s> {
     before: &'s States,
     level: &'s Level,
     actions: Option<&'s [Step]>,
-    recording: Option<Recording>,
+    is_recording: bool,
     warned: &'s HashMap<crate::RuntimeWarning, u32>,
     claims: Option<&'s Claims>,
-}
-
-#[derive(Clone, Copy)]
-struct Recording {
-    is_labelled: bool,
-    piece_width: usize,
-    is_real: bool,
 }
 
 fn expand_claimed(
@@ -3700,13 +3706,12 @@ fn expand_claimed(
         worker.machine.program.polynomial(),
     );
     search.level = level.number;
-    search.graph = shared.recording.map(|recording| Graph {
-        edge_offsets: vec![0],
-        labels: recording.is_labelled.then(Vec::new),
-        pieces: (recording.piece_width > 0).then(Vec::new),
-        piece_width: recording.piece_width,
-        reals: recording.is_real.then(Vec::new),
-        ..Graph::default()
+    search.graph = shared.is_recording.then(|| {
+        Graph::for_search(
+            shared.context,
+            shared.actions.is_some(),
+            before.key_width.is_some(),
+        )
     });
     std::mem::swap(&mut search.fingerprints, &mut worker.fingerprints);
     search.canonicalizer = worker.canonicalizer.take();
@@ -3822,8 +3827,8 @@ impl Search<'_, States> {
                 return self.expand_remote_level(
                     machine,
                     level,
-                    coordinator,
-                    peers,
+                    (coordinator, peers),
+                    actions.map_or(0, <[Step]>::len),
                     out_degrees,
                     progress_at,
                 );
@@ -3839,11 +3844,7 @@ impl Search<'_, States> {
             before: &self.states,
             level,
             actions,
-            recording: self.graph.as_ref().map(|graph| Recording {
-                is_labelled: graph.labels.is_some(),
-                piece_width: graph.pieces.as_ref().map_or(0, |_| graph.piece_width),
-                is_real: graph.reals.is_some(),
-            }),
+            is_recording: self.graph.is_some(),
             warned: &self.warned,
             claims: claims.as_ref(),
         };
@@ -5966,7 +5967,11 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         && context.view.is_none()
         && model.startup.symmetry.is_none()
         && !settings.is_live_checked;
-    let thread_count = if is_debugged {
+    let distributed_safety = settings.distributed.is_some() && model.live_formula.is_empty();
+    let coordinator_registers = settings.distributed.is_some()
+        && !model.live_formula.is_empty()
+        && ir.may_access_registers();
+    let thread_count = if is_debugged || coordinator_registers {
         1
     } else {
         settings
@@ -5991,9 +5996,9 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     let is_shared = shareable && thread_count > 1;
     let distributed = settings.distributed.as_deref().filter(|_| {
         shareable
+            && !coordinator_registers
             && portable_startup
             && program.delegated.is_empty()
-            && !model.is_recording_graph
             && !settings.is_fingerprint_verified
             && settings.test_evaluations.is_none()
             && settings.test_progress_at.is_none()
@@ -6056,19 +6061,12 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     search.is_lambda_built = is_lambda_built;
     search.is_picking = is_picking;
     search.held = (model.is_recording_graph && is_printing_on).then(Vec::new);
-    search.graph = model.is_recording_graph.then(|| Graph {
-        edge_offsets: vec![0],
-        labels: context
-            .actions
-            .as_ref()
-            .filter(|_| model.is_labelled)
-            .map(|_| Vec::new()),
-        pieces: (context.piece_width > 0)
-            .then(Vec::new)
-            .filter(|_| search.states.key_width.is_none()),
-        piece_width: context.piece_width,
-        reals: search.states.key_width.map(|_| Vec::new()),
-        ..Graph::default()
+    search.graph = model.is_recording_graph.then(|| {
+        Graph::for_search(
+            &context,
+            model.is_labelled,
+            search.states.key_width.is_some(),
+        )
     });
     let mut online = None;
     let mut online_declined: Option<String> = None;
@@ -6254,16 +6252,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         machine.is_pause_prompted =
             settings.dfid.is_none() && settings.workers == 1 && settings.is_violation_reported;
         search.reporter.initial_states_started();
-        if context.atoms.iter().any(|atom| {
-            matches!(
-                atom,
-                Atom::Action { is_next: true, .. }
-                    | Atom::Action { split: Some(_), .. }
-                    | Atom::Action { piece: Some(_), .. }
-            )
-        }) {
-            machine.assigned_shapes = Some((0..width).map(|_| ShapeJoin::default()).collect());
-        }
+        machine.assigned_shapes = context.assigned_shapes();
         machine.is_before_initial_state = true;
         let generation = machine.begin_generation(true);
         if settings.dfid.is_some() {
@@ -6280,7 +6269,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 machine.set_current(&state, epoch);
                 search.visit_initial(&mut machine, &context)?;
             }
-        } else if settings.distributed.is_some() {
+        } else if distributed_safety {
             let mut stopped = None;
             let walk = (context.init)(&mut machine, &mut |machine: &mut Machine<'_>| {
                 machine.is_before_initial_state = false;
@@ -6731,6 +6720,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         let mut sample_at = None;
         let started_at = Instant::now();
         let mut progress_at = started_at + settings.progress_interval.unwrap_or(FIRST_PROGRESS);
+        let mut live_at = started_at + FIRST_PROGRESS;
         // TLC's check of the temporal properties on the graph of the states expanded so far, where
         // it grew enough and the checks took little enough of the time: it skips the nodes of the
         // states not yet expanded, and the search stops where it finds a counterexample.
@@ -6740,8 +6730,14 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     .graph
                     .as_ref()
                     .map_or(0, |graph| graph.edge_offsets.len() - 1);
-                let count = search.states.count();
                 let at = Instant::now();
+                if test_live_check_at.is_some_and(|state| expanded >= state) {
+                    test_live_check_at = None;
+                } else if at < live_at {
+                    return Ok(());
+                }
+                live_at = at + PROGRESS_INTERVAL;
+                let count = search.states.count();
                 let growth = expanded.saturating_sub(periodic_size) as f64 / periodic_size as f64;
                 let budget = (at - started_at).as_secs_f64() * LIVENESS_RATIO;
                 if expanded == count
@@ -6813,7 +6809,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         }
         // TLCApp applies -terse only on the server. A worker separately computes its
         // constants before evaluating successors and checking their invariants.
-        let _worker_values = if settings.distributed.is_some()
+        let _worker_values = if distributed_safety
             && settings.terse_printer.is_some()
             && (is_ranking || is_printing)
             && search.expanding < search.states.count()
@@ -6983,16 +6979,12 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     if search.reporter.is_cancelled() {
                         return Err(Bail(CANCELLED));
                     }
-                    if test_live_check_at.is_some_and(|at| search.expanding >= at) {
-                        test_live_check_at = None;
+                    if is_periodic {
                         check_periodically(&mut machine, &mut search)?;
                     }
                     if Instant::now() >= progress_at {
                         progress_at = Instant::now()
                             + settings.progress_interval.unwrap_or(PROGRESS_INTERVAL);
-                        if is_periodic {
-                            check_periodically(&mut machine, &mut search)?;
-                        }
                         let count = search.states.count() as u64;
                         search.reporter.progress(
                             search.generated,
@@ -7035,9 +7027,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             machine.is_print_raced = false;
             machine.is_worker_evaluating = false;
             if let Err(bail) = expanded {
-                if settings.distributed.is_some()
-                    && let Some(found) = &mut search.violation
-                {
+                if distributed_safety && let Some(found) = &mut search.violation {
                     // A failed singleton block contributes neither successors nor an FP-set put.
                     let admitted = search.states.parents.len() as u64 - search.new_states;
                     let completed = expanding as u64;
@@ -7089,8 +7079,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 )?;
                 search.flush(&mut machine);
             }
-            if test_live_check_at.is_some_and(|at| expanding + 1 >= at) {
-                test_live_check_at = None;
+            if is_periodic && (expanding & 0xff == 0 || settings.test_live_check_at.is_some()) {
                 check_periodically(&mut machine, &mut search)?;
             }
             if machine
@@ -7106,9 +7095,6 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             if expanding & 0xff == 0 && Instant::now() >= progress_at {
                 progress_at =
                     Instant::now() + settings.progress_interval.unwrap_or(PROGRESS_INTERVAL);
-                if is_periodic {
-                    check_periodically(&mut machine, &mut search)?;
-                }
                 let count = search.states.count() as u64;
                 search.reporter.progress(
                     search.generated,

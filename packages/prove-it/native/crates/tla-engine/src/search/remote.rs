@@ -49,6 +49,100 @@ fn write_states(
     Ok(())
 }
 
+fn write_words(reply: &mut Vec<u8>, words: &[u32]) {
+    for word in words {
+        reply.extend_from_slice(&word.to_le_bytes());
+    }
+}
+
+fn read_words(reply: &mut &[u8], count: usize) -> Outcome<Vec<u32>> {
+    let bytes = reply
+        .split_off(..count.checked_mul(4).ok_or(BAD_REPLY)?)
+        .ok_or(BAD_REPLY)?;
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect())
+}
+
+impl Graph {
+    fn write_run(
+        &self,
+        reply: &mut Vec<u8>,
+        store: &Store,
+        width: usize,
+        parents: usize,
+    ) -> Outcome<()> {
+        write_words(reply, &self.edge_offsets[..=parents]);
+        let end = self.edge_offsets[parents] as usize;
+        write_words(reply, &self.edges[..end]);
+        if let Some(labels) = &self.labels {
+            write_words(reply, &labels[..end]);
+        }
+        if let Some(pieces) = &self.pieces {
+            reply.extend_from_slice(&pieces[..end * self.piece_width]);
+        }
+        if let Some(reals) = &self.reals {
+            write_states(reply, store, reals, width, end)?;
+        }
+        Ok(())
+    }
+
+    fn read_run(
+        &self,
+        reply: &mut &[u8],
+        store: &mut Store,
+        width: usize,
+        parents: usize,
+        actions: usize,
+    ) -> Outcome<Graph> {
+        let edge_offsets = read_words(reply, parents + 1)?;
+        if edge_offsets[0] != 0 || !edge_offsets.is_sorted() {
+            return Err(BAD_REPLY);
+        }
+        let end = edge_offsets[parents] as usize;
+        let edges = read_words(reply, end)?;
+        let labels = self
+            .labels
+            .as_ref()
+            .map(|_| read_words(reply, end))
+            .transpose()?;
+        if labels
+            .as_ref()
+            .is_some_and(|labels| labels.iter().any(|&label| label as usize >= actions))
+        {
+            return Err(BAD_REPLY);
+        }
+        let pieces = if self.pieces.is_some() {
+            Some(
+                reply
+                    .split_off(..end.checked_mul(self.piece_width).ok_or(BAD_REPLY)?)
+                    .ok_or(BAD_REPLY)?
+                    .to_vec(),
+            )
+        } else {
+            None
+        };
+        let reals = if self.reals.is_some() {
+            Some(read_states(reply, store, width, end).map_err(|_| BAD_REPLY)?)
+        } else {
+            None
+        };
+        Ok(Graph {
+            edge_offsets,
+            edges,
+            labels,
+            pieces,
+            reals,
+            piece_width: self.piece_width,
+            ..Graph::default()
+        })
+    }
+}
+
 fn reply_header(reply: &mut &[u8]) -> Outcome<(usize, u8, usize)> {
     let candidates = read_length(reply).map_err(|_| BAD_REPLY)?;
     *reply = reply.get(16..).ok_or(BAD_REPLY)?;
@@ -114,6 +208,8 @@ pub struct RemoteWorker {
     prepared: Option<Prepared>,
     cache: Cache,
     check_deadlock: bool,
+    recording: bool,
+    labelled: bool,
     portable: bool,
 }
 
@@ -142,6 +238,8 @@ impl RemoteWorker {
             prepared: None,
             cache: Cache::new(),
             check_deadlock: ir.model.check_deadlock,
+            recording: ir.model.is_recording_graph,
+            labelled: ir.model.is_labelled,
             portable,
         })
     }
@@ -201,6 +299,15 @@ impl RemoteWorker {
             is_pipelined,
             self.program.polynomial(),
         );
+        search.graph = self
+            .recording
+            .then(|| Graph::for_search(&self.context, self.labelled, before.key_width.is_some()));
+        let actions = self
+            .context
+            .actions
+            .as_deref()
+            .filter(|_| self.labelled && self.recording);
+        machine.assigned_shapes = self.context.assigned_shapes();
         search.level = level;
         search.states.cache = Some(&mut self.cache);
         search.canonicalizer = prepared.canonicalizer.as_ref().map(Canonicalizer::fresh);
@@ -216,7 +323,7 @@ impl RemoteWorker {
                     &mut machine,
                     &self.context,
                     before.fingerprints[parent],
-                    None,
+                    actions,
                     false,
                     self.check_deadlock,
                 )
@@ -225,6 +332,11 @@ impl RemoteWorker {
                 || !search.states.deferred.is_empty()
             {
                 break;
+            }
+            if let Some(graph) = &mut search.graph {
+                graph
+                    .edge_offsets
+                    .push(u32::try_from(graph.edges.len()).map_err(|_| invalid())?);
             }
             successors.push(search.successors);
         }
@@ -239,7 +351,7 @@ impl RemoteWorker {
             | (u8::from(self.program.holds_collapsed()) << 2);
         reply.push(flags);
         reply.extend_from_slice(&(successors.len() as u64).to_le_bytes());
-        for count in successors {
+        for count in &successors {
             reply.extend_from_slice(&count.to_le_bytes());
         }
         for (&parent, fingerprint) in found
@@ -251,18 +363,32 @@ impl RemoteWorker {
             reply.extend_from_slice(&u64::from(parent).to_le_bytes());
             reply.extend_from_slice(&fingerprint.to_le_bytes());
         }
-        if write_states(
-            &mut reply,
-            &machine.store,
-            &found.ids,
-            before.width,
-            candidates,
-        )
-        .is_err()
-            || before.key_width.is_some_and(|width| {
-                write_states(&mut reply, &machine.store, &found.keys, width, candidates).is_err()
-            })
-        {
+        let encoded: Outcome<()> = (|| {
+            write_states(
+                &mut reply,
+                &machine.store,
+                &found.ids,
+                before.width,
+                candidates,
+            )?;
+            if let Some(width) = before.key_width {
+                write_states(&mut reply, &machine.store, &found.keys, width, candidates)?;
+            }
+            if let Some(graph) = &search.graph {
+                graph.write_run(&mut reply, &machine.store, before.width, successors.len())?;
+            }
+            if let Some(joins) = &machine.assigned_shapes {
+                let mut samples = Vec::new();
+                for join in joins {
+                    let values = join.widening();
+                    reply.extend_from_slice(&(values.len() as u64).to_le_bytes());
+                    samples.extend_from_slice(values);
+                }
+                write_states(&mut reply, &machine.store, &samples, 1, samples.len())?;
+            }
+            Ok(())
+        })();
+        if encoded.is_err() {
             reply = cache.header(0);
             reply.push(UNENCODABLE_REPLY);
         }
@@ -275,8 +401,8 @@ impl Search<'_, States> {
         &mut self,
         machine: &mut Machine<'_>,
         level: &Level,
-        coordinator: &Coordinator,
-        peers: usize,
+        (coordinator, peers): (&Coordinator, usize),
+        actions: usize,
         out_degrees: &mut [u64; OUT_DEGREE_BUCKETS],
         mut progress_at: Option<&mut Instant>,
     ) -> Outcome<()> {
@@ -293,13 +419,18 @@ impl Search<'_, States> {
                 bytes.extend_from_slice(&fingerprint.to_le_bytes());
             }
             let width = self.states.width;
-            write_states(
+            if let Err(reason) = write_states(
                 &mut bytes,
                 &machine.store,
                 &self.states.ids.memory()[start * width..run.end * width],
                 width,
                 length,
-            )?;
+            ) {
+                if self.graph.is_some() && reason == UNENCODABLE {
+                    break;
+                }
+                return Err(reason);
+            }
             start = run.end;
             ranges.push(run);
             requests.push(bytes);
@@ -321,7 +452,14 @@ impl Search<'_, States> {
         for (run, reply) in ranges.into_iter().zip(replies) {
             let Some(reply) = reply else { break };
             let end = run.end;
-            self.merge_remote(machine, run, &reply, out_degrees)?;
+            self.merge_remote(
+                machine,
+                run,
+                &reply,
+                level.is_graph_bounded,
+                actions,
+                out_degrees,
+            )?;
             if self.expanding < end {
                 break;
             }
@@ -337,9 +475,14 @@ impl Search<'_, States> {
         machine: &mut Machine<'_>,
         run: Range<usize>,
         mut reply: &[u8],
+        graph_bounded: bool,
+        actions: usize,
         out_degrees: &mut [u64; OUT_DEGREE_BUCKETS],
     ) -> Outcome<()> {
-        let (candidates, flags, completed) = reply_header(&mut reply)?;
+        let (candidates, flags, completed) = match reply_header(&mut reply) {
+            Err(UNENCODABLE) if self.graph.is_some() => return Ok(()),
+            header => header?,
+        };
         if completed > run.len() {
             return Err(BAD_REPLY);
         }
@@ -372,6 +515,29 @@ impl Search<'_, States> {
         } else {
             Vec::new()
         };
+        let steps = self
+            .graph
+            .as_ref()
+            .map(|graph| graph.read_run(&mut reply, &mut machine.store, width, completed, actions))
+            .transpose()?;
+        if let Some(joins) = &mut machine.assigned_shapes {
+            let lengths = (0..joins.len())
+                .map(|_| read_length(&mut reply))
+                .collect::<io::Result<Vec<_>>>()
+                .map_err(|_| BAD_REPLY)?;
+            let total = lengths
+                .iter()
+                .try_fold(0usize, |sum, &n| sum.checked_add(n))
+                .ok_or(BAD_REPLY)?;
+            let samples =
+                read_states(&mut reply, &mut machine.store, 1, total).map_err(|_| BAD_REPLY)?;
+            let mut samples = samples.as_slice();
+            for (join, length) in joins.iter_mut().zip(lengths) {
+                for &id in samples.split_off(..length).ok_or(BAD_REPLY)? {
+                    machine.store.join_shape(join, id);
+                }
+            }
+        }
         if !reply.is_empty() {
             return Err(BAD_REPLY);
         }
@@ -380,18 +546,66 @@ impl Search<'_, States> {
         if flags & 4 != 0 {
             machine.program.is_collapsed.store(true, Ordering::Relaxed);
         }
-        let mut new_counts = vec![0usize; completed];
-        for (index, (parent, fingerprint)) in admissions.into_iter().enumerate() {
-            let state = &ids[index * width..(index + 1) * width];
-            let key = &keys[index * key_width..(index + 1) * key_width];
-            if let Err(slot) = self.states.find(key, fingerprint) {
-                self.states
-                    .add(state, key, fingerprint, slot, (run.start + parent) as i32);
-                self.depth = self.depth.max(self.level + 1);
-                new_counts[parent] += 1;
+        let mut next_candidate = 0;
+        let mut resolved = Vec::new();
+        for (parent, generated) in successors.into_iter().enumerate() {
+            if self.graph.as_ref().is_some_and(|graph| {
+                graph_bounded && self.states.count() > MAXIMUM_GRAPH_STATES
+                    || self.states.count() >= i32::MAX as usize
+                    || graph.edges.len() >= i32::MAX as usize
+            }) {
+                break;
             }
-        }
-        for (generated, new) in successors.into_iter().zip(new_counts) {
+            let before = self.states.count();
+            while let Some(&(owner, fingerprint)) = admissions.get(next_candidate) {
+                if owner != parent {
+                    break;
+                }
+                let index = next_candidate;
+                next_candidate += 1;
+                let state = &ids[index * width..(index + 1) * width];
+                let key = &keys[index * key_width..(index + 1) * key_width];
+                match self.states.find(key, fingerprint) {
+                    Ok(slot) => {
+                        if steps.is_some() {
+                            resolved.push(self.states.index(slot));
+                        }
+                    }
+                    Err(slot) => {
+                        if steps.is_some() {
+                            resolved.push(self.states.count() as u32);
+                        }
+                        self.states
+                            .add(state, key, fingerprint, slot, (run.start + parent) as i32);
+                        self.depth = self.depth.max(self.level + 1);
+                    }
+                }
+            }
+            let new = self.states.count() - before;
+            if let (Some(graph), Some(steps)) = (&mut self.graph, &steps) {
+                let range =
+                    steps.edge_offsets[parent] as usize..steps.edge_offsets[parent + 1] as usize;
+                for &target in &steps.edges[range.clone()] {
+                    // A worker numbers its candidates immediately after the run's input states.
+                    let candidate = (target as usize).checked_sub(run.len()).ok_or(BAD_REPLY)?;
+                    graph.edges.push(*resolved.get(candidate).ok_or(BAD_REPLY)?);
+                }
+                if let (Some(labels), Some(source)) = (&mut graph.labels, &steps.labels) {
+                    labels.extend_from_slice(&source[range.clone()]);
+                }
+                if let (Some(pieces), Some(source)) = (&mut graph.pieces, &steps.pieces) {
+                    pieces.extend_from_slice(
+                        &source[range.start * graph.piece_width..range.end * graph.piece_width],
+                    );
+                }
+                if let (Some(reals), Some(source)) = (&mut graph.reals, &steps.reals) {
+                    reals.extend_from_slice(&source[range.start * width..range.end * width]);
+                }
+                graph.edge_offsets.push(graph.edges.len() as u32);
+                graph.successor_counts.push(generated as u32);
+                graph.new_counts.push(new as u32);
+                graph.diameters.push(self.depth.max(1) as u32);
+            }
             self.generated += generated;
             out_degrees[new.min(OUT_DEGREE_BUCKETS - 1)] += 1;
             if self.chain_expansions == self.expanding && generated == 1 && new == 1 {

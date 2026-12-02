@@ -183,13 +183,56 @@ fn trace(text: &str) -> Vec<&str> {
         .collect()
 }
 
+fn run_workers(
+    directory: &Path,
+    module: &str,
+    scenario: Scenario,
+) -> (String, std::process::ExitStatus) {
+    let worker_directory = directory.join("worker");
+    fs::create_dir_all(&worker_directory).unwrap();
+    let mut server = Process::run(
+        Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .current_dir(directory)
+            .args([&format!("-D{SERVER}.port=0"), SERVER, "-fp", "7", module])
+            .env("PROVE_IT_SHARED_LEVEL", "64")
+            .env("PROVE_IT_STATE_LOG", directory.join("distributed.ndjson"))
+            .stdout(Stdio::piped()),
+    );
+    let stdout = server.0.stdout.take().unwrap();
+    let (ready, address) = mpsc::channel();
+    let output = thread::spawn(move || {
+        let mut report = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if let Some((_, rest)) = line.split_once("TLC server at ") {
+                let (host, _) = rest.split_once(" is ready").unwrap();
+                ready.send(host.parse::<SocketAddr>().unwrap()).unwrap();
+            }
+            report.push_str(&line);
+            report.push('\n');
+        }
+        report
+    });
+    let address = address
+        .recv_timeout(Duration::from_secs(60))
+        .expect("coordinator's listening address");
+    expand(&worker_directory, address, scenario);
+    let status = server.0.wait().unwrap();
+    let report = output.join().unwrap();
+    assert_eq!(
+        report.contains("TLC worker connection lost"),
+        matches!(scenario, Scenario::LoseOne | Scenario::LoseAll),
+        "{report}"
+    );
+    (report, status)
+}
+
 fn check_workers(scenario: Scenario) {
     let directory = std::env::temp_dir().join(format!(
         "prove-it-distributed-{scenario:?}-{}",
         std::process::id()
     ));
-    let worker_directory = directory.join("worker");
-    fs::create_dir_all(&worker_directory).unwrap();
+    fs::create_dir_all(&directory).unwrap();
     fs::write(directory.join("Layers.tla"), SPEC).unwrap();
     fs::write(
         directory.join("Tags.tla"),
@@ -214,40 +257,8 @@ fn check_workers(scenario: Scenario) {
     let local_status = if scenario == Scenario::Violate { 12 } else { 0 };
     assert_eq!(local.status.code(), Some(local_status), "{local:?}");
     let distributed_log = directory.join("distributed.ndjson");
-    let mut server = Process::run(
-        Command::new(env!("CARGO_BIN_EXE_prove-it"))
-            .current_dir(&directory)
-            .args([&format!("-D{SERVER}.port=0"), SERVER, "-fp", "7", "Layers"])
-            .env("PROVE_IT_SHARED_LEVEL", "64")
-            .env("PROVE_IT_STATE_LOG", &distributed_log)
-            .stdout(Stdio::piped()),
-    );
-    let stdout = server.0.stdout.take().unwrap();
-    let (ready, address) = mpsc::channel();
-    let output = thread::spawn(move || {
-        let mut report = String::new();
-        for line in BufReader::new(stdout).lines() {
-            let line = line.unwrap();
-            if let Some((_, rest)) = line.split_once("TLC server at ") {
-                let (host, _) = rest.split_once(" is ready").unwrap();
-                ready.send(host.parse::<SocketAddr>().unwrap()).unwrap();
-            }
-            report.push_str(&line);
-            report.push('\n');
-        }
-        report
-    });
-    let address = address
-        .recv_timeout(Duration::from_secs(60))
-        .expect("coordinator's listening address");
-    expand(&worker_directory, address, scenario);
-    server.finish();
-    let report = output.join().unwrap();
-    assert_eq!(
-        report.contains("TLC worker connection lost"),
-        matches!(scenario, Scenario::LoseOne | Scenario::LoseAll),
-        "{report}"
-    );
+    let (report, status) = run_workers(&directory, "Layers", scenario);
+    assert!(status.success(), "{status}: {report}");
     if scenario == Scenario::Violate {
         let local = String::from_utf8(local.stdout).unwrap();
         assert!(
@@ -290,4 +301,97 @@ fn finishes_locally_after_the_last_worker_is_lost() {
 #[test]
 fn reports_the_first_parents_invariant_violation_under_a_view() {
     check_workers(Scenario::Violate);
+}
+
+const ROUND: &str = r#"---- MODULE Round ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Choose == x = 0 /\ x' \in 1..256
+Return == x > 0 /\ x' = IF x = 1 THEN 0 ELSE 257
+Next == Choose \/ Return
+Fair == Init /\ [][Next]_x /\ WF_x(Choose) /\ SF_x(Return)
+Returns == (x \in 1..256) ~> (x \in {0, 257})
+Visits == []<>(x \in {0, 257})
+Missing == <>(x = 257)
+====
+"#;
+
+fn check_temporal(case: &str, config: &str, scenario: Scenario, exit: i32, verdict: &str) {
+    let (local, directory) = common::run_named(
+        case,
+        "Round",
+        (ROUND, config),
+        &["-noTE", "-workers", "1", "-fp", "7", "Round"],
+    );
+    let expected = common::stdout(&local);
+    assert_eq!(local.status.code(), Some(exit), "{expected}");
+    let (report, status) = run_workers(&directory, "Round", scenario);
+    assert_eq!(status.code(), Some(exit), "{report}");
+    assert!(expected.contains(verdict), "{expected}");
+    let result_prefix = if exit == 0 {
+        "Model checking completed."
+    } else {
+        "Error: Temporal property"
+    };
+    let (_, result) = expected
+        .split_once(result_prefix)
+        .unwrap_or_else(|| panic!("{expected}"));
+    let counts = "514 states generated, 258 distinct states found, 0 states left on queue.";
+    let (result, statistics) = result
+        .split_once(counts)
+        .unwrap_or_else(|| panic!("{expected}"));
+    let result = result
+        .split_once("Finished checking temporal properties")
+        .map_or(result, |(trace, _)| trace);
+    assert!(
+        report.contains(&format!("{result_prefix}{result}")),
+        "{report}"
+    );
+    let (statistics, _) = statistics
+        .split_once("Finished in ")
+        .unwrap_or_else(|| panic!("{expected}"));
+    assert!(
+        statistics.starts_with("\nThe depth of the complete state graph search is 3.\n"),
+        "{expected}"
+    );
+    assert!(
+        report.contains(&format!("{counts}{statistics}")),
+        "{report}"
+    );
+    assert!(report.contains("Worker: rmi://"), "{report}");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn weak_and_strong_fairness_satisfy_temporal_properties() {
+    check_temporal(
+        "fair-returns",
+        "SPECIFICATION Fair\nPROPERTY Returns Visits\n",
+        Scenario::Join,
+        0,
+        "Model checking completed. No error has been found.",
+    );
+}
+
+#[test]
+fn reassigning_a_run_preserves_the_fair_lasso() {
+    check_temporal(
+        "fair-lasso",
+        "SPECIFICATION Fair\nPROPERTY Missing\n",
+        Scenario::LoseOne,
+        13,
+        "x = 1\n\nBack to state 1: <Return",
+    );
+}
+
+#[test]
+fn reports_the_same_stuttering_counterexample_as_single_node() {
+    check_temporal(
+        "unfair-stutter",
+        "INIT Init\nNEXT Next\nPROPERTY Returns\n",
+        Scenario::Join,
+        13,
+        "x = 219\n\nState 3: Stuttering",
+    );
 }

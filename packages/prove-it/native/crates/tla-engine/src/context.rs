@@ -6,7 +6,7 @@ use tla_ir::{
     Pattern, PredicateForm, Resolution, ScopeBinding, TextId,
 };
 use tla_values::Bail;
-use tla_values::store::{FALSE, Outcome, TRUE};
+use tla_values::store::{FALSE, Outcome, ShapeJoin, TRUE};
 
 use crate::compile::{ActionOptions, CompileError, Compiled, Compiler, Root, SymmetryElements};
 use crate::machine::{Eval, Machine, Step, UNASSIGNED};
@@ -1261,6 +1261,20 @@ fn predicate_vars(compiled: &Compiled, width: usize) -> Option<Vec<u32>> {
 }
 
 impl EngineContext {
+    pub(crate) fn assigned_shapes(&self) -> Option<Vec<ShapeJoin>> {
+        self.atoms
+            .iter()
+            .any(|atom| {
+                matches!(
+                    atom,
+                    Atom::Action { is_next: true, .. }
+                        | Atom::Action { split: Some(_), .. }
+                        | Atom::Action { piece: Some(_), .. }
+                )
+            })
+            .then(|| (0..self.width).map(|_| ShapeJoin::default()).collect())
+    }
+
     /// Compiles what a search of the model needs. A model whose invariants may print is the
     /// TypeScript engine's, since the native engine leaves printing to the interpreter.
     pub fn build(compiler: &mut Compiler<'_>, ir: &Ir) -> Result<EngineContext, CompileError> {

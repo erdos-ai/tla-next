@@ -29,7 +29,7 @@ fn hello() -> Vec<u8> {
         .split_once("\"version\": \"")
         .expect("package version");
     let (version, _) = version.split_once('"').expect("package version");
-    let mut hello = vec![1, 0];
+    let mut hello = vec![2, 0];
     hello.extend_from_slice(version.as_bytes());
     hello
 }

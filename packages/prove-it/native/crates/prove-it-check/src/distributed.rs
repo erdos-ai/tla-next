@@ -341,7 +341,11 @@ pub fn progress(
     ));
 }
 
-pub fn print_stats(printer: &mut Printer, workers: &[tla_engine::distributed::WorkerStats]) {
+pub fn print_stats(printer: &mut Printer) {
+    let workers = std::mem::take(&mut printer.distributed_workers);
+    if workers.is_empty() {
+        return;
+    }
     let date = printer.date();
     for worker in workers {
         let ratio = if worker.lost {

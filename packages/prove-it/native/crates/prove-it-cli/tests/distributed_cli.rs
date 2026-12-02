@@ -231,38 +231,80 @@ fn only_the_server_command_line_can_disable_deadlock_checking() {
 }
 
 #[test]
+fn temporal_predicates_see_the_concrete_successor_under_a_view() {
+    let (text, server, worker) = cluster(
+        "view-lasso",
+        &[],
+        &[],
+        "ViewLasso",
+        include_str!("../../../../tests/fixtures/cli-output/ViewLasso.tla"),
+        include_str!("../../../../tests/fixtures/cli-output/ViewLasso.cfg"),
+    );
+    assert_eq!(server.code(), Some(13), "{text}");
+    assert!(worker.success(), "{text}");
+    assert!(text.contains(" Sent: 1 Rcvd: 1 "), "{text}");
+    for line in [
+        "Error: Temporal properties were violated.",
+        "State 1: <Initial predicate>",
+        "/\\ y = 0",
+        "State 2: Stuttering",
+        "2 states generated, 1 distinct states found, 0 states left on queue.",
+    ] {
+        assert!(text.lines().any(|s| s == line), "{text}");
+    }
+}
+
+#[test]
+fn online_liveness_reads_and_writes_the_coordinators_registers() {
+    let spec = r#"---- MODULE Register ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Counted == []<>(TLCSet(1, TLCGet(1) + 1) /\ TLCGet(1) > 0)
+====
+"#;
+    let text = run_cluster(
+        "online-register",
+        &[],
+        "Register",
+        spec,
+        "SPECIFICATION Spec\nPROPERTY Counted\n",
+    );
+    assert!(text.contains("Registration for worker at "), "{text}");
+    assert!(text.contains(" Sent: 0 Rcvd: 0 "), "{text}");
+    for line in [
+        "Model checking completed. No error has been found.",
+        "3 states generated, 2 distinct states found, 0 states left on queue.",
+        "The depth of the complete state graph search is 2.",
+    ] {
+        assert!(text.lines().any(|s| s == line), "{text}");
+    }
+}
+
+#[test]
 fn server_refuses_features_that_require_a_shared_runtime() {
     let base = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\n";
-    for (case, body, cfg, reason) in [
-        (
-            "temporal",
-            "Init == x = 0\nNext == UNCHANGED x\nLive == <>(x = 1)\n====\n",
-            "PROPERTY Live\n",
-            "distributed TLC does not check liveness properties",
-        ),
-        (
-            "get-next",
-            "Init == x = 0\nNext == x' = TLCGet(1)\n====\n",
-            "",
-            "TLCSet & TLCGet operators not supported by distributed TLC.",
-        ),
+    for (case, body) in [
+        ("get-next", "Init == x = 0\nNext == x' = TLCGet(1)\n====\n"),
         (
             "set-init",
             "Init == x = 0 /\\ TLCSet(1, 1)\nNext == UNCHANGED x\n====\n",
-            "",
-            "TLCSet & TLCGet operators not supported by distributed TLC.",
         ),
     ] {
         let (output, directory) = common::run_named(
             &format!("distributed-{case}"),
             "M",
-            (
-                &format!("{base}{body}"),
-                &format!("INIT Init\nNEXT Next\n{cfg}"),
-            ),
+            (&format!("{base}{body}"), "INIT Init\nNEXT Next\n"),
             &[SERVER, "M"],
         );
-        common::assert_declined(&output, reason, case);
+        common::assert_declined(
+            &output,
+            "TLCSet & TLCGet operators not supported by distributed TLC.",
+            case,
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

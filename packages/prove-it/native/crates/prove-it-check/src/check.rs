@@ -461,7 +461,7 @@ pub(crate) fn check_parsed(
         let check = |staged: &mut Output<'_>| {
             let _tokens = tla_front::lexer::SharedTokens::start();
             let mut printer = Printer::new(parsed.has("-tool"), !parsed.has("-nowarning"), staged);
-            printer.distributed_workers = parsed.distributed.then(Vec::new);
+            printer.is_distributed_safety = parsed.distributed;
             printer.suppressed = parsed.get_codes("-suppressMessages");
             printer.as_errors = parsed.get_codes("-messagesAsErrors");
             printer.is_debug = parsed.has("-debug");
@@ -516,10 +516,11 @@ pub(crate) fn check_parsed(
                 )
             {
                 crate::distributed::completed(&mut printer);
-                SUCCESS
-            } else {
-                exit_code
+                if printer.is_distributed_safety {
+                    return SUCCESS;
+                }
             }
+            exit_code
         };
         if paths.len() == 1 {
             return check(output);
@@ -2603,7 +2604,9 @@ fn check_spec(
         }
     };
     ir.model.is_generated = args.has("-generate");
-    if args.distributed {
+    let distributed_safety = args.distributed && ir.model.live_formula.is_empty();
+    printer.is_distributed_safety = distributed_safety;
+    if distributed_safety {
         // TLCServer calls getInitStates directly, skipping ModelChecker's assumption checks.
         ir.model.startup.assumptions.clear();
     }
@@ -2616,7 +2619,7 @@ fn check_spec(
                 .unwrap_or(tla_ir::ViewLayout::Unknown)
         });
     }
-    if args.distributed && !ir.model.action_properties.is_empty() {
+    if distributed_safety && !ir.model.action_properties.is_empty() {
         return report_not_native(
             printer,
             "an action property that distributed TLC checks only on unseen successors",
@@ -2630,12 +2633,6 @@ fn check_spec(
         return report_not_native(
             printer,
             "postconditions, possible predicates or periodic expressions in distributed TLC",
-        );
-    }
-    if args.distributed && !ir.model.live_formula.is_empty() {
-        return report_not_native(
-            printer,
-            "distributed TLC does not check liveness properties",
         );
     }
     // TLC reports an invariant of the command line that doesn't parse as it processes the
@@ -2960,14 +2957,7 @@ fn check_spec(
     for message in &front.override_messages {
         print_startup_message(printer, message);
     }
-    if args.distributed
-        && ir.builtins.iter().any(|builtin| {
-            matches!(
-                &*ir.texts[builtin.name as usize],
-                "TLCGet" | "TLCSet" | "TLCGetOrDefault" | "TLCGetAndSet"
-            )
-        })
-    {
+    if distributed_safety && ir.may_access_registers() {
         if !crate::distributed::initial_register_read(&ir) {
             return report_not_native(
                 printer,
@@ -3020,7 +3010,7 @@ fn check_spec(
                 .position(|text| &**text == stem)
         })
         .map(|position| position as tla_ir::TextId);
-    if args.distributed {
+    if distributed_safety {
         ir.model.check_deadlock = !args.has("-deadlock");
     } else if args.has("-deadlock") {
         ir.model.check_deadlock = false;
@@ -3405,7 +3395,11 @@ fn check_spec(
                                         crate::distributed::periodic_progress(
                                             printer,
                                             &Statistics {
-                                                generated: waiting_initial,
+                                                generated: if distributed_safety {
+                                                    waiting_initial
+                                                } else {
+                                                    initial_generated
+                                                },
                                                 distinct: waiting_initial,
                                                 queued: waiting_initial,
                                                 depth: 1,
@@ -3432,7 +3426,7 @@ fn check_spec(
                         waiting_since = None;
                         crate::distributed::print_notice(printer, notice);
                     }
-                    Event::WorkerStats(stats) => printer.distributed_workers = Some(stats),
+                    Event::WorkerStats(stats) => printer.distributed_workers = stats,
                     Event::DfidLevel(level, generated, distinct) => {
                         printer.print(2205, Level::None, &format!("Starting level {level}: {generated} states generated, {distinct} distinct states found."));
                     }
@@ -3504,7 +3498,11 @@ fn check_spec(
                             waiting_initial = distinct;
                             waiting_since = Some(Instant::now());
                             let date = printer.date();
-                            printer.print(code::INIT_GENERATED_1, Level::None, &format!("Finished computing initial states: {distinct} distinct state(s) generated at {date}."));
+                            if distributed_safety {
+                                printer.print(code::INIT_GENERATED_1, Level::None, &format!("Finished computing initial states: {distinct} distinct state(s) generated at {date}."));
+                            } else {
+                                print_initial_states(printer, generated, distinct);
+                            }
                             printer.print(
                                 7000,
                                 Level::None,
@@ -3535,8 +3533,10 @@ fn check_spec(
                             let Some(interval) = report_interval else {
                                 continue;
                             };
-                            statistics.generated =
-                                generated.saturating_sub(initial_generated) + queued;
+                            if distributed_safety {
+                                statistics.generated =
+                                    generated.saturating_sub(initial_generated) + queued;
+                            }
                             crate::distributed::periodic_progress(
                                 printer,
                                 &statistics,
@@ -4610,12 +4610,12 @@ fn check_spec(
             };
         }
     };
-    let optimistic = if args.distributed {
+    let optimistic = if distributed_safety {
         0.0
     } else {
         optimistic_probability(counts.distinct, counts.generated)
     };
-    let distance = if args.distributed {
+    let distance = if distributed_safety {
         Some(crate::summary::minimum_fingerprint_distance(
             &fingerprints,
             threads,
@@ -4638,12 +4638,13 @@ fn check_spec(
         fingerprint_distance(counts.distinct, counts.generated, &fingerprints, threads)
     };
     let optimistic = format!("val = {}", format_probability(optimistic));
-    let actual =
-        if counts.distinct == 0 && (args.distributed || dfid.is_some() && counts.generated == 0) {
-            Some("val = 0.0".to_owned())
-        } else {
-            distance.map(|d| format!("val = {}", format_probability(actual_probability(d))))
-        };
+    let actual = if counts.distinct == 0
+        && (distributed_safety || dfid.is_some() && counts.generated == 0)
+    {
+        Some("val = 0.0".to_owned())
+    } else {
+        distance.map(|d| format!("val = {}", format_probability(actual_probability(d))))
+    };
     let mut parameters = vec![optimistic.as_str()];
     let mut text = format!(
         "Model checking completed. No error has been found.\n  Estimates of the probability that TLC did not check all reachable states\n  because two distinct states had the same fingerprint:\n  calculated (optimistic):  {optimistic}"
@@ -4653,21 +4654,19 @@ fn check_spec(
         text.push_str(&format!("\n  based on the actual fingerprints:  {value}"));
     }
     printer.outcome.status = Some("success");
-    if let Some(workers) = printer.distributed_workers.as_mut().map(std::mem::take) {
-        crate::distributed::print_stats(printer, &workers);
-    }
+    crate::distributed::print_stats(printer);
     printer.print_parameters(code::SUCCESS, Level::None, &text, &parameters);
     let statistics = Statistics {
         // TLC's singleton-block schedule subtracts one per expanded state and adds the
         // final fingerprint-set size, leaving all successor generations, excluding Init.
-        generated: if args.distributed {
+        generated: if distributed_safety {
             counts.generated - counts.initial_generated
         } else {
             counts.generated
         },
         distinct: counts.distinct,
         queued: counts.queued,
-        depth: if args.distributed && counts.distinct == 0 {
+        depth: if distributed_safety && counts.distinct == 0 {
             0
         } else {
             counts.depth
@@ -4691,9 +4690,7 @@ fn check_spec(
         return SUCCESS;
     }
     print_statistics(printer, &statistics, start);
-    if !args.distributed
-        && let Some(summary) = out_degree_summary(&counts.out_degrees)
-    {
+    if !distributed_safety && let Some(summary) = out_degree_summary(&counts.out_degrees) {
         summary.print(printer);
     }
     printer.debug("exiting modelCheck()");
@@ -4767,13 +4764,13 @@ pub(crate) fn print_statistics(printer: &mut Printer, statistics: &Statistics, s
     if let Some(messages) = printer.coverage.take() {
         coverage::print(printer, &messages);
     }
-    if let Some(workers) = printer.distributed_workers.as_mut().map(std::mem::take) {
-        crate::distributed::print_stats(printer, &workers);
-        if printer.is_tool {
+    crate::distributed::print_stats(printer);
+    if printer.is_tool {
+        if printer.is_distributed_safety {
             crate::distributed::progress(printer, statistics, 0, 0);
+        } else {
+            print_progress(printer, statistics, Some(start));
         }
-    } else if printer.is_tool {
-        print_progress(printer, statistics, Some(start));
     }
     let generated = statistics.generated.to_string();
     let distinct = statistics.distinct.to_string();
@@ -4782,7 +4779,7 @@ pub(crate) fn print_statistics(printer: &mut Printer, statistics: &Statistics, s
     printer.print_parameters(code::STATS, Level::None,
         &format!("{generated} states generated, {distinct} distinct states found, {queued} states left on queue."),
         &[&generated, &distinct, &queued]);
-    if printer.distributed_workers.is_some() && printer.outcome.status != Some("success") {
+    if printer.is_distributed_safety && printer.outcome.status != Some("success") {
         return;
     }
     printer.print_parameters(
@@ -5583,7 +5580,7 @@ pub(crate) fn print_violation(
         for line in &state.alias_output {
             printer.replayed(ir, line)?;
         }
-        if printer.distributed_workers.is_some() {
+        if printer.is_distributed_safety {
             let changes_files = |name: &str| {
                 matches!(
                     name,
@@ -5750,7 +5747,7 @@ pub(crate) fn print_violation(
             "The following behavior constitutes a counter-example:\n",
         )
     } else {
-        if printer.distributed_workers.is_none() {
+        if !printer.is_distributed_safety {
             printer.report(code, &text);
         }
         for line in first_output {
@@ -6640,7 +6637,7 @@ pub(crate) fn print_coded_failure(
 /// Without -tool, TLC prints how long it ran for a person to read.
 pub(crate) fn print_finished(printer: &mut Printer, start: Instant) {
     let runtime = start.elapsed().as_millis();
-    let duration = if printer.is_tool && printer.distributed_workers.is_none() {
+    let duration = if printer.is_tool && !printer.is_distributed_safety {
         format!("{runtime}ms")
     } else {
         format_duration(runtime)

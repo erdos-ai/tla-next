@@ -96,6 +96,15 @@ impl Ir {
         )
     }
 
+    pub fn may_access_registers(&self) -> bool {
+        self.builtins.iter().any(|builtin| {
+            matches!(
+                &*self.texts[builtin.name as usize],
+                "TLCGet" | "TLCSet" | "TLCGetOrDefault" | "TLCGetAndSet"
+            )
+        })
+    }
+
     /// Whether the IR may apply TLC's TLCGet to `key`: wherever it names the builtin but where
     /// it applies it to a string literal other than `key`.
     pub fn may_read_tlc_get(&self, key: &str) -> bool {

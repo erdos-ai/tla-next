@@ -1,6 +1,6 @@
 # Distributed model checking: a design
 
-The native engine distributes level-synchronous safety checking across worker processes. The
+The native engine distributes level-synchronous breadth-first search across worker processes. The
 coordinator holds the fingerprint set, trace and frontier. Fingerprint shards and coordinated
 checkpoints remain future work. The standalone protocol prototype is described in section 9.
 
@@ -106,8 +106,14 @@ first two proposed and the third declined:
    declined: a Prove It role that is contacted by a JVM peer answers nothing RMI understands, and
    the JVM side fails with its own connection error.
 
-The native server declines liveness and unsupported register operations. Fingerprint servers and
-distributed checkpoint and recovery requests also decline until those milestones are implemented.
+When a specification requires a liveness check, the native server uses single-node TLC as its
+reference for verdicts, counterexamples and final search statistics. This extends the Java
+server, which skips that check. Properties TLC checks as invariants, such as `[]P` for a state
+predicate `P`, follow the distributed safety rules when no liveness check is required.
+A temporal run that accesses TLC's registers runs on the coordinator, including the online
+tableau for atoms that use those registers. Safety-only runs decline unsupported register operations.
+Fingerprint servers and distributed checkpoint and recovery requests also decline until those
+milestones are implemented.
 A fingerprint server is declined once it would reach its server (a port or host it can't look up
 fails as TLC's does), and so is a server told to wait for one. Stock TLC at `d8fb231` can't
 complete either: its `MultiFPSet` isn't exported. With an exported one, a shard's count of seen
@@ -139,6 +145,10 @@ Distribution keeps that shape and moves the threads to other machines:
   the number of successors generated and its candidates in generation order: the state's values,
   its key under a VIEW or symmetry, its fingerprint, and what its invariants' check found. This
   is `expand_claimed`'s `Expanded`, sent instead of returned.
+- For liveness, a worker also returns the edges of each completed parent in generation order,
+  including edges to previously seen states. The coordinator resolves their targets as it merges
+  the run. Action labels, action predicate bits, and the actual successors under VIEW or symmetry
+  let the single-node liveness checker evaluate the same graph.
 - **Runs** are cut as `Level::claim` cuts them: long while much of the level is left, short at
   its end, so that workers finish together. The coordinator hands a run to whichever worker asks
   next, which balances machines of different speeds without measuring them.
@@ -161,8 +171,9 @@ same trace even when another worker returned a later failure first.
 **Values on the wire.** Workers and coordinator each intern values in a store of their own, so
 ids mean nothing across processes. States travel in `tla_values::transfer`'s encoding, the one
 checkpoints and the state log use, which already round-trips to the same ids in interning order.
-What it has no tag for (a function TLC keeps lazy, `Nat`, `Int`, `STRING` as values of a
-variable) is a decline of the distributed run until the encoding grows.
+A value without a transfer tag (a function TLC keeps lazy, `Nat`, `Int`, `STRING` as values
+of a variable) causes a safety-only run to decline. A temporal run resumes on the coordinator
+at the first run whose inputs or results cannot be encoded.
 Fingerprints are computed on the worker and trusted by the coordinator; all processes must hold
 the same irreducible polynomial (`-fp`), which the coordinator sends at registration as TLC's
 `getIrredPolyForFP` does.
@@ -191,9 +202,8 @@ So the set is split into *shards*, each on a fingerprint server (the `Distribute
 - **Only the coordinator puts.** TLC's reason holds here too: a worker that dies leaves the set
   untouched. `ContainsBlock` is the read-only request workers may use.
 - **Where the search records a graph**, the shard's bit is not enough: the merge needs each seen
-  state's index. A shard then stores the state's index beside its fingerprint and answers with
-  it, as `fill` reads it locally. Distributed TLC checks no liveness, so this is needed only if
-  Prove It goes past TLC here, which this design does not propose.
+  state's index. A shard would store the state's index beside its fingerprint and answer with
+  it, as `fill` reads it locally. The native server currently resolves these indices locally.
 
 With no fingerprint servers started, the coordinator holds the one shard, as TLC's
 `NonDistributedFPSetManager` does. That is the first milestone and is useful alone: expansion,
@@ -216,7 +226,7 @@ and idle probes below are planned.
 | `Welcome` | coordinator | linked model IR including configuration and imported modules, fingerprint polynomial, root module and evaluator settings |
 | `Ready` / `Declined` | worker | registration after compiling the model, or a refusal |
 | `Expand` | coordinator | level number, run number, the run's states |
-| `Expanded` | worker | level and run numbers, number of completed parents, successor counts and candidates for those parents |
+| `Expanded` | worker | level and run numbers, number of completed parents, successor counts, candidates and any recorded behavior graph edges for those parents |
 | `PutBlock` / `ContainsBlock` | coordinator / worker | fingerprints |
 | `Bits` | shard | one bit a fingerprint |
 | `Load` | coordinator | fingerprints to rebuild a shard from (section 6) |
