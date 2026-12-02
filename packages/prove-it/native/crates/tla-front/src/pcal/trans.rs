@@ -106,7 +106,8 @@ impl PcalSession {
                 }
                 "-label" => self.params.label_flag = true,
                 "-reportLabels" => {
-                    return not_native("-reportLabels, which prints the labels it adds");
+                    self.params.report_labels = true;
+                    self.params.label_flag = true;
                 }
                 "-labelRoot" => {
                     let Some(argument) = argument else {

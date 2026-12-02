@@ -1,31 +1,23 @@
+mod declarations;
+mod fairness;
+mod flow;
+
 use super::ast::{
-    Algorithm, AlgorithmBody, BUILTIN, Expr, IDENT, STRING, StmtKind, StmtRef, VarDecl, clone_expr,
-    create_normalized_expr, create_token, get_java_length, get_token_width, substitute_expr,
+    ADDED, Algorithm, AlgorithmBody, BUILTIN, Expr, IDENT, STRING, StmtKind, StmtRef, clone_expr,
+    create_normalized_expr, create_token, get_java_length, get_label, get_token_width,
+    prepend_expr, substitute_expr,
 };
-use super::{PcalError, bug, error, error_at};
+use super::translate::ExplodedAlgorithm;
+use super::{PcalError, bug, error_at};
 
 pub struct GenOptions<'a> {
     pub omit_pc: bool,
     pub omit_stuttering_when_done: bool,
     pub has_default_initialization: bool,
     pub no_done_disjunct: bool,
+    pub fair_algorithm: bool,
     pub fairness_option: &'a str,
     pub wrap_column: i64,
-}
-
-pub enum GenFailure {
-    NotNative(String),
-    Error(PcalError),
-}
-
-impl From<PcalError> for GenFailure {
-    fn from(error: PcalError) -> Self {
-        GenFailure::Error(error)
-    }
-}
-
-fn not_native(reason: &str) -> GenFailure {
-    GenFailure::NotNative(reason.to_owned())
 }
 
 fn spaces(count: i64) -> String {
@@ -187,7 +179,48 @@ impl Changed {
     }
 }
 
+fn self_expr() -> Expr {
+    create_normalized_expr(vec![vec![create_token("self", 0, IDENT)]])
+}
+
+fn indexed_variables(ast: &Algorithm) -> Vec<String> {
+    let AlgorithmBody::Multiprocess(processes) = &ast.body else {
+        return Vec::new();
+    };
+    ast.prcds
+        .iter()
+        .flat_map(|proc| proc.params.iter().chain(&proc.decls))
+        .chain(
+            processes
+                .iter()
+                .filter(|proc| !proc.is_eq)
+                .flat_map(|proc| &proc.decls),
+        )
+        .map(|var| var.var.clone())
+        .collect()
+}
+
+/// PcalTLAGen.SubExpr encloses the process identifier in square brackets.
+fn actor_subscript(actor: &Expr) -> Expr {
+    let mut expr = clone_expr(actor);
+    for token in expr.tokens.iter().flatten() {
+        token.borrow_mut().column += 1;
+    }
+    if let Some(line) = expr.tokens.first_mut() {
+        line.insert(0, create_token("[", 0, BUILTIN));
+    }
+    if let Some(line) = expr.tokens.last_mut()
+        && let Some(last) = line.last()
+    {
+        let column = last.borrow().column + get_token_width(last);
+        line.push(create_token("]", column, BUILTIN));
+    }
+    expr
+}
+
 struct Generator<'a> {
+    indexed_vars: Vec<String>,
+    actor: Option<Expr>,
     vars: Vec<String>,
     code: Vec<String>,
     next_line: String,
@@ -199,7 +232,8 @@ impl Generator<'_> {
         self.vars
             .iter()
             .position(|var| var == name)
-            .is_some_and(|index| changed.count[index] > 0)
+            .and_then(|index| changed.count.get(index))
+            .is_some_and(|count| *count > 0)
     }
 
     fn set(&self, changed: &mut Changed, name: &str) -> i64 {
@@ -293,39 +327,51 @@ impl Generator<'_> {
         }
     }
 
-    fn prime_changed(&self, expr: &Expr, changed: &Changed) -> Result<Expr, PcalError> {
+    fn add_subscripts(
+        &self,
+        expr: &Expr,
+        subscript: Option<&Expr>,
+        changed: &Changed,
+    ) -> Result<Expr, PcalError> {
         let mut result = clone_expr(expr);
-        let mut names: Vec<String> = Vec::new();
-        let mut exprs = Vec::new();
+        let mut names = Vec::new();
+        let mut replacements = Vec::new();
         for token in result.tokens.iter().flatten() {
             let token = token.borrow();
-            if token.kind == IDENT
-                && self.is_changed(changed, &token.string)
-                && !names.contains(&token.string)
-            {
-                names.push(token.string.clone());
-                let width = get_java_length(&token.string);
-                exprs.push(create_normalized_expr(vec![vec![
-                    create_token(&token.string, 0, token.kind),
-                    create_token("'", width, BUILTIN),
-                ]]));
+            let prime = token.kind == IDENT && self.is_changed(changed, &token.string);
+            let index = subscript.filter(|_| {
+                token.kind == ADDED
+                    || (token.kind == IDENT && self.indexed_vars.contains(&token.string))
+            });
+            if (!prime && index.is_none()) || names.contains(&token.string) {
+                continue;
             }
+            let mut tokens = vec![create_token(&token.string, 0, token.kind)];
+            if prime {
+                tokens.push(create_token("'", get_java_length(&token.string), BUILTIN));
+            }
+            let mut replacement = create_normalized_expr(vec![tokens]);
+            if let Some(index) = index {
+                let mut sub = clone_expr(index);
+                prepend_expr(&mut sub, &replacement, 0)?;
+                replacement = sub;
+            }
+            names.push(token.string.clone());
+            replacements.push(replacement);
         }
-        if !exprs.is_empty() {
-            substitute_expr(&mut result, &exprs, &names, false)?;
-        }
+        substitute_expr(&mut result, &replacements, &names, false)?;
         Ok(result)
     }
 
-    fn gen_labeled_stmt(&mut self, stmt: &StmtRef) -> Result<(), GenFailure> {
+    fn prime_changed(&self, expr: &Expr, changed: &Changed) -> Result<Expr, PcalError> {
+        let subscript = self.actor.as_ref().map(actor_subscript);
+        self.add_subscripts(expr, subscript.as_ref(), changed)
+    }
+
+    fn gen_labeled_stmt(&mut self, stmt: &StmtRef, action: &str) -> Result<(), PcalError> {
         let borrowed = stmt.borrow();
-        let StmtKind::LabeledStmt { label, stmts } = &borrowed.kind else {
-            return Err(bug("Unexpected AST type").into());
-        };
-        let action = if self.options.omit_pc {
-            "Next"
-        } else {
-            label.as_str()
+        let StmtKind::LabeledStmt { stmts, .. } = &borrowed.kind else {
+            return Err(bug("Unexpected AST type"));
         };
         let mut prefix = format!("{action} == ");
         let col = get_java_length(&prefix);
@@ -384,7 +430,7 @@ impl Generator<'_> {
         stmt: &StmtRef,
         changed: &mut Changed,
         prefix: &str,
-    ) -> Result<(), GenFailure> {
+    ) -> Result<(), PcalError> {
         let borrowed = stmt.borrow();
         match &borrowed.kind {
             StmtKind::Assign { .. } => self.gen_assign(stmt, changed, prefix),
@@ -436,7 +482,7 @@ impl Generator<'_> {
                 exp,
                 body,
             } => self.gen_with(var, *is_eq, exp, body, changed, prefix),
-            other => Err(bug(&format!("Unexpected AST type {}", other.name())).into()),
+            other => Err(bug(&format!("Unexpected AST type {}", other.name()))),
         }
     }
 
@@ -445,10 +491,10 @@ impl Generator<'_> {
         stmt: &StmtRef,
         changed: &mut Changed,
         prefix: &str,
-    ) -> Result<(), GenFailure> {
+    ) -> Result<(), PcalError> {
         let borrowed = stmt.borrow();
         let StmtKind::Assign { ass } = &borrowed.kind else {
-            return Err(bug("Unexpected AST type").into());
+            return Err(bug("Unexpected AST type"));
         };
         // The validation's checks sorted the assignments by variable, stably, as SortSass does.
         let mut this_changed = changed.clone();
@@ -462,8 +508,7 @@ impl Generator<'_> {
                 return Err(error_at(
                     &format!("Assignment to undeclared variable {}", first.var),
                     first.pos,
-                )
-                .into());
+                ));
             }
             let first_index = index;
             let mut last_index = index;
@@ -488,8 +533,7 @@ impl Generator<'_> {
                 return Err(error_at(
                     &format!("Multiple assignment to {}", first.var),
                     borrowed.pos,
-                )
-                .into());
+                ));
             }
             if has_multiple_vars {
                 sb.push_str("/\\ ");
@@ -497,9 +541,18 @@ impl Generator<'_> {
             if first_index == last_index {
                 let sub = self.prime_changed(&first.sub, changed)?;
                 let rhs = self.prime_changed(&first.rhs, changed)?;
-                if !first.sub.tokens.is_empty() {
+                let actor = self.actor.clone().filter(|_| {
+                    matches!(first.var.as_str(), "pc" | "stack")
+                        || self.indexed_vars.contains(&first.var)
+                });
+                if actor.is_some() || !first.sub.tokens.is_empty() {
                     sb.push_str(&format!("{}' = [{} EXCEPT !", first.var, first.var));
                     self.add_token(&sb);
+                    if let Some(actor) = &actor {
+                        self.add_token("[");
+                        self.add_expr(actor);
+                        self.add_token("]");
+                    }
                     self.add_expr(&sub);
                     self.add_token(" = ");
                     self.add_expr(&rhs);
@@ -533,6 +586,13 @@ impl Generator<'_> {
                     let rhs = self.prime_changed(&single.rhs, changed)?;
                     sb.push('!');
                     self.add_token(&sb);
+                    if self.indexed_vars.contains(&single.var)
+                        && let Some(actor) = self.actor.clone()
+                    {
+                        self.add_token("[");
+                        self.add_expr(&actor);
+                        self.add_token("]");
+                    }
                     self.add_expr(&sub);
                     self.add_token(" = ");
                     self.add_expr(&rhs);
@@ -562,7 +622,7 @@ impl Generator<'_> {
         els: &[StmtRef],
         changed: &mut Changed,
         prefix: &str,
-    ) -> Result<(), GenFailure> {
+    ) -> Result<(), PcalError> {
         let mut then_changed = changed.clone();
         let mut else_changed = changed.clone();
         let test = self.prime_changed(test, changed)?;
@@ -653,7 +713,7 @@ impl Generator<'_> {
         ors: &[Vec<StmtRef>],
         changed: &mut Changed,
         prefix: &str,
-    ) -> Result<(), GenFailure> {
+    ) -> Result<(), PcalError> {
         let mut all_changed = changed.clone();
         let mut or_changed = Vec::new();
         let mut unchanged_lines = Vec::new();
@@ -706,7 +766,7 @@ impl Generator<'_> {
         body: &[StmtRef],
         changed: &mut Changed,
         prefix: &str,
-    ) -> Result<(), GenFailure> {
+    ) -> Result<(), PcalError> {
         let col = get_java_length(prefix);
         let exp = self.prime_changed(exp, changed)?;
         if is_eq {
@@ -730,206 +790,66 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn gen_var_decl(&mut self, names: &[String]) {
-        if names.is_empty() {
-            return;
-        }
-        let keyword = if names.len() > 1 {
-            "VARIABLES "
-        } else {
-            "VARIABLE "
-        };
-        self.add_token(keyword);
-        for (index, name) in names.iter().enumerate() {
-            if index > 0 {
-                self.add_token(", ");
+    fn gen_body(&mut self, body: &[StmtRef], name: &str, has_self: bool) -> Result<(), PcalError> {
+        for stmt in body {
+            let mut action = if self.options.omit_pc {
+                name.to_owned()
+            } else {
+                get_label(stmt)
+            };
+            if has_self {
+                action.push_str("(self)");
             }
-            if get_java_length(&self.next_line) + get_java_length(name) + 1
-                > self.options.wrap_column
-            {
-                self.end_line();
-                self.next_line.push_str(&spaces(get_java_length(keyword)));
-            }
-            self.add_token(name);
+            self.gen_labeled_stmt(stmt, &action)?;
         }
-        self.end_line();
-    }
-
-    fn gen_vars_and_defs(&mut self, ast: &Algorithm) -> Result<(), GenFailure> {
-        let mut names = Vec::new();
-        if !self.options.omit_pc {
-            names.push("pc".to_owned());
-        }
-        names.extend(ast.decls.iter().map(|decl| decl.var.clone()));
-        self.vars = names.clone();
-        if self.options.has_default_initialization {
-            self.add_line("CONSTANT defaultInitValue");
-        }
-        self.gen_var_decl(&names);
-        if !ast.defs.tokens.is_empty() {
-            self.add_line("");
-            self.add_line("(* define statement *)");
-            self.add_expr(&ast.defs);
-            self.add_line("");
-        }
-        self.add_line("");
-        if names.is_empty() {
-            return Err(error("The algorithm has no variables.").into());
-        }
-        self.add_token("vars == << ");
-        let indent = get_java_length(&self.next_line);
-        for (index, name) in names.iter().enumerate() {
-            if index > 0 {
-                self.add_token(", ");
-            }
-            if get_java_length(&self.next_line) + get_java_length(name) + 1
-                > self.options.wrap_column
-            {
-                self.end_line();
-                self.next_line = spaces(indent);
-            }
-            self.add_token(name);
-        }
-        if get_java_length(&self.next_line) + get_java_length(" >>") + 1 > self.options.wrap_column
-        {
-            self.end_line();
-            self.next_line = spaces(get_java_length("vars =="));
-        }
-        self.add_token(" >>");
-        self.add_line("");
         Ok(())
-    }
-
-    fn add_var_decl(&mut self, decl: &VarDecl, start: &str) {
-        self.add_token(&format!("{start}/\\ "));
-        let relation = if decl.is_eq { " = " } else { " \\in " };
-        self.add_token(&format!("{}{relation}", decl.var));
-        let needs_parens = needs_parentheses(&to_string_vector(&decl.val));
-        if needs_parens {
-            self.add_token("(");
-        }
-        self.add_expr(&decl.val);
-        if needs_parens {
-            self.add_token(")");
-        }
-        self.end_line();
-    }
-
-    fn gen_init(&mut self, ast: &Algorithm, initial_pc: &str) {
-        let col = get_java_length("Init == ");
-        let mut start = "Init == ".to_owned();
-        if !ast.decls.is_empty() {
-            start.push_str("(* Global variables *)");
-            self.add_line(&start);
-            start = spaces(col);
-            for decl in &ast.decls {
-                self.add_var_decl(decl, &start);
-            }
-        }
-        if !self.options.omit_pc {
-            self.add_line(&format!("{start}/\\ pc = \"{initial_pc}\""));
-        }
-        self.add_line("");
-    }
-
-    fn gen_next(&mut self, steps: &[String]) {
-        if self.options.omit_pc {
-            return;
-        }
-        let has_done_disjunct =
-            !(self.options.no_done_disjunct || self.options.omit_stuttering_when_done);
-        if has_done_disjunct {
-            self.add_line("(* Allow infinite stuttering to prevent deadlock on termination. *)");
-            self.add_line("Terminating == pc = \"Done\" /\\ UNCHANGED vars");
-            self.add_line("");
-        }
-        let max = self.options.wrap_column - get_java_length("Next == \\/ ");
-        let mut lines = Vec::new();
-        let mut sb = String::new();
-        for step in steps {
-            if get_java_length(step) + get_java_length(" \\/ ") + get_java_length(&sb) > max {
-                lines.push(std::mem::take(&mut sb));
-            }
-            if !sb.is_empty() {
-                sb.push_str(" \\/ ");
-            }
-            sb.push_str(step);
-        }
-        if !sb.is_empty() {
-            lines.push(sb);
-        }
-        let mut sb = "Next == ".to_owned();
-        let col = get_java_length(&sb) + 2;
-        for line in &lines {
-            sb.push_str(line);
-            self.add_line(&sb);
-            sb = format!("{} \\/ ", spaces(col));
-        }
-        if has_done_disjunct {
-            sb.push_str("Terminating");
-            self.add_line(&sb);
-        }
-        self.add_line("");
-    }
-
-    fn gen_spec(&mut self) {
-        let safety = "Init /\\ [][Next]_vars";
-        let option = self.options.fairness_option;
-        if option == "nof" || option.is_empty() || !["wfNext", "wf", "sf"].contains(&option) {
-            self.add_line(&format!("Spec == {safety}"));
-            self.add_line("");
-            return;
-        }
-        self.add_line(&format!("Spec == /\\ {safety}"));
-        self.add_line("        /\\ WF_vars(Next)");
-        self.add_line("");
-    }
-
-    fn gen_termination(&mut self) {
-        if self.options.omit_pc || self.options.omit_stuttering_when_done {
-            return;
-        }
-        self.add_line("Termination == <>(pc = \"Done\")");
-        self.add_line("");
     }
 }
 
 pub fn generate(
     ast: &Algorithm,
-    bodies: &[Vec<StmtRef>],
+    exploded: &ExplodedAlgorithm,
     options: &GenOptions,
-) -> Result<Vec<String>, GenFailure> {
-    if !matches!(ast.body, AlgorithmBody::Uniprocess(_)) {
-        return Err(not_native("PlusCal processes"));
-    }
-    if !ast.prcds.is_empty() {
-        return Err(not_native("PlusCal procedures"));
-    }
-    let [body] = bodies else {
-        return Err(bug("Unexpected bodies").into());
-    };
+) -> Result<Vec<String>, PcalError> {
     let mut generator = Generator {
+        indexed_vars: indexed_variables(ast),
+        actor: None,
         vars: Vec::new(),
-        code: Vec::new(),
+        code: exploded.renaming_report.clone(),
         next_line: String::new(),
         options,
     };
     generator.gen_vars_and_defs(ast)?;
-    let steps: Vec<String> = body
-        .iter()
-        .map(|stmt| match &stmt.borrow().kind {
-            StmtKind::LabeledStmt { label, .. } => label.clone(),
-            _ => String::new(),
-        })
-        .collect();
-    let initial_pc = steps.first().cloned().unwrap_or_default();
-    generator.gen_init(ast, &initial_pc);
-    for stmt in body {
-        generator.gen_labeled_stmt(stmt)?;
+    generator.gen_init(ast)?;
+    let multiprocess = matches!(ast.body, AlgorithmBody::Multiprocess(_));
+    for (procedure, body) in ast.prcds.iter().zip(&exploded.procedure_bodies) {
+        generator.actor = multiprocess.then(self_expr);
+        generator.gen_body(body, &procedure.name, multiprocess)?;
+        generator.gen_action_disjunction(&procedure.name, multiprocess, body);
     }
-    generator.gen_next(&steps);
-    generator.gen_spec();
-    generator.gen_termination();
+    match &ast.body {
+        AlgorithmBody::Uniprocess(_) => {
+            let [body] = exploded.bodies.as_slice() else {
+                return Err(bug("Unexpected uniprocess bodies"));
+            };
+            generator.gen_body(body, "Next", false)?;
+            generator.gen_next(ast, body);
+        }
+        AlgorithmBody::Multiprocess(processes) => {
+            for (process, body) in processes.iter().zip(&exploded.bodies) {
+                generator.actor = Some(if process.is_eq {
+                    process.id.clone()
+                } else {
+                    self_expr()
+                });
+                generator.gen_body(body, &process.name, !process.is_eq)?;
+                generator.gen_action_disjunction(&process.name, !process.is_eq, body);
+            }
+            generator.gen_next(ast, &[]);
+        }
+    }
+    generator.gen_spec(ast, exploded)?;
+    generator.gen_termination(ast);
     generator.end_line();
     Ok(generator.code)
 }

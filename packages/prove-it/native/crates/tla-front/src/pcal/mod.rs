@@ -798,11 +798,6 @@ impl PcalSession {
             Ok(exploded) => exploded,
             Err(error) => return Err(failure(self, error)),
         };
-        if exploded.is_renamed {
-            return Err(TranslateFailure::NotNative(
-                "a PlusCal algorithm whose symbols are renamed".to_owned(),
-            ));
-        }
         let options = generate::GenOptions {
             omit_pc: result.omit_pc,
             omit_stuttering_when_done: result.omit_stuttering_when_done,
@@ -810,14 +805,10 @@ impl PcalSession {
             no_done_disjunct: self.params.no_done_disjunct,
             wrap_column: self.params.wrap_column,
             fairness_option: &self.params.fairness_option,
+            fair_algorithm: is_fair,
         };
-        let lines = match generate::generate(&result.ast, &exploded.bodies, &options) {
-            Ok(code) => code,
-            Err(generate::GenFailure::NotNative(reason)) => {
-                return Err(TranslateFailure::NotNative(reason));
-            }
-            Err(generate::GenFailure::Error(error)) => return Err(failure(self, error)),
-        };
+        let lines = generate::generate(&result.ast, &exploded, &options)
+            .map_err(|error| failure(self, error))?;
         // The Java checksums the string "fair" for a --fair algorithm, whose AST it doesn't read.
         let algorithm_text = if is_fair {
             "fair".to_owned()

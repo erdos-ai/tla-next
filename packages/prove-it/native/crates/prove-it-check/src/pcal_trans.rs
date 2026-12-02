@@ -102,19 +102,6 @@ pub fn run_pcal_trans(args: &[String], output: &mut Output<'_>) -> Result<i32, S
             return Err("the stack trace pcal.trans prints of its exception".to_owned());
         }
     };
-    let config_path = name_file(&input, "cfg");
-    let existing = if session.writes_config() {
-        match read_lines(host, &config_path) {
-            Read::Lines(lines) => Some(Some(lines)),
-            Read::Absent => Some(None),
-            Read::Unreadable => None,
-            Read::Failed => {
-                return Err("pcal.trans's .cfg file that it can't read".to_owned());
-            }
-        }
-    } else {
-        None
-    };
     let old_path = name_file(&input, "old");
     if session.keeps_old() {
         // File.delete removes a directory only when it is empty, and File.renameTo fails
@@ -136,19 +123,27 @@ pub fn run_pcal_trans(args: &[String], output: &mut Output<'_>) -> Result<i32, S
     }
     session.report_info(&format!("New file {input}.tla written."));
     if session.writes_config() {
-        match existing {
-            None => session.report_info(&format!(
-                "File {input}.cfg is read only, new version not written."
-            )),
-            Some(existing) => {
-                let config = session.update_config(&input, existing, has_default_initialization);
-                if !write_lines(host, &config_path, &config) {
-                    session.report_failure(&format!("Could not write file {input}.cfg"));
-                    return Ok(finish(&session, output, ERROR));
-                }
-                session.report_info(&format!("New file {input}.cfg written."));
+        let config_path = name_file(&input, "cfg");
+        let existing = match read_lines(host, &config_path) {
+            Read::Lines(lines) => Some(lines),
+            Read::Absent => None,
+            Read::Unreadable => {
+                session.report_info(&format!(
+                    "File {input}.cfg is read only, new version not written."
+                ));
+                return Ok(finish(&session, output, 0));
             }
+            Read::Failed => {
+                session.report_failure(&format!("Error reading file {input}.cfg."));
+                return Ok(finish(&session, output, ERROR));
+            }
+        };
+        let config = session.update_config(&input, existing, has_default_initialization);
+        if !write_lines(host, &config_path, &config) {
+            session.report_failure(&format!("Could not write file {input}.cfg"));
+            return Ok(finish(&session, output, ERROR));
         }
+        session.report_info(&format!("New file {input}.cfg written."));
     }
     Ok(finish(&session, output, 0))
 }

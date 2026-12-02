@@ -59,6 +59,7 @@ pub struct Coord {
 #[derive(Debug)]
 pub struct Params {
     pub label_flag: bool,
+    pub report_labels: bool,
     pub label_root: String,
     pub fairness_option: String,
     pub check_termination: bool,
@@ -78,6 +79,7 @@ impl Default for Params {
     fn default() -> Self {
         Params {
             label_flag: false,
+            report_labels: false,
             label_root: "Lbl_".to_owned(),
             fairness_option: String::new(),
             check_termination: false,
@@ -337,6 +339,33 @@ pub struct Algorithm {
     pub body: AlgorithmBody,
 }
 
+impl Algorithm {
+    pub fn variable_names(&self, omit_pc: bool) -> Vec<String> {
+        let mut names = Vec::new();
+        if !omit_pc {
+            names.push("pc".to_owned());
+        }
+        names.extend(self.decls.iter().map(|decl| decl.var.clone()));
+        if !self.prcds.is_empty() {
+            names.push("stack".to_owned());
+        }
+        for proc in &self.prcds {
+            names.extend(
+                proc.params
+                    .iter()
+                    .chain(&proc.decls)
+                    .map(|decl| decl.var.clone()),
+            );
+        }
+        if let AlgorithmBody::Multiprocess(processes) = &self.body {
+            for process in processes {
+                names.extend(process.decls.iter().map(|decl| decl.var.clone()));
+            }
+        }
+        names
+    }
+}
+
 pub fn check_labeled(stmt: &StmtRef) -> Result<(), PcalError> {
     let stmt = stmt.borrow();
     match stmt.kind {
@@ -474,8 +503,7 @@ pub fn clone_expr(expr: &Expr) -> Expr {
 
 pub fn prepend_expr(expr: &mut Expr, prefix: &Expr, spaces: i64) -> Result<(), PcalError> {
     let prefix_lines = prefix.tokens.len();
-    let (Some(prefix_line), true) = (prefix.tokens.last(), prefix_lines <= expr.tokens.len())
-    else {
+    let (Some(prefix_line), true) = (prefix.tokens.last(), !expr.tokens.is_empty()) else {
         return Err(runtime("NullPointerException: TLAExpr.prepend".to_owned()));
     };
     let inserted = prefix.tokens[..prefix_lines - 1].iter().cloned();

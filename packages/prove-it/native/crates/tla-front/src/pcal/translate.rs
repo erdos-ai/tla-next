@@ -33,10 +33,20 @@ fn is_variable_symbol(kind: usize) -> bool {
     [GLOBAL, PROCESS_VAR, PROCEDURE_VAR, PARAMETER].contains(&kind)
 }
 
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    name: &'a str,
+    kind: &'static str,
+}
+
+const GLOBAL_SCOPE: Scope<'static> = Scope { name: "", kind: "" };
+
 struct Symbol {
     kind: usize,
     id: String,
     context: String,
+    context_kind: &'static str,
+    pos: Position,
     use_this: String,
 }
 
@@ -77,7 +87,8 @@ impl SymbolTable {
             .unwrap_or(self.procedures.len())
     }
 
-    fn insert_symbol(&mut self, kind: usize, id: &str, context: &str) -> bool {
+    fn insert_symbol(&mut self, kind: usize, id: &str, scope: Scope<'_>, pos: Position) -> bool {
+        let context = scope.name;
         let is_variable = [PROCEDURE_VAR, PROCESS_VAR, PARAMETER].contains(&kind);
         let is_defined = if is_variable {
             self.find_symbol(GLOBAL, id, "").is_some()
@@ -92,6 +103,8 @@ impl SymbolTable {
             kind,
             id: id.to_owned(),
             context: context.to_owned(),
+            context_kind: scope.kind,
+            pos,
             use_this: id.to_owned(),
         });
         true
@@ -110,12 +123,16 @@ impl SymbolTable {
         }
     }
 
-    fn extract_labeled_stmt(&mut self, labeled: &StmtRef, context: &str) -> Result<(), PcalError> {
+    fn extract_labeled_stmt(
+        &mut self,
+        labeled: &StmtRef,
+        context: Scope<'_>,
+    ) -> Result<(), PcalError> {
         let (label, pos) = {
             let borrowed = labeled.borrow();
             (get_label(labeled), borrowed.pos)
         };
-        if !self.insert_symbol(LABEL, &label, context) {
+        if !self.insert_symbol(LABEL, &label, context, pos) {
             self.error_report.push_str(&format!(
                 "\nLabel {label} redefined at line {}, column {}",
                 pos.line, pos.col
@@ -127,7 +144,7 @@ impl SymbolTable {
         Ok(())
     }
 
-    fn extract_stmt(&mut self, stmt: &StmtRef, context: &str) -> Result<(), PcalError> {
+    fn extract_stmt(&mut self, stmt: &StmtRef, context: Scope<'_>) -> Result<(), PcalError> {
         let (stmts, labeled): (Vec<StmtRef>, Vec<StmtRef>) = match &stmt.borrow().kind {
             StmtKind::While {
                 unlab_do, lab_do, ..
@@ -184,8 +201,8 @@ impl SymbolTable {
         Ok(())
     }
 
-    fn extract_var_decl(&mut self, decl: &VarDecl, context: &str, kind: usize) {
-        if !self.insert_symbol(kind, &decl.var, context) {
+    fn extract_var_decl(&mut self, decl: &VarDecl, context: Scope<'_>, kind: usize) {
+        if !self.insert_symbol(kind, &decl.var, context, decl.pos) {
             self.error_report.push_str(&format!(
                 "\n{} {} redefined at line {}, column {}",
                 TYPE_NAMES[kind], decl.var, decl.pos.line, decl.pos.col
@@ -193,7 +210,7 @@ impl SymbolTable {
         }
     }
 
-    fn extract_body(&mut self, body: &[StmtRef], context: &str) -> Result<(), PcalError> {
+    fn extract_body(&mut self, body: &[StmtRef], context: Scope<'_>) -> Result<(), PcalError> {
         for stmt in body {
             check_labeled(stmt)?;
             self.extract_labeled_stmt(stmt, context)?;
@@ -222,14 +239,18 @@ impl SymbolTable {
                 initial_pc,
             });
         }
-        self.insert_symbol(PROCEDURE, &procedure.name, "");
+        self.insert_symbol(PROCEDURE, &procedure.name, GLOBAL_SCOPE, procedure.pos);
+        let scope = Scope {
+            name: &procedure.name,
+            kind: "procedure",
+        };
         for decl in &procedure.decls {
-            self.extract_var_decl(decl, &procedure.name, PROCEDURE_VAR);
+            self.extract_var_decl(decl, scope, PROCEDURE_VAR);
         }
         for param in &procedure.params {
-            self.extract_var_decl(param, &procedure.name, PARAMETER);
+            self.extract_var_decl(param, scope, PARAMETER);
         }
-        self.extract_body(&procedure.body, &procedure.name)
+        self.extract_body(&procedure.body, scope)
     }
 
     fn extract_process(&mut self, process: &Process) -> Result<(), PcalError> {
@@ -241,21 +262,25 @@ impl SymbolTable {
         } else {
             self.process_names.push(process.name.clone());
         }
-        self.insert_symbol(PROCESS, &process.name, "");
+        self.insert_symbol(PROCESS, &process.name, GLOBAL_SCOPE, process.pos);
+        let scope = Scope {
+            name: &process.name,
+            kind: "process",
+        };
         for decl in &process.decls {
-            self.extract_var_decl(decl, &process.name, PROCESS_VAR);
+            self.extract_var_decl(decl, scope, PROCESS_VAR);
         }
-        self.extract_body(&process.body, &process.name)
+        self.extract_body(&process.body, scope)
     }
 
     fn create(ast: &Algorithm) -> Result<SymbolTable, PcalError> {
         let mut table = SymbolTable::default();
-        table.insert_symbol(GLOBAL, "pc", "");
+        table.insert_symbol(GLOBAL, "pc", GLOBAL_SCOPE, Position::NONE);
         if !ast.prcds.is_empty() {
-            table.insert_symbol(GLOBAL, "stack", "");
+            table.insert_symbol(GLOBAL, "stack", GLOBAL_SCOPE, Position::NONE);
         }
         for decl in &ast.decls {
-            table.extract_var_decl(decl, "", GLOBAL);
+            table.extract_var_decl(decl, GLOBAL_SCOPE, GLOBAL);
         }
         for (index, procedure) in ast.prcds.iter().enumerate() {
             table.extract_procedure(procedure, index)?;
@@ -266,7 +291,7 @@ impl SymbolTable {
                     table.extract_process(process)?;
                 }
             }
-            AlgorithmBody::Uniprocess(body) => table.extract_body(body, "")?,
+            AlgorithmBody::Uniprocess(body) => table.extract_body(body, GLOBAL_SCOPE)?,
         }
         if !table.error_report.is_empty() {
             return Err(error(&table.error_report));
@@ -274,8 +299,8 @@ impl SymbolTable {
         Ok(table)
     }
 
-    fn disambiguate(&mut self) -> bool {
-        let mut is_any = false;
+    fn disambiguate(&mut self) -> Vec<String> {
+        let mut report = Vec::new();
         for kind in 0..=TYPE_COUNT {
             for index in 0..self.symbols.len() {
                 if self.symbols[index].kind != kind {
@@ -304,12 +329,26 @@ impl SymbolTable {
                     self.symbols[index].use_this = use_this.clone();
                     suffix_length += 1;
                 }
-                if self.symbols[index].id != use_this {
-                    is_any = true;
+                let symbol = &self.symbols[index];
+                if symbol.id != use_this {
+                    let scope = if symbol.context.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" of {} {}", symbol.context_kind, symbol.context)
+                    };
+                    report.push(format!(
+                        "\\* {} {}{} at line {} col {} changed to {}",
+                        TYPE_NAMES[symbol.kind],
+                        symbol.id,
+                        scope,
+                        symbol.pos.line,
+                        symbol.pos.col,
+                        use_this
+                    ));
                 }
             }
         }
-        is_any
+        report
     }
 
     fn check_for_default_init_value(&self) -> Result<(), PcalError> {
@@ -1488,7 +1527,22 @@ impl Generator {
 
 pub struct ExplodedAlgorithm {
     pub bodies: Vec<Vec<StmtRef>>,
-    pub is_renamed: bool,
+    pub procedure_bodies: Vec<Vec<StmtRef>>,
+    pub renaming_report: Vec<String>,
+    symbols: SymbolTable,
+}
+
+impl ExplodedAlgorithm {
+    pub fn procedure<'a>(
+        &self,
+        ast: &'a Algorithm,
+        name: &str,
+    ) -> Result<&'a Procedure, PcalError> {
+        let name = self.symbols.use_this(PROCEDURE, name, "");
+        let index = self.symbols.find_procedure_index(&name);
+        let entry = get_element(&self.symbols.procedures, index as i64)?;
+        Ok(&ast.prcds[entry.index])
+    }
 }
 
 pub fn translate_algorithm(
@@ -1498,8 +1552,8 @@ pub fn translate_algorithm(
     log: &mut Vec<String>,
 ) -> Result<ExplodedAlgorithm, PcalError> {
     let mut table = SymbolTable::create(ast)?;
-    let is_renamed = table.disambiguate();
-    if is_renamed {
+    let renaming_report = table.disambiguate();
+    if !renaming_report.is_empty() {
         log.push("Warning: symbols were renamed.".to_owned());
     }
     Fixer {
@@ -1527,24 +1581,7 @@ pub fn translate_algorithm(
             .map(|process| exploder.explode_body(&process.body, "Done"))
             .collect::<Result<_, _>>()?,
     };
-    let mut vars = if omit_pc {
-        Vec::new()
-    } else {
-        vec!["pc".to_owned()]
-    };
-    vars.extend(ast.decls.iter().map(|decl| decl.var.clone()));
-    if !ast.prcds.is_empty() {
-        vars.push("stack".to_owned());
-    }
-    for procedure in &ast.prcds {
-        vars.extend(procedure.params.iter().map(|param| param.var.clone()));
-        vars.extend(procedure.decls.iter().map(|decl| decl.var.clone()));
-    }
-    if let AlgorithmBody::Multiprocess(procs) = &ast.body {
-        for process in procs {
-            vars.extend(process.decls.iter().map(|decl| decl.var.clone()));
-        }
-    }
+    let vars = ast.variable_names(omit_pc);
     if vars.is_empty() {
         return Err(error("The algorithm has no variables."));
     }
@@ -1555,5 +1592,10 @@ pub fn translate_algorithm(
     if has_default_initialization {
         table.check_for_default_init_value()?;
     }
-    Ok(ExplodedAlgorithm { bodies, is_renamed })
+    Ok(ExplodedAlgorithm {
+        bodies,
+        procedure_bodies: prcd_bodies,
+        renaming_report,
+        symbols: table,
+    })
 }

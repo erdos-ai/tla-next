@@ -1482,6 +1482,22 @@ impl Parser<'_> {
         }
     }
 
+    fn report_labels(&mut self) {
+        if self.session.params.report_labels {
+            self.session.report_info(if self.added_labels.len() == 1 {
+                "The following label was added:"
+            } else {
+                "The following labels were added:"
+            });
+            for (label, location) in self.added_labels.iter().zip(&self.added_labels_locs) {
+                self.session
+                    .report_info(&format!("  {label} at {location}"));
+            }
+        } else {
+            self.session.report_info("Labels added.");
+        }
+    }
+
     fn added_labels_error(&self) -> PcalError {
         let header = if self.added_labels.len() > 1 {
             "Missing labels at the following locations:"
@@ -1569,18 +1585,22 @@ impl Parser<'_> {
             }
             self.gobble_end_or_right_brace("algorithm")?;
             Self::check_for_duplicate_macros(&macros)?;
+            let mut omit_stuttering = false;
             for proc in &mut procs {
                 let mut body = std::mem::take(&mut proc.body);
                 self.expand_macros_in_stmt_seq(&mut body, &macros)?;
                 proc.body = self.make_labeled_stmt_seq(body)?;
+                self.omit_stuttering_when_done = true;
                 self.check_body(&proc.body);
+                omit_stuttering |= self.omit_stuttering_when_done;
             }
+            self.omit_stuttering_when_done = omit_stuttering && !self.goto_done_used;
             self.fix_procedures(&macros)?;
             if !self.added_labels.is_empty() {
                 if !self.session.params.label_flag {
                     return Err(self.added_labels_error());
                 }
-                self.session.log.push("Labels added.".to_owned());
+                self.report_labels();
             }
             if self.goto_done_used || self.goto_used {
                 self.omit_pc = false;
@@ -1629,7 +1649,7 @@ impl Parser<'_> {
             if self.has_label && !self.session.params.label_flag {
                 return Err(self.added_labels_error());
             }
-            self.session.log.push("Labels added.".to_owned());
+            self.report_labels();
         }
         if self.goto_used || self.goto_done_used {
             self.omit_pc = false;

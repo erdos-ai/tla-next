@@ -19,7 +19,6 @@ Each directory is one run of `pcal.trans`:
 TLA2TOOLS_JAR=/path/to/tla2tools.jar bun scripts/record-pluscal.ts [<Case> ...]
 ```
 
-run from `packages/prove-it`. The outputs here come from the `tla2tools.jar` of the rolling
-`v1.8.0` release built from tlaplus `40a7882d69f4d99c29b431d53345417a17812625` (pcal.trans
-Version 1.12 of 01 July 2024), not from a build of `TLC_COMMIT`; record them again from that
-build before the translator's tests rely on them.
+Run from `packages/prove-it` with the jar built from `TLC_COMMIT` in
+`.depot/workflows/benchmark.yml`. These recordings were verified against tlaplus
+`d8fb231de4e4b5d02c1b2ed1ac759c086f694021` (pcal.trans Version 1.12 of 01 July 2024).

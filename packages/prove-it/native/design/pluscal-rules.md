@@ -1,10 +1,8 @@
 # PlusCal beyond the uniprocess P-syntax
 
-This is the plan for extending the PlusCal translator past its first slice, a uniprocess
-algorithm in P-syntax. It covers C-syntax, processes and process sets, procedures, macros,
-`either` and `with`, and fairness. Each rule names the fixtures in `native/fixtures/pluscal`
-that pin it down; the fixtures are recorded runs of `pcal.trans` (`fixtures/pluscal/README.md`),
-and they, not this text, define correct.
+The native PlusCal translator handles P-syntax and C-syntax, processes and process sets,
+procedures, macros, `either` and `with`, and fairness. Each rule names the recordings of
+`pcal.trans` in `native/fixtures/pluscal` that establish its expected output.
 
 The oracle's source is `tlatools/org.lamport.tlatools/src/pcal` at `TLC_COMMIT`: `ParseAlgorithm`
 parses both syntaxes into one AST, expands macros and adds labels; `PcalFixIDs` and `PcalSymTab`
@@ -119,9 +117,9 @@ frames: a sequence in a uniprocess algorithm, a function from `ProcSet` to seque
   record's field names are padded to one width (`ProcedureUniprocess`, `PcAndStackNames`).
 - `return` sets `pc` to `Head(stack).pc`, restores locals then parameters from the head, and
   pops (`ProcedureUniprocess` step `add2`).
-- `call` directly followed by `return` is a tail call: it assigns the parameters and jumps,
-  pushing nothing (`ProcedureRecursive` step `f1`). No fixture yet has a tail call in a procedure
-  with locals, or a tail call to a different procedure.
+- `call` directly followed by `return` is a tail call. A recursive tail call reuses its frame
+  (`ProcedureRecursive` step `f1`). A tail call to a different procedure restores the caller's
+  locals and replaces the top frame, preserving its return label (`ProcedureTailCall`).
 - `call` followed by `goto L` pushes `L` as the return label (`ProcedureRecursive` step `after`).
 - A call inside `with` is accepted (`CallInsideWith`).
 - After a procedure's actions comes `P(self) == l1(self) \/ ...`, before any process.
@@ -174,7 +172,8 @@ to the `.cfg` and makes `-wf` the default (`OptionTermination`, `OptionTerminati
   processes declared without `fair` weakly or strongly fair and leave the others as declared
   (`OptionWf`, `OptionSf`, `FairProcessWithOptionSf`).
 - A fair process set's conjunct is `\A self \in S : XF_vars(P(self))`; a single process's is
-  `XF_vars(P)` (`FairProcess`).
+  `XF_vars(P)` (`FairProcess`). For a multiline singleton identifier the conjunct binds it
+  with `LET self == ... IN` (`FairMultilineId`).
 - A label written `l:-` is exempt: the action becomes `(pc[self] # "l") /\ P(self)`, or `(pc[self]
   \notin {"l", "m"}) /\ P(self)` for several, with the identifier in place of `self` for a single
   process (`FairLabelModifiers`, `FairMinusLabelsMany`).
@@ -207,23 +206,8 @@ with status 255 and leaves the file untouched. Whether `Parsing completed.` come
 on the phase that finds it (`ErrorUnknownProcedure` against `ErrorMissingLabel`). The five
 `Error*` fixtures are a sample; `ParseAlgorithm` and `PcalTranslate` hold the rest.
 
-## Order of work
-
-1. The AST's printed form, since `chksum(pcal)` blocks every fixture.
-2. C-syntax, which adds a parser and no translation rule.
-3. Macros, `either` and `with`, which stay inside one step.
-4. Processes: `ProcSet`, `self`, function-valued locals, `Next`.
-5. Procedures, on top of processes.
-6. Fairness and the options, which only change `Spec` and the `.cfg`.
-7. Omitted `pc` and `Terminating`, added labels, renaming, errors.
-
-Until a construct matches, the translator declines it, as everywhere else.
-
 ## Not covered yet
 
-- `-lineWidth`, `-version` (below 1.5 nothing is omitted) and the `-spec` family.
-- A single process whose identifier spans lines, which fairness wraps in `LET self == ... IN`.
-- Long expressions that the generator wraps, beyond the two cases that arise here.
+- `-version` and the `-spec` family.
+- Line wrapping beyond the cases in `CliLineWidth`, `ProcessSetWrapping` and the fairness fixtures.
 - `define` together with procedures; `DefineBlock` has it with a process set only.
-- Replacing an existing translation, and a module with no `BEGIN TRANSLATION` line, which belong
-  to the first slice.
