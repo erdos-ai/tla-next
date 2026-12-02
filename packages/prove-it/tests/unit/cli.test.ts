@@ -1112,10 +1112,9 @@ describe("tlapm -N prints obligations as tlapm does", () => {
   // negative count whether or not tlapm proves; int_of_string reads 0x and _.
   it("reads the options as OCaml's Arg does", () => {
     const refused = runTlapm("obligations", ["-N", "--threads", "-1", "Proofs.tla"]);
-    expect(refused.status).toBe(1);
-    expect(refused.stderr).toBe(
-      "prove-it: not native yet: tlapm's report of --threads -1, which it refuses\n",
-    );
+    expect(refused.status).toBe(2);
+    const usage = runTlapm("obligations", ["--help"]).stderr;
+    expect(refused.stderr).toBe(`tlapm: --threads requires a positive argument.\n${usage}\n`);
     expect(runTlapm("obligations", ["--version", "--threads", "-1"]).stdout).toBe("9ed0376\n");
     const result = runTlapm("obligations", ["-N", "--toolbox", "0x6", "0b111", "Omit.tla"]);
     expect(result.stderr).toBe(readExpected("Omit-6-7.toolbox"));
@@ -1137,33 +1136,28 @@ describe("tlapm -N prints obligations as tlapm does", () => {
 
   // Each .stderr file is what tlapm -N writes to stderr, without the OCaml backtrace of where it
   // raised the error, which only a run of tlapm knows.
-  it.each([
-    "Declaration",
-    "Hide",
-    "Label",
-    "NotFound",
-    "Recursive",
-    "Tab",
-    "Unexpected",
-    "UnknownModule",
-  ])("declines the error tlapm ends with for %s", (name) => {
-    const recording = readFileSync(join(FIXTURES, "obligation-errors", `${name}.stderr`), "utf8");
-    const exception = /^ tlapm ending abnormally with (.*)$/m.exec(recording)?.[1];
-    const result = runTlapm("obligation-errors", ["-N", `${name}.tla`]);
-    expect(result.status).toBe(1);
-    expect(result.stdout).toBe("");
-    expect(result.stderr).toBe(
-      `prove-it: not native yet: the backtrace tlapm prints as it ends with ${exception}\n`,
-    );
-  });
+  it.each(["Declaration", "Hide", "Label", "NotFound", "Recursive", "Tab", "Unexpected"])(
+    "declines the error tlapm ends with for %s",
+    (name) => {
+      const recording = readFileSync(join(FIXTURES, "obligation-errors", `${name}.stderr`), "utf8");
+      const exception = /^ tlapm ending abnormally with (.*)$/m.exec(recording)?.[1];
+      const result = runTlapm("obligation-errors", ["-N", `${name}.tla`]);
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toBe(
+        `prove-it: not native yet: the backtrace tlapm prints as it ends with ${exception}\n`,
+      );
+    },
+  );
 
-  it("declines a module it cannot find", () => {
-    const result = runTlapm("obligations", ["-N", "Missing.tla"]);
-    expect(result.status).toBe(1);
-    expect(result.stdout).toBe("");
-    expect(result.stderr).toBe(
-      'prove-it: not native yet: the backtrace tlapm prints as it ends with Failure("Module.Parser.parse_file"), as it can\'t find Missing.tla\n',
-    );
+  it.each([
+    ["Missing.tla", "Missing.stderr"],
+    ["UnknownModule.tla", "UnknownModule.toolbox"],
+  ])("reports the module lookup failure for %s", (file, expected) => {
+    const args = expected.endsWith(".toolbox") ? ["-N", "--toolbox", "0", "0"] : ["-N"];
+    const result = runTlapm("obligation-errors", [...args, file]);
+    expect(result.status).toBe(3);
+    expect(result.stderr).toBe(readFileSync(join(FIXTURES, "obligation-errors", expected), "utf8"));
   });
 
   const writeModules = (files: Record<string, string>) => {
@@ -1238,13 +1232,13 @@ describe("tlapm -N prints obligations as tlapm does", () => {
   });
 
   // Tlapm_lib.mkdir_tlaps makes the cache directory with Unix.mkdir, which makes none above it.
-  it("declines a cache directory tlapm can't make, and writes nothing", () => {
+  it("reports a cache directory tlapm can't make, and writes nothing", () => {
     const directory = copyFixtures("obligations");
     const result = runTlapmIn(directory, ["--cache-dir", "missing/sub", "Proofs.tla"]);
-    expect(result.status).toBe(1);
+    expect(result.status).toBe(3);
     expect(result.stdout).toBe("");
     expect(result.stderr).toBe(
-      "prove-it: not native yet: the backtrace tlapm prints as it ends where it can't write missing/sub/Proofs.tlaps\n",
+      readFileSync(join(FIXTURES, "tlapm-cli", "missing-cache-dir.stderr"), "utf8"),
     );
     expect(existsSync(join(directory, "missing"))).toBe(false);
   });
@@ -1327,9 +1321,6 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     ["after a pragma's opening in a nested comment", "", "(* (*{ \xe9 }*) *)\n", ""],
     ["after the module's end", "", "", "\xe9\n"],
     ["after the module's end, in a string", "", "", '"\xe9"\n'],
-    // tlapm's lexer ends a `\*` comment at a carriage return too, and Prove It's at a line feed
-    // alone (fallback.md), so here both read the rest of the line as a comment.
-    ["after a carriage return in a line comment", "", "\\* abc\r\xe9\n", ""],
   ])("reads a byte that isn't UTF-8 %s as tlapm skips it", (_, before, inside, after) => {
     const getModule = (byte: string) =>
       `${before}---- MODULE M ----\nEXTENDS TLAPS\n${inside}THEOREM 1 = 1 OBVIOUS\n====\n${after}`.replaceAll(
@@ -1339,6 +1330,22 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     const read = runBytes(getModule("\xe9"), ["-N", "--toolbox", "0", "0"]);
     expect(read.status).toBe(0);
     expect(read.stderr).toBe(runBytes(getModule("e"), ["-N", "--toolbox", "0", "0"]).stderr);
+  });
+
+  it("ends a line comment at a carriage return before a raw byte", () => {
+    const source =
+      "---- MODULE M ----\nEXTENDS TLAPS\n\\* abc\r\xe9\nTHEOREM 1 = 1 OBVIOUS\n====\n";
+    const args = ["-N", "--toolbox", "0", "0"];
+    const ascii = runBytes(source.replace("\xe9", "e"), args);
+    expect(ascii.status).toBe(0);
+    expect(ascii.stderr).toContain("@!!loc:5:15:5:22\n");
+
+    const result = runBytes(source, args);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(
+      'prove-it: not native yet: the backtrace tlapm prints as it ends with Failure("Module.Parser.parse_file")\n',
+    );
   });
 
   // tlapm's columns count bytes, so two bytes of a three-byte sequence in a comment put what

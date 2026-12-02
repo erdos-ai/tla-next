@@ -5583,7 +5583,7 @@ fn restores_a_dump_shared_with_a_user_file_that_printed() {
             assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
             assert_eq!(
                 read_dump(&directory, user),
-                "State 1:\nx = 0\n\nState 2:\nx = 1\n\n"
+                expected_dump("State 1:\nx = 0\n\nState 2:\nx = 1\n\n")
             );
         }
         std::fs::remove_dir_all(directory).unwrap();

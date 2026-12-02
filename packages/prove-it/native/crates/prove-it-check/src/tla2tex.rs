@@ -435,7 +435,16 @@ fn translate(
         tla_tex::parse_with_progress(&text, std::mem::take(&mut args.options), |name| {
             start_phase(Some(name))
         })
-        .map_err(|e| e.0)?;
+        .map_err(|error| match error {
+            tla_tex::ParseError::NotYet(reason) => TranslationError::Decline(reason.0),
+            tla_tex::ParseError::UnexpectedEof { message, frame } => {
+                TranslationError::Unrecoverable {
+                    message: message.into(),
+                    caller: Some(frame),
+                    line: 177,
+                }
+            }
+        })?;
     start_phase(None);
     let tex_dir = directory.join(&args.metadir);
     if let Some(name) = &args.tla_out {

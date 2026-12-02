@@ -24,3 +24,10 @@ packages/prove-it/tests/fixtures/tlapm-cli/*.reused whitespace=-blank-at-eol
 packages/prove-it/native/crates/prove-it-cli/tests/debug-output/*.txt whitespace=-blank-at-eol
 # Zenon prints a trailing space after each omitted temporal assumption.
 packages/prove-it/tests/fixtures/zenon-encoder/ZenonCases-11.znn whitespace=-blank-at-eol
+packages/prove-it/native/crates/prove-it-check/src/tlapm/options.txt whitespace=-blank-at-eol
+packages/prove-it/tests/fixtures/tlapm-cli/zero-threads.stderr whitespace=-blank-at-eof
+packages/prove-it/tests/fixtures/tlapm-cli/zero-threads.thy whitespace=-blank-at-eof
+packages/prove-it/tests/fixtures/obligation-errors/Empty.stderr whitespace=-blank-at-eof
+packages/prove-it/tests/fixtures/obligation-errors/UnknownModule.toolbox whitespace=-blank-at-eof
+packages/prove-it/tests/fixtures/obligation-errors/Missing.stderr whitespace=-blank-at-eof
+packages/prove-it/tests/fixtures/tlapm-cli/missing-cache-dir.stderr whitespace=-blank-at-eol,-blank-at-eof

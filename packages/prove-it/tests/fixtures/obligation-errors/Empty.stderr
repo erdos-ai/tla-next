@@ -1,0 +1,10 @@
+ tlapm ending abnormally with Failure("No tokens in file")
+Raised at Stdlib.failwith in file "stdlib.ml", line 29, characters 17-33
+Called from Tlapm_lib__Pco.Make.run in file "src/pars/pco.ml", line 264, characters 32-60
+Called from Tlapm_lib__M_save.really_parse_file in file "src/module/m_save.ml", line 84, characters 14-61
+Called from Tlapm_lib__M_save.clocking in file "src/module/m_save.ml", line 24, characters 18-22
+Called from Tlapm_lib.read_new_modules.(fun) in file "src/tlapm_lib.ml", line 549, characters 8-57
+Called from Stdlib__List.fold_left in file "list.ml", line 125, characters 24-34
+Called from Tlapm_lib.main in file "src/tlapm_lib.ml", line 627, characters 20-43
+Called from Tlapm_lib.init in file "src/tlapm_lib.ml", line 659, characters 8-59
+

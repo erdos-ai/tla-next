@@ -193,6 +193,9 @@ pub trait Host {
     fn now(&self) -> SystemTime;
     fn zone(&self) -> &Zone;
     fn machine(&self) -> &Machine;
+    fn online_processors(&self) -> usize {
+        self.machine().cores
+    }
     /// Whether the host holds everything the check has read so far. A host that answers what it
     /// lacks once the check returns has the check stop before it searches.
     fn is_complete(&self) -> bool {
@@ -274,6 +277,9 @@ pub trait Host {
     fn apply(&self, _operation: &FileOperation) -> bool {
         false
     }
+    fn apply_staged(&self, operation: &FileOperation) -> bool {
+        self.apply(operation)
+    }
     /// Whether the check may read and write the machine's files, as the Json module's operators
     /// do (`Settings::json_files`).
     fn is_file_system(&self) -> bool {
@@ -297,6 +303,9 @@ pub trait Host {
     /// Whether the run's standard input is a terminal. A host without an input has none.
     fn is_input_terminal(&self) -> bool {
         false
+    }
+    fn read_stdin(&self) -> Option<Vec<u8>> {
+        None
     }
     /// The next line of the run's standard input, without the carriage return or line feed that
     /// ends it, and whether one ended it; none once the input has ended with nothing more.
@@ -358,6 +367,13 @@ impl Host for SystemHost {
     fn is_input_terminal(&self) -> bool {
         use std::io::IsTerminal as _;
         std::io::stdin().is_terminal()
+    }
+
+    fn read_stdin(&self) -> Option<Vec<u8>> {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        std::io::stdin().lock().read_to_end(&mut bytes).ok()?;
+        Some(bytes)
     }
 
     fn read_line(&self) -> Option<(Vec<u8>, bool)> {
@@ -536,6 +552,22 @@ impl Host for SystemHost {
         }
     }
 
+    fn apply_staged(&self, operation: &FileOperation) -> bool {
+        use tla_values::written;
+
+        match operation {
+            FileOperation::MakeDirectory(path) => written::create_dir_all(path).is_ok(),
+            FileOperation::Write(path, _) | FileOperation::Copy(_, path) => {
+                written::keep_file(path).is_ok() && self.apply(operation)
+            }
+            FileOperation::Remove(path) => match std::fs::symlink_metadata(path) {
+                Ok(_) => written::delete_tree(path).is_ok(),
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            },
+            FileOperation::Rename(from, to) => written::rename_file(from, to).is_ok(),
+        }
+    }
+
     fn load_module(&self, directories: &[&Path], name: &str) -> Result<Option<String>, PathBuf> {
         resolve::load_module(self, directories, name)
     }
@@ -580,6 +612,19 @@ impl Host for SystemHost {
 
     fn machine(&self) -> &Machine {
         &self.machine
+    }
+
+    #[cfg(target_os = "linux")]
+    fn online_processors(&self) -> usize {
+        // sysconf(_SC_NPROCESSORS_ONLN) counts all online CPUs, even under a process quota.
+        let count = std::fs::read_to_string("/proc/stat").ok().map(|stats| {
+            stats
+                .lines()
+                .filter_map(|line| line.strip_prefix("cpu"))
+                .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                .count()
+        });
+        count.filter(|&n| n > 0).unwrap_or(self.machine.cores)
     }
 
     fn large_region_advice(&self) -> Option<Advice> {

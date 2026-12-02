@@ -71,7 +71,10 @@ fn read(file: &Path) -> Result<String, DecideError> {
 // Prep.gen_smt_solve's `finished`: `unsat` at the start of a line proves the obligation
 // (`generic_unsat_re`), and anything else fails it.
 fn get_verdict(output: &str) -> Verdict {
-    if output.lines().any(|line| line.starts_with("unsat")) {
+    if output.lines().any(|line| line.starts_with("unsat"))
+        || output.contains("SPASS beiseite: Proof found")
+        || output.contains("SZS status Theorem")
+    {
         Verdict::Unsat
     } else if output.starts_with("sat") {
         Verdict::Sat
@@ -159,6 +162,11 @@ mod tests {
     fn unsat_at_the_start_of_a_line_proves() {
         assert_eq!(get_verdict("unsat\n"), Verdict::Unsat);
         assert_eq!(get_verdict("warning\nunsat\n"), Verdict::Unsat);
+        assert_eq!(
+            get_verdict("result: SPASS beiseite: Proof found"),
+            Verdict::Unsat
+        );
+        assert_eq!(get_verdict("result: SZS status Theorem"), Verdict::Unsat);
         assert_eq!(get_verdict("sat\n"), Verdict::Sat);
         assert_eq!(get_verdict("unknown\n"), Verdict::Unknown);
         assert_eq!(get_verdict(" unsat\n"), Verdict::Unknown);

@@ -118,7 +118,7 @@ enum Ident {
     HypIndex { index: usize },
     Var,
     VarIndex { index: usize },
-    Pragma,
+    Pragma { always: bool },
     None,
 }
 
@@ -289,7 +289,7 @@ impl Printer {
                     }
                     Ident::HypIndex { index } => format!("$HYP({index})"),
                     Ident::VarIndex { index } => format!("$PRM({index})"),
-                    Ident::Pragma => String::new(),
+                    Ident::Pragma { .. } => String::new(),
                 }
             }
             ExprCore::Opaque { name } => name.clone(),
@@ -302,7 +302,7 @@ impl Printer {
             ExprCore::Sequent { sequent } => self.print_sequent(sequent)?,
             ExprCore::Apply { operator, args } => {
                 if let ExprCore::Ix { index } = operator.core
-                    && matches!(self.get_entry(index)?.ident, Ident::Pragma)
+                    && matches!(self.get_entry(index)?.ident, Ident::Pragma { .. })
                 {
                     return Ok(String::new());
                 }
@@ -584,6 +584,7 @@ impl Printer {
             HypCore::Defn {
                 definition,
                 visibility,
+                where_defined,
                 ..
             } => match &definition.core {
                 DefnCore::Recursive { .. } => {
@@ -596,9 +597,23 @@ impl Printer {
                     )?
                     .0
                 }
-                DefnCore::Bpragma { .. } => {
-                    self.get_rest(counters, sequent, index, &next_scope, Ident::Pragma)?
-                        .0
+                DefnCore::Bpragma { body, .. } => {
+                    let always =
+                        !matches!(where_defined, crate::expression::WhereDefined::Proof(_))
+                            && matches!(
+                                body.core,
+                                ExprCore::Internal {
+                                    builtin: Builtin::TRUE
+                                }
+                            );
+                    self.get_rest(
+                        counters,
+                        sequent,
+                        index,
+                        &next_scope,
+                        Ident::Pragma { always },
+                    )?
+                    .0
                 }
                 DefnCore::Instance { .. } => return Err(ObligationError::assert_failure()),
                 DefnCore::Operator { body, .. } => {
@@ -640,11 +655,12 @@ impl Printer {
                     &next_scope,
                     Ident::Hyp { label: "HYP" },
                 )?;
+                // 9ed0376 marked a cited global pragma Always. Its TRUE body is valid at every time.
+                let always = *time == Time::Always
+                    || matches!(expression.core, ExprCore::Ix { index }
+                    if matches!(self.get_entry(index)?.ident, Ident::Pragma { always: true }));
+                let time = if always { "always" } else { "now" };
                 let expression = self.print_expr(counters, expression)?;
-                let time = match time {
-                    Time::Now => "now",
-                    Time::Always => "always",
-                };
                 format!("{rest}$Fact({expression},{time})")
             }
         })

@@ -1,0 +1,57 @@
+                          
+  (basic options)         
+                          
+  --help                  show this help message and exit
+  -help                   (same as --help)
+  --version               show version number and exit
+  --verbose               produce verbose messages
+  -v                      (same as --verbose)
+                          
+  --where                 show location of standard library and exit
+  --config                show configuration and exit
+  --summary               show summary of theorems (implies -N and not -C)
+  --strict                report incomplete proofs, empty proof targets and failed obligations as errors and exit with a non-zero status
+  --timing                show runtime statistics
+                          
+  -I <dir>                add <dir> to search path
+                          
+  -k                      keep going on backend failures
+  -N                      do not run any backend verifiers
+  -C                      check proofs in Isabelle/TLA+
+                          
+  --threads <int>         set number of worker threads to <int>
+  --method <meth>         set default method to <meth> (try --method help)
+  --solver <solver>       set SMT solver to <solver>
+  --smt-logic <logic>     set SMT logic to <logic>
+  --stretch <f>           multiply all timeouts by <f>
+                          
+  (advanced options)      
+                          
+  --noflatten             do not flatten obligations
+  --nonormal              do not normalize obligations before printing
+  --debug {[-]<flag>}     enable/disable debugging flags
+                          
+  --toolbox <int><int>    toolbox mode
+  --toolbox-vsn <int>     Toolbox protocol version, 1|2, 1 by default.
+  --line <int>            line to prove
+  --wait <time>           wait for <time> before printing obligations in progress
+  --stdin                 read the tla file from stdin instead of file system. Only applies if single tla file is provided as input.
+  --prefer-stdlib         prefer built-in standard modules if the module search path contains files with the same names as modules in stdlib.
+  --parser                Set parser backend to use: TLAPM (default) or SANY.
+  --module-jar            Add a path to a .jar file containing additional TLA+ modules, such
+        as the community modules. Multiple .jar files can be added by using
+        this option multiple times.
+  --noproving             do not prove, report fingerprinted results only
+                          
+  --printallobs           print obligations in all toolbox messages
+                          
+  --safefp                check tlapm, zenon, Isabelle versions for fingerprints
+  --nofp                  do not use existing fingerprints, but overwrite any preexisting fingerprints associated with the current proof obligations, using the newly computed fingerprints and results
+  --nofpl <int><int>      disable fingerprint use between given lines
+  --cleanfp               erase fingerprint file before starting
+                          
+  --erasefp <f><back>     erase from file <f> all results of backend <back>
+  --printfp <f>           print the fingerprints stored in file <f> and quit
+  --usefp <f>             load fingerprints from file <f> (save as usual)
+  --fpp                   print the fingerprints of obligations in toolbox messages
+  --cache-dir <directory> save auxiliary and temporary files under <directory>. Alternatively, this directory can be defined via the variable `TLAPM_CACHE_DIR` of the runtime environment. The command-line parameter takes precedence over the environment variable. If neither is specified, the default value is ".tlacache".

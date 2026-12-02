@@ -1,0 +1,85 @@
+@!!BEGIN
+@!!type:obligation
+@!!id:1
+@!!loc:7:3:7:5
+@!!status:to be proved
+@!!obl:ASSUME NEW CONSTANT N,
+       NType == N \in Nat,
+       NType 
+PROVE  N + 1 > 0
+
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:2
+@!!loc:7:6:7:11
+@!!status:to be proved
+@!!obl:ASSUME NEW CONSTANT N,
+       NType == N \in Nat
+PROVE  NType
+
+@!!END
+
+@!!BEGIN
+@!!type:obligationsnumber
+@!!count:2
+@!!END
+
+@!!BEGIN
+@!!type:obligationprovers
+@!!id:1
+@!!provers:smt,zenon,isabelle
+@!!END
+
+@!!BEGIN
+@!!type:obligationprovers
+@!!id:2
+@!!provers:smt,zenon,isabelle
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:1
+@!!loc:7:3:7:5
+@!!status:normalized
+@!!fp:c6e5d46aafa506149b740731f44ccf82
+@!!meth:time-limit: 5
+@!!obl:ASSUME NEW CONSTANT N,
+       N \in Nat 
+PROVE  N + 1 > 0
+
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:1
+@!!loc:7:3:7:5
+@!!status:proved
+@!!fp:c6e5d46aafa506149b740731f44ccf82
+@!!prover:smt
+@!!meth:time-limit: 5; time-used: 0.0 (0%)
+@!!already:false
+@!!obl:
+ASSUME NEW CONSTANT N,
+       N \in Nat 
+PROVE  N + 1 > 0
+
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:2
+@!!loc:7:6:7:11
+@!!status:trivial
+@!!fp:47f1639bd5266c8aa7dd6180cb942350
+@!!prover:tlapm
+@!!already:false
+@!!obl:ASSUME NEW CONSTANT N,
+       N \in Nat 
+PROVE  N \in Nat
+
+@!!END
+
+File "./Proofs.tla", line 1, character 1 to line 12, character 4:
+[INFO]: All 2 obligations proved.

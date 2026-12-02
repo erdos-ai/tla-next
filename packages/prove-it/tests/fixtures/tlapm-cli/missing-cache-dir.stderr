@@ -1,0 +1,11 @@
+Could not create the cache directory at the path `missing/sub`. Please ensure that if a path is given via the command-line parameter `--cache-dir`, or via the variable `TLAPM_CACHE_DIR` of the runtime environment, that a directory at that path can be created. 
+The error message from calling `Unix.mkdir` is:
+Unix.Unix_error(Unix.ENOENT, "mkdir", "missing/sub")
+ tlapm ending abnormally with Unix.Unix_error(Unix.ENOENT, "mkdir", "missing/sub/Proofs.tlaps")
+Raised by primitive operation at Tlapm_lib.mkdir_tlaps in file "src/tlapm_lib.ml", line 88, characters 43-68
+Called from Tlapm_lib.process_module in file "src/tlapm_lib.ml", line 290, characters 28-41
+Called from Tlapm_lib.main.f in file "src/tlapm_lib.ml", line 640, characters 23-43
+Called from Stdlib__List.fold_left in file "list.ml", line 125, characters 24-34
+Called from Tlapm_lib.main in file "src/tlapm_lib.ml", line 643, characters 13-40
+Called from Tlapm_lib.init in file "src/tlapm_lib.ml", line 659, characters 8-59
+

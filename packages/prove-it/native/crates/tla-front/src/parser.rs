@@ -3453,6 +3453,32 @@ impl Parser {
                 self.parse_theorem()?;
                 continue;
             }
+            // In M_parser.modunit an uncommitted ophead consumes the identifier before
+            // the remaining alternatives try the token at the current position.
+            if self.is_tlapm()
+                && token.kind == TokenKind::Identifier
+                && !is_builtin_constant(&token.text)
+            {
+                let next = self.peek(1);
+                if matches!(
+                    (next.kind, &*next.text),
+                    (
+                        TokenKind::Keyword,
+                        "USE"
+                            | "HIDE"
+                            | "AXIOM"
+                            | "ASSUME"
+                            | "ASSUMPTION"
+                            | "THEOREM"
+                            | "LEMMA"
+                            | "COROLLARY"
+                            | "PROPOSITION"
+                    ) | (TokenKind::Separator | TokenKind::ModuleEnd, _)
+                ) {
+                    self.advance()?;
+                    continue;
+                }
+            }
             let unit = self.parse_definition(false)?;
             self.add_definition_unit(unit);
         }

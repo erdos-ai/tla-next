@@ -66,7 +66,7 @@ pub fn get_byte_locus(locus: &Locus) -> Locus {
 pub fn get_locus_text(locus: &Locus) -> String {
     format!(
         "File {}, {}",
-        crate::errors::quote_json(&locus.file),
+        crate::errors::quote_ocaml(&locus.file),
         get_locus_position(locus)
     )
 }

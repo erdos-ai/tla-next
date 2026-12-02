@@ -32,6 +32,21 @@ impl NotYet {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseError {
+    NotYet(NotYet),
+    UnexpectedEof {
+        message: &'static str,
+        frame: &'static str,
+    },
+}
+
+impl From<NotYet> for ParseError {
+    fn from(reason: NotYet) -> Self {
+        Self::NotYet(reason)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     BuiltIn,
@@ -172,7 +187,7 @@ impl Module {
 
 /// Tokenizes `text` and finds its alignments, as `TokenizeSpec.Tokenize` and
 /// `FindAlignments.FindAlignments` do.
-pub fn parse(text: &str, options: Options) -> Result<Module, NotYet> {
+pub fn parse(text: &str, options: Options) -> Result<Module, ParseError> {
     parse_with_progress(text, options, |_| {})
 }
 
@@ -181,7 +196,7 @@ pub fn parse_with_progress(
     text: &str,
     options: Options,
     mut starting: impl FnMut(&'static str),
-) -> Result<Module, NotYet> {
+) -> Result<Module, ParseError> {
     starting("TokenizeSpec.Tokenize");
     let spec = tokenize::tokenize(text)?;
     let mut module = Module {

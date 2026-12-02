@@ -237,6 +237,7 @@ fn reports_the_requested_smt_limit_after_the_scheduler_waits() {
             )),
             "{messages}"
         );
+        assert_eq!(messages.matches("@!!status:being proved\n").count(), 1);
         assert!(messages.contains("@!!reason:timeout\n"), "{messages}");
     }
 }
@@ -523,7 +524,6 @@ fn declines_an_error_tlapm_ends_with() {
         "Recursive",
         "Tab",
         "Unexpected",
-        "UnknownModule",
     ] {
         let recording = read_recording("obligation-errors", &format!("{name}.stderr"));
         let exception = recording
@@ -539,25 +539,12 @@ fn declines_an_error_tlapm_ends_with() {
             "{name}"
         );
     }
-    let output = run("obligations", &["-N", "Missing.tla"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).starts_with(NOT_NATIVE));
 }
 
 #[test]
 fn declines_what_it_cant_do_as_tlapm_does() {
-    let cases: [(&[&str], &str); 6] = [
+    let cases: &[(&[&str], &str)] = &[
         (&["-C", "Proofs.tla"], "the tlapm option -C"),
-        (
-            &["--printallobs", "Proofs.tla"],
-            "--printallobs where tlapm proves",
-        ),
-        (
-            &["--threads", "0", "Proofs.tla"],
-            "--threads 0, which tlapm refuses",
-        ),
-        (&["Proof*.tla"], "globs"),
-        (&[], "tlapm's report of a command line without a module"),
         // tlapm's parser reads a pragma before OBVIOUS as tokens, so `sup(* c *)press` isn't
         // `suppress`: tlapm b91fb6c fails to parse the module (`Unexpected identifier press` at
         // the pragma, `Could not parse "./SplitPragma.tla" successfully.`, its backtrace, exit
@@ -586,49 +573,302 @@ fn declines_what_it_cant_do_as_tlapm_does() {
     );
 }
 
-// OCaml's Arg reads the options in turn: --version prints and exits where it comes, and
-// Tlapm_args.set_max_threads raises Arg.Bad on a negative count, whether or not tlapm proves.
+const TLAPM_OPTIONS: &str = include_str!("../../prove-it-check/src/tlapm/options.txt");
+
 #[test]
-fn reads_the_options_in_turn_as_ocamls_arg_does() {
-    let refused = format!("{NOT_NATIVE}tlapm's report of --threads -1, which it refuses\n");
-    for args in [
-        ["-N", "--threads", "-1", "Proofs.tla"].as_slice(),
-        ["--threads", "-1", "--version"].as_slice(),
-    ] {
-        let output = run("obligations", args);
+fn reports_argument_errors_with_the_upstream_usage_and_exit_code() {
+    let usage = format!("Usage: tlapm <options> FILE ...\noptions are:\n{TLAPM_OPTIONS}");
+    let cases: &[(&[&str], &str)] = &[
+        (&["--unknown", "--version"], "unknown option '--unknown'"),
+        (&["-"], "unknown option '-'"),
+        (&["--", "--version"], "unknown option '--'"),
+        (&["A", "-I"], "option '-I' needs an argument"),
+        (&["--toolbox", "3"], "option '--toolbox' needs an argument"),
+        (
+            &["--toolbox", "bad"],
+            "wrong argument 'bad'; option '--toolbox' expects an integer",
+        ),
+        (
+            &["--nofpl", "1", "--version"],
+            "wrong argument '--version'; option '--nofpl' expects an integer",
+        ),
+        (
+            &["--toolbox=0", "0"],
+            "wrong argument '0'; option '--toolbox=0' expects no argument",
+        ),
+        (
+            &["--help=x"],
+            "wrong argument 'x'; option '--help=x' expects no argument",
+        ),
+        (
+            &["--line=1.0"],
+            "wrong argument '1.0'; option '--line=1.0' expects an integer",
+        ),
+        (
+            &["--line", "9999999999999999999"],
+            "wrong argument '9999999999999999999'; option '--line' expects an integer",
+        ),
+        (
+            &["--threads", "-1", "--version"],
+            "--threads requires a positive argument",
+        ),
+        (
+            &["-N", "--threads", "0x7fffffffffffffff", "Proofs.tla"],
+            "--threads requires a positive argument",
+        ),
+        (
+            &["--stretch", "x"],
+            "wrong argument 'x'; option '--stretch' expects a float",
+        ),
+        (
+            &["--stretch", "nan(in!valid)"],
+            "wrong argument 'nan(in!valid)'; option '--stretch' expects a float",
+        ),
+        (&["--parser", "alt"], "--parser: alt"),
+        (&["--method", "bad"], "--method: unknown method \"bad\""),
+        (
+            &["--method", "smt:five"],
+            "--method: bad timeout specification: not a number",
+        ),
+        (&["--module-jar"], "option '--module-jar' needs an argument"),
+        (
+            &["--erasefp", "absent", "unknown"],
+            "File absent does not exist.",
+        ),
+    ];
+    let directory = copy_fixtures("obligations");
+    for (args, diagnostic) in cases {
+        let output = run_in(&directory, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(stdout(&output), "", "{args:?}");
         assert_eq!(
-            (output.status.code(), stderr(&output)),
-            (Some(1), refused.clone())
+            stderr(&output),
+            format!("tlapm: {diagnostic}.\n{usage}\n"),
+            "{args:?}"
         );
     }
-    let output = run("obligations", &["--version", "--threads", "-1", "-C"]);
+    for args in [&["--help"][..], &["-help", "--unknown"][..]] {
+        let output = run_in(&directory, args);
+        assert_eq!(
+            (output.status.code(), stdout(&output), stderr(&output)),
+            (Some(0), String::new(), usage.clone())
+        );
+    }
+    let missing = run_in(&directory, &["-N"]);
+    assert_eq!(missing.status.code(), Some(2));
     assert_eq!(
-        (output.status.code(), stdout(&output)),
-        (Some(0), "9ed0376\n".to_owned())
+        stderr(&missing),
+        format!("Need at least one module file.\n\n{usage}")
     );
-    let output = run("obligations", &["--threads", "1_000", "Proofs.tla"]);
+    let stdin = run_in(&directory, &["--stdin", "A", "B"]);
+    assert_eq!(stdin.status.code(), Some(2));
+    assert_eq!(
+        stderr(&stdin),
+        format!(
+            "Exactly 1 module has to be specified if TLAPM is invoked withthe --stdin option.\n{TLAPM_OPTIONS}"
+        )
+    );
+}
+
+#[test]
+fn stops_at_the_first_action_that_exits_and_preserves_prior_warnings() {
+    let directory = copy_fixtures("obligations");
+    let out = run_in(
+        &directory,
+        &[
+            "-d",
+            "--not-an-option",
+            "--fpdir=old",
+            "--fast-isabelle",
+            "--isaprove",
+            "--paranoid",
+            "--method=fail:.1",
+            "--stretch=0x1p0",
+            "--version",
+            "--threads",
+            "-1",
+        ],
+    );
+    assert_eq!(
+        (out.status.code(), stdout(&out)),
+        (Some(0), "9ed0376\n".into())
+    );
+    assert_eq!(
+        stderr(&out),
+        [
+            "-d",
+            "--fpdir",
+            "--fast-isabelle",
+            "--isaprove",
+            "--paranoid"
+        ]
+        .map(|flag| format!("Warning: {flag} is deprecated (ignored)\n"))
+        .concat()
+    );
+    let out = run_in(&directory, &["--method=help", "--bad"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        stdout(&out),
+        include_str!("../../prove-it-check/src/tlapm/methods.txt")
+    );
+    assert_eq!(stderr(&out), "");
+    let out = run_in(
+        &directory,
+        &[
+            "--parser=TLapM",
+            "--module-jar",
+            "missing.jar",
+            "--method=fail",
+            "--noflatten",
+            "--nonormal",
+            "-N",
+            "Omit.tla",
+        ],
+    );
+    let expected = run_in(&directory, &["-N", "Omit.tla"]);
+    assert_eq!(
+        (out.status.code(), stdout(&out), stderr(&out)),
+        (expected.status.code(), stdout(&expected), stderr(&expected))
+    );
+}
+
+#[test]
+fn reports_an_empty_include_directory_before_reading_modules() {
+    let expected = concat!(
+        " tlapm ending abnormally with Invalid_argument(\"index out of bounds\")\n",
+        "Raised by primitive operation at Tlapm_lib__Params.add_search_dir in file \"src/params.ml\", line 307, characters 7-14\n",
+        "Called from Stdlib__Arg.parse_and_expand_argv_dynamic_aux.treat_action in file \"arg.ml\", line 194, characters 12-17\n",
+        "Called from Stdlib__Arg.parse_and_expand_argv_dynamic_aux in file \"arg.ml\", line 266, characters 8-27\n",
+        "Called from Tlapm_lib__Tlapm_args.parse_args in file \"src/tlapm_args.ml\", lines 64-65, characters 4-68\n",
+        "Called from Tlapm_lib__Tlapm_args.init in file \"src/tlapm_args.ml\", line 267, characters 2-67\n",
+        "Called from Tlapm_lib.init in file \"src/tlapm_lib.ml\", line 659, characters 13-59\n\n",
+    );
+    let directory = copy_fixtures("obligations");
+    let output = run_in(&directory, &["Missing.tla", "-I", "", "--version"]);
+    assert_eq!(
+        (output.status.code(), stdout(&output), stderr(&output)),
+        (Some(3), String::new(), expected.to_owned())
+    );
+    assert!(!directory.join(".tlacache").exists());
+}
+
+#[test]
+fn overrides_default_methods_and_stretches_even_an_explicit_method() {
+    let source = "---- MODULE M ----\nEXTENDS TLAPS\nCONSTANT x\nTHEOREM x = 0 OBVIOUS\nTHEOREM 1 = 1 BY Z3\n====\n";
+    let directory = write_files(&[("M.tla", source)]);
+    let run = |args: &[&str]| {
+        run_in(
+            &directory,
+            &[
+                &["--threads", "1", "--toolbox-vsn", "2", "--nofp"][..],
+                args,
+                &["M.tla"],
+            ]
+            .concat(),
+        )
+    };
+    let output = run(&[
+        "--method=fail,fail",
+        "--solver=custom",
+        "--debug",
+        "unused,rep,rep,-rep,-rep",
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    let output = stderr(&output);
+    assert!(output.contains("@!!id:1\n@!!provers:fail\n"));
+    assert!(output.contains("@!!id:2\n@!!provers:z3\n"));
+    assert!(output.contains("@!!prover:fail\n@!!meth:time-limit: inf\n"));
+    let output = run(&["--method=z3:3.25", "--stretch=0.5", "--noflatten"]);
+    assert_eq!(output.status.code(), Some(0));
+    let output = stderr(&output);
+    assert!(output.contains("@!!id:1\n@!!provers:z3\n"));
+    assert!(output.contains("@!!meth:time-limit: 1.625; time-used: "));
+    assert!(output.contains("@!!meth:time-limit: 2.5; time-used: "));
+}
+
+#[test]
+fn declines_a_custom_solver_only_when_it_would_be_launched() {
+    let source = "---- MODULE M ----\nCONSTANT x\nTHEOREM x = 0 OBVIOUS\n====\n";
+    let directory = write_files(&[("M.tla", source)]);
+    let output = run_in(
+        &directory,
+        &["--threads=1", "--solver=custom", "--method=smt", "M.tla"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
     assert_eq!(
         stderr(&output),
-        format!("{NOT_NATIVE}--threads 1000, which tlapm refuses\n")
+        format!("{NOT_NATIVE}the custom SMT command passed to --solver\n")
     );
-    let output = run(
-        "obligations",
-        &["-N", "--threads", "0x7fffffffffffffff", "Proofs.tla"],
+    assert!(!directory.join(".tlacache").exists());
+}
+
+#[test]
+fn declines_nonormal_when_toolbox_prints_an_obligation() {
+    let source = "---- MODULE M ----\nCONSTANT x\nTHEOREM x = 0 OBVIOUS\n====\n";
+    let directory = write_files(&[("M.tla", source)]);
+    let output = run_in(
+        &directory,
+        &[
+            "--threads=1",
+            "--toolbox",
+            "0",
+            "0",
+            "--method=smt",
+            "--nonormal",
+            "M.tla",
+        ],
     );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
     assert_eq!(
         stderr(&output),
-        format!("{NOT_NATIVE}tlapm's report of --threads 0x7fffffffffffffff, which it refuses\n")
+        format!("{NOT_NATIVE}printing obligations under --nonormal\n")
     );
-    let output = run(
-        "obligations",
-        &["-N", "--line", "9999999999999999999", "Proofs.tla"],
-    );
+    assert!(!directory.join(".tlacache").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn prints_where_and_uses_the_preceding_options_in_a_toolbox_argument_failure() {
+    let directory = write_files(&[("bin/tlapm", ""), ("lib/tlapm/stdlib/TLAPS.tla", "")]);
+    let base = directory.canonicalize().unwrap();
+    let bin = base.join("bin");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .arg("tlapm")
+            .args(args)
+            .env("PATH", &bin)
+            .env("TLAPM_NORMALIZE", "no")
+            .output()
+            .unwrap()
+    };
+    let output = run(&["--where", "--unknown"]);
+    let library = format!("{}/lib/tlapm/stdlib", base.to_string_lossy());
     assert_eq!(
-        stderr(&output),
-        format!("{NOT_NATIVE}tlapm's report of --line without an integer\n")
+        (output.status.code(), stdout(&output), stderr(&output)),
+        (Some(0), format!("{library}\n"), String::new())
     );
-    let output = run("obligations", &["-N", "-I", "", "Proofs.tla"]);
-    assert!(stderr(&output).starts_with(NOT_NATIVE));
+    let output = run(&[
+        "--threads=2",
+        "--toolbox-vsn=2",
+        "-I",
+        "one",
+        "-I",
+        "two",
+        "-I",
+        "one",
+        "--noflatten",
+        "-I",
+        "",
+        "--threads=3",
+    ]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(stdout(&output).is_empty());
+    let expected = format!(
+        "max_threads == 2\nlibrary_path == \"{library}\"\nsearch_path == << \"one\"\n                , \"two\"\n                , \"{library}\" >>\nflatten_obligations == FALSE\nnormalize == FALSE\n@!!END\n\n"
+    );
+    assert!(stderr(&output).ends_with(&expected), "{}", stderr(&output));
 }
 
 // int_of_string reads 0x, 0o and 0b numbers, and _ between digits.
@@ -806,6 +1046,103 @@ fn reuses_a_result_when_tlapm_has_it() {
     assert_eq!(stderr(&output).matches("@!!already:true").count(), 1);
 }
 
+#[test]
+fn dispatches_the_next_method_after_fail_and_reports_the_scheduler_wait() {
+    let module = "---- MODULE Scheduled ----\nEXTENDS TLAPS\nFail == TRUE (*{ by (prover:\"fail\") }*)\nTHEOREM Only == FALSE\n  BY ONLY Fail\nTHEOREM Next == TRUE\n  BY ONLY Fail, SMT\n====\n";
+    for (wait, progress) in [("0", true), ("-1", true), ("30", false)] {
+        let directory = write_files(&[("Scheduled.tla", module)]);
+        let output = run_in(
+            &directory,
+            &[
+                "--threads",
+                "1",
+                "--wait",
+                wait,
+                "--toolbox",
+                "0",
+                "0",
+                "Scheduled.tla",
+            ],
+        );
+        let messages = without_time_used(&stderr(&output));
+        assert_eq!(output.status.code(), Some(0), "{messages}");
+        assert!(messages.contains("@!!id:1\n@!!loc:5:3:5:5\n@!!status:failed\n@!!prover:fail\n@!!meth:time-limit: inf\n@!!reason:unexpected error"), "{messages}");
+        assert!(
+            messages.contains("@!!id:3\n@!!loc:7:3:7:5\n@!!status:proved\n@!!prover:smt\n"),
+            "{messages}"
+        );
+        let expected = "@!!id:3\n@!!loc:7:3:7:5\n@!!status:being proved\n@!!prover:smt\n@!!meth:time-limit: 5\n@!!obl:\nASSUME TRUE ,\n       TRUE \nPROVE  TRUE\n\n@!!END";
+        assert_eq!(messages.contains(expected), progress, "{wait}: {messages}");
+        assert_eq!(
+            messages.matches("@!!status:being proved").count(),
+            usize::from(progress)
+        );
+    }
+}
+
+#[test]
+fn reports_a_bad_method_while_other_obligations_are_in_flight() {
+    let module = "---- MODULE Malformed ----\nEXTENDS TLAPS\nBad == TRUE (*{ by (prover:\"unknown\") }*)\nTHEOREM One == TRUE\n  BY ONLY SMT\nTHEOREM Two == FALSE => TRUE\n  BY ONLY SMT\nTHEOREM BadMethod == FALSE\n  BY ONLY Bad\n====\n";
+    let output = run_in(
+        &write_files(&[("Malformed.tla", module)]),
+        &["--threads", "2", "--strict", "Malformed.tla"],
+    );
+    assert_eq!(output.status.code(), Some(10));
+    assert_eq!(
+        stderr(&output),
+        concat!(
+            "File \"./Malformed.tla\", line 3, characters 21-26 :\nUnknown prover: unknown\n",
+            "File \"./Malformed.tla\", line 9, characters 3-4:\n[ERROR]: Could not prove or check:\n",
+            "           ASSUME Bad \n           PROVE  FALSE\n",
+            "File \"./Malformed.tla\", line 1, character 1 to line 10, character 4:\n",
+            "[ERROR]: 1/6 obligations failed.\nThere were backend errors processing module `\"Malformed\"`.\n",
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ignores_solver_output_that_tlapm_does_not_quote() {
+    use std::os::unix::fs::PermissionsExt;
+    let module = "---- MODULE External ----\nEXTENDS TLAPS\nTHEOREM FALSE\n  BY ONLY CVC4\n====\n";
+    for (toolbox, response, status) in [
+        (false, "unknown\nadditional details\n", 10),
+        (true, "warning\nunknown\n", 10),
+        (true, "sat\nadditional details\n", 1),
+    ] {
+        let directory = write_files(&[
+            ("External.tla", module),
+            ("cvc4", "#!/bin/sh\nprintf '%s' \"$SOLVER_RESPONSE\"\n"),
+        ]);
+        fs::set_permissions(directory.join("cvc4"), fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_prove-it"));
+        command.args(["tlapm", "--threads", "1", "--strict"]);
+        if toolbox {
+            command.args(["--toolbox", "0", "0"]);
+        }
+        let output = command
+            .arg("External.tla")
+            .current_dir(&directory)
+            .env("PATH", &directory)
+            .env("SOLVER_RESPONSE", response)
+            .env_remove("TLAPM_CACHE_DIR")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{}", stderr(&output));
+        let error = stderr(&output);
+        if status == 1 {
+            assert_eq!(
+                error,
+                format!("{NOT_NATIVE}what tlapm prints where cvc3 answers more than a status\n")
+            );
+        } else {
+            assert!(error.contains("[ERROR]: 1/2 obligations failed."));
+            assert!(!error.contains("SMT failed with status"));
+            assert!(!error.contains(response));
+        }
+    }
+}
+
 // With the default methods, the second of two obligations with one fingerprint evaluates Zenon's
 // thunk once SMT fails, before or after the first's Zenon comes back, as timing has it.
 #[test]
@@ -840,12 +1177,12 @@ fn copy_with_cache() -> PathBuf {
 // The fingerprints file without the date and the versions stored with each result.
 fn read_fingerprints(path: &Path) -> MarshalValue {
     fn strip(value: &MarshalValue) -> MarshalValue {
-        let stored = MarshalValue::Text("<stored>".to_owned());
+        let stored = MarshalValue::Text("<stored>".into());
         match value {
             MarshalValue::Text(text)
-                if text == "9ed0376"
-                    || text == "Zenon version [268]"
-                    || text == "Isabelle2025"
+                if text.as_ref() == "9ed0376"
+                    || text.as_ref() == "Zenon version [268]"
+                    || text.as_ref() == "Isabelle2025"
                     || text.starts_with("tla-ts ") =>
             {
                 stored
@@ -1032,28 +1369,59 @@ fn read_tree(directory: &Path) -> Vec<String> {
     paths
 }
 
+#[cfg(unix)]
+#[test]
+fn restores_fingerprint_history_when_an_erase_cannot_commit() {
+    let directory = copy_fixtures("tlapm-cli");
+    let history = directory.join("Failures.fingerprints.history");
+    for n in 0..10 {
+        let old = history.join(n.to_string());
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("fingerprints"), [n]).unwrap();
+    }
+    let path = directory.join("Failures.fingerprints");
+    let original = fs::read(&path).unwrap();
+    std::os::unix::fs::symlink("absent/file", directory.join("Failures.fingerprints.tmp")).unwrap();
+    let before = read_tree(&directory);
+    let output = run_in(&directory, &["--erasefp", "Failures.fingerprints", "zenon"]);
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        stderr(&output),
+        format!("{NOT_NATIVE}a file tlapm can't write: Failures.fingerprints.tmp\n")
+    );
+    assert_eq!(read_tree(&directory), before);
+    assert_eq!(fs::read(path).unwrap(), original);
+    for n in 0..10 {
+        assert_eq!(
+            fs::read(history.join(n.to_string()).join("fingerprints")).unwrap(),
+            [n]
+        );
+    }
+}
+
 // Tlapm_lib.mkdir_tlaps makes the cache directory with Unix.mkdir, which makes no directory above
 // it, and ends abnormally when it can't make the module's.
 #[test]
-fn declines_a_cache_directory_tlapm_cant_make() {
+fn reports_cache_directory_errors() {
     let directory = copy_fixtures("obligations");
     let before = read_tree(&directory);
-    let output = run_in(&directory, &["--cache-dir", "missing/sub", "Proofs.tla"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stdout(&output), "");
-    assert_eq!(
-        stderr(&output),
-        format!(
-            "{NOT_NATIVE}the backtrace tlapm prints as it ends where it can't write missing/sub/Proofs.tlaps\n"
-        )
+    let expected = read_recording("tlapm-cli", "missing-cache-dir.stderr");
+    let output = run_in(
+        &directory,
+        &["--threads", "1", "--cache-dir", "missing/sub", "Proofs.tla"],
     );
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(stderr(&output), expected);
     assert_eq!(read_tree(&directory), before);
     fs::write(directory.join("file"), "").expect("a file");
     let output = run_in(&directory, &["-N", "--cache-dir", "file", "Proofs.tla"]);
+    assert_eq!(output.status.code(), Some(3));
+    let trace = &expected[expected.find("Raised by primitive operation").unwrap()..];
     assert_eq!(
         stderr(&output),
         format!(
-            "{NOT_NATIVE}the backtrace tlapm prints as it ends where it can't write file/Proofs.tlaps\n"
+            " tlapm ending abnormally with Unix.Unix_error(Unix.ENOTDIR, \"mkdir\", \"file/Proofs.tlaps\")\n{trace}"
         )
     );
 }
@@ -1080,27 +1448,227 @@ fn declines_an_empty_cache_directory() {
     assert_eq!(read_tree(&directory), before);
 }
 
-// A run that declines part way prints nothing tlapm would and writes nothing.
 #[test]
-fn prints_and_writes_nothing_where_it_declines_part_way() {
-    let directory = copy_fixtures("tlapm-cli");
-    fs::create_dir_all(directory.join(".tlacache/Failures.tlaps")).expect("the cache");
-    fs::write(
-        directory.join(".tlacache/Failures.tlaps/fingerprints"),
-        b"not marshaled",
-    )
-    .expect("the fingerprints");
-    let before = read_tree(&directory);
-    let output = run_in(&directory, &["Failures.tla"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stdout(&output), "");
+fn preserves_a_loaded_shared_table_when_the_scheduler_refuses_threads() {
+    let dir = copy_fixtures("obligations");
+    let original = fs::read(fixtures().join("tlapm-cli/Failures.fingerprints")).unwrap();
+    fs::write(dir.join("fp"), &original).unwrap();
+    let output = run_in(&dir, &["--threads", "100", "--usefp", "fp", "Proofs.tla"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(stdout(&output), "(* loading fingerprints in \"fp\" *)\n");
+    assert!(stderr(&output).starts_with(" tlapm ending abnormally with File \"src/backend/schedule.ml\", line 115, characters 2-8: Assertion failed\n"));
     assert_eq!(
-        stderr(&output),
+        fs::read(dir.join(".tlacache/Proofs.tlaps/fingerprints")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn preserves_the_initial_fingerprints_when_the_theory_is_a_directory() {
+    let dir = copy_fixtures("obligations");
+    let original = fs::read(fixtures().join("tlapm-cli/Failures.fingerprints")).unwrap();
+    fs::write(dir.join("fp"), &original).unwrap();
+    let cache = dir.join(".tlacache/Proofs.tlaps");
+    fs::create_dir_all(cache.join("Proofs.thy")).unwrap();
+    let output = run_in(&dir, &["--threads", "1", "--usefp", "fp", "Proofs.tla"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(stdout(&output), "(* loading fingerprints in \"fp\" *)\n");
+    assert!(stderr(&output).starts_with(" tlapm ending abnormally with Sys_error(\".tlacache/Proofs.tlaps/Proofs.thy: Is a directory\")\n"));
+    assert_eq!(fs::read(cache.join("fingerprints")).unwrap(), original);
+    assert!(
+        cache
+            .join("fingerprints.history/2026-11-10_12_00_00/Proofs.tla")
+            .exists()
+    );
+}
+
+#[test]
+fn loading_incremental_results_declines_without_writing_anything() {
+    use prove_obligations::marshal::write_marshaled;
+    let dir = copy_fixtures("obligations");
+    let mut bytes = fs::read(fixtures().join("tlapm-cli/Failures.fingerprints")).unwrap();
+    bytes.extend(write_marshaled(&block(
+        0,
+        vec![MarshalValue::Text("abc".into()), MarshalValue::Int(0)],
+    )));
+    fs::write(dir.join("fp"), &bytes).unwrap();
+    let before = read_tree(&dir);
+    let output = run_in(&dir, &["--threads", "1", "--usefp", "fp", "Proofs.tla"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(stderr(&output).starts_with(NOT_NATIVE));
+    assert_eq!(read_tree(&dir), before);
+    assert_eq!(fs::read(dir.join("fp")).unwrap(), bytes);
+}
+
+#[test]
+fn prints_and_erases_fingerprints_like_tlapm() {
+    let dir = copy_fixtures("tlapm-cli");
+    let original = fs::read(dir.join("Failures.fingerprints")).unwrap();
+    let output = run_in(&dir, &["--printfp", "Failures.fingerprints", "--unused"]);
+    assert_eq!(
+        stdout(&output),
+        read_recording("tlapm-cli", "Failures.printfp")
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    for backend in ["isabelle", "cooper", "zenon"] {
+        fs::write(dir.join("fp"), &original).unwrap();
+        let output = run_in(&dir, &["--erasefp", "fp", backend, "--unused"]);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(stdout(&output), "(* fingerprints written in \"fp\" *)\n");
+        assert!(output.stderr.is_empty());
+        let expected = if backend == "zenon" {
+            fs::read(dir.join("Failures.erased-zenon")).unwrap()
+        } else {
+            original.clone()
+        };
+        assert_eq!(fs::read(dir.join("fp")).unwrap(), expected, "{backend}");
+        assert_eq!(
+            fs::read(dir.join("fp.history/2026-11-10_12_00_00/fp")).unwrap(),
+            original
+        );
+    }
+}
+
+#[test]
+fn reads_incremental_fingerprint_lines_and_rejects_unreadable_erases() {
+    use prove_obligations::marshal::write_marshaled;
+    let dir = copy_fixtures("tlapm-cli");
+    let mut bytes = fs::read(dir.join("Failures.fingerprints")).unwrap();
+    bytes.extend(write_marshaled(&block(
+        0,
+        vec![MarshalValue::Text("abc".into()), MarshalValue::Int(0)],
+    )));
+    fs::write(dir.join("fp"), &bytes).unwrap();
+    let output = run_in(&dir, &["--printfp", "fp"]);
+    assert_eq!(
+        stdout(&output),
         format!(
-            "{NOT_NATIVE}a fingerprints file tlapm moves aside: .tlacache/Failures.tlaps/fingerprints\n"
+            "{}  abc :\n",
+            read_recording("tlapm-cli", "Failures.printfp")
         )
     );
-    assert_eq!(read_tree(&directory), before);
+    let before = read_tree(&dir);
+    let output = run_in(&dir, &["--erasefp", "fp", "zenon"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty());
+    assert!(stderr(&output).starts_with(NOT_NATIVE));
+    assert_eq!(read_tree(&dir), before);
+    assert_eq!(fs::read(dir.join("fp")).unwrap(), bytes);
+}
+
+#[test]
+fn ignores_an_incomplete_incremental_record_when_erasing_fingerprints() {
+    let dir = copy_fixtures("tlapm-cli");
+    let mut bytes = fs::read(dir.join("Failures.fingerprints")).unwrap();
+    bytes.push(0x84);
+    fs::write(dir.join("fp"), &bytes).unwrap();
+    let output = run_in(&dir, &["--erasefp", "fp", "zenon"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        fs::read(dir.join("fp")).unwrap(),
+        fs::read(dir.join("Failures.erased-zenon")).unwrap()
+    );
+    assert_eq!(
+        fs::read(dir.join("fp.history/2026-11-10_12_00_00/fp")).unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn recovers_the_latest_fingerprints_by_file_modification_time() {
+    use prove_obligations::marshal::write_marshaled;
+    let dir = copy_fixtures("obligations");
+    let fp = Path::new("fp");
+    for (name, bytes, seconds) in [
+        ("newer-directory", vec![], 1),
+        (
+            "older-directory",
+            fs::read(fixtures().join("tlapm-cli/Failures.fingerprints")).unwrap(),
+            2,
+        ),
+        (".hidden", vec![], 3),
+    ] {
+        let directory = dir.join("fp.history").join(name);
+        fs::create_dir_all(&directory).unwrap();
+        let previous = directory.join("fingerprints");
+        fs::write(&previous, bytes).unwrap();
+        common::set_modified(
+            &previous,
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+        );
+    }
+    for (bytes, suffix, error) in [
+        (vec![], "corrupted", "End_of_file"),
+        (
+            vec![1; 3],
+            "corrupted",
+            "Failure(\"input_value: truncated object\")",
+        ),
+        (
+            vec![1; 20],
+            "corrupted",
+            "Failure(\"input_value: bad object\")",
+        ),
+        (
+            write_marshaled(&MarshalValue::Int(123)),
+            "corrupted",
+            "corrupted fingerprint file",
+        ),
+        (
+            write_marshaled(&MarshalValue::Int(20101013)),
+            "old",
+            "fingerprint file with an older magic number",
+        ),
+    ] {
+        fs::write(dir.join(fp), &bytes).unwrap();
+        let output = run_in(&dir, &["-N", "--usefp", "fp", "Proofs.tla"]);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(stdout(&output), "(* loading fingerprints in \"fp\" *)\n");
+        assert_eq!(
+            stderr(&output),
+            format!(
+                "Cannot load fingerprints file: {error}, so moved fingerprints file by appending `.{suffix}` (fp -> fp.{suffix})\nprevious fingerprints file (fp.history/older-directory/fingerprints) loaded (i.e., one with current magic number)\n\n"
+            )
+        );
+        assert!(!dir.join(fp).exists());
+        assert_eq!(
+            fs::read(dir.join(fp.with_extension(suffix))).unwrap(),
+            bytes
+        );
+    }
+}
+
+#[test]
+fn handles_a_directory_in_place_of_fingerprints() {
+    let dir = copy_fixtures("obligations");
+    let fp = ".tlacache/Proofs.tlaps/fingerprints";
+    fs::create_dir_all(dir.join(fp)).unwrap();
+    let output = run_in(&dir, &["-N", "--cleanfp", "Proofs.tla"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout(&output),
+        format!("(* did not succeed in removing fingerprints file %S *)%!{fp}\n")
+    );
+    assert!(output.stderr.is_empty());
+    let output = run_in(&dir, &["-N", "Proofs.tla"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        stdout(&output),
+        format!("(* loading fingerprints in \"{fp}\" *)\n")
+    );
+    assert!(stderr(&output).starts_with(" tlapm ending abnormally with File \"src/backend/fpfile.ml\", line 652, characters 15-21: Assertion failed\n"));
+    let output = run_in(&dir, &["--threads", "1", "--cleanfp", "Proofs.tla"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(stderr(&output).starts_with(&format!(
+        " tlapm ending abnormally with Sys_error(\"{fp}: Is a directory\")\n"
+    )));
+    assert!(
+        dir.join(format!("{fp}.history/2026-11-10_12_00_00/Proofs.tla"))
+            .exists()
+    );
 }
 
 // Where the file system refuses an operation the run's reads let it expect, it declines then.
@@ -1152,6 +1720,137 @@ fn get_defined(output: &Output) -> Vec<String> {
                 .map(|start| line[start..].trim().to_owned())
         })
         .collect()
+}
+
+#[test]
+fn reports_missing_modules_and_reads_arguments_as_literal_paths() {
+    let directory = copy_fixtures("obligation-errors");
+    let missing = read_recording("obligation-errors", "Missing.stderr");
+    for file in ["Missing.tla", "Proof*.tla", "Missing"] {
+        let output = run_in(&directory, &["-N", file]);
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(stdout(&output), "");
+        assert_eq!(stderr(&output), missing.replace("Missing.tla", file));
+    }
+    let output = run_in(&directory, &["-N", "Missing", "Declaration.tla"]);
+    assert!(stderr(&output).starts_with(NOT_NATIVE));
+    let output = run_in(
+        &directory,
+        &["-N", "--toolbox", "0", "0", "UnknownModule.tla"],
+    );
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        stderr(&output),
+        read_recording("obligation-errors", "UnknownModule.toolbox")
+    );
+    assert!(!directory.join(".tlacache").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_an_unreadable_module_on_its_diagnostic_channel() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = write_files(&[("M.tla", "")]);
+    let module = directory.join("M.tla");
+    fs::set_permissions(&module, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&module).is_ok() {
+        return;
+    }
+    let error = "Cannot open file: ./M.tla: Permission denied\nAborting.";
+    let ending = "tlapm: Exiting because of the above error.\n";
+    let output = run_in(&directory, &["-N", "M"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stderr(&output), format!("{error}\n{ending}"));
+    let output = run_in(&directory, &["-N", "--line", "0", "M"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stderr(&output),
+        format!("@!!BEGIN\n@!!type:warning\n@!!msg:{error}\n@!!END\n\n{ending}")
+    );
+}
+
+#[test]
+fn reads_standard_input_and_keeps_module_search_relative_to_the_named_file() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let directory = write_files(&[("sub/Defs.tla", &get_defs(2)), ("sub/Main.tla", "invalid")]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args(["tlapm", "--summary", "--stdin", "sub/Main"])
+        .current_dir(&directory)
+        .env_remove("TLAPM_CACHE_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(MAIN.replace('\n', "\r\n").as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(stderr(&output), "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout(&output),
+        "---- summary of module \"Main\" ----\n  obligations_count = 1\n====\n"
+    );
+    let cr = "---- MODULE Cr ----\rTHEOREM TRUE OBVIOUS\r====";
+    fs::write(directory.join("Cr.tla"), cr).unwrap();
+    let output = run_in(&directory, &["-N", "--line", "2", "Cr"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stderr(&output).contains("@!!loc:2:14:2:21\n"));
+
+    let output = run_in(&directory, &["-N", "--stdin", "Empty"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        stderr(&output),
+        read_recording("obligation-errors", "Empty.stderr")
+    );
+}
+
+#[test]
+fn prefers_the_builtin_module_only_when_requested() {
+    let directory = write_files(&[
+        (
+            "Main.tla",
+            "---- MODULE Main ----\nEXTENDS Naturals\n====\n",
+        ),
+        ("Naturals.tla", "---- MODULE Replacement ----\n====\n"),
+    ]);
+    let output = run_in(&directory, &["-N", "Main"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stderr(&output).contains("module name \"Replacement\""));
+    let output = run_in(&directory, &["-N", "--prefer-stdlib", "Main"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn searches_archive_entries_after_directories() {
+    let directory = write_files(&[("Main.tla", MAIN)]);
+    fs::copy(
+        fixtures().join("obligations/module-search.zip"),
+        directory.join("defs.zip"),
+    )
+    .unwrap();
+    let args = [
+        "-N",
+        "--toolbox",
+        "0",
+        "0",
+        "--printallobs",
+        "-I",
+        "jar:file:defs.zip!/modules",
+        "Main",
+    ];
+    let output = run_in(&directory, &args);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(get_defined(&output), ["X == 2"]);
+    fs::write(directory.join("Defs.tla"), get_defs(1)).unwrap();
+    let output = run_in(&directory, &args);
+    assert_eq!(get_defined(&output), ["X == 1"]);
 }
 
 // M_save.file_search' looks in the current directory, then each -I directory in the order given,
@@ -1332,7 +2031,7 @@ fn run_bytes(text: &[u8], args: &[&str]) -> Output {
 // with an `e` in its place.
 #[test]
 fn reads_a_byte_that_isnt_utf8_where_tlapm_skips_it() {
-    let cases: [(&[u8], &[u8], &[u8]); 10] = [
+    let cases: [(&[u8], &[u8], &[u8]); 9] = [
         (b"\xe9\n", b"", b""),
         (b"(*{ \xe9\n", b"", b""),
         (b"", b"\\* caf\xe9\n", b""),
@@ -1342,9 +2041,6 @@ fn reads_a_byte_that_isnt_utf8_where_tlapm_skips_it() {
         (b"", b"", b"\xe9\n"),
         (b"", b"", b"\"\xe9\"\n"),
         (b"", b"---- MODULE Inner ----\n(* \xe9 *)\n====\n", b""),
-        // tlapm's lexer ends a `\*` comment at a carriage return too, and Prove It's at a line
-        // feed alone (fallback.md), so here both read the rest of the line as a comment.
-        (b"", b"\\* abc\r\xe9\n", b""),
     ];
     for (before, inside, after) in cases {
         let get_module = |byte: u8| {
@@ -1369,6 +2065,42 @@ fn reads_a_byte_that_isnt_utf8_where_tlapm_skips_it() {
         assert_eq!(read.status.code(), Some(0), "{case}");
         assert_eq!(stderr(&read), stderr(&expected), "{case}");
     }
+}
+
+#[test]
+fn a_carriage_return_ends_a_line_comment_before_the_next_byte() {
+    let module = |byte| {
+        [
+            b"---- MODULE M ----\nEXTENDS TLAPS\n\\* abc\r".as_slice(),
+            &[byte][..],
+            b"\nTHEOREM 1 = 1 OBVIOUS\n====\n",
+        ]
+        .concat()
+    };
+    let args = ["-N", "--toolbox", "0", "0", "M.tla"];
+    let ascii = write_bytes(&[("M.tla", &module(b'e'))]);
+    let output = run_in(&ascii, &args);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), header(&args.join(" ")));
+    assert_eq!(
+        stderr(&output),
+        "@!!BEGIN\n@!!type:obligation\n@!!id:1\n@!!loc:5:15:5:22\n@!!status:to be proved\n@!!END\n\n@!!BEGIN\n@!!type:obligationsnumber\n@!!count:1\n@!!END\n\n"
+    );
+
+    // TLAPM reports the raw byte at line 4, column 1 and exits before creating a cache.
+    let directory = write_bytes(&[("M.tla", &module(0xe9))]);
+    let before = read_tree(&directory);
+    let output = run_in(&directory, &args);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "{NOT_NATIVE}the backtrace tlapm prints as it ends with Failure(\"Module.Parser.parse_file\")\n"
+        )
+    );
+    assert_eq!(read_tree(&directory), before);
+    assert_eq!(fs::read(directory.join("M.tla")).unwrap(), module(0xe9));
 }
 
 // tlapm's columns count bytes, so a comment holding two bytes of a three-byte sequence puts what
@@ -1592,4 +2324,107 @@ fn declines_spass_where_it_isnt_installed() {
         stderr(&output),
         format!("{NOT_NATIVE}spass declined: {reason}\n")
     );
+}
+
+#[test]
+fn fingerprints_prover_directives_in_state_and_action_proofs() {
+    let result = run(
+        "tlapm-cli",
+        &[
+            "--threads",
+            "1",
+            "--toolbox-vsn",
+            "2",
+            "--fpp",
+            "--noproving",
+            "EnabledLevel.tla",
+        ],
+    );
+    assert_eq!(result.status.code(), Some(0));
+    let stderr = stderr(&result);
+    let fingerprints: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("@!!fp:"))
+        .collect();
+    assert_eq!(
+        fingerprints,
+        [
+            "138f0d12748de7825495e7838081be7a",
+            "b8f3a3c257798823c52b3be634d7c099",
+            "c48afc691fd57eb98bc52674bc5f1cc2",
+            "52f19f2c00cce6ed4161c1aa2d5b67fd",
+            "b846b388c286398f76358fa267a421ee",
+            "8c95b06b1e907b584e1fd6105e32c0e6",
+            "68e1730f1d3252be2c3ae7588a0a71a4",
+            "a8bf1452c22cef63c2b7c15d7dc22277",
+            "8c95b06b1e907b584e1fd6105e32c0e6",
+        ]
+    );
+}
+
+#[test]
+fn reports_normalized_new_and_cached_obligations_with_fingerprints() {
+    let directory = copy_fixtures("obligations");
+    let args = [
+        "--threads",
+        "1",
+        "--line",
+        "7",
+        "--toolbox-vsn",
+        "2",
+        "--printallobs",
+        "--fpp",
+        "Proofs.tla",
+    ];
+    for suffix in ["toolbox", "reused"] {
+        let result = run_in(&directory, &args);
+        assert_eq!(result.status.code(), Some(0));
+        let expected = read_recording("tlapm-cli", &format!("Proofs-7-fpp.{suffix}"));
+        assert_eq!(
+            without_time_used(&stderr(&result)),
+            without_time_used(&expected)
+        );
+        let mut out = header(&args.join(" "));
+        if suffix == "reused" {
+            out.push_str("(* loading fingerprints in \".tlacache/Proofs.tlaps/fingerprints\" *)\n");
+        }
+        out.push_str(&read_recording("tlapm-cli", "Proofs.stdout"));
+        assert_eq!(stdout(&result), out);
+    }
+    let result = run("obligations", &["--printallobs", "Proofs.tla"]);
+    assert_eq!(result.status.code(), Some(0));
+    assert_eq!(
+        stdout(&result),
+        read_recording("tlapm-cli", "Proofs.stdout")
+    );
+    assert_eq!(
+        stderr(&result),
+        read_recording("tlapm-cli", "Proofs.stderr")
+    );
+}
+
+#[test]
+fn refuses_out_of_range_worker_counts_when_the_scheduler_starts() {
+    let zero = read_recording("tlapm-cli", "zero-threads.stderr");
+    for (count, expected) in [
+        ("0", zero.clone()),
+        ("1_000", zero.replace("114", "115").replace("2-27", "2-28")),
+    ] {
+        let directory = copy_fixtures("obligations");
+        let result = run_in(&directory, &["--threads", count, "Proofs.tla"]);
+        assert_eq!(result.status.code(), Some(3));
+        assert_eq!(stdout(&result), "");
+        assert_eq!(stderr(&result), expected);
+        let cache = directory.join(".tlacache/Proofs.tlaps");
+        assert_eq!(
+            fs::read(cache.join("fingerprints")).unwrap(),
+            fs::read(fixtures().join("tlapm-cli/zero-threads.fingerprints")).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(cache.join("Proofs.thy")).unwrap(),
+            read_recording("tlapm-cli", "zero-threads.thy")
+        );
+        let dry = run_in(&directory, &["-N", "--threads", count, "Proofs.tla"]);
+        assert_eq!(dry.status.code(), Some(0));
+    }
 }

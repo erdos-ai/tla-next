@@ -17,7 +17,7 @@ use crate::zenon::encode::encode_zenon;
 
 type Encoder = fn(usize, &Sequent, &Method, &str, &mut EncodingSession) -> Result<String>;
 
-fn ship_first_order(sequent: &Sequent) -> Result<Sequent> {
+fn ship_first_order(sequent: &Sequent, flatten_obligations: bool) -> Result<Sequent> {
     // Action.process_eob computes levels before its rewrites can erase a malformed application.
     if let Err(error @ ObligationError::Proof { .. }) =
         get_level_info(&None, &exprify_sequent(sequent))
@@ -32,15 +32,24 @@ fn ship_first_order(sequent: &Sequent) -> Result<Sequent> {
             return Err(error);
         }
     }
-    flatten(&process_obligation(sequent)?)
+    let sequent = process_obligation(sequent)?;
+    if flatten_obligations {
+        flatten(&sequent)
+    } else {
+        Ok(sequent)
+    }
 }
 
 pub const DEFAULT_SMT_LOGIC: &str = "UFNIA";
 
 /// Prep.pp_print_ob writes a heading and the shipped sequent. Smtlib.pp_print_obligation adds
 /// three header lines and a blank line before set-logic, following any resource-limit option.
-pub fn smt_logic_line(normalized: &Sequent, has_rlimit: bool) -> Result<usize> {
-    let sequent = ship_first_order(normalized)?;
+pub fn smt_logic_line(
+    normalized: &Sequent,
+    has_rlimit: bool,
+    flatten_obligations: bool,
+) -> Result<usize> {
+    let sequent = ship_first_order(normalized, flatten_obligations)?;
     let printed = render_doc(&print_sequent(&sequent)?, 68)?;
     Ok(1 + printed.lines().count() + usize::from(has_rlimit) + 4 + 1)
 }
@@ -64,7 +73,7 @@ fn encode_smt_problem(
         None => String::new(),
         Some(rlimit) => format!("(set-option :rlimit {rlimit})\n"),
     };
-    Ok(budget + &encode_smt(&ship_first_order(sequent)?, logic, session)?)
+    Ok(budget + &encode_smt(sequent, logic, session)?)
 }
 
 // Prep's cvc3_solve and yices_solve: the text the default solver receives, without a budget, which
@@ -76,7 +85,7 @@ fn encode_solver_problem(
     logic: &str,
     session: &mut EncodingSession,
 ) -> Result<String> {
-    encode_smt(&ship_first_order(sequent)?, logic, session)
+    encode_smt(sequent, logic, session)
 }
 
 // Prep.verit_solve: Smtlib.pp_print_obligation sets veriT's logic to UFLIA.
@@ -87,7 +96,7 @@ fn encode_verit_problem(
     _logic: &str,
     session: &mut EncodingSession,
 ) -> Result<String> {
-    encode_smt(&ship_first_order(sequent)?, "UFLIA", session)
+    encode_smt(sequent, "UFLIA", session)
 }
 
 fn encode_zenon_problem(
@@ -97,7 +106,7 @@ fn encode_zenon_problem(
     _logic: &str,
     _session: &mut EncodingSession,
 ) -> Result<String> {
-    encode_zenon(id, &ship_first_order(sequent)?)
+    encode_zenon(id, sequent)
 }
 
 fn encode_isabelle_problem(
@@ -107,11 +116,7 @@ fn encode_isabelle_problem(
     _logic: &str,
     _session: &mut EncodingSession,
 ) -> Result<String> {
-    encode_isabelle(
-        id,
-        &ship_first_order(sequent)?,
-        method.tactic.as_deref().unwrap_or("auto"),
-    )
+    encode_isabelle(id, sequent, method.tactic.as_deref().unwrap_or("auto"))
 }
 
 // Prep.spass_solve: Prep.pp_print_ob's comment, the obligation as Proof.Fmt prints it with each
@@ -126,15 +131,14 @@ fn encode_spass_problem(
     logic: &str,
     session: &mut EncodingSession,
 ) -> Result<String> {
-    let shipped = ship_first_order(sequent)?;
     let start = session.case_errors;
-    let script = encode_smt(&shipped, logic, session)?;
+    let script = encode_smt(sequent, logic, session)?;
     if session.case_errors != start {
         return Err(ObligationError::unsupported(
             "an incomplete CASE, which the encoding for SPASS numbers",
         ));
     }
-    let printed = format_obligation(&shipped, false)?;
+    let printed = format_obligation(sequent, false)?;
     let mut text = String::from("%% Proof obligation:\n");
     for line in printed.split('\n') {
         text.push_str("%%\t");
@@ -179,8 +183,20 @@ pub fn encode_normalized(
     method: &Method,
     logic: &str,
     session: &mut EncodingSession,
+    flatten_obligations: bool,
 ) -> Result<String> {
-    get_encoder(prover)?(id, normalized, method, logic, session)
+    let encoder = get_encoder(prover)?;
+    if prover == "ls4" {
+        encoder(id, normalized, method, logic, session)
+    } else {
+        encoder(
+            id,
+            &ship_first_order(normalized, flatten_obligations)?,
+            method,
+            logic,
+            session,
+        )
+    }
 }
 
 /// The text one backend receives for an obligation, for comparing with tlapm's. The SMT encoder
@@ -219,6 +235,7 @@ pub fn encode_for_backend(
         &method,
         DEFAULT_SMT_LOGIC,
         session,
+        true,
     )
 }
 
@@ -233,6 +250,7 @@ pub fn encode_proof_theory(
     name: &str,
     attempts: &[Vec<ProofAttempt>],
     obligations: &[PrintedObligation],
+    flatten_obligations: bool,
 ) -> Result<String> {
     let mut proofs = Vec::new();
     for (index, report) in attempts.iter().enumerate() {
@@ -245,14 +263,17 @@ pub fn encode_proof_theory(
                 .ok_or_else(ObligationError::assert_failure)?;
             proofs.push(write_isabelle_proof(&IsabelleProof {
                 id: obligation.id,
-                sequent: ship_first_order(&normalize_expand(
-                    &obligation.sequent,
-                    obligation.method.as_ref(),
-                    None,
-                    obligation.is_enabled_axioms_sound,
-                    None,
-                    &mut |_| {},
-                )?)?,
+                sequent: ship_first_order(
+                    &normalize_expand(
+                        &obligation.sequent,
+                        obligation.method.as_ref(),
+                        None,
+                        obligation.is_enabled_axioms_sound,
+                        None,
+                        &mut |_| {},
+                    )?,
+                    flatten_obligations,
+                )?,
                 tactic: attempt.method.tactic.clone().unwrap_or("auto".to_owned()),
             }));
         }

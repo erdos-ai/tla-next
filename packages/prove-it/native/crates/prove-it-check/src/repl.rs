@@ -155,6 +155,9 @@ impl Host for ReplHost<'_> {
     fn has_direct_file_access(&self) -> bool {
         self.host.has_direct_file_access()
     }
+    fn apply_staged(&self, operation: &FileOperation) -> bool {
+        self.host.apply_staged(operation)
+    }
     fn is_file_system(&self) -> bool {
         self.host.is_file_system()
     }

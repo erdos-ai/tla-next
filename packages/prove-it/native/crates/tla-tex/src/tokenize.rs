@@ -1,5 +1,5 @@
 use crate::symbols::{self, SymbolType};
-use crate::{CommentKind, Kind, NotYet, RawComment, Token};
+use crate::{CommentKind, Kind, NotYet, ParseError, RawComment, Token};
 
 /// `CharReader`: hands out the characters of the input's lines, a tab as spaces to the next
 /// multiple of 8, `\n` at the end of each line and `\t` once the lines run out.
@@ -179,7 +179,7 @@ impl Tokenizer {
         self.line.push(token);
     }
 
-    fn read_comment(&mut self, line_comment: bool) -> Result<(), NotYet> {
+    fn read_comment(&mut self, line_comment: bool) -> Result<(), ParseError> {
         self.token.clear();
         self.skip_next_char();
         let outer = usize::from(!line_comment);
@@ -202,7 +202,12 @@ impl Tokenizer {
                     self.start_new_line();
                     continued = true;
                 }
-                '\t' => return Err(self.error("Input ended in the middle of a comment")),
+                '\t' => {
+                    return Err(ParseError::UnexpectedEof {
+                        message: "Input ended in the middle of a multi-line comment",
+                        frame: "TokenizeSpec.Tokenize(TokenizeSpec.java:1567)",
+                    });
+                }
                 '(' => {
                     self.skip_next_char();
                     if self.next_char == '*' {
@@ -238,7 +243,7 @@ impl Tokenizer {
                             self.add_next_char();
                         }
                         if matches!(&self.token[start..], "--algorithm" | "--fair") {
-                            return Err(NotYet::new("a PlusCal algorithm in the module"));
+                            return Err(NotYet::new("a PlusCal algorithm in the module").into());
                         }
                         // TokenizeSpec.C_DASH_DASH reenters COMMENT even on an overrun.
                         continued = false;
@@ -257,11 +262,11 @@ impl Tokenizer {
         self.col = 0;
     }
 
-    fn error(&self, message: &str) -> NotYet {
-        NotYet::new(&format!("a module TLATeX reports as malformed ({message})"))
+    fn error(&self, message: &str) -> ParseError {
+        NotYet::new(&format!("a module TLATeX reports as malformed ({message})")).into()
     }
 
-    fn step(&mut self) -> Result<(), NotYet> {
+    fn step(&mut self) -> Result<(), ParseError> {
         let c = self.next_char;
         match self.state {
             State::Start => {
@@ -297,7 +302,10 @@ impl Tokenizer {
                     self.add_next_char();
                     self.state = State::BuiltIn;
                 } else if c == '\t' {
-                    return Err(self.error("Input ended before end of module"));
+                    return Err(ParseError::UnexpectedEof {
+                        message: "Input ended before end of module",
+                        frame: "TokenizeSpec.Tokenize(TokenizeSpec.java:985)",
+                    });
                 } else {
                     return Err(self.error("Illegal lexeme"));
                 }
@@ -501,7 +509,10 @@ impl Tokenizer {
                     self.skip_next_char();
                     self.start_new_line();
                 } else if c == '\t' {
-                    return Err(self.error("Input ended before beginning of module"));
+                    return Err(ParseError::UnexpectedEof {
+                        message: "Input ended before beginning of module",
+                        frame: "TokenizeSpec.Tokenize(TokenizeSpec.java:1624)",
+                    });
                 } else {
                     self.add_next_char();
                 }
@@ -581,7 +592,7 @@ impl Tokenizer {
     }
 }
 
-pub fn tokenize(text: &str) -> Result<Vec<Vec<Token>>, NotYet> {
+pub fn tokenize(text: &str) -> Result<Vec<Vec<Token>>, ParseError> {
     let mut tokenizer = Tokenizer {
         reader: Reader::new(text),
         spec: Vec::new(),

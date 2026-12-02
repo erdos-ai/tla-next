@@ -1,0 +1,22 @@
+File "./UnknownModule.tla", line 2, characters 28-33:
+Error: Unknown module "Absent"
+File "./UnknownModule.tla", line 2, characters 19-25:
+Error: Unknown module "Missing"
+ tlapm ending abnormally with Failure("Module.Parser.load_module")
+Raised at Stdlib.failwith in file "stdlib.ml", line 29, characters 17-33
+Called from Tlapm_lib__M_save.complete_load.(fun) in file "src/module/m_save.ml", line 322, characters 20-56
+Called from Tlapm_lib__M_save.clocking in file "src/module/m_save.ml", line 24, characters 18-22
+Called from Tlapm_lib.main in file "src/tlapm_lib.ml", line 635, characters 14-65
+Called from Tlapm_lib.init in file "src/tlapm_lib.ml", line 659, characters 8-59
+
+@!!BEGIN
+@!!type:warning
+@!!msg:File "./UnknownModule.tla", line 2, characters 19-25
+
+Unknown module "Missing"
+
+Unknown module "Absent"
+
+
+@!!END
+

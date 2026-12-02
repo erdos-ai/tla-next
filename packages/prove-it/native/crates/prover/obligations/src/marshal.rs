@@ -1,5 +1,6 @@
 //! Ported from OCaml: LGPL-2.1 with OCaml's linking exception, not MIT (THIRD_PARTY_NOTICES.md).
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::errors::{ObligationError, Result};
@@ -8,9 +9,9 @@ use crate::errors::{ObligationError, Result};
 #[derive(Clone, Debug, PartialEq)]
 pub enum MarshalValue {
     Int(i64),
-    Text(String),
+    Text(Rc<str>),
     Block(Rc<MarshalBlock>),
-    Float(f64),
+    Float(Rc<f64>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,9 +94,9 @@ impl Reader<'_> {
     }
 
     fn read_string(&mut self, length: usize) -> Result<Measured> {
-        let text = String::from_utf8_lossy(self.take(length)?).into_owned();
+        let text = std::str::from_utf8(self.take(length)?).map_err(|_| corrupted())?;
         let size = get_text_header_size(text.len()) + text.len();
-        let measured = Measured::new(MarshalValue::Text(text), size);
+        let measured = Measured::new(MarshalValue::Text(text.into()), size);
         self.objects.push(Some(measured.clone()));
         Ok(measured)
     }
@@ -189,12 +190,41 @@ impl Reader<'_> {
             }
             CODE_DOUBLE_LITTLE => {
                 let float = f64::from_le_bytes(self.take_array()?);
-                let measured = Measured::new(MarshalValue::Float(float), 9);
+                let measured = Measured::new(MarshalValue::Float(Rc::new(float)), 9);
                 self.objects.push(Some(measured.clone()));
                 Ok(measured)
             }
             _ => Err(corrupted()),
         }
+    }
+}
+
+const TRUNCATED: &str = "Failure(\"input_value: truncated object\")";
+
+/// The OCaml input_value exception for a missing, incomplete or unrecognized Marshal header.
+pub fn input_error(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() {
+        return Some("End_of_file");
+    }
+    if bytes.len() < 5 {
+        return Some(TRUNCATED);
+    }
+    let header = u32::from_be_bytes(bytes[..4].try_into().ok()?);
+    let length = match header {
+        0x8495_a6bf => 32,
+        0x8495_a6bd => usize::from(bytes[4] & 0x3f),
+        _ => 20,
+    };
+    if length <= 5 || bytes.len() < length {
+        return Some(TRUNCATED);
+    }
+    match header {
+        0x8495_a6be => {
+            let size = u32::from_be_bytes(bytes[4..8].try_into().ok()?);
+            (u64::from(size) > (bytes.len() - length) as u64).then_some(TRUNCATED)
+        }
+        0x8495_a6bd | 0x8495_a6bf => None,
+        _ => Some("Failure(\"input_value: bad object\")"),
     }
 }
 
@@ -212,6 +242,9 @@ pub fn read_marshaled(bytes: &[u8], offset: usize) -> Result<(MarshalValue, usiz
     let end = (offset + HEADER_SIZE)
         .checked_add(length)
         .ok_or_else(corrupted)?;
+    if end > bytes.len() {
+        return Err(corrupted());
+    }
     let mut reader = Reader {
         bytes,
         position: offset + HEADER_SIZE,
@@ -261,7 +294,35 @@ fn push_integer(bytes: &mut Vec<u8>, integer: i64, length: u32) {
     }
 }
 
-fn write(bytes: &mut Vec<u8>, sizes: &mut Sizes, value: &MarshalValue) {
+fn write(
+    bytes: &mut Vec<u8>,
+    sizes: &mut Sizes,
+    seen: &mut Option<HashMap<*const (), u32>>,
+    value: &MarshalValue,
+) {
+    if let Some(seen) = seen {
+        let address = match value {
+            MarshalValue::Int(_) => None,
+            MarshalValue::Text(s) => Some(Rc::as_ptr(s).cast::<()>()),
+            MarshalValue::Float(f) => Some(Rc::as_ptr(f).cast::<()>()),
+            MarshalValue::Block(b) if !b.fields.is_empty() => Some(Rc::as_ptr(b).cast::<()>()),
+            MarshalValue::Block(_) => None,
+        };
+        if let Some(address) = address {
+            let first = seen.entry(address).or_insert(sizes.objects);
+            let distance = sizes.objects - *first;
+            if distance != 0 {
+                let (code, length) = match distance {
+                    1..=0xff => (CODE_SHARED8, 1),
+                    0x100..=0xffff => (CODE_SHARED16, 2),
+                    _ => (CODE_SHARED32, 4),
+                };
+                bytes.push(code);
+                push_integer(bytes, i64::from(distance), length);
+                return;
+            }
+        }
+    }
     match value {
         MarshalValue::Int(integer) => {
             let integer = *integer;
@@ -311,10 +372,11 @@ fn write(bytes: &mut Vec<u8>, sizes: &mut Sizes, value: &MarshalValue) {
                 bytes.push(PREFIX_SMALL_BLOCK + inner.tag + ((size as u8) << 4));
             } else {
                 bytes.push(CODE_BLOCK32);
-                push_integer(bytes, size as i64 * 1024 + i64::from(inner.tag), 4);
+                let color = if seen.is_some() { 0x300 } else { 0 };
+                push_integer(bytes, size as i64 * 1024 + color + i64::from(inner.tag), 4);
             }
             for field in &inner.fields {
-                write(bytes, sizes, field);
+                write(bytes, sizes, seen, field);
             }
         }
     }
@@ -322,9 +384,18 @@ fn write(bytes: &mut Vec<u8>, sizes: &mut Sizes, value: &MarshalValue) {
 
 /// writeMarshaled: the value with its header, without sharing.
 pub fn write_marshaled(value: &MarshalValue) -> Vec<u8> {
+    marshal(value, None)
+}
+
+/// OCaml's output_value, retaining shared strings, floats and blocks.
+pub fn write_shared_marshaled(value: &MarshalValue) -> Vec<u8> {
+    marshal(value, Some(HashMap::new()))
+}
+
+fn marshal(value: &MarshalValue, mut seen: Option<HashMap<*const (), u32>>) -> Vec<u8> {
     let mut data = Vec::new();
     let mut sizes = Sizes::default();
-    write(&mut data, &mut sizes, value);
+    write(&mut data, &mut sizes, &mut seen, value);
     let mut bytes = Vec::with_capacity(HEADER_SIZE + data.len());
     for field in [
         MAGIC_NUMBER_SMALL,

@@ -8,7 +8,7 @@ use prove_obligations::expression::{
 };
 use prove_obligations::index::PrintedObligation;
 use prove_obligations::prep::fingerprint::get_fingerprint;
-use prove_obligations::prep::methods::{FoundMethods, Method, find_methods};
+use prove_obligations::prep::methods::{FoundMethods, Method, find_methods_with_defaults};
 use prove_obligations::prep::normalize::{
     expand_defs, is_trivial, normalize_expand, normalize_sequent,
 };
@@ -101,6 +101,10 @@ pub struct Settings {
     pub is_fingerprinted: Box<dyn Fn(&PrintedObligation) -> bool>,
     pub is_proving: bool,
     pub smt_logic: String,
+    pub wait_ms: f64,
+    pub default_methods: Option<Vec<Method>>,
+    pub stretch: f64,
+    pub flatten_obligations: bool,
 }
 
 impl Default for Settings {
@@ -110,6 +114,10 @@ impl Default for Settings {
             is_fingerprinted: Box::new(|_| true),
             is_proving: true,
             smt_logic: DEFAULT_SMT_LOGIC.to_owned(),
+            wait_ms: 3000.0,
+            default_methods: None,
+            stretch: 1.0,
+            flatten_obligations: true,
         }
     }
 }
@@ -127,15 +135,6 @@ const ENCODED: [&str; 9] = [
 /// What tlapm warns, on stderr and before the obligation in its toolbox message, where a method
 /// is Cooper's.
 pub const COOPER_WARNING: &str = "Cooper's method is not available any more.";
-
-/// Params.wait: the seconds tlapm's scheduler lets a back end run before it reports the
-/// obligation as being proved and starts to hold it to the method's time limit (Schedule.run's
-/// deadlines, from Prep's mk_timec), so a back end gets that long whatever the limit.
-const SCHEDULER_WAIT_MS: f64 = 3_000.0;
-
-fn get_deadline_ms(method: &Method) -> f64 {
-    method.time_limit_ms.max(SCHEDULER_WAIT_MS)
-}
 
 // The frontends and Prep.flatten add no CASE without OTHER, so the SMT encoder standardizes one
 // only in an obligation that has one after Prep.normalize_expand.
@@ -257,10 +256,10 @@ impl Task {
 
 /// Where a task's thunks came to: it is settled, it needs a decision, or, in a round, it waits for
 /// an earlier obligation's CASE count.
-pub enum Step {
+pub enum Step<Wait = std::convert::Infallible> {
     Settled(Report),
     Decide(Request),
-    Blocked,
+    Blocked(Wait),
 }
 
 impl Run<'_> {
@@ -269,10 +268,20 @@ impl Run<'_> {
             return Ok(head.clone());
         }
         let obligation = &self.obligations[position];
-        let head = (
-            find_methods(&obligation.sequent, obligation.method.as_ref())?,
-            get_fingerprint(&obligation.sequent)?,
-        );
+        let mut methods = find_methods_with_defaults(
+            &obligation.sequent,
+            obligation.method.as_ref(),
+            self.settings.default_methods.as_deref(),
+        )?;
+        if self.settings.stretch != 1.0 {
+            for method in &mut methods.provers {
+                if !matches!(method.prover.as_str(), "cooper" | "fail" | "trivial") {
+                    method.time_limit_ms =
+                        (method.time_limit_ms / 1000.0 * self.settings.stretch) * 1000.0;
+                }
+            }
+        }
+        let head = (methods, get_fingerprint(&obligation.sequent)?);
         self.cache.heads.insert(position, head.clone());
         Ok(head)
     }
@@ -323,13 +332,13 @@ impl Run<'_> {
     // printed and saved (NotTried, a Cantwork failure), and Prep.ship goes on with the obligation
     // the frontends left, whose goal is FALSE: trivial for a support obligation, else each prover
     // answers from the fingerprints file alone, as no backend runs.
-    fn refuse(
+    fn refuse<Wait>(
         &mut self,
         task: &mut Task,
         methods: &FoundMethods,
         fingerprint: &str,
         message: String,
-    ) -> Result<Step> {
+    ) -> Result<Step<Wait>> {
         let position = task.position;
         let Some(prover) = FAILING_FRONTENDS
             .iter()
@@ -389,7 +398,7 @@ impl Run<'_> {
                     time_used_ms: None,
                     ..prior
                 });
-                return Ok(self.settle_proved(task, &method.prover));
+                return Ok(Step::Settled(self.settle_proved(task, &method.prover)));
             }
             if let Some(prior) =
                 prior.filter(|prior| get_budget(&prior.attempt.method) >= get_budget(method))
@@ -433,7 +442,7 @@ impl Run<'_> {
         text: String,
     ) -> Result<Request> {
         let prover = &method.prover;
-        let time_limit_ms = get_deadline_ms(method);
+        let time_limit_ms = method.time_limit_ms.max(self.settings.wait_ms);
         let key = format!(
             "{position}/{method_index}/{prover}/{time_limit_ms}/{}",
             get_digest(&text)
@@ -486,15 +495,15 @@ impl Run<'_> {
             .cloned()
     }
 
-    fn settle_proved(&self, task: &mut Task, prover: &str) -> Step {
+    fn settle_proved(&self, task: &mut Task, prover: &str) -> Report {
         let attempts = std::mem::take(&mut task.attempts);
-        Step::Settled(self.get_base(
+        self.get_base(
             task.position,
             Status::Proved {
                 prover: prover.to_owned(),
             },
             attempts,
-        ))
+        )
     }
 
     // Prep.ship: the provers the step cites, or tlapm's default ones when it cites none, each tried
@@ -502,9 +511,14 @@ impl Run<'_> {
     // for an obligation with the same fingerprint: a proof, or a failure within at least as much
     // time. Unless the first prover's proof is reused, a trivial obligation needs no prover. Each
     // thunk evaluated here reads the results as they are now; a decision ends the step, and the
-    // next step evaluates the thunk after it. In a round (`is_round`), an obligation whose SMT
+    // next step evaluates the thunk after it. In a round, an obligation whose SMT
     // encoding numbers a CASE waits while an earlier obligation may still number one.
-    fn step(&mut self, task: &mut Task, is_round: bool) -> Result<Step> {
+    fn step<Wait>(
+        &mut self,
+        task: &mut Task,
+        round_wait: Option<Wait>,
+        dispatch: &mut dyn FnMut(usize, &Method),
+    ) -> Result<Step<Wait>> {
         let position = task.position;
         if let ObligationKind::Error(message) = &self.obligations[position].kind {
             return Ok(Step::Settled(self.get_base(
@@ -536,7 +550,7 @@ impl Run<'_> {
             {
                 let prover = prior.attempt.method.prover.clone();
                 reuse(&mut task.attempts, prior);
-                return Ok(self.settle_proved(task, &prover));
+                return Ok(Step::Settled(self.settle_proved(task, &prover)));
             }
             let sequent = match self.get_prepared(position, &methods, true) {
                 Ok((sequent, _)) => sequent,
@@ -567,7 +581,7 @@ impl Run<'_> {
             let prior = self.get_prior(position, &fingerprint, method);
             if let Some(prior) = prior.clone().filter(|prior| prior.attempt.is_proved) {
                 reuse(&mut task.attempts, prior);
-                return Ok(self.settle_proved(task, &method.prover));
+                return Ok(Step::Settled(self.settle_proved(task, &method.prover)));
             }
             if let Some(prior) =
                 prior.filter(|prior| get_budget(&prior.attempt.method) >= get_budget(method))
@@ -583,6 +597,7 @@ impl Run<'_> {
                 task.next += 1;
                 continue;
             }
+            dispatch(task.attempts.len(), method);
             if !self.settings.is_proving {
                 task.next += 1;
                 continue;
@@ -601,6 +616,14 @@ impl Run<'_> {
                     },
                     attempts,
                 )));
+            }
+            if method.prover == "fail" {
+                task.failures.push(MethodFailure {
+                    reason: "the Fail method records no result".to_owned(),
+                    is_decided: true,
+                });
+                task.next += 1;
+                continue;
             }
             // Prep.prove_with: Cooper's method is gone from tlapm, which warns and saves a failure
             // without running anything.
@@ -636,9 +659,12 @@ impl Run<'_> {
                 continue;
             }
             let is_numbered = is_numbered_for(&method.prover);
-            if is_round && is_numbered && self.is_count_open {
+            if is_numbered
+                && self.is_count_open
+                && let Some(wait) = round_wait
+            {
                 self.waiting_fingerprints.push(fingerprint);
-                return Ok(Step::Blocked);
+                return Ok(Step::Blocked(wait));
             }
             let start = if is_numbered { self.case_errors } else { 0 };
             let (encoded, session) = match self.cache.texts.get(&(position, index, start)) {
@@ -655,6 +681,7 @@ impl Run<'_> {
                         method,
                         &self.settings.smt_logic,
                         &mut session,
+                        self.settings.flatten_obligations,
                     );
                     let entry = (encoded, session);
                     self.cache
@@ -743,7 +770,7 @@ impl Run<'_> {
                         is_reused: false,
                     },
                     reason: (!is_proved).then(|| {
-                        if time_used_ms >= get_deadline_ms(method) {
+                        if time_used_ms >= method.time_limit_ms.max(self.settings.wait_ms) {
                             "timeout".to_owned()
                         } else {
                             "false".to_owned()
@@ -788,10 +815,7 @@ impl Run<'_> {
         if !is_proved {
             return Ok(None);
         }
-        let Step::Settled(report) = self.settle_proved(task, &method.prover) else {
-            unreachable!("a proved task settles");
-        };
-        Ok(Some(report))
+        Ok(Some(self.settle_proved(task, &method.prover)))
     }
 
     // Fpfile.add_to_table: of a prover's results for a fingerprint, the table keeps the greatest by
@@ -839,9 +863,9 @@ impl Run<'_> {
         }
         let mut task = Task::new(position);
         loop {
-            match self.step(&mut task, true)? {
+            match self.step(&mut task, Some(()), &mut |_, _| {})? {
                 Step::Settled(report) => return Ok(Proving::Settled(report)),
-                Step::Blocked => return Ok(Proving::Waiting),
+                Step::Blocked(()) => return Ok(Proving::Waiting),
                 Step::Decide(request) => match (self.answers)(&request.key) {
                     Some(answer) => {
                         if let Some(report) = self.answer(&mut task, answer)? {
@@ -928,7 +952,15 @@ impl<'a> Prover<'a> {
     }
 
     pub fn step(&mut self, task: &mut Task) -> Result<Step> {
-        match self.run.step(task, false) {
+        self.step_with_dispatches(task, &mut |_, _| {})
+    }
+
+    pub fn step_with_dispatches(
+        &mut self,
+        task: &mut Task,
+        dispatch: &mut dyn FnMut(usize, &Method),
+    ) -> Result<Step> {
+        match self.run.step(task, None, dispatch) {
             Err(error) => self.settle_error(task, error).map(Step::Settled),
             step => step,
         }
@@ -954,6 +986,19 @@ impl<'a> Prover<'a> {
         Ok(self.run.get_base(task.position, status, Vec::new()))
     }
 
+    pub fn default_methods(&self) -> Option<&[Method]> {
+        self.run.settings.default_methods.as_deref()
+    }
+
+    pub fn pending_method(&mut self, task: &Task) -> Result<(String, Method)> {
+        let (methods, fingerprint) = self.run.get_head(task.position)?;
+        let method = task
+            .pending
+            .and_then(|index| methods.provers.get(index))
+            .ok_or_else(ObligationError::assert_failure)?;
+        Ok((fingerprint, method.clone()))
+    }
+
     /// The location of set-logic in the file tlapm writes for the pending SMT method.
     pub fn smt_logic_line(&mut self, task: &Task) -> Result<usize> {
         let (methods, _) = self.run.get_head(task.position)?;
@@ -962,7 +1007,11 @@ impl<'a> Prover<'a> {
             .and_then(|index| methods.provers.get(index))
             .ok_or_else(ObligationError::assert_failure)?;
         let prepared = self.run.get_prepared(task.position, &methods, false)?.0;
-        prove_obligations::ship::smt_logic_line(&prepared, method.rlimit.is_some())
+        prove_obligations::ship::smt_logic_line(
+            &prepared,
+            method.rlimit.is_some(),
+            self.run.settings.flatten_obligations,
+        )
     }
 
     /// The obligation's fingerprint and its methods' provers.

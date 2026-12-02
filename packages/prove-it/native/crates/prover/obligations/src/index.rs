@@ -1,5 +1,6 @@
 //! Generates the proof obligations tlapm prints for a module, in tlapm's order and layout.
 
+use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -395,6 +396,51 @@ pub fn get_obligations(
     lines: Option<LineRange>,
     on_warning: &mut Warn,
 ) -> Result<Vec<ModuleObligations>> {
+    load_obligations(
+        mains.iter().map(Ok),
+        &mut |name| Ok(load_module(name)),
+        false,
+        lines,
+        on_warning,
+    )
+}
+
+pub struct MissingModules {
+    last_location: Option<Locus>,
+    messages: Vec<String>,
+}
+
+impl MissingModules {
+    pub fn toolbox_message(self) -> String {
+        let mut message = String::new();
+        if let Some(location) = self.last_location {
+            message.push_str(&crate::expression::get_locus_text(&location));
+            message.push_str("\n\n");
+        }
+        for error in self.messages.into_iter().rev() {
+            message.push_str(&error);
+            message.push_str("\n\n");
+        }
+        message
+    }
+}
+
+impl From<MissingModules> for ObligationError {
+    fn from(mut missing: MissingModules) -> Self {
+        Self::proof_failure(missing.messages.remove(0), "Module.Parser.load_module")
+    }
+}
+
+pub fn load_obligations<
+    S: Borrow<ObligationSource>,
+    E: From<ObligationError> + From<MissingModules>,
+>(
+    mains: impl IntoIterator<Item = std::result::Result<S, E>>,
+    load_module: &mut dyn FnMut(&str) -> std::result::Result<Option<ObligationSource>, E>,
+    prefer_stdlib: bool,
+    lines: Option<LineRange>,
+    on_warning: &mut Warn,
+) -> std::result::Result<Vec<ModuleObligations>, E> {
     let lines = lines.unwrap_or(WHOLE_MODULE);
     let counter = Rc::new(Counter::default());
     let standard_modules = get_standard_modules();
@@ -406,7 +452,11 @@ pub fn get_obligations(
         .into_iter()
         .map(|module| (module.name.clone(), Rc::new(module)))
         .collect();
+    let mut files = HashSet::new();
     for main in mains {
+        let source = main?;
+        let main = source.borrow();
+        files.insert(main.file.clone());
         let module = Mule {
             is_important: true,
             ..load_mule(main, &counter, true, on_warning, "File \"<unknown>\":\n")?
@@ -438,10 +488,10 @@ pub fn get_obligations(
         }
         // A file named like a standard module replaces it, and is read again for each module citing it.
         for name in &result.dependencies {
-            if modules.contains_key(name) && !standard_names.contains(name) {
+            if modules.contains_key(name) && (prefer_stdlib || !standard_names.contains(name)) {
                 continue;
             }
-            let Some(input) = load_module(name) else {
+            let Some(input) = load_module(name)? else {
                 if !modules.contains_key(name) && !requested.contains_key(name) {
                     requested.insert(name.clone(), get_location(name));
                 }
@@ -463,17 +513,24 @@ pub fn get_obligations(
         .filter(|name| !found.contains(*name))
         .collect();
     missing.sort_by(|left, right| compare_names(left, right));
-    for name in &missing {
-        on_warning(get_error_note(
-            requested.get(*name).and_then(Option::as_ref),
-            &format!("Unknown module {}", quote_json(name)),
-        ));
-    }
-    if let Some(name) = missing.first() {
-        return Err(ObligationError::proof_failure(
-            format!("Unknown module {}", quote_json(name)),
-            "Module.Parser.load_module",
-        ));
+    if let Some(last) = missing.last() {
+        let last_location = requested.get(*last).cloned().flatten();
+        let messages = missing
+            .into_iter()
+            .map(|name| {
+                let message = format!("Unknown module {}", quote_json(name));
+                on_warning(get_error_note(
+                    requested.get(name).and_then(Option::as_ref),
+                    &message,
+                ));
+                message
+            })
+            .collect();
+        return Err(MissingModules {
+            last_location,
+            messages,
+        }
+        .into());
     }
     let order = schedule(&modules)?
         .into_iter()
@@ -496,7 +553,7 @@ pub fn get_obligations(
         latest_modules: HashMap::new(),
         on_warning: RefCell::new(on_warning),
     };
-    let generator = create_generator(mains.iter().map(|main| main.file.clone()).collect(), lines);
+    let generator = create_generator(files, lines);
     let mut normalized: HashMap<String, Rc<Mule>> = order
         .iter()
         .map(|module| (module.name.clone(), module.clone()))

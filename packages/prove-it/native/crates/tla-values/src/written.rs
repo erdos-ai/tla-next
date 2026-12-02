@@ -15,9 +15,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 enum Before {
-    File(PathBuf, Option<Vec<u8>>),
+    File(PathBuf, Option<(Vec<u8>, std::fs::Metadata)>),
     LargeFile(PathBuf, Backup),
     Replaced(PathBuf, PathBuf),
+    Renamed(PathBuf, PathBuf),
     Directory(PathBuf),
     Deleted(PathBuf, PathBuf),
     Mark,
@@ -167,7 +168,7 @@ fn keep(path: &Path, on_disk: bool) -> std::io::Result<()> {
         }
     }
     let (path, before) = match std::fs::read(path) {
-        Ok(bytes) => (path.to_path_buf(), Some(bytes)),
+        Ok(bytes) => (path.to_path_buf(), Some((bytes, std::fs::metadata(path)?))),
         // `read` follows a link: where the link is there and its target isn't, the run makes the
         // target, through the link, and the link stays. What a decline removes is the target.
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
@@ -321,6 +322,75 @@ pub fn replace_existing(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Keeps a replaced destination as well as the source of a rename.
+pub fn rename_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let journal =
+        current().ok_or_else(|| std::io::Error::other("a rename outside a check's journal"))?;
+    let from_meta = std::fs::symlink_metadata(from)?;
+    if from == to {
+        return Ok(());
+    }
+    let mut backup = None;
+    match std::fs::symlink_metadata(to) {
+        Ok(target) => {
+            if target.is_dir() || from_meta.is_dir() {
+                return Err(std::io::Error::other("expected a file to rename"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if from_meta.dev() == target.dev() && from_meta.ino() == target.ino() {
+                    return Ok(());
+                }
+            }
+            #[cfg(windows)]
+            if target.is_file() && target.permissions().readonly() {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            let name = to
+                .file_name()
+                .ok_or_else(|| std::io::Error::other("a path without a name"))?;
+            for i in 0.. {
+                let aside = to.with_file_name(format!(
+                    ".{}.prove-it-replaced-{}-{i}",
+                    name.to_string_lossy(),
+                    std::process::id()
+                ));
+                if target.file_type().is_symlink() {
+                    replace_existing(to)?;
+                    break;
+                }
+                match std::fs::hard_link(to, &aside) {
+                    Ok(()) => {
+                        backup = Some(aside);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) if target.is_file() => {
+                        replace_existing(to)?;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if let Err(error) = std::fs::rename(from, to) {
+        if let Some(aside) = backup {
+            std::fs::remove_file(aside)?;
+        }
+        return Err(error);
+    }
+    let mut journal = journal.lock();
+    if let Some(aside) = backup {
+        journal.push(Before::Replaced(to.to_owned(), aside));
+    }
+    journal.push(Before::Renamed(from.to_owned(), to.to_owned()));
+    Ok(())
+}
+
 fn remove_entry(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
     #[cfg(windows)]
     if std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type()) {
@@ -411,6 +481,32 @@ pub struct Unrestored {
     pub error: std::io::Error,
 }
 
+fn restore_file(path: &Path, bytes: &[u8], metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    if let Ok(current) = std::fs::metadata(path) {
+        if !current.is_file() {
+            return Err(std::io::Error::other("expected a file to restore"));
+        }
+        if current.permissions().readonly() && !metadata.permissions().readonly() {
+            std::fs::set_permissions(path, metadata.permissions())?;
+        }
+    }
+    if std::fs::read(path).as_deref().ok() != Some(bytes) {
+        std::fs::write(path, bytes)?;
+    }
+    let current = std::fs::metadata(path)?;
+    let modified = metadata.modified()?;
+    if current.modified()? != modified {
+        std::fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(modified)?;
+    }
+    if current.permissions() != metadata.permissions() {
+        std::fs::set_permissions(path, metadata.permissions())?;
+    }
+    Ok(())
+}
+
 /// Puts back what the scope wrote since `mark`, last first: a file's bytes, or no file, and no
 /// directory it made, where it is empty again. What it fails to put back, it returns.
 pub fn restore(mark: Mark) -> Vec<Unrestored> {
@@ -418,8 +514,8 @@ pub fn restore(mark: Mark) -> Vec<Unrestored> {
     let mut journal = mark.journal.lock();
     while journal.len() > mark.at {
         let (path, result) = match journal.pop() {
-            Some(Before::File(path, Some(bytes))) => {
-                let result = std::fs::write(&path, bytes);
+            Some(Before::File(path, Some((bytes, metadata)))) => {
+                let result = restore_file(&path, &bytes, &metadata);
                 (path, result)
             }
             Some(Before::File(path, None)) => {
@@ -442,6 +538,10 @@ pub fn restore(mark: Mark) -> Vec<Unrestored> {
                     _ => Err(error),
                 });
                 (path, result)
+            }
+            Some(Before::Renamed(from, to)) => {
+                let result = std::fs::rename(&to, &from);
+                (from, result)
             }
             Some(Before::Deleted(path, aside) | Before::Replaced(path, aside)) => {
                 let result = std::fs::rename(&aside, &path);
@@ -716,6 +816,31 @@ mod tests {
         assert_eq!(unrestored.len(), 1);
         assert_eq!(unrestored[0].path, file);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn puts_back_both_names_of_a_replaced_file_on_rollback() {
+        let dir = directory("renamed");
+        let from = dir.join("fingerprints");
+        let to = dir.join("fingerprints.corrupted");
+        std::fs::write(&from, "current").unwrap();
+        std::fs::write(&to, "previous").unwrap();
+
+        let rolled_back = mark();
+        rename_file(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), b"current");
+        assert!(restore(rolled_back).is_empty());
+        assert_eq!(std::fs::read(&from).unwrap(), b"current");
+        assert_eq!(std::fs::read(&to).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        let committed = mark();
+        rename_file(&from, &to).unwrap();
+        release(committed);
+        assert_eq!(std::fs::read(&to).unwrap(), b"current");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,9 +1,13 @@
+mod fingerprints;
+
+use fingerprints::{erase_fingerprints, print_fingerprints};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use prove_it_prover::driver::{
     Answer, Attempt, COOPER_WARNING, Cache, Prover, Report, Settings, Status, Step, Task,
@@ -18,11 +22,14 @@ use prove_obligations::expression::{
 use prove_obligations::format::{format, render_doc};
 use prove_obligations::generate::LineRange;
 use prove_obligations::index::{
-    ModuleObligations, ObligationSource, PrintedObligation, WHOLE_MODULE, format_summary,
-    get_obligations,
+    MissingModules, ModuleObligations, ObligationSource, PrintedObligation, WHOLE_MODULE,
+    format_summary, load_obligations,
 };
-use prove_obligations::prep::methods::is_frontend;
-use prove_obligations::prep::normalize::{expand_defs, normalize_expand, normalize_sequent};
+use prove_obligations::prep::fingerprint::get_fingerprint;
+use prove_obligations::prep::methods::{Method, is_frontend, obligation_methods};
+use prove_obligations::prep::normalize::{
+    expand_defs, normalize_expand, normalize_sequent, reveal_trivial_fact,
+};
 use prove_obligations::printer::{format_obligation, print_sequent};
 use prove_obligations::proof::ObligationKind;
 use prove_obligations::ship::{DEFAULT_SMT_LOGIC, ProofAttempt, encode_proof_theory, is_smt_lib};
@@ -39,33 +46,11 @@ use crate::time::civil_from_days;
 
 const TLAPM_VERSION: &str = "9ed0376";
 
-const OPTIONS: [(&str, usize); 18] = [
-    ("-N", 0),
-    ("--summary", 0),
-    ("--strict", 0),
-    ("--toolbox", 2),
-    ("--line", 1),
-    ("--printallobs", 0),
-    ("--threads", 1),
-    ("--smt-logic", 1),
-    ("--version", 0),
-    ("-I", 1),
-    ("-k", 0),
-    ("--noproving", 0),
-    ("--nofp", 0),
-    ("--nofpl", 2),
-    ("--safefp", 0),
-    ("--cleanfp", 0),
-    ("--usefp", 1),
-    ("--cache-dir", 1),
-];
-
-const INTEGER_OPTIONS: [&str; 4] = ["--toolbox", "--line", "--threads", "--nofpl"];
-
-const GLOB_CHARACTERS: [char; 4] = ['*', '?', '[', '{'];
+mod args;
+use args::Parsed;
 
 // Schedule.run's bounds on --threads.
-const MAXIMUM_THREADS: i64 = 99;
+const MAXIMUM_THREADS: usize = 99;
 
 const STRICT_FAILED: i32 = 10;
 const STRICT_INCOMPLETE: i32 = 11;
@@ -76,6 +61,9 @@ const FAILURE_STATUS: i32 = 3;
 const UNPROVED_ENDING: &str = concat!(
     " tlapm ending abnormally with Failure(\"backend errors: there are unproved obligations\")\n",
     "Raised at Stdlib.failwith in file \"stdlib.ml\", line 29, characters 17-33\n",
+);
+
+const MODULE_BACKTRACE: &str = concat!(
     "Called from Tlapm_lib.process_module in file \"src/tlapm_lib.ml\", lines 492-493, characters 12-37\n",
     "Called from Tlapm_lib.main.f in file \"src/tlapm_lib.ml\", line 640, characters 23-43\n",
     "Called from Stdlib__List.fold_left in file \"list.ml\", line 125, characters 24-34\n",
@@ -220,7 +208,7 @@ pub fn run(args: &[String], output: &mut Output<'_>) -> i32 {
         Err(Decline(reason)) => return not_native(output, &reason),
     };
     for operation in overlay.into_journal() {
-        if !output.host.apply(&operation) {
+        if !output.host.apply_staged(&operation) {
             return not_native(output, &operation.get_failure());
         }
     }
@@ -266,101 +254,6 @@ fn run_in_place(args: &[String], session: &mut Session<'_>) -> Run<i32> {
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
-}
-
-/// Where OCaml's `Arg` stops reading tlapm's command line before its end: at `--version`, which
-/// prints the version and exits, or at what tlapm reports or ends abnormally on, which Prove It
-/// declines.
-enum Stop {
-    Version,
-    Decline(String),
-}
-
-struct Parsed {
-    options: Vec<(String, Vec<String>)>,
-    positionals: Vec<String>,
-    stop: Option<Stop>,
-}
-
-impl Parsed {
-    fn parse(args: &[String]) -> Parsed {
-        let mut parsed = Parsed {
-            options: Vec::new(),
-            positionals: Vec::new(),
-            stop: None,
-        };
-        let mut index = 0;
-        while index < args.len() && parsed.stop.is_none() {
-            let arg = &args[index];
-            index += 1;
-            let Some(&(_, arity)) = OPTIONS.iter().find(|(name, _)| name == arg) else {
-                if arg.starts_with('-') {
-                    parsed.stop = Some(Stop::Decline(format!("the tlapm option {arg}")));
-                } else {
-                    parsed.positionals.push(arg.clone());
-                }
-                continue;
-            };
-            let values: Vec<String> = args[index..].iter().take(arity).cloned().collect();
-            index += values.len();
-            parsed.stop = parsed.check(arg, &values);
-            parsed.options.push((arg.clone(), values));
-        }
-        parsed
-    }
-
-    fn check(&self, name: &str, values: &[String]) -> Option<Stop> {
-        let arity = OPTIONS
-            .iter()
-            .find(|(option, _)| *option == name)
-            .map_or(0, |(_, arity)| *arity);
-        if values.len() < arity {
-            return Some(Stop::Decline(format!(
-                "tlapm's report of {name} without its arguments"
-            )));
-        }
-        if INTEGER_OPTIONS.contains(&name) && values.iter().any(|value| parse_int(value).is_none())
-        {
-            return Some(Stop::Decline(format!(
-                "tlapm's report of {name} without an integer"
-            )));
-        }
-        match name {
-            "--version" => Some(Stop::Version),
-            // Tlapm_args.set_max_threads raises Arg.Bad.
-            "--threads" if parse_int(&values[0]).is_some_and(|threads| threads < 0) => {
-                Some(Stop::Decline(format!(
-                    "tlapm's report of --threads {}, which it refuses",
-                    values[0]
-                )))
-            }
-            // Params.add_search_dir reads the directory's first character.
-            "-I" if values[0].is_empty() => Some(Stop::Decline(
-                "the backtrace tlapm prints as it ends with -I \"\"".to_owned(),
-            )),
-            _ => None,
-        }
-    }
-
-    fn has(&self, name: &str) -> bool {
-        self.options.iter().any(|(option, _)| option == name)
-    }
-
-    fn get(&self, name: &str) -> Option<&[String]> {
-        self.options
-            .iter()
-            .rfind(|(option, _)| option == name)
-            .map(|(_, values)| values.as_slice())
-    }
-
-    fn get_integers(&self, name: &str) -> Option<Vec<i64>> {
-        self.get(name).map(|values| {
-            values
-                .iter()
-                .map(|value| parse_int(value).unwrap_or_default())
-                .collect()
-        })
-    }
 }
 
 // OCaml's max_int, the largest of its 63-bit integers.
@@ -598,42 +491,16 @@ fn get_obligation_error(error: &ObligationError) -> Decline {
 }
 
 fn run_tlapm(io: &Io<'_>, args: &[String]) -> Run<i32> {
-    let parsed = Parsed::parse(args);
+    let mut parsed = Parsed::parse(args);
     let is_processing = !parsed.has("-N") && !parsed.has("--summary");
-    match parsed.stop {
-        Some(Stop::Version) => {
-            io.out(format!("{TLAPM_VERSION}\n"));
-            return Ok(0);
-        }
-        Some(Stop::Decline(reason)) => return decline(reason),
-        None => {}
-    }
-    if is_processing && parsed.has("--printallobs") {
-        return decline("--printallobs where tlapm proves");
-    }
-    if parsed
-        .positionals
-        .iter()
-        .any(|path| path.contains(GLOB_CHARACTERS))
-    {
-        return decline("globs");
+    if let Some(status) = parsed.apply(io)? {
+        return Ok(status);
     }
     let files = &parsed.positionals;
-    if files.is_empty() {
-        return decline("tlapm's report of a command line without a module");
-    }
-    // Schedule.run asserts that it has from 1 to 99 threads; the default is the processor count.
-    let threads = match parsed.get_integers("--threads") {
-        Some(threads) => threads[0],
-        None => io.call(|session| session.host().machine().cores) as i64,
-    };
-    if is_processing && !(1..=MAXIMUM_THREADS).contains(&threads) {
-        return decline(match parsed.get("--threads") {
-            Some(_) => format!("--threads {threads}, which tlapm refuses"),
-            None => format!("{threads} processors, more threads than tlapm takes"),
-        });
-    }
-    let threads = usize::try_from(threads).unwrap_or(1).max(1);
+    let threads = parsed.get_integers("--threads").map_or_else(
+        || io.call(|session| session.host().online_processors()),
+        |values| usize::try_from(values[0]).unwrap_or(usize::MAX),
+    );
     let module_paths: Vec<String> = files
         .iter()
         .map(|path| {
@@ -644,7 +511,7 @@ fn run_tlapm(io: &Io<'_>, args: &[String]) -> Run<i32> {
             }
         })
         .collect();
-    let is_toolbox = parsed.has("--toolbox") || parsed.has("--line");
+    let is_toolbox = parsed.has("--toolbox") || parsed.has("--line") || parsed.has("--toolbox-vsn");
     if is_toolbox {
         let command = std::iter::once("prove-it")
             .chain(std::iter::once("tlapm"))
@@ -658,6 +525,10 @@ fn run_tlapm(io: &Io<'_>, args: &[String]) -> Run<i32> {
             "\n\\* TLAPM version {TLAPM_VERSION}\n\\* launched at {date} with command line:\n\\* {command}\n\n"
         ));
     }
+    if parsed.has("--stdin") && files.len() != 1 {
+        return Ok(args::stdin_usage(io));
+    }
+    parsed.check_run()?;
     // Like tlapm, the last of --toolbox and --line wins, and a 0 means the whole module.
     let mut lines = WHOLE_MODULE;
     for (name, values) in &parsed.options {
@@ -691,10 +562,10 @@ fn run_tlapm(io: &Io<'_>, args: &[String]) -> Run<i32> {
     }
     let search = Search::new(io, &parsed, &module_paths)?;
     prove_it_obligations_reset();
-    let generated = generate_obligations(io, files, &module_paths, &search, lines, is_toolbox);
+    let generated = generate_obligations(io, &parsed, &module_paths, &search, lines, is_toolbox)?;
     let (modules, module_names) = match generated {
         Generated::Modules(modules, names) => (modules, names),
-        Generated::Declined(reason) => return decline(reason),
+        Generated::Failed(status) => return Ok(status),
     };
     let status = check_modules(
         io,
@@ -705,6 +576,13 @@ fn run_tlapm(io: &Io<'_>, args: &[String]) -> Run<i32> {
             lines,
             is_toolbox,
             is_processing,
+            print_all: parsed.has("--printallobs"),
+            normalize: parsed.normalize,
+            show_fingerprints: parsed.has("--fpp"),
+            custom_solver: parsed.has("--solver"),
+            show_provers: parsed
+                .get_integers("--toolbox-vsn")
+                .is_some_and(|vsn| vsn[0] >= 2),
             threads,
         },
     );
@@ -719,28 +597,45 @@ fn prove_it_obligations_reset() {
 /// tlapm's standard library: lib/tlapm/stdlib beside bin/tlapm, where it holds TLAPS.tla
 /// (`Params.stdlib_path`).
 fn find_standard_library(io: &Io<'_>) -> Run<Option<String>> {
+    Ok(tlapm_installation(io)?.and_then(|(_, library)| library))
+}
+
+fn tlapm_installation(io: &Io<'_>) -> Run<Option<(String, Option<String>)>> {
     let path = io
         .call(|session| session.host().get_variable("PATH"))
         .unwrap_or_default();
     for directory in path.split(':') {
         let tlapm = join_paths(directory, "tlapm");
-        if !io.exists(&tlapm) {
+        if io.get_kind(&tlapm) != FileKind::File {
             continue;
         }
-        let real = {
-            let tlapm = PathBuf::from(&tlapm);
-            io.call(move |session| session.host().real_path(&tlapm))
-        };
-        let Some(real) = real else {
+        let path = PathBuf::from(&tlapm);
+        let Some(real) = io.call(move |session| session.host().real_path(&path)) else {
             return decline(format!("the real path of {tlapm}"));
         };
         let real = real.to_string_lossy().into_owned();
         let library = join_paths(&get_dirname(&get_dirname(&real)), "lib/tlapm/stdlib");
-        if io.exists(&concat_paths(&library, "TLAPS.tla")) {
-            return Ok(Some(library));
-        }
+        let found = io
+            .exists(&concat_paths(&library, "TLAPS.tla"))
+            .then_some(library);
+        return Ok(Some((real, found)));
     }
     Ok(None)
+}
+
+fn include_directories(options: &[(String, Vec<String>)], library: Option<&str>) -> Vec<String> {
+    let mut includes = Vec::new();
+    for (_, values) in options.iter().filter(|(name, _)| name == "-I") {
+        let path = &values[0];
+        let directory = match (path.strip_prefix('+'), library) {
+            (Some(relative), Some(base)) => concat_paths(base, relative),
+            _ => path.clone(),
+        };
+        if library != Some(directory.as_str()) && !includes.contains(&directory) {
+            includes.push(directory);
+        }
+    }
+    includes
 }
 
 /// Where tlapm looks for a module's file: `M_save.file_search'` in the current directory, each -I
@@ -750,12 +645,13 @@ fn find_standard_library(io: &Io<'_>) -> Run<Option<String>> {
 struct Search {
     directories: Vec<String>,
     loader: Vec<String>,
+    archives: Vec<(String, String)>,
 }
 
-struct Found {
-    path: String,
-    name: String,
-    is_loaded: bool,
+enum Found {
+    File(String),
+    Stdin(String),
+    Loaded(String, Vec<u8>),
 }
 
 impl Search {
@@ -763,22 +659,7 @@ impl Search {
     // so that it ends last of all, and the -I directories in the order given.
     fn new(io: &Io<'_>, parsed: &Parsed, files: &[String]) -> Run<Search> {
         let library = find_standard_library(io)?;
-        let mut includes: Vec<String> = Vec::new();
-        for (_, values) in parsed.options.iter().filter(|(name, _)| name == "-I") {
-            let directory = &values[0];
-            let directory = match (directory.strip_prefix('+'), &library) {
-                (Some(_), None) => {
-                    return decline(
-                        "the backtrace tlapm prints as it ends with -I + without its standard library",
-                    );
-                }
-                (Some(relative), Some(library)) => concat_paths(library, relative),
-                (None, _) => directory.clone(),
-            };
-            if !includes.contains(&directory) && library.as_ref() != Some(&directory) {
-                includes.push(directory);
-            }
-        }
+        let includes = include_directories(&parsed.options, library.as_deref());
         let mut directories = vec![".".to_owned()];
         directories.extend(includes.iter().cloned());
         directories.extend(library.iter().cloned());
@@ -791,45 +672,71 @@ impl Search {
                 loader.insert(0, directory);
             }
         }
+        let (archives, loader): (Vec<_>, _) = loader
+            .into_iter()
+            .partition(|path| path.starts_with("jar:") || path.starts_with("zip:"));
+        let mut entries = Vec::new();
+        for archive in archives {
+            let path = &archive[4..];
+            let (path, prefix) = match path.split_once('!') {
+                Some((_, prefix)) if prefix.contains('!') => {
+                    return decline(format!("a malformed tlapm archive path {archive}"));
+                }
+                Some((path, prefix)) => (
+                    path.strip_prefix("file:").unwrap_or(path),
+                    prefix.strip_prefix('/').unwrap_or(prefix),
+                ),
+                None => (path, ""),
+            };
+            entries.push((path.to_owned(), prefix.to_owned()));
+        }
         Ok(Search {
             directories,
             loader,
+            archives: entries,
         })
     }
 
-    fn find(&self, io: &Io<'_>, name: &str) -> Run<Option<Found>> {
-        let found = |path: String| Found {
-            path,
-            name: String::new(),
-            is_loaded: false,
-        };
-        if !is_implicit(name) {
-            if io.exists(name) {
-                return Ok(Some(found(name.to_owned())));
-            }
-        } else if let Some(path) = self
-            .directories
-            .iter()
-            .map(|directory| concat_paths(directory, name))
-            .find(|path| io.exists(path))
-        {
-            return Ok(Some(found(path)));
+    fn find_source(&self, io: &Io<'_>, path: &str) -> Run<Option<Found>> {
+        let compiled = format!("{}.xtla", path.strip_suffix(".tla").unwrap_or(path));
+        let has_compiled = self.find(io, &compiled)?.is_some();
+        let source = self.find(io, path)?;
+        if source.is_none() && has_compiled {
+            return decline(format!("tlapm's compiled module {compiled}"));
         }
-        // Loader.load_from_dirs reads the first file it can, and names the module by `name`.
+        Ok(source)
+    }
+
+    fn find(&self, io: &Io<'_>, name: &str) -> Run<Option<Found>> {
+        let direct = if is_implicit(name) {
+            self.directories
+                .iter()
+                .map(|directory| concat_paths(directory, name))
+                .find(|path| io.exists(path))
+        } else {
+            io.exists(name).then(|| name.to_owned())
+        };
+        if let Some(file) = direct {
+            return Ok(Some(Found::File(file)));
+        }
         for directory in &self.loader {
-            let path = concat_paths(directory, name);
-            match io.get_kind(&path) {
-                FileKind::File => {
-                    return Ok(Some(Found {
-                        path,
-                        name: name.to_owned(),
-                        is_loaded: true,
-                    }));
-                }
-                FileKind::Other => {
-                    return decline(format!("a module file tlapm finds but can't read: {path}"));
-                }
-                _ => {}
+            let path = PathBuf::from(concat_paths(directory, name));
+            if let Some(bytes) = io.call(move |session| session.read(&path)) {
+                return Ok(Some(Found::Loaded(name.to_owned(), bytes)));
+            }
+        }
+        for (archive, prefix) in &self.archives {
+            let path = PathBuf::from(archive);
+            let data = io.call(move |session| session.read(&path)).ok_or_else(|| {
+                Decline(format!("a tlapm archive that cannot be read: {archive}"))
+            })?;
+            let entry = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if let Some(bytes) = crate::zip::read_entry(&data, &entry).map_err(Decline)? {
+                return Ok(Some(Found::Loaded(name.to_owned(), bytes)));
             }
         }
         Ok(None)
@@ -879,7 +786,7 @@ fn get_ocaml_dirname(path: &str) -> String {
 
 enum Generated {
     Modules(Vec<ModuleObligations>, Vec<String>),
-    Declined(String),
+    Failed(i32),
 }
 
 enum Printed {
@@ -887,121 +794,179 @@ enum Printed {
     Err(String),
 }
 
+enum LoadError {
+    Missing(String),
+    CannotOpen(String),
+    MissingDependencies(MissingModules),
+    Unsupported(Decline),
+    Obligation(ObligationError),
+}
+
+impl From<MissingModules> for LoadError {
+    fn from(error: MissingModules) -> Self {
+        Self::MissingDependencies(error)
+    }
+}
+
+impl From<Decline> for LoadError {
+    fn from(error: Decline) -> Self {
+        Self::Unsupported(error)
+    }
+}
+
+impl From<ObligationError> for LoadError {
+    fn from(error: ObligationError) -> Self {
+        Self::Obligation(error)
+    }
+}
+
+const FAILWITH_FRAME: &str =
+    "Raised at Stdlib.failwith in file \"stdlib.ml\", line 29, characters 17-33\n";
+const LOAD_MAIN_FRAMES: &str = concat!(
+    "Called from Tlapm_lib__M_save.clocking in file \"src/module/m_save.ml\", line 24, characters 18-22\n",
+    "Called from Tlapm_lib.read_new_modules.(fun) in file \"src/tlapm_lib.ml\", line 549, characters 8-57\n",
+    "Called from Stdlib__List.fold_left in file \"list.ml\", line 125, characters 24-34\n",
+    "Called from Tlapm_lib.main in file \"src/tlapm_lib.ml\", line 627, characters 20-43\n",
+    "Called from Tlapm_lib.init in file \"src/tlapm_lib.ml\", line 659, characters 8-59\n",
+);
+
+const UNKNOWN_MODULE_FRAMES: &str = concat!(
+    "Called from Tlapm_lib__M_save.complete_load.(fun) in file \"src/module/m_save.ml\", line 322, characters 20-56\n",
+    "Called from Tlapm_lib__M_save.clocking in file \"src/module/m_save.ml\", line 24, characters 18-22\n",
+    "Called from Tlapm_lib.main in file \"src/tlapm_lib.ml\", line 635, characters 14-65\n",
+    "Called from Tlapm_lib.init in file \"src/tlapm_lib.ml\", line 659, characters 8-59\n",
+);
+
+fn read_main(
+    io: &Io<'_>,
+    file: &str,
+    path: &str,
+    search: &Search,
+    from_stdin: bool,
+    not_utf8: &NotUtf8,
+) -> Result<ObligationSource, LoadError> {
+    if io.platform() == Platform::Windows
+        && Platform::Windows.is_absolute(path)
+        && !path.starts_with('/')
+    {
+        return Err(Decline(format!(
+            "a module named by an absolute Windows path, which tlapm reads only on Unix: {file}"
+        ))
+        .into());
+    }
+    let found = if from_stdin {
+        Found::Stdin(path.to_owned())
+    } else {
+        search
+            .find_source(io, path)?
+            .ok_or_else(|| LoadError::Missing(file.to_owned()))?
+    };
+    read_module(io, found, Some(path), not_utf8)
+}
+
 fn generate_obligations(
     io: &Io<'_>,
-    files: &[String],
+    parsed: &Parsed,
     module_paths: &[String],
     search: &Search,
     lines: LineRange,
     is_toolbox: bool,
-) -> Generated {
-    let printed = std::cell::RefCell::new(Vec::new());
-    let flush = |printed: Vec<Printed>| {
-        for text in printed {
-            match text {
-                Printed::Out(text) => io.out(text),
-                Printed::Err(text) => io.err(text),
-            }
-        }
-    };
-    // tlapm ends with the exception and the backtrace of where it was raised, which only a run of
-    // tlapm knows.
-    let fail = |exception: &str| {
-        Generated::Declined(format!(
-            "the backtrace tlapm prints as it ends with {exception}"
-        ))
-    };
+) -> Run<Generated> {
     let not_utf8 = NotUtf8::default();
-    // Tlapm_args gathers the command line's modules last first, and Tlapm_lib.read_new_modules
-    // reads them in that order into a map by name, so the first of two modules with one name wins.
-    let mut mains = Vec::new();
-    for (file, path) in files.iter().zip(module_paths).rev() {
-        // The port reads paths by tlapm's Unix rules; tlapm has no Windows build to say how it
-        // reads a drive or a path rooted at `\`.
-        if io.platform() == Platform::Windows
-            && Platform::Windows.is_absolute(path)
-            && !path.starts_with('/')
-        {
-            return Generated::Declined(format!(
-                "a module named by an absolute Windows path, which tlapm reads only on Unix: {file}"
-            ));
-        }
-        let found = match search.find(io, path) {
-            Ok(Some(found)) => found,
-            Ok(None) => {
-                return fail(&format!(
-                    "Failure(\"Module.Parser.parse_file\"), as it can't find {file}"
-                ));
-            }
-            Err(Decline(reason)) => return Generated::Declined(reason),
-        };
-        match read_module(io, &found, path, &not_utf8) {
-            Ok(source) => mains.push(source),
-            Err(Decline(reason)) => return Generated::Declined(reason),
-        }
-    }
-    let mut module_names: Vec<String> = Vec::new();
-    let mut declined: Option<String> = None;
-    let generated = get_obligations(
-        &mains,
+    let mains = parsed
+        .positionals
+        .iter()
+        .zip(module_paths)
+        .rev()
+        .map(|(file, path)| read_main(io, file, path, search, parsed.has("--stdin"), &not_utf8));
+    let mut module_names = Vec::new();
+    let generated = load_obligations(
+        mains,
         &mut |name| {
             if !module_names.iter().any(|known| known == name) {
                 module_names.push(name.to_owned());
             }
-            if declined.is_some() {
-                return None;
-            }
-            let found = match search.find(io, &format!("{name}.tla")) {
-                Ok(found) => found,
-                Err(Decline(reason)) => {
-                    declined = Some(reason);
-                    return None;
-                }
-            };
-            match found.map(|found| read_module(io, &found, &found.path, &not_utf8)) {
-                Some(Ok(source)) => Some(source),
-                Some(Err(Decline(reason))) => {
-                    declined = Some(reason);
-                    None
-                }
-                None => (name == "TLAPS").then(|| ObligationSource {
-                    file: "TLAPS.tla".to_owned(),
-                    source: TLAPS_MODULE.to_owned(),
-                }),
+            match search.find_source(io, &format!("{name}.tla"))? {
+                Some(found) => read_module(io, found, None, &not_utf8).map(Some),
+                None => Ok((name == "TLAPS").then(|| ObligationSource {
+                    file: "TLAPS.tla".into(),
+                    source: TLAPS_MODULE.into(),
+                })),
             }
         },
+        parsed.has("--prefer-stdlib"),
         Some(lines),
         &mut |warning| {
             not_utf8.check(&warning);
-            printed
-                .borrow_mut()
-                .extend(format_warning(&warning, is_toolbox));
+            match format_warning(&warning, is_toolbox) {
+                Some(Printed::Out(text)) => io.out(text),
+                Some(Printed::Err(text)) => io.err(text),
+                None => {}
+            }
         },
     );
-    if let Some(reason) = declined {
-        return Generated::Declined(reason);
-    }
     match &generated {
         Ok(modules) => not_utf8.check(modules),
-        Err(error) => not_utf8.check(error),
+        Err(LoadError::Obligation(error)) => not_utf8.check(error),
+        _ => {}
     }
     if let Some(paths) = not_utf8.held.into_inner() {
         let named = match paths.as_slice() {
             [path] => path.clone(),
             _ => format!("one of {}", paths.join(", ")),
         };
-        return Generated::Declined(format!(
+        return decline(format!(
             "a byte that isn't UTF-8 outside a comment in {named}"
         ));
     }
-    let printed = printed.into_inner();
     match generated {
-        Ok(modules) => {
-            flush(printed);
-            Generated::Modules(modules, module_names)
+        Ok(modules) => Ok(Generated::Modules(modules, module_names)),
+        Err(LoadError::Missing(file)) => {
+            io.err(format!("File \"<unknown>\":\nError: File {} not found\n tlapm ending abnormally with Failure(\"Module.Parser.parse_file\")\n{FAILWITH_FRAME}{LOAD_MAIN_FRAMES}\n", quote_ocaml(&file)));
+            if is_toolbox {
+                io.err(format_toolbox_message(&[
+                    "type:warning".into(),
+                    format!("msg:File \"<unknown>\"\n\nFile {file} not found\n\n"),
+                ]));
+            }
+            Ok(Generated::Failed(FAILURE_STATUS))
         }
-        Err(ObligationError::Proof { exception, .. }) => fail(&exception),
-        Err(error) => Generated::Declined(get_obligation_error(&error).0),
+        Err(LoadError::CannotOpen(error)) => {
+            let message = format!("Cannot open file: {error}\nAborting.");
+            if is_toolbox {
+                io.err(format_toolbox_message(&[
+                    "type:warning".into(),
+                    format!("msg:{message}"),
+                ]));
+            } else {
+                io.err(format!("{message}\n"));
+            }
+            io.err("tlapm: Exiting because of the above error.\n".into());
+            Ok(Generated::Failed(0))
+        }
+        Err(LoadError::MissingDependencies(missing)) => {
+            io.err(format!(" tlapm ending abnormally with Failure(\"Module.Parser.load_module\")\n{FAILWITH_FRAME}{UNKNOWN_MODULE_FRAMES}\n"));
+            if is_toolbox {
+                io.err(format_toolbox_message(&[
+                    "type:warning".into(),
+                    format!("msg:{}", missing.toolbox_message()),
+                ]));
+            }
+            Ok(Generated::Failed(FAILURE_STATUS))
+        }
+        Err(LoadError::Obligation(ObligationError::Proof {
+            failure: Some(failure),
+            exception,
+            ..
+        })) if !is_toolbox && module_names.is_empty() && failure == "No tokens in file" => {
+            io.err(format!(" tlapm ending abnormally with {exception}\n{FAILWITH_FRAME}Called from Tlapm_lib__Pco.Make.run in file \"src/pars/pco.ml\", line 264, characters 32-60\nCalled from Tlapm_lib__M_save.really_parse_file in file \"src/module/m_save.ml\", line 84, characters 14-61\n{LOAD_MAIN_FRAMES}\n"));
+            Ok(Generated::Failed(FAILURE_STATUS))
+        }
+        Err(LoadError::Unsupported(error)) => Err(error),
+        Err(LoadError::Obligation(ObligationError::Proof { exception, .. })) => decline(format!(
+            "the backtrace tlapm prints as it ends with {exception}"
+        )),
+        Err(LoadError::Obligation(error)) => Err(get_obligation_error(&error)),
     }
 }
 
@@ -1033,23 +998,50 @@ impl NotUtf8 {
 /// module header on (`Alexer.modfile`).
 fn read_module(
     io: &Io<'_>,
-    found: &Found,
-    shown: &str,
+    found: Found,
+    shown: Option<&str>,
     not_utf8: &NotUtf8,
-) -> Run<ObligationSource> {
-    let path = PathBuf::from(&found.path);
-    let bytes = match io.get_kind(&found.path) {
-        FileKind::File => io.call(move |session| session.read(&path)),
-        _ => None,
+) -> Result<ObligationSource, LoadError> {
+    let is_loaded = matches!(found, Found::Loaded(..));
+    let (file, bytes) = match found {
+        Found::File(file) => {
+            let path = PathBuf::from(&file);
+            let read = io.call(move |session| {
+                if session.get_kind(&path) == FileKind::Directory {
+                    return Ok(Vec::new());
+                }
+                session
+                    .read(&path)
+                    .ok_or_else(|| session.host().open_failure(&path, false))
+            });
+            let bytes = match read {
+                Ok(bytes) => bytes,
+                Err(Some(reason)) => {
+                    return Err(LoadError::CannotOpen(format!("{file}: {reason}")));
+                }
+                Err(None) => {
+                    return Err(Decline(format!(
+                        "a module file tlapm finds but can't read: {file}"
+                    ))
+                    .into());
+                }
+            };
+            (file, bytes)
+        }
+        Found::Loaded(file, bytes) => (file, bytes),
+        Found::Stdin(file) => (
+            file,
+            io.call(|session| session.host().read_stdin())
+                .ok_or_else(|| Decline("standard input for tlapm".into()))?,
+        ),
     };
-    let Some(bytes) = bytes else {
-        return decline(format!("a module file tlapm finds but can't read: {shown}"));
-    };
+    let shown = shown.unwrap_or(&file);
     if let Some(marker) = bytes::find_marker_held(&bytes) {
-        return decline(format!(
+        return Err(Decline(format!(
             "U+{:X} in {shown}, which Prove It reads a byte that isn't UTF-8 as",
             u32::from(marker)
-        ));
+        ))
+        .into());
     }
     for byte in bytes::get_bytes_not_utf8(&bytes) {
         let mut paths = not_utf8.paths.borrow_mut();
@@ -1058,18 +1050,20 @@ fn read_module(
             read.push(shown.to_owned());
         }
     }
-    if found.is_loaded && !is_header_first(&bytes) {
-        return decline(format!(
+    if is_loaded && !is_header_first(&bytes) {
+        return Err(Decline(format!(
             "what comes before the module header of {}, which tlapm reads as tokens",
-            found.path
-        ));
+            file
+        ))
+        .into());
     }
-    let file = if found.is_loaded {
-        found.name.clone()
-    } else {
-        found.path.clone()
-    };
-    let source = bytes::decode(&bytes);
+    let mut source = bytes::decode(&bytes);
+    if !is_loaded && !source.is_empty() && !source.ends_with('\n') {
+        source.push('\n');
+    }
+    if source.contains('\r') {
+        source = source.replace("\r\n", "\n").replace('\r', "\n");
+    }
     bytes::register_byte_columns(&file, &source);
     Ok(ObligationSource { file, source })
 }
@@ -1126,6 +1120,11 @@ struct CheckOptions {
     lines: LineRange,
     is_toolbox: bool,
     is_processing: bool,
+    print_all: bool,
+    normalize: bool,
+    show_fingerprints: bool,
+    custom_solver: bool,
+    show_provers: bool,
     threads: usize,
 }
 
@@ -1160,13 +1159,17 @@ fn check_modules(
         let loaded_path = parsed
             .get("--usefp")
             .map_or(fingerprints_path.clone(), |values| values[0].clone());
-        make_cache_directory(io, &cache_directory, &directory)?;
-        // Sys.remove removes anything but a directory, and tlapm can't write a directory's
-        // fingerprints once it has proved.
+        if let Some(status) =
+            fingerprints::make_cache_directory(io, parsed, &cache_directory, &directory)?
+        {
+            return Ok(status);
+        }
         if parsed.has("--cleanfp") {
             match io.get_kind(&fingerprints_path) {
                 FileKind::Absent => {}
-                FileKind::Directory => return Err(get_abnormal_ending(&fingerprints_path)),
+                FileKind::Directory => io.out(format!(
+                    "(* did not succeed in removing fingerprints file %S *)%!{fingerprints_path}\n"
+                )),
                 FileKind::File | FileKind::Other => {
                     remove(io, &fingerprints_path);
                     io.out(format!(
@@ -1176,6 +1179,7 @@ fn check_modules(
                 }
             }
         }
+        let mut loaded_table = None;
         if !parsed.has("--cleanfp") && io.exists(&loaded_path) && module.summary.total != 0 {
             io.out(if is_nofp {
                 format!(
@@ -1184,20 +1188,17 @@ fn check_modules(
             } else {
                 format!("(* loading fingerprints in {} *)\n", quote_ocaml(&loaded_path))
             });
-            let bytes = {
-                let path = PathBuf::from(&loaded_path);
-                io.call(move |session| session.read(&path))
-            };
-            let Some(bytes) = bytes else {
-                return decline(format!(
-                    "a fingerprints file tlapm can't read: {loaded_path}"
-                ));
-            };
-            if load_fingerprints(&mut table, &bytes, parsed.has("--safefp"), &version).is_err() {
-                return decline(format!(
-                    "a fingerprints file tlapm moves aside: {loaded_path}"
-                ));
+            if io.get_kind(&loaded_path) == FileKind::Directory {
+                return fingerprints::directory_read_failure(io, parsed);
             }
+            loaded_table = fingerprints::load_cache(
+                io,
+                &mut table,
+                &loaded_path,
+                parsed.has("--safefp"),
+                &version,
+                options.is_toolbox,
+            )?;
         }
         if parsed.has("--summary") {
             io.out(format!("{}\n", format_summary(module)));
@@ -1236,7 +1237,10 @@ fn check_modules(
         }
         let sources = get_history_sources(module_names, &modules[..=index]);
         let now = io.call(|session| get_local_time(session.host()));
-        save_history(io, &fingerprints_path, &sources, now)?;
+        save_history(io, &fingerprints_path, &sources, now);
+        if io.get_kind(&fingerprints_path) == FileKind::Directory {
+            return fingerprints::directory_write_failure(io, parsed, &fingerprints_path, false);
+        }
         let forgotten = (forgotten[0], forgotten[1]);
         let settings = Settings {
             known: KnownResults::new(&table),
@@ -1249,6 +1253,15 @@ fn check_modules(
                     })
             }),
             is_proving: !parsed.has("--noproving"),
+            default_methods: parsed.default_methods.clone(),
+            flatten_obligations: parsed.flatten_obligations,
+            stretch: parsed
+                .get("--stretch")
+                .and_then(|v| prove_obligations::prep::methods::parse_ocaml_float(&v[0]))
+                .unwrap_or(1.0),
+            wait_ms: parsed
+                .get_integers("--wait")
+                .map_or(3000.0, |values| values[0] as f64 * 1000.0),
             smt_logic: parsed
                 .get("--smt-logic")
                 .map_or_else(|| DEFAULT_SMT_LOGIC.to_owned(), |values| values[0].clone()),
@@ -1257,12 +1270,29 @@ fn check_modules(
             theory: format!("{directory}/{}.thy", module.name),
             fingerprints: fingerprints_path,
         };
+        let theory_is_directory = io.get_kind(&paths.theory) == FileKind::Directory;
+        if theory_is_directory || !(1..=MAXIMUM_THREADS).contains(&options.threads) {
+            if loaded_table.is_none() && !table.is_empty() {
+                return decline(
+                    "the filtered fingerprint table tlapm writes before starting the scheduler",
+                );
+            }
+            write_file(
+                io,
+                &paths.fingerprints,
+                prove_it_prover::tlapm_cache::write_initial_table(loaded_table.as_ref()),
+            )?;
+            if theory_is_directory {
+                return fingerprints::directory_write_failure(io, parsed, &paths.theory, true);
+            }
+            return invalid_thread_count(io, module, &paths, &settings, &options);
+        }
         let is_failed = prove_module(io, module, &paths, settings, &mut table, &version, &options)?;
         if is_failed && parsed.has("--strict") {
             statuses.push(STRICT_FAILED);
         }
         if is_failed && !parsed.has("--strict") && !options.is_toolbox {
-            io.err(format!("{UNPROVED_ENDING}\n"));
+            io.err(format!("{UNPROVED_ENDING}{MODULE_BACKTRACE}\n"));
             return Ok(FAILURE_STATUS);
         }
     }
@@ -1371,25 +1401,6 @@ fn get_abnormal_ending(path: &str) -> Decline {
     ))
 }
 
-/// Tlapm_lib.mkdir_tlaps: `Unix.mkdir` of the cache directory, where it isn't there, and of the
-/// module's in it. Where it can't make the first, it prints why and goes on to fail on the second.
-fn make_cache_directory(io: &Io<'_>, cache: &str, directory: &str) -> Run<()> {
-    for path in [cache, directory] {
-        if io.exists(path) {
-            continue;
-        }
-        let target = PathBuf::from(path);
-        if !io.call(move |session| {
-            session
-                .overlay
-                .create_directory(&target, false, session.output.host)
-        }) {
-            return Err(get_abnormal_ending(directory));
-        }
-    }
-    Ok(())
-}
-
 fn remove(io: &Io<'_>, path: &str) {
     let target = PathBuf::from(path);
     io.call(move |session| session.overlay.remove(&target, session.output.host));
@@ -1411,10 +1422,7 @@ fn pad(value: i64) -> String {
 /// Fpfile.fp_init: copies the fingerprints file and the sources into a new directory of the
 /// history, named by the local time, and keeps the latest ten, by shell commands whose failures
 /// tlapm ignores. It then writes the fingerprints file, which it can't where a directory is there.
-fn save_history(io: &Io<'_>, path: &str, sources: &[String], now: LocalTime) -> Run<()> {
-    if io.get_kind(path) == FileKind::Directory {
-        return Err(get_abnormal_ending(path));
-    }
+fn save_history(io: &Io<'_>, path: &str, sources: &[String], now: LocalTime) {
     let history = format!("{path}.history");
     let directory = format!(
         "{history}/{}-{}-{}_{}_{}_{}",
@@ -1469,7 +1477,6 @@ fn save_history(io: &Io<'_>, path: &str, sources: &[String], now: LocalTime) -> 
             overlay.remove(&history.join(old.name), host);
         }
     });
-    Ok(())
 }
 
 fn get_milliseconds(host: &dyn Host) -> f64 {
@@ -1484,20 +1491,20 @@ struct ModulePaths {
 }
 
 struct Job {
-    key: String,
+    position: usize,
     prover: String,
     text: String,
     time_limit_ms: f64,
-    method_time_limit_ms: f64,
     uses_alternate_logic: bool,
+    is_toolbox: bool,
 }
 
-type Decided = (String, Result<(Answer, Option<BackendNote>), String>);
+type Decided = (usize, Result<(Answer, Option<BackendNote>), String>);
 
 enum BackendNote {
     Text(String),
     IgnoredLogic(String),
-    SmtTimeout(f64),
+    SmtTimeout,
 }
 
 fn decide(job: Job, cancel: &Cancel) -> Decided {
@@ -1507,14 +1514,20 @@ fn decide(job: Job, cancel: &Cancel) -> Decided {
     let time_used_ms = started.elapsed().as_secs_f64() * 1000.0;
     let decided = match decision {
         Ok(decision) => {
-            let stop = decision
-                .statistics
-                .iter()
-                .find(|(name, _)| *name == "stop")
-                .and_then(|(_, statistic)| match statistic {
-                    Statistic::Text(text) => Some(text.as_str()),
-                    Statistic::Count(_) => None,
-                });
+            let statistic = |name| {
+                decision
+                    .statistics
+                    .iter()
+                    .find_map(|(key, value)| match value {
+                        Statistic::Text(text) if *key == name => Some(text),
+                        _ => None,
+                    })
+            };
+            let stop = statistic("stop").map(String::as_str);
+            let installed_solver = matches!(job.prover.as_str(), "cvc3" | "yices" | "verit");
+            let solver_output = statistic("output").map_or("", String::as_str);
+            let quotes_solver =
+                solver_output.starts_with("sat") || solver_output.starts_with("unknown");
             // tlapm runs Zenon with its stderr on tlapm's stdout, and kills it at the time limit.
             // It sends Isabelle's stdout to a file (Prep.isabelle_prove), and Isabelle writes
             // nothing to stderr for a proof it doesn't find.
@@ -1522,19 +1535,29 @@ fn decide(job: Job, cancel: &Cancel) -> Decided {
                 ("smt" | "z3", _, Some("unsupported")) if job.uses_alternate_logic => {
                     Err("an SMT script or tactic outside the native subset for --smt-logic".into())
                 }
-                ("cvc3" | "yices" | "verit", verdict, stop) => {
-                    check_solver_output(&job.prover, verdict, stop, &decision.statistics)
-                        .map(|()| None)
+                ("cvc3" | "yices" | "verit", verdict, _) => {
+                    if statistic("errors").is_some_and(|text| !text.is_empty()) {
+                        Err(format!(
+                            "what {} writes to stderr, which tlapm copies to its stdout",
+                            job.prover
+                        ))
+                    } else if job.is_toolbox
+                        && verdict != Verdict::Unsat
+                        && stop == Some("answered")
+                        && quotes_solver
+                        && solver_output != format!("{}\n", verdict.name())
+                    {
+                        Err(format!(
+                            "what tlapm prints where {} answers more than a status",
+                            job.prover
+                        ))
+                    } else {
+                        Ok(None)
+                    }
                 }
-                // tlapm runs SPASS with its stderr on tlapm's stdout.
-                ("spass", _, _) => Ok(decision
-                    .statistics
-                    .iter()
-                    .find(|(name, _)| *name == prove_it_prover::spass::STDERR)
-                    .and_then(|(_, statistic)| match statistic {
-                        Statistic::Text(text) if !text.is_empty() => Some(text.clone()),
-                        _ => None,
-                    })),
+                ("spass", _, _) => Ok(statistic(prove_it_prover::spass::STDERR)
+                    .filter(|text| !text.is_empty())
+                    .cloned()),
                 (_, Verdict::Unsat, _) => Ok(None),
                 ("zenon", _, Some("exhausted")) => Ok(Some(
                     "Zenon error: exhausted search space without finding a proof\n".to_owned(),
@@ -1549,20 +1572,16 @@ fn decide(job: Job, cancel: &Cancel) -> Decided {
                 )),
                 _ => Ok(None),
             };
-            let ignored_logic = decision
-                .statistics
-                .iter()
-                .find_map(|(name, value)| match value {
-                    Statistic::Text(logic) if *name == prove_it_prover::SMT_IGNORED_LOGIC => {
-                        Some(logic)
-                    }
-                    _ => None,
-                });
-            let starts_with_verdict = ignored_logic.is_none()
-                && !decision
-                    .statistics
-                    .iter()
-                    .any(|(name, _)| *name == prove_it_prover::SMT_PARSER_ERRORS);
+            let ignored_logic = statistic(prove_it_prover::SMT_IGNORED_LOGIC);
+            let starts_with_verdict = if installed_solver {
+                quotes_solver
+            } else {
+                ignored_logic.is_none()
+                    && !decision
+                        .statistics
+                        .iter()
+                        .any(|(name, _)| *name == prove_it_prover::SMT_PARSER_ERRORS)
+            };
             note.map(|note| {
                 (
                     Answer::Decided {
@@ -1577,7 +1596,7 @@ fn decide(job: Job, cancel: &Cancel) -> Decided {
                             (job.uses_alternate_logic
                                 && matches!(job.prover.as_str(), "smt" | "z3")
                                 && stop == Some("time"))
-                            .then_some(BackendNote::SmtTimeout(job.method_time_limit_ms))
+                            .then_some(BackendNote::SmtTimeout)
                         }),
                 )
             })
@@ -1588,50 +1607,13 @@ fn decide(job: Job, cancel: &Cancel) -> Decided {
         )),
         Err(DecideError::Declined(reason)) => Err(format!("{} declined: {reason}", job.prover)),
     };
-    (job.key, decided)
-}
-
-// Whether what an installed solver wrote leaves tlapm's output what Prove It prints for the
-// verdict. tlapm copies the solver's stderr to its own stdout as the solver writes it, and quotes
-// the whole of a `sat` or `unknown` output in the failure's message (Prep.gen_smt_solve's `SMT
-// failed with status`), which Prove It words for the status alone; an output that is neither
-// fails without that message.
-fn check_solver_output(
-    prover: &str,
-    verdict: Verdict,
-    stop: Option<&str>,
-    statistics: &[(&'static str, Statistic)],
-) -> Result<(), String> {
-    let get_text = |name: &str| {
-        statistics
-            .iter()
-            .find(|(known, _)| *known == name)
-            .and_then(|(_, statistic)| match statistic {
-                Statistic::Text(text) => Some(text.as_str()),
-                Statistic::Count(_) => None,
-            })
-            .unwrap_or_default()
-    };
-    if !get_text("errors").is_empty() {
-        return Err(format!(
-            "what {prover} writes to stderr, which tlapm copies to its stdout"
-        ));
-    }
-    if verdict == Verdict::Unsat || stop == Some("time limit") || stop == Some("canceled") {
-        return Ok(());
-    }
-    if get_text("output") == format!("{}\n", verdict.name()) {
-        return Ok(());
-    }
-    Err(format!(
-        "what tlapm prints where {prover} answers more than a status"
-    ))
+    (job.position, decided)
 }
 
 struct Pool<'p> {
     capacity: usize,
     submit: Box<dyn FnMut(Job) + 'p>,
-    receive: Box<dyn FnMut() -> Decided + 'p>,
+    receive: Box<dyn FnMut(Option<Duration>) -> Option<Decided> + 'p>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1649,7 +1631,7 @@ fn with_pool<T>(threads: usize, work: impl FnOnce(&mut Pool<'_>) -> Run<T>) -> R
         let (jobs, received) = channel::<Job>();
         let received = Arc::new(Mutex::new(received));
         let (decided, answers) = channel::<Decided>();
-        for _ in 0..threads {
+        for worker in 0..threads {
             let received = received.clone();
             let decided: Sender<Decided> = decided.clone();
             let cancel = cancel.clone();
@@ -1666,17 +1648,26 @@ fn with_pool<T>(threads: usize, work: impl FnOnce(&mut Pool<'_>) -> Run<T>) -> R
                     }
                 });
             if spawned.is_err() {
-                return decline(format!(
-                    "{threads} threads for the decisions, which the system refuses"
-                ));
+                if worker == 0 {
+                    return with_inline_pool(threads, work);
+                }
+                break;
             }
         }
         drop(decided);
-        let answers = std::cell::RefCell::new(answers);
         let mut pool = Pool {
             capacity: threads,
             submit: Box::new(|job| jobs.send(job).expect("the decide threads")),
-            receive: Box::new(|| answers.borrow().recv().expect("a decide thread")),
+            receive: Box::new(|wait| match wait {
+                Some(wait) => match answers.recv_timeout(wait) {
+                    Ok(answer) => Some(answer),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!("no decide threads")
+                    }
+                },
+                None => Some(answers.recv().expect("a decide thread")),
+            }),
         };
         let result = work(&mut pool);
         drop(pool);
@@ -1687,21 +1678,69 @@ fn with_pool<T>(threads: usize, work: impl FnOnce(&mut Pool<'_>) -> Run<T>) -> R
 }
 
 #[cfg(target_arch = "wasm32")]
-fn with_pool<T>(threads: usize, work: impl FnOnce(&mut Pool<'_>) -> Run<T>) -> Run<T> {
+use with_inline_pool as with_pool;
+
+fn with_inline_pool<T>(threads: usize, work: impl FnOnce(&mut Pool<'_>) -> Run<T>) -> Run<T> {
     let cancel: Cancel = Arc::new(|| false);
-    let waiting = std::cell::RefCell::new(std::collections::VecDeque::new());
+    let waiting = RefCell::new(VecDeque::new());
+    let mut completed = None;
     let mut pool = Pool {
         capacity: threads,
         submit: Box::new(|job| waiting.borrow_mut().push_back(job)),
-        receive: Box::new(|| {
+        receive: Box::new(|wait| {
+            if let Some(answer) = completed.take() {
+                return Some(answer);
+            }
+            let started = Instant::now();
             let job = waiting
                 .borrow_mut()
                 .pop_front()
                 .expect("a decision submitted");
-            decide(job, &cancel)
+            let answer = decide(job, &cancel);
+            if wait.is_some_and(|wait| started.elapsed() >= wait) {
+                completed = Some(answer);
+                None
+            } else {
+                Some(answer)
+            }
         }),
     };
     work(&mut pool)
+}
+
+fn invalid_thread_count(
+    io: &Io<'_>,
+    module: &ModuleObligations,
+    paths: &ModulePaths,
+    settings: &Settings,
+    options: &CheckOptions,
+) -> Run<i32> {
+    if options.is_toolbox {
+        return decline(
+            "the toolbox configuration tlapm prints when its scheduler refuses the thread count",
+        );
+    }
+    let header = prove_obligations::isabelle::encode::proof_theory_header(&module.name)
+        .map_err(|error| get_obligation_error(&error))?;
+    write_file(io, &paths.theory, header.into_bytes())?;
+    let mut cache = Cache::default();
+    announce_methods(
+        io,
+        &module.obligations,
+        &mut Prover::new(&module.obligations, &mut cache, settings),
+        options,
+    )?;
+    let (line, end) = if options.threads == 0 {
+        (114, 27)
+    } else {
+        (115, 28)
+    };
+    io.err(format!(
+        " tlapm ending abnormally with File \"src/backend/schedule.ml\", line {line}, characters 2-8: Assertion failed\n\
+         Raised at Tlapm_lib__Schedule.run in file \"src/backend/schedule.ml\", line {line}, characters 2-{end}\n\
+         Called from Tlapm_lib.process_obs in file \"src/tlapm_lib.ml\", line 240, characters 4-42\n{MODULE_BACKTRACE}\n"
+    ));
+    Ok(FAILURE_STATUS)
 }
 
 fn prove_module(
@@ -1714,8 +1753,8 @@ fn prove_module(
     options: &CheckOptions,
 ) -> Run<bool> {
     let is_proving = settings.is_proving;
-    let round = with_pool(options.threads, |pool| {
-        prove_scheduled(io, module, &settings, pool, options.is_toolbox, is_proving)
+    let round = with_pool(options.threads.min(module.obligations.len()), |pool| {
+        prove_scheduled(io, module, &settings, pool, options)
     })?;
     let attempts: Vec<Vec<ProofAttempt>> = round
         .reports
@@ -1728,8 +1767,13 @@ fn prove_module(
                 .collect()
         })
         .collect();
-    let theory = encode_proof_theory(&module.name, &attempts, &module.obligations)
-        .map_err(|error| get_obligation_error(&error))?;
+    let theory = encode_proof_theory(
+        &module.name,
+        &attempts,
+        &module.obligations,
+        settings.flatten_obligations,
+    )
+    .map_err(|error| get_obligation_error(&error))?;
     write_file(io, &paths.theory, theory.into_bytes())?;
     io.out(format!(
         "(* created new {} *)\n",
@@ -1742,13 +1786,7 @@ fn prove_module(
         .map_err(|error| get_obligation_error(&error))?;
     let temporary = format!("{}.tmp", paths.fingerprints);
     write_file(io, &temporary, bytes)?;
-    let (from, to) = (
-        PathBuf::from(&temporary),
-        PathBuf::from(&paths.fingerprints),
-    );
-    if !io.call(move |session| session.overlay.rename(&from, &to, session.output.host)) {
-        return Err(get_abnormal_ending(&paths.fingerprints));
-    }
+    fingerprints::rename(io, &temporary, &paths.fingerprints)?;
     io.out(format!(
         "(* fingerprints written in {} *)\n",
         quote_ocaml(&paths.fingerprints)
@@ -1772,7 +1810,11 @@ fn prove_module(
         // collect_untreated_obligations prepends each, so they print last first.
         for (report, obligation) in unproved.iter().rev() {
             if report.attempts.is_empty() && !matches!(obligation.kind, ObligationKind::Error(_)) {
-                text.push_str(&format_failed_obligation(obligation, "unexpected error"));
+                text.push_str(&format_failed_obligation(
+                    obligation,
+                    "unexpected error",
+                    None,
+                ));
             }
         }
     }
@@ -1813,11 +1855,69 @@ struct Proved {
     results: KnownResults,
 }
 
-struct Running {
-    key: String,
-    task: Task,
-    fingerprint: String,
-    prover: String,
+struct Progress {
+    position: usize,
+    method: Method,
+    started: Instant,
+    wait: Duration,
+}
+
+impl Progress {
+    fn remaining(&self) -> Duration {
+        self.wait.saturating_sub(self.started.elapsed())
+    }
+}
+
+fn announce_methods(
+    io: &Io<'_>,
+    obligations: &[PrintedObligation],
+    prover: &mut Prover<'_>,
+    options: &CheckOptions,
+) -> Run<Vec<Option<String>>> {
+    let is_toolbox = options.is_toolbox;
+    // Prep.make_task: tlapm finds each obligation's methods before it schedules any task, and warns
+    // of a pragma it can't read as it goes (Errors.err), leaving that obligation untreated.
+    let mut fingerprints = vec![None; obligations.len()];
+    for (position, obligation) in obligations.iter().enumerate() {
+        let methods = if options.show_provers {
+            obligation_methods(
+                &obligation.sequent,
+                obligation.method.as_ref(),
+                prover.default_methods(),
+            )
+            .map(|methods| {
+                let mut names = Vec::new();
+                for method in &methods {
+                    let name = toolbox_prover(&method.prover);
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                io.err(format_toolbox_message(&[
+                    "type:obligationprovers".to_owned(),
+                    format!("id:{}", obligation.id),
+                    format!("provers:{}", names.join(",")),
+                ]));
+            })
+        } else {
+            prover.get_methods(position).map(|_| ())
+        };
+        if methods.is_ok() && options.show_fingerprints && is_toolbox {
+            fingerprints[position] = Some(
+                get_fingerprint(&obligation.sequent)
+                    .map_err(|error| get_obligation_error(&error))?,
+            );
+        }
+        if let Err(ObligationError::Method { message, at }) = methods {
+            let text = format!("{}{message}", get_locus_prefix(at.as_ref()));
+            io.err(if is_toolbox {
+                format_toolbox_message(&["type:warning".to_owned(), format!("msg:{text}")])
+            } else {
+                format!("{text}\n")
+            });
+        }
+    }
+    Ok(fingerprints)
 }
 
 // Schedule.run: the tasks in order, each started as a thread is free, its thunks evaluated up to
@@ -1830,38 +1930,64 @@ fn prove_scheduled(
     module: &ModuleObligations,
     settings: &Settings,
     pool: &mut Pool<'_>,
-    is_toolbox: bool,
-    is_proving: bool,
+    options: &CheckOptions,
 ) -> Run<Proved> {
+    let is_toolbox = options.is_toolbox;
+    let is_proving = settings.is_proving;
     let obligations = &module.obligations;
     let mut cache = Cache::default();
     let mut prover = Prover::new(obligations, &mut cache, settings);
-    // Prep.make_task: tlapm finds each obligation's methods before it schedules any task, and warns
-    // of a pragma it can't read as it goes (Errors.err), leaving that obligation untreated.
-    for position in 0..obligations.len() {
-        if let Err(ObligationError::Method { message, at }) = prover.get_methods(position) {
-            let text = format!("{}{message}", get_locus_prefix(at.as_ref()));
-            io.err(if is_toolbox {
-                format_toolbox_message(&["type:warning".to_owned(), format!("msg:{text}")])
-            } else {
-                format!("{text}\n")
-            });
-        }
-    }
-    let mut reports: Vec<Option<Report>> = vec![None; obligations.len()];
+    let fingerprints = announce_methods(io, obligations, &mut prover, options)?;
+    let toolbox = |position: usize| {
+        is_toolbox.then(|| Toolbox {
+            print_all: options.print_all,
+            normalize: options.normalize,
+            fingerprint: fingerprints[position].as_deref(),
+        })
+    };
+    let mut reports = BTreeMap::new();
     let mut printed = vec![0; obligations.len()];
-    let mut waiting: VecDeque<Task> = (0..obligations.len()).map(Task::new).collect();
-    let mut running: Vec<Running> = Vec::new();
+    let mut tasks: Vec<_> = (0..obligations.len()).map(Task::new).collect();
+    let mut waiting: VecDeque<_> = (0..obligations.len()).collect();
+    let mut running = Vec::new();
+    let mut progress: Option<Progress> = None;
     let mut race = Race::default();
-    loop {
+    while reports.len() < obligations.len() {
         while running.len() < pool.capacity
-            && let Some(mut task) = waiting.pop_front()
+            && progress
+                .as_ref()
+                .is_none_or(|timer| !timer.remaining().is_zero())
+            && let Some(position) = waiting.pop_front()
         {
-            let position = task.position;
+            let task = &mut tasks[position];
+            let mut dispatches = Vec::new();
             let step = prover
-                .step(&mut task)
+                .step_with_dispatches(task, &mut |attempt_count, method| {
+                    if is_toolbox && options.print_all {
+                        dispatches.push((attempt_count, method.clone()));
+                    }
+                })
                 .map_err(|error| get_obligation_error(&error))?;
             print_frontend_warnings(io, &mut prover, is_toolbox);
+            for (attempt_count, method) in dispatches {
+                let attempts = match &step {
+                    Step::Settled(report) => &report.attempts[..],
+                    _ => task.attempts(),
+                };
+                print_attempts(
+                    io,
+                    &attempts[..attempt_count],
+                    &obligations[position],
+                    &mut printed[position],
+                    toolbox(position),
+                )?;
+                io.err(format_dispatch(
+                    &obligations[position],
+                    &method,
+                    toolbox(position).unwrap(),
+                    "normalized",
+                )?);
+            }
             match step {
                 Step::Settled(report) => {
                     print_settled(
@@ -1869,45 +1995,58 @@ fn prove_scheduled(
                         &report,
                         &obligations[position],
                         &mut printed[position],
-                        is_toolbox,
+                        toolbox(position),
                         is_proving,
                     )?;
-                    reports[position] = Some(report);
+                    reports.insert(position, report);
                 }
                 Step::Decide(request) => {
+                    if options.custom_solver && request.prover == "smt" {
+                        return decline("the custom SMT command passed to --solver");
+                    }
                     print_attempts(
                         io,
                         task.attempts(),
                         &obligations[position],
                         &mut printed[position],
-                        is_toolbox,
+                        toolbox(position),
                     )?;
-                    let (fingerprint, _) = prover
-                        .get_methods(position)
-                        .map_err(|error| get_obligation_error(&error))?;
+                    if let Some(toolbox) = toolbox(position) {
+                        let (_, method) = prover
+                            .pending_method(task)
+                            .map_err(|error| get_obligation_error(&error))?;
+                        if settings.wait_ms <= 0.0 {
+                            io.err(format_dispatch(
+                                &obligations[position],
+                                &method,
+                                toolbox,
+                                "being proved",
+                            )?);
+                        } else if method.rlimit.is_none() {
+                            // A Z3 resource budget counts solver steps. The port's elapsed time
+                            // does not measure how long the corresponding Z3 run took.
+                            progress = Some(Progress {
+                                position,
+                                method,
+                                started: Instant::now(),
+                                wait: Duration::from_secs_f64(settings.wait_ms / 1000.0),
+                            });
+                        }
+                    }
                     (pool.submit)(Job {
-                        key: request.key.clone(),
-                        prover: request.prover.clone(),
+                        position,
+                        prover: request.prover,
                         text: request.text,
                         time_limit_ms: request.time_limit_ms,
-                        method_time_limit_ms: request.method_time_limit_ms,
                         uses_alternate_logic: settings.smt_logic != DEFAULT_SMT_LOGIC,
+                        is_toolbox,
                     });
-                    running.insert(
-                        0,
-                        Running {
-                            key: request.key,
-                            task,
-                            fingerprint,
-                            prover: request.prover,
-                        },
-                    );
+                    running.push(position);
                 }
-                Step::Blocked => return Err(Decline("a round's wait in tlapm's scheduler".into())),
             }
         }
         if running.is_empty() {
-            break;
+            continue;
         }
         if running.len() > 1 {
             if is_toolbox {
@@ -1915,48 +2054,50 @@ fn prove_scheduled(
                     "toolbox messages of two decisions in flight at once, whose order depends on timing",
                 );
             }
-            race.check(&mut prover, &running, &waiting, obligations.len())?;
+            race.check(&mut prover, &running, &waiting, &tasks)?;
         }
-        let (key, decided) = (pool.receive)();
-        let index = running
-            .iter()
-            .position(|running| running.key == key)
-            .ok_or_else(|| Decline("a decision no task asked for".into()))?;
-        let Running {
-            mut task,
-            fingerprint,
-            prover: name,
-            ..
-        } = running.remove(index);
+        let (position, decided) = if let Some(timer) = &progress {
+            match (pool.receive)(Some(timer.remaining())) {
+                Some(answer) => answer,
+                None => {
+                    let position = timer.position;
+                    io.err(format_dispatch(
+                        &obligations[position],
+                        &timer.method,
+                        toolbox(position).expect("a toolbox progress report"),
+                        "being proved",
+                    )?);
+                    progress = None;
+                    continue;
+                }
+            }
+        } else {
+            (pool.receive)(None).expect("a decision without a progress deadline")
+        };
+        let awaiting_progress = progress.take().is_some();
+        running.retain(|active| *active != position);
+        let task = &mut tasks[position];
+        let (fingerprint, method) = prover
+            .pending_method(task)
+            .map_err(|error| get_obligation_error(&error))?;
         let (answer, note) = decided.map_err(Decline)?;
         let note = match note {
             Some(BackendNote::IgnoredLogic(logic)) => {
                 let line = prover
-                    .smt_logic_line(&task)
+                    .smt_logic_line(task)
                     .map_err(|error| get_obligation_error(&error))?;
                 Some(format!(
                     "; ignoring unsupported logic {logic} line: {line} position: 0\n"
                 ))
             }
-            Some(BackendNote::SmtTimeout(limit)) => {
-                if is_toolbox {
-                    let obligation = &obligations[task.position];
-                    let mut fields = vec![format!("prover:{name}")];
-                    if limit != 0.0 {
-                        fields.push(format!(
-                            "meth:time-limit: {}",
-                            format_general(limit / 1000.0)
-                        ));
-                    }
-                    fields.push(format!(
-                        "obl:\n{}",
-                        format_normalized(obligation, Normalized::Expanded, false)?
-                    ));
-                    io.err(format_obligation_message(
-                        obligation,
+            Some(BackendNote::SmtTimeout) => {
+                if awaiting_progress && let Some(toolbox) = toolbox(position) {
+                    io.err(format_dispatch(
+                        &obligations[position],
+                        &method,
+                        toolbox,
                         "being proved",
-                        fields,
-                    ));
+                    )?);
                 }
                 None
             }
@@ -1966,10 +2107,9 @@ fn prove_scheduled(
         if let Some(note) = &note {
             io.out(note.clone());
         }
-        race.record(&task, &fingerprint, &name, &answer, note);
-        let position = task.position;
+        race.record(task, &fingerprint, &method.prover, &answer, note);
         let answered = prover
-            .answer(&mut task, answer)
+            .answer(task, answer)
             .map_err(|error| get_obligation_error(&error))?;
         print_frontend_warnings(io, &mut prover, is_toolbox);
         match answered {
@@ -1979,10 +2119,10 @@ fn prove_scheduled(
                     &report,
                     &obligations[position],
                     &mut printed[position],
-                    is_toolbox,
+                    toolbox(position),
                     is_proving,
                 )?;
-                reports[position] = Some(report);
+                reports.insert(position, report);
             }
             None => {
                 print_attempts(
@@ -1990,19 +2130,15 @@ fn prove_scheduled(
                     task.attempts(),
                     &obligations[position],
                     &mut printed[position],
-                    is_toolbox,
+                    toolbox(position),
                 )?;
-                waiting.push_front(task);
+                waiting.push_front(position);
             }
         }
     }
     race.check_outcomes()?;
-    let reports = reports
-        .into_iter()
-        .map(|report| report.ok_or_else(|| Decline("an obligation the scheduler left".into())))
-        .collect::<Run<Vec<Report>>>()?;
     Ok(Proved {
-        reports,
+        reports: reports.into_values().collect(),
         results: prover.into_results(),
     })
 }
@@ -2024,7 +2160,7 @@ fn print_attempts(
     attempts: &[Attempt],
     obligation: &PrintedObligation,
     printed: &mut usize,
-    is_toolbox: bool,
+    toolbox: Option<Toolbox<'_>>,
 ) -> Run<()> {
     for attempt in &attempts[(*printed).min(attempts.len())..] {
         if let Some(reason) = attempt
@@ -2040,8 +2176,8 @@ fn print_attempts(
         if attempt.attempt.method.prover == "cooper" && !attempt.attempt.is_reused {
             io.err(format!("{COOPER_WARNING}\n\n"));
         }
-        if is_toolbox {
-            io.err(format_attempt(obligation, attempt)?);
+        if let Some(toolbox) = toolbox {
+            io.err(format_attempt(obligation, attempt, toolbox)?);
         }
     }
     *printed = attempts.len();
@@ -2053,18 +2189,45 @@ fn print_settled(
     report: &Report,
     obligation: &PrintedObligation,
     printed: &mut usize,
-    is_toolbox: bool,
+    toolbox: Option<Toolbox<'_>>,
     is_proving: bool,
 ) -> Run<()> {
-    check_report(report, is_proving)?;
-    if report.status == Status::Trivial || matches!(obligation.kind, ObligationKind::Error(_)) {
-        print_attempts(io, &report.attempts, obligation, printed, is_toolbox)?;
-        if is_toolbox {
-            io.err(format_report(report, obligation)?);
-        }
-        return Ok(());
+    if let Status::Unsupported { reason } = &report.status
+        && (is_proving || !reason.is_empty())
+    {
+        return decline(format!(
+            "an obligation Prove It can't prove as tlapm does: {reason}"
+        ));
     }
-    print_attempts(io, &report.attempts, obligation, printed, is_toolbox)
+    print_attempts(io, &report.attempts, obligation, printed, toolbox)?;
+    if let Some(toolbox) = toolbox {
+        if report.status == Status::Trivial {
+            let mut fields = vec!["prover:tlapm".to_owned(), "already:false".to_owned()];
+            if toolbox.print_all {
+                let refused = report
+                    .attempts
+                    .iter()
+                    .any(|attempt| is_frontend(&attempt.attempt.method.prover));
+                fields.push(format!(
+                    "obl:{}",
+                    format_normalized(
+                        obligation,
+                        Normalized::Trivial { refused },
+                        false,
+                        toolbox.normalize,
+                    )?
+                ));
+            }
+            io.err(toolbox.message(obligation, "trivial", fields));
+        } else if matches!(obligation.kind, ObligationKind::Error(_)) {
+            io.err(format_failed_obligation(
+                obligation,
+                "user error",
+                toolbox.fingerprint,
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -2081,34 +2244,34 @@ impl Race {
     fn check(
         &mut self,
         prover: &mut Prover<'_>,
-        running: &[Running],
-        waiting: &VecDeque<Task>,
-        count: usize,
+        running: &[usize],
+        waiting: &VecDeque<usize>,
+        tasks: &[Task],
     ) -> Run<()> {
         self.is_racing = true;
         if self.heads.is_empty() {
-            for position in 0..count {
-                let head = prover
-                    .get_methods(position)
-                    .map_err(|error| get_obligation_error(&error))?;
+            for position in 0..tasks.len() {
+                let head = match prover.get_methods(position) {
+                    Ok(head) => head,
+                    Err(ObligationError::Method { .. }) => (String::new(), Vec::new()),
+                    Err(error) => return Err(get_obligation_error(&error)),
+                };
                 self.heads.push(head);
             }
         }
         let pending: Vec<(usize, usize)> = running
             .iter()
-            .map(|running| (running.task.position, prover.get_next(&running.task)))
-            .chain(
-                waiting
-                    .iter()
-                    .map(|task| (task.position, prover.get_next(task))),
-            )
+            .chain(waiting)
+            .map(|&position| (position, prover.get_next(&tasks[position])))
             .collect();
-        for decision in running {
+        for &active in running {
+            let (active_fingerprint, methods) = &self.heads[active];
+            let active_method = &methods[prover.get_next(&tasks[active]) - 1];
             for (position, next) in &pending {
                 let (fingerprint, provers) = &self.heads[*position];
-                if *position != decision.task.position
-                    && *fingerprint == decision.fingerprint
-                    && provers[(*next).min(provers.len())..].contains(&decision.prover)
+                if *position != active
+                    && fingerprint == active_fingerprint
+                    && provers[(*next).min(provers.len())..].contains(active_method)
                 {
                     return decline(
                         "two obligations with one fingerprint, where the order decisions come back in decides what one reuses",
@@ -2142,12 +2305,7 @@ impl Race {
                 numbered.push(*position);
             }
         }
-        let is_running = |position: &usize| {
-            running
-                .iter()
-                .any(|decision| decision.task.position == *position)
-        };
-        if numbered.len() > 1 && numbered.iter().any(is_running) {
+        if numbered.len() > 1 && numbered.iter().any(|position| running.contains(position)) {
             return decline(
                 "CASE errors the SMT encoder numbers in the order decisions come back in",
             );
@@ -2215,47 +2373,79 @@ impl Race {
     }
 }
 
-fn check_report(report: &Report, is_proving: bool) -> Run<()> {
-    if let Status::Unsupported { reason } = &report.status
-        && (is_proving || !reason.is_empty())
-    {
-        return decline(format!(
-            "an obligation Prove It can't prove as tlapm does: {reason}"
-        ));
-    }
-    if let Some(reason) = report
-        .attempts
-        .iter()
-        .filter(|attempt| attempt.is_skipped)
-        .find_map(|attempt| attempt.reason.as_deref())
-    {
-        return decline(format!(
-            "a method Prove It can't try as tlapm does: {reason}"
-        ));
-    }
-    Ok(())
+#[derive(Clone, Copy)]
+struct Toolbox<'a> {
+    print_all: bool,
+    normalize: bool,
+    fingerprint: Option<&'a str>,
 }
 
-fn format_report(report: &Report, obligation: &PrintedObligation) -> Run<String> {
-    if report.status == Status::Trivial {
-        return Ok(format_obligation_message(
-            obligation,
-            "trivial",
-            vec!["prover:tlapm".to_owned(), "already:false".to_owned()],
-        ));
+impl Toolbox<'_> {
+    fn message(
+        self,
+        obligation: &PrintedObligation,
+        status: &str,
+        mut fields: Vec<String>,
+    ) -> String {
+        if let Some(fp) = self.fingerprint {
+            fields.insert(0, format!("fp:{fp}"));
+        }
+        format_obligation_message(obligation, status, fields)
     }
-    if matches!(obligation.kind, ObligationKind::Error(_)) {
-        return Ok(format_failed_obligation(obligation, "user error"));
+}
+
+fn toolbox_prover(name: &str) -> &str {
+    if name == "cvc3" { "cvc4" } else { name }
+}
+
+fn method_timeout(method: &Method) -> f64 {
+    match method.prover.as_str() {
+        "cooper" | "fail" | "trivial" => f64::INFINITY,
+        _ => method.time_limit_ms / 1000.0,
     }
-    let mut text = String::new();
-    for attempt in &report.attempts {
-        text.push_str(&format_attempt(obligation, attempt)?);
+}
+
+fn format_dispatch(
+    obligation: &PrintedObligation,
+    method: &Method,
+    toolbox: Toolbox<'_>,
+    status: &str,
+) -> Run<String> {
+    let mut fields = Vec::new();
+    let progress = status == "being proved";
+    if progress {
+        fields.push(format!("prover:{}", toolbox_prover(&method.prover)));
     }
-    Ok(text)
+    let mut meth = Vec::new();
+    let timeout = method_timeout(method);
+    if progress {
+        if matches!(method.prover.as_str(), "zenon" | "ls4" | "zipper") {
+            meth.push(format!("({} s)", format_general(timeout)));
+        } else if let Some(tactic) = &method.tactic {
+            meth.push(tactic.clone());
+        }
+    }
+    if timeout != 0.0 {
+        meth.push(format!("time-limit: {}", format_general(timeout)));
+    }
+    if !meth.is_empty() {
+        fields.push(format!("meth:{}", meth.join("; ")));
+    }
+    let text = format_normalized(
+        obligation,
+        Normalized::Expanded,
+        !progress && method.prover == "ls4",
+        toolbox.normalize,
+    )?;
+    fields.push(format!("obl:{}{text}", if progress { "\n" } else { "" }));
+    Ok(toolbox.message(obligation, status, fields))
 }
 
 #[derive(Clone, Copy)]
 enum Normalized {
+    Trivial {
+        refused: bool,
+    },
     /// Prep.normalize_expand, for a new failure.
     Expanded,
     /// Toolbox.normalize, which keeps pragmas, for a reused one.
@@ -2270,9 +2460,13 @@ fn format_normalized(
     obligation: &PrintedObligation,
     normalized: Normalized,
     is_temporal: bool,
+    normalize: bool,
 ) -> Run<String> {
+    if !normalize {
+        return decline("printing obligations under --nonormal");
+    }
     let normalize = || match normalized {
-        Normalized::Expanded => normalize_expand(
+        Normalized::Expanded | Normalized::Trivial { refused: false } => normalize_expand(
             &obligation.sequent,
             obligation.method.as_ref(),
             None,
@@ -2281,15 +2475,30 @@ fn format_normalized(
             &mut |_| {},
         ),
         Normalized::Reused => normalize_sequent(&expand_defs(&obligation.sequent, false)?),
-        Normalized::Refused => normalize_sequent(&expand_defs(&obligation.sequent, true)?),
+        Normalized::Refused | Normalized::Trivial { refused: true } => {
+            normalize_sequent(&expand_defs(&obligation.sequent, true)?)
+        }
     };
-    let sequent = normalize().map_err(|error| get_obligation_error(&error))?;
+    let mut sequent = normalize().map_err(|error| get_obligation_error(&error))?;
+    if let Normalized::Trivial { refused } = normalized {
+        if refused {
+            use prove_obligations::expression::{Builtin, ExprCore, expr};
+            sequent.active = expr(ExprCore::Internal {
+                builtin: Builtin::FALSE,
+            });
+        }
+        reveal_trivial_fact(&mut sequent).map_err(|error| get_obligation_error(&error))?;
+    }
     let text =
         format_obligation(&sequent, is_temporal).map_err(|error| get_obligation_error(&error))?;
     Ok(format!("{text}\n"))
 }
 
-fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<String> {
+fn format_attempt(
+    obligation: &PrintedObligation,
+    attempt: &Attempt,
+    toolbox: Toolbox<'_>,
+) -> Run<String> {
     if !attempt.attempt.is_reused
         && attempt.reason.as_deref() == Some(prove_obligations::smt::UNEXPECTED_ERROR)
     {
@@ -2297,12 +2506,7 @@ fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<Stri
     }
     let method = &attempt.attempt.method;
     let is_cooper = method.prover == "cooper";
-    // Method.timeout: Cooper's method has no time limit.
-    let timeout = if is_cooper {
-        f64::INFINITY
-    } else {
-        method.time_limit_ms / 1000.0
-    };
+    let timeout = method_timeout(method);
     let times = if timeout == 0.0 {
         String::new()
     } else {
@@ -2334,12 +2538,7 @@ fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<Stri
     let is_reused = attempt.attempt.is_reused;
     // A frontend's only result is a refusal (Prep.normalize_expand's NotTried).
     let is_refused = is_frontend(&method.prover);
-    // Method.prover_meth_of_tac names the method `cvc3` selects (Cvc33) after the solver it runs.
-    let name = match method.prover.as_str() {
-        "cvc3" => "cvc4",
-        prover => prover,
-    };
-    let mut fields = vec![format!("prover:{name}")];
+    let mut fields = vec![format!("prover:{}", toolbox_prover(&method.prover))];
     if !meth.is_empty() {
         fields.push(format!("meth:{meth}"));
     }
@@ -2347,7 +2546,7 @@ fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<Stri
         fields.push(format!("reason:{reason}"));
     }
     fields.push(format!("already:{is_reused}"));
-    if !is_proved {
+    if !is_proved || toolbox.print_all {
         let (lead, normalized) = if is_reused {
             (String::new(), Normalized::Reused)
         } else if is_refused {
@@ -2365,18 +2564,32 @@ fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<Stri
         };
         fields.push(format!(
             "obl:{lead}{}",
-            format_normalized(obligation, normalized, method.prover == "ls4")?
+            format_normalized(
+                obligation,
+                normalized,
+                method.prover == "ls4",
+                toolbox.normalize,
+            )?
         ));
     }
-    Ok(format_obligation_message(
+    Ok(toolbox.message(
         obligation,
         if is_proved { "proved" } else { "failed" },
         fields,
     ))
 }
 
-fn format_failed_obligation(obligation: &PrintedObligation, reason: &str) -> String {
-    format_obligation_message(
+fn format_failed_obligation(
+    obligation: &PrintedObligation,
+    reason: &str,
+    fingerprint: Option<&str>,
+) -> String {
+    Toolbox {
+        print_all: true,
+        normalize: true,
+        fingerprint,
+    }
+    .message(
         obligation,
         "failed",
         vec![
@@ -2408,7 +2621,7 @@ mod tests {
             "B.tla",
         ];
         let parsed = Parsed::parse(&args.map(String::from));
-        assert!(parsed.stop.is_none() && parsed.has("-N"));
+        assert!(parsed.error.is_none() && parsed.has("-N"));
         assert_eq!(parsed.positionals, ["A.tla", "B.tla"]);
         assert_eq!(parsed.get_integers("--toolbox"), Some(vec![-1, 3]));
         assert_eq!(parsed.get("-I"), Some(["b".to_owned()].as_slice()));
@@ -2421,8 +2634,11 @@ mod tests {
         assert_eq!(directories, ["a", "b"]);
 
         let incomplete = Parsed::parse(&["A.tla", "--toolbox", "3"].map(String::from));
-        assert!(matches!(incomplete.stop, Some(Stop::Decline(_))));
-        assert_eq!(incomplete.get_integers("--toolbox"), Some(vec![3]));
+        assert_eq!(
+            incomplete.error.as_deref(),
+            Some("option '--toolbox' needs an argument")
+        );
+        assert_eq!(incomplete.get_integers("--toolbox"), None);
     }
 
     #[test]

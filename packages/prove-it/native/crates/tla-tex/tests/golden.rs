@@ -102,12 +102,21 @@ fn paragraphs_and_multiline_tex() {
 }
 
 #[test]
-fn malformed_comment_declines() {
+fn malformed_comments() {
+    assert!(matches!(
+        tla_tex::parse(
+            "---- MODULE M ----\n(* unclosed\n====\n",
+            Options::default()
+        ),
+        Err(tla_tex::ParseError::UnexpectedEof { .. })
+    ));
     for text in [
-        "---- MODULE M ----\n(* unclosed\n====\n",
         "---- MODULE M ----\nVARIABLE x\n(* first with x\n   `. text .'\n   end *)\n====\n",
         "---- MODULE M ----\n\\* `. \\end{verbatim} .'\n====\n",
     ] {
-        assert!(tla_tex::parse(text, Options::default()).is_err());
+        assert!(matches!(
+            tla_tex::parse(text, Options::default()),
+            Err(tla_tex::ParseError::NotYet(_))
+        ));
     }
 }

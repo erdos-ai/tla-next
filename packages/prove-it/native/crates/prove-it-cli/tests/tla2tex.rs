@@ -111,3 +111,40 @@ fn decline_after_alignment_restores_both_outputs() {
     assert!(!directory.join("copy.tla").exists());
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn reports_where_tokenization_reached_end_of_input() {
+    let directory =
+        std::env::temp_dir().join(format!("prove-it-tlatex-eof-{}", std::process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    for (spec, message, line) in [
+        ("", "Input ended before beginning of module", 1624),
+        (
+            "---- MODULE M ----\n",
+            "Input ended before end of module",
+            985,
+        ),
+        (
+            "---- MODULE M ----\n(* unfinished",
+            "Input ended in the middle of a multi-line comment",
+            1567,
+        ),
+    ] {
+        fs::write(directory.join("M.tla"), spec).unwrap();
+        let output = common::run(&directory, &["tla2tex.TLA", "M"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            common::stdout(&output),
+            format!(
+                "tla2tex.TLA Version 1.0 created  12 Apr 2013\n\nTLATeX unrecoverable error:\n\n -- {message}.\n\n"
+            )
+        );
+        assert_eq!(
+            common::stderr(&output),
+            format!(
+                "Exception in thread \"main\" tla2tex.TLA2TexException: TLATeX unrecoverable error: -- {message}.\n\tat tla2tex.Debug.ReportError(Debug.java:26)\n\tat tla2tex.TokenizeSpec.Tokenize(TokenizeSpec.java:{line})\n\tat tla2tex.TLA.runTranslation(TLA.java:177)\n\tat tla2tex.TLA.main(TLA.java:150)\n"
+            )
+        );
+    }
+    fs::remove_dir_all(directory).unwrap();
+}

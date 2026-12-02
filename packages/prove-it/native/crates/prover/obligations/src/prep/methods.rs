@@ -115,6 +115,29 @@ fn get_prover_method(
     }
 }
 
+pub fn cli_method(name: &str, timeout: Option<f64>) -> Option<Method> {
+    let (prover, tactic) = match name {
+        "auto" | "blast" | "force" => ("isabelle", Some(name)),
+        "cvc4" => ("cvc33", None),
+        "yices" => ("yices3", None),
+        "zenon" | "smt" | "z3" | "verit" | "zipper" | "spass" | "tptp" | "ls4" | "fail" => {
+            (name, None)
+        }
+        _ => return None,
+    };
+    let timeout = match name {
+        "ls4" => Some(timeout.unwrap_or(SMT_SECONDS)),
+        "fail" => None,
+        _ => timeout,
+    };
+    Some(get_prover_method(
+        &get_known_prover(prover)?,
+        timeout,
+        None,
+        tactic,
+    ))
+}
+
 fn method_error(message: impl Into<String>, at: Option<&Locus>) -> ObligationError {
     ObligationError::Method {
         message: message.into(),
@@ -265,7 +288,7 @@ pub fn parse_ocaml_float(text: &str) -> Option<f64> {
         || lower
             .strip_prefix("nan(")
             .and_then(|rest| rest.strip_suffix(')'))
-            .is_some_and(|inside| !inside.contains(')'))
+            .is_some_and(|inside| inside.bytes().all(|b| b.is_ascii_alphanumeric()))
     {
         return Some(f64::NAN);
     }
@@ -515,13 +538,36 @@ fn get_cited_methods(sequent: &Sequent) -> Result<Vec<Method>> {
     Ok(methods)
 }
 
-/// The methods find_meth selects: the frontends to apply, and the provers to try in order, which
-/// are tlapm's default ones when the obligation cites only frontends or nothing.
-pub fn find_methods(sequent: &Sequent, method: Option<&OldMethod>) -> Result<FoundMethods> {
-    let methods = match method {
+pub fn obligation_methods(
+    sequent: &Sequent,
+    method: Option<&OldMethod>,
+    defaults: Option<&[Method]>,
+) -> Result<Vec<Method>> {
+    let mut methods = match method {
         None => get_cited_methods(sequent)?,
         Some(method) => vec![get_old_method(method)?],
     };
+    if methods.iter().all(|method| is_frontend(&method.prover)) {
+        match defaults {
+            Some(defaults) => methods.extend_from_slice(defaults),
+            None => methods.extend(get_default_methods()),
+        }
+    }
+    Ok(methods)
+}
+
+/// The methods find_meth selects: the frontends to apply, and the provers to try in order, which
+/// are tlapm's default ones when the obligation cites only frontends or nothing.
+pub fn find_methods(sequent: &Sequent, method: Option<&OldMethod>) -> Result<FoundMethods> {
+    find_methods_with_defaults(sequent, method, None)
+}
+
+pub fn find_methods_with_defaults(
+    sequent: &Sequent,
+    method: Option<&OldMethod>,
+    defaults: Option<&[Method]>,
+) -> Result<FoundMethods> {
+    let methods = obligation_methods(sequent, method, defaults)?;
     let mut frontends: Vec<String> = Vec::new();
     for method in &methods {
         if is_frontend(&method.prover) && !frontends.contains(&method.prover) {
@@ -532,14 +578,7 @@ pub fn find_methods(sequent: &Sequent, method: Option<&OldMethod>) -> Result<Fou
         .into_iter()
         .filter(|method| !is_frontend(&method.prover))
         .collect();
-    Ok(FoundMethods {
-        frontends,
-        provers: if provers.is_empty() {
-            get_default_methods()
-        } else {
-            provers
-        },
-    })
+    Ok(FoundMethods { frontends, provers })
 }
 
 #[cfg(test)]
@@ -920,6 +959,7 @@ mod tests {
         assert!(parse_ocaml_float("nan").is_some_and(f64::is_nan));
         assert!(parse_ocaml_float("NaN(abc)").is_some_and(f64::is_nan));
         assert_eq!(parse_ocaml_float("nan(a)b"), None);
+        assert_eq!(parse_ocaml_float("nan(in!valid)"), None);
     }
 
     #[test]

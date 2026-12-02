@@ -1,5 +1,7 @@
 use prove_obligations::errors::{ObligationError, Result};
-use prove_obligations::marshal::{MarshalValue, block, read_marshaled, write_marshaled};
+use prove_obligations::marshal::{
+    MarshalValue, block, input_error, read_marshaled, write_marshaled, write_shared_marshaled,
+};
 use prove_obligations::prep::methods::Method;
 use prove_obligations::ship::ProofAttempt;
 use prove_smt::util::ordered_map::OrderedMap;
@@ -72,14 +74,14 @@ fn get_field(value: Option<&MarshalValue>, index: usize) -> Option<&MarshalValue
 
 fn get_float(value: Option<&MarshalValue>) -> f64 {
     match value {
-        Some(MarshalValue::Float(float)) => *float,
+        Some(MarshalValue::Float(float)) => **float,
         _ => f64::INFINITY,
     }
 }
 
 fn get_text(value: Option<&MarshalValue>) -> String {
     match value {
-        Some(MarshalValue::Text(text)) => text.clone(),
+        Some(MarshalValue::Text(text)) => text.to_string(),
         Some(MarshalValue::Int(integer)) => integer.to_string(),
         Some(_) => "[object Object]".into(),
         None => "undefined".into(),
@@ -113,36 +115,61 @@ fn hash_key(key: &str) -> u32 {
     (second ^ (second >> 16)) & 0x3fffffff
 }
 
-fn read_bucket(entry: Option<&MarshalValue>, pairs: &mut Vec<(MarshalValue, MarshalValue)>) {
-    let mut entry = entry;
-    while let Some(MarshalValue::Block(inner)) = entry {
-        let field = |index: usize| {
-            inner
-                .fields
-                .get(index)
-                .cloned()
-                .unwrap_or(MarshalValue::Int(0))
-        };
-        pairs.push((field(0), field(1)));
-        entry = inner.fields.get(2);
+fn read_table(bytes: &[u8]) -> Option<MarshalValue> {
+    let (magic, offset) = read_marshaled(bytes, 0).ok()?;
+    if magic != MarshalValue::Int(MAGIC_NUMBER) {
+        return None;
     }
+    let (contents, end) = read_marshaled(bytes, offset).ok()?;
+    // Fpfile.iter_file stops at End_of_file or a truncated object after the table.
+    input_error(&bytes[end..]).map(|_| contents)
 }
 
-/// Fpfile.load_fingerprints, from the file's bytes. Each bucket lists the latest fingerprint first.
+type Entry<'a> = (&'a MarshalValue, &'a [MarshalValue]);
+
+fn table_entries(contents: &MarshalValue, insertion_order: bool) -> Option<Vec<Entry<'_>>> {
+    let [table] = record_fields(contents)? else {
+        return None;
+    };
+    let [
+        MarshalValue::Int(count),
+        buckets,
+        MarshalValue::Int(_),
+        MarshalValue::Int(_),
+    ] = record_fields(table)?
+    else {
+        return None;
+    };
+    let mut entries = Vec::new();
+    for mut node in record_fields(buckets)? {
+        let start = entries.len();
+        while node != &MarshalValue::Int(0) {
+            let [key @ MarshalValue::Text(_), record, next] = record_fields(node)? else {
+                return None;
+            };
+            let fields = record_fields(record)?;
+            if fields.len() != RECORD_SIZE {
+                return None;
+            }
+            entries.push((key, fields));
+            node = next;
+        }
+        if insertion_order {
+            entries[start..].reverse();
+        }
+    }
+    (entries.len() == usize::try_from(*count).ok()?).then_some(entries)
+}
+
+/// Returns the serialized table's graph, so fp_init can preserve sharing and bucket order.
 pub fn load_fingerprints(
     table: &mut FingerprintTable,
     bytes: &[u8],
     is_safe: bool,
     version: &str,
-) -> Result<()> {
-    let (magic, next) = read_marshaled(bytes, 0)?;
-    let (contents, _) = read_marshaled(bytes, next)?;
-    if magic != MarshalValue::Int(MAGIC_NUMBER)
-        || !matches!(&contents, MarshalValue::Block(inner) if inner.tag == 0)
-    {
-        return Err(corrupted());
-    }
-    let buckets = get_field(get_field(Some(&contents), 0), 1);
+) -> Result<MarshalValue> {
+    let contents = read_table(bytes).ok_or_else(corrupted)?;
+    let entries = table_entries(&contents, true).ok_or_else(corrupted)?;
     let is_trusted = |result: &MarshalValue, field: usize| {
         let Some(index) = CHECKED_VERSIONS.iter().find(|checked| checked.0 == field) else {
             return true;
@@ -151,33 +178,120 @@ pub fn load_fingerprints(
             || get_field(get_field(Some(result), 0), index.1)
                 == Some(&MarshalValue::Text(version.into()))
     };
-    table.clear();
-    let Some(MarshalValue::Block(buckets)) = buckets else {
-        return Ok(());
-    };
-    for bucket in &buckets.fields {
-        let mut pairs = Vec::new();
-        read_bucket(Some(bucket), &mut pairs);
-        for (key, record) in pairs.into_iter().rev() {
-            let (MarshalValue::Text(key), MarshalValue::Block(record)) = (key, record) else {
+    let mut loaded = FingerprintTable::new();
+    for (key, record) in entries {
+        let MarshalValue::Text(key) = key else {
+            return Err(corrupted());
+        };
+        let mut fields = Vec::with_capacity(RECORD_SIZE);
+        for (field, result) in record.iter().enumerate() {
+            if result != &MarshalValue::Int(0)
+                && !matches!(record_fields(result), Some([sti]) if matches!(record_fields(sti), Some([_, _, _, _, _])))
+            {
                 return Err(corrupted());
-            };
-            let fields = record
-                .fields
-                .iter()
-                .enumerate()
-                .map(|(field, result)| {
-                    if is_trusted(result, field) {
-                        result.clone()
-                    } else {
-                        MarshalValue::Int(0)
-                    }
-                })
-                .collect();
-            table.insert(key, fields);
+            }
+            fields.push(if is_trusted(result, field) {
+                result.clone()
+            } else {
+                MarshalValue::Int(0)
+            });
         }
+        loaded.insert(key.to_string(), fields);
     }
-    Ok(())
+    *table = loaded;
+    Ok(contents)
+}
+
+fn record_fields(value: &MarshalValue) -> Option<&[MarshalValue]> {
+    match value {
+        MarshalValue::Block(b) if b.tag == 0 => Some(&b.fields),
+        _ => None,
+    }
+}
+
+/// Fpfile.erase_results rebuilds a fresh hash table in OCaml iteration order.
+pub fn erase_results(bytes: &[u8], backend: &str) -> Option<Vec<u8>> {
+    let erased = get_prover(backend)?.0;
+    let contents = read_table(bytes)?;
+    let mut entries = Vec::new();
+    let empty = block(0, vec![MarshalValue::Int(0); RECORD_SIZE]);
+    for (key, fields) in table_entries(&contents, false)? {
+        let mut cleaned = vec![MarshalValue::Int(0); RECORD_SIZE];
+        // Fpfile.record_to_list ends at LS4 and list_to_record allocates new Some cells.
+        for (index, result) in fields.iter().enumerate() {
+            if result == &MarshalValue::Int(0) {
+                continue;
+            }
+            let [sti] = record_fields(result)? else {
+                return None;
+            };
+            let [status, _, _, _, _] = record_fields(sti)? else {
+                return None;
+            };
+            if index >= 18 {
+                continue;
+            }
+            let mut keep = true;
+            if status != &MarshalValue::Int(0) {
+                let [_, method] = record_fields(status)? else {
+                    return None;
+                };
+                let field = match method {
+                    MarshalValue::Int(tag) => *[3, 5, 6, 4].get(usize::try_from(*tag).ok()?)?,
+                    MarshalValue::Block(b) => *[
+                        2,
+                        1,
+                        3,
+                        5,
+                        6,
+                        7,
+                        8,
+                        9,
+                        10,
+                        11,
+                        12,
+                        13,
+                        14,
+                        usize::MAX,
+                        15,
+                        16,
+                        17,
+                    ]
+                    .get(usize::from(b.tag))?,
+                    _ => return None,
+                };
+                if field != index {
+                    return None;
+                }
+                if field == erased {
+                    // Pisabelle includes the tactic; --erasefp isabelle asks for "".
+                    keep = if field == 2 {
+                        let tactic = get_field(get_field(Some(method), 0), 1)?;
+                        let MarshalValue::Text(tactic) = tactic else {
+                            return None;
+                        };
+                        !tactic.is_empty()
+                    } else {
+                        false
+                    };
+                }
+            } else if index != 0 {
+                return None;
+            }
+            if keep {
+                cleaned[index] = block(0, vec![sti.clone()]);
+            }
+        }
+        let record = if cleaned.iter().all(|v| *v == MarshalValue::Int(0)) {
+            empty.clone()
+        } else {
+            block(0, cleaned)
+        };
+        entries.push((key.clone(), record));
+    }
+    let mut bytes = write_marshaled(&MarshalValue::Int(MAGIC_NUMBER));
+    bytes.extend(write_shared_marshaled(&encode_buckets(entries)));
+    Some(bytes)
 }
 
 fn decode_result(prover: &str, result: Option<&MarshalValue>) -> Option<Attempt> {
@@ -197,7 +311,7 @@ fn decode_result(prover: &str, result: Option<&MarshalValue>) -> Option<Attempt>
         0,
     ));
     let tactic = match get_field(argument, 1) {
-        Some(MarshalValue::Text(tactic)) if is_isabelle => Some(tactic.clone()),
+        Some(MarshalValue::Text(tactic)) if is_isabelle => Some(tactic.to_string()),
         _ => None,
     };
     let reason = get_field(get_field(Some(outcome), 0), 0).map(|reason| match reason {
@@ -233,7 +347,8 @@ fn encode_result(attempt: &Attempt, version: &str, now: LocalTime) -> Option<Mar
     let timeout = MarshalValue::Float(
         method
             .rlimit
-            .map_or(method.time_limit_ms / 1000.0, |rlimit| rlimit as f64),
+            .map_or(method.time_limit_ms / 1000.0, |rlimit| rlimit as f64)
+            .into(),
     );
     let argument = match method.prover.as_str() {
         "zenon" => block(0, vec![timeout, MarshalValue::Int(FAIL_METHOD)]),
@@ -241,7 +356,7 @@ fn encode_result(attempt: &Attempt, version: &str, now: LocalTime) -> Option<Mar
             0,
             vec![
                 block(0, vec![timeout]),
-                MarshalValue::Text(method.tactic.clone().unwrap_or_else(|| "auto".into())),
+                MarshalValue::Text(method.tactic.as_deref().unwrap_or("auto").into()),
             ],
         ),
         _ => block(0, vec![timeout]),
@@ -252,7 +367,7 @@ fn encode_result(attempt: &Attempt, version: &str, now: LocalTime) -> Option<Mar
             0,
             vec![match REASONS.iter().position(|known| known == reason) {
                 Some(index) => MarshalValue::Int(index as i64),
-                None => block(0, vec![MarshalValue::Text(reason.clone())]),
+                None => block(0, vec![MarshalValue::Text(reason.as_str().into())]),
             }],
         ),
     };
@@ -295,28 +410,53 @@ fn encode_result(attempt: &Attempt, version: &str, now: LocalTime) -> Option<Mar
     ))
 }
 
+pub fn write_initial_table(loaded: Option<&MarshalValue>) -> Vec<u8> {
+    let mut bytes = write_marshaled(&MarshalValue::Int(MAGIC_NUMBER));
+    match loaded {
+        Some(contents) => bytes.extend(write_shared_marshaled(contents)),
+        None => bytes.extend(write_shared_marshaled(&encode_buckets(Vec::new()))),
+    }
+    bytes
+}
+
+fn write_table(table: &FingerprintTable, marshal: fn(&MarshalValue) -> Vec<u8>) -> Vec<u8> {
+    let mut bytes = write_marshaled(&MarshalValue::Int(MAGIC_NUMBER));
+    bytes.extend(marshal(&encode_table(table)));
+    bytes
+}
+
 fn encode_table(table: &FingerprintTable) -> MarshalValue {
-    let exponent = (table.len() as f64 / 2.0).log2().ceil().max(9.0) as u32;
+    let entries = table
+        .iter()
+        .map(|(fingerprint, record)| {
+            (
+                MarshalValue::Text(fingerprint.as_str().into()),
+                block(0, record.clone()),
+            )
+        })
+        .collect();
+    encode_buckets(entries)
+}
+
+fn encode_buckets(entries: Vec<(MarshalValue, MarshalValue)>) -> MarshalValue {
+    let count = entries.len();
+    let exponent = (count as f64 / 2.0).log2().ceil().max(9.0) as u32;
     let length = 1usize << exponent;
     let mut buckets = vec![MarshalValue::Int(0); length];
-    for (fingerprint, record) in table.iter() {
+    for (key, record) in entries {
+        let MarshalValue::Text(fingerprint) = &key else {
+            unreachable!("fingerprints are strings")
+        };
         let index = hash_key(fingerprint) as usize & (length - 1);
         let rest = std::mem::replace(&mut buckets[index], MarshalValue::Int(0));
-        buckets[index] = block(
-            0,
-            vec![
-                MarshalValue::Text(fingerprint.clone()),
-                block(0, record.clone()),
-                rest,
-            ],
-        );
+        buckets[index] = block(0, vec![key, record, rest]);
     }
     block(
         0,
         vec![block(
             0,
             vec![
-                MarshalValue::Int(table.len() as i64),
+                MarshalValue::Int(count as i64),
                 block(0, buckets),
                 MarshalValue::Int(0),
                 MarshalValue::Int(512),
@@ -414,9 +554,7 @@ impl KnownResults {
             }
             table.insert(fingerprint.clone(), record);
         }
-        let mut bytes = write_marshaled(&MarshalValue::Int(MAGIC_NUMBER));
-        bytes.extend(write_marshaled(&encode_table(table)));
-        Ok(bytes)
+        Ok(write_table(table, write_marshaled))
     }
 }
 

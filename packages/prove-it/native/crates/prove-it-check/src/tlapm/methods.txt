@@ -1,0 +1,16 @@
+configured methods:
+
+  zenon   -- Zenon
+  auto    -- Isabelle with "auto" tactic
+  blast   -- Isabelle with "blast" tactic
+  force   -- Isabelle with "force" tactic
+  smt     -- Default SMT solver
+  z3      -- Z3
+  cvc4    -- CVC4
+  yices   -- Yices
+  verit   -- VeriT
+  spass   -- SPASS
+  zipper  -- Zipperposition
+  ls4     -- LS4
+
+  fail    -- Dummy method that always fails

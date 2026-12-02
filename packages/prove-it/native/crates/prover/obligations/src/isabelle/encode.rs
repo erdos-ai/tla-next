@@ -752,6 +752,10 @@ pub fn write_isabelle_proof(proof: &IsabelleProof) -> Result<Vec<String>> {
     ])
 }
 
+pub fn proof_theory_header(name: &str) -> Result<String> {
+    Ok(format!("{}\n", get_theory_header(name, true)?.join("\n")))
+}
+
 /// `encode_isabelle_theory` from each proof's `write_isabelle_proof`, which is a function of the
 /// proof alone, so a caller can write each proof as it makes it and keep only its lines. It fails
 /// as `encode_isabelle_theory` does: with the header's error, else the first proof's.

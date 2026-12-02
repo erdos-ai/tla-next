@@ -464,8 +464,12 @@ pub fn is_trivial(sequent: &Sequent) -> Result<bool> {
     ) {
         return Ok(true);
     }
+    Ok(trivial_fact(sequent)?.is_some())
+}
+
+fn trivial_fact(sequent: &Sequent) -> Result<Option<usize>> {
     let length = to_index(sequent.context.len());
-    for (index, hyp) in sequent.context.iter().enumerate() {
+    for (index, hyp) in sequent.context.iter().enumerate().rev() {
         let index = to_index(index);
         let is_found = match &hyp.core {
             HypCore::Fact { expression, .. } => {
@@ -488,10 +492,30 @@ pub fn is_trivial(sequent: &Sequent) -> Result<bool> {
             _ => false,
         };
         if is_found {
-            return Ok(true);
+            return Ok(Some(index as usize));
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+pub fn reveal_trivial_fact(sequent: &mut Sequent) -> Result<()> {
+    if !matches!(
+        sequent.active.core,
+        ExprCore::Internal {
+            builtin: Builtin::TRUE
+        }
+    ) && let Some(index) = trivial_fact(sequent)?
+    {
+        let hyp = Rc::make_mut(&mut sequent.context[index]);
+        match &mut hyp.core {
+            HypCore::Fact { visibility, .. } => *visibility = Visibility::Visible,
+            HypCore::Fresh {
+                domain_visibility, ..
+            } => *domain_visibility = Visibility::Visible,
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
 }
 
 fn is_unbounded(bound: &Bound) -> bool {
