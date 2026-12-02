@@ -23,8 +23,9 @@ use super::seq::{
 };
 use super::term::{
     Name, Term, TermNode, Typ, TypNode, Var, abstract_over, aconv, betapply, could_unify, eq_typ,
-    exists_subterm, fastype_of, maxidx_of_term, mk_abs, mk_app, mk_const, mk_free, mk_var, prop_t,
-    strip_all_body, strip_all_vars, subst_bound, update_abs, update_app,
+    exists_subterm, exists_type, fastype_of, fold_atyps, map_atyps, map_types, maxidx_of_term,
+    mk_abs, mk_app, mk_const, mk_free, mk_var, prop_t, strip_all_body, strip_all_vars, subst_bound,
+    update_abs, update_app,
 };
 use super::types::{TyEnv, subst_type};
 use super::unify::{Tpair, Unifier, smash_unifiers, unifiers};
@@ -105,6 +106,19 @@ fn maxidx_tpairs(tpairs: &[Tpair], maxidx: i32) -> i32 {
     tpairs.iter().fold(maxidx, |result, pair| {
         maxidx_of_term(&pair.1, maxidx_of_term(&pair.0, result))
     })
+}
+
+pub fn adjust_maxidx(thm: &Thm) -> Thm {
+    let maxidx = maxidx_tpairs(&thm.tpairs, maxidx_of_term(&thm.prop, -1));
+    if maxidx == thm.maxidx {
+        return thm.clone();
+    }
+    make_thm(
+        maxidx,
+        thm.hyps.clone(),
+        thm.tpairs.clone(),
+        thm.prop.clone(),
+    )
 }
 
 /// An axiom or a theorem that the reference theories prove, taken on trust.
@@ -406,17 +420,36 @@ pub fn flexflex_rule(thm: &Thm) -> Res<Seq<Thm>> {
 
 /// Thm.generalize: turns the named free variables into schematic ones with the given index.
 pub fn generalize(frees: &[Name], index: i32, thm: &Thm) -> Res<Thm> {
-    if frees.is_empty() {
+    generalize_types_and_terms(&[], frees, index, thm)
+}
+
+/// Thm.generalize (tfrees, frees): generalize both kinds without changing any hypothesis.
+pub fn generalize_types_and_terms(
+    tfrees: &[Name],
+    frees: &[Name],
+    index: i32,
+    thm: &Thm,
+) -> Res<Thm> {
+    if frees.is_empty() && tfrees.is_empty() {
         return Ok(thm.clone());
     }
     if index <= thm.maxidx {
         return Err(thm_exn("generalize: bad index"));
     }
-    if thm.hyps.iter().any(|hyp| {
-        exists_subterm(
-            &mut |sub| matches!(&**sub, TermNode::Free { name, .. } if frees.contains(name)),
-            hyp,
+    let mut bad_type = |ty: &Typ| {
+        fold_atyps(
+            &mut |atom, found| {
+                found || matches!(&**atom, TypNode::TFree { name, .. } if tfrees.contains(name))
+            },
+            ty,
+            false,
         )
+    };
+    let mut bad_term =
+        |term: &Term| matches!(&**term, TermNode::Free { name, .. } if frees.contains(name));
+    if thm.hyps.iter().any(|hyp| {
+        exists_subterm(&mut bad_term, hyp)
+            || (!tfrees.is_empty() && exists_type(&mut bad_type, hyp))
     }) {
         return Err(thm_exn("generalize: variable free in assumptions"));
     }
@@ -441,16 +474,31 @@ pub fn generalize(frees: &[Name], index: i32, thm: &Thm) -> Res<Thm> {
             _ => term.clone(),
         }
     }
-    let prop = generalize_term(frees, index, &thm.prop);
+    let generalize_all = |term: &Term| {
+        let term = generalize_term(frees, index, term);
+        if tfrees.is_empty() {
+            return term;
+        }
+        map_types(
+            &mut |ty| {
+                map_atyps(
+                    &mut |atom| match &**atom {
+                        TypNode::TFree { name, sort } if tfrees.contains(name) => {
+                            super::term::mk_tvar(name.clone(), index, sort.clone())
+                        }
+                        _ => atom.clone(),
+                    },
+                    ty,
+                )
+            },
+            &term,
+        )
+    };
+    let prop = generalize_all(&thm.prop);
     let tpairs: Vec<Tpair> = thm
         .tpairs
         .iter()
-        .map(|pair| {
-            (
-                generalize_term(frees, index, &pair.0),
-                generalize_term(frees, index, &pair.1),
-            )
-        })
+        .map(|(left, right)| (generalize_all(left), generalize_all(right)))
         .collect();
     Ok(make_thm(
         maxidx_tpairs(&tpairs, maxidx_of_term(&prop, -1)),
@@ -1528,6 +1576,21 @@ pub(crate) mod tests {
         });
         lines.push(format!("steps {}", limits.steps()));
         lines
+    }
+
+    #[test]
+    fn generalization_preserves_fixed_types_in_hypotheses() {
+        let sort = crate::pure::term::empty_sort();
+        let ty = crate::pure::term::mk_tfree("'a", sort);
+        let x = mk_free("x", ty);
+        let eq = reflexive(&x).unwrap();
+        let assumed = assume(eq.prop.clone()).unwrap();
+        let gen_a = |th: &Thm| generalize_types_and_terms(&["'a".into()], &[], 0, th);
+        assert_eq!(
+            gen_a(&assumed).err().unwrap(),
+            thm_exn("generalize: variable free in assumptions")
+        );
+        assert_eq!(gen_a(&eq).unwrap().maxidx, 0);
     }
 
     #[test]

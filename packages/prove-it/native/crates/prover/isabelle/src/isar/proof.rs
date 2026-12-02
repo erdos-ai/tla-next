@@ -11,17 +11,21 @@ use crate::pure::drule::{comp_incr, forall_intr_vars, protect_i, revcut_rl};
 use crate::pure::simplifier::norm_hhf;
 use crate::pure::tactic::resolve_tac;
 use crate::pure::tactical::{Tactic, every};
-use crate::pure::term::{mk_var, prop_t};
+use crate::pure::term::{Term, mk_var, prop_t};
 use crate::pure::thm::{Instantiation, Thm, assume, instantiate};
 
 use super::statement::Statement;
 
 /// Goal.init: C ==> #C.
 pub fn init_goal(statement: &Statement) -> Res<Thm> {
+    init_prop(&statement.conclusion)
+}
+
+pub(super) fn init_prop(prop: &Term) -> Res<Thm> {
     instantiate(
         &[Instantiation {
             variable: mk_var("A", 0, prop_t()),
-            term: statement.conclusion.clone(),
+            term: prop.clone(),
         }],
         &protect_i(),
     )

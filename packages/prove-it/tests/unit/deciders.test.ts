@@ -90,6 +90,34 @@ describe("the deciders' steps and statistics", () => {
   });
 });
 
+describe("Isabelle checks Zenon's proofs", () => {
+  const directory = "../native/crates/prove-it-cli/tests/upstream-tlapm/backends/isabelle/zenon";
+  const cases = [
+    ["bounded_forall", "unsat"],
+    ["choose_same", "unsat"],
+    ["funcset", "unsat"],
+    ["if_branches", "unsat"],
+    ["in_cup", "unsat"],
+    ["in_cup_wrong_rule", "unknown"],
+    ["record_access", "unsat"],
+    ["tuple_eq", "unsat"],
+  ] as const;
+
+  it.each(cases)("%s gives Isabelle's verdict", (name, verdict) => {
+    expect(decide("isabelle", read(`${directory}/${name}.thy`))).toMatchObject({
+      kind: "decided",
+      verdict,
+    });
+  });
+
+  it("checks the nested branches in tlapm's set equality proof", () => {
+    expect(decide("isabelle", read("fixtures/isabelle/setequal-zenon.thy"))).toMatchObject({
+      kind: "decided",
+      verdict: "unsat",
+    });
+  });
+});
+
 // An input in the commands and symbols tlapm writes, with an ill-sorted application, which Z3
 // reports as an error and reads past. The SMT solver checks sorts before any step, as it decides
 // only the SMT-LIB tlapm writes, so it declines the input whatever the step limit.

@@ -27,7 +27,7 @@
 //!   end
 //! ```
 
-use crate::error::Res;
+use crate::error::{Error, Res};
 use crate::isar::theory::{
     OuterParser, OuterToken, OuterTokenKind, StatementElement, TheoryConst, tokenize,
 };
@@ -167,30 +167,10 @@ fn fact_name(parser: &mut OuterParser) -> Res<String> {
 }
 
 fn fact_ref(parser: &mut OuterParser) -> Res<FactRef> {
-    let name = fact_name(parser)?;
-    let mut attributes = Vec::new();
-    if is_symbol(parser, "[") {
-        parser.position += 1;
-        let mut depth = 1;
-        loop {
-            let Some(token) = parser.peek() else {
-                return Err(parser.syntax_error());
-            };
-            if token.kind == OuterTokenKind::Symbol {
-                match token.text.as_str() {
-                    "[" => depth += 1,
-                    "]" => depth -= 1,
-                    _ => {}
-                }
-            }
-            parser.position += 1;
-            if depth == 0 {
-                break;
-            }
-            attributes.push(parser.tokens[parser.position - 1].clone());
-        }
+    if !is_fact_name(parser) {
+        return Err(parser.syntax_error());
     }
-    Ok(FactRef { name, attributes })
+    super::attributes::read_fact_ref(&parser.tokens, &mut parser.position)
 }
 
 fn method(parser: &mut OuterParser) -> Res<Vec<OuterToken>> {
@@ -379,8 +359,11 @@ fn step(parser: &mut OuterParser) -> Res<Step> {
         }
         "let" => {
             parser.position += 1;
-            parser.expect_symbol("?")?;
-            let pattern = format!("?{}", fact_name(parser)?);
+            if !parser.is_kind(OuterTokenKind::Var) {
+                return Err(parser.syntax_error());
+            }
+            let pattern = parser.tokens[parser.position].text.clone();
+            parser.position += 1;
             parser.expect_symbol("=")?;
             Ok(Step::Let {
                 pattern,
@@ -405,6 +388,25 @@ fn cartouche(parser: &mut OuterParser) -> Res<String> {
     }
     parser.position += 1;
     Ok(parser.tokens[parser.position - 1].text.clone())
+}
+
+/// Isabelle.thy_header and thy_write only print progress. Other ML commands can change the
+/// theory or fail, so the native checker cannot skip them.
+pub(crate) fn check_ml_command(command: &str) -> Res<()> {
+    let command = command.trim();
+    if command == r#"writeln ("*** TLAPS PARSED\n");"# {
+        return Ok(());
+    }
+    if let Some(id) = command
+        .strip_prefix(r#"writeln "*** TLAPS ENTER "#)
+        .or_else(|| command.strip_prefix(r#"writeln "*** TLAPS EXIT "#))
+        .and_then(|s| s.strip_suffix(r#"";"#))
+        && !id.is_empty()
+        && id.bytes().all(|c| c.is_ascii_digit())
+    {
+        return Ok(());
+    }
+    Err(Error::Unsupported("Isabelle's ML_command".into()))
 }
 
 /// A proof as Zenon writes it, `proof ... qed`, alone.
@@ -457,15 +459,25 @@ fn lemma(parser: &mut OuterParser) -> Res<CheckingLemma> {
     })
 }
 
+fn unsupported_theory() -> Error {
+    Error::Unsupported("an Isabelle theory outside tlapm's checking-theory syntax".into())
+}
+
 pub fn parse_checking_theory(text: &str) -> Res<CheckingTheory> {
     let mut parser = OuterParser {
         tokens: tokenize(text)?,
         position: 0,
     };
+    if parser.is_name() && !parser.is_word("theory") {
+        return Err(unsupported_theory());
+    }
     parser.expect_word("theory")?;
     let name = parser.name()?;
     parser.expect_word("imports")?;
-    let mut imports = Vec::new();
+    if parser.is_word("begin") {
+        return Err(parser.syntax_error());
+    }
+    let mut imports = vec![parser.name()?];
     while !parser.is_word("begin") {
         imports.push(parser.name()?);
     }
@@ -475,9 +487,15 @@ pub fn parse_checking_theory(text: &str) -> Res<CheckingTheory> {
     loop {
         if parser.is_word("ML_command") {
             parser.position += 1;
-            cartouche(&mut parser)?;
+            check_ml_command(&cartouche(&mut parser)?)?;
         } else if parser.is_word("consts") {
+            if !lemmas.is_empty() {
+                return Err(unsupported_theory());
+            }
             parser.position += 1;
+            if !parser.is_kind(OuterTokenKind::String) {
+                return Err(parser.syntax_error());
+            }
             while parser.is_kind(OuterTokenKind::String) {
                 let const_name = parser.string()?;
                 parser.expect_symbol(":")?;
@@ -489,6 +507,8 @@ pub fn parse_checking_theory(text: &str) -> Res<CheckingTheory> {
             }
         } else if parser.is_word("lemma") {
             lemmas.push(lemma(&mut parser)?);
+        } else if parser.is_name() {
+            return Err(unsupported_theory());
         } else {
             break;
         }

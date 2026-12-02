@@ -19,13 +19,14 @@ use crate::isar::inner_syntax::{Ast, parse_prop, parse_term, var_text};
 use crate::isar::structured::{Proof, ProofBlock, StatedProp, Step};
 use crate::isar::type_check::{CheckMode, NameScope, PropToCheck, check_terms};
 use crate::pure::envir::{above, beta_norm, empty_envir, empty_tenv, norm_term};
-use crate::pure::logic::incr_indexes;
+use crate::pure::logic::{incr_indexes, strip_assums_concl, strip_params};
 use crate::pure::pattern::{MatchEnv, first_order_match_pattern};
 use crate::pure::table::fold_table;
 use crate::pure::term::{
     Name, Term, TermNode, Typ, TypNode, abstract_over, add_vars, betapplys, exists_subterm,
-    fastype_of, fun_t, list_comb, map_atyps, map_types, maxidx_of_term, mk_abs, mk_app, mk_bound,
-    mk_const, mk_free, mk_tvar, mk_var, prop_t, strip_comb, term_name,
+    fastype_of, fold_aterms, fold_atyps, fold_types, fun_t, list_comb, map_atyps, map_types,
+    maxidx_of_term, mk_abs, mk_app, mk_bound, mk_const, mk_free, mk_tvar, mk_var, prop_t,
+    strip_comb, term_name,
 };
 use crate::pure::types::{empty_ty_env, match_types, norm_type, subst_type};
 use crate::pure::unify::smash_unifiers;
@@ -284,6 +285,46 @@ impl BindContext {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "only collects into a membership set"
+    )]
+    pub(super) fn fixed_tfrees(&self) -> HashSet<Name> {
+        let mut names = HashSet::new();
+        let mut collect_type = |ty: &Typ, ()| {
+            fold_atyps(
+                &mut |atom, ()| {
+                    if let TypNode::TFree { name, .. } = &**atom {
+                        names.insert(name.clone());
+                    }
+                },
+                ty,
+                (),
+            );
+        };
+        for ty in self.fixed_types.values() {
+            collect_type(ty, ());
+        }
+        for (ty, term) in self.binds.values() {
+            collect_type(ty, ());
+            fold_types(&mut collect_type, term, ());
+        }
+        names
+    }
+
+    pub(super) fn declare_term(&mut self, term: &Term) {
+        let types = Rc::make_mut(&mut self.fixed_types);
+        fold_aterms(
+            &mut |atom, ()| {
+                if let TermNode::Free { name, ty } = &**atom {
+                    types.insert(name.clone(), ty.clone());
+                }
+            },
+            term,
+            (),
+        );
+    }
+
     fn to_check(&self, ast: Rc<Ast>) -> PropToCheck {
         PropToCheck {
             ast,
@@ -301,16 +342,75 @@ impl BindContext {
         check_terms(&self.scope, &props, ty, mode)
     }
 
+    /// Auto_Bind.abs_params over the judgment's body, or (for ?dddot) its final argument.
+    fn bind_statement_part(&mut self, name: &str, prop: &Term, last_arg: bool) -> Res<()> {
+        let key = (Name::from(name), 0);
+        let concl = strip_assums_concl(prop);
+        let body = concl
+            .dest_app()
+            .filter(|(head, _)| head.is_const_named("PredicateLogic.Trueprop"))
+            .map_or(concl, |(_, arg)| arg);
+        let body = if last_arg {
+            let Some((_, arg)) = body.dest_app() else {
+                self.binds.remove(&key);
+                return Ok(());
+            };
+            arg
+        } else {
+            body
+        };
+        let term = strip_params(prop)
+            .iter()
+            .rev()
+            .fold(body.clone(), |term, param| {
+                mk_abs(param.name.clone(), param.ty.clone(), term)
+            });
+        bind_term(&mut self.binds, key, &term)
+    }
+
+    pub(super) fn bind_goal(&mut self, prop: &Term) -> Res<()> {
+        self.bind_statement_part("thesis", prop, false)
+    }
+
+    /// Auto_Bind.facts, followed by the statement's explicit 'is' bindings.
+    pub(super) fn bind_fact(&mut self, prop: &Term, explicit: &[Indexname]) -> Res<()> {
+        for (name, last_arg) in [("dddot", true), ("this", false)] {
+            if !explicit
+                .iter()
+                .any(|(bound, index)| &**bound == name && *index == 0)
+            {
+                self.bind_statement_part(name, prop, last_arg)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Proof_Context.read_propp, then the bindings bound: the propositions are read together,
     /// each with the bindings before the step, then each one's patterns are read and matched
     /// with it, and what they bind holds from then on.
     pub fn read_propp(&mut self, stated: &[StatedProp]) -> Res<Vec<Term>> {
+        self.read_stated_props(stated).map(|(props, _)| props)
+    }
+
+    pub(super) fn read_stated_props(
+        &mut self,
+        stated: &[StatedProp],
+    ) -> Res<(Vec<Term>, Vec<Indexname>)> {
         let prop_type = prop_t();
         let asts = stated
             .iter()
             .map(|prop| parse_prop(&prop.prop))
             .collect::<Res<Vec<_>>>()?;
         let props = self.check(asts, Some(&prop_type), false)?;
+        let bindings = self.bind_prop_patterns(&props, stated)?;
+        Ok((props, bindings))
+    }
+
+    pub(super) fn bind_prop_patterns(
+        &mut self,
+        props: &[Term],
+        stated: &[StatedProp],
+    ) -> Res<Vec<Indexname>> {
         let mut binds = Vec::new();
         for (prop, stated) in props.iter().zip(stated) {
             if stated.patterns.is_empty() {
@@ -321,13 +421,22 @@ impl BindContext {
                 .iter()
                 .map(|pattern| parse_prop(pattern))
                 .collect::<Res<Vec<_>>>()?;
-            let patterns = self.check(asts, Some(&prop_type), true)?;
+            if let [ast] = asts.as_slice()
+                && let Ast::Var { name, index } = &**ast
+            {
+                binds.push(((name.clone(), *index), prop.clone()));
+                continue;
+            }
+            let patterns = self.check(asts, Some(&prop_t()), true)?;
             binds.extend(simult_matches(prop, &patterns)?);
         }
-        for (name, term) in binds {
-            bind_term(&mut self.binds, name, &term)?;
-        }
-        Ok(props)
+        binds
+            .into_iter()
+            .map(|(name, term)| {
+                bind_term(&mut self.binds, name.clone(), &term)?;
+                Ok(name)
+            })
+            .collect()
     }
 
     /// Proof.let_bind_cmd for one `let pattern = "term"`: the term is read with the bindings

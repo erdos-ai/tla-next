@@ -204,6 +204,30 @@ pub fn first_goal(tactics: Vec<GoalTactic>) -> GoalTactic {
     Rc::new(move |index| first(tactics.iter().map(|tactic| tactic(index)).collect()))
 }
 
+/// Seq.REPEAT1: search each maximal run of the tactic, retaining its alternatives.
+pub fn repeat1(tactic: Tactic) -> Tactic {
+    fn results(tactic: Tactic, trail: List<Seq<Thm>>) -> Seq<Thm> {
+        make_seq(move || {
+            let mut pending = trail.clone();
+            while let Some(top) = pending {
+                let Some((mut state, rest)) = top.head.pull()? else {
+                    pending = top.tail.clone();
+                    continue;
+                };
+                pending = cons(rest, top.tail.clone());
+                while let Some((next, rest)) = tactic(state.clone())?.pull()? {
+                    super::interrupt::check_interrupt()?;
+                    pending = cons(rest, pending);
+                    state = next;
+                }
+                return Ok(Some((state, results(tactic.clone(), pending))));
+            }
+            Ok(None)
+        })
+    }
+    Rc::new(move |state| Ok(results(tactic.clone(), cons(tactic(state)?, None))))
+}
+
 pub fn repeat_determ_n(count: i32, tactic: Tactic) -> Tactic {
     Rc::new(move |state: Thm| {
         let tactic = tactic.clone();

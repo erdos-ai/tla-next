@@ -56,7 +56,7 @@ enum Token {
 /// ASCII notation of PredicateLogic, SetTheory, Tuples and Zenon (`notation (ASCII)` and `syntax
 /// (ASCII)`), the integers' notation of Integers, IntegerArithmetic and IntegerDivision, and
 /// Pure's (`==>` and `==`), which Zenon's Isar proofs are written in, is input syntax as much as the symbols.
-const DELIMITERS: [&str; 45] = [
+const DELIMITERS: [&str; 47] = [
     "==>",
     "==",
     "\\subseteq",
@@ -80,6 +80,8 @@ const DELIMITERS: [&str; 45] = [
     ">>",
     "@@",
     "=>",
+    "->",
+    "[]",
     "<",
     ">",
     "+",
@@ -104,8 +106,8 @@ const DELIMITERS: [&str; 45] = [
     "0",
 ];
 
-const KEYWORDS: [&str; 9] = [
-    "EXCEPT", "DOMAIN", "SUBSET", "UNION", "PROP", "CHOOSE", "in", "div", "dvd",
+const KEYWORDS: [&str; 11] = [
+    "EXCEPT", "DOMAIN", "SUBSET", "UNION", "PROP", "CHOOSE", "CASE", "OTHER", "in", "div", "dvd",
 ];
 
 /// Integers.thy's numerals: `1` abbreviates succ[0], and `2` to `15` are constants of their own.
@@ -158,7 +160,7 @@ fn js_prefix(text: &str, length: usize) -> &str {
 /// Lexicon.scan_vname after the `?` at `start`: an identifier, then `.` and an index, or else the
 /// index its trailing digits spell (`?x12` is `?x.12`). Returns the name, the index and where the
 /// variable ends.
-fn scan_var(text: &str, start: usize) -> (Name, i32, usize) {
+pub(super) fn scan_var(text: &str, start: usize) -> (Name, i32, usize) {
     let bytes = text.as_bytes();
     let mut end = start + 1;
     while end < bytes.len() && is_id_char(bytes[end]) {
@@ -778,6 +780,7 @@ impl Parser {
                 return Ok(term(self.quantifier(text == "\\A", "\\in")?, 10));
             }
             "CHOOSE" => return Ok(term(self.choose()?, 10)),
+            "CASE" if minimum <= 10 => return Ok(term(self.case_expression()?, 10)),
             "%" | "\\<lambda>" => {
                 if minimum > 3 {
                     return Err(self.syntax_error());
@@ -834,6 +837,40 @@ impl Parser {
             ),
             prefix.priority,
         ))
+    }
+
+    /// CaseExpressions.thy's case_syntax_tr builds parallel tuples of guards and results.
+    fn case_expression(&mut self) -> Res<Rc<Ast>> {
+        let mut guards = Vec::new();
+        let mut values = Vec::new();
+        loop {
+            let other = self.is_delimiter("OTHER");
+            if other {
+                self.position += 1;
+            } else {
+                guards.push(self.logic(0)?);
+            }
+            if self.is_delimiter("\\<rightarrow>") {
+                self.position += 1;
+            } else {
+                self.expect("->")?;
+            }
+            let value = self.logic(0)?;
+            if other {
+                return Ok(apply(
+                    constant("CaseExpressions.CaseOther"),
+                    vec![tuple(guards), tuple(values), value],
+                ));
+            }
+            values.push(value);
+            if !self.is_delimiter("[]") && !self.is_delimiter("\\<box>") {
+                return Ok(apply(
+                    constant("CaseExpressions.Case"),
+                    vec![tuple(guards), tuple(values)],
+                ));
+            }
+            self.position += 1;
+        }
     }
 
     /// CHOOSE x : P, and CHOOSE x \<in> S : P or, in ASCII, CHOOSE x in S : P: one variable
@@ -1034,4 +1071,34 @@ pub fn var_text(name: &str, index: i32) -> String {
 
 pub fn parse_type(text: &str) -> Res<Typ> {
     parse_with(text, |parser| parser.ty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isar::statement::theory_scope;
+    use crate::isar::type_check::{PropToCheck, check_props};
+    use crate::pure::term::aconv;
+    use crate::tla::logic::load_logic;
+
+    #[test]
+    fn translates_zenon_case_arms_in_order() {
+        let scope = theory_scope(&load_logic(), "CaseTest", &[]).unwrap();
+        for (case, expanded) in [
+            ("CASE c1 -> a [] c2 -> b", "Case(<<c1, c2>>, <<a, b>>)"),
+            ("CASE c1 -> a [] OTHER -> b", "CaseOther(<<c1>>, <<a>>, b)"),
+            (
+                r"CASE c1 \<rightarrow> a \<box> OTHER \<rightarrow> b",
+                "CaseOther(<<c1>>, <<a>>, b)",
+            ),
+            ("CASE OTHER -> a", "CaseOther(<<>>, <<>>, a)"),
+        ] {
+            let [case, expanded] = [case, expanded].map(|text| PropToCheck {
+                fixed: Rc::default(),
+                ast: parse_prop(text).unwrap(),
+            });
+            let checked = check_props(&scope, &[case, expanded]).unwrap();
+            assert!(aconv(&checked[0], &checked[1]));
+        }
+    }
 }

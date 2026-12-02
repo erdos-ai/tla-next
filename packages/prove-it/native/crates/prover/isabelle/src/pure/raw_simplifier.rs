@@ -471,6 +471,18 @@ pub fn empty_congs() -> Table<Name, Thm> {
     empty_table(string_ord)
 }
 
+/// Raw_Simplifier.clear_simpset preserves the logic's rewrite orientation and solvers.
+pub fn clear_simpset(simpset: &Simpset) -> Simpset {
+    Simpset {
+        depth: simpset.depth,
+        mk_rews: simpset.mk_rews.clone(),
+        subgoal_tac: simpset.subgoal_tac.clone(),
+        unsafe_solvers: simpset.unsafe_solvers.clone(),
+        safe_solvers: simpset.safe_solvers.clone(),
+        ..empty_simpset()
+    }
+}
+
 /// empty_ss: rewrites with meta-equalities only, and solves no subgoal.
 pub fn empty_simpset() -> Simpset {
     Simpset {

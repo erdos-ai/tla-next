@@ -175,7 +175,7 @@ pub fn rlist_abs(binders: &[Binder], body: Term) -> Term {
     })
 }
 
-fn incr_tvar(increment: i32, ty: &Typ) -> Typ {
+pub(crate) fn incr_tvar(increment: i32, ty: &Typ) -> Typ {
     if increment == 0 {
         return ty.clone();
     }

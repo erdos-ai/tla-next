@@ -1,44 +1,162 @@
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use prove_decide::{DecideError, Decision, Limits, Statistic, Verdict};
 
-use crate::error::{Error, Res};
-use crate::isar::method::{parse_proof_text, terminal_proof};
-use crate::isar::proof::{get_facts, init_goal};
-use crate::isar::statement::read_statement;
-use crate::isar::theory::parse_theory;
+use crate::error::{Error, Res, error_exn};
+use crate::isar::execution;
+use crate::isar::inner_syntax::{Ast, parse_prop};
+use crate::isar::method::{ProofContext, ProofText, parse_by};
+use crate::isar::statement::{Statement, read_checking_statement, theory_scope};
+use crate::isar::structured::{
+    CheckingLemma, ClaimKind, FactRef, Proof, ProofBlock, Step, parse_checking_theory,
+};
+use crate::pure::drule::zero_var_indexes;
 use crate::pure::interrupt::with_limits;
 use crate::pure::logic::protect;
-use crate::pure::seq::seq_head;
-use crate::pure::term::aconv;
+use crate::pure::term::{Term, Typ, TypNode, aconv, add_free_names, fold_atyps, fold_types};
+use crate::pure::thm::{Thm, generalize_types_and_terms, implies_intr};
 use crate::tla::context::load_proof_context;
 use crate::tla::logic::load_logic;
 
-fn is_proved(text: &str) -> Res<bool> {
-    let theory = parse_theory(text)?;
-    let logic = load_logic();
-    let statement = read_statement(&logic, &theory)?;
-    let facts = if theory.is_using_assms {
-        get_facts(&statement)?
-    } else {
-        Vec::new()
+fn concluded(thm: &Thm, prop: &Term, statement: &Statement) -> bool {
+    thm.tpairs.is_empty()
+        && aconv(&thm.prop, prop)
+        && thm.hyps.iter().all(|hyp| {
+            statement
+                .assumptions
+                .iter()
+                .any(|assumption| aconv(hyp, assumption))
+        })
+}
+
+fn export(statement: &Statement, theorem: Thm) -> Res<Thm> {
+    let rule = statement
+        .assumptions
+        .iter()
+        .rev()
+        .try_fold(theorem, |rule, hyp| implies_intr(hyp, &rule))?;
+    let names = add_free_names(&rule.prop, Vec::new());
+    let mut tfrees = Vec::new();
+    let mut collect = |ty: &Typ, ()| {
+        if let TypNode::TFree { name, .. } = &**ty
+            && !tfrees.contains(name)
+        {
+            tfrees.push(name.clone());
+        }
     };
+    fold_types(
+        &mut |ty, ()| fold_atyps(&mut collect, ty, ()),
+        &rule.prop,
+        (),
+    );
+    zero_var_indexes(&generalize_types_and_terms(
+        &tfrees,
+        &names,
+        rule.maxidx + 1,
+        &rule,
+    )?)
+}
+
+fn direct_show(lemma: &CheckingLemma) -> Res<Option<(&[FactRef], ProofText)>> {
+    if let Proof::Block(ProofBlock {
+        initial: None,
+        cases,
+    }) = &lemma.proof
+        && let [case] = cases.as_slice()
+        && let [
+            Step::Claim {
+                kind: ClaimKind::Show,
+                props,
+                using,
+                proof: Proof::By { initial, terminal },
+                ..
+            },
+        ] = case.as_slice()
+        && let [prop] = props.as_slice()
+        && prop.patterns.is_empty()
+        && lemma.shows.patterns.contains(&prop.prop)
+        && let Ast::Var { name, index } = &*parse_prop(&prop.prop)?
+        && (*index != 0 || !matches!(name.as_ref(), "thesis" | "this" | "dddot"))
+    {
+        return Ok(Some((using, parse_by(initial, terminal.as_deref())?)));
+    }
+    Ok(None)
+}
+
+fn with_previous(
+    base: &Rc<ProofContext>,
+    previous: Rc<HashMap<String, Vec<Thm>>>,
+) -> Rc<ProofContext> {
+    if previous.is_empty() {
+        return base.clone();
+    }
+    let global = base.get_fact.clone();
+    Rc::new(ProofContext {
+        get_fact: Rc::new(move |name| match previous.get(name) {
+            Some(thms) => Ok(thms.clone()),
+            None => global(name),
+        }),
+        ..(**base).clone()
+    })
+}
+
+fn is_proved(text: &str) -> Res<bool> {
+    let theory = parse_checking_theory(text)?;
+    // Zenon itself imports Constant. The bundled context represents precisely this heap.
+    if !theory.imports.iter().any(|name| name == "Zenon")
+        || theory
+            .imports
+            .iter()
+            .any(|name| !matches!(name.as_str(), "Zenon" | "Constant"))
+    {
+        return Err(Error::Unsupported(
+            "Isabelle theory imports outside tlapm's Constant Zenon context".into(),
+        ));
+    }
+    let scope = Rc::new(theory_scope(&load_logic(), &theory.name, &theory.consts)?);
     let context = load_proof_context()?;
-    let proof = parse_proof_text(&theory.method)?;
-    let result = seq_head(&terminal_proof(
-        &context,
-        &proof,
-        &facts,
-        init_goal(&statement)?,
-    )?)?;
-    Ok(result.is_some_and(|result| {
-        result.tpairs.is_empty()
-            && aconv(&result.prop, &protect(statement.conclusion.clone()))
-            && result.hyps.iter().all(|hyp| {
-                statement
-                    .assumptions
-                    .iter()
-                    .any(|assumption| aconv(hyp, assumption))
-            })
-    }))
+    let mut previous = Rc::new(HashMap::new());
+    for (i, lemma) in theory.lemmas.iter().enumerate() {
+        let qualified = format!("{}.{}", theory.name, lemma.name);
+        if previous.contains_key(&qualified) {
+            return Err(error_exn(format!("Duplicate fact: {qualified}")));
+        }
+        let (statement, binds, named) = read_checking_statement(scope.clone(), lemma)?;
+        let context = with_previous(&context, previous.clone());
+        let last = i + 1 == theory.lemmas.len();
+        if last && let Some((using, method)) = direct_show(lemma)? {
+            let result = execution::terminal_goal(
+                &context,
+                &binds,
+                &named,
+                &statement.conclusion,
+                using,
+                &method,
+            )?;
+            return Ok(result.is_some_and(|thm| {
+                concluded(&thm, &protect(statement.conclusion.clone()), &statement)
+            }));
+        }
+        let theorem = execution::prove(
+            &context,
+            &binds,
+            &named,
+            &statement.conclusion,
+            &lemma.proof,
+        )?;
+        if !concluded(&theorem, &statement.conclusion, &statement) {
+            return Ok(false);
+        }
+        if !last {
+            let exported = vec![export(&statement, theorem)?];
+            drop(context);
+            let previous = Rc::make_mut(&mut previous);
+            previous.insert(lemma.name.clone(), exported.clone());
+            previous.insert(qualified, exported);
+        }
+    }
+    Ok(true)
 }
 
 /// decideIsabelle: unsat when the proof proves the statement, unknown when it fails or gives up.
@@ -136,6 +254,7 @@ mod tests {
 
     fn false_goal() -> String {
         remove_assumes(read_theory("function_except_tuple_soundness_gh201_test-1"))
+            .replace("using assms by", "by")
     }
 
     fn case_text(name: &str) -> String {
@@ -144,7 +263,7 @@ mod tests {
             "thy" => read_theory(argument).into(),
             "and" => replace_shows(read_theory(argument), "shows \"\\<and\""),
             "noassms" => read_theory(argument).replace("using assms by", "by"),
-            "false" => false_goal().replace("using assms by auto", &format!("by {argument}")),
+            "false" => false_goal().replace("by auto", &format!("by {argument}")),
             _ => panic!("no case {name}"),
         }
     }
@@ -217,39 +336,81 @@ mod tests {
     }
 
     #[test]
-    fn declines_the_theories_it_doesnt_read() {
+    fn checks_the_zenon_theory_and_each_of_its_intermediate_claims() {
+        let theory = read_theory("setequal-zenon");
+        assert_eq!(decide_text(theory.into()).verdict, Verdict::Unsat);
+        let bad = theory.replacen("rule zenon_notin_cup_0", "rule zenon_notin_cup_1", 1);
+        assert_ne!(theory, bad);
+        assert_eq!(decide_text(bad).verdict, Verdict::Unknown);
+    }
+
+    #[test]
+    fn checks_the_statements_of_all_lemmas_in_their_own_scopes() {
+        let theory = r#"theory T imports Constant Zenon begin
+            lemma first: fixes x assumes h: "x" shows "x" proof - show "x" using h . qed
+            lemma second: fixes y assumes g: "y" shows "y" by (rule first[OF g])
+            end"#;
+        assert_eq!(decide_text(theory.into()).verdict, Verdict::Unsat);
+        assert_eq!(
+            decide_text(theory.replace("first[OF g]", "first[OF h]")).verdict,
+            Verdict::Unknown
+        );
+        assert_eq!(
+            decide_text(theory.replace("lemma second:", "lemma first:")).verdict,
+            Verdict::Unknown
+        );
+    }
+
+    #[test]
+    fn exports_polymorphic_lemmas_for_later_proofs() {
+        let theory = r#"theory ReuseType imports Constant Zenon begin
+            lemma poly: fixes x shows "x == x" by (rule Pure.reflexive)
+            lemma concrete: shows "TRUE == TRUE" by (rule ReuseType.poly)
+            lemma fun: shows "(\<lambda>x. x) == (\<lambda>x. x)" by (rule poly)
+            end"#;
+        assert_eq!(decide_text(theory.into()).verdict, Verdict::Unsat);
+        assert_eq!(
+            decide_text(theory.replace("TRUE == TRUE", "FALSE == TRUE")).verdict,
+            Verdict::Unknown
+        );
+    }
+
+    #[test]
+    fn exports_polymorphic_local_claims_for_later_steps() {
+        let theory = r#"theory ReuseLocalType imports Constant Zenon begin
+            lemma l: fixes spare shows "TRUE == TRUE"
+            proof -
+              have r: "\<And>x. x == x" by (rule Pure.reflexive)
+              show "TRUE == TRUE" by (rule r)
+            qed
+            end"#;
+        assert_eq!(decide_text(theory.into()).verdict, Verdict::Unsat);
+        assert_eq!(
+            decide_text(theory.replace(r#"show "TRUE == TRUE""#, r#"show "FALSE == TRUE""#))
+                .verdict,
+            Verdict::Unknown
+        );
+    }
+
+    #[test]
+    fn declines_theories_or_ml_commands_outside_the_generated_language() {
         let goal = read_theory("TLAPS-2");
-        assert!(goal.contains("by (auto intro: inIrrefl)\n"));
-        for (text, reason) in [
-            (
-                read_theory("setequal-zenon").to_owned(),
-                "the checking theory tlapm writes for a module's proofs",
+        for text in [
+            format!("section \\<open>Heading\\<close>\n{goal}"),
+            goal.replace("imports Constant Zenon", "imports Main"),
+            goal.replace("begin", r#"begin ML_command \<open>error "broken"\<close>"#),
+            goal.replace(
+                "proof -",
+                r#"proof - ML_command \<open>error "broken"\<close>"#,
             ),
-            (
-                goal.replace(
-                    "by (auto intro: inIrrefl)\n",
-                    "proof (rule zenon_nnpp)\n show FALSE by auto\nqed\n",
-                ),
-                "Isabelle's structured Isar proof",
-            ),
-            (
-                "theory Tests\n  imports Constant\nbegin\ntext \\<open>Regressions.\\<close>\nlemma \"TRUE\" by auto\nend\n"
-                    .to_owned(),
-                "a theory beyond the consts and the one lemma tlapm writes a goal as",
-            ),
-            (
-                goal.replace("\nend\n", "\nlemma other: shows \"TRUE\" by auto\nend\n"),
-                "a theory beyond the consts and the one lemma tlapm writes a goal as",
-            ),
-            (
-                format!("section \\<open>A Simple Resource Allocator\\<close>\n{goal}"),
-                "a theory beyond the consts and the one lemma tlapm writes a goal as",
-            ),
+            r#"theory Tests imports Constant begin text \<open>Regressions.\<close> end"#.into(),
         ] {
-            assert_eq!(
-                decide(&text, &Limits::new(30_000.0, None, None)),
-                Err(DecideError::Declined(reason.into())),
-                "{reason}"
+            assert!(
+                matches!(
+                    decide(&text, &Limits::new(30_000.0, None, None)),
+                    Err(DecideError::Declined(_))
+                ),
+                "{text}"
             );
         }
     }

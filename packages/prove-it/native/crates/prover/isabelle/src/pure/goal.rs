@@ -15,7 +15,7 @@ fn protect(count: usize, thm: &Thm) -> Res<Thm> {
     comp_no_flatten(thm, count, 1, &protect_i())
 }
 
-fn conclude(thm: &Thm) -> Res<Thm> {
+pub(crate) fn conclude(thm: &Thm) -> Res<Thm> {
     comp_no_flatten(thm, nprems(thm), 1, &protect_d())
 }
 

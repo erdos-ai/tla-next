@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::error::{Exception, Res, thm_exn};
 
 use super::interrupt::without_limits;
-use super::logic::{all_const, is_protected, mk_equals, mk_implies, mk_term, protect};
+use super::logic::{all_const, incr_tvar, is_protected, mk_equals, mk_implies, mk_term, protect};
 use super::name::{NameContext, clean_name, empty_name_context, variant_list, variant_name};
 use super::seq::{Seq, empty_seq, list_of_seq, maps_seq, seq_of_list, single_seq};
 use super::table::{
@@ -15,8 +15,9 @@ use super::table::{
 };
 use super::tactical::eq_thm;
 use super::term::{
-    Name, Term, TermNode, Typ, TypNode, Var, empty_sort, fold_atyps, fold_types, fold_vars, fun_t,
-    mk_abs, mk_app, mk_bound, mk_tvar, mk_var, prop_t, strip_all_vars,
+    Name, Term, TermNode, Typ, TypNode, Var, add_vars, empty_sort, fold_atyps, fold_types,
+    fold_vars, fun_t, fun_ts, list_comb, mk_abs, mk_app, mk_bound, mk_tvar, mk_var, prop_t,
+    strip_all_vars,
 };
 use super::thm::{
     BiresRule, ComposeFlags, ComposeRule, Instantiation, Thm, axiom_thm, bicompose, biresolution,
@@ -186,6 +187,43 @@ fn outer_params(term: &Term) -> Vec<(Name, Typ)> {
         .collect()
 }
 
+/// Drule.lift_all: lift a fact's schematic variables over the parameters of the goal.
+pub fn lift_all(goal: &Term, fact: &Thm) -> Res<Thm> {
+    let index = fact.maxidx + 1;
+    let params: Vec<_> = outer_params(goal)
+        .into_iter()
+        .map(|(name, ty)| mk_var(name, index, incr_tvar(index, &ty)))
+        .collect();
+    if params.is_empty() {
+        return Ok(fact.clone());
+    }
+    let types: Vec<_> = params
+        .iter()
+        .map(|param| param.ty().expect("a parameter").clone())
+        .collect();
+    let insts: Vec<_> = full_props(fact)
+        .iter()
+        .fold(Vec::new(), |vars, prop| add_vars(prop, vars))
+        .into_iter()
+        .map(|variable| {
+            let TermNode::Var { name, index, ty } = &*variable else {
+                unreachable!()
+            };
+            let head = mk_var(name.clone(), *index, fun_ts(&types, ty.clone()));
+            Instantiation {
+                variable,
+                term: list_comb(head, &params),
+            }
+        })
+        .collect();
+    params
+        .iter()
+        .rev()
+        .try_fold(instantiate(&insts, fact)?, |th, param| {
+            forall_intr(param, &th)
+        })
+}
+
 /// Variable.gen_all: the outermost parameters become schematic variables.
 pub fn gen_all(thm: &Thm) -> Res<Thm> {
     let index = thm.maxidx.max(-1) + 1;
@@ -204,9 +242,9 @@ fn full_props(thm: &Thm) -> Vec<Term> {
         .collect()
 }
 
-/// Thm.forall_intr_vars: quantifies the schematic variables in order of appearance.
-pub fn forall_intr_vars(thm: &Thm) -> Res<Thm> {
-    let vars = full_props(thm).iter().fold(Vec::new(), |result, term| {
+/// The schematic variables in Thm.full_prop_of, in first occurrence order.
+pub fn theorem_variables(thm: &Thm) -> Vec<Var> {
+    full_props(thm).iter().fold(Vec::new(), |result, term| {
         fold_vars(
             &mut |atom: &Var, mut current: Vec<Var>| {
                 if !current
@@ -220,7 +258,12 @@ pub fn forall_intr_vars(thm: &Thm) -> Res<Thm> {
             term,
             result,
         )
-    });
+    })
+}
+
+/// Thm.forall_intr_vars: quantifies the schematic variables in order of appearance.
+pub fn forall_intr_vars(thm: &Thm) -> Res<Thm> {
+    let vars = theorem_variables(thm);
     vars.iter().rev().try_fold(thm.clone(), |result, variable| {
         forall_intr(variable, &result)
     })

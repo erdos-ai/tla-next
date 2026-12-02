@@ -14,6 +14,7 @@ use crate::error::{Error, Res, error_exn};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OuterTokenKind {
     Word,
+    Var,
     String,
     Symbol,
     /// The text between `\<open>` and `\<close>`, nested cartouches included.
@@ -157,6 +158,18 @@ pub(crate) fn tokenize(text: &str) -> Res<Vec<OuterToken>> {
             tokens.push(OuterToken {
                 kind: OuterTokenKind::String,
                 text: string,
+            });
+            position = end;
+        } else if char == '?'
+            && text
+                .as_bytes()
+                .get(position + 1)
+                .is_some_and(u8::is_ascii_alphabetic)
+        {
+            let (_, _, end) = super::inner_syntax::scan_var(text, position + 1);
+            tokens.push(OuterToken {
+                kind: OuterTokenKind::Var,
+                text: text[position..end].to_string(),
             });
             position = end;
         } else if is_word_char(char) {
@@ -493,6 +506,7 @@ mod tests {
                 .map(|token| {
                     let kind = match token.kind {
                         OuterTokenKind::Word => "word",
+                        OuterTokenKind::Var => "var",
                         OuterTokenKind::String => "string",
                         OuterTokenKind::Symbol => "symbol",
                         OuterTokenKind::Cartouche => "cartouche",

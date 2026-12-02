@@ -57,6 +57,8 @@ pub fn get_proof_context(logic: &Rc<TlaLogic>) -> Res<ProofContext> {
     let to_depth_context = to_blast_context.clone();
     let facts = logic.clone();
     Ok(ProofContext {
+        local_facts: Vec::new(),
+        bind_context: None,
         simpset: get_simpset(logic)?,
         classical,
         intuitionistic: IntuitionisticContext {

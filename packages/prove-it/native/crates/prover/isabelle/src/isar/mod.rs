@@ -1,5 +1,8 @@
+mod attributes;
 pub mod binds;
+pub(crate) mod execution;
 pub mod inner_syntax;
+mod local_defs;
 pub mod method;
 pub mod proof;
 pub mod statement;

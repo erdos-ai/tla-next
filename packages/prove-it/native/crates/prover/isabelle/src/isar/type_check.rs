@@ -51,6 +51,7 @@ pub struct CheckMode<'binds> {
 }
 
 struct Inference<'binds> {
+    fixed_dummies: Option<&'binds mut Vec<Name>>,
     substitution: HashMap<i32, Typ>,
     free_types: HashMap<Name, Typ>,
     var_types: HashMap<(Name, i32), Typ>,
@@ -263,7 +264,14 @@ fn elaborate(
         }
         Ast::Dummy => {
             let ty = fresh_param(inference);
-            Ok((mk_const(DUMMY_PATTERN, ty.clone()), ty))
+            let term = if let Some(names) = &mut inference.fixed_dummies {
+                let name = Name::from(format!(":dummy{}", names.len()));
+                names.push(name.clone());
+                mk_free(name, ty.clone())
+            } else {
+                mk_const(DUMMY_PATTERN, ty.clone())
+            };
+            Ok((term, ty))
         }
         Ast::Constrain { term, ty } => {
             let (term, term_type) = elaborate(scope, inference, fixed, bound, term)?;
@@ -355,7 +363,48 @@ pub fn check_terms(
     ty: Option<&Typ>,
     mode: CheckMode,
 ) -> Res<Vec<Term>> {
+    check_constrained_terms(scope, props, mode, None, |_, _| ty.cloned())
+}
+
+/// Rule_Insts.read_terms constrains each term to its theorem variable's type, with
+/// schematic type variables shared among the instantiations.
+pub(super) fn check_inst_terms(
+    scope: &NameScope,
+    props: &[PropToCheck],
+    types: &[Typ],
+    mode: CheckMode,
+    fixed_dummies: &mut Vec<Name>,
+) -> Res<Vec<Term>> {
+    let mut params = HashMap::new();
+    check_constrained_terms(
+        scope,
+        props,
+        mode,
+        Some(fixed_dummies),
+        |inference, index| {
+            Some(crate::pure::term::map_atyps(
+                &mut |ty| match &**ty {
+                    TypNode::TVar { name, index, .. } => params
+                        .entry((name.clone(), *index))
+                        .or_insert_with(|| fresh_param(inference))
+                        .clone(),
+                    _ => ty.clone(),
+                },
+                &types[index],
+            ))
+        },
+    )
+}
+
+fn check_constrained_terms(
+    scope: &NameScope,
+    props: &[PropToCheck],
+    mode: CheckMode,
+    fixed_dummies: Option<&mut Vec<Name>>,
+    mut constraint: impl FnMut(&mut Inference<'_>, usize) -> Option<Typ>,
+) -> Res<Vec<Term>> {
     let mut inference = Inference {
+        fixed_dummies,
         substitution: HashMap::new(),
         free_types: mode.fixed_types.clone(),
         var_types: HashMap::new(),
@@ -364,10 +413,11 @@ pub fn check_terms(
     };
     let elaborated = props
         .iter()
-        .map(|prop| {
+        .enumerate()
+        .map(|(index, prop)| {
             let (term, term_type) = elaborate(scope, &mut inference, &prop.fixed, &[], &prop.ast)?;
-            if let Some(ty) = ty {
-                unify(&mut inference, &term_type, ty)?;
+            if let Some(ty) = constraint(&mut inference, index) {
+                unify(&mut inference, &term_type, &ty)?;
             }
             Ok(term)
         })
@@ -400,12 +450,44 @@ pub fn check_terms(
             result,
         )
     });
+    let mut used = HashSet::new();
+    let collect_used = |ty: &Typ, used: &mut HashSet<Name>| {
+        fold_atyps(
+            &mut |atom, ()| {
+                if let TypNode::TFree { name, .. } = &**atom {
+                    used.insert(name.clone());
+                }
+            },
+            ty,
+            (),
+        );
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "only collects into a membership set"
+    )]
+    {
+        for ty in mode.fixed_types.values() {
+            collect_used(ty, &mut used);
+        }
+        for (ty, term) in mode.binds.values() {
+            collect_used(ty, &mut used);
+            fold_types(&mut |ty, ()| collect_used(ty, &mut used), term, ());
+        }
+    }
+    for term in &expanded {
+        fold_types(&mut |ty, ()| collect_used(ty, &mut used), term, ());
+    }
     let mut names = HashMap::new();
-    params.iter().fold("'a".to_string(), |name, param| {
-        let next = bump_string(&name);
-        names.insert(*param, name);
-        next
-    });
+    let mut candidate = "'a".to_string();
+    for param in &params {
+        while used.contains(candidate.as_str()) {
+            candidate = bump_string(&candidate);
+        }
+        let next = bump_string(&candidate);
+        names.insert(*param, candidate);
+        candidate = next;
+    }
     fn fix_type(names: &HashMap<i32, String>, ty: &Typ) -> Typ {
         if let TypNode::Type { name, args, .. } = &**ty {
             return mk_type(
