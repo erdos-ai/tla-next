@@ -24,11 +24,8 @@ const DECLINED: &[&str] = &[
     // A constraint that is a literal, which TLC computes as it starts and then fails to cast to a
     // value ("OpDefNode cannot be cast"), a failure the binary leaves to TLC.
     "Init == x = 0 /\\ y \\in {0}: Con == 1",
-    // An ALIAS the configuration assigns a value where the spec defines none.
     "no ALIAS definition, CONSTANT Alias = 3",
     "no ALIAS definition, CONSTANT Alias = 3, deadlock",
-    "CONSTANT Alias, CONSTANT Alias = 3",
-    "CONSTANT Alias, CONSTANT Alias = 3, deadlock",
     // An ALIAS function definition, which TLC computes as it starts and the binary can't tell
     // whether it does.
     "Alias[i \\in {1}] == 3, a function",

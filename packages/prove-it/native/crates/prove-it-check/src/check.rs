@@ -2102,6 +2102,7 @@ fn check_spec(
     let mut invariant_lines = Vec::new();
     let mut invariant_extendees: Vec<&str> = Vec::new();
     let mut invariant_syntax_error = None;
+    let mut syntax_position = None;
     let mut original_config_text = None;
     if !invariants.is_empty() {
         let source = printer
@@ -2162,16 +2163,15 @@ fn check_spec(
                     "-inv introducing additional module definitions",
                 );
             }
+            // TLC can report an earlier invariant's semantic error before a later syntax error.
             if parsed.is_err() {
+                invariant_syntax_error = Some(format!(
+                    "Syntax error while parsing breakpoint expression \"{expression}\""
+                ));
+                syntax_position = Some(position);
                 if position > 0 {
-                    return report_not_native(
-                        printer,
-                        "-inv with a syntax error after another runtime invariant",
-                    );
+                    break;
                 }
-                invariant_syntax_error.get_or_insert_with(|| {
-                    format!("Syntax error while parsing breakpoint expression \"{expression}\"")
-                });
             }
             appended.push_str(&format!("{name} == {expression}\n"));
             invariant_lines.extend(std::iter::repeat_n(
@@ -2186,7 +2186,7 @@ fn check_spec(
             }
         }
         original_config_text = config_text.clone();
-        if invariant_syntax_error.is_some() {
+        if syntax_position == Some(0) {
             appended.clear();
         } else if let Some(text) = config_text.take() {
             config_text = Some(debugger_modules.iter().fold(text, |text, (name, _)| {
@@ -2472,19 +2472,43 @@ fn check_spec(
     // configuration, as it does one that fails to parse: the run goes on reading the spec without
     // the invariants for what TLC computed before.
     if let Ok(Read::UnknownInInvariant(position)) = &read_result {
-        if invariants.len() != 1 {
+        let Some(&index) = invariant_lines.get(*position) else {
+            return report_not_native(printer, "-inv with an unplaced semantic error");
+        };
+        let before = &debugger_modules[..index];
+        let before_text = (before.iter().zip(&invariants))
+            .map(|((name, _), values)| format!("{name} == {}\n", values[0]))
+            .collect::<String>();
+        let before_config = (original_config_text.clone()).map(|text| {
+            before.iter().fold(text, |text, (name, _)| {
+                format!("{text}\nINVARIANT {name}\n")
+            })
+        });
+        if index > 0
+            && !matches!(
+                read(before_config.as_deref().unwrap_or_default(), &before_text),
+                Ok(Read::Model(_))
+            )
+        {
             return report_not_native(
                 printer,
                 "-inv of several expressions, one of which SANY rejects",
             );
         }
-        let Some(&index) = invariant_lines.get(*position) else {
-            return report_not_native(printer, "-inv with an unplaced semantic error");
-        };
         invariant_syntax_error = Some(format!(
             "Unknown location\n\nSemantic error while parsing breakpoint expression \"{}\"",
             invariants[index][0]
         ));
+        appended.clear();
+        read_result = read(original_config_text.as_deref().unwrap_or_default(), "");
+    }
+    if syntax_position.is_some_and(|position| position > 0) && !appended.is_empty() {
+        if loaded_trace.is_some() || !matches!(read_result, Ok(Read::Model(_))) {
+            return report_not_native(
+                printer,
+                "-inv with a syntax error after another runtime invariant",
+            );
+        }
         appended.clear();
         read_result = read(original_config_text.as_deref().unwrap_or_default(), "");
     }
@@ -2726,14 +2750,35 @@ fn check_spec(
             &format!("TLCGet of the system property {name}, which the command line sets"),
         );
     }
+    // TLC rejects config-assigned values as ALIAS or POSTCONDITION operators
+    // (`SpecProcessor.processSpec`).
+    let is_assigned_value = |name: &str| {
+        front.sany.is_some()
+            && !["TRUE", "FALSE", "BOOLEAN", "STRING"].contains(&name)
+            && front.defined_names.iter().any(|defined| defined == name)
+            && config.constants.iter().any(|constant| {
+                constant.name == name && constant.args.is_none() && constant.module.is_none()
+            })
+            && !config
+                .substitutions
+                .iter()
+                .any(|substitution| substitution.name == name)
+    };
+    let is_assigned_constant = |name: &str| {
+        is_assigned_value(name)
+            && ir
+                .constants
+                .iter()
+                .any(|constant| &*ir.texts[constant.name as usize] == name)
+    };
     // TLC looks an ALIAS up among the definitions, the constants and TRUE, FALSE, BOOLEAN and
     // STRING (`SpecProcessor.processSpec`'s `defns`, `Spec.getAliasSpec`). Where the IR has no
     // definition of it, the binary reports it as one TLC doesn't find but where the configuration
-    // assigns it as a constant or it names a builtin, such as an operator a Java override
-    // implements, which TLC holds as a value, or one of the others.
+    // supplies a substitution or TLC resolves the name to a value such as a Java override.
     let is_alias_undefined_unsure = ir.model.alias.as_ref().is_some_and(|alias| {
         let name = &*ir.texts[alias.name as usize];
         alias.definition.is_none()
+            && !is_assigned_constant(name)
             && (front.sany.is_none()
                 || front.defined_names.iter().any(|defined| **defined == *name)
                 || ["TRUE", "FALSE", "BOOLEAN", "STRING"].contains(&name)
@@ -2818,30 +2863,40 @@ fn check_spec(
         // TLC evaluates a command line's postcondition's body even where it computed the
         // definition as it started (`ParameterizedSpecObj.getPostConditionSpecs`).
         let is_command_line = position < post_conditions.len();
+        if !is_command_line && is_assigned_value(name) {
+            rejected_postcondition = Some((
+                format!("The post condition {name} cannot be a constant."),
+                code::CONFIG_ID_MUST_NOT_BE_CONSTANT,
+            ));
+            break;
+        }
         // TLC looks a POSTCONDITION up among the definitions, the constants and TRUE, FALSE,
-        // BOOLEAN and STRING (`Spec.getPostConditionSpecs`), as it does an ALIAS. Where the IR
-        // has no definition of it, the binary reports it as one TLC doesn't find but where it
-        // names a variable, a constant, a substitution, a builtin such as an operator a Java
-        // override implements, or one of the others.
+        // BOOLEAN and STRING (`Spec.getPostConditionSpecs`).
         let Some(definition) = postcondition.definition else {
+            let is_substituted = config
+                .substitutions
+                .iter()
+                .any(|substitution| *substitution.name == **name);
+            if front.sany.is_some()
+                && !is_substituted
+                && ["TRUE", "FALSE", "BOOLEAN", "STRING"].contains(&&**name)
+            {
+                rejected_postcondition = Some((
+                    format!("The post condition {name} cannot be a constant."),
+                    code::CONFIG_ID_MUST_NOT_BE_CONSTANT,
+                ));
+                break;
+            }
             let is_unsure = front.sany.is_none()
+                || is_substituted
                 || front
                     .defined_names
                     .iter()
                     .any(|defined| **defined == **name)
-                || ["TRUE", "FALSE", "BOOLEAN", "STRING"].contains(&&**name)
                 || config
                     .constants
                     .iter()
-                    .any(|constant| *constant.name == **name)
-                || config
-                    .substitutions
-                    .iter()
-                    .any(|substitution| *substitution.name == **name)
-                || ir
-                    .variables
-                    .iter()
-                    .any(|&variable| ir.texts[variable as usize] == *name);
+                    .any(|constant| *constant.name == **name);
             if is_unsure {
                 return report_not_native(printer, "a POSTCONDITION TLC may not find");
             }

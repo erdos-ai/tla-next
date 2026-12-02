@@ -2715,8 +2715,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
         });
         self.swap_successor(machine, self.expansion_epoch, self.level_id);
         let is_in_model = is_state_in_model? && {
-            // PickSuccessor asks whether TLC has seen the successor (`theFPSet.contains`), with
-            // no VIEW or symmetry, so its fingerprint is the state's.
+            // TLC's PickSuccessor uses the seen-state fingerprint, including VIEW or SYMMETRY.
             if self.is_picking {
                 self.swap_successor(machine, successor_epoch, self.next_level_id);
                 let fingerprint =

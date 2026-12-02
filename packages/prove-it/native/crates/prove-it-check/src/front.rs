@@ -45,8 +45,7 @@ pub struct Front {
     pub alias_decline: Option<String>,
 }
 
-/// The position of the command-line invariant whose definition SANY's generator rejects for an
-/// unknown operator, where every error the front end raises is that and is in the definitions of
+/// Returns the earliest invariant position when SANY's generator raises all errors within
 /// the command line's invariants, each a line of its own from `first_line` on in the root module.
 /// TLC parses each invariant in a module of its own that extends the root module
 /// (`TLCDebuggerExpression.process`), where the generator's error fails it as a whole.
@@ -63,7 +62,7 @@ fn get_unknown_in_invariant(error: &FrontError, main_file: &str, first_line: u32
         .errors
         .iter()
         .map(|error| {
-            if !error.message.starts_with("Unknown operator: `") {
+            if !is_generator_error(&error.message) {
                 return None;
             }
             let rest = error.location.strip_prefix("line ")?;
@@ -78,6 +77,17 @@ fn get_unknown_in_invariant(error: &FrontError, main_file: &str, first_line: u32
         .collect::<Option<Vec<_>>>()?
         .into_iter()
         .min()
+}
+
+fn is_generator_error(message: &str) -> bool {
+    message.starts_with("Unknown operator: `")
+        || message.starts_with("Multiply-defined symbol '")
+        || message.starts_with("Multiple declarations or definitions for symbol ")
+        || message == "@ used where its meaning is not defined."
+        || message.starts_with("Operator ") && message.ends_with(" already defined or declared.")
+        || message.starts_with("The operator ")
+            && message.ends_with(" arguments.")
+            && message.contains(" requires ")
 }
 
 /// A debugger module sees only exported names. A directly named OpDef is looked up on the

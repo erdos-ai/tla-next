@@ -2806,11 +2806,12 @@ impl Compiler<'_> {
         if key == Some("action") {
             return Ok(super::constant(self.unknown_action()?));
         }
-        // The numbered registers, each the tuple of every worker's value
-        // (`AbstractChecker.getAllValues`).
-        if key == Some("all") && self.workers <= 1 {
+        if let Some(key @ ("all" | "all:named")) = key
+            && self.workers <= 1
+        {
+            let is_named = key == "all:named";
             return Ok(leaf(
-                eval(all_registers),
+                eval(move |machine| worker_registers(machine, is_named)),
                 Footprint::slot(super::REGISTER_SLOT),
             ));
         }
@@ -3538,17 +3539,6 @@ impl Compiler<'_> {
     // invariant, so that stops the search, for the trace evaluator to word. The search tells
     // whether TLC has seen the successor only as it checks the action constraints.
     fn compile_pick_successor(&mut self, operands: &[Operand]) -> Compiling<Compiled> {
-        let model = &self.ir.model;
-        if model.view.is_some() || model.startup.symmetry.is_some() {
-            return unsupported("PickSuccessor under a VIEW or SYMMETRY");
-        }
-        if !model.property_invariants.is_empty()
-            || !model.action_properties.is_empty()
-            || !model.atoms.is_empty()
-            || !model.live_formula.is_empty()
-        {
-            return unsupported("PickSuccessor with temporal properties");
-        }
         // TLC's workers share what PickSuccessor has seen, which the counts of its search on
         // several workers follow in an order the engine's don't.
         if self.workers > 1 {
@@ -6348,7 +6338,7 @@ impl SimulationRun {
             match self {
                 SimulationRun::Stats => simulation_statistics(machine),
                 SimulationRun::Behavior => simulation_behavior(machine),
-                SimulationRun::Registers { is_named } => simulation_registers(machine, is_named),
+                SimulationRun::Registers { is_named } => worker_registers(machine, is_named),
             }
         })
     }
@@ -6396,10 +6386,9 @@ fn behavior_actions(machine: &mut Machine<'_>, behavior: Id) -> Outcome<Id> {
     machine.store.apply(behavior, key)
 }
 
-// TLCGet("all") or TLCGet("all:named") of a simulation on one worker
-// (`Simulator.getAllValues`, `getAllNamedRegisterValues`): each register the worker set, to the
+// With one worker, TLCGet("all") and TLCGet("all:named") map each set register to the
 // tuple of its one value.
-fn simulation_registers(machine: &mut Machine<'_>, is_named: bool) -> Outcome<Id> {
+fn worker_registers(machine: &mut Machine<'_>, is_named: bool) -> Outcome<Id> {
     let registers = &machine.registers;
     let pairs: Vec<(Option<usize>, Option<Id>, Id)> = if is_named {
         registers
@@ -6523,19 +6512,6 @@ fn get_register(machine: &mut Machine<'_>, key: Id) -> Outcome<Id> {
 // builds the function from a HashMap, in its order, but sorts a function whose keys are all
 // integers wherever it compares, fingerprints or writes it (`FcnRcdValue.isTuple` normalizes),
 // so the function of the sorted keys is the same.
-fn all_registers(machine: &mut Machine<'_>) -> Outcome<Id> {
-    let set: Vec<(usize, Id)> = (machine.registers.numbered.iter().enumerate())
-        .filter_map(|(index, value)| Some((index, (*value)?)))
-        .collect();
-    let mut keys = Vec::with_capacity(set.len());
-    let mut values = Vec::with_capacity(set.len());
-    for (index, value) in set {
-        keys.push(machine.store.int(index as i64)?);
-        values.push(machine.store.tuple_of(&[value]));
-    }
-    machine.store.function_of(&keys, &values)
-}
-
 fn set_register(machine: &mut Machine<'_>, key: Id, value: Id) -> Outcome<()> {
     if machine.is_probing_registers {
         return Err(Bail(PROBED_REGISTER_SET));

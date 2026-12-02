@@ -1,0 +1,21 @@
+exit 11
+Semantic processing of module Naturals
+Semantic processing of module AliasDefinitionAssigned
+Linting of module AliasDefinitionAssigned
+Computing initial states...
+Error: Deadlock reached.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ x = 0
+/\ _ALIASEvalError = "The alias A cannot be a constant."
+
+State 2: <Next line 6, col 9 to line 6, col 27 of module AliasDefinitionAssigned>
+/\ x = 1
+/\ _ALIASEvalError = "The alias A cannot be a constant."
+
+State 3: <Next line 6, col 9 to line 6, col 27 of module AliasDefinitionAssigned>
+/\ x = 2
+/\ _ALIASEvalError = "The alias A cannot be a constant."
+
+3 states generated, 3 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 3.

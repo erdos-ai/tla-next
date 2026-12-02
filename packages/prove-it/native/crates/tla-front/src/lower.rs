@@ -4807,15 +4807,16 @@ impl<'a> Lowering<'a> {
             && (config.constants.iter())
                 .any(|constant| constant.name == name && constant.module.is_none())
             && !self.environment.substitutions.contains_key(name)
-            && (self.environment.definitions.get(name)).is_some_and(|definition| {
-                !matches!(
-                    definition.kind,
-                    DefinitionKind::Operator {
-                        body_range: None,
-                        ..
-                    }
-                )
-            })
+            && ((self.environment.root_constants.iter()).any(|constant| *constant.name == *name)
+                || (self.environment.definitions.get(name)).is_some_and(|definition| {
+                    !matches!(
+                        definition.kind,
+                        DefinitionKind::Operator {
+                            body_range: None,
+                            ..
+                        }
+                    )
+                }))
             && let Some(value) = self.environment.constants.get(name).cloned()
             && self.normalize(&value).is_ok()
         {
