@@ -3,8 +3,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use tla_engine::search::{SearchOutcome, ViolationKind};
+use tla_engine::simulate::Simulated;
 use tla_ir::Ir;
-use tla_trace::{CoverageMessage, Rebuilder};
+use tla_trace::{CoverageMessage, Rebuilder, Walk, WalkStep};
 
 use crate::args::Parsed;
 use crate::host::Host;
@@ -58,17 +59,7 @@ pub(crate) fn compute(
         }
         _ => return Err("coverage of a run that ends other than at a violation or its end".into()),
     };
-    let mut sources = HashMap::new();
-    for node in &ir.nodes.arena {
-        if let Some(range) = node.range {
-            let name = &ir.texts[range.module as usize];
-            if !sources.contains_key(&**name)
-                && let Ok(Some(text)) = host.load_module(directories, name)
-            {
-                sources.insert(name.to_string(), text);
-            }
-        }
-    }
+    let sources = load_sources(ir, host, directories);
     let report = on_search_stack(|| {
         Rebuilder::new(ir).and_then(|mut rebuilder| {
             rebuilder.coverage_with_invariants(
@@ -86,6 +77,66 @@ pub(crate) fn compute(
         ));
     }
     Ok(report.messages)
+}
+
+pub(crate) fn compute_simulation(
+    ir: &Ir,
+    simulated: &Simulated,
+    host: &dyn Host,
+    directories: &[&Path],
+    internal_invariants: usize,
+) -> Result<Vec<CoverageMessage>, String> {
+    let Some(walked) = &simulated.walks else {
+        return Err("coverage of a simulation longer than the pass follows".into());
+    };
+    let walks: Vec<Walk> = walked
+        .iter()
+        .map(|walk| Walk {
+            initial: walk.initial,
+            steps: walk
+                .steps
+                .iter()
+                .map(|step| WalkStep {
+                    tried: step.tried.clone(),
+                    kept: step.kept,
+                    chosen: step.chosen,
+                })
+                .collect(),
+        })
+        .collect();
+    let sources = load_sources(ir, host, directories);
+    let report = on_search_stack(|| {
+        Rebuilder::new(ir).and_then(|mut rebuilder| {
+            rebuilder.simulation_coverage(
+                &|name| sources.get(name).cloned(),
+                internal_invariants,
+                &walks,
+            )
+        })
+    })
+    .map_err(|unsupported| format!("coverage: {}", unsupported.0))?;
+    if !report.messages.is_empty() && report.generated != simulated.generated {
+        return Err(format!(
+            "coverage: TLC's simulator counted {} states generated where the engine counted {}",
+            report.generated, simulated.generated
+        ));
+    }
+    Ok(report.messages)
+}
+
+fn load_sources(ir: &Ir, host: &dyn Host, directories: &[&Path]) -> HashMap<String, String> {
+    let mut sources = HashMap::new();
+    for node in &ir.nodes.arena {
+        if let Some(range) = node.range {
+            let name = &ir.texts[range.module as usize];
+            if !sources.contains_key(&**name)
+                && let Ok(Some(text)) = host.load_module(directories, name)
+            {
+                sources.insert(name.to_string(), text);
+            }
+        }
+    }
+    sources
 }
 
 pub(crate) fn print(printer: &mut Printer, messages: &[CoverageMessage]) {

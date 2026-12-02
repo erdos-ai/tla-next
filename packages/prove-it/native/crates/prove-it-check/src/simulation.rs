@@ -9,7 +9,7 @@ use tla_engine::simulate::{
 use tla_front::config::ModelConfig;
 use tla_front::errors::FrontError;
 use tla_front::model::StartupMessage;
-use tla_trace::{CounterExample, Ending, Rebuilder, Site, Stats, Unsupported};
+use tla_trace::{CounterExample, CoverageMessage, Ending, Rebuilder, Site, Stats, Unsupported};
 use tla_values::print::{format_value, is_printable};
 use tla_values::store::{KIND_FUNCTION, KIND_SET, KIND_TUPLE};
 use tla_values::{Id, Store};
@@ -82,6 +82,7 @@ pub fn get_simulation(args: &Parsed) -> Option<Simulation> {
         aril,
         is_generated: args.has("-generate"),
         initial_action: None,
+        is_walked: args.has("-coverage"),
     })
 }
 
@@ -136,6 +137,13 @@ pub struct Simulating<'s> {
     pub workers: usize,
     pub is_continued: bool,
     pub start: Instant,
+    pub coverage: Option<SimulationCoverage<'s>>,
+}
+
+pub struct SimulationCoverage<'s> {
+    pub directories: Vec<&'s std::path::Path>,
+    pub internal_invariants: usize,
+    pub countdown: i32,
 }
 
 pub fn check_simulation(
@@ -195,6 +203,13 @@ pub fn check_simulation(
         Some("_PERIODIC, which TLC evaluates as it prints its progress")
     } else if model.next.is_none() {
         Some("a simulation without a next-state relation")
+    } else if simulating.coverage.is_some()
+        && (is_raced_on_workers(ir) || simulating.debugger.is_some())
+    {
+        // Replay would repeat model side effects and could make different choices.
+        Some(
+            "coverage of a simulation that prints, reads TLCGet, sets registers, draws at random or debugs",
+        )
     } else {
         None
     };
@@ -212,6 +227,7 @@ pub fn check_simulation(
         workers,
         is_continued,
         start,
+        coverage,
     } = simulating;
     let settings = Settings {
         terse_printer: crate::check::terse_printer(ir),
@@ -422,6 +438,17 @@ pub fn check_simulation(
             return report_not_native(printer, "the engine stopped as TLC started");
         }
     };
+    let coverage = match coverage {
+        Some(coverage) => match simulation_coverage(printer, ir, &simulated, &coverage, start) {
+            Ok(messages) => Some((messages, coverage.countdown)),
+            Err(why) => return report_not_native(printer, &why),
+        },
+        None => None,
+    };
+    let coverage = coverage.as_ref().map(|(messages, countdown)| Coverage {
+        messages,
+        is_final: *countdown <= 1,
+    });
     let Some(violation) = &simulated.violation else {
         // `Simulator.simulate` checks the postconditions once its workers are done, then reports
         // its progress, and the summary only where no error was found.
@@ -442,8 +469,9 @@ pub fn check_simulation(
             simulated.traces,
             simulated.lengths,
         );
+        print_final_coverage(printer, coverage);
         if status == SUCCESS {
-            print_summary(printer, &simulated, &simulation);
+            print_summary(printer, &simulated, &simulation, coverage);
         }
         print_finished(printer, start);
         return status;
@@ -664,7 +692,7 @@ pub fn check_simulation(
             );
         }
     }
-    print_summary(printer, &simulated, &simulation);
+    print_summary(printer, &simulated, &simulation, coverage);
     // TLC checks the postconditions of the violation's trace (`getCounterExample`).
     let ending = match violation.kind {
         ViolationKind::Deadlock { .. } => Ending::Kept,
@@ -686,6 +714,7 @@ pub fn check_simulation(
         simulated.traces,
         simulated.lengths,
     );
+    print_final_coverage(printer, coverage);
     print_finished(printer, start);
     exit_code
 }
@@ -769,7 +798,7 @@ fn print_simulated_lasso(
             }
         }
     }
-    print_summary(printer, failing.simulated, failing.simulation);
+    print_summary(printer, failing.simulated, failing.simulation, None);
     print_progress(
         printer,
         failing.simulated.generated,
@@ -1300,7 +1329,7 @@ fn print_simulated_failure(
         print_behavior(printer, ir, simulation, violation, &texts, initial_label)?;
     }
     if is_summarized {
-        print_summary(printer, simulated, simulation);
+        print_summary(printer, simulated, simulation, None);
     }
     if !is_main {
         print_progress(
@@ -1419,7 +1448,7 @@ fn print_simulated_incomplete(
         ),
     );
     print_behavior(printer, ir, simulation, violation, &texts, initial_label)?;
-    print_summary(printer, simulated, simulation);
+    print_summary(printer, simulated, simulation, None);
     print_progress(
         printer,
         simulated.generated,
@@ -1694,8 +1723,68 @@ fn holds_record(store: &Store, value: Id) -> bool {
     }
 }
 
-/// `Simulator.printSummary`: with -tool the progress, then the states generated and the seed.
-fn print_summary(printer: &mut Printer, simulated: &Simulated, simulation: &Simulation) {
+#[derive(Clone, Copy)]
+struct Coverage<'c> {
+    messages: &'c [CoverageMessage],
+    /// TLC emits coverage at the last progress report if its countdown is at most one.
+    is_final: bool,
+}
+
+// Coverage replay requires a countdown that rules out intermediate TLC reports.
+fn simulation_coverage(
+    printer: &mut Printer,
+    ir: &tla_ir::Ir,
+    simulated: &Simulated,
+    coverage: &SimulationCoverage<'_>,
+    start: Instant,
+) -> Result<Vec<CoverageMessage>, String> {
+    if let Some(violation) = &simulated.violation
+        && !matches!(
+            violation.kind,
+            ViolationKind::Invariant(_)
+                | ViolationKind::InitialInvariant(_)
+                | ViolationKind::Deadlock { .. }
+        )
+    {
+        return Err(
+            "coverage of a simulation that ends other than at a violation or its end".into(),
+        );
+    }
+    let messages = crate::coverage::compute_simulation(
+        ir,
+        simulated,
+        printer.host,
+        &coverage.directories,
+        coverage.internal_invariants,
+    )?;
+    let cut = printer
+        .host
+        .get_variable("PROVE_IT_TEST_COVERAGE_CUT")
+        .and_then(|seconds| seconds.parse().ok())
+        .map_or(crate::coverage::CUT, std::time::Duration::from_secs);
+    if !messages.is_empty() && start.elapsed() > cut {
+        return Err("coverage of a simulation TLC may report on part way".into());
+    }
+    Ok(messages)
+}
+
+fn print_final_coverage(printer: &mut Printer, coverage: Option<Coverage<'_>>) {
+    if let Some(coverage) = coverage
+        && coverage.is_final
+    {
+        crate::coverage::print(printer, coverage.messages);
+    }
+}
+
+fn print_summary(
+    printer: &mut Printer,
+    simulated: &Simulated,
+    simulation: &Simulation,
+    coverage: Option<Coverage<'_>>,
+) {
+    if let Some(coverage) = coverage {
+        crate::coverage::print(printer, coverage.messages);
+    }
     if printer.is_tool {
         print_progress(
             printer,

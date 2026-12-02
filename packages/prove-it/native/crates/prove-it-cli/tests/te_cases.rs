@@ -83,6 +83,7 @@ fn normalize(text: &str) -> String {
         let timed = [
             "TLC2 Version ",
             "Running breadth-first search ",
+            "Running depth-first search ",
             "Running Random Simulation ",
             "Starting... ",
             "Finished in ",

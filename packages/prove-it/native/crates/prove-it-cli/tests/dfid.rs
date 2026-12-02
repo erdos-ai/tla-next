@@ -129,6 +129,13 @@ fn iterative_deepening_counts_and_limits() {
 }
 
 #[test]
+fn iterative_deepening_without_variables_or_fingerprint_distance() {
+    for name in ["no-variables", "no-variables-next", "zero-distance"] {
+        check_against_tlc(name, name, "1", Some("-modelcheck"), "10");
+    }
+}
+
+#[test]
 fn iterative_deepening_evaluation_failures() {
     for name in [
         "error-next",
@@ -160,10 +167,9 @@ fn iterative_deepening_failures_at_the_last_level() {
 
 // TLC's DFIDWorker allocates its stacks for every level up to -dfid before it searches, which a
 // deep enough -dfid runs out of memory for (TLC's output with 3 GB of heap at -dfid 30000000 is
-// "Java ran out of memory"); a spec without variables, which the front end gives FALSE for Init
-// and Next, may have no action in TLC, which then reports success after the initial states.
+// "Java ran out of memory").
 #[test]
-fn declines_dfid_stacks_and_specs_without_variables() {
+fn declines_dfid_stacks_tlc_may_not_have_the_memory_for() {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dfid");
     for (name, limit, reason) in [
         (
@@ -182,7 +188,6 @@ fn declines_dfid_stacks_and_specs_without_variables() {
             "2147483647",
             "-dfid with stacks TLC may not have the memory for",
         ),
-        ("no-variables", "3", "DFID of a spec without variables"),
     ] {
         let directory = std::env::temp_dir().join(format!(
             "prove-it-dfid-declines-{name}-{limit}-{}",

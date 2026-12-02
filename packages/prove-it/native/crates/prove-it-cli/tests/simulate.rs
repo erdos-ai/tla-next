@@ -674,6 +674,34 @@ Progress: 2 states checked, 1 traces generated (trace length: mean=0, var(x)=0, 
 }
 
 #[test]
+fn rejects_a_temporal_formula_tlc_cannot_handle() {
+    let (code, text) = simulate(
+        "simulate-temporal-rejected",
+        "Unbounded",
+        (
+            "---- MODULE Unbounded ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Spec == Init /\\ [][Next]_x
+Prop == \\E i \\in Nat : <>(x = i)
+====
+",
+            "SPECIFICATION Spec
+PROPERTY Prop
+",
+        ),
+        &["-seed", "4", "-simulate", "num=2", "-depth", "5"],
+    );
+    assert_eq!(code, Some(255), "{text}");
+    assert_eq!(
+        text,
+        "Error: TLC cannot handle the temporal formula line 7, col 9 to line 7, col 32 of module Unbounded"
+    );
+}
+
+#[test]
 fn reports_a_tlc_runtime_exception_without_the_summary() {
     let (code, text) = simulate(
         "simulate-recfail",
@@ -1593,4 +1621,222 @@ Spec == x = 0 /\ [][A]_x
         expected.as_bytes()
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+const WALK: &str = r"---- MODULE Walk ----
+EXTENDS Naturals, FiniteSets
+CONSTANT N
+VARIABLES s, t
+Init == s \in SUBSET (1..2) /\ t = 0
+Add(i) == i \notin s /\ s' = s \cup {i} /\ t' = t + 1
+Del == \E i \in s : s' = s \ {i} /\ UNCHANGED t
+Jump == t < 3 /\ t' \in {t + 1, t + 2} /\ UNCHANGED s
+Next == \/ \E i \in 1..N : Add(i)
+        \/ Del
+        \/ Jump
+        \/ (t >= 5 /\ UNCHANGED <<s, t>>)
+Inv == Cardinality(s) <= N
+Small == t < 6
+Step == t' >= t
+====
+";
+
+const WALK_CONFIG: &str = "CONSTANT N = 3\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Small\nACTION_CONSTRAINT Step\n";
+
+#[test]
+fn reports_coverage_of_the_traces_it_walked_as_tlc() {
+    let report = r"The coverage statistics at _ (see https://explain.tlapl.us/module-coverage-statistics for how to interpret the following statistics).
+<s line 4, col 11 to line 4, col 11 of module Walk>: 0
+<t line 4, col 14 to line 4, col 14 of module Walk>: 0
+<Init line 5, col 1 to line 5, col 4 of module Walk>: 4:4
+  line 5, col 15 to line 5, col 27 of module Walk: 1:5
+  |line 5, col 23 to line 5, col 26 of module Walk: 1
+  line 5, col 32 to line 5, col 36 of module Walk: 4
+<Add line 6, col 1 to line 6, col 6 of module Walk>: 20:25
+  line 6, col 11 to line 6, col 20 of module Walk: 73
+  |line 6, col 11 to line 6, col 11 of module Walk: 48
+  |line 6, col 20 to line 6, col 20 of module Walk: 48
+  line 6, col 25 to line 6, col 39 of module Walk: 25
+  |line 6, col 30 to line 6, col 39 of module Walk: 25
+  ||line 6, col 30 to line 6, col 30 of module Walk: 25
+  ||line 6, col 37 to line 6, col 39 of module Walk: 25:38
+  |||line 6, col 38 to line 6, col 38 of module Walk: 25
+  line 6, col 44 to line 6, col 53 of module Walk: 25
+<Del line 7, col 1 to line 7, col 3 of module Walk>: 45:45
+  line 7, col 21 to line 7, col 32 of module Walk: 45
+  line 7, col 37 to line 7, col 47 of module Walk: 45
+  line 7, col 17 to line 7, col 17 of module Walk: 22
+<Jump line 8, col 1 to line 8, col 4 of module Walk>: 8:8
+  line 8, col 9 to line 8, col 13 of module Walk: 4
+  |line 8, col 9 to line 8, col 9 of module Walk: 10
+  line 8, col 18 to line 8, col 38 of module Walk: 8
+  |line 8, col 25 to line 8, col 38 of module Walk: 4:12
+  ||line 8, col 26 to line 8, col 30 of module Walk: 4
+  ||line 8, col 33 to line 8, col 37 of module Walk: 4
+  line 8, col 43 to line 8, col 53 of module Walk: 8
+<Next line 9, col 1 to line 9, col 4 of module Walk (12 13 12 40)>: 5:5
+  line 12, col 13 to line 12, col 18 of module Walk: 5
+  |line 12, col 13 to line 12, col 13 of module Walk: 13
+  line 12, col 23 to line 12, col 40 of module Walk: 5
+<Inv line 13, col 1 to line 13, col 3 of module Walk>
+  line 13, col 8 to line 13, col 26 of module Walk: 87
+<Step line 15, col 1 to line 15, col 4 of module Walk>: 78:78
+  line 15, col 9 to line 15, col 15 of module Walk: 78
+<Small line 14, col 1 to line 14, col 5 of module Walk>: 82:87
+  line 14, col 10 to line 14, col 14 of module Walk: 87
+End of statistics.";
+    let (code, text) = simulate(
+        "simulate-coverage",
+        "Walk",
+        (WALK, WALK_CONFIG),
+        &[
+            "-seed",
+            "7",
+            "-simulate",
+            "num=5",
+            "-depth",
+            "10",
+            "-coverage",
+            "1",
+        ],
+    );
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        text,
+        format!(
+            "Computed 4 initial states...
+Finished computing initial states: 4 distinct state generated at _.
+Progress: 87 states checked, 5 traces generated (trace length: mean=10, var(x)=0, sd=0)
+{report}
+{report}
+The number of states generated: 87
+Simulation using seed 7 and aril 0"
+        )
+    );
+}
+
+const OVER: &str = r"---- MODULE Over ----
+EXTENDS Naturals
+VARIABLES s, t
+Init == s \in SUBSET (1..2) /\ t = 0
+Add(i) == i \notin s /\ s' = s \cup {i} /\ t' = t + 1
+Del == \E i \in s : s' = s \ {i} /\ UNCHANGED t
+Jump == t < 3 /\ t' \in {t + 1, t + 2} /\ UNCHANGED s
+Next == (\E i \in 1..3 : Add(i)) \/ Del \/ Jump
+Inv == t < 4
+====
+";
+
+#[test]
+fn reports_coverage_of_a_violation_in_the_last_trace_as_tlc() {
+    let (code, text) = simulate(
+        "simulate-coverage-violation",
+        "Over",
+        (OVER, INVARIANT_CONFIG),
+        &[
+            "-seed",
+            "1",
+            "-simulate",
+            "num=1",
+            "-depth",
+            "10",
+            "-coverage",
+            "3",
+        ],
+    );
+    assert_eq!(code, Some(12), "{text}");
+    assert_eq!(
+        text,
+        r"Computed 4 initial states...
+Finished computing initial states: 4 distinct state generated at _.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Init line 4, col 9 to line 4, col 36 of module Over>
+/\ s = {}
+/\ t = 0
+
+State 2: <Jump line 7, col 9 to line 7, col 53 of module Over>
+/\ s = {}
+/\ t = 2
+
+State 3: <Add(2) line 5, col 11 to line 5, col 53 of module Over>
+/\ s = {2}
+/\ t = 3
+
+State 4: <Add(1) line 5, col 11 to line 5, col 53 of module Over>
+/\ s = {1, 2}
+/\ t = 4
+
+The coverage statistics at _ (see https://explain.tlapl.us/module-coverage-statistics for how to interpret the following statistics).
+<s line 3, col 11 to line 3, col 11 of module Over>: 0
+<t line 3, col 14 to line 3, col 14 of module Over>: 0
+<Init line 4, col 1 to line 4, col 4 of module Over>: 4:4
+  line 4, col 9 to line 4, col 27 of module Over: 1
+  line 4, col 32 to line 4, col 36 of module Over: 4
+<Add line 5, col 1 to line 5, col 6 of module Over>: 1:2
+  line 5, col 11 to line 5, col 20 of module Over: 3
+  |line 5, col 11 to line 5, col 11 of module Over: 2
+  |line 5, col 20 to line 5, col 20 of module Over: 2
+  line 5, col 25 to line 5, col 39 of module Over: 1
+  |line 5, col 30 to line 5, col 39 of module Over: 2
+  ||line 5, col 30 to line 5, col 30 of module Over: 2
+  ||line 5, col 37 to line 5, col 39 of module Over: 2:2
+  |||line 5, col 38 to line 5, col 38 of module Over: 2
+  line 5, col 44 to line 5, col 53 of module Over: 1
+  |line 5, col 49 to line 5, col 53 of module Over: 2
+<Del line 6, col 1 to line 6, col 3 of module Over>: 0:0
+  line 6, col 21 to line 6, col 32 of module Over: 0
+  line 6, col 37 to line 6, col 47 of module Over: 0
+<Jump line 7, col 1 to line 7, col 4 of module Over>: 2:2
+  line 7, col 9 to line 7, col 13 of module Over: 1
+  line 7, col 18 to line 7, col 38 of module Over: 2
+  |line 7, col 25 to line 7, col 38 of module Over: 1:3
+  ||line 7, col 26 to line 7, col 30 of module Over: 1
+  ||line 7, col 33 to line 7, col 37 of module Over: 1
+  line 7, col 43 to line 7, col 53 of module Over: 2
+<Inv line 9, col 1 to line 9, col 3 of module Over>
+  line 9, col 8 to line 9, col 12 of module Over: 8
+End of statistics.
+The number of states generated: 8
+Simulation using seed 1 and aril 0
+Progress: 8 states checked, 1 traces generated (trace length: mean=0, var(x)=0, sd=0)"
+    );
+}
+
+#[test]
+fn declines_coverage_of_a_simulation_that_draws_at_random() {
+    let spec = "---- MODULE Drawn ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = RandomElement({x + 1, x + 2})
+====
+";
+    let (output, directory) = run_named(
+        "simulate-coverage-drawn",
+        "Drawn",
+        (spec, "INIT Init\nNEXT Next\n"),
+        &[
+            "-workers",
+            "1",
+            "-noTE",
+            "-seed",
+            "4",
+            "-simulate",
+            "num=1",
+            "-depth",
+            "3",
+            "-coverage",
+            "1",
+            "Drawn",
+        ],
+    );
+    std::fs::remove_dir_all(directory).expect("removed");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("not native yet: coverage of a simulation that prints"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

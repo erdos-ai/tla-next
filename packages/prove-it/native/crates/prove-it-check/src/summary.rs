@@ -258,8 +258,8 @@ pub fn format_count(count: u64) -> String {
 }
 
 /// DFID's `MemFPIntSet.checkFPs` reconstructs the low word as a signed int and compares the
-/// resulting longs in bucket order, including Java's wrapping subtraction.
-pub fn dfid_fingerprint_distance(fingerprints: &[u64]) -> Option<u64> {
+/// resulting longs in bucket order using Java's wrapping subtraction and absolute value.
+pub fn dfid_fingerprint_distance(fingerprints: &[u64]) -> Option<i64> {
     let mut capacity = 1usize << 16;
     while fingerprints.len() > capacity * 20 {
         capacity = capacity.checked_mul(2)?;
@@ -283,7 +283,7 @@ pub fn dfid_fingerprint_distance(fingerprints: &[u64]) -> Option<u64> {
             // and wins over every other distance, even for a pair inside the extrema.
             for &(index, value) in bucket.iter().take_while(|&&(_, value)| value < 0) {
                 if bucket.binary_search(&(index, value ^ i64::MIN)).is_ok() {
-                    return None;
+                    return Some(i64::MIN);
                 }
             }
             distance = distance.min(span.wrapping_neg());
@@ -295,7 +295,7 @@ pub fn dfid_fingerprint_distance(fingerprints: &[u64]) -> Option<u64> {
     for pair in ordered.windows(2) {
         distance = distance.min(pair[0].1.abs_diff(pair[1].1));
     }
-    (distance > 0).then_some(distance)
+    Some(distance as i64)
 }
 
 #[cfg(test)]
@@ -388,7 +388,7 @@ mod tests {
             }
             assert_eq!(
                 dfid_fingerprint_distance(&selected),
-                (distance > 0).then_some(distance as u64),
+                Some(distance),
                 "{selected:x?}"
             );
         }

@@ -74,6 +74,23 @@ pub struct Simulation {
     /// The name of the initial predicate TLC records as an initial state's action, and where it
     /// is written, where the caller knows them.
     pub initial_action: Option<(tla_ir::TextId, tla_ir::SourceRange)>,
+    pub is_walked: bool,
+}
+
+/// `initial` indexes the initial states in model order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Walk {
+    pub initial: usize,
+    pub steps: Vec<WalkStep>,
+}
+
+/// `kept` counts retained successors of the last attempted action.
+/// `chosen` indexes those successors, or is `None` at trace end.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WalkStep {
+    pub tried: Vec<usize>,
+    pub kept: usize,
+    pub chosen: Option<usize>,
 }
 
 pub enum SimulationOutcome {
@@ -115,6 +132,8 @@ pub struct Simulated {
     /// where it failed in the next states.
     pub failed_action: Option<u32>,
     pub successor_failure: Option<SuccessorFailure>,
+    /// `None` if recording was disabled or exceeded the step limit.
+    pub walks: Option<Vec<Walk>>,
 }
 
 /// Folds the length of a trace into TLC's packed mean and squared deviations, the `traces`-th
@@ -348,6 +367,8 @@ pub fn simulate_with_files(
         violation,
         failed_action: run.failed_action,
         successor_failure: run.successor_failure,
+        walks: (simulation.is_walked && run.walked <= MOST_WALKED)
+            .then(|| std::mem::take(&mut run.walks)),
     }))
 }
 
@@ -390,7 +411,11 @@ struct Run<'r, 'c> {
     workers: usize,
     tally: Option<(&'c Tally, usize)>,
     lengths_kept: Vec<u32>,
+    walks: Vec<Walk>,
+    walked: usize,
 }
+
+const MOST_WALKED: usize = 1 << 24;
 
 impl<'r, 'c> Run<'r, 'c> {
     fn new(
@@ -429,6 +454,8 @@ impl<'r, 'c> Run<'r, 'c> {
             workers,
             tally: None,
             lengths_kept: Vec::new(),
+            walks: Vec::new(),
+            walked: 0,
         }
     }
 
@@ -965,7 +992,18 @@ impl Run<'_, '_> {
         } else {
             initial
         };
-        let mut path = Path::new(&initial[random.next_index(initial.len())]);
+        let start = random.next_index(initial.len());
+        let mut path = Path::new(&initial[start]);
+        let is_walked = self.simulation.is_walked
+            && !is_exploring
+            && self.tally.is_none()
+            && self.walked <= MOST_WALKED;
+        if is_walked {
+            self.walks.push(Walk {
+                initial: start,
+                steps: Vec::new(),
+            });
+        }
         machine.simulation.steps.clear();
         let count = actions.len();
         let mut step = 0;
@@ -1014,7 +1052,9 @@ impl Run<'_, '_> {
                 machine.next.fill(UNASSIGNED);
             }
             let generation = machine.begin_generation(false);
+            let mut tried = Vec::new();
             for _ in 0..count {
+                tried.push(index);
                 machine.deferred = None;
                 let epoch = machine.next_epoch();
                 machine.set_current(&current, epoch);
@@ -1050,6 +1090,9 @@ impl Run<'_, '_> {
                 match walked {
                     Ok(()) => {}
                     Err(Bail(reason @ (VIOLATED | ACTION_VIOLATED))) => {
+                        if is_walked {
+                            self.walk(tried, None);
+                        }
                         let (successor, owner) = std::mem::take(&mut self.violated);
                         path.push(&successor, index as u32);
                         let kind = if reason == VIOLATED {
@@ -1138,6 +1181,9 @@ impl Run<'_, '_> {
                 continue;
             }
             if self.next_states.is_empty() {
+                if is_walked {
+                    self.walk(tried, None);
+                }
                 if self.check_deadlock {
                     let kind = ViolationKind::Deadlock {
                         accepted: None,
@@ -1158,6 +1204,9 @@ impl Run<'_, '_> {
             };
             if is_exploring {
                 index = actions_of_states[chosen];
+            }
+            if is_walked {
+                self.walk(tried, Some(chosen));
             }
             if let Some(deferred) = self.deferred[chosen].take() {
                 machine.simulation.action = None;
@@ -1228,6 +1277,22 @@ impl Run<'_, '_> {
             })?;
         }
         Ok(false)
+    }
+
+    fn walk(&mut self, tried: Vec<usize>, chosen: Option<usize>) {
+        self.walked += 1;
+        if self.walked > MOST_WALKED {
+            self.walks = Vec::new();
+            return;
+        }
+        let kept = self.next_states.len();
+        if let Some(walk) = self.walks.last_mut() {
+            walk.steps.push(WalkStep {
+                tried,
+                kept,
+                chosen,
+            });
+        }
     }
 
     fn note_failure(

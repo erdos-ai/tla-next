@@ -1613,10 +1613,19 @@ fn check_spec(
     if dfid.is_some() && simulation.is_some() {
         return report_not_native(printer, "DFID with simulation");
     }
-    // TLC's simulator also prints a coverage report, which the coverage pass, a replay of the
-    // model checker's search, doesn't count.
-    if args.has("-coverage") && simulation.is_some() {
-        return report_not_native(printer, "coverage of a simulation");
+    if args.has("-coverage") {
+        match &simulation {
+            Some(simulation) if simulation.traces.is_none() => {
+                return report_not_native(
+                    printer,
+                    "coverage of a simulation without end, which TLC reports part way through",
+                );
+            }
+            Some(simulation) if simulation.is_generated => {
+                return report_not_native(printer, "coverage of a generated simulation");
+            }
+            _ => {}
+        }
     }
     // -difftrace changes how TLC prints a trace, which the binary follows for the model
     // checker's traces alone: the simulator also leaves out stuttering steps, DFID diffs the
@@ -2417,15 +2426,6 @@ fn check_spec(
         // TLC rejects a temporal formula as it builds its liveness checker, which a simulation
         // builds only as it checks a trace.
         Ok(Read::Failed(failure))
-            if simulation.is_some()
-                && failure
-                    .error
-                    .as_ref()
-                    .is_some_and(|coded| coded.text.contains("emporal formula")) =>
-        {
-            return report_not_native(printer, "a simulation of a temporal formula TLC rejects");
-        }
-        Ok(Read::Failed(failure))
             if dfid.is_some()
                 && failure
                     .error
@@ -2571,10 +2571,10 @@ fn check_spec(
         }
     }
     // The front end gives a spec without variables FALSE for Init and Next, whether or not the
-    // configuration names a next-state relation, but DFIDModelChecker reports success right after
+    // specification has a next-state relation, but DFIDModelChecker reports success right after
     // the initial states only where TLC has no action (`getActions().length == 0`).
-    if dfid.is_some() && ir.variables.is_empty() {
-        return report_not_native(printer, "DFID of a spec without variables");
+    if dfid.is_some() && ir.variables.is_empty() && !front.has_next {
+        ir.model.next = None;
     }
     // DFIDModelChecker keeps no worker of its own in `workers` before it searches, which
     // TLCGetOrDefault, as _Track applies it, then fails to read.
@@ -2917,6 +2917,13 @@ fn check_spec(
             workers,
             is_continued: args.has("-continue"),
             start,
+            coverage: args
+                .has("-coverage")
+                .then(|| crate::simulation::SimulationCoverage {
+                    directories: directories.iter().map(Path::new).collect(),
+                    internal_invariants: invariants.len(),
+                    countdown: coverage::get_countdown(args).unwrap_or(0),
+                }),
         };
         return check_simulation(printer, &ir, simulating);
     }
@@ -2946,9 +2953,6 @@ fn check_spec(
     // Under -continue TLC reports each invariant and action property violated with its trace and
     // goes on. Where it checks more than those, the binary doesn't follow.
     let is_continued = args.has("-continue");
-    if dfid.is_some() && is_continued && !args.has("-noGenerateSpecTE") {
-        return report_not_native(printer, "DFID continuation with trace files");
-    }
     if is_continued {
         let model = &ir.model;
         let is_built_in = |names: &[&str]| {
@@ -4229,10 +4233,10 @@ fn check_spec(
             store,
             holds_collapsed,
         } => {
-            if holds_collapsed || !args.has("-noGenerateSpecTE") {
+            if holds_collapsed {
                 return report_not_native(
                     printer,
-                    "DFID incomplete initial state with unrenderable values or trace files",
+                    "DFID incomplete initial state with unrenderable values",
                 );
             }
             let text = match crate::trace::incomplete_initial_text(&ir, &store, &state) {
@@ -4261,8 +4265,9 @@ fn check_spec(
                     "DFID incomplete trace holds a value whose printed shape is not retained",
                 );
             }
-            if !args.has("-noGenerateSpecTE") || !dumps.is_empty() {
-                return report_not_native(printer, "DFID incomplete trace with trace files");
+            // TLC trace exploration ignores TLC_STATE_PRINT1, and DFID skips the postcondition that writes the trace .bin.
+            if dumps.has_command_line_dumps() {
+                return report_not_native(printer, "DFID incomplete trace with -dumpTrace");
             }
             return print_dfid_incomplete(
                 printer,
@@ -4443,13 +4448,22 @@ fn check_spec(
             threads,
         ))
     } else if dfid.is_some() {
-        crate::summary::dfid_fingerprint_distance(&fingerprints)
+        match crate::summary::dfid_fingerprint_distance(&fingerprints) {
+            Some(distance) if distance > 0 => Some(distance as u64),
+            // `reportSuccess` divides 1 by the distance, which throws before it reports success.
+            Some(0) if counts.generated > 0 => {
+                return print_dfid_division_by_zero(
+                    printer,
+                    counts.generated,
+                    counts.distinct,
+                    start,
+                );
+            }
+            _ => return report_not_native(printer, "DFID fingerprint distance is negative"),
+        }
     } else {
         fingerprint_distance(counts.distinct, counts.generated, &fingerprints, threads)
     };
-    if dfid.is_some() && distance.is_none() {
-        return report_not_native(printer, "DFID fingerprint distance is nonpositive");
-    }
     let optimistic = format!("val = {}", format_probability(optimistic));
     let actual =
         if counts.distinct == 0 && (args.distributed || dfid.is_some() && counts.generated == 0) {
@@ -4657,6 +4671,30 @@ fn print_dfid_initial_failure(
     );
     print_finished(printer, start);
     Ok(75)
+}
+
+fn print_dfid_division_by_zero(
+    printer: &mut Printer,
+    generated: u64,
+    distinct: u64,
+    start: Instant,
+) -> i32 {
+    printer.outcome.status = Some("error");
+    printer.report(
+        code::GENERAL,
+        "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.ArithmeticException\n: Division by zero",
+    );
+    if printer.is_tool {
+        let date = printer.date();
+        printer.print(2206, Level::None, &format!("Progress(-1) at {date}: {generated} states generated, {distinct} distinct states found, -1 states left on queue."));
+    }
+    printer.print(
+        2204,
+        Level::None,
+        &format!("{generated} states generated, {distinct} distinct states found."),
+    );
+    print_finished(printer, start);
+    255
 }
 
 fn print_dfid_initial_invariant_failure(

@@ -232,7 +232,18 @@ fn reads_the_command_line_as_tlc() {
         ),
         (
             &["-simulate", "-coverage", "1", "TCommit"],
-            "coverage of a simulation",
+            "coverage of a simulation without end, which TLC reports part way through",
+        ),
+        (
+            &[
+                "-simulate",
+                "num=3",
+                "-generate",
+                "-coverage",
+                "1",
+                "TCommit",
+            ],
+            "coverage of a generated simulation",
         ),
         (&["TCommit.cfg"], "a module named as a configuration file"),
     ] {

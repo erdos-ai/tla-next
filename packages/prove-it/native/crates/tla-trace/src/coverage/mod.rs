@@ -67,12 +67,50 @@ impl Rebuilder<'_> {
             let mut tool = Tool::new(&sem, old, ir.model.is_warning_enabled);
             run(&mut tool, &plan, polynomial)
         });
-        result.map_err(|halt| match halt {
-            Halt::No(why) => Unsupported(why),
-            Halt::Fail(why) => Unsupported(format!("a failure TLC reports: {why}")),
-            Halt::Stop => Unsupported("a search the pass stopped early".into()),
-        })
+        result.map_err(to_unsupported)
     }
+
+    /// Replay requires walks recorded in TLC's single-worker simulation order.
+    pub fn simulation_coverage(
+        &mut self,
+        sources: &dyn Fn(&str) -> Option<String>,
+        internal_invariants: usize,
+        walks: &[Walk],
+    ) -> Result<CoverageReport, Unsupported> {
+        let ir = self.evaluator().ir;
+        decline_unported(ir)?;
+        let old = std::mem::replace(self.evaluator(), crate::eval::Evaluator::new(ir));
+        let mut sem = Sem::new(ir, sources);
+        let result = Plan::new(&mut sem, internal_invariants).and_then(|plan| {
+            let mut tool = Tool::new(&sem, old, ir.model.is_warning_enabled);
+            replay(&mut tool, &plan, walks)
+        });
+        result.map_err(to_unsupported)
+    }
+}
+
+fn to_unsupported(halt: Halt) -> Unsupported {
+    match halt {
+        Halt::No(why) => Unsupported(why),
+        Halt::Fail(why) => Unsupported(format!("a failure TLC reports: {why}")),
+        Halt::Stop => Unsupported("a search the pass stopped early".into()),
+    }
+}
+
+/// `initial` indexes the initial states in model order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Walk {
+    pub initial: usize,
+    pub steps: Vec<WalkStep>,
+}
+
+/// `tried` indexes TLC's actions. `kept` counts retained successors of the last action.
+/// `chosen` indexes those successors, or is `None` at trace end.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WalkStep {
+    pub tried: Vec<usize>,
+    pub kept: usize,
+    pub chosen: Option<usize>,
 }
 
 /// FxHash's step, for the pass's maps of numbers, whose lookups SipHash would mostly spend.
@@ -383,6 +421,167 @@ fn label(sem: &Sem, def: DefId, pred: SId) -> Result<String, Halt> {
 
 fn run(tool: &mut Tool, plan: &Plan, polynomial: Option<usize>) -> Result<CoverageReport, Halt> {
     let sem = tool.sem;
+    let roots = make_roots(tool, plan)?;
+    let mut search = Search {
+        roots: &roots,
+        queue: Queue::new(),
+        records: Vec::new(),
+        seen: HashSet::default(),
+        fingerprints: Fingerprints::new(Polynomial::get(polynomial.unwrap_or(0))),
+        generated: 0,
+        distinct: hll::Distinct::new(tool.width, polynomial),
+        order: tlc_order(sem.ir),
+        check_deadlock: sem.ir.model.check_deadlock,
+    };
+    let ending = search.run(tool)?;
+    let generated = search.generated;
+    let distinct = search.seen.len() as u64;
+    // TLC omits coverage for initial invariant violations and models with no actions.
+    if matches!(ending, Ending::InitialViolation) || roots.actions.is_empty() {
+        return Ok(CoverageReport {
+            messages: Vec::new(),
+            generated,
+            distinct,
+        });
+    }
+    tool.mismatch_check()?;
+    let Some(counts) = search.distinct.counts() else {
+        return Err(Halt::No(
+            "without -fp, estimates that differ by the polynomial TLC draws".into(),
+        ));
+    };
+    let messages = report(tool, plan, &roots, &search.order, &counts)?;
+    Ok(CoverageReport {
+        messages,
+        generated,
+        distinct,
+    })
+}
+
+// TLC counts each successor as generated and each retained successor as distinct.
+fn replay(tool: &mut Tool, plan: &Plan, walks: &[Walk]) -> Result<CoverageReport, Halt> {
+    let sem = tool.sem;
+    let roots = make_roots(tool, plan)?;
+    if roots.actions.len() != sem.ir.model.actions.len() {
+        return no("actions the pass splits otherwise than the engine");
+    }
+    let empty: St = vec![None; tool.width];
+    let mut initial = Vec::new();
+    tool.init_states(&roots.inits, &mut |_: &mut Tool, state: &St| {
+        initial.push(state.clone());
+        Ok(())
+    })?;
+    let mut generated = initial.len() as u64;
+    let mut in_model = Vec::new();
+    for state in initial {
+        if state.iter().any(Option::is_none) {
+            return no("an initial state TLC finds incomplete");
+        }
+        for invariant in &roots.invariants {
+            // TLC returns before it reports, where an initial state violates an invariant.
+            if !tool.is_valid(invariant, &state, Some(&empty))? {
+                return Ok(CoverageReport {
+                    messages: Vec::new(),
+                    generated,
+                    distinct: 0,
+                });
+            }
+        }
+        if is_in(tool, &roots.constraints, &state, None)? {
+            in_model.push(state);
+        }
+    }
+    let unfollowed = || no("a trace the pass doesn't walk as the engine did");
+    'walks: for walk in walks {
+        let Some(state) = in_model.get(walk.initial) else {
+            return unfollowed();
+        };
+        let mut current = state.clone();
+        for step in &walk.steps {
+            let mut kept = Vec::new();
+            for (position, &index) in step.tried.iter().enumerate() {
+                let Some(action) = roots.actions.get(index) else {
+                    return unfollowed();
+                };
+                kept.clear();
+                let mut violated = false;
+                let mut functor = |tool: &mut Tool, next: &St| -> Result<(), Halt> {
+                    tool.count_root(action.cm);
+                    generated += 1;
+                    if next.iter().any(Option::is_none) {
+                        return no("a successor TLC finds incomplete");
+                    }
+                    for invariant in &roots.invariants {
+                        if !tool.is_valid(invariant, next, Some(&empty))? {
+                            violated = true;
+                            return Err(Halt::Stop);
+                        }
+                    }
+                    if is_in(tool, &roots.constraints, next, None)?
+                        && is_in(tool, &roots.action_constraints, &current, Some(next))?
+                    {
+                        tool.count_distinct(action.cm);
+                        kept.push(next.clone());
+                    }
+                    Ok(())
+                };
+                match tool.next_states(action, &current, &mut functor) {
+                    Ok(_) => {}
+                    Err(Halt::Stop) if violated => {}
+                    Err(halt) => return Err(halt),
+                }
+                let is_last = position + 1 == step.tried.len();
+                if violated {
+                    if !is_last || step.chosen.is_some() {
+                        return unfollowed();
+                    }
+                    break 'walks;
+                }
+                if !is_last && !kept.is_empty() {
+                    return unfollowed();
+                }
+            }
+            if kept.len() != step.kept {
+                return unfollowed();
+            }
+            match step.chosen {
+                Some(chosen) => match kept.get(chosen) {
+                    Some(next) => current = next.clone(),
+                    None => return unfollowed(),
+                },
+                None => break,
+            }
+        }
+    }
+    if roots.actions.is_empty() {
+        return Ok(CoverageReport {
+            messages: Vec::new(),
+            generated,
+            distinct: 0,
+        });
+    }
+    tool.mismatch_check()?;
+    // The simulator counts no state's variables: their counts stay zero.
+    let counts = vec![0; sem.ir.variables.len()];
+    let messages = report(tool, plan, &roots, &tlc_order(sem.ir), &counts)?;
+    Ok(CoverageReport {
+        messages,
+        generated,
+        distinct: 0,
+    })
+}
+
+fn is_in(tool: &mut Tool, constraints: &[Action], s0: &St, s1: Option<&St>) -> Result<bool, Halt> {
+    for constraint in constraints {
+        if !tool.is_in(constraint, s0, s1)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn make_roots(tool: &mut Tool, plan: &Plan) -> Result<Roots, Halt> {
+    let sem = tool.sem;
     let mut split = Vec::new();
     split_actions(tool, plan.next, &Ctx::default(), None, &mut split)?;
     let mut primed = HashSet::new();
@@ -519,37 +718,19 @@ fn run(tool: &mut Tool, plan: &Plan, polynomial: Option<usize>) -> Result<Covera
             .map(|&(pred, _)| root(pred, model::NO_CM)),
     );
     tool.model = model;
-    let mut search = Search {
-        roots: &roots,
-        queue: Queue::new(),
-        records: Vec::new(),
-        seen: HashSet::default(),
-        fingerprints: Fingerprints::new(Polynomial::get(polynomial.unwrap_or(0))),
-        generated: 0,
-        distinct: hll::Distinct::new(tool.width, polynomial),
-        order: tlc_order(sem.ir),
-        check_deadlock: sem.ir.model.check_deadlock,
-    };
-    let ending = search.run(tool)?;
-    let generated = search.generated;
-    let distinct = search.seen.len() as u64;
-    // TLC prints no report where an initial state violates an invariant, or there are no
-    // actions.
-    if matches!(ending, Ending::InitialViolation) || roots.actions.is_empty() {
-        return Ok(CoverageReport {
-            messages: Vec::new(),
-            generated,
-            distinct,
-        });
-    }
-    tool.mismatch_check()?;
-    let Some(counts) = search.distinct.counts() else {
-        return Err(Halt::No(
-            "without -fp, estimates that differ by the polynomial TLC draws".into(),
-        ));
-    };
+    Ok(roots)
+}
+
+fn report(
+    tool: &mut Tool,
+    plan: &Plan,
+    roots: &Roots,
+    order: &[usize],
+    counts: &[i64],
+) -> Result<Vec<CoverageMessage>, Halt> {
+    let sem = tool.sem;
     let mut messages = Vec::new();
-    for &position in &search.order {
+    for &position in order {
         let place = describe(sem, Some(plan.variables[position]));
         let name = sem.text(sem.ir.variables[position]);
         messages.push(CoverageMessage {
@@ -575,11 +756,7 @@ fn run(tool: &mut Tool, plan: &Plan, polynomial: Option<usize>) -> Result<Covera
             .into_iter()
             .map(|(code, text)| CoverageMessage { code, text }),
     );
-    Ok(CoverageReport {
-        messages,
-        generated,
-        distinct,
-    })
+    Ok(messages)
 }
 
 fn tlc_order(ir: &tla_ir::Ir) -> Vec<usize> {

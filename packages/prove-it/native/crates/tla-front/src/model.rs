@@ -107,6 +107,8 @@ pub struct LoweredModel {
     /// The configuration's NEXT: its name, the module it is written in and where its body is,
     /// as `initial_action` gives Init's, for `-debugger`. None for a SPECIFICATION's.
     pub next_action: Option<(String, String, [i32; 4])>,
+    /// The IR uses FALSE for Next in variable-free specs even when a next-state relation exists.
+    pub has_next: bool,
     /// SANY's warnings as the library's check prints them where its caller didn't print SANY's
     /// report (`formatSanyWarnings`), or none.
     pub sany_warnings: Vec<String>,
@@ -1851,6 +1853,7 @@ fn lower_ranked(
                 initial_label,
                 initial_action,
                 next_action,
+                has_next: specification.next.is_some(),
             },
             startup,
         ))
