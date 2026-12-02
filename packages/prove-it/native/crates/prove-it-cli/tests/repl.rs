@@ -354,7 +354,10 @@ fn reads_a_system_property_the_command_line_sets_once_tlcset_sets_it() {
         .output()
         .expect("the binary runs");
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "<<TRUE, \"7\">>\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("<<TRUE, \"7\">>{EOL}")
+    );
 }
 
 #[test]
