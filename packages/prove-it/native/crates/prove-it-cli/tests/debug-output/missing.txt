@@ -1,0 +1,9 @@
+1	entering printMessage(int, String[]) with errorCode 2262
+1	leaving printError(int, String[]) with errorCode 
+1	entering printError(int, String[]) with errorCode 1102
+1	entering MP.getMessage() with error code 1102 and 1 parameters
+1	param 0: 'Error: Missing input TLA+ module.'
+1	Leaving getMessage()
+Error: Error: Missing input TLA+ module.
+Usage: java tlc2.TLC [-help] [-option] inputfile
+1	leaving printError(int, String[])

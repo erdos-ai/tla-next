@@ -48,11 +48,22 @@ impl Rebuilder<'_> {
         sources: &dyn Fn(&str) -> Option<String>,
         polynomial: Option<usize>,
     ) -> Result<CoverageReport, Unsupported> {
+        self.coverage_with_invariants(sources, polynomial, 0)
+    }
+
+    /// The last invariants came from the command line; TLC checks these internal actions
+    /// without creating or reporting cost models for them.
+    pub fn coverage_with_invariants(
+        &mut self,
+        sources: &dyn Fn(&str) -> Option<String>,
+        polynomial: Option<usize>,
+        internal_invariants: usize,
+    ) -> Result<CoverageReport, Unsupported> {
         let ir = self.evaluator().ir;
         decline_unported(ir)?;
         let old = std::mem::replace(self.evaluator(), crate::eval::Evaluator::new(ir));
         let mut sem = Sem::new(ir, sources);
-        let result = Plan::new(&mut sem).and_then(|plan| {
+        let result = Plan::new(&mut sem, internal_invariants).and_then(|plan| {
             let mut tool = Tool::new(&sem, old, ir.model.is_warning_enabled);
             run(&mut tool, &plan, polynomial)
         });
@@ -132,49 +143,58 @@ struct Plan {
     inits: Vec<(SId, String)>,
     next: SId,
     invariants: Vec<(SId, DefId)>,
+    internal_invariants: Vec<(SId, DefId)>,
     action_constraints: Vec<(SId, DefId)>,
     constraints: Vec<(SId, DefId)>,
     variables: Vec<SourceRange>,
 }
 
 impl Plan {
-    fn new(sem: &mut Sem) -> Result<Plan, Halt> {
+    fn new(sem: &mut Sem, internal_invariants: usize) -> Result<Plan, Halt> {
         let ir = sem.ir;
         let mut inits = Vec::new();
         init_definitions(sem, ir.model.init, &mut inits)?;
         let next = sem
             .expression(ir.model.next.expect("a next-state relation"))
             .map_err(unsupported)?;
-        let named =
-            |names: &[tla_ir::ConfigName], sem: &mut Sem| -> Result<Vec<(SId, DefId)>, Halt> {
-                let mut list = Vec::new();
-                for name in names {
-                    let Some(index) = name.definition else {
-                        return no("a configured name without a definition");
-                    };
-                    let def = sem.global(index).map_err(unsupported)?;
-                    // TLC computes a constant one as it starts and checks nothing of it after.
-                    if sem.def(def).is_constant {
-                        continue;
-                    }
-                    list.push((sem.def(def).body.expect("a body"), def));
+        let named = |names: &[tla_ir::ConfigName],
+                     sem: &mut Sem,
+                     internal: bool|
+         -> Result<Vec<(SId, DefId)>, Halt> {
+            let mut list = Vec::new();
+            for name in names {
+                let Some(index) = name.definition else {
+                    return no("a configured name without a definition");
+                };
+                let def = sem.global(index).map_err(unsupported)?;
+                // TLC computes a constant one as it starts and checks nothing of it after.
+                if !internal && sem.def(def).is_constant {
+                    continue;
                 }
-                Ok(list)
-            };
+                list.push((sem.def(def).body.expect("a body"), def));
+            }
+            Ok(list)
+        };
         let invariants: Vec<tla_ir::ConfigName> = ir
             .model
             .invariants
             .iter()
             .map(|invariant| invariant.root.clone())
             .collect();
-        let invariants = named(&invariants, sem)?;
-        let action_constraints = named(&ir.model.action_constraints, sem)?;
-        let constraints = named(&ir.model.constraints, sem)?;
+        let Some(configured_count) = invariants.len().checked_sub(internal_invariants) else {
+            return no("a runtime invariant missing from the cost model");
+        };
+        let (configured, internal) = invariants.split_at(configured_count);
+        let invariants = named(configured, sem, false)?;
+        let internal_invariants = named(internal, sem, true)?;
+        let action_constraints = named(&ir.model.action_constraints, sem, false)?;
+        let constraints = named(&ir.model.constraints, sem, false)?;
         let variables = sem.variable_places().map_err(unsupported)?;
         Ok(Plan {
             inits,
             next,
             invariants,
+            internal_invariants,
             action_constraints,
             constraints,
             variables,
@@ -492,6 +512,12 @@ fn run(tool: &mut Tool, plan: &Plan, polynomial: Option<usize>) -> Result<Covera
     roots
         .report
         .extend(roots.constraints.iter().map(|action| action.cm));
+    // CostModelCreator skips internal actions when it creates and reports cost models.
+    roots.invariants.extend(
+        plan.internal_invariants
+            .iter()
+            .map(|&(pred, _)| root(pred, model::NO_CM)),
+    );
     tool.model = model;
     let mut search = Search {
         roots: &roots,

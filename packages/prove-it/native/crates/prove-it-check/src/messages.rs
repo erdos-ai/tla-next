@@ -88,7 +88,21 @@ pub struct Output<'o> {
 
 /// The codes TLC prints only through `MP.printMessage`, `printState` or `printWarning`, each of
 /// which -suppressMessages silences, as its every caller does at d8fb231.
-const SUPPRESSIBLE_CODES: [u32; 8] = [2149, 2190, 2191, 2193, 2194, 2199, 2217, 2268];
+const SUPPRESSIBLE_CODES: &[u32] = &[
+    2149,
+    STARTING,
+    FINISHED,
+    MODEL_CHECKING,
+    2190,
+    2191,
+    2193,
+    2194,
+    2199,
+    PROGRESS,
+    2217,
+    VERSION,
+    2268,
+];
 
 /// The codes TLC prints only through `MP.printError`, which -suppressMessages leaves alone.
 const UNSUPPRESSED_CODES: [u32; 3] = [2110, 2121, 2404];
@@ -270,6 +284,7 @@ pub fn is_controlled_code(code: i32) -> bool {
 pub struct Printer<'o> {
     pub(crate) debugger: Option<tla_dap::Debugger>,
     pub is_tool: bool,
+    pub is_debug: bool,
     pub is_continued: bool,
     continued_violations: usize,
     last_message: Option<u32>,
@@ -304,6 +319,7 @@ impl<'o> Printer<'o> {
     pub fn new(is_tool: bool, is_warning_enabled: bool, output: &'o mut Output<'_>) -> Self {
         Self {
             is_tool,
+            is_debug: false,
             is_continued: false,
             continued_violations: 0,
             last_message: None,
@@ -484,11 +500,84 @@ impl<'o> Printer<'o> {
         (is_named_utc && self.host.zone().is_utc()).then(|| format_java_date(self.host.now()))
     }
 
+    /// `DebugPrinter.print(String)` on TLC's main thread.
+    pub fn debug(&mut self, message: &str) {
+        if self.is_debug {
+            self.line(&format!("1\t{message}"));
+        }
+    }
+
     pub fn print(&mut self, code: u32, level: Level, text: &str) {
         self.print_with_progress(code, level, text, || None);
     }
 
     pub fn print_with_progress(
+        &mut self,
+        code: u32,
+        level: Level,
+        text: &str,
+        progress: impl FnOnce() -> Option<Progress>,
+    ) {
+        if self.is_debug
+            && !(matches!(
+                code,
+                STARTING | STARTING_SANY | SANY_FINISHED | COMPUTING_INIT
+            ) || self.suppressed.contains(&code) && level == Level::None)
+        {
+            self.decline(&format!("-debug parameters for TLC message {code}"));
+            return;
+        }
+        self.print_parameters_with_progress(code, level, text, &[], progress);
+    }
+
+    /// The parameter list is visible to `MP.getMessage` under -debug, even when formatted text
+    /// repeats or omits its arguments.
+    pub fn print_parameters(&mut self, code: u32, level: Level, text: &str, parameters: &[&str]) {
+        self.print_parameters_with_progress(code, level, text, parameters, || None);
+    }
+
+    pub fn print_parameters_with_progress(
+        &mut self,
+        code: u32,
+        level: Level,
+        text: &str,
+        parameters: &[&str],
+        progress: impl FnOnce() -> Option<Progress>,
+    ) {
+        if !self.is_debug {
+            self.print_formatted(code, level, text, progress);
+            return;
+        }
+        let (enter, leave) = match level {
+            Level::None => (
+                "printMessage(int, String[])",
+                "leaving printError(int, String[]) with errorCode ",
+            ),
+            Level::Error => (
+                "printError(int, String[])",
+                "leaving printError(int, String[])",
+            ),
+            _ => {
+                self.decline("-debug output from a warning or trace");
+                return;
+            }
+        };
+        self.debug(&format!("entering {enter} with errorCode {code}"));
+        if level == Level::Error || !self.suppressed.contains(&code) {
+            self.debug(&format!(
+                "entering MP.getMessage() with error code {code} and {} parameters",
+                parameters.len()
+            ));
+            for (i, p) in parameters.iter().enumerate() {
+                self.debug(&format!("param {i}: '{p}'"));
+            }
+            self.debug("Leaving getMessage()");
+        }
+        self.print_formatted(code, level, text, progress);
+        self.debug(leave);
+    }
+
+    fn print_formatted(
         &mut self,
         code: u32,
         level: Level,
@@ -602,10 +691,11 @@ impl<'o> Printer<'o> {
     }
 
     pub fn print_initial_progress(&mut self, count: u64) {
-        self.print_with_progress(
+        self.print_parameters_with_progress(
             COMPUTING_INIT_PROGRESS,
             Level::None,
             &format!("Computed {count} initial states..."),
+            &[&count.to_string()],
             || Some(Progress::InitialStatesCount(count)),
         );
     }

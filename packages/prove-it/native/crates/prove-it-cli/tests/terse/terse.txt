@@ -1,0 +1,10 @@
+<<SUBSET {1, 2}, [u: {1}, v: {0}], (1..2 \X {3}), [{1} -> {2}], <<1, 2>>, {3, 4}>>
+[z \in SUBSET {1} |-> <expression line 6, col 41 to line 6, col 41 of module Terse>]
+"one"  SUBSET (0..1)
+"[z: SUBSET {0}]"
+<<SUBSET {}, {{}}>>
+[Nat -> {}]
+[z \in Nat |-> <expression line 11, col 34 to line 11, col 41 of module Terse>]
+SUBSET {0}
+<<SUBSET {0}, "SUBSET {0}">>
+"[b: {1}, a: SUBSET {[b |-> 2, a |-> 3]}]"

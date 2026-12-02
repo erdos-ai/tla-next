@@ -151,6 +151,31 @@ impl<'ir> Rebuilder<'ir> {
         })
     }
 
+    /// TLCStateMut.toString evaluates the VIEW again on the concrete state, including
+    /// when symmetry made its fingerprint come from another representative.
+    pub fn printed_view(
+        &mut self,
+        state: &[Option<Value>],
+        level: i32,
+    ) -> Result<Option<String>, Unsupported> {
+        self.evaluator.printed_view(state, level)
+    }
+
+    /// A simulated state whose value shapes survived storage; its actual path need not be
+    /// reproducible by walking the next-state relation.
+    pub fn printed_store_view(
+        &mut self,
+        store: &Store,
+        state: &[Id],
+        level: i32,
+    ) -> Result<Option<String>, Unsupported> {
+        let state = state
+            .iter()
+            .map(|&id| from_store(store, id).map(Some))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.printed_view(&state, level)
+    }
+
     /// Takes TLC's set of fingerprints when the search stopped at an invariant that fails to
     /// evaluate, sorted (`Violation::fingerprints`), which TLC's replay of the expansion tests
     /// each successor against.
@@ -644,6 +669,10 @@ impl<'ir> Rebuilder<'ir> {
                     return unsupported("a successor whose checks no longer fail");
                 }
             } else if is_in_model(evaluator, &rebuilt)? {
+                // TLCTrace finds the final successor by equality. Only the receiver
+                // caches a SetPredValue's enumeration, not the candidate it prints.
+                let _candidate = (is_held && rebuilt.len() > 1 && tla_values::written::is_terse())
+                    .then(crate::eval::rollback_filter_conversions);
                 settle_recovered(evaluator, &self.key, &rebuilt[rebuilt.len() - 1])?;
             } else if is_held && is_checked {
                 // A violating state outside the model isn't fingerprinted, but TLC's checks of it

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::clock::Instant;
 
-use tla_ir::{Index, Ir, LiveTerm, Model, PredicateForm, StartupCheck, StartupEvaluation};
+use tla_ir::{Index, Ir, LiveTerm, Model, NodeId, PredicateForm, StartupCheck, StartupEvaluation};
 use tla_live::{Event, Liveness, Term, Verdict};
 use tla_values::fingerprint::{
     Dense, Entries, Fingerprints, Overlaid, Parent, Polynomial, SharedFingerprints,
@@ -64,6 +64,18 @@ pub struct Adopter(pub Arc<dyn Fn(Index) -> Option<bool> + Send + Sync>);
 impl std::fmt::Debug for Adopter {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("Adopter")
+    }
+}
+
+/// Rebuild a pure print operand before interning loses the class of its nested values.
+pub type RenderTerse = dyn Fn(NodeId, &Store, &[Id], &[Id], bool) -> Option<Vec<u16>> + Send + Sync;
+
+#[derive(Clone)]
+pub struct TersePrinter(pub Arc<RenderTerse>);
+
+impl std::fmt::Debug for TersePrinter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TersePrinter")
     }
 }
 
@@ -137,6 +149,7 @@ pub struct Settings {
     /// Computes a constant definition TLC computes as it starts where the engine fails on it
     /// (`Adopter`).
     pub adopter: Option<Adopter>,
+    pub terse_printer: Option<TersePrinter>,
     /// `-checkpoint`: where and how often the search writes what it has found as a level starts
     /// (`crate::checkpoint`).
     pub checkpoint: Option<crate::checkpoint::CheckpointTo>,
@@ -263,6 +276,7 @@ impl Default for Settings {
             large_region_advice: None,
             json_files: JsonFiles::System,
             adopter: None,
+            terse_printer: None,
             checkpoint: None,
             recover: None,
         }
@@ -5748,6 +5762,11 @@ fn restore_checkpoint(
     Ok(())
 }
 
+pub(crate) const DISTRIBUTED_WORKER_PRINT: Bail =
+    Bail("unsupported: -terse output on a distributed worker's stdout");
+const DISTRIBUTED_WORKER_STARTUP: Bail =
+    Bail("unsupported: a distributed worker's startup with expanded values");
+
 fn ranked_store(ir: &Ir) -> Store {
     let ranked: Vec<Vec<u16>> = (0..ir.ranked_count)
         .map(|text| ir.get_text_units(text))
@@ -5764,6 +5783,7 @@ fn search_compiler<'a>(ir: &'a Ir, store: &'a mut Store, settings: &Settings) ->
     compiler.is_native = settings.is_violation_reported;
     compiler.json_files = settings.json_files.clone();
     compiler.adopter = settings.adopter.clone();
+    compiler.terse_printer = settings.terse_printer.clone();
     compiler
 }
 
@@ -5833,7 +5853,8 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             "DFID with random draws, register writes, or JSON files".into(),
         );
     }
-    let portable_startup = !compiler.is_printing && compiler.adopted.is_empty();
+    let has_adopted_constants = !compiler.adopted.is_empty();
+    let portable_startup = !compiler.is_printing && !has_adopted_constants;
     let is_distinct_read = compiler.is_distinct_read;
     let is_count_read = compiler.is_count_read;
     let is_trace_read = compiler.is_trace_read;
@@ -6194,6 +6215,54 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 machine.set_current(&state, epoch);
                 search.visit_initial(&mut machine, &context)?;
             }
+        } else if settings.distributed.is_some() {
+            let mut stopped = None;
+            let walk = (context.init)(&mut machine, &mut |machine: &mut Machine<'_>| {
+                machine.is_before_initial_state = false;
+                if stopped.is_some() {
+                    return Err(Bail(
+                        "another initial state after a distributed initial violation",
+                    ));
+                }
+                let visit = search.visit_initial(machine, &context);
+                if let Err(bail) = visit
+                    && search.violation.as_ref().is_some_and(|found| {
+                        matches!(
+                            found.kind,
+                            ViolationKind::InitialInvariant(_) | ViolationKind::InitialPredicate(_)
+                        )
+                    })
+                {
+                    // TLCServer's first functor keeps the error and lets Init finish.
+                    stopped = Some(bail);
+                    return Ok(());
+                }
+                visit
+            });
+            if let Some(bail) = stopped {
+                let reason = if walk.is_err() {
+                    Some("the rest of Init after a distributed initial violation")
+                } else if search
+                    .violation
+                    .as_ref()
+                    .is_some_and(|found| found.counts.distinct == search.states.count() as u64)
+                {
+                    Some("a distributed initial violation outside the model constraints")
+                } else if machine.random.state() != startup_random {
+                    Some(
+                        "a distributed initial violation after a random draw in Init or its checks",
+                    )
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    search.violation = None;
+                    return Err(Bail(reason));
+                }
+                return Err(bail);
+            }
+            walk?;
+            machine.is_before_initial_state = false;
         } else {
             (context.init)(&mut machine, &mut |machine: &mut Machine<'_>| {
                 machine.is_before_initial_state = false;
@@ -6677,6 +6746,37 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             search.recovered_initial = Some(count as u64);
             search.set_distinct(&mut machine, count)?;
         }
+        // TLCApp applies -terse only on the server. A worker separately computes its
+        // constants before evaluating successors and checking their invariants.
+        let _worker_values = if settings.distributed.is_some()
+            && settings.terse_printer.is_some()
+            && (is_ranking || is_printing)
+            && search.expanding < search.states.count()
+        {
+            let entered =
+                tla_values::written::current().map(|journal| journal.enter_expanding_values());
+            if has_adopted_constants || !program.delegated.is_empty() {
+                return Err(DISTRIBUTED_WORKER_STARTUP);
+            }
+            machine = Machine::new(&program, std::mem::take(&mut machine.store));
+            machine.limit_memo(memo_entries);
+            let group = start(&mut machine, &context, settings, &mut Quiet, None)
+                .map_err(|_| DISTRIBUTED_WORKER_STARTUP)?;
+            if machine.declined_worker_print {
+                return Err(DISTRIBUTED_WORKER_PRINT);
+            }
+            if group
+                .as_ref()
+                .map(|group| name_group(&machine.store, group))
+                != named_group
+            {
+                return Err(DISTRIBUTED_WORKER_STARTUP);
+            }
+            machine.startup_random = machine.random.state();
+            entered
+        } else {
+            None
+        };
         let mut last_checkpoint = Instant::now();
         while search.expanding < search.states.count() {
             let expanding = search.expanding;
@@ -7047,6 +7147,12 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             symmetry: named_group.clone(),
         }
     };
+    if machine.declined_worker_print {
+        return SearchOutcome::Declined(DISTRIBUTED_WORKER_PRINT.0.into());
+    }
+    if let Err(DISTRIBUTED_WORKER_STARTUP) = result {
+        return SearchOutcome::Declined(DISTRIBUTED_WORKER_STARTUP.0.into());
+    }
     if let Some(reason) = checkpoint_declined {
         return SearchOutcome::Declined(reason.into());
     }

@@ -5,7 +5,7 @@ use tla_front::TlcVersion;
 use tla_front::errors::FrontError;
 use tla_front::model::{
     JavaProfile, LoweredModel, ModelOptions, ModelOrigin, ModelSources, StartupMessage,
-    lower_front_ranking_with_origin, may_print_constant_definitions, probe_legacy_error,
+    lower_front_with_runtime, may_print_constant_definitions, probe_legacy_error,
 };
 use tla_front::report::{ModuleOrigin, ReportOptions, SanyText, get_sany_text_of};
 use tla_front::tlc_messages::{CodedError, get_rejected_literal};
@@ -77,6 +77,42 @@ fn get_unknown_in_invariant(error: &FrontError, main_file: &str, first_line: u32
         .collect::<Option<Vec<_>>>()?
         .into_iter()
         .min()
+}
+
+/// A debugger module sees only exported names. A directly named OpDef is looked up on the
+/// root itself before TLC creates the debugger module.
+pub fn invariant_sees_local(source: &str, invariants: &[&[String]]) -> bool {
+    let Ok(module) = tla_front::lexer::tokenize(source).and_then(|tokens| {
+        tla_front::parser::parse_module_tokens(source, &tokens, TlcVersion::Master)
+    }) else {
+        return true;
+    };
+    invariants.iter().any(|values| {
+        let expression = &values[0];
+        if module
+            .definitions
+            .iter()
+            .any(|def| &*def.name == expression)
+        {
+            return false;
+        }
+        module
+            .instances
+            .iter()
+            .any(|instance| instance.is_local && instance.name.is_none())
+            || tla_front::lexer::tokenize(expression).is_ok_and(|tokens| {
+                tokens.iter().any(|token| {
+                    module
+                        .definitions
+                        .iter()
+                        .any(|def| def.is_hidden() && def.name == token.text)
+                        || module
+                            .instances
+                            .iter()
+                            .any(|inst| inst.is_local && inst.name.as_ref() == Some(&token.text))
+                })
+            })
+    })
 }
 
 pub fn insert_before_module_end(source: &str, lines: &str) -> Option<(String, u32)> {
@@ -292,9 +328,8 @@ pub fn read_front(
                 model_sources.as_ref(),
                 config_text,
                 is_warning_enabled,
-                files.directories,
+                files,
                 seed as u64,
-                files.root_extendees,
                 (&origin, true),
             )
         });
@@ -366,9 +401,8 @@ pub fn read_front(
                     model_sources.as_ref(),
                     config_text,
                     is_warning_enabled,
-                    files.directories,
+                    files,
                     seed as u64,
-                    files.root_extendees,
                     (&origin, false),
                 )
             },
@@ -513,20 +547,19 @@ fn lower(
     sources: Option<&ModelSources>,
     config_text: &str,
     is_warning_enabled: bool,
-    directories: &[String],
+    files: &Files,
     random_seed: u64,
-    root_extendees: &[&str],
     (origin, legacy_metadata): (&ModelOrigin<'_>, bool),
 ) -> Result<Option<LoweredModel>, FrontError> {
     let sources = sources.ok_or_else(|| FrontError::Config("the spec can't be read".into()))?;
-    let directories: Vec<&Path> = directories.iter().map(Path::new).collect();
+    let directories: Vec<&Path> = files.directories.iter().map(Path::new).collect();
     let options = ModelOptions {
         libraries: &directories,
         version: None,
         is_warning_enabled,
         is_spec_described: true,
         random_seed,
-        root_extendees,
+        root_extendees: files.root_extendees,
     };
     let get_startup_texts = |ir: &tla_ir::Ir, definitions: &[tla_ir::Index], interned: usize| {
         on_search_stack(|| tla_trace::get_startup_texts(ir, definitions, interned))
@@ -538,16 +571,90 @@ fn lower(
                 None => Ok(None),
             }
         } else {
-            lower_front_ranking_with_origin(
+            lower_front_with_runtime(
                 sources,
                 config_text,
                 &options,
                 &get_startup_texts,
                 Some(origin),
+                files.runtime,
             )
             .map(Some)
         }
     })
+}
+
+/// OpApplNode.toString(IValue) labels tuple elements with the semantic body's allParams.
+pub(crate) fn view_layout(
+    ir: &tla_ir::Ir,
+    spec_path: &str,
+    directories: &[String],
+    extendees: &[&str],
+    host: &dyn Host,
+) -> Option<tla_ir::ViewLayout> {
+    use tla_front::sany::generator::{GenerationOptions, generate_sany_specification};
+    use tla_front::sany::levels::{LevelCheck, check_module_levels};
+    use tla_front::sany::nodes::NodeKind;
+
+    let view = ir.model.view.as_ref()?.definition?;
+    let tla_ir::NodeKind::Definition(definition) =
+        &ir.nodes.arena[ir.definitions[view as usize] as usize].kind
+    else {
+        return None;
+    };
+    let name = &ir.texts[definition.name as usize];
+    let source = host.read_text(Path::new(spec_path))?;
+    let directories: Vec<_> = directories.iter().map(Path::new).collect();
+    let specification = generate_sany_specification(
+        &source,
+        &|name| {
+            host.load_module(&directories, name)
+                .ok()?
+                .or_else(|| {
+                    tla_front::get_standard_module(name, TlcVersion::Master).map(str::to_owned)
+                })
+                .or_else(|| tla_front::parser::extract_module(&source, name))
+        },
+        &GenerationOptions {
+            root_file_name: None,
+            root_file_path: None,
+            root_extendees: Some(extendees.iter().map(|&name| name.into()).collect()),
+            on_module: Some(&|graph, module, messages| {
+                check_module_levels(graph, module, &mut LevelCheck { messages });
+            }),
+        },
+    )
+    .ok()?;
+    if specification
+        .messages
+        .iter()
+        .any(|message| !message.is_warning)
+    {
+        return None;
+    }
+    let graph = &specification.graph;
+    let body = graph
+        .get_op_defs(specification.root)
+        .into_iter()
+        .filter_map(|id| graph.op_def(id))
+        .find(|definition| definition.name.as_ref() == name.as_ref())?
+        .body?;
+    if !matches!(graph.kind(body), NodeKind::OpAppl(_)) {
+        return Some(tla_ir::ViewLayout::Value);
+    }
+    let mut params = graph
+        .levels(body)
+        .all_params
+        .keys()
+        .map(|&param| graph.node(param).symbol_name().map(ToString::to_string))
+        .collect::<Option<Vec<_>>>()?;
+    let location = |name: &str| {
+        ir.tlc_order
+            .iter()
+            .position(|&index| &*ir.texts[ir.variables[index as usize] as usize] == name)
+    };
+    params.sort_by_key(|name| location(name));
+    Some(tla_ir::ViewLayout::Parameters(params))
 }
 
 fn native_sany(
@@ -665,6 +772,7 @@ mod class_read_order_tests {
             is_174: false,
             root_extendees: &[],
             appended: "",
+            runtime: Default::default(),
             lint_codes: Default::default(),
         };
         let result = read_front(

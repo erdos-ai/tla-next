@@ -23,11 +23,15 @@ enum Before {
 /// of that check, which also share through it the check's `-maxSetSize` past the default bound
 /// ([`crate::raise_set_bound`]).
 #[derive(Clone, Default)]
-pub struct Journal(Arc<Kept>);
+pub struct Journal {
+    kept: Arc<Kept>,
+    expand_values: bool,
+}
 
 #[derive(Default)]
 struct Kept {
     befores: Mutex<Vec<Before>>,
+    terse: AtomicBool,
     is_set_bound_raised: AtomicBool,
     set_bound_reached: AtomicUsize,
 }
@@ -38,28 +42,42 @@ thread_local! {
 
 impl Journal {
     fn lock(&self) -> MutexGuard<'_, Vec<Before>> {
-        self.0
+        self.kept
             .befores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// TLCGlobals.expand is false for each thread of a check under -terse.
+    pub fn set_terse(&self, terse: bool) {
+        self.kept.terse.store(terse, Ordering::Relaxed);
+    }
+
     pub(crate) fn set_set_bound_raised(&self, is_raised: bool) {
-        self.0
+        self.kept
             .is_set_bound_raised
             .store(is_raised, Ordering::Relaxed);
     }
 
     pub(crate) fn is_set_bound_raised(&self) -> bool {
-        self.0.is_set_bound_raised.load(Ordering::Relaxed)
+        self.kept.is_set_bound_raised.load(Ordering::Relaxed)
     }
 
     pub(crate) fn note_set_bound_reached(&self) {
-        self.0.set_bound_reached.fetch_add(1, Ordering::Relaxed);
+        self.kept.set_bound_reached.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn count_set_bound_reached(&self) -> usize {
-        self.0.set_bound_reached.load(Ordering::Relaxed)
+        self.kept.set_bound_reached.load(Ordering::Relaxed)
+    }
+
+    /// TLCWorker starts its own JVM with value expansion enabled.
+    pub fn enter_expanding_values(&self) -> Entered {
+        Self {
+            kept: Arc::clone(&self.kept),
+            expand_values: true,
+        }
+        .enter()
     }
 
     /// Makes this the journal of the thread until what it returns is dropped.
@@ -85,6 +103,19 @@ impl Drop for Entered {
 /// The journal of the check this thread runs for, for a thread it starts to take ([`enter`]).
 pub fn current() -> Option<Journal> {
     CURRENT.with(|current| current.borrow().clone())
+}
+
+pub fn is_terse() -> bool {
+    CURRENT.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .is_some_and(|j| !j.expand_values && j.kept.terse.load(Ordering::Relaxed))
+    })
+}
+
+pub fn is_expanding_worker() -> bool {
+    CURRENT.with(|current| current.borrow().as_ref().is_some_and(|j| j.expand_values))
 }
 
 /// Runs `work` with `journal`, the one [`current`] gave the thread that starts this one.

@@ -950,6 +950,8 @@ impl Decoder<'_> {
             version,
             random_seed,
             fingerprint_index: 0,
+            is_generated: false,
+            print_view: None,
             root_module_name: None,
             atoms,
             live_formula,

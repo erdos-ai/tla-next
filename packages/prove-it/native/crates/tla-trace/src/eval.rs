@@ -723,7 +723,7 @@ pub struct CallStack {
     pub unprintable: Option<TlcMessage>,
     /// An initial state the initial predicate leaves without a value for some variable, its
     /// values as TLC prints them, `null` for those it lacks, in the IR's order of the variables.
-    pub incomplete: Option<Vec<String>>,
+    pub incomplete: Option<Vec<Option<Value>>>,
 }
 
 impl CallStack {
@@ -2117,6 +2117,37 @@ fn normalize_printed_parts(value: &Value) -> Evaluated<()> {
     Ok(())
 }
 
+pub fn terse_text(
+    ir: &Ir,
+    node: NodeId,
+    store: &tla_values::Store,
+    current: &[u32],
+    next: &[u32],
+    printed: bool,
+) -> Option<Vec<u16>> {
+    let mut evaluator = Evaluator::new(ir);
+    let scalar = |id: &u32| {
+        use tla_values::store::{KIND_BOOL, KIND_INT, KIND_MODEL, KIND_STRING};
+        if *id == u32::MAX
+            || !matches!(
+                store.kind_of(*id),
+                KIND_BOOL | KIND_INT | KIND_MODEL | KIND_STRING
+            )
+        {
+            return None;
+        }
+        from_store(store, *id).ok()
+    };
+    evaluator.current = current.iter().map(scalar).collect();
+    evaluator.next = next.iter().map(scalar).collect();
+    let value = evaluator.evaluate(node, &Context::default()).ok()?;
+    if printed {
+        deep_normalize_print(&value).ok()?;
+    }
+    check_unchecked(&value).ok()?;
+    Some(crate::print::value_units(&value, printed))
+}
+
 pub(crate) fn check_unchecked(value: &Value) -> Evaluated<()> {
     check_to_string(value, false)
 }
@@ -2162,6 +2193,12 @@ pub(crate) fn check_to_string(value: &Value, swallow: bool) -> Evaluated<()> {
                     _ => Ok(()),
                 }
             };
+            if tla_values::written::is_terse() {
+                return match &***lazy {
+                    Lazy::Subset(base) | Lazy::Union(base) | Lazy::Seq(base) => check(base),
+                    _ => operation(),
+                };
+            }
             let swallowed = |error: EvalError| if swallow { operation() } else { Err(error) };
             let size = match &***lazy {
                 // `Sequences.toString` of Seq(S) prints `Seq(` and S's text, which a set
@@ -7410,6 +7447,9 @@ impl<'ir> Evaluator<'ir> {
                 && self.printed.len() == printed
                 && !holds_unsorted(&value)
             {
+                if tla_values::written::is_terse() {
+                    crate::value::normalize_terse_constant(&value);
+                }
                 note_sorted(&value);
                 self.cache.insert(key, value.clone());
                 return Ok(value);
@@ -7476,6 +7516,10 @@ impl<'ir> Evaluator<'ir> {
             // TLC computed the value of a definition that reads no state as it started, and
             // sorted it.
             if matches!(&definition.form, DefinitionForm::Operator(_)) {
+                if tla_values::written::is_terse() && definition.flags & Definition::NORMALIZED != 0
+                {
+                    crate::value::normalize_terse_constant(&value);
+                }
                 note_sorted(&value);
             }
             self.cache.insert(key, value.clone());
@@ -9227,6 +9271,10 @@ impl<'ir> Evaluator<'ir> {
                 }
                 return fail(UNSORTED_DOMAIN);
             }
+            if tla_values::written::is_terse() && !self.is_built(std::slice::from_ref(&set)) {
+                self.captures += 1;
+                return self.held_lambda(name, set, body, context, false);
+            }
             // `Tool`'s OPCODE_fc keeps a function lazy unless its domain is reducible, which
             // the evaluator follows where it can't build the function: over a set it can't
             // enumerate, an infinite one, or one whose enumeration fails, which TLC never
@@ -9417,6 +9465,9 @@ impl<'ir> Evaluator<'ir> {
         // outside an assumption, TLC adds the set's own source (`SetEnumValue.size`'s
         // FingerprintException), which the replay follows only where the enumeration meets the
         // set.
+        if tla_values::written::is_terse() && !is_built {
+            return self.several_lambda(bounds, sets, body, context);
+        }
         if is_built && is_reducible {
             let mut is_enumerated = true;
             if let Err(error) = count_domains(&sets, true, &mut is_enumerated) {
@@ -9495,7 +9546,7 @@ impl<'ir> Evaluator<'ir> {
             _ => false,
         }
         };
-        if !sets.iter().any(is_uncountable) {
+        if !tla_values::written::is_terse() && !sets.iter().any(is_uncountable) {
             return fail("a function of several bounds or a tuple pattern TLC keeps lazy");
         }
         let mut groups: Vec<ParamGroup> = Vec::new();
@@ -13336,6 +13387,16 @@ impl<'ir> Evaluator<'ir> {
                     (text("install"), string("unknown")),
                 ])?
             }
+            Value::Str(key)
+                if self.ir.model.is_generated
+                    && key
+                        .units
+                        .iter()
+                        .copied()
+                        .eq(tla_values::PROBABILISTIC_PROPERTY.encode_utf16()) =>
+            {
+                Value::Str(self.text_of("true".encode_utf16().collect()))
+            }
             // A system property TLCSet set, or else the key (`System.getProperty`).
             Value::Str(key)
                 if String::from_utf16_lossy(&key.units)
@@ -14938,7 +14999,11 @@ impl<'ir> Evaluator<'ir> {
                     let _settlement_diagnostics =
                         suppress_new_function_diagnostic(!(fresh.0 || fresh.1));
                     self.printing_values += 1;
-                    let settled = self.settle(value);
+                    let settled = if tla_values::written::is_terse() {
+                        Ok(value.clone())
+                    } else {
+                        self.settle(value)
+                    };
                     self.printing_values -= 1;
                     if settled.is_err() && unclaimed_failure.is_some() {
                         return fail("a printed value whose deep normalization may fail elsewhere");
@@ -15718,7 +15783,8 @@ impl<'ir> Evaluator<'ir> {
             "ToString" => {
                 arity(1)?;
                 let value = self.operand(&operands[0])?;
-                let value = if matches!(&value, Value::Lazy(lazy)
+                let value = if !tla_values::written::is_terse()
+                    && matches!(&value, Value::Lazy(lazy)
                     if lazy.java_class == Some(SetClass::Predicate)
                         && matches!(&***lazy, Lazy::Filter(_, predicate)
                         if predicate.filtered().is_none() && predicate.converted().is_none()))

@@ -2177,7 +2177,7 @@ impl<'a> Compiler<'a> {
                 };
                 Ok(Some(step(move |machine, on_complete| {
                     if machine.generate.is_some() {
-                        return Err(Bail("unsupported: a CASE TLC fails to generate from"));
+                        return Err(Bail(crate::simulate::GENERATED_CASE));
                     }
                     for (condition, body) in &compiled {
                         let value = condition(machine)?;

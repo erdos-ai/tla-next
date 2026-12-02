@@ -1199,3 +1199,398 @@ fn declines_what_races_on_several_workers() {
          sets registers or draws at random\n"
     );
 }
+
+#[test]
+fn generates_one_successor_in_randomized_binding_order() {
+    let spec = r#"---- MODULE Gen ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == /\ \E i \in 1..3 : /\ x' \in {i, i + 3}
+                           /\ PrintT(<<TLCGet("config").mode, TLCGet("-Dtlc2.tool.impl.Tool.probabilistic"), x, x'>>)
+        /\ x' /= x
+====
+"#;
+    let (code, text) = simulate(
+        "generates-one-successor-in-randomized-binding-order",
+        "Gen",
+        (spec, "INIT Init\nNEXT Next\n"),
+        &[
+            "-seed",
+            "17",
+            "-generate",
+            "num=1",
+            "-simulate",
+            "-depth",
+            "4",
+        ],
+    );
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        text,
+        r#"Computed 1 initial states...
+Finished computing initial states: 1 distinct state generated at _.
+<<"generate", "true", 0, 2>>
+<<"generate", "true", 2, 1>>
+<<"generate", "true", 1, 6>>
+<<"generate", "true", 6, 6>>
+<<"generate", "true", 6, 3>>
+Progress: 5 states checked, 1 traces generated (trace length: mean=4, var(x)=0, sd=0)
+The number of states generated: 5
+Simulation using seed 17 and aril 0"#
+    );
+}
+
+#[test]
+fn generates_with_the_debugger_and_rechecks_only_constraints_as_it_rebuilds_init() {
+    let spec = r#"---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \in {0, 1} /\ PrintT(<<"init",x,TLCGet("level")>>)
+Inv == PrintT(<<"inv",x,TLCGet("level")>>)
+Constraint == PrintT(<<"con",x,TLCGet("level")>>)
+Next == x' \in {x + 2, x + 3}
+====
+"#;
+    let config = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Constraint\n";
+    let (output, dir) = run_named(
+        "debugger-generate",
+        "M",
+        (spec, config),
+        &[
+            "-debugger",
+            "port=0,nosuspend,nohalt",
+            "-workers",
+            "1",
+            "-depth",
+            "2",
+            "-seed",
+            "17",
+            "-fp",
+            "0",
+            "-noTE",
+            "-nowarning",
+            "-generate",
+            "num=1,file=out",
+            "-userFile",
+            "prints.txt",
+            "M",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        stdout(&output),
+        common::stderr(&output)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        std::fs::read(dir.join("prints.txt")).unwrap(),
+        br#"<<"init", 0, 0>>
+<<"init", 1, 0>>
+<<"inv", 0, 1>>
+<<"con", 0, 1>>
+<<"inv", 1, 1>>
+<<"con", 1, 1>>
+<<"init", 0, 0>>
+<<"con", 0, 1>>
+<<"init", 1, 0>>
+<<"con", 1, 1>>
+<<"inv", 2, 2>>
+<<"con", 2, 2>>
+<<"inv", 4, 3>>
+<<"con", 4, 3>>
+"#
+    );
+    assert!(!dir.join("out_0_0").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn all_debugger_workers_finish_without_writing_simulation_trace_files() {
+    let (output, dir) = run_named(
+        "debugger-generate-multiple",
+        "M",
+        (
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\n====\n",
+            "INIT Init\nNEXT Next\n",
+        ),
+        &[
+            "-debugger",
+            "port=0,nosuspend,nohalt",
+            "-workers",
+            "2",
+            "-depth",
+            "4",
+            "-seed",
+            "17",
+            "-fp",
+            "0",
+            "-noTE",
+            "-nowarning",
+            "-generate",
+            "num=2,file=out",
+            "M",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        stdout(&output),
+        common::stderr(&output)
+    );
+    assert!(stdout(&output).contains("Progress: 17 states checked, 4 traces generated"));
+    for worker in 0..2 {
+        for trace in 0..2 {
+            assert!(!dir.join(format!("out_{worker}_{trace}")).exists());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reports_a_case_in_the_generated_action() {
+    let spec = r#"---- MODULE Cases ----
+VARIABLE x
+Init == x = 0
+Next == CASE TRUE -> x' = 1 [] OTHER -> x' = 0
+====
+"#;
+    let (code, text) = simulate(
+        "reports-a-case-in-the-generated-action",
+        "Cases",
+        (spec, "INIT Init\nNEXT Next\n"),
+        &[
+            "-seed",
+            "17",
+            "-generate",
+            "num=1",
+            "-simulate",
+            "-depth",
+            "4",
+        ],
+    );
+    assert_eq!(code, Some(255), "{text}");
+    assert_eq!(
+        text,
+        r#"Computed 1 initial states...
+Finished computing initial states: 1 distinct state generated at _.
+Error: TLC threw an unexpected exception.
+This was probably caused by an error in the spec or model.
+See the User Output or TLC Console for clues to what happened.
+The exception was a java.lang.UnsupportedOperationException
+: Probabilistic evaluation of next-state relation not implemented for CASE yet.
+Error: The behavior up to this point is:
+State 1: <Init line 3, col 9 to line 3, col 13 of module Cases>
+x = 0
+
+The number of states generated: 1
+Simulation using seed 17 and aril 0
+Progress: 1 states checked, 1 traces generated (trace length: mean=0, var(x)=0, sd=0)"#
+    );
+}
+
+#[test]
+fn prints_an_incomplete_generated_successor() {
+    let spec = r#"---- MODULE Partial ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 1
+Next == x' \in 1..3
+====
+"#;
+    let (code, text) = simulate(
+        "prints-an-incomplete-generated-successor",
+        "Partial",
+        (spec, "INIT Init\nNEXT Next\n"),
+        &[
+            "-seed",
+            "17",
+            "-generate",
+            "num=1",
+            "-simulate",
+            "-depth",
+            "4",
+        ],
+    );
+    assert_eq!(code, Some(75), "{text}");
+    assert_eq!(
+        text,
+        r#"Computed 1 initial states...
+Finished computing initial states: 1 distinct state generated at _.
+Error: Successor state is not completely specified by the next-state action. The following variable is not defined: y.
+
+Error: The behavior up to this point is:
+State 1: <Init line 4, col 9 to line 4, col 22 of module Partial>
+/\ x = 0
+/\ y = 1
+
+State 2: <Next line 5, col 9 to line 5, col 19 of module Partial>
+/\ x = 2
+/\ y = null
+
+The number of states generated: 1
+Simulation using seed 17 and aril 0
+Progress: 1 states checked, 1 traces generated (trace length: mean=0, var(x)=0, sd=0)"#
+    );
+}
+
+const FILES: &str = r#"---- MODULE Files ----
+EXTENDS Naturals
+VARIABLE n
+Init == n = 0
+Next == \/ UNCHANGED n
+        \/ n' \in {n + 1, n + 2}
+V == <<n, SUBSET {n}>>
+====
+"#;
+
+#[test]
+fn writes_generated_views_per_worker_and_trace() {
+    use std::fmt::Write;
+    let (output, dir) = run_named(
+        "generate-files",
+        "Files",
+        (FILES, "INIT Init\nNEXT Next\nVIEW V\n"),
+        &[
+            "-workers",
+            "2",
+            "-nowarning",
+            "-noTE",
+            "-depth",
+            "3",
+            "-seed",
+            "17",
+            "-generate",
+            "num=2,file=branch",
+            "-view",
+            "-difftrace",
+            "-terse",
+            "Files",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+    for (name, length) in [
+        ("branch_0_0", 1),
+        ("branch_0_1", 2),
+        ("branch_1_0", 3),
+        ("branch_1_1", 4),
+    ] {
+        let mut expected = format!("---------------- MODULE {name} -----------------{eol}");
+        for n in 0..length {
+            let label = if n == 0 {
+                "Init line 4, col 9 to line 4, col 13 of module Files"
+            } else {
+                "Next line 6, col 12 to line 6, col 32 of module Files"
+            };
+            write!(
+                expected,
+                "\\* <{label}>{eol}STATE_{} == {eol}<<{n}, SUBSET {{{n}}}>>\n{eol}",
+                n + 1
+            )
+            .unwrap();
+        }
+        write!(
+            expected,
+            "================================================={eol}"
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(dir.join(name)).unwrap(),
+            expected.as_bytes(),
+            "{name}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restores_an_overwritten_generated_file_when_a_later_write_declines() {
+    let (output, dir) = run_named(
+        "generate-file-rollback",
+        "Files",
+        (FILES, "INIT Init\nNEXT Next\n"),
+        &[
+            "-nowarning",
+            "-noTE",
+            "-depth",
+            "0",
+            "-seed",
+            "17",
+            "-generate",
+            "num=1,file=trace",
+            "Files",
+        ],
+    );
+    assert!(output.status.success());
+    let first = dir.join("trace_0_0");
+    std::fs::write(&first, b"previous trace").unwrap();
+    std::fs::create_dir(dir.join("trace_0_1")).unwrap();
+    let output = common::run(
+        &dir,
+        &[
+            "-workers",
+            "1",
+            "-nowarning",
+            "-noTE",
+            "-depth",
+            "0",
+            "-seed",
+            "17",
+            "-generate",
+            "num=2,file=trace",
+            "Files",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("writing a simulation trace file"));
+    assert_eq!(std::fs::read(first).unwrap(), b"previous trace");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn writes_an_unnamed_initial_action_and_full_plain_states() {
+    let spec = r#"---- MODULE InitS ----
+EXTENDS Naturals
+VARIABLE x
+A == x' = x + 1
+Spec == x = 0 /\ [][A]_x
+====
+"#;
+    let (output, dir) = run_named(
+        "generate-plain-file",
+        "InitS",
+        (spec, "SPECIFICATION Spec\n"),
+        &[
+            "-seed",
+            "17",
+            "-depth",
+            "1",
+            "-workers",
+            "1",
+            "-noTE",
+            "-generate",
+            "num=1,file=spec",
+            "InitS",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let eol = if cfg!(windows) { "\r\n" } else { "\n" };
+    let expected = format!(
+        "---------------- MODULE spec_0_0 -----------------{eol}\\* <Action line 5, col 9 to line 5, col 13 of module InitS>{eol}STATE_1 == {eol}x = 0\n\n{eol}\\* <A line 4, col 6 to line 4, col 15 of module InitS>{eol}STATE_2 == {eol}x = 1\n\n{eol}================================================={eol}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("spec_0_0")).unwrap(),
+        expected.as_bytes()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

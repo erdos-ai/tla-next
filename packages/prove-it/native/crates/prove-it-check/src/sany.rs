@@ -299,6 +299,7 @@ fn check_file(
         is_174: false,
         root_extendees: &[],
         appended: "",
+        runtime: Default::default(),
         lint_codes,
     };
     let describe = host.get_file_describer(&files);

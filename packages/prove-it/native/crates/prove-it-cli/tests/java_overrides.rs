@@ -59,6 +59,61 @@ fn get_untimed_lines(text: &str, directory: &str) -> String {
 }
 
 #[test]
+fn a_named_invariant_reuses_the_operator_and_dynamic_invariants_reload_overrides() {
+    let directory =
+        std::env::temp_dir().join(format!("prove-it-inv-reload-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("P.class"),
+        include_bytes!("startup_checks/inv-beside-java-override/P.class"),
+    )
+    .unwrap();
+    std::fs::write(directory.join("P.tla"),
+        "---- MODULE P ----\nEXTENDS TLC, Naturals\nVARIABLE x\nLOCAL K == 1\nC == PrintT(\"compute\")\nInit == x = K\nNext == x' = 1\nInv == x = 0\n====\n").unwrap();
+    std::fs::write(directory.join("P.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .current_dir(&directory)
+        .args([
+            "-workers",
+            "1",
+            "-noGenerateSpecTE",
+            "-fp",
+            "0",
+            "-inv",
+            "Inv",
+            "-inv",
+            "x = x",
+            "-inv",
+            "x = x",
+            "P",
+        ])
+        .output()
+        .unwrap();
+    let working = common::get_working_path(&directory);
+    std::fs::remove_dir_all(directory).unwrap();
+    if cfg!(windows) {
+        common::assert_declined(&output, common::DECLINED_CLASS_URL, "runtime-invariants");
+        return;
+    }
+    let text = get_untimed_lines(
+        &String::from_utf8_lossy(&output.stdout),
+        working.to_str().unwrap(),
+    );
+    assert_eq!(output.status.code(), Some(12), "{text}");
+    let (_, after_linting) = text.split_once("Linting of module P\n").unwrap();
+    let (startup, _) = after_linting
+        .split_once("Computing initial states...")
+        .unwrap();
+    let signature = "K operator override from file:{directory}/P.class with signature: <Java Method: public static tlc2.value.impl.Value P.K()>.";
+    assert_eq!(
+        startup,
+        format!(
+            "Loading {signature}\n\"compute\"\nWarning: Failed to match {signature}\n(Use the -nowarning option to disable this warning.)\nWarning: Failed to match {signature}\n"
+        )
+    );
+}
+
+#[test]
 fn loads_the_override_of_a_recursive_local_operator_as_tlc() {
     let (output, directory) = run_fixture("recursive");
     let working = common::get_working_path(&directory);

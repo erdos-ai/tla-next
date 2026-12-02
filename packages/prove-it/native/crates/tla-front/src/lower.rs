@@ -3306,6 +3306,7 @@ fn old_passes_effect(expression: &Expr, environment: &Environment, builtins: &[&
 }
 
 pub struct Lowering<'a> {
+    pub(crate) debug: bool,
     environment: &'a Environment,
     /// How many branches TLC's liveness checker has, once the model is written with one.
     pub branches: Option<usize>,
@@ -3414,6 +3415,7 @@ impl<'a> Lowering<'a> {
     pub fn new(environment: &'a Environment, ranked: RankedTexts<'a>) -> Lowering<'a> {
         let facts = create_definition_facts(environment);
         Lowering {
+            debug: false,
             branches: None,
             random_seed: 0,
             is_tlcext_declined: false,
@@ -4897,6 +4899,8 @@ impl<'a> Lowering<'a> {
             version,
             random_seed: self.random_seed,
             fingerprint_index: 0,
+            is_generated: false,
+            print_view: None,
             root_module_name: None,
             atoms,
             live_formula,
@@ -5585,7 +5589,8 @@ impl<'a> Lowering<'a> {
             .iter()
             .filter(|definition| {
                 is_startup_definition(definition, environment, &self.facts)
-                    && (self.facts.is_impure_definition(definition, environment)
+                    && (self.debug
+                        || self.facts.is_impure_definition(definition, environment)
                         || is_warning_enabled
                             && self.facts.may_warn_definition(definition, environment))
                     && seen.insert(Rc::as_ptr(definition) as usize)

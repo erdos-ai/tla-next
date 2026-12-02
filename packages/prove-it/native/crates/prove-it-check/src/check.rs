@@ -221,7 +221,7 @@ fn may_build_lazy_value(ir: &tla_ir::Ir) -> bool {
     };
     let is_lazy_node = ir.nodes.arena.iter().any(|node| match &node.kind {
         NodeKind::FunctionSet { .. } | NodeKind::RecordSet(_) | NodeKind::Product(_) => true,
-        NodeKind::FunctionConstruction { is_recursive, .. } => *is_recursive,
+        NodeKind::FunctionConstruction { .. } => true,
         NodeKind::Identifier(name) | NodeKind::OperatorReference(name) => is_lazy_builtin(name),
         // UNION is a set enumeration only of a set enumeration of set enumerations
         // (`UnionValue.union`).
@@ -249,15 +249,24 @@ fn may_build_lazy_value(ir: &tla_ir::Ir) -> bool {
 /// does, which creates the file or empties it. TLC reports one it can't create as it reads the
 /// option, before any later argument; the exit code of that report, or of the decline, is the
 /// error.
-fn create_user_files(files: &[crate::args::UserFile], output: &mut Output<'_>) -> Result<(), i32> {
-    for file in files {
+fn create_user_files(parsed: &Parsed, java: &Java, output: &mut Output<'_>) -> Result<(), i32> {
+    for file in parsed.get_user_files() {
         let path = Path::new(&file.path);
+        if !output.host.keep_file(path) {
+            return Err(not_native(
+                output,
+                "-userFile into a file it cannot restore",
+            ));
+        }
         if output.host.write_file(path, b"", false) {
             continue;
         }
         if !crate::host::is_directory_there(output.host, path) {
+            let mut printer = Printer::new(file.is_tool, true, output);
+            printer.is_debug = file.is_debug;
             return Err(print_command_line_error(
-                &mut Printer::new(file.is_tool, true, output),
+                &mut printer,
+                java,
                 "Error: Failed to create user output log file.",
             ));
         }
@@ -280,6 +289,16 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
     let parsed = match Parsed::parse_reading(args, is_tlc) {
         Ok(parsed) => parsed,
         Err((Stop::NotNative(what), _)) => return not_native(output, &what),
+        Err((Stop::MissingInvariant { index }, parsed)) => {
+            if let Err(code) = create_user_files(&parsed, java, output) {
+                return code;
+            }
+            let _ = writeln!(
+                output.err,
+                "Exception in thread \"main\" java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {index}\n\tat tlc2.TLC.handleParameters(TLC.java:586)\n\tat tlc2.TLC.main(TLC.java:320)"
+            );
+            return 1;
+        }
         // A class path beyond the jar may hold the -dump class's writer.
         Err((Stop::Error { message, .. }, _))
             if message.starts_with("Trying to instantiate a custom IStateWriter")
@@ -291,30 +310,57 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
         {
             return not_native(output, "-dump class, with a class path beyond the jar");
         }
-        Err((Stop::Error { message, is_tool }, user_files)) => {
-            if let Err(code) = create_user_files(&user_files, output) {
+        Err((Stop::Error { message, is_tool }, parsed)) => {
+            if let Err(code) = create_user_files(&parsed, java, output) {
                 return code;
             }
-            return print_command_line_error(&mut Printer::new(is_tool, true, output), &message);
+            let mut printer = Printer::new(is_tool, true, output);
+            printer.is_debug = parsed.has("-debug");
+            if parsed.message_controls_applied {
+                printer.suppressed = parsed.get_codes("-suppressMessages");
+            }
+            return print_command_line_error(&mut printer, java, &message);
         }
         // TLC prints the usage text alone, with no message code even under -tool.
-        Err((Stop::Usage, user_files)) => {
-            if let Err(code) = create_user_files(&user_files, output) {
+        Err((Stop::Usage, parsed)) => {
+            if let Err(code) = create_user_files(&parsed, java, output) {
                 return code;
             }
-            let _ = output.out.write_all(TLC_USAGE.as_bytes());
+            if parsed.has("-debug") && java.class_path.is_some() {
+                let version = match debug_version(java, output.host) {
+                    Ok(version) => version,
+                    Err(reason) => return not_native(output, reason),
+                };
+                let version = version
+                    .split_once(" (rev: ")
+                    .map_or(version.as_str(), |(number, _)| number);
+                let (before, after) = TLC_USAGE
+                    .split_once(" - Version ")
+                    .expect("TLC usage version");
+                let (_, rest) = after.split_once('\n').expect("the TLC NAME line");
+                let _ = write!(output.out, "{before} - {version}\n{rest}");
+            } else {
+                let _ = output.out.write_all(TLC_USAGE.as_bytes());
+            }
             return 1;
         }
     };
-    check_parsed(parsed, java, is_tlc, output)
+    check_parsed(parsed, args, java, is_tlc, output)
 }
 
 pub(crate) fn check_parsed(
     parsed: Parsed,
+    args: &[String],
     java: &Java,
     is_tlc: bool,
     output: &mut Output<'_>,
 ) -> i32 {
+    if let Err(code) = create_user_files(&parsed, java, output) {
+        return code;
+    }
+    if let Some(run) = tla_values::written::current() {
+        run.set_terse(parsed.has("-terse"));
+    }
     let is_raised = parsed
         .get_codes("-maxSetSize")
         .iter()
@@ -343,9 +389,6 @@ pub(crate) fn check_parsed(
                 &format!("-dumpTrace {format}, whose module needs the CommunityModules"),
             );
         }
-    }
-    if let Err(code) = create_user_files(&parsed.get_user_files(), output) {
-        return code;
     }
     // With -cleanup TLC deletes the `states` directory where it runs (TLC.java:1274), which the
     // binary doesn't.
@@ -397,6 +440,9 @@ pub(crate) fn check_parsed(
             paths.push((found, given));
         }
     }
+    if paths.len() > 1 && parsed.has("-debug") {
+        return not_native(output, "-debug arguments for a batch of modules");
+    }
     if paths.len() > 1 && parsed.is_fpmem_absolute() {
         return not_native(output, "-fpmem's notice with several specifications");
     }
@@ -410,12 +456,13 @@ pub(crate) fn check_parsed(
     let mut exit_codes = Vec::new();
     let mut printed = false;
     for (path, given) in &paths {
-        let outcome = crate::transaction::run(output, |staged| {
+        let check = |staged: &mut Output<'_>| {
             let _tokens = tla_front::lexer::SharedTokens::start();
             let mut printer = Printer::new(parsed.has("-tool"), !parsed.has("-nowarning"), staged);
             printer.distributed_workers = parsed.distributed.then(Vec::new);
             printer.suppressed = parsed.get_codes("-suppressMessages");
             printer.as_errors = parsed.get_codes("-messagesAsErrors");
+            printer.is_debug = parsed.has("-debug");
             printer.is_diff_trace = parsed.has("-difftrace");
             printer.user_file = parsed.get("-userFile").map(|file| file[0].clone().into());
             if printed {
@@ -433,7 +480,7 @@ pub(crate) fn check_parsed(
             }
             let main_file = given.strip_suffix(".tla").unwrap_or(given);
             let reached = tla_values::count_default_set_bound_reached();
-            let exit_code = check_spec(path, main_file, &parsed, java, is_tlc, &mut printer);
+            let exit_code = check_spec(path, main_file, &parsed, args, java, is_tlc, &mut printer);
             if tla_values::count_default_set_bound_reached() != reached {
                 return report_not_native(&mut printer, tla_values::PAST_DEFAULT_SET_BOUND.0);
             }
@@ -471,7 +518,11 @@ pub(crate) fn check_parsed(
             } else {
                 exit_code
             }
-        });
+        };
+        if paths.len() == 1 {
+            return check(output);
+        }
+        let outcome = crate::transaction::run(output, check);
         printed |= outcome.printed();
         exit_codes.push(outcome.status());
     }
@@ -486,8 +537,24 @@ pub(crate) fn version_message() -> String {
     format!("TLC2 Version {} (rev: tla-ts)", package_version())
 }
 
-fn print_welcome(printer: &mut Printer) {
-    printer.print(code::VERSION, Level::None, &version_message());
+fn debug_version(java: &Java, host: &dyn Host) -> Result<String, &'static str> {
+    crate::jar::version_parameter(java, host, true)
+        .ok_or("-debug version without a TLC jar build timestamp")
+}
+
+fn print_welcome(printer: &mut Printer, java: &Java) -> Result<(), &'static str> {
+    if !printer.is_debug || printer.suppressed.contains(&code::VERSION) {
+        printer.print(code::VERSION, Level::None, &version_message());
+        return Ok(());
+    }
+    let parameter = debug_version(java, printer.host)?;
+    printer.print_parameters(
+        code::VERSION,
+        Level::None,
+        &format!("TLC2 {parameter}"),
+        &[&parameter],
+    );
+    Ok(())
 }
 
 pub(crate) fn package_version() -> &'static str {
@@ -499,12 +566,15 @@ pub(crate) fn package_version() -> &'static str {
 }
 
 /// TLC.printErrorMsg: TLC says which version it is, then why it can't read its options.
-fn print_command_line_error(printer: &mut Printer, message: &str) -> i32 {
-    print_welcome(printer);
-    printer.print(
+fn print_command_line_error(printer: &mut Printer, java: &Java, message: &str) -> i32 {
+    if let Err(reason) = print_welcome(printer, java) {
+        return report_not_native(printer, reason);
+    }
+    printer.print_parameters(
         code::COMMAND_LINE_ERROR,
         Level::Error,
         &format!("{message}\nUsage: java tlc2.TLC [-help] [-option] inputfile"),
+        &[message],
     );
     1
 }
@@ -542,6 +612,7 @@ pub(crate) enum Event {
     /// What TLC prints itself as it starts, after the constant definitions and before the
     /// assumptions, as tla-front writes it.
     StartupMessage(StartupMessage),
+    ModelCheckStarted,
     DfidLevel(u32, u64, u64),
     DfidContinued(Box<DfidContinuedReport>),
     InitialStatesStarted,
@@ -558,6 +629,7 @@ pub(crate) enum Event {
     Periodic,
     CoverageReported,
     SimulationProgress(u64, u64, i64),
+    SimulationFile(String, String, mpsc::Sender<bool>),
     Dumped(String),
     Continued(Box<ContinuedReport>),
     Declined(String),
@@ -583,6 +655,7 @@ pub(crate) struct ContinuedReport {
 
 pub(crate) struct Relay<'ir> {
     sender: mpsc::Sender<Event>,
+    is_mp_debug: bool,
     server: Option<Arc<tla_engine::distributed::Coordinator>>,
     pub(crate) debugger: Option<Arc<crate::debug::Session>>,
     is_misprinted: bool,
@@ -629,6 +702,7 @@ impl<'ir> Relay<'ir> {
             sender,
             server: None,
             debugger: None,
+            is_mp_debug: false,
             is_misprinted: false,
             is_periodic: false,
             is_periodic_reached: false,
@@ -1131,6 +1205,13 @@ impl Reporter for Relay<'_> {
     }
 
     fn confirm_startup(&mut self, definitions: &[StartupEvaluation]) -> Result<(), String> {
+        if self.is_mp_debug
+            && definitions
+                .iter()
+                .any(|entry| entry.check != StartupCheck::None)
+        {
+            return Err("-debug exception caught while evaluating a constant definition".into());
+        }
         self.failed_startup = definitions.iter().map(StartupEvaluation::failed).collect();
         if definitions
             .iter()
@@ -1157,9 +1238,15 @@ impl Reporter for Relay<'_> {
         for message in self.startup_messages.drain(..) {
             let _ = self.sender.send(Event::StartupMessage(message));
         }
+        if self.is_mp_debug {
+            let _ = self.sender.send(Event::ModelCheckStarted);
+        }
     }
 
     fn check_assumption(&mut self, position: u32) -> Result<Delegated, String> {
+        if self.is_mp_debug {
+            return Err("-debug diagnostics during AssertError evaluation".into());
+        }
         if let Some(reason) = self.undelegated {
             return Err(reason.into());
         }
@@ -1199,6 +1286,9 @@ impl Reporter for Relay<'_> {
     }
 
     fn check_constant(&mut self, node: u32) -> Result<bool, String> {
+        if self.is_mp_debug {
+            return Err("-debug diagnostics during AssertError evaluation".into());
+        }
         if let Some(reason) = self.undelegated {
             return Err(reason.into());
         }
@@ -1348,6 +1438,15 @@ fn decline_dot(ir: &tla_ir::Ir, dot: &DotOptions) -> Option<&'static str> {
     None
 }
 
+pub(crate) fn terse_printer(ir: &Arc<tla_ir::Ir>) -> Option<tla_engine::search::TersePrinter> {
+    tla_values::written::is_terse().then(|| {
+        let ir = Arc::clone(ir);
+        tla_engine::search::TersePrinter(Arc::new(move |node, store, current, next, printed| {
+            tla_trace::terse_text(&ir, node, store, current, next, printed)
+        }))
+    })
+}
+
 fn get_adopter(ir: &Arc<tla_ir::Ir>, workers: usize, is_tool: bool) -> tla_engine::search::Adopter {
     let ir = Arc::clone(ir);
     tla_engine::search::Adopter(Arc::new(move |index| {
@@ -1413,53 +1512,56 @@ impl Statistics {
 /// TLC reports a depth of at least 1, even before it finds a state, and rates a minute only once
 /// the search has started.
 fn print_progress(printer: &mut Printer, statistics: &Statistics, start: Option<Instant>) {
-    let rate = |count: u64, unit: &str| {
-        start.map_or_else(String::new, |start| {
-            let minutes = (start.elapsed().as_millis().max(1) as f64) / 60_000.0;
-            format!(
-                " ({} {unit}/min)",
-                format_count((count as f64 / minutes).floor() as u64)
-            )
-        })
+    let depth = statistics.depth.max(1).to_string();
+    let generated = format_count(statistics.generated);
+    let distinct = format_count(statistics.distinct);
+    let queued = format_count(statistics.queued);
+    let mut parameters = vec![depth.as_str(), &generated, &distinct, &queued];
+    let rates = start.map(|start| {
+        let minutes = (start.elapsed().as_millis().max(1) as f64) / 60_000.0;
+        let rate = |count: u64| format_count((count as f64 / minutes).floor() as u64);
+        (rate(statistics.generated), rate(statistics.distinct))
+    });
+    let (generated_rate, distinct_rate) = if let Some((s, ds)) = &rates {
+        parameters.extend([s.as_str(), ds.as_str()]);
+        (format!(" ({s} s/min)"), format!(" ({ds} ds/min)"))
+    } else {
+        (String::new(), String::new())
     };
-    printer.print_with_progress(
+    printer.print_parameters_with_progress(
         code::PROGRESS,
         Level::None,
         &format!(
-            "Progress({}) at {}: {} states generated{}, {} distinct states found{}, {} states left on queue.",
-            statistics.depth.max(1),
-            printer.date(),
-            format_count(statistics.generated),
-            rate(statistics.generated, "s"),
-            format_count(statistics.distinct),
-            rate(statistics.distinct, "ds"),
-            format_count(statistics.queued),
+            "Progress({depth}) at {}: {generated} states generated{generated_rate}, {distinct} distinct states found{distinct_rate}, {queued} states left on queue.",
+            printer.date()
         ),
+        &parameters,
         || Some(Progress::Search(Counts { depth: statistics.depth.max(1), ..statistics.counts() })),
     );
 }
 
 fn print_initial_states(printer: &mut Printer, generated: u64, distinct: u64) {
     let date = printer.date();
+    let plural = if generated == 1 { "" } else { "s" };
+    let progress = || {
+        Some(Progress::InitialStatesComputed {
+            generated,
+            distinct,
+        })
+    };
     if generated == distinct {
-        printer.print_with_progress(
-            code::INIT_GENERATED_1,
-            Level::None,
-            &format!(
-                "Finished computing initial states: {distinct} distinct state{} generated at {date}.",
-                if distinct == 1 { "" } else { "s" }
-            ),
-            || Some(Progress::InitialStatesComputed { generated, distinct }),
+        printer.print_parameters_with_progress(
+            code::INIT_GENERATED_1, Level::None,
+            &format!("Finished computing initial states: {distinct} distinct state{plural} generated at {date}."),
+            &[&distinct.to_string(), plural],
+            progress,
         );
     } else {
-        printer.print_with_progress(
-            code::INIT_GENERATED_2,
-            Level::None,
-            &format!(
-                "Finished computing initial states: {generated} state{} generated, with {distinct} of them distinct at {date}.",
-                if generated == 1 { "" } else { "s" }
-            ),
-            || Some(Progress::InitialStatesComputed { generated, distinct }),
+        printer.print_parameters_with_progress(
+            code::INIT_GENERATED_2, Level::None,
+            &format!("Finished computing initial states: {generated} state{plural} generated, with {distinct} of them distinct at {date}."),
+            &[&generated.to_string(), plural, &distinct.to_string()],
+            progress,
         );
     }
 }
@@ -1468,6 +1570,7 @@ fn check_spec(
     spec_path: &str,
     main_file: &str,
     args: &Parsed,
+    original: &[String],
     java: &Java,
     is_java_launch: bool,
     printer: &mut Printer,
@@ -1514,10 +1617,8 @@ fn check_spec(
     // -difftrace changes how TLC prints a trace, which the binary follows for the model
     // checker's traces alone: the simulator also leaves out stuttering steps, DFID diffs the
     // last state too, and -dump dot labels its edges with the diffs.
-    if args.has("-difftrace") {
-        let why = if simulation.is_some() {
-            Some("-difftrace in a simulation")
-        } else if dfid.is_some() {
+    if args.has("-difftrace") && simulation.is_none() {
+        let why = if dfid.is_some() {
             Some("-difftrace with DFID")
         } else if dump.is_some_and(|dump| dump.len() > 1) {
             Some("-difftrace with -dump dot")
@@ -1598,6 +1699,7 @@ fn check_spec(
                 printer.line(&format!("Error: Unable to write to file {path}"));
                 return print_command_line_error(
                     printer,
+                    java,
                     &format!("Error: Given file name {path} for dumping states invalid."),
                 );
             }
@@ -1624,8 +1726,20 @@ fn check_spec(
             if printer.host.is_file_system() {
                 let is_keepable = std::fs::metadata(&path)
                     .map_or(true, |metadata| metadata.len() <= KEPT_DUMP_BYTES);
-                let is_kept =
-                    is_keepable && tla_values::written::keep_file(Path::new(&path)).is_ok();
+                let is_kept = is_keepable && printer.host.keep_file(Path::new(&path));
+                if !is_kept
+                    && [
+                        "-debug",
+                        "-terse",
+                        "-view",
+                        "-generate",
+                        crate::args::INVARIANT,
+                    ]
+                    .iter()
+                    .any(|flag| args.has(flag))
+                {
+                    return report_not_native(printer, "-dump into a file it cannot restore");
+                }
                 if !is_kept && dfid.is_some() {
                     return report_not_native(
                         printer,
@@ -1639,8 +1753,28 @@ fn check_spec(
             Some(path)
         }
     };
-    if !args.distributed {
-        print_welcome(printer);
+    if printer.is_debug {
+        if !printer.suppressed.contains(&code::MODEL_CHECKING)
+            || dfid.is_some()
+            || simulation.is_some()
+        {
+            return report_not_native(printer, "-debug startup parameters from the running JVM");
+        }
+        if is_java_launch && !java.uses_parallel_gc {
+            return report_not_native(printer, "-debug with an unspecified JVM garbage collector");
+        }
+        if workers != 1 || recover.is_some() {
+            return report_not_native(
+                printer,
+                "-debug with concurrent workers or checkpoint recovery",
+            );
+        }
+        printer.debug(&format!("TLC arguments:{}\n", original.join(" ")));
+    }
+    if !args.distributed
+        && let Err(reason) = print_welcome(printer, java)
+    {
+        return report_not_native(printer, reason);
     }
     // TLC reads the checkpoint's intern table first, before its banner
     // (`UniqueString.internTbl.recover`), from `<directory>/vars.chkpt`, a path java.io.File
@@ -1826,6 +1960,7 @@ fn check_spec(
         .collect();
     let mut appended = String::new();
     let mut debugger_modules = Vec::new();
+    let mut invariant_lines = Vec::new();
     let mut invariant_extendees: Vec<&str> = Vec::new();
     let mut invariant_syntax_error = None;
     let mut original_config_text = None;
@@ -1834,31 +1969,28 @@ fn check_spec(
             .host
             .read_text(Path::new(spec_path))
             .unwrap_or_default();
-        let is_identifier = |text: &str| {
-            text.bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        };
-        let why = if dfid.is_some() || simulation.is_some() {
-            Some("-inv in DFID or a simulation")
-        } else if args.has(crate::args::DUMP_TRACE) || args.has("-coverage") {
-            Some("-inv with -dumpTrace or -coverage")
         // The modules an expression names after INSTANCE, as -invlevel's does, are parsed in
         // another order beside the trace exploration spec's.
-        } else if is_trace_spec_written(args, spec_path, printer.host.platform())
+        let extended = tla_front::model::get_root_extends(&source);
+        let why = if (is_trace_spec_written(args, spec_path, printer.host.platform())
+            || args.has(crate::args::DUMP_TRACE))
             && invariants
                 .iter()
-                .any(|values| values.iter().any(|value| value.contains("INSTANCE")))
+                .flat_map(|values| &values[1..])
+                .any(|module| !extended.contains(module))
         {
-            Some("-inv of an expression with INSTANCE beside the trace exploration spec")
-        } else if source.contains("LOCAL") || source.contains("__Debugger") {
-            Some("-inv of a root module with LOCAL definitions")
-        } else if invariants.iter().any(|values| {
-            values[0].contains(['\n', '\r'])
-                || is_identifier(values[0].trim())
-                || values[0].trim().is_empty()
-                || values.len() > 2 && values[1] != "TLC"
-        }) {
-            Some("-inv of a definition's name, of several lines or of several modules")
+            Some("-inv adding a module beside the trace modules")
+        } else if source.contains("__Debugger") {
+            Some("-inv in a module that uses TLC's generated debugger names")
+        } else if source.contains("LOCAL")
+            && crate::front::invariant_sees_local(&source, &invariants)
+        {
+            Some("-inv referring to a LOCAL definition from a debugger module")
+        } else if invariants
+            .iter()
+            .any(|values| values[0].contains('\r') || values[0].trim().is_empty())
+        {
+            Some("-inv of an empty expression or one containing a carriage return")
         } else {
             None
         };
@@ -1879,15 +2011,34 @@ fn check_spec(
             let text = format!(
                 "---- MODULE {module} ----\nEXTENDS {root}\n\n{name} == {expression}\n===="
             );
-            let is_parsed = tla_front::lexer::tokenize(&text).is_ok_and(|tokens| {
-                tla_front::parser::parse_module_tokens(&text, &tokens, TlcVersion::Master).is_ok()
+            let parsed = tla_front::lexer::tokenize(&text).and_then(|tokens| {
+                tla_front::parser::parse_module_tokens(&text, &tokens, TlcVersion::Master)
             });
-            if !is_parsed {
+            if parsed
+                .as_ref()
+                .is_ok_and(|module| module.units.len() != 1 || module.definitions.len() != 1)
+            {
+                return report_not_native(
+                    printer,
+                    "-inv introducing additional module definitions",
+                );
+            }
+            if parsed.is_err() {
+                if position > 0 {
+                    return report_not_native(
+                        printer,
+                        "-inv with a syntax error after another runtime invariant",
+                    );
+                }
                 invariant_syntax_error.get_or_insert_with(|| {
                     format!("Syntax error while parsing breakpoint expression \"{expression}\"")
                 });
             }
             appended.push_str(&format!("{name} == {expression}\n"));
+            invariant_lines.extend(std::iter::repeat_n(
+                position,
+                expression.bytes().filter(|b| *b == b'\n').count() + 1,
+            ));
             debugger_modules.push((name, module));
             for module in &values[1..] {
                 if !invariant_extendees.contains(&module.as_str()) {
@@ -1942,9 +2093,8 @@ fn check_spec(
             || !post_conditions.is_empty()
             || !invariants.is_empty()
             || args.has("-coverage")
-            || args.has("-view")
         {
-            Some("-loadTrace with -dumpTrace, -postCondition, -inv, -coverage or -view")
+            Some("-loadTrace with -dumpTrace, -postCondition, -inv or -coverage")
         } else if source.contains("LOCAL") || source.contains("__LoadTrace") {
             Some("-loadTrace of a root module with LOCAL definitions")
         } else if file.is_empty()
@@ -2057,11 +2207,6 @@ fn check_spec(
         }
         None => return report_not_native(printer, "a configuration file the front end rejects"),
     };
-    // -view prints a state as the value of the VIEW (`TLCStateMut.toString`), which changes
-    // nothing without one.
-    if args.has("-view") && config.view.is_some() {
-        return report_not_native(printer, "-view with a VIEW");
-    }
     let te_spec_out = args.first("-teSpecOutDir");
     // TLC makes the directory -teSpecOutDir names as it writes the spec, after `_TLCTrace` failed
     // to write the trace's file into it.
@@ -2106,6 +2251,13 @@ fn check_spec(
     for path in dumps.get_paths() {
         printer.host.prepare_write(Path::new(path));
     }
+    let root_extendees = post_conditions
+        .iter()
+        .map(|(module, _)| *module)
+        .chain(dumps.get_root_extendees())
+        .chain(invariant_extendees.iter().copied())
+        .chain(load_trace_extendees.iter().copied())
+        .collect::<Vec<_>>();
     let read = |config_text: &str, appended: &str| {
         read_front(
             spec_path,
@@ -2128,14 +2280,16 @@ fn check_spec(
                     .as_deref()
                     .and_then(|class_path| get_tools_jar(class_path, printer.host.platform())),
                 is_174: false,
-                root_extendees: &post_conditions
-                    .iter()
-                    .map(|(module, _)| *module)
-                    .chain(dumps.get_root_extendees())
-                    .chain(invariant_extendees.iter().copied())
-                    .chain(load_trace_extendees.iter().copied())
-                    .collect::<Vec<_>>(),
+                root_extendees: &root_extendees,
                 appended,
+                runtime: tla_front::model::RuntimeOptions {
+                    debug: printer.is_debug,
+                    invariants: &debugger_modules
+                        .iter()
+                        .zip(&invariants)
+                        .map(|((name, _), values)| (name.as_str(), values[0].as_str()))
+                        .collect::<Vec<_>>(),
+                },
                 lint_codes: tla_front::report::LintCodes {
                     is_suppressed: args
                         .get_sany_codes("-suppressMessages")
@@ -2158,9 +2312,9 @@ fn check_spec(
         };
         load_trace_drawn = first.as_ref().map(crate::dump_trace::is_drawing);
         let variables = first.map(|ir| {
-            ir.variables
+            ir.tlc_order
                 .iter()
-                .map(|variable| ir.texts[*variable as usize].to_string())
+                .map(|&position| ir.texts[ir.variables[position as usize] as usize].to_string())
                 .collect::<Vec<_>>()
         });
         let Some(text) = variables.and_then(|variables| trace.get_definitions(&variables)) else {
@@ -2185,9 +2339,12 @@ fn check_spec(
                 "-inv of several expressions, one of which SANY rejects",
             );
         }
+        let Some(&index) = invariant_lines.get(*position) else {
+            return report_not_native(printer, "-inv with an unplaced semantic error");
+        };
         invariant_syntax_error = Some(format!(
             "Unknown location\n\nSemantic error while parsing breakpoint expression \"{}\"",
-            invariants[*position][0]
+            invariants[index][0]
         ));
         appended.clear();
         read_result = read(original_config_text.as_deref().unwrap_or_default(), "");
@@ -2291,6 +2448,20 @@ fn check_spec(
             return report_not_native(printer, &format!("the engine IR doesn't decode: {error}"));
         }
     };
+    ir.model.is_generated = args.has("-generate");
+    if args.distributed {
+        // TLCServer calls getInitStates directly, skipping ModelChecker's assumption checks.
+        ir.model.startup.assumptions.clear();
+    }
+    if args.has("-view") && ir.model.view.is_some() {
+        ir.model.print_view = Some(if loaded_trace.is_some() {
+            // _JsonTraceView has a LET body: SemanticNode.toString always prints its value.
+            tla_ir::ViewLayout::Value
+        } else {
+            crate::front::view_layout(&ir, spec_path, &directories, &root_extendees, printer.host)
+                .unwrap_or(tla_ir::ViewLayout::Unknown)
+        });
+    }
     if args.distributed && !ir.model.action_properties.is_empty() {
         return report_not_native(
             printer,
@@ -2313,13 +2484,6 @@ fn check_spec(
             "distributed TLC does not check liveness properties",
         );
     }
-    // TLC reports again each Java override it loaded as it processes each invariant of the
-    // command line: `TLCDebuggerExpression.process` runs `processModuleOverrides` over every
-    // module once more for the module it makes, after the constant definitions, which the
-    // binary doesn't follow.
-    if !invariants.is_empty() && !front.override_messages.is_empty() {
-        return report_not_native(printer, "-inv beside a Java override TLC loads");
-    }
     // TLC reports an invariant of the command line that doesn't parse as it processes the
     // configuration, after SANY and after it computed the constant definitions
     // (`SpecProcessor.processSpec`, `Assert.fail(EC.TLC_PARSING_FAILED2, e)`).
@@ -2327,16 +2491,16 @@ fn check_spec(
         let Some(sany) = &front.sany else {
             return report_not_native(printer, "-inv of an expression that fails to parse");
         };
-        if !front.startup_messages.is_empty()
-            || !front.override_messages.is_empty()
-            || !ir.model.startup.definitions.is_empty()
-        {
+        if !front.startup_messages.is_empty() || !ir.model.startup.definitions.is_empty() {
             return report_not_native(
                 printer,
                 "-inv of an expression that fails to parse, after the constant definitions",
             );
         }
         print_sany(printer, sany);
+        for message in &front.override_messages {
+            print_startup_message(printer, message);
+        }
         let message = format!("Parsing or semantic analysis failed.{error}");
         let cause = if printer.is_tool {
             format!(
@@ -2378,22 +2542,28 @@ fn check_spec(
                 (ir.texts.len() - 1) as u32
             })
             .collect();
-        for node in &mut ir.nodes.arena {
+        for (index, node) in ir.nodes.arena.iter_mut().enumerate() {
             let Some(range) = node.range.as_mut() else {
                 continue;
             };
             let offset = range.start_line - first_line as i32;
-            if Some(range.module as usize) != root || offset < 0 || offset as usize >= modules.len()
-            {
+            if Some(range.module as usize) != root || offset < 0 {
                 continue;
             }
-            if range.end_line != range.start_line {
-                return report_not_native(printer, "-inv of an expression the IR spreads");
+            let Some(&position) = invariant_lines.get(offset as usize) else {
+                continue;
+            };
+            let first =
+                invariant_lines.partition_point(|&i| i < position) as i32 + first_line as i32;
+            range.module = modules[position];
+            range.start_line += 4 - first;
+            range.end_line += 4 - first;
+            node.line += 4 - first;
+            if let Some(junction) = ir.nodes.junctions.get_mut(&(index as u32)) {
+                for (line, _) in &mut junction.prefix_ends {
+                    *line += 4 - first;
+                }
             }
-            range.module = modules[offset as usize];
-            range.start_line = 4;
-            range.end_line = 4;
-            node.line = 4;
         }
     }
     // The front end gives a spec without variables FALSE for Init and Next, whether or not the
@@ -2412,10 +2582,8 @@ fn check_spec(
     {
         return report_not_native(printer, "DFID of a spec that applies _Track");
     }
-    // -terse keeps TLC from expanding a value it keeps lazy as it prints it (`TLCGlobals.expand`),
-    // which changes nothing where the spec builds no such value.
-    if args.has("-terse") && may_build_lazy_value(&ir) {
-        return report_not_native(printer, "-terse with a value TLC may keep lazy");
+    if let Some(run) = tla_values::written::current() {
+        run.set_terse(args.has("-terse") && may_build_lazy_value(&ir));
     }
     // TLCGet("-Dname") reads a system property, which the engine takes for unset.
     if let Some(name) = java
@@ -2689,6 +2857,12 @@ fn check_spec(
         // actions, in their order, as TLC's `getNextStates` takes them.
         ir.model.is_labelled |= dot.is_labelled();
     }
+    if printer.is_debug && !ir.model.live_formula.is_empty() {
+        return report_not_native(printer, "-debug reporting from TLC liveness workers");
+    }
+    if printer.is_debug && ir.model.actions.is_empty() {
+        return report_not_native(printer, "-debug for a model without a next-state action");
+    }
     let ir = Arc::new(ir);
     let (_debug_server, session) = match args.get("-debugger") {
         None => (None, None),
@@ -2726,6 +2900,7 @@ fn check_spec(
         simulation.initial_action =
             crate::simulation::get_initial_action(&ir, front.initial_action.as_ref());
         let simulating = Simulating {
+            trace_file: args.simulation_file.as_deref(),
             debugger: session,
             simulation,
             config: &config,
@@ -2948,6 +3123,7 @@ fn check_spec(
         large_region_advice: printer.host.large_region_advice(),
         json_files: json_files.clone(),
         adopter: Some(get_adopter(&ir, workers, printer.is_tool)),
+        terse_printer: terse_printer(&ir),
         checkpoint,
         recover: native_recover.map(|directory| printer.host.current_dir().join(directory)),
         is_debugged: session.is_some(),
@@ -3020,6 +3196,7 @@ fn check_spec(
             relay.coverage_countdown = coverage::get_countdown(args);
             relay.checkpoint_pause = checkpoint_pause;
             relay.debugger = session;
+            relay.is_mp_debug = args.has("-debug");
             let outcome = search(ir, &settings, &mut relay);
             if let Some(server) = &relay.server {
                 let _ = relay.sender.send(Event::WorkerStats(server.statistics()));
@@ -3123,11 +3300,14 @@ fn check_spec(
                         printer.flush();
                     }
                     Event::InitialStatesStarted if dfid.is_some() => {}
-                    Event::InitialStatesStarted => printer.print(
-                        code::COMPUTING_INIT,
-                        Level::None,
-                        "Computing initial states...",
-                    ),
+                    Event::InitialStatesStarted => {
+                        printer.debug("doInit(false)");
+                        printer.print(
+                            code::COMPUTING_INIT,
+                            Level::None,
+                            "Computing initial states...",
+                        );
+                    }
                     Event::InitialStatesProgress(_) if dfid.is_some() => {}
                     Event::InitialStatesProgress(count) => printer.print_initial_progress(count),
                     Event::InitialStates(generated, distinct) => {
@@ -3148,6 +3328,8 @@ fn check_spec(
                             printer.print(2208, Level::None, &format!("Finished computing initial states: {generated} states generated, with {distinct} of them distinct."));
                         } else {
                             print_initial_states(printer, generated, distinct);
+                            printer.debug("init processed");
+                            printer.debug("running TLC");
                         }
                     }
                     Event::Progress(generated, distinct, queued, depth) => {
@@ -3191,6 +3373,7 @@ fn check_spec(
                         }
                     }
                     Event::StartupMessage(message) => print_startup_message(printer, &message),
+                    Event::ModelCheckStarted => printer.debug("entering modelCheck()"),
                     Event::SymmetrySetsTooSmall(names) => {
                         if !print_small_sets(printer, &names) {
                             declined = Some(SMALL_SET_UNNAMED.to_owned());
@@ -3209,7 +3392,7 @@ fn check_spec(
                         is_coverage_reached = true;
                         break;
                     }
-                    Event::SimulationProgress(..) => {}
+                    Event::SimulationProgress(..) | Event::SimulationFile(..) => {}
                     Event::DfidContinued(report) => {
                         is_continued_past = true;
                         print_dfid_continued(printer, &report);
@@ -3274,14 +3457,6 @@ fn check_spec(
             counts.initial_generated
         }
     };
-    if args.distributed
-        && matches!(
-            outcome,
-            SearchOutcome::AssumptionFailed { .. } | SearchOutcome::AssumptionViolated { .. }
-        )
-    {
-        return report_not_native(printer, "a failing assumption in distributed TLC");
-    }
     let is_stateless = matches!(
         outcome,
         SearchOutcome::Declined(_)
@@ -3391,6 +3566,7 @@ fn check_spec(
             printer.host,
             &directories,
             args.has("-fp").then_some(fingerprint_index),
+            invariants.len(),
         ) {
             Ok(messages) => printer.coverage = Some(messages),
             Err(why) => return report_not_native(printer, &why),
@@ -4021,32 +4197,14 @@ fn check_spec(
                     "DFID incomplete initial state with unrenderable values or trace files",
                 );
             }
-            let values = state
-                .iter()
-                .map(|&id| {
-                    if id == tla_engine::UNASSIGNED {
-                        Ok(None)
-                    } else {
-                        tla_trace::from_store(&store, id).map(Some)
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>();
-            let Ok(values) = values else {
-                return report_not_native(
-                    printer,
-                    "DFID incomplete initial state has an unrenderable value",
-                );
+            let text = match crate::trace::incomplete_initial_text(&ir, &store, &state) {
+                Ok(text) => text,
+                Err(tla_trace::Unsupported(reason)) => return report_not_native(printer, &reason),
             };
-            let refs: Vec<_> = values.iter().map(Option::as_ref).collect();
-            let variables =
-                crate::trace::get_partial_variables(&ir, &refs, printer.host.is_plain());
             printer.outcome.status = Some("error");
             printer.report(
                 2106,
-                &format!(
-                    "State is not completely specified by the initial predicate:\n{}",
-                    format_variables(&variables)
-                ),
+                &format!("State is not completely specified by the initial predicate:\n{text}"),
             );
             print_finished(printer, start);
             return 255;
@@ -4254,32 +4412,26 @@ fn check_spec(
     if dfid.is_some() && distance.is_none() {
         return report_not_native(printer, "DFID fingerprint distance is nonpositive");
     }
-    let actual = distance
-        .map(|distance| {
-            format!(
-                "\n  based on the actual fingerprints:  val = {}",
-                format_probability(actual_probability(distance))
-            )
-        })
-        .unwrap_or_default();
+    let optimistic = format!("val = {}", format_probability(optimistic));
     let actual =
         if counts.distinct == 0 && (args.distributed || dfid.is_some() && counts.generated == 0) {
-            "\n  based on the actual fingerprints:  val = 0.0".to_string()
+            Some("val = 0.0".to_owned())
         } else {
-            actual
+            distance.map(|d| format!("val = {}", format_probability(actual_probability(d))))
         };
+    let mut parameters = vec![optimistic.as_str()];
+    let mut text = format!(
+        "Model checking completed. No error has been found.\n  Estimates of the probability that TLC did not check all reachable states\n  because two distinct states had the same fingerprint:\n  calculated (optimistic):  {optimistic}"
+    );
+    if let Some(value) = &actual {
+        parameters.push(value);
+        text.push_str(&format!("\n  based on the actual fingerprints:  {value}"));
+    }
     printer.outcome.status = Some("success");
     if let Some(workers) = printer.distributed_workers.as_mut().map(std::mem::take) {
         crate::distributed::print_stats(printer, &workers);
     }
-    printer.print(
-        code::SUCCESS,
-        Level::None,
-        &format!(
-            "Model checking completed. No error has been found.\n  Estimates of the probability that TLC did not check all reachable states\n  because two distinct states had the same fingerprint:\n  calculated (optimistic):  val = {}{actual}",
-            format_probability(optimistic)
-        ),
-    );
+    printer.print_parameters(code::SUCCESS, Level::None, &text, &parameters);
     let statistics = Statistics {
         // TLC's singleton-block schedule subtracts one per expanded state and adds the
         // final fingerprint-set size, leaving all successor generations, excluding Init.
@@ -4317,8 +4469,9 @@ fn check_spec(
     if !args.distributed
         && let Some(summary) = out_degree_summary(&counts.out_degrees)
     {
-        printer.print(code::STATE_GRAPH_OUTDEGREE, Level::None, &summary);
+        summary.print(printer);
     }
+    printer.debug("exiting modelCheck()");
     print_finished(printer, start);
     if args.distributed {
         crate::distributed::completed(printer);
@@ -4397,25 +4550,21 @@ pub(crate) fn print_statistics(printer: &mut Printer, statistics: &Statistics, s
     } else if printer.is_tool {
         print_progress(printer, statistics, Some(start));
     }
-
-    printer.print(
-        code::STATS,
-        Level::None,
-        &format!(
-            "{} states generated, {} distinct states found, {} states left on queue.",
-            statistics.generated, statistics.distinct, statistics.queued
-        ),
-    );
+    let generated = statistics.generated.to_string();
+    let distinct = statistics.distinct.to_string();
+    let queued = statistics.queued.to_string();
+    let depth = statistics.depth.to_string();
+    printer.print_parameters(code::STATS, Level::None,
+        &format!("{generated} states generated, {distinct} distinct states found, {queued} states left on queue."),
+        &[&generated, &distinct, &queued]);
     if printer.distributed_workers.is_some() && printer.outcome.status != Some("success") {
         return;
     }
-    printer.print(
+    printer.print_parameters(
         code::SEARCH_DEPTH,
         Level::None,
-        &format!(
-            "The depth of the complete state graph search is {}.",
-            statistics.depth
-        ),
+        &format!("The depth of the complete state graph search is {depth}."),
+        &[&depth],
     );
 }
 
@@ -5024,28 +5173,31 @@ pub(crate) fn print_violation(
         _ => Vec::new(),
     };
     let model = &ir.model;
+    let mut initial_violation = None;
     let (code, text, exit_code, status) = match violation.kind {
-        ViolationKind::InitialInvariant(owner) => (
-            code::INVARIANT_VIOLATED_INITIAL,
-            format!(
-                "Invariant {} is violated by the initial state:",
-                invariant_name(ir, owner)?
-            ),
-            SAFETY_VIOLATION,
-            "invariant-violation",
-        ),
-        ViolationKind::InitialPredicate(position) => (
-            code::PROPERTY_VIOLATED_INITIAL,
-            format!(
-                "Property {} is violated by the initial state:",
-                ir.texts[*model
-                    .initial_predicate_names
-                    .get(position)
-                    .ok_or(NOT_IN_IR)? as usize]
-            ),
-            LIVENESS_VIOLATION,
-            "liveness-violation",
-        ),
+        ViolationKind::InitialInvariant(owner) => {
+            let name = invariant_name(ir, owner)?;
+            initial_violation = Some(name);
+            (
+                code::INVARIANT_VIOLATED_INITIAL,
+                format!("Invariant {name} is violated by the initial state:"),
+                SAFETY_VIOLATION,
+                "invariant-violation",
+            )
+        }
+        ViolationKind::InitialPredicate(position) => {
+            let name = &*ir.texts[*model
+                .initial_predicate_names
+                .get(position)
+                .ok_or(NOT_IN_IR)? as usize];
+            initial_violation = Some(name);
+            (
+                code::PROPERTY_VIOLATED_INITIAL,
+                format!("Property {name} is violated by the initial state:"),
+                LIVENESS_VIOLATION,
+                "liveness-violation",
+            )
+        }
         ViolationKind::Invariant(owner) => (
             code::INVARIANT_VIOLATED_BEHAVIOR,
             format!("Invariant {} is violated.", invariant_name(ir, owner)?),
@@ -5149,8 +5301,7 @@ pub(crate) fn print_violation(
     printer.outcome.status = Some(status);
     // TLC prints the initial state that violates an invariant or a property in the same message,
     // and no statistics, since it checks the initial states before it searches.
-    if let ViolationKind::InitialInvariant(_) | ViolationKind::InitialPredicate(_) = violation.kind
-    {
+    if let Some(name) = initial_violation {
         // TLC checks the postconditions then, on the CounterExample of the state, and exits with
         // the violation's status whatever they give (`ModelChecker.modelCheck` drops
         // `checkPostConditionWithCounterExample`'s): what they print and the report of one that
@@ -5184,6 +5335,37 @@ pub(crate) fn print_violation(
             printer.replayed(ir, line)?;
         }
         if printer.distributed_workers.is_some() {
+            let changes_files = |name: &str| {
+                matches!(
+                    name,
+                    "JsonSerialize"
+                        | "ndJsonSerialize"
+                        | "Serialize"
+                        | "CSVWrite"
+                        | "IOExec"
+                        | "IOExecTemplate"
+                        | "IOEnvExec"
+                        | "IOEnvExecTemplate"
+                )
+            };
+            if may_call(ir, model.init, changes_files) {
+                return Err("external writes during a distributed replay of Init");
+            }
+            if model
+                .constraints
+                .iter()
+                .chain(&model.view)
+                .filter_map(|entry| entry.definition)
+                .any(|index| {
+                    may_call(ir, ir.definitions[index as usize], |name| {
+                        matches!(name, "Print" | "PrintT" | "AssertEq") || changes_files(name)
+                    })
+                })
+            {
+                return Err(
+                    "effects of a distributed initial state's constraint or VIEW during replay",
+                );
+            }
             let name = match violation.kind {
                 ViolationKind::InitialInvariant(owner) => {
                     format!("Invariant {}", invariant_name(ir, owner)?)
@@ -5198,10 +5380,15 @@ pub(crate) fn print_violation(
                 2102,
                 Level::Error,
                 &format!(
-                    "Error: {name} is violated.\nWhile working on the initial state:\n{}\n",
+                    "Error: {name} is violated.\nWhile working on the initial state:\n{}",
                     format_variables(&state.variables)
                 ),
             );
+            // TLCServer.doInit runs the initial predicate again after printing the error. The
+            // fingerprint set already holds this state, so its failed invariant isn't retried.
+            for line in &trace.trace_output {
+                printer.replayed(ir, line)?;
+            }
             print_statistics(
                 printer,
                 &Statistics {
@@ -5213,11 +5400,16 @@ pub(crate) fn print_violation(
                 start,
             );
         } else {
-            printer.print(
+            let state_text = state
+                .view
+                .unwrap_or_else(|| format_variables(&state.variables));
+            printer.print_parameters(
                 code,
                 Level::Error,
-                &format!("{text}\n{}", format_variables(&state.variables)),
+                &format!("{text}\n{state_text}"),
+                &[name, &state_text],
             );
+            printer.debug("exiting, because init failed");
         }
         if unplaced.is_some() {
             return Err("-teSpecOutDir into a directory that isn't there");
@@ -5715,6 +5907,8 @@ fn print_states(
             )
             .ok_or(DIFF_UNKNOWN)?;
             printer.state_text(position + 1, label, &text, state.variables.clone());
+        } else if let Some(text) = &state.view {
+            printer.state_text(position + 1, label, text, state.variables.clone());
         } else {
             printer.state(position + 1, label, state.variables.clone());
         }
@@ -5957,6 +6151,10 @@ fn print_sany(printer: &mut Printer, sany: &str) {
 }
 
 fn may_print(ir: &tla_ir::Ir, root: tla_ir::NodeId) -> bool {
+    may_call(ir, root, |name| matches!(name, "Print" | "PrintT"))
+}
+
+fn may_call(ir: &tla_ir::Ir, root: tla_ir::NodeId, matches: impl Fn(&str) -> bool) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
@@ -5974,10 +6172,7 @@ fn may_print(ir: &tla_ir::Ir, root: tla_ir::NodeId) -> bool {
                     pending.push(ir.definitions[index as usize]);
                 }
                 tla_ir::Resolution::Builtin(index)
-                    if matches!(
-                        &*ir.texts[ir.builtins[index as usize].name as usize],
-                        "Print" | "PrintT"
-                    ) =>
+                    if matches(&ir.texts[ir.builtins[index as usize].name as usize]) =>
                 {
                     return true;
                 }
@@ -6150,10 +6345,11 @@ pub(crate) fn print_finished(printer: &mut Printer, start: Instant) {
     } else {
         format_duration(runtime)
     };
-    printer.print(
+    printer.print_parameters(
         code::FINISHED,
         Level::None,
         &format!("Finished in {duration} at ({})", printer.date()),
+        &[&duration],
     );
     te_spec::write_after_finish(printer);
 }

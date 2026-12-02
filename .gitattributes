@@ -14,3 +14,5 @@ packages/prove-it/native/fixtures/pluscal/*/expected/* whitespace=-blank-at-eol
 packages/prove-it/native/crates/prove-it-check/src/tla2tex_*.txt whitespace=-blank-at-eol,-blank-at-eof
 packages/prove-it/native/crates/tla-tex/tests/golden/*.tex whitespace=-blank-at-eol
 packages/prove-it/native/crates/tla-tex/tests/golden/*.ascii.tla whitespace=-blank-at-eol
+# MP's -debug messages end the printMessage exit line with a space.
+packages/prove-it/native/crates/prove-it-cli/tests/debug-output/*.txt whitespace=-blank-at-eol

@@ -140,6 +140,12 @@ pub struct FingerprintFailure {
     pub is_skipped_again: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FailureState {
+    Variables(Vec<String>),
+    View(String),
+}
+
 /// TLC's report of an error: the code of the message, its text and its text in -tool output, and
 /// the nested expressions it was evaluating, which TLC prints as message 2103 where there are any.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,7 +165,7 @@ pub struct Failure {
     pub fingerprint: Option<FingerprintFailure>,
     /// The initial state TLC was working on, where it failed to fingerprint one: each variable's
     /// value as TLC prints it, in the IR's order of the variables.
-    pub state: Option<Vec<String>>,
+    pub state: Option<FailureState>,
     /// What TLC's replay of the expansion did after an invariant failed to evaluate.
     pub replay: Replay,
 }
@@ -206,6 +212,21 @@ pub struct SimulatedFailure {
     /// as it is (`MP.printTLCRuntimeException`): at its code where it has one, and otherwise as an
     /// exception TLC didn't expect, without the summary either way.
     pub is_tlc_runtime: bool,
+}
+
+impl SimulatedFailure {
+    /// `Tool.getNextStatesApplSwitch` throws before evaluating any CASE guard under -generate.
+    pub fn generated_case() -> Self {
+        let text = "Probabilistic evaluation of next-state relation not implemented for CASE yet.";
+        Self {
+            code: None,
+            text: text.into(),
+            tool_text: text.into(),
+            body_tool_text: text.into(),
+            class_name: "java.lang.UnsupportedOperationException",
+            is_tlc_runtime: false,
+        }
+    }
 }
 
 /// `EC.TLC_INVARIANT_EVALUATION_FAILED` and `EC.TLC_ACTION_PROPERTY_EVALUATION_FAILED`, which
@@ -1835,6 +1856,15 @@ impl<'ir> Rebuilder<'ir> {
             && let Some(state) = call_stack.incomplete
         {
             let message = "current state is not a legal state".to_string();
+            let state = match evaluator.printed_view(&state, 1)? {
+                Some(text) => FailureState::View(text),
+                None => FailureState::Variables(
+                    state
+                        .iter()
+                        .map(|v| v.as_ref().map_or_else(|| "null".into(), format_value))
+                        .collect(),
+                ),
+            };
             return Ok(Failure {
                 code: INITIAL_STATE,
                 message: message.clone(),
@@ -1848,6 +1878,10 @@ impl<'ir> Rebuilder<'ir> {
             });
         }
         if let Some((sources, state)) = call_stack.fingerprint.take() {
+            if evaluator.ir.model.print_view.is_some() && site == Site::Init {
+                return Err(Unsupported("a VIEW of the initial state that failed fingerprinting before the replay retained its values".into()));
+            }
+            let state = FailureState::Variables(state);
             let Some(message) = error.message else {
                 return Err(Unsupported(format!(
                     "evaluating the failure again: {}",
@@ -1962,7 +1996,7 @@ impl<'ir> Rebuilder<'ir> {
                     INITIAL_STATE,
                     message.text.clone(),
                     nested(message),
-                    Some(state_texts(values)?),
+                    Some(state_texts(evaluator, values)?),
                 ),
                 _ => (GENERAL, message.text.clone(), nested(message), None),
             };
@@ -2136,7 +2170,7 @@ impl<'ir> Rebuilder<'ir> {
                     "evaluating the failure again: an initial state the path lacks".into(),
                 ));
             };
-            let state = state_texts(&values)?;
+            let state = state_texts(evaluator, &values)?;
             // Where the replay fails again, TLC prints its call stack and exits as for it.
             let (call_stack, exit_code) = match replayed {
                 Some((target, atom)) => (
@@ -2176,7 +2210,7 @@ impl<'ir> Rebuilder<'ir> {
             };
             let state = match message.is_eval_exception {
                 true => None,
-                false => Some(state_texts(&values)?),
+                false => Some(state_texts(evaluator, &values)?),
             };
             return Ok(Failure {
                 code: if state.is_some() {
@@ -2440,7 +2474,13 @@ const UNPRINTABLE_STATE: &str = "a state that holds a set TLC fails to sort as i
 
 // The texts of a state's values as TLC prints them, where it prints them without normalizing a set
 // it can't sort (`SetEnumValue.toString`), which fails there.
-fn state_texts(values: &[Value]) -> Result<Vec<String>, Unsupported> {
+fn state_texts(evaluator: &mut Evaluator, values: &[Value]) -> Result<FailureState, Unsupported> {
+    if evaluator.ir.model.print_view.is_some()
+        && let Some(text) =
+            evaluator.printed_view(&values.iter().cloned().map(Some).collect::<Vec<_>>(), 1)?
+    {
+        return Ok(FailureState::View(text));
+    }
     let printed_unsorted = crate::print::unsorted_prints();
     let texts = values.iter().map(format_value).collect();
     if crate::print::unsorted_prints() != printed_unsorted {
@@ -2448,7 +2488,7 @@ fn state_texts(values: &[Value]) -> Result<Vec<String>, Unsupported> {
             "evaluating the failure again: {UNPRINTABLE_STATE}"
         )));
     }
-    Ok(texts)
+    Ok(FailureState::Variables(texts))
 }
 
 fn fingerprint_ranges(evaluator: &Evaluator<'_>, call_stack: &CallStack) -> Vec<SourceRange> {

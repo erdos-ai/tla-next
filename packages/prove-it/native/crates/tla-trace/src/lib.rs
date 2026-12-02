@@ -18,6 +18,7 @@ mod repl;
 mod sets;
 mod split;
 mod value;
+mod view;
 
 pub use alias::{Alias, Aliases};
 pub use coverage::{CoverageMessage, CoverageReport};
@@ -32,10 +33,11 @@ pub fn get_startup_texts(
 ) -> Vec<Box<[u16]>> {
     eval::Evaluator::get_startup_texts(ir, definitions, interned)
 }
-pub use eval::{Registers, debug_exception, is_jvm_charset, take_endless_recursion};
+pub use eval::{Registers, debug_exception, is_jvm_charset, take_endless_recursion, terse_text};
 pub use failure::{
-    Assumption, Failure, FingerprintFailure, Incomplete, Replay, SIMULATED_ACTION_PROPERTY_FAILED,
-    SIMULATED_INVARIANT_FAILED, SimulatedFailure, Site, StartupUntil, format_call_stack,
+    Assumption, Failure, FailureState, FingerprintFailure, Incomplete, Replay,
+    SIMULATED_ACTION_PROPERTY_FAILED, SIMULATED_INVARIANT_FAILED, SimulatedFailure, Site,
+    StartupUntil, format_call_stack,
 };
 pub use postcondition::{Checked, CounterExample, PostconditionInputs, Stats, Verdict};
 pub use pretty::pretty_print;

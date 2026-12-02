@@ -88,6 +88,7 @@ pub fn get_settings(words: &[i32], state_log: String) -> Result<Settings, String
         large_region_advice: None,
         json_files: JsonFiles::Declined,
         adopter: None,
+        terse_printer: None,
         checkpoint: None,
         recover: None,
     })

@@ -42,17 +42,19 @@ pub fn format_value(value: &Value) -> String {
 /// TLC's text of a value in a state as its Java string holds it, which ToString makes a string
 /// of: a lone surrogate stays one.
 pub fn format_units(value: &Value) -> Vec<u16> {
-    let mut out = Units::default();
-    crate::sets::unordered(|| write_value(value, false, false, &mut out));
-    out.0
+    value_units(value, false)
 }
 
 /// TLC's text of a value Print or PrintT prints (`formatValue(value, true, true)`): records
 /// sorted, except in the range of a lambda, which TLC evaluates again to print.
 pub fn format_printed(value: &Value) -> String {
+    java_text(&value_units(value, true))
+}
+
+pub(crate) fn value_units(value: &Value, printed: bool) -> Vec<u16> {
     let mut out = Units::default();
-    crate::sets::unordered(|| write_value(value, true, true, &mut out));
-    java_text(&out.0)
+    crate::sets::unordered(|| write_value(value, printed, printed, &mut out));
+    out.0
 }
 
 fn write_text(units: &[u16], out: &mut Units) {
@@ -241,10 +243,19 @@ fn product_size<'a>(sets: impl Iterator<Item = &'a Value>) -> Option<usize> {
 }
 
 fn write_lazy(lazy: &Lazy, is_strict: bool, is_normalized: bool, out: &mut Units) {
-    if let Some(expanded) = expand(lazy) {
+    if !tla_values::written::is_terse()
+        && let Some(expanded) = expand(lazy)
+    {
         return write_joined(&expanded, "{", "}", is_strict, is_normalized, out);
     }
-    let format = |value: &Value, out: &mut Units| write_value(value, is_strict, false, out);
+    let format = |value: &Value, out: &mut Units| {
+        write_value(
+            value,
+            is_strict,
+            is_normalized && tla_values::written::is_terse(),
+            out,
+        )
+    };
     match lazy {
         Lazy::Nat => out.push_str("Nat"),
         Lazy::Any => out.push_str("ANY"),
@@ -287,7 +298,13 @@ fn write_lazy(lazy: &Lazy, is_strict: bool, is_normalized: bool, out: &mut Units
                 if index > 0 {
                     out.push_str(", ");
                 }
-                let (name, set) = &fields[position as usize];
+                // SetOfRcdsValue sorts its names in the constructor.
+                let position = if tla_values::written::is_terse() {
+                    index
+                } else {
+                    position as usize
+                };
+                let (name, set) = &fields[position];
                 write_text(&name.units, out);
                 out.push_str(": ");
                 format(set, out);
@@ -307,7 +324,13 @@ fn write_lazy(lazy: &Lazy, is_strict: bool, is_normalized: bool, out: &mut Units
         Lazy::Filter(base, predicate) => {
             let (before, after) = predicate.text();
             out.push_str(before);
-            format(base, out);
+            if tla_values::written::is_terse()
+                && let Some(elements) = predicate.converted()
+            {
+                write_joined(&elements, "{", "}", is_strict, is_normalized, out);
+            } else {
+                format(base, out);
+            }
             out.push_str(after);
         }
         Lazy::Union(sets) => {
@@ -427,6 +450,9 @@ pub fn holds_unknown_key(value: &Value) -> bool {
 /// the order it builds it (`{(ANY :> 1), (ANY :> 2)}`), where the evaluator, normalizing it,
 /// compares ANY with itself and fails.
 pub fn holds_any_expansion(value: &Value) -> bool {
+    if tla_values::written::is_terse() {
+        return false;
+    }
     let Value::Lazy(lazy) = value else {
         return held_values(value).iter().any(holds_any_expansion);
     };
@@ -448,7 +474,7 @@ fn holds_any(value: &Value) -> bool {
         || held_values(value).iter().any(holds_any)
 }
 
-fn held_values(value: &Value) -> Vec<Value> {
+pub(crate) fn held_values(value: &Value) -> Vec<Value> {
     match value {
         Value::Set(_) | Value::Unsorted(_) => value.set_items().expect("an enumeration").to_vec(),
         Value::Function(function) => function

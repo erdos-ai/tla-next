@@ -1592,6 +1592,148 @@ impl Compiler<'_> {
         }
     }
 
+    // Only the running machine can resolve registers, draws, and caller bindings.
+    fn terse_operand(&self, operand: &Operand) -> Option<TerseOperand> {
+        self.terse_printer.as_ref()?;
+        if operand.is_param || operand.context.is_primed {
+            return None;
+        }
+        let mut expression = operand.node;
+        let mut context = operand.context.clone();
+        for _ in 0..32 {
+            let Some((next_expression, next_context)) =
+                self.named_once_expression(expression, Some(&context), true)
+            else {
+                break;
+            };
+            expression = next_expression;
+            context = next_context;
+            if context.is_primed {
+                return None;
+            }
+        }
+        if let Some(sources) = self.print_sources.as_ref().filter(|sources|
+            context.scope.is_none() && matches!(self.node(sources.item).1, NodeKind::Apply {args, ..} if args.contains(&operand.node))) {
+            let (source, primed) = match self.node(expression).1 {
+                NodeKind::Prime(inner) => (*inner, true),
+                _ => (expression, false),
+            };
+            if let NodeKind::Identifier(name) = self.node(source).1 && !name.is_local
+                && let Resolution::Variable(variable) = name.resolution
+                && sources.is_init != primed
+                && let Some(super::walker::Assigned::Value(value)) = sources.known.source(variable) {
+                    expression = value;
+            }
+        }
+        let mut interns_strings = false;
+        let mut pending = vec![expression];
+        let mut seen = HashSet::new();
+        while let Some(node) = pending.pop() {
+            let (node, kind) = self.node(node);
+            if !seen.insert(node) {
+                continue;
+            }
+            match kind {
+                NodeKind::FunctionConstruction { bounds, is_recursive: false, .. }
+                    if node == self.node(expression).0 && bounds.iter().any(|bound| match self.node(bound.set).1 {
+                        NodeKind::FunctionSet { .. } | NodeKind::RecordSet(_) | NodeKind::Product(_) => true,
+                        NodeKind::Identifier(name) | NodeKind::Apply { name, .. } if !name.is_local =>
+                            matches!(name.resolution, Resolution::Builtin(index) if matches!(self.builtin_name(index), "SUBSET" | "Nat" | "Int" | "STRING" | "Seq")),
+                        _ => false,
+                    }) =>
+                {
+                    pending.extend(bounds.iter().map(|bound| bound.set));
+                    continue;
+                }
+                NodeKind::Identifier(name) | NodeKind::Apply { name, .. } => {
+                    let allowed = if name.is_local {
+                        lookup(&context.scope, name.text).is_none()
+                    } else {
+                        match name.resolution {
+                            Resolution::Variable(_) => true,
+                            Resolution::Constant(index) => self.ir.constants[index as usize].value.is_some(),
+                            Resolution::Definition(index) => {
+                                let definition =
+                                    self.definition(self.ir.definitions[index as usize]);
+                                if definition.flags & tla_ir::Definition::SUBSTITUTED != 0 {
+                                    return None;
+                                }
+                                if let tla_ir::DefinitionForm::Function(bounds) = &definition.form {
+                                    pending.extend(bounds.iter().map(|bound| bound.set));
+                                }
+                                pending.push(definition.body);
+                                true
+                            }
+                            Resolution::Builtin(index) if self.builtin_name(index) == "ToString" => {
+                                interns_strings = true;
+                                true
+                            }
+                            Resolution::Builtin(index) => matches!(
+                                self.builtin_name(index),
+                                "SUBSET"
+                                    | "UNION"
+                                    | "Nat"
+                                    | "Int"
+                                    | "STRING"
+                                    | "BOOLEAN"
+                                    | "Seq"
+                                    | "TRUE"
+                                    | "FALSE"
+                                    | ".."
+                                    | "+"
+                                    | "-"
+                                    | "*"
+                                    | "="
+                                    | "/="
+                                    | "<"
+                                    | ">"
+                                    | "<="
+                                    | ">="
+                                    | "\\cup"
+                                    | "\\cap"
+                                    | "\\"
+                                    | "\\in"
+                                    | "\\notin"
+                            ),
+                            _ => false,
+                        }
+                    };
+                    if !allowed {
+                        return None;
+                    }
+                }
+                NodeKind::Number(_)
+                | NodeKind::String(_)
+                | NodeKind::Prime(_)
+                | NodeKind::Tuple(_)
+                | NodeKind::SetEnumeration(_)
+                | NodeKind::Product(_)
+                | NodeKind::FunctionConstruction {
+                    is_recursive: false,
+                    ..
+                }
+                | NodeKind::FunctionSet { .. }
+                | NodeKind::Record(_)
+                | NodeKind::RecordSet(_)
+                | NodeKind::SetFilter { .. }
+                | NodeKind::SetMap { .. }
+                | NodeKind::FieldAccess { .. }
+                | NodeKind::FunctionApplication { .. }
+                | NodeKind::If { .. }
+                | NodeKind::Let { instances: 0, .. }
+                | NodeKind::Definition(_)
+                | NodeKind::And(_)
+                | NodeKind::Or(_) => (),
+                _ => return None,
+            }
+            pending.extend(self.evaluated_children(node));
+        }
+        Some(TerseOperand {
+            expression,
+            interns_strings,
+        })
+    }
+
     // Print(a, b) and PrintT(a) print as TLC does where the engine evaluates them as TLC does, and
     // only a value whose text doesn't depend on how it was built, which the engine forgets. The
     // search hands what they print to the interpreter's printer once it completes the initial
@@ -1678,10 +1820,64 @@ impl Compiler<'_> {
                 .map(|operand| self.printed_construction_of(operand))
                 .collect::<Vec<_>>()
         });
+        let terse = self.terse_printer.clone().map(|printer| {
+            let nodes = operands
+                .iter()
+                .map(|operand| self.terse_operand(operand))
+                .collect::<Vec<_>>();
+            (printer, nodes)
+        });
         Ok(Compiled {
             is_boolean,
             ..leaf(
                 eval(move |machine| {
+                    if let Some((printer, nodes)) = &terse {
+                        if tla_values::written::is_expanding_worker() {
+                            machine.declined_worker_print = true;
+                            return Err(crate::search::DISTRIBUTED_WORKER_PRINT);
+                        }
+                        let mut result = TRUE;
+                        let mut texts = Vec::new();
+                        for (i, node) in nodes.iter().enumerate() {
+                            let rebuilt = node.and_then(|node| {
+                                (printer.0)(
+                                    node.expression,
+                                    &machine.store,
+                                    machine.current(),
+                                    machine.next(),
+                                    true,
+                                )
+                            });
+                            let evaluated = if (is_print && i == 1)
+                                || node.is_some_and(|operand| operand.interns_strings)
+                            {
+                                Some(evaluators[i](machine)?)
+                            } else {
+                                None
+                            };
+                            if is_print && i == 1 {
+                                result = evaluated.expect("Print returns its second operand");
+                            }
+                            let text = match rebuilt {
+                                Some(text) => text,
+                                None => {
+                                    let value = match evaluated {
+                                        Some(value) => value,
+                                        None => evaluators[i](machine)?,
+                                    };
+                                    let construction = constructions
+                                        .as_ref()
+                                        .map_or(&Construction::Held, |constructions| {
+                                            &constructions[i]
+                                        });
+                                    terse_constructed(machine, value, construction, true)?
+                                }
+                            };
+                            texts.push(text);
+                        }
+                        record_print(machine, Vec::new(), Some(texts))?;
+                        return Ok(result);
+                    }
                     let values = evaluate_printed(
                         machine,
                         &evaluators,
@@ -1922,7 +2118,7 @@ impl Compiler<'_> {
         if operand.is_param {
             return Construction::Held;
         }
-        self.construction_of_node(operand.node, None, false)
+        self.construction_of_node(operand.node, Some(&operand.context), false)
     }
 
     fn printed_construction_of(&self, operand: &Operand) -> Construction {
@@ -2566,6 +2762,11 @@ impl Compiler<'_> {
                 return unsupported("TLCGet of a system property without a name");
             }
             let value = match name {
+                _ if self.simulation.is_some_and(|run| run.is_generated)
+                    && key == tla_values::PROBABILISTIC_PROPERTY =>
+                {
+                    "true"
+                }
                 "file.separator" => std::path::MAIN_SEPARATOR_STR,
                 "path.separator" if cfg!(windows) => ";",
                 "path.separator" => ":",
@@ -4492,6 +4693,10 @@ impl Compiler<'_> {
                 } else {
                     Construction::Held
                 };
+                let terse = self
+                    .terse_printer
+                    .clone()
+                    .map(|printer| (printer, self.terse_operand(&operands[0])));
                 let is_written = self.may_write_held(operands[0].node, false);
                 // TLC writes Nat, Int and STRING by their names (`UserValue.toString`), which the
                 // engine holds as values to write them.
@@ -4503,6 +4708,32 @@ impl Compiler<'_> {
                     is_costly: true,
                     ..leaf(
                         eval(move |machine| {
+                            if let Some((printer, node)) = &terse
+                                && !tla_values::written::is_expanding_worker()
+                            {
+                                let text = node.and_then(|node| {
+                                    (printer.0)(
+                                        node.expression,
+                                        &machine.store,
+                                        machine.current(),
+                                        machine.next(),
+                                        false,
+                                    )
+                                });
+                                let text = match text {
+                                    Some(text) => {
+                                        if node.is_some_and(|operand| operand.interns_strings) {
+                                            evaluate(machine)?;
+                                        }
+                                        text
+                                    }
+                                    None => {
+                                        let value = evaluate(machine)?;
+                                        terse_constructed(machine, value, &construction, false)?
+                                    }
+                                };
+                                return intern_printed(machine, &text);
+                            }
                             let value = evaluate(machine)?;
                             check_written(machine, is_written)?;
                             to_string(machine, value, &construction)
@@ -5731,13 +5962,44 @@ fn to_string(machine: &mut Machine<'_>, value: Id, construction: &Construction) 
             "ToString of a value whose text depends on how TLC built it",
         ));
     }
-    if let Some(string) = machine.store.find_str(&text)
+    intern_printed(machine, &text)
+}
+
+#[derive(Clone, Copy)]
+struct TerseOperand {
+    expression: NodeId,
+    interns_strings: bool,
+}
+
+fn terse_constructed(
+    machine: &Machine<'_>,
+    value: Id,
+    construction: &Construction,
+    is_normalized: bool,
+) -> Outcome<Vec<u16>> {
+    let mut units = Vec::new();
+    if !write_constructed(
+        &machine.store,
+        value,
+        construction,
+        is_normalized,
+        &mut units,
+    ) {
+        return Err(Bail(
+            "unsupported: -terse printing a value whose construction the store lost",
+        ));
+    }
+    Ok(units)
+}
+
+fn intern_printed(machine: &mut Machine<'_>, text: &[u16]) -> Outcome<Id> {
+    if let Some(string) = machine.store.find_str(text)
         && machine.store.text_rank_of(string) < 0
     {
         return Err(Bail("ToString of a text the engine made unranked"));
     }
-    machine.store.get_string_rank(&text);
-    Ok(machine.store.str(&text))
+    machine.store.get_string_rank(text);
+    Ok(machine.store.str(text))
 }
 
 // The model value of a name, which TLC makes once, ranking the name as it does
@@ -5947,6 +6209,14 @@ fn push_prints(
     {
         return Err(Bail(PRINTED_KEPT_LAZY));
     }
+    record_print(machine, values, texts)
+}
+
+fn record_print(
+    machine: &mut Machine<'_>,
+    values: Vec<Id>,
+    texts: Option<Vec<Vec<u16>>>,
+) -> Outcome<()> {
     let prints = Prints {
         values,
         texts,

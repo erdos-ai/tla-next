@@ -318,7 +318,9 @@ fn reports_a_state_tlc_fails_to_fingerprint() {
     assert_eq!(failure.message, reason);
     assert_eq!(
         failure.state,
-        Some(vec!["SUBSET SUBSET (1..36)".to_string()])
+        Some(tla_trace::FailureState::Variables(vec![
+            "SUBSET SUBSET (1..36)".to_string()
+        ]))
     );
     let fingerprint = failure.fingerprint.expect("a fingerprint failure");
     assert_eq!(fingerprint.reason, reason);

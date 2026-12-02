@@ -38,6 +38,10 @@ fn server_parses_the_tlcapp_option_table() {
     for (args, message) in [
         (&[][..], "Missing input TLA+ module."),
         (&["-workers", "1"], "unrecognized option: -workers"),
+        (&["-view"], "unrecognized option: -view"),
+        (&["-generate"], "unrecognized option: -generate"),
+        (&["-inv"], "unrecognized option: -inv"),
+        (&["-debug"], "unrecognized option: -debug"),
         (&["-config"], "configuration file required."),
         (&["-fp"], "expect an integer for -workers option."),
         (
@@ -50,17 +54,18 @@ fn server_parses_the_tlcapp_option_table() {
         ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
-            .arg(SERVER)
+            .current_dir(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/debug-output"),
+            )
+            .args(["-cp", "manifest.jar", SERVER])
             .args(args)
             .output()
             .unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
         let mut lines = text.lines();
-        assert!(
-            lines
-                .next()
-                .unwrap()
-                .starts_with("TLC2 TLC Server Version "),
+        assert_eq!(
+            lines.next(),
+            Some("TLC2 TLC Server Version 2026.12.01.233015"),
             "{args:?}: {text}"
         );
         assert_eq!(lines.next(), Some(format!("Error: {message}").as_str()));
@@ -90,6 +95,15 @@ fn server_parses_the_tlcapp_option_table() {
 }
 
 fn run_counter(case: &str, args: &[&str], cfg: &str) -> String {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures/counter");
+    let spec = std::fs::read_to_string(fixture.join("Counter.tla")).unwrap();
+    let mut config = std::fs::read_to_string(fixture.join("Counter.cfg")).unwrap();
+    config.push_str(cfg);
+    run_cluster(case, args, "Counter", &spec, &config)
+}
+
+fn run_cluster(case: &str, args: &[&str], module: &str, spec: &str, cfg: &str) -> String {
     use std::io::{BufRead, BufReader, Read};
     use std::process::Stdio;
 
@@ -98,17 +112,13 @@ fn run_counter(case: &str, args: &[&str], cfg: &str) -> String {
         std::process::id()
     ));
     std::fs::create_dir_all(&root).unwrap();
-    let fixture =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures/counter");
-    std::fs::copy(fixture.join("Counter.tla"), root.join("Counter.tla")).unwrap();
-    let mut config = std::fs::read_to_string(fixture.join("Counter.cfg")).unwrap();
-    config.push_str(cfg);
-    std::fs::write(root.join("Counter.cfg"), config).unwrap();
+    std::fs::write(root.join(format!("{module}.tla")), spec).unwrap();
+    std::fs::write(root.join(format!("{module}.cfg")), cfg).unwrap();
     let mut server = common::Process::run(
         Command::new(env!("CARGO_BIN_EXE_prove-it"))
             .args(["-Dtlc2.tool.distributed.TLCServer.port=0", SERVER])
             .args(args)
-            .arg("Counter")
+            .arg(module)
             .current_dir(&root)
             .stdout(Stdio::piped()),
     );
@@ -153,6 +163,33 @@ fn counter_matches_the_distributed_summary() {
     ] {
         assert!(text.lines().any(|s| s == line), "{text}");
     }
+}
+
+#[test]
+fn a_terse_server_and_its_worker_compute_the_same_definition_separately() {
+    let spec = r#"---- MODULE W ----
+EXTENDS TLC
+VARIABLE x
+S == ToString(SUBSET {1})
+Init == x = IF S = "SUBSET {1}" THEN 0 ELSE 2
+Next == x' = IF x = 0 THEN IF S = "SUBSET {1}" THEN 2 ELSE 1 ELSE 2
+====
+"#;
+    let text = run_cluster(
+        "terse-worker",
+        &["-terse"],
+        "W",
+        spec,
+        "INIT Init\nNEXT Next\n",
+    );
+    assert!(
+        text.contains("3 distinct states found, 0 states left on queue."),
+        "{text}"
+    );
+    assert!(
+        text.contains("The depth of the complete state graph search is 3."),
+        "{text}"
+    );
 }
 
 #[test]
@@ -219,4 +256,78 @@ fn initial_read_of_an_undefined_register_reports_tlcs_error() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(text.contains("@!@!@STARTMSG 2156:1 @!@!@\nTLCSet & TLCGet operators not supported by distributed TLC.\n@!@!@ENDMSG 2156 @!@!@"), "{text}");
     assert!(text.contains("@!@!@STARTMSG 2199:0 @!@!@\n0 states generated, 0 distinct states found, 0 states left on queue.\n@!@!@ENDMSG 2199 @!@!@"), "{text}");
+}
+
+#[test]
+fn repeats_initial_predicate_output_after_a_server_invariant_violation() {
+    let spec = r#"---- MODULE I ----
+EXTENDS TLC
+VARIABLE x
+ASSUME PrintT(<<"assume", SUBSET {1, 2}>>)
+Init == x = 0 /\ PrintT(<<"init", SUBSET {1, 2}>>)
+Next == UNCHANGED x
+Inv == x = 1
+====
+"#;
+    for (case, args, printed) in [
+        (
+            "eager",
+            &[SERVER, "I"][..],
+            r#"<<"init", {{}, {1}, {2}, {1, 2}}>>"#,
+        ),
+        (
+            "terse",
+            &[SERVER, "-terse", "I"],
+            r#"<<"init", SUBSET {1, 2}>>"#,
+        ),
+    ] {
+        let (output, directory) = common::run_named(
+            &format!("distributed-initial-replay-{case}"),
+            "I",
+            (spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+            &[&["-Dtlc2.tool.distributed.TLCServer.port=0"][..], args].concat(),
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+        let text = common::stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{text}");
+        assert!(output.stderr.is_empty(), "{}", common::stderr(&output));
+        assert!(!text.contains(r#""assume""#), "{text}");
+        let (_, text) = text.split_once("Computing initial states...\n").unwrap();
+        let (body, _) = text.split_once("Finished in ").unwrap();
+        assert_eq!(
+            body,
+            format!(
+                "{printed}\nError: Error: Invariant Inv is violated.\nWhile working on the initial state:\nx = 0\n\n{printed}\n0 states generated, 1 distinct states found, 1 states left on queue.\n"
+            ),
+        );
+    }
+}
+
+#[test]
+fn declines_a_server_replay_that_visits_another_initial_state() {
+    let spec = r#"---- MODULE M ----
+EXTENDS TLC
+VARIABLE x
+Init == x \in {1, 2, 3} /\ PrintT(<<"in", x>>)
+Next == UNCHANGED x
+Inv == PrintT(<<"inv", x>>) /\ x = 1
+====
+"#;
+    for (case, args) in [
+        ("eager", &[SERVER, "M"][..]),
+        ("terse", &[SERVER, "-terse", "M"]),
+    ] {
+        let (output, directory) = common::run_named(
+            &format!("distributed-later-initial-{case}"),
+            "M",
+            (spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+            &[&["-Dtlc2.tool.distributed.TLCServer.port=0"][..], args].concat(),
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+        common::assert_declined(
+            &output,
+            "the engine stopped: the rest of Init after a distributed initial violation",
+            case,
+        );
+    }
 }

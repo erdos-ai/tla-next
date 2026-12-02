@@ -178,7 +178,7 @@ fn sort_keys(keys: &mut Vec<u64>) {
     }
 }
 
-pub fn out_degree_summary(buckets: &[u64]) -> Option<String> {
+pub fn out_degree_summary(buckets: &[u64]) -> Option<OutDegree> {
     let observations: u64 = buckets.iter().sum();
     if observations == 0 {
         return None;
@@ -197,12 +197,52 @@ pub fn out_degree_summary(buckets: &[u64]) -> Option<String> {
         cumulative += buckets[degree];
         cumulative > position
     })?;
-    Some(format!(
-        "The average outdegree of the complete state graph is {} (minimum is {}, the maximum {} and the 95th percentile is {percentile}).",
-        (total as f64 / observations as f64).round(),
-        degrees[0],
-        degrees[degrees.len() - 1],
-    ))
+    Some(OutDegree {
+        average: (total as f64 / observations as f64).round() as u64,
+        minimum: degrees[0],
+        maximum: degrees[degrees.len() - 1],
+        percentile: *percentile,
+    })
+}
+
+#[derive(Debug, PartialEq)]
+pub struct OutDegree {
+    average: u64,
+    minimum: usize,
+    maximum: usize,
+    percentile: usize,
+}
+
+impl std::fmt::Display for OutDegree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            average,
+            minimum,
+            maximum,
+            percentile,
+        } = self;
+        write!(
+            f,
+            "The average outdegree of the complete state graph is {average} (minimum is {minimum}, the maximum {maximum} and the 95th percentile is {percentile})."
+        )
+    }
+}
+
+impl OutDegree {
+    pub fn print(&self, printer: &mut crate::messages::Printer) {
+        use crate::messages::{Level, STATE_GRAPH_OUTDEGREE};
+        printer.print_parameters(
+            STATE_GRAPH_OUTDEGREE,
+            Level::None,
+            &self.to_string(),
+            &[
+                &self.minimum.to_string(),
+                &self.average.to_string(),
+                &self.percentile.to_string(),
+                &self.maximum.to_string(),
+            ],
+        );
+    }
 }
 
 pub fn format_count(count: u64) -> String {
@@ -380,7 +420,9 @@ mod tests {
         buckets[4] = 2;
         buckets[6] = 1;
         assert_eq!(
-            out_degree_summary(&buckets).as_deref(),
+            out_degree_summary(&buckets)
+                .map(|d| d.to_string())
+                .as_deref(),
             Some(
                 "The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 6 and the 95th percentile is 4)."
             )

@@ -2,7 +2,10 @@ use std::sync::{Arc, mpsc};
 
 use tla_engine::clock::Instant;
 use tla_engine::search::{ErrorSite, SearchOutcome, Settings, Violation, ViolationKind};
-use tla_engine::simulate::{Simulated, Simulation, SimulationOutcome, simulate};
+use tla_engine::simulate::{
+    FinishedTrace, Simulated, Simulation, SimulationOutcome, SuccessorFailure, TraceWriter,
+    simulate_with_files,
+};
 use tla_front::config::ModelConfig;
 use tla_front::errors::FrontError;
 use tla_front::model::StartupMessage;
@@ -123,6 +126,7 @@ pub fn print_banner(printer: &mut Printer, seed: i64, workers: usize) {
 }
 
 pub struct Simulating<'s> {
+    pub trace_file: Option<&'s str>,
     pub debugger: Option<Arc<crate::debug::Session>>,
     pub simulation: Simulation,
     pub config: &'s ModelConfig,
@@ -134,7 +138,11 @@ pub struct Simulating<'s> {
     pub start: Instant,
 }
 
-pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simulating) -> i32 {
+pub fn check_simulation(
+    printer: &mut Printer,
+    ir: &std::sync::Arc<tla_ir::Ir>,
+    simulating: Simulating,
+) -> i32 {
     let model = &ir.model;
     let why = if simulating.workers > 1 && cfg!(target_arch = "wasm32") {
         // The simulator's workers are threads, which WebAssembly has none of.
@@ -194,6 +202,7 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
         return report_not_native(printer, why);
     }
     let Simulating {
+        trace_file,
         debugger,
         simulation,
         config,
@@ -205,6 +214,7 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
         start,
     } = simulating;
     let settings = Settings {
+        terse_printer: crate::check::terse_printer(ir),
         is_debugged: debugger.is_some(),
         is_violation_reported: true,
         workers,
@@ -219,13 +229,39 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
     let is_plain = printer.host.is_plain();
     let mut is_misprinted = false;
     let mut is_unnamed = false;
+    let line_end = printer.host.platform().line_end();
+    let label = initial_label.as_deref();
+    let mut unwritable = false;
     let (outcome, assumed_printed) = alongside(
         move || {
-            let mut relay = Relay::new(sender, ir, is_tool, is_plain, workers, startup_messages);
+            let mut relay = Relay::new(
+                sender.clone(),
+                ir,
+                is_tool,
+                is_plain,
+                workers,
+                startup_messages,
+            );
             relay.debugger = debugger;
             relay.undelegated =
                 is_reading.then_some("an assumption of a simulation that reads TLCGet");
-            let outcome = simulate(ir, &settings, &simulation, &mut relay);
+            let write = |trace: FinishedTrace<'_>| {
+                let prefix = trace_file.expect("a requested trace file");
+                let name = format!("{prefix}_{}_{}", trace.worker, trace.number);
+                let text = format_trace_file(ir, label, &name, line_end, trace)?;
+                let (confirmed, result) = mpsc::channel();
+                sender
+                    .send(Event::SimulationFile(name, text, confirmed))
+                    .map_err(|_| tla_values::Bail("unsupported: a cancelled trace file"))?;
+                if !cfg!(target_arch = "wasm32") && result.recv() != Ok(true) {
+                    return Err(tla_values::Bail(
+                        "unsupported: writing a simulation trace file",
+                    ));
+                }
+                Ok(())
+            };
+            let writer = trace_file.map(|_| &write as &TraceWriter<'_>);
+            let outcome = simulate_with_files(ir, &settings, &simulation, &mut relay, writer);
             (outcome, relay.assumed_printed)
         },
         || {
@@ -243,6 +279,13 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
                             ),
                             || Some(crate::Progress::InitialStatesComputed { generated: kept, distinct: kept }),
                         );
+                    }
+                    Event::SimulationFile(name, text, confirmed) => {
+                        let path = std::path::Path::new(&name);
+                        let written = printer.host.keep_file(path)
+                            && printer.host.write_file(path, text.as_bytes(), false);
+                        unwritable |= !written;
+                        let _ = confirmed.send(written);
                     }
                     Event::SimulationProgress(generated, traces, lengths) => {
                         print_progress(printer, generated, traces, lengths);
@@ -266,6 +309,9 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
             drop(receiver);
         },
     );
+    if unwritable {
+        return report_not_native(printer, "writing a simulation trace file");
+    }
     if is_misprinted {
         return report_not_native(
             printer,
@@ -310,32 +356,14 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
                     "a simulation's incomplete initial state with unrenderable values or trace files",
                 );
             }
-            let values = state
-                .iter()
-                .map(|&id| {
-                    if id == tla_engine::UNASSIGNED {
-                        Ok(None)
-                    } else {
-                        tla_trace::from_store(&store, id).map(Some)
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>();
-            let Ok(values) = values else {
-                return report_not_native(
-                    printer,
-                    "a simulation's incomplete initial state has an unrenderable value",
-                );
+            let text = match crate::trace::incomplete_initial_text(ir, &store, &state) {
+                Ok(text) => text,
+                Err(tla_trace::Unsupported(reason)) => return report_not_native(printer, &reason),
             };
-            let refs: Vec<_> = values.iter().map(Option::as_ref).collect();
-            let variables = crate::trace::get_partial_variables(ir, &refs, printer.host.is_plain());
-            // `Simulator.simulate` returns the error as it prints it, without the summary.
             printer.outcome.status = Some("error");
             printer.report(
                 code::INCOMPLETE_INITIAL,
-                &format!(
-                    "State is not completely specified by the initial predicate:\n{}",
-                    crate::trace::format_variables(&variables)
-                ),
+                &format!("State is not completely specified by the initial predicate:\n{text}"),
             );
             print_finished(printer, start);
             return ERROR;
@@ -420,6 +448,12 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
         print_finished(printer, start);
         return status;
     };
+    if printer.is_diff_trace
+        && (violation.states.len() > 1
+            || matches!(violation.kind, ViolationKind::SimulatedLasso { .. }))
+    {
+        return report_not_native(printer, "-difftrace of a simulated counterexample");
+    }
     if let ViolationKind::Error { site } = violation.kind {
         if !model.postconditions.is_empty() {
             return report_not_native(
@@ -435,7 +469,7 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
             simulation: &simulation,
             initial_label: initial_label.as_deref(),
         };
-        if simulated.is_incomplete {
+        if simulated.successor_failure == Some(SuccessorFailure::Incomplete) {
             return print_simulated_incomplete(printer, &failing, violation, start).unwrap_or_else(
                 |why| {
                     report_not_native(
@@ -1174,7 +1208,9 @@ fn print_simulated_failure(
     {
         return Err("a state whose values TLC may hold otherwise than the engine".into());
     }
-    let failure = {
+    let failure = if simulated.successor_failure == Some(SuccessorFailure::GeneratedCase) {
+        tla_trace::SimulatedFailure::generated_case()
+    } else {
         let states: Vec<&[Id]> = violation.states.iter().map(Vec::as_slice).collect();
         let workers = 1;
         on_search_stack(|| {
@@ -1415,6 +1451,78 @@ fn invariant_name(ir: &tla_ir::Ir, owner: usize) -> Option<&str> {
     Some(&ir.texts[name as usize])
 }
 
+// SimulationWorker prints the full concrete state (or VIEW), bypassing the ALIAS and -difftrace.
+fn format_trace_file(
+    ir: &tla_ir::Ir,
+    initial_label: Option<&str>,
+    name: &str,
+    line_end: &str,
+    trace: FinishedTrace<'_>,
+) -> Result<String, tla_values::Bail> {
+    use std::fmt::Write;
+    use tla_values::Bail;
+    let mut text = format!("---------------- MODULE {name} -----------------{line_end}");
+    let view_error = Bail("unsupported: the VIEW of a generated trace file");
+    let mut rebuilder = ir
+        .model
+        .print_view
+        .as_ref()
+        .map(|_| Rebuilder::new(ir))
+        .transpose()
+        .map_err(|_| view_error)?;
+    if let Some(view) = &mut rebuilder {
+        view.set_simulation();
+        view.set_startup(trace.store, trace.startup_values, trace.startup_random)
+            .map_err(|_| view_error)?;
+    }
+    for (index, (action, state)) in trace.states.into_iter().enumerate() {
+        let label = match action {
+            Some(action) => {
+                Some(ir.texts[ir.model.actions[action as usize].label as usize].as_ref())
+            }
+            None => initial_label,
+        }
+        .ok_or(Bail(
+            "unsupported: a simulation trace file without an action label",
+        ))?;
+        if trace.holds_collapsed || state.iter().any(|&value| !is_printable(trace.store, value)) {
+            return Err(Bail(
+                "unsupported: a simulation trace file with a value whose text depends on how TLC built it",
+            ));
+        }
+        if let Some(range) = label.strip_prefix("Initial predicate ") {
+            write!(text, "\\* <Action {range}>{line_end}").unwrap();
+        } else {
+            write!(text, "\\* <{label}>{line_end}").unwrap();
+        }
+        write!(text, "STATE_{} == {line_end}", index + 1).unwrap();
+        let projected = match &mut rebuilder {
+            Some(view) => view
+                .printed_store_view(trace.store, state, (index + 1) as i32)
+                .map_err(|_| view_error)?,
+            None => None,
+        };
+        match projected {
+            Some(projected) => text.push_str(&projected),
+            None => {
+                let values = state
+                    .iter()
+                    .map(|&id| format_value(trace.store, id))
+                    .collect::<Result<Vec<_>, _>>()?;
+                text.push_str(&format_texts(ir, &values));
+            }
+        }
+        text.push('\n');
+        text.push_str(line_end);
+    }
+    write!(
+        text,
+        "================================================={line_end}"
+    )
+    .unwrap();
+    Ok(text)
+}
+
 /// `Simulator.printBehavior`: the trace, or with an unbounded depth the error state alone.
 fn print_behavior(
     printer: &mut Printer,
@@ -1475,7 +1583,41 @@ fn get_state_texts(
     is_tool: bool,
 ) -> Result<(Vec<String>, AliasOutput), String> {
     let store = &violation.store;
-    let is_held = config.alias.is_none()
+    if ir.model.print_view.is_some()
+        && config.alias.is_none()
+        && !violation.holds_collapsed
+        && violation.states.iter().flatten().all(|&value| {
+            matches!(
+                store.kind_of(value),
+                tla_values::store::KIND_BOOL
+                    | tla_values::store::KIND_INT
+                    | tla_values::store::KIND_MODEL
+                    | tla_values::store::KIND_STRING
+            )
+        })
+    {
+        let projected = (|| {
+            let mut view = Rebuilder::new(ir)?;
+            view.set_simulation();
+            view.set_startup(store, &violation.startup, violation.startup_random)?;
+            view.set_chosen(store, &violation.chosen);
+            violation
+                .states
+                .iter()
+                .enumerate()
+                .map(|(index, state)| {
+                    view.printed_store_view(store, state, index as i32 + 1)?
+                        .ok_or_else(|| {
+                            tla_trace::Unsupported("a printed VIEW without a definition".into())
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })()
+        .map_err(|tla_trace::Unsupported(reason)| reason)?;
+        return Ok((projected, Vec::new()));
+    }
+    let is_held = ir.model.print_view.is_none()
+        && config.alias.is_none()
         && !violation.holds_collapsed
         && violation
             .states
@@ -1521,7 +1663,14 @@ fn get_state_texts(
     Ok(trace
         .states
         .into_iter()
-        .map(|state| (format_variables(&state.variables), state.alias_output))
+        .map(|state| {
+            (
+                state
+                    .view
+                    .unwrap_or_else(|| format_variables(&state.variables)),
+                state.alias_output,
+            )
+        })
         .unzip())
 }
 

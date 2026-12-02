@@ -368,6 +368,7 @@ pub struct Machine<'p> {
     /// changes from run to run.
     pub(crate) is_print_raced: bool,
     pub(crate) is_worker_evaluating: bool,
+    pub(crate) declined_worker_print: bool,
     pub(crate) worker_prints: WorkerPrints,
     pub(crate) tlc_caches: HashMap<(NodeId, u64), Id>,
     pub(crate) fingerprints: Fingerprints,
@@ -496,6 +497,7 @@ impl<'p> Machine<'p> {
             simulation: SimulationRun::default(),
             is_successor_seen: None,
             is_print_raced: false,
+            declined_worker_print: false,
             is_worker_evaluating: false,
             worker_prints: WorkerPrints::default(),
             tlc_caches: HashMap::new(),

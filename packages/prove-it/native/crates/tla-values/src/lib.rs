@@ -22,6 +22,8 @@ pub const NAMED_REGISTER_PREFIX: &str = "s:";
 /// `System.getProperty` gives with the key as the default.
 pub const JAVA_PROPERTY_PREFIX: &str = "-D";
 
+pub const PROBABILISTIC_PROPERTY: &str = "-Dtlc2.tool.impl.Tool.probabilistic";
+
 /// The path `java.io.File` holds of a name on Unix (`UnixFileSystem.normalize`): without repeated
 /// slashes or a final one.
 pub fn java_file_path(path: &str) -> String {

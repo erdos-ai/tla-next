@@ -3224,6 +3224,19 @@ pub fn note_sorted(value: &Value) {
     }
 }
 
+/// `evalConstantDefn` deep-normalizes even the operands of lazy values before publishing
+/// a constant. Under -terse those operands are visible in the constant's text.
+pub(crate) fn normalize_terse_constant(value: &Value) {
+    match value {
+        Value::Set(_) => normalize(value),
+        Value::Function(f) if f.java_class.get() != Some(Class::Lambda) => sort(f),
+        _ => {}
+    }
+    for part in crate::print::held_values(value) {
+        normalize_terse_constant(&part);
+    }
+}
+
 /// TLC's fingerprint of a value as a trace rebuilds a state: it sorts each function it reaches
 /// and turns a lambda into the function it enumerates, as `settleRecoveredState` does.
 pub fn settle(value: &Value) {
@@ -3251,6 +3264,13 @@ pub fn settle(value: &Value) {
             }
             Lazy::RecordSet(fields, _) => fields.iter().for_each(|(_, set)| settle(set)),
             Lazy::Product(factors) => factors.iter().for_each(settle),
+            Lazy::Filter(_, predicate) if tla_values::written::is_terse() => {
+                if let Ok(members) = elements(value) {
+                    // SetPredValue.fingerPrint replaces its input with its normalized extension.
+                    members.iter().for_each(settle);
+                    predicate.cache_conversion(members);
+                }
+            }
             Lazy::Union(sets) | Lazy::Filter(sets, _) => settle(sets),
             Lazy::Cap(left, right) | Lazy::Cup(left, right) | Lazy::Diff(left, right) => {
                 settle(left);

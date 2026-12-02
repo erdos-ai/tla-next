@@ -40,6 +40,11 @@ fn is_written_as_held(store: &Store, id: Id, is_normalized: bool) -> bool {
         // TLC prints a function it keeps lazy as written.
         _ => return false,
     }
+    // Without the physical class, even a small set can be a TLC lazy set under -terse,
+    // and a function can be a lambda whose text includes its source.
+    if crate::written::is_terse() && (kind != KIND_TUPLE || store.is_built_as_function(id)) {
+        return false;
+    }
     let size = store.size_of(id);
     let part = |index: u32| {
         if kind == KIND_SET {
@@ -405,6 +410,7 @@ fn write_normalized(
                 )
             })
         }
+        Construction::LazyFunction(..) if crate::written::is_terse() => false,
         Construction::Function(key, value) | Construction::LazyFunction(key, value) => {
             // TLC doesn't normalize the values of a function it keeps lazy, so a value it may
             // have normalized otherwise prints only where both texts agree.
@@ -470,7 +476,7 @@ fn write_normalized(
             // elements, and otherwise writes it as SUBSET of its base, in parentheses for an
             // interval (`ParenthesizedSubset`).
             let base_size = size.trailing_zeros();
-            if base_size < 7 {
+            if base_size < 7 && !crate::written::is_terse() {
                 return join(out, set, &mut |out, index| {
                     write_element(
                         out,
@@ -509,7 +515,7 @@ fn write_normalized(
             }
             // `SetOfFcnsValue.toString` enumerates a set of fewer than `TLCGlobals.enumBound`
             // (2000) functions, which counts |T|^|S| as the store's size does.
-            if size < 2000 {
+            if size < 2000 && !crate::written::is_terse() {
                 let function =
                     Construction::Function(Box::new(key.clone()), Box::new(value.clone()));
                 return join(out, set, &mut |out, index| {
@@ -518,7 +524,7 @@ fn write_normalized(
             }
             // Otherwise it writes `[S -> T]`, with S the keys of any of the functions and T, an
             // interval, the values they take.
-            if **range != Construction::Interval {
+            if size == 0 || **range != Construction::Interval {
                 return false;
             }
             let first = store.element_at(id, 0);

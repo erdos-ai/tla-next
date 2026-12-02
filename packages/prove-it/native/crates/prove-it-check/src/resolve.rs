@@ -371,6 +371,7 @@ pub fn resolve_files(args: &[String], given: &str, request: &str, host: &dyn Hos
         is_174: version == TlcVersion::V1_7_4,
         root_extendees: &[],
         appended: "",
+        runtime: Default::default(),
         lint_codes: Default::default(),
     };
     match FileDescriber::new(&files, host).describe(name, origin) {
@@ -538,6 +539,7 @@ mod tests {
             is_174: false,
             root_extendees: &[],
             appended: "",
+            runtime: Default::default(),
             lint_codes: Default::default(),
         };
         FileDescriber::new(&files, host).describe(name, origin)

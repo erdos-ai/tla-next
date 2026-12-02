@@ -44,6 +44,7 @@ pub struct Files<'a> {
     /// Lines the model's lowering reads at the end of the root module, before its `====`: the
     /// definitions of the command line's `-inv` invariants (`insert_before_module_end`).
     pub appended: &'a str,
+    pub runtime: tla_front::model::RuntimeOptions<'a>,
     /// What -suppressMessages and -messagesAsErrors make of SANY's linter's warnings.
     pub lint_codes: tla_front::report::LintCodes,
 }
@@ -143,6 +144,9 @@ pub trait Host {
     /// leaves the check to decline what writes one.
     fn write_file(&self, _path: &Path, _bytes: &[u8], _is_appended: bool) -> bool {
         false
+    }
+    fn keep_file(&self, path: &Path) -> bool {
+        !self.is_file_system() || tla_values::written::keep_file(path).is_ok()
     }
     /// Says, before the check searches, a file it may write after it, so that a host that answers
     /// what it lacks once the check returns knows it before then.

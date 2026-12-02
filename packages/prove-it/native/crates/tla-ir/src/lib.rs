@@ -469,6 +469,15 @@ pub struct LiveProperty {
     pub formula: Vec<LiveTerm>,
 }
 
+/// How SANY's VIEW body renders a tuple. Other values always use Values.ppr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewLayout {
+    Value,
+    /// OpApplNode.allParams in var-loc order, with constants first.
+    Parameters(Vec<String>),
+    Unknown,
+}
+
 /// What the configuration and the checker ask of the search.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
@@ -500,6 +509,8 @@ pub struct Model {
     /// property's.
     pub initial_predicate_names: Vec<TextId>,
     pub view: Option<ConfigName>,
+    /// The command line can set the -view display after decoding.
+    pub print_view: Option<ViewLayout>,
     /// The configuration's ALIAS, which TLC prints each state of a trace through.
     pub alias: Option<ConfigName>,
     /// The configuration's POSTCONDITIONs, which TLC checks once the search ends.
@@ -515,6 +526,8 @@ pub struct Model {
     /// IR's encoding doesn't hold it: an IR decodes with 0, which JavaScript checks with, and the
     /// command line sets it.
     pub fingerprint_index: usize,
+    /// The runtime value of `Tool.probabilistic`, which -generate sets before startup.
+    pub is_generated: bool,
     /// The text of the root module's name, which TLC numbers as the IR ranks it where it is the
     /// first text of the root module TLC interns after those it interns as it starts
     /// (`Ir::get_root_name_rank`). The IR's encoding doesn't hold it: an IR decodes without it,

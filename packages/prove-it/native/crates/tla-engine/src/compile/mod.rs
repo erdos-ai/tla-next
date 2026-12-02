@@ -1162,6 +1162,7 @@ pub struct Compiler<'a> {
     /// The caller's computation of a constant definition TLC computes as it starts, where the
     /// engine fails on it (`Settings::adopter`).
     pub adopter: Option<crate::search::Adopter>,
+    pub terse_printer: Option<crate::search::TersePrinter>,
     pub(crate) adopted: HashSet<NodeId>,
     /// The simulation TLC runs (`-simulate`) rather than a search: its actions then print as they
     /// run, TLCGet("config") reads its settings, and TLCGet reads no other key of the search.
@@ -1329,6 +1330,7 @@ impl<'a> Compiler<'a> {
             json_files: crate::search::JsonFiles::System,
             workers: 1,
             adopter: None,
+            terse_printer: None,
             adopted: HashSet::new(),
             simulation: None,
             is_defer_legacy: false,
@@ -6521,6 +6523,10 @@ impl<'a> Compiler<'a> {
             let binding = if param.arity > 0 {
                 Binding::Operator(self.resolve_operator_argument(argument, &argument_context)?)
             } else if once_slot.is_some() {
+                let is_named_once =
+                    body.is_some_and(|body| self.count_uses(body, param.name, &[]) == Some(1));
+                let is_built_alike =
+                    body.is_some_and(|body| self.names_only_eagerly(body, param.name));
                 let kept = Rc::new(Argument {
                     expression: argument,
                     is_read_once: self.startup_definitions.is_empty()
@@ -6536,14 +6542,18 @@ impl<'a> Compiler<'a> {
                     own_scope: RefCell::new(Weak::new()),
                     once_slot,
                     is_applied_function: false,
-                    is_named_once: false,
-                    is_built_alike: false,
+                    is_named_once,
+                    is_built_alike,
                     is_read_again: false,
                     is_bound: Cell::new(false),
                 });
                 kept_once.push(Rc::clone(&kept));
                 Binding::Argument(kept)
             } else {
+                let is_named_once =
+                    body.is_some_and(|body| self.count_uses(body, param.name, &[]) == Some(1));
+                let is_built_alike =
+                    body.is_some_and(|body| self.names_only_eagerly(body, param.name));
                 Binding::Argument(Rc::new(Argument {
                     expression: argument,
                     reaches_startup: Cell::new(false),
@@ -6563,8 +6573,8 @@ impl<'a> Compiler<'a> {
                     own_scope: RefCell::new(Weak::new()),
                     once_slot: None,
                     is_applied_function: false,
-                    is_named_once: false,
-                    is_built_alike: false,
+                    is_named_once,
+                    is_built_alike,
                     is_read_again: body
                         .is_some_and(|body| self.is_named_again(&[], body, param.name)),
                     is_bound: Cell::new(false),

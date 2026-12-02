@@ -1,0 +1,31 @@
+1	TLC arguments:-debug -noTE -suppressMessages 2187,2185,2186,2190,2262 -fp 0 -seed 42 M
+
+1	entering printMessage(int, String[]) with errorCode 2262
+1	leaving printError(int, String[]) with errorCode 
+1	entering printMessage(int, String[]) with errorCode 2187
+1	leaving printError(int, String[]) with errorCode 
+Parsing file {module}
+Semantic processing of module M
+Linting of module M
+1	entering printMessage(int, String[]) with errorCode 2185
+1	leaving printError(int, String[]) with errorCode 
+1	entering modelCheck()
+1	doInit(false)
+1	entering printMessage(int, String[]) with errorCode 2189
+1	entering MP.getMessage() with error code 2189 and 0 parameters
+1	Leaving getMessage()
+Computing initial states...
+1	leaving printError(int, String[]) with errorCode 
+1	entering printError(int, String[]) with errorCode 2107
+1	entering MP.getMessage() with error code 2107 and 2 parameters
+1	param 0: 'Inv'
+1	param 1: 'x = 0
+'
+1	Leaving getMessage()
+Error: Invariant Inv is violated by the initial state:
+x = 0
+
+1	leaving printError(int, String[])
+1	exiting, because init failed
+1	entering printMessage(int, String[]) with errorCode 2186
+1	leaving printError(int, String[]) with errorCode 

@@ -51,6 +51,7 @@ struct Report {
 }
 
 struct PrintedStep {
+    view: Option<String>,
     label: String,
     variables: Vec<Variable>,
     values: Vec<Option<String>>,
@@ -82,6 +83,8 @@ fn print_step(
         )
         .ok_or(crate::check::DIFF_UNKNOWN)?;
         printer.state_text(position + 1, &step.label, &text, step.variables.clone());
+    } else if let Some(view) = &step.view {
+        printer.state_text(position + 1, &step.label, view, step.variables.clone());
     } else {
         printer.state(position + 1, &step.label, step.variables.clone());
     }
@@ -207,7 +210,10 @@ pub fn print_failure(
             failure.code,
             &format!(
                 "{message}\nWhile working on the initial state:\n{}",
-                format_texts(ir, state)
+                match state {
+                    tla_trace::FailureState::Variables(values) => format_texts(ir, values),
+                    tla_trace::FailureState::View(text) => text.clone(),
+                }
             ),
         ),
         None if is_unreported => {}
@@ -433,7 +439,7 @@ pub fn print_failure(
         && !failure.replay.is_failed
         && let Some(summary) = out_degree_summary(stop.out_degrees)
     {
-        printer.print(code::STATE_GRAPH_OUTDEGREE, Level::None, &summary);
+        summary.print(printer);
     }
     print_finished(printer, start);
     Ok(failure.exit_code)
@@ -688,7 +694,7 @@ fn print_overflow(
             ));
         }
         let trace = rebuilder.rebuild(stop.store, states, actions, Ending::Kept)?;
-        labelled(ir, &trace, None, is_plain)
+        labelled(&mut rebuilder, ir, &trace, None, is_plain)
     })?;
     printer.outcome.status = Some("error");
     printer.report(code::SYSTEM_STACK_OVERFLOW, STACK_OVERFLOW_MESSAGE);
@@ -836,7 +842,7 @@ fn evaluate(
             .transpose()?;
         Ok(Report {
             failure,
-            states: labelled(ir, &trace, aliases.as_ref(), is_plain)?,
+            states: labelled(&mut rebuilder, ir, &trace, aliases.as_ref(), is_plain)?,
             after,
             postconditions,
         })
@@ -850,6 +856,7 @@ fn evaluate_on_search_stack<T: Send>(
 }
 
 fn labelled(
+    rebuilder: &mut Rebuilder,
     ir: &Ir,
     trace: &Trace,
     aliases: Option<&tla_trace::Aliases>,
@@ -870,6 +877,13 @@ fn labelled(
             }
         };
         states.push(PrintedStep {
+            view: crate::trace::printed_view(
+                rebuilder,
+                ir,
+                &state.values,
+                position,
+                aliases.map(|aliases| &aliases[position]),
+            )?,
             label,
             comparable: get_comparable(
                 ir,
@@ -941,8 +955,9 @@ fn print_incomplete(
         let incomplete = rebuilder.incomplete_successor(&trace)?;
         let partial: Vec<_> = incomplete.partial.iter().map(Option::as_ref).collect();
         Ok((
-            labelled(ir, &trace, None, is_plain)?,
+            labelled(&mut rebuilder, ir, &trace, None, is_plain)?,
             (
+                rebuilder.printed_view(&incomplete.partial, trace.states.len() as i32 + 1)?,
                 incomplete.action,
                 incomplete.missing,
                 get_partial_variables(ir, &partial, is_plain),
@@ -950,7 +965,7 @@ fn print_incomplete(
             ),
         ))
     })?;
-    let (action, missing, partial, partial_values) = incomplete;
+    let (view, action, missing, partial, partial_values) = incomplete;
     let Some(action) = action.and_then(|action| actions.get(action as usize)) else {
         return Err("an incomplete successor of an action the IR lacks".into());
     };
@@ -989,6 +1004,7 @@ fn print_incomplete(
     );
     // TLC prints the successor whole, which the binary never diffs.
     let successor = PrintedStep {
+        view,
         alias_output: Vec::new(),
         label: label.to_string(),
         variables: partial,

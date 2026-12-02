@@ -14,7 +14,6 @@ use tla_ir::{Bound, Definition, DefinitionForm, Name, NodeId, NodeKind, PathStep
 use crate::eval::{
     Context, Demand, Evaluator, PRIMED_UNASSIGNED, StackFrame, bound_expression, kind_string,
 };
-use crate::print::format_value;
 
 const ENABLED_WRONG_FORMULA: u32 = 2260;
 use crate::sets::is_member;
@@ -63,13 +62,7 @@ impl<'ir> Evaluator<'ir> {
         let walked = self.walk(node, context, is_init, &mut |evaluator| {
             if !evaluator.is_complete(is_init) {
                 if is_init && let Some(stack) = &mut evaluator.call_stack {
-                    stack.incomplete = Some(
-                        evaluator
-                            .current
-                            .iter()
-                            .map(|value| value.as_ref().map_or("null".into(), format_value))
-                            .collect(),
-                    );
+                    stack.incomplete = Some(evaluator.current.clone());
                 }
                 return fail(if is_init {
                     "an initial state that isn't complete"

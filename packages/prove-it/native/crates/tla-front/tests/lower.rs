@@ -60,6 +60,8 @@ fn lower(source: &str, name: &str) -> Ir {
             // from: the model `ir.ts` writes for an environment that evaluated nothing at startup.
             random_seed: 0,
             fingerprint_index: 0,
+            is_generated: false,
+            print_view: None,
             root_module_name: None,
             atoms: Vec::new(),
             live_formula: Vec::new(),

@@ -77,7 +77,8 @@ pub fn run(role: &str, args: &[String], java: &Java, output: &mut Output<'_>) ->
     if let Some(name) = &java.unmodelled_property {
         return not_native(output, &format!("the system property {name}"));
     }
-    let version = format!("Version {} (rev: tla-ts)", package_version());
+    let version = crate::jar::version_parameter(java, output.host, false)
+        .unwrap_or_else(|| format!("Version {} (rev: tla-ts)", package_version()));
     if role == SERVER {
         let _ = writeln!(output.out, "TLC2 TLC Server {version}");
         let parsed = match Parsed::parse_server(args, |line| {
@@ -95,7 +96,9 @@ pub fn run(role: &str, args: &[String], java: &Java, output: &mut Output<'_>) ->
                 return 1;
             }
             Err(Stop::NotNative(what)) => return not_native(output, &what),
-            Err(Stop::Usage) => unreachable!("TLCApp has no help option"),
+            Err(Stop::Usage | Stop::MissingInvariant { .. }) => {
+                unreachable!("TLCApp accepts neither -help nor -inv")
+            }
         };
         if parsed
             .get_codes("-maxSetSize")
@@ -117,7 +120,7 @@ pub fn run(role: &str, args: &[String], java: &Java, output: &mut Output<'_>) ->
         {
             return not_native(output, "distributed checkpoint and recovery");
         }
-        return check_parsed(parsed, java, true, output);
+        return check_parsed(parsed, args, java, true, output);
     }
     let title = if role == WORKER {
         "TLC Worker"

@@ -123,6 +123,22 @@ fn assert_as_tlc(name: &str) {
 }
 
 #[test]
+fn checks_runtime_invariants_without_reporting_a_cost_model_for_them() {
+    for (arguments, fixture) in [(&[][..], "Stuck.txt"), (&["-tool"][..], "Stuck.tool.txt")] {
+        let output = run(
+            "runtime-invariant",
+            "Stuck",
+            &[arguments, &["-inv", "x <= 3"]].concat(),
+        );
+        assert_eq!(output.status.code(), Some(11));
+        assert_eq!(
+            get_normalized(&String::from_utf8_lossy(&output.stdout)),
+            get_expected(fixture)
+        );
+    }
+}
+
+#[test]
 fn reports_coverage_of_a_run_that_ends_as_tlc() {
     // An action of two disjuncts reported apart (1:N), a LET, an operator two actions apply, a
     // state and an action constraint, and a variable of 2000 values, which TLC's HyperLogLog

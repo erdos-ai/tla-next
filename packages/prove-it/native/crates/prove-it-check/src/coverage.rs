@@ -37,6 +37,7 @@ pub(crate) fn compute(
     host: &dyn Host,
     directories: &[&Path],
     polynomial: Option<usize>,
+    internal_invariants: usize,
 ) -> Result<Vec<CoverageMessage>, String> {
     let counts = match outcome {
         SearchOutcome::Complete { counts, .. } => (counts.generated, counts.distinct),
@@ -70,7 +71,11 @@ pub(crate) fn compute(
     }
     let report = on_search_stack(|| {
         Rebuilder::new(ir).and_then(|mut rebuilder| {
-            rebuilder.coverage(&|name| sources.get(name).cloned(), polynomial)
+            rebuilder.coverage_with_invariants(
+                &|name| sources.get(name).cloned(),
+                polynomial,
+                internal_invariants,
+            )
         })
     })
     .map_err(|unsupported| format!("coverage: {}", unsupported.0))?;

@@ -1,0 +1,57 @@
+1	TLC arguments:-debug -noTE -suppressMessages 2187,2185,2186,2190,2262 -fp 0 -seed 42 M
+
+1	entering printMessage(int, String[]) with errorCode 2262
+1	leaving printError(int, String[]) with errorCode 
+1	entering printMessage(int, String[]) with errorCode 2187
+1	leaving printError(int, String[]) with errorCode 
+Parsing file {module}
+Semantic processing of module M
+Linting of module M
+1	entering printMessage(int, String[]) with errorCode 2185
+1	leaving printError(int, String[]) with errorCode 
+1	entering modelCheck()
+1	doInit(false)
+1	entering printMessage(int, String[]) with errorCode 2189
+1	entering MP.getMessage() with error code 2189 and 0 parameters
+1	Leaving getMessage()
+Computing initial states...
+1	leaving printError(int, String[]) with errorCode 
+1	entering printMessage(int, String[]) with errorCode 2190
+1	leaving printError(int, String[]) with errorCode 
+1	init processed
+1	running TLC
+1	entering printMessage(int, String[]) with errorCode 2193
+1	entering MP.getMessage() with error code 2193 and 1 parameters
+1	param 0: 'val = 1.1E-19'
+1	Leaving getMessage()
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 1.1E-19
+1	leaving printError(int, String[]) with errorCode 
+1	entering printMessage(int, String[]) with errorCode 2199
+1	entering MP.getMessage() with error code 2199 and 3 parameters
+1	param 0: '3'
+1	param 1: '2'
+1	param 2: '0'
+1	Leaving getMessage()
+3 states generated, 2 distinct states found, 0 states left on queue.
+1	leaving printError(int, String[]) with errorCode 
+1	entering printMessage(int, String[]) with errorCode 2194
+1	entering MP.getMessage() with error code 2194 and 1 parameters
+1	param 0: '2'
+1	Leaving getMessage()
+The depth of the complete state graph search is 2.
+1	leaving printError(int, String[]) with errorCode 
+1	entering printMessage(int, String[]) with errorCode 2268
+1	entering MP.getMessage() with error code 2268 and 4 parameters
+1	param 0: '0'
+1	param 1: '1'
+1	param 2: '1'
+1	param 3: '1'
+1	Leaving getMessage()
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).
+1	leaving printError(int, String[]) with errorCode 
+1	exiting modelCheck()
+1	entering printMessage(int, String[]) with errorCode 2186
+1	leaving printError(int, String[]) with errorCode 

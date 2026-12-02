@@ -126,6 +126,9 @@ impl Host for ReplHost<'_> {
     fn write_file(&self, path: &Path, bytes: &[u8], is_appended: bool) -> bool {
         self.host.write_file(path, bytes, is_appended)
     }
+    fn keep_file(&self, path: &Path) -> bool {
+        self.host.keep_file(path)
+    }
     fn prepare_write(&self, path: &Path) {
         self.host.prepare_write(path);
     }
@@ -206,6 +209,7 @@ fn evaluate(expression: &str, java: &Java, host: &dyn Host) -> Result<String, St
             is_174: false,
             root_extendees: &[],
             appended: "",
+            runtime: Default::default(),
             lint_codes: tla_front::report::LintCodes {
                 is_suppressed: false,
                 is_elevated: false,

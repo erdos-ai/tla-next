@@ -1,0 +1,172 @@
+mod common;
+
+const SPEC: &str = r#"---- MODULE V ----
+EXTENDS Naturals, TLC
+VARIABLES x, y
+Init == /\ x = 0 /\ y = 3
+Next == /\ x' = x + 1 /\ y' = y
+Inv == x < 2
+V1 == <<y, x + 1>>
+V2 == [a |-> x, b |-> y]
+V3 == x + y
+V4 == << x, x >>
+V5 == LET u == y IN <<u,x>>
+VLevel == << x, TLCGet("level") >>
+GoodAlias == [n |-> (x + 10)]
+ScalarAlias == x + 10
+BadNext == /\ x' = IF x = 1 THEN Assert(FALSE, "broken") ELSE x + 1 /\ y' = y
+PartialView == x + 1
+BadInit == x = 0
+InitialInv == x > 0
+====
+"#;
+
+#[test]
+fn prints_the_concrete_view_using_sany_parameter_names_for_matching_tuples() {
+    let labelled = [
+        "/\\ x = 3\n/\\ y = 1\n",
+        "/\\ x = 3\n/\\ y = 2\n",
+        "/\\ x = 3\n/\\ y = 3\n",
+    ];
+    for (case, view, alias, diff, expected) in [
+        ("labelled", "V1", "", false, labelled),
+        (
+            "diff",
+            "V1",
+            "",
+            true,
+            [labelled[0], "/\\ x = 1\n", labelled[2]],
+        ),
+        (
+            "record",
+            "V2",
+            "",
+            false,
+            [
+                "[a |-> 0, b |-> 3]",
+                "[a |-> 1, b |-> 3]",
+                "[a |-> 2, b |-> 3]",
+            ],
+        ),
+        ("scalar", "V3", "", false, ["3", "4", "5"]),
+        (
+            "repeated",
+            "V4",
+            "",
+            false,
+            ["<<0, 0>>", "<<1, 1>>", "<<2, 2>>"],
+        ),
+        ("let", "V5", "", false, ["<<3, 0>>", "<<3, 1>>", "<<3, 2>>"]),
+        (
+            "level",
+            "VLevel",
+            "",
+            false,
+            ["<<0, 1>>", "<<1, 2>>", "<<2, 3>>"],
+        ),
+        (
+            "alias-record",
+            "V1",
+            "ALIAS GoodAlias",
+            false,
+            ["n = 10\n", "n = 11\n", "n = 12\n"],
+        ),
+        ("alias-value", "V1", "ALIAS ScalarAlias", false, labelled),
+    ] {
+        let config = format!("INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW {view}\n{alias}\n");
+        let mut args = vec![
+            "tlc2.TLC", "-view", "-tool", "-noTE", "-seed", "1", "-fp", "0",
+        ];
+        if diff {
+            args.push("-difftrace");
+        }
+        args.push("V");
+        let (output, dir) = common::run_named(&format!("view-{case}"), "V", (SPEC, &config), &args);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(12),
+            "{case}: {}",
+            common::stdout(&output)
+        );
+        let text = common::stdout(&output);
+        let bodies: Vec<_> = text
+            .split("@!@!@STARTMSG 2217:4 @!@!@\n")
+            .skip(1)
+            .map(|state| {
+                state
+                    .split_once('\n')
+                    .unwrap()
+                    .1
+                    .split_once("\n@!@!@ENDMSG 2217 @!@!@")
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        assert_eq!(bodies, expected, "{case}");
+    }
+}
+
+#[test]
+fn projects_an_initial_violation_and_a_failed_expansion() {
+    for (case, next, invariant, code, expected) in [
+        (
+            "initial",
+            "Next",
+            "InitialInv",
+            12,
+            "@!@!@STARTMSG 2107:1 @!@!@\nInvariant InitialInv is violated by the initial state:\n/\\ x = 3\n/\\ y = 1\n\n@!@!@ENDMSG 2107 @!@!@\n",
+        ),
+        (
+            "failed",
+            "BadNext",
+            "Inv",
+            75,
+            "@!@!@STARTMSG 2217:4 @!@!@\n1: <Initial predicate>\n/\\ x = 3\n/\\ y = 1\n\n@!@!@ENDMSG 2217 @!@!@\n",
+        ),
+    ] {
+        let config = format!("INIT Init\nNEXT {next}\nINVARIANT {invariant}\nVIEW V1\n");
+        let (output, dir) = common::run_named(
+            &format!("view-{case}"),
+            "V",
+            (SPEC, &config),
+            &["tlc2.TLC", "-view", "-tool", "-noTE", "V"],
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        assert!(common::stdout(&output).contains(expected));
+    }
+}
+
+#[test]
+fn prints_a_view_that_only_reads_assigned_variables_of_an_incomplete_initial_state() {
+    let config = "INIT BadInit\nNEXT Next\nINVARIANT Inv\nVIEW PartialView\n";
+    for (case, mode, message) in [
+        (
+            "bfs",
+            &[][..],
+            "@!@!@STARTMSG 2102:1 @!@!@\ncurrent state is not a legal state\nWhile working on the initial state:\n1\n@!@!@ENDMSG 2102 @!@!@",
+        ),
+        (
+            "dfid",
+            &["-dfid", "2"][..],
+            "@!@!@STARTMSG 2106:1 @!@!@\nState is not completely specified by the initial predicate:\n1\n@!@!@ENDMSG 2106 @!@!@",
+        ),
+        (
+            "simulation",
+            &["-simulate", "num=1"][..],
+            "@!@!@STARTMSG 2106:1 @!@!@\nState is not completely specified by the initial predicate:\n1\n@!@!@ENDMSG 2106 @!@!@",
+        ),
+    ] {
+        let args = [&["tlc2.TLC", "-view", "-tool", "-noTE"], mode, &["V"]].concat();
+        let (output, dir) =
+            common::run_named(&format!("view-partial-{case}"), "V", (SPEC, config), &args);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(output.status.code(), Some(255));
+        assert!(
+            common::stdout(&output).contains(message),
+            "{case}: {}",
+            common::stdout(&output)
+        );
+    }
+}

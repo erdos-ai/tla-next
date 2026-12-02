@@ -1,0 +1,16 @@
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ n = 0
+/\ x = {s \in {{0}} : <expression line 4, col 45 to line 4, col 50 of module Filter> }
+
+State 2: <Next line 5, col 9 to line 5, col 67 of module Filter>
+/\ n = 1
+/\ x = {s \in {{1}} : <expression line 5, col 61 to line 5, col 66 of module Filter> }
+
+State 3: <Next line 5, col 9 to line 5, col 67 of module Filter>
+/\ n = 2
+/\ x = {s \in SUBSET {2} : <expression line 5, col 61 to line 5, col 66 of module Filter> }
+
+3 states generated, 3 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 3.

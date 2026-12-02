@@ -276,6 +276,11 @@ impl Host for SourcesHost {
         is_written
     }
 
+    // Pending writes are handed to JavaScript only after the check succeeds.
+    fn keep_file(&self, _path: &Path) -> bool {
+        true
+    }
+
     fn prepare_write(&self, path: &Path) {
         if !self.is_library {
             self.is_writable(path);

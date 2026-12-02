@@ -52,6 +52,13 @@ const INCOMPLETE_INITIAL: &str = "a simulation's incomplete initial state";
 // than a failure evaluating the model.
 const INCOMPLETE_SUCCESSOR: &str = "a successor that isn't complete";
 
+pub(crate) const GENERATED_CASE: &str = "probabilistic evaluation of a CASE action";
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SuccessorFailure {
+    Incomplete,
+    GeneratedCase,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Simulation {
     /// How many traces to generate (`-simulate num=`), or none for no end.
@@ -107,10 +114,7 @@ pub struct Simulated {
     /// The position in the model's actions of the action whose successors TLC failed to compute,
     /// where it failed in the next states.
     pub failed_action: Option<u32>,
-    /// Whether the failure is a successor the action left a variable unassigned in, the
-    /// violation's last state, which `SimulationWorker.addElement` reports
-    /// (`EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_NEXT`) with the trace to it.
-    pub is_incomplete: bool,
+    pub successor_failure: Option<SuccessorFailure>,
 }
 
 /// Folds the length of a trace into TLC's packed mean and squared deviations, the `traces`-th
@@ -163,6 +167,19 @@ struct Stopped {
     registers: Registers,
 }
 
+/// A completed trace as `SimulationWorker.getTrace` returns it to its file writer.
+pub struct FinishedTrace<'s> {
+    pub worker: usize,
+    pub number: u64,
+    pub store: &'s Store,
+    pub startup_values: &'s [Id],
+    pub startup_random: u64,
+    pub holds_collapsed: bool,
+    pub states: Vec<(Option<u32>, &'s [Id])>,
+}
+
+pub type TraceWriter<'w> = dyn Fn(FinishedTrace<'_>) -> Outcome<()> + Sync + 'w;
+
 /// Simulates the model the IR describes as TLC does on one worker. It runs compiled closures,
 /// which recurse with the expressions and values, so its caller runs it on a thread with a deep
 /// stack.
@@ -171,6 +188,16 @@ pub fn simulate(
     settings: &Settings,
     simulation: &Simulation,
     reporter: &mut dyn Reporter,
+) -> SimulationOutcome {
+    simulate_with_files(ir, settings, simulation, reporter, None)
+}
+
+pub fn simulate_with_files(
+    ir: &Ir,
+    settings: &Settings,
+    simulation: &Simulation,
+    reporter: &mut dyn Reporter,
+    writer: Option<&TraceWriter<'_>>,
 ) -> SimulationOutcome {
     let model = &ir.model;
     let ranked: Vec<Vec<u16>> = (0..ir.ranked_count)
@@ -187,6 +214,7 @@ pub fn simulate(
         }
         compiler.workers = settings.workers;
         compiler.is_native = true;
+        compiler.terse_printer = settings.terse_printer.clone();
         compiler.simulation = Some(*simulation);
         compiler.is_defer_legacy = is_defer_legacy;
         let context = EngineContext::build(&mut compiler, ir);
@@ -254,6 +282,7 @@ pub fn simulate(
         },
         settings.workers.max(1),
     );
+    run.trace_writer = writer;
     let result = run.run(&mut machine, actions);
     machine.disable_debugger();
     let initial = match result {
@@ -318,7 +347,7 @@ pub fn simulate(
         lengths: run.lengths,
         violation,
         failed_action: run.failed_action,
-        is_incomplete: run.is_incomplete,
+        successor_failure: run.successor_failure,
     }))
 }
 
@@ -335,6 +364,7 @@ struct Run<'r, 'c> {
     context: &'c EngineContext,
     reporter: &'r mut dyn Reporter,
     simulation: &'c Simulation,
+    trace_writer: Option<&'c TraceWriter<'c>>,
     is_diameter_read: bool,
     order: Vec<usize>,
     check_deadlock: bool,
@@ -350,7 +380,7 @@ struct Run<'r, 'c> {
     failing: Option<(Option<ErrorSite>, Vec<Id>)>,
     failed_action: Option<u32>,
     incomplete: Option<Vec<Id>>,
-    is_incomplete: bool,
+    successor_failure: Option<SuccessorFailure>,
     kept: u64,
     progressed: Instant,
     records: ActionRecords,
@@ -374,6 +404,7 @@ impl<'r, 'c> Run<'r, 'c> {
             context,
             reporter,
             simulation,
+            trace_writer: None,
             is_diameter_read: traits.is_diameter_read,
             order: traits.order,
             check_deadlock: traits.check_deadlock,
@@ -388,7 +419,7 @@ impl<'r, 'c> Run<'r, 'c> {
             failing: None,
             failed_action: None,
             incomplete: None,
-            is_incomplete: false,
+            successor_failure: None,
             kept: 0,
             progressed: Instant::now(),
             records: traits.records,
@@ -759,6 +790,7 @@ impl Run<'_, '_> {
         let (context, simulation, traits) = (self.context, self.simulation, self.traits());
         let reporter = &mut *self.reporter;
         let initial = self.generated;
+        let writer = self.trace_writer;
         let finished = std::thread::scope(|scope| {
             let (sender, receiver) = mpsc::channel();
             let threads: Vec<_> = forks
@@ -767,9 +799,12 @@ impl Run<'_, '_> {
                 .enumerate()
                 .map(|(worker, (mut fork, &seed))| {
                     let (sender, tally, traits) = (sender.clone(), &tally, traits.clone());
+                    let journal = tla_values::written::current();
                     std::thread::Builder::new()
                         .stack_size(NESTING_STACK_BYTES)
                         .spawn_scoped(scope, move || {
+                            let _entered =
+                                journal.as_ref().map(tla_values::written::Journal::enter);
                             if worker != 0 {
                                 fork.disable_debugger();
                             }
@@ -779,6 +814,7 @@ impl Run<'_, '_> {
                             };
                             let mut run =
                                 Run::new(context, &mut quiet, simulation, traits, seeds.len());
+                            run.trace_writer = writer;
                             run.tally = Some((tally, worker));
                             fork.seed_random(0);
                             let mut random = JavaRandom::seeded(seed as u64);
@@ -888,65 +924,32 @@ impl Run<'_, '_> {
             if let Some(debugger) = machine.debugger() {
                 debugger.trace(&machine.store, &[]);
             }
-            let mut regenerated = Vec::new();
+            let one = machine.store.int(1)?;
             {
                 let _generation = machine.begin_generation(true);
-                (self.context.init)(machine, &mut |machine: &mut Machine<'_>| {
-                    regenerated.push(machine.current().to_vec());
+                let context = self.context;
+                (context.init)(machine, &mut |machine: &mut Machine<'_>| {
+                    if machine.current().contains(&UNASSIGNED) {
+                        return Err(Bail(
+                            "unsupported: an incomplete initial state regenerated by the debugger",
+                        ));
+                    }
+                    machine.set_slot(LEVEL_SLOT, one);
+                    let mut in_model = true;
+                    for constraint in &context.constraints {
+                        if !holds(machine, &constraint.eval).map_err(decline_failure)? {
+                            in_model = false;
+                            break;
+                        }
+                    }
+                    if in_model {
+                        self.exploration_initials.push(machine.current().to_vec());
+                    }
+                    machine.set_slot(LEVEL_SLOT, zero);
+                    self.flush(machine);
                     Ok(())
                 })?;
             }
-            let one = machine.store.int(1)?;
-            for state in &regenerated {
-                if state.contains(&UNASSIGNED) {
-                    self.incomplete_initial = Some(state.clone());
-                    return Err(Bail(INCOMPLETE_INITIAL));
-                }
-                let epoch = machine.next_epoch();
-                machine.set_current(state, epoch);
-                machine.set_slot(LEVEL_SLOT, one);
-                for (position, invariant) in self.context.initial_invariants.iter().enumerate() {
-                    let owner = self.context.initial_invariant_owners[position];
-                    let holds = match holds(machine, invariant) {
-                        Ok(holds) => holds,
-                        Err(bail) => {
-                            let site = ErrorSite::InitialInvariant(owner as u32);
-                            return Err(self.note_failure(
-                                machine,
-                                bail,
-                                site,
-                                vec![state.clone()],
-                                Vec::new(),
-                            ));
-                        }
-                    };
-                    if !holds {
-                        if let Some(sites) = &self.context.debug_sites {
-                            sites.invariants[owner].violation(machine, true);
-                        }
-                        self.flush(machine);
-                        self.stopped = Some(Stopped {
-                            kind: ViolationKind::InitialInvariant(owner),
-                            states: vec![state.clone()],
-                            labels: Vec::new(),
-                            registers: machine.registers.clone(),
-                        });
-                        return Ok(true);
-                    }
-                }
-                let mut is_in_model = true;
-                for constraint in &self.context.constraints {
-                    is_in_model = holds(machine, &constraint.eval).map_err(decline_failure)?;
-                    if !is_in_model {
-                        break;
-                    }
-                }
-                self.flush(machine);
-                if is_in_model {
-                    self.exploration_initials.push(state.clone());
-                }
-            }
-            machine.set_slot(LEVEL_SLOT, zero);
             if let Some(debugger) = machine.debugger()
                 && !self.exploration_initials.is_empty()
             {
@@ -1074,9 +1077,15 @@ impl Run<'_, '_> {
                             && let Some(successor) = self.incomplete.take()
                         {
                             path.push(&successor, index as u32);
-                            self.is_incomplete = true;
+                            self.successor_failure = Some(SuccessorFailure::Incomplete);
                             let kind = ViolationKind::Error { site };
                             self.stop(machine, &path, kind).map_err(decline_failure)?;
+                            return Err(Bail(FAILED));
+                        }
+                        if bail.0 == GENERATED_CASE {
+                            self.successor_failure = Some(SuccessorFailure::GeneratedCase);
+                            self.stop(machine, &path, ViolationKind::Error { site })
+                                .map_err(decline_failure)?;
                             return Err(Bail(FAILED));
                         }
                         if bail.0 == INCOMPLETE_SUCCESSOR
@@ -1188,6 +1197,26 @@ impl Run<'_, '_> {
                 machine.simulation.lengths = self.lengths;
             }
         }
+        if !is_exploring && let Some(write) = self.trace_writer {
+            let kept = self.nonstuttering(machine, &path)?;
+            write(FinishedTrace {
+                worker: self.tally.map_or(0, |(_, worker)| worker),
+                number: self.traces - 1,
+                store: &machine.store,
+                startup_values: machine.startup_values.as_deref().unwrap_or_default(),
+                startup_random: machine.startup_random,
+                holds_collapsed: machine.program.holds_collapsed(),
+                states: kept
+                    .into_iter()
+                    .map(|position| {
+                        (
+                            position.checked_sub(1).map(|step| path.actions[step]),
+                            path.state(position),
+                        )
+                    })
+                    .collect(),
+            })?;
+        }
         Ok(false)
     }
 
@@ -1213,7 +1242,7 @@ impl Run<'_, '_> {
 
     // A trace a violation stopped, without the steps that stutter, as TLC prints it
     // (`SimulationWorker.getTrace`).
-    fn stop(&mut self, machine: &mut Machine<'_>, path: &Path, kind: ViolationKind) -> Outcome<()> {
+    fn nonstuttering(&self, machine: &mut Machine<'_>, path: &Path) -> Outcome<Vec<usize>> {
         // From the last state back, a state equal to the one before it is dropped. TLC compares
         // the states' values in its order of the variables, up to the first that differs, which
         // fails where TLC can't compare them.
@@ -1226,6 +1255,11 @@ impl Run<'_, '_> {
             }
         }
         kept.reverse();
+        Ok(kept)
+    }
+
+    fn stop(&mut self, machine: &mut Machine<'_>, path: &Path, kind: ViolationKind) -> Outcome<()> {
+        let mut kept = self.nonstuttering(machine, path)?;
         // With -depth -1 TLC prints the last state alone (`Simulator.printBehavior`): where the
         // store prints it as TLC does, that state is all the report takes.
         let last = path.state(*kept.last().expect("the initial state"));
@@ -1405,10 +1439,6 @@ impl Run<'_, '_> {
     ) -> Outcome<()> {
         let context = self.context;
         if machine.next().contains(&UNASSIGNED) {
-            // Where the walk generates (`-generate`), its draws aren't followed past it.
-            if machine.generate.is_some() {
-                return Err(Bail("unsupported: a successor that isn't complete"));
-            }
             self.incomplete = Some(machine.next().to_vec());
             return Err(Bail(INCOMPLETE_SUCCESSOR));
         }

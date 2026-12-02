@@ -30,6 +30,7 @@ const JAVA_MAIN_CLASSES: [&str; 9] = [
 #[derive(Debug, Default, PartialEq)]
 pub struct Java {
     pub has_opaque_vm_options: bool,
+    pub uses_parallel_gc: bool,
     pub libraries: Vec<String>,
     pub class_path: Option<String>,
     /// `java.io.tmpdir`, where TLC copies the standard modules it parses.
@@ -143,6 +144,9 @@ pub fn get_java_launch(args: &[String], platform: Platform) -> Option<Launch> {
             }
         } else if arg.starts_with("-X") {
             java.has_opaque_vm_options |= is_class_vm_option(arg);
+            if arg.starts_with("-XX:+Use") && arg.ends_with("GC") || arg == "-XX:-UseParallelGC" {
+                java.uses_parallel_gc = arg == "-XX:+UseParallelGC";
+            }
         } else {
             let is_launch = index > 0 || JAVA_MAIN_CLASSES.contains(&arg.as_str());
             return is_launch.then(|| Launch {
@@ -173,6 +177,9 @@ pub const POST_CONDITION: &str = "-postCondition";
 
 #[derive(Debug, PartialEq)]
 pub enum Stop {
+    MissingInvariant {
+        index: usize,
+    },
     /// What `TLC.printErrorMsg` reports, and whether `-tool` came before it.
     Error {
         message: String,
@@ -182,8 +189,6 @@ pub enum Stop {
     /// `-help` or `-h`, where TLC prints its usage text and stops (`TLC.printUsage`).
     Usage,
 }
-
-const UNMODELLED: [&str; 5] = ["-generate", "-terse", "-view", "-debug", "-inv"];
 
 /// `String.split(",")`: the pieces between commas, without the empty ones at the end, and no
 /// piece of an empty text but itself.
@@ -195,6 +200,36 @@ fn split_like_java(text: &str) -> Vec<&str> {
         }
     }
     pieces
+}
+
+/// TLC collects these names in Java's HashSet. It iterates the HashMap buckets in order,
+/// and preserves insertion order within a bucket until that bucket becomes a tree.
+fn order_invariant_modules(modules: &mut [String]) -> Result<(), Stop> {
+    let hash = |name: &str| {
+        let hash = name.bytes().fold(0u32, |hash, b| {
+            hash.wrapping_mul(31).wrapping_add(u32::from(b))
+        });
+        (hash ^ (hash >> 16)) as usize
+    };
+    let mut capacity = 16;
+    for (inserted, name) in modules.iter().enumerate().skip(8) {
+        let bucket = hash(name) & (capacity - 1);
+        let colliding = modules[..inserted]
+            .iter()
+            .filter(|earlier| hash(earlier) & (capacity - 1) == bucket)
+            .count()
+            >= 8;
+        if colliding && capacity >= 64 {
+            return Err(Stop::NotNative(
+                "-inv importing modules in a tree bucket of Java's HashSet".into(),
+            ));
+        }
+        if colliding || inserted >= capacity - capacity / 4 {
+            capacity *= 2;
+        }
+    }
+    modules.sort_by_key(|name| hash(name) & (capacity - 1));
+    Ok(())
 }
 
 const MODELLED_FP_BITS: i32 = 8;
@@ -242,6 +277,7 @@ const SANY_CODE: &str = "sany:";
 pub struct UserFile {
     pub path: String,
     pub is_tool: bool,
+    pub is_debug: bool,
 }
 
 #[derive(Debug, Default)]
@@ -249,6 +285,8 @@ pub struct Parsed {
     pub distributed: bool,
     pub options: Vec<(String, Vec<String>)>,
     pub positionals: Vec<String>,
+    pub message_controls_applied: bool,
+    pub simulation_file: Option<String>,
 }
 
 fn error(message: String, is_tool: bool) -> Stop {
@@ -272,9 +310,8 @@ impl Parsed {
         Self::parse_reading(args, is_tlc).map_err(|(stop, _)| stop)
     }
 
-    /// As `parse`, with the -userFile files TLC read before the argument it stops at, which it
-    /// created as it read them.
-    pub fn parse_reading(args: &[String], is_tlc: bool) -> Result<Self, (Stop, Vec<UserFile>)> {
+    /// As `parse`, retaining the options in effect when TLC stops reading.
+    pub fn parse_reading(args: &[String], is_tlc: bool) -> Result<Self, (Stop, Self)> {
         let result = Self::parse_options(args, is_tlc);
         if is_tlc {
             return result;
@@ -301,15 +338,19 @@ impl Parsed {
         }
     }
 
-    fn parse_options(args: &[String], is_tlc: bool) -> Result<Self, (Stop, Vec<UserFile>)> {
+    fn parse_options(args: &[String], is_tlc: bool) -> Result<Self, (Stop, Self)> {
         let mut parsed = Self::default();
         match Self::read_options(args, is_tlc, &mut parsed, &mut |_| {}) {
             // TLC prints the notice of an absolute -fpmem before it reports a later option.
-            Err(Stop::Error { .. } | Stop::Usage) if parsed.is_fpmem_absolute() => Err((
-                Stop::NotNative("an error in the command line after -fpmem's notice".into()),
-                Vec::new(),
-            )),
-            Err(stop) => Err((stop, parsed.get_user_files())),
+            Err(Stop::Error { .. } | Stop::MissingInvariant { .. } | Stop::Usage)
+                if parsed.is_fpmem_absolute() =>
+            {
+                Err((
+                    Stop::NotNative("an error in the command line after -fpmem's notice".into()),
+                    parsed,
+                ))
+            }
+            Err(stop) => Err((stop, parsed)),
             Ok(()) => Ok(parsed),
         }
     }
@@ -321,6 +362,7 @@ impl Parsed {
             .map(|(_, values)| UserFile {
                 path: values[0].clone(),
                 is_tool: values[1] == "true",
+                is_debug: values[2] == "true",
             })
             .collect()
     }
@@ -421,6 +463,7 @@ impl Parsed {
                 }
                 "-fpmem" if distributed && index == args.len() => continue,
                 "-modelcheck"
+                | "-debug"
                 | "-terse"
                 | "-view"
                 | "-deadlock"
@@ -523,7 +566,6 @@ impl Parsed {
                     };
                     index += 1;
                     let mut values = Vec::new();
-                    let mut file = None;
                     let mut unsupported = None;
                     for setting in settings.split(',') {
                         if let Some(number) = setting.strip_prefix("num=") {
@@ -535,7 +577,7 @@ impl Parsed {
                             }
                             values = vec![number];
                         } else if setting.starts_with("file=") {
-                            file = Some(setting);
+                            parsed.simulation_file = Some(setting.replace("file=", ""));
                         } else if ["stats=basic", "stats=full", "sched=rl", "sched=rlaction"]
                             .contains(&setting)
                         {
@@ -554,7 +596,7 @@ impl Parsed {
                             .filter(|(option, _)| option == "-simulate")
                             .find_map(|(_, values)| values.first())
                     });
-                    if file.is_some()
+                    if parsed.simulation_file.is_some()
                         && number.is_none_or(|number| number.parse::<i64>() == Ok(i64::MAX))
                     {
                         return Err(error(
@@ -562,7 +604,7 @@ impl Parsed {
                             is_tool,
                         ));
                     }
-                    if let Some(setting) = file.or(unsupported) {
+                    if let Some(setting) = unsupported {
                         return Err(Stop::NotNative(format!("-simulate {setting}")));
                     }
                     parsed.options.push(("-simulate".into(), values));
@@ -1018,26 +1060,28 @@ impl Parsed {
                 // no expression follows.
                 "-inv" => {
                     let Some(expression) = args.get(index) else {
-                        return Err(Stop::NotNative(format!("the TLC option {arg}")));
+                        return Err(Stop::MissingInvariant { index });
                     };
                     index += 1;
                     let mut values = vec![expression.clone()];
                     let mut rest = expression.as_str();
-                    while let Some(at) = rest.find("INSTANCE") {
-                        rest = &rest[at + "INSTANCE".len()..];
-                        let name: String = rest
-                            .trim_start_matches(|character: char| character.is_ascii_whitespace())
-                            .chars()
-                            .take_while(|&character| {
-                                character.is_ascii_alphanumeric() || character == '_'
-                            })
-                            .collect();
-                        let is_spaced =
-                            rest.starts_with(|character: char| character.is_ascii_whitespace());
-                        if is_spaced && !name.is_empty() && !values[1..].contains(&name) {
-                            values.push(name);
+                    while let Some((_, after)) = rest.split_once("INSTANCE") {
+                        rest = after;
+                        let spaced =
+                            rest.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+                        if spaced == rest {
+                            continue;
+                        }
+                        let end = spaced
+                            .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                            .unwrap_or(spaced.len());
+                        let name = &spaced[..end];
+                        rest = &spaced[end..];
+                        if !name.is_empty() && !values[1..].iter().any(|s| s == name) {
+                            values.push(name.to_owned());
                         }
                     }
+                    order_invariant_modules(&mut values[1..])?;
                     parsed.options.push((INVARIANT.into(), values));
                     continue;
                 }
@@ -1133,6 +1177,7 @@ impl Parsed {
                         is_tool,
                     )?,
                     is_tool.to_string(),
+                    parsed.has("-debug").to_string(),
                 ],
                 // TLC takes a format and a file, and knows the format in any case; each adds a
                 // constraint of the trace's module and its VIEW (check.rs).
@@ -1155,9 +1200,6 @@ impl Parsed {
                         vec![format.to_ascii_lowercase(), file.clone()],
                     ));
                     continue;
-                }
-                _ if UNMODELLED.contains(&arg) => {
-                    return Err(Stop::NotNative(format!("the TLC option {arg}")));
                 }
                 _ if arg.starts_with('-') => {
                     return Err(error(format!("Error: unrecognized option: {arg}"), is_tool));
@@ -1256,6 +1298,7 @@ impl Parsed {
         if parsed.has("-nowarning") && !parsed.get_codes("-messagesAsErrors").is_empty() {
             return Err(Stop::NotNative("-messagesAsErrors with -nowarning".into()));
         }
+        parsed.message_controls_applied = true;
         if is_tlc && parsed.positionals.is_empty() {
             return Err(error(
                 "Error: Missing input TLA+ module.".into(),
@@ -1559,6 +1602,13 @@ mod tests {
                 "Spec",
             ],
             &["-simulate", "file=trace", "-simulate", "num=1", "Spec"],
+            &[
+                "-generate",
+                "file=trace,num=1",
+                "-simulate",
+                "num=9223372036854775807",
+                "Spec",
+            ],
         ] {
             assert_eq!(get_error(args), message);
         }
@@ -1571,10 +1621,9 @@ mod tests {
     }
 
     #[test]
-    fn declines_what_it_does_not_model() {
+    fn keeps_the_last_file_prefix_with_a_bounded_trace_count() {
         for args in [
-            &["-debug", "Spec"][..],
-            &["-simulate", "num=3,file=trace", "Spec"],
+            &["-simulate", "num=3,file=trace", "Spec"][..],
             &["-simulate", "num=1", "-simulate", "file=trace", "Spec"],
             &[
                 "-simulate",
@@ -1584,14 +1633,31 @@ mod tests {
                 "file=trace",
                 "Spec",
             ],
-            &["-simulate", "stats=basic", "Spec"],
+            &[
+                "-generate",
+                "file=first,num=2",
+                "-simulate",
+                "file=file=trace",
+                "Spec",
+            ],
+        ] {
+            assert_eq!(
+                parse(args).expect("bounded").simulation_file.as_deref(),
+                Some("trace")
+            );
+        }
+    }
+
+    #[test]
+    fn declines_what_it_does_not_model() {
+        for args in [
+            &["-simulate", "stats=basic", "Spec"][..],
             &["-simulate", "num=x", "Spec"],
             &["-maxSetSize", "10", "Spec"],
             &["-maxSetSize", "999999", "Spec"],
             &["-maxSetSize", "1000000", "-maxSetSize", "10", "Spec"],
             &["-invlevel", "+3", "Spec"],
             &["-invlevel"],
-            &["-inv"],
             &["-dump", "class,tlc2.util.NoopStateWriter", "Spec"],
             &["-dump"],
             &["", "Spec"],
@@ -1710,6 +1776,18 @@ mod tests {
                 "Naturals"
             ]
         );
+    }
+
+    #[test]
+    fn reads_runtime_invariant_modules_in_tlcs_hash_set_order() {
+        let expression = "INSTANCE Naturals INSTANCE Sequences INSTANCE\x0bSequences";
+        let parsed = parse(&["-inv", expression, "Spec"]).unwrap();
+        let modules = parsed.get(INVARIANT).unwrap();
+        assert_eq!(&modules[1..], &["Sequences", "Naturals"]);
+        assert!(matches!(
+            parse(&["-tool", "-inv"]),
+            Err(Stop::MissingInvariant { index: 2 })
+        ));
     }
 
     #[test]

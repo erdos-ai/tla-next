@@ -136,7 +136,15 @@ pub fn lower_front(
     options: &ModelOptions,
 ) -> Result<LoweredModel, FrontError> {
     with_files(spec_path, options, |sources, origin| {
-        lower_ranked(sources, config_text, options, &[], Some(origin)).map(|(lowered, ..)| lowered)
+        lower_ranked(
+            sources,
+            config_text,
+            options,
+            &[],
+            Some(origin),
+            RuntimeOptions::default(),
+        )
+        .map(|(lowered, ..)| lowered)
     })
 }
 
@@ -471,7 +479,34 @@ pub fn lower_front_ranking_with_origin(
     get_startup_texts: &StartupTexts,
     origin: Option<&ModelOrigin<'_>>,
 ) -> Result<LoweredModel, FrontError> {
-    let (lowered, startup, interned) = lower_ranked(sources, config_text, options, &[], origin)?;
+    lower_front_with_runtime(
+        sources,
+        config_text,
+        options,
+        get_startup_texts,
+        origin,
+        RuntimeOptions::default(),
+    )
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct RuntimeOptions<'a> {
+    /// TLC looks up the generated name before parsing the expression.
+    pub invariants: &'a [(&'a str, &'a str)],
+    /// `MP.getMessage` logs failures even when TLC catches them while precomputing constants.
+    pub debug: bool,
+}
+
+pub fn lower_front_with_runtime(
+    sources: &ModelSources,
+    config_text: &str,
+    options: &ModelOptions,
+    get_startup_texts: &StartupTexts,
+    origin: Option<&ModelOrigin<'_>>,
+    runtime: RuntimeOptions<'_>,
+) -> Result<LoweredModel, FrontError> {
+    let (lowered, startup, interned) =
+        lower_ranked(sources, config_text, options, &[], origin, runtime)?;
     let Ok(ir) = tla_ir::decode(&lowered.ir) else {
         return Ok(lowered);
     };
@@ -479,7 +514,15 @@ pub fn lower_front_ranking_with_origin(
     if startup_texts.is_empty() {
         return Ok(lowered);
     }
-    lower_ranked(sources, config_text, options, &startup_texts, origin).map(|(lowered, ..)| lowered)
+    lower_ranked(
+        sources,
+        config_text,
+        options,
+        &startup_texts,
+        origin,
+        runtime,
+    )
+    .map(|(lowered, ..)| lowered)
 }
 
 /// Run the old metadata path solely to recover an early error; a model never escapes.
@@ -498,7 +541,15 @@ pub fn probe_legacy_error(
         class_origin: origin.class_origin,
         closed_standard: std::cell::OnceCell::new(),
     };
-    lower_ranked(sources, config_text, options, &[], Some(&legacy)).err()
+    lower_ranked(
+        sources,
+        config_text,
+        options,
+        &[],
+        Some(&legacy),
+        RuntimeOptions::default(),
+    )
+    .err()
 }
 
 /// Whether TLC may print as it computes the constant definitions when it starts
@@ -908,7 +959,9 @@ fn lower_ranked(
     options: &ModelOptions,
     startup_texts: &[Box<[u16]>],
     origin: Option<&ModelOrigin<'_>>,
+    runtime: RuntimeOptions<'_>,
 ) -> Result<(LoweredModel, Vec<tla_ir::Index>, usize), FrontError> {
+    let invariants = runtime.invariants;
     let version = options.version.unwrap_or(TlcVersion::Master);
     let source = sources.source;
     let load = sources.load_module;
@@ -1007,6 +1060,13 @@ fn lower_ranked(
         for builtin in environment.builtins.values_mut() {
             builtin.flags |= tla_ir::Builtin::EXTERNAL_CLASS as u32;
         }
+    }
+    // Runtime invariants are created after processConstantDefns. Their own bodies must
+    // still run on each state, even when they are constant-level.
+    if !invariants.is_empty() {
+        environment
+            .startup_definitions
+            .retain(|def| !invariants.iter().any(|(name, _)| *name == &*def.name));
     }
     // The trace modules TLC adds to the root module's EXTENDS (`_TLCTrace` where it writes its
     // trace exploration spec, and the -dumpTrace modules) instance TLC, TLCExt and through it
@@ -1352,6 +1412,7 @@ fn lower_ranked(
                 wide: &wide,
             },
         );
+        lowering.debug = runtime.debug;
         lowering.evaluator = Some(&evaluator);
         lowering.random_seed = options.random_seed;
         let version_text = options.version.map(|version| match version {
@@ -1360,13 +1421,12 @@ fn lower_ranked(
         });
         // `processSpec`'s checks of the configuration, which count the invariants it keeps: not
         // those that are TRUE constants.
-        let is_invariant_kept = match &constant_invariants {
-            Some(constant_true) => config
-                .invariants
-                .iter()
-                .any(|name| !constant_true.iter().any(|constant| **constant == **name)),
-            None => !config.invariants.is_empty(),
-        };
+        let is_invariant_kept = config.invariants.iter().any(|name| {
+            !invariants.iter().any(|(generated, _)| *generated == name)
+                && !constant_invariants
+                    .as_ref()
+                    .is_some_and(|known| known.iter().any(|constant| **constant == **name))
+        });
         let is_checking_behaviors = is_invariant_kept
             || !properties.invariants.is_empty()
             || !properties.action_properties.is_empty()
@@ -1518,7 +1578,7 @@ fn lower_ranked(
         }
         // TLC searches no states of a spec without variables, which `check.ts` lowers with FALSE for
         // Init and Next.
-        let model = if environment.variables.is_empty() {
+        let mut model = if environment.variables.is_empty() {
             let no_behavior = Some(create_identifier("FALSE"));
             let constant = Specification {
                 has_action_parameter_cast: false,
@@ -1571,6 +1631,52 @@ fn lower_ranked(
                     error => error,
                 })?
         };
+        let mut debugger_modules = 0;
+        for &(generated, expression) in invariants {
+            let generated_text = lowering.get_text(generated);
+            let Some(position) = model
+                .invariants
+                .iter()
+                .position(|inv| inv.root.name == generated_text)
+            else {
+                continue;
+            };
+            let invariant = &mut model.invariants[position];
+            let definition = if let Some(symbol) = environment.root_symbols.get(expression)
+                && symbol.kind == crate::resolve::SymbolKind::Definition
+            {
+                let Some(definition) = environment.pre_override_headers.get(&symbol.key) else {
+                    return Err(FrontError::NotYet(
+                        "-inv naming a built-in operator without a TLA+ definition".into(),
+                    ));
+                };
+                // Action.pred is the original body, even if a configuration override replaces
+                // calls to the operator, or TLC has already computed and cached its value.
+                invariant.root.definition =
+                    Some(lowering.get_definition_index(&Rc::new((**definition).clone())));
+                invariant.root.name = lowering.get_text(expression);
+                definition
+            } else {
+                debugger_modules += 1;
+                let Some(definition) = environment.definitions.get(generated) else {
+                    continue;
+                };
+                definition
+            };
+            invariant.has_repeated_effect =
+                facts.has_repeated_effect(&definition.body, &environment);
+            // processConfig appends runtime actions after safety properties converted into
+            // invariants. Preserve that order for violations and effects such as PrintT.
+            if !model.property_invariants.is_empty() {
+                let invariant = model.invariants.remove(position);
+                model.property_invariants.push(tla_ir::Printed {
+                    root: lowering.write_root(&definition.body)?,
+                    has_repeated_effect: invariant.has_repeated_effect,
+                });
+                model.property_invariant_names.push(invariant.root.name);
+                model.property_invariant_scopes.push(None);
+            }
+        }
         let branches = lowering.branches;
         let is_tlcext_declined = lowering.is_tlcext_declined;
         let alias_decline = lowering.alias_decline.clone();
@@ -1658,22 +1764,40 @@ fn lower_ranked(
             Some(reason) => Err(format!("TLC's warnings about {reason}")),
             None => Ok(messages),
         });
-        let override_messages = get_override_messages(&environment, sources.load_class)
-            .map(|messages| {
-                // -nowarning drops a method that matches no operator.
-                messages
-                    .into_iter()
-                    .filter(|message| options.is_warning_enabled || !message.is_warning)
-                    .collect::<Vec<_>>()
-            })
-            .and_then(|messages| {
-                // TLC lists the methods in an order that depends on the JVM.
-                if messages.len() > 1 {
-                    return Err("the Java overrides TLC lists in the JVM's order".to_owned());
-                }
-                Ok(messages)
-            });
-        let (startup_messages, override_messages) = match override_messages {
+        let load_overrides = |debugger| {
+            get_override_messages(&environment, sources.load_class, debugger)
+                .map(|messages| {
+                    // -nowarning drops a method that matches no operator.
+                    messages
+                        .into_iter()
+                        .filter(|message| options.is_warning_enabled || !message.is_warning)
+                        .collect::<Vec<_>>()
+                })
+                .and_then(|messages| {
+                    // TLC lists the methods in an order that depends on the JVM.
+                    if messages.len() > 1 {
+                        return Err("the Java overrides TLC lists in the JVM's order".to_owned());
+                    }
+                    Ok(messages)
+                })
+        };
+        // TLCDebuggerExpression reloads the Java classes for each new debugger module
+        // after the configuration warnings, before the liveness checker is constructed.
+        let startup_messages = startup_messages.and_then(|mut messages| {
+            if debugger_modules > 0 && !environment.java_overrides.is_empty() {
+                let loaded = load_overrides(true)?;
+                let at = messages
+                    .iter()
+                    .position(|msg| matches!(msg.code, 2212 | 2279))
+                    .unwrap_or(messages.len());
+                messages.splice(
+                    at..at,
+                    (0..debugger_modules).flat_map(|_| loaded.iter().cloned()),
+                );
+            }
+            Ok(messages)
+        });
+        let (startup_messages, override_messages) = match load_overrides(false) {
             Ok(messages) => (startup_messages, messages),
             Err(reason) => (Err(reason), Vec::new()),
         };
@@ -1805,6 +1929,7 @@ fn check_constant_values(
 fn get_override_messages(
     environment: &crate::environment::Environment,
     load_class: &ClassLoader<'_>,
+    debugger: bool,
 ) -> Result<Vec<StartupMessage>, String> {
     environment
         .java_overrides
@@ -1847,14 +1972,26 @@ fn get_override_messages(
             if !is_plain {
                 return Err("the URL of a Java class whose path a URL escapes".to_owned());
             }
+            let hidden = debugger
+                && environment
+                    .root_symbols
+                    .get(java_override.operator.as_str())
+                    .and_then(|symbol| environment.pre_override_headers.get(&symbol.key))
+                    .is_some_and(|def| def.is_hidden());
+            let matched = java_override.is_matched && !hidden;
             Ok(StartupMessage {
-                progress: Some(StartupProgress::JavaOverride(java_override.clone())),
-                code: if java_override.is_matched { 2168 } else { 2400 },
-                is_warning: !java_override.is_matched,
+                progress: Some(StartupProgress::JavaOverride(
+                    crate::java_overrides::JavaOverride {
+                        is_matched: matched,
+                        ..java_override.clone()
+                    },
+                )),
+                code: if matched { 2168 } else { 2400 },
+                is_warning: !matched,
                 predicate: None,
                 text: format!(
                     "{} {} operator override from file:{path} with signature: <Java Method: {}>.",
-                    if java_override.is_matched {
+                    if matched {
                         "Loading"
                     } else {
                         "Failed to match"

@@ -1,0 +1,17 @@
+1	entering printMessage(int, String[]) with errorCode 2262
+1	entering MP.getMessage() with error code 2262 and 1 parameters
+1	param 0: 'Version 2026.12.01.233015 (rev: ${git.shortRevision})'
+1	Leaving getMessage()
+@!@!@STARTMSG 2262:0 @!@!@
+TLC2 Version 2026.12.01.233015 (rev: ${git.shortRevision})
+@!@!@ENDMSG 2262 @!@!@
+1	leaving printError(int, String[]) with errorCode 
+1	entering printError(int, String[]) with errorCode 1102
+1	entering MP.getMessage() with error code 1102 and 1 parameters
+1	param 0: 'Error: unrecognized option: -bogus'
+1	Leaving getMessage()
+@!@!@STARTMSG 1102:1 @!@!@
+Error: unrecognized option: -bogus
+Usage: java tlc2.TLC [-help] [-option] inputfile
+@!@!@ENDMSG 1102 @!@!@
+1	leaving printError(int, String[])

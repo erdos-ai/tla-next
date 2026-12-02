@@ -56,6 +56,8 @@ pub struct Postconditions {
 }
 
 pub struct PrintedState {
+    /// Full state text when TLCStateMut.toString uses the VIEW.
+    pub view: Option<String>,
     /// Each variable's text in TLC's order of the variables, as TLC records the state for its
     /// trace exploration spec, whatever the ALIAS prints.
     pub values: Vec<Option<String>>,
@@ -346,6 +348,19 @@ fn rebuild(
             } else {
                 rebuilder.alias(&trace, cycle_start, prefixes.as_deref(), writing.is_tool)?
             };
+            let views = if ir.model.print_view.is_some() {
+                trace
+                    .states
+                    .iter()
+                    .enumerate()
+                    .map(|(position, state)| {
+                        let alias = aliases.as_ref().map(|aliases| &aliases[position]);
+                        printed_view(&mut rebuilder, ir, &state.values, position, alias)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
             // CounterExample closes a lasso with its step back into the cycle. TLC's record of a
             // stuttering lasso, one whose cycle ends in its first state, closes it by the action
             // of its last step, as `getStepAction` gives it.
@@ -446,58 +461,87 @@ fn rebuild(
                 })
                 .transpose()?;
             trace.trace_output.extend(worker_output);
-            Ok((trace, aliases, checked, dumped, loop_action, violated))
+            Ok((
+                trace,
+                aliases,
+                checked,
+                dumped,
+                loop_action,
+                violated,
+                views,
+            ))
         });
         rebuilt
             .map(
-                |(trace, aliases, postconditions, dumped, loop_action, violated)| PrintedTrace {
-                    postconditions,
-                    dumped,
-                    loop_action,
-                    violated,
-                    is_successor_lost: trace.is_successor_lost,
-                    states: trace
-                        .states
-                        .iter()
-                        .enumerate()
-                        .map(|(position, state)| PrintedState {
-                            comparable: get_comparable(
-                                ir,
-                                aliases.as_ref().map(|aliases| &aliases[position]),
-                                &state.values,
-                            ),
-                            is_alias_record: matches!(
-                                aliases.as_ref().map(|aliases| &aliases[position]),
-                                Some(Alias::Record(_))
-                            ),
-                            variables: match aliases.as_ref().map(|aliases| &aliases[position]) {
-                                Some(Alias::Record(fields)) => get_field_variables(
-                                    fields
-                                        .iter()
-                                        .map(|(name, value)| (name.as_str(), Some(value))),
-                                    writing.is_plain,
+                |(trace, aliases, postconditions, dumped, loop_action, violated, views)| {
+                    PrintedTrace {
+                        postconditions,
+                        dumped,
+                        loop_action,
+                        violated,
+                        is_successor_lost: trace.is_successor_lost,
+                        states: trace
+                            .states
+                            .iter()
+                            .enumerate()
+                            .zip(views.into_iter().chain(std::iter::repeat(None)))
+                            .map(|((position, state), view)| PrintedState {
+                                view,
+                                comparable: get_comparable(
+                                    ir,
+                                    aliases.as_ref().map(|aliases| &aliases[position]),
+                                    &state.values,
                                 ),
-                                _ => get_state_variables(ir, &state.values, writing.is_plain),
-                            },
-                            values: state_values(
-                                ir,
-                                &state.values.iter().map(Some).collect::<Vec<_>>(),
-                            ),
-                            action: state.action,
-                            output: state.printed.iter().map(format_output).collect(),
-                            alias_output: aliases
-                                .as_ref()
-                                .into_iter()
-                                .flat_map(|aliases| &aliases.output[position])
-                                .map(format_output)
-                                .collect(),
-                        })
-                        .collect(),
-                    trace_output: trace.trace_output.iter().map(format_output).collect(),
+                                is_alias_record: matches!(
+                                    aliases.as_ref().map(|aliases| &aliases[position]),
+                                    Some(Alias::Record(_))
+                                ),
+                                variables: match aliases.as_ref().map(|aliases| &aliases[position])
+                                {
+                                    Some(Alias::Record(fields)) => get_field_variables(
+                                        fields
+                                            .iter()
+                                            .map(|(name, value)| (name.as_str(), Some(value))),
+                                        writing.is_plain,
+                                    ),
+                                    _ => get_state_variables(ir, &state.values, writing.is_plain),
+                                },
+                                values: state_values(
+                                    ir,
+                                    &state.values.iter().map(Some).collect::<Vec<_>>(),
+                                ),
+                                action: state.action,
+                                output: state.printed.iter().map(format_output).collect(),
+                                alias_output: aliases
+                                    .as_ref()
+                                    .into_iter()
+                                    .flat_map(|aliases| &aliases.output[position])
+                                    .map(format_output)
+                                    .collect(),
+                            })
+                            .collect(),
+                        trace_output: trace.trace_output.iter().map(format_output).collect(),
+                    }
                 },
             )
             .map_err(|Unsupported(reason)| reason)
     })
+}
+
+pub(crate) fn printed_view(
+    rebuilder: &mut Rebuilder,
+    ir: &Ir,
+    state: &[Value],
+    position: usize,
+    alias: Option<&Alias>,
+) -> Result<Option<String>, Unsupported> {
+    if ir.model.print_view.is_none() || matches!(alias, Some(Alias::Record(_))) {
+        return Ok(None);
+    }
+    rebuilder.printed_view(
+        &state.iter().cloned().map(Some).collect::<Vec<_>>(),
+        position as i32 + 1,
+    )
 }
 
 fn name_violated(
@@ -768,6 +812,31 @@ pub(crate) fn get_partial_variables(
         }),
         is_plain,
     )
+}
+
+/// Simulation and DFID hold the partially assigned initial state when doInit rejects it.
+pub(crate) fn incomplete_initial_text(
+    ir: &Ir,
+    store: &Store,
+    state: &[Id],
+) -> Result<String, Unsupported> {
+    let values = state
+        .iter()
+        .map(|&id| {
+            if id == tla_engine::UNASSIGNED {
+                Ok(None)
+            } else {
+                tla_trace::from_store(store, id).map(Some)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if ir.model.print_view.is_some()
+        && let Some(view) = Rebuilder::new(ir)?.printed_view(&values, 1)?
+    {
+        return Ok(view);
+    }
+    let refs = values.iter().map(Option::as_ref).collect::<Vec<_>>();
+    Ok(format_variables(&get_partial_variables(ir, &refs, false)))
 }
 
 pub(crate) fn format_texts(ir: &Ir, texts: &[String]) -> String {

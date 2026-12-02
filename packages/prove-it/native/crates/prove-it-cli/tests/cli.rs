@@ -222,7 +222,10 @@ fn reads_the_command_line_as_tlc() {
     );
     assert_eq!(unchecked.status.code(), Some(0), "{}", stdout(&unchecked));
     for (args, what) in [
-        (&["-debug", "TCommit"][..], "the TLC option -debug"),
+        (
+            &["-debug", "TCommit"][..],
+            "-debug startup parameters from the running JVM",
+        ),
         (
             &["-maxSetSize", "10", "TCommit"],
             "the TLC option -maxSetSize",

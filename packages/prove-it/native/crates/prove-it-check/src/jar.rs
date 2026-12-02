@@ -34,6 +34,75 @@ pub fn is_174(host: &dyn Host, jar: &str) -> Result<bool, String> {
     Ok(tag == Some("v1.7.4"))
 }
 
+/// TLC.printWelcome includes the short revision. The distributed launchers use Version.get().
+pub fn version_parameter(
+    java: &crate::args::Java,
+    host: &dyn Host,
+    with_revision: bool,
+) -> Option<String> {
+    let jar = java
+        .class_path
+        .as_deref()
+        .filter(|path| Some(*path) == get_tools_jar(path, host.platform()))?;
+    if crate::front::java_profile(java.origin_profile(Some(jar)), host, true)
+        != tla_front::model::JavaProfile::Default
+    {
+        return None;
+    }
+    let archive = host.read_bytes(Path::new(jar))?;
+    let bytes = read_entry(&archive, MANIFEST).ok()??;
+    let manifest = String::from_utf8(bytes)
+        .ok()?
+        .replace("\r\n", "\n")
+        .replace("\n ", "");
+    let main = manifest.split("\n\n").next()?;
+    let attribute = |name: &str| {
+        main.lines()
+            .filter_map(|line| line.split_once(": "))
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    };
+    if attribute("Implementation-Title")? != "TLA+ Tools" {
+        return None;
+    }
+    let stamp = attribute("Build-TimeStamp")?.strip_suffix('Z')?;
+    let (date, time) = stamp.split_once('T')?;
+    let (time, millis) = time.split_once('.')?;
+    fn numbers(text: &str, separator: char) -> Option<[i64; 3]> {
+        text.split(separator)
+            .map(|field| {
+                if field.is_empty() || field.len() > 4 || !field.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                field.parse().ok()
+            })
+            .collect::<Option<Vec<_>>>()?
+            .try_into()
+            .ok()
+    }
+    let [year, month, day] = numbers(date, '-')?;
+    let [hour, minute, second] = numbers(time, ':')?;
+    if year < 1583
+        || !(1..=12).contains(&month)
+        || crate::time::civil_from_days(crate::zone::days_from_civil(year, month, day))
+            != (year, month, day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+        || !(1..=3).contains(&millis.len())
+        || !millis.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut version =
+        format!("Version {year:04}.{month:02}.{day:02}.{hour:02}{minute:02}{second:02}");
+    if with_revision && let Some(revision) = attribute("X-Git-ShortRevision") {
+        version.push_str(&format!(" (rev: {revision})"));
+    }
+    Some(version)
+}
+
 /// Whether a JVM whose class path is this jar alone holds no `<module>.tla` for TLC's resolver,
 /// which looks among the jar's standard modules and at the root of each class path entry
 /// (`SimpleFilenameToStream.getInstallationBasePath`): the jar holds neither, and none of the
