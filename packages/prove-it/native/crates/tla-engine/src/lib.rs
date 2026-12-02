@@ -6,6 +6,8 @@ pub mod debug;
 pub mod dfid;
 pub mod distributed;
 pub mod footprint;
+#[cfg(not(target_arch = "wasm32"))]
+mod fpset;
 pub mod live;
 mod log_file;
 pub mod machine;

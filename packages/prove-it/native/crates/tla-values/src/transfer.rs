@@ -193,6 +193,18 @@ impl SharedEncoder {
         }
     }
 
+    /// Builds the value table without retaining a position for every state.
+    pub fn collect_values(&mut self, store: &Store, ids: &[Id]) -> Result<(), Bail> {
+        for &id in ids {
+            self.write(store, id)?;
+        }
+        Ok(())
+    }
+
+    pub fn into_value_table(self) -> (EncodedStates, Vec<i32>) {
+        (self.encoder.finish(), self.positions)
+    }
+
     fn push(&mut self, words: &[i32]) -> i32 {
         let encoded = &mut self.encoder.encoded;
         encoded.words.extend_from_slice(words);
@@ -292,20 +304,7 @@ pub fn decode_shared_states(
     shared: &SharedStates,
     width: usize,
 ) -> Result<Vec<Id>, DecodeError> {
-    let encoded = &shared.values;
-    let mut reader = Reader {
-        words: &encoded.words,
-        strings: &encoded.strings,
-        index: 0,
-    };
-    let mut ids: Vec<Id> = Vec::with_capacity(encoded.count as usize);
-    for _ in 0..encoded.count {
-        let id = reader.read_shared(store, &ids)?;
-        ids.push(id);
-    }
-    if reader.index != encoded.words.len() {
-        return Err(DecodeError::Malformed("words follow the last value"));
-    }
+    let ids = decode_shared_values(store, &shared.values)?;
     if !shared.states.len().is_multiple_of(width.max(1)) {
         return Err(DecodeError::Malformed("a state cut short"));
     }
@@ -319,6 +318,27 @@ pub fn decode_shared_states(
                 .ok_or(DecodeError::Malformed("a position outside the table"))
         })
         .collect()
+}
+
+/// Interns the value table so state positions can be decoded as they are read.
+pub fn decode_shared_values(
+    store: &mut Store,
+    encoded: &EncodedStates,
+) -> Result<Vec<Id>, DecodeError> {
+    let mut reader = Reader {
+        words: &encoded.words,
+        strings: &encoded.strings,
+        index: 0,
+    };
+    let mut ids: Vec<Id> = Vec::with_capacity((encoded.count as usize).min(encoded.words.len()));
+    for _ in 0..encoded.count {
+        let id = reader.read_shared(store, &ids)?;
+        ids.push(id);
+    }
+    if reader.index != encoded.words.len() {
+        return Err(DecodeError::Malformed("words follow the last value"));
+    }
+    Ok(ids)
 }
 
 #[derive(Debug, PartialEq, Eq)]

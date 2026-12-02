@@ -409,6 +409,37 @@ impl Parsed {
         self.count_fpmem_absolute() > 0
     }
 
+    pub fn fingerprint_bytes(&self, memory_megabytes: u64) -> usize {
+        let heap = if memory_megabytes == 0 {
+            4 * tla_engine::spill::SPILL_BYTES as u64
+        } else {
+            memory_megabytes.saturating_mul(1 << 20)
+        };
+        let mut absolute = None;
+        let mut ratio = 0.25;
+        for (_, values) in self.options.iter().filter(|(option, _)| option == "-fpmem") {
+            let value = values[0].parse::<f64>().expect("a parsed -fpmem");
+            if value > 1.0 {
+                absolute = Some(value as i64);
+                ratio = 1.0;
+            } else {
+                ratio = value;
+            }
+        }
+        // FPSetConfiguration retains an absolute size if a later option changes only the ratio.
+        let mut bytes = absolute.map_or(ratio, |size| size as f64 * ratio);
+        if bytes <= 1.0 {
+            bytes *= heap as f64;
+        }
+        let bytes = (bytes as u64).max(10 << 20);
+        let bytes = if bytes >= heap {
+            heap - (heap >> 2)
+        } else {
+            bytes
+        };
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
+
     pub fn parse_server(args: &[String], mut notice: impl FnMut(&str)) -> Result<Self, Stop> {
         let mut parsed = Self {
             distributed: true,
@@ -1415,6 +1446,27 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Parsed, Stop> {
         Parsed::parse(&strings(args), true)
+    }
+
+    #[test]
+    fn budgets_fingerprints_from_absolute_sizes_and_heap_fractions() {
+        for (options, bytes) in [
+            (vec![], 64 << 20),
+            (vec!["-fpmem", "0.5"], 128 << 20),
+            (vec!["-fpmem", "0"], 10 << 20),
+            (vec!["-fpmem", "1"], 192 << 20),
+            (vec!["-fpmem", "33554432.5"], 32 << 20),
+            (vec!["-fpmem", "33554432", "-fpmem", "0.5"], 16 << 20),
+            (vec!["-fpmem", "0.5", "-fpmem", "33554432"], 32 << 20),
+        ] {
+            let mut args = options;
+            args.push("Spec");
+            assert_eq!(
+                parse(&args).unwrap().fingerprint_bytes(256),
+                bytes,
+                "{args:?}"
+            );
+        }
     }
 
     fn get_error(args: &[&str]) -> String {

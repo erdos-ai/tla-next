@@ -354,7 +354,7 @@ pub fn simulate_with_files(
                 symmetry: None,
                 registers: stopped.registers,
                 possible: Vec::new(),
-                fingerprints: Vec::new(),
+                fingerprints: Default::default(),
                 added: None,
             }))
         }

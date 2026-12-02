@@ -2334,7 +2334,7 @@ impl<'ir> Rebuilder<'ir> {
             // TLC reports the message of the evaluation that failed, so what evaluating it again
             // printed isn't printed again; its replay skips the failing state, which it had
             // added to its set (`Worker#isSeenState`), and checks no invariant there.
-            let replayed = replay_expansion(evaluator, path, &known)?;
+            let replayed = replay_expansion(evaluator, path, &*known)?;
             // The replay checks the action properties of the step again, which fails again
             // there, but where it stops before.
             if matches!(site, Site::ActionProperty(_)) && replayed.failure.is_none() {
@@ -2716,7 +2716,7 @@ fn action_property_holds(
 fn replay_expansion(
     evaluator: &mut Evaluator<'_>,
     mut path: Vec<Vec<Value>>,
-    known: &[u64],
+    known: &crate::rebuild::FingerprintLookup<'_>,
 ) -> Result<Replayed, Unsupported> {
     let ir = evaluator.ir;
     let unsupported = |reason: &str| Err(Unsupported(format!("replaying the expansion: {reason}")));
@@ -2772,8 +2772,8 @@ fn replay_expansion(
                 };
                 // TLC fingerprinting sorts record fields in place before dump output.
                 successor.iter().for_each(settle);
-                let is_unseen =
-                    known.binary_search(&fingerprint).is_err() && !found.contains(&fingerprint);
+                let is_unseen = !known(fingerprint).map_err(|bail| Unsupported(bail.0.into()))?
+                    && !found.contains(&fingerprint);
                 if is_unseen {
                     found.push(fingerprint);
                     replay.found += 1;

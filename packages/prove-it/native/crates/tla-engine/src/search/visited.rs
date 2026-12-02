@@ -1,0 +1,364 @@
+use super::{Advice, FingerprintSet, Pool, SpillTo};
+use tla_values::Bail;
+use tla_values::store::Outcome;
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::{FILL_NEW, FILL_SEEN};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::fpset::Runs;
+
+pub(super) const DISK_FAILURE: Bail = Bail("unsupported: fingerprint spill I/O failed");
+
+pub(super) struct Visited {
+    pub(super) memory: FingerprintSet,
+    #[cfg(not(target_arch = "wasm32"))]
+    directory: Option<std::path::PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    limit: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    runs: Runs,
+}
+
+impl Visited {
+    pub(super) fn new(
+        indexed: bool,
+        advice: Option<Advice>,
+        spill: Option<&SpillTo>,
+        bytes: Option<usize>,
+    ) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (spill, bytes);
+            Self {
+                memory: FingerprintSet::new(indexed, advice),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let limit = spill.map_or(usize::MAX, |to| {
+                to.states
+                    .unwrap_or_else(|| {
+                        let width = size_of::<u64>() + if indexed { size_of::<u32>() } else { 0 };
+                        let slots = bytes.unwrap_or(crate::spill::SPILL_BYTES) / width;
+                        (1usize << slots.max(2).ilog2()) / 2
+                    })
+                    .max(1)
+            });
+            let capacity =
+                (limit.min(FingerprintSet::INITIAL_CAPACITY / 2) * 2).next_power_of_two();
+            Self {
+                memory: FingerprintSet::with_capacity(indexed, advice, capacity),
+                directory: spill.map(|to| to.directory.clone()),
+                limit,
+                runs: Runs::default(),
+            }
+        }
+    }
+
+    pub(super) fn entry_budget(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.limit
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            usize::MAX
+        }
+    }
+
+    pub(super) fn indexed(&self) -> bool {
+        self.memory.indices.is_some()
+    }
+
+    pub(super) fn touch(&self, fingerprint: u64) {
+        self.memory.touch(fingerprint);
+    }
+
+    pub(super) fn find(&self, fingerprint: u64) -> Outcome<Result<u32, usize>> {
+        Ok(match self.memory.find(fingerprint) {
+            Ok(slot) => Ok(self.memory.known_index(slot)),
+            Err(slot) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if !self.runs.is_empty()
+                    && let Some(index) = self.runs.find(fingerprint).map_err(|_| DISK_FAILURE)?
+                {
+                    return Ok(Ok(index));
+                }
+                Err(slot)
+            }
+        })
+    }
+
+    fn resident_count(&self) -> usize {
+        self.memory.len + usize::from(self.memory.zero.is_some())
+    }
+
+    fn sorted_entries(&self) -> Vec<(u64, u32)> {
+        let mut entries = Vec::with_capacity(self.resident_count());
+        if let Some(index) = self.memory.zero {
+            entries.push((0, index));
+        }
+        for (slot, &fp) in self.memory.fingerprints.iter().enumerate() {
+            if fp != 0 {
+                entries.push((fp, self.memory.known_index(slot)));
+            }
+        }
+        entries.sort_unstable_by_key(|&(fp, _)| fp);
+        entries
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn flush(&mut self) -> Outcome<()> {
+        let entries = self.sorted_entries();
+        let directory = self.directory.as_ref().expect("a configured spill");
+        self.runs
+            .flush(directory, entries)
+            .map_err(|_| DISK_FAILURE)?;
+        self.memory.fingerprints.fill(0);
+        self.memory.len = 0;
+        self.memory.zero = None;
+        Ok(())
+    }
+
+    pub(super) fn insert(&mut self, slot: usize, fingerprint: u64, index: u32) -> Outcome<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let slot = if self.resident_count() >= self.limit {
+            self.flush()?;
+            self.memory.find(fingerprint).unwrap_err()
+        } else {
+            slot
+        };
+        self.memory.insert(slot, fingerprint, index);
+        Ok(())
+    }
+
+    pub(super) fn fill(
+        &mut self,
+        runs: &[&[u64]],
+        pool: &Pool,
+        first_index: u32,
+        resolve: bool,
+    ) -> Outcome<(Vec<u8>, Vec<u32>)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let count: usize = runs.iter().map(|run| run.len()).sum();
+            if self.is_spilled() || count > self.limit - self.resident_count() {
+                let mut statuses = Vec::with_capacity(count);
+                let resolve = resolve && self.indexed();
+                let mut indices = Vec::with_capacity(if resolve { count } else { 0 });
+                let mut next = first_index;
+                for &fp in runs.iter().flat_map(|r| r.iter()) {
+                    let (status, index) = match self.find(fp)? {
+                        Ok(index) => (FILL_SEEN, index),
+                        Err(slot) => {
+                            self.insert(slot, fp, next)?;
+                            next += 1;
+                            (FILL_NEW, next - 1)
+                        }
+                    };
+                    statuses.push(status);
+                    if resolve {
+                        indices.push(index);
+                    }
+                }
+                return Ok((statuses, indices));
+            }
+        }
+        Ok(self.memory.fill(runs, pool, first_index, resolve))
+    }
+
+    pub(super) fn is_spilled(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            !self.runs.is_empty()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    pub(super) fn visit_sorted(
+        &self,
+        visit: impl FnMut(u64) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.runs.visit_sorted(self.sorted_entries(), visit)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.sorted_entries()
+                .into_iter()
+                .map(|(fp, _)| fp)
+                .try_for_each(visit)
+        }
+    }
+
+    pub(super) fn disk_distance(&self) -> std::io::Result<Option<u64>> {
+        if !self.is_spilled() {
+            return Ok(None);
+        }
+        let mut previous: Option<u64> = None;
+        let mut minimum = i64::MAX as u64;
+        self.visit_sorted(|fp| {
+            if let Some(low) = previous
+                && (fp ^ low) >> 63 == 0
+            {
+                minimum = minimum.min(fp - low);
+            }
+            previous = Some(fp);
+            Ok(())
+        })?;
+        Ok(Some(minimum))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn directory(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("prove-it-fps-{name}-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn finds_indices_across_pages_and_merges_and_exports_in_order() {
+        let directory = directory("merge");
+        let spill = SpillTo {
+            directory: directory.clone(),
+            states: Some(137),
+        };
+        let mut set = Visited::new(true, None, Some(&spill), None);
+        let mut fingerprints: Vec<_> = (0..2_260u64)
+            .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect();
+        for (i, &fp) in fingerprints.iter().enumerate() {
+            assert_eq!(set.is_spilled(), i > 137);
+            let slot = set.find(fp).unwrap().unwrap_err();
+            set.insert(slot, fp, i as u32).unwrap();
+            assert!(set.resident_count() <= 137);
+        }
+        std::thread::scope(|scope| {
+            for offset in 0..4 {
+                let set = &set;
+                let fingerprints = &fingerprints;
+                scope.spawn(move || {
+                    for i in (offset..fingerprints.len()).step_by(4).rev() {
+                        assert_eq!(set.find(fingerprints[i]).unwrap(), Ok(i as u32));
+                    }
+                });
+            }
+        });
+        for fp in [1, u64::MAX, 1 << 63, (1 << 63) - 1] {
+            assert!(set.find(fp).unwrap().is_err());
+        }
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        fingerprints.sort_unstable();
+        let mut exported = Vec::new();
+        set.visit_sorted(|fp| {
+            exported.push(fp);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(exported, fingerprints);
+        let distance = fingerprints
+            .windows(2)
+            .filter(|p| (p[0] ^ p[1]) >> 63 == 0)
+            .map(|p| p[1] - p[0])
+            .min();
+        assert_eq!(set.disk_distance().unwrap(), distance);
+        drop(set);
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn byte_budget_accounts_for_indices_and_empty_slots() {
+        let directory = directory("bytes");
+        let spill = SpillTo {
+            directory: directory.clone(),
+            states: None,
+        };
+        for (indexed, limit) in [(true, 4), (false, 8)] {
+            let mut set = Visited::new(indexed, None, Some(&spill), Some(128));
+            for fp in 1..=limit {
+                let slot = set.find(fp).unwrap().unwrap_err();
+                set.insert(slot, fp, fp as u32).unwrap();
+            }
+            assert!(!set.is_spilled());
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+            let slot = set.find(99).unwrap().unwrap_err();
+            set.insert(slot, 99, 99).unwrap();
+            assert!(set.is_spilled());
+        }
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn bounded_fill_preserves_the_order_and_indices_of_repeated_inputs() {
+        let directory = directory("fill");
+        let spill = SpillTo {
+            directory: directory.clone(),
+            states: Some(2),
+        };
+        let mut set = Visited::new(true, None, Some(&spill), None);
+        let (statuses, indices) = set
+            .fill(
+                &[&[0, 8, 9, 8], &[88, 0, 99, 9]],
+                &Pool::new(2, 1 << 20),
+                17,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            statuses,
+            [
+                FILL_NEW, FILL_NEW, FILL_NEW, FILL_SEEN, FILL_NEW, FILL_SEEN, FILL_NEW, FILL_SEEN
+            ]
+        );
+        assert_eq!(indices, [17, 18, 19, 18, 20, 17, 21, 19]);
+        drop(set);
+        fs::remove_dir(directory).unwrap();
+    }
+    #[test]
+    fn rejects_unwritable_runs_and_unreadable_pages() {
+        let directory = directory("io");
+        let mut spill = SpillTo {
+            directory: directory.join("missing"),
+            states: Some(1),
+        };
+        let mut set = Visited::new(true, None, Some(&spill), None);
+        let first = set.find(42).unwrap().unwrap_err();
+        set.insert(first, 42, 1).unwrap();
+        let next = set.find(44).unwrap().unwrap_err();
+        assert_eq!(set.insert(next, 44, 2), Err(DISK_FAILURE));
+        assert_eq!(set.find(42).unwrap(), Ok(1));
+        assert!(!set.is_spilled());
+        spill.directory = directory.clone();
+        let mut set = Visited::new(true, None, Some(&spill), None);
+        for fp in [42, 44] {
+            let slot = set.find(fp).unwrap().unwrap_err();
+            set.insert(slot, fp, 0).unwrap();
+        }
+        let file = fs::read_dir(&directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert_eq!(set.find(42), Err(DISK_FAILURE));
+        assert!(set.disk_distance().is_err());
+        drop(set);
+        fs::remove_dir(directory).unwrap();
+    }
+}

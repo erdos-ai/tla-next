@@ -636,6 +636,81 @@ fn finds_with_its_states_on_disk_what_it_finds_in_memory() {
     std::fs::remove_dir_all(&directory).ok();
 }
 
+#[test]
+fn replays_a_parent_with_more_successors_than_a_worker_can_buffer() {
+    use tla_front::model::{ModelOptions, lower_model};
+
+    let directory = tempdir("worker-fanout");
+    let spec = directory.join("Fanout.tla");
+    std::fs::write(
+        &spec,
+        r"---- MODULE Fanout ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \in 1..4
+Next == IF x <= 4 THEN x' \in (16*x)..(16*x+15) ELSE x' = x
+====
+",
+    )
+    .unwrap();
+    let bytes = lower_model(
+        &spec,
+        "INIT Init\nNEXT Next\n",
+        &ModelOptions {
+            libraries: &[],
+            version: None,
+            is_warning_enabled: false,
+            is_spec_described: false,
+            random_seed: 0,
+            root_extendees: &[],
+        },
+    )
+    .unwrap();
+    let ir = tla_ir::decode(&bytes).unwrap();
+    let check = |workers, spill| {
+        let settings = Settings {
+            workers,
+            threads: workers,
+            minimum_shared_level: 1,
+            spill,
+            ..Settings::default()
+        };
+        let outcome = tla_engine::on_nesting_stack(|| search(&ir, &settings, &mut Quiet));
+        let SearchOutcome::Complete {
+            counts,
+            fingerprints,
+            threads,
+            ..
+        } = outcome
+        else {
+            panic!("{}", describe(&outcome));
+        };
+        assert_eq!(
+            (counts.generated, counts.distinct, counts.depth),
+            (132, 68, 2)
+        );
+        if workers > 1 && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            assert!(threads > 1);
+        }
+        (
+            counts.out_degrees,
+            fingerprints.discovery_order().into_owned(),
+        )
+    };
+    let memory = check(1, None);
+    assert_eq!(
+        check(
+            2,
+            Some(SpillTo {
+                directory: directory.clone(),
+                states: Some(4)
+            })
+        ),
+        memory
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 // What a search hands its reporter for -dump: how often, and each state it found as printed.
 #[derive(Default)]
 struct Dumped {

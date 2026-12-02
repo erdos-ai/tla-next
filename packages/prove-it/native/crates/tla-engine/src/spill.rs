@@ -12,31 +12,60 @@ pub use tla_live::{SPILL_BYTES, SpillTo};
 use tla_values::Id;
 
 const PAGE_BYTES: usize = 1 << 20;
-const ID_BYTES: usize = size_of::<Id>();
-
-pub struct Values {
-    width: usize,
-    storage: Storage,
+pub trait Word: Copy {
+    fn encode(values: &[Self]) -> Vec<u8>;
+    fn decode(bytes: &[u8]) -> Vec<Self>;
 }
 
-enum Storage {
+macro_rules! word {
+    ($ty:ty) => {
+        impl Word for $ty {
+            fn encode(values: &[Self]) -> Vec<u8> {
+                values
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect()
+            }
+
+            fn decode(bytes: &[u8]) -> Vec<Self> {
+                bytes
+                    .as_chunks::<{ size_of::<Self>() }>()
+                    .0
+                    .iter()
+                    .map(|&v| Self::from_le_bytes(v))
+                    .collect()
+            }
+        }
+    };
+}
+
+word!(u32);
+word!(i32);
+word!(u64);
+
+pub struct Values<T = Id> {
+    width: usize,
+    storage: Storage<T>,
+}
+
+enum Storage<T> {
     Memory {
-        ids: Vec<Id>,
+        ids: Vec<T>,
         spill_at: usize,
         spill_to: Option<PathBuf>,
     },
-    Disk(Pages),
+    Disk(Box<Pages<T>>),
 }
 
-impl Values {
-    pub fn new(width: usize, spill: Option<&SpillTo>) -> Values {
+impl<T: Word> Values<T> {
+    pub fn new(width: usize, spill: Option<&SpillTo>) -> Self {
         let spill = spill.filter(|_| cfg!(not(target_arch = "wasm32")));
-        Values {
+        Self {
             width,
             storage: Storage::Memory {
                 ids: Vec::new(),
                 spill_at: spill.map_or(usize::MAX, |spill| {
-                    spill.states.map_or(SPILL_BYTES / ID_BYTES, |states| {
+                    spill.states.map_or(SPILL_BYTES / size_of::<T>(), |states| {
                         states.saturating_mul(width)
                     })
                 }),
@@ -45,8 +74,8 @@ impl Values {
         }
     }
 
-    pub fn from_ids(width: usize, ids: Vec<Id>) -> Values {
-        Values {
+    pub fn from_ids(width: usize, ids: Vec<T>) -> Self {
+        Self {
             width,
             storage: Storage::Memory {
                 ids,
@@ -60,30 +89,43 @@ impl Values {
         matches!(self.storage, Storage::Disk(_))
     }
 
+    pub(crate) fn fits(&self, count: usize) -> bool {
+        matches!(self.storage, Storage::Memory { spill_at, .. } if count.saturating_mul(self.width) <= spill_at)
+    }
+
     #[cfg(test)]
     fn resident_pages(&self) -> usize {
         match &self.storage {
             Storage::Memory { .. } => 0,
-            Storage::Disk(pages) => pages.resident.iter().flatten().count(),
+            Storage::Disk(pages) => {
+                usize::from(!pages.head.is_empty()) + usize::from(!pages.tail.is_empty())
+            }
         }
     }
 
-    /// Panics after values have spilled to disk.
-    pub fn memory(&self) -> &Vec<Id> {
+    pub fn memory(&self) -> &Vec<T> {
         match &self.storage {
             Storage::Memory { ids, .. } => ids,
             Storage::Disk(_) => panic!("states on disk where the search keeps them in memory"),
         }
     }
 
-    pub fn memory_mut(&mut self) -> &mut Vec<Id> {
+    pub fn memory_mut(&mut self) -> &mut Vec<T> {
         match &mut self.storage {
             Storage::Memory { ids, .. } => ids,
             Storage::Disk(_) => panic!("states on disk where the search keeps them in memory"),
         }
     }
 
-    pub fn push(&mut self, state: &[Id]) {
+    pub(crate) fn len(&self) -> usize {
+        debug_assert_eq!(self.width, 1);
+        match &self.storage {
+            Storage::Memory { ids, .. } => ids.len(),
+            Storage::Disk(pages) => pages.len(),
+        }
+    }
+
+    pub fn push(&mut self, state: &[T]) {
         debug_assert_eq!(state.len(), self.width);
         match &mut self.storage {
             Storage::Memory { ids, spill_at, .. } => {
@@ -97,96 +139,131 @@ impl Values {
     }
 
     pub fn truncate(&mut self, count: usize) {
+        let length = count * self.width;
         match &mut self.storage {
-            Storage::Memory { ids, .. } => ids.truncate(count * self.width),
-            Storage::Disk(pages) => pages.truncate(count),
+            Storage::Memory { ids, .. } => ids.truncate(length),
+            Storage::Disk(pages) => pages.truncate(length),
         }
     }
 
-    pub fn read(&self, index: usize) -> Cow<'_, [Id]> {
+    pub fn read(&self, index: usize) -> Cow<'_, [T]> {
+        self.range(index..index + 1)
+    }
+
+    pub(crate) fn get(&self, index: usize) -> T {
+        debug_assert_eq!(self.width, 1);
         match &self.storage {
-            Storage::Memory { ids, .. } => {
-                Cow::Borrowed(&ids[index * self.width..(index + 1) * self.width])
-            }
-            Storage::Disk(pages) => pages.read(index),
+            Storage::Memory { ids, .. } => ids[index],
+            Storage::Disk(pages) => pages.read(index..index + 1)[0],
         }
     }
 
-    /// Pages before `index` can be evicted because breadth-first search expands states in order.
-    pub fn expand(&mut self, index: usize, state: &mut Vec<Id>) {
+    pub(crate) fn set(&mut self, index: usize, value: T) {
+        debug_assert_eq!(self.width, 1);
+        match &mut self.storage {
+            Storage::Memory { ids, .. } => ids[index] = value,
+            Storage::Disk(pages) => pages.set(index, value),
+        }
+    }
+
+    pub(crate) fn range(&self, rows: std::ops::Range<usize>) -> Cow<'_, [T]> {
+        let range = rows.start * self.width..rows.end * self.width;
+        match &self.storage {
+            Storage::Memory { ids, .. } => Cow::Borrowed(&ids[range]),
+            Storage::Disk(pages) => pages.read(range),
+        }
+    }
+
+    pub fn expand(&mut self, index: usize, state: &mut Vec<T>) {
+        let at = index * self.width;
         state.clear();
         match &mut self.storage {
-            Storage::Memory { ids, .. } => {
-                state.extend_from_slice(&ids[index * self.width..(index + 1) * self.width]);
+            Storage::Memory { ids, .. } => state.extend_from_slice(&ids[at..at + self.width]),
+            Storage::Disk(pages) => {
+                if at < pages.written && !pages.in_head(at) {
+                    let start = at / pages.page * pages.page;
+                    pages.head = pages.read_file(start, pages.page);
+                    pages.head_start = start;
+                }
+                state.extend_from_slice(&pages.read(at..at + self.width));
             }
-            Storage::Disk(pages) => pages.expand(index, state),
         }
     }
 
-    pub fn all(&self, count: usize) -> Cow<'_, [Id]> {
+    pub fn all(&self, count: usize) -> Cow<'_, [T]> {
+        self.range(0..count)
+    }
+
+    pub(crate) fn for_chunks(
+        &self,
+        count: usize,
+        mut write: impl FnMut(&[T]) -> io::Result<()>,
+    ) -> io::Result<()> {
         match &self.storage {
-            Storage::Memory { ids, .. } => Cow::Borrowed(&ids[..count * self.width]),
-            Storage::Disk(pages) => Cow::Owned(pages.all(count)),
+            Storage::Memory { ids, .. } => write(&ids[..count * self.width]),
+            Storage::Disk(pages) => {
+                let end = count * self.width;
+                for at in (0..end).step_by(pages.page) {
+                    write(&pages.read(at..(at + pages.page).min(end)))?;
+                }
+                Ok(())
+            }
         }
     }
 
     fn spill(&mut self) {
-        let Storage::Memory { ids, spill_to, .. } = &mut self.storage else {
+        let Storage::Memory {
+            ids,
+            spill_to: Some(directory),
+            spill_at,
+        } = &mut self.storage
+        else {
             return;
         };
-        let file = spill_to.as_deref().map(create);
-        let Some(Ok((file, path))) = file else {
-            if let Storage::Memory { spill_at, .. } = &mut self.storage {
-                *spill_at = usize::MAX;
-            }
+        let Ok((file, path)) = create(directory, "states") else {
+            *spill_at = usize::MAX;
             return;
         };
-        let threshold = ids.len() / self.width;
-        let page = (PAGE_BYTES / ID_BYTES / self.width)
-            .min(threshold / 4)
-            .max(1);
-        let resident: Vec<Option<Vec<Id>>> = std::mem::take(ids)
-            .chunks(page * self.width)
-            .map(|chunk| {
-                let mut values = Vec::with_capacity(page * self.width);
-                values.extend_from_slice(chunk);
-                Some(values)
-            })
-            .collect();
+        let page = (PAGE_BYTES / size_of::<T>() / self.width)
+            .min(ids.len() / self.width / 4)
+            .max(1)
+            * self.width;
+        let written = (ids.len() - 1) / page * page;
         let mut pages = Pages {
-            width: self.width,
             page,
-            count: threshold,
-            written: vec![None; resident.len()],
-            resident,
-            head: 0,
-            end: 0,
+            head_start: 0,
+            head: Vec::new(),
+            tail: Vec::with_capacity(page),
+            written: 0,
             is_failed: false,
             file: Mutex::new(file),
             path: Removed(path),
         };
-        for index in 1..pages.resident.len().saturating_sub(1) {
-            pages.evict(index);
+        for chunk in ids[..written].chunks(page) {
+            if pages.write(pages.written, chunk).is_err() {
+                *spill_at = usize::MAX;
+                return;
+            }
+            pages.written += chunk.len();
         }
-        self.storage = Storage::Disk(pages);
+        pages.tail.extend_from_slice(&ids[written..]);
+        self.storage = Storage::Disk(Box::new(pages));
     }
 }
 
-struct Pages {
-    width: usize,
+struct Pages<T> {
     page: usize,
-    count: usize,
-    resident: Vec<Option<Vec<Id>>>,
-    written: Vec<Option<u64>>,
-    head: usize,
-    end: u64,
+    head_start: usize,
+    head: Vec<T>,
+    tail: Vec<T>,
+    written: usize,
     is_failed: bool,
     file: Mutex<File>,
     // Windows requires the file to close before removal. Field drop order ensures that.
     path: Removed,
 }
 
-struct Removed(PathBuf);
+pub(crate) struct Removed(pub(crate) PathBuf);
 
 impl Drop for Removed {
     fn drop(&mut self) {
@@ -194,125 +271,82 @@ impl Drop for Removed {
     }
 }
 
-impl Pages {
-    fn tail(&self) -> usize {
-        self.resident.len().saturating_sub(1)
+impl<T: Word> Pages<T> {
+    fn len(&self) -> usize {
+        self.written + self.tail.len()
     }
 
-    fn push(&mut self, state: &[Id]) {
-        let page = self.count / self.page;
-        self.count += 1;
-        if page == self.resident.len() {
-            self.resident
-                .push(Some(Vec::with_capacity(self.page * self.width)));
-            self.written.push(None);
-            if page > 0 && page - 1 != self.head {
-                self.evict(page - 1);
-            }
-        }
-        self.load(page);
-        self.resident[page]
-            .as_mut()
-            .expect("a loaded page")
-            .extend_from_slice(state);
-    }
-
-    fn truncate(&mut self, count: usize) {
-        if count >= self.count {
-            return;
-        }
-        self.count = count;
-        let pages = count.div_ceil(self.page);
-        self.resident.truncate(pages);
-        self.written.truncate(pages);
-        let kept = count % self.page;
-        if kept != 0 {
-            let last = pages - 1;
-            self.load(last);
-            self.resident[last]
-                .as_mut()
-                .expect("a loaded page")
-                .truncate(kept * self.width);
-            self.written[last] = None;
-        }
-        self.head = self.head.min(self.tail());
-    }
-
-    fn expand(&mut self, index: usize, state: &mut Vec<Id>) {
-        assert!(index < self.count, "a state the search found");
-        let page = index / self.page;
-        if page != self.head {
-            let tail = self.tail();
-            for expanded in self.head..page {
-                if expanded != tail {
-                    self.evict(expanded);
-                }
-            }
-            self.head = page;
-        }
-        self.load(page);
-        let at = index % self.page * self.width;
-        state.extend_from_slice(
-            &self.resident[page].as_ref().expect("a loaded page")[at..at + self.width],
-        );
-    }
-
-    fn read(&self, index: usize) -> Cow<'_, [Id]> {
-        assert!(index < self.count, "a state the search found");
-        let page = index / self.page;
-        let at = index % self.page * self.width;
-        match &self.resident[page] {
-            Some(values) => Cow::Borrowed(&values[at..at + self.width]),
-            None => Cow::Owned(self.read_file(page, at, self.width)),
-        }
-    }
-
-    fn all(&self, count: usize) -> Vec<Id> {
-        assert!(count <= self.count, "states the search found");
-        let mut ids = Vec::with_capacity(count * self.width);
-        for page in 0..count.div_ceil(self.page) {
-            match &self.resident[page] {
-                Some(values) => ids.extend_from_slice(values),
-                None => ids.extend(self.read_file(page, 0, self.page * self.width)),
-            }
-        }
-        ids.truncate(count * self.width);
-        ids
-    }
-
-    fn load(&mut self, page: usize) {
-        if self.resident[page].is_none() {
-            self.resident[page] = Some(self.read_file(page, 0, self.page * self.width));
-        }
-    }
-
-    fn evict(&mut self, page: usize) {
-        if self.is_failed || self.resident[page].is_none() {
-            return;
-        }
-        if self.written[page].is_none() {
-            let values = self.resident[page].as_ref().expect("a resident page");
-            debug_assert_eq!(values.len(), self.page * self.width);
-            let bytes: Vec<u8> = values.iter().flat_map(|id| id.to_le_bytes()).collect();
-            let file = self.file.get_mut().unwrap_or_else(PoisonError::into_inner);
-            let written = file
-                .seek(SeekFrom::Start(self.end))
-                .and_then(|_| file.write_all(&bytes));
-            if written.is_err() {
+    fn push(&mut self, state: &[T]) {
+        if self.tail.len() == self.page && !self.is_failed {
+            let mut tail = std::mem::take(&mut self.tail);
+            if self.write(self.written, &tail).is_ok() {
+                self.written += tail.len();
+                tail.clear();
+            } else {
                 self.is_failed = true;
-                return;
             }
-            self.written[page] = Some(self.end);
-            self.end += bytes.len() as u64;
+            self.tail = tail;
         }
-        self.resident[page] = None;
+        self.tail.extend_from_slice(state);
     }
 
-    fn read_file(&self, page: usize, at: usize, length: usize) -> Vec<Id> {
-        let offset = self.written[page].expect("a page on disk") + (at * ID_BYTES) as u64;
-        let mut bytes = vec![0; length * ID_BYTES];
+    fn truncate(&mut self, length: usize) {
+        if length < self.written {
+            let start = length / self.page * self.page;
+            self.tail = self.read_file(start, length - start);
+            self.written = start;
+            self.is_failed = false;
+        } else {
+            self.tail.truncate(length - self.written);
+        }
+        if self.head_start >= self.written {
+            self.head.clear();
+        }
+    }
+
+    fn in_head(&self, at: usize) -> bool {
+        (self.head_start..self.head_start + self.head.len()).contains(&at)
+    }
+
+    fn read(&self, range: std::ops::Range<usize>) -> Cow<'_, [T]> {
+        assert!(range.end <= self.len());
+        if range.start >= self.written {
+            return Cow::Borrowed(&self.tail[range.start - self.written..range.end - self.written]);
+        }
+        if self.in_head(range.start) && range.end <= self.head_start + self.head.len() {
+            return Cow::Borrowed(
+                &self.head[range.start - self.head_start..range.end - self.head_start],
+            );
+        }
+        let on_disk = range.end.min(self.written) - range.start;
+        let mut values = self.read_file(range.start, on_disk);
+        if range.end > self.written {
+            values.extend_from_slice(&self.tail[..range.end - self.written]);
+        }
+        Cow::Owned(values)
+    }
+
+    fn set(&mut self, index: usize, value: T) {
+        if index >= self.written {
+            self.tail[index - self.written] = value;
+        } else {
+            self.write(index, &[value]).expect("writing a trace parent");
+            if self.in_head(index) {
+                self.head[index - self.head_start] = value;
+            }
+        }
+    }
+
+    fn write(&mut self, at: usize, values: &[T]) -> io::Result<()> {
+        let file = self.file.get_mut().unwrap_or_else(PoisonError::into_inner);
+        file.seek(SeekFrom::Start(at as u64 * size_of::<T>() as u64))?;
+        file.write_all(&T::encode(values))
+    }
+
+    fn read_file(&self, at: usize, length: usize) -> Vec<T> {
+        let mut bytes = vec![0; length * size_of::<T>()];
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        file.seek(SeekFrom::Start(offset))
+        file.seek(SeekFrom::Start(at as u64 * size_of::<T>() as u64))
             .and_then(|_| file.read_exact(&mut bytes))
             .unwrap_or_else(|error| {
                 panic!(
@@ -320,19 +354,15 @@ impl Pages {
                     self.path.0.display()
                 )
             });
-        bytes
-            .as_chunks::<ID_BYTES>()
-            .0
-            .iter()
-            .map(|&id| Id::from_le_bytes(id))
-            .collect()
+        drop(file);
+        T::decode(&bytes)
     }
 }
 
-fn create(directory: &Path) -> io::Result<(File, PathBuf)> {
+pub(crate) fn create(directory: &Path, extension: &str) -> io::Result<(File, PathBuf)> {
     let mut name = RandomState::new().build_hasher().finish();
     loop {
-        let path = directory.join(format!("prove-it-{name:016x}.states"));
+        let path = directory.join(format!("prove-it-{name:016x}.{extension}"));
         match OpenOptions::new()
             .read(true)
             .write(true)

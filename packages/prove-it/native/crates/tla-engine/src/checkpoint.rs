@@ -11,9 +11,11 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tla_values::transfer::{EncodedStates, SharedStates};
+use tla_values::Store;
+use tla_values::transfer::{EncodedStates, SharedEncoder, SharedStates, decode_shared_values};
 
 use crate::search::OUT_DEGREE_BUCKETS;
+use crate::spill::Values;
 
 pub const FILE_NAME: &str = "prove-it.chkpt";
 
@@ -105,30 +107,28 @@ pub fn file_in(directory: &Path) -> PathBuf {
 
 /// Writes a checkpoint into a directory, replacing the one there only once it is whole.
 pub fn write(directory: &Path, saved: &Saved) -> io::Result<()> {
-    write_coordinated(directory, saved, || Ok(()))
+    write_coordinated(directory, |out| write_to(out, saved), || Ok(()))
 }
 
 pub(crate) fn write_coordinated(
     directory: &Path,
-    saved: &Saved,
+    write: impl FnOnce(&mut io::BufWriter<std::fs::File>) -> io::Result<()>,
     before_commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let path = file_in(directory);
-    let partial = directory.join(format!("{FILE_NAME}.tmp"));
-    // A declined check restores the previous checkpoint, including the absence of one.
-    for written in [&path, &partial] {
-        if tla_values::written::current().is_some() {
-            tla_values::written::keep_file(written)?;
-        }
-    }
+    let (file, partial) = crate::spill::create(directory, "chkpt.tmp")?;
+    let partial = crate::spill::Removed(partial);
     {
-        let mut out = io::BufWriter::new(std::fs::File::create(&partial)?);
-        write_to(&mut out, saved)?;
+        let mut out = io::BufWriter::new(file);
+        write(&mut out)?;
         out.flush()?;
         out.get_ref().sync_all()?;
     }
+    if tla_values::written::current().is_some() {
+        tla_values::written::keep_replacement(&path)?;
+    }
     before_commit()?;
-    std::fs::rename(&partial, &path)
+    std::fs::rename(&partial.0, &path)
 }
 
 pub fn read(directory: &Path) -> io::Result<Saved> {
@@ -137,6 +137,21 @@ pub fn read(directory: &Path) -> io::Result<Saved> {
 }
 
 fn write_to(out: &mut impl Write, saved: &Saved) -> io::Result<()> {
+    write_header(out, saved, saved.count())?;
+    for &parent in &saved.parents {
+        out.write_all(&parent.to_le_bytes())?;
+    }
+    for &fingerprint in &saved.fingerprints {
+        write_u64(out, fingerprint)?;
+    }
+    write_shared(out, &saved.states)?;
+    if let Some(keys) = &saved.keys {
+        write_shared(out, keys)?;
+    }
+    Ok(())
+}
+
+fn write_header(out: &mut impl Write, saved: &Saved, count: usize) -> io::Result<()> {
     out.write_all(MAGIC)?;
     out.write_all(&VERSION.to_le_bytes())?;
     for value in [
@@ -159,21 +174,23 @@ fn write_to(out: &mut impl Write, saved: &Saved) -> io::Result<()> {
     for &count in &saved.out_degrees {
         write_u64(out, count)?;
     }
-    write_u64(out, saved.parents.len() as u64)?;
-    for &parent in &saved.parents {
-        out.write_all(&parent.to_le_bytes())?;
-    }
-    for &fingerprint in &saved.fingerprints {
-        write_u64(out, fingerprint)?;
-    }
-    write_shared(out, &saved.states)?;
-    if let Some(keys) = &saved.keys {
-        write_shared(out, keys)?;
-    }
-    Ok(())
+    write_u64(out, count as u64)
 }
 
 fn read_from(input: &mut impl Read) -> io::Result<Saved> {
+    let (mut saved, count) = read_header(input)?;
+    saved.parents = (0..count)
+        .map(|_| read_i32(input))
+        .collect::<io::Result<_>>()?;
+    saved.fingerprints = (0..count)
+        .map(|_| read_u64(input))
+        .collect::<io::Result<_>>()?;
+    saved.states = read_shared(input)?;
+    saved.keys = saved.key_width.map(|_| read_shared(input)).transpose()?;
+    Ok(saved)
+}
+
+pub(crate) fn read_header(input: &mut impl Read) -> io::Result<(Saved, usize)> {
     let mut magic = [0u8; 8];
     input.read_exact(&mut magic)?;
     if &magic != MAGIC {
@@ -204,51 +221,131 @@ fn read_from(input: &mut impl Read) -> io::Result<Saved> {
         *count = read_u64(input)?;
     }
     let count = read_length(input)?;
-    let parents = (0..count)
-        .map(|_| read_i32(input))
-        .collect::<io::Result<Vec<_>>>()?;
-    let fingerprints = (0..count)
-        .map(|_| read_u64(input))
-        .collect::<io::Result<Vec<_>>>()?;
-    let states = read_shared(input)?;
-    let keys = key_width.map(|_| read_shared(input)).transpose()?;
     if expanding > count as u64 || initial_count > count as u64 {
         return Err(malformed("a checkpoint whose queue is past its states"));
     }
-    Ok(Saved {
-        settings,
-        model,
-        width,
-        key_width,
-        initial_count,
-        expanding,
-        level,
-        depth,
-        generated,
-        initial_generated,
-        chain_expansions,
-        out_degrees,
-        parents,
-        fingerprints,
-        states,
-        keys,
-    })
+    Ok((
+        Saved {
+            settings,
+            model,
+            width,
+            key_width,
+            initial_count,
+            expanding,
+            level,
+            depth,
+            generated,
+            initial_generated,
+            chain_expansions,
+            out_degrees,
+            ..Saved::default()
+        },
+        count,
+    ))
+}
+
+pub(crate) fn write_search(
+    out: &mut impl Write,
+    saved: &Saved,
+    store: &Store,
+    parents: &Values<i32>,
+    fingerprints: &Values<u64>,
+    states: &Values,
+    keys: &Values,
+) -> io::Result<()> {
+    let count = parents.len();
+    write_header(out, saved, count)?;
+    parents.for_chunks(count, |parents| {
+        for parent in parents {
+            out.write_all(&parent.to_le_bytes())?;
+        }
+        Ok(())
+    })?;
+    fingerprints.for_chunks(count, |fingerprints| {
+        for &fingerprint in fingerprints {
+            write_u64(out, fingerprint)?;
+        }
+        Ok(())
+    })?;
+    let mut rows = |values: &Values, width: u64| {
+        let mut encoder = SharedEncoder::new(store);
+        values.for_chunks(count, |chunk| {
+            encoder
+                .collect_values(store, chunk)
+                .map_err(|bail| malformed(bail.0))
+        })?;
+        let (table, positions) = encoder.into_value_table();
+        write_table(out, &table)?;
+        write_u64(out, width * count as u64)?;
+        values.for_chunks(count, |chunk| {
+            for &id in chunk {
+                out.write_all(&positions[id as usize].to_le_bytes())?;
+            }
+            Ok(())
+        })
+    };
+    rows(states, saved.width)?;
+    if let Some(width) = saved.key_width {
+        rows(keys, width)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_rows(
+    input: &mut impl Read,
+    store: &mut Store,
+    values: &mut Values,
+    width: usize,
+    count: usize,
+    initial: usize,
+) -> io::Result<()> {
+    let ids = decode_shared_values(store, &read_table(input)?)
+        .map_err(|_| malformed("an invalid value table"))?;
+    let length = read_length(input)?;
+    if count.checked_mul(width) != Some(length) {
+        return Err(malformed("a state table of another length"));
+    }
+    let mut row = vec![0; width];
+    for index in 0..count {
+        for id in &mut row {
+            let position = read_i32(input)?;
+            *id = *ids
+                .get(position as usize)
+                .ok_or_else(|| malformed("a position outside the value table"))?;
+        }
+        if index >= initial {
+            values.push(&row);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn write_shared(out: &mut impl Write, shared: &SharedStates) -> io::Result<()> {
-    out.write_all(&shared.values.count.to_le_bytes())?;
-    write_i32s(out, &shared.values.words)?;
-    write_u64(out, shared.values.strings.len() as u64)?;
-    for string in &shared.values.strings {
+    write_table(out, &shared.values)?;
+    write_i32s(out, &shared.states)
+}
+
+fn write_table(out: &mut impl Write, table: &EncodedStates) -> io::Result<()> {
+    out.write_all(&table.count.to_le_bytes())?;
+    write_i32s(out, &table.words)?;
+    write_u64(out, table.strings.len() as u64)?;
+    for string in &table.strings {
         write_u64(out, string.len() as u64)?;
         for unit in string {
             out.write_all(&unit.to_le_bytes())?;
         }
     }
-    write_i32s(out, &shared.states)
+    Ok(())
 }
 
 pub(crate) fn read_shared(input: &mut impl Read) -> io::Result<SharedStates> {
+    Ok(SharedStates {
+        values: read_table(input)?,
+        states: read_i32s(input)?,
+    })
+}
+
+fn read_table(input: &mut impl Read) -> io::Result<EncodedStates> {
     let mut count = [0u8; 4];
     input.read_exact(&mut count)?;
     let words = read_i32s(input)?;
@@ -264,14 +361,10 @@ pub(crate) fn read_shared(input: &mut impl Read) -> io::Result<SharedStates> {
         }
         strings.push(string);
     }
-    let states = read_i32s(input)?;
-    Ok(SharedStates {
-        values: EncodedStates {
-            words,
-            strings,
-            count: u32::from_le_bytes(count),
-        },
-        states,
+    Ok(EncodedStates {
+        words,
+        strings,
+        count: u32::from_le_bytes(count),
     })
 }
 
@@ -298,7 +391,7 @@ pub(crate) fn read_u64(input: &mut impl Read) -> io::Result<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn read_i32(input: &mut impl Read) -> io::Result<i32> {
+pub(crate) fn read_i32(input: &mut impl Read) -> io::Result<i32> {
     let mut bytes = [0u8; 4];
     input.read_exact(&mut bytes)?;
     Ok(i32::from_le_bytes(bytes))
@@ -315,6 +408,56 @@ fn malformed(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spilled_columns_write_the_same_checkpoint() {
+        let directory =
+            std::env::temp_dir().join(format!("prove-it-checkpoint-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let spill = crate::spill::SpillTo {
+            directory: directory.clone(),
+            states: Some(4),
+        };
+        let (mut parents, mut fps) = (Values::new(1, Some(&spill)), Values::new(1, Some(&spill)));
+        let (mut states, mut keys) = (Values::new(2, Some(&spill)), Values::new(1, Some(&spill)));
+        let mut store = Store::new();
+        let number = store.int(91).unwrap();
+        let tuple = store.tuple_of(&[number, number]);
+        let mut state_encoder = SharedEncoder::new(&store);
+        let mut key_encoder = SharedEncoder::new(&store);
+        let mut saved = Saved {
+            width: 2,
+            key_width: Some(1),
+            initial_count: 1,
+            ..Default::default()
+        };
+        for index in 0..25 {
+            let state = [if index % 3 == 0 { tuple } else { number }, number];
+            let key = &state[..1];
+            let parent = index - 1;
+            let fp = index as u64;
+            parents.push(&[parent]);
+            fps.push(&[fp]);
+            states.push(&state);
+            keys.push(key);
+            saved.parents.push(parent);
+            saved.fingerprints.push(fp);
+            state_encoder.encode(&store, &state).unwrap();
+            key_encoder.encode(&store, key).unwrap();
+        }
+        assert!(
+            parents.is_spilled() && fps.is_spilled() && states.is_spilled() && keys.is_spilled()
+        );
+        saved.states = state_encoder.finish();
+        saved.keys = Some(key_encoder.finish());
+        let mut expected = Vec::new();
+        write_to(&mut expected, &saved).unwrap();
+        let mut actual = Vec::new();
+        write_search(&mut actual, &saved, &store, &parents, &fps, &states, &keys).unwrap();
+        assert_eq!(actual, expected);
+        drop((parents, fps, states, keys));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn distributed_checkpoints_fall_on_report_ticks() {
@@ -341,10 +484,14 @@ mod tests {
             ..Saved::default()
         };
         assert!(
-            write_coordinated(&directory, &next, || {
-                assert_eq!(read(&directory)?, previous);
-                Err(io::ErrorKind::BrokenPipe.into())
-            })
+            write_coordinated(
+                &directory,
+                |out| write_to(out, &next),
+                || {
+                    assert_eq!(read(&directory)?, previous);
+                    Err(io::ErrorKind::BrokenPipe.into())
+                }
+            )
             .is_err()
         );
         assert_eq!(read(&directory).unwrap(), previous);

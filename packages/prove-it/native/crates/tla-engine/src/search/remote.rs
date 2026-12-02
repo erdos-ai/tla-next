@@ -333,9 +333,12 @@ impl RemoteWorker {
             return Err(invalid());
         }
         let before = &mut self.inputs;
-        before.fingerprints = (0..count)
-            .map(|_| read_u64(&mut input))
-            .collect::<io::Result<_>>()?;
+        before.fingerprints = Values::from_ids(
+            1,
+            (0..count)
+                .map(|_| read_u64(&mut input))
+                .collect::<io::Result<_>>()?,
+        );
         before.ids = Values::from_ids(
             before.width,
             read_states(&mut input, &mut machine.store, before.width, count)?,
@@ -343,10 +346,10 @@ impl RemoteWorker {
         if !input.is_empty() {
             return Err(invalid());
         }
-        before.parents.resize(count, -1);
+        before.parents.memory_mut().resize(count, -1);
         let mut quiet = Quiet;
         let mut search = Search::<_, Dense>::new(
-            Candidates::new(before, None),
+            Candidates::new(before, None, usize::MAX),
             &mut quiet,
             false,
             is_pipelined,
@@ -377,7 +380,7 @@ impl RemoteWorker {
                 search.expand(
                     machine,
                     &self.context,
-                    before.fingerprints[parent],
+                    before.fingerprints.get(parent),
                     actions,
                     false,
                     self.check_deadlock,
@@ -501,7 +504,7 @@ impl Search<'_, States> {
             let mut bytes = (length as u64).to_le_bytes().to_vec();
             bytes
                 .push(u8::from(level.is_pipelined) | (u8::from(self.accounts_sharded_blocks) << 1));
-            for fingerprint in &self.states.fingerprints[run.clone()] {
+            for fingerprint in &self.states.fingerprints.memory()[run.clone()] {
                 bytes.extend_from_slice(&fingerprint.to_le_bytes());
             }
             let width = self.states.width;
@@ -666,7 +669,7 @@ impl Search<'_, States> {
                 .collect();
             Some(
                 shards
-                    .put_fingerprints(&self.states.fingerprints, &batch)
+                    .put_fingerprints(self.states.fingerprints.memory(), &batch)
                     .map_err(|_| BAD_SHARD)?,
             )
         } else {
@@ -697,20 +700,28 @@ impl Search<'_, States> {
                 let key = &keys[index * key_width..(index + 1) * key_width];
                 let found = match &admitted {
                     Some(bits) => self.states.admission(key, fingerprint, bits[index])?,
-                    None => self.states.find(key, fingerprint),
+                    None => self.states.find(key, fingerprint)?,
                 };
                 match found {
-                    Ok(slot) => {
+                    Ok(index) => {
                         if steps.is_some() {
-                            resolved.push(self.states.index(slot));
+                            resolved.push(index);
                         }
                     }
                     Err(slot) => {
+                        if self.states.count() >= u32::MAX as usize {
+                            return Err(Bail(GRAPH_TOO_LARGE));
+                        }
                         if steps.is_some() {
                             resolved.push(self.states.count() as u32);
                         }
-                        self.states
-                            .add(state, key, fingerprint, slot, (run.start + parent) as i32);
+                        self.states.add(
+                            state,
+                            key,
+                            fingerprint,
+                            slot,
+                            (run.start + parent) as i32,
+                        )?;
                         self.depth = self.depth.max(self.level + 1);
                     }
                 }
@@ -751,7 +762,7 @@ impl Search<'_, States> {
             && completed > 0
         {
             shards.count_block(queries, Some(generated));
-            shards.received(worker, &self.states.fingerprints[previous..]);
+            shards.received(worker, &self.states.fingerprints.memory()[previous..]);
         }
         self.states.replayed_block = failed_queries.map(|queries| (worker, queries));
         Ok(())

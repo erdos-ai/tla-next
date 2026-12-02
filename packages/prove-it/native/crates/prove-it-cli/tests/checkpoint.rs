@@ -51,10 +51,10 @@ fn find_checkpoint(meta: &Path) -> Option<String> {
 }
 
 // Wait past `transaction::HOLD` so checkpoint output has streamed before killing the run.
-fn checkpoint_and_kill(directory: &Path, module: &str) -> (String, String) {
+fn checkpoint_and_kill(directory: &Path, mut command: Command) -> (String, String) {
     let started = Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_prove-it"))
-        .args(["-noTE", "-checkpoint", "1", "-metadir", "meta", module])
+    let mut child = command
+        .args(["-noTE", "-checkpoint", "1", "-metadir", "meta", "Grid"])
         .env("PROVE_IT_TEST_CHECKPOINT_EVERY_LEVEL", "1")
         .env("PROVE_IT_TEST_CHECKPOINT_PAUSE_MS", "80")
         .current_dir(directory)
@@ -98,19 +98,47 @@ fn distinct_found(output: &str) -> Option<u64> {
 }
 
 #[test]
-fn recovers_a_killed_run_from_its_checkpoint() {
+fn recovers_a_spilled_multi_worker_checkpoint_with_either_budget() {
     let directory =
         std::env::temp_dir().join(format!("prove-it-cli-checkpoint-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("a directory");
-    std::fs::write(directory.join("Grid.tla"), SPEC).expect("a spec");
+    let spec = SPEC.replace("Init == x = 0", "Init == x \\in 0..23");
+    std::fs::write(directory.join("Grid.tla"), spec).expect("a spec");
     std::fs::write(directory.join("Grid.cfg"), CONFIG).expect("a configuration");
 
     let through = stdout(&run(&directory, &["-noTE", "Grid"]));
     let expected = ending(&through);
     assert_eq!(expected.len(), 3, "{through}");
 
-    let (checkpoint, killed) = checkpoint_and_kill(&directory, "Grid");
+    let spill = directory.join("spill");
+    std::fs::create_dir(&spill).expect("a spill directory");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_prove-it"));
+    command
+        .args(["-workers", "4"])
+        .env("PROVE_IT_SPILL_AT", "8")
+        .env("PROVE_IT_SHARED_LEVEL", "1")
+        .env("PROVE_IT_TEST_PROGRESS_AT", "0")
+        .env("TMPDIR", &spill)
+        .env("TMP", &spill)
+        .env("TEMP", &spill);
+    let (checkpoint, killed) = checkpoint_and_kill(&directory, command);
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+        assert!(killed.contains("Progress("), "{killed}");
+    }
+    let files: Vec<_> = std::fs::read_dir(&spill)
+        .expect("the spill directory")
+        .map(|entry| entry.expect("a spill file").path())
+        .collect();
+    for extension in ["fps", "states"] {
+        assert!(
+            files
+                .iter()
+                .any(|file| file.extension().is_some_and(|ext| ext == extension)),
+            "{files:?}"
+        );
+    }
+    std::fs::remove_dir_all(spill).expect("removed the killed process's spill files");
     assert!(
         killed
             .lines()
@@ -118,29 +146,99 @@ fn recovers_a_killed_run_from_its_checkpoint() {
         "{killed}"
     );
     assert!(killed.contains("Checkpointing completed at ("), "{killed}");
+    let meta = directory.join(&checkpoint);
+    let snapshot = std::fs::read(meta.join("prove-it.chkpt")).expect("the checkpoint");
 
-    let recovered = stdout(&run(
-        &directory,
-        &["-noTE", "-recover", &checkpoint, "Grid"],
-    ));
-    assert!(
-        recovered.lines().any(|line| line
-            == format!("Starting recovery from checkpoint {checkpoint}{MAIN_SEPARATOR}")),
-        "{recovered}"
-    );
-    let Some((examined, queued)) = recovered_counts(&recovered) else {
-        panic!("no recovery reported:\n{recovered}");
+    let recover = |threshold: &str| {
+        std::fs::create_dir_all(&meta).expect("the recovery directory");
+        std::fs::write(meta.join("prove-it.chkpt"), &snapshot).expect("restored the checkpoint");
+        let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .env("PROVE_IT_SPILL_AT", threshold)
+            .args(["-workers", "4", "-noTE", "-recover", &checkpoint, "Grid"])
+            .env("PROVE_IT_SHARED_LEVEL", "1")
+            .current_dir(&directory)
+            .output()
+            .expect("the binary runs");
+        let recovered = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{recovered}");
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        assert!(
+            recovered.lines().any(|line| line
+                == format!("Starting recovery from checkpoint {checkpoint}{MAIN_SEPARATOR}")),
+            "{recovered}"
+        );
+        let (examined, queued) = recovered_counts(&recovered).expect("a recovery");
+        assert!(examined > 17 && queued > 0, "{recovered}");
+        assert!(
+            !recovered.contains("Computing initial states"),
+            "{recovered}"
+        );
+        assert_eq!(ending(&recovered), expected, "{recovered}");
+        let counts = recovered
+            .lines()
+            .find(|line| line.contains(" states generated, "))
+            .expect("the state counts");
+        assert!(!meta.exists(), "{checkpoint}");
+        counts.to_owned()
     };
-    // The killed run expanded some states and left some.
-    assert!(examined > 1 && queued > 0, "{recovered}");
-    assert!(
-        !recovered.contains("Computing initial states"),
-        "{recovered}"
-    );
-    assert_eq!(ending(&recovered), expected, "{recovered}");
-    // A run that finds no error deletes its metadir, checkpoint and all (`ModelChecker.cleanup`).
-    assert!(!directory.join(&checkpoint).exists(), "{checkpoint}");
+    assert_eq!(recover("10000"), recover("17"));
     std::fs::remove_dir_all(&directory).ok();
+}
+
+#[test]
+fn recovers_the_same_trace_from_spilled_and_in_memory_fingerprints() {
+    let directory =
+        std::env::temp_dir().join(format!("prove-it-checkpoint-trace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a directory");
+    let spec = SPEC.replace("        \\/ x = N /\\ y = N /\\ UNCHANGED <<x, y>>\n", "");
+    std::fs::write(directory.join("Grid.tla"), spec).expect("a spec");
+    std::fs::write(directory.join("Grid.cfg"), CONFIG.replace("60", "10"))
+        .expect("a configuration");
+    let check = |threshold, args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .args(["-noTE"])
+            .args(args)
+            .arg("Grid")
+            .env("PROVE_IT_SPILL_AT", threshold)
+            .env("PROVE_IT_FP_VERIFY", "1")
+            .env("PROVE_IT_TEST_CHECKPOINT_EVERY_LEVEL", "1")
+            .current_dir(&directory)
+            .output()
+            .expect("the binary runs");
+        let text = stdout(&output).replace("\r\n", "\n");
+        assert_eq!(output.status.code(), Some(11), "{text}");
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        let (_, trace) = text
+            .split_once("Error: Deadlock reached.\n")
+            .expect("a deadlock");
+        trace
+            .split_once(" states generated, ")
+            .expect("the trace and counts")
+            .0
+            .rsplit_once('\n')
+            .expect("the last trace state")
+            .0
+            .to_owned()
+    };
+    let expected = check("1000", &[]);
+    assert!(expected.contains("State 21:"));
+    let mut snapshots = Vec::new();
+    for threshold in ["5", "1000"] {
+        assert_eq!(
+            check(threshold, &["-checkpoint", "1", "-metadir", "meta"]),
+            expected
+        );
+        let checkpoint = find_checkpoint(&directory.join("meta")).expect("the last checkpoint");
+        snapshots.push(
+            std::fs::read(directory.join(&checkpoint).join("prove-it.chkpt"))
+                .expect("a checkpoint"),
+        );
+        assert_eq!(check("7", &["-recover", &checkpoint]), expected);
+        std::fs::remove_dir_all(directory.join("meta")).expect("removed the checkpoint");
+    }
+    assert_eq!(snapshots[0], snapshots[1]);
+    std::fs::remove_dir_all(directory).expect("removed");
 }
 
 fn is_metadir_name(name: &str) -> bool {
@@ -166,7 +264,8 @@ fn recovers_as_tlc_with_assumptions_a_dump_and_other_settings() {
     let through = stdout(&run(&directory, &["-noTE", "Grid"]));
     let expected = ending(&through);
 
-    let (checkpoint, _) = checkpoint_and_kill(&directory, "Grid");
+    let (checkpoint, _) =
+        checkpoint_and_kill(&directory, Command::new(env!("CARGO_BIN_EXE_prove-it")));
     let name = Path::new(&checkpoint)
         .file_name()
         .unwrap()

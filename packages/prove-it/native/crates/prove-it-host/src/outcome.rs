@@ -74,6 +74,7 @@ pub fn get_settings(words: &[i32], state_log: String) -> Result<Settings, String
         workers: 1,
         minimum_shared_level: usize::try_from(minimum_shared_level).unwrap_or(MINIMUM_SHARED_LEVEL),
         is_violation_reported: false,
+        handoff_on_stop: true,
         is_failed_startup_retried: false,
         is_liveness_periodic: liveness_periodic != 0,
         test_live_check_at: usize::try_from(test_live_check_at).ok(),
@@ -92,6 +93,7 @@ pub fn get_settings(words: &[i32], state_log: String) -> Result<Settings, String
         checkpoint: None,
         recover: None,
         spill: None,
+        fingerprint_bytes: None,
     })
 }
 
@@ -334,7 +336,13 @@ pub fn get_outcome(outcome: &SearchOutcome) -> HostValue {
             properties.push(("outDegrees", HostValue::counts(&counts.out_degrees)));
             properties.push((
                 "fingerprints",
-                HostValue::BigInt64s(fingerprints.iter().map(|&value| value as i64).collect()),
+                HostValue::BigInt64s(
+                    fingerprints
+                        .discovery_order()
+                        .iter()
+                        .map(|&value| value as i64)
+                        .collect(),
+                ),
             ));
             HostValue::Object(properties)
         }

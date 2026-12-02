@@ -33,7 +33,7 @@ use crate::sany::run_sany;
 use crate::simulation::{Simulating, check_simulation, get_simulation, print_banner};
 use crate::stack::{alongside, on_search_stack};
 use crate::summary::{
-    actual_probability, fingerprint_distance, format_count, format_probability,
+    ACTUAL_PROBABILITY_THRESHOLD, actual_probability, format_count, format_probability,
     optimistic_probability, out_degree_summary,
 };
 use crate::te_spec::{self, TraceSpec};
@@ -3480,6 +3480,9 @@ fn check_spec(
             .then(|| printer.host.get_variable("PROVE_IT_STATE_LOG"))
             .flatten(),
         is_violation_reported: true,
+        handoff_on_stop: false,
+        is_fingerprint_verified: printer.host.get_variable("PROVE_IT_FP_VERIFY").as_deref()
+            == Some("1"),
         is_failed_startup_retried: config
             .substitutions
             .iter()
@@ -3515,6 +3518,7 @@ fn check_spec(
         checkpoint,
         recover: native_recover.map(|directory| printer.host.current_dir().join(directory)),
         is_debugged: session.is_some(),
+        fingerprint_bytes: Some(args.fingerprint_bytes(printer.host.machine().memory_megabytes)),
         spill: printer
             .host
             .is_file_system()
@@ -5078,22 +5082,31 @@ fn check_spec(
     };
     let distance = if printer.shard_counts.is_some() {
         Some(crate::summary::sharded_fingerprint_distance(
-            &fingerprints,
+            &fingerprints.discovery_order(),
             crate::distributed::shard_count(java),
         ))
     } else if distributed_safety {
         Some(crate::summary::minimum_fingerprint_distance(
-            &fingerprints,
+            &fingerprints.discovery_order(),
             threads,
         ))
     } else if dfid.is_some() {
-        let distance = crate::summary::dfid_fingerprint_distance(&fingerprints);
+        let distance = crate::summary::dfid_fingerprint_distance(&fingerprints.discovery_order());
         if distance == 0 && counts.generated > 0 {
             return print_dfid_division_by_zero(printer, counts.generated, counts.distinct, start);
         }
         Some(distance)
+    } else if optimistic >= ACTUAL_PROBABILITY_THRESHOLD {
+        match fingerprints.disk_distance() {
+            Ok(Some(distance)) => Some(distance as i64),
+            Ok(None) => Some(crate::summary::minimum_fingerprint_distance(
+                &fingerprints.discovery_order(),
+                threads,
+            )),
+            Err(_) => return report_not_native(printer, "reading spilled fingerprints"),
+        }
     } else {
-        fingerprint_distance(counts.distinct, counts.generated, &fingerprints, threads)
+        None
     };
     let optimistic = format!("val = {}", format_probability(optimistic));
     let actual = if counts.distinct == 0

@@ -19,6 +19,8 @@ use crate::value::{
 };
 use crate::{Ending, Trace, TraceState, Unsupported};
 
+pub(crate) type FingerprintLookup<'ir> = dyn Fn(u64) -> tla_values::store::Outcome<bool> + 'ir;
+
 /// Rebuilds traces of one model.
 pub struct Rebuilder<'ir> {
     evaluator: Evaluator<'ir>,
@@ -26,7 +28,7 @@ pub struct Rebuilder<'ir> {
     walked_intervals: Option<WalkedIntervalGuard>,
     startup_random: u64,
     violation_random: Option<u64>,
-    pub(crate) fingerprints: Option<Vec<u64>>,
+    pub(crate) fingerprints: Option<Rc<FingerprintLookup<'ir>>>,
     pub is_continued: bool,
     is_lost_successor_kept: bool,
 }
@@ -179,10 +181,12 @@ impl<'ir> Rebuilder<'ir> {
     }
 
     /// Takes TLC's set of fingerprints when the search stopped at an invariant that fails to
-    /// evaluate, sorted (`Violation::fingerprints`), which TLC's replay of the expansion tests
-    /// each successor against.
-    pub fn set_fingerprints(&mut self, fingerprints: &[u64]) {
-        self.fingerprints = Some(fingerprints.to_vec());
+    /// evaluate, which TLC's replay of the expansion tests each successor against.
+    pub fn set_fingerprints(
+        &mut self,
+        contains: impl Fn(u64) -> tla_values::store::Outcome<bool> + 'ir,
+    ) {
+        self.fingerprints = Some(Rc::new(contains));
     }
 
     pub(crate) fn is_keyed_by_state(&self) -> bool {

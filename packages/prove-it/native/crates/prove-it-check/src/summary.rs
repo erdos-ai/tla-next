@@ -5,7 +5,7 @@ pub fn optimistic_probability(distinct: u64, generated: u64) -> f64 {
 }
 
 /// TLC computes the estimate from the actual fingerprints only when the optimistic one is this high.
-const ACTUAL_PROBABILITY_THRESHOLD: f64 = 1e-10;
+pub const ACTUAL_PROBABILITY_THRESHOLD: f64 = 1e-10;
 
 fn with_decimal_point(text: &str) -> String {
     if text.contains('.') {
@@ -116,18 +116,6 @@ pub fn actual_probability(distance: i64) -> f64 {
 /// between two fingerprints in the same set, when the optimistic estimate is high enough. The
 /// fingerprints are sorted on threads, each taking those whose top bits, in the order of the signed
 /// fingerprints, are its own, so that their runs follow one another in the order.
-pub fn fingerprint_distance(
-    distinct: u64,
-    generated: u64,
-    fingerprints: &[u64],
-    threads: usize,
-) -> Option<i64> {
-    if optimistic_probability(distinct, generated) < ACTUAL_PROBABILITY_THRESHOLD {
-        return None;
-    }
-    Some(minimum_fingerprint_distance(fingerprints, threads))
-}
-
 pub fn minimum_fingerprint_distance(fingerprints: &[u64], threads: usize) -> i64 {
     let ranges = threads.next_power_of_two();
     let shift = u64::BITS - ranges.trailing_zeros();
@@ -355,24 +343,16 @@ mod tests {
 
     #[test]
     fn measures_the_distance_within_each_half() {
+        assert!(optimistic_probability(5, 10) < ACTUAL_PROBABILITY_THRESHOLD);
+        assert!(optimistic_probability(1, 1 << 40) >= ACTUAL_PROBABILITY_THRESHOLD);
         let fingerprints = [10, 30, 25, 1 << 63, (1 << 63) + 2];
         for threads in [1, 3, 4] {
-            assert_eq!(
-                fingerprint_distance(5, 1 << 40, &fingerprints, threads),
-                Some(2)
-            );
-            assert_eq!(fingerprint_distance(5, 10, &fingerprints, threads), None);
-            assert_eq!(
-                fingerprint_distance(1, 1 << 40, &[7], threads),
-                Some(i64::MAX)
-            );
+            assert_eq!(minimum_fingerprint_distance(&fingerprints, threads), 2);
+            assert_eq!(minimum_fingerprint_distance(&[7], threads), i64::MAX);
         }
         let fingerprints = [u64::MAX - 1, (1 << 62) - 1, 1 << 62, 0, 5];
         for threads in [1, 2, 4, 16] {
-            assert_eq!(
-                fingerprint_distance(5, 1 << 40, &fingerprints, threads),
-                Some(1)
-            );
+            assert_eq!(minimum_fingerprint_distance(&fingerprints, threads), 1);
         }
     }
 

@@ -32,7 +32,7 @@ pub struct ErrorStop<'a> {
     pub site: Site,
     pub statistics: Statistics,
     pub out_degrees: &'a [u64],
-    pub fingerprints: &'a [u64],
+    pub fingerprints: &'a tla_engine::search::ReplayFingerprints,
     pub startup: &'a [Id],
     pub replayed: Option<&'a Violation>,
     pub is_aliased: bool,
@@ -750,7 +750,7 @@ fn print_overflow(
     let is_plain = printer.host.is_plain();
     let steps = evaluate_on_search_stack(|| {
         let mut rebuilder = Rebuilder::new(ir)?;
-        rebuilder.set_fingerprints(stop.fingerprints);
+        rebuilder.set_fingerprints(|fp| stop.fingerprints.contains(fp));
         rebuilder.set_failed_startup(stop.startup);
         tla_trace::take_endless_recursion();
         let failure =
@@ -792,7 +792,7 @@ fn evaluate(ir: &Ir, stop: &ErrorStop<'_>, printer: &Printer) -> Result<Report, 
         if let Some(made_paths) = reads_files {
             rebuilder.set_reads_files(made_paths);
         }
-        rebuilder.set_fingerprints(stop.fingerprints);
+        rebuilder.set_fingerprints(|fp| stop.fingerprints.contains(fp));
         rebuilder.set_failed_startup(stop.startup);
         rebuilder.set_workers(stop.workers);
         rebuilder.place_enumerators();

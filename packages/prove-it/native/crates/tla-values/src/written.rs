@@ -132,6 +132,15 @@ pub fn enter<T>(journal: Option<&Journal>, work: impl FnOnce() -> T) -> T {
 /// can't read, but for one that isn't there, it can't keep, and the run must not write it: the
 /// read's error. So too a thread outside any check, whose write nothing could put back.
 pub fn keep_file(path: &Path) -> std::io::Result<()> {
+    keep(path, false)
+}
+
+/// Keeps a previous checkpoint on disk until the run commits the replacement.
+pub fn keep_replacement(path: &Path) -> std::io::Result<()> {
+    keep(path, true)
+}
+
+fn keep(path: &Path, on_disk: bool) -> std::io::Result<()> {
     let Some(journal) = current() else {
         return Err(std::io::Error::other("a write outside a check's journal"));
     };
@@ -140,7 +149,7 @@ pub fn keep_file(path: &Path) -> std::io::Result<()> {
         .iter()
         .rev()
         .take_while(|before| !matches!(before, Before::Mark))
-        .any(|before| matches!(before, Before::File(kept, _) if kept == path))
+        .any(|before| matches!(before, Before::File(kept, _) | Before::LargeFile(kept, _) if kept == path))
     {
         return Ok(());
     }
@@ -152,6 +161,9 @@ pub fn keep_file(path: &Path) -> std::io::Result<()> {
         }
         if !metadata.is_file() {
             return Err(std::io::Error::other("a file that isn't a regular file"));
+        }
+        if on_disk {
+            return keep_large_file(path);
         }
     }
     let (path, before) = match std::fs::read(path) {
@@ -483,6 +495,24 @@ mod tests {
 
     fn held(journal: &Journal) -> usize {
         journal.lock().len()
+    }
+
+    #[test]
+    fn restores_a_replaced_file_across_checkpoints() {
+        let directory = directory("replaced");
+        let file = directory.join("checkpoint");
+        let temporary = directory.join("pending");
+        std::fs::write(&file, b"original").unwrap();
+        let mark = mark();
+        for bytes in [b"first".as_slice(), b"second"] {
+            std::fs::write(&temporary, bytes).unwrap();
+            keep_replacement(&file).unwrap();
+            std::fs::rename(&temporary, &file).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        }
+        assert!(restore(mark).is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

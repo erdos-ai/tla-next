@@ -65,7 +65,7 @@ fn stop(path: &str) -> (ErrorSite, usize, Failure, [u64; OUT_DEGREE_BUCKETS]) {
         };
         let failure = Rebuilder::new(&ir)
             .and_then(|mut rebuilder| {
-                rebuilder.set_fingerprints(&violation.fingerprints);
+                rebuilder.set_fingerprints(|fp| violation.fingerprints.contains(fp));
                 rebuilder.evaluate_failure(
                     &violation.store,
                     &states,
