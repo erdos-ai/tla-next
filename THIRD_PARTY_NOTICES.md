@@ -2,11 +2,11 @@
 
 Prove It is distributed under the MIT license in `LICENSE`, except seven files ported from OCaml, which keep OCaml's license (see OCaml below). It is derived from [tla-ts](https://github.com/aidenybai/tla-ts) by Aiden Bai, whose copyright notice `LICENSE` carries, and `native/crates/prove-it-cli/tests/upstream-tlapm/` holds cases of its tlapm conformance suite as they are (`packages/conformance/test/tlapm` at 0341dbe5). It includes or is ported from the projects below. Each project's notice and license follow.
 
-## TLA+ tools (TLC, SANY and the PlusCal translator)
+## TLA+ tools (TLC, SANY, the PlusCal translator and TLATeX)
 
 <https://github.com/tlaplus/tlaplus>
 
-Prove It reproduces the behavior and messages of TLC, SANY and the PlusCal translator, ports parts of them, includes TLC's Reals.tla, RealTime.tla and Toolbox.tla verbatim (`src/bundled-modules.ts`), includes data copied from `tla2tools.jar` (`src/tlc/jar-data.ts`), and includes TLATeX's `tlatex.sty` verbatim (`native/crates/tla-tex/src/tlatex.sty`).
+Prove It reproduces the behavior and messages of TLC, SANY and the PlusCal translator, ports parts of them, includes TLC's Reals.tla, RealTime.tla and Toolbox.tla verbatim (`src/bundled-modules.ts`), includes data copied from `tla2tools.jar` (`src/tlc/jar-data.ts`), and includes TLATeX's style file and word list (`native/crates/tla-tex/src/tlatex.sty` and `words.all`) and its CLI help and information text (`native/crates/prove-it-check/src/tla2tex_*.txt`).
 
 ```
 MIT License

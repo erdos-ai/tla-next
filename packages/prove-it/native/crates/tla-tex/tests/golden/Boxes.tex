@@ -1,0 +1,35 @@
+\batchmode %% Suppresses most terminal output.
+\documentclass[11pt]{article}
+\usepackage{color}
+\definecolor{boxshade}{gray}{0.75}
+\setlength{\textwidth}{400pt}
+\setlength{\textheight}{620pt}
+\addtolength{\hoffset}{5pt}
+\addtolength{\voffset}{-3pt}
+\usepackage{tlatex}
+\begin{document}
+\tlatex
+\setboolean{shading}{true}
+ \@x{\makebox[0pt][r]{\scriptsize 1\hspace{1em}}}\moduleLeftDash\@xx{
+ {\MODULE} Boxes}\moduleRightDash\@xx{}%
+\@x{\makebox[0pt][r]{\scriptsize 2\hspace{1em}} {\VARIABLE} x}%
+\begin{lcom}{0}%
+\begin{cpar}{0}{F}{F}{0}{0}{}%
+Each step increases the value.
+ A second line follows.
+\end{cpar}%
+\end{lcom}%
+ \@x{\makebox[0pt][r]{\scriptsize 7\hspace{1em}} Next\@s{2.94} \.{\defeq}
+ \.{\land} x \.{'} \.{=} x \.{+} 1\@s{9.01}}%
+\begin{mcom}{283.19}%
+\begin{cpar}{0}{F}{F}{0}{0}{}%
+The first line.
+ The next line.
+\end{cpar}%
+\end{mcom}%
+ \@x{\makebox[0pt][r]{\scriptsize 8\hspace{1em}}\@s{46.56} \.{\land}
+ x\@s{2.80} \.{>} 0\@s{28.80}}%
+\multivspace{2}%
+\@x{\makebox[0pt][r]{\scriptsize 11\hspace{1em}} Done \.{\defeq} {\TRUE}}%
+\@x{\makebox[0pt][r]{\scriptsize 12\hspace{1em}}}\bottombar\@xx{}%
+\end{document}

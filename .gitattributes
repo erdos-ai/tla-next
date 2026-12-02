@@ -10,3 +10,7 @@ packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-tab-modul
 packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-monolith-carriage-returns/M.tla -text
 # The PlusCal translator ends lines of its output with spaces.
 packages/prove-it/native/fixtures/pluscal/*/expected/* whitespace=-blank-at-eol
+# TLATeX keeps trailing spaces in its help, verbatim TeX, and reconstructed TLA+ source.
+packages/prove-it/native/crates/prove-it-check/src/tla2tex_*.txt whitespace=-blank-at-eol,-blank-at-eof
+packages/prove-it/native/crates/tla-tex/tests/golden/*.tex whitespace=-blank-at-eol
+packages/prove-it/native/crates/tla-tex/tests/golden/*.ascii.tla whitespace=-blank-at-eol

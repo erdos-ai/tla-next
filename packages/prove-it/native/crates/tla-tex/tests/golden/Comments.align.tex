@@ -1,0 +1,35 @@
+\batchmode %% Suppresses most terminal output.
+\documentclass{article}
+\setlength{\textwidth}{360pt}
+\setlength{\textheight}{541pt}
+\usepackage{tlatex}
+\begin{document}
+\tlatex
+\fl{}\moduleLeftDash\cl{ {\MODULE} Comments}\moduleRightDash\cl{}
+\fl{ {\VARIABLE} count}
+\fl{}
+\fl{}\al{4}{1}{ Init}\al{4}{2}{ \.{\defeq}}\al{4}{3}{ count \.{=} 0%
+\@y{\@s{0}%
+ initially zero
+}%
+}
+\fl{ Next}\al{5}{1}{ \.{\defeq}}\al{5}{2}{ count \.{'} \.{=} count \.{+} 1}
+\fl{}\al{6}{1}{ State \.{\defeq}%
+\@y{\@s{0}%
+ middle
+}%
+ count}
+\fl{}
+\fl{}
+\fl{}
+\fl{}
+\fl{ Ready \.{\defeq} {\TRUE}%
+\@y{\@s{0}%
+ The ``first part
+}%
+}
+\fl{}
+\fl{}\bottombar\cl{}
+\fl{}
+\fl{}
+\end{document}

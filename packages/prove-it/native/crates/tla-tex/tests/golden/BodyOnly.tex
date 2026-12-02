@@ -1,0 +1,56 @@
+\batchmode %% Suppresses most terminal output.
+\documentclass{article}
+\setlength{\textwidth}{360pt}
+\setlength{\textheight}{541pt}
+\usepackage{tlatex}
+\begin{document}
+\tlatex
+\@x{}\moduleLeftDash\@xx{ {\MODULE} Comments}\moduleRightDash\@xx{}%
+\@x{ {\VARIABLE} count}%
+\@x{}%
+\@y{\@s{0}%
+ A line comment about count.
+}%
+\@xx{}%
+\@x{}%
+\@z{\@s{0}%
+ left
+}%
+\@xx{\@s{45.1} Init\@s{4.12} \.{\defeq} count \.{=} 0\@s{8.2}}%
+\@y{\@s{0}%
+ initially zero
+}%
+\@xx{}%
+\@x{\@s{45.1} Next \.{\defeq} count \.{'} \.{=} count \.{+} 1}%
+\@x{}%
+\@z{\@s{0}%
+ Inline
+}%
+\@xx{\@s{53.3} State \.{\defeq}}%
+\@y{\@s{0}%
+ middle
+}%
+\@xx{ count}%
+\begin{lcom}{7.5}%
+\begin{cpar}{0}{F}{F}{0}{0}{}%
+A paragraph with a inside
+ continues on the second line.
+\end{cpar}%
+\vshade{5.0}%
+\begin{cpar}{0}{F}{F}{0}{0}{}%
+The next paragraph begins here.
+\end{cpar}%
+\end{lcom}%
+\@x{ Ready \.{\defeq} {\TRUE}}%
+\@y{\@s{0}%
+ The ''first part
+}%
+\@xx{}%
+\@x{}%
+\@y{\@s{0}%
+ closes here`` in a comment.
+}%
+\@xx{}%
+\@x{}\bottombar\@xx{}%
+\@x{}%
+\end{document}

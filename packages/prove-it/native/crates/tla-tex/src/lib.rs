@@ -1,5 +1,3 @@
-//! TLATeX's `tla2tex.TLA`, which typesets a TLA+ module as LaTeX (`tlatools/src/tla2tex`).
-//!
 //! TLATeX aligns what the module's author lined up in columns. It writes an alignment file that
 //! puts each token that aligns at its place, has LaTeX measure how far each sits from the margin,
 //! reads the widths back from LaTeX's log, and writes the module with the space before each token
@@ -7,10 +5,19 @@
 //! [`alignment_file`] and [`latex_file`] are pure, and whoever runs LaTeX hands its log to
 //! [`set_dimensions`].
 //!
-//! Comments, PlusCal, and text around the module go through TLATeX's comment formatter, which
-//! isn't ported: such a module declines.
+//! PlusCal algorithms use a separate token grammar and currently decline.
 
+mod comment_text;
+mod comment_token;
+mod format_comments;
 mod symbols;
+mod tla_file;
+pub use comment_token::CommentKind;
+pub use tla_file::tla_file;
+
+use comment_token::RawComment;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 mod tokenize;
 
 use symbols::SymbolType;
@@ -34,6 +41,9 @@ pub enum Kind {
     Dashes,
     EndModule,
     ProofStep,
+    Comment(CommentKind),
+    Prolog,
+    Epilog,
 }
 
 type Position = (usize, usize);
@@ -43,6 +53,7 @@ pub struct Token {
     string: String,
     column: usize,
     kind: Kind,
+    raw_comment: Option<RawComment>,
     above_align: Option<Position>,
     below_align: Option<Position>,
     pre_space: f32,
@@ -58,6 +69,7 @@ impl Token {
             string,
             column,
             kind,
+            raw_comment: None,
             above_align: None,
             below_align: None,
             pre_space: 0.0,
@@ -68,12 +80,19 @@ impl Token {
         }
     }
 
-    /// `Token.getWidth`: a string's width counts its quotes.
     fn width(&self) -> usize {
         match self.kind {
             Kind::String => self.string.len() + 2,
+            Kind::Comment(_) | Kind::Prolog | Kind::Epilog => {
+                self.string.encode_utf16().count()
+                    + self.raw_comment.map_or(0, RawComment::delimiter_width)
+            }
             _ => self.string.len(),
         }
+    }
+
+    fn is_comment(&self) -> bool {
+        matches!(self.kind, Kind::Comment(_))
     }
 
     fn symbol(&self) -> Option<&'static symbols::Symbol> {
@@ -99,6 +118,11 @@ pub struct Options {
     pub gray_level: f32,
     /// `-style`: the package used in place of `tlatex.sty`, without its extension.
     pub user_style: Option<String>,
+    /// Interpret comment identifiers as TLA+ (`-tlaComment`).
+    pub tla_comments: bool,
+    /// Include the prose around the module unless suppressed by the caller.
+    pub print_prolog: bool,
+    pub print_epilog: bool,
     /// `-number`.
     pub line_numbers: bool,
 }
@@ -115,21 +139,82 @@ impl Default for Options {
             gray_level: string_to_float(".85"),
             user_style: None,
             line_numbers: false,
+            tla_comments: false,
+            print_prolog: true,
+            print_epilog: true,
         }
     }
 }
 
+/// A tokenized module, with its alignments found.
 pub struct Module {
     spec: Vec<Vec<Token>>,
     options: Options,
+    idents: HashSet<String>,
+    strings: HashSet<String>,
+    builtins: HashSet<String>,
+    alignment_quotes: OnceLock<comment_text::QuoteState>,
+}
+
+impl Module {
+    fn is_ident(&self, word: &str) -> bool {
+        self.idents.contains(word) || self.strings.contains(word)
+    }
+
+    fn is_string(&self, word: &str) -> bool {
+        self.strings.contains(word)
+    }
+
+    fn is_used_builtin(&self, word: &str) -> bool {
+        self.builtins.contains(word)
+    }
 }
 
 /// Tokenizes `text` and finds its alignments, as `TokenizeSpec.Tokenize` and
 /// `FindAlignments.FindAlignments` do.
 pub fn parse(text: &str, options: Options) -> Result<Module, NotYet> {
+    parse_with_progress(text, options, |_| {})
+}
+
+/// Parse as in `parse`, announcing the start of each phase of `TLA.runTranslation` for `-debug`.
+pub fn parse_with_progress(
+    text: &str,
+    options: Options,
+    mut starting: impl FnMut(&'static str),
+) -> Result<Module, NotYet> {
+    starting("TokenizeSpec.Tokenize");
     let spec = tokenize::tokenize(text)?;
-    let mut module = Module { spec, options };
+    let mut module = Module {
+        spec,
+        options,
+        idents: HashSet::new(),
+        strings: HashSet::new(),
+        builtins: HashSet::new(),
+        alignment_quotes: OnceLock::new(),
+    };
+    for line in &mut module.spec {
+        for token in &*line {
+            let table = match token.kind {
+                Kind::Ident => &mut module.idents,
+                Kind::String => &mut module.strings,
+                Kind::BuiltIn => &mut module.builtins,
+                _ => continue,
+            };
+            if !table.contains(&token.string) {
+                table.insert(token.string.clone());
+            }
+        }
+        tokenize::find_proof_steps(line);
+    }
+    starting("TokenizeSpec.FixPlusCal");
+    starting("CommentToken.ProcessComments");
+    comment_token::process_comments(&mut module.spec);
+    starting("FormatComments.Initialize");
+    starting("FindAlignments.FindAlignments");
     module.find_alignments();
+    if format_comments::needs_validation(&module) {
+        output::validate_comments(&module)?;
+    }
     Ok(module)
 }
 
@@ -137,21 +222,26 @@ fn string_to_float(text: &str) -> f32 {
     parse_float(text).unwrap_or(0.0)
 }
 
-/// `Misc.stringToFloat`, or `None` where Java's `Long.parseLong` throws. A text of more than 18
-/// digits, or of none, is `None` too, as TLATeX handles those apart.
+/// `Misc.stringToFloat` keeps at most 18 characters for Java's signed long conversion.
 pub fn parse_float(text: &str) -> Option<f32> {
     let digits = text.replacen('.', "", 1);
-    if digits.is_empty() || digits.len() > 18 {
-        return None;
-    }
-    let value = parse_long(&digits)?;
-    match text.find('.') {
-        None => Some(value as f32),
-        Some(point) => Some(value as f32 / 10_i64.pow((digits.len() - point) as u32) as f32),
+    let kept = digits.get(..digits.len().min(18))?;
+    let value = parse_long(kept)? as f32;
+    if let Some(point) = text.find('.') {
+        let exponent = kept.len().saturating_sub(point) as u32;
+        Some(value / 10_i64.pow(exponent) as f32)
+    } else {
+        let mut multiplier = 1.0_f32;
+        for _ in 18..digits.len() {
+            multiplier *= 10.0;
+            if multiplier.is_infinite() {
+                break;
+            }
+        }
+        Some(value * multiplier)
     }
 }
 
-/// Java's `Long.parseLong`: an optional sign and ASCII digits.
 fn parse_long(text: &str) -> Option<i64> {
     let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
     if unsigned.is_empty() || !unsigned.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -160,12 +250,29 @@ fn parse_long(text: &str) -> Option<i64> {
     text.parse().ok()
 }
 
-/// Java's `Float.toString` for a value of at least 10^-3 and below 10^7, or zero.
+/// Java prints scientific notation outside [0.001, 10000000), with a decimal
+/// point in the mantissa even when it is an integer.
 pub fn java_float(value: f32) -> Option<String> {
-    if value != 0.0 && !(1e-3..1e7).contains(&value.abs()) {
-        return None;
+    if value.is_nan() {
+        return Some("NaN".into());
     }
-    let mut text = format!("{value}");
+    if value.is_infinite() {
+        return Some(
+            if value.is_sign_negative() {
+                "-Infinity"
+            } else {
+                "Infinity"
+            }
+            .into(),
+        );
+    }
+    if value != 0.0 && !(1e-3..1e7).contains(&value.abs()) {
+        let scientific = format!("{value:E}");
+        let (mantissa, exponent) = scientific.split_once('E')?;
+        let decimal = if mantissa.contains('.') { "" } else { ".0" };
+        return Some(format!("{mantissa}{decimal}E{exponent}"));
+    }
+    let mut text = value.to_string();
     if !text.contains('.') {
         text.push_str(".0");
     }
@@ -181,8 +288,14 @@ pub fn float_to_string(value: f32, places: usize) -> String {
     if value <= tenth {
         return "0".to_owned();
     }
-    let mut text = format!("{value}");
+    let mut text = value.to_string();
+    if !value.is_finite() {
+        return if value.is_nan() { "NaN" } else { "Infinity" }.to_owned();
+    }
     if !text.contains('.') {
+        if value >= 1e7 {
+            return text;
+        }
         text.push_str(".0");
     }
     let point = text.find('.').expect("a point");
@@ -213,7 +326,6 @@ fn texify(text: &str) -> String {
     result
 }
 
-/// `Misc.TeXifyIdent`: an underscore is escaped, and a leading one makes a command.
 fn texify_ident(text: &str) -> String {
     let mut out = text.to_owned();
     let mut next = out.find('_');
@@ -251,30 +363,32 @@ fn proof_step_string(text: &str) -> String {
     )
 }
 
-/// Writes `text` as `Misc.BreakStringOut` does: lines of at most 78 characters, broken at spaces,
-/// each continuation starting with a space.
 fn break_string_out(out: &mut String, text: &str) {
     const MAX: usize = 78;
     let mut rest = text;
-    let mut done = false;
     let mut cut = false;
-    while !done && rest.len() > MAX {
-        let last_space = rest[..MAX]
-            .rfind(' ')
-            .or_else(|| rest.find(' '))
-            .map_or(-1, |index| index as i64);
-        if last_space <= (MAX / 4) as i64 {
-            done = true;
-        } else {
-            cut = true;
-            let index = last_space as usize;
-            let line = rest[..index].trim_start_matches(' ');
-            rest = &rest[index..];
-            if !line.is_empty() {
-                out.push(' ');
-                out.push_str(line);
-                out.push('\n');
-            }
+    while rest.len() > MAX {
+        // Java's String indices count UTF-16 code units, including both halves
+        // of a supplementary character in a raw TeX or verbatim fragment.
+        let mut units = 0;
+        let boundary = rest.char_indices().find_map(|(index, ch)| {
+            units += ch.len_utf16();
+            (units > MAX).then_some(index)
+        });
+        let Some(boundary) = boundary else { break };
+        let Some(index) = rest[..boundary].rfind(' ').or_else(|| rest.find(' ')) else {
+            break;
+        };
+        if rest[..index].encode_utf16().take(MAX / 4 + 1).count() <= MAX / 4 {
+            break;
+        }
+        cut = true;
+        let line = rest[..index].trim_start_matches(' ');
+        rest = &rest[index..];
+        if !line.is_empty() {
+            out.push(' ');
+            out.push_str(line);
+            out.push('\n');
         }
     }
     if cut {
@@ -336,9 +450,6 @@ fn start_output(options: &Options) -> String {
         Some(style) => out.push_str(&format!("\\usepackage{{{style}}}\n")),
     }
     out.push_str("\\begin{document}\n\\tlatex\n");
-    if options.shading {
-        out.push_str("\\setboolean{shading}{true}\n");
-    }
     out
 }
 
@@ -358,7 +469,7 @@ impl Module {
     fn first_line(&self) -> usize {
         self.spec
             .iter()
-            .position(|line| !line.is_empty())
+            .position(|line| line.first().is_some_and(|token| token.kind != Kind::Prolog))
             .unwrap_or(self.spec.len())
     }
 
@@ -396,12 +507,14 @@ impl Module {
         }
     }
 
-    fn covering_position(&self, (line, item): Position) -> Option<Position> {
+    fn covering_position(&self, (line, item): Position, ignore_left: bool) -> Option<Position> {
         let column = self.spec[line][item].column;
-        let line = (0..line).rev().find(|&above| {
-            self.spec[above]
-                .first()
-                .is_some_and(|first| first.column <= column)
+        let line = self.lines_above(line).find(|&above| {
+            let tokens = &self.spec[above];
+            let first = usize::from(ignore_left && self.left_comment(above));
+            tokens
+                .get(first)
+                .is_some_and(|token| token.column <= column)
         })?;
         let tokens = &self.spec[line];
         let mut item = 0;
@@ -419,9 +532,76 @@ impl Module {
         (!dash_found).then_some((line, non_subscript))
     }
 
+    fn lines_above(&self, line: usize) -> impl Iterator<Item = usize> + '_ {
+        (0..line).rev().take_while(|&i| {
+            self.spec[i]
+                .first()
+                .is_none_or(|token| token.kind != Kind::Prolog)
+        })
+    }
+
+    fn left_comment(&self, line: usize) -> bool {
+        self.spec[line].len() > 1 && self.spec[line][0].is_comment()
+    }
+
+    fn right_comment(&self, (line, item): Position) -> bool {
+        item + 1 == self.spec[line].len() && self.spec[line][item].is_comment()
+    }
+
+    fn first_after_left_comment(&self, (line, item): Position) -> bool {
+        item == 0 || (item == 1 && self.spec[line][0].is_comment())
+    }
+
+    fn blocking_position(&self, position: Position) -> Option<Position> {
+        let column = self.token(position).column;
+        self.lines_above(position.0).find_map(|above| {
+            self.spec[above]
+                .iter()
+                .enumerate()
+                .skip(usize::from(self.left_comment(above)))
+                .find(|(_, token)| token.column >= column && !token.subscript)
+                .map(|(item, _)| (above, item))
+        })
+    }
+
+    fn align_right_comment(&mut self, position: Position) {
+        let blocking = self.blocking_position(position);
+        if is_multi_continuation(self.token(position)) {
+            if let Some(above) = blocking {
+                let token = self.token(above);
+                let start = if token.kind == Kind::Comment(CommentKind::BeginMulti) {
+                    Some(above)
+                } else {
+                    token.above_align
+                };
+                self.token_mut(position).above_align = start;
+                self.token_mut(above).below_align = Some(position);
+            }
+        } else if let Some(above) = blocking
+            && self.right_comment(above)
+            && self.token(above).column == self.token(position).column
+            && self
+                .token(above)
+                .above_align
+                .map_or(above.1 > 0, |start| self.token(start).below_align.is_some())
+        {
+            self.token_mut(position).above_align =
+                Some(self.token(above).above_align.unwrap_or(above));
+            self.token_mut(above).below_align = Some(position);
+        } else if self.first_after_left_comment(position) {
+            self.token_mut(position).above_align = self.covering_position(position, true);
+        }
+    }
+
     fn find_alignments(&mut self) {
         self.set_subscripts();
         for line in self.first_line()..self.spec.len() {
+            if self.spec[line]
+                .first()
+                .is_some_and(|token| token.kind == Kind::Epilog)
+            {
+                break;
+            }
             let mut prev_infix_inner = false;
             for item in 0..self.spec[line].len() {
                 let position = (line, item);
@@ -429,23 +609,32 @@ impl Module {
                     prev_infix_inner = false;
                     continue;
                 }
+                if self.right_comment(position) {
+                    self.align_right_comment(position);
+                    prev_infix_inner = false;
+                }
                 if prev_infix_inner {
                     let left_above = self.spec[line][item - 1]
                         .above_align
                         .expect("an infix-inner aligned token to the left");
                     if left_above.1 + 1 < self.spec[left_above.0].len() {
                         let after = (left_above.0, left_above.1 + 1);
-                        if self.covering_position(position) == Some(after)
+                        if self.covering_position(position, true) == Some(after)
+                            && !self.token(after).is_comment()
                             && self.token(position).column == self.token(after).column
                         {
                             self.token_mut(position).above_align = Some(after);
                         }
                     }
                     prev_infix_inner = false;
-                } else if item == 0 {
-                    self.spec[line][0].above_align = self.covering_position(position);
+                } else if item == 0 && self.left_comment(line) {
+                    self.token_mut(position).above_align = self.covering_position(position, false);
+                } else if self.first_after_left_comment(position)
+                    && (item != 0 || !self.token(position).is_comment())
+                {
+                    self.token_mut(position).above_align = self.covering_position(position, true);
                 } else {
-                    let covering = self.covering_position(position);
+                    let covering = self.covering_position(position, true);
                     let class = |token: &Token| token.symbol().map_or(0, |s| s.alignment_type);
                     let token_class = class(self.token(position));
                     let same_column = covering.is_some_and(|cover| {
@@ -461,17 +650,17 @@ impl Module {
                             Some(self.token(cover).above_align.unwrap_or(cover));
                         prev_infix_inner = true;
                     } else if let Some(cover) = covering
-                        && item == 1
+                        && (item == 1 || (item == 2 && self.left_comment(line)))
                         && same_column
-                        && self.spec[line][0]
+                        && self.spec[line][item - 1]
                             .symbol()
                             .is_some_and(|symbol| symbol.symbol_type == SymbolType::Infix)
-                        && self.spec[line][0].above_align.is_some()
+                        && self.spec[line][item - 1].above_align.is_some()
                     {
-                        let left_above = self.spec[line][0].above_align.expect("checked");
+                        let left_above = self.spec[line][item - 1].above_align.expect("checked");
                         if left_above.0 == cover.0 && left_above.1 + 1 == cover.1 {
                             self.token_mut(position).above_align = Some(cover);
-                        } else if cover.1 == 0 {
+                        } else if self.first_after_left_comment(cover) {
                             self.token_mut(position).above_align = Some(cover);
                             self.token_mut(cover).below_align = Some(position);
                         }
@@ -535,69 +724,15 @@ impl Module {
     }
 }
 
-/// `LaTeXOutput.WriteAlignmentFile`: the file LaTeX measures the alignment points with.
-pub fn alignment_file(module: &Module) -> String {
-    let mut out = start_output(&module.options);
-    let mut in_begin_module = false;
-    let mut in_sub = false;
-    for line in module.first_line()..module.spec.len() {
-        let tokens = &module.spec[line];
-        let mut out_line = String::from("\\fl{");
-        for (item, token) in tokens.iter().enumerate() {
-            if in_sub && !token.subscript {
-                in_sub = false;
-                out_line.push('}');
-            }
-            if token.is_alignment_point {
-                out_line.push_str(&format!("}}\\al{{{line}}}{{{item}}}{{"));
-            }
-            match token.kind {
-                Kind::BuiltIn => module.builtin_tex(line, item, &mut in_sub, &mut out_line),
-                Kind::Number | Kind::Ident => {
-                    out_line.push(' ');
-                    out_line.push_str(&texify(&token.string));
-                }
-                Kind::String => {
-                    out_line.push_str(&format!("\\@w{{{}}}", fix_string(&token.string)));
-                }
-                Kind::ProofStep => {
-                    out_line.push_str(&proof_step_string(&token.string));
-                    if token.needs_space {
-                        out_line.push_str("\\ ");
-                    }
-                }
-                Kind::Dashes => {
-                    let dash = dash_command(tokens, item, &mut in_begin_module);
-                    out_line.push_str(&format!("}}{dash}\\cl{{"));
-                }
-                Kind::EndModule => out_line.push_str("}\\bottombar\\cl{"),
-            }
-        }
-        if in_sub {
-            out_line.push('}');
-            in_sub = false;
-        }
-        out_line.push('}');
-        break_string_out(&mut out, &out_line);
-    }
-    out.push_str("\\end{document}\n");
-    out
+fn is_multi_continuation(token: &Token) -> bool {
+    matches!(
+        token.kind,
+        Kind::Comment(CommentKind::Multi | CommentKind::Null)
+    )
 }
 
-fn dash_command(tokens: &[Token], item: usize, in_begin_module: &mut bool) -> &'static str {
-    if *in_begin_module {
-        *in_begin_module = false;
-        "\\moduleRightDash"
-    } else if tokens
-        .get(item + 1)
-        .is_some_and(|next| next.string == "MODULE")
-    {
-        *in_begin_module = true;
-        "\\moduleLeftDash"
-    } else {
-        "\\midbar"
-    }
-}
+mod output;
+pub use output::{alignment_file, latex_file};
 
 /// `LaTeXOutput.SetDimensions`: reads each alignment point's distance from the margin from the
 /// log LaTeX wrote for the alignment file, and sets the space before each token.
@@ -650,7 +785,7 @@ pub fn set_dimensions(module: &mut Module, log: &str) -> Result<(), NotYet> {
             }
             module.token_mut(position).pre_space = max - own;
             let gap = |(line, item): Position| -> Option<i64> {
-                (item >= 1).then(|| {
+                (!module.first_after_left_comment((line, item))).then(|| {
                     let left = &module.spec[line][item - 1];
                     module.spec[line][item].column as i64 - (left.column + left.width()) as i64
                 })
@@ -679,6 +814,10 @@ pub fn set_dimensions(module: &mut Module, log: &str) -> Result<(), NotYet> {
                 if item == 0 {
                     module.token_mut(position).pre_space =
                         module.left_space(module.token(position).column as i64);
+                } else if item == 1 && module.left_comment(line) {
+                    module.token_mut(position).pre_space = module
+                        .left_space(module.token(position).column as i64)
+                        - module.spec[line][0].pre_space;
                 } else {
                     let left = &module.spec[line][item - 1];
                     let extra = module.spec[line][item].column as i64
@@ -707,76 +846,4 @@ pub fn set_dimensions(module: &mut Module, log: &str) -> Result<(), NotYet> {
         }
     }
     Ok(())
-}
-
-/// `LaTeXOutput.WriteLaTeXFile`: the typeset module, once [`set_dimensions`] has read LaTeX's
-/// measures.
-pub fn latex_file(module: &Module) -> String {
-    let mut out = start_output(&module.options);
-    let spec = &module.spec;
-    let mut line = module.first_line();
-    let mut in_begin_module = false;
-    let mut in_sub = false;
-    while line < spec.len() {
-        if spec[line].is_empty() {
-            let mut blank = 0;
-            while line < spec.len() && spec[line].is_empty() {
-                blank += 1;
-                line += 1;
-            }
-            let space = string_to_float("8.0") * blank as f32;
-            out.push_str(&format!("\\@pvspace{{{}pt}}%\n", float_to_string(space, 2)));
-            continue;
-        }
-        let mut out_line = String::from("\\@x{");
-        if module.options.line_numbers {
-            out_line.push_str(&format!(
-                "\\makebox[0pt][r]{{\\scriptsize {}\\hspace{{1em}}}}",
-                line + 1
-            ));
-        }
-        for (item, token) in spec[line].iter().enumerate() {
-            if in_sub && !token.subscript {
-                in_sub = false;
-                out_line.push('}');
-            }
-            if token.pre_space >= string_to_float("0.01") {
-                out_line.push_str(&format!("\\@s{{{}}}", float_to_string(token.pre_space, 2)));
-            }
-            match token.kind {
-                Kind::BuiltIn => module.builtin_tex(line, item, &mut in_sub, &mut out_line),
-                Kind::Number => {
-                    out_line.push(' ');
-                    out_line.push_str(&texify(&token.string));
-                }
-                Kind::Ident => {
-                    out_line.push(' ');
-                    out_line.push_str(&texify_ident(&token.string));
-                }
-                Kind::String => {
-                    out_line.push_str(&format!("\\@w{{{}}}", fix_string(&token.string)));
-                }
-                Kind::ProofStep => {
-                    out_line.push_str(&proof_step_string(&token.string));
-                    if token.needs_space {
-                        out_line.push_str("\\ ");
-                    }
-                }
-                Kind::Dashes => {
-                    let dash = dash_command(&spec[line], item, &mut in_begin_module);
-                    out_line.push_str(&format!("}}{dash}\\@xx{{"));
-                }
-                Kind::EndModule => out_line.push_str("}\\bottombar\\@xx{"),
-            }
-        }
-        if in_sub {
-            out_line.push('}');
-            in_sub = false;
-        }
-        out_line.push_str("}%");
-        break_string_out(&mut out, &out_line);
-        line += 1;
-    }
-    out.push_str("\\end{document}\n");
-    out
 }

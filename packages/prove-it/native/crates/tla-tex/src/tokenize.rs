@@ -1,10 +1,10 @@
-use crate::symbols::{self, SymbolType, is_letter};
-use crate::{Kind, NotYet, Token};
+use crate::symbols::{self, SymbolType};
+use crate::{CommentKind, Kind, NotYet, RawComment, Token};
 
 /// `CharReader`: hands out the characters of the input's lines, a tab as spaces to the next
 /// multiple of 8, `\n` at the end of each line and `\t` once the lines run out.
 struct Reader {
-    lines: Vec<Vec<u8>>,
+    lines: Vec<Vec<char>>,
     line: usize,
     column: usize,
     vcolumn: usize,
@@ -22,11 +22,11 @@ impl Reader {
         while index < bytes.len() {
             match bytes[index] {
                 b'\n' => {
-                    lines.push(bytes[start..index].to_vec());
+                    lines.push(text[start..index].chars().collect());
                     start = index + 1;
                 }
                 b'\r' => {
-                    lines.push(bytes[start..index].to_vec());
+                    lines.push(text[start..index].chars().collect());
                     if bytes.get(index + 1) == Some(&b'\n') {
                         index += 1;
                     }
@@ -37,7 +37,7 @@ impl Reader {
             index += 1;
         }
         if start < bytes.len() {
-            lines.push(bytes[start..].to_vec());
+            lines.push(text[start..].chars().collect());
         }
         Reader {
             lines,
@@ -48,31 +48,31 @@ impl Reader {
         }
     }
 
-    fn get_next_char(&mut self) -> u8 {
+    fn get_next_char(&mut self) -> char {
         let Some(current) = self.lines.get(self.line) else {
-            return b'\t';
+            return '\t';
         };
         if self.tab_to_spaces {
             self.vcolumn += 1;
             if self.vcolumn.is_multiple_of(8) {
                 self.tab_to_spaces = false;
             }
-            return b' ';
+            return ' ';
         }
         if current.len() == self.column {
             self.line += 1;
             self.column = 0;
             self.vcolumn = 0;
-            return b'\n';
+            return '\n';
         }
         let read = current[self.column];
         self.column += 1;
-        self.vcolumn += 1;
-        if read == b'\t' {
+        self.vcolumn += read.len_utf16();
+        if read == '\t' {
             if !self.vcolumn.is_multiple_of(8) {
                 self.tab_to_spaces = true;
             }
-            return b' ';
+            return ' ';
         }
         read
     }
@@ -84,7 +84,7 @@ impl Reader {
             ));
         }
         self.column -= 1;
-        self.vcolumn -= 1;
+        self.vcolumn -= self.lines[self.line][self.column].len_utf16();
         Ok(())
     }
 }
@@ -123,7 +123,7 @@ struct Tokenizer {
     reader: Reader,
     spec: Vec<Vec<Token>>,
     line: Vec<Token>,
-    next_char: u8,
+    next_char: char,
     token: String,
     token1: String,
     token2: String,
@@ -137,8 +137,12 @@ struct Tokenizer {
     state: State,
 }
 
-fn is_space(c: u8) -> bool {
-    c == b' ' || c == 0x0c || c == b'\r'
+fn is_space(c: char) -> bool {
+    c == ' ' || c == '\x0c' || c == '\r'
+}
+
+fn is_letter(c: char) -> bool {
+    c.is_ascii() && symbols::is_letter(c as u8)
 }
 
 impl Tokenizer {
@@ -148,7 +152,7 @@ impl Tokenizer {
     }
 
     fn add_next_char(&mut self) {
-        self.token.push(self.next_char as char);
+        self.token.push(self.next_char);
         self.skip_next_char();
     }
 
@@ -163,6 +167,89 @@ impl Tokenizer {
                 .push(Token::new(std::mem::take(&mut self.token), self.col, kind));
         }
         self.token.clear();
+    }
+
+    fn comment_out(&mut self, raw: RawComment) {
+        let mut token = Token::new(
+            std::mem::take(&mut self.token),
+            self.col,
+            Kind::Comment(CommentKind::OneLine),
+        );
+        token.raw_comment = Some(raw);
+        self.line.push(token);
+    }
+
+    fn read_comment(&mut self, line_comment: bool) -> Result<(), NotYet> {
+        self.token.clear();
+        self.skip_next_char();
+        let outer = usize::from(!line_comment);
+        let mut depth = outer;
+        let mut continued = false;
+        loop {
+            let c = self.next_char;
+            match c {
+                '\n' | '\t' if line_comment => {
+                    self.comment_out(RawComment::Line);
+                    break;
+                }
+                '\n' => {
+                    self.comment_out(if continued {
+                        RawComment::Overrun
+                    } else {
+                        RawComment::BeginOverrun
+                    });
+                    self.skip_next_char();
+                    self.start_new_line();
+                    continued = true;
+                }
+                '\t' => return Err(self.error("Input ended in the middle of a comment")),
+                '(' => {
+                    self.skip_next_char();
+                    if self.next_char == '*' {
+                        self.skip_next_char();
+                        depth += 1;
+                    } else if depth == outer {
+                        self.token.push('(');
+                    }
+                }
+                '*' if depth > 0 => {
+                    self.skip_next_char();
+                    if self.next_char == ')' {
+                        self.skip_next_char();
+                        depth -= 1;
+                        if !line_comment && depth == 0 {
+                            self.comment_out(if continued {
+                                RawComment::EndOverrun
+                            } else {
+                                RawComment::Normal
+                            });
+                            break;
+                        }
+                    } else if depth == outer {
+                        self.token.push('*');
+                    }
+                }
+                '-' if !line_comment && depth == 1 => {
+                    let start = self.token.len();
+                    self.add_next_char();
+                    if self.next_char == '-' {
+                        self.add_next_char();
+                        while is_letter(self.next_char) {
+                            self.add_next_char();
+                        }
+                        if matches!(&self.token[start..], "--algorithm" | "--fair") {
+                            return Err(NotYet::new("a PlusCal algorithm in the module"));
+                        }
+                        // TokenizeSpec.C_DASH_DASH reenters COMMENT even on an overrun.
+                        continued = false;
+                    }
+                }
+                _ if depth == outer => self.add_next_char(),
+                _ => self.skip_next_char(),
+            }
+        }
+        self.goto_start();
+        Ok(())
     }
 
     fn start_new_line(&mut self) {
@@ -187,29 +274,29 @@ impl Tokenizer {
                 } else if c.is_ascii_digit() {
                     self.add_next_char();
                     self.state = State::NumOrId;
-                } else if c == b'\\' {
+                } else if c == '\\' {
                     self.add_next_char();
                     self.state = State::Bs;
-                } else if c == b'-' {
+                } else if c == '-' {
                     self.add_next_char();
                     self.state = State::Dash1;
-                } else if c == b'=' {
+                } else if c == '=' {
                     self.add_next_char();
                     self.state = State::Eq1;
-                } else if c == b'(' {
+                } else if c == '(' {
                     self.skip_next_char();
                     self.state = State::LeftParen;
-                } else if c == b'"' {
+                } else if c == '"' {
                     self.skip_next_char();
                     self.state = State::String;
-                } else if c == b'\n' {
+                } else if c == '\n' {
                     self.skip_next_char();
                     self.start_new_line();
                     self.goto_start();
-                } else if symbols::is_prefix(&(c as char).to_string()) {
+                } else if symbols::is_prefix(&c.to_string()) {
                     self.add_next_char();
                     self.state = State::BuiltIn;
-                } else if c == b'\t' {
+                } else if c == '\t' {
                     return Err(self.error("Input ended before end of module"));
                 } else {
                     return Err(self.error("Illegal lexeme"));
@@ -244,15 +331,13 @@ impl Tokenizer {
                 }
             }
             State::Bs => {
-                if b"bBoOhH".contains(&c) {
+                if "bBoOhH".contains(c) {
                     self.add_next_char();
                     self.state = State::NumOrBi;
                 } else if is_letter(c) {
                     self.state = State::BsBuiltIn;
-                } else if c == b'*' {
-                    return Err(NotYet::new(
-                        "a comment, which TLATeX's comment formatter sets",
-                    ));
+                } else if c == '*' {
+                    self.read_comment(true)?;
                 } else {
                     self.state = State::BuiltIn;
                 }
@@ -279,7 +364,7 @@ impl Tokenizer {
                 }
             }
             State::BsBuiltIn => {
-                if is_letter(c) && c != b'_' {
+                if is_letter(c) && c != '_' {
                     self.add_next_char();
                 } else if symbols::get(&self.token).is_some() {
                     self.token_out(Kind::BuiltIn);
@@ -290,7 +375,7 @@ impl Tokenizer {
             }
             State::BuiltIn => {
                 let mut extended = self.token.clone();
-                extended.push(c as char);
+                extended.push(c);
                 if symbols::is_prefix(&extended) {
                     self.add_next_char();
                 } else {
@@ -311,7 +396,7 @@ impl Tokenizer {
                 }
             }
             State::Dash1 | State::Dash2 => {
-                if c == b'-' {
+                if c == '-' {
                     self.add_next_char();
                     self.state = if self.state == State::Dash1 {
                         State::Dash2
@@ -323,7 +408,7 @@ impl Tokenizer {
                 }
             }
             State::Dash3 => {
-                if c == b'-' {
+                if c == '-' {
                     self.add_next_char();
                     self.state = State::Dashes;
                 } else {
@@ -331,7 +416,7 @@ impl Tokenizer {
                 }
             }
             State::Dashes => {
-                if c == b'-' {
+                if c == '-' {
                     self.add_next_char();
                 } else {
                     self.token_out(Kind::Dashes);
@@ -339,7 +424,7 @@ impl Tokenizer {
                 }
             }
             State::Eq1 | State::Eq2 => {
-                if c == b'=' {
+                if c == '=' {
                     self.add_next_char();
                     self.state = if self.state == State::Eq1 {
                         State::Eq2
@@ -351,7 +436,7 @@ impl Tokenizer {
                 }
             }
             State::Eq3 => {
-                if c == b'=' {
+                if c == '=' {
                     self.add_next_char();
                     self.state = State::Eqs;
                 } else {
@@ -359,7 +444,7 @@ impl Tokenizer {
                 }
             }
             State::Eqs => {
-                if c == b'=' {
+                if c == '=' {
                     self.add_next_char();
                 } else {
                     self.mdepth -= 1;
@@ -374,30 +459,29 @@ impl Tokenizer {
                 }
             }
             State::LeftParen => {
-                if c == b'*' {
-                    return Err(NotYet::new(
-                        "a comment, which TLATeX's comment formatter sets",
-                    ));
+                if c == '*' {
+                    self.read_comment(false)?;
+                } else {
+                    self.token = "(".into();
+                    self.state = State::BuiltIn;
                 }
-                self.token = "(".into();
-                self.state = State::BuiltIn;
             }
             State::String => {
-                if c == b'\\' {
+                if c == '\\' {
                     self.add_next_char();
                     self.state = State::EscString;
-                } else if c == b'"' {
+                } else if c == '"' {
                     self.skip_next_char();
                     self.token_out(Kind::String);
                     self.goto_start();
-                } else if symbols::is_string_char(c) {
+                } else if c.is_ascii() && symbols::is_string_char(c as u8) {
                     self.add_next_char();
                 } else {
                     return Err(self.error("Illegal character in string"));
                 }
             }
             State::EscString => {
-                if b"\"\\tnfr".contains(&c) {
+                if "\"\\tnfr".contains(c) {
                     self.add_next_char();
                     self.state = State::String;
                 } else {
@@ -405,25 +489,25 @@ impl Tokenizer {
                 }
             }
             State::Prolog => {
-                if c == b'-' {
+                if c == '-' {
                     self.token1 = std::mem::take(&mut self.token);
                     self.col1 = self.col;
                     self.col = self.ncol;
                     self.token = "-".into();
                     self.skip_next_char();
                     self.state = State::PrologDash;
-                } else if c == b'\n' {
-                    self.prolog_out()?;
+                } else if c == '\n' {
+                    self.token_out(Kind::Prolog);
                     self.skip_next_char();
                     self.start_new_line();
-                } else if c == b'\t' {
+                } else if c == '\t' {
                     return Err(self.error("Input ended before beginning of module"));
                 } else {
                     self.add_next_char();
                 }
             }
             State::PrologDash => {
-                if c == b'-' {
+                if c == '-' {
                     self.add_next_char();
                     if self.token.len() == 4 {
                         self.state = State::PrologDashes;
@@ -435,7 +519,7 @@ impl Tokenizer {
                 }
             }
             State::PrologDashes => {
-                if c == b'-' {
+                if c == '-' {
                     self.add_next_char();
                 } else {
                     self.token2 = std::mem::take(&mut self.token);
@@ -445,7 +529,7 @@ impl Tokenizer {
                 }
             }
             State::PrologSpaces => {
-                if c == b' ' {
+                if c == ' ' {
                     self.add_next_char();
                 } else if is_letter(c) {
                     self.token3 = std::mem::take(&mut self.token);
@@ -463,7 +547,7 @@ impl Tokenizer {
                 } else if self.token == "MODULE" {
                     self.token = std::mem::take(&mut self.token1);
                     self.col = self.col1;
-                    self.prolog_out()?;
+                    self.token_out(Kind::Prolog);
                     self.token = std::mem::take(&mut self.token2);
                     self.col = self.col2;
                     self.token_out(Kind::Dashes);
@@ -479,13 +563,9 @@ impl Tokenizer {
                 }
             }
             State::Epilog => {
-                if c == b'\n' || c == b'\t' {
-                    if !self.token.is_empty() {
-                        return Err(NotYet::new(
-                            "text after the module, which TLATeX's comment formatter sets",
-                        ));
-                    }
-                    if c == b'\n' {
+                if c == '\n' || c == '\t' {
+                    self.token_out(Kind::Epilog);
+                    if c == '\n' {
                         self.skip_next_char();
                         self.start_new_line();
                     } else {
@@ -499,26 +579,14 @@ impl Tokenizer {
         }
         Ok(())
     }
-
-    fn prolog_out(&mut self) -> Result<(), NotYet> {
-        if !self.token.is_empty() {
-            return Err(NotYet::new(
-                "text before the module, which TLATeX's comment formatter sets",
-            ));
-        }
-        Ok(())
-    }
 }
 
 pub fn tokenize(text: &str) -> Result<Vec<Vec<Token>>, NotYet> {
-    if !text.is_ascii() {
-        return Err(NotYet::new("a module with characters outside ASCII"));
-    }
     let mut tokenizer = Tokenizer {
         reader: Reader::new(text),
         spec: Vec::new(),
         line: Vec::new(),
-        next_char: 0,
+        next_char: '\0',
         token: String::new(),
         token1: String::new(),
         token2: String::new(),
@@ -535,14 +603,10 @@ pub fn tokenize(text: &str) -> Result<Vec<Vec<Token>>, NotYet> {
     while tokenizer.state != State::Done {
         tokenizer.step()?;
     }
-    let mut spec = tokenizer.spec;
-    for line in &mut spec {
-        find_proof_steps(line);
-    }
-    Ok(spec)
+    Ok(tokenizer.spec)
 }
 
-fn find_proof_steps(line: &mut Vec<Token>) {
+pub(super) fn find_proof_steps(line: &mut Vec<Token>) {
     let input = std::mem::take(line);
     let mut index = 0;
     while index < input.len() {

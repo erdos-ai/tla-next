@@ -1,74 +1,113 @@
-//! Each module under `golden/` against what TLATeX of the TLA+ tools writes for it: the
-//! alignment file (`.align.tex`), and the typeset module (`.tex`) from the widths LaTeX measured
-//! in that alignment file (`.widths`, the `\%{line}{item}{dist}` lines of its log).
+//! Files recorded with the pinned tla2tex.TLA, using `-alignOut measure` to keep
+//! the alignment pass and the `\\%{line}{item}{dist}` measurements from measure.log.
 
 use std::path::Path;
+use tla_tex::Options;
 
-fn check(name: &str) {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
-    let read = |extension: &str| {
-        std::fs::read_to_string(directory.join(format!("{name}.{extension}")))
-            .unwrap_or_else(|error| panic!("{name}.{extension}: {error}"))
-    };
-    let mut module = tla_tex::parse(&read("tla"), tla_tex::Options::default())
-        .expect("a module TLATeX sets natively");
+fn read(name: &str, extension: &str) -> String {
+    let filename = format!("{name}.{extension}");
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden")
+            .join(&filename),
+    )
+    .unwrap_or_else(|error| panic!("{filename}: {error}"))
+}
+
+fn check(name: &str, output: &str, options: Options) -> tla_tex::Module {
+    let mut module =
+        tla_tex::parse(&read(name, "tla"), options).expect("a module TLATeX sets natively");
     assert_eq!(
         tla_tex::alignment_file(&module),
-        read("align.tex"),
+        read(name, "align.tex"),
         "{name}.align.tex"
     );
-    tla_tex::set_dimensions(&mut module, &read("widths")).expect("widths");
-    assert_eq!(tla_tex::latex_file(&module), read("tex"), "{name}.tex");
-}
-
-#[test]
-fn counter() {
-    check("Counter");
-}
-
-#[test]
-fn junctions() {
-    check("Junctions");
-}
-
-#[test]
-fn proofs() {
-    check("Proofs");
-}
-
-#[test]
-fn strings() {
-    check("Strings");
-}
-
-#[test]
-fn a_comment_declines() {
-    let declined = tla_tex::parse(
-        "---- MODULE M ----\nx == 1 \\* one\n====\n",
-        tla_tex::Options::default(),
+    tla_tex::set_dimensions(&mut module, &read(name, "widths")).expect("widths");
+    assert_eq!(
+        tla_tex::latex_file(&module),
+        read(output, "tex"),
+        "{output}.tex"
     );
-    assert!(declined.is_err());
-    let declined = tla_tex::parse(
-        "---- MODULE M ----\n(* one *)\nx == 1\n====\n",
-        tla_tex::Options::default(),
-    );
-    assert!(declined.is_err());
+    module
 }
 
 #[test]
-fn text_around_the_module_declines() {
-    assert!(
-        tla_tex::parse(
-            "Some prose\n---- MODULE M ----\nx == 1\n====\n",
-            tla_tex::Options::default()
-        )
-        .is_err()
+fn comment_free_modules() {
+    for name in ["Counter", "Junctions", "Proofs", "Strings"] {
+        check(name, name, Options::default());
+    }
+}
+
+fn style() -> Options {
+    Options {
+        user_style: Some("tlatex".into()),
+        ..Options::default()
+    }
+}
+
+#[test]
+fn comments() {
+    check("Comments", "Comments", style());
+}
+
+#[test]
+fn no_prolog_or_epilog() {
+    check(
+        "Comments",
+        "BodyOnly",
+        Options {
+            print_prolog: false,
+            print_epilog: false,
+            ..style()
+        },
     );
-    assert!(
-        tla_tex::parse(
-            "---- MODULE M ----\nx == 1\n====\nmore prose\n",
-            tla_tex::Options::default()
-        )
-        .is_err()
+}
+
+#[test]
+fn shaded_boxes() {
+    check(
+        "Boxes",
+        "Boxes",
+        Options {
+            shading: true,
+            gray_level: 0.75,
+            pt_size: 11,
+            line_numbers: true,
+            text_width: 400,
+            text_height: 620,
+            h_offset: 5,
+            v_offset: -3,
+            ..style()
+        },
     );
+}
+
+#[test]
+fn embedded_fragments() {
+    let module = check(
+        "Fragments",
+        "Fragments",
+        Options {
+            tla_comments: true,
+            ..style()
+        },
+    );
+    assert_eq!(tla_tex::tla_file(&module), read("Fragments", "ascii.tla"));
+}
+
+#[test]
+fn paragraphs_and_multiline_tex() {
+    let module = check("Paragraphs", "Paragraphs", style());
+    assert_eq!(tla_tex::tla_file(&module), read("Paragraphs", "ascii.tla"));
+}
+
+#[test]
+fn malformed_comment_declines() {
+    for text in [
+        "---- MODULE M ----\n(* unclosed\n====\n",
+        "---- MODULE M ----\nVARIABLE x\n(* first with x\n   `. text .'\n   end *)\n====\n",
+        "---- MODULE M ----\n\\* `. \\end{verbatim} .'\n====\n",
+    ] {
+        assert!(tla_tex::parse(text, Options::default()).is_err());
+    }
 }

@@ -1,0 +1,40 @@
+\batchmode %% Suppresses most terminal output.
+\documentclass{article}
+\setlength{\textwidth}{360pt}
+\setlength{\textheight}{541pt}
+\usepackage{tlatex}
+\begin{document}
+\tlatex
+\@x{}\moduleLeftDash\@xx{ {\MODULE} Paragraphs}\moduleRightDash\@xx{}%
+\@x{ {\CONSTANTS} key ,\, NextState}%
+\begin{lcom}{0}%
+\begin{cpar}{0}{T}{F}{7.5}{0}{}%
+name: The initial key.
+ value: The next state.
+\end{cpar}%
+\vshade{5.0}%
+\begin{cpar}{0}{T}{T}{2.5}{2.5}{%
+1.}%
+Read the key.
+ Use \ensuremath{NextState} if necessary.
+\end{cpar}%
+\begin{cpar}{1}{T}{F}{2.5}{0}{}%
+2. Follow the pointer.
+\end{cpar}%
+\vshade{5.0}%
+\begin{cpar}{0}{F}{F}{0}{0}{}%
+   \begin{describe}{gnat:}
+         \item[gnat:] A tiny insect.
+        \end{describe} 
+\end{cpar}%
+\end{lcom}%
+\begin{lcom}{7.5}%
+\begin{cpar}{0}{F}{F}{0}{0}{}%
+ One line (with punctuation): \ensuremath{NextState}\mbox{'} \ensuremath{\.{=}
+ key}.
+ Another line with a proof step \ensuremath{\@pfstepnum{1}{2}} and a
+ hyphenated word.
+\end{cpar}%
+\end{lcom}%
+\@x{}\bottombar\@xx{}%
+\end{document}

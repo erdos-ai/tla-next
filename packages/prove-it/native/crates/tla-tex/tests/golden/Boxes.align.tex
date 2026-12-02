@@ -1,0 +1,26 @@
+\batchmode %% Suppresses most terminal output.
+\documentclass[11pt]{article}
+\usepackage{color}
+\definecolor{boxshade}{gray}{0.75}
+\setlength{\textwidth}{400pt}
+\setlength{\textheight}{620pt}
+\addtolength{\hoffset}{5pt}
+\addtolength{\voffset}{-3pt}
+\usepackage{tlatex}
+\begin{document}
+\tlatex
+\setboolean{shading}{true}
+\fl{}\moduleLeftDash\cl{ {\MODULE} Boxes}\moduleRightDash\cl{}
+\fl{ {\VARIABLE} x}
+\fl{}
+\fl{}\al{3}{0}{}
+\fl{}\al{4}{0}{}
+\fl{}\al{5}{0}{}
+ \fl{ Next}\al{6}{1}{ \.{\defeq}}\al{6}{2}{ \.{\land}}\al{6}{3}{ x
+ \.{'}}\al{6}{5}{ \.{=}}\al{6}{6}{ x \.{+} 1}\al{6}{9}{}
+\fl{ \.{\land}}\al{7}{1}{ x}\al{7}{2}{ \.{>}}\al{7}{3}{ 0}\al{7}{4}{}
+\fl{}\al{8}{0}{}
+\fl{}\al{9}{0}{}
+\fl{ Done}\al{10}{1}{ \.{\defeq} {\TRUE}}
+\fl{}\bottombar\cl{}
+\end{document}

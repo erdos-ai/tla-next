@@ -1,0 +1,38 @@
+\batchmode %% Suppresses most terminal output.
+\documentclass{article}
+\setlength{\textwidth}{360pt}
+\setlength{\textheight}{541pt}
+\usepackage{tlatex}
+\begin{document}
+\tlatex
+\@x{}\moduleLeftDash\@xx{ {\MODULE} Fragments}\moduleRightDash\@xx{}%
+\@x{ {\VARIABLE} value}%
+\@x{ Text \.{\defeq}\@w{hot}\@s{8.2}}%
+\@y{\@s{0}%
+ \ensuremath{value} is in \ensuremath{\{ \@w{hot},\, \@w{cold}\}} and  
+ \emph{ready} .
+}%
+\@xx{}%
+\begin{lcom}{7.5}%
+\begin{cpar}{0}{F}{F}{0}{0}{}%
+A\@s{30.0}word, ``quotation'', and a \ensuremath{5}\.{\%} increase.
+\begin{minipage}[t]{\linewidth}
+\begin{verbatim}
+      x  -->  y 
+\end{verbatim}%
+\end{minipage}
+ A formula \ensuremath{value \.{\in} {\STRING}} with a final period.
+\end{cpar}%
+\end{lcom}%
+\@x{}%
+\@y{\@s{0}%
+ A \ensuremath{r}ésumé and   \iffalse 🦊\fi more text.
+}%
+\@xx{}%
+\@x{}%
+\@y{\@s{0}%
+ ?\ensuremath{?[value]\_value
+}}%
+\@xx{}%
+\@x{}\bottombar\@xx{}%
+\end{document}
