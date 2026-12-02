@@ -246,7 +246,7 @@ const toPath = (url: URL) => {
 // The addon PROVE_IT_ENGINE_ADDON names, the one an executable embeds, or the one in the platform
 // package installed. process.getBuiltinModule would take Bun a millisecond or two to load node:url,
 // so a file URL becomes a path by hand; on Windows its path starts with a slash before the drive.
-const getAddonPath = () => {
+export const getAddonPath = () => {
   const override = getEngineAddon();
   if (override !== undefined) return override;
   const url = isBinary

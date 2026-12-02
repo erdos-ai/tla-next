@@ -1,3 +1,6 @@
+mod remote;
+pub use remote::RemoteWorker;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -90,6 +93,8 @@ pub struct Settings {
     /// PROVE_IT_WORKERS: how many threads expand a level of states, at most as many as the
     /// machine runs at once.
     pub threads: usize,
+    /// The distributed checker that can take runs of a shared level.
+    pub distributed: Option<Arc<crate::distributed::Coordinator>>,
     /// How many workers TLC runs with (`-workers`), which TLCGet("config") reports.
     pub workers: usize,
     /// PROVE_IT_SHARED_LEVEL: the fewest states a level shares between the threads, below which
@@ -110,6 +115,8 @@ pub struct Settings {
     /// PROVE_IT_TEST_PROGRESS_AT, for tests: the state whose claim by a thread of a shared level
     /// has the search report its progress then, as it does on TLC's schedule.
     pub test_progress_at: Option<usize>,
+    /// Interval between the distributed server's progress reports, including the first.
+    pub progress_interval: Option<Duration>,
     /// Whether the search hands every state it found to [`Reporter::dumped`] as it ends, for
     /// `-dump`.
     pub is_dumped: bool,
@@ -240,6 +247,7 @@ impl Default for Settings {
             is_violation_reported: false,
             is_failed_startup_retried: false,
             threads: 1,
+            distributed: None,
             workers: 1,
             minimum_shared_level: MINIMUM_SHARED_LEVEL,
             is_liveness_periodic: false,
@@ -247,6 +255,7 @@ impl Default for Settings {
             test_memo_entries: None,
             test_evaluations: None,
             test_progress_at: None,
+            progress_interval: None,
             is_dumped: false,
             is_dot_dumped: false,
             is_continued: false,
@@ -1695,6 +1704,37 @@ struct States {
 }
 
 impl States {
+    fn new(ir: &Ir, context: &EngineContext, settings: &Settings, is_symmetric: bool) -> Self {
+        let order: Vec<usize> = if context.view.is_some() {
+            vec![0]
+        } else {
+            ir.tlc_order.iter().map(|&index| index as usize).collect()
+        };
+        Self {
+            width: context.width,
+            key_width: if context.view.is_some() {
+                Some(1)
+            } else {
+                is_symmetric.then_some(context.width)
+            },
+            ids: Vec::new(),
+            keys: Vec::new(),
+            parents: Vec::new(),
+            fingerprints: Vec::new(),
+            set: FingerprintSet::new(
+                settings.is_fingerprint_verified
+                    || ir.model.is_recording_graph
+                    || settings.dfid.is_some()
+                    || settings.workers > 1,
+                settings.large_region_advice,
+            ),
+            order,
+            is_verified: settings.is_fingerprint_verified,
+            collisions: 0,
+            atom_answers: Mutex::new(Vec::new()),
+        }
+    }
+
     fn count(&self) -> usize {
         self.parents.len()
     }
@@ -1805,6 +1845,9 @@ trait Reached {
     }
     fn claims(&mut self, _fingerprint: u64) -> bool {
         true
+    }
+    fn worker_cache(&mut self) -> Option<&mut remote::Cache> {
+        None
     }
 }
 
@@ -2241,7 +2284,10 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                     fingerprint: None,
                     random: None,
                     replayed: None,
-                    counts: StopCounts::default(),
+                    counts: StopCounts {
+                        distinct: count as u64 + u64::from(is_in_model),
+                        ..StopCounts::default()
+                    },
                 });
                 return Err(Bail("an invariant violated in an initial state"));
             }
@@ -2256,7 +2302,10 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                             fingerprint: None,
                             random: None,
                             replayed: None,
-                            counts: StopCounts::default(),
+                            counts: StopCounts {
+                                distinct: count as u64 + u64::from(is_in_model),
+                                ..StopCounts::default()
+                            },
                         });
                         return Err(Bail("a property violated in an initial state"));
                     }
@@ -2534,6 +2583,18 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
         self.successor.extend_from_slice(machine.next());
         let successor_epoch = machine.next_epoch();
         self.swap_successor(machine, successor_epoch, self.next_level_id);
+        // Distributed TLC probes SimpleCache on each raw successor before testing constraints.
+        if self.states.worker_cache().is_some() {
+            let fingerprint = match known {
+                Some(fingerprint) => fingerprint,
+                None => self.compute_key(machine, context, true)?,
+            };
+            self.states
+                .worker_cache()
+                .expect("the remote cache")
+                .observe(fingerprint);
+            known = Some(fingerprint);
+        }
         // The state being expanded is in the model, so each constraint held of it. TLC reports
         // one that fails to evaluate as it does an action constraint (`Worker.addElement`).
         let is_state_in_model = first_failing_changed(
@@ -3081,6 +3142,10 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
 
 const CLAIM_SHARE: usize = 4;
 
+fn claim_length(remaining: usize, workers: usize) -> usize {
+    ((remaining / workers) / CLAIM_SHARE).max(1)
+}
+
 const SEEN: usize = 1 << (usize::BITS - 1);
 const BEFORE_ZERO: usize = SEEN - 1;
 
@@ -3104,6 +3169,7 @@ struct Candidates<'b> {
     deferred: Vec<(u32, u64)>,
     collisions: u64,
     claims: Option<&'b Claims>,
+    cache: Option<&'b mut remote::Cache>,
     claimed: Vec<u64>,
 }
 
@@ -3145,7 +3211,23 @@ impl Claims {
     }
 }
 
-impl Candidates<'_> {
+impl<'b> Candidates<'b> {
+    fn new(before: &'b States, claims: Option<&'b Claims>) -> Self {
+        Self {
+            before,
+            seen: FingerprintSet::new(before.set.indices.is_some(), None),
+            ids: Vec::new(),
+            keys: Vec::new(),
+            fingerprints: Vec::new(),
+            parents: Vec::new(),
+            deferred: Vec::new(),
+            collisions: 0,
+            claims,
+            cache: None,
+            claimed: Vec::new(),
+        }
+    }
+
     fn key_of(&self, index: usize) -> &[Id] {
         match self.before.key_width {
             Some(width) => &self.keys[index * width..(index + 1) * width],
@@ -3155,6 +3237,10 @@ impl Candidates<'_> {
 }
 
 impl Reached for Candidates<'_> {
+    fn worker_cache(&mut self) -> Option<&mut remote::Cache> {
+        self.cache.as_deref_mut()
+    }
+
     fn key_width(&self) -> Option<usize> {
         self.before.key_width
     }
@@ -3364,11 +3450,10 @@ fn copy_new(
     own
 }
 
-struct Level<'p> {
+struct Level {
     start: usize,
     end: usize,
     threads: usize,
-    pool: &'p Pool,
     number: u64,
     cursor: Padded<AtomicUsize>,
     stop: Padded<AtomicUsize>,
@@ -3377,16 +3462,17 @@ struct Level<'p> {
     is_graph_bounded: bool,
     stop_at: Option<usize>,
     test_progress_at: Option<usize>,
+    progress_interval: Duration,
 }
 
-impl Level<'_> {
+impl Level {
     fn claim(&self) -> Option<std::ops::Range<usize>> {
         let mut start = self.cursor.load(Ordering::Relaxed);
         loop {
             if start >= self.end || start >= self.stop.load(Ordering::Relaxed) {
                 return None;
             }
-            let length = ((self.end - start) / (CLAIM_SHARE * self.threads)).max(1);
+            let length = claim_length(self.end - start, self.threads);
             let claimed = self.cursor.compare_exchange_weak(
                 start,
                 start + length,
@@ -3399,6 +3485,11 @@ impl Level<'_> {
             }
         }
     }
+}
+
+enum Expansion<'p> {
+    Threads(&'p Pool),
+    Remote(&'p crate::distributed::Coordinator, usize),
 }
 
 #[derive(Default)]
@@ -3464,7 +3555,7 @@ impl<T> std::ops::Deref for Padded<T> {
 struct Shared<'s> {
     context: &'s EngineContext,
     before: &'s States,
-    level: &'s Level<'s>,
+    level: &'s Level,
     actions: Option<&'s [Step]>,
     recording: Option<Recording>,
     warned: &'s HashMap<crate::RuntimeWarning, u32>,
@@ -3485,18 +3576,7 @@ fn expand_claimed(
     signal: &Signal,
 ) -> Expanded {
     let (before, level) = (shared.before, shared.level);
-    let candidates = Candidates {
-        before,
-        seen: FingerprintSet::new(before.set.indices.is_some(), None),
-        ids: Vec::new(),
-        keys: Vec::new(),
-        fingerprints: Vec::new(),
-        parents: Vec::new(),
-        deferred: Vec::new(),
-        collisions: 0,
-        claims: shared.claims,
-        claimed: Vec::new(),
-    };
+    let candidates = Candidates::new(before, shared.claims);
     let mut quiet = Quiet;
     let mut search = Search::new(
         candidates,
@@ -3615,12 +3695,27 @@ impl Search<'_, States> {
         &mut self,
         machine: &mut Machine<'_>,
         workers: &mut [Worker<'_>],
+        expansion: Expansion<'_>,
         context: &EngineContext,
-        level: &Level<'_>,
+        level: &Level,
         actions: Option<&[Step]>,
         out_degrees: &mut [u64; OUT_DEGREE_BUCKETS],
         progress_at: Option<&mut Instant>,
     ) -> Outcome<()> {
+        let pool = match expansion {
+            Expansion::Threads(pool) => pool,
+            Expansion::Remote(coordinator, peers) => {
+                return self.expand_remote_level(
+                    machine,
+                    level,
+                    coordinator,
+                    peers,
+                    out_degrees,
+                    progress_at,
+                );
+            }
+        };
+        let workers = &mut workers[..level.threads];
         let claims = (self.states.key_width.is_none()
             && !self.states.is_verified
             && !context.invariants.is_empty())
@@ -3678,7 +3773,7 @@ impl Search<'_, States> {
         };
         let journal = tla_values::written::current();
         let count = workers.len();
-        let expanded: Vec<Expanded> = level.pool.scope(|scope| {
+        let expanded: Vec<Expanded> = pool.scope(|scope| {
             let round = scope.post(workers.iter_mut().zip(&counts).map(|(worker, counts)| {
                 let (shared, store, fingerprints, signal, journal) =
                     (&shared, &store, &fingerprints, &signal, &journal);
@@ -3704,7 +3799,7 @@ impl Search<'_, States> {
                 let now = Instant::now();
                 state = match progress_at.as_deref_mut() {
                     Some(at) if now >= *at => {
-                        *at = now + PROGRESS_INTERVAL;
+                        *at = now + level.progress_interval;
                         report(reporter);
                         state
                     }
@@ -3803,7 +3898,7 @@ impl Search<'_, States> {
                 .collect();
             let (statuses, indices) = self.states.set.fill(
                 &fingerprints,
-                level.pool,
+                pool,
                 before_count as u32,
                 self.graph.is_some(),
             );
@@ -3827,7 +3922,8 @@ impl Search<'_, States> {
                         stop,
                     },
                     &indices,
-                    level,
+                    level.number,
+                    pool,
                     &mut new_counts,
                 );
                 (None, true)
@@ -4064,7 +4160,8 @@ impl Search<'_, States> {
         expanded: &[Expanded],
         filled: &Filled<'_>,
         indices: &[u32],
-        level: &Level<'_>,
+        level_number: u64,
+        pool: &Pool,
         new_counts: &mut [u32],
     ) {
         let &Filled {
@@ -4123,10 +4220,10 @@ impl Search<'_, States> {
         }
         let depths = (
             self.depth.max(1) as u32,
-            self.depth.max(level.number + 1).max(1) as u32,
+            self.depth.max(level_number + 1).max(1) as u32,
         );
         if count > before {
-            self.depth = self.depth.max(level.number + 1);
+            self.depth = self.depth.max(level_number + 1);
         }
         let mut places_of: Vec<Vec<(usize, usize)>> = vec![Vec::new(); expanded.len()];
         if is_graph {
@@ -4215,7 +4312,7 @@ impl Search<'_, States> {
         let own: Vec<Vec<(usize, usize, usize)>> = if is_alone {
             copies.into_iter().map(|copy| copy()).collect()
         } else {
-            level.pool.run(copies)
+            pool.run(copies)
         };
         let mut place = before;
         for (share, own) in shares.iter().zip(own) {
@@ -5591,6 +5688,25 @@ fn restore_checkpoint(
     Ok(())
 }
 
+fn ranked_store(ir: &Ir) -> Store {
+    let ranked: Vec<Vec<u16>> = (0..ir.ranked_count)
+        .map(|text| ir.get_text_units(text))
+        .collect();
+    let mut store = Store::new();
+    store.reset(ranked.iter().map(Vec::as_slice));
+    store.freeze_string_order();
+    store
+}
+
+fn search_compiler<'a>(ir: &'a Ir, store: &'a mut Store, settings: &Settings) -> Compiler<'a> {
+    let mut compiler = Compiler::new(ir, store, settings.compile);
+    compiler.workers = settings.workers;
+    compiler.is_native = settings.is_violation_reported;
+    compiler.json_files = settings.json_files.clone();
+    compiler.adopter = settings.adopter.clone();
+    compiler
+}
+
 pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> SearchOutcome {
     if settings.dfid.is_some() && (settings.checkpoint.is_some() || settings.recover.is_some()) {
         return SearchOutcome::Declined("unsupported: -checkpoint or -recover with -dfid".into());
@@ -5601,17 +5717,8 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         0
     };
     let model = &ir.model;
-    let ranked: Vec<Vec<u16>> = (0..ir.ranked_count)
-        .map(|text| ir.get_text_units(text))
-        .collect();
-    let mut store = Store::new();
-    store.reset(ranked.iter().map(Vec::as_slice));
-    store.freeze_string_order();
-    let mut compiler = Compiler::new(ir, &mut store, settings.compile);
-    compiler.workers = settings.workers;
-    compiler.is_native = settings.is_violation_reported;
-    compiler.json_files = settings.json_files.clone();
-    compiler.adopter = settings.adopter.clone();
+    let mut store = ranked_store(ir);
+    let mut compiler = search_compiler(ir, &mut store, settings);
     let context = match EngineContext::build(&mut compiler, ir) {
         Ok(context) => context,
         Err(error) => return SearchOutcome::Declined(describe(error)),
@@ -5663,6 +5770,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             "DFID with random draws, register writes, or JSON files".into(),
         );
     }
+    let portable_startup = !compiler.is_printing && compiler.adopted.is_empty();
     let is_distinct_read = compiler.is_distinct_read;
     let is_count_read = compiler.is_count_read;
     let is_trace_read = compiler.is_trace_read;
@@ -5716,8 +5824,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     let thread_count = settings
         .threads
         .min(std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
-    let is_shared = thread_count > 1
-        && !settings.is_debugged
+    let shareable = !settings.is_debugged
         && !is_ranking
         && !is_picking
         && !is_printing_on
@@ -5731,6 +5838,16 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         && !(model.is_recording_graph && context.is_live_registered)
         && !settings.is_live_checked
         && context.possible.is_empty();
+    let is_shared = shareable && thread_count > 1;
+    let distributed = settings.distributed.as_deref().filter(|_| {
+        shareable
+            && portable_startup
+            && program.delegated.is_empty()
+            && !model.is_recording_graph
+            && !settings.is_fingerprint_verified
+            && settings.test_evaluations.is_none()
+            && settings.test_progress_at.is_none()
+    });
     // TLCCache caches (TLC keeps one cache for the run, which the search's machine holds, and fills
     // it in the order it first evaluates each expression), or anything prints, draws or reads or
     // sets TLC's registers: a helper machine has none of the search's registers or generator.
@@ -5751,34 +5868,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         Canonicalizer::new(&machine.store, group, order)
     });
     let width = context.width;
-    let order: Vec<usize> = if context.view.is_some() {
-        vec![0]
-    } else {
-        ir.tlc_order.iter().map(|&index| index as usize).collect()
-    };
-    let states = States {
-        width,
-        key_width: if context.view.is_some() {
-            Some(1)
-        } else {
-            is_symmetric.then_some(width)
-        },
-        ids: Vec::new(),
-        keys: Vec::new(),
-        parents: Vec::new(),
-        fingerprints: Vec::new(),
-        set: FingerprintSet::new(
-            settings.is_fingerprint_verified
-                || model.is_recording_graph
-                || settings.dfid.is_some()
-                || settings.workers > 1,
-            settings.large_region_advice,
-        ),
-        order,
-        is_verified: settings.is_fingerprint_verified,
-        collisions: 0,
-        atom_answers: Mutex::new(Vec::new()),
-    };
+    let states = States::new(ir, &context, settings, is_symmetric);
     let mut search = Search::new(
         states,
         reporter,
@@ -6423,7 +6513,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         let mut level_start = (0, Instant::now(), 1);
         let mut sample_at = None;
         let started_at = Instant::now();
-        let mut progress_at = started_at + FIRST_PROGRESS;
+        let mut progress_at = started_at + settings.progress_interval.unwrap_or(FIRST_PROGRESS);
         // TLC's check of the temporal properties on the graph of the states expanded so far, where
         // it grew enough and the checks took little enough of the time: it skips the nodes of the
         // states not yet expanded, and the search stops where it finds a counterexample.
@@ -6551,19 +6641,27 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     1
                 };
                 let threads = thread_count.min(by_count.max(by_work)).min(states);
-                sample_at = (is_shared && per_state.is_none() && threads == 1 && states > 2)
+                let remote = distributed
+                    .filter(|_| states >= settings.minimum_shared_level)
+                    .map(|coordinator| (coordinator, coordinator.worker_count()))
+                    .filter(|(_, workers)| *workers > 0);
+                sample_at = (remote.is_none()
+                    && is_shared
+                    && per_state.is_none()
+                    && threads == 1
+                    && states > 2)
                     .then_some(expanding + 1);
-                if starts_level || threads > 1 {
+                if starts_level || remote.is_some() || threads > 1 {
                     level_start = (
                         expanding,
                         Instant::now(),
                         if is_shared { threads.max(1) as u32 } else { 1 },
                     );
                 }
-                if is_shared && threads > 1 {
+                if remote.is_some() || is_shared && threads > 1 {
                     debug_assert!(online.is_none() && search.held.is_none());
                     threads_used = threads_used.max(threads);
-                    if workers.is_empty() {
+                    if remote.is_none() && workers.is_empty() {
                         pool = Some(Pool::new(thread_count, NESTING_STACK_BYTES));
                         machine.limit_memo(memo_entries / thread_count);
                         workers = (0..thread_count)
@@ -6592,7 +6690,6 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         start: expanding,
                         end: level_end,
                         threads,
-                        pool: pool.as_ref().expect("the pool, started with the workers"),
                         number: search.level,
                         cursor: Padded(AtomicUsize::new(expanding)),
                         stop: Padded(AtomicUsize::new(
@@ -6606,10 +6703,17 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         is_graph_bounded: is_graph_bounded.get(),
                         stop_at: settings.stop_at,
                         test_progress_at: settings.test_progress_at,
+                        progress_interval: settings.progress_interval.unwrap_or(PROGRESS_INTERVAL),
                     };
                     let expanded = search.expand_level(
                         &mut machine,
-                        &mut workers[..threads],
+                        &mut workers,
+                        match remote {
+                            Some((coordinator, peers)) => Expansion::Remote(coordinator, peers),
+                            None => {
+                                Expansion::Threads(pool.as_ref().expect("the threads of the level"))
+                            }
+                        },
                         &context,
                         &level,
                         actions.map(Vec::as_slice),
@@ -6630,7 +6734,8 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         check_periodically(&mut machine, &mut search)?;
                     }
                     if Instant::now() >= progress_at {
-                        progress_at = Instant::now() + PROGRESS_INTERVAL;
+                        progress_at = Instant::now()
+                            + settings.progress_interval.unwrap_or(PROGRESS_INTERVAL);
                         if is_periodic {
                             check_periodically(&mut machine, &mut search)?;
                         }
@@ -6679,6 +6784,19 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             machine.is_print_raced = false;
             machine.is_worker_evaluating = false;
             if let Err(bail) = expanded {
+                if settings.distributed.is_some()
+                    && let Some(found) = &mut search.violation
+                {
+                    // A failed singleton block contributes neither successors nor an FP-set put.
+                    let admitted = search.states.parents.len() as u64 - search.new_states;
+                    let completed = expanding as u64;
+                    found.counts.generated =
+                        search.generated - search.initial_generated - search.successors + admitted
+                            - completed;
+                    found.counts.distinct = admitted;
+                    found.counts.queued = admitted - completed - 1;
+                    found.counts.depth = search.level + u64::from(admitted > level_end as u64);
+                }
                 if let Some(Found {
                     kind:
                         ViolationKind::Error {
@@ -6728,7 +6846,8 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 return Err(Bail(CANCELLED));
             }
             if expanding & 0xff == 0 && Instant::now() >= progress_at {
-                progress_at = Instant::now() + PROGRESS_INTERVAL;
+                progress_at =
+                    Instant::now() + settings.progress_interval.unwrap_or(PROGRESS_INTERVAL);
                 if is_periodic {
                     check_periodically(&mut machine, &mut search)?;
                 }
@@ -6816,6 +6935,11 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     };
     if let Some(reason) = checkpoint_declined {
         return SearchOutcome::Declined(reason.into());
+    }
+    if settings.distributed.is_some()
+        && let Err(reason @ (remote::BAD_REPLY | tla_values::transfer::UNENCODABLE)) = result
+    {
+        return SearchOutcome::Declined(reason.0.into());
     }
     let outcome = match result {
         Err(_)
@@ -9316,35 +9440,13 @@ mod tests {
             };
             before.add(&[state], &[], fingerprint, slot, -1);
         }
-        let mut thread = Candidates {
-            before: &before,
-            seen: FingerprintSet::new(true, None),
-            ids: Vec::new(),
-            keys: Vec::new(),
-            fingerprints: Vec::new(),
-            parents: Vec::new(),
-            deferred: Vec::new(),
-            collisions: 0,
-            claims: None,
-            claimed: Vec::new(),
-        };
+        let mut thread = Candidates::new(&before, None);
         for (state, fingerprint, index) in [(5, 0, 0), (6, 1, 1)] {
             let slot = Reached::find(&mut thread, &[state], fingerprint).expect("a state before");
             assert_eq!(Reached::index(&thread, slot), index);
         }
         let own = verified_states();
-        let mut thread = Candidates {
-            before: &own,
-            seen: FingerprintSet::new(true, None),
-            ids: Vec::new(),
-            keys: Vec::new(),
-            fingerprints: Vec::new(),
-            parents: Vec::new(),
-            deferred: Vec::new(),
-            collisions: 0,
-            claims: None,
-            claimed: Vec::new(),
-        };
+        let mut thread = Candidates::new(&own, None);
         for (state, fingerprint) in [(7, 2), (8, 0)] {
             let Err(slot) = Reached::find(&mut thread, &[state], fingerprint) else {
                 panic!("a thread found a state before it reached it");

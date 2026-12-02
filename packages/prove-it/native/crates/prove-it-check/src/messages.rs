@@ -270,6 +270,7 @@ pub fn is_controlled_code(code: i32) -> bool {
 
 pub struct Printer<'o> {
     pub is_tool: bool,
+    pub distributed_workers: Option<Vec<tla_engine::distributed::WorkerStats>>,
     is_warning_enabled: bool,
     warnings: HashSet<String>,
     out: BufWriter<&'o mut dyn Write>,
@@ -299,6 +300,7 @@ impl<'o> Printer<'o> {
     pub fn new(is_tool: bool, is_warning_enabled: bool, output: &'o mut Output<'_>) -> Self {
         Self {
             is_tool,
+            distributed_workers: None,
             is_warning_enabled,
             warnings: HashSet::new(),
             out: BufWriter::new(&mut *output.out),

@@ -1,12 +1,16 @@
 # Distributed model checking: a design
 
-Prove It has no counterpart of TLC's distributed mode, which spreads one check over several
-machines. This is the plan for one. Nothing here is built into the engine yet; `tools/distributed`
-is a prototype of the protocol on a stand-in transition system, described at the end.
+The native engine distributes level-synchronous safety checking across worker processes. The
+coordinator holds the fingerprint set, trace and frontier. Fingerprint shards and coordinated
+checkpoints remain future work. The standalone protocol prototype is described in section 9.
 
-TLC's side is read from `tlaplus/tlaplus` at `TLC_COMMIT`, `tlc2/tool/distributed/`. No run of
-distributed TLC was recorded for this document: every claim about what TLC prints is from its
-source, and is marked where a recording has to settle it first.
+The TLC reference is `tlaplus/tlaplus` at `TLC_COMMIT`, under `tlc2/tool/distributed/`.
+The pinned revision (`d8fb231`) no longer exports its default `MultiFPSet` over RMI. The
+stock server starts and computes initial states, but worker registration fails with
+`NotSerializableException`. To record completed checks with the same server and worker, the
+oracle used `-fpbits 0` and `-Dtlc2.tool.fp.FPSet.impl=ExportedMemFPSet`, a subclass of TLC's
+`MemFPSet` that calls `UnicastRemoteObject.exportObject(this, 0)` in its constructor. The
+subclass inherits all fingerprint and counting methods.
 
 ## 1. What TLC does
 
@@ -54,18 +58,25 @@ two (`DynamicFPSetManager`). The low bits of the fingerprint choose the server.
 - The server itself: `-checkpoint` and `-recover` as in the one-machine checker; the server's
   checkpoint asks each fingerprint server to write its own (`fpSetManager.checkpoint`).
 
-**What it leaves out.** `TLCApp` has no liveness checking, rejects `TLCGet` and `TLCSet`
-(`TLC_FEATURE_UNSUPPORTED`, "TLCSet & TLCGet operators not supported by distributed TLC."), and
-ignores `-coverage` with a warning.
+**What it leaves out.** TLC silently passes a model whose only violation is a temporal property.
+An uninitialized `TLCGet(1)` during initialization produces `TLC_FEATURE_UNSUPPORTED` ("TLCSet &
+TLCGet operators not supported by distributed TLC."). Other calls can fail through Java's
+overrides or during worker expansion. TLC ignores `-coverage` with a warning.
 
 **What it prints.** Besides the one-machine checker's lines: `TLC server at <host> is ready`,
 `Registration for worker at <uri> completed`, `<n> out of <m> FPSet server(s) registered`,
 `TLC worker connection lost <uri>`, and per worker at the end `Worker: <uri> Sent: <n> Rcvd: <n>
 CacheRatio: <r>`. The order states are found in depends on which worker answers first, so the
 number of states generated, the trace reported for a violation, and which of two violations is
-reported can differ from run to run. Generated states are `workerStatesGenerated +
-fpSetManager.getStatesSeen()` (`TLCServer.getStatesGenerated`), which is not the one-machine
-count; a recording has to say by how much.
+reported can differ from run to run.
+
+For a successful run with a coordinator-local fingerprint set, TLC reports the distinct count
+plus the total number of successors generated, minus one per completed worker request.
+`NonDistributedFPSetManager.getStatesSeen()` returns the set size. Each
+`NextStateResult.getStatesComputedDelta()` subtracts the number of fingerprint sets (one) from
+the raw successor count. On the corpus `Counter` fixture with `-deadlock`, one worker expanded
+four successive singleton blocks and generated three successors. TLC printed
+`3 states generated, 4 distinct states found, 0 states left on queue.` The depth was four.
 
 ## 2. What compatible means here
 
@@ -77,8 +88,7 @@ first two proposed and the third declined:
    Spec`, `... tlc2.tool.distributed.TLCWorker <host>` and `...
    tlc2.tool.distributed.fp.DistributedFPSet <host>` launch the three roles, with TLCApp's options
    and the `-Dtlc2.tool.distributed.*` properties (`TLCServer.port`, `.expectedFPSetCount`,
-   `.report`, `.vetoCleanup`; `TLCWorker.threadCount`). `args.rs` accepts two main classes today
-   (`JAVA_MAIN_CLASSES`); these are three more. A script that starts distributed TLC starts
+   `.report`, `.vetoCleanup`; `TLCWorker.threadCount`). A script that starts distributed TLC starts
    distributed Prove It by changing `java -cp tla2tools.jar` to `prove-it`.
 2. **Same output where TLC's is determined.** The verdict, the distinct states, the depth, the
    lines above in TLC's words, and exit codes. For what TLC leaves to timing, Prove It prints one
@@ -86,8 +96,8 @@ first two proposed and the third declined:
    in order, which is the one-worker search's order (section 3). Parity then compares what is
    determined exactly, and checks the rest for membership: the reported trace is a real
    counterexample of the same invariant, and the generated count is one TLC's formula gives for
-   some schedule. Whether the one-worker order's generated count is reachable by TLC's formula is
-   the open question a recording answers; if it is not, the run declines the count's line.
+   some schedule. In a completed singleton-block schedule the generated count is the number of
+   generated successors.
 3. **Not the same wire.** A Prove It worker cannot serve a Java `TLCServer`, nor the reverse.
    RMI's wire format is Java object serialization of `TLCState`, of TLC's `Value` classes, and of
    the `IFPSetManager` object itself, which the server ships to the workers as code-carrying
@@ -96,8 +106,8 @@ first two proposed and the third declined:
    declined: a Prove It role that is contacted by a JVM peer answers nothing RMI understands, and
    the JVM side fails with its own connection error.
 
-The features TLC leaves out stay out, with TLC's messages: a spec with a liveness property or
-`TLCGet`/`TLCSet` gets what `TLCServer` prints for it.
+The native server declines liveness and unsupported register operations. Fingerprint servers and
+distributed checkpoint and recovery requests also decline until those milestones are implemented.
 
 ## 3. Partitioning the work
 
@@ -126,22 +136,15 @@ one-worker search's whatever the machines, their number, or their failures. That
 section 2 leans on, and it is one TLC's distributed mode does not have.
 
 **What a worker may assume is seen.** A thread today reads `before`, the states found before the
-level, to drop duplicates early. A remote worker has no `before`. It drops a successor only if it
-is in the worker's own cache of fingerprints it has already returned in this level; TLC's worker
-does the same with its cache. The cache keeps, for each fingerprint, the earliest run the worker
-returned it in, and drops a successor only where that run is the current one or an earlier one: a
-run handed back by a lost worker can reach a worker that has already answered later runs, and
-taking its states for returned would give them a later run's parent (the prototype's
-`keeps_the_first_parent_when_a_run_comes_late`). Duplicates of earlier levels travel to the coordinator and die in
-the merge. Section 4's `ContainsBlock` lets a worker filter against the shards first, which is
-TLC's `containsBlock`; it is an optimization only, since a state another run finds in the same
-level is not in any shard yet.
+level, to drop duplicates early. A remote worker has no `before`. It can drop duplicates within a
+run. It starts the next run with an empty candidate set, including when accepting a run reclaimed
+from a disconnected worker. The ordered merge drops duplicates of earlier runs and levels.
+Section 4's proposed `ContainsBlock` would let a worker filter against the shards first.
 
-**Invariants are checked on the worker**, as TLC does, and once per state per worker rather than
-once per state: the `Claims` table that lets threads split that work is shared memory and has no
-cheap remote counterpart. A violation's report is the reply's; the coordinator stops the level at
-the first run, in order, whose reply holds one, discards later runs, and expands that state again
-itself for the trace, as the threaded search does at `stop`.
+**Invariant checks.** The worker checks candidates in its run. A failure truncates its reply at
+the last fully expanded parent. During the ordered merge the coordinator reaches the first such
+parent and replays its expansion against the authoritative fingerprint set. This produces the
+same trace even when another worker returned a later failure first.
 
 **Values on the wire.** Workers and coordinator each intern values in a store of their own, so
 ids mean nothing across processes. States travel in `tla_values::transfer`'s encoding, the one
@@ -191,29 +194,32 @@ port TLC's registry would have used (10997), so the same firewall rules serve. N
 connection is needed until `ContainsBlock` is built. The standard library's `TcpStream` is enough;
 there is no dependency to add.
 
-A message is a frame: a 4-byte little-endian length, a 1-byte kind, the payload. Payloads are
-little-endian integers and `transfer`'s words. The kinds:
+Each frame starts with a 4-byte little-endian length and a 1-byte kind. Payloads use little-endian
+integers and `transfer`'s words. The first implementation uses the worker messages. Shard messages
+and idle probes below are planned.
 
 | Kind | From | Payload |
 |---|---|---|
-| `Hello` | worker, shard | protocol version, role, Prove It version, host name and port for TLC's lines |
-| `Welcome` | coordinator | fingerprint polynomial, shard count, `-deadlock`, and for a worker the spec's and configuration's bytes and every module they extend (TLC's `getFile`) |
+| `Hello` | worker | protocol version, role, Prove It version |
+| `Welcome` | coordinator | linked model IR including configuration and imported modules, fingerprint polynomial, root module and evaluator settings |
+| `Ready` / `Declined` | worker | registration after compiling the model, or a refusal |
 | `Expand` | coordinator | level number, run number, the run's states |
-| `Expanded` | worker | level and run numbers, successor counts, candidates, the first failure if any |
+| `Expanded` | worker | level and run numbers, number of completed parents, successor counts and candidates for those parents |
 | `PutBlock` / `ContainsBlock` | coordinator / worker | fingerprints |
 | `Bits` | shard | one bit a fingerprint |
 | `Load` | coordinator | fingerprints to rebuild a shard from (section 6) |
 | `Checkpoint` / `Committed` | coordinator / shard | checkpoint name |
 | `Ping` / `Pong` | either | none |
-| `Exit` | coordinator | whether to delete the shard's files |
+| `Exit` | coordinator | end the worker session |
 
 `Hello` carries the Prove It version because a worker must compile the spec to the same program as
 the coordinator: a version mismatch is refused at `Welcome` rather than discovered as a wrong
-fingerprint. A worker compiles the spec from the bytes in `Welcome`, never from its own disk.
+fingerprint. The coordinator parses and links the spec once. Each worker compiles its own program
+from `Welcome` and can run from a directory without any spec files.
 
 A frame larger than a peer will take is the case TLC's block halving handles. Here the
-coordinator caps a run's encoded size when it cuts it, and a worker splits a reply over the cap
-into several `Expanded` frames with a continuation flag, so no retry is needed.
+sender splits a large `Welcome`, `Expand` or `Expanded` message over 1 MiB frames with a
+continuation flag. The receiver reassembles the whole message before acting on it.
 
 There is no authentication or encryption, as in TLC's RMI. The roles bind where TLC's do and the
 documentation says what TLC's says: run it on a network you trust.
@@ -257,15 +263,14 @@ and `Rcvd` figures, which count what each worker was sent.
 
 ## 7. Order of work
 
-1. `tlc2.tool.distributed.TLCServer` as a main class with TLCApp's options, run on one machine
-   with no workers allowed to register: the option table, TLC's server lines, its refusals
-   (liveness, `TLCGet`). Record distributed TLC's output on the corpus first; this settles the
-   generated count (section 2).
-2. `Expand`/`Expanded` behind `expand_level`, the remote worker as a third kind of `Reached`
-   beside the thread's `Candidates`. Parity: the state log with two local worker processes is
-   byte-identical to the one-thread log, the same acceptance used for multi-threaded search.
-3. Worker loss and joining, tested by killing worker processes at fixed states (the
-   `PROVE_IT_STOP_AT` pattern).
+1. Native dispatch for the server, worker and fingerprint server main classes, with TLCApp's
+   option table and refusals. The server and worker run with the fingerprint set on the coordinator.
+2. `Expand`/`Expanded` behind `expand_level`. Two local worker processes must produce the same
+   state log, byte for byte, as `-workers 1 -noTE` with the same `-fp`. Using `-tool` for both
+   runs also works. Distributed TLC omits trace-exploration modules. The ordinary checker loads
+   them by default, adding their strings to the state log's rank table before the first state.
+3. Worker loss and joining. Process tests hold replies open so they can kill or register a worker
+   with a particular run in flight.
 4. Shards: `PutBlock` in place of `fill`'s threads, then `Load`.
 5. Distributed checkpoint (`Checkpoint` / `Committed` over the native `-checkpoint` / `-recover`).
 6. `ContainsBlock` from workers, if step 2's measurements show duplicates of earlier levels
@@ -273,7 +278,6 @@ and `Rcvd` figures, which count what each worker was sent.
 
 ## 8. Open questions
 
-- **The generated count** distributed TLC prints, against the one-worker count (section 2).
 - **Whether the barrier costs too much across machines.** A level's merge is serial on the
   coordinator (10 to 25% of a level on Commit at four threads). With remote
   workers the expansion side scales and the merge does not. Shards parallelize its lookups; the

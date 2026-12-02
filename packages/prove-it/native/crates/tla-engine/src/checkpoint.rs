@@ -184,7 +184,7 @@ fn read_from(input: &mut impl Read) -> io::Result<Saved> {
     })
 }
 
-fn write_shared(out: &mut impl Write, shared: &SharedStates) -> io::Result<()> {
+pub(crate) fn write_shared(out: &mut impl Write, shared: &SharedStates) -> io::Result<()> {
     out.write_all(&shared.values.count.to_le_bytes())?;
     write_i32s(out, &shared.values.words)?;
     write_u64(out, shared.values.strings.len() as u64)?;
@@ -197,7 +197,7 @@ fn write_shared(out: &mut impl Write, shared: &SharedStates) -> io::Result<()> {
     write_i32s(out, &shared.states)
 }
 
-fn read_shared(input: &mut impl Read) -> io::Result<SharedStates> {
+pub(crate) fn read_shared(input: &mut impl Read) -> io::Result<SharedStates> {
     let mut count = [0u8; 4];
     input.read_exact(&mut count)?;
     let words = read_i32s(input)?;
@@ -241,7 +241,7 @@ fn write_u64(out: &mut impl Write, value: u64) -> io::Result<()> {
     out.write_all(&value.to_le_bytes())
 }
 
-fn read_u64(input: &mut impl Read) -> io::Result<u64> {
+pub(crate) fn read_u64(input: &mut impl Read) -> io::Result<u64> {
     let mut bytes = [0u8; 8];
     input.read_exact(&mut bytes)?;
     Ok(u64::from_le_bytes(bytes))
@@ -253,7 +253,7 @@ fn read_i32(input: &mut impl Read) -> io::Result<i32> {
     Ok(i32::from_le_bytes(bytes))
 }
 
-fn read_length(input: &mut impl Read) -> io::Result<usize> {
+pub(crate) fn read_length(input: &mut impl Read) -> io::Result<usize> {
     usize::try_from(read_u64(input)?).map_err(|_| malformed("a length past memory"))
 }
 

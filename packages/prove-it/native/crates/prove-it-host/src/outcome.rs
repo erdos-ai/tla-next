@@ -60,6 +60,7 @@ pub fn get_settings(words: &[i32], state_log: String) -> Result<Settings, String
         return Err("the settings must hold nine numbers".into());
     };
     Ok(Settings {
+        distributed: None,
         dfid: None,
         compile: Options {
             is_memo_off: memo_off != 0,
@@ -79,6 +80,7 @@ pub fn get_settings(words: &[i32], state_log: String) -> Result<Settings, String
         test_memo_entries: None,
         test_evaluations: None,
         test_progress_at: None,
+        progress_interval: None,
         is_dumped: false,
         is_dot_dumped: false,
         is_continued: false,

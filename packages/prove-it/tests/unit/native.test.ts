@@ -43,6 +43,19 @@ const expectChecked = (run: ReturnType<typeof checkCommit>) => {
 };
 
 describe("the native engine", () => {
+  it.if(ADDON !== undefined).each([
+    ["bun", SOURCE_CLI],
+    ["node", BUILT_CLI],
+  ])(
+    "dispatches the distributed worker CLI in %s",
+    (runtime, cli) => {
+      const main = "tlc2.tool.distributed.TLCWorker";
+      const result = spawnSync(runtime, [cli, main], { encoding: "utf8" });
+      expect(result.stdout + result.stderr).toContain(`Usage: java ${main} host`);
+    },
+    SPAWN_LIMIT_MS,
+  );
+
   it.if(WASM !== undefined)(
     "shares the browser engine among concurrent first checks",
     () => {

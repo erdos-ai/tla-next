@@ -136,6 +136,9 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
         };
     }
     match launch.main_class.as_str() {
+        crate::distributed::SERVER | crate::distributed::WORKER | crate::distributed::FP_SET => {
+            crate::distributed::run(&launch.main_class, &launch.args, &launch.java, output)
+        }
         "tlc2.TLC" => match &launch.java.unmodelled_property {
             Some(property) => not_native(output, &format!("the system property {property}")),
             None => check_specs(&launch.args, &launch.java, true, output),
@@ -180,7 +183,7 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
         other => {
             let _ = writeln!(
                 output.err,
-                "Error: tla-ts runs the Java classes tlc2.TLC, tlc2.REPL, tla2sany.SANY, tla2sany.xml.XMLExporter, tla2tex.TLA and pcal.trans, not {other}."
+                "Error: tla-ts runs the Java classes tlc2.TLC, tlc2.REPL, tlc2.tool.distributed.TLCServer, tlc2.tool.distributed.TLCWorker, tlc2.tool.distributed.fp.DistributedFPSet, tla2sany.SANY, tla2sany.xml.XMLExporter, tla2tex.TLA and pcal.trans, not {other}."
             );
             1
         }
@@ -303,6 +306,15 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
             return 1;
         }
     };
+    check_parsed(parsed, java, is_tlc, output)
+}
+
+pub(crate) fn check_parsed(
+    parsed: Parsed,
+    java: &Java,
+    is_tlc: bool,
+    output: &mut Output<'_>,
+) -> i32 {
     let is_raised = parsed
         .get_codes("-maxSetSize")
         .iter()
@@ -401,6 +413,7 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
         let outcome = crate::transaction::run(output, |staged| {
             let _tokens = tla_front::lexer::SharedTokens::start();
             let mut printer = Printer::new(parsed.has("-tool"), !parsed.has("-nowarning"), staged);
+            printer.distributed_workers = parsed.distributed.then(Vec::new);
             printer.suppressed = parsed.get_codes("-suppressMessages");
             printer.as_errors = parsed.get_codes("-messagesAsErrors");
             printer.is_diff_trace = parsed.has("-difftrace");
@@ -408,12 +421,10 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
             if printed {
                 printer.line("");
             }
-            for _ in 0..parsed.count_fpmem_absolute() {
-                printer.line(
-                    "Using -fpmem with an abolute memory value has been deprecated. Please \
-                     allocate memory for the TLC process via the JVM mechanisms and use -fpmem \
-                     to set the fraction to be used for fingerprint storage.",
-                );
+            if !parsed.distributed {
+                for _ in 0..parsed.count_fpmem_absolute() {
+                    printer.line(crate::args::ABSOLUTE_FPMEM_NOTICE);
+                }
             }
             if paths.len() > 1 {
                 let name = platform.file_name(path).to_string();
@@ -443,10 +454,23 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
             };
             // TLC deletes its metadir, checkpoint and all, once a run finds no error, and keeps
             // it otherwise (`ModelChecker.cleanup`).
-            if let Some(metadir) = printer.metadir.take().filter(|_| exit_code == SUCCESS) {
+            if let Some(metadir) = printer.metadir.take().filter(|_| {
+                exit_code == SUCCESS
+                    && !(parsed.distributed && crate::distributed::keep_metadir(java))
+            }) {
                 std::fs::remove_dir_all(metadir).ok();
             }
-            exit_code
+            if parsed.distributed
+                && matches!(
+                    exit_code,
+                    DEADLOCK | SAFETY_VIOLATION | ASSUMPTION_VIOLATION | LIVENESS_VIOLATION
+                )
+            {
+                crate::distributed::completed(&mut printer);
+                SUCCESS
+            } else {
+                exit_code
+            }
         });
         printed |= outcome.printed();
         exit_codes.push(outcome.status());
@@ -466,7 +490,7 @@ fn print_welcome(printer: &mut Printer) {
     printer.print(code::VERSION, Level::None, &version_message());
 }
 
-fn package_version() -> &'static str {
+pub(crate) fn package_version() -> &'static str {
     const PACKAGE: &str = include_str!("../../../../package.json");
     PACKAGE
         .split_once("\"version\": \"")
@@ -521,6 +545,8 @@ pub(crate) enum Event {
     DfidLevel(u32, u64, u64),
     DfidContinued(Box<DfidContinuedReport>),
     InitialStatesStarted,
+    Distributed(tla_engine::distributed::Notice),
+    WorkerStats(Vec<tla_engine::distributed::WorkerStats>),
     InitialStatesProgress(u64),
     InitialStates(u64, u64),
     Progress(u64, u64, u64, u64),
@@ -557,6 +583,7 @@ pub(crate) struct ContinuedReport {
 
 pub(crate) struct Relay<'ir> {
     sender: mpsc::Sender<Event>,
+    server: Option<Arc<tla_engine::distributed::Coordinator>>,
     pub(crate) debugger: Option<crate::debug::Session>,
     is_misprinted: bool,
     is_periodic: bool,
@@ -600,6 +627,7 @@ impl<'ir> Relay<'ir> {
     ) -> Self {
         Relay {
             sender,
+            server: None,
             debugger: None,
             is_misprinted: false,
             is_periodic: false,
@@ -833,6 +861,14 @@ impl Reporter for Relay<'_> {
 
     fn initial_states(&mut self, generated: u64, distinct: u64) {
         let _ = self.sender.send(Event::InitialStates(generated, distinct));
+        if let Some(server) = &self.server
+            && let Err(error) = server.wait_for_workers(1)
+        {
+            self.is_declined = true;
+            let _ = self.sender.send(Event::Declined(format!(
+                "distributed worker registration: {error}"
+            )));
+        }
     }
 
     // TLC evaluates the `_PERIODIC` expression in `doPeriodicWork` just before it prints its
@@ -1601,7 +1637,9 @@ fn check_spec(
             Some(path)
         }
     };
-    print_welcome(printer);
+    if !args.distributed {
+        print_welcome(printer);
+    }
     // TLC reads the checkpoint's intern table first, before its banner
     // (`UniqueString.internTbl.recover`), from `<directory>/vars.chkpt`, a path java.io.File
     // normalizes; the binary recovers from none, and reports why it can't read the file.
@@ -1658,7 +1696,10 @@ fn check_spec(
     }
     match &simulation {
         Some(simulation) => print_banner(printer, simulation.seed, workers),
-        None => print_startup_banner(printer, fingerprint_index, seed, workers, dfid.is_some()),
+        None if !args.distributed => {
+            print_startup_banner(printer, fingerprint_index, seed, workers, dfid.is_some())
+        }
+        None => {}
     }
     let directories = get_module_directories(printer.host.platform(), main_file, &java.libraries);
     let config_path = match find_config(
@@ -2248,6 +2289,28 @@ fn check_spec(
             return report_not_native(printer, &format!("the engine IR doesn't decode: {error}"));
         }
     };
+    if args.distributed && !ir.model.action_properties.is_empty() {
+        return report_not_native(
+            printer,
+            "an action property that distributed TLC checks only on unseen successors",
+        );
+    }
+    if args.distributed
+        && (!ir.model.postconditions.is_empty()
+            || !ir.model.possible.is_empty()
+            || config.periodic.is_some())
+    {
+        return report_not_native(
+            printer,
+            "postconditions, possible predicates or periodic expressions in distributed TLC",
+        );
+    }
+    if args.distributed && !ir.model.live_formula.is_empty() {
+        return report_not_native(
+            printer,
+            "distributed TLC does not check liveness properties",
+        );
+    }
     // TLC reports again each Java override it loaded as it processes each invariant of the
     // command line: `TLCDebuggerExpression.process` runs `processModuleOverrides` over every
     // module once more for the module it makes, after the constant definitions, which the
@@ -2542,6 +2605,51 @@ fn check_spec(
     for message in &front.override_messages {
         print_startup_message(printer, message);
     }
+    if args.distributed
+        && ir.builtins.iter().any(|builtin| {
+            matches!(
+                &*ir.texts[builtin.name as usize],
+                "TLCGet" | "TLCSet" | "TLCGetOrDefault" | "TLCGetAndSet"
+            )
+        })
+    {
+        if !crate::distributed::initial_register_read(&ir) {
+            return report_not_native(
+                printer,
+                "TLCSet & TLCGet operators not supported by distributed TLC.",
+            );
+        }
+        printer.print(
+            code::COMPUTING_INIT,
+            Level::None,
+            "Computing initial states...",
+        );
+        printer.print(
+            2156,
+            Level::Error,
+            "TLCSet & TLCGet operators not supported by distributed TLC.",
+        );
+        if printer.is_tool {
+            print_progress(
+                printer,
+                &Statistics {
+                    generated: 0,
+                    distinct: 0,
+                    queued: 0,
+                    depth: 1,
+                },
+                Some(start),
+            );
+        }
+        printer.print(
+            code::STATS,
+            Level::None,
+            "0 states generated, 0 distinct states found, 0 states left on queue.",
+        );
+        print_finished(printer, start);
+        crate::distributed::completed(printer);
+        return SUCCESS;
+    }
     ir.model.random_seed = seed as u64;
     ir.model.fingerprint_index = fingerprint_index;
     // The root module's name is the spec file's, as SANY requires.
@@ -2554,7 +2662,9 @@ fn check_spec(
                 .position(|text| &**text == stem)
         })
         .map(|position| position as tla_ir::TextId);
-    if args.has("-deadlock") {
+    if args.distributed {
+        ir.model.check_deadlock = !args.has("-deadlock");
+    } else if args.has("-deadlock") {
         ir.model.check_deadlock = false;
     }
     if ir.model.actions.is_empty() {
@@ -2785,8 +2895,17 @@ fn check_spec(
     } else {
         JsonFiles::Host(Arc::new(HostFiles::new(printer.host.spec_files_read())))
     };
-    let settings = Settings {
+    let mut settings = Settings {
         dfid,
+        progress_interval: args
+            .distributed
+            .then(|| crate::distributed::report_interval(java))
+            .flatten(),
+        state_log: printer
+            .host
+            .is_file_system()
+            .then(|| printer.host.get_variable("PROVE_IT_STATE_LOG"))
+            .flatten(),
         is_violation_reported: true,
         is_failed_startup_retried: config
             .substitutions
@@ -2834,6 +2953,29 @@ fn check_spec(
     });
     let threads = settings.threads;
     let (sender, receiver) = mpsc::channel();
+    let mut ready_host = None;
+    if args.distributed {
+        let port = crate::distributed::port(java).expect("checked server port");
+        let notices = sender.clone();
+        let server = match tla_engine::distributed::Coordinator::listen(
+            ("0.0.0.0", port),
+            crate::distributed_worker::welcome(&ir, &settings),
+            Arc::new(move |notice| {
+                let _ = notices.send(Event::Distributed(notice));
+            }),
+        ) {
+            Ok(server) => server,
+            Err(reason) => {
+                return report_not_native(printer, &format!("distributed listener: {reason}"));
+            }
+        };
+        ready_host = Some(if port == 0 {
+            format!("127.0.0.1:{}", server.local_addr().port())
+        } else {
+            crate::distributed::hostname(printer.host)
+        });
+        settings.distributed = Some(Arc::new(server));
+    }
     let is_tool = printer.is_tool;
     let is_plain = printer.host.is_plain();
     // How many initial states TLC generated, which TLCGet("stats") reports.
@@ -2852,6 +2994,10 @@ fn check_spec(
         .iter()
         .any(|substitution| substitution.module.is_some());
     let ir_ref: &tla_ir::Ir = &ir;
+    let report_interval = settings.progress_interval;
+    let mut waiting_since: Option<Instant> = None;
+    let mut waiting_initial = 0;
+    let mut last_progress = (0, 0);
     let (outcome, assumed_printed, (dumped, dotted)) = alongside(
         move || {
             let ir = ir_ref;
@@ -2863,6 +3009,7 @@ fn check_spec(
                 workers,
                 front.startup_messages,
             );
+            relay.server = settings.distributed.clone();
             relay.is_periodic = is_periodic;
             relay.is_dumped = is_dumped && dot.is_none();
             relay.dot = dot;
@@ -2872,6 +3019,10 @@ fn check_spec(
             relay.checkpoint_pause = checkpoint_pause;
             relay.debugger = session;
             let outcome = search(ir, &settings, &mut relay);
+            if let Some(server) = &relay.server {
+                let _ = relay.sender.send(Event::WorkerStats(server.statistics()));
+            }
+            drop(settings);
             let (dumped, dotted) = match relay.dotted {
                 Some(Ok(graph)) => (Some(Ok(())), Some(graph)),
                 Some(Err(reason)) => (Some(Err(reason)), None),
@@ -2886,9 +3037,29 @@ fn check_spec(
                     Ok(event) => event,
                     Err(_) => {
                         printer.flush();
-                        let received = match crate::transaction::get_hold_left() {
+                        let waiting_report = waiting_since
+                            .zip(report_interval)
+                            .map(|(since, interval)| interval.saturating_sub(since.elapsed()));
+                        let next_report = waiting_report.or_else(crate::transaction::get_hold_left);
+                        let received = match next_report {
                             Some(left) => match receiver.recv_timeout(left) {
-                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    if waiting_since.is_some() {
+                                        crate::distributed::periodic_progress(
+                                            printer,
+                                            &Statistics {
+                                                generated: waiting_initial,
+                                                distinct: waiting_initial,
+                                                queued: waiting_initial,
+                                                depth: 1,
+                                            },
+                                            report_interval.expect("distributed report interval"),
+                                            &mut last_progress,
+                                        );
+                                        waiting_since = Some(Instant::now());
+                                    }
+                                    continue;
+                                }
                                 received => received.map_err(|_| ()),
                             },
                             None => receiver.recv().map_err(|_| ()),
@@ -2900,6 +3071,11 @@ fn check_spec(
                     }
                 };
                 match event {
+                    Event::Distributed(notice) => {
+                        waiting_since = None;
+                        crate::distributed::print_notice(printer, notice);
+                    }
+                    Event::WorkerStats(stats) => printer.distributed_workers = Some(stats),
                     Event::DfidLevel(level, generated, distinct) => {
                         printer.print(2205, Level::None, &format!("Starting level {level}: {generated} states generated, {distinct} distinct states found."));
                     }
@@ -2958,20 +3134,43 @@ fn check_spec(
                     ),
                     Event::InitialStates(generated, distinct) => {
                         initial_generated = generated;
-                        if dfid.is_some() {
+                        if let Some(host) = &ready_host {
+                            waiting_initial = distinct;
+                            waiting_since = Some(Instant::now());
+                            let date = printer.date();
+                            printer.print(code::INIT_GENERATED_1, Level::None, &format!("Finished computing initial states: {distinct} distinct state(s) generated at {date}."));
+                            printer.print(
+                                7000,
+                                Level::None,
+                                &format!("TLC server at {host} is ready ({date})"),
+                            );
+                            crate::transaction::stream_now();
+                            printer.flush();
+                        } else if dfid.is_some() {
                             printer.print(2208, Level::None, &format!("Finished computing initial states: {generated} states generated, with {distinct} of them distinct."));
                         } else {
                             print_initial_states(printer, generated, distinct);
                         }
                     }
                     Event::Progress(generated, distinct, queued, depth) => {
-                        let statistics = Statistics {
+                        let mut statistics = Statistics {
                             generated,
                             distinct,
                             queued,
                             depth,
                         };
-                        print_progress(printer, &statistics, Some(start));
+                        if let Some(interval) = report_interval {
+                            statistics.generated =
+                                generated.saturating_sub(initial_generated) + queued;
+                            crate::distributed::periodic_progress(
+                                printer,
+                                &statistics,
+                                interval,
+                                &mut last_progress,
+                            );
+                        } else {
+                            print_progress(printer, &statistics, Some(start));
+                        }
                         printer.flush();
                     }
                     Event::LivenessStarted(branches, states, statistics) => {
@@ -3073,6 +3272,14 @@ fn check_spec(
             counts.initial_generated
         }
     };
+    if args.distributed
+        && matches!(
+            outcome,
+            SearchOutcome::AssumptionFailed { .. } | SearchOutcome::AssumptionViolated { .. }
+        )
+    {
+        return report_not_native(printer, "a failing assumption in distributed TLC");
+    }
     let is_stateless = matches!(
         outcome,
         SearchOutcome::Declined(_)
@@ -4027,8 +4234,17 @@ fn check_spec(
             };
         }
     };
-    let optimistic = optimistic_probability(counts.distinct, counts.generated);
-    let distance = if dfid.is_some() {
+    let optimistic = if args.distributed {
+        0.0
+    } else {
+        optimistic_probability(counts.distinct, counts.generated)
+    };
+    let distance = if args.distributed {
+        Some(crate::summary::minimum_fingerprint_distance(
+            &fingerprints,
+            threads,
+        ))
+    } else if dfid.is_some() {
         crate::summary::dfid_fingerprint_distance(&fingerprints)
     } else {
         fingerprint_distance(counts.distinct, counts.generated, &fingerprints, threads)
@@ -4044,12 +4260,16 @@ fn check_spec(
             )
         })
         .unwrap_or_default();
-    let actual = if dfid.is_some() && counts.generated == 0 && counts.distinct == 0 {
-        "\n  based on the actual fingerprints:  val = 0.0".to_string()
-    } else {
-        actual
-    };
+    let actual =
+        if counts.distinct == 0 && (args.distributed || dfid.is_some() && counts.generated == 0) {
+            "\n  based on the actual fingerprints:  val = 0.0".to_string()
+        } else {
+            actual
+        };
     printer.outcome.status = Some("success");
+    if let Some(workers) = printer.distributed_workers.as_mut().map(std::mem::take) {
+        crate::distributed::print_stats(printer, &workers);
+    }
     printer.print(
         code::SUCCESS,
         Level::None,
@@ -4059,10 +4279,20 @@ fn check_spec(
         ),
     );
     let statistics = Statistics {
-        generated: counts.generated,
+        // TLC's singleton-block schedule subtracts one per expanded state and adds the
+        // final fingerprint-set size, leaving all successor generations, excluding Init.
+        generated: if args.distributed {
+            counts.generated - counts.initial_generated
+        } else {
+            counts.generated
+        },
         distinct: counts.distinct,
         queued: counts.queued,
-        depth: counts.depth,
+        depth: if args.distributed && counts.distinct == 0 {
+            0
+        } else {
+            counts.depth
+        },
     };
     if dfid.is_some() {
         printer.outcome.counts = statistics.counts();
@@ -4082,10 +4312,15 @@ fn check_spec(
         return SUCCESS;
     }
     print_statistics(printer, &statistics, start);
-    if let Some(summary) = out_degree_summary(&counts.out_degrees) {
+    if !args.distributed
+        && let Some(summary) = out_degree_summary(&counts.out_degrees)
+    {
         printer.print(code::STATE_GRAPH_OUTDEGREE, Level::None, &summary);
     }
     print_finished(printer, start);
+    if args.distributed {
+        crate::distributed::completed(printer);
+    }
     SUCCESS
 }
 
@@ -4146,9 +4381,15 @@ pub(crate) fn print_statistics(printer: &mut Printer, statistics: &Statistics, s
     if let Some(messages) = printer.coverage.take() {
         coverage::print(printer, &messages);
     }
-    if printer.is_tool {
+    if let Some(workers) = printer.distributed_workers.as_mut().map(std::mem::take) {
+        crate::distributed::print_stats(printer, &workers);
+        if printer.is_tool {
+            crate::distributed::progress(printer, statistics, 0, 0);
+        }
+    } else if printer.is_tool {
         print_progress(printer, statistics, Some(start));
     }
+
     printer.print(
         code::STATS,
         Level::None,
@@ -4157,6 +4398,9 @@ pub(crate) fn print_statistics(printer: &mut Printer, statistics: &Statistics, s
             statistics.generated, statistics.distinct, statistics.queued
         ),
     );
+    if printer.distributed_workers.is_some() && printer.outcome.status != Some("success") {
+        return;
+    }
     printer.print(
         code::SEARCH_DEPTH,
         Level::None,
@@ -4931,11 +5175,42 @@ pub(crate) fn print_violation(
         for line in &state.alias_output {
             printer.replayed(ir, line)?;
         }
-        printer.print(
-            code,
-            Level::Error,
-            &format!("{text}\n{}", format_variables(&state.variables)),
-        );
+        if printer.distributed_workers.is_some() {
+            let name = match violation.kind {
+                ViolationKind::InitialInvariant(owner) => {
+                    format!("Invariant {}", invariant_name(ir, owner)?)
+                }
+                ViolationKind::InitialPredicate(position) => format!(
+                    "Implied-init {}",
+                    ir.texts[model.initial_predicate_names[position] as usize]
+                ),
+                _ => unreachable!(),
+            };
+            printer.print(
+                2102,
+                Level::Error,
+                &format!(
+                    "Error: {name} is violated.\nWhile working on the initial state:\n{}\n",
+                    format_variables(&state.variables)
+                ),
+            );
+            print_statistics(
+                printer,
+                &Statistics {
+                    generated: 0,
+                    distinct: counts.distinct,
+                    queued: counts.distinct,
+                    depth: 1,
+                },
+                start,
+            );
+        } else {
+            printer.print(
+                code,
+                Level::Error,
+                &format!("{text}\n{}", format_variables(&state.variables)),
+            );
+        }
         if unplaced.is_some() {
             return Err("-teSpecOutDir into a directory that isn't there");
         }
@@ -5026,7 +5301,9 @@ pub(crate) fn print_violation(
             "The following behavior constitutes a counter-example:\n",
         )
     } else {
-        printer.report(code, &text);
+        if printer.distributed_workers.is_none() {
+            printer.report(code, &text);
+        }
         for line in first_output {
             printer.replayed(ir, line)?;
         }
@@ -5709,6 +5986,9 @@ fn may_print(ir: &tla_ir::Ir, root: tla_ir::NodeId) -> bool {
 // or -continue says not to, or the spec is one it wrote (`TraceExplorationSpec.isTESpecFile`), or
 // where -generateSpecTE says to.
 fn is_trace_spec_written(args: &Parsed, spec_path: &str, platform: Platform) -> bool {
+    if args.distributed {
+        return false;
+    }
     let name = platform.file_name(spec_path);
     args.has("-generateSpecTE")
         || (!args.has("-noGenerateSpecTE")
@@ -5855,7 +6135,7 @@ pub(crate) fn print_coded_failure(
 /// Without -tool, TLC prints how long it ran for a person to read.
 pub(crate) fn print_finished(printer: &mut Printer, start: Instant) {
     let runtime = start.elapsed().as_millis();
-    let duration = if printer.is_tool {
+    let duration = if printer.is_tool && printer.distributed_workers.is_none() {
         format!("{runtime}ms")
     } else {
         format_duration(runtime)

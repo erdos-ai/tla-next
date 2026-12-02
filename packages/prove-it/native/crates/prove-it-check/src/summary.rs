@@ -124,6 +124,10 @@ pub fn fingerprint_distance(
     if optimistic_probability(distinct, generated) < ACTUAL_PROBABILITY_THRESHOLD {
         return None;
     }
+    Some(minimum_fingerprint_distance(fingerprints, threads))
+}
+
+pub fn minimum_fingerprint_distance(fingerprints: &[u64], threads: usize) -> u64 {
     let ranges = threads.next_power_of_two();
     let shift = u64::BITS - ranges.trailing_zeros();
     let sorted = map_on_threads(0..ranges, |range| {
@@ -136,14 +140,12 @@ pub fn fingerprint_distance(
         keys
     });
     let sorted = sorted.iter().flatten().map(|&key| (key ^ 1 << 63) as i64);
-    Some(
-        sorted
-            .clone()
-            .zip(sorted.skip(1))
-            .filter(|(low, high)| (*low < 0) == (*high < 0))
-            .map(|(low, high)| (high - low) as u64)
-            .fold(i64::MAX as u64, u64::min),
-    )
+    sorted
+        .clone()
+        .zip(sorted.skip(1))
+        .filter(|(low, high)| (*low < 0) == (*high < 0))
+        .map(|(low, high)| (high - low) as u64)
+        .fold(i64::MAX as u64, u64::min)
 }
 
 const RADIX_BITS: u32 = 16;

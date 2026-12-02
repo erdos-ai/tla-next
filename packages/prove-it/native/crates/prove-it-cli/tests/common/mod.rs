@@ -247,3 +247,23 @@ pub fn check_recorded(fixtures: &str, count: usize, args: &[&str]) {
         std::fs::remove_dir_all(directory).expect("removed fixtures");
     }
 }
+
+pub struct Process(pub std::process::Child);
+
+impl Process {
+    pub fn run(command: &mut Command) -> Self {
+        Self(command.spawn().expect("launch prove-it"))
+    }
+
+    pub fn finish(&mut self) {
+        let status = self.0.wait().expect("wait for prove-it");
+        assert!(status.success(), "{status}");
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

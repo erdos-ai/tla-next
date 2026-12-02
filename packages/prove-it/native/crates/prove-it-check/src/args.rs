@@ -6,15 +6,21 @@ use crate::host_path::Platform;
 pub const USAGE: &str = "Usage: tla-ts <Spec.tla|Spec.cfg|glob>... [-config <Spec.cfg>] [-continue] [-deadlock] [-dump [<format>] <file>] [-fp <num>] [-lncheck <final|default>] [-metadir <directory>] [-nowarning] [-seed <num>] [-tool] [-workers <count|auto>]
        tla-ts tlapm [-N] [--summary] [--strict] [--toolbox <start> <end>] [--line <num>] [--printallobs] [--threads <num>] [--smt-logic <logic>] [--version] [-I <directory>]... [-k] [--noproving] [--nofp] [--nofpl <start> <end>] [--safefp] [--cleanfp] [--usefp <file>] [--cache-dir <directory>] <Module.tla|glob>...
        tla-ts [<JVM option>]... tlc2.TLC <TLC option>... <Spec>
+       tla-ts [<JVM option>]... tlc2.tool.distributed.TLCServer <option>... <Spec>
+       tla-ts [<JVM option>]... tlc2.tool.distributed.TLCWorker <host>
+       tla-ts [<JVM option>]... tlc2.tool.distributed.fp.DistributedFPSet <host>
        (-cp tla2tools.jar or -Dtla-ts.tlc=1.7.4 picks the TLC to reproduce)
        tla-ts [<JVM option>]... tla2sany.xml.XMLExporter [-I <directory>]... [-o] [-t] [-r] [-u] <Module.tla>
        tla-ts [<JVM option>]... tla2sany.SANY [-error-codes] [-suppressMessages <codes>] [-messagesAsErrors <codes>] <Module.tla>...
        tla-ts [<JVM option>]... tla2tex.TLA <Module.tla>
        tla-ts [<JVM option>]... pcal.trans [-wf|-sf|-wfNext|-nof] [-termination] [-noDoneDisjunct] [-label] [-labelRoot <name>] [-lineWidth <num>] [-version <num>] [-nocfg] [-noold] [-unixEOL] <Module.tla>";
 
-const JAVA_MAIN_CLASSES: [&str; 6] = [
+const JAVA_MAIN_CLASSES: [&str; 9] = [
     "tlc2.TLC",
     "tlc2.REPL",
+    crate::distributed::SERVER,
+    crate::distributed::WORKER,
+    crate::distributed::FP_SET,
     "tla2sany.xml.XMLExporter",
     "tla2sany.SANY",
     "tla2tex.TLA",
@@ -34,6 +40,7 @@ pub struct Java {
     pub unmodelled_property: Option<String>,
     /// The names of the system properties the command line sets, which `TLCGet("-Dname")` reads.
     pub properties: Vec<String>,
+    pub distributed_properties: Vec<(String, String)>,
 }
 
 impl Java {
@@ -127,7 +134,11 @@ pub fn get_java_launch(args: &[String], platform: Platform) -> Option<Launch> {
             });
         } else if let Some(property) = arg.strip_prefix("-D") {
             let name = property.split_once('=').map_or(property, |(name, _)| name);
-            if is_unmodelled_property(name) {
+            if crate::distributed::PROPERTIES.contains(&name) {
+                let value = property.split_once('=').map_or("", |(_, value)| value);
+                java.distributed_properties
+                    .push((name.into(), value.into()));
+            } else if is_unmodelled_property(name) {
                 java.unmodelled_property.get_or_insert_with(|| name.into());
             }
         } else if arg.starts_with("-X") {
@@ -192,6 +203,8 @@ pub const DUMP_TRACE: &str = "-dumpTrace";
 
 pub const LOAD_TRACE: &str = "-loadTrace";
 
+pub const ABSOLUTE_FPMEM_NOTICE: &str = "Using -fpmem with an abolute memory value has been deprecated. Please allocate memory for the TLC process via the JVM mechanisms and use -fpmem to set the fraction to be used for fingerprint storage.";
+
 const DUMP_FORMATS: [&str; 8] = [
     "json",
     "tla",
@@ -233,6 +246,7 @@ pub struct UserFile {
 
 #[derive(Debug, Default)]
 pub struct Parsed {
+    pub distributed: bool,
     pub options: Vec<(String, Vec<String>)>,
     pub positionals: Vec<String>,
 }
@@ -289,7 +303,7 @@ impl Parsed {
 
     fn parse_options(args: &[String], is_tlc: bool) -> Result<Self, (Stop, Vec<UserFile>)> {
         let mut parsed = Self::default();
-        match Self::read_options(args, is_tlc, &mut parsed) {
+        match Self::read_options(args, is_tlc, &mut parsed, &mut |_| {}) {
             // TLC prints the notice of an absolute -fpmem before it reports a later option.
             Err(Stop::Error { .. } | Stop::Usage) if parsed.is_fpmem_absolute() => Err((
                 Stop::NotNative("an error in the command line after -fpmem's notice".into()),
@@ -346,7 +360,22 @@ impl Parsed {
         self.count_fpmem_absolute() > 0
     }
 
-    fn read_options(args: &[String], is_tlc: bool, parsed: &mut Self) -> Result<(), Stop> {
+    pub fn parse_server(args: &[String], mut notice: impl FnMut(&str)) -> Result<Self, Stop> {
+        let mut parsed = Self {
+            distributed: true,
+            ..Self::default()
+        };
+        Self::read_options(args, true, &mut parsed, &mut notice)?;
+        Ok(parsed)
+    }
+
+    fn read_options(
+        args: &[String],
+        is_tlc: bool,
+        parsed: &mut Self,
+        notice: &mut dyn FnMut(&str),
+    ) -> Result<(), Stop> {
+        let distributed = parsed.distributed;
         let mut index = 0;
         while index < args.len() {
             let arg = args[index].as_str();
@@ -356,7 +385,41 @@ impl Parsed {
             if arg.is_empty() || !arg.is_ascii() {
                 return Err(Stop::NotNative(format!("the argument {arg:?}")));
             }
+            if distributed
+                && arg.starts_with('-')
+                && !matches!(
+                    arg,
+                    "-config"
+                        | "-tool"
+                        | "-deadlock"
+                        | "-recover"
+                        | "-checkpoint"
+                        | "-coverage"
+                        | "-terse"
+                        | "-nowarning"
+                        | "-maxSetSize"
+                        | "-fp"
+                        | "-fpbits"
+                        | "-fpmem"
+                        | "-metadir"
+                )
+            {
+                return Err(error(format!("Error: unrecognized option: {arg}"), is_tool));
+            }
             let values = match arg {
+                "-coverage" if distributed => {
+                    let interval = take(
+                        args,
+                        &mut index,
+                        "coverage report interval required.",
+                        is_tool,
+                    )?;
+                    notice(&format!(
+                        "Warning: coverage reporting not supported in distributed TLC, ignoring -coverage {interval} parameter."
+                    ));
+                    continue;
+                }
+                "-fpmem" if distributed && index == args.len() => continue,
                 "-modelcheck"
                 | "-terse"
                 | "-view"
@@ -417,7 +480,11 @@ impl Parsed {
                     let name = take(
                         args,
                         &mut index,
-                        "expect a file name for -config option.",
+                        if distributed {
+                            "configuration file required."
+                        } else {
+                            "expect a file name for -config option."
+                        },
                         is_tool,
                     )?;
                     vec![format!(
@@ -614,7 +681,11 @@ impl Parsed {
                     let polynomial = take(
                         args,
                         &mut index,
-                        "expect an integer for -fp option.",
+                        if distributed {
+                            "expect an integer for -workers option."
+                        } else {
+                            "expect an integer for -fp option."
+                        },
                         is_tool,
                     )?;
                     if !polynomial.is_ascii() {
@@ -700,6 +771,28 @@ impl Parsed {
                 // leaves alone (check.rs).
                 "-cleanup" | "-gzip" => Vec::new(),
                 // `Integer.parseInt(minutes) * 1000 * 60`, which overflows as Java's ints do.
+                // TLCApp prints these errors but continues its argument loop. A non-integer
+                // interval is revisited as an option or input file on the next iteration.
+                "-checkpoint" if distributed => {
+                    let usage = "Usage: java tlc2.tool.TLCServer [-option] inputfile";
+                    let Some(minutes) = args.get(index) else {
+                        notice(&format!("Error: checkpoint interval required.\n{usage}"));
+                        continue;
+                    };
+                    let Ok(number) = minutes.parse::<i32>() else {
+                        notice(&format!(
+                            "Error: An integer for checkpoint interval is required. But encountered {minutes}\n{usage}"
+                        ));
+                        continue;
+                    };
+                    index += 1;
+                    if number.wrapping_mul(60_000) < 0 {
+                        notice(&format!(
+                            "Error: expect a nonnegative integer for -checkpoint option.\n{usage}"
+                        ));
+                    }
+                    vec![minutes.clone()]
+                }
                 "-checkpoint" => {
                     let minutes = take(args, &mut index, "checkpoint interval required.", is_tool)?;
                     if !minutes.is_ascii() {
@@ -757,6 +850,14 @@ impl Parsed {
                             && !size.contains("NaN")
                             && !size.contains("Infinity")
                         {
+                            if distributed {
+                                return Err(error(
+                                    format!(
+                                        "Error: A positive integer or a fraction for fpset memory size/percentage required. But encountered {size}"
+                                    ),
+                                    is_tool,
+                                ));
+                            }
                             return Err(rejected);
                         }
                         return Err(Stop::NotNative(format!("-fpmem {size}")));
@@ -767,20 +868,37 @@ impl Parsed {
                     if number < 0.0 {
                         return Err(rejected);
                     }
+                    if distributed && number > 1.0 {
+                        notice(ABSOLUTE_FPMEM_NOTICE);
+                    }
                     parsed
                         .options
                         .push((arg.into(), vec![size, (number > 1.0).to_string()]));
                     continue;
                 }
                 "-fpbits" => {
-                    let bits = take(args, &mut index, "fpbits required.", is_tool)?;
+                    let bits = take(
+                        args,
+                        &mut index,
+                        if distributed {
+                            "expect an integer for -workers option."
+                        } else {
+                            "fpbits required."
+                        },
+                        is_tool,
+                    )?;
                     if !bits.is_ascii() {
                         return Err(Stop::NotNative(format!("-fpbits {bits:?}")));
                     }
                     let Ok(number) = bits.parse::<i32>() else {
                         return Err(error(
                             format!(
-                                "Error: An integer for fpbits required. But encountered {bits}"
+                                "Error: {}. But encountered {bits}",
+                                if distributed {
+                                    "A number for -fpbits is required"
+                                } else {
+                                    "An integer for fpbits required"
+                                }
                             ),
                             is_tool,
                         ));

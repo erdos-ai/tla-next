@@ -104,6 +104,11 @@ pub(crate) fn get_hold_left() -> Option<Duration> {
         .filter(|left| !left.is_zero())
 }
 
+pub(crate) fn stream_now() {
+    #[cfg(not(target_arch = "wasm32"))]
+    HELD_SINCE.with(|since| since.set(Instant::now().checked_sub(HOLD)));
+}
+
 fn is_streaming() -> bool {
     if cfg!(target_arch = "wasm32") {
         return false;
