@@ -21,6 +21,13 @@ pub enum Step {
     Continue,
 }
 
+/// State generation events selected in the client's exception breakpoint settings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    Spec,
+    Unsatisfied,
+}
+
 /// How the run was started: `-debugger`'s `nosuspend` and `nohalt`, the workers and the mode.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -91,27 +98,68 @@ pub struct Module {
 struct Breakpoint {
     line: u32,
     column: Option<u32>,
-    hit_condition: u32,
+    hit_condition: usize,
+    condition: Option<String>,
 }
 
+struct StackEntry {
+    generation: bool,
+    frame: Frame,
+    level: Option<usize>,
+    evaluator: Option<Evaluator>,
+}
+
+/// Evaluates in the lexically scoped state of a frame without entering the debugger.
+pub type Evaluator = Arc<dyn Fn(&str) -> Option<Variable> + Send + Sync>;
+type ConditionValidator = Box<dyn Fn(&Location, &str) -> Result<(), String> + Send + Sync>;
+
+type ConstantsProvider = Box<dyn FnOnce(&[Variable]) -> Vec<Variable> + Send>;
+
 struct State {
+    constant_provider: Option<ConstantsProvider>,
+    inspected_constants: Option<Vec<Variable>>,
+    constant_reference: Option<i64>,
     out: Option<Box<dyn Write + Send>>,
     seq: i64,
     buffer: String,
     modules: HashMap<String, Module>,
     breakpoints: HashMap<String, Vec<Breakpoint>>,
+    next_location: Option<Location>,
+    validate_condition: Option<ConditionValidator>,
     step: Step,
     source_depth: Option<usize>,
     halt_exceptions: bool,
     halt_violations: bool,
+    spec_condition: Option<String>,
+    unsatisfied_condition: Option<String>,
     halted: bool,
     pausing: bool,
     generation: u64,
-    stack: Vec<Frame>,
+    stack: Vec<StackEntry>,
+    history: Vec<StackEntry>,
+    generation_step: Step,
+    exiting: bool,
+    inspecting_generation: bool,
     frame_ids: Vec<i64>,
-    references: HashMap<i64, Vec<Variable>>,
+    references: HashMap<i64, Vec<Json>>,
+    scope_ids: Vec<Vec<i64>>,
+    history_states: Vec<i64>,
+    history_traces: HashMap<i64, usize>,
     next_reference: i64,
     terminated: bool,
+}
+
+impl State {
+    fn frames(&self) -> impl Iterator<Item = &StackEntry> {
+        self.stack.iter().rev().chain(self.history.iter().rev())
+    }
+
+    fn condition(&self, filter: Filter) -> Option<&str> {
+        match filter {
+            Filter::Spec => self.spec_condition.as_deref(),
+            Filter::Unsatisfied => self.unsatisfied_condition.as_deref(),
+        }
+    }
 }
 
 /// The debugger, shared by the thread that checks and the thread that serves the front end.
@@ -129,6 +177,11 @@ impl Debugger {
             buffer: String::new(),
             modules,
             breakpoints: HashMap::new(),
+            next_location: None,
+            validate_condition: None,
+            constant_provider: None,
+            inspected_constants: None,
+            constant_reference: None,
             step: if options.suspend {
                 Step::In
             } else {
@@ -137,12 +190,21 @@ impl Debugger {
             source_depth: None,
             halt_exceptions: options.halt,
             halt_violations: options.halt,
+            spec_condition: None,
+            unsatisfied_condition: None,
             halted: false,
             pausing: false,
             generation: 0,
             stack: Vec::new(),
+            history: Vec::new(),
+            generation_step: Step::Continue,
+            exiting: false,
+            inspecting_generation: false,
             frame_ids: Vec::new(),
             references: HashMap::new(),
+            scope_ids: Vec::new(),
+            history_states: Vec::new(),
+            history_traces: HashMap::new(),
             next_reference: 1,
             terminated: false,
         };
@@ -154,6 +216,26 @@ impl Debugger {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.shared.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// TLC does not support a hit condition on the Next definition.
+    pub fn set_next_location(&self, location: Location) {
+        self.lock().next_location = Some(location);
+    }
+
+    /// Fetches additional constant definitions when the front end first inspects the scopes.
+    pub fn set_constant_provider(
+        &self,
+        provider: impl FnOnce(&[Variable]) -> Vec<Variable> + Send + 'static,
+    ) {
+        self.lock().constant_provider = Some(Box::new(provider));
+    }
+
+    pub fn set_condition_validator(
+        &self,
+        validate: impl Fn(&Location, &str) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        self.lock().validate_condition = Some(Box::new(validate));
     }
 
     /// Where the front end's messages go, once one connects.
@@ -182,34 +264,168 @@ impl Debugger {
     /// The checking thread enters `frame`, and halts there where a step or a breakpoint says to
     /// (`TLCDebugger.pushFrame`, `haltExecution`).
     pub fn push_frame(&self, frame: Frame) {
+        self.enter(frame, None, None);
+    }
+
+    /// A state-level breakpoint's hit condition denotes the state's one-based trace level.
+    pub fn push_frame_with(&self, frame: Frame, level: Option<usize>, evaluator: Evaluator) {
+        self.enter(frame, level, Some(evaluator));
+    }
+
+    fn enter(&self, frame: Frame, level: Option<usize>, evaluator: Option<Evaluator>) {
         let mut state = self.lock();
-        state.stack.push(frame);
-        let depth = state.stack.len();
-        let stepped = match state.step {
-            Step::In => true,
-            Step::Over => state.source_depth.is_some_and(|d| depth <= d),
-            Step::Out => state.source_depth.is_some_and(|d| depth < d),
-            Step::Continue => false,
+        let stepped = state.step == Step::In
+            || state
+                .source_depth
+                .is_some_and(|depth| state.stack[depth - 1].frame.location == frame.location);
+        state.stack.push(StackEntry {
+            generation: false,
+            frame,
+            level,
+            evaluator,
+        });
+        if stepped || hits_breakpoint(&state) {
+            drop(self.halt(state));
+        }
+    }
+
+    /// Completed states are displayed below the live evaluation and never participate in stepping.
+    pub fn set_history(&self, frames: Vec<(Frame, Evaluator)>) {
+        self.lock().history = frames
+            .into_iter()
+            .map(|(frame, evaluator)| StackEntry {
+                generation: false,
+                frame,
+                level: None,
+                evaluator: Some(evaluator),
+            })
+            .collect();
+    }
+
+    pub fn push_generation(&self, frame: Frame, evaluator: Evaluator) {
+        self.lock().stack.push(StackEntry {
+            generation: true,
+            frame,
+            level: None,
+            evaluator: Some(evaluator),
+        });
+    }
+
+    pub fn pop_generation(&self) {
+        let mut state = self.lock();
+        if state.source_depth == Some(state.stack.len()) {
+            state.source_depth = None;
+            state.step = Step::In;
+        }
+        state.stack.pop();
+    }
+
+    /// An unsatisfied ASSUME is inspected as an ordinary constant-level frame.
+    pub fn inspect_assumption(&self, frame: Frame, evaluator: Evaluator) {
+        let mut state = self.lock();
+        if state.halt_violations {
+            state.stack.push(StackEntry {
+                generation: false,
+                frame,
+                evaluator: Some(evaluator),
+                level: None,
+            });
+            state = self.halt(state);
+            state.stack.pop();
+            state.source_depth = None;
+        }
+    }
+
+    pub fn filter_enabled(&self, filter: Filter) -> bool {
+        self.lock().condition(filter).is_some()
+    }
+
+    /// Stops in a rejected candidate or a completed generation if the selected condition holds.
+    pub fn inspect_filtered(
+        &self,
+        frame: Frame,
+        filter: Filter,
+        evaluator: Evaluator,
+        matches: impl FnOnce(&str) -> bool,
+    ) -> Step {
+        let mut state = self.lock();
+        if !state
+            .condition(filter)
+            .is_some_and(|condition| condition.is_empty() || matches(condition))
+        {
+            return Step::Continue;
+        }
+        let generation = filter == Filter::Spec;
+        let parent = if generation && state.stack.last().is_some_and(|entry| entry.generation) {
+            state.stack.pop()
+        } else {
+            None
         };
-        if stepped || hits_breakpoint(&mut state) {
-            self.halt(state);
+        state.stack.push(StackEntry {
+            generation,
+            frame,
+            level: None,
+            evaluator: Some(evaluator),
+        });
+        if generation {
+            state.inspecting_generation = true;
+            state.generation_step = Step::Continue;
+            step_back_capability(&mut state, false);
+        }
+        state = self.halt(state);
+        if generation {
+            state.inspecting_generation = false;
+            step_back_capability(&mut state, true);
+            state.stack.pop();
+            if let Some(parent) = parent {
+                state.stack.push(parent);
+            }
+            state.generation_step
+        } else {
+            self.pop(state);
+            Step::Continue
         }
     }
 
     /// The checking thread leaves the frame it entered last.
     pub fn pop_frame(&self) {
-        self.lock().stack.pop();
+        self.pop(self.lock());
+    }
+
+    fn pop(&self, mut state: MutexGuard<'_, State>) {
+        if state.source_depth == Some(state.stack.len()) {
+            state.source_depth = None;
+            state.step = Step::In;
+            state.exiting = true;
+            state = self.halt(state);
+            state.exiting = false;
+        }
+        state.stack.pop();
     }
 
     /// The checking thread found `frame` to be a violation of an invariant or an exception, and
     /// halts there where the front end asked it to (`pushExceptionFrame`,
     /// `markInvariantViolatedFrame`).
     pub fn push_violation(&self, frame: Frame, is_invariant: bool) {
+        self.violation(frame, is_invariant, None);
+    }
+
+    pub fn push_violation_with(&self, frame: Frame, is_invariant: bool, evaluator: Evaluator) {
+        self.violation(frame, is_invariant, Some(evaluator));
+    }
+
+    fn violation(&self, frame: Frame, is_invariant: bool, evaluator: Option<Evaluator>) {
         let mut state = self.lock();
         let message = frame.exception.clone().unwrap_or_default();
         let location = frame.location.clone();
         let path = frame.path.clone();
-        state.stack.push(frame);
+        let level = state.stack.last().and_then(|entry| entry.level);
+        state.stack.push(StackEntry {
+            generation: false,
+            frame,
+            level,
+            evaluator,
+        });
         if state.out.is_some() {
             send_event(
                 &mut state,
@@ -229,18 +445,18 @@ impl Debugger {
             state.halt_exceptions
         };
         if halt {
-            self.halt(state);
+            drop(self.halt(state));
         }
     }
 
-    fn halt(&self, mut state: MutexGuard<'_, State>) {
-        let top = state.stack.last().cloned();
+    fn halt<'a>(&self, mut state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        let top = state.stack.last();
         let mut body = Json::object([]);
-        match top.and_then(|frame| frame.exception) {
+        match top.and_then(|entry| entry.frame.exception.as_deref()) {
             Some(text) => {
                 body.push("reason", Json::str("exception"));
                 body.push("threadId", Json::int(THREAD_ID));
-                body.push("text", Json::str(&strip_tool_markers(&text)));
+                body.push("text", Json::str(&strip_tool_markers(text)));
             }
             None => {
                 let reason = if state.pausing { "pause" } else { "" };
@@ -258,17 +474,32 @@ impl Debugger {
             state = condvar.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         state.halted = false;
+        state
     }
 
     fn resume(&self, state: &mut State, step: Step) {
-        state.halted = false;
-        state.frame_ids.clear();
-        state.references.clear();
+        let depth = state.stack.len();
         state.source_depth = match step {
-            Step::Over | Step::Out => Some(state.stack.len()),
+            Step::Over if depth > 0 && !state.exiting => Some(depth),
+            Step::Out if depth > 1 => Some(depth - 1),
             _ => None,
         };
-        state.step = step;
+        state.step = if state.exiting && step == Step::Over {
+            Step::In
+        } else {
+            step
+        };
+        self.wake(state);
+    }
+
+    fn wake(&self, state: &mut State) {
+        state.halted = false;
+        state.frame_ids.clear();
+        state.scope_ids.clear();
+        state.references.clear();
+        state.constant_reference = None;
+        state.history_states.clear();
+        state.history_traces.clear();
         state.generation += 1;
         self.shared.1.notify_all();
     }
@@ -289,23 +520,35 @@ impl Debugger {
             }
             "setBreakpoints" => Some(set_breakpoints(&mut state, &arguments)),
             "setExceptionBreakpoints" => {
-                let filters: Vec<&str> = arguments
-                    .get("filterOptions")
-                    .map(Json::as_array)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|option| option.get("filterId").and_then(Json::as_str))
-                    .chain(
-                        arguments
-                            .get("filters")
-                            .map(Json::as_array)
-                            .unwrap_or_default()
-                            .iter()
-                            .filter_map(Json::as_str),
-                    )
-                    .collect();
-                state.halt_exceptions = filters.contains(&"ExceptionBreakpointsFilter");
-                state.halt_violations = filters.contains(&"InvariantBreakpointsFilter");
+                let condition = |id: &str| {
+                    if let Some(option) = arguments
+                        .get("filterOptions")
+                        .map(Json::as_array)
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|option| option.get("filterId").and_then(Json::as_str) == Some(id))
+                    {
+                        return Some(
+                            option
+                                .get("condition")
+                                .and_then(Json::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned(),
+                        );
+                    }
+                    arguments
+                        .get("filters")
+                        .map(Json::as_array)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|filter| filter.as_str() == Some(id))
+                        .then(String::new)
+                };
+                state.halt_exceptions = condition("ExceptionBreakpointsFilter").is_some();
+                state.halt_violations = condition("InvariantBreakpointsFilter").is_some();
+                state.spec_condition = condition("SpecBreakpointsFilter");
+                state.unsatisfied_condition = condition("UnsatisfiedBreakpointsFilter");
                 Some(Json::object([]))
             }
             "configurationDone" | "setVariable" => None,
@@ -317,9 +560,23 @@ impl Debugger {
                 ])]),
             )])),
             "stackTrace" => Some(stack_trace(&state, &arguments)),
-            "scopes" => Some(scopes(&state, &arguments)),
+            "scopes" => Some(scopes(&mut state, &arguments)),
             "variables" => Some(variables(&state, &arguments)),
-            "evaluate" => Some(evaluate(&arguments)),
+            "evaluate" => Some(evaluate(&mut state, &arguments)),
+            // On a generated-states frame, TLC's state controls finish inspection and
+            // restore expression stepping at the previous granularity.
+            "continue" | "next" | "stepIn" | "stepOut" | "stepBack" | "reverseContinue"
+                if state.halted && state.inspecting_generation =>
+            {
+                state.generation_step = match command {
+                    "next" => Step::Over,
+                    "stepIn" => Step::In,
+                    "stepOut" => Step::Out,
+                    _ => Step::Continue,
+                };
+                self.wake(&mut state);
+                (command == "continue").then(|| Json::object([]))
+            }
             "continue" => {
                 self.resume(&mut state, Step::Continue);
                 Some(Json::object([]))
@@ -378,6 +635,8 @@ impl Debugger {
         state.breakpoints.clear();
         state.halt_exceptions = false;
         state.halt_violations = false;
+        state.spec_condition = None;
+        state.unsatisfied_condition = None;
         self.resume(state, Step::Continue);
     }
 
@@ -538,15 +797,48 @@ fn set_breakpoints(state: &mut State, arguments: &Json) -> Json {
         let hit_condition = json
             .get("hitCondition")
             .and_then(Json::as_str)
-            .and_then(|text| text.trim().parse().ok())
+            .and_then(|text| text.parse::<i32>().ok())
+            .and_then(|hits| usize::try_from(hits).ok())
             .unwrap_or(0);
-        let verified = known.is_none_or(|m| m.one_line_expressions.contains(&line));
+        let condition = json
+            .get("condition")
+            .and_then(Json::as_str)
+            .filter(|expr| !expr.trim().is_empty())
+            .map(str::to_owned);
+        // TLCSourceBreakpoint constructs a range with its begin line one past the requested
+        // line, so a line breakpoint can fall inside an expression starting past column one.
+        let point = Location {
+            module: module.clone(),
+            begin_line: line.saturating_add(1),
+            begin_column: column.unwrap_or(1),
+            end_line: line,
+            end_column: column.unwrap_or(1).saturating_add(1),
+        };
+        let next_hit = hit_condition > 0
+            && state.next_location.as_ref().is_some_and(|next| {
+                next.module == module
+                    && (next.begin_line, next.begin_column)
+                        <= (point.begin_line, point.begin_column)
+                    && (point.end_line, point.end_column) <= (next.end_line, next.end_column)
+            });
+        let message = match (known, &condition, &state.validate_condition) {
+            (Some(_), Some(expression), Some(validate)) => validate(&point, expression).err(),
+            _ => None,
+        }
+        .or_else(|| {
+            next_hit.then(|| "A Next breakpoint does not support a hit condition.".to_owned())
+        });
+        let verified =
+            message.is_none() && known.is_none_or(|m| m.one_line_expressions.contains(&line));
         let mut answer = Json::object([
             ("id", Json::int(index as i64)),
             ("verified", Json::Bool(verified)),
             ("source", source_json.clone()),
             ("line", Json::int(line.into())),
         ]);
+        if let Some(message) = message {
+            answer.push("message", Json::str(&message));
+        }
         if let Some(column) = column {
             answer.push("column", Json::int(column.into()));
         }
@@ -555,6 +847,7 @@ fn set_breakpoints(state: &mut State, arguments: &Json) -> Json {
             line,
             column,
             hit_condition,
+            condition,
         });
     }
     state.breakpoints.insert(module, set);
@@ -563,70 +856,100 @@ fn set_breakpoints(state: &mut State, arguments: &Json) -> Json {
 
 /// Whether the newest frame is at a breakpoint the front end set, where no frame below it is
 /// at that breakpoint already, so that a breakpoint halts once per expression it marks.
-fn hits_breakpoint(state: &mut State) -> bool {
-    let Some(frame) = state.stack.last() else {
+fn hits_breakpoint(state: &State) -> bool {
+    let Some((entry, ancestors)) = state.stack.split_last() else {
         return false;
     };
-    let Some(set) = state.breakpoints.get(&frame.location.module) else {
+    let module = &entry.frame.location.module;
+    let Some(set) = state.breakpoints.get(module) else {
         return false;
     };
-    let below = &state.stack[..state.stack.len() - 1];
-    set.iter().any(|breakpoint| {
-        let here = frame.location.begin_line == breakpoint.line
-            && breakpoint
-                .column
-                .is_none_or(|c| frame.location.begin_column <= c && c <= frame.location.end_column);
-        here && !below.iter().any(|f| {
-            f.location.module == frame.location.module && f.location.begin_line == breakpoint.line
-        })
+    set.iter().any(|bp| {
+        let matches = |entry: &StackEntry| {
+            let frame = &entry.frame;
+            let loc = &frame.location;
+            loc.module == *module
+                && loc.begin_line == bp.line
+                && bp.column.is_none_or(|column| column <= loc.begin_column)
+                && entry.level.is_none_or(|level| level >= bp.hit_condition)
+                && bp.condition.as_deref().is_none_or(|condition| {
+                    // TLC only suppresses the breakpoint for a successfully evaluated FALSE.
+                    !entry
+                        .evaluator
+                        .as_ref()
+                        .and_then(|eval| eval(condition))
+                        .is_some_and(|v| v.type_name.starts_with("BoolValue") && v.value == "FALSE")
+                })
+        };
+        matches(entry)
+            && !ancestors
+                .iter()
+                .any(|ancestor| !ancestor.generation && matches(ancestor))
     })
 }
 
 fn number_halt(state: &mut State) {
-    state.references.clear();
-    state.frame_ids.clear();
     let mut next = state.next_reference;
-    let mut references = HashMap::new();
-    let mut ids = Vec::new();
-    for frame in state.stack.iter().rev() {
-        ids.push(next);
+    for (index, entry) in state
+        .stack
+        .iter()
+        .rev()
+        .chain(state.history.iter().rev())
+        .enumerate()
+    {
+        state.frame_ids.push(next);
         next += 1;
-        for scope in &frame.scopes {
-            next = number_variables(&scope.variables, next, &mut references);
+        let mut scopes = Vec::new();
+        let historical = index >= state.stack.len();
+        let mut history_state = 0;
+        for scope in &entry.frame.scopes {
+            let reference = number_variables(&scope.variables, &mut next, &mut state.references);
+            scopes.push(reference);
+            if historical {
+                match scope.name.as_str() {
+                    "State" => history_state = reference,
+                    "Trace" if scope.variables.is_empty() => {
+                        state
+                            .history_traces
+                            .insert(reference, index - state.stack.len());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        state.scope_ids.push(scopes);
+        if historical {
+            state.history_states.push(history_state);
         }
     }
-    state.frame_ids = ids;
-    state.references = references;
     state.next_reference = next;
 }
 
 fn number_variables(
     variables: &[Variable],
-    reference: i64,
-    references: &mut HashMap<i64, Vec<Variable>>,
+    next: &mut i64,
+    references: &mut HashMap<i64, Vec<Json>>,
 ) -> i64 {
-    references.insert(reference, variables.to_vec());
-    let mut next = reference + 1;
-    for variable in variables {
-        if !variable.children.is_empty() {
-            next = number_variables(&variable.children, next, references);
-        }
-    }
-    next
-}
-
-fn child_references(variables: &[Variable], reference: i64) -> (Vec<i64>, i64) {
-    let mut next = reference + 1;
-    let mut each = Vec::new();
-    for variable in variables {
-        if variable.children.is_empty() {
-            each.push(0);
-        } else {
-            each.push(next);
-            next = child_references(&variable.children, next).1;
-        }
-    }
-    (each, next)
+    let reference = *next;
+    *next += 1;
+    let variables = variables
+        .iter()
+        .map(|v| {
+            let child = if v.children.is_empty() {
+                0
+            } else {
+                number_variables(&v.children, next, references)
+            };
+            Json::object([
+                ("name", Json::str(&v.name)),
+                ("value", Json::str(&v.value)),
+                ("type", Json::str(&v.type_name)),
+                ("variablesReference", Json::int(child)),
+            ])
+        })
+        .collect();
+    references.insert(reference, variables);
+    reference
 }
 
 fn stack_trace(state: &State, arguments: &Json) -> Json {
@@ -636,7 +959,7 @@ fn stack_trace(state: &State, arguments: &Json) -> Json {
             ("totalFrames", Json::int(0)),
         ]);
     }
-    let total = state.stack.len();
+    let total = state.frame_ids.len();
     let from = arguments
         .get("startFrame")
         .and_then(Json::as_i64)
@@ -650,16 +973,21 @@ fn stack_trace(state: &State, arguments: &Json) -> Json {
         _ => total,
     };
     let frames = state
-        .stack
-        .iter()
-        .rev()
+        .frames()
         .zip(&state.frame_ids)
-        .collect::<Vec<_>>()[from..to]
-        .iter()
-        .map(|(frame, id)| {
+        .skip(from)
+        .take(to - from)
+        .map(|(entry, id)| {
+            let frame = &entry.frame;
+            let exiting = state.exiting && state.frame_ids.first() == Some(id);
+            let name = if exiting {
+                format!("Exit: {}", frame.name)
+            } else {
+                frame.name.clone()
+            };
             let mut json = Json::object([
-                ("id", Json::int(**id)),
-                ("name", Json::str(&frame.name)),
+                ("id", Json::int(*id)),
+                ("name", Json::str(&name)),
                 ("source", source(&frame.location.module, &frame.path)),
                 ("line", Json::int(frame.location.begin_line.into())),
                 ("column", Json::int(frame.location.begin_column.into())),
@@ -669,7 +997,7 @@ fn stack_trace(state: &State, arguments: &Json) -> Json {
                     Json::int(i64::from(frame.location.end_column) + 1),
                 ),
             ]);
-            if frame.exception.is_some() {
+            if frame.exception.is_some() || exiting {
                 json.push("presentationHint", Json::str("subtle"));
             }
             json
@@ -681,7 +1009,34 @@ fn stack_trace(state: &State, arguments: &Json) -> Json {
     ])
 }
 
-fn scopes(state: &State, arguments: &Json) -> Json {
+fn constant_reference(state: &mut State) -> Option<i64> {
+    if let Some(reference) = state.constant_reference {
+        return Some(reference);
+    }
+    if state.constant_provider.is_none() && state.inspected_constants.is_none() {
+        return None;
+    }
+    let mut all = state
+        .frames()
+        .flat_map(|entry| &entry.frame.scopes)
+        .filter(|scope| scope.name == "Constants")
+        .max_by_key(|scope| scope.variables.len())
+        .map_or_else(Vec::new, |scope| scope.variables.clone());
+    if let Some(provider) = state.constant_provider.take() {
+        state.inspected_constants = Some(provider(&all));
+    }
+    all.extend_from_slice(state.inspected_constants.as_deref()?);
+    if all.is_empty() {
+        return None;
+    }
+    all.sort_by(|a, b| a.name.cmp(&b.name));
+    all.dedup_by(|a, b| a.name == b.name);
+    let reference = number_variables(&all, &mut state.next_reference, &mut state.references);
+    state.constant_reference = Some(reference);
+    Some(reference)
+}
+
+fn scopes(state: &mut State, arguments: &Json) -> Json {
     if !state.halted {
         return Json::object([]);
     }
@@ -689,12 +1044,18 @@ fn scopes(state: &State, arguments: &Json) -> Json {
     let Some(index) = state.frame_ids.iter().position(|f| Some(*f) == id) else {
         return Json::object([]);
     };
-    let frame = &state.stack[state.stack.len() - 1 - index];
-    let mut reference = state.frame_ids[index] + 1;
-    let scopes = frame
+    let constants = constant_reference(state);
+    let frame = &state.frames().nth(index).unwrap().frame;
+    let mut scopes: Vec<_> = frame
         .scopes
         .iter()
-        .map(|scope| {
+        .zip(&state.scope_ids[index])
+        .map(|(scope, &reference)| {
+            let reference = if scope.name == "Constants" {
+                constants.unwrap_or(reference)
+            } else {
+                reference
+            };
             let mut json = Json::object([
                 ("name", Json::str(&scope.name)),
                 ("variablesReference", Json::int(reference)),
@@ -703,10 +1064,27 @@ fn scopes(state: &State, arguments: &Json) -> Json {
             if let Some(hint) = &scope.presentation_hint {
                 json.push("presentationHint", Json::str(hint));
             }
-            reference = child_references(&scope.variables, reference).1;
             json
         })
         .collect();
+    if let Some(reference) = constants
+        && !frame.scopes.iter().any(|scope| scope.name == "Constants")
+    {
+        let position = frame
+            .scopes
+            .iter()
+            .take_while(|scope| scope.name == "Context")
+            .count();
+        scopes.insert(
+            position,
+            Json::object([
+                ("name", Json::str("Constants")),
+                ("presentationHint", Json::str("registers")),
+                ("variablesReference", Json::int(reference)),
+                ("expensive", Json::Bool(false)),
+            ]),
+        );
+    }
     Json::object([("scopes", Json::Array(scopes))])
 }
 
@@ -715,38 +1093,75 @@ fn variables(state: &State, arguments: &Json) -> Json {
         .get("variablesReference")
         .and_then(Json::as_i64)
         .unwrap_or(0);
-    let Some(variables) = state.references.get(&reference) else {
-        return Json::object([("variables", Json::Array(Vec::new()))]);
+    let variables = if let Some(&i) = state.history_traces.get(&reference) {
+        // A historical trace contains its predecessors, or the initial state itself.
+        let from = (i + 1).min(state.history_states.len() - 1);
+        state.history_states[from..]
+            .iter()
+            .filter_map(|id| state.references.get(id))
+            .flatten()
+            .cloned()
+            .collect()
+    } else {
+        state
+            .references
+            .get(&reference)
+            .cloned()
+            .unwrap_or_default()
     };
-    let (children, _) = child_references(variables, reference);
-    let json = variables
-        .iter()
-        .zip(children)
-        .map(|(variable, child)| {
-            Json::object([
-                ("name", Json::str(&variable.name)),
-                ("value", Json::str(&variable.value)),
-                ("type", Json::str(&variable.type_name)),
-                ("variablesReference", Json::int(child)),
-            ])
-        })
-        .collect();
-    Json::object([("variables", Json::Array(json))])
+    Json::object([("variables", Json::Array(variables))])
 }
 
-/// `TLCDebugger.evaluate` in the `variables` context gives the expression back. Evaluating an
-/// expression in a frame is not yet native, and answers nothing, as TLC answers a context it
-/// doesn't know.
-fn evaluate(arguments: &Json) -> Json {
+fn evaluate(state: &mut State, arguments: &Json) -> Json {
     let context = arguments.get("context").and_then(Json::as_str);
     let expression = arguments.get("expression").and_then(Json::as_str);
-    match (context, expression) {
-        (Some("variables"), Some(expression)) => Json::object([
+    let mut body = Json::object([("result", Json::Null), ("variablesReference", Json::int(0))]);
+    let Some(expression) = expression else {
+        return body;
+    };
+    if context == Some("variables") {
+        return Json::object([
             ("result", Json::str(expression)),
             ("variablesReference", Json::int(0)),
-        ]),
-        _ => Json::object([("result", Json::Null), ("variablesReference", Json::int(0))]),
+        ]);
     }
+    let hover = context == Some("hover") && expression.starts_with("tlaplus://");
+    if !hover && !matches!(context, Some("watch" | "repl" | "clipboard")) {
+        return body;
+    }
+    let id = arguments.get("frameId").and_then(Json::as_i64);
+    let Some(index) = state.frame_ids.iter().position(|f| Some(*f) == id) else {
+        return body;
+    };
+    let result = state
+        .frames()
+        .nth(index)
+        .and_then(|entry| entry.evaluator.as_ref())
+        .and_then(|eval| eval(expression));
+    if let Some(variable) = result {
+        let reference = if variable.children.is_empty() {
+            0
+        } else {
+            number_variables(
+                &variable.children,
+                &mut state.next_reference,
+                &mut state.references,
+            )
+        };
+        body = Json::object([
+            ("result", Json::str(&variable.value)),
+            ("variablesReference", Json::int(reference)),
+        ]);
+        if hover {
+            body.push("type", Json::str(&variable.type_name));
+        }
+    } else if !hover {
+        return Json::object([
+            ("result", Json::str(expression)),
+            ("variablesReference", Json::int(0)),
+        ]);
+    }
+    body
 }
 
 fn source(module: &str, path: &str) -> Json {
@@ -784,6 +1199,17 @@ fn response(state: &mut State, request_seq: i64, command: &str, body: Option<Jso
 fn respond(state: &mut State, request_seq: i64, command: &str, body: Option<Json>) {
     let json = response(state, request_seq, command, body);
     send(state, json);
+}
+
+fn step_back_capability(state: &mut State, enabled: bool) {
+    send_event(
+        state,
+        "capabilities",
+        Json::object([(
+            "capabilities",
+            Json::object([("supportsStepBack", Json::Bool(enabled))]),
+        )]),
+    );
 }
 
 fn send_event(state: &mut State, event: &str, body: Json) {

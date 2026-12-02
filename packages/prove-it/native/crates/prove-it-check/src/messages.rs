@@ -269,6 +269,7 @@ pub fn is_controlled_code(code: i32) -> bool {
 }
 
 pub struct Printer<'o> {
+    pub(crate) debugger: Option<tla_dap::Debugger>,
     pub is_tool: bool,
     pub distributed_workers: Option<Vec<tla_engine::distributed::WorkerStats>>,
     is_warning_enabled: bool,
@@ -303,6 +304,7 @@ impl<'o> Printer<'o> {
             distributed_workers: None,
             is_warning_enabled,
             warnings: HashSet::new(),
+            debugger: None,
             out: BufWriter::new(&mut *output.out),
             err: &mut *output.err,
             host: output.host,
@@ -548,6 +550,9 @@ impl<'o> Printer<'o> {
 
     pub fn line(&mut self, text: &str) {
         let _ = writeln!(self.out, "{text}");
+        if let Some(debugger) = &self.debugger {
+            debugger.print(&format!("{text}\n"));
+        }
     }
 
     /// What Print or PrintT prints: a line on the console, or, with -userFile, a line TLC
@@ -564,6 +569,9 @@ impl<'o> Printer<'o> {
 
     pub fn raw(&mut self, bytes: &[u8]) {
         let _ = self.out.write_all(bytes);
+        if let Some(debugger) = &self.debugger {
+            debugger.print(&String::from_utf8_lossy(bytes));
+        }
     }
 
     pub fn flush(&mut self) {

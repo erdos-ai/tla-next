@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use crate::debug::GenerationStep;
 use tla_ir::Ir;
 use tla_values::print::is_printable;
 use tla_values::random::{JavaRandom, next_prime};
@@ -181,6 +182,9 @@ pub fn simulate(
         store.reset(ranked.iter().map(Vec::as_slice));
         store.freeze_string_order();
         let mut compiler = Compiler::new(ir, &mut store, settings.compile);
+        if let Some(observer) = reporter.debugger() {
+            compiler.set_debugger(observer);
+        }
         compiler.workers = settings.workers;
         compiler.is_native = true;
         compiler.simulation = Some(*simulation);
@@ -251,6 +255,7 @@ pub fn simulate(
         settings.workers.max(1),
     );
     let result = run.run(&mut machine, actions);
+    machine.disable_debugger();
     let initial = match result {
         Ok(initial) => initial,
         Err(Bail(FAILED)) => (run.generated, run.kept),
@@ -336,6 +341,8 @@ struct Run<'r, 'c> {
     generated: u64,
     traces: u64,
     lengths: i64,
+    // SimulationWorker starts with the known initials; ExplorationWorker adds each trace's new initials.
+    exploration_initials: Vec<Vec<Id>>,
     next_states: Vec<Vec<Id>>,
     deferred: Vec<Option<crate::machine::DeferredCall>>,
     stopped: Option<Stopped>,
@@ -373,6 +380,7 @@ impl<'r, 'c> Run<'r, 'c> {
             generated: 0,
             traces: 0,
             lengths: 0,
+            exploration_initials: Vec::new(),
             next_states: Vec::new(),
             deferred: Vec::new(),
             stopped: None,
@@ -568,14 +576,19 @@ impl Run<'_, '_> {
         // or not it assigns every variable; the simulator checks that only as it goes through
         // them below.
         let mut initial = Vec::new();
+        let generation = machine.begin_generation(true);
         let walked = (context.init)(machine, &mut |machine: &mut Machine<'_>| {
             machine.deferred = None;
+            if let Some(debugger) = machine.debugger() {
+                debugger.state(&machine.store, machine.current(), &[]);
+            }
             initial.push(machine.current().to_vec());
             Ok(())
         });
         if let Err(bail) = walked {
             return Err(self.note_failure(machine, bail, ErrorSite::Init, Vec::new(), Vec::new()));
         }
+        drop(generation);
         self.flush(machine);
         self.generated = initial.len() as u64;
         machine.simulation.generated = self.generated;
@@ -610,6 +623,9 @@ impl Run<'_, '_> {
                     }
                 };
                 if !holds {
+                    if let Some(sites) = &context.debug_sites {
+                        sites.invariants[owner].violation(machine, true);
+                    }
                     self.flush(machine);
                     self.stopped = Some(Stopped {
                         kind: ViolationKind::InitialInvariant(owner),
@@ -639,6 +655,12 @@ impl Run<'_, '_> {
         let kept = states.len() as u64;
         self.kept = kept;
         self.reporter.initial_states(self.generated, kept);
+        if machine
+            .debugger()
+            .is_some_and(|debugger| debugger.is_terminated())
+        {
+            return Ok((self.generated, kept));
+        }
         // `TLC.process` seeds the generator, skips -aril draws, and draws each worker's seed.
         let simulation = self.simulation;
         let mut seeding = JavaRandom::seeded(simulation.seed as u64);
@@ -748,6 +770,9 @@ impl Run<'_, '_> {
                     std::thread::Builder::new()
                         .stack_size(NESTING_STACK_BYTES)
                         .spawn_scoped(scope, move || {
+                            if worker != 0 {
+                                fork.disable_debugger();
+                            }
                             let mut quiet = WorkerReporter {
                                 stop: &tally.stop,
                                 is_noisy: false,
@@ -821,7 +846,11 @@ impl Run<'_, '_> {
                 "unsupported: a simulation on several workers that prints or warns as it runs",
             ));
         }
-        if finished.iter().any(|worked| worked.is_stopped) {
+        if finished.iter().any(|worked| worked.is_stopped)
+            && !machine
+                .debugger()
+                .is_some_and(|debugger| debugger.is_terminated())
+        {
             return Err(Bail(
                 "unsupported: a violation, failure or stop in a simulation on several workers, whose workers race to it",
             ));
@@ -845,12 +874,102 @@ impl Run<'_, '_> {
         initial: &[Vec<Id>],
         random: &mut JavaRandom,
     ) -> Outcome<bool> {
+        let is_exploring = machine.program.debugger.is_some();
+        if is_exploring {
+            if self.exploration_initials.is_empty() {
+                self.exploration_initials.extend_from_slice(initial);
+            }
+            let unassigned = vec![UNASSIGNED; self.context.width];
+            machine.set_current(&unassigned, 0);
+            machine.set_next(&unassigned);
+            machine.reset_assigned();
+            let zero = machine.store.int(0)?;
+            machine.set_slot(LEVEL_SLOT, zero);
+            if let Some(debugger) = machine.debugger() {
+                debugger.trace(&machine.store, &[]);
+            }
+            let mut regenerated = Vec::new();
+            {
+                let _generation = machine.begin_generation(true);
+                (self.context.init)(machine, &mut |machine: &mut Machine<'_>| {
+                    regenerated.push(machine.current().to_vec());
+                    Ok(())
+                })?;
+            }
+            let one = machine.store.int(1)?;
+            for state in &regenerated {
+                if state.contains(&UNASSIGNED) {
+                    self.incomplete_initial = Some(state.clone());
+                    return Err(Bail(INCOMPLETE_INITIAL));
+                }
+                let epoch = machine.next_epoch();
+                machine.set_current(state, epoch);
+                machine.set_slot(LEVEL_SLOT, one);
+                for (position, invariant) in self.context.initial_invariants.iter().enumerate() {
+                    let owner = self.context.initial_invariant_owners[position];
+                    let holds = match holds(machine, invariant) {
+                        Ok(holds) => holds,
+                        Err(bail) => {
+                            let site = ErrorSite::InitialInvariant(owner as u32);
+                            return Err(self.note_failure(
+                                machine,
+                                bail,
+                                site,
+                                vec![state.clone()],
+                                Vec::new(),
+                            ));
+                        }
+                    };
+                    if !holds {
+                        if let Some(sites) = &self.context.debug_sites {
+                            sites.invariants[owner].violation(machine, true);
+                        }
+                        self.flush(machine);
+                        self.stopped = Some(Stopped {
+                            kind: ViolationKind::InitialInvariant(owner),
+                            states: vec![state.clone()],
+                            labels: Vec::new(),
+                            registers: machine.registers.clone(),
+                        });
+                        return Ok(true);
+                    }
+                }
+                let mut is_in_model = true;
+                for constraint in &self.context.constraints {
+                    is_in_model = holds(machine, &constraint.eval).map_err(decline_failure)?;
+                    if !is_in_model {
+                        break;
+                    }
+                }
+                self.flush(machine);
+                if is_in_model {
+                    self.exploration_initials.push(state.clone());
+                }
+            }
+            machine.set_slot(LEVEL_SLOT, zero);
+            if let Some(debugger) = machine.debugger()
+                && !self.exploration_initials.is_empty()
+            {
+                debugger.generated(&machine.store, None, &self.exploration_initials);
+            }
+        }
+        let initial = if is_exploring {
+            self.exploration_initials.as_slice()
+        } else {
+            initial
+        };
         let mut path = Path::new(&initial[random.next_index(initial.len())]);
         machine.simulation.steps.clear();
         let count = actions.len();
         let mut step = 0;
         while step < self.simulation.depth && !machine.registers.is_exit {
             step += 1;
+            if machine
+                .debugger()
+                .is_some_and(|debugger| debugger.is_terminated())
+            {
+                return Ok(true);
+            }
             if self.reporter.is_cancelled() {
                 return Err(Bail("unsupported: the caller cancelled the simulation"));
             }
@@ -862,6 +981,11 @@ impl Run<'_, '_> {
             self.next_states.clear();
             self.deferred.clear();
             machine.deferred = None;
+            let predecessors = machine.debugger().map(|debugger| {
+                let states: Vec<_> = (0..path.length).map(|i| path.state(i).to_vec()).collect();
+                debugger.trace(&machine.store, &states);
+                states
+            });
             let current = path.last().to_vec();
             machine.simulation.action = match path.actions.last() {
                 Some(&action) => self.records.actions[action as usize],
@@ -870,8 +994,19 @@ impl Run<'_, '_> {
             let level = path.length as i64;
             let level_id = machine.store.int(level)?;
             let next_level_id = machine.store.int(level + 1)?;
-            let mut index = random.next_index(count);
-            let stride = next_prime(random) as usize;
+            let (mut index, stride) = if is_exploring {
+                (0, 1)
+            } else {
+                (random.next_index(count), next_prime(random) as usize)
+            };
+            let mut actions_of_states = Vec::new();
+            if machine.debugger().is_some() {
+                let epoch = machine.next_epoch();
+                machine.set_current(&current, epoch);
+                machine.set_slot(LEVEL_SLOT, level_id);
+                machine.next.fill(UNASSIGNED);
+            }
+            let generation = machine.begin_generation(false);
             for _ in 0..count {
                 machine.deferred = None;
                 let epoch = machine.next_epoch();
@@ -891,6 +1026,12 @@ impl Run<'_, '_> {
                     });
                 }
                 let walked = actions[index](machine, &mut |machine: &mut Machine<'_>| {
+                    if let Some(debugger) = machine.debugger()
+                        && let Some(predecessors) = &predecessors
+                        && !machine.next().contains(&UNASSIGNED)
+                    {
+                        debugger.state(&machine.store, machine.next(), predecessors);
+                    }
                     self.visit(machine, &current, epoch, (level_id, next_level_id))
                 });
                 if let Some(generate) = machine.generate.take() {
@@ -949,10 +1090,33 @@ impl Run<'_, '_> {
                         return Err(Bail(FAILED));
                     }
                 }
-                if !self.next_states.is_empty() {
+                if is_exploring {
+                    actions_of_states.resize(self.next_states.len(), index);
+                } else if !self.next_states.is_empty() {
                     break;
                 }
                 index = (index + stride) % count;
+            }
+            let choice = if let Some(debugger) = machine.debugger() {
+                let choice = debugger.generated(&machine.store, Some(&current), &self.next_states);
+                if debugger.is_terminated() {
+                    return Ok(true);
+                }
+                choice
+            } else {
+                GenerationStep::Continue
+            };
+            drop(generation);
+            if choice == GenerationStep::Out {
+                if path.length == 1 {
+                    return Ok(false);
+                }
+                path.length -= 1;
+                path.ids.truncate(path.length * path.width);
+                path.actions.pop();
+                machine.simulation.steps.pop();
+                random.next_index(1);
+                continue;
             }
             if self.next_states.is_empty() {
                 if self.check_deadlock {
@@ -965,7 +1129,17 @@ impl Run<'_, '_> {
                 }
                 break;
             }
-            let chosen = random.next_index(self.next_states.len());
+            let chosen = match choice {
+                GenerationStep::Select(i) if i < self.next_states.len() => {
+                    // ExplorationWorker draws from the singleton installed by setElement.
+                    random.next_index(1);
+                    i
+                }
+                _ => random.next_index(self.next_states.len()),
+            };
+            if is_exploring {
+                index = actions_of_states[chosen];
+            }
             if let Some(deferred) = self.deferred[chosen].take() {
                 machine.simulation.action = None;
                 let locals = std::mem::replace(&mut machine.locals, deferred.locals);
@@ -1267,7 +1441,11 @@ impl Run<'_, '_> {
         match failing {
             Ok(None) => {}
             Ok(Some(failing)) => {
-                self.violated = (successor, context.invariant_owners[failing]);
+                let owner = context.invariant_owners[failing];
+                if let Some(sites) = &context.debug_sites {
+                    sites.invariants[owner].violation(machine, false);
+                }
+                self.violated = (successor, owner);
                 return Err(Bail(VIOLATED));
             }
             Err((failing, bail)) => {
@@ -1282,6 +1460,9 @@ impl Run<'_, '_> {
             match holds {
                 Ok(true) => {}
                 Ok(false) => {
+                    if let Some(sites) = &context.debug_sites {
+                        sites.action_properties[position].action_violation(machine);
+                    }
                     self.violated = (successor, position);
                     return Err(Bail(ACTION_VIOLATED));
                 }

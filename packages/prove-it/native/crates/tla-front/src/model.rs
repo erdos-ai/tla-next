@@ -519,6 +519,53 @@ pub fn may_print_constant_definitions(sources: &ModelSources, config_text: &str)
             .any(|definition| prints.may_print(definition))
 }
 
+/// Pure constant operators exposed by SpecProcessor's constant definitions table for this source.
+pub fn debugger_constant_names(
+    sources: &ModelSources,
+    config_text: &str,
+    module: &str,
+) -> Vec<String> {
+    let Ok(config) = parse_config(config_text, TlcVersion::Master) else {
+        return Vec::new();
+    };
+    let Ok(environment) = link_environment(&EnvironmentOptions {
+        linked_extendees: &[],
+        origin: None,
+        source: sources.source,
+        load_module: sources.load_module,
+        config: &config,
+        is_unconfigured: false,
+        version: TlcVersion::Master,
+        is_level_checked: false,
+        load_class: None,
+    }) else {
+        return Vec::new();
+    };
+    let facts = create_definition_facts(&environment);
+    environment
+        .startup_definitions
+        .iter()
+        .filter(|definition| {
+            definition
+                .location
+                .range
+                .as_ref()
+                .is_some_and(|range| range.module.as_ref() == module)
+                && environment
+                    .definitions
+                    .get(&definition.name)
+                    .is_some_and(|visible| Rc::ptr_eq(visible, definition))
+                && !definition.is_recursive
+                && definition.is_self_referential.get() != Some(true)
+                && !crate::lower::is_held_literal(definition, &environment)
+                && !facts.is_impure_definition(definition, &environment)
+                && !facts.may_warn_definition(definition, &environment)
+                && is_startup_definition(definition, &environment, &facts)
+        })
+        .map(|definition| definition.name.to_string())
+        .collect()
+}
+
 pub(crate) struct StartupPrints<'a> {
     environment: &'a crate::environment::Environment,
     facts: &'a crate::dependencies::DefinitionFacts,

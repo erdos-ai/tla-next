@@ -6,7 +6,9 @@ pub mod json;
 pub mod server;
 pub mod wire;
 
-pub use debugger::{Debugger, Frame, Location, Module, Options, Scope, Variable};
+pub use debugger::{
+    Debugger, Evaluator, Filter, Frame, Location, Module, Options, Scope, Step, Variable,
+};
 
 /// `-debugger`'s argument, as `TLC.handleParameters` reads it: the port, which may be past
 /// what a socket takes, and whether to wait for a front end before checking and to halt on

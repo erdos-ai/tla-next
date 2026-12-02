@@ -922,7 +922,7 @@ pub fn is_startup_definition(
 /// Whether TLC holds a definition as the value of its literal body (`IrDefinition::LITERAL`):
 /// `lookup` finds the literal's value, through the SubstInNode of an INSTANCE's copy too, so
 /// `processConstantDefns` doesn't compute the definition.
-fn is_held_literal(definition: &Rc<Definition>, environment: &Environment) -> bool {
+pub(crate) fn is_held_literal(definition: &Rc<Definition>, environment: &Environment) -> bool {
     // A theorem's or an assumption's name, which has no body range, isn't one of TLC's definitions.
     matches!(
         definition.kind,

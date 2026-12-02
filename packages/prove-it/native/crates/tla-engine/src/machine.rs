@@ -216,6 +216,9 @@ pub(crate) struct TraceRecord {
 /// What a compiled program needs besides its closures.
 #[derive(Default)]
 pub struct Program {
+    pub(crate) debugger: Option<Arc<dyn crate::debug::Observer>>,
+    pub(crate) debug_constants: Vec<(String, Id)>,
+    pub(crate) debug_startup_names: Vec<String>,
     pub(crate) width: usize,
     pub(crate) trace_record: Option<TraceRecord>,
     pub(crate) slot_count: usize,
@@ -282,6 +285,10 @@ pub(crate) struct DeferredCall {
 }
 
 pub struct Machine<'p> {
+    pub(crate) debug_constants: Vec<(String, Id)>,
+    pub(crate) debug_disabled: bool,
+    pub(crate) debug_node: Option<NodeId>,
+    pub(crate) debug_exception: bool,
     pub store: Store,
     pub(crate) cur: Vec<Id>,
     pub(crate) next: Vec<Id>,
@@ -429,6 +436,10 @@ impl Registers {
 impl<'p> Machine<'p> {
     pub fn new(program: &'p Program, store: Store) -> Machine<'p> {
         Machine {
+            debug_constants: program.debug_constants.clone(),
+            debug_disabled: false,
+            debug_node: None,
+            debug_exception: false,
             store,
             cur: vec![UNASSIGNED; program.width],
             next: vec![UNASSIGNED; program.width],
@@ -545,6 +556,7 @@ impl<'p> Machine<'p> {
         fork.random = self.random;
         fork.startup_random = self.startup_random;
         fork.startup_values.clone_from(&self.startup_values);
+        fork.debug_constants.clone_from(&self.debug_constants);
         fork.registers.clone_from(&self.registers);
         fork.simulation.clone_from(&self.simulation);
         fork.tlc_caches.clone_from(&self.tlc_caches);

@@ -32,7 +32,7 @@ pub fn get_startup_texts(
 ) -> Vec<Box<[u16]>> {
     eval::Evaluator::get_startup_texts(ir, definitions, interned)
 }
-pub use eval::{Registers, is_jvm_charset, take_endless_recursion};
+pub use eval::{Registers, debug_exception, is_jvm_charset, take_endless_recursion};
 pub use failure::{
     Assumption, Failure, FingerprintFailure, Incomplete, Replay, SIMULATED_ACTION_PROPERTY_FAILED,
     SIMULATED_INVARIANT_FAILED, SimulatedFailure, Site, StartupUntil, format_call_stack,

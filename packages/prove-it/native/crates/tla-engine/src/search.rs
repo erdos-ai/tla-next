@@ -126,7 +126,7 @@ pub struct Settings {
     /// `-continue`: the search reports each invariant violated to [`Reporter::continued`] and goes
     /// on, on one thread, in the order TLC's worker finds them.
     pub is_continued: bool,
-    /// `-debugger`: the search hands each state it finds to [`Reporter::debug_state`].
+    /// Run the search serially with source-level debugger instrumentation.
     pub is_debugged: bool,
     /// What the caller tells the system of a large region of memory the search has just allocated
     /// and not yet touched, its address and length in bytes: the state table, from 32 MB, whose
@@ -347,10 +347,12 @@ pub trait Reporter {
     fn simulation_progress(&mut self, _generated: u64, _traces: u64, _lengths: i64) {}
     /// What Print or PrintT printed: the values, as ids of the search's store.
     fn print(&mut self, store: &Store, prints: &Prints);
-    /// `-debugger`: a state the search found, initial or a successor of `previous`, where TLC's
-    /// debugger reports the states Init and Next generate (`pushInitStatesFrame`,
-    /// `pushNextStatesFrame`). It returns once the front end resumes the search.
+    /// A complete initial state or a successor generated while debugging.
     fn debug_state(&mut self, _store: &Store, _state: &[Id], _previous: Option<&[Id]>) {}
+    /// Observer for the checking thread's evaluator and state generator.
+    fn debugger(&self) -> Option<Arc<dyn crate::debug::Observer>> {
+        None
+    }
     /// What Print or PrintT printed while TLC started: as the substitutes and constant
     /// definitions were evaluated, before [`Reporter::startup_done`], then as the assumptions
     /// were. The interpreter printed it already where it handed the search over.
@@ -1912,7 +1914,9 @@ struct Search<'r, T, E = Dense> {
     is_dot_labelled: bool,
     trace_lists: Vec<Id>,
     is_continued: bool,
-    is_debugged: bool,
+    reports_debug_states: bool,
+    debug_trace: Vec<Vec<Id>>,
+    debug_generated: Vec<Vec<Id>>,
     is_dfid: bool,
     startup: Option<Vec<Id>>,
     chosen: Vec<(u32, Id)>,
@@ -1989,7 +1993,9 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
             is_dot_labelled: false,
             trace_lists: Vec::new(),
             is_continued: false,
-            is_debugged: false,
+            reports_debug_states: false,
+            debug_trace: Vec::new(),
+            debug_generated: Vec::new(),
             is_dfid: false,
             startup: None,
             chosen: Vec::new(),
@@ -2174,9 +2180,13 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
         if machine.current().contains(&UNASSIGNED) {
             return Err(Bail("an initial state that isn't complete"));
         }
-        if self.is_debugged {
+        if self.reports_debug_states {
             self.reporter
                 .debug_state(&machine.store, machine.current(), None);
+        }
+        if let Some(debugger) = machine.debugger() {
+            self.debug_generated.push(machine.current().to_vec());
+            debugger.state(&machine.store, machine.current(), &[]);
         }
         let one = machine.store.int(1)?;
         machine.set_slot(LEVEL_SLOT, one);
@@ -2252,7 +2262,13 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                 if violated_owner == Some(owner) {
                     continue;
                 }
-                match crate::context::holds(machine, invariant) {
+                let held = crate::context::holds(machine, invariant);
+                if let Ok(false) = held
+                    && let Some(sites) = &context.debug_sites
+                {
+                    sites.invariants[owner].violation(machine, true);
+                }
+                match held {
                     Ok(true) => {}
                     // TLC goes on past each invariant an initial state violates
                     // (ModelChecker.DoInitFunctor).
@@ -2295,6 +2311,9 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                 match crate::context::holds(machine, predicate) {
                     Ok(true) => {}
                     Ok(false) => {
+                        if let Some(sites) = &context.debug_sites {
+                            sites.initial_predicates[position].violation(machine, true);
+                        }
                         self.violation = Some(Found {
                             kind: ViolationKind::InitialPredicate(position),
                             parent: None,
@@ -2368,9 +2387,15 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
         machine: &mut Machine<'_>,
         context: &EngineContext,
     ) -> Outcome<()> {
-        if self.is_debugged && !machine.next().contains(&UNASSIGNED) {
+        if self.reports_debug_states && !machine.next().contains(&UNASSIGNED) {
             self.reporter
                 .debug_state(&machine.store, machine.next(), Some(machine.current()));
+        }
+        if let Some(debugger) = machine.debugger()
+            && !machine.next().contains(&UNASSIGNED)
+        {
+            self.debug_generated.push(machine.next().to_vec());
+            debugger.state(&machine.store, machine.next(), &self.debug_trace);
         }
         if !self.is_pipelined {
             return self.check_successor(machine, context, None);
@@ -2732,6 +2757,11 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
             } else {
                 first_failing_changed(machine, &context.invariants, &self.successor, &self.current)
             };
+            if let Ok(Some(position)) = failing
+                && let Some(sites) = &context.debug_sites
+            {
+                sites.invariants[context.invariant_owners[position]].violation(machine, false);
+            }
             self.swap_successor(machine, self.expansion_epoch, self.level_id);
             // TLC's main thread, woken by the stop, may print its progress as the worker goes
             // on, or not, as the threads race: the binary prints none.
@@ -2862,6 +2892,9 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                 });
             }
             if !checked? {
+                if let Some(sites) = &context.debug_sites {
+                    sites.action_properties[position].action_violation(machine);
+                }
                 // TLC reports the first action property a step violates, and stops or, under
                 // -continue, goes on (Worker.doNextCheckImplied).
                 if self.is_continued {
@@ -2958,6 +2991,11 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
         self.dfid_all_nonleaf = true;
         self.expansion_epoch = machine.next_epoch();
         self.expanding_fingerprint = fingerprint;
+        if let Some(debugger) = machine.debugger() {
+            self.debug_generated.clear();
+            self.debug_trace = self.states.path(self.expanding);
+            debugger.trace(&machine.store, &self.debug_trace);
+        }
         if self.is_trace_kept {
             self.keep_trace(machine);
         }
@@ -2972,6 +3010,7 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
             self.is_print_race_tracked && self.states.count() > self.expanding + 1;
         machine.is_worker_evaluating = self.is_print_race_tracked;
         self.set_expanded_current(machine);
+        let generation = machine.begin_generation(false);
         let count = self.states.count();
         self.set_counts(machine, count, count.saturating_sub(self.expanding + 1), 1)?;
         machine.seed_random(fingerprint);
@@ -3052,6 +3091,13 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
                 }
             }
         }
+        if let Some(debugger) = machine.debugger() {
+            debugger.generated(&machine.store, Some(&self.current), &self.debug_generated);
+            if debugger.is_terminated() {
+                return Ok(());
+            }
+        }
+        drop(generation);
         if self.successors == 0 && check_deadlock {
             let count = self.states.count() as u64;
             self.violation = Some(Found {
@@ -4716,6 +4762,17 @@ fn run_startup(
     )?;
     probe_registers(machine, startup, reporter)?;
     machine.is_processing_constants = false;
+    for ((name, value), definition) in machine
+        .program
+        .debug_startup_names
+        .iter()
+        .zip(&startup_values)
+        .zip(&startup.definitions)
+    {
+        if *value != NO_VALUE && definition.left.is_none() && !definition.is_kept_lazy {
+            machine.debug_constants.push((name.clone(), *value));
+        }
+    }
     machine.startup_values = Some(startup_values);
     // `getConstantValue`: TLC keeps a definition that fails to evaluate as an operator.
     let mut holding = Vec::with_capacity(startup.predicates.len());
@@ -5106,10 +5163,11 @@ fn check_assumptions(
         failed: None,
         delegated: None,
     };
-    for (position, (evaluate, name)) in startup.assumptions.iter().enumerate().skip(from) {
+    for (position, (evaluate, name, node)) in startup.assumptions.iter().enumerate().skip(from) {
         match crate::context::holds(machine, evaluate) {
             Ok(true) => {}
             Ok(false) => {
+                machine.debug_assumption(*node);
                 assumed.violated = Some(name.clone());
                 break;
             }
@@ -5487,7 +5545,9 @@ pub(crate) fn start(
                 match delegated.holds {
                     Some(true) => {}
                     Some(false) => {
-                        let name = context.startup.assumptions[position as usize].1.clone();
+                        let (_, name, node) = &context.startup.assumptions[position as usize];
+                        machine.debug_assumption(*node);
+                        let name = name.clone();
                         return Err(Box::new(SearchOutcome::AssumptionViolated { name }));
                     }
                     None => {
@@ -5719,6 +5779,9 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     let model = &ir.model;
     let mut store = ranked_store(ir);
     let mut compiler = search_compiler(ir, &mut store, settings);
+    if let Some(observer) = reporter.debugger() {
+        compiler.set_debugger(observer);
+    }
     let context = match EngineContext::build(&mut compiler, ir) {
         Ok(context) => context,
         Err(error) => return SearchOutcome::Declined(describe(error)),
@@ -5784,6 +5847,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     let is_tlc_cache_used = compiler.is_tlc_cache_used;
     let is_effect_past_startup = compiler.is_printing_past_startup;
     let startup_effect_onces = std::mem::take(&mut compiler.startup_effect_onces);
+    let is_debugged = compiler.is_debugged() || settings.is_debugged;
     let program = Program {
         evaluation_budget: settings.test_evaluations,
         ..compiler.finish()
@@ -5812,7 +5876,8 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     crate::memo::EMPTY | crate::machine::RETRIED_ONCE
                 )
             }));
-    let is_pipelined = settings.dfid.is_none()
+    let is_pipelined = !is_debugged
+        && settings.dfid.is_none()
         && !is_warning
         && !is_printing_on
         && !is_lambda_built
@@ -5821,10 +5886,15 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         && context.view.is_none()
         && model.startup.symmetry.is_none()
         && !settings.is_live_checked;
-    let thread_count = settings
-        .threads
-        .min(std::thread::available_parallelism().map_or(1, std::num::NonZero::get));
-    let shareable = !settings.is_debugged
+    let thread_count = if is_debugged {
+        1
+    } else {
+        settings
+            .threads
+            .min(std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+    };
+    let shareable = !is_debugged
+        && !settings.is_debugged
         && !is_ranking
         && !is_picking
         && !is_printing_on
@@ -5877,7 +5947,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         program.polynomial(),
     );
     search.is_continued = settings.is_continued;
-    search.is_debugged = settings.is_debugged;
+    search.reports_debug_states = settings.is_debugged;
     search.is_dfid = settings.dfid.is_some();
     search.is_contest_tracked = settings.workers > 1;
     search.is_counted = is_count_read;
@@ -6109,6 +6179,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             machine.assigned_shapes = Some((0..width).map(|_| ShapeJoin::default()).collect());
         }
         machine.is_before_initial_state = true;
+        let generation = machine.begin_generation(true);
         if settings.dfid.is_some() {
             let mut initial = Vec::new();
             (context.init)(&mut machine, &mut |machine: &mut Machine<'_>| {
@@ -6132,6 +6203,12 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         }
         search.flush(&mut machine);
         initial_states = (search.initial_generated, search.states.count() as u64);
+        if let Some(debugger) = machine.debugger()
+            && !search.debug_generated.is_empty()
+        {
+            debugger.generated(&machine.store, None, &search.debug_generated);
+        }
+        drop(generation);
         // Where TLCSet("exit", TRUE) ran as TLC computed the initial states, it computes them all,
         // then its workers find the queue finished before they expand one (`ModelChecker.stop`).
         let is_exit_initial = machine.registers.is_exit;
@@ -6235,6 +6312,12 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 .initial_states(initial_states.0, initial_states.1);
         }
         is_past_initial = true;
+        if machine
+            .debugger()
+            .is_some_and(|debugger| debugger.is_terminated())
+        {
+            return Ok(());
+        }
         if let Some(online) = &mut online {
             // TLC evaluates an atom of an initial state as it finds the state, among the initial
             // predicate's own evaluations, which the search doesn't follow.
@@ -6842,6 +6925,13 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 test_live_check_at = None;
                 check_periodically(&mut machine, &mut search)?;
             }
+            if machine
+                .debugger()
+                .is_some_and(|debugger| debugger.is_terminated())
+            {
+                search.expanding += 1;
+                return Ok(());
+            }
             if expanding & 0xff == 0 && search.reporter.is_cancelled() {
                 return Err(Bail(CANCELLED));
             }
@@ -6872,6 +6962,30 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         }
         Ok(())
     })();
+    let result = if machine
+        .debugger()
+        .is_some_and(|debugger| debugger.is_terminated())
+    {
+        online = None;
+        search.graph = None;
+        if let Some(held) = search.held.take() {
+            for (index, events) in held.iter().enumerate() {
+                for printed in events {
+                    report_printed(search.reporter, &machine.store, printed);
+                }
+                if index == 0 {
+                    search
+                        .reporter
+                        .initial_states(initial_states.0, initial_states.1);
+                }
+            }
+            search.flush(&mut machine);
+        }
+        Ok(())
+    } else {
+        result
+    };
+    machine.disable_debugger();
     let variables: Vec<&str> = ir
         .variables
         .iter()

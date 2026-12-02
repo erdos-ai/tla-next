@@ -18,7 +18,36 @@ pub struct Predicate {
     pub vars: Option<Vec<u32>>,
 }
 
+pub(crate) struct DebugSite {
+    node: NodeId,
+    message: String,
+}
+
+impl DebugSite {
+    fn new(node: NodeId, kind: &str, name: &str) -> Self {
+        Self {
+            node,
+            message: format!("{kind} {name} is violated."),
+        }
+    }
+
+    pub(crate) fn violation(&self, machine: &mut Machine<'_>, is_init: bool) {
+        machine.debug_violation(self.node, is_init, &self.message);
+    }
+
+    pub(crate) fn action_violation(&self, machine: &mut Machine<'_>) {
+        machine.debug_action_violation(self.node, &self.message);
+    }
+}
+
+pub(crate) struct DebugSites {
+    pub(crate) invariants: Vec<DebugSite>,
+    pub(crate) initial_predicates: Vec<DebugSite>,
+    pub(crate) action_properties: Vec<DebugSite>,
+}
+
 pub struct EngineContext {
+    pub(crate) debug_sites: Option<DebugSites>,
     pub width: usize,
     /// Whether the search reads TLC's diameter, which the native checker doesn't follow: it
     /// stops once TLC has started, as an assumption may stop TLC first.
@@ -118,7 +147,7 @@ pub struct Startup {
     /// catches the cast of a variable or a constant in its body (`reaches_application_cast`),
     /// which the engine declines.
     pub is_next_application_cast: bool,
-    pub assumptions: Vec<(Eval, String)>,
+    pub assumptions: Vec<(Eval, String, NodeId)>,
 }
 
 /// A compiled configuration predicate, with the kind and name TLC prints in its diagnostics.
@@ -1448,7 +1477,7 @@ impl EngineContext {
                         }
                         Err(error) => return Err(error),
                     };
-                    Ok((eval, ir.texts[name as usize].to_string()))
+                    Ok((eval, ir.texts[name as usize].to_string(), node))
                 })
                 .collect::<Result<_, CompileError>>()?,
         };
@@ -1478,8 +1507,48 @@ impl EngineContext {
                     }),
             )
             .collect::<Result<Vec<_>, CompileError>>()?;
+        let is_debugged = compiler.is_debugged();
+        let debug_sites = is_debugged.then(|| {
+            let invariants = roots
+                .iter()
+                .enumerate()
+                .map(|(owner, &(root, _))| {
+                    let node = match root {
+                        Conjunct::Named(index) => conjuncts.definition(index).body,
+                        Conjunct::Node(node) | Conjunct::Scoped(node, _) => node,
+                    };
+                    let name = model.invariants.get(owner).map_or_else(
+                        || model.property_invariant_names[owner - model.invariants.len()],
+                        |invariant| invariant.root.name,
+                    );
+                    DebugSite::new(node, "Invariant", &ir.texts[name as usize])
+                })
+                .collect();
+            let initial_predicates = model
+                .initial_predicates
+                .iter()
+                .zip(&model.initial_predicate_names)
+                .map(|(&node, &name)| DebugSite::new(node, "Property", &ir.texts[name as usize]))
+                .collect();
+            let action_properties = model
+                .action_properties
+                .iter()
+                .map(|property| {
+                    DebugSite::new(
+                        property.action,
+                        "Action property",
+                        &ir.texts[property.name as usize],
+                    )
+                })
+                .collect();
+            DebugSites {
+                invariants,
+                initial_predicates,
+                action_properties,
+            }
+        });
         for (owner, &(root, has_repeated_effect)) in roots.iter().enumerate() {
-            if has_repeated_effect && can_print {
+            if is_debugged || has_repeated_effect && can_print {
                 printed.insert(root);
                 conjuncts.add(root);
             } else {
@@ -1610,7 +1679,11 @@ impl EngineContext {
                 compile_conjunct(compiler, conjunct, printed.contains(&conjunct)).map(|compiled| {
                     let is_alone = is_next_read || !compiled.footprint.primes.is_empty();
                     Predicate {
-                        vars: predicate_vars(&compiled, width),
+                        vars: if is_debugged {
+                            None
+                        } else {
+                            predicate_vars(&compiled, width)
+                        },
                         eval: if is_alone {
                             of_state_alone(compiled.eval)
                         } else {
@@ -1765,7 +1838,7 @@ impl EngineContext {
         let atoms = compiled.into_iter().map(|atom| atom.atom).collect();
         let (initial_invariants, initial_invariant_owners) = owned_conjuncts
             .into_iter()
-            .filter(|(conjunct, _)| !init_conjuncts.contains(conjunct))
+            .filter(|(conjunct, _)| is_debugged || !init_conjuncts.contains(conjunct))
             .map(|(conjunct, owner)| {
                 let position = invariant_conjuncts
                     .iter()
@@ -1782,6 +1855,7 @@ impl EngineContext {
             ));
         }
         Ok(EngineContext {
+            debug_sites,
             piece_width,
             width,
             init,
@@ -1790,7 +1864,11 @@ impl EngineContext {
             invariants: invariants
                 .into_iter()
                 .map(|compiled| Predicate {
-                    vars: predicate_vars(&compiled, width),
+                    vars: if is_debugged {
+                        None
+                    } else {
+                        predicate_vars(&compiled, width)
+                    },
                     eval: compiled.eval,
                 })
                 .collect(),

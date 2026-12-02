@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use tla_engine::clock::Instant;
 use tla_engine::search::{ErrorSite, SearchOutcome, Settings, Violation, ViolationKind};
@@ -123,6 +123,7 @@ pub fn print_banner(printer: &mut Printer, seed: i64, workers: usize) {
 }
 
 pub struct Simulating<'s> {
+    pub debugger: Option<Arc<crate::debug::Session>>,
     pub simulation: Simulation,
     pub config: &'s ModelConfig,
     pub dumps: &'s TraceDumps,
@@ -193,6 +194,7 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
         return report_not_native(printer, why);
     }
     let Simulating {
+        debugger,
         simulation,
         config,
         dumps,
@@ -203,6 +205,7 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
         start,
     } = simulating;
     let settings = Settings {
+        is_debugged: debugger.is_some(),
         is_violation_reported: true,
         workers,
         ..Settings::default()
@@ -219,6 +222,7 @@ pub fn check_simulation(printer: &mut Printer, ir: &tla_ir::Ir, simulating: Simu
     let (outcome, assumed_printed) = alongside(
         move || {
             let mut relay = Relay::new(sender, ir, is_tool, is_plain, workers, startup_messages);
+            relay.debugger = debugger;
             relay.undelegated =
                 is_reading.then_some("an assumption of a simulation that reads TLCGet");
             let outcome = simulate(ir, &settings, &simulation, &mut relay);

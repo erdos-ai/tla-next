@@ -584,7 +584,7 @@ pub(crate) struct ContinuedReport {
 pub(crate) struct Relay<'ir> {
     sender: mpsc::Sender<Event>,
     server: Option<Arc<tla_engine::distributed::Coordinator>>,
-    pub(crate) debugger: Option<crate::debug::Session>,
+    pub(crate) debugger: Option<Arc<crate::debug::Session>>,
     is_misprinted: bool,
     is_periodic: bool,
     is_periodic_reached: bool,
@@ -710,10 +710,8 @@ impl<'ir> Relay<'ir> {
 }
 
 impl Reporter for Relay<'_> {
-    fn debug_state(&mut self, store: &Store, state: &[Id], previous: Option<&[Id]>) {
-        if let Some(session) = &self.debugger {
-            session.report(store, state, previous);
-        }
+    fn debugger(&self) -> Option<Arc<dyn tla_engine::debug::Observer>> {
+        self.debugger.clone().map(|session| session as Arc<_>)
     }
 
     fn is_cancelled(&self) -> bool {
@@ -2688,35 +2686,43 @@ fn check_spec(
         ir.model.is_labelled |= dot.is_labelled();
     }
     let ir = Arc::new(ir);
-    let mut debugging = match args.get("-debugger") {
-        None => None,
-        Some(_) if printer.host.get_variable("PROVE_IT_DEBUGGER").as_deref() != Some("1") => {
-            return report_not_native(printer, "the TLC option -debugger");
-        }
+    let (_debug_server, session) = match args.get("-debugger") {
+        None => (None, None),
         Some(values) => {
-            let variables = ir
-                .variables
-                .iter()
-                .map(|id| ir.texts[*id as usize].to_string())
-                .collect();
-            match crate::debug::prepare(
-                values,
+            if !printer.host.is_file_system() {
+                return report_not_native(printer, "-debugger outside the file system");
+            }
+            let sources = crate::debug::Sources::read(
                 spec_path,
-                variables,
+                &directories,
+                config_text.as_deref().unwrap_or_default(),
+                &appended,
+            );
+            let debugging = match crate::debug::prepare(
+                values,
+                sources,
+                Arc::clone(&ir),
                 (front.initial_action.as_ref(), front.next_action.as_ref()),
                 simulation.is_some(),
                 workers,
-                printer.host.is_file_system(),
             ) {
-                Ok(debugging) => Some(debugging),
+                Ok(debugging) => debugging,
                 Err(why) => return report_not_native(printer, &why),
-            }
+            };
+            crate::transaction::start_interactive_output();
+            printer.flush();
+            let debugger = debugging.session.debugger.clone();
+            let server =
+                tla_dap::server::serve(debugging.listener, debugger.clone(), std::io::stdout());
+            printer.debugger = Some(debugger);
+            (Some(server), Some(Arc::new(debugging.session)))
         }
     };
     if let Some(mut simulation) = simulation {
         simulation.initial_action =
             crate::simulation::get_initial_action(&ir, front.initial_action.as_ref());
         let simulating = Simulating {
+            debugger: session,
             simulation,
             config: &config,
             dumps: &dumps,
@@ -2940,17 +2946,9 @@ fn check_spec(
         adopter: Some(get_adopter(&ir, workers, printer.is_tool)),
         checkpoint,
         recover: native_recover.map(|directory| printer.host.current_dir().join(directory)),
-        is_debugged: debugging.is_some(),
+        is_debugged: session.is_some(),
         ..Settings::default()
     };
-    let session = debugging.take().map(|debugging| {
-        tla_dap::server::serve(
-            debugging.listener,
-            debugging.session.debugger.clone(),
-            std::io::stdout(),
-        );
-        debugging.session
-    });
     let threads = settings.threads;
     let (sender, receiver) = mpsc::channel();
     let mut ready_host = None;

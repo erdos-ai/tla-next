@@ -2,6 +2,7 @@ pub mod checkpoint;
 pub mod clock;
 pub mod compile;
 pub mod context;
+pub mod debug;
 pub mod dfid;
 pub mod distributed;
 pub mod footprint;

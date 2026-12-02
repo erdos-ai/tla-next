@@ -441,6 +441,45 @@ impl std::fmt::Debug for Lambda {
     }
 }
 
+/// The message TLC gives a failed source expression in a debugger frame. Replay only a pure
+/// expression, in a fresh evaluator with file access disabled and the frame's own bindings.
+pub fn debug_exception(
+    ir: &Ir,
+    node: NodeId,
+    store: &Store,
+    current: &[Id],
+    next: &[Id],
+    locals: &[(String, Id)],
+    reason: &str,
+) -> Option<String> {
+    let mut evaluator = Evaluator::new(ir);
+    let mut context = Context::default();
+    for (name, id) in locals {
+        let text = ir.texts.iter().position(|text| text.as_ref() == name)?;
+        if *id != NO_VALUE {
+            context = context.bind_value(text as TextId, from_store(store, *id).ok()?);
+        }
+    }
+    if evaluator.has_effect(node, &context) {
+        return None;
+    }
+    for (target, ids) in [
+        (&mut evaluator.current, current),
+        (&mut evaluator.next, next),
+    ] {
+        for (slot, &id) in target.iter_mut().zip(ids) {
+            if id != NO_VALUE {
+                *slot = Some(from_store(store, id).ok()?);
+            }
+        }
+    }
+    let error = evaluator.evaluate(node, &context).err()?;
+    if error.reason != reason {
+        return None;
+    }
+    error.message.map(|message| message.text)
+}
+
 #[derive(Clone, Default)]
 pub struct Context {
     env: Env,

@@ -1,156 +1,608 @@
-//! `-debugger` behind PROVE_IT_DEBUGGER=1: a front end attaches, halts at a breakpoint on
-//! Next's line and reads the state there and the state before it.
-
-use std::io::{BufRead, BufReader};
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::net::TcpStream;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::Duration;
 
-use tla_dap::json::Json;
-use tla_dap::wire;
+use tla_dap::{json::Json, wire};
 
-fn request(stream: &mut TcpStream, seq: i64, command: &str, arguments: Json) {
-    let message = Json::object([
-        ("seq", Json::int(seq)),
-        ("type", Json::str("request")),
-        ("command", Json::str(command)),
-        ("arguments", arguments),
-    ]);
-    wire::write_message(stream, &message).unwrap();
+struct Check {
+    child: Child,
+    stdout: BufReader<ChildStdout>,
+    directory: PathBuf,
 }
 
-fn until(reader: &mut BufReader<TcpStream>, done: impl Fn(&Json) -> bool) -> Json {
-    loop {
-        let message = wire::read_message(reader).unwrap().expect("a message");
-        if done(&message) {
-            return message;
+impl Check {
+    fn start(module: &str, config: &str, args: &[&str]) -> (Self, Client) {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/debugger");
+        let thread = std::thread::current();
+        let test = thread.name().unwrap_or(config);
+        let directory =
+            std::env::temp_dir().join(format!("prove-it-dap-{}-{test}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        for file in [module, config] {
+            fs::copy(fixtures.join(file), directory.join(file)).unwrap();
         }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .args(args)
+            .args([
+                "-debugger",
+                "port=0",
+                "-deadlock",
+                "-noGenerateSpecTE",
+                "-config",
+                config,
+                module,
+            ])
+            .env_remove("PROVE_IT_DEBUGGER")
+            .current_dir(&directory)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut check = Check {
+            child,
+            stdout,
+            directory,
+        };
+        let port = loop {
+            let mut line = String::new();
+            assert_ne!(
+                check.stdout.read_line(&mut line).unwrap(),
+                0,
+                "no listening line"
+            );
+            if let Some(port) = line.strip_prefix("Debugger is listening on 0.0.0.0/0.0.0.0:") {
+                break port.trim().parse::<u16>().unwrap();
+            }
+        };
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut client = Client {
+            input: BufReader::new(stream.try_clone().unwrap()),
+            stream,
+            seq: 0,
+            events: Vec::new(),
+            output: String::new(),
+        };
+        client.request(
+            "initialize",
+            Json::object([("adapterID", Json::str("tlaplus"))]),
+        );
+        client.request("launch", Json::object([]));
+        client.event("initialized");
+        loop {
+            client.event("stopped");
+            if !client.frames().is_empty() {
+                client.events.clear();
+                break;
+            }
+        }
+        (check, client)
+    }
+
+    fn finish(&mut self, expected: i32, message: &str) {
+        let mut output = String::new();
+        self.stdout.read_to_string(&mut output).unwrap();
+        assert_eq!(
+            self.child.wait().unwrap().code(),
+            Some(expected),
+            "{output}"
+        );
+        assert!(output.contains(message), "{output}");
     }
 }
 
-fn response(reader: &mut BufReader<TcpStream>, seq: i64) -> Json {
-    until(reader, |m| {
-        m.get("request_seq").and_then(Json::as_i64) == Some(seq)
-    })
+impl Drop for Check {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.directory);
+    }
 }
 
-fn body_list<'j>(message: &'j Json, key: &str) -> &'j [Json] {
-    message
-        .get("body")
-        .and_then(|b| b.get(key))
-        .map(Json::as_array)
-        .unwrap_or_default()
+struct Client {
+    input: BufReader<TcpStream>,
+    stream: TcpStream,
+    seq: i64,
+    events: Vec<Json>,
+    output: String,
+}
+
+impl Client {
+    fn read(&mut self) -> Json {
+        let msg = wire::read_message(&mut self.input)
+            .expect("DAP read")
+            .expect("debugger disconnected");
+        if msg.get("event").and_then(Json::as_str) == Some("output") {
+            self.output.push_str(
+                msg.get("body")
+                    .unwrap()
+                    .get("output")
+                    .unwrap()
+                    .as_str()
+                    .unwrap(),
+            );
+        }
+        msg
+    }
+
+    fn request(&mut self, command: &str, args: Json) -> Json {
+        self.seq += 1;
+        wire::write_message(
+            &mut self.stream,
+            &Json::object([
+                ("seq", Json::int(self.seq)),
+                ("type", Json::str("request")),
+                ("command", Json::str(command)),
+                ("arguments", args),
+            ]),
+        )
+        .unwrap();
+        loop {
+            let msg = self.read();
+            if msg.get("request_seq").and_then(Json::as_i64) == Some(self.seq) {
+                assert_eq!(msg.get("success"), Some(&Json::Bool(true)), "{msg:?}");
+                return msg.get("body").cloned().unwrap_or(Json::Null);
+            }
+            self.events.push(msg);
+        }
+    }
+
+    fn event(&mut self, name: &str) -> Json {
+        loop {
+            if let Some(i) = self
+                .events
+                .iter()
+                .position(|m| m.get("event").and_then(Json::as_str) == Some(name))
+            {
+                return self
+                    .events
+                    .remove(i)
+                    .get("body")
+                    .cloned()
+                    .unwrap_or(Json::Null);
+            }
+            let msg = self.read();
+            self.events.push(msg);
+        }
+    }
+
+    fn breakpoints(&mut self, file: &str, points: Vec<Json>) -> Json {
+        self.request(
+            "setBreakpoints",
+            Json::object([
+                ("source", Json::object([("name", Json::str(file))])),
+                ("breakpoints", Json::Array(points)),
+            ]),
+        )
+    }
+
+    fn resume(&mut self, command: &str) -> Json {
+        self.request(command, Json::object([("threadId", Json::int(0))]));
+        // Launch can announce an earlier stop. A new halt follows the resume response.
+        self.events
+            .retain(|event| event.get("event").and_then(Json::as_str) != Some("stopped"));
+        self.event("stopped")
+    }
+
+    fn frames(&mut self) -> Vec<Json> {
+        self.request("stackTrace", Json::object([("threadId", Json::int(0))]))
+            .get("stackFrames")
+            .unwrap()
+            .as_array()
+            .to_vec()
+    }
+
+    fn scopes(&mut self, frame: &Json) -> Vec<Json> {
+        self.request(
+            "scopes",
+            Json::object([("frameId", frame.get("id").unwrap().clone())]),
+        )
+        .get("scopes")
+        .unwrap()
+        .as_array()
+        .to_vec()
+    }
+
+    fn exception_filter(&mut self, filter: &str, condition: &str) {
+        self.request(
+            "setExceptionBreakpoints",
+            Json::object([
+                ("filters", Json::Array(vec![Json::str(filter)])),
+                (
+                    "filterOptions",
+                    Json::Array(vec![Json::object([
+                        ("filterId", Json::str(filter)),
+                        ("condition", Json::str(condition)),
+                    ])]),
+                ),
+            ]),
+        );
+    }
+
+    fn variables(&mut self, reference: &Json) -> Vec<Json> {
+        self.request(
+            "variables",
+            Json::object([(
+                "variablesReference",
+                reference.get("variablesReference").unwrap().clone(),
+            )]),
+        )
+        .get("variables")
+        .unwrap()
+        .as_array()
+        .to_vec()
+    }
+
+    fn evaluate(&mut self, frame: &Json, context: &str, expression: &str) -> Json {
+        self.request(
+            "evaluate",
+            Json::object([
+                ("frameId", frame.get("id").unwrap().clone()),
+                ("context", Json::str(context)),
+                ("expression", Json::str(expression)),
+            ]),
+        )
+    }
+}
+
+fn named<'a>(entries: &'a [Json], name: &str) -> &'a Json {
+    entries
+        .iter()
+        .find(|e| e.get("name").and_then(Json::as_str) == Some(name))
+        .unwrap_or_else(|| panic!("{name} missing from {entries:?}"))
+}
+
+fn assert_value(value: &Json, expected: &str) {
+    assert_eq!(
+        value.get("value").and_then(Json::as_str),
+        Some(expected),
+        "{value:?}"
+    );
+}
+
+fn position(frame: &Json) -> [i64; 3] {
+    ["line", "column", "endColumn"].map(|k| frame.get(k).unwrap().as_i64().unwrap())
 }
 
 #[test]
-fn declines_without_the_gate() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/debugger");
-    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
-        .args(["-debugger", "nosuspend", "M.tla"])
-        .current_dir(&dir)
+fn inspects_a_conditional_breakpoint_and_steps_through_its_expression() {
+    let (mut check, mut client) = Check::start("M.tla", "M.cfg", &[]);
+    let invalid = client.breakpoints(
+        "M.tla",
+        vec![Json::object([
+            ("line", Json::int(8)),
+            ("condition", Json::str("UnknownName")),
+        ])],
+    );
+    let invalid = &invalid.get("breakpoints").unwrap().as_array()[0];
+    assert_eq!(invalid.get("verified"), Some(&Json::Bool(false)));
+    assert!(
+        invalid
+            .get("message")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("Semantic error while parsing breakpoint expression")
+    );
+    let response = client.breakpoints(
+        "M.tla",
+        vec![
+            Json::object([("line", Json::int(8)), ("condition", Json::str("v = 1"))]),
+            Json::object([("line", Json::int(10))]),
+        ],
+    );
+    let breakpoints = response.get("breakpoints").unwrap().as_array();
+    assert_eq!(breakpoints.len(), 2);
+    assert_eq!(breakpoints[0].get("verified"), Some(&Json::Bool(true)));
+    assert_eq!(breakpoints[1].get("verified"), Some(&Json::Bool(false)));
+    client.request("configurationDone", Json::object([]));
+    client.resume("continue");
+    let frames = client.frames();
+    let frame = &frames[0];
+    assert_eq!(position(frame), [8, 5, 14]);
+    let initial = frames.last().unwrap();
+    assert_eq!(position(initial), [5, 9, 14]);
+    let ancestor = client.evaluate(initial, "watch", "x");
+    assert_eq!(ancestor.get("result").and_then(Json::as_str), Some("0"));
+    assert_eq!(
+        frame
+            .get("source")
+            .unwrap()
+            .get("name")
+            .and_then(Json::as_str),
+        Some("M")
+    );
+    let scopes = client.scopes(frame);
+    let locals = client.variables(named(&scopes, "Context"));
+    let v = named(&locals, "v");
+    assert_value(v, "1");
+    assert_eq!(
+        v.get("type").and_then(Json::as_str),
+        Some("IntValue: an integer")
+    );
+    assert_value(
+        named(&client.variables(named(&scopes, "Constants")), "Limit"),
+        "5",
+    );
+    for (scope, value) in [("State", "1"), ("Trace", "0")] {
+        let states = client.variables(named(&scopes, scope));
+        let fields = client.variables(&states[0]);
+        assert_value(named(&fields, "x"), value);
+    }
+
+    let hover = client.evaluate(frame, "hover", "tlaplus:///M.tla?v#8%205%208%205");
+    assert_eq!(hover.get("result").and_then(Json::as_str), Some("1"));
+    assert_eq!(
+        hover.get("type").and_then(Json::as_str),
+        Some("IntValue: an integer")
+    );
+    let watch = client.evaluate(frame, "watch", "v + Limit");
+    assert_eq!(watch.get("result").and_then(Json::as_str), Some("6"));
+    let record = client.evaluate(frame, "repl", "[before |-> x, after |-> x + 1]");
+    let fields = client.variables(&record);
+    assert_value(named(&fields, "before"), "1");
+    assert_value(named(&fields, "after"), "2");
+
+    client.breakpoints("M.tla", vec![]);
+    client.resume("stepIn");
+    let child = client.frames();
+    assert_eq!(position(&child[0]), [8, 5, 6]);
+    assert_eq!(position(&child[1]), position(frame));
+    client.resume("next");
+    let exiting = client.frames();
+    assert_eq!(position(&exiting[0]), position(&child[0]));
+    assert_eq!(
+        exiting[0].get("presentationHint").and_then(Json::as_str),
+        Some("subtle")
+    );
+    assert!(
+        exiting[0]
+            .get("name")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("Exit: ")
+    );
+    client.resume("stepOut");
+    let parent = client.frames();
+    assert_eq!(parent.len() + 1, exiting.len());
+    assert_eq!(position(&parent[0]), position(frame));
+    assert!(
+        parent[0]
+            .get("name")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("Exit: ")
+    );
+    assert!(
+        client.output.contains("Computing initial states"),
+        "{}",
+        client.output
+    );
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "3 distinct states found");
+}
+
+#[test]
+fn simulation_halts_at_an_invariant_and_preserves_the_verdict() {
+    let (mut check, mut client) = Check::start(
+        "M.tla",
+        "Violation.cfg",
+        &["-seed", "4", "-simulate", "num=1"],
+    );
+    let stop = client.resume("continue");
+    assert_eq!(
+        stop.get("reason").and_then(Json::as_str),
+        Some("exception"),
+        "{stop:?}"
+    );
+    assert_eq!(
+        stop.get("text").and_then(Json::as_str),
+        Some("Invariant Inv is violated.")
+    );
+    let frames = client.frames();
+    assert_eq!(position(&frames[0]), [6, 18, 28]);
+    for (expression, expected) in [("x", "0"), ("x'", "1")] {
+        let value = client.evaluate(&frames[0], "watch", expression);
+        assert_eq!(value.get("result").and_then(Json::as_str), Some(expected));
+    }
+    client.request("disconnect", Json::object([]));
+    check.finish(12, "Invariant Inv is violated");
+}
+
+#[test]
+fn evaluation_exception_stops_on_the_failing_subexpression() {
+    let (mut check, mut client) = Check::start("Error.tla", "Error.cfg", &[]);
+    let stop = client.resume("continue");
+    assert_eq!(
+        stop.get("reason").and_then(Json::as_str),
+        Some("exception"),
+        "{stop:?}"
+    );
+    assert_eq!(
+        stop.get("text").and_then(Json::as_str),
+        Some(r"The second argument of \div is 0.")
+    );
+    let frames = client.frames();
+    assert_eq!(position(&frames[0]), [6, 8, 22]);
+    assert!(frames.len() > 1);
+    let watch = client.evaluate(&frames[0], "watch", "x");
+    assert_eq!(watch.get("result").and_then(Json::as_str), Some("1"));
+    client.request("disconnect", Json::object([]));
+    check.finish(76, r"The second argument of \div is 0.");
+}
+
+#[test]
+fn nosuspend_announces_the_listener_and_completes_without_a_client() {
+    let dir = std::env::temp_dir().join(format!("prove-it-dap-nosuspend-{}", std::process::id()));
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/debugger");
+    fs::create_dir_all(&dir).unwrap();
+    for file in ["M.tla", "M.cfg"] {
+        fs::copy(fixtures.join(file), dir.join(file)).unwrap();
+    }
+    let run = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args([
+            "-debugger",
+            "port=0,nosuspend,nohalt",
+            "-deadlock",
+            "-noGenerateSpecTE",
+            "M.tla",
+        ])
         .env_remove("PROVE_IT_DEBUGGER")
+        .current_dir(&dir)
         .output()
         .unwrap();
-    let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    fs::remove_dir_all(dir).unwrap();
+    let output = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(run.status.code(), Some(0), "{output}");
+    let startup = output.find("Starting...").unwrap();
+    let mut announcements = output.match_indices("Debugger is listening on 0.0.0.0/0.0.0.0:");
+    let (at, _) = announcements.next().expect("debugger listener");
+    assert!(at > startup);
+    assert!(announcements.next().is_none());
     assert!(
-        text.contains("prove-it: not native yet: the TLC option -debugger"),
-        "{text}"
+        output.contains("3 states generated, 3 distinct states found"),
+        "{output}"
     );
 }
 
 #[test]
-fn halts_at_next_and_shows_the_states() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/debugger");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_prove-it"))
-        .args(["-debugger", "port=0", "-noGenerateSpecTE", "M.tla"])
-        .current_dir(&dir)
-        .env("PROVE_IT_DEBUGGER", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let port = loop {
-        let mut line = String::new();
-        assert_ne!(out.read_line(&mut line).unwrap(), 0, "no listening line");
-        if let Some(rest) = line.strip_prefix("Debugger is listening on 0.0.0.0/0.0.0.0:") {
-            break rest.trim().parse::<u16>().unwrap();
-        }
-    };
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-
-    request(&mut stream, 1, "initialize", Json::object([]));
-    response(&mut reader, 1);
-    request(&mut stream, 2, "launch", Json::object([]));
-    until(&mut reader, |m| {
-        m.get("event").and_then(Json::as_str) == Some("stopped")
-    });
-    request(
-        &mut stream,
-        3,
-        "setBreakpoints",
-        Json::object([
-            ("source", Json::object([("name", Json::str("M.tla"))])),
-            (
-                "breakpoints",
-                Json::Array(vec![Json::object([("line", Json::int(5))])]),
-            ),
-        ]),
+fn terminate_stops_exploration_after_initialization() {
+    let (mut check, mut client) = Check::start("M.tla", "M.cfg", &[]);
+    client.request("terminate", Json::object([]));
+    client.event("terminated");
+    check.finish(
+        0,
+        "1 states generated, 1 distinct states found, 1 states left on queue.",
     );
-    response(&mut reader, 3);
-    request(
-        &mut stream,
-        4,
-        "continue",
-        Json::object([("threadId", Json::int(0))]),
-    );
-    // Launch and the initial halt can both send `stopped`. Only a halt after the
-    // continue response belongs to the breakpoint.
-    response(&mut reader, 4);
-    until(&mut reader, |m| {
-        m.get("event").and_then(Json::as_str) == Some("stopped")
-    });
+}
 
-    request(
-        &mut stream,
-        5,
-        "stackTrace",
-        Json::object([("threadId", Json::int(0))]),
-    );
-    let trace = response(&mut reader, 5);
-    let frame = &body_list(&trace, "stackFrames")[0];
-    assert_eq!(frame.get("name").and_then(Json::as_str), Some("Next"));
-    assert_eq!(frame.get("line").and_then(Json::as_i64), Some(5));
-    let id = frame.get("id").cloned().unwrap();
-
-    request(&mut stream, 6, "scopes", Json::object([("frameId", id)]));
-    let scopes = response(&mut reader, 6);
-    let mut seen = Vec::new();
-    for (seq, scope) in (7..).zip(body_list(&scopes, "scopes")) {
-        let reference = scope.get("variablesReference").cloned().unwrap();
-        request(
-            &mut stream,
-            seq,
-            "variables",
-            Json::object([("variablesReference", reference)]),
-        );
-        let variables = response(&mut reader, seq);
-        for variable in body_list(&variables, "variables") {
-            seen.push(format!(
-                "{} {}={}",
-                scope.get("name").and_then(Json::as_str).unwrap(),
-                variable.get("name").and_then(Json::as_str).unwrap(),
-                variable.get("value").and_then(Json::as_str).unwrap(),
-            ));
-        }
+#[test]
+fn filters_generated_successors_and_unsatisfied_guards() {
+    let (mut check, mut client) = Check::start("Guard.tla", "Guard.cfg", &[]);
+    client.exception_filter("SpecBreakpointsFilter", "x' = 1");
+    client.resume("continue");
+    let frames = client.frames();
+    let scopes = client.scopes(&frames[0]);
+    for (name, value) in [("Successors", "1"), ("Trace", "0")] {
+        let states = client.variables(named(&scopes, name));
+        assert_value(named(&client.variables(&states[0]), "x"), value);
     }
-    assert_eq!(seen, ["Context x=1", "Trace x=0"]);
+    client.exception_filter("UnsatisfiedBreakpointsFilter", "x' = 2");
+    client.resume("continue");
+    let frames = client.frames();
+    assert_eq!(position(&frames[0]), [6, 12, 18]);
+    let result = client.evaluate(&frames[0], "watch", "x' = x + 1");
+    assert_eq!(result.get("result").and_then(Json::as_str), Some("TRUE"));
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "2 distinct states found");
+}
 
-    request(&mut stream, 20, "disconnect", Json::object([]));
-    response(&mut reader, 20);
-    let mut rest = String::new();
-    while out.read_line(&mut rest).unwrap() != 0 {}
-    child.wait().unwrap();
-    assert!(rest.contains("3 distinct states found"), "{rest}");
+#[test]
+fn breakpoint_hit_condition_uses_the_state_level() {
+    let (mut check, mut client) = Check::start("M.tla", "M.cfg", &[]);
+    let set = client.breakpoints(
+        "M.tla",
+        vec![Json::object([
+            ("line", Json::int(8)),
+            ("hitCondition", Json::str("3")),
+        ])],
+    );
+    assert_eq!(
+        set.get("breakpoints").unwrap().as_array()[0].get("verified"),
+        Some(&Json::Bool(true))
+    );
+    client.resume("continue");
+    let frames = client.frames();
+    assert_eq!(position(&frames[0]), [8, 5, 14]);
+    let v = client.evaluate(&frames[0], "watch", "v");
+    assert_eq!(v.get("result").and_then(Json::as_str), Some("2"));
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "3 distinct states found");
+}
+
+#[test]
+fn simulation_stepping_selects_the_nearest_farthest_and_previous_states() {
+    let (mut check, mut client) = Check::start(
+        "Choose.tla",
+        "Choose.cfg",
+        &["-simulate", "num=1", "-seed", "4", "-depth", "6"],
+    );
+    client.exception_filter("SpecBreakpointsFilter", "TRUE");
+    client.resume("continue");
+    let frames = client.frames();
+    let scopes = client.scopes(&frames[0]);
+    let initials = client.variables(named(&scopes, "Initials"));
+    assert_eq!(initials.len(), 1);
+    for (command, x, y) in [
+        ("continue", "0", "0"),
+        ("stepIn", "1", "0"),
+        ("next", "2", "1"),
+        ("stepOut", "1", "0"),
+    ] {
+        client.resume(command);
+        let frames = client.frames();
+        let scopes = client.scopes(&frames[0]);
+        let successors = client.variables(named(&scopes, "Successors"));
+        assert_eq!(successors.len(), 2);
+        let trace = client.variables(named(&scopes, "Trace"));
+        let selected = client.variables(&trace[0]);
+        assert_value(named(&selected, "x"), x);
+        assert_value(named(&selected, "y"), y);
+    }
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "Finished in");
+}
+
+#[test]
+fn evaluates_a_let_operator_visible_in_the_selected_frame() {
+    let (mut check, mut client) = Check::start("Local.tla", "Local.cfg", &[]);
+    let initial = client.frames();
+    let outside = client.evaluate(&initial[0], "watch", "Bump(7)");
+    assert_eq!(
+        outside.get("result").and_then(Json::as_str),
+        Some(concat!(
+            r"line 4, col 9 to line 4, col 13 of module Local\n\n",
+            r#"Semantic error while parsing breakpoint expression \"Bump(7)\""#,
+        ))
+    );
+    client.breakpoints("Local.tla", vec![Json::object([("line", Json::int(8))])]);
+    client.resume("continue");
+    let frames = client.frames();
+    assert_eq!(position(&frames[0])[0], 8);
+    let value = client.evaluate(&frames[0], "watch", "Bump(7)");
+    assert_eq!(value.get("result").and_then(Json::as_str), Some("7"));
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "1 distinct states found");
+}
+
+#[test]
+fn inspects_compound_operator_arguments() {
+    let (mut check, mut client) = Check::start("Compound.tla", "Compound.cfg", &[]);
+    client.breakpoints(
+        "Compound.tla",
+        vec![Json::object([
+            ("line", Json::int(7)),
+            ("condition", Json::str("p[2] = 2")),
+        ])],
+    );
+    client.resume("continue");
+    let frames = client.frames();
+    assert_eq!(position(&frames[0])[0], 7);
+    let scopes = client.scopes(&frames[0]);
+    let context = client.variables(named(&scopes, "Context"));
+    assert_value(named(&context, "p"), "<<1, 2>>");
+    let watched = client.evaluate(&frames[0], "watch", "p");
+    assert_eq!(
+        watched.get("result").and_then(Json::as_str),
+        Some("<<1, 2>>")
+    );
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "1 distinct states found");
 }

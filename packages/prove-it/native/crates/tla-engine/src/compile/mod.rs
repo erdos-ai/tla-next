@@ -15,6 +15,7 @@
 //! ([`CompileError::Decline`]).
 
 mod bridged;
+mod debug;
 pub(crate) use bridged::IS_A_BAG_OF_LAZY_FUNCTION;
 pub(crate) mod builtins;
 mod fused;
@@ -2334,11 +2335,12 @@ impl<'a> Compiler<'a> {
                 if !context.can_print && compiled.is_printing() {
                     return self.decline_print("Print where TLC evaluates it otherwise");
                 }
-                Ok(if compiled.is_costly || compiled.footprint.width() == 0 {
+                let compiled = if compiled.is_costly || compiled.footprint.width() == 0 {
                     self.cached(compiled)
                 } else {
                     compiled
-                })
+                };
+                Ok(self.debug_expression(node, context, compiled))
             })
         };
         self.ascend(descended);

@@ -145,7 +145,7 @@ fn halts_at_a_breakpoint_and_shows_the_state() {
     let listener = server::bind(0).unwrap();
     let port = listener.local_addr().unwrap().port();
     let (lines, printed) = mpsc::channel();
-    server::serve(listener, debugger.clone(), Lines(lines));
+    let _server = server::serve(listener, debugger.clone(), Lines(lines));
     assert_eq!(
         printed.recv().unwrap(),
         format!("Debugger is listening on 0.0.0.0/0.0.0.0:{port}\n")
@@ -314,7 +314,7 @@ fn steps_into_each_frame_while_suspended() {
     let listener = server::bind(0).unwrap();
     let port = listener.local_addr().unwrap().port();
     let (lines, printed) = mpsc::channel();
-    server::serve(listener, debugger.clone(), Lines(lines));
+    let _server = server::serve(listener, debugger.clone(), Lines(lines));
     printed.recv().unwrap();
 
     // The checking thread halts on its first frame before any front end is there.
@@ -374,7 +374,7 @@ fn pauses_at_the_next_frame_and_forgets_a_halt_once_resumed() {
     let listener = server::bind(0).unwrap();
     let port = listener.local_addr().unwrap().port();
     let (lines, printed) = mpsc::channel();
-    server::serve(listener, debugger.clone(), Lines(lines));
+    let _server = server::serve(listener, debugger.clone(), Lines(lines));
     printed.recv().unwrap();
 
     // The checking thread runs on without halting until the front end pauses it.
@@ -430,4 +430,270 @@ fn pauses_at_the_next_frame_and_forgets_a_halt_once_resumed() {
 
     client.request("disconnect", Json::object([]));
     finished.recv().unwrap();
+}
+
+#[test]
+fn hit_conditions_filter_by_trace_level_and_column() {
+    let debugger = Debugger::new(
+        Options {
+            suspend: false,
+            ..Options::default()
+        },
+        HashMap::new(),
+    );
+    let listener = server::bind(0).unwrap();
+    let address = ("127.0.0.1", listener.local_addr().unwrap().port());
+    let server = server::serve(listener, debugger.clone(), std::io::sink());
+    let stream = TcpStream::connect(address).unwrap();
+    let mut client = Client {
+        reader: BufReader::new(stream.try_clone().unwrap()),
+        writer: stream,
+        seq: 0,
+    };
+    client.request(
+        "setBreakpoints",
+        Json::object([
+            ("source", Json::object([("name", Json::str("M.tla"))])),
+            (
+                "breakpoints",
+                Json::Array(vec![Json::object([
+                    ("line", Json::int(5)),
+                    ("column", Json::int(8)),
+                    ("hitCondition", Json::str("3")),
+                ])]),
+            ),
+        ]),
+    );
+    let worker = thread::spawn(move || {
+        for level in 1..=3 {
+            let evaluator: tla_dap::Evaluator = std::sync::Arc::new(|_| None);
+            debugger.push_frame_with(
+                frame("parent", at(5, 1, 26), ""),
+                Some(level),
+                evaluator.clone(),
+            );
+            debugger.push_frame_with(
+                frame("child", at(5, 10, 12), &level.to_string()),
+                Some(level),
+                evaluator,
+            );
+            debugger.pop_frame();
+            debugger.pop_frame();
+        }
+    });
+    client.event("stopped");
+    let trace = client.request("stackTrace", Json::Null);
+    let frame = &trace
+        .get("body")
+        .unwrap()
+        .get("stackFrames")
+        .unwrap()
+        .as_array()[0];
+    assert_eq!(frame.get("name").and_then(Json::as_str), Some("child"));
+    let scopes = client.request(
+        "scopes",
+        Json::object([("frameId", frame.get("id").unwrap().clone())]),
+    );
+    let scope = &scopes
+        .get("body")
+        .unwrap()
+        .get("scopes")
+        .unwrap()
+        .as_array()[0];
+    let variables = client.request(
+        "variables",
+        Json::object([(
+            "variablesReference",
+            scope.get("variablesReference").unwrap().clone(),
+        )]),
+    );
+    let x = &variables
+        .get("body")
+        .unwrap()
+        .get("variables")
+        .unwrap()
+        .as_array()[0];
+    assert_eq!(x.get("value").and_then(Json::as_str), Some("3"));
+
+    drop(server);
+    worker.join().unwrap();
+    assert!(wire::read_message(&mut client.reader).unwrap().is_none());
+    assert!(TcpStream::connect(address).is_err());
+}
+
+#[test]
+fn next_stops_on_recursive_reentry_before_the_original_frame_exits() {
+    let debugger = Debugger::new(Options::default(), HashMap::new());
+    let listener = server::bind(0).unwrap();
+    let address = ("127.0.0.1", listener.local_addr().unwrap().port());
+    let _server = server::serve(listener, debugger.clone(), std::io::sink());
+    let stream = TcpStream::connect(address).unwrap();
+    let mut client = Client {
+        reader: BufReader::new(stream.try_clone().unwrap()),
+        writer: stream,
+        seq: 0,
+    };
+    client.request("threads", Json::Null);
+    let worker = thread::spawn(move || {
+        debugger.push_frame(frame("F", at(6, 5, 33), "2"));
+        debugger.push_frame(frame("F(n - 1)", at(6, 26, 33), "2"));
+        debugger.push_frame(frame("F", at(6, 5, 33), "1"));
+        debugger.pop_frame();
+        debugger.pop_frame();
+        debugger.pop_frame();
+    });
+    client.event("stopped");
+    client.request("next", Json::object([("threadId", Json::int(0))]));
+    client.event("stopped");
+    let trace = client.request("stackTrace", Json::Null);
+    let frames = trace
+        .get("body")
+        .unwrap()
+        .get("stackFrames")
+        .unwrap()
+        .as_array();
+    let names: Vec<_> = frames
+        .iter()
+        .map(|f| f.get("name").unwrap().as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["F", "F(n - 1)", "F"]);
+    client.request("disconnect", Json::object([]));
+    worker.join().unwrap();
+}
+
+#[test]
+fn first_inspection_from_history_includes_recorded_and_computed_constants() {
+    use std::sync::Arc;
+
+    let debugger = Debugger::new(Options::default(), HashMap::new());
+    let integer = |name: &str, value: &str| Variable {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        type_name: "IntValue: an integer".to_owned(),
+        children: vec![],
+    };
+    debugger.set_constant_provider(move |known| {
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0].name, "Limit");
+        vec![integer("C", "6")]
+    });
+    let listener = server::bind(0).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (lines, printed) = mpsc::channel();
+    let _server = server::serve(listener, debugger.clone(), Lines(lines));
+    printed.recv().unwrap();
+    let worker = thread::spawn(move || {
+        debugger.set_history(vec![(
+            frame("Initial state", at(4, 1, 12), "0"),
+            Arc::new(|_| None),
+        )]);
+        let mut active = frame("Current state", at(6, 1, 12), "1");
+        active.scopes.push(Scope {
+            name: "Constants".into(),
+            presentation_hint: Some("registers".into()),
+            variables: vec![integer("Limit", "5")],
+        });
+        debugger.push_frame(active);
+        debugger.pop_frame();
+    });
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut client = Client {
+        reader: BufReader::new(stream.try_clone().unwrap()),
+        writer: stream,
+        seq: 0,
+    };
+    client.request("initialize", Json::object([]));
+    client.request("launch", Json::object([]));
+    client.event("stopped");
+    let trace = client.request("stackTrace", Json::object([("threadId", Json::int(0))]));
+    let frames = trace
+        .get("body")
+        .unwrap()
+        .get("stackFrames")
+        .unwrap()
+        .as_array();
+    assert_eq!(frames.len(), 2);
+    for f in frames.iter().rev() {
+        let result = client.request(
+            "scopes",
+            Json::object([("frameId", f.get("id").unwrap().clone())]),
+        );
+        let constants = result
+            .get("body")
+            .unwrap()
+            .get("scopes")
+            .unwrap()
+            .as_array()
+            .iter()
+            .find(|scope| scope.get("name").and_then(Json::as_str) == Some("Constants"))
+            .unwrap();
+        let result = client.request(
+            "variables",
+            Json::object([(
+                "variablesReference",
+                constants.get("variablesReference").unwrap().clone(),
+            )]),
+        );
+        let variables = result
+            .get("body")
+            .unwrap()
+            .get("variables")
+            .unwrap()
+            .as_array();
+        let values: Vec<_> = variables
+            .iter()
+            .map(|v| {
+                (
+                    v.get("name").and_then(Json::as_str).unwrap(),
+                    v.get("value").and_then(Json::as_str).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(values, [("C", "6"), ("Limit", "5")]);
+    }
+    client.request("disconnect", Json::object([]));
+    worker.join().unwrap();
+}
+
+#[test]
+fn serves_a_fragmented_request_and_stops_during_an_unfinished_one() {
+    let debugger = Debugger::new(Options::default(), HashMap::new());
+    let listener = server::bind(0).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = server::serve(listener, debugger, std::io::sink());
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let mut client = Client {
+        reader: BufReader::new(stream.try_clone().unwrap()),
+        writer: stream,
+        seq: 0,
+    };
+    let request = r#"{"seq":1,"type":"request","command":"threads"}"#;
+    write!(
+        client.writer,
+        "Content-Length: {}\r\n\r\n{}",
+        request.len(),
+        &request[..8]
+    )
+    .unwrap();
+    thread::sleep(std::time::Duration::from_millis(50));
+    client.writer.write_all(&request.as_bytes()[8..]).unwrap();
+    let response = client.until(|m| m.get("request_seq").and_then(Json::as_i64) == Some(1));
+    assert_eq!(response.get("success"), Some(&Json::Bool(true)));
+    client
+        .writer
+        .write_all(b"Content-Length: 100\r\n\r\n{")
+        .unwrap();
+    let (done, closed) = mpsc::channel();
+    let stopping = thread::spawn(move || {
+        drop(server);
+        let _ = done.send(());
+    });
+    closed
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the server should finish while the client still holds the incomplete request");
+    stopping.join().unwrap();
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 }

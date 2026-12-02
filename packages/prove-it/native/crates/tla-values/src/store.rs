@@ -139,6 +139,7 @@ struct Meta {
     hash: u32,
 }
 
+#[derive(Clone)]
 struct Text {
     units: Box<[u16]>,
     rank: i32,
@@ -155,7 +156,7 @@ pub struct RecordShape {
 
 /// TLC's order of strings and model value names, which it ranks by when it first interns them:
 /// `setStringOrder`, `rankString` and `getStringRank` in `src/values.ts`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct StringOrder {
     ranks: HashMap<Box<[u16]>, i32>,
 }
@@ -309,6 +310,30 @@ impl Store {
             marked: Vec::new(),
             marks_copied: 0,
             is_empty_tuple_ambiguous: false,
+        }
+    }
+
+    /// A private copy with the same value IDs, for inspecting a paused machine without
+    /// interning values or changing the order of strings in its live store.
+    pub fn snapshot(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            id_base: self.id_base,
+            heap_base: self.heap_base,
+            text_base: self.text_base,
+            meta: self.meta.clone(),
+            heap: self.heap.clone(),
+            table: self.table.clone(),
+            mask: self.mask,
+            texts: self.texts.clone(),
+            string_ids: self.string_ids.clone(),
+            model_ids: self.model_ids.clone(),
+            order: self.order.clone(),
+            unordered_rank: self.unordered_rank,
+            small_ints: self.small_ints.clone(),
+            generation: self.generation,
+            is_empty_tuple_ambiguous: self.is_empty_tuple_ambiguous,
+            ..Store::empty()
         }
     }
 

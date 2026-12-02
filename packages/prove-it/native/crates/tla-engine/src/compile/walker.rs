@@ -1910,6 +1910,22 @@ impl<'a> Compiler<'a> {
         known: &Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
+        let rest = self.walk_with_pieces(node, walk, known, then)?;
+        let Some(site) = self.debug_site(node, walk.context) else {
+            return Ok(rest);
+        };
+        Ok(Some(step(move |machine, on_complete| {
+            machine.with_debug_frame(&site, |machine| run_rest(&rest, machine, on_complete))
+        })))
+    }
+
+    fn walk_with_pieces(
+        &mut self,
+        node: NodeId,
+        walk: WalkContext<'_>,
+        known: &Known,
+        then: &mut Then<'_, 'a>,
+    ) -> Compiling<Rest> {
         self.depth += 1;
         let result = self
             .walk_depth()
@@ -2664,6 +2680,10 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
+            if self.is_debugged() && cursor.items.len() > 1 {
+                let rest = self.conjunct(cursor, walk, known, then)?;
+                return Ok(self.led(segment(ops, rest, is_init), leading, &first_guard));
+            }
             match &item.shape {
                 Shape::Guard => {
                     let compiled = self.compile_printing(item.node, walk, &known)?;
@@ -2779,7 +2799,7 @@ impl<'a> Compiler<'a> {
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
         let (item, following) = cursor.remaining().split_first().expect("a conjunct");
-        if !matches!(item.shape, Shape::Branch) {
+        if !self.is_debugged() && !matches!(item.shape, Shape::Branch) {
             return self.conjunction_from(cursor, walk, known, then);
         }
         let pruning = self.get_conjunct_pruning(item.node, following, walk, &known);
@@ -2895,13 +2915,27 @@ impl<'a> Compiler<'a> {
                 }
                 Shape::Guard | Shape::Unchanged(_) => {}
             }
-            guards.push(match &item.shape {
-                Shape::Guard => guard(self.compile_printing(item.node, walk, known)?),
-                _ => Op::Check(
-                    deferred_eval(deferred(self.compile(item.node, context))),
+            let test = match &item.shape {
+                Shape::Guard => self.compile_printing(item.node, walk, known)?,
+                _ => {
+                    let evaluate = deferred_eval(deferred(self.compile(item.node, context)));
+                    super::leaf(evaluate, Default::default())
+                }
+            };
+            if let Some(site) = self.debug_site(item.node, context) {
+                guards.push(Op::Check(
+                    eval(move |machine| {
+                        let value = (test.eval)(machine)?;
+                        if value == FALSE {
+                            machine.debug_unsatisfied(&site);
+                        }
+                        Ok(value)
+                    }),
                     "a conjunct that isn't a boolean",
-                ),
-            });
+                ));
+            } else {
+                guards.push(guard(test));
+            }
         }
         Ok(guards)
     }

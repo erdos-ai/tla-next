@@ -17,6 +17,7 @@ enum Decline {
 #[derive(Default)]
 struct ScopeState {
     decline: Option<Decline>,
+    interactive: bool,
 }
 
 thread_local! {
@@ -91,12 +92,23 @@ impl Drop for Scope {
     }
 }
 
+pub(crate) fn start_interactive_output() {
+    DECLINES.with(|stack| {
+        if let Some(scope) = stack.borrow_mut().last_mut() {
+            scope.interactive = true;
+        }
+    });
+}
+
 pub(crate) fn get_hold_left() -> Option<Duration> {
     if cfg!(target_arch = "wasm32") {
         return None;
     }
     if LOWERING.with(Cell::get) > 0 {
         return HELD_SINCE.with(Cell::get).map(|_| HOLD);
+    }
+    if DECLINES.with(|stack| stack.borrow().last().is_some_and(|scope| scope.interactive)) {
+        return None;
     }
     HELD_SINCE
         .with(Cell::get)
@@ -113,20 +125,14 @@ fn is_streaming() -> bool {
     if cfg!(target_arch = "wasm32") {
         return false;
     }
-    if LOWERING.with(Cell::get) > 0
-        || DECLINES.with(|stack| {
+    HELD_SINCE.with(Cell::get).is_some()
+        && get_hold_left().is_none()
+        && !DECLINES.with(|stack| {
             stack
                 .borrow()
                 .last()
                 .is_some_and(|scope| scope.decline.is_some())
         })
-    {
-        return false;
-    }
-    match HELD_SINCE.with(Cell::get) {
-        Some(since) => since.elapsed() >= HOLD,
-        None => false,
-    }
 }
 
 pub(crate) fn mark_declined(reason: &str) {
