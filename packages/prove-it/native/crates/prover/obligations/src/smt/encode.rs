@@ -255,7 +255,7 @@ fn collect_symbols<'encoder>(
         match entry {
             Entry::Text(text) => collector.visit(text)?,
             Entry::Omitted(fact) => collector.visit(&fact.omitted)?,
-            Entry::Flattened(_) => {}
+            Entry::Flattened(_) | Entry::AnonymousSlot { .. } => {}
         }
     }
     Ok(collector)
@@ -291,17 +291,12 @@ struct EncodedContext {
     entries: Vec<Entry>,
 }
 
-fn unsupported(reason: &str) -> Binding {
-    Binding::Unsupported {
-        reason: reason.to_string(),
-    }
-}
-
 fn encode_context(context: &[Hyp], encoder: &mut Encoder) -> Result<EncodedContext> {
     let mut state = EncodedContext {
         env: None,
         entries: Vec::new(),
     };
+    let mut facts = 0;
     for hyp in context {
         let (binding, entries) = match &hyp.core {
             HypCore::Fresh {
@@ -357,10 +352,18 @@ fn encode_context(context: &[Hyp], encoder: &mut Encoder) -> Result<EncodedConte
                 visibility,
                 ..
             } => match &definition.core {
-                core if is_expanded(core, *visibility) => {
-                    (unsupported("an expanded definition"), Vec::new())
+                DefnCore::Instance { .. } if *visibility == Visibility::Hidden => (
+                    Binding::Fact {
+                        index: Some(facts),
+                        first_declaration: None,
+                    },
+                    Vec::new(),
+                ),
+                DefnCore::Instance { .. } => {
+                    return Err(ObligationError::prover(
+                        "Type.Synthesize: Unsupported constructor Instance",
+                    ));
                 }
-                DefnCore::Instance { .. } => (unsupported("an instance"), Vec::new()),
                 DefnCore::Recursive { name, shape } => {
                     let symbol = encoder.get_unique_name(&format!("CONSTANT_{name}_"));
                     let declaration = declare(&symbol, *shape, "Idv", "Idv");
@@ -372,7 +375,7 @@ fn encode_context(context: &[Hyp], encoder: &mut Encoder) -> Result<EncodedConte
                         vec![Entry::Text(declaration)],
                     )
                 }
-                DefnCore::Operator { name, body } => {
+                DefnCore::Operator { name, body } if *visibility == Visibility::Hidden => {
                     let params = match &body.core {
                         ExprCore::Lambda { params, .. } => params.as_slice(),
                         _ => &[],
@@ -397,46 +400,85 @@ fn encode_context(context: &[Hyp], encoder: &mut Encoder) -> Result<EncodedConte
                         )
                     }
                 }
-                DefnCore::Bpragma { .. } => (unsupported("a definition"), Vec::new()),
+                DefnCore::Operator { .. } | DefnCore::Bpragma { .. } => {
+                    (Binding::UnexpandedDefinition, Vec::new())
+                }
             },
             HypCore::Fact {
                 expression,
                 visibility,
                 ..
             } => {
-                let binding = unsupported("a reference to a fact");
-                if *visibility == Visibility::Hidden {
-                    (binding, Vec::new())
+                let entries = if *visibility == Visibility::Hidden {
+                    Vec::new()
                 } else {
-                    let is_omitted = is_second_order(expression);
-                    let fact = encoder.encode_bool(
-                        expression,
-                        &state.env,
-                        &Mode {
-                            is_omitted,
-                            ..hypothesis()
-                        },
-                    )?;
-                    let entries = encoder.get_entries(&format!("(assert {fact})"));
-                    let entries = if is_omitted {
-                        entries
-                            .into_iter()
-                            .map(|entry| match entry {
-                                Entry::Text(omitted) => Entry::Omitted(OmittedFact { omitted }),
-                                other => other,
-                            })
-                            .collect()
-                    } else {
-                        entries
-                    };
-                    (binding, entries)
-                }
+                    encode_assertion(encoder, expression, &state.env, Polarity::Negative)?
+                };
+                // Flatten.main shifts the tail past new declarations without protecting this fact.
+                let first_declaration = match entries.first() {
+                    Some(Entry::Flattened(flat)) => Some(flat.symbol.clone()),
+                    _ => None,
+                };
+                (
+                    Binding::Fact {
+                        index: Some(facts),
+                        first_declaration,
+                    },
+                    entries,
+                )
             }
         };
-        state.env = encoder.push(&state.env, binding);
         state.entries.extend(entries);
+        let is_fact = matches!(binding, Binding::Fact { .. });
+        let has_bound = matches!(
+            &hyp.core,
+            HypCore::Fresh {
+                domain: Some(_),
+                ..
+            }
+        );
+        if is_fact || has_bound || matches!(binding, Binding::SecondOrder { .. }) {
+            state.entries.push(Entry::AnonymousSlot { is_fact });
+        }
+        facts += usize::from(is_fact);
+        state.env = encoder.push(&state.env, binding);
     }
     Ok(state)
+}
+
+fn encode_assertion(
+    encoder: &mut Encoder,
+    expression: &Expr,
+    env: &EnvRef,
+    polarity: Polarity,
+) -> Result<Vec<Entry>> {
+    let is_omitted = is_second_order(expression);
+    let formula = encoder.encode_bool(
+        expression,
+        env,
+        &Mode {
+            polarity,
+            is_omitted,
+            ..hypothesis()
+        },
+    )?;
+    let assertion = if polarity == Polarity::Positive {
+        format!("(assert (! (not {formula}) :named |Goal|))")
+    } else {
+        format!("(assert {formula})")
+    };
+    let entries = encoder.get_entries(&assertion);
+    if is_omitted {
+        Ok(entries
+            .into_iter()
+            .map(|entry| match entry {
+                Entry::Text(omitted) => Entry::Omitted(OmittedFact { omitted }),
+                entry => entry,
+            })
+            .collect())
+    } else {
+        Ok(entries)
+    }
 }
 
 fn has_idv_word(line: &str) -> bool {
@@ -458,6 +500,7 @@ pub fn encode_smt(
     logic: &str,
     session: &mut EncodingSession,
 ) -> Result<String> {
+    session.omitted_goal = false;
     let simplified = sort_record_fields(&simplify_record_equalities(&expr(ExprCore::Sequent {
         sequent: prepared.clone(),
     }))?)?;
@@ -465,21 +508,15 @@ pub fn encode_smt(
         ExprCore::Sequent { sequent } => sequent,
         _ => prepared,
     };
-    let mut encoder = create_encoder(session);
+    let mut next_session = session.clone();
+    let mut encoder = create_encoder(&mut next_session);
     let context = encode_context(&sequent.context, &mut encoder)?;
-    let goal = if is_second_order(&sequent.active) {
-        Vec::new()
-    } else {
-        let active = encoder.encode_bool(
-            &sequent.active,
-            &context.env,
-            &Mode {
-                polarity: Polarity::Positive,
-                ..hypothesis()
-            },
-        )?;
-        encoder.get_entries(&format!("(assert (! (not {active}) :named |Goal|))"))
-    };
+    let goal = encode_assertion(
+        &mut encoder,
+        &sequent.active,
+        &context.env,
+        Polarity::Positive,
+    )?;
     let mut entries = context.entries;
     entries.extend(goal);
     if encoder.is_unsynthesizable {
@@ -487,13 +524,12 @@ pub fn encode_smt(
             "Type.Synthesize: Unsupported builtin Actplus",
         ));
     }
+    session.case_errors = encoder.case_errors();
     let encoder = &encoder;
     let mut printer = create_printer(&encoder.declared);
     let collected = collect_symbols(&entries, encoder)?;
-    if encoder.is_unprintable {
-        return Err(ObligationError::prover(
-            "Backend.Smtlib: Unsupported expression",
-        ));
+    if let Some(message) = encoder.flatten_error.or(encoder.print_error) {
+        return Err(ObligationError::prover(message));
     }
     let mut symbols: Vec<&(String, SymbolSpec)> = collected.symbols.iter().collect();
     symbols.sort_by(|left, right| compare_strings(&left.0, &right.0).cmp(&0));
@@ -521,16 +557,35 @@ pub fn encode_smt(
             .as_ref()
             .map(|formula| format!("(assert (! {formula} :named |{}|))", entry.label))
     }));
+    // Smtlib.bump assigns anonymous identifiers to facts and omitted declarations.
+    let mut anonymous_salt = axioms.len()
+        + symbols
+            .iter()
+            .filter(|(name, spec)| spec.declaration.is_none() && !name.starts_with("TInt"))
+            .count();
     for entry in &entries {
         match entry {
             Entry::Text(text) => lines.push(text.clone()),
             Entry::Omitted(_) => {}
-            Entry::Flattened(flat) => lines.extend(flat.get_lines(&keys)),
+            Entry::Flattened(flat) => {
+                let flat_lines = flat.get_lines(&keys);
+                anonymous_salt += flat_lines.len().saturating_sub(1);
+                lines.extend(flat_lines);
+            }
+            Entry::AnonymousSlot { is_fact } => {
+                if *is_fact {
+                    printer.fact_salts.push(anonymous_salt);
+                }
+                anonymous_salt += 1;
+            }
         }
     }
     // Smtlib.collect_sorts declares Idv only when a symbol or a bound variable has that sort.
     // Type.Synthesize gives that sort to each definition left in the context, though none is printed.
-    let is_idv_used = lines.iter().any(|line| has_idv_word(line))
+    let is_idv_used = entries
+        .iter()
+        .any(|entry| matches!(entry, Entry::Omitted(_)))
+        || lines.iter().any(|line| has_idv_word(line))
         || sequent.context.iter().any(|hyp| match &hyp.core {
             HypCore::Defn {
                 definition,
@@ -554,6 +609,7 @@ pub fn encode_smt(
     }
     printed.push("(check-sat)".to_string());
     printed.push("(exit)".to_string());
+    session.omitted_goal = is_second_order(&sequent.active);
     Ok(printed.join("\n"))
 }
 
@@ -1183,6 +1239,7 @@ mod tests {
         let items = case.items();
         let mut session = EncodingSession {
             case_errors: items[0].number() as usize,
+            ..EncodingSession::default()
         };
         let encoded =
             encode_smt(&to_sequent(&items[1]), "UFNIA", &mut session).unwrap_or_else(|error| {
@@ -1248,20 +1305,20 @@ mod tests {
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Fresh","name":"T","shape":1,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"SelectSeq"},"args":[{"kind":"Ix","index":2},{"kind":"Ix","index":1}]},{"kind":"Ix","index":2}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Append (Idv Idv) Idv)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____FunApp (Idv Idv) Idv)\n(declare-fun smt__TLA____FunDom (Idv) Idv)\n(declare-fun smt__TLA____FunIsafcn (Idv) Bool)\n(declare-fun smt__TLA____IntLteq (Idv Idv) Bool)\n(declare-fun smt__TLA____IntRange (Idv Idv) Idv)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Len (Idv) Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____NatSet () Idv)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____Seq (Idv) Idv)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(declare-fun smt__TLA____Tt__Idv () Idv)\n(declare-fun smt__TLA____Tuple__0 () Idv)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Idv)) (! (= (smt__TLA____Mem smt__x smt__TLA____NatSet) (and (smt__TLA____Mem smt__x smt__TLA____IntSet) (smt__TLA____IntLteq (smt__TLA____Cast__Int 0) smt__x))) :pattern ((smt__TLA____Mem smt__x smt__TLA____NatSet)))) :named |NatSetDef|))\n(assert (! (forall ((smt__a Idv) (smt__b Idv) (smt__x Idv)) (! (= (smt__TLA____Mem smt__x (smt__TLA____IntRange smt__a smt__b)) (and (smt__TLA____Mem smt__x smt__TLA____IntSet) (smt__TLA____IntLteq smt__a smt__x) (smt__TLA____IntLteq smt__x smt__b))) :pattern ((smt__TLA____Mem smt__x (smt__TLA____IntRange smt__a smt__b))))) :named |IntRangeDef|))\n(assert (! (forall ((smt__f Idv) (smt__g Idv)) (! (=> (and (smt__TLA____FunIsafcn smt__f) (smt__TLA____FunIsafcn smt__g) (= (smt__TLA____FunDom smt__f) (smt__TLA____FunDom smt__g)) (forall ((smt__x Idv)) (=> (smt__TLA____Mem smt__x (smt__TLA____FunDom smt__f)) (= (smt__TLA____FunApp smt__f smt__x) (smt__TLA____FunApp smt__g smt__x))))) (= smt__f smt__g)) :pattern ((smt__TLA____FunIsafcn smt__f) (smt__TLA____FunIsafcn smt__g)))) :named |FunExt|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv)) (! (=> (and (smt__TLA____FunIsafcn smt__s) (>= (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 0) (forall ((smt__i Idv)) (= (smt__TLA____Mem smt__i (smt__TLA____FunDom smt__s)) (and (smt__TLA____Mem smt__i smt__TLA____IntSet) (<= 1 (smt__TLA____Proj__Int smt__i)) (<= (smt__TLA____Proj__Int smt__i) (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))))) (forall ((smt__i Int)) (=> (and (<= 1 smt__i) (<= smt__i (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))) (smt__TLA____Mem (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i)) smt__a)))) (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a))) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a))))) :named |SeqSetIntro|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv)) (! (=> (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (and (smt__TLA____FunIsafcn smt__s) (smt__TLA____Mem (smt__TLA____Len smt__s) smt__TLA____NatSet) (= (smt__TLA____FunDom smt__s) (smt__TLA____IntRange (smt__TLA____Cast__Int 1) (smt__TLA____Len smt__s))))) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a))))) :named |SetSetElim1|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv) (smt__i Int)) (! (=> (and (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (<= 1 smt__i) (<= smt__i (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))) (smt__TLA____Mem (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i)) smt__a)) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i))))) :named |SetSetElim2|))\n(assert (! (forall ((smt__s Idv) (smt__z Int)) (=> (and (>= smt__z 0) (= (smt__TLA____FunDom smt__s) (smt__TLA____IntRange (smt__TLA____Cast__Int 1) (smt__TLA____Cast__Int smt__z)))) (= (smt__TLA____Len smt__s) (smt__TLA____Cast__Int smt__z)))) :named |SeqLenDef|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv) (smt__x Idv)) (! (=> (and (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (smt__TLA____Mem smt__x smt__a)) (smt__TLA____Mem (smt__TLA____Append smt__s smt__x) (smt__TLA____Seq smt__a))) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (smt__TLA____Append smt__s smt__x)))) :named |SeqAppendTyping|))\n(assert (! (forall ((smt__s Idv) (smt__x Idv)) (! (=> (smt__TLA____Mem (smt__TLA____Len smt__s) smt__TLA____NatSet) (= (smt__TLA____Len (smt__TLA____Append smt__s smt__x)) (smt__TLA____Cast__Int (+ (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 1)))) :pattern ((smt__TLA____Append smt__s smt__x)))) :named |SeqAppendLen|))\n(assert (! (forall ((smt__s Idv) (smt__x Idv) (smt__i Int)) (! (=> (and (smt__TLA____Mem (smt__TLA____Len smt__s) smt__TLA____NatSet) (<= 1 smt__i) (<= smt__i (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))) (= (smt__TLA____FunApp (smt__TLA____Append smt__s smt__x) (smt__TLA____Cast__Int smt__i)) (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i)))) :pattern ((smt__TLA____FunApp (smt__TLA____Append smt__s smt__x) (smt__TLA____Cast__Int smt__i))) :pattern ((smt__TLA____Append smt__s smt__x) (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i))))) :named |SeqAppendApp1|))\n(assert (! (forall ((smt__s Idv) (smt__x Idv)) (! (=> (smt__TLA____Mem (smt__TLA____Len smt__s) smt__TLA____NatSet) (= (smt__TLA____FunApp (smt__TLA____Append smt__s smt__x) (smt__TLA____Cast__Int (+ (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 1))) smt__x)) :pattern ((smt__TLA____Append smt__s smt__x)))) :named |SeqAppendApp2|))\n(assert (! (smt__TLA____FunIsafcn smt__TLA____Tuple__0) :named |TupIsafcn 0|))\n(assert (! (forall ((smt__a Idv)) (! (smt__TLA____Mem smt__TLA____Tuple__0 (smt__TLA____Seq smt__a)) :pattern (smt__TLA____Tuple__0))) :named |SeqTupTyping 0|))\n(assert (! (= (smt__TLA____Len smt__TLA____Tuple__0) (smt__TLA____Cast__Int 0)) :named |SeqTupLen 0|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(assert (! (forall ((smt__x1 Int) (smt__x2 Int)) (! (= (smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2)) (<= smt__x1 smt__x2)) :pattern ((smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2))))) :named |Typing TIntLteq|))\n(declare-fun smt__s () Idv)\n(declare-fun smt__T (Idv) Idv)\n(declare-fun smt__TLA____SelectSeq__flatnd__1 (Idv) Idv)\n(assert (! (forall ((smt__a Idv) (smt__s_1 Idv)) (! (=> (smt__TLA____Mem smt__s_1 (smt__TLA____Seq smt__a)) (smt__TLA____Mem (smt__TLA____SelectSeq__flatnd__1 smt__s_1) (smt__TLA____Seq smt__a))) :pattern ((smt__TLA____Mem smt__s_1 (smt__TLA____Seq smt__a)) (smt__TLA____SelectSeq__flatnd__1 smt__s_1)))) :named |SeqSelectseqTyping TLA__SelectSeq_flatnd_1|))\n(assert (! (forall ((smt__s_1 Idv)) (! (=> (smt__TLA____Mem (smt__TLA____Len smt__s_1) smt__TLA____NatSet) (<= (smt__TLA____Proj__Int (smt__TLA____Len (smt__TLA____SelectSeq__flatnd__1 smt__s_1))) (smt__TLA____Proj__Int (smt__TLA____Len smt__s_1)))) :pattern ((smt__TLA____SelectSeq__flatnd__1 smt__s_1)))) :named |SeqSelectseqLen TLA__SelectSeq_flatnd_1|))\n(assert (! (= (smt__TLA____SelectSeq__flatnd__1 smt__TLA____Tuple__0) smt__TLA____Tuple__0) :named |SeqSelectseqNil TLA__SelectSeq_flatnd_1|))\n(assert (! (forall ((smt__s_1 Idv) (smt__x Idv)) (! (=> (smt__TLA____Mem smt__x (smt__TLA____FunDom (smt__TLA____SelectSeq__flatnd__1 smt__s_1))) (= (smt__T (smt__TLA____FunApp (smt__TLA____SelectSeq__flatnd__1 smt__s_1) smt__x)) smt__TLA____Tt__Idv)) :pattern ((smt__TLA____FunApp (smt__TLA____SelectSeq__flatnd__1 smt__s_1) smt__x)))) :named |SeqSelectseqApp TLA__SelectSeq_flatnd_1|))\n(assert (! (forall ((smt__s_1 Idv) (smt__x Idv)) (! (and (=> (= (smt__T smt__x) smt__TLA____Tt__Idv) (= (smt__TLA____SelectSeq__flatnd__1 (smt__TLA____Append smt__s_1 smt__x)) (smt__TLA____Append (smt__TLA____SelectSeq__flatnd__1 smt__s_1) smt__x))) (=> (not (= (smt__T smt__x) smt__TLA____Tt__Idv)) (= (smt__TLA____SelectSeq__flatnd__1 (smt__TLA____Append smt__s_1 smt__x)) (smt__TLA____SelectSeq__flatnd__1 smt__s_1)))) :pattern ((smt__TLA____SelectSeq__flatnd__1 (smt__TLA____Append smt__s_1 smt__x))))) :named |SeqSelectseqAppend TLA__SelectSeq_flatnd_1|))\n(assert (! (not (= (smt__TLA____SelectSeq__flatnd__1 smt__s) smt__s)) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Defn","definition":{"kind":"Operator","name":"F","body":{"kind":"Lambda","params":[{"name":"P","shape":1},{"name":"y","shape":0}],"body":{"kind":"Internal","builtin":"TRUE"}}},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Lambda","params":[{"name":"z","shape":0}],"body":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Mem"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":3}]}},{"kind":"Ix","index":2}]},{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Lambda","params":[{"name":"q","shape":0}],"body":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Mem"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":3}]}},{"kind":"Ix","index":2}]}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____BoolSet () Idv)\n(declare-fun smt__TLA____Cast__Bool (Bool) Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(declare-fun smt__TLA____Tt__Idv () Idv)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (and (= (smt__TLA____Cast__Bool true) smt__TLA____Tt__Idv) (distinct (smt__TLA____Cast__Bool false) smt__TLA____Tt__Idv)) :named |CastInjAlt Bool|))\n(assert (! (forall ((smt__z Bool)) (! (smt__TLA____Mem (smt__TLA____Cast__Bool smt__z) smt__TLA____BoolSet) :pattern ((smt__TLA____Cast__Bool smt__z)))) :named |TypeGuardIntro Bool|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____BoolSet) (or (= smt__x (smt__TLA____Cast__Bool true)) (= smt__x (smt__TLA____Cast__Bool false)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____BoolSet)))) :named |TypeGuardElim Bool|))\n(declare-fun smt__s () Idv)\n(declare-fun smt__F__flatnd__1 (Idv) Idv)\n(assert (! (not (= (smt__F__flatnd__1 smt__s) (smt__F__flatnd__1 smt__s))) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Fresh","name":"G","shape":1,"level":"Constant","domainVisibility":"Visible"},{"kind":"Defn","definition":{"kind":"Operator","name":"F","body":{"kind":"Lambda","params":[{"name":"P","shape":1}],"body":{"kind":"Internal","builtin":"TRUE"}}},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Ix","index":2}]},{"kind":"Ix","index":3}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__s () Idv)\n(declare-fun smt__G (Idv) Idv)\n(declare-fun smt__F__flatnd__1 () Idv)\n(assert (! (not (= smt__F__flatnd__1 smt__s)) :named |Goal|))\n(check-sat)\n(exit)"],
-[0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Defn","definition":{"kind":"Operator","name":"F","body":{"kind":"Lambda","params":[{"name":"P","shape":1}],"body":{"kind":"Internal","builtin":"TRUE"}}},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Ix","index":2}]},{"kind":"Ix","index":2}]}},0,"TlaUnsupportedError: an operator argument that isn't a LAMBDA"],
-[0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Defn","definition":{"kind":"Operator","name":"F","body":{"kind":"Lambda","params":[{"name":"P","shape":1}],"body":{"kind":"Internal","builtin":"TRUE"}}},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Num","integer":"1","fraction":""}]},{"kind":"Ix","index":2}]}},0,"TlaUnsupportedError: an operator argument that isn't a LAMBDA"],
+[0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Defn","definition":{"kind":"Operator","name":"F","body":{"kind":"Lambda","params":[{"name":"P","shape":1}],"body":{"kind":"Internal","builtin":"TRUE"}}},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Ix","index":2}]},{"kind":"Ix","index":2}]}},0,"TlaProverError: Type.Synthesize: Impossible operator conversion"],
+[0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Defn","definition":{"kind":"Operator","name":"F","body":{"kind":"Lambda","params":[{"name":"P","shape":1}],"body":{"kind":"Internal","builtin":"TRUE"}}},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Num","integer":"1","fraction":""}]},{"kind":"Ix","index":2}]}},0,"TlaProverError: Type.Synthesize: Impossible operator conversion"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Defn","definition":{"kind":"Operator","name":"F","body":{"kind":"Lambda","params":[{"name":"P","shape":1}],"body":{"kind":"Internal","builtin":"TRUE"}}},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[]},{"kind":"Ix","index":2}]}},0,"TlaUnsupportedError: an operator applied to the wrong number of arguments"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Fact","expression":{"kind":"Sequent","sequent":{"context":[{"kind":"Fresh","name":"P","shape":1,"level":"Constant","domainVisibility":"Visible"},{"kind":"Fresh","name":"y","shape":0,"level":"Constant","domainVisibility":"Visible","domain":{"kind":"Ix","index":2}},{"kind":"Fact","expression":{"kind":"Apply","operator":{"kind":"Ix","index":2},"args":[{"kind":"Ix","index":1}]},"visibility":"Visible","time":"Now"}],"active":{"kind":"Quant","quantifier":"Forall","bounds":[{"name":"z","level":"Constant","domain":{"kind":"NoDomain"}}],"body":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Mem"},"args":[{"kind":"SetSt","name":"u","domain":{"kind":"Ix","index":4},"body":{"kind":"Apply","operator":{"kind":"Ix","index":4},"args":[{"kind":"Ix","index":1}]}},{"kind":"Ix","index":1}]}}}},"visibility":"Visible","time":"Now"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":2},{"kind":"Ix","index":2}]}},0,"TlaUnsupportedError: an operator applied to the wrong number of arguments"],
-[0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Sequent","sequent":{"context":[{"kind":"Fresh","name":"P","shape":1,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Ix","index":2}]}}}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__s () Idv)\n(check-sat)\n(exit)"],
+[0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Sequent","sequent":{"context":[{"kind":"Fresh","name":"P","shape":1,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Ix","index":2}]}}}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Tt__Idv () Idv)\n(declare-fun smt__s () Idv)\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Sequent","sequent":{"context":[{"kind":"Fresh","name":"y","shape":0,"level":"Constant","domainVisibility":"Visible","domain":{"kind":"Ix","index":1}},{"kind":"Fact","expression":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Mem"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":2}]},"visibility":"Visible","time":"Now"},{"kind":"Fact","expression":{"kind":"Internal","builtin":"FALSE"},"visibility":"Hidden","time":"Now"},{"kind":"Fresh","name":"z","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":4}]}}}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(declare-fun smt__s () Idv)\n(assert (! (not (forall ((smt__y Idv)) (=> (smt__TLA____Mem smt__y smt__s) (=> (smt__TLA____Mem smt__y smt__s) (forall ((smt__z Idv)) (= smt__z smt__y)))))) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Sequent","sequent":{"context":[{"kind":"Fresh","name":"y","shape":0,"level":"State","domainVisibility":"Visible"}],"active":{"kind":"Internal","builtin":"TRUE"}}}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__s () Idv)\n(assert (! (not (forall ((smt__y Idv)) true)) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Sequent","sequent":{"context":[{"kind":"Flex","name":"y"}],"active":{"kind":"Internal","builtin":"TRUE"}}}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__s () Idv)\n(assert (! (not (forall ((smt__y Idv)) (forall ((smt__y__prime Idv)) true))) :named |Goal|))\n(check-sat)\n(exit)"],
-[0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Sequent","sequent":{"context":[{"kind":"Defn","definition":{"kind":"Operator","name":"D","body":{"kind":"Num","integer":"1","fraction":""}},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Internal","builtin":"TRUE"}}}},0,"TlaUnsupportedError: a Defn in a nested ASSUME"],
-[0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Num","integer":"1","fraction":""}]}},0,"TlaUnsupportedError: an applied constant"],
-[0,{"context":[{"kind":"Flex","name":"v"}],"active":{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Num","integer":"1","fraction":""}]}},0,"TlaUnsupportedError: an applied variable"],
+[0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Sequent","sequent":{"context":[{"kind":"Defn","definition":{"kind":"Operator","name":"D","body":{"kind":"Num","integer":"1","fraction":""}},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Internal","builtin":"TRUE"}}}},0,"TlaProverError: Backend.Smtlib: Unsupported sequent expression"],
+[0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Num","integer":"1","fraction":""}]}},0,"TlaProverError: Unexpected error in SMT back-end"],
+[0,{"context":[{"kind":"Flex","name":"v"}],"active":{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Num","integer":"1","fraction":""}]}},0,"TlaProverError: Unexpected error in SMT back-end"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":5},{"kind":"Ix","index":1}]}},0,"TlaUnsupportedError: a reference outside the obligation"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":0},{"kind":"Ix","index":1}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__s () Idv)\n(assert (! (not (= smt__s smt__s)) :named |Goal|))\n(check-sat)\n(exit)"],
-[0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Fact","expression":{"kind":"Internal","builtin":"TRUE"},"visibility":"Visible","time":"Now"}],"active":{"kind":"Ix","index":1}},0,"TlaUnsupportedError: a reference to a fact"],
+[0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Fact","expression":{"kind":"Internal","builtin":"TRUE"},"visibility":"Visible","time":"Now"}],"active":{"kind":"Ix","index":1}},0,"TlaProverError: Type.Synthesize: Missing type (ord 0) on '??? FACT ???'"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Defn","definition":{"kind":"Operator","name":"D","body":{"kind":"Num","integer":"1","fraction":""}},"whereDefined":"User","visibility":"Visible","isLocal":false}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":2}]}},0,"TlaUnsupportedError: an expanded definition"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Defn","definition":{"kind":"Recursive","name":"R","shape":1},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Apply","operator":{"kind":"Ix","index":1},"args":[{"kind":"Ix","index":2}]},{"kind":"Ix","index":2}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__s () Idv)\n(declare-fun smt__CONSTANT__R__ (Idv) Idv)\n(assert (! (not (= (smt__CONSTANT__R__ smt__s) smt__s)) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Defn","definition":{"kind":"Bpragma","name":"Z","body":{"kind":"Internal","builtin":"TRUE"},"methods":[]},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":2},{"kind":"Ix","index":2}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__s () Idv)\n(assert (! (not (= smt__s smt__s)) :named |Goal|))\n(check-sat)\n(exit)"],
@@ -1269,7 +1326,7 @@ mod tests {
 [0,{"context":[{"kind":"Defn","definition":{"kind":"Operator","name":"D","body":{"kind":"Num","integer":"1","fraction":""}},"whereDefined":"User","visibility":"Hidden","isLocal":false}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":1},{"kind":"Num","integer":"1","fraction":""}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(declare-fun smt__D () Idv)\n(assert (! (not (= smt__D (smt__TLA____Cast__Int 1))) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"s","shape":0,"level":"Constant","domainVisibility":"Hidden","domain":{"kind":"Apply","operator":{"kind":"Internal","builtin":"SUBSET"},"args":[{"kind":"Internal","builtin":"Nat"}]}}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Subseteq"},"args":[{"kind":"Ix","index":1},{"kind":"Internal","builtin":"Int"}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(declare-fun smt__TLA____SubsetEq (Idv Idv) Bool)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (=> (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (smt__TLA____SubsetEq smt__x smt__y)) :pattern ((smt__TLA____SubsetEq smt__x smt__y)))) :named |SubsetEqIntro|))\n(assert (! (forall ((smt__x Idv) (smt__y Idv) (smt__z Idv)) (! (=> (and (smt__TLA____SubsetEq smt__x smt__y) (smt__TLA____Mem smt__z smt__x)) (smt__TLA____Mem smt__z smt__y)) :pattern ((smt__TLA____SubsetEq smt__x smt__y) (smt__TLA____Mem smt__z smt__x)))) :named |SubsetEqElim|))\n(declare-fun smt__s () Idv)\n(assert (! (not (smt__TLA____SubsetEq smt__s smt__TLA____IntSet)) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"f","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Fresh","name":"k","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Except","function":{"kind":"Ix","index":2},"specs":[{"trail":[{"kind":"Apply","expression":{"kind":"Fcn","bounds":[{"name":"i","level":"Constant","domain":{"kind":"Domain","expression":{"kind":"Ix","index":2}}}],"body":{"kind":"Ix","index":1}}},{"kind":"Dot","field":"a"},{"kind":"Apply","expression":{"kind":"Ix","index":1}}],"value":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Plus"},"args":[{"kind":"At","isExcept":true},{"kind":"Num","integer":"1","fraction":""}]}},{"trail":[{"kind":"Dot","field":"b"}],"value":{"kind":"At","isExcept":true}}]},{"kind":"Ix","index":2}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____FunApp (Idv Idv) Idv)\n(declare-fun smt__TLA____FunDom (Idv) Idv)\n(declare-fun smt__TLA____FunExcept (Idv Idv Idv) Idv)\n(declare-fun smt__TLA____FunIsafcn (Idv) Bool)\n(declare-fun smt__TLA____IntPlus (Idv Idv) Idv)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(declare-fun smt__TLA____StrLit__a () Idv)\n(declare-fun smt__TLA____StrLit__b () Idv)\n(declare-fun smt__TLA____StrSet () Idv)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__f Idv) (smt__g Idv)) (! (=> (and (smt__TLA____FunIsafcn smt__f) (smt__TLA____FunIsafcn smt__g) (= (smt__TLA____FunDom smt__f) (smt__TLA____FunDom smt__g)) (forall ((smt__x Idv)) (=> (smt__TLA____Mem smt__x (smt__TLA____FunDom smt__f)) (= (smt__TLA____FunApp smt__f smt__x) (smt__TLA____FunApp smt__g smt__x))))) (= smt__f smt__g)) :pattern ((smt__TLA____FunIsafcn smt__f) (smt__TLA____FunIsafcn smt__g)))) :named |FunExt|))\n(assert (! (forall ((smt__f Idv) (smt__x Idv) (smt__y Idv)) (! (smt__TLA____FunIsafcn (smt__TLA____FunExcept smt__f smt__x smt__y)) :pattern ((smt__TLA____FunExcept smt__f smt__x smt__y)))) :named |FunExceptIsafcn|))\n(assert (! (forall ((smt__f Idv) (smt__x Idv) (smt__y Idv)) (! (= (smt__TLA____FunDom (smt__TLA____FunExcept smt__f smt__x smt__y)) (smt__TLA____FunDom smt__f)) :pattern ((smt__TLA____FunExcept smt__f smt__x smt__y)))) :named |FunExceptDomDef|))\n(assert (! (forall ((smt__f Idv) (smt__x Idv) (smt__y Idv)) (! (=> (smt__TLA____Mem smt__x (smt__TLA____FunDom smt__f)) (= (smt__TLA____FunApp (smt__TLA____FunExcept smt__f smt__x smt__y) smt__x) smt__y)) :pattern ((smt__TLA____FunExcept smt__f smt__x smt__y)))) :named |FunExceptAppDef1|))\n(assert (! (forall ((smt__f Idv) (smt__x Idv) (smt__y Idv) (smt__z Idv)) (! (=> (smt__TLA____Mem smt__z (smt__TLA____FunDom smt__f)) (and (=> (= smt__z smt__x) (= (smt__TLA____FunApp (smt__TLA____FunExcept smt__f smt__x smt__y) smt__z) smt__y)) (=> (distinct smt__z smt__x) (= (smt__TLA____FunApp (smt__TLA____FunExcept smt__f smt__x smt__y) smt__z) (smt__TLA____FunApp smt__f smt__z))))) :pattern ((smt__TLA____FunApp (smt__TLA____FunExcept smt__f smt__x smt__y) smt__z)) :pattern ((smt__TLA____FunExcept smt__f smt__x smt__y) (smt__TLA____FunApp smt__f smt__z)))) :named |FunExceptAppDef2|))\n(assert (! (smt__TLA____Mem smt__TLA____StrLit__a smt__TLA____StrSet) :named |StrLitIsstr a|))\n(assert (! (smt__TLA____Mem smt__TLA____StrLit__b smt__TLA____StrSet) :named |StrLitIsstr b|))\n(assert (! (distinct smt__TLA____StrLit__b smt__TLA____StrLit__a) :named |StrLitDistinct b a|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(assert (! (forall ((smt__x1 Int) (smt__x2 Int)) (! (= (smt__TLA____IntPlus (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2)) (smt__TLA____Cast__Int (+ smt__x1 smt__x2))) :pattern ((smt__TLA____IntPlus (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2))))) :named |Typing TIntPlus|))\n(declare-fun smt__f () Idv)\n(declare-fun smt__k () Idv)\n(declare-fun smt__TLA____FunFcn__flatnd__1 (Idv) Idv)\n(assert (! (forall ((smt__a Idv)) (! (smt__TLA____FunIsafcn (smt__TLA____FunFcn__flatnd__1 smt__a)) :pattern ((smt__TLA____FunFcn__flatnd__1 smt__a)))) :named |FunConstrIsafcn TLA__FunFcn_flatnd_1|))\n(assert (! (forall ((smt__a Idv)) (! (= (smt__TLA____FunDom (smt__TLA____FunFcn__flatnd__1 smt__a)) smt__a) :pattern ((smt__TLA____FunFcn__flatnd__1 smt__a)))) :named |FunDomDef TLA__FunFcn_flatnd_1|))\n(assert (! (forall ((smt__a Idv) (smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__a) (= (smt__TLA____FunApp (smt__TLA____FunFcn__flatnd__1 smt__a) smt__x) smt__x)) :pattern ((smt__TLA____FunApp (smt__TLA____FunFcn__flatnd__1 smt__a) smt__x)) :pattern ((smt__TLA____Mem smt__x smt__a) (smt__TLA____FunFcn__flatnd__1 smt__a)))) :named |FunAppDef TLA__FunFcn_flatnd_1|))\n(assert (! (not (= (smt__TLA____FunExcept (smt__TLA____FunExcept smt__f (smt__TLA____FunFcn__flatnd__1 smt__f) (smt__TLA____FunExcept (smt__TLA____FunApp smt__f (smt__TLA____FunFcn__flatnd__1 smt__f)) smt__TLA____StrLit__a (smt__TLA____FunExcept (smt__TLA____FunApp (smt__TLA____FunApp smt__f (smt__TLA____FunFcn__flatnd__1 smt__f)) smt__TLA____StrLit__a) smt__k (smt__TLA____IntPlus (smt__TLA____FunApp (smt__TLA____FunApp (smt__TLA____FunApp smt__f (smt__TLA____FunFcn__flatnd__1 smt__f)) smt__TLA____StrLit__a) smt__k) (smt__TLA____Cast__Int 1))))) smt__TLA____StrLit__b (smt__TLA____FunApp (smt__TLA____FunExcept smt__f (smt__TLA____FunFcn__flatnd__1 smt__f) (smt__TLA____FunExcept (smt__TLA____FunApp smt__f (smt__TLA____FunFcn__flatnd__1 smt__f)) smt__TLA____StrLit__a (smt__TLA____FunExcept (smt__TLA____FunApp (smt__TLA____FunApp smt__f (smt__TLA____FunFcn__flatnd__1 smt__f)) smt__TLA____StrLit__a) smt__k (smt__TLA____IntPlus (smt__TLA____FunApp (smt__TLA____FunApp (smt__TLA____FunApp smt__f (smt__TLA____FunFcn__flatnd__1 smt__f)) smt__TLA____StrLit__a) smt__k) (smt__TLA____Cast__Int 1))))) smt__TLA____StrLit__b)) smt__f)) :named |Goal|))\n(check-sat)\n(exit)"],
-[0,{"context":[{"kind":"Fresh","name":"f","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"At","isExcept":true},{"kind":"Ix","index":1}]}},0,"TlaUnsupportedError: @ outside EXCEPT"],
+[0,{"context":[{"kind":"Fresh","name":"f","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"At","isExcept":true},{"kind":"Ix","index":1}]}},0,"TlaProverError: Type.Synthesize: Unexpected At constructor"],
 [0,{"context":[{"kind":"Fresh","name":"f","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Fcn","bounds":[{"name":"i","level":"Constant","domain":{"kind":"Domain","expression":{"kind":"Ix","index":1}}},{"name":"j","level":"Constant","domain":{"kind":"Ditto"}}],"body":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Plus"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":2}]}},{"kind":"Ix","index":2}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____FunApp (Idv Idv) Idv)\n(declare-fun smt__TLA____FunDom (Idv) Idv)\n(declare-fun smt__TLA____FunIsafcn (Idv) Bool)\n(declare-fun smt__TLA____IntLit__0 () Idv)\n(declare-fun smt__TLA____IntLit__1 () Idv)\n(declare-fun smt__TLA____IntLit__2 () Idv)\n(declare-fun smt__TLA____IntLteq (Idv Idv) Bool)\n(declare-fun smt__TLA____IntPlus (Idv Idv) Idv)\n(declare-fun smt__TLA____IntRange (Idv Idv) Idv)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Len (Idv) Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____NatSet () Idv)\n(declare-fun smt__TLA____Product__2 (Idv Idv) Idv)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____Seq (Idv) Idv)\n(declare-fun smt__TLA____SetEnum__2 (Idv Idv) Idv)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(declare-fun smt__TLA____Tuple__2 (Idv Idv) Idv)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Idv)) (! (= (smt__TLA____Mem smt__x smt__TLA____NatSet) (and (smt__TLA____Mem smt__x smt__TLA____IntSet) (smt__TLA____IntLteq (smt__TLA____Cast__Int 0) smt__x))) :pattern ((smt__TLA____Mem smt__x smt__TLA____NatSet)))) :named |NatSetDef|))\n(assert (! (forall ((smt__a Idv) (smt__b Idv) (smt__x Idv)) (! (= (smt__TLA____Mem smt__x (smt__TLA____IntRange smt__a smt__b)) (and (smt__TLA____Mem smt__x smt__TLA____IntSet) (smt__TLA____IntLteq smt__a smt__x) (smt__TLA____IntLteq smt__x smt__b))) :pattern ((smt__TLA____Mem smt__x (smt__TLA____IntRange smt__a smt__b))))) :named |IntRangeDef|))\n(assert (! (forall ((smt__f Idv) (smt__g Idv)) (! (=> (and (smt__TLA____FunIsafcn smt__f) (smt__TLA____FunIsafcn smt__g) (= (smt__TLA____FunDom smt__f) (smt__TLA____FunDom smt__g)) (forall ((smt__x Idv)) (=> (smt__TLA____Mem smt__x (smt__TLA____FunDom smt__f)) (= (smt__TLA____FunApp smt__f smt__x) (smt__TLA____FunApp smt__g smt__x))))) (= smt__f smt__g)) :pattern ((smt__TLA____FunIsafcn smt__f) (smt__TLA____FunIsafcn smt__g)))) :named |FunExt|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv)) (! (=> (and (smt__TLA____FunIsafcn smt__s) (>= (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 0) (forall ((smt__i Idv)) (= (smt__TLA____Mem smt__i (smt__TLA____FunDom smt__s)) (and (smt__TLA____Mem smt__i smt__TLA____IntSet) (<= 1 (smt__TLA____Proj__Int smt__i)) (<= (smt__TLA____Proj__Int smt__i) (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))))) (forall ((smt__i Int)) (=> (and (<= 1 smt__i) (<= smt__i (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))) (smt__TLA____Mem (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i)) smt__a)))) (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a))) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a))))) :named |SeqSetIntro|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv)) (! (=> (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (and (smt__TLA____FunIsafcn smt__s) (smt__TLA____Mem (smt__TLA____Len smt__s) smt__TLA____NatSet) (= (smt__TLA____FunDom smt__s) (smt__TLA____IntRange (smt__TLA____Cast__Int 1) (smt__TLA____Len smt__s))))) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a))))) :named |SetSetElim1|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv) (smt__i Int)) (! (=> (and (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (<= 1 smt__i) (<= smt__i (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))) (smt__TLA____Mem (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i)) smt__a)) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i))))) :named |SetSetElim2|))\n(assert (! (forall ((smt__s Idv) (smt__z Int)) (=> (and (>= smt__z 0) (= (smt__TLA____FunDom smt__s) (smt__TLA____IntRange (smt__TLA____Cast__Int 1) (smt__TLA____Cast__Int smt__z)))) (= (smt__TLA____Len smt__s) (smt__TLA____Cast__Int smt__z)))) :named |SeqLenDef|))\n(assert (! (forall ((smt__a1 Idv) (smt__a2 Idv)) (! (and (smt__TLA____Mem smt__a1 (smt__TLA____SetEnum__2 smt__a1 smt__a2)) (smt__TLA____Mem smt__a2 (smt__TLA____SetEnum__2 smt__a1 smt__a2))) :pattern ((smt__TLA____SetEnum__2 smt__a1 smt__a2)))) :named |EnumDefIntro 2|))\n(assert (! (forall ((smt__a1 Idv) (smt__a2 Idv) (smt__x Idv)) (! (=> (smt__TLA____Mem smt__x (smt__TLA____SetEnum__2 smt__a1 smt__a2)) (or (= smt__x smt__a1) (= smt__x smt__a2))) :pattern ((smt__TLA____Mem smt__x (smt__TLA____SetEnum__2 smt__a1 smt__a2))))) :named |EnumDefElim 2|))\n(assert (! (smt__TLA____Mem smt__TLA____IntLit__0 smt__TLA____IntSet) :named |IntLitIsint 0|))\n(assert (! (smt__TLA____Mem smt__TLA____IntLit__1 smt__TLA____IntSet) :named |IntLitIsint 1|))\n(assert (! (smt__TLA____Mem smt__TLA____IntLit__2 smt__TLA____IntSet) :named |IntLitIsint 2|))\n(assert (! (distinct smt__TLA____IntLit__0 smt__TLA____IntLit__2) :named |IntLitDistinct 0 2|))\n(assert (! (distinct smt__TLA____IntLit__1 smt__TLA____IntLit__0) :named |IntLitDistinct 1 0|))\n(assert (! (distinct smt__TLA____IntLit__1 smt__TLA____IntLit__2) :named |IntLitDistinct 1 2|))\n(assert (! (smt__TLA____IntLteq smt__TLA____IntLit__0 smt__TLA____IntLit__0) :named |IntLitZeroCmp 0|))\n(assert (! (smt__TLA____IntLteq smt__TLA____IntLit__0 smt__TLA____IntLit__1) :named |IntLitZeroCmp 1|))\n(assert (! (smt__TLA____IntLteq smt__TLA____IntLit__0 smt__TLA____IntLit__2) :named |IntLitZeroCmp 2|))\n(assert (! (forall ((smt__x1 Idv) (smt__x2 Idv)) (! (smt__TLA____FunIsafcn (smt__TLA____Tuple__2 smt__x1 smt__x2)) :pattern ((smt__TLA____Tuple__2 smt__x1 smt__x2)))) :named |TupIsafcn 2|))\n(assert (! (forall ((smt__x1 Idv) (smt__x2 Idv)) (! (= (smt__TLA____FunDom (smt__TLA____Tuple__2 smt__x1 smt__x2)) (smt__TLA____SetEnum__2 (smt__TLA____Cast__Int 1) (smt__TLA____Cast__Int 2))) :pattern ((smt__TLA____Tuple__2 smt__x1 smt__x2)))) :named |TupDomDef 2|))\n(assert (! (forall ((smt__x1 Idv) (smt__x2 Idv)) (! (and (= (smt__TLA____FunApp (smt__TLA____Tuple__2 smt__x1 smt__x2) (smt__TLA____Cast__Int 1)) smt__x1) (= (smt__TLA____FunApp (smt__TLA____Tuple__2 smt__x1 smt__x2) (smt__TLA____Cast__Int 2)) smt__x2)) :pattern ((smt__TLA____Tuple__2 smt__x1 smt__x2)))) :named |TupAppDef 2|))\n(assert (! (forall ((smt__s1 Idv) (smt__s2 Idv) (smt__x1 Idv) (smt__x2 Idv)) (! (=> (and (smt__TLA____Mem smt__x1 smt__s1) (smt__TLA____Mem smt__x2 smt__s2)) (smt__TLA____Mem (smt__TLA____Tuple__2 smt__x1 smt__x2) (smt__TLA____Product__2 smt__s1 smt__s2))) :pattern ((smt__TLA____Tuple__2 smt__x1 smt__x2) (smt__TLA____Product__2 smt__s1 smt__s2)))) :named |ProductIntro 2|))\n(assert (! (forall ((smt__s1 Idv) (smt__s2 Idv) (smt__t Idv)) (! (=> (smt__TLA____Mem smt__t (smt__TLA____Product__2 smt__s1 smt__s2)) (and (= smt__t (smt__TLA____Tuple__2 (smt__TLA____FunApp smt__t (smt__TLA____Cast__Int 1)) (smt__TLA____FunApp smt__t (smt__TLA____Cast__Int 2)))) (smt__TLA____Mem (smt__TLA____FunApp smt__t (smt__TLA____Cast__Int 1)) smt__s1) (smt__TLA____Mem (smt__TLA____FunApp smt__t (smt__TLA____Cast__Int 2)) smt__s2))) :pattern ((smt__TLA____Mem smt__t (smt__TLA____Product__2 smt__s1 smt__s2))))) :named |ProductElim 2|))\n(assert (! (forall ((smt__a Idv) (smt__x1 Idv) (smt__x2 Idv)) (! (=> (and (smt__TLA____Mem smt__x1 smt__a) (smt__TLA____Mem smt__x2 smt__a)) (smt__TLA____Mem (smt__TLA____Tuple__2 smt__x1 smt__x2) (smt__TLA____Seq smt__a))) :pattern ((smt__TLA____Mem smt__x1 smt__a) (smt__TLA____Mem smt__x2 smt__a) (smt__TLA____Tuple__2 smt__x1 smt__x2)))) :named |SeqTupTyping 2|))\n(assert (! (forall ((smt__x1 Idv) (smt__x2 Idv)) (! (= (smt__TLA____Len (smt__TLA____Tuple__2 smt__x1 smt__x2)) (smt__TLA____Cast__Int 2)) :pattern ((smt__TLA____Tuple__2 smt__x1 smt__x2)))) :named |SeqTupLen 2|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(assert (! (forall ((smt__x1 Int) (smt__x2 Int)) (! (= (smt__TLA____IntPlus (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2)) (smt__TLA____Cast__Int (+ smt__x1 smt__x2))) :pattern ((smt__TLA____IntPlus (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2))))) :named |Typing TIntPlus|))\n(assert (! (forall ((smt__x1 Int) (smt__x2 Int)) (! (= (smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2)) (<= smt__x1 smt__x2)) :pattern ((smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2))))) :named |Typing TIntLteq|))\n(declare-fun smt__f () Idv)\n(declare-fun smt__S () Idv)\n(declare-fun smt__TLA____FunFcn__flatnd__1 (Idv) Idv)\n(assert (! (forall ((smt__a Idv)) (! (smt__TLA____FunIsafcn (smt__TLA____FunFcn__flatnd__1 smt__a)) :pattern ((smt__TLA____FunFcn__flatnd__1 smt__a)))) :named |FunConstrIsafcn TLA__FunFcn_flatnd_1|))\n(assert (! (forall ((smt__a Idv)) (! (= (smt__TLA____FunDom (smt__TLA____FunFcn__flatnd__1 smt__a)) smt__a) :pattern ((smt__TLA____FunFcn__flatnd__1 smt__a)))) :named |FunDomDef TLA__FunFcn_flatnd_1|))\n(assert (! (forall ((smt__a Idv) (smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__a) (= (smt__TLA____FunApp (smt__TLA____FunFcn__flatnd__1 smt__a) smt__x) (let ((smt__j (smt__TLA____Cast__Int smt__x smt__TLA____IntLit__1)) (smt__i (smt__TLA____FunApp smt__x smt__TLA____IntLit__1))) (smt__TLA____IntPlus smt__j smt__i)))) :pattern ((smt__TLA____FunApp (smt__TLA____FunFcn__flatnd__1 smt__a) smt__x)) :pattern ((smt__TLA____Mem smt__x smt__a) (smt__TLA____FunFcn__flatnd__1 smt__a)))) :named |FunAppDef TLA__FunFcn_flatnd_1|))\n(assert (! (not (= (smt__TLA____FunFcn__flatnd__1 (smt__TLA____Product__2 smt__S smt__S)) smt__f)) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"f","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Fcn","bounds":[{"name":"i","level":"Constant","domain":{"kind":"NoDomain"}}],"body":{"kind":"Ix","index":1}},{"kind":"Ix","index":2}]}},0,"TlaUnsupportedError: a function without a domain"],
 [0,{"context":[{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"SetOf","element":{"kind":"Tuple","elements":[{"kind":"Ix","index":1},{"kind":"Ix","index":2},{"kind":"Ix","index":3}]},"bounds":[{"name":"i","level":"Constant","domain":{"kind":"Domain","expression":{"kind":"Ix","index":1}}},{"name":"j","level":"Constant","domain":{"kind":"Ditto"}}]},{"kind":"Product","factors":[{"kind":"Ix","index":1},{"kind":"Ix","index":1}]}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____FunApp (Idv Idv) Idv)\n(declare-fun smt__TLA____FunDom (Idv) Idv)\n(declare-fun smt__TLA____FunIsafcn (Idv) Bool)\n(declare-fun smt__TLA____IntLteq (Idv Idv) Bool)\n(declare-fun smt__TLA____IntRange (Idv Idv) Idv)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____IsSetOf (Idv) Bool)\n(declare-fun smt__TLA____Len (Idv) Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____NatSet () Idv)\n(declare-fun smt__TLA____Product__2 (Idv Idv) Idv)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____Seq (Idv) Idv)\n(declare-fun smt__TLA____SetEnum__2 (Idv Idv) Idv)\n(declare-fun smt__TLA____SetEnum__3 (Idv Idv Idv) Idv)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(declare-fun smt__TLA____TrigEq__Setdollarsign__Idvdollarsign__ (Idv Idv) Bool)\n(declare-fun smt__TLA____Tuple__2 (Idv Idv) Idv)\n(declare-fun smt__TLA____Tuple__3 (Idv Idv Idv) Idv)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Idv)) (! (= (smt__TLA____Mem smt__x smt__TLA____NatSet) (and (smt__TLA____Mem smt__x smt__TLA____IntSet) (smt__TLA____IntLteq (smt__TLA____Cast__Int 0) smt__x))) :pattern ((smt__TLA____Mem smt__x smt__TLA____NatSet)))) :named |NatSetDef|))\n(assert (! (forall ((smt__a Idv) (smt__b Idv) (smt__x Idv)) (! (= (smt__TLA____Mem smt__x (smt__TLA____IntRange smt__a smt__b)) (and (smt__TLA____Mem smt__x smt__TLA____IntSet) (smt__TLA____IntLteq smt__a smt__x) (smt__TLA____IntLteq smt__x smt__b))) :pattern ((smt__TLA____Mem smt__x (smt__TLA____IntRange smt__a smt__b))))) :named |IntRangeDef|))\n(assert (! (forall ((smt__f Idv) (smt__g Idv)) (! (=> (and (smt__TLA____FunIsafcn smt__f) (smt__TLA____FunIsafcn smt__g) (= (smt__TLA____FunDom smt__f) (smt__TLA____FunDom smt__g)) (forall ((smt__x Idv)) (=> (smt__TLA____Mem smt__x (smt__TLA____FunDom smt__f)) (= (smt__TLA____FunApp smt__f smt__x) (smt__TLA____FunApp smt__g smt__x))))) (= smt__f smt__g)) :pattern ((smt__TLA____FunIsafcn smt__f) (smt__TLA____FunIsafcn smt__g)))) :named |FunExt|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv)) (! (=> (and (smt__TLA____FunIsafcn smt__s) (>= (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 0) (forall ((smt__i Idv)) (= (smt__TLA____Mem smt__i (smt__TLA____FunDom smt__s)) (and (smt__TLA____Mem smt__i smt__TLA____IntSet) (<= 1 (smt__TLA____Proj__Int smt__i)) (<= (smt__TLA____Proj__Int smt__i) (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))))) (forall ((smt__i Int)) (=> (and (<= 1 smt__i) (<= smt__i (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))) (smt__TLA____Mem (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i)) smt__a)))) (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a))) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a))))) :named |SeqSetIntro|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv)) (! (=> (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (and (smt__TLA____FunIsafcn smt__s) (smt__TLA____Mem (smt__TLA____Len smt__s) smt__TLA____NatSet) (= (smt__TLA____FunDom smt__s) (smt__TLA____IntRange (smt__TLA____Cast__Int 1) (smt__TLA____Len smt__s))))) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a))))) :named |SetSetElim1|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv) (smt__i Int)) (! (=> (and (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (<= 1 smt__i) (<= smt__i (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))) (smt__TLA____Mem (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i)) smt__a)) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i))))) :named |SetSetElim2|))\n(assert (! (forall ((smt__s Idv) (smt__z Int)) (=> (and (>= smt__z 0) (= (smt__TLA____FunDom smt__s) (smt__TLA____IntRange (smt__TLA____Cast__Int 1) (smt__TLA____Cast__Int smt__z)))) (= (smt__TLA____Len smt__s) (smt__TLA____Cast__Int smt__z)))) :named |SeqLenDef|))\n(assert (! (forall ((smt__a Idv) (smt__b Idv)) (! (smt__TLA____SetExtTrigger smt__a smt__b) :pattern ((smt__TLA____IsSetOf smt__a) (smt__TLA____IsSetOf smt__b)))) :named |CompareSetOfTrigger|))\n(assert (! (forall ((smt__a1 Idv) (smt__a2 Idv)) (! (and (smt__TLA____Mem smt__a1 (smt__TLA____SetEnum__2 smt__a1 smt__a2)) (smt__TLA____Mem smt__a2 (smt__TLA____SetEnum__2 smt__a1 smt__a2))) :pattern ((smt__TLA____SetEnum__2 smt__a1 smt__a2)))) :named |EnumDefIntro 2|))\n(assert (! (forall ((smt__a1 Idv) (smt__a2 Idv) (smt__a3 Idv)) (! (and (smt__TLA____Mem smt__a1 (smt__TLA____SetEnum__3 smt__a1 smt__a2 smt__a3)) (smt__TLA____Mem smt__a2 (smt__TLA____SetEnum__3 smt__a1 smt__a2 smt__a3)) (smt__TLA____Mem smt__a3 (smt__TLA____SetEnum__3 smt__a1 smt__a2 smt__a3))) :pattern ((smt__TLA____SetEnum__3 smt__a1 smt__a2 smt__a3)))) :named |EnumDefIntro 3|))\n(assert (! (forall ((smt__a1 Idv) (smt__a2 Idv) (smt__x Idv)) (! (=> (smt__TLA____Mem smt__x (smt__TLA____SetEnum__2 smt__a1 smt__a2)) (or (= smt__x smt__a1) (= smt__x smt__a2))) :pattern ((smt__TLA____Mem smt__x (smt__TLA____SetEnum__2 smt__a1 smt__a2))))) :named |EnumDefElim 2|))\n(assert (! (forall ((smt__a1 Idv) (smt__a2 Idv) (smt__a3 Idv) (smt__x Idv)) (! (=> (smt__TLA____Mem smt__x (smt__TLA____SetEnum__3 smt__a1 smt__a2 smt__a3)) (or (= smt__x smt__a1) (= smt__x smt__a2) (= smt__x smt__a3))) :pattern ((smt__TLA____Mem smt__x (smt__TLA____SetEnum__3 smt__a1 smt__a2 smt__a3))))) :named |EnumDefElim 3|))\n(assert (! (forall ((smt__x1 Idv) (smt__x2 Idv)) (! (smt__TLA____FunIsafcn (smt__TLA____Tuple__2 smt__x1 smt__x2)) :pattern ((smt__TLA____Tuple__2 smt__x1 smt__x2)))) :named |TupIsafcn 2|))\n(assert (! (forall ((smt__x1 Idv) (smt__x2 Idv) (smt__x3 Idv)) (! (smt__TLA____FunIsafcn (smt__TLA____Tuple__3 smt__x1 smt__x2 smt__x3)) :pattern ((smt__TLA____Tuple__3 smt__x1 smt__x2 smt__x3)))) :named |TupIsafcn 3|))\n(assert (! (forall ((smt__x1 Idv) (smt__x2 Idv)) (! (= (smt__TLA____FunDom (smt__TLA____Tuple__2 smt__x1 smt__x2)) (smt__TLA____SetEnum__2 (smt__TLA____Cast__Int 1) (smt__TLA____Cast__Int 2))) :pattern ((smt__TLA____Tuple__2 smt__x1 smt__x2)))) :named |TupDomDef 2|))\n(assert (! (forall ((smt__x1 Idv) (smt__x2 Idv) (smt__x3 Idv)) (! (= (smt__TLA____FunDom (smt__TLA____Tuple__3 smt__x1 smt__x2 smt__x3)) (smt__TLA____SetEnum__3 (smt__TLA____Cast__Int 1) (smt__TLA____Cast__Int 2) (smt__TLA____Cast__Int 3))) :pattern ((smt__TLA____Tuple__3 smt__x1 smt__x2 smt__x3)))) :named |TupDomDef 3|))\n(assert (! (forall ((smt__x1 Idv) (smt__x2 Idv)) (! (and (= (smt__TLA____FunApp (smt__TLA____Tuple__2 smt__x1 smt__x2) (smt__TLA____Cast__Int 1)) smt__x1) (= (smt__TLA____FunApp (smt__TLA____Tuple__2 smt__x1 smt__x2) (smt__TLA____Cast__Int 2)) smt__x2)) :pattern ((smt__TLA____Tuple__2 smt__x1 smt__x2)))) :named |TupAppDef 2|))\n(assert (! (forall ((smt__x1 Idv) (smt__x2 Idv) (smt__x3 Idv)) (! (and (= (smt__TLA____FunApp (smt__TLA____Tuple__3 smt__x1 smt__x2 smt__x3) (smt__TLA____Cast__Int 1)) smt__x1) (= (smt__TLA____FunApp (smt__TLA____Tuple__3 smt__x1 smt__x2 smt__x3) (smt__TLA____Cast__Int 2)) smt__x2) (= (smt__TLA____FunApp (smt__TLA____Tuple__3 smt__x1 smt__x2 smt__x3) (smt__TLA____Cast__Int 3)) smt__x3)) :pattern ((smt__TLA____Tuple__3 smt__x1 smt__x2 smt__x3)))) :named |TupAppDef 3|))\n(assert (! (forall ((smt__s1 Idv) (smt__s2 Idv) (smt__x1 Idv) (smt__x2 Idv)) (! (=> (and (smt__TLA____Mem smt__x1 smt__s1) (smt__TLA____Mem smt__x2 smt__s2)) (smt__TLA____Mem (smt__TLA____Tuple__2 smt__x1 smt__x2) (smt__TLA____Product__2 smt__s1 smt__s2))) :pattern ((smt__TLA____Tuple__2 smt__x1 smt__x2) (smt__TLA____Product__2 smt__s1 smt__s2)))) :named |ProductIntro 2|))\n(assert (! (forall ((smt__s1 Idv) (smt__s2 Idv) (smt__t Idv)) (! (=> (smt__TLA____Mem smt__t (smt__TLA____Product__2 smt__s1 smt__s2)) (and (= smt__t (smt__TLA____Tuple__2 (smt__TLA____FunApp smt__t (smt__TLA____Cast__Int 1)) (smt__TLA____FunApp smt__t (smt__TLA____Cast__Int 2)))) (smt__TLA____Mem (smt__TLA____FunApp smt__t (smt__TLA____Cast__Int 1)) smt__s1) (smt__TLA____Mem (smt__TLA____FunApp smt__t (smt__TLA____Cast__Int 2)) smt__s2))) :pattern ((smt__TLA____Mem smt__t (smt__TLA____Product__2 smt__s1 smt__s2))))) :named |ProductElim 2|))\n(assert (! (forall ((smt__a Idv) (smt__x1 Idv) (smt__x2 Idv)) (! (=> (and (smt__TLA____Mem smt__x1 smt__a) (smt__TLA____Mem smt__x2 smt__a)) (smt__TLA____Mem (smt__TLA____Tuple__2 smt__x1 smt__x2) (smt__TLA____Seq smt__a))) :pattern ((smt__TLA____Mem smt__x1 smt__a) (smt__TLA____Mem smt__x2 smt__a) (smt__TLA____Tuple__2 smt__x1 smt__x2)))) :named |SeqTupTyping 2|))\n(assert (! (forall ((smt__a Idv) (smt__x1 Idv) (smt__x2 Idv) (smt__x3 Idv)) (! (=> (and (smt__TLA____Mem smt__x1 smt__a) (smt__TLA____Mem smt__x2 smt__a) (smt__TLA____Mem smt__x3 smt__a)) (smt__TLA____Mem (smt__TLA____Tuple__3 smt__x1 smt__x2 smt__x3) (smt__TLA____Seq smt__a))) :pattern ((smt__TLA____Mem smt__x1 smt__a) (smt__TLA____Mem smt__x2 smt__a) (smt__TLA____Mem smt__x3 smt__a) (smt__TLA____Tuple__3 smt__x1 smt__x2 smt__x3)))) :named |SeqTupTyping 3|))\n(assert (! (forall ((smt__x1 Idv) (smt__x2 Idv)) (! (= (smt__TLA____Len (smt__TLA____Tuple__2 smt__x1 smt__x2)) (smt__TLA____Cast__Int 2)) :pattern ((smt__TLA____Tuple__2 smt__x1 smt__x2)))) :named |SeqTupLen 2|))\n(assert (! (forall ((smt__x1 Idv) (smt__x2 Idv) (smt__x3 Idv)) (! (= (smt__TLA____Len (smt__TLA____Tuple__3 smt__x1 smt__x2 smt__x3)) (smt__TLA____Cast__Int 3)) :pattern ((smt__TLA____Tuple__3 smt__x1 smt__x2 smt__x3)))) :named |SeqTupLen 3|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(assert (! (forall ((smt__x1 Int) (smt__x2 Int)) (! (= (smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2)) (<= smt__x1 smt__x2)) :pattern ((smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2))))) :named |Typing TIntLteq|))\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (= (smt__TLA____TrigEq__Setdollarsign__Idvdollarsign__ smt__x smt__y) (= smt__x smt__y)) :pattern ((smt__TLA____TrigEq__Setdollarsign__Idvdollarsign__ smt__x smt__y)))) :named |ExtTrigEqDef Set$Idv$|))\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (smt__TLA____SetExtTrigger smt__x smt__y) :pattern ((smt__TLA____TrigEq__Setdollarsign__Idvdollarsign__ smt__x smt__y)))) :named |ExtTrigEqTrigger Idv|))\n(declare-fun smt__S () Idv)\n(declare-fun smt__TLA____SetOf__2__flatnd__1 (Idv Idv) Idv)\n(assert (! (forall ((smt__a1 Idv) (smt__a2 Idv) (smt__y1 Idv) (smt__y2 Idv)) (! (=> (and (smt__TLA____Mem smt__y1 smt__a1) (smt__TLA____Mem smt__y2 smt__a2)) (smt__TLA____Mem (smt__TLA____Tuple__3 smt__y2 smt__y1 smt__S) (smt__TLA____SetOf__2__flatnd__1 smt__a1 smt__a2))) :pattern ((smt__TLA____Tuple__3 smt__y2 smt__y1 smt__S) (smt__TLA____SetOf__2__flatnd__1 smt__a1 smt__a2)) :pattern ((smt__TLA____SetOf__2__flatnd__1 smt__a1 smt__a2) (smt__TLA____Mem smt__y1 smt__a1) (smt__TLA____Mem smt__y2 smt__a2)))) :named |SetOfIntro 2 TLA__SetOf_2_flatnd_1|))\n(assert (! (forall ((smt__a1 Idv) (smt__a2 Idv) (smt__x Idv)) (! (=> (smt__TLA____Mem smt__x (smt__TLA____SetOf__2__flatnd__1 smt__a1 smt__a2)) (exists ((smt__y1 Idv) (smt__y2 Idv)) (and (smt__TLA____Mem smt__y1 smt__a1) (smt__TLA____Mem smt__y2 smt__a2) (= smt__x (smt__TLA____Tuple__3 smt__y2 smt__y1 smt__S))))) :pattern ((smt__TLA____Mem smt__x (smt__TLA____SetOf__2__flatnd__1 smt__a1 smt__a2))))) :named |SetOfElim 2 TLA__SetOf_2_flatnd_1|))\n(assert (! (forall ((smt__a1 Idv) (smt__a2 Idv)) (! (smt__TLA____IsSetOf (smt__TLA____SetOf__2__flatnd__1 smt__a1 smt__a2)) :pattern ((smt__TLA____SetOf__2__flatnd__1 smt__a1 smt__a2)))) :named |AssertIsSetOf 2 TLA__SetOf_2_flatnd_1|))\n(assert (! (not (smt__TLA____TrigEq__Setdollarsign__Idvdollarsign__ (smt__TLA____SetOf__2__flatnd__1 smt__S smt__S) (smt__TLA____Product__2 smt__S smt__S))) :named |Goal|))\n(check-sat)\n(exit)"],
@@ -1298,6 +1355,192 @@ mod tests {
 [0,{"context":[{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Bang","expression":{"kind":"Ix","index":1},"selectors":[]}},0,"TlaUnsupportedError: the expression Bang"]
 ]"###;
 
+    fn assume(hypotheses: Vec<Hyp>, active: Expr) -> Expr {
+        expr(ExprCore::Sequent {
+            sequent: Sequent {
+                context: hypotheses,
+                active,
+            },
+        })
+    }
+
+    fn visible_fact(expression: Expr) -> Hyp {
+        hyp(HypCore::Fact {
+            expression,
+            visibility: Visibility::Visible,
+            time: Time::Now,
+            use_location: None,
+        })
+    }
+
+    fn fresh(name: &str, shape: usize) -> Hyp {
+        hyp(HypCore::Fresh {
+            name: name.to_owned(),
+            shape,
+            level: Level::Constant,
+            domain: None,
+            domain_visibility: Visibility::Visible,
+        })
+    }
+
+    fn local_def(core: DefnCore, visibility: Visibility) -> Hyp {
+        hyp(HypCore::Defn {
+            definition: Defn {
+                core,
+                location: None,
+            },
+            where_defined: WhereDefined::User,
+            visibility,
+            is_local: true,
+            is_constness_unset: false,
+        })
+    }
+
+    #[test]
+    fn omits_only_a_direct_second_order_sequent() {
+        let f = expr(ExprCore::Internal {
+            builtin: Builtin::FALSE,
+        });
+        let inner = assume(vec![fresh("F", 1)], f.clone());
+        let nested = visible_fact(inner.clone());
+        let mut sq = Sequent {
+            context: vec![nested.clone()],
+            active: f.clone(),
+        };
+        let mut session = EncodingSession::default();
+        assert_eq!(
+            encode_smt(&sq, "UFNIA", &mut session).unwrap(),
+            "(set-logic UFNIA)\n(declare-sort Idv 0)\n(assert (! (not false) :named |Goal|))\n(check-sat)\n(exit)"
+        );
+        assert!(!session.omitted_goal);
+        let direct_goal = Sequent {
+            context: Vec::new(),
+            active: inner,
+        };
+        assert_eq!(
+            encode_smt(&direct_goal, "UFNIA", &mut session).unwrap(),
+            "(set-logic UFNIA)\n(declare-sort Idv 0)\n(check-sat)\n(exit)",
+        );
+        assert!(session.omitted_goal);
+        sq.context = vec![visible_fact(assume(vec![nested], f))];
+        assert_eq!(
+            encode_smt(&sq, "UFNIA", &mut session),
+            Err(ObligationError::prover(crate::smt::UNEXPECTED_ERROR)),
+        );
+        assert!(!session.omitted_goal);
+    }
+
+    #[test]
+    fn rejects_a_definition_in_a_printed_sequent() {
+        let f = expr(ExprCore::Internal {
+            builtin: Builtin::FALSE,
+        });
+        for visibility in [Visibility::Visible, Visibility::Hidden] {
+            let definition = local_def(
+                DefnCore::Operator {
+                    name: "D".into(),
+                    body: f.clone(),
+                },
+                visibility,
+            );
+            let sq = Sequent {
+                context: vec![visible_fact(assume(vec![definition], f.clone()))],
+                active: f.clone(),
+            };
+            assert_eq!(
+                encode_smt(&sq, "UFNIA", &mut EncodingSession::default()),
+                Err(ObligationError::prover(
+                    "Backend.Smtlib: Unsupported sequent expression"
+                )),
+            );
+        }
+    }
+
+    #[test]
+    fn preprocesses_local_definitions_before_omitting_a_fact() {
+        let f = expr(ExprCore::Internal {
+            builtin: Builtin::FALSE,
+        });
+        let ix = |index| expr(ExprCore::Ix { index });
+        let run = |core, visibility, goal| {
+            let hypotheses = vec![fresh("P", 1), fresh("v", 0), local_def(core, visibility)];
+            let sq = Sequent {
+                context: vec![visible_fact(assume(hypotheses, goal))],
+                active: f.clone(),
+            };
+            encode_smt(&sq, "UFNIA", &mut EncodingSession::default())
+        };
+        let operator = |body| DefnCore::Operator {
+            name: "D".into(),
+            body,
+        };
+        let predicate = operator(expr(ExprCore::Lambda {
+            params: vec![Param {
+                name: "x".into(),
+                shape: 0,
+                location: None,
+            }],
+            body: f.clone(),
+        }));
+        let goal = expr(ExprCore::Apply {
+            operator: ix(1),
+            args: vec![ix(2)],
+        });
+        let expected = |declarations: &str| {
+            format!(
+                "(set-logic UFNIA)\n(declare-sort Idv 0)\n{declarations}(assert (! (not false) :named |Goal|))\n(check-sat)\n(exit)"
+            )
+        };
+        assert_eq!(
+            run(predicate.clone(), Visibility::Visible, goal.clone()),
+            Ok(expected(""))
+        );
+        assert_eq!(
+            run(predicate, Visibility::Hidden, goal),
+            Ok(expected("(declare-fun smt__TLA____Tt__Idv () Idv)\n"))
+        );
+        let number = expr(ExprCore::Num {
+            integer: "9".into(),
+            fraction: String::new(),
+        });
+        assert_eq!(
+            run(operator(number), Visibility::Visible, ix(1)),
+            Ok(expected("(declare-fun smt__TLA____Tt__Int () Int)\n"))
+        );
+        let predicate_body = operator(expr(ExprCore::Apply {
+            operator: expr(ExprCore::Internal {
+                builtin: Builtin::Neg,
+            }),
+            args: vec![expr(ExprCore::Apply {
+                operator: ix(2),
+                args: vec![ix(1)],
+            })],
+        }));
+        assert_eq!(
+            run(predicate_body.clone(), Visibility::Hidden, f.clone()),
+            Ok(expected(""))
+        );
+        assert_eq!(
+            run(predicate_body, Visibility::Visible, f.clone()),
+            Ok(expected("(declare-fun smt__TLA____Tt__Idv () Idv)\n"))
+        );
+        let pragma = DefnCore::Bpragma {
+            name: "M".into(),
+            body: f.clone(),
+            methods: Vec::new(),
+        };
+        assert_eq!(
+            run(pragma.clone(), Visibility::Hidden, f.clone()),
+            Ok(expected(""))
+        );
+        assert_eq!(
+            run(pragma, Visibility::Visible, f.clone()),
+            Err(ObligationError::prover(
+                "Type.Synthesize: Unsupported constructor Bpragma"
+            ))
+        );
+    }
+
     fn check_all(cases: &str) {
         for case in parse_json(cases).items() {
             check(case);
@@ -1310,7 +1553,7 @@ mod tests {
     }
 
     #[test]
-    fn encodes_constructed_sequents_as_the_typescript_does() {
+    fn encodes_constructed_sequents() {
         check_all(CONSTRUCTED_CASES);
     }
 }

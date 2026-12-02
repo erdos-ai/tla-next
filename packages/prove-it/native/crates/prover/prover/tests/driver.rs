@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 
 use prove_decide::Verdict;
-use prove_it_prover::driver::{Answer, Cache, Report, Request, Round, Status, prove_obligations};
+use prove_it_prover::driver::{
+    Answer, Cache, Report, Request, Round, Settings, Status, prove_obligations,
+    prove_obligations_with,
+};
 use prove_obligations::index::{ObligationSource, PrintedObligation, get_obligations};
 use prove_obligations::tlaps_module::TLAPS_MODULE;
 
@@ -98,6 +101,40 @@ fn a_proof_needs_its_decision_first() {
             .collect::<Vec<_>>(),
         ["smt", "zenon"]
     );
+}
+
+#[test]
+fn selects_the_logic_in_each_smt_backends_script() {
+    let settings = Settings {
+        smt_logic: "AUFLIA".to_owned(),
+        ..Settings::default()
+    };
+    for (method, prover) in [("SMT", "smt"), ("Z3", "z3"), ("CVC4", "cvc3")] {
+        let source = format!(
+            "---- MODULE M ----\nEXTENDS TLAPS\nF(Q(_)) == Q(TRUE)\n\
+             THEOREM F(LAMBDA x : x) = F(LAMBDA x : x) BY {method}\n====\n"
+        );
+        let round = prove_obligations_with(
+            &get_module_obligations(&source),
+            &|_| None,
+            &mut Cache::default(),
+            &settings,
+        )
+        .unwrap();
+        let [request] = round.requests.as_slice() else {
+            panic!("expected one {method} request");
+        };
+        assert_eq!(request.prover, prover);
+        assert_eq!(
+            request.text,
+            concat!(
+                "(set-logic AUFLIA)\n(declare-sort Idv 0)\n",
+                "(declare-fun smt__CONSTANT__F____flatnd__1 () Idv)\n",
+                "(assert (! (not (= smt__CONSTANT__F____flatnd__1 ",
+                "smt__CONSTANT__F____flatnd__1)) :named |Goal|))\n(check-sat)\n(exit)"
+            )
+        );
+    }
 }
 
 #[test]

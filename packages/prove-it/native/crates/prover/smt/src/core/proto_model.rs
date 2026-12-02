@@ -527,7 +527,8 @@ impl ProtoModel {
 
     pub fn get_some_value(&mut self, m: &mut AstManager, sort: Sort) -> Expr {
         if sort == SORT_BOOL {
-            return if self.bool_random.next().is_multiple_of(2) {
+            // Z3 4.8.9 basic_factory::get_some_value chooses false for Bool.
+            return if m.use_pinned_model_values || self.bool_random.next().is_multiple_of(2) {
                 m.false_expr
             } else {
                 m.true_expr

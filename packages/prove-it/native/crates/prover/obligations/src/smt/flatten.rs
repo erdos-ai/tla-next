@@ -41,6 +41,7 @@ pub enum Entry {
     Text(String),
     Flattened(Rc<Flattened>),
     Omitted(OmittedFact),
+    AnonymousSlot { is_fact: bool },
 }
 
 pub fn get_variable(name: &str, depth: usize) -> String {

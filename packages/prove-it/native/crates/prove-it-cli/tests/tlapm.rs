@@ -108,9 +108,21 @@ fn proves_with_the_selected_smt_logic() {
          THEOREM x \\in Int => x * x >= 0\nBY SMT\n====\n",
     )
     .unwrap();
+    fs::write(
+        directory.join("Projection.tla"),
+        "---- MODULE Projection ----\nEXTENDS TLAPS\nCONSTANT S\n\
+         THEOREM [x, y \\in S |-> x] = S \\/ TRUE\nBY SMT\n====\n",
+    )
+    .unwrap();
     // Z3 drops the quantified union axioms in QF_UF, changing the verdict on the same theorem.
     for (logic, module, status, warning_line) in [
         ("UF", "Cup.tla", "proved", None),
+        ("AUFLIA", "Cup.tla", "proved", None),
+        ("AUFLIA", "Projection.tla", "proved", None),
+        ("AUFLIA", "Square.tla", "failed", None),
+        ("AUFLIRA", "Cup.tla", "proved", None),
+        ("AUFNIRA", "Square.tla", "proved", None),
+        ("UFLRA", "Cup.tla", "proved", None),
         ("BOGUS", "Cup.tla", "proved", Some(11)),
         ("BOGUS", "Square.tla", "proved", Some(8)),
         ("UFLIA", "Square.tla", "proved", None),
@@ -141,6 +153,12 @@ fn proves_with_the_selected_smt_logic() {
         if logic == "QF_UF" {
             assert!(messages.contains("@!!reason:false\n@!!already:false\n@!!obl:\nASSUME"));
         }
+        if logic == "AUFLIA" && module == "Square.tla" {
+            assert_eq!(
+                without_time_used(&messages),
+                without_time_used(&read_recording("tlapm-cli", "Square.toolbox"))
+            );
+        }
         assert_eq!(output.status.code(), Some(0), "{logic}: {messages}");
         assert!(
             messages.contains(&format!("@!!status:{status}\n@!!prover:smt\n")),
@@ -151,6 +169,7 @@ fn proves_with_the_selected_smt_logic() {
         &directory,
         &[
             "--nofp",
+            "--strict",
             "--threads",
             "1",
             "--smt-logic",
@@ -158,8 +177,176 @@ fn proves_with_the_selected_smt_logic() {
             "Square.tla",
         ],
     );
+    assert_eq!(output.status.code(), Some(10));
+    assert_eq!(
+        stderr(&output),
+        read_recording("tlapm-cli", "Square.strict")
+    );
+}
+
+#[test]
+fn reports_the_failed_uflra_obligation_after_parser_errors() {
+    let output = run(
+        "tlapm-cli",
+        &[
+            "--toolbox",
+            "0",
+            "0",
+            "--threads",
+            "1",
+            "--nofp",
+            "--smt-logic",
+            "UFLRA",
+            "Empty.tla",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        without_time_used(&stderr(&output)),
+        without_time_used(&read_recording("tlapm-cli", "Empty.toolbox")),
+    );
+}
+
+#[test]
+fn reports_the_requested_smt_limit_after_the_scheduler_waits() {
+    for (limit, method) in [(0, ""), (1, "@!!meth:time-limit: 1\n")] {
+        let source = format!(
+            "---- MODULE Square ----\nEXTENDS TLAPS, Integers\nCONSTANT x\n\
+             THEOREM x \\in Int => x * x >= 0\nBY SMTT({limit})\n====\n"
+        );
+        let directory = write_files(&[("Square.tla", &source)]);
+        let output = run_in(
+            &directory,
+            &[
+                "--toolbox",
+                "0",
+                "0",
+                "--threads",
+                "1",
+                "--nofp",
+                "--smt-logic",
+                "AUFLIA",
+                "Square.tla",
+            ],
+        );
+        let messages = stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{messages}");
+        assert!(
+            messages.contains(&format!(
+                "@!!status:being proved\n@!!prover:smt\n{method}@!!obl:\n"
+            )),
+            "{messages}"
+        );
+        assert!(messages.contains("@!!reason:timeout\n"), "{messages}");
+    }
+}
+
+#[test]
+fn reports_smt_operator_arguments_and_fact_references() {
+    for module in ["SmtOperators", "SmtFact", "SmtShift"] {
+        let output = run(
+            "tlapm-cli",
+            &[
+                "--toolbox",
+                "0",
+                "0",
+                "--threads",
+                "1",
+                "--nofp",
+                &format!("{module}.tla"),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(0), "{module}");
+        assert_eq!(
+            without_time_used(&stderr(&output)),
+            without_time_used(&read_recording("tlapm-cli", &format!("{module}.toolbox"))),
+            "{module}"
+        );
+    }
+}
+
+#[test]
+fn reports_the_omission_of_a_second_order_goal() {
+    let output = run(
+        "tlapm-cli",
+        &[
+            "--strict",
+            "--threads",
+            "1",
+            "--nofp",
+            "SmtOperatorGoal.tla",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(10));
+    assert_eq!(
+        stderr(&output),
+        read_recording("tlapm-cli", "SmtOperatorGoal.strict")
+    );
+}
+
+#[test]
+fn reports_the_failure_of_a_nested_operator_assumption() {
+    let directory = copy_fixtures("tlapm-cli");
+    let output = run_in(
+        &directory,
+        &["--strict", "--threads", "1", "--nofp", "SmtNested.tla"],
+    );
+    assert_eq!(output.status.code(), Some(10));
+    assert_eq!(
+        stderr(&output),
+        read_recording("tlapm-cli", "SmtNested.strict")
+    );
+
+    let output = run_in(
+        &directory,
+        &["--toolbox", "0", "0", "--threads", "1", "SmtNested.tla"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stderr(&output),
+        read_recording("tlapm-cli", "SmtNested.reused")
+    );
+
+    let directory = copy_fixtures("tlapm-cli");
+    let output = run_in(
+        &directory,
+        &[
+            "--toolbox",
+            "0",
+            "0",
+            "--threads",
+            "1",
+            "--nofp",
+            "SmtNested.tla",
+        ],
+    );
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).starts_with(NOT_NATIVE));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        format!("{NOT_NATIVE}the backtrace tlapm prints for an unexpected SMT backend exception\n")
+    );
+    assert!(!directory.join(".tlacache").exists());
+}
+
+#[test]
+fn declines_the_level_errors_for_an_applied_constant_and_a_bare_at() {
+    for (goal, exception) in [
+        ("c(1)", "Failure(\"Expr.Levels: ARITY\")"),
+        ("@", "an assertion failure in Expr.Levels"),
+    ] {
+        let module =
+            format!("---- MODULE M ----\nEXTENDS TLAPS\nCONSTANT c\nTHEOREM {goal} BY SMT\n====\n");
+        let directory = write_files(&[("M.tla", &module)]);
+        let output = run_in(&directory, &["M.tla"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(stdout(&output), "");
+        assert_eq!(
+            stderr(&output),
+            format!("{NOT_NATIVE}the backtrace tlapm prints as it ends with {exception}\n")
+        );
+        assert!(!directory.join(".tlacache").exists());
+    }
 }
 
 #[test]

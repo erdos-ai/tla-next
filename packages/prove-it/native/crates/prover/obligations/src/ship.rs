@@ -1,10 +1,11 @@
 use crate::errors::{ObligationError, Result};
-use crate::expression::Sequent;
+use crate::expression::{Sequent, exprify_sequent};
 use crate::format::render_doc;
 use crate::index::PrintedObligation;
 use crate::isabelle::encode::{
     IsabelleProof, encode_isabelle, join_isabelle_theory, write_isabelle_proof,
 };
+use crate::levels::{AT_ASSERTION, get_level_info};
 use crate::prep::action::process_obligation;
 use crate::prep::methods::{Method, find_methods};
 use crate::prep::normalize::{flatten, normalize_expand};
@@ -17,6 +18,20 @@ use crate::zenon::encode::encode_zenon;
 type Encoder = fn(usize, &Sequent, &Method, &str, &mut EncodingSession) -> Result<String>;
 
 fn ship_first_order(sequent: &Sequent) -> Result<Sequent> {
+    // Action.process_eob computes levels before its rewrites can erase a malformed application.
+    if let Err(error @ ObligationError::Proof { .. }) =
+        get_level_info(&None, &exprify_sequent(sequent))
+    {
+        if error.message() == "Invalid number of arguments" {
+            return Err(ObligationError::proof_failure(
+                "Invalid number of arguments",
+                "Expr.Levels: ARITY",
+            ));
+        }
+        if matches!(&error, ObligationError::Proof { exception, .. } if exception == AT_ASSERTION) {
+            return Err(error);
+        }
+    }
     flatten(&process_obligation(sequent)?)
 }
 

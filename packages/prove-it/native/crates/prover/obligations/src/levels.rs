@@ -64,6 +64,8 @@ fn get_builtin_level(builtin: Builtin) -> Option<(usize, usize)> {
     })
 }
 
+pub const AT_ASSERTION: &str = "Assert_failure(\"src/expr/e_levels.ml\", 933, 12)";
+
 pub fn level_number(level: Level) -> usize {
     match level {
         Level::Constant | Level::Unknown => 0,
@@ -382,7 +384,8 @@ pub fn get_level_info(scope: &ScopeRef, expression: &Expr) -> Result<LevelInfo> 
             }
             Ok(combine_levels(&infos))
         }
-        ExprCore::Bang { .. } | ExprCore::At { .. } => Err(ObligationError::assert_failure()),
+        ExprCore::Bang { .. } => Err(ObligationError::assert_failure()),
+        ExprCore::At { .. } => Err(ObligationError::bug(AT_ASSERTION)),
     }
 }
 
@@ -564,7 +567,11 @@ mod tests {
             (&scope, ix(1), "0 [true,true] {F}"),
             (&scope, ix(0), "0 [true,true] {F}"),
             (&scope, ix(9), BUG),
-            (&scope, expr(ExprCore::At { is_except: false }), BUG),
+            (
+                &scope,
+                expr(ExprCore::At { is_except: false }),
+                "error Oops, this seems to be a bug in TLAPM. | Assert_failure(\"src/expr/e_levels.ml\", 933, 12)",
+            ),
             (&scope, bang(ix(3)), BUG),
         ];
         for (scope, expression, expected) in cases {

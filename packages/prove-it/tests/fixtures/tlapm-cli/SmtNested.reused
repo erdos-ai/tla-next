@@ -1,0 +1,58 @@
+@!!BEGIN
+@!!type:obligation
+@!!id:1
+@!!loc:7:1:7:3
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:2
+@!!loc:7:4:7:7
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligationsnumber
+@!!count:2
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:1
+@!!loc:7:1:7:3
+@!!status:failed
+@!!prover:smt
+@!!meth:time-limit: 5
+@!!reason:Unexpected error in SMT back-end
+@!!already:true
+@!!obl:ASSUME ASSUME ASSUME NEW CONSTANT F(_),
+                     F(TRUE) 
+              PROVE  F(TRUE) 
+       PROVE  FALSE ,
+       SMT 
+PROVE  FALSE
+
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:2
+@!!loc:7:4:7:7
+@!!status:trivial
+@!!prover:tlapm
+@!!already:false
+@!!END
+
+File "./SmtNested.tla", line 7, characters 1-2:
+[ERROR]: Could not prove or check:
+           ASSUME ASSUME ASSUME NEW CONSTANT F
+                                (_),
+                                F(TRUE) 
+                         PROVE  F(TRUE) 
+                  PROVE  FALSE ,
+                  SMT 
+           PROVE  FALSE
+File "./SmtNested.tla", line 1, character 1 to line 8, character 4:
+[ERROR]: 1/2 obligations failed.
+There were backend errors processing module `"SmtNested"`.

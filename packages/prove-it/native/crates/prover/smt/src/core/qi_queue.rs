@@ -309,6 +309,7 @@ impl Checker {
 
 #[derive(Clone, Debug)]
 pub struct QiQueue {
+    pub(super) zero_cost: bool,
     new_entries: Vec<Entry>,
     delayed_entries: Vec<Entry>,
     instantiated_trail: Vec<usize>,
@@ -327,6 +328,7 @@ pub struct QiQueue {
 impl QiQueue {
     pub fn new(m: &AstManager) -> QiQueue {
         QiQueue {
+            zero_cost: false,
             new_entries: Vec::new(),
             delayed_entries: Vec::new(),
             instantiated_trail: Vec::new(),
@@ -405,7 +407,11 @@ impl QiQueue {
         self.new_entries.push(Entry {
             quantifier,
             bindings,
-            cost: f64::from(weight) + f64::from(generation),
+            cost: if self.zero_cost {
+                0.0
+            } else {
+                f64::from(weight) + f64::from(generation)
+            },
             generation,
             is_instantiated: false,
         });
@@ -491,7 +497,6 @@ impl Context {
         if self.is_inconsistent() {
             return Ok(());
         }
-        let weight = self.m.get_quantifier(entry.quantifier)?.weight;
         if self.qi_queue_checker(entry.quantifier, &entry.bindings, true)? {
             return Ok(());
         }
@@ -519,12 +524,8 @@ impl Context {
             let lemma = self.m.mk_or(&disjuncts)?;
             self.qmanager.qi_queue.lemmas.push(&mut self.m, lemma);
             self.qmanager.qi_queue.num_instances += 1;
-            let new_generation = if weight > 0 || entry.cost > 0.0 {
-                entry.cost.trunc()
-            } else {
-                f64::from(entry.generation + 1).max(entry.cost.trunc())
-            };
-            self.internalize_assertion(lemma, new_generation as u32)?;
+            let new_generation = (entry.generation + 1).max(entry.cost as u32);
+            self.internalize_assertion(lemma, new_generation)?;
         }
         self.m.dec_ref(instance)?;
         self.m.dec_ref(substituted)

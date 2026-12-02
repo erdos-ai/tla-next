@@ -1,0 +1,8 @@
+File "./Square.tla", line 5, characters 1-2:
+[ERROR]: Could not prove or check:
+           ASSUME NEW CONSTANT x,
+                  SMT 
+           PROVE  x \in Int => x * x >= 0
+File "./Square.tla", line 1, character 1 to line 6, character 4:
+[ERROR]: 1/2 obligations failed.
+There were backend errors processing module `"Square"`.

@@ -29,7 +29,7 @@ enum Binding {
 
 pub struct SmtProblem {
     pub assertions: Vec<Expr>,
-    pub(super) uses_default_tactic: bool,
+    pub(super) tactic: super::script_subset::Tactic,
     // Z3 prints no answer for a script without check-sat.
     pub has_check_sat: bool,
 }
@@ -430,6 +430,7 @@ struct SmtlibParser<'a> {
     scopes: Vec<HashMap<&'a str, Binding>>,
     depth: i32,
     num_nested: usize,
+    numeral_as_real: bool,
 }
 
 impl<'a> SmtlibParser<'a> {
@@ -680,7 +681,12 @@ impl<'a> SmtlibParser<'a> {
 
     fn parse_symbol(&mut self, m: &mut AstManager, text: &str) -> Result<Expr, SmtError> {
         if is_digits(text) {
-            return Ok(m.mk_numeral(&parse_int(text)?));
+            let numeral = parse_int(text)?;
+            return Ok(if self.numeral_as_real {
+                m.mk_real_numeral(&Rational::from_int(numeral))
+            } else {
+                m.mk_numeral(&numeral)
+            });
         }
         if let Some((integer, fraction)) = text.split_once('.')
             && is_digits(integer)
@@ -811,9 +817,10 @@ pub fn parse_smtlib(
         scopes: Vec::new(),
         depth: 0,
         num_nested: 0,
+        numeral_as_real: false,
     };
     let mut assertions = Vec::new();
-    let mut uses_default_tactic = false;
+    let mut tactic = super::script_subset::Tactic::Ufnia;
     let mut has_check_sat = false;
     for command in commands {
         m.limit.check_time()?;
@@ -821,9 +828,9 @@ pub fn parse_smtlib(
         let name = parser.expect_symbol(list.first().copied())?;
         match name {
             "set-logic" => {
-                uses_default_tactic = parser
-                    .get_symbol(list.get(1).copied())
-                    .is_some_and(super::script_subset::uses_default_tactic);
+                let logic = parser.expect_symbol(list.get(1).copied())?;
+                tactic = super::script_subset::Tactic::of(logic);
+                parser.numeral_as_real = super::script_subset::numeral_as_real(logic);
             }
             "declare-sort" => {
                 if let Some(arity) = list.get(2)
@@ -885,7 +892,7 @@ pub fn parse_smtlib(
     }
     Ok(SmtProblem {
         assertions,
-        uses_default_tactic,
+        tactic,
         has_check_sat,
     })
 }

@@ -1,0 +1,11 @@
+Omitted proof at File "./SmtOperatorGoal.tla", line 4, characters 1-7
+File "./SmtOperatorGoal.tla", line 1, character 1 to line 7, character 4:
+[ERROR]: Proof incomplete in module "SmtOperatorGoal": 0 missing, 1 omitted proof step(s).
+; omitted goal (second-order)
+File "./SmtOperatorGoal.tla", line 6, characters 1-2:
+[ERROR]: Could not prove or check:
+           ASSUME SMT 
+           PROVE  Target
+File "./SmtOperatorGoal.tla", line 1, character 1 to line 7, character 4:
+[ERROR]: 1/2 obligations failed.
+There were backend errors processing module `"SmtOperatorGoal"`.

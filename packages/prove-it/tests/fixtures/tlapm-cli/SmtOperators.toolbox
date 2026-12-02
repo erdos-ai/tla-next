@@ -1,0 +1,235 @@
+@!!BEGIN
+@!!type:obligationsnumber
+@!!count:0
+@!!END
+
+File "./SmtOperators.tla", line 3, character 1 to line 6, character 4:
+[INFO]: All 0 obligation proved.
+@!!BEGIN
+@!!type:obligation
+@!!id:1
+@!!loc:11:21:11:23
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:2
+@!!loc:11:24:11:27
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:3
+@!!loc:12:43:12:45
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:4
+@!!loc:12:46:12:49
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:5
+@!!loc:13:17:13:19
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:6
+@!!loc:13:20:13:21
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:7
+@!!loc:13:23:13:26
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:8
+@!!loc:14:17:14:19
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:9
+@!!loc:14:20:14:23
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:10
+@!!loc:15:56:15:58
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:11
+@!!loc:15:59:15:62
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligationsnumber
+@!!count:11
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:1
+@!!loc:11:21:11:23
+@!!status:proved
+@!!prover:smt
+@!!meth:time-limit: 5; time-used: 0.0 (0%)
+@!!already:false
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:2
+@!!loc:11:24:11:27
+@!!status:trivial
+@!!prover:tlapm
+@!!already:false
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:3
+@!!loc:12:43:12:45
+@!!status:proved
+@!!prover:smt
+@!!meth:time-limit: 5; time-used: 0.0 (0%)
+@!!already:false
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:4
+@!!loc:12:46:12:49
+@!!status:trivial
+@!!prover:tlapm
+@!!already:false
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:5
+@!!loc:13:17:13:19
+@!!status:proved
+@!!prover:smt
+@!!meth:time-limit: 5; time-used: 0.0 (0%)
+@!!already:false
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:6
+@!!loc:13:20:13:21
+@!!status:trivial
+@!!prover:tlapm
+@!!already:false
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:7
+@!!loc:13:23:13:26
+@!!status:trivial
+@!!prover:tlapm
+@!!already:false
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:8
+@!!loc:14:17:14:19
+@!!status:failed
+@!!prover:smt
+@!!meth:time-limit: 5
+@!!reason:Type.Synthesize: Impossible operator conversion
+@!!already:false
+@!!obl:
+ASSUME NEW CONSTANT P(_),
+       NEW CONSTANT x,
+       NEW CONSTANT y,
+       TRUE 
+PROVE  F(TRUE)
+
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:9
+@!!loc:14:20:14:23
+@!!status:trivial
+@!!prover:tlapm
+@!!already:false
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:10
+@!!loc:15:56:15:58
+@!!status:failed
+@!!prover:smt
+@!!meth:time-limit: 5; time-used: 0.0 (1%)
+@!!reason:false
+@!!already:false
+@!!obl:
+(* SMT failed with status = sat
+ *)
+ASSUME NEW CONSTANT P(_),
+       NEW CONSTANT x,
+       NEW CONSTANT y,
+       ASSUME NEW CONSTANT G(_)
+       PROVE  FALSE ,
+       TRUE 
+PROVE  FALSE
+
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:11
+@!!loc:15:59:15:62
+@!!status:trivial
+@!!prover:tlapm
+@!!already:false
+@!!END
+
+File "./SmtOperators.tla", line 15, characters 56-57:
+[ERROR]: Could not prove or check:
+           ASSUME NEW CONSTANT P(_),
+                  NEW CONSTANT x,
+                  NEW CONSTANT y,
+                  A == x = y,
+                  ASSUME NEW CONSTANT G
+                         (_)
+                  PROVE  FALSE ,
+                  SMT 
+           PROVE  FALSE
+File "./SmtOperators.tla", line 14, characters 17-18:
+[ERROR]: Could not prove or check:
+           ASSUME NEW CONSTANT P(_),
+                  NEW CONSTANT x,
+                  NEW CONSTANT y,
+                  A == x = y,
+                  SMT 
+           PROVE  F(TRUE)
+File "./SmtOperators.tla", line 1, character 1 to line 16, character 4:
+[ERROR]: 2/11 obligations failed.
+There were backend errors processing module `"SmtOperators"`.

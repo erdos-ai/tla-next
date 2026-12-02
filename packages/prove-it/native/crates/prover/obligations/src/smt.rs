@@ -8,3 +8,5 @@ pub mod format;
 pub mod instances;
 pub mod rewrite;
 pub mod table;
+
+pub const UNEXPECTED_ERROR: &str = "Unexpected error in SMT back-end";

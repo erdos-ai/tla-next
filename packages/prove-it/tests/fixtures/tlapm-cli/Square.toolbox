@@ -1,0 +1,66 @@
+@!!BEGIN
+@!!type:obligation
+@!!id:1
+@!!loc:5:1:5:3
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:2
+@!!loc:5:4:5:7
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligationsnumber
+@!!count:2
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:1
+@!!loc:5:1:5:3
+@!!status:being proved
+@!!prover:smt
+@!!meth:time-limit: 5
+@!!obl:
+ASSUME NEW CONSTANT x,
+       TRUE 
+PROVE  x \in Int => x * x >= 0
+
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:1
+@!!loc:5:1:5:3
+@!!status:failed
+@!!prover:smt
+@!!meth:time-limit: 5; time-used: 5.0 (100%)
+@!!reason:timeout
+@!!already:false
+@!!obl:
+ASSUME NEW CONSTANT x,
+       TRUE 
+PROVE  x \in Int => x * x >= 0
+
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:2
+@!!loc:5:4:5:7
+@!!status:trivial
+@!!prover:tlapm
+@!!already:false
+@!!END
+
+File "./Square.tla", line 5, characters 1-2:
+[ERROR]: Could not prove or check:
+           ASSUME NEW CONSTANT x,
+                  SMT 
+           PROVE  x \in Int => x * x >= 0
+File "./Square.tla", line 1, character 1 to line 6, character 4:
+[ERROR]: 1/2 obligations failed.
+There were backend errors processing module `"Square"`.

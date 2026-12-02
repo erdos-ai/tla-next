@@ -5,7 +5,6 @@
 //! any case takes, so that they are deterministic. Each runs on a thread with the stack the binding
 //! gives a decision.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -739,18 +738,9 @@ fn stops_a_large_term_at_the_deadline_without_a_step() {
 // Z3 4.8.9 (z3-solver 4.8.9.0 from PyPI, run as tlapm runs it, `-smt2 -v:0 AUTO_CONFIG=false
 // smt.MBQI=true`, under `-T:60`) on tlapm's scripts under other logics: each `logics/<name>.smt`
 // with its stdout as `<name>.z3`. The port drops the commands Z3 prints an error at, one error in
-// each dropped command and none elsewhere, and answers as Z3 does where it answers at all: where
-// Z3 runs another tactic on what survives, or reads numerals as reals, the port declines.
+// each dropped command and none elsewhere.
 #[test]
 fn reads_a_script_under_its_logic_as_z3_does() {
-    let declined: HashMap<&str, &str> = [
-        ("auflia-square", "a logic Z3 runs through another tactic"),
-        (
-            "qf_lra-numerals",
-            "a numeral a logic of reals reads as a real",
-        ),
-    ]
-    .into();
     let directory = get_directory().join("logics");
     let mut names: Vec<String> = fs::read_dir(&directory)
         .expect("the logic fixtures")
@@ -760,7 +750,9 @@ fn reads_a_script_under_its_logic_as_z3_does() {
         })
         .collect();
     names.sort();
-    assert!(names.len() > declined.len());
+    for required in ["auflia-square", "qf_lra-numerals", "ufnia-square"] {
+        assert!(names.iter().any(|name| name == required), "{required}");
+    }
     for name in &names {
         let text = fs::read_to_string(directory.join(format!("{name}.smt"))).expect("a script");
         let recorded =
@@ -777,65 +769,122 @@ fn reads_a_script_under_its_logic_as_z3_does() {
             })
             .collect();
         let verdict = recorded.lines().last().expect("a verdict");
-        let decision = decide_with(&text, None).expect("the native decision");
-        match check_script(&text) {
-            Ok(script) => {
-                assert!(!declined.contains_key(name.as_str()), "{name}");
-                let dropped: Vec<(usize, usize)> = script
-                    .dropped
-                    .iter()
-                    .map(|span| (line_of(span.start), line_of(span.end - 1)))
-                    .collect();
-                assert_eq!(dropped.len(), error_lines.len(), "{name}: {dropped:?}");
-                for line in &error_lines {
-                    let holders = dropped
-                        .iter()
-                        .filter(|(first, last)| (*first..=*last).contains(line))
-                        .count();
-                    assert_eq!(holders, 1, "{name}: Z3's error at line {line}");
-                }
-                let statistic = |key| {
-                    decision
-                        .statistics
-                        .iter()
-                        .find(|(name, _)| *name == key)
-                        .map(|(_, value)| value)
-                };
-                let ignored = recorded.lines().find_map(|line| {
-                    line.strip_prefix("; ignoring unsupported logic ")?
-                        .split_whitespace()
-                        .next()
-                });
-                assert_eq!(
-                    statistic(prove_smt::SMT_IGNORED_LOGIC),
-                    ignored
-                        .map(|logic| Statistic::Text(logic.to_owned()))
-                        .as_ref(),
-                    "{name}"
-                );
-                assert_eq!(
-                    statistic(prove_smt::SMT_PARSER_ERRORS),
-                    (!error_lines.is_empty())
-                        .then_some(Statistic::Count(error_lines.len() as u64))
-                        .as_ref(),
-                    "{name}"
-                );
-                assert_eq!(decision.verdict.name(), verdict, "{name}");
-            }
-            Err(reason) => {
-                assert_eq!(
-                    declined.get(name.as_str()),
-                    Some(&reason.as_str()),
-                    "{name}"
-                );
-                assert_eq!(
-                    get_decision_text(&decision),
-                    "unknown stop=unsupported steps=0",
-                    "{name}"
-                );
-            }
+        let decision = if verdict == "timeout" {
+            on_deep_stack(|| prove_smt::decide(&text, &Limits::new(5_000.0, None, None)))
+        } else {
+            decide_with(&text, None)
+        }
+        .expect("the native decision");
+        let script = check_script(&text).unwrap_or_else(|reason| panic!("{name}: {reason}"));
+        let dropped: Vec<(usize, usize)> = script
+            .dropped
+            .iter()
+            .map(|span| (line_of(span.start), line_of(span.end - 1)))
+            .collect();
+        assert_eq!(dropped.len(), error_lines.len(), "{name}: {dropped:?}");
+        for line in &error_lines {
+            let holders = dropped
+                .iter()
+                .filter(|(first, last)| (*first..=*last).contains(line))
+                .count();
+            assert_eq!(holders, 1, "{name}: Z3's error at line {line}");
+        }
+        let statistic = |key| {
+            decision
+                .statistics
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value)
+        };
+        let ignored = recorded.lines().find_map(|line| {
+            line.strip_prefix("; ignoring unsupported logic ")?
+                .split_whitespace()
+                .next()
+        });
+        assert_eq!(
+            statistic(prove_smt::SMT_IGNORED_LOGIC),
+            ignored
+                .map(|logic| Statistic::Text(logic.to_owned()))
+                .as_ref(),
+            "{name}"
+        );
+        assert_eq!(
+            statistic(prove_smt::SMT_PARSER_ERRORS),
+            (!error_lines.is_empty())
+                .then_some(Statistic::Count(error_lines.len() as u64))
+                .as_ref(),
+            "{name}"
+        );
+        if verdict == "timeout" {
+            assert_eq!(
+                statistic("stop"),
+                Some(&Statistic::Text("time".into())),
+                "{name}"
+            );
+            assert_eq!(decision.verdict, Verdict::Unknown, "{name}");
+        } else {
+            assert_eq!(decision.verdict.name(), verdict, "{name}");
         }
     }
+}
+
+#[test]
+fn quantified_tactics_prove_membership_under_the_selected_logic() {
+    let cup = fs::read_to_string(get_directory().join("logics/uf-cup.smt")).unwrap();
+    for logic in ["AUFLIA", "AUFLIRA", "AUFNIRA", "UFLRA"] {
+        let script = cup.replace("(set-logic UF)", &format!("(set-logic {logic})"));
+        let result = decide_with(&script, None).unwrap();
+        assert_eq!(result.verdict, Verdict::Unsat, "{logic}");
+        assert!(result.statistics.iter().any(|(key, value)| {
+            *key == "instances" && matches!(value, Statistic::Count(n) if *n > 0)
+        }));
+        let limited = format!("(set-option :rlimit 10)\n{script}");
+        assert!(check_script(&limited).is_err());
+    }
+}
+
+#[test]
+fn auflia_uses_the_regular_smt_kernel_for_large_goals() {
+    // Z3 4.8.9's num-exprs exceeds 128 after mk_no_solve_eq_preprocessor on this obligation.
+    let script = read("clean_proof-39.smt").replace("(set-logic UFNIA)", "(set-logic AUFLIA)");
+    let result = decide_with(&script, None).unwrap();
+    assert_eq!(result.verdict, Verdict::Unsat);
+    assert!(
+        result
+            .statistics
+            .contains(&("instances", Statistic::Count(49)))
+    );
+}
+
+#[test]
+fn uflra_checks_finite_models_after_rejecting_integer_axioms() {
+    let script = |name| read(name).replace("(set-logic UFNIA)", "(set-logic UFLRA)");
+    let sets = decide_with(&script("Sets-3.smt"), None).unwrap();
+    assert_eq!(sets.verdict, Verdict::Sat);
+    let finite_sets = script("FiniteSetTheorems_proofs-238.smt");
+    let result =
+        on_deep_stack(|| prove_smt::decide(&finite_sets, &Limits::new(500.0, None, None))).unwrap();
+    if result.verdict != Verdict::Sat {
+        assert_eq!(result.verdict, Verdict::Unknown);
+        assert!(
+            result
+                .statistics
+                .contains(&("stop", Statistic::Text("unsupported".into())))
+        );
+    }
+}
+
+#[test]
+fn qflra_reads_numerals_as_reals_and_rejects_integer_division() {
+    let script = "(set-logic QF_LRA)(assert (= (div 1 2) 0))\
+                  (assert (distinct (- 2 1) 1))(check-sat)";
+    let checked = check_script(script).unwrap();
+    assert_eq!(checked.dropped.len(), 1);
+    assert_eq!(
+        &script[checked.dropped[0].clone()],
+        "(assert (= (div 1 2) 0))"
+    );
+    assert_eq!(decide_with(script, None).unwrap().verdict, Verdict::Unsat);
 }
 
 // cmd_context installs no arithmetic names under UF, but numerals are still tokens. A refused

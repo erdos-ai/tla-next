@@ -31,10 +31,11 @@
 //! declaration or assertion that fails a check is an error Z3 prints and reads past, so it is
 //! dropped, and an assertion that names a dropped function is dropped as the parser's error. Z3
 //! decides the survivors with the tactic of the logic (`smt_strategic_solver.cpp`); the port runs
-//! UFNIA's strategy and the SMT preamble of the default strategy. For other strategies it
+//! the quantified strategies for UFNIA, AUFLIA, AUFLIRA, AUFNIRA and UFLRA, the QF_LRA kernel,
+//! and the SMT preamble of the default strategy. For other strategies it
 //! can answer an empty or quantifier-free integer-free goal by congruence closure. Explicit
 //! nonzero rlimits outside UFNIA still decline because the resource counts differ. So do
-//! difference-logic comparisons and numerals that a logic of reals reads as real.
+//! difference-logic comparisons outside the supported fragment.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -187,7 +188,14 @@ fn is_name(text: &str) -> bool {
 enum Sort {
     Bool,
     Int,
+    Real,
     Idv,
+}
+
+impl Sort {
+    fn arithmetic(self) -> bool {
+        matches!(self, Self::Int | Self::Real)
+    }
 }
 
 // smt_logics::supported_logic in Z3 4.8.9. logic_has_arith enables the arithmetic
@@ -288,10 +296,7 @@ impl Logic {
             "QF_FD" => Some((true, true, false, true, false)),
             _ => None,
         };
-        let numeral_as_real = matches!(
-            name,
-            "QF_RDL" | "QF_LRA" | "UFLRA" | "LRA" | "NRA" | "QF_NRA" | "QF_UFNRA" | "QF_UFLRA"
-        );
+        let numeral_as_real = numeral_as_real(name);
         let (uf, ints, quantifiers, nonlinear, diff) = flags.unwrap_or_default();
         Logic {
             uf,
@@ -311,6 +316,13 @@ impl Logic {
     fn allows(&self, sort: Sort) -> bool {
         self.unknown || sort != Sort::Int || self.ints
     }
+}
+
+pub(super) fn numeral_as_real(logic: &str) -> bool {
+    matches!(
+        logic,
+        "QF_RDL" | "QF_LRA" | "UFLRA" | "LRA" | "NRA" | "QF_NRA" | "QF_UFNRA" | "QF_UFLRA"
+    )
 }
 
 enum Fault {
@@ -358,7 +370,7 @@ struct Checker<'a> {
     named: HashSet<&'a str>,
     scopes: Vec<Scope<'a>>,
     quantified: bool,
-    ints: bool,
+    arithmetic: bool,
 }
 
 impl<'a> Checker<'a> {
@@ -430,6 +442,35 @@ impl<'a> Checker<'a> {
         Ok(self.scopes.len() - 1)
     }
 
+    // Substituting an Idv projection cannot introduce arithmetic or quantifiers.
+    fn is_idv_projection(&self, id: usize, scope: usize) -> bool {
+        let Some([head, tuple, index]) = self.list(id) else {
+            return false;
+        };
+        let Some(head) = self.symbol(*head) else {
+            return false;
+        };
+        let is_idv = |id| {
+            self.symbol(id).is_some_and(|name| {
+                self.find_bound(scope, name).map_or_else(
+                    || {
+                        self.funcs
+                            .get(name)
+                            .is_some_and(|(domain, range)| domain.is_empty() && *range == Sort::Idv)
+                    },
+                    |(_, sort)| sort == Sort::Idv,
+                )
+            })
+        };
+        self.dropped.contains(head)
+            || self
+                .funcs
+                .get(head)
+                .is_some_and(|(_, range)| *range == Sort::Idv)
+                && is_idv(*tuple)
+                && is_idv(*index)
+    }
+
     fn apply(&self, head: &str, args: &[Sort], in_constructor_let: bool) -> Result<Sort, Fault> {
         if !self.logic.arith_names
             && matches!(
@@ -441,6 +482,7 @@ impl<'a> Checker<'a> {
         }
         let all = |sort: Sort| args.iter().all(|arg| *arg == sort);
         let same = args.windows(2).all(|pair| pair[0] == pair[1]);
+        let arithmetic = same && args.first().is_some_and(|sort| sort.arithmetic());
         let sort = match head {
             "not" if args.len() == 1 && all(Sort::Bool) => Some(Sort::Bool),
             "and" | "or" if args.len() >= 2 && all(Sort::Bool) => Some(Sort::Bool),
@@ -450,12 +492,26 @@ impl<'a> Checker<'a> {
             "ite" if args.len() == 3 && args[0] == Sort::Bool && args[1] == args[2] => {
                 Some(args[1])
             }
-            "<=" | ">=" | "<" | ">" if args.len() == 2 && all(Sort::Int) => Some(Sort::Bool),
+            "<=" | ">=" | "<" | ">" if args.len() == 2 && arithmetic => Some(Sort::Bool),
             "div" | "mod" if args.len() == 2 && all(Sort::Int) => Some(Sort::Int),
-            "+" | "*" if args.len() >= 2 && all(Sort::Int) => Some(Sort::Int),
-            "-" if (1..=2).contains(&args.len()) && all(Sort::Int) => Some(Sort::Int),
+            "+" | "*" if args.len() >= 2 && arithmetic => Some(args[0]),
+            "-" if (1..=2).contains(&args.len()) && arithmetic => Some(args[0]),
+            "div" | "mod" if args.len() == 2 && all(Sort::Real) && !self.logic.unknown => {
+                return Err(Fault::Dropped);
+            }
             _ => match self.funcs.get(head) {
                 Some((domain, range)) if !args.is_empty() && domain == args => Some(*range),
+                Some((domain, range))
+                    if self.logic.unknown
+                        && self.logic.numeral_as_real
+                        && !args.is_empty()
+                        && args.len() == domain.len()
+                        && args.iter().zip(domain).all(|(actual, formal)| {
+                            actual == formal || actual.arithmetic() && formal.arithmetic()
+                        }) =>
+                {
+                    Some(*range)
+                }
                 // tlapm's misprinted projection: cmd_context::mk_app rejects its signature.
                 Some(_) if in_constructor_let => return Err(Fault::Dropped),
                 _ => None,
@@ -483,8 +539,8 @@ impl<'a> Checker<'a> {
     }
 
     fn check_sort(&mut self, sort: Sort) -> Result<(), Fault> {
-        if sort == Sort::Int {
-            self.ints = true;
+        if sort.arithmetic() {
+            self.arithmetic = true;
         }
         if self.logic.allows(sort) {
             Ok(())
@@ -515,7 +571,7 @@ impl<'a> Checker<'a> {
             "div" | "mod" if !self.logic.nonlinear && !self.is_numeral(terms[1]) => {
                 return Err(Fault::Dropped);
             }
-            "<=" | "<" | ">=" | ">" | "=" if self.logic.diff && args[0] == Sort::Int => {
+            "<=" | "<" | ">=" | ">" | "=" if self.logic.diff && args[0].arithmetic() => {
                 return Err("a comparison a difference logic checks".into());
             }
             _ => {}
@@ -584,14 +640,18 @@ impl<'a> Checker<'a> {
                     sort
                 } else if is_numeral(text) {
                     if self.logic.numeral_as_real {
-                        return Err("a numeral a logic of reals reads as a real".into());
+                        Sort::Real
+                    } else {
+                        Sort::Int
                     }
-                    Sort::Int
                 } else if let Some(func) = self.funcs.get(text).filter(|func| func.0.is_empty()) {
                     func.1
                 } else if pattern.is_none() && matches!(text, "true" | "false") {
                     Sort::Bool
-                } else if self.dropped.contains(text) {
+                } else if self.dropped.contains(text)
+                    // A tuple projection can shift a reference onto an anonymous fact slot.
+                    || let_depth > 0 && (text == "smt__" || text.strip_prefix("smt___").is_some_and(is_numeral))
+                {
                     return Err(Fault::Dropped);
                 } else {
                     return Err(format!("the term {text}").into());
@@ -618,20 +678,20 @@ impl<'a> Checker<'a> {
                     }
                     // check_logic sees the expanded body: an unused binding or a bound numeral
                     // can change its checks under a restricted theory.
-                    if !(self.logic.unknown
+                    let restricted = !(self.logic.unknown
                         || self.logic.uf
                             && self.logic.ints
                             && self.logic.quantifiers
-                            && self.logic.nonlinear)
-                    {
-                        return Err("a let under a logic that restricts its expansion".into());
-                    }
+                            && self.logic.nonlinear);
                     let mut names = Vec::with_capacity(bindings.len());
                     let mut values = Vec::with_capacity(bindings.len());
                     for &binding in bindings {
                         let Some([name, value]) = self.list(binding) else {
                             return Err("a malformed let binding".into());
                         };
+                        if restricted && !self.is_idv_projection(*value, scope) {
+                            return Err("a let under a logic that restricts its expansion".into());
+                        }
                         let name = self
                             .symbol(*name)
                             .filter(|name| is_name(name))
@@ -762,7 +822,7 @@ impl<'a> Checker<'a> {
 
     fn check_assertion(&mut self, term: usize) -> Result<bool, String> {
         self.quantified = false;
-        self.ints = false;
+        self.arithmetic = false;
         let term = self.check_name(term)?;
         match self.get_sort(term, 0, None) {
             Ok(Sort::Bool) => Ok(true),
@@ -775,37 +835,29 @@ impl<'a> Checker<'a> {
 
 // mk_tactic_for_logic in Z3 4.8.9's smt_strategic_solver.cpp. A refused set-logic also leaves
 // the strategic solver with the default tactic.
-pub(super) fn uses_default_tactic(logic: &str) -> bool {
-    !matches!(
-        logic,
-        "QF_UF"
-            | "QF_BV"
-            | "QF_IDL"
-            | "QF_LIA"
-            | "QF_LRA"
-            | "QF_NIA"
-            | "QF_NRA"
-            | "QF_AUFLIA"
-            | "QF_AUFBV"
-            | "QF_ABV"
-            | "QF_UFBV"
-            | "AUFLIA"
-            | "AUFLIRA"
-            | "AUFNIRA"
-            | "UFNIA"
-            | "UFLRA"
-            | "LRA"
-            | "NRA"
-            | "LIA"
-            | "UFBV"
-            | "BV"
-            | "QF_FP"
-            | "QF_FPBV"
-            | "QF_BVFP"
-            | "HORN"
-            | "QF_FD"
-            | "SMTFD"
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tactic {
+    Default,
+    Ufnia,
+    Auflia,
+    Quantified,
+    Qflra,
+    Specialist,
+}
+
+impl Tactic {
+    pub(super) fn of(logic: &str) -> Self {
+        match logic {
+            "UFNIA" => Self::Ufnia,
+            "AUFLIA" => Self::Auflia,
+            "AUFLIRA" | "AUFNIRA" | "UFLRA" => Self::Quantified,
+            "QF_LRA" => Self::Qflra,
+            "QF_UF" | "QF_BV" | "QF_IDL" | "QF_LIA" | "QF_NIA" | "QF_NRA" | "QF_AUFLIA"
+            | "QF_AUFBV" | "QF_ABV" | "QF_UFBV" | "LRA" | "NRA" | "LIA" | "UFBV" | "BV"
+            | "QF_FP" | "QF_FPBV" | "QF_BVFP" | "HORN" | "QF_FD" | "SMTFD" => Self::Specialist,
+            _ => Self::Default,
+        }
+    }
 }
 
 /// A script in the subset, as Z3 reads it.
@@ -818,6 +870,7 @@ pub struct Script<'a> {
     pub text: Cow<'a, str>,
     /// The bytes of each dropped command.
     pub dropped: Vec<Range<usize>>,
+    pub(super) quantified_uf_search: bool,
 }
 
 /// The script as Z3 reads it, or the first thing outside the subset.
@@ -843,7 +896,7 @@ pub fn check_script(text: &str) -> Result<Script<'_>, String> {
             names: Vec::new(),
         }],
         quantified: false,
-        ints: false,
+        arithmetic: false,
     };
     let mut rlimit = None;
     let mut logic = "";
@@ -851,7 +904,7 @@ pub fn check_script(text: &str) -> Result<Script<'_>, String> {
     let mut dropped = Vec::new();
     let mut kept = 0;
     let mut quantified = false;
-    let mut ints = false;
+    let mut arithmetic = false;
     let mut stage = 0;
     for (index, (command, span)) in commands.iter().enumerate() {
         let list = checker
@@ -915,7 +968,7 @@ pub fn check_script(text: &str) -> Result<Script<'_>, String> {
                 if checker.check_assertion(args[0])? {
                     kept += 1;
                     quantified |= checker.quantified;
-                    ints |= checker.ints;
+                    arithmetic |= checker.arithmetic;
                 } else {
                     dropped.push(span.clone());
                 }
@@ -933,7 +986,7 @@ pub fn check_script(text: &str) -> Result<Script<'_>, String> {
         if rlimit.is_some() {
             return Err("an rlimit under a logic Z3 runs through another tactic".into());
         }
-        if !uses_default_tactic(logic) && kept > 0 && (quantified || ints) {
+        if Tactic::of(logic) == Tactic::Specialist && kept > 0 && (quantified || arithmetic) {
             return Err("a logic Z3 runs through another tactic".into());
         }
     }
@@ -954,5 +1007,8 @@ pub fn check_script(text: &str) -> Result<Script<'_>, String> {
         rlimit,
         text,
         dropped,
+        quantified_uf_search: matches!(Tactic::of(logic), Tactic::Auflia | Tactic::Quantified)
+            && quantified
+            && !arithmetic,
     })
 }

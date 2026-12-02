@@ -6,12 +6,14 @@ use prove_decide::{Decision, Limits, Statistic, Verdict};
 use crate::core::asserted_formulas::AssertedFormulas;
 use crate::core::ast::AstManager;
 use crate::core::context::{Context, SmtParams};
-use crate::core::quant_tactics::{apply_default_tactic, apply_ufnia_tactic};
-use crate::core::script_subset::check_script;
+use crate::core::quant_tactics::{
+    apply_default_tactic, apply_quantified_tactic, apply_ufnia_tactic, initial_goal,
+};
+use crate::core::script_subset::{Tactic, check_script};
 use crate::core::smtlib_parser::parse_smtlib;
 use crate::util::error::SmtError;
 use crate::util::lbool::LBool;
-use crate::util::rlimit::ResourceLimit;
+use crate::util::rlimit::{ResourceLimit, StopReason};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SmtCheck {
@@ -22,7 +24,15 @@ pub struct SmtCheck {
 /// The verdict, and the number of quantifier instances the search made. `limit` is the resource
 /// limit of the manager, which the caller may keep a clone of to read its count.
 pub fn check_smt(text: &str, limit: ResourceLimit) -> Result<SmtCheck, SmtError> {
-    let mut manager = AstManager::new(limit);
+    check_with_tactic(text, limit, true)
+}
+
+fn check_with_tactic(
+    text: &str,
+    limit: ResourceLimit,
+    try_small_goal: bool,
+) -> Result<SmtCheck, SmtError> {
+    let mut manager = AstManager::new(limit.clone());
     // combined_solver gives each assertion to the incremental smt kernel as well, which rewrites
     // it when it is asserted and keeps it, though check-sat then runs the tactic on the assertions.
     // The kernel's model finder counts a step of the resource limit when it is made, and
@@ -39,10 +49,25 @@ pub fn check_smt(text: &str, limit: ResourceLimit) -> Result<SmtCheck, SmtError>
             num_instances: 0,
         });
     }
-    let goal = if problem.uses_default_tactic {
-        apply_default_tactic(&mut manager, &problem.assertions)?
-    } else {
-        apply_ufnia_tactic(&mut manager, &problem.assertions)?
+    manager.use_pinned_model_values = matches!(
+        problem.tactic,
+        Tactic::Auflia | Tactic::Quantified | Tactic::Qflra
+    );
+    let (goal, zero_cost) = match problem.tactic {
+        Tactic::Auflia | Tactic::Quantified => apply_quantified_tactic(
+            &mut manager,
+            &problem.assertions,
+            problem.tactic == Tactic::Auflia,
+        )?,
+        Tactic::Default => (
+            apply_default_tactic(&mut manager, &problem.assertions)?,
+            false,
+        ),
+        Tactic::Qflra => (initial_goal(&mut manager, &problem.assertions)?, false),
+        Tactic::Ufnia | Tactic::Specialist => (
+            apply_ufnia_tactic(&mut manager, &problem.assertions)?,
+            false,
+        ),
     };
     if goal.is_decided() {
         return Ok(SmtCheck {
@@ -64,12 +89,17 @@ pub fn check_smt(text: &str, limit: ResourceLimit) -> Result<SmtCheck, SmtError>
             relevancy_level: 2,
         },
     )?;
+    context.qmanager.qi_queue.zero_cost = zero_cost && try_small_goal;
     for assertion in goal.forms.items.iter().copied() {
         asserted.assert_expr(&mut context.m, assertion)?;
     }
     context.setup_context()?;
     context.internalize_assertions(&mut asserted)?;
     let result = context.search()?;
+    if context.qmanager.qi_queue.zero_cost && result == LBool::Undef {
+        drop(context);
+        return check_with_tactic(text, limit, false);
+    }
     Ok(SmtCheck {
         verdict: match result {
             LBool::False => Verdict::Unsat,
@@ -147,11 +177,13 @@ pub fn decide_smt(text: &str, limits: &Limits) -> Result<Decision, SmtError> {
     };
     set_statistic(&mut statistics, "steps", Statistic::Count(limit.count()));
     if let Some(reason) = limit.stop_reason() {
-        set_statistic(
-            &mut statistics,
-            "stop",
-            Statistic::Text(reason.name().into()),
-        );
+        // The finite models explored by MBQI depend on Z3's AST population and table order.
+        let stop = if script.quantified_uf_search && reason == StopReason::Time {
+            "unsupported"
+        } else {
+            reason.name()
+        };
+        set_statistic(&mut statistics, "stop", Statistic::Text(stop.into()));
     }
     Ok(Decision {
         verdict,

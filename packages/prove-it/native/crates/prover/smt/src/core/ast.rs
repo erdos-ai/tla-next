@@ -392,6 +392,7 @@ pub struct AstManager {
     pub true_expr: Expr,
     pub false_expr: Expr,
     pub limit: ResourceLimit,
+    pub(super) use_pinned_model_values: bool,
 }
 
 fn get_home_slot(hash: i32, mask: usize) -> usize {
@@ -467,6 +468,7 @@ impl AstManager {
             true_expr: -1,
             false_expr: -1,
             limit,
+            use_pinned_model_values: false,
         };
         for builtin in BUILTIN_DECLS {
             manager.func_decls.push(FuncDecl {

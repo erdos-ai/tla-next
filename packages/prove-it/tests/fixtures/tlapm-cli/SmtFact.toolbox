@@ -1,0 +1,122 @@
+@!!BEGIN
+@!!type:obligation
+@!!id:1
+@!!loc:5:36:5:38
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:2
+@!!loc:5:39:5:40
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:3
+@!!loc:5:42:5:45
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:4
+@!!loc:8:40:8:42
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:5
+@!!loc:8:43:8:47
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:6
+@!!loc:8:49:8:52
+@!!status:to be proved
+@!!END
+
+@!!BEGIN
+@!!type:obligationsnumber
+@!!count:6
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:1
+@!!loc:5:36:5:38
+@!!status:failed
+@!!prover:smt
+@!!meth:time-limit: 5
+@!!reason:Encode.Flatten: Missing type annotation on '??? FACT ???'
+@!!already:false
+@!!obl:
+ASSUME NEW CONSTANT S,
+       NEW CONSTANT Op(_),
+       Op(S) = S ,
+       TRUE 
+PROVE  [x, y \in S |-> Op(S)] = S
+
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:2
+@!!loc:5:39:5:40
+@!!status:trivial
+@!!prover:tlapm
+@!!already:false
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:3
+@!!loc:5:42:5:45
+@!!status:trivial
+@!!prover:tlapm
+@!!already:false
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:4
+@!!loc:8:40:8:42
+@!!status:proved
+@!!prover:smt
+@!!meth:time-limit: 5; time-used: 0.0 (0%)
+@!!already:false
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:5
+@!!loc:8:43:8:47
+@!!status:trivial
+@!!prover:tlapm
+@!!already:false
+@!!END
+
+@!!BEGIN
+@!!type:obligation
+@!!id:6
+@!!loc:8:49:8:52
+@!!status:trivial
+@!!prover:tlapm
+@!!already:false
+@!!END
+
+File "./SmtFact.tla", line 5, characters 36-37:
+[ERROR]: Could not prove or check:
+           ASSUME NEW CONSTANT S,
+                  NEW CONSTANT Op(_),
+                  A == Op(S) = S,
+                  A ,
+                  SMT 
+           PROVE  [x, y \in S |-> Op(S)] = S
+File "./SmtFact.tla", line 1, character 1 to line 9, character 4:
+[ERROR]: 1/6 obligations failed.
+There were backend errors processing module `"SmtFact"`.

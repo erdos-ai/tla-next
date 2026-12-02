@@ -4,9 +4,10 @@ use std::rc::Rc;
 use crate::errors::{ObligationError, Result};
 use crate::expression::is_js_space;
 use crate::expression::{
-    Bound, BoundDomain, Builtin, Bullet, CaseArm, ExceptPoint, ExceptSpec, Expr, ExprCore, HypCore,
-    Quantifier, Sequent, Visibility, expr,
+    Bound, BoundDomain, Builtin, Bullet, CaseArm, Defn, DefnCore, ExceptPoint, ExceptSpec, Expr,
+    ExprCore, HypCore, Param, Quantifier, Sequent, Visibility, expr,
 };
+use crate::smt::UNEXPECTED_ERROR;
 use crate::smt::context::{Context, Identifier, create_context};
 use crate::smt::extensionality::{Polarity, get_equality, resolve_triggers};
 use crate::smt::flatten::{
@@ -21,7 +22,7 @@ use crate::smt::instances::{
     get_choose_axioms, get_function_axioms, get_select_seq_axioms, get_set_of_axioms,
     get_set_st_axioms,
 };
-use crate::substitution::{normalize_apply, shift_expr};
+use crate::substitution::normalize_apply;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Term {
@@ -33,6 +34,7 @@ struct Term {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncodingSession {
     pub case_errors: usize,
+    pub omitted_goal: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +47,13 @@ pub struct Mode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Binding {
+    Fact {
+        index: Option<usize>,
+        first_declaration: Option<String>,
+    },
+    ReindexedFact {
+        index: Option<usize>,
+    },
     Reindexed {
         symbol: String,
     },
@@ -64,9 +73,41 @@ pub enum Binding {
         name: String,
         shapes: Vec<usize>,
     },
-    Unsupported {
-        reason: String,
+    TypedOperator {
+        operator: Box<Binding>,
+        sort: ValueSort,
     },
+    UnexpandedDefinition,
+}
+
+impl Binding {
+    fn operator_sort(&self) -> (&Self, ValueSort) {
+        match self {
+            Self::TypedOperator { operator, sort } => (operator, *sort),
+            _ => (self, ValueSort::Idv),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueSort {
+    Idv,
+    Bool,
+    Int,
+}
+
+impl ValueSort {
+    fn term(self, text: String) -> Term {
+        match self {
+            Self::Idv => idv_term(text),
+            Self::Bool => bool_term(text),
+            Self::Int => Term {
+                is_bool: false,
+                text: format!("({CAST_INT} {text})"),
+                integer: Some(text),
+            },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -86,6 +127,10 @@ enum Wrapper {
     Implies {
         fact: String,
     },
+    Definition {
+        variable: String,
+        value: String,
+    },
 }
 
 impl Wrapper {
@@ -100,6 +145,7 @@ impl Wrapper {
                 guard: Some(guard),
             } => format!("(forall (({variable} Idv)) (=> {guard} {body}))"),
             Self::Implies { fact } => format!("(=> {fact} {body})"),
+            Self::Definition { variable, value } => format!("(let (({variable} {value})) {body})"),
         }
     }
 }
@@ -116,9 +162,9 @@ struct BoundVariables {
     mode: Mode,
 }
 
-struct Operand {
-    is_first_order: bool,
-    text: String,
+enum OperatorArgument<'a> {
+    Named(String, ValueSort),
+    Lambda(&'a [Param], &'a Expr),
 }
 
 pub struct Encoder<'session> {
@@ -128,8 +174,8 @@ pub struct Encoder<'session> {
     pub record_fields: HashMap<String, Vec<String>>,
     context: Context,
     pub declared: HashMap<String, Identifier>,
-    /// TLAPM's Smtlib.fmt_expr rejects temporal formulas that reach the printer.
-    pub is_unprintable: bool,
+    pub flatten_error: Option<&'static str>,
+    pub print_error: Option<&'static str>,
     /// TLAPM's Type.Synthesize rejects `-+->` before SMT printing.
     pub is_unsynthesizable: bool,
 }
@@ -142,7 +188,8 @@ pub fn create_encoder(session: &mut EncodingSession) -> Encoder<'_> {
         record_fields: HashMap::new(),
         context: create_context(),
         declared: HashMap::new(),
-        is_unprintable: false,
+        flatten_error: None,
+        print_error: None,
         is_unsynthesizable: false,
     }
 }
@@ -152,6 +199,8 @@ pub fn create_encoder(session: &mut EncodingSession) -> Encoder<'_> {
 fn to_bool(term: &Term) -> String {
     if term.is_bool {
         term.text.clone()
+    } else if let Some(integer) = &term.integer {
+        format!("(= {integer} {})", tla("Tt_Int"))
     } else {
         format!("(= {} {TT_IDV})", resolve_triggers(&term.text, true))
     }
@@ -181,7 +230,7 @@ fn idv_term(text: String) -> Term {
     }
 }
 
-fn get_binding(env: &EnvRef, index: isize, primed: bool) -> Result<Binding> {
+fn get_bindings(env: &EnvRef, index: isize, primed: bool) -> Result<(&Binding, Binding)> {
     let mut remaining = index.max(1);
     let mut current = env.as_deref();
     let mut inserted = 0;
@@ -204,23 +253,30 @@ fn get_binding(env: &EnvRef, index: isize, primed: bool) -> Result<Binding> {
             continue;
         }
         if inserted == 0 {
-            return Ok(match binding {
+            let printed = match binding {
                 Binding::Variable { primed: symbol, .. } if primed => Binding::Constant {
                     symbol: symbol.clone(),
                 },
                 _ => binding.clone(),
-            });
+            };
+            return Ok((binding, printed));
         }
         let slot = printed.len() - 1 - inserted - usize::from(primed);
-        let (binding, prime) = printed[slot];
-        return Ok(match binding {
+        let (target, prime) = printed[slot];
+        let printed = match target {
             Binding::Constant { symbol }
             | Binding::Variable { symbol, .. }
-            | Binding::Operator { symbol, .. } => Binding::Reindexed {
+            | Binding::Operator { symbol, .. }
+            | Binding::Fact {
+                first_declaration: Some(symbol),
+                ..
+            } => Binding::Reindexed {
                 symbol: prime.unwrap_or(symbol).clone(),
             },
-            _ => binding.clone(),
-        });
+            Binding::Fact { index, .. } => Binding::ReindexedFact { index: *index },
+            _ => target.clone(),
+        };
+        return Ok((binding, printed));
     }
     Err(ObligationError::unsupported(
         "a reference outside the obligation",
@@ -324,7 +380,7 @@ fn get_primed(env: &EnvRef, name: &str) -> Result<Binding> {
             index += 1;
         }
         if matches!(&node.binding, Binding::Variable { name: variable, .. } if variable == name) {
-            return get_binding(env, index, true);
+            return get_bindings(env, index, true).map(|(_, printed)| printed);
         }
         current = node.rest.as_deref();
     }
@@ -433,6 +489,10 @@ fn get_kind(core: &ExprCore) -> &'static str {
 }
 
 impl Encoder<'_> {
+    pub fn case_errors(&self) -> usize {
+        self.session.case_errors
+    }
+
     pub fn flattened(&self) -> &FlattenedSymbols {
         &self.flattener.flattened
     }
@@ -455,7 +515,10 @@ impl Encoder<'_> {
 
     // TLAPM's Smtlib.pp_print_obligation skips second-order facts entirely.
     fn get_unprintable(&mut self, mode: &Mode) -> Term {
-        self.is_unprintable |= !mode.is_omitted;
+        if !mode.is_omitted {
+            self.print_error
+                .get_or_insert("Backend.Smtlib: Unsupported expression");
+        }
         bool_term("true".to_string())
     }
 
@@ -749,21 +812,20 @@ impl Encoder<'_> {
         env: &EnvRef,
         mode: &Mode,
     ) -> Result<(String, String)> {
-        let lambda = match &test.core {
-            ExprCore::Lambda { params, body } if params.len() == 1 => Some((params, body)),
-            _ => None,
+        let argument = self.operator_argument(test, 1, env, mode)?;
+        let name = match &argument {
+            OperatorArgument::Named(..) => "x1",
+            OperatorArgument::Lambda(params, _) => &params[0].name,
         };
-        let name = lambda.map_or_else(|| "x1".to_string(), |lambda| lambda.0[0].name.clone());
-        let bound = bind_variables(&[name], env, &neither(mode));
-        let predicate = match lambda {
-            Some(lambda) => lambda.1.clone(),
-            None => expr(ExprCore::Apply {
-                operator: shift_expr(1, test)?,
-                args: vec![expr(ExprCore::Ix { index: 1 })],
-            }),
+        let bound = bind_variables(&[name.to_owned()], env, &neither(mode));
+        let variable = &bound.variables[0];
+        let body = match argument {
+            OperatorArgument::Named(symbol, sort) => {
+                to_bool(&sort.term(format!("({symbol} {variable})")))
+            }
+            OperatorArgument::Lambda(_, body) => self.encode_bool(body, &bound.env, &bound.mode)?,
         };
-        let body = self.encode_bool(&predicate, &bound.env, &bound.mode)?;
-        Ok((body, bound.variables[0].clone()))
+        Ok((body, variable.clone()))
     }
 
     fn encode_builtin(
@@ -872,17 +934,28 @@ impl Encoder<'_> {
         mode: &Mode,
     ) -> Result<Term> {
         match binding {
+            Binding::Fact { .. } => {
+                let order = if args.is_empty() { 0 } else { 2 };
+                Err(ObligationError::prover(format!(
+                    "Type.Synthesize: Missing type (ord {order}) on '??? FACT ???'"
+                )))
+            }
+            Binding::ReindexedFact { index: Some(index) } if args.is_empty() => {
+                Ok(idv_term(format!("?fact_{index}")))
+            }
+            Binding::ReindexedFact { .. } => {
+                if !mode.is_omitted {
+                    self.flatten_error =
+                        Some("Encode.Flatten: Missing type annotation on '??? FACT ???'");
+                }
+                Ok(idv_term(call("?fact", &self.encode_idvs(args, env, mode)?)))
+            }
             Binding::Reindexed { symbol } => {
                 Ok(idv_term(call(symbol, &self.encode_idvs(args, env, mode)?)))
             }
             Binding::Constant { symbol } | Binding::Variable { symbol, .. } => {
                 if !args.is_empty() {
-                    let kind = if matches!(binding, Binding::Constant { .. }) {
-                        "constant"
-                    } else {
-                        "variable"
-                    };
-                    return Err(ObligationError::unsupported(format!("an applied {kind}")));
+                    return Err(ObligationError::prover(UNEXPECTED_ERROR));
                 }
                 Ok(idv_term(symbol.clone()))
             }
@@ -900,21 +973,31 @@ impl Encoder<'_> {
                         "an operator applied to the wrong number of arguments",
                     ));
                 }
-                let mut operands = Vec::with_capacity(args.len());
-                for (index, arg) in args.iter().enumerate() {
-                    operands.push(self.encode_operand(arg, shapes[index], env, mode)?);
+                let mut first_order = Vec::new();
+                let mut higher_order = Vec::new();
+                for (arg, shape) in args.iter().zip(shapes) {
+                    if *shape == 0 {
+                        first_order.push(self.encode_idv(arg, env, mode)?);
+                    } else {
+                        let text = match self.operator_argument(arg, *shape, env, mode)? {
+                            OperatorArgument::Named(symbol, ValueSort::Idv) => symbol,
+                            OperatorArgument::Named(symbol, sort) => {
+                                let params = (0..*shape)
+                                    .map(|i| get_variable(&format!("x{}", i + 1), mode.depth + i))
+                                    .collect::<Vec<_>>();
+                                to_idv(&sort.term(call(&symbol, &params)))
+                            }
+                            OperatorArgument::Lambda(params, body) => {
+                                let names =
+                                    params.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+                                let bound = bind_variables(&names, env, &neither(mode));
+                                self.encode_idv(body, &bound.env, &bound.mode)?
+                            }
+                        };
+                        higher_order.push(text);
+                    }
                 }
-                let first_order: Vec<String> = operands
-                    .iter()
-                    .filter(|operand| operand.is_first_order)
-                    .map(|operand| operand.text.clone())
-                    .collect();
-                let higher_order = operands
-                    .iter()
-                    .filter(|operand| !operand.is_first_order)
-                    .map(|operand| operand.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let higher_order = higher_order.join(" ");
                 let free = get_free(&higher_order, mode.depth);
                 let symbol = self.flattener.flatten(
                     "",
@@ -928,44 +1011,84 @@ impl Encoder<'_> {
                 operands.extend(free);
                 Ok(idv_term(call(&symbol, &operands)))
             }
-            Binding::Unsupported { reason } => Err(ObligationError::unsupported(reason.clone())),
+            Binding::TypedOperator { operator, sort } => {
+                Ok(sort.term(self.encode_reference(operator, args, env, mode)?.text))
+            }
+            Binding::UnexpandedDefinition => {
+                Err(ObligationError::unsupported("an expanded definition"))
+            }
         }
     }
 
-    fn encode_operand(
+    fn operator_argument<'a>(
         &mut self,
-        arg: &Expr,
-        shape: usize,
+        arg: &'a Expr,
+        arity: usize,
         env: &EnvRef,
         mode: &Mode,
-    ) -> Result<Operand> {
-        if shape == 0 {
-            return Ok(Operand {
-                is_first_order: true,
-                text: self.encode_idv(arg, env, mode)?,
-            });
-        }
-        let not_lambda =
-            || ObligationError::unsupported("an operator argument that isn't a LAMBDA");
+    ) -> Result<OperatorArgument<'a>> {
+        let conversion =
+            || ObligationError::prover("Type.Synthesize: Impossible operator conversion");
         match &arg.core {
-            // An operator's name as the argument stands for the operator, which compare_expr
-            // matches by name.
-            ExprCore::Ix { index } => match get_binding(env, *index, false)? {
-                Binding::Operator { symbol, .. } => Ok(Operand {
-                    is_first_order: false,
-                    text: symbol,
-                }),
-                _ => Err(not_lambda()),
-            },
-            ExprCore::Lambda { params, body } => {
-                let names: Vec<String> = params.iter().map(|param| param.name.clone()).collect();
-                let bound = bind_variables(&names, env, &neither(mode));
-                Ok(Operand {
-                    is_first_order: false,
-                    text: self.encode_idv(body, &bound.env, &bound.mode)?,
-                })
+            ExprCore::Ix { index } => {
+                // Type synthesis checks the declaration before elim_multiarg inserts tuple binders.
+                let (original, printed) = get_bindings(env, *index, false)?;
+                let (original, sort) = original.operator_sort();
+                match original {
+                    Binding::Fact { .. } => {
+                        return Err(ObligationError::prover(
+                            "Type.Synthesize: Missing type (ord 1) on '??? FACT ???'",
+                        ));
+                    }
+                    Binding::Operator { arity: actual, .. } if *actual == arity => {}
+                    Binding::SecondOrder { .. } => {
+                        return Err(ObligationError::prover(UNEXPECTED_ERROR));
+                    }
+                    Binding::Operator { .. }
+                    | Binding::Constant { .. }
+                    | Binding::Variable { .. } => return Err(conversion()),
+                    other => {
+                        self.encode_reference(other, &[], env, mode)?;
+                        return Err(conversion());
+                    }
+                }
+                let name = match printed.operator_sort().0 {
+                    Binding::Operator { symbol, .. } => symbol.clone(),
+                    other => self.encode_reference(other, &[], env, mode)?.text,
+                };
+                Ok(OperatorArgument::Named(name, sort))
             }
-            _ => Err(not_lambda()),
+            ExprCore::Lambda { params, body } => {
+                if params.iter().any(|param| param.shape > 0) {
+                    return Err(ObligationError::prover(
+                        "Type.Synthesize: Expected a first-order operator",
+                    ));
+                }
+                if params.len() != arity {
+                    return Err(conversion());
+                }
+                Ok(OperatorArgument::Lambda(params, body))
+            }
+            ExprCore::Num { .. } | ExprCore::String { .. } | ExprCore::Opaque { .. } => {
+                Err(conversion())
+            }
+            ExprCore::Internal { builtin } => match builtin {
+                Builtin::TRUE
+                | Builtin::FALSE
+                | Builtin::BOOLEAN
+                | Builtin::STRING
+                | Builtin::Nat
+                | Builtin::Int
+                | Builtin::Real
+                | Builtin::Infinity => Err(conversion()),
+                _ => Err(ObligationError::prover(
+                    "Type.Synthesize: Unexpected builtin",
+                )),
+            },
+            _ => {
+                self.encode(arg, env, mode)?;
+                Err(conversion())
+            }
         }
     }
 
@@ -1107,6 +1230,87 @@ impl Encoder<'_> {
         })
     }
 
+    fn nested_definition(
+        &mut self,
+        definition: &Defn,
+        visibility: Visibility,
+        state: &mut NestedContext,
+    ) -> Result<Binding> {
+        if !state.mode.is_omitted {
+            self.print_error
+                .get_or_insert("Backend.Smtlib: Unsupported sequent expression");
+        }
+        let symbol = get_variable(definition.name(), state.mode.depth);
+        match &definition.core {
+            DefnCore::Recursive { shape, .. } => Ok(Binding::Operator {
+                symbol,
+                arity: *shape,
+            }),
+            DefnCore::Bpragma { .. } | DefnCore::Instance { .. }
+                if visibility == Visibility::Hidden =>
+            {
+                Ok(Binding::Fact {
+                    index: None,
+                    first_declaration: None,
+                })
+            }
+            DefnCore::Bpragma { .. } => Err(ObligationError::prover(
+                "Type.Synthesize: Unsupported constructor Bpragma",
+            )),
+            DefnCore::Instance { .. } => Err(ObligationError::prover(
+                "Type.Synthesize: Unsupported constructor Instance",
+            )),
+            DefnCore::Operator { body, .. } => {
+                let (params, body) = match &body.core {
+                    ExprCore::Lambda { params, body } => (params.as_slice(), body),
+                    _ => (&[][..], body),
+                };
+                let binding = if params.iter().any(|p| p.shape > 0) {
+                    Binding::SecondOrder {
+                        name: symbol.clone(),
+                        shapes: params.iter().map(|p| p.shape).collect(),
+                    }
+                } else {
+                    Binding::Operator {
+                        symbol: symbol.clone(),
+                        arity: params.len(),
+                    }
+                };
+                if visibility == Visibility::Hidden {
+                    return Ok(binding);
+                }
+                let mut env = state.env.clone();
+                let mut mode = neither(&state.mode);
+                for param in params {
+                    let symbol = get_variable(&param.name, mode.depth);
+                    env = push(
+                        &env,
+                        Binding::Operator {
+                            symbol,
+                            arity: param.shape,
+                        },
+                    );
+                    mode.depth += 1;
+                }
+                let term = self.encode(body, &env, &mode)?;
+                let (sort, value) = match (term.is_bool, term.integer) {
+                    (true, _) => (ValueSort::Bool, term.text),
+                    (_, Some(integer)) => (ValueSort::Int, integer),
+                    _ => (ValueSort::Idv, term.text),
+                };
+                // Axiomatize visits a visible definition even when its enclosing fact is omitted.
+                state.wrappers.push(Wrapper::Definition {
+                    variable: symbol,
+                    value,
+                });
+                Ok(Binding::TypedOperator {
+                    operator: Box::new(binding),
+                    sort,
+                })
+            }
+        }
+    }
+
     fn encode_sequent(&mut self, sequent: &Sequent, env: &EnvRef, mode: &Mode) -> Result<String> {
         let mut state = NestedContext {
             env: env.clone(),
@@ -1122,8 +1326,14 @@ impl Encoder<'_> {
                     ..
                 } => {
                     if *shape > 0 {
+                        if domain.is_some() {
+                            return Err(ObligationError::prover(
+                                "Type.Synthesize: Fresh operator cannot be bounded",
+                            ));
+                        }
                         if !state.mode.is_omitted {
-                            return Err(ObligationError::unsupported("a second-order ASSUME"));
+                            // Smtlib.fmt_expr looks up ty0 on a binder with only ty1.
+                            self.print_error.get_or_insert(UNEXPECTED_ERROR);
                         }
                         let variable = get_variable(name, state.mode.depth);
                         let mut wrappers = state.wrappers;
@@ -1182,8 +1392,9 @@ impl Encoder<'_> {
                     NestedContext {
                         env: push(
                             &state.env,
-                            Binding::Unsupported {
-                                reason: "a reference to a fact".to_string(),
+                            Binding::Fact {
+                                index: None,
+                                first_declaration: None,
                             },
                         ),
                         mode: state.mode,
@@ -1218,8 +1429,15 @@ impl Encoder<'_> {
                         wrappers,
                     }
                 }
-                HypCore::Defn { .. } => {
-                    return Err(ObligationError::unsupported("a Defn in a nested ASSUME"));
+                HypCore::Defn {
+                    definition,
+                    visibility,
+                    ..
+                } => {
+                    let binding = self.nested_definition(definition, *visibility, &mut state)?;
+                    state.env = push(&state.env, binding);
+                    state.mode.depth += 1;
+                    state
                 }
             };
         }
@@ -1234,7 +1452,7 @@ impl Encoder<'_> {
     fn encode(&mut self, expression: &Expr, env: &EnvRef, mode: &Mode) -> Result<Term> {
         match &expression.core {
             ExprCore::Ix { index } => {
-                let binding = get_binding(env, *index, false)?;
+                let (_, binding) = get_bindings(env, *index, false)?;
                 self.encode_reference(&binding, &[], env, mode)
             }
             ExprCore::Internal { builtin } => match builtin {
@@ -1252,7 +1470,7 @@ impl Encoder<'_> {
             ExprCore::Apply { operator, args } => match &operator.core {
                 ExprCore::Internal { builtin } => self.encode_builtin(*builtin, args, env, mode),
                 ExprCore::Ix { index } => {
-                    let binding = get_binding(env, *index, false)?;
+                    let (_, binding) = get_bindings(env, *index, false)?;
                     self.encode_reference(&binding, args, env, mode)
                 }
                 ExprCore::Opaque { name } => self.encode_opaque(name, args, env, mode),
@@ -1400,9 +1618,11 @@ impl Encoder<'_> {
                     integer: Some(get_big_int(integer)?),
                 })
             }
-            ExprCore::At { .. } => match &mode.at {
-                None => Err(ObligationError::unsupported("@ outside EXCEPT")),
-                Some(at) => Ok(idv_term(at.clone())),
+            ExprCore::At { is_except } => match &mode.at {
+                Some(at) if *is_except => Ok(idv_term(at.clone())),
+                _ => Err(ObligationError::prover(
+                    "Type.Synthesize: Unexpected At constructor",
+                )),
             },
             ExprCore::Tquant { names, body, .. } => {
                 let bound = bind_variables(names, env, &neither(mode));
@@ -1510,6 +1730,7 @@ mod tests {
                 Entry::Text(text) => text.clone(),
                 Entry::Flattened(flat) => format!("{} {} {}", flat.symbol, flat.kind, flat.visit),
                 Entry::Omitted(fact) => fact.omitted.clone(),
+                Entry::AnonymousSlot { .. } => unreachable!(),
             })
             .collect()
     }
@@ -1575,7 +1796,10 @@ mod tests {
 
     #[test]
     fn counts_case_errors_in_the_session() -> Result<()> {
-        let mut session = EncodingSession { case_errors: 4 };
+        let mut session = EncodingSession {
+            case_errors: 4,
+            ..EncodingSession::default()
+        };
         let mut encoder = create_encoder(&mut session);
         let env = get_env(&encoder);
         let case = expr(ExprCore::Case {
@@ -1686,7 +1910,7 @@ mod tests {
         );
         assert_eq!(
             encoder.encode_idv(&applied, &env, &neither_mode()),
-            Err(ObligationError::unsupported("an applied constant"))
+            Err(ObligationError::prover(UNEXPECTED_ERROR))
         );
         assert_eq!(
             encoder.encode_idv(&ix(3), &env, &neither_mode()),
@@ -1698,6 +1922,158 @@ mod tests {
             encoder.encode_bool(&apply(Builtin::Neg, Vec::new()), &env, &neither_mode()),
             Err(ObligationError::assert_failure())
         );
+    }
+
+    #[test]
+    fn checks_operator_arity_before_rewriting_multi_argument_functions() -> Result<()> {
+        use crate::expression::Level;
+
+        let mut session = EncodingSession::default();
+        let mut encoder = create_encoder(&mut session);
+        let mut env = None;
+        for name in ["P", "Q"] {
+            env = push(
+                &env,
+                Binding::Operator {
+                    symbol: format!("smt__{name}"),
+                    arity: 1,
+                },
+            );
+        }
+        env = push(
+            &env,
+            Binding::Constant {
+                symbol: "smt__S".into(),
+            },
+        );
+        for name in ["F", "G"] {
+            env = push(
+                &env,
+                Binding::SecondOrder {
+                    name: name.into(),
+                    shapes: vec![1],
+                },
+            );
+        }
+        let body = expr(ExprCore::Apply {
+            operator: ix(4),
+            args: vec![ix(7)],
+        });
+        let function = expr(ExprCore::Fcn {
+            bounds: vec![
+                Bound {
+                    name: "i".into(),
+                    level: Level::Constant,
+                    domain: BoundDomain::Domain(ix(3)),
+                },
+                Bound {
+                    name: "j".into(),
+                    level: Level::Constant,
+                    domain: BoundDomain::Ditto,
+                },
+            ],
+            body,
+        });
+        assert_eq!(
+            encoder.encode_idv(&function, &env, &neither_mode())?,
+            "(smt__TLA____FunFcn__flatnd__2 (smt__TLA____Product__2 smt__S smt__S))"
+        );
+        let named = encoder
+            .flattened()
+            .get("smt__G__flatnd__1")
+            .expect("flattened G");
+        assert_eq!(named.visit, "smt__Q");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_ill_typed_operator_arguments_and_unresolved_at() {
+        let mut session = EncodingSession::default();
+        let mut encoder = create_encoder(&mut session);
+        let mut env = push(
+            &None,
+            Binding::Operator {
+                symbol: "smt__P".into(),
+                arity: 2,
+            },
+        );
+        env = push(
+            &env,
+            Binding::SecondOrder {
+                name: "F".into(),
+                shapes: vec![1],
+            },
+        );
+        let args = [
+            (ix(2), "Impossible operator conversion"),
+            (
+                expr(ExprCore::Internal {
+                    builtin: Builtin::Mem,
+                }),
+                "Unexpected builtin",
+            ),
+            (
+                expr(ExprCore::Lambda {
+                    params: vec![Param {
+                        name: "p".into(),
+                        shape: 1,
+                        location: None,
+                    }],
+                    body: ix(1),
+                }),
+                "Expected a first-order operator",
+            ),
+        ];
+        for (argument, message) in args {
+            let application = expr(ExprCore::Apply {
+                operator: ix(1),
+                args: vec![argument],
+            });
+            assert_eq!(
+                encoder.encode_idv(&application, &env, &neither_mode()),
+                Err(ObligationError::prover(format!(
+                    "Type.Synthesize: {message}"
+                )))
+            );
+        }
+        let at = expr(ExprCore::At { is_except: false });
+        assert_eq!(
+            encoder.encode_idv(&at, &env, &mode(Polarity::Neither, Some("smt__f"), 0)),
+            Err(ObligationError::prover(
+                "Type.Synthesize: Unexpected At constructor"
+            ))
+        );
+    }
+
+    #[test]
+    fn fails_type_synthesis_before_numbering_case_errors() {
+        let mut session = EncodingSession {
+            case_errors: 10,
+            ..EncodingSession::default()
+        };
+        let case = expr(ExprCore::Case {
+            arms: vec![CaseArm {
+                condition: expr(ExprCore::Internal {
+                    builtin: Builtin::TRUE,
+                }),
+                body: num("1"),
+            }],
+            other: None,
+        });
+        let sequent = Sequent {
+            context: Vec::new(),
+            active: apply(
+                Builtin::Eq,
+                vec![case, expr(ExprCore::At { is_except: true })],
+            ),
+        };
+        assert_eq!(
+            crate::smt::encode::encode_smt(&sequent, "UFNIA", &mut session),
+            Err(ObligationError::prover(
+                "Type.Synthesize: Unexpected At constructor"
+            ))
+        );
+        assert_eq!(session.case_errors, 10);
     }
 
     #[test]

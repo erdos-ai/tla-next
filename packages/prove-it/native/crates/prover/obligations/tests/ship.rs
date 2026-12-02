@@ -588,3 +588,72 @@ THEOREM g[1,1] = v' BY SMT DEF g
         assert!(text.contains(&binding_end), "{text}");
     }
 }
+
+#[test]
+fn smt_expands_instances_pragmas_and_named_facts_before_encoding() {
+    let module = r#"---- MODULE Defs ----
+---- MODULE Inner ----
+CONSTANT C
+Alias == C
+====
+CONSTANT X, Y
+I == INSTANCE Inner WITH C <- X
+ASSUME A == X = Y
+Solver == TRUE (*{ by (prover:"smt3") }*)
+THEOREM (I!Alias = Y) \/ (X # X) BY A, Solver DEF I!Alias
+===="#;
+    let obligations = get_module_obligations("Defs", module.into(), &mut |_| None);
+    let encoded = encode(find_obligation(&obligations, 1), "smt").unwrap();
+    assert_eq!(
+        encoded,
+        concat!(
+            "(set-logic UFNIA)\n(declare-sort Idv 0)\n",
+            "(declare-fun smt__CONSTANT__X__ () Idv)\n(declare-fun smt__CONSTANT__Y__ () Idv)\n",
+            "(assert (= smt__CONSTANT__X__ smt__CONSTANT__Y__))\n",
+            "(assert (! (not (or (= smt__CONSTANT__X__ smt__CONSTANT__Y__) ",
+            "(distinct smt__CONSTANT__X__ smt__CONSTANT__X__))) :named |Goal|))\n(check-sat)\n(exit)"
+        )
+    );
+}
+
+#[test]
+fn multiargument_function_bodies_can_shift_onto_an_anonymous_fact() {
+    let module = r#"---- MODULE M ----
+CONSTANT S
+ASSUME A == S = S
+THEOREM [x, y \in S |-> S] = S BY A
+===="#;
+    let obligations = get_module_obligations("M", module.into(), &mut |_| None);
+    let script = encode(find_obligation(&obligations, 1), "smt").unwrap();
+    assert!(
+        script.contains(concat!(
+            "(let ((smt__CONSTANT__y__ (smt__TLA____Cast__Int smt__x smt__TLA____IntLit__1)) ",
+            "(smt__CONSTANT__x__ (smt__TLA____FunApp smt__x smt__TLA____IntLit__1))) smt___34)"
+        )),
+        "{script}"
+    );
+
+    let module = r#"---- MODULE M ----
+CONSTANT S
+THEOREM ASSUME NEW T \in S, [z \in S |-> z] = T PROVE [x,y \in T |-> T] = S OBVIOUS
+===="#;
+    let obligations = get_module_obligations("M", module.into(), &mut |_| None);
+    let script = encode(find_obligation(&obligations, 1), "smt").unwrap();
+    assert!(
+        script.contains("smt__x smt__TLA____IntLit__1))) smt__TLA____FunFcn__flatnd__1)"),
+        "{script}"
+    );
+
+    let module = r#"---- MODULE M ----
+CONSTANT S, Op(_)
+ASSUME A == Op(S) = S
+THEOREM [x, y \in S |-> Op(S)] = S BY A
+===="#;
+    let obligations = get_module_obligations("M", module.into(), &mut |_| None);
+    assert_eq!(
+        encode(find_obligation(&obligations, 1), "smt"),
+        Err(ObligationError::prover(
+            "Encode.Flatten: Missing type annotation on '??? FACT ???'"
+        ))
+    );
+}

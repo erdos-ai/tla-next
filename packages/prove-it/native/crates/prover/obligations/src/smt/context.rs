@@ -98,6 +98,7 @@ pub struct Printer<'declared> {
     declared: &'declared HashMap<String, Identifier>,
     context: Context,
     builtin_context: Vec<String>,
+    pub fact_salts: Vec<usize>,
 }
 
 // Smtlib.pp_print_obligation names each declaration for the rest of the obligation, and each
@@ -107,6 +108,7 @@ pub fn create_printer(declared: &HashMap<String, Identifier>) -> Printer<'_> {
         declared,
         context: create_context(),
         builtin_context: Vec::new(),
+        fact_salts: Vec::new(),
     }
 }
 
@@ -283,7 +285,13 @@ impl Printer<'_> {
                 }
                 depth -= 1;
             }
-            if let Some(name) = renames.get(token).and_then(|stack| stack.last()) {
+            if let Some(salt) = token
+                .strip_prefix("?fact_")
+                .and_then(|index| index.parse::<usize>().ok())
+                .and_then(|index| self.fact_salts.get(index))
+            {
+                replacements.insert(index, (index, get_salted_name("smt__", *salt)));
+            } else if let Some(name) = renames.get(token).and_then(|stack| stack.last()) {
                 replacements.insert(index, (index, name.clone()));
             }
             index += 1;

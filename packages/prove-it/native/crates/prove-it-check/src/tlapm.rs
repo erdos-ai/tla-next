@@ -582,6 +582,18 @@ fn get_local_time(host: &dyn Host) -> LocalTime {
 }
 
 fn get_obligation_error(error: &ObligationError) -> Decline {
+    if let ObligationError::Proof { exception, .. } = error {
+        let ending = match exception.as_str() {
+            "Failure(\"Expr.Levels: ARITY\")" => Some(exception.as_str()),
+            prove_obligations::levels::AT_ASSERTION => Some("an assertion failure in Expr.Levels"),
+            _ => None,
+        };
+        if let Some(ending) = ending {
+            return Decline(format!(
+                "the backtrace tlapm prints as it ends with {ending}"
+            ));
+        }
+    }
     Decline(format!("{}: {}", error.name(), error.message()))
 }
 
@@ -1476,6 +1488,7 @@ struct Job {
     prover: String,
     text: String,
     time_limit_ms: f64,
+    method_time_limit_ms: f64,
     uses_alternate_logic: bool,
 }
 
@@ -1484,6 +1497,7 @@ type Decided = (String, Result<(Answer, Option<BackendNote>), String>);
 enum BackendNote {
     Text(String),
     IgnoredLogic(String),
+    SmtTimeout(f64),
 }
 
 fn decide(job: Job, cancel: &Cancel) -> Decided {
@@ -1558,7 +1572,13 @@ fn decide(job: Job, cancel: &Cancel) -> Decided {
                     },
                     ignored_logic
                         .map(|logic| BackendNote::IgnoredLogic(logic.clone()))
-                        .or_else(|| note.map(BackendNote::Text)),
+                        .or_else(|| note.map(BackendNote::Text))
+                        .or_else(|| {
+                            (job.uses_alternate_logic
+                                && matches!(job.prover.as_str(), "smt" | "z3")
+                                && stop == Some("time"))
+                            .then_some(BackendNote::SmtTimeout(job.method_time_limit_ms))
+                        }),
                 )
             })
         }
@@ -1870,6 +1890,7 @@ fn prove_scheduled(
                         prover: request.prover.clone(),
                         text: request.text,
                         time_limit_ms: request.time_limit_ms,
+                        method_time_limit_ms: request.method_time_limit_ms,
                         uses_alternate_logic: settings.smt_logic != DEFAULT_SMT_LOGIC,
                     });
                     running.insert(
@@ -1916,6 +1937,28 @@ fn prove_scheduled(
                 Some(format!(
                     "; ignoring unsupported logic {logic} line: {line} position: 0\n"
                 ))
+            }
+            Some(BackendNote::SmtTimeout(limit)) => {
+                if is_toolbox {
+                    let obligation = &obligations[task.position];
+                    let mut fields = vec![format!("prover:{name}")];
+                    if limit != 0.0 {
+                        fields.push(format!(
+                            "meth:time-limit: {}",
+                            format_general(limit / 1000.0)
+                        ));
+                    }
+                    fields.push(format!(
+                        "obl:\n{}",
+                        format_normalized(obligation, Normalized::Expanded, false)?
+                    ));
+                    io.err(format_obligation_message(
+                        obligation,
+                        "being proved",
+                        fields,
+                    ));
+                }
+                None
             }
             Some(BackendNote::Text(text)) => Some(text),
             None => None,
@@ -2247,6 +2290,11 @@ fn format_normalized(
 }
 
 fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<String> {
+    if !attempt.attempt.is_reused
+        && attempt.reason.as_deref() == Some(prove_obligations::smt::UNEXPECTED_ERROR)
+    {
+        return decline("the backtrace tlapm prints for an unexpected SMT backend exception");
+    }
     let method = &attempt.attempt.method;
     let is_cooper = method.prover == "cooper";
     // Method.timeout: Cooper's method has no time limit.

@@ -14,6 +14,10 @@ packages/prove-it/native/fixtures/pluscal/*/expected/* whitespace=-blank-at-eol
 packages/prove-it/native/crates/prove-it-check/src/tla2tex_*.txt whitespace=-blank-at-eol,-blank-at-eof
 packages/prove-it/native/crates/tla-tex/tests/golden/*.tex whitespace=-blank-at-eol
 packages/prove-it/native/crates/tla-tex/tests/golden/*.ascii.tla whitespace=-blank-at-eol
+# tlapm preserves trailing spaces when printing obligations.
+packages/prove-it/tests/fixtures/tlapm-cli/*.toolbox whitespace=-blank-at-eol
+packages/prove-it/tests/fixtures/tlapm-cli/*.strict whitespace=-blank-at-eol
+packages/prove-it/tests/fixtures/tlapm-cli/*.reused whitespace=-blank-at-eol
 # MP's -debug messages end the printMessage exit line with a space.
 packages/prove-it/native/crates/prove-it-cli/tests/debug-output/*.txt whitespace=-blank-at-eol
 # Zenon prints a trailing space after each omitted temporal assumption.

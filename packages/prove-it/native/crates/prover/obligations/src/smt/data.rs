@@ -782,6 +782,7 @@ pub fn get_symbol_spec(name: &str, state: &mut CollectState) -> Result<SymbolSpe
             fixed(if name == "IsSetOf" { 1 } else { 2 }, &[], vec![], "Bool")
         }
         "BoolSet" | "StrSet" | "IntSet" | "Tt_Idv" => fixed(0, &[], vec![], "Idv"),
+        "Tt_Int" => fixed(0, &[], vec![], "Int"),
         "TIntLteq" => spec(None, &["IntLteq"], vec![get_typing("IntLteq")?]),
         _ if name.starts_with("TIntLit_") => spec(None, &[], vec![]),
         _ => return Err(ObligationError::unsupported(format!("the symbol {name}"))),

@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use prove_decide::Verdict;
 use prove_obligations::errors::{ObligationError, Result};
 use prove_obligations::expression::{
-    Builtin, Expr, ExprCore, Hyp, Hyps, ObligationWarning, Sequent, expr, get_children, map_hyp,
+    Builtin, Channel, Expr, ExprCore, Hyp, Hyps, ObligationWarning, Sequent, expr, get_children,
+    map_hyp,
 };
 use prove_obligations::index::PrintedObligation;
 use prove_obligations::prep::fingerprint::get_fingerprint;
@@ -22,7 +23,9 @@ pub struct Request {
     pub key: String,
     pub prover: String,
     pub text: String,
+    /// Includes the scheduler's initial wait, even for a shorter method timeout.
     pub time_limit_ms: f64,
+    pub method_time_limit_ms: f64,
     /// The obligation's position in the run, by which the TypeScript's pool decides the earliest
     /// first.
     pub priority: usize,
@@ -190,7 +193,7 @@ pub struct Cache {
     sequents: HashMap<usize, (Sequent, bool)>,
     refusals: HashMap<usize, String>,
     notes: HashMap<usize, Vec<ObligationWarning>>,
-    texts: HashMap<(usize, usize, usize), (Result<String>, usize)>,
+    texts: HashMap<(usize, usize, usize), (Result<String>, EncodingSession)>,
 }
 
 // The frontends in the order Prep.normalize_expand names the one whose soundness check failed.
@@ -426,10 +429,11 @@ impl Run<'_> {
         &mut self,
         position: usize,
         method_index: usize,
-        prover: &str,
+        method: &Method,
         text: String,
-        time_limit_ms: f64,
     ) -> Result<Request> {
+        let prover = &method.prover;
+        let time_limit_ms = get_deadline_ms(method);
         let key = format!(
             "{position}/{method_index}/{prover}/{time_limit_ms}/{}",
             get_digest(&text)
@@ -443,9 +447,10 @@ impl Run<'_> {
         }
         Ok(Request {
             key,
-            prover: prover.to_owned(),
+            prover: prover.clone(),
             text,
             time_limit_ms,
+            method_time_limit_ms: method.time_limit_ms,
             priority: position,
         })
     }
@@ -636,10 +641,13 @@ impl Run<'_> {
                 return Ok(Step::Blocked);
             }
             let start = if is_numbered { self.case_errors } else { 0 };
-            let (encoded, end) = match self.cache.texts.get(&(position, index, start)) {
+            let (encoded, session) = match self.cache.texts.get(&(position, index, start)) {
                 Some(encoded) => encoded.clone(),
                 None => {
-                    let mut session = EncodingSession { case_errors: start };
+                    let mut session = EncodingSession {
+                        case_errors: start,
+                        ..EncodingSession::default()
+                    };
                     let encoded = encode_normalized(
                         &method.prover,
                         self.obligations[position].id,
@@ -648,7 +656,7 @@ impl Run<'_> {
                         &self.settings.smt_logic,
                         &mut session,
                     );
-                    let entry = (encoded, session.case_errors);
+                    let entry = (encoded, session);
                     self.cache
                         .texts
                         .insert((position, index, start), entry.clone());
@@ -656,17 +664,17 @@ impl Run<'_> {
                 }
             };
             if is_numbered {
-                self.case_errors = end;
+                self.case_errors = session.case_errors;
             }
             match encoded {
                 Ok(text) => {
-                    let request = self.get_request(
-                        position,
-                        index,
-                        &method.prover,
-                        text,
-                        get_deadline_ms(method),
-                    )?;
+                    if session.omitted_goal {
+                        self.warnings.push(ObligationWarning {
+                            text: "; omitted goal (second-order)".into(),
+                            channel: Channel::Stderr,
+                        });
+                    }
+                    let request = self.get_request(position, index, method, text)?;
                     task.pending = Some(index);
                     task.next += 1;
                     return Ok(Step::Decide(request));

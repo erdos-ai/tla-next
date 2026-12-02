@@ -5,8 +5,9 @@ use std::collections::HashSet;
 
 use crate::core::arith_rewriter::TACTIC_ARITH_OPTIONS;
 use crate::core::ast::{
-    AstManager, Expr, FAMILY_ARITH, KIND_APP, KIND_QUANTIFIER, OP_ADD, OP_GE, OP_GT, OP_IDIV,
-    OP_LE, OP_LT, OP_MOD, OP_MUL, OP_NUM, OP_UNINTERPRETED, SORT_BOOL, SORT_REAL,
+    AstManager, Expr, FAMILY_ARITH, KIND_APP, KIND_QUANTIFIER, OP_ADD, OP_AND, OP_GE, OP_GT,
+    OP_IDIV, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_NUM, OP_OR, OP_UNINTERPRETED, OP_XOR, SORT_BOOL,
+    SORT_REAL,
 };
 use crate::core::ctx_simplify::ctx_simplify;
 use crate::core::goal::Goal;
@@ -90,7 +91,7 @@ fn pin_quantifier_bodies(m: &mut AstManager, goal: &Goal) -> Result<(), SmtError
     Ok(())
 }
 
-fn initial_goal(m: &mut AstManager, assertions: &[Expr]) -> Result<Goal, SmtError> {
+pub(super) fn initial_goal(m: &mut AstManager, assertions: &[Expr]) -> Result<Goal, SmtError> {
     let mut goal = Goal::new();
     for &assertion in assertions {
         goal.assert(m, assertion)?;
@@ -137,6 +138,74 @@ pub fn apply_ufnia_tactic(m: &mut AstManager, assertions: &[Expr]) -> Result<Goa
         apply_qe_lite(m, &mut goal)?;
     }
     Ok(goal)
+}
+
+struct GoalProbes {
+    has_patterns: bool,
+    num_exprs: usize,
+}
+
+fn quantifier_probes(m: &AstManager, goal: &Goal) -> Result<GoalProbes, SmtError> {
+    let mut seen = HashSet::new();
+    let mut todo = goal.forms.items.clone();
+    let mut has_patterns = false;
+    let mut num_exprs = 0;
+    while let Some(expr) = todo.pop() {
+        if !seen.insert(expr) {
+            continue;
+        }
+        num_exprs += 1;
+        match m.kinds[expr as usize] {
+            KIND_QUANTIFIER => {
+                let quantifier = m.get_quantifier(expr)?;
+                has_patterns |= !quantifier.patterns.is_empty();
+                todo.push(quantifier.body);
+                todo.extend_from_slice(&quantifier.patterns);
+            }
+            KIND_APP => {
+                // expr_counter_proc counts the binary applications in a flattened associative term.
+                if matches!(m.get_op(expr), OP_AND | OP_OR | OP_XOR | OP_ADD | OP_MUL) {
+                    num_exprs += m.get_num_args(expr) - 2;
+                }
+                m.push_args(expr, &mut todo);
+            }
+            _ => {}
+        }
+    }
+    Ok(GoalProbes {
+        has_patterns,
+        num_exprs,
+    })
+}
+
+// quant_tactics.cpp runs solve-eqs only on goals without patterns. AUFLIA skips it and
+// runs SMT with qi.cost=0 on goals of at most 128 expressions before trying plain SMT.
+pub(super) fn apply_quantified_tactic(
+    m: &mut AstManager,
+    assertions: &[Expr],
+    auflia: bool,
+) -> Result<(Goal, bool), SmtError> {
+    let mut goal = initial_goal(m, assertions)?;
+    preamble(
+        m,
+        &mut goal,
+        RewriterOptions {
+            is_pulling_cheap_ite: true,
+            is_local_ctx: true,
+            ..TACTIC_REWRITER_OPTIONS
+        },
+    )?;
+    if !goal.is_decided() && !auflia && !quantifier_probes(m, &goal)?.has_patterns {
+        super::solve_eqs::solve_eqs(m, &mut goal)?;
+    }
+    if !goal.is_decided() {
+        super::elim_uncnstr::elim_uncnstr(m, &mut goal)?;
+    }
+    if !goal.is_decided() {
+        simplify(m, &mut goal, TACTIC_REWRITER_OPTIONS)?;
+    }
+    let zero_cost = auflia && !goal.is_decided() && quantifier_probes(m, &goal)?.num_exprs <= 128;
+    Ok((goal, zero_cost))
 }
 
 enum DefaultBranch {
@@ -268,4 +337,39 @@ pub fn apply_default_tactic(m: &mut AstManager, assertions: &[Expr]) -> Result<G
         )?;
     }
     Ok(goal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::smtlib_parser::parse_smtlib;
+    use crate::util::rlimit::ResourceLimit;
+    use prove_decide::Limits;
+
+    #[test]
+    fn auflia_probes_the_preprocessed_goal() {
+        let cup = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../../tests/fixtures/smt/logics/uf-cup.smt"
+        ));
+        let clean = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../../tests/fixtures/smt/clean_proof-39.smt"
+        ));
+        for (text, original_logic, size) in [(cup, "UF", 28), (clean, "UFNIA", 142)] {
+            let text = text.replace(
+                &format!("(set-logic {original_logic})"),
+                "(set-logic AUFLIA)",
+            );
+            let mut m =
+                AstManager::new(ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)));
+            let problem = parse_smtlib(&text, &mut m, |_, _| Ok(())).unwrap();
+            let (goal, zero_cost) =
+                apply_quantified_tactic(&mut m, &problem.assertions, true).unwrap();
+            let probes = quantifier_probes(&m, &goal).unwrap();
+            assert!(probes.has_patterns);
+            assert_eq!(probes.num_exprs, size);
+            assert_eq!(zero_cost, size <= 128);
+        }
+    }
 }
