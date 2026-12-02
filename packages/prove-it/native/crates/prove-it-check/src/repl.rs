@@ -3,7 +3,8 @@ use std::time::SystemTime;
 
 use tla_engine::search::Advice;
 use tla_front::model::{ClassOrigin, JavaProfile, ParentRuntime};
-use tla_trace::{Rebuilder, Reply};
+use tla_front::tlc_messages::CodedError;
+use tla_trace::{Held, Rebuilder, Reply};
 
 use crate::args::{Java, get_java_launch};
 use crate::check::not_native;
@@ -27,7 +28,8 @@ const DEFINITION: &str = "replvalue";
 /// their jar is on the class path.
 const EXTENDED: &str = "Reals,Sequences,Bags,FiniteSets,TLC,Randomization";
 
-const CONFIGURATION: &str = "INIT replinit\nNEXT replnext\nPOSTCONDITION replvalue\n";
+// TLC never evaluates ALIAS in the REPL. It keeps the expression definition in the IR.
+const CONFIGURATION: &str = "INIT replinit\nNEXT replnext\nALIAS replvalue\n";
 
 /// The module the REPL writes for an expression, each line ended as `BufferedWriter.newLine`
 /// ends it on the platform.
@@ -158,7 +160,12 @@ impl Host for ReplHost<'_> {
     }
 }
 
-fn evaluate(expression: &str, java: &Java, host: &dyn Host) -> Result<String, String> {
+fn evaluate(
+    expression: &str,
+    java: &Java,
+    host: &dyn Host,
+    (held, is_first): (&mut Held, bool),
+) -> Result<String, String> {
     let platform = host.platform();
     let jar = java
         .class_path
@@ -234,23 +241,37 @@ fn evaluate(expression: &str, java: &Java, host: &dyn Host) -> Result<String, St
                 None => Err("the REPL on a module SANY rejects".into()),
             };
         }
-        Ok(Read::Failed(_)) => {
-            return Err("the REPL on a module TLC fails to process".into());
+        // The REPL prints module-processing error parameters in Java array format.
+        Ok(Read::Failed(failure)) => {
+            return match failure
+                .error
+                .as_ref()
+                .filter(|_| failure.exception.is_none())
+                .and_then(get_processing_parameter)
+            {
+                Some(parameter) => Ok(format_failure(
+                    expression,
+                    &format!("[{parameter}]"),
+                    platform.line_end(),
+                )),
+                None => Err("the REPL on a module TLC fails to process".into()),
+            };
         }
         Ok(Read::UnknownInInvariant(_)) => unreachable!("the REPL names no invariant"),
         Err(reason) => return Err(reason),
     };
     let ir = tla_ir::decode(&front.ir).map_err(|error| format!("the REPL's IR: {error:?}"))?;
-    let Some(definition) = ir
-        .model
-        .postconditions
-        .first()
-        .and_then(|postcondition| postcondition.definition)
-    else {
+    let Some(definition) = ir.model.alias.as_ref().and_then(|alias| alias.definition) else {
         return Err("the REPL on an expression the model doesn't hold".into());
     };
+    // `TLC.JavaTime`, which drops the sign bit of the seconds since the epoch.
+    let java_time = host
+        .now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| (since.as_secs() as i32) & i32::MAX);
     let replied = on_search_stack(|| {
-        Rebuilder::new(&ir).and_then(|mut rebuilder| rebuilder.reply(definition))
+        Rebuilder::new(&ir)
+            .and_then(|mut rebuilder| rebuilder.reply(definition, held, java_time, is_first))
     })
     .map_err(|unsupported| unsupported.0)?;
     // `TLC.OUTPUT`, which the REPL flushes once the evaluation ends: after the text of a
@@ -273,6 +294,19 @@ fn evaluate(expression: &str, java: &Java, host: &dyn Host) -> Result<String, St
     })
 }
 
+// 2222 is TLC_CONFIG_VALUE_NOT_ASSIGNED_TO_CONSTANT_PARAM.
+// 2244 is TLC_CANT_HANDLE_REAL_NUMBERS.
+fn get_processing_parameter(error: &CodedError) -> Option<&str> {
+    match error.code {
+        2222 => error
+            .text
+            .strip_prefix("The constant parameter ")?
+            .strip_suffix(" is not assigned a value by the configuration file."),
+        2244 => error.text.strip_prefix("TLC can't handle real numbers.\n"),
+        _ => None,
+    }
+}
+
 // `printf("Error evaluating expression: '%s'%n%s%n")`: Java ends each of the two lines as the
 // platform does, and writes the text's own line feeds as they are, as it does a print's.
 fn format_failure(expression: &str, text: &str, line_end: &str) -> String {
@@ -285,7 +319,12 @@ pub(crate) fn run(args: &[String], java: &Java, output: &mut Output<'_>) -> i32 
     let [expression] = args else {
         return not_native(output, "the REPL's interactive session");
     };
-    match evaluate(expression, java, output.host) {
+    match evaluate(
+        expression,
+        java,
+        output.host,
+        (&mut Held::new(&java.properties), true),
+    ) {
         Ok(text) => {
             let _ = output.out.write_all(text.as_bytes());
             0
@@ -545,6 +584,7 @@ pub(crate) fn run_session(args: &[String], output: &mut Output<'_>) -> Option<i3
         crate::check::version_message()
     );
     let mut is_first = true;
+    let mut held = Held::new(&java.properties);
     loop {
         let _ = write!(output.out, "{PROMPT}");
         let _ = output.out.flush();
@@ -562,14 +602,15 @@ pub(crate) fn run_session(args: &[String], output: &mut Output<'_>) -> Option<i3
         }
         let evaluated = match decline_line(&line, is_first) {
             Err(reason) => Err(reason.to_owned()),
-            Ok(Line::Runs) => evaluate(&line, java, host),
-            Ok(Line::RunsUnlessARecordPrints) => evaluate(&line, java, host).and_then(|text| {
-                if prints_a_record(&text, &line) {
-                    Err(SEVERAL_FIELDS.to_owned())
-                } else {
-                    Ok(text)
-                }
-            }),
+            Ok(Line::Runs) => evaluate(&line, java, host, (&mut held, is_first)),
+            Ok(Line::RunsUnlessARecordPrints) => evaluate(&line, java, host, (&mut held, is_first))
+                .and_then(|text| {
+                    if prints_a_record(&text, &line) {
+                        Err(SEVERAL_FIELDS.to_owned())
+                    } else {
+                        Ok(text)
+                    }
+                }),
         };
         match evaluated {
             Ok(text) => {

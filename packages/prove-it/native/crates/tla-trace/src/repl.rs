@@ -6,13 +6,13 @@
 use tla_ir::DefinitionForm;
 
 use crate::Unsupported;
-use crate::eval::Context;
+use crate::eval::{Context, JAVA_METHOD_FAILED, ReplLine};
 use crate::print::{
-    format_value, holds_any_expansion, holds_install, holds_unknown_key, null_prints,
-    unexpanded_prints, unsorted_prints,
+    format_value, holds_any_expansion, holds_unknown_key, null_prints, unexpanded_prints,
+    unsorted_prints,
 };
 use crate::rebuild::{Rebuilder, run};
-use crate::value::RuntimeException;
+use crate::value::{RuntimeException, TlcMessage, Value, print_failure};
 
 /// What the REPL prints of an expression after `Error evaluating expression: '<expression>'`, or
 /// the value's text (`Value.toString`).
@@ -30,19 +30,28 @@ pub struct Replied {
     pub printed: Vec<Vec<String>>,
 }
 
-/// The operators of the modules the REPL extends that read or change what TLC holds beyond the
-/// expression: its registers, a clock, a generator the REPL doesn't seed, and the counts of a
-/// run, which the REPL has none of.
-const OUTSIDE: [&str; 8] = [
-    "JavaTime",
-    "TLCGet",
-    "TLCSet",
-    "RandomElement",
-    "RandomSubset",
-    "RandomSetOfSubsets",
-    "RandomSubsetSet",
-    "TestRandomSetOfSubsets",
-];
+#[derive(Clone, Debug, Default)]
+pub struct Held {
+    random: Option<u64>,
+    is_random_lost: bool,
+    properties: Vec<(Vec<u16>, Vec<u16>)>,
+    command_line: Vec<Vec<u16>>,
+}
+
+impl Held {
+    pub fn new(command_line: &[String]) -> Held {
+        Held {
+            command_line: command_line
+                .iter()
+                .map(|name| name.encode_utf16().collect())
+                .collect(),
+            ..Held::default()
+        }
+    }
+}
+
+/// `EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`, which TLC reports of the REPL's variable.
+const UNDEFINED_IDENTIFIER: u32 = 2280;
 
 fn unsupported<T>(reason: &str) -> Result<T, Unsupported> {
     Err(Unsupported(format!("the REPL on {reason}")))
@@ -73,30 +82,88 @@ fn is_place(text: &str) -> bool {
         .is_some_and(str::is_empty)
 }
 
+fn find_unsorted(value: &Value) -> Option<&Value> {
+    match value {
+        Value::Unsorted(_) => Some(value),
+        Value::Set(set) => set.iter().find_map(find_unsorted),
+        Value::Function(function) => function
+            .domain
+            .iter()
+            .chain(&function.range)
+            .find_map(find_unsorted),
+        _ => None,
+    }
+}
+
+// The REPL prints Java override failures as `Arrays.toString(exc.parameters)`.
+fn method_parameters(message: &TlcMessage) -> Option<String> {
+    let inner = message.inner.as_deref()?;
+    let signature = message
+        .text
+        .strip_prefix("Attempted to apply the operator overridden by the Java method\n")?
+        .strip_suffix(&format!(
+            ",\nbut it produced the following error:\n{}",
+            inner.text
+        ))?;
+    Some(format!("[{signature}, {}]", inner.text))
+}
+
+// TLC prints EvalException with its Java class name and TLCRuntimeException without it.
+fn word_failure(message: &TlcMessage) -> Result<Reply, Unsupported> {
+    if message.is_eval_exception {
+        return Ok(Reply::Failed(format!(
+            "tlc2.tool.EvalException: {}",
+            message.text
+        )));
+    }
+    match message.code {
+        None => Ok(Reply::Failed(flatten(&message.text))),
+        Some(JAVA_METHOD_FAILED) => match method_parameters(message) {
+            Some(text) => Ok(Reply::Failed(text)),
+            None => unsupported("a failure TLC reports by its parameters"),
+        },
+        Some(UNDEFINED_IDENTIFIER) => match message
+            .text
+            .strip_prefix("In evaluation, the identifier ")
+            .and_then(|text| text.split_once(" is either undefined or not an operator.\n"))
+        {
+            Some((name, place)) => Ok(Reply::Failed(format!("[{name}, {place}]"))),
+            None => unsupported("a failure TLC reports by its parameters"),
+        },
+        Some(_) => unsupported("a failure TLC reports by its parameters"),
+    }
+}
+
 impl Rebuilder<'_> {
     /// Evaluates the body of the definition at `index` of the IR's definitions as the REPL does,
-    /// after the startup. `Err` where the evaluator doesn't follow TLC, or TLC's text isn't the
-    /// REPL's to word: an effect, whose text the REPL writes itself, or an exception the REPL
-    /// doesn't catch.
-    pub fn reply(&mut self, index: u32) -> Result<Replied, Unsupported> {
+    /// `is_first` accounts for names SANY interned on earlier lines. `java_time` is the
+    /// epoch seconds with the sign bit cleared. Returns `Err` for unsupported evaluations
+    /// or exceptions that escape the REPL.
+    pub fn reply(
+        &mut self,
+        index: u32,
+        held: &mut Held,
+        java_time: i32,
+        is_first: bool,
+    ) -> Result<Replied, Unsupported> {
         let evaluator = self.evaluator();
         let ir = evaluator.ir;
         let Some(&node) = ir.definitions.get(index as usize) else {
             return unsupported("a definition the IR doesn't have");
         };
-        if let Some(name) = ir
-            .builtins
-            .iter()
-            .map(|builtin| &*ir.texts[builtin.name as usize])
-            .find(|name| OUTSIDE.contains(name))
-        {
-            return unsupported(&format!(
-                "{name}, which reads or changes what the REPL holds"
-            ));
-        }
         let definition = evaluator.definition(node).clone();
         if !matches!(&definition.form, DefinitionForm::Operator(params) if params.is_empty()) {
             return unsupported("a definition with parameters");
+        }
+        evaluator.repl = Some(ReplLine {
+            random: held.random,
+            java_time,
+            is_first,
+            command_line: held.command_line.as_slice().into(),
+        });
+        for (name, text) in &held.properties {
+            let text = evaluator.text_of(text.clone().into_boxed_slice());
+            (evaluator.registers.properties).push((name.clone(), Value::Str(text)));
         }
         let width = ir.variables.len();
         evaluator.current = vec![None; width];
@@ -110,45 +177,65 @@ impl Rebuilder<'_> {
             return Err(unsupported);
         }
         evaluator.printed.clear();
-        let writes = evaluator.register_writes;
-        let random = evaluator.random.as_ref().map(|random| random.state());
         let counts = (null_prints(), unsorted_prints(), unexpanded_prints());
         let value = evaluator.evaluate(definition.body, &Context::default());
         evaluator.stop_ranking();
-        if evaluator.register_writes != writes
-            || evaluator.random.as_ref().map(|random| random.state()) != random
-        {
-            return unsupported("an expression that draws or sets a register");
+        let state = evaluator.random.as_ref().map(|random| random.state());
+        if held.is_random_lost && state != held.random {
+            return unsupported("a draw after a line whose draws the evaluator doesn't follow");
         }
-        let mut printed = Vec::new();
-        for event in std::mem::take(&mut evaluator.printed) {
-            match event {
-                crate::OutputEvent::Print(values) => printed.push(values),
-                crate::OutputEvent::Warning(_) => {
-                    return unsupported("an expression TLC warns about");
-                }
+        match state {
+            Some(state) if !held.is_random_lost => held.random = Some(state),
+            Some(_) => {}
+            // Later lines can proceed only if they leave the unknown RNG state untouched.
+            None => {
+                held.is_random_lost = true;
+                held.random = Some(0);
             }
         }
+        held.properties = (evaluator.registers.properties.iter())
+            .map(|(name, value)| match value {
+                Value::Str(text) => (name.clone(), text.units.to_vec()),
+                _ => unreachable!("TLCSet sets a property to a string"),
+            })
+            .collect();
+        // TLC's tool mode keeps its warnings in `ToolIO`, which the REPL never prints.
+        let printed = std::mem::take(&mut evaluator.printed)
+            .into_iter()
+            .filter_map(|event| match event {
+                crate::OutputEvent::Print(values) => Some(values),
+                crate::OutputEvent::Warning(_) => None,
+            })
+            .collect();
         let reply = self.word_reply(value, counts)?;
         Ok(Replied { reply, printed })
     }
 
     fn word_reply(
         &mut self,
-        value: crate::value::Evaluated<crate::Value>,
+        value: crate::value::Evaluated<Value>,
         counts: (usize, usize, usize),
     ) -> Result<Reply, Unsupported> {
         match value {
             Ok(value) => {
-                if holds_unknown_key(&value) || holds_any_expansion(&value) || holds_install(&value)
-                {
+                if holds_unknown_key(&value) || holds_any_expansion(&value) {
                     return unsupported("a value whose text the evaluator doesn't know");
                 }
                 let text = format_value(&value);
-                if (null_prints(), unsorted_prints(), unexpanded_prints()) != counts {
+                let (nulls, unsorted, unexpanded) = counts;
+                if (null_prints(), unexpanded_prints()) != (nulls, unexpanded) {
                     return unsupported("a value TLC fails to print");
                 }
-                Ok(Reply::Value(text))
+                if unsorted_prints() == unsorted {
+                    return Ok(Reply::Value(text));
+                }
+                match (unsorted_prints() - unsorted == 1)
+                    .then(|| find_unsorted(&value).and_then(print_failure))
+                    .flatten()
+                {
+                    Some(error) => word_failure(error.message.as_ref().expect("a message")),
+                    None => unsupported("a value TLC fails to print"),
+                }
             }
             Err(error) => {
                 let Some(message) = &error.message else {
@@ -161,17 +248,7 @@ impl Rebuilder<'_> {
                 {
                     return unsupported("a failure the REPL doesn't catch or may not meet");
                 }
-                if message.is_eval_exception {
-                    return Ok(Reply::Failed(format!(
-                        "tlc2.tool.EvalException: {}",
-                        message.text
-                    )));
-                }
-                // `Arrays.toString(exc.parameters)`, which the message doesn't keep.
-                if message.code.is_some() {
-                    return unsupported("a failure TLC reports by its parameters");
-                }
-                Ok(Reply::Failed(flatten(&message.text)))
+                word_failure(message)
             }
         }
     }

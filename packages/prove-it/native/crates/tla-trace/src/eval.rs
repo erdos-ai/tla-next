@@ -1025,6 +1025,7 @@ pub struct Evaluator<'ir> {
     /// state TLC expands, as its workers do, and `None` where the evaluator doesn't follow TLC's.
     pub random: Option<JavaRandom>,
     pub runtime: Option<Runtime>,
+    pub(crate) repl: Option<ReplLine>,
     pub registers: Registers,
     pub register_writes: usize,
     /// Whether a failure came from what a walk goes on to once a value is chosen, the rest of the
@@ -1166,6 +1167,35 @@ pub struct Evaluator<'ir> {
     /// Where the evaluator made a value TLC shares with another, or shared one TLC made again,
     /// which a dumped trace, writing each object once, would show.
     pub(crate) unshared: Option<&'static str>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ReplLine {
+    pub random: Option<u64>,
+    pub java_time: i32,
+    pub is_first: bool,
+    pub command_line: Rc<[Vec<u16>]>,
+}
+
+const TLC_SET: &str = "public static tlc2.value.impl.Value tlc2.module.TLCGetSet.TLCSet(tlc2.value.impl.Value,tlc2.value.impl.Value)";
+
+// `System.getProperty("")` and `System.setProperty("", v)`, which throw an
+// IllegalArgumentException.
+fn empty_property_key<T>() -> Evaluated<T> {
+    Err(EvalError {
+        reason: "TLCGet or TLCSet of the system property of no name".into(),
+        message: Some(TlcMessage {
+            text: "key can't be empty".into(),
+            code: None,
+            is_eval_exception: false,
+            inner: None,
+        }),
+        runtime_exception: RuntimeException::Runtime,
+        is_set_normalization: false,
+        is_set_reduction: false,
+        is_followed_comparison: false,
+        is_named_normalization: false,
+    })
 }
 
 /// TLC's registers (`IdThread`'s local values and named registers): the value TLCSet stored under
@@ -2622,6 +2652,7 @@ impl<'ir> Evaluator<'ir> {
             choices: Vec::new(),
             random: None,
             runtime: None,
+            repl: None,
             registers: Registers::default(),
             register_writes: 0,
             is_continued_failure: false,
@@ -6688,7 +6719,11 @@ impl<'ir> Evaluator<'ir> {
 
     fn compute_startup_definitions(&mut self) -> Evaluated<()> {
         let ir = self.ir;
-        self.random = Some(JavaRandom::seeded(ir.model.random_seed));
+        // TLC seeds its main-thread generator once for the entire REPL session.
+        self.random = Some(match self.repl.as_ref().and_then(|line| line.random) {
+            Some(state) => JavaRandom::from_state(state),
+            None => JavaRandom::seeded(ir.model.random_seed),
+        });
         let substitutes = ir.model.startup.substitutes.iter().map(|&(_, index)| index);
         let limit = self
             .startup_limit
@@ -6870,6 +6905,9 @@ impl<'ir> Evaluator<'ir> {
     // TLCSet("pause", FALSE) do nothing.
     fn set_register(&mut self, key: Value, value: Value) -> Evaluated<()> {
         self.register_writes += 1;
+        if self.repl.is_some() {
+            return self.set_repl_register(key, value);
+        }
         if let Value::Int(index) = key
             && index >= 0
         {
@@ -6891,8 +6929,8 @@ impl<'ir> Evaluator<'ir> {
             self.registers.named.push((key, value));
             return Ok(());
         }
-        if let Value::Str(text) = &key {
-            let text = String::from_utf16_lossy(&text.units);
+        if let Value::Str(raw) = &key {
+            let text = String::from_utf16_lossy(&raw.units);
             if matches!(text.as_str(), "exit" | "pause") && !matches!(value, Value::Bool(true)) {
                 return Ok(());
             }
@@ -6912,7 +6950,7 @@ impl<'ir> Evaluator<'ir> {
                     );
                 }
                 let text = self.text_of(format_units(&value).into());
-                let name: Vec<u16> = name.encode_utf16().collect();
+                let name = raw.units[JAVA_PROPERTY_PREFIX.len()..].to_vec();
                 let properties = &mut self.registers.properties;
                 match properties.iter_mut().find(|(set, _)| *set == name) {
                     Some(entry) => entry.1 = Value::Str(text),
@@ -6932,6 +6970,111 @@ impl<'ir> Evaluator<'ir> {
                 format_pretty(&key)
             ),
         )
+    }
+
+    // TLCSet dereferences the absent simulator when writing a numbered register.
+    fn set_repl_register(&mut self, key: Value, value: Value) -> Evaluated<()> {
+        match &key {
+            Value::Int(index) if *index >= 0 => {
+                return as_java_failure(
+                    TLC_SET,
+                    Err(EvalError {
+                        reason: "TLCSet of a numbered register in the REPL".into(),
+                        message: Some(TlcMessage {
+                            text: "Cannot invoke \"tlc2.tool.Simulator.setAllValues(int, tlc2.value.IValue)\" because \"tlc2.TLCGlobals.simulator\" is null".into(),
+                            code: None,
+                            is_eval_exception: false,
+                            inner: None,
+                        }),
+                        runtime_exception: RuntimeException::NullPointer,
+                        is_set_normalization: false,
+                        is_set_reduction: false,
+                        is_followed_comparison: false,
+                        is_named_normalization: false,
+                    }),
+                );
+            }
+            key if is_register_name(key) => return Ok(()),
+            Value::Str(raw) => {
+                let text = String::from_utf16_lossy(&raw.units);
+                if matches!(text.as_str(), "exit" | "pause") {
+                    return Ok(());
+                }
+                if let Some(name) = text.strip_prefix(JAVA_PROPERTY_PREFIX) {
+                    // TLC stringifies the value before Java checks whether the property key is empty.
+                    if name.is_empty() && has_plain_text(&value) {
+                        return as_java_failure(TLC_SET, empty_property_key());
+                    }
+                    if !is_settable_property(name) {
+                        return fail("TLCSet of a system property TLC or its JVM reads");
+                    }
+                    if !has_plain_text(&value) {
+                        return fail(
+                            "TLCSet of a system property to a value whose text depends on how TLC built it",
+                        );
+                    }
+                    let text = self.text_of(format_units(&value).into());
+                    let name = raw.units[JAVA_PROPERTY_PREFIX.len()..].to_vec();
+                    let properties = &mut self.registers.properties;
+                    match properties.iter_mut().find(|(set, _)| *set == name) {
+                        Some(entry) => entry.1 = Value::Str(text),
+                        None => properties.push((name, Value::Str(text))),
+                    }
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        fail_coded(
+            "TLCSet of a key that isn't a natural number",
+            ARGUMENT_ERROR,
+            format!(
+                "The first argument of TLCSet should be a nonnegative integer, but instead it is:\n{}",
+                format_pretty(&key)
+            ),
+        )
+    }
+
+    // TLCGet uses the empty state and unknown action on the REPL main thread.
+    fn repl_tlc_get(&mut self, key: Rc<Text>) -> Evaluated<Value> {
+        let name = String::from_utf16_lossy(&key.units);
+        if let Some(property) = name.strip_prefix(JAVA_PROPERTY_PREFIX) {
+            if property.is_empty() {
+                return empty_property_key();
+            }
+            if !is_settable_property(property) {
+                return fail("TLCGet of a system property TLC or its JVM sets");
+            }
+            self.reads += 1;
+            self.register_reads += 1;
+            let property = &key.units[JAVA_PROPERTY_PREFIX.len()..];
+            if let Some((_, value)) =
+                (self.registers.properties.iter()).find(|(set, _)| set.as_slice() == property)
+            {
+                return Ok(value.clone());
+            }
+            if (self.repl.as_ref()).is_some_and(|line| {
+                line.command_line
+                    .iter()
+                    .any(|set| set.as_slice() == property)
+            }) {
+                return fail(format!(
+                    "TLCGet of the system property {}, which the command line sets",
+                    String::from_utf16_lossy(property)
+                ));
+            }
+            return Ok(Value::Str(key));
+        }
+        match name.as_str() {
+            "level" => Ok(Value::Int(1)),
+            "action" if self.repl.as_ref().is_some_and(|line| line.is_first) => {
+                self.unknown_action()
+            }
+            "action" | "duration" | "revision" | "spec" => fail(format!(
+                "TLCGet(\"{name}\"), which reads the clock, how TLC was built or the names of the lines before"
+            )),
+            _ => undefined_register(&Value::Str(key)),
+        }
     }
 
     pub(crate) fn is_startup_computed(&self, node: NodeId) -> bool {
@@ -13304,6 +13447,13 @@ impl<'ir> Evaluator<'ir> {
 
     fn tlc_get(&mut self, operand: &Operand, context: &Context) -> Evaluated<Value> {
         let key = self.operand(operand)?;
+        if self.repl.is_some() {
+            match key {
+                Value::Str(text) => return self.repl_tlc_get(text),
+                Value::Int(index) if index >= 0 => return undefined_register(&key),
+                _ => {}
+            }
+        }
         if is_varying_tlc_get_key(&key) {
             self.varying_tlc_gets += 1;
         }
@@ -13768,6 +13918,13 @@ impl<'ir> Evaluator<'ir> {
             "Int" => Value::lazy(Lazy::Int),
             "Real" => Value::lazy(Lazy::Real),
             "STRING" => Value::lazy(Lazy::Strings),
+            "JavaTime" => match &self.repl {
+                Some(line) => {
+                    self.reads += 1;
+                    Value::Int(line.java_time)
+                }
+                None => return fail("the builtin JavaTime"),
+            },
             "=" | "#" => {
                 arity(2)?;
                 let left = self.operand_unchecked(&operands[0])?;
