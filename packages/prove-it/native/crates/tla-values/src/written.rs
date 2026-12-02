@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 enum Before {
     File(PathBuf, Option<Vec<u8>>),
     Directory(PathBuf),
+    Deleted(PathBuf, PathBuf),
     Mark,
 }
 
@@ -208,6 +209,66 @@ pub fn create_dir_all(path: &Path) -> std::io::Result<()> {
     result
 }
 
+/// Defers TLC-style recursive deletion until release. Restoring the journal cancels deletion.
+pub fn delete_tree(path: &Path) -> std::io::Result<()> {
+    let Some(journal) = current() else {
+        return Err(std::io::Error::other("a write outside a check's journal"));
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("a path without a name"))?;
+    let aside = (0..)
+        .map(|attempt| {
+            path.with_file_name(format!(
+                ".{}.prove-it-deleted-{}-{attempt}",
+                name.to_string_lossy(),
+                std::process::id()
+            ))
+        })
+        .find(|aside| std::fs::symlink_metadata(aside).is_err())
+        .expect("a free name");
+    std::fs::rename(path, &aside)?;
+    journal
+        .lock()
+        .push(Before::Deleted(path.to_path_buf(), aside));
+    Ok(())
+}
+
+// TLC deletes entries in filesystem order and stops on the first failure.
+fn delete_as_tlc(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    if !metadata.is_dir() {
+        return std::fs::remove_file(path).is_ok();
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if !delete_as_tlc(&entry.path()) {
+            return false;
+        }
+    }
+    std::fs::remove_dir(path).is_ok()
+}
+
+fn put_back_beside(aside: &Path, path: &Path) {
+    let Ok(entries) = std::fs::read_dir(aside) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let to = path.join(entry.file_name());
+        if std::fs::symlink_metadata(&to).is_err() {
+            let _ = std::fs::rename(entry.path(), to);
+        }
+    }
+    let _ = std::fs::remove_dir(aside);
+}
+
 /// Where a scope's part of its check's journal starts, for [`restore`] to go back to or
 /// [`release`] to give up. The outermost scope of a check makes the check's journal and keeps it
 /// as the thread's until the mark goes.
@@ -276,6 +337,10 @@ pub fn restore(mark: Mark) -> Vec<Unrestored> {
                 });
                 (path, result)
             }
+            Some(Before::Deleted(path, aside)) => {
+                let result = std::fs::rename(&aside, &path);
+                (path, result)
+            }
             Some(Before::Mark) | None => continue,
         };
         if let Err(error) = result {
@@ -291,7 +356,15 @@ pub fn restore(mark: Mark) -> Vec<Unrestored> {
 pub fn release(mark: Mark) {
     let mut journal = mark.journal.lock();
     if mark.entered.is_some() {
-        *journal = Vec::new();
+        for before in std::mem::take(&mut *journal) {
+            if let Before::Deleted(path, aside) = before
+                && !delete_as_tlc(&aside)
+                && std::fs::rename(&aside, &path).is_err()
+            {
+                // TLC leaves undeleted entries alongside files created by the check.
+                put_back_beside(&aside, &path);
+            }
+        }
     } else if matches!(journal.get(mark.at), Some(Before::Mark)) {
         journal.remove(mark.at);
     }
@@ -499,6 +572,59 @@ mod tests {
         let unrestored = restore(mark);
         assert_eq!(unrestored.len(), 1);
         assert_eq!(unrestored[0].path, file);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_deleted_tree_comes_back_on_a_decline_and_goes_once_the_check_ends() {
+        let root = directory("deleted");
+        let states = root.join("states");
+        std::fs::create_dir_all(states.join("run")).unwrap();
+        std::fs::write(states.join("run/trace"), "trace").unwrap();
+        let declined = mark();
+        delete_tree(&states).unwrap();
+        assert!(!states.exists());
+        create_dir_all(&states.join("new")).unwrap();
+        assert!(restore(declined).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(states.join("run/trace")).unwrap(),
+            "trace"
+        );
+        assert!(!states.join("new").exists());
+        let ended = mark();
+        delete_tree(&states).unwrap();
+        release(ended);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_deleted_tree_keeps_goes_back_beside_a_new_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = directory("kept-beside");
+        let states = root.join("states");
+        let kept = states.join("old/kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("trace"), "trace").unwrap();
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ended = mark();
+        delete_tree(&states).unwrap();
+        create_dir_all(&states.join("new")).unwrap();
+        std::fs::write(states.join("new/trace"), "new").unwrap();
+        release(ended);
+        if states.join("old").exists() {
+            assert_eq!(
+                std::fs::read_to_string(kept.join("trace")).unwrap(),
+                "trace"
+            );
+            std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(states.join("new/trace")).unwrap(),
+            "new"
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
 }

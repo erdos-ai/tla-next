@@ -70,6 +70,7 @@ fn recovers_to_the_distinct_count_tlcget_reads() {
         checkpoint: Some(CheckpointTo {
             directory: saved.clone(),
             every: Duration::ZERO,
+            settings: Default::default(),
         }),
         ..Settings::default()
     });

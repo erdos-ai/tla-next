@@ -32,6 +32,23 @@ pub fn format_date(time: SystemTime, zone: &Zone) -> String {
     )
 }
 
+/// Formats the local timestamp using TLC's metadir pattern, `yy-MM-dd-HH-mm-ss.SSS`.
+pub fn format_metadir_date(time: SystemTime, zone: &Zone) -> String {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let utc = since.as_secs() as i64;
+    let seconds = utc + zone.offset(utc);
+    let (days, second) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{:02}-{month:02}-{day:02}-{:02}-{:02}-{:02}.{:03}",
+        year.rem_euclid(100),
+        second / 3600,
+        second / 60 % 60,
+        second % 60,
+        since.subsec_millis()
+    )
+}
+
 /// The time as `java.util.logging.SimpleFormatter` writes it in the zone
 /// (`%1$tb %1$td, %1$tY %1$tl:%1$tM:%1$tS %1$Tp`): `Dec 01, 2026 4:44:37 AM`.
 pub fn format_logged_date(time: SystemTime, zone: &Zone) -> String {

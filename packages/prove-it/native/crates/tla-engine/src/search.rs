@@ -355,7 +355,13 @@ pub trait Reporter {
     /// The search went on from a checkpoint (`Settings::recover`) with `distinct` states found
     /// and `queued` of them not yet expanded, TLC_CHECKPOINT_RECOVER_END. The initial states it
     /// reported computing were computed again to check the checkpoint, which TLC doesn't.
-    fn recovered(&mut self, _distinct: u64, _queued: u64) {}
+    fn recovered(
+        &mut self,
+        _distinct: u64,
+        _queued: u64,
+        _written: crate::checkpoint::RunSettings,
+    ) {
+    }
     /// A simulation's progress, every minute (`Simulator.ProgressReport`): the states checked,
     /// the traces started, and TLC's packed mean and squared deviations of their lengths.
     fn simulation_progress(&mut self, _generated: u64, _traces: u64, _lengths: i64) {}
@@ -2954,6 +2960,11 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
 }
 
 impl<T: Reached, E: Entries> Search<'_, T, E> {
+    // TLC dumps only newly discovered states, excluding those loaded from the checkpoint.
+    fn recovered(&self) -> usize {
+        self.recovered_initial.unwrap_or(0) as usize
+    }
+
     #[inline(always)]
     fn record_step(&mut self, machine: &Machine<'_>, found: Option<Result<usize, usize>>) {
         if self.graph.is_some() {
@@ -5489,11 +5500,12 @@ pub(crate) fn start(
     let startup = machine.store.int(0).and_then(|zero| {
         machine.set_slot(LEVEL_SLOT, zero);
         machine.is_starting = true;
+        // TLC checks no assumption as it recovers (`ModelChecker.modelCheckImpl`).
         let started = run_startup(
             machine,
             &context.startup,
             settings,
-            dfid_rejection.is_some(),
+            dfid_rejection.is_some() || settings.recover.is_some(),
             reporter,
             &mut refused,
         );
@@ -5671,10 +5683,12 @@ fn save_checkpoint(
     out_degrees: &[u64; OUT_DEGREE_BUCKETS],
     initial_count: u64,
     model: u64,
+    settings: crate::checkpoint::RunSettings,
 ) -> crate::checkpoint::Saved {
     let states = &search.states;
     let count = states.count();
     crate::checkpoint::Saved {
+        settings,
         model,
         width: states.width as u64,
         key_width: states.key_width.map(|width| width as u64),
@@ -5762,9 +5776,11 @@ fn restore_checkpoint(
     // TLC's workers start their out-degree samples empty on recovery, so the summary counts only
     // the states expanded after it (`Worker`'s histogram isn't checkpointed).
     *out_degrees = [0; OUT_DEGREE_BUCKETS];
-    search
-        .reporter
-        .recovered(count as u64, (count - search.expanding) as u64);
+    search.reporter.recovered(
+        count as u64,
+        (count - search.expanding) as u64,
+        saved.settings,
+    );
     Ok(())
 }
 
@@ -6796,8 +6812,14 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     return Err(Bail(reason));
                 }
                 search.reporter.checkpoint_started();
-                let saved =
-                    save_checkpoint(&machine, &search, &out_degrees, initial_states.1, model_id);
+                let saved = save_checkpoint(
+                    &machine,
+                    &search,
+                    &out_degrees,
+                    initial_states.1,
+                    model_id,
+                    to.settings,
+                );
                 if crate::checkpoint::write(&to.directory, &saved).is_err() {
                     const UNWRITTEN: &str = "unsupported: -checkpoint into a file it can't write";
                     checkpoint_declined = Some(UNWRITTEN);
@@ -7334,10 +7356,11 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 );
             }
             if settings.is_dumped {
+                let recovered = search.recovered();
                 dump(
                     &machine,
                     search.reporter,
-                    &search.states.ids[..count * width],
+                    &search.states.ids[recovered * width..count * width],
                     width,
                 );
             }
@@ -7411,10 +7434,11 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 );
             }
             if settings.is_dumped {
+                let recovered = search.recovered();
                 dump(
                     &machine,
                     search.reporter,
-                    &search.states.ids[..count * width],
+                    &search.states.ids[recovered * width..count * width],
                     width,
                 );
             }
@@ -7780,7 +7804,8 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 // TLC writes a state as it adds it to its set: the states the stopping expansion
                 // found too, and the state that stopped it where TLC counted that one as found.
                 let found = search.states.count();
-                let mut states = search.states.ids[..found * width].to_vec();
+                let mut states =
+                    search.states.ids[search.recovered() * width..found * width].to_vec();
                 if let Some(Found {
                     last: Some(last),
                     counts,

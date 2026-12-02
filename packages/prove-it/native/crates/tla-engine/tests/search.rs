@@ -675,6 +675,7 @@ fn recovers_from_a_checkpoint_to_the_same_outcome() {
                     checkpoint: Some(CheckpointTo {
                         directory: directory.clone(),
                         every: Duration::ZERO,
+                        settings: Default::default(),
                     }),
                     ..through.clone()
                 },
@@ -722,6 +723,7 @@ fn declines_a_checkpoint_of_another_model() {
             checkpoint: Some(CheckpointTo {
                 directory: directory.clone(),
                 every: Duration::ZERO,
+                settings: Default::default(),
             }),
             ..Settings::default()
         },

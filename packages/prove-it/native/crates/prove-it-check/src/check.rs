@@ -391,8 +391,10 @@ pub(crate) fn check_parsed(
         }
     }
     // With -cleanup TLC deletes the `states` directory where it runs (TLC.java:1274), which the
-    // binary doesn't.
+    // binary supports for a single spec on the filesystem.
     if parsed.has("-cleanup")
+        && !parsed.has("-recover")
+        && (!output.host.is_file_system() || parsed.positionals.len() > 1)
         && output.host.kind(&output.host.current_dir().join("states"))
             != crate::host::FileKind::Absent
     {
@@ -635,7 +637,7 @@ pub(crate) enum Event {
     Declined(String),
     Checkpointing,
     Checkpointed,
-    Recovered(u64, u64),
+    Recovered(u64, u64, tla_engine::checkpoint::RunSettings),
 }
 
 pub(crate) struct DfidContinuedReport {
@@ -925,8 +927,15 @@ impl Reporter for Relay<'_> {
         }
     }
 
-    fn recovered(&mut self, distinct: u64, queued: u64) {
-        let _ = self.sender.send(Event::Recovered(distinct, queued));
+    fn recovered(
+        &mut self,
+        distinct: u64,
+        queued: u64,
+        written: tla_engine::checkpoint::RunSettings,
+    ) {
+        let _ = self
+            .sender
+            .send(Event::Recovered(distinct, queued, written));
     }
 
     fn initial_states_progress(&mut self, count: u64) {
@@ -1544,6 +1553,50 @@ fn print_progress(printer: &mut Printer, statistics: &Statistics, start: Option<
     );
 }
 
+fn settings_warning(
+    written: tla_engine::checkpoint::RunSettings,
+    current: tla_engine::checkpoint::RunSettings,
+) -> Option<String> {
+    let changed: Vec<&str> = [
+        ("seed", written.seed != current.seed),
+        (
+            "fingerprint",
+            written.fingerprint_index != current.fingerprint_index,
+        ),
+        ("workers", written.workers != current.workers),
+    ]
+    .into_iter()
+    .filter_map(|(name, differs)| differs.then_some(name))
+    .collect();
+    if changed.is_empty() {
+        return None;
+    }
+    let describe = |settings: tla_engine::checkpoint::RunSettings| {
+        let polynomial = tla_values::fingerprint::POLYNOMIALS
+            .get(settings.fingerprint_index as usize)
+            .map_or(0, |&polynomial| polynomial as i64);
+        (
+            format!(
+                "-seed {} -fp {} -workers {}",
+                settings.seed, settings.fingerprint_index, settings.workers
+            ),
+            polynomial,
+        )
+    };
+    let (before, before_polynomial) = describe(written);
+    let (now, now_polynomial) = describe(current);
+    Some(format!(
+        "Recovering this checkpoint with different settings can produce inconsistent state counts \
+         and counterexamples with missing or incorrect states. Results may be unreliable.\n\
+         The checkpoint was created with {before} (fingerprint {before_polynomial}).\n\
+         This run is using {now} (fingerprint {now_polynomial}).\n\
+         Changed: {}.\n\
+         To match the checkpoint, rerun with {before}.\n\
+         Recovery will continue with the current settings at your own risk.",
+        changed.join(", ")
+    ))
+}
+
 fn print_initial_states(printer: &mut Printer, generated: u64, distinct: u64) {
     let date = printer.date();
     let plural = if generated == 1 { "" } else { "s" };
@@ -1596,6 +1649,11 @@ fn check_spec(
         Some(workers) => workers.parse().unwrap_or(1),
         None => 1,
     };
+    let run_settings = tla_engine::checkpoint::RunSettings {
+        seed,
+        fingerprint_index: fingerprint_index as u64,
+        workers: workers as u64,
+    };
     // With several workers TLC's counts depend on how the workers interleave.
     if args.has("-coverage") && workers > 1 {
         return report_not_native(
@@ -1642,14 +1700,7 @@ fn check_spec(
             return report_not_native(printer, why);
         }
     }
-    // TLC opens the file once it has read its options, before it says which version it is and
-    // recovers, and names it with a suffix of .dump, or .dot for a graph, unless it has one.
-    // It reports one it can't open (`FileUtil.newBFOS`), with its name after `${metadir}` is
-    // replaced, a path the binary doesn't make.
     let recover = args.first("-recover");
-    if recover.is_some() && dump.is_some() {
-        return report_not_native(printer, "-recover with -dump");
-    }
     // -checkpoint's minutes, where they aren't zero, and the checkpoint the binary wrote that
     // -recover names (`tla_engine::checkpoint`), which it goes on from. A directory of TLC's own
     // checkpoint, which the binary can't read, declines below.
@@ -1685,6 +1736,66 @@ fn check_spec(
             return report_not_native(printer, why);
         }
     }
+    // TLC deletes `states` before it makes its metadir, unless it recovers (TLC.java:1274).
+    if args.has("-cleanup")
+        && recover.is_none()
+        && let Err(reason) = clean_up(printer.host, spec_path, args)
+    {
+        return report_not_native(printer, reason);
+    }
+    // TLC reports the recovery directory with a trailing separator.
+    let checkpoint_run = match (checkpoint_millis, native_recover) {
+        (None, _) => None,
+        (Some(_), Some(directory)) => Some(format!("{directory}/")),
+        (Some(_), None) => {
+            let root = match args.first("-metadir") {
+                Some(metadir) => metadir.to_string(),
+                None => match Path::new(spec_path).parent() {
+                    Some(parent) if Path::new(spec_path).is_absolute() => {
+                        format!("{}/states", parent.display())
+                    }
+                    _ => "states".into(),
+                },
+            };
+            let name = crate::time::format_metadir_date(started, printer.host.zone());
+            let run = if root.is_empty() {
+                name
+            } else {
+                tla_values::java_file_path(&format!("{root}/{name}"))
+            };
+            let directory = printer.host.current_dir().join(&run);
+            // TLC makes a directory of another name beside one that is there already.
+            if std::fs::symlink_metadata(&directory).is_ok() {
+                return report_not_native(printer, "-checkpoint into a metadir already there");
+            }
+            if tla_values::written::create_dir_all(&directory).is_err() {
+                if printer.is_debug || printer.host.platform() == Platform::Windows {
+                    return report_not_native(
+                        printer,
+                        "-checkpoint into a directory it can't make",
+                    );
+                }
+                let message = format!(
+                    "TLC could not make a directory {run} for the disk files it needs to write."
+                );
+                let message = if printer.is_tool {
+                    format!("@!@!@STARTMSG 2163:0 @!@!@\n{message}\n@!@!@ENDMSG 2163 @!@!@")
+                } else {
+                    message
+                };
+                printer.note(&format!(
+                    "Exception in thread \"main\" util.Assert$TLCRuntimeException: {message}\n\
+                     \tat util.Assert.fail(Assert.java:86)\n\
+                     \tat util.FileUtil.makeMetaDir(FileUtil.java:300)\n\
+                     \tat tlc2.TLC.handleParameters(TLC.java:1283)\n\
+                     \tat tlc2.TLC.main(TLC.java:320)"
+                ));
+                return 1;
+            }
+            Some(run)
+        }
+    };
+    // TLC opens dumps before printing its version or recovering, after expanding `${metadir}`.
     let dot = match dump {
         Some([word, _]) => Some(DotOptions::parse(word)),
         _ => None,
@@ -1757,6 +1868,13 @@ fn check_spec(
                     return report_not_native(
                         printer,
                         "-dfid with -dump into a file it can't keep",
+                    );
+                }
+                // Recovery can decline after writing the dump, so the original dump must be restorable.
+                if !is_kept && native_recover.is_some() {
+                    return report_not_native(
+                        printer,
+                        "-recover with -dump into a file it can't keep",
                     );
                 }
             }
@@ -2999,11 +3117,6 @@ fn check_spec(
             return report_not_native(printer, reason);
         }
     }
-    // TLC recovers without checking the assumptions again (`ModelChecker.modelCheckImpl`),
-    // which the search does as it starts.
-    if native_recover.is_some() && !ir.model.startup.assumptions.is_empty() {
-        return report_not_native(printer, "-recover of a spec with assumptions");
-    }
     // The search computes the initial states again to check the checkpoint against, which TLC
     // doesn't, so what the initial predicate or an initial state's checks print, write, run, set
     // in a register or draw at random would happen once more.
@@ -3037,32 +3150,9 @@ fn check_spec(
             "-recover of a spec whose initial states print, write, set registers or draw at random",
         );
     }
-    // The directory TLC checkpoints into, its metadir, as it names it in TLC_CHECKPOINT_START:
-    // the directory -recover names, with a separator, or one named for the start time
-    // (`FileUtil.makeMetaDir`) in -metadir, or in `states` in the spec's directory.
-    let checkpoint_run = checkpoint_millis.map(|_| match native_recover {
-        Some(directory) => format!("{directory}/"),
-        None => {
-            let root = match args.first("-metadir") {
-                Some(metadir) => metadir.to_string(),
-                None => match Path::new(spec_path).parent() {
-                    Some(parent) if Path::new(spec_path).is_absolute() => {
-                        format!("{}/states", parent.display())
-                    }
-                    _ => "states".into(),
-                },
-            };
-            // SimpleDateFormat("yy-MM-dd-HH-mm-ss") of the start.
-            let date = printer.date();
-            format!("{root}/{}", date[2..].replace([' ', ':'], "-"))
-        }
-    });
     let checkpoint = match (&checkpoint_run, checkpoint_millis) {
         (Some(run), Some(millis)) => {
             let directory = printer.host.current_dir().join(run);
-            if std::fs::create_dir_all(&directory).is_err() {
-                return report_not_native(printer, "-checkpoint into a directory it can't make");
-            }
             let every = if printer
                 .host
                 .get_variable("PROVE_IT_TEST_CHECKPOINT_EVERY_LEVEL")
@@ -3073,7 +3163,11 @@ fn check_spec(
                 std::time::Duration::from_millis(millis as u64)
             };
             printer.metadir = Some(directory.clone());
-            Some(tla_engine::checkpoint::CheckpointTo { directory, every })
+            Some(tla_engine::checkpoint::CheckpointTo {
+                directory,
+                every,
+                settings: run_settings,
+            })
         }
         _ => None,
     };
@@ -3293,7 +3387,7 @@ fn check_spec(
                             "-recover of a spec whose initial states TLC would warn of".to_owned()
                         });
                     }
-                    Event::Recovered(distinct, queued) => {
+                    Event::Recovered(distinct, queued, written) => {
                         is_recovered = true;
                         initial_generated = distinct;
                         let directory = recovering.as_deref().unwrap_or_default();
@@ -3302,6 +3396,16 @@ fn check_spec(
                             Level::None,
                             &format!("Starting recovery from checkpoint {directory}"),
                         );
+                        // TLC recovery requires a trace file for each worker.
+                        if written.workers != run_settings.workers {
+                            declined.get_or_insert_with(|| {
+                                "-recover with another number of workers than the checkpoint's"
+                                    .to_owned()
+                            });
+                        }
+                        if let Some(warning) = settings_warning(written, run_settings) {
+                            printer.print(2285, Level::Warning, &warning);
+                        }
                         printer.print(
                             2198,
                             Level::None,
@@ -6274,6 +6378,57 @@ fn is_trace_spec_written(args: &Parsed, spec_path: &str, platform: Platform) -> 
             && !args.has("-tool")
             && !args.has("-continue")
             && !name.contains("_TTrace"))
+}
+
+/// TLC cleanup follows symlinks inside `states`.
+fn clean_up(host: &dyn Host, spec_path: &str, args: &Parsed) -> Result<(), &'static str> {
+    if !host.is_file_system() {
+        return Ok(());
+    }
+    let current = host.current_dir();
+    let states = current.join("states");
+    let metadata = match std::fs::symlink_metadata(&states) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("-cleanup of a states directory it can't read"),
+    };
+    let read = states
+        .canonicalize()
+        .map_err(|_| "-cleanup of a states directory it can't read")?;
+    let inputs = [
+        Some(spec_path),
+        args.first("-config"),
+        args.first("-userFile"),
+    ];
+    if inputs.into_iter().flatten().any(|path| {
+        current
+            .join(path)
+            .canonicalize()
+            .is_ok_and(|path| path.starts_with(&read))
+    }) {
+        return Err("-cleanup of a states directory that holds the spec");
+    }
+    fn is_deletable(path: &Path, metadata: &std::fs::Metadata) -> bool {
+        if metadata.is_file() {
+            return true;
+        }
+        if !metadata.is_dir() || metadata.permissions().readonly() {
+            return false;
+        }
+        std::fs::read_dir(path).is_ok_and(|entries| {
+            entries.into_iter().all(|entry| {
+                entry.is_ok_and(|entry| {
+                    std::fs::symlink_metadata(entry.path())
+                        .is_ok_and(|metadata| is_deletable(&entry.path(), &metadata))
+                })
+            })
+        })
+    }
+    if !is_deletable(&states, &metadata) {
+        return Err("-cleanup of a states directory with a link, or what TLC can't delete");
+    }
+    tla_values::written::delete_tree(&states)
+        .map_err(|_| "-cleanup of a states directory it can't move")
 }
 
 // The paths TLC makes before it evaluates anything, which the replay doesn't see on the file

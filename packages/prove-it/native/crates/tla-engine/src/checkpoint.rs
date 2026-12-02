@@ -18,7 +18,7 @@ use crate::search::OUT_DEGREE_BUCKETS;
 pub const FILE_NAME: &str = "prove-it.chkpt";
 
 const MAGIC: &[u8; 8] = b"PVITCHK\0";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct CheckpointTo {
@@ -27,10 +27,19 @@ pub struct CheckpointTo {
     /// The least time between two checkpoints, taken as a level starts: TLC's `-checkpoint`
     /// minutes. Zero checkpoints at the start of every level.
     pub every: Duration,
+    pub settings: RunSettings,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunSettings {
+    pub seed: i64,
+    pub fingerprint_index: u64,
+    pub workers: u64,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Saved {
+    pub settings: RunSettings,
     /// What the search was of ([`identify`]): a checkpoint of another model, configuration or
     /// next-state relation, whose initial states may still be the same, doesn't recover.
     pub model: u64,
@@ -63,9 +72,11 @@ impl Saved {
 }
 
 /// What a checkpoint is of: FNV-1a of the IR's encoding, which holds the model, its configuration
-/// and every definition the search evaluates.
+/// and every definition the search evaluates except the seed. TLC allows a seed change on recovery.
 pub fn identify(ir: &tla_ir::Ir) -> u64 {
-    tla_ir::encode(ir)
+    let mut ir = ir.clone();
+    ir.model.random_seed = 0;
+    tla_ir::encode(&ir)
         .iter()
         .fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -80,6 +91,12 @@ pub fn file_in(directory: &Path) -> PathBuf {
 pub fn write(directory: &Path, saved: &Saved) -> io::Result<()> {
     let path = file_in(directory);
     let partial = directory.join(format!("{FILE_NAME}.tmp"));
+    // A declined check restores the previous checkpoint, including the absence of one.
+    for written in [&path, &partial] {
+        if tla_values::written::current().is_some() {
+            tla_values::written::keep_file(written)?;
+        }
+    }
     {
         let mut out = io::BufWriter::new(std::fs::File::create(&partial)?);
         write_to(&mut out, saved)?;
@@ -98,6 +115,9 @@ fn write_to(out: &mut impl Write, saved: &Saved) -> io::Result<()> {
     out.write_all(MAGIC)?;
     out.write_all(&VERSION.to_le_bytes())?;
     for value in [
+        saved.settings.seed as u64,
+        saved.settings.fingerprint_index,
+        saved.settings.workers,
         saved.model,
         saved.width,
         saved.key_width.unwrap_or(u64::MAX),
@@ -139,6 +159,11 @@ fn read_from(input: &mut impl Read) -> io::Result<Saved> {
     if u32::from_le_bytes(version) != VERSION {
         return Err(malformed("a checkpoint of another version"));
     }
+    let settings = RunSettings {
+        seed: read_u64(input)? as i64,
+        fingerprint_index: read_u64(input)?,
+        workers: read_u64(input)?,
+    };
     let model = read_u64(input)?;
     let width = read_u64(input)?;
     let key_width = Some(read_u64(input)?).filter(|&width| width != u64::MAX);
@@ -166,6 +191,7 @@ fn read_from(input: &mut impl Read) -> io::Result<Saved> {
         return Err(malformed("a checkpoint whose queue is past its states"));
     }
     Ok(Saved {
+        settings,
         model,
         width,
         key_width,
@@ -268,6 +294,11 @@ mod tests {
     #[test]
     fn reads_back_what_it_writes() {
         let saved = Saved {
+            settings: RunSettings {
+                seed: -5,
+                fingerprint_index: 4,
+                workers: 2,
+            },
             model: 3,
             width: 2,
             key_width: Some(1),
