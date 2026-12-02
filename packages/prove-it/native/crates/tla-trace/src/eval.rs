@@ -42,9 +42,9 @@ use crate::value::{
     SetClass, Text, TlcMessage, Value, compare, elements, equals, fail, fail_coded, fail_runtime,
     fail_with, failing_comparisons, find_key, from_store, holds_record_out_of_order,
     index_out_of_bounds, is_enumerable, java_set_class, lambda_as_function, lambda_as_tuple,
-    normalize, note_sorted, print_failure, push_set_element, set_of, settle_deep, sorted_function,
-    suppress_new_function_diagnostic, take_is_record_built, unnormalized, unsorted_failure,
-    written_function,
+    normalize, note_sorted, print_failure, push_set_element, set_of, settle_deep,
+    singleton_element, sorted_function, suppress_new_function_diagnostic, take_is_record_built,
+    unnormalized, unsorted_failure, written_function,
 };
 
 #[derive(Clone, Default)]
@@ -717,7 +717,7 @@ pub struct CallStack {
     pub is_unsorted: bool,
     /// How many set enumerations TLC fails to normalize the replay built.
     unsorted_built: usize,
-    pub(crate) scalar_state_at_value_failure: Option<bool>,
+    pub(crate) plain_state_at_value_failure: Option<bool>,
     /// TLC's error as it prints an initial state it failed to fingerprint, where printing it fails
     /// too: TLC reports it as an exception it didn't expect.
     pub unprintable: Option<TlcMessage>,
@@ -1029,6 +1029,7 @@ pub struct Evaluator<'ir> {
     pub(crate) repl: Option<ReplLine>,
     pub registers: Registers,
     pub register_writes: usize,
+    pub(crate) is_splitting_bound: bool,
     /// Whether a failure came from what a walk goes on to once a value is chosen, the rest of the
     /// predicate or the check of the state it gives, and passed no frame since: TLC's
     /// `getInitStates` and `getNextStates` call that from `Tool`, after the set's enumerator
@@ -1278,6 +1279,21 @@ thread_local! {
 /// no method of `Tool` or of the values it evaluates catches on the way.
 pub fn take_endless_recursion() -> bool {
     ENDLESS.replace(false)
+}
+
+pub fn substitute_overflows(ir: &Ir, position: usize) -> bool {
+    let Some(&index) = ir.model.startup.recursive_substitutes.get(position) else {
+        return false;
+    };
+    let mut evaluator = Evaluator::new(ir);
+    evaluator.call_stack = Some(CallStack::default());
+    let body = evaluator.definition(ir.definitions[index as usize]).body;
+    take_endless_recursion();
+    evaluator
+        .evaluate(body, &Context::default())
+        .is_err_and(|error| error.reason == "recursion too deep")
+        && take_endless_recursion()
+        && evaluator.printed.is_empty()
 }
 
 /// How many calls deeper a recursive function's argument, stepped by a constant, may go before it
@@ -2657,6 +2673,7 @@ impl<'ir> Evaluator<'ir> {
             repl: None,
             registers: Registers::default(),
             register_writes: 0,
+            is_splitting_bound: false,
             is_continued_failure: false,
             except_selected: None,
             is_except_placed: false,
@@ -3282,17 +3299,13 @@ impl<'ir> Evaluator<'ir> {
         if self.call_stack.is_none() {
             return self.evaluate_node(node, context);
         }
-        let scalar_state = self
+        let plain_state = self
             .current
             .iter()
             .chain(&self.next)
             .flatten()
-            .all(|value| {
-                matches!(
-                    value,
-                    Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
-                )
-            })
+            .all(|value| is_atom(value) || matches!(value, Value::Set(values)
+                if java_set_class(value) == Some(SetClass::Enumeration) && values.iter().all(is_atom)))
             && self
                 .call_stack
                 .as_ref()
@@ -3330,16 +3343,16 @@ impl<'ir> Evaluator<'ir> {
         }
         if let Some(stack) = &mut self.call_stack {
             if result.is_err() {
-                stack.scalar_state_at_value_failure = Some(
-                    stack.scalar_state_at_value_failure.unwrap_or(true)
-                        && scalar_state
+                stack.plain_state_at_value_failure = Some(
+                    stack.plain_state_at_value_failure.unwrap_or(true)
+                        && plain_state
                         && self.captures == 0,
                 );
             } else if stack.is_frozen
                 || matches!(&result, Ok(Value::Lazy(lazy))
                     if lazy.java_class != Some(SetClass::Overridden))
             {
-                stack.scalar_state_at_value_failure = Some(false);
+                stack.plain_state_at_value_failure = Some(false);
             }
         }
         let is_sourced = self.is_sourced(node);
@@ -3553,6 +3566,13 @@ impl<'ir> Evaluator<'ir> {
         if error.message.is_some() {
             let sets: Vec<NodeId> = match self.kind(node) {
                 NodeKind::Choose { set: Some(set), .. } => vec![*set],
+                NodeKind::FunctionConstruction { bounds, .. }
+                    if error.is_set_normalization
+                        && self.keeping_lazy == 0
+                        && bounds.len() == 1 =>
+                {
+                    vec![bounds[0].set]
+                }
                 NodeKind::SetFilter { bound, .. } => vec![bound.set],
                 NodeKind::Forall { bounds, .. }
                 | NodeKind::Exists { bounds, .. }
@@ -3788,6 +3808,16 @@ impl<'ir> Evaluator<'ir> {
             }
             _ => true,
         };
+        if error.is_set_normalization
+            && matches!(received, Value::Lazy(_))
+            && let Given::Element(Value::Int(_) | Value::Bool(_) | Value::Str(_)) = given
+            && let Some(chain) = crate::value::preserving_set_normalization(|| {
+                display_normalization_chain(&received, error)
+            })
+        {
+            self.fingerprint_chain(&chain, false, true);
+            return;
+        }
         self.mark_interval_unplaced(&received, receiver);
         self.mark_failing_member(None, &received, given, true);
         let is_receiver_sourced = receiver.is_some_and(|node| self.is_sourced(node));
@@ -6463,7 +6493,7 @@ impl<'ir> Evaluator<'ir> {
         let mut sizes = Vec::with_capacity(5);
         for _ in 0..if key.is_some() { 1 } else { 5 } {
             let drawn = self
-                .draw_subset_set("RandomSetOfSubsets", &values)
+                .draw_subset_set("RandomSetOfSubsets", &values, None)
                 .map_err(unfollowed)?;
             sizes.push(Value::Int(cardinality(&drawn).map_err(unfollowed)? as i32));
         }
@@ -6475,7 +6505,12 @@ impl<'ir> Evaluator<'ir> {
 
     /// `Randomization.RandomSubsetSet` and `Randomization.RandomSetOfSubsets`: their checks of
     /// the arguments, in order, and their draw.
-    fn draw_subset_set(&mut self, name: &str, values: &[Value]) -> Evaluated<Value> {
+    fn draw_subset_set(
+        &mut self,
+        name: &str,
+        values: &[Value],
+        lazy: Option<usize>,
+    ) -> Evaluated<Value> {
         let shown = if name == "RandomSetOfSubsets" {
             name
         } else {
@@ -6527,7 +6562,7 @@ impl<'ir> Evaluator<'ir> {
         if !is_enumerable(set) || !is_finite(set)? {
             return bad("third", "finite set", set);
         }
-        if !crate::random::subset_set_input_is_known(set) {
+        if lazy.is_none() && !crate::random::subset_set_input_is_known(set) {
             return fail("RandomSubsetSet of a value with untracked lazy normalization");
         }
         let size = cardinality(set)?;
@@ -6557,7 +6592,21 @@ impl<'ir> Evaluator<'ir> {
         let Some(random) = self.random.as_mut() else {
             return fail("a random draw where the evaluator doesn't follow TLC's generator");
         };
-        random_subset_set(random, count as u32, probability, set)
+        let sampled = random_subset_set(random, count as u32, probability, set)?;
+        if let Some(index) = lazy {
+            let lazy = self.lazy_prints.remove(index);
+            // HashSet.add fingerprints each sampled subset. An element of the singleton
+            // input is forced once if any sample contains it.
+            let used = elements(&sampled)?
+                .iter()
+                .any(|subset| matches!(subset, Value::Set(items) if !items.is_empty()));
+            if !used {
+                self.printed.truncate(lazy.start.0);
+            } else if lazy.thunk.is_some() {
+                self.cache_forced_function(&lazy.function);
+            }
+        }
+        Ok(sampled)
     }
 
     /// Computes the model's startup definitions as TLC does when it starts, after the
@@ -6708,6 +6757,18 @@ impl<'ir> Evaluator<'ir> {
 
     pub(crate) fn may_reach_unseen_effects(&mut self, node: NodeId) -> bool {
         self.may_reach(node, UNSEEN_EFFECTS)
+    }
+
+    pub(crate) fn start_assumptions(&mut self) -> Evaluated<()> {
+        self.compute_startup_drawing()?;
+        if let Some(effects) = &self.ir.model.startup.split_effects {
+            if self.random.map(|random| random.state()) != Some(effects.random_before) {
+                return fail("action bounds split from a different random generator state");
+            }
+            self.random = Some(JavaRandom::from_state(effects.random_after));
+        }
+        self.printed.clear();
+        Ok(())
     }
 
     pub(crate) fn compute_startup_drawing(&mut self) -> Evaluated<()> {
@@ -6958,8 +7019,8 @@ impl<'ir> Evaluator<'ir> {
     // TLCSet("pause", FALSE) do nothing.
     fn set_register(&mut self, key: Value, value: Value) -> Evaluated<()> {
         self.register_writes += 1;
-        if self.repl.is_some() {
-            return self.set_repl_register(key, value);
+        if self.repl.is_some() || self.is_splitting_bound {
+            return self.set_before_checker(key, value);
         }
         if let Value::Int(index) = key
             && index >= 0
@@ -7026,13 +7087,13 @@ impl<'ir> Evaluator<'ir> {
     }
 
     // TLCSet dereferences the absent simulator when writing a numbered register.
-    fn set_repl_register(&mut self, key: Value, value: Value) -> Evaluated<()> {
+    fn set_before_checker(&mut self, key: Value, value: Value) -> Evaluated<()> {
         match &key {
             Value::Int(index) if *index >= 0 => {
                 return as_java_failure(
                     TLC_SET,
                     Err(EvalError {
-                        reason: "TLCSet of a numbered register in the REPL".into(),
+                        reason: "TLCSet of a numbered register before the checker starts".into(),
                         message: Some(TlcMessage {
                             text: "Cannot invoke \"tlc2.tool.Simulator.setAllValues(int, tlc2.value.IValue)\" because \"tlc2.TLCGlobals.simulator\" is null".into(),
                             code: None,
@@ -8758,7 +8819,7 @@ impl<'ir> Evaluator<'ir> {
 
     // Whether the nesting that goes too deep is a recursion TLC never finishes, whose
     // `StackOverflowError` TLC reports as it is, as its evaluation stood when it overflowed: the
-    // innermost call is the whole body of the definition it calls, so each call makes the next.
+    // call is its definition's body or the first operand its body requires, so each call makes the next.
     // An operator's arguments are lazy (`getOpContext`), so a call evaluates nothing before the
     // next. A function's argument is evaluated and tested against the domain at each call
     // (`FcnLambdaValue.apply`), so only `F[x \in S] == F[x + c]` over Nat (c >= 0) or Int, which
@@ -8784,10 +8845,11 @@ impl<'ir> Evaluator<'ir> {
                 | StackFrame::Arguments(node) => self.node(*node).0,
             })
             .collect();
-        let Some(&innermost) = nodes.last() else {
-            return false;
-        };
-        nodes.iter().all(|&node| self.is_tool_frame(node)) && self.is_endless_call(innermost, stack)
+        nodes.iter().all(|&node| self.is_tool_frame(node))
+            && nodes
+                .iter()
+                .rev()
+                .any(|&node| self.is_endless_call(node, stack))
     }
 
     // Whether TLC evaluates a frame in `Tool` and the values it builds, without a Java method
@@ -8854,7 +8916,19 @@ impl<'ir> Evaluator<'ir> {
             Resolution::Definition(index) => {
                 let node = self.ir.definitions[index as usize];
                 let definition = self.definition(node);
-                (self.node(definition.body).0 == call
+                let mut first = definition.body;
+                while let NodeKind::Apply { name, args } = self.kind(first) {
+                    if let (Resolution::Builtin(index), [left, _]) =
+                        (name.resolution, args.as_slice())
+                        && !name.is_local
+                        && self.name(self.ir.builtins[index as usize].name) == "+"
+                    {
+                        first = *left;
+                    } else {
+                        break;
+                    }
+                }
+                (self.node(first).0 == call
                     && (!name.is_local
                         || matches!(definition.form, DefinitionForm::Function(_))
                             && definition.name == name.text))
@@ -10106,6 +10180,34 @@ impl<'ir> Evaluator<'ir> {
         self.lazy_prints.partition_point(|lazy| lazy.id < first)
     }
 
+    fn cache_forced_function(&self, function: &Rc<Function>) {
+        for frame in self.cached_frames.iter().filter_map(Weak::upgrade) {
+            if frame.cached.borrow().as_ref().is_some_and(|cached|
+                matches!(&cached.value, Value::Function(held) if Rc::ptr_eq(held, function)))
+            {
+                frame.holds_lazy_print.set(false);
+            }
+        }
+    }
+
+    fn pending_print_only(&self, function: &Rc<Function>) -> Option<usize> {
+        let first = self.forcing.as_ref()?.first;
+        let at = self.lazy_prints_from(first);
+        let [lazy] = &self.lazy_prints[at..] else {
+            return None;
+        };
+        let (start, reads, writes, random) = lazy.start;
+        let now = self.lazy_effects();
+        (self.is_in_assumptions
+            && Rc::ptr_eq(function, &lazy.function)
+            && lazy.end == now
+            && (reads, writes, random) == (now.1, now.2, now.3)
+            && self.printed[start..]
+                .iter()
+                .all(|event| matches!(event, crate::OutputEvent::Print(_))))
+        .then_some(at)
+    }
+
     fn lazy_effects(&self) -> Effects {
         (
             self.printed.len(),
@@ -11112,7 +11214,7 @@ impl<'ir> Evaluator<'ir> {
     // definition, an operator argument or a LET definition it names, as `context` binds them, but
     // one TLC evaluates once, a constant definition without parameters. A builtin passed as an
     // operator argument may be one.
-    fn has_effect(&self, node: NodeId, context: &Context) -> bool {
+    pub(crate) fn has_effect(&self, node: NodeId, context: &Context) -> bool {
         self.may_reach_in(node, context, &|kind, ir| {
             matches!(kind, NodeKind::Identifier(name) | NodeKind::Apply { name, .. }
                 if !name.is_local
@@ -13425,7 +13527,7 @@ impl<'ir> Evaluator<'ir> {
         context: &Context,
     ) -> Evaluated<Option<Rc<Vec<Value>>>> {
         if let Some(stack) = &mut self.call_stack {
-            stack.scalar_state_at_value_failure = Some(false);
+            stack.plain_state_at_value_failure = Some(false);
         }
         let rollback = rollback_filter_conversions();
         let cache = self.cache.clone();
@@ -13508,6 +13610,11 @@ impl<'ir> Evaluator<'ir> {
                 Value::Int(index) if index >= 0 => return undefined_register(&key),
                 _ => {}
             }
+        }
+        if self.is_splitting_bound
+            && (matches!(&key, Value::Int(index) if *index >= 0) || is_register_name(&key))
+        {
+            return undefined_register(&key);
         }
         if is_varying_tlc_get_key(&key) {
             self.varying_tlc_gets += 1;
@@ -13891,11 +13998,15 @@ impl<'ir> Evaluator<'ir> {
         // The operations that force a lazy function their arguments hold (`force_lazy_prints`).
         // Any other leaves a lazy function whose body printed as the evaluator built it where
         // TLC prints its lines later, or never, and declines.
+        let name = self.name(builtin.name);
+        let follows_lazy_argument = self.is_in_assumptions
+            && matches!(name, "DOMAIN" | "RandomSubsetSet" | "RandomSetOfSubsets");
         if builtin.flags & Builtin::TABLE != 0
-            || !matches!(
-                self.name(builtin.name),
-                "Print" | "PrintT" | "ToString" | "=" | "#" | "\\in" | "\\notin" | "@@"
-            )
+            || !(follows_lazy_argument
+                || matches!(
+                    name,
+                    "Print" | "PrintT" | "ToString" | "=" | "#" | "\\in" | "\\notin" | "@@"
+                ))
         {
             return self.builtin_value(index, operands, context);
         }
@@ -14257,7 +14368,11 @@ impl<'ir> Evaluator<'ir> {
                             for element in as_held(&set)? {
                                 let mut is_kept = false;
                                 for earlier in &kept {
-                                    if equals(earlier, &element)? {
+                                    if equals(earlier, &element).map_err(|mut error| {
+                                        error.is_set_reduction =
+                                            class_is_known && is_atom(earlier) && is_atom(&element);
+                                        error
+                                    })? {
                                         is_kept = true;
                                         break;
                                     }
@@ -14311,6 +14426,16 @@ impl<'ir> Evaluator<'ir> {
                 } else {
                     self.operand(&operands[0])?
                 };
+                if let Value::Function(inner) = &function
+                    && let Some(lazy) = self.pending_print_only(inner)
+                    && let Some((_, domain)) =
+                        self.lazy_domain_sets.get(&(Rc::as_ptr(inner) as usize))
+                {
+                    let domain = domain.clone();
+                    self.printed.truncate(self.lazy_prints[lazy].start.0);
+                    self.lazy_prints.remove(lazy);
+                    return Ok(domain);
+                }
                 if let Value::Function(inner) = &function
                     && self.kept_lazy.contains(&(Rc::as_ptr(inner) as usize))
                 {
@@ -14994,7 +15119,24 @@ impl<'ir> Evaluator<'ir> {
                 arity(2)?;
                 let lazy_body_effects_before = self.lazy_body_effects;
                 let left_value = self.operand(&operands[0])?;
+                let after_left = self.lazy_effects();
                 let right_value = self.operand(&operands[1])?;
+                let now = self.lazy_effects();
+                if self.is_assumption
+                    && let [lazy] = self.lazy_prints.as_mut_slice()
+                    && matches!(&left_value, Value::Function(function) if Rc::ptr_eq(function, &lazy.function))
+                    && after_left == lazy.end
+                    && (lazy.start.1, lazy.start.2, lazy.start.3) == (now.1, now.2, now.3)
+                    && lazy.start.0 < after_left.0
+                    && after_left.0 < now.0
+                    && self.printed[lazy.start.0..]
+                        .iter()
+                        .all(|event| matches!(event, crate::OutputEvent::Print(_)))
+                {
+                    // CombineFcn forces its left operand after both arguments have evaluated.
+                    self.printed[lazy.start.0..].rotate_left(after_left.0 - lazy.start.0);
+                    lazy.end = now;
+                }
                 self.force_lazy_prints(Force::Built(&[&left_value, &right_value]))?;
                 let is_order_known = [&left_value, &right_value].iter().all(|value| match value {
                     Value::Function(function) => function_order_is_known(function),
@@ -15030,8 +15172,8 @@ impl<'ir> Evaluator<'ir> {
                                 if !is_order_known
                                     || holds_unknown_function_order(&key)
                                     || holds_unknown_function_order(own_key)
-                                    || holds_unsorted(&key)
-                                    || holds_unsorted(own_key)
+                                    || (!error.is_set_normalization
+                                        && (holds_unsorted(&key) || holds_unsorted(own_key)))
                                 {
                                     error.message = None;
                                 }
@@ -15047,6 +15189,7 @@ impl<'ir> Evaluator<'ir> {
                     Ok((keys, values))
                 })();
                 if self.lazy_body_effects != lazy_body_effects_before
+                    && !self.is_assumption
                     && let Err(error) = &mut combined
                 {
                     error.message = None;
@@ -15163,7 +15306,23 @@ impl<'ir> Evaluator<'ir> {
                 // Print returns its second argument, whose lazy functions it prints a copy of too.
                 let is_named = matches!(&operands[0], Operand::Node(node, context)
                     if self.names_lazy_functions(*node, context, &mut Vec::new(), 16));
-                self.force_lazy_prints(Force::Copied(&values[0], values.get(1), is_named))?;
+                // SetEnumValue.deepCopy returns the set itself. Printing it builds a
+                // singleton's function in place, including the value cached by its thunk.
+                if name == "PrintT"
+                    && let Some(element @ Value::Function(function)) = singleton_element(&values[0])
+                    && let Some(lazy) = self
+                        .lazy_prints
+                        .iter()
+                        .find(|lazy| Rc::ptr_eq(&lazy.function, function))
+                {
+                    let is_cached = lazy.thunk.is_some();
+                    self.force_lazy_prints(Force::Built(&[element]))?;
+                    if is_cached {
+                        self.cache_forced_function(function);
+                    }
+                } else {
+                    self.force_lazy_prints(Force::Copied(&values[0], values.get(1), is_named))?;
+                }
                 let returned = if name == "Print" {
                     Some(values[1].clone())
                 } else {
@@ -15433,11 +15592,22 @@ impl<'ir> Evaluator<'ir> {
                     .iter()
                     .map(|operand| self.operand(operand))
                     .collect::<Evaluated<Vec<_>>>();
-                if self.lazy_body_effects > 0 {
+                let lazy = values.as_ref().ok().and_then(|values| {
+                    let Value::Function(function) = singleton_element(&values[2])? else {
+                        return None;
+                    };
+                    function
+                        .domain
+                        .iter()
+                        .chain(&function.range)
+                        .all(crate::random::subset_set_input_is_known)
+                        .then(|| self.pending_print_only(function))
+                        .flatten()
+                });
+                if self.lazy_body_effects > 0 && lazy.is_none() {
                     return fail("RandomSubsetSet after effects in a function TLC keeps lazy");
                 }
-                let values = values?;
-                let result = self.draw_subset_set(name, &values);
+                let result = self.draw_subset_set(name, &values?, lazy);
                 as_java_runtime_failure(
                     if name == "RandomSetOfSubsets" {
                         RANDOM_SET_OF_SUBSETS
@@ -16335,7 +16505,7 @@ impl<'ir> Evaluator<'ir> {
                 // As TLC processes the spec, before it has made its checker, TLCExt's
                 // `tlcGetOrDefault` finds no register for any key, and gives the default.
                 let old = match &key {
-                    _ if self.is_processing_constants && !is_set => None,
+                    _ if self.is_splitting_bound || self.is_processing_constants && !is_set => None,
                     Value::Int(index) if *index >= 0 => self
                         .registers
                         .numbered
@@ -17002,6 +17172,51 @@ fn evaluating_wrong<T>(form: &str, expected: &str, value: &Value) -> Evaluated<T
     )
 }
 
+// A mistyped membership prints the set in its error. Each constructor's toString
+// rethrows the failing sort with its own source.
+fn display_normalization_chain(value: &Value, error: &EvalError) -> Option<Vec<Value>> {
+    let parts: Vec<&Value> = match value {
+        Value::Unsorted(elements) => {
+            let failed = crate::value::normalize_unsorted_failure_twice(elements)?;
+            if failed.message != error.message {
+                return None;
+            }
+            let compared = failing_comparisons(|| {
+                crate::value::normalize_failure(elements).map_or(Ok(()), Err)
+            })
+            .err()?;
+            return Some(std::iter::once(value.clone()).chain(compared).collect());
+        }
+        Value::Lazy(lazy) if crate::value::has_java_set_representation(value) => match &***lazy {
+            Lazy::Subset(base) => vec![base],
+            Lazy::FunctionSet(domain, range) => vec![domain, range],
+            Lazy::Product(sets) => sets.iter().collect(),
+            Lazy::RecordSet(fields, _) => fields.iter().map(|(_, part)| part).collect(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut failing = parts
+        .into_iter()
+        .filter(|part| crate::sets::fails_member_display(part));
+    let part = failing.next()?;
+    if failing.next().is_some() {
+        return None;
+    }
+    Some(
+        std::iter::once(value.clone())
+            .chain(display_normalization_chain(part, error)?)
+            .collect(),
+    )
+}
+
+fn is_atom(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_)
+    )
+}
+
 fn is_scalar(value: &Value) -> bool {
     matches!(
         value,
@@ -17301,13 +17516,15 @@ fn to_trace_argument_error<T>(value: &Value) -> Evaluated<T> {
 pub(crate) fn check_merge_argument_format(value: &Value) -> Evaluated<()> {
     match value {
         Value::Unsorted(elements) => {
-            if elements
-                .iter()
-                .any(|element| check_merge_argument_format(element).is_err())
+            let error = unsorted_failure(elements);
+            if !error.is_named_normalization
+                && elements
+                    .iter()
+                    .any(|element| check_merge_argument_format(element).is_err())
             {
                 return fail("normalizing an @@ argument whose elements may fail to print");
             }
-            Err(unsorted_failure(elements))
+            Err(error)
         }
         Value::Set(elements) => elements.iter().try_for_each(check_merge_argument_format),
         Value::Function(function) => {

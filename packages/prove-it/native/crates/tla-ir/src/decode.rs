@@ -889,6 +889,19 @@ impl Decoder<'_> {
             }
             other => return self.error(format!("symmetry definition {other}")),
         };
+        let split_effects = if self.words.get(self.at) == Some(&-2) {
+            self.at += 1;
+            let random_before = self.long()?;
+            let random_after = self.long()?;
+            let count = self.count()?;
+            Some(crate::SplitEffects {
+                random_before,
+                random_after,
+                printed: (0..count).map(|_| self.text()).collect::<Decoded<_>>()?,
+            })
+        } else {
+            None
+        };
         let count = self.count()?;
         let assumptions = (0..count)
             .map(|_| Ok((node(self)?, self.text()?)))
@@ -962,6 +975,7 @@ impl Decoder<'_> {
             live_properties,
             specification,
             startup: Startup {
+                split_effects,
                 substitutes,
                 recursive_substitutes,
                 definitions,

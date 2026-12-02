@@ -2061,7 +2061,9 @@ impl<'a> Compiler<'a> {
         known: &Known,
         then: &mut Then<'_, 'a>,
     ) -> Compiling<Rest> {
-        let evaluate = self.compile(node, context)?.eval;
+        let evaluate = self
+            .compile_controlled(node, context, context.is_init)?
+            .eval;
         let rest = then(self, known)?;
         Ok(Some(step(move |machine, on_complete| {
             let value = evaluate(machine)?;

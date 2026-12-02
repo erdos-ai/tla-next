@@ -26,3 +26,18 @@ fn an_ir_without_the_cast_encodes_as_before() {
     let bytes = bytes();
     assert_eq!(encode(&decode(&bytes).unwrap()), bytes);
 }
+
+#[test]
+fn effects_of_splitting_the_next_state_relation_round_trip() {
+    let mut ir = decode(&bytes()).unwrap();
+    let text = ir.texts.len() as tla_ir::TextId;
+    ir.texts.push("the bound".into());
+    ir.model.startup.split_effects = Some(tla_ir::SplitEffects {
+        printed: vec![text],
+        random_before: 0x123456789abc,
+        random_after: 0xfedcba987654,
+    });
+    let decoded = decode(&encode(&ir)).unwrap();
+    assert_eq!(decoded.model.startup, ir.model.startup);
+    assert_eq!(decoded.texts[text as usize], ir.texts[text as usize]);
+}

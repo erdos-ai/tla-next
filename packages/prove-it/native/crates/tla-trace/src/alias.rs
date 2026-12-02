@@ -186,6 +186,12 @@ impl Rebuilder<'_> {
             }
         };
         let context = run(evaluator.scope_context(ir.model.scope))?;
+        if trace.is_successor_lost
+            && let Ok(node) = &body
+            && evaluator.has_effect(*node, &context)
+        {
+            return unsupported("with effects during recovery of a lost successor");
+        }
         let states = &trace.states;
         let state = |position: usize| states[position].values.iter().cloned().map(Some).collect();
         // Each state as the record of its variables TLC binds Trace to, in the order of the
@@ -212,6 +218,11 @@ impl Rebuilder<'_> {
         // states, so an alias that uses the registers those rebuilds set reads them part way.
         let (reads, writes) = (evaluator.register_reads, evaluator.register_writes);
         for position in 0..states.len() {
+            if trace.is_successor_lost && position + 1 == states.len() {
+                aliases.push(Alias::State);
+                output.push(Vec::new());
+                break;
+            }
             let next = match position + 1 {
                 after if after < states.len() => after,
                 _ => cycle_start.unwrap_or(position),

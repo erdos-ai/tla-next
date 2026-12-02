@@ -1813,6 +1813,9 @@ impl Compiler<'_> {
                     || self.is_kept_draw_print_operand(operand.node, &operand.context)
                     || self.is_random_set_cardinality(operand.node)
                     || self.is_applied_test_draws(operand.node)
+                    || matches!(self.node(operand.node).1, NodeKind::Apply { name, .. }
+                        if self.is_plain_builtin(name, "Append")
+                            && self.is_evaluated_as_tlc(operand.node, &operand.context))
                     || matches!(self.ir.nodes.arena[operand.node as usize].kind,
                     NodeKind::Apply { name, .. } if !name.is_local
                         && matches!(name.resolution, Resolution::Builtin(index)
@@ -3621,11 +3624,32 @@ impl Compiler<'_> {
             .fold(guard.footprint, |footprint, variable| {
                 footprint.merge(&Footprint::prime(variable))
             });
+        let fingerprint_order = (operand.context.is_walked
+            && !operand.context.is_init
+            && matches!(guard.shape, Shape::Constant(TRUE))
+            && self.ir.model.view.is_none()
+            && self.ir.model.startup.symmetry.is_none())
+        .then(|| {
+            self.ir
+                .tlc_order
+                .iter()
+                .map(|&variable| variable as usize)
+                .collect::<Vec<_>>()
+        });
         let guard = guard.eval;
         Ok(Compiled {
             is_boolean: true,
             ..leaf(
                 eval(move |machine| match machine.is_successor_seen {
+                    None if machine.assigned as usize == machine.next.len()
+                        && !machine.next.contains(&crate::machine::UNASSIGNED)
+                        && let Some(order) = &fingerprint_order =>
+                    {
+                        machine
+                            .fingerprints
+                            .get_state(&machine.store, &machine.next, order)?;
+                        Ok(TRUE)
+                    }
                     None => Err(Bail(
                         "PickSuccessor of a successor TLC fingerprints incomplete",
                     )),

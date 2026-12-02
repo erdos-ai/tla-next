@@ -137,6 +137,7 @@ pub struct Startup {
     pub symmetry: Option<StartupSymmetry>,
     /// The exception Tool.getActions throws after computing symmetry, or an unsupported split.
     pub next_failure: Outcome<Option<String>>,
+    pub split_random: Option<(u64, u64)>,
     pub assumptions: Vec<(Eval, String, NodeId)>,
 }
 
@@ -1483,6 +1484,7 @@ impl EngineContext {
                 })
                 .transpose()?,
             next_failure: next_split_failure(compiler, ir),
+            split_random: model.startup.split_effects.as_ref().map(|effects| (effects.random_before, effects.random_after)),
             assumptions: model
                 .startup
                 .assumptions
@@ -1791,9 +1793,11 @@ impl EngineContext {
             }
             _ => vec![None; model.atoms.len()],
         };
-        let next = model
+        let use_split =
+            model.startup.split_effects.is_some() && matches!(startup.next_failure, Ok(None));
+        let mut next = model
             .next
-            .filter(|_| !matches!(startup.next_failure, Ok(Some(_))))
+            .filter(|_| !use_split && !matches!(startup.next_failure, Ok(Some(_))))
             .map(|next| {
                 compiler.compile_action(
                     next,
@@ -1826,7 +1830,7 @@ impl EngineContext {
                         ActionOptions {
                             is_init: false,
                             is_shortcut: model.is_warning_enabled,
-                            can_print: compiler.simulation.is_some(),
+                            can_print: compiler.simulation.is_some() || use_split,
                         },
                         "an action",
                     ) {
@@ -1837,6 +1841,19 @@ impl EngineContext {
                 (steps.len() == actions.len()).then_some(steps)
             }
         };
+        if use_split {
+            let Some(steps) = actions.clone() else {
+                return Err(CompileError::Decline(
+                    "an action split at startup whose body cannot be evaluated".into(),
+                ));
+            };
+            next = Some(Arc::new(move |machine, on_complete| {
+                for step in &steps {
+                    step(machine, on_complete)?;
+                }
+                Ok(())
+            }));
+        }
         let is_diameter_searched = compiler.is_diameter_read;
         if is_diameter_searched && !compiler.is_native {
             return Err(CompileError::Bail(DIAMETER_SEARCHED.into()));
@@ -2048,23 +2065,21 @@ fn resolve_id(ir: &Ir, node: NodeId) -> NodeId {
     id
 }
 
-// TLC prints a warning its liveness checker meets evaluating an atom (Tool's OPCODE_exc prints
-// 2144 for an EXCEPT's missing path, enabledUnchangedImpl 2143 for an UNCHANGED that doesn't
-// hold) between what the checker reports, unless MP's history of warnings already holds it; the
-// engine doesn't place it there, so an atom's evaluation that warns fails instead, as an atom
-// that may fail to evaluate.
+// State and ENABLED evaluations can replay a slot's warnings each time TLC reads it.
 fn guard_atom_warnings(atom: Atom) -> Atom {
-    let guard = |evaluate: Eval| -> Eval {
+    let wrap = |evaluate: Eval, can_collect: bool| -> Eval {
         Arc::new(move |machine: &mut Machine<'_>| {
             let outer = machine.guarding_atom_warnings;
-            machine.guarding_atom_warnings = true;
+            machine.guarding_atom_warnings = !(can_collect && machine.collecting_atom_warnings);
             let result = evaluate(machine);
             machine.guarding_atom_warnings = outer;
             result
         })
     };
+    let guard = |evaluate| wrap(evaluate, false);
+    let collect = |evaluate| wrap(evaluate, true);
     match atom {
-        Atom::State(evaluate) => Atom::State(guard(evaluate)),
+        Atom::State(evaluate) => Atom::State(collect(evaluate)),
         Atom::LevelState(evaluate) => Atom::LevelState(guard(evaluate)),
         Atom::LevelAction { action, subscript } => Atom::LevelAction {
             action: guard(action),
@@ -2090,7 +2105,7 @@ fn guard_atom_warnings(atom: Atom) -> Atom {
             piece,
         },
         Atom::Enabled { run, steps } => Atom::Enabled {
-            run: run.map(guard),
+            run: run.map(collect),
             steps: steps.map(|steps| EnabledSteps {
                 subscript: guard(steps.subscript),
                 ..steps

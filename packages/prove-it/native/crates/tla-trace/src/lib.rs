@@ -33,7 +33,10 @@ pub fn get_startup_texts(
 ) -> Vec<Box<[u16]>> {
     eval::Evaluator::get_startup_texts(ir, definitions, interned)
 }
-pub use eval::{Registers, debug_exception, is_jvm_charset, take_endless_recursion, terse_text};
+pub use eval::{
+    Registers, debug_exception, is_jvm_charset, substitute_overflows, take_endless_recursion,
+    terse_text,
+};
 pub use failure::{
     Assumption, Failure, FailureState, FingerprintFailure, Incomplete, Replay,
     SIMULATED_ACTION_PROPERTY_FAILED, SIMULATED_INVARIANT_FAILED, SimulatedFailure, Site,
@@ -41,7 +44,7 @@ pub use failure::{
 };
 pub use postcondition::{Checked, CounterExample, PostconditionInputs, Stats, Verdict};
 pub use pretty::pretty_print;
-pub use print::{format_printed, format_units, format_value};
+pub use print::{format_print, format_printed, format_units, format_value};
 pub use rebuild::Rebuilder;
 pub use repl::{Held, Replied, Reply};
 pub use split::{Described, SPLIT_BOUND_EFFECTS, SpecDescription, add_actions, add_spec};
@@ -83,9 +86,7 @@ pub struct Trace {
     /// What TLC prints after the trace, as it rebuilds a violation's trace once more
     /// (`traceOutput`); for a trace of one state, what the initial predicate printed.
     pub trace_output: Vec<crate::OutputEvent>,
-    /// Whether TLC failed to find the violating successor of the initial state again, where the
-    /// caller let it (`Rebuilder::keep_lost_successor`): the trace then holds the initial state,
-    /// and TLC fails with a NullPointerException as it prints the successor (`printTrace`).
+    /// The final state is the held successor that TLC failed to recover by replay.
     pub is_successor_lost: bool,
     pub(crate) quiet_prefixes: Option<Vec<bool>>,
 }

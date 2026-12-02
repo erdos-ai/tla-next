@@ -289,6 +289,7 @@ pub fn get_outcome(outcome: &SearchOutcome) -> HostValue {
         }
         SearchOutcome::ConfigError { message } => declined(message),
         SearchOutcome::StartupException { message } => declined(message),
+        SearchOutcome::SubstituteTooDeep(_) => declined(tla_engine::search::TOO_DEEP_SUBSTITUTE),
         SearchOutcome::AssumptionViolated { name } => {
             declined(&format!("the assumption {name} is false"))
         }

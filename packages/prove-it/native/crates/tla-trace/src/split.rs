@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use tla_ir::{
     Action, AtomKind, Bound, Builtin, Definition, DefinitionForm, EnabledActions, Index,
@@ -53,6 +54,8 @@ struct Closure {
 
 struct Splitter<'e, 'ir> {
     evaluator: &'e mut Evaluator<'ir>,
+    effects: Option<tla_ir::SplitEffects<String>>,
+    has_effects: bool,
     scopes: Vec<(Option<Index>, TextId, Added)>,
     nodes: Vec<Node>,
 }
@@ -69,26 +72,47 @@ const SPLIT_EFFECTS: &str = "TLC's actions whose split prints, draws or sets a r
 pub const SPLIT_BOUND_EFFECTS: &str =
     "TLC's actions whose split prints, draws or sets a register in an \\E's bound";
 
+fn split_error(error: Unsupported, had_effects: bool) -> Unsupported {
+    if had_effects {
+        Unsupported(SPLIT_BOUND_EFFECTS.into())
+    } else {
+        error
+    }
+}
+
 pub fn add_actions(ir: &Ir) -> Result<Ir, Unsupported> {
     let mut ir = ir.clone();
     // A spec without variables has no behaviors, and the IR's next-state relation stands for none.
     if !ir.model.actions.is_empty() || ir.model.is_labelled || ir.variables.is_empty() {
         return Ok(ir);
     }
-    let (actions, enabled, scopes, nodes) = {
+    let (actions, enabled, scopes, nodes, effects) = {
         let mut evaluator = Evaluator::new(&ir);
-        if let Err(error) = evaluator.compute_startup() {
+        if let Err(error) = evaluator.compute_startup_drawing() {
             return Err(Unsupported(format!(
                 "TLC's actions of a model whose startup fails: {}",
                 error.reason
             )));
         }
+        let random = evaluator
+            .random
+            .take()
+            .expect("the startup generator")
+            .state();
         let mut splitter = Splitter {
+            effects: Some(tla_ir::SplitEffects {
+                printed: Vec::new(),
+                random_before: random,
+                random_after: random,
+            }),
             evaluator: &mut evaluator,
+            has_effects: false,
             scopes: Vec::new(),
             nodes: Vec::new(),
         };
-        let actions = splitter.split_next()?;
+        let actions = splitter.split_next();
+        let effects = splitter.effects.take().filter(|_| splitter.has_effects);
+        let actions = actions.map_err(|error| split_error(error, effects.is_some()))?;
         let enabled: Vec<EnabledActions> = ir
             .model
             .atoms
@@ -117,7 +141,7 @@ pub fn add_actions(ir: &Ir) -> Result<Ir, Unsupported> {
                 }
             })
             .collect();
-        (actions, enabled, splitter.scopes, splitter.nodes)
+        (actions, enabled, splitter.scopes, splitter.nodes, effects)
     };
     let mut writer = Writer::new(&mut ir);
     let scopes: Vec<Scope> = scopes
@@ -132,7 +156,8 @@ pub fn add_actions(ir: &Ir) -> Result<Ir, Unsupported> {
                 },
             })
         })
-        .collect::<Result<_, Unsupported>>()?;
+        .collect::<Result<_, Unsupported>>()
+        .map_err(|error| split_error(error, effects.is_some()))?;
     let actions = actions
         .into_iter()
         .map(|action| Action {
@@ -144,11 +169,21 @@ pub fn add_actions(ir: &Ir) -> Result<Ir, Unsupported> {
             definition: action.definition,
         })
         .collect();
+    let effects = effects.map(|effects| tla_ir::SplitEffects {
+        random_before: effects.random_before,
+        random_after: effects.random_after,
+        printed: effects
+            .printed
+            .iter()
+            .map(|text| writer.text(text))
+            .collect(),
+    });
     let first = ir.nodes.arena.len() as NodeId;
     ir.nodes.top.extend(first..first + nodes.len() as NodeId);
     ir.nodes.arena.extend(nodes);
     ir.scopes.extend(scopes);
     ir.model.actions = actions;
+    ir.model.startup.split_effects = effects;
     for (atom, actions) in ir.model.atoms.iter_mut().zip(enabled) {
         if let AtomKind::Enabled { .. } = atom.kind {
             ir.model.is_labelled |= matches!(actions, EnabledActions::Some(_));
@@ -192,7 +227,9 @@ pub fn add_spec(ir: &Ir, description: &SpecDescription) -> Result<Ir, Unsupporte
             )));
         }
         let mut splitter = Splitter {
+            effects: None,
             evaluator: &mut evaluator,
+            has_effects: false,
             scopes: Vec::new(),
             nodes: Vec::new(),
         };
@@ -572,8 +609,15 @@ impl Splitter<'_, '_> {
         place: &Place,
         closure: Option<&Closure>,
     ) -> Result<Option<Vec<SplitAction>>, Unsupported> {
-        let mut sets = Vec::with_capacity(bounds.len());
-        for bound in bounds {
+        let mut sets: Vec<Rc<Vec<Value>>> = Vec::with_capacity(bounds.len());
+        for (index, bound) in bounds.iter().enumerate() {
+            if index > 0
+                && self.evaluator.resolved(bound.set)
+                    == self.evaluator.resolved(bounds[index - 1].set)
+            {
+                sets.push(sets[index - 1].clone());
+                continue;
+            }
             let Ok(set) = self
                 .evaluate_bound(bound.set, &place.context)?
                 .and_then(|set| elements(&set))
@@ -813,31 +857,48 @@ impl Splitter<'_, '_> {
         node: NodeId,
         context: &Context,
     ) -> Result<Evaluated<Value>, Unsupported> {
-        let seed = self.evaluator.ir.model.random_seed;
-        let random = self
-            .evaluator
-            .random
-            .replace(tla_values::random::JavaRandom::seeded(seed));
-        let effects = |evaluator: &Evaluator<'_>| {
-            (
-                evaluator.printed.len(),
-                evaluator.random.as_ref().map(|random| random.state()),
-                evaluator.varying_tlc_gets,
-            )
-        };
-        let before = effects(self.evaluator);
-        let writes = self.evaluator.register_writes;
-        let value = self.evaluator.evaluate(node, context);
-        let after = effects(self.evaluator);
-        self.evaluator.random = random;
-        // TLCSet of a register as TLC starts finds neither a worker's thread nor a checker
-        // (`TLCGetSet.TLCSet`), and TLC takes the relation whole where it fails, as the engine
-        // does where the split refuses.
-        if self.evaluator.register_writes != writes {
-            return Err(Unsupported(SPLIT_EFFECTS.into()));
-        }
-        if after != before {
+        use tla_values::random::JavaRandom;
+        let evaluator = &mut self.evaluator;
+        let generator = self.effects.as_ref().map_or_else(
+            || JavaRandom::seeded(evaluator.ir.model.random_seed),
+            |effects| JavaRandom::from_state(effects.random_after),
+        );
+        let random = evaluator.random.replace(generator);
+        let printed = evaluator.printed.len();
+        let reads = evaluator.varying_tlc_gets;
+        let writes = evaluator.register_writes;
+        evaluator.is_splitting_bound = true;
+        let value = evaluator.evaluate(node, context);
+        evaluator.is_splitting_bound = false;
+        let after = std::mem::replace(&mut evaluator.random, random)
+            .expect("the bound's generator")
+            .state();
+        let had_effects = evaluator.printed.len() != printed || after != generator.state();
+        let wrote = evaluator.register_writes != writes;
+        if evaluator.varying_tlc_gets != reads
+            || wrote && !evaluator.registers.properties.is_empty()
+        {
             return Err(Unsupported(SPLIT_BOUND_EFFECTS.into()));
+        }
+        if (had_effects || wrote) && value.as_ref().is_err_and(|error| error.message.is_none()) {
+            return Err(Unsupported(SPLIT_BOUND_EFFECTS.into()));
+        }
+        if had_effects || wrote && value.is_ok() {
+            self.has_effects = true;
+            let Some(effects) = &mut self.effects else {
+                return Err(Unsupported(SPLIT_BOUND_EFFECTS.into()));
+            };
+            for event in evaluator.printed.drain(printed..) {
+                match event {
+                    crate::OutputEvent::Print(values) => {
+                        effects.printed.push(crate::format_print(&values))
+                    }
+                    crate::OutputEvent::Warning(_) => {
+                        return Err(Unsupported(SPLIT_BOUND_EFFECTS.into()));
+                    }
+                }
+            }
+            effects.random_after = after;
         }
         Ok(value)
     }

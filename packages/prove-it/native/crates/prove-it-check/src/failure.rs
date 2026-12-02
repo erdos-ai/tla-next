@@ -612,6 +612,13 @@ pub(crate) fn print_call_stack(printer: &mut Printer, ir: &Ir, call_stack: &[Sou
     );
 }
 
+pub(crate) struct FailedAssumption<'a> {
+    pub position: u32,
+    pub failed_startup: &'a [bool],
+    pub printed: &'a [crate::trace::PrintedOutput],
+    pub default_stack: bool,
+}
+
 /// Prints TLC's report of the assumption at `position` that failed to evaluate as TLC started,
 /// after what the assumptions printed before it failed that the run hasn't, and returns the
 /// status TLC exits with, or why the run isn't native yet. `printed` is what the run printed of
@@ -620,12 +627,16 @@ pub(crate) fn print_call_stack(printer: &mut Printer, ir: &Ir, call_stack: &[Sou
 pub fn print_assumption_failure(
     printer: &mut Printer,
     ir: &Ir,
-    position: u32,
-    failed_startup: &[bool],
-    printed: &[crate::trace::PrintedOutput],
+    assumption: FailedAssumption<'_>,
     workers: usize,
     start: Instant,
 ) -> Result<i32, String> {
+    let FailedAssumption {
+        position,
+        failed_startup,
+        printed,
+        default_stack,
+    } = assumption;
     let reads_files = printer
         .host
         .is_file_system()
@@ -639,7 +650,10 @@ pub fn print_assumption_failure(
             rebuilder.set_searched_failing(failed_startup);
             tla_trace::take_endless_recursion();
             let failure = rebuilder.evaluate_assumption(position, printer.is_tool);
-            Ok(if is_endless(&failure) {
+            Ok(if is_endless(&failure)
+                || matches!(&failure, Err(Unsupported(reason)) if reason == "evaluating the assumption again: recursion too deep")
+                    && rebuilder.assumption_overflows(position, default_stack)
+            {
                 None
             } else {
                 Some(failure?)
@@ -725,7 +739,13 @@ fn print_overflow(
         stop.site,
         Site::Invariant(_) | Site::ActionConstraint(_) | Site::Constraint(_)
     );
-    if !(stop.site == Site::Next || is_successor && stop.states.len() >= 2) {
+    // DoInitFunctor keeps enumerating initial states after an invariant overflows.
+    let is_initial = (stop.site == Site::Init
+        || matches!(stop.site, Site::InitialInvariant(_))
+            && crate::dot::is_literal_initial_assignment(ir))
+        && stop.statistics.generated <= 1
+        && !crate::dump_trace::is_drawing(ir);
+    if !(is_initial || stop.site == Site::Next || is_successor && stop.states.len() >= 2) {
         return Err(
             "a recursion that overflows TLC's stack as it computes the initial states".into(),
         );
@@ -760,10 +780,31 @@ fn print_overflow(
                 "a recursion too deep that may end, or that TLC may report otherwise".into(),
             ));
         }
+        if stop.site == Site::Init {
+            return Ok(Vec::new());
+        }
         let trace = rebuilder.rebuild(stop.store, states, actions, Ending::Kept)?;
         labelled(&mut rebuilder, ir, &trace, None, is_plain)
     })?;
     printer.outcome.status = Some("error");
+    if is_initial {
+        if let Some(step) = steps.first() {
+            let state = step
+                .view
+                .clone()
+                .unwrap_or_else(|| crate::trace::format_variables(&step.variables));
+            printer.report(
+                2102,
+                &format!("{STACK_OVERFLOW_MESSAGE}\nWhile working on the initial state:\n{state}"),
+            );
+        } else {
+            printer.report(code::GENERAL, STACK_OVERFLOW_MESSAGE);
+        }
+        print_call_stack(printer, ir, &[]);
+        print_statistics(printer, &stop.statistics, start);
+        print_finished(printer, start);
+        return Ok(FAILURE_SPEC_EVAL);
+    }
     printer.report(code::SYSTEM_STACK_OVERFLOW, STACK_OVERFLOW_MESSAGE);
     printer.print(
         code::BEHAVIOR_UP_TO_THIS_POINT,

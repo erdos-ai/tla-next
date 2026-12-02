@@ -250,9 +250,7 @@ impl<'ir> Rebuilder<'ir> {
         self.violation_random = Some(random);
     }
 
-    /// Lets a trace of an invariant violation of two states end at the initial state where TLC
-    /// fails to find the successor again from its generator, and the spec neither prints nor sets
-    /// a register: the trace is then `Trace::is_successor_lost`.
+    /// Keep the held successor and replay output when TLC cannot recover the last step.
     pub fn keep_lost_successor(&mut self) {
         self.is_lost_successor_kept = true;
     }
@@ -367,7 +365,8 @@ impl<'ir> Rebuilder<'ir> {
         ending: Ending,
         is_checked: bool,
     ) -> Result<Trace, Unsupported> {
-        let Some(first) = self.rebuild_pass(store, states, actions, ending, is_checked, true)?
+        let Some(first) =
+            self.rebuild_pass(store, states, actions, ending, is_checked, Replay::Print)?
         else {
             return Ok(Trace {
                 states: Vec::new(),
@@ -380,41 +379,47 @@ impl<'ir> Rebuilder<'ir> {
         // counterexample its postconditions read: the spec prints again, as the registers then
         // are, and sets them again.
         let ir = self.evaluator.ir;
-        let again =
-            if !matches!(ending, Ending::Lasso) && first.rebuilt.len() > 1 && is_effectful(ir) {
-                // TLC's second rebuild resets the generator with the thread's current state set, so
-                // it draws from a seed this rebuild doesn't follow: what it prints or sets then isn't
-                // followed.
-                let is_drawing = ir.builtins.iter().any(|builtin| {
-                    matches!(
-                        &*ir.texts[builtin.name as usize],
-                        "RandomElement"
-                            | "RandomSubset"
-                            | "RandomSubsetSet"
-                            | "RandomSetOfSubsets"
-                            | "TestRandomSetOfSubsets"
-                    )
-                });
-                let registers = format!("{:?}", self.evaluator.registers);
-                let output: Option<Vec<crate::OutputEvent>> = self
-                    .rebuild_pass(store, states, actions, ending, false, false)?
-                    .map(|pass| {
-                        pass.initial_output
-                            .into_iter()
-                            .chain(pass.outputs.into_iter().flatten())
-                            .collect()
-                    });
-                let is_effective = output.as_ref().is_some_and(|output| !output.is_empty())
-                    || format!("{:?}", self.evaluator.registers) != registers;
-                if is_drawing && is_effective {
-                    return Err(Unsupported(
-                        "the second rebuild of a trace of a spec that draws at random".into(),
-                    ));
-                }
-                output
+        let again = if !matches!(ending, Ending::Lasso)
+            && first.rebuilt.len() > 1
+            && is_effectful(ir)
+            && !(first.is_successor_lost && states.len() > 2)
+        {
+            let is_drawing = ir.builtins.iter().any(|builtin| {
+                matches!(
+                    &*ir.texts[builtin.name as usize],
+                    "RandomElement"
+                        | "RandomSubset"
+                        | "RandomSubsetSet"
+                        | "RandomSetOfSubsets"
+                        | "TestRandomSetOfSubsets"
+                )
+            });
+            let registers = format!("{:?}", self.evaluator.registers);
+            let replay = if first.is_successor_lost {
+                let random = self.evaluator.random.as_ref().expect("the failed draw");
+                Replay::AfterLost(random.state())
             } else {
-                None
+                Replay::CounterExample
             };
+            let output: Option<Vec<crate::OutputEvent>> = self
+                .rebuild_pass(store, states, actions, ending, false, replay)?
+                .map(|pass| {
+                    pass.initial_output
+                        .into_iter()
+                        .chain(pass.outputs.into_iter().flatten())
+                        .collect()
+                });
+            let is_effective = output.as_ref().is_some_and(|output| !output.is_empty())
+                || format!("{:?}", self.evaluator.registers) != registers;
+            if is_drawing && is_effective && !first.is_successor_lost {
+                return Err(Unsupported(
+                    "the second rebuild of a trace of a spec that draws at random".into(),
+                ));
+            }
+            output
+        } else {
+            None
+        };
         Ok(compose(first, again, ending))
     }
 
@@ -432,8 +437,22 @@ impl<'ir> Rebuilder<'ir> {
         actions: &[Option<u32>],
     ) -> Result<Trace, Unsupported> {
         let registers = self.evaluator.registers.clone();
-        let rebuilt = self.rebuild_pass(store, states, actions, Ending::Violation, false, false);
-        let held = self.rebuild_pass(store, states, actions, Ending::Violation, false, false);
+        let rebuilt = self.rebuild_pass(
+            store,
+            states,
+            actions,
+            Ending::Violation,
+            false,
+            Replay::CounterExample,
+        );
+        let held = self.rebuild_pass(
+            store,
+            states,
+            actions,
+            Ending::Violation,
+            false,
+            Replay::CounterExample,
+        );
         self.evaluator.registers = registers;
         self.evaluator.printed.clear();
         let (Some(mut rebuilt), Some(mut held)) = (rebuilt?, held?) else {
@@ -458,8 +477,9 @@ impl<'ir> Rebuilder<'ir> {
         actions: &[Option<u32>],
         ending: Ending,
         is_checked: bool,
-        is_first: bool,
+        replay: Replay,
     ) -> Result<Option<Pass>, Unsupported> {
+        let is_first = matches!(replay, Replay::Print);
         let evaluator = &mut self.evaluator;
         let ir = evaluator.ir;
         let width = ir.variables.len();
@@ -525,13 +545,17 @@ impl<'ir> Rebuilder<'ir> {
                 Ending::Kept => states.len() > 1,
                 Ending::Lasso => true,
             };
-        evaluator.random = is_drawing.then(|| {
-            if is_initial_rebuilt {
-                JavaRandom::seeded(ir.model.random_seed)
-            } else {
-                JavaRandom::from_state(self.startup_random)
-            }
-        });
+        evaluator.random = if matches!(replay, Replay::AfterLost(_)) {
+            seeded(first)?
+        } else {
+            is_drawing.then(|| {
+                if is_initial_rebuilt {
+                    JavaRandom::seeded(ir.model.random_seed)
+                } else {
+                    JavaRandom::from_state(self.startup_random)
+                }
+            })
+        };
         let violation_random = self
             .violation_random
             .filter(|_| matches!(self.key, Key::State));
@@ -595,8 +619,9 @@ impl<'ir> Rebuilder<'ir> {
             // unless the walk that recovered the state before it drew, which seeds the generator
             // for the state it walks from.
             let is_last_held = is_first && is_held && position + 2 == states.len() && !is_drawn;
-            evaluator.random = match violation_random {
-                Some(random) if is_initial_held || is_last_held => {
+            evaluator.random = match (replay, violation_random) {
+                (Replay::AfterLost(random), _) => Some(JavaRandom::from_state(random)),
+                (_, Some(random)) if is_initial_held || is_last_held => {
                     Some(JavaRandom::from_state(random))
                 }
                 _ => seeded(pair[0])?,
@@ -629,23 +654,39 @@ impl<'ir> Rebuilder<'ir> {
             }
             is_drawn = evaluator.random.as_ref().map(JavaRandom::state) != random;
             let Some(state) = found else {
-                if (is_initial_held || is_last_held) && is_drawing && violation_random.is_some() {
-                    // TLC prints the initial state it holds, and fails to print the successor it
-                    // didn't find, having checked nothing of it. After another state it stops.
-                    if is_initial_held && self.is_lost_successor_kept && !is_effectful(ir) {
-                        evaluator.random = None;
-                        evaluator.printed.clear();
-                        return Ok(Some(Pass {
-                            rebuilt,
-                            steps,
-                            initial_output,
-                            outputs,
-                            is_successor_lost: true,
-                        }));
+                if is_last_held && is_drawing && violation_random.is_some()
+                    || matches!(replay, Replay::AfterLost(_))
+                {
+                    if !self.is_lost_successor_kept {
+                        return unsupported(
+                            "a violating successor TLC fails to find again from its generator",
+                        );
                     }
-                    return unsupported(
-                        "a violating successor TLC fails to find again from its generator",
-                    );
+                    // printTrace holds the successor for the preceding ALIAS, and, after a
+                    // non-initial predecessor, prints that held state as a standalone error.
+                    let held = pair[1]
+                        .iter()
+                        .map(|&id| from_store(store, id))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if (ir.model.alias.is_some() || !is_initial_held && is_first)
+                        && held.iter().any(|value| {
+                            matches!(value, Value::Set(_) | Value::Function(_) | Value::Lazy(_))
+                        })
+                    {
+                        return unsupported(
+                            "a lost successor whose values the store cannot print as TLC held them",
+                        );
+                    }
+                    rebuilt.push(held);
+                    steps.push(None);
+                    outputs.push(std::mem::take(&mut evaluator.printed));
+                    return Ok(Some(Pass {
+                        rebuilt,
+                        steps,
+                        initial_output,
+                        outputs,
+                        is_successor_lost: true,
+                    }));
                 }
                 return unsupported(format!(
                     "no step from state {} is the trace's next",
@@ -696,6 +737,13 @@ impl<'ir> Rebuilder<'ir> {
             is_successor_lost: false,
         }))
     }
+}
+
+#[derive(Clone, Copy)]
+enum Replay {
+    Print,
+    CounterExample,
+    AfterLost(u64),
 }
 
 struct Pass {
@@ -790,6 +838,7 @@ fn compose(pass: Pass, again: Option<Vec<crate::OutputEvent>>, ending: Ending) -
     let recovered = count - known;
     let trace_output = match again {
         Some(again) => again,
+        None if is_successor_lost => Vec::new(),
         None if known > 0 => initial_output
             .iter()
             .chain(outputs.iter().flatten())

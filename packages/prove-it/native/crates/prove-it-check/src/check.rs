@@ -1399,6 +1399,11 @@ impl Reporter for Relay<'_> {
         {
             self.send_print(None);
         }
+        if let Some(effects) = &self.ir.model.startup.split_effects {
+            for &text in &effects.printed {
+                self.send_print(Some(self.ir.texts[text as usize].to_string()));
+            }
+        }
         for message in self.startup_messages.drain(..) {
             let _ = self.sender.send(Event::StartupMessage(message));
         }
@@ -3237,6 +3242,12 @@ fn check_spec(
             Err(_) => {}
         }
     }
+    if args.distributed && ir.model.startup.split_effects.is_some() {
+        return report_not_native(
+            printer,
+            "distributed workers evaluating action bounds with effects",
+        );
+    }
     if let Some(dot) = &dot {
         if let Some(why) = decline_dot(&ir, dot) {
             return report_not_native(printer, why);
@@ -4041,6 +4052,7 @@ fn check_spec(
             | SearchOutcome::AssumptionViolated { .. }
             | SearchOutcome::ConfigError { .. }
             | SearchOutcome::StartupException { .. }
+            | SearchOutcome::SubstituteTooDeep(_)
             | SearchOutcome::AssumptionFailed { .. }
     );
     if is_continued && dfid.is_some() && !is_stateless {
@@ -4450,9 +4462,18 @@ fn check_spec(
             return print_assumption_failure(
                 printer,
                 &ir,
-                position,
-                &failed_startup,
-                &assumed_printed,
+                crate::failure::FailedAssumption {
+                    position,
+                    failed_startup: &failed_startup,
+                    printed: &assumed_printed,
+                    default_stack: !is_java_launch
+                        && crate::front::JVM_OPTION_VARIABLES.into_iter().all(|name| {
+                            printer
+                                .host
+                                .get_variable(name)
+                                .is_none_or(|options| options.is_empty())
+                        }),
+                },
                 workers,
                 start,
             )
@@ -4492,6 +4513,26 @@ fn check_spec(
                 Some(coded) => print_coded_failure(printer, &coded, start),
                 None => report_not_native(printer, "a configuration error without TLC's code"),
             };
+        }
+        SearchOutcome::SubstituteTooDeep(position) => {
+            if !on_search_stack(|| tla_trace::substitute_overflows(&ir, position)) {
+                return report_not_native(
+                    printer,
+                    &format!(
+                        "the engine declined: {}",
+                        tla_engine::search::TOO_DEEP_SUBSTITUTE
+                    ),
+                );
+            }
+            set_startup_thrown(
+                printer,
+                Thrown::StackOverflow,
+                is_sany_warned,
+                is_tlcext_declined,
+            );
+            printer.report(code::SYSTEM_STACK_OVERFLOW, STACK_OVERFLOW_MESSAGE);
+            print_finished(printer, start);
+            return crate::failure::ERROR;
         }
         SearchOutcome::StartupException { message } => {
             let message = format!("{}{message}", tla_front::errors::UNEXPECTED_HEAD);
@@ -6183,16 +6224,29 @@ pub(crate) fn print_violation(
     // `printTraceAndStop` reports what `printTrace` throws on the successor it didn't find, and
     // the run ends as after the trace.
     if trace.is_successor_lost {
-        if !trace.dumped.is_empty() {
-            return Ok(report_not_native(
-                printer,
-                "-dumpTrace of a trace whose successor TLC fails to find again",
-            ));
+        let lost = trace.states.last().ok_or(NOT_IN_IR)?;
+        for line in &lost.output {
+            printer.replayed(ir, line)?;
         }
-        printer.report(
-            code::GENERAL,
-            "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.NullPointerException\n: Cannot read field \"state\" because \"currentStateInfo\" is null",
-        );
+        if trace.states.len() > 2 {
+            printer.report(
+                code::FAILED_TO_RECOVER_INIT,
+                "Failed to recover the initial state from its fingerprint.",
+            );
+            printer.report(code::TLC_BUG, "This is probably a TLC bug(5).");
+            let text = lost
+                .view
+                .clone()
+                .unwrap_or_else(|| format_variables(&lost.variables));
+            printer.print(code::STATE_PRINT_1, Level::State, &format!(":\n{text}"));
+            return Ok(1);
+        }
+        let receiver = if ir.model.alias.is_some() {
+            "current"
+        } else {
+            "currentStateInfo"
+        };
+        printer.report(code::GENERAL, &format!("TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.NullPointerException\n: Cannot read field \"state\" because \"{receiver}\" is null"));
     }
     // -dumpTrace's postconditions write their files as TLC checks them, then the trace
     // exploration spec's, before the configuration's (`Spec.getPostConditionSpecs`); TLC stops
@@ -6396,7 +6450,12 @@ fn trace_labels<'i>(
     trace: &PrintedTrace,
 ) -> Result<Vec<&'i str>, &'static str> {
     let mut labels = vec!["Initial predicate"];
-    for state in trace.states.iter().skip(1) {
+    for state in trace
+        .states
+        .iter()
+        .take(trace.states.len() - usize::from(trace.is_successor_lost))
+        .skip(1)
+    {
         let action = state
             .action
             .ok_or("a step whose action the rebuilt trace lacks")?;

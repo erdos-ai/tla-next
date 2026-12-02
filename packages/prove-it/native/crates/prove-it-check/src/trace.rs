@@ -11,6 +11,7 @@ use tla_values::{Id, Store};
 use crate::dump_trace::{DumpedFile, TraceDumps};
 use crate::plain::{Variable, to_plain};
 use crate::stack::on_search_stack;
+pub(crate) use tla_trace::format_print;
 use tla_trace::pretty_print;
 
 pub(crate) type PrintedOutput = tla_trace::OutputEvent<String>;
@@ -33,8 +34,7 @@ pub struct PrintedTrace {
     /// lasso violates.
     pub loop_action: Option<u32>,
     pub violated: Option<Vec<usize>>,
-    /// Whether TLC fails to find the violating successor of the initial state again, and so
-    /// prints the initial state alone (`Trace::is_successor_lost`).
+    /// Whether TLC could not recover the final state for its trace.
     pub is_successor_lost: bool,
 }
 
@@ -285,11 +285,13 @@ fn rebuild(
             if let Some(group) = recorded.symmetry {
                 rebuilder.set_symmetry(group);
             }
-            // TLC fails as it prints a successor of an invariant violation it didn't find again,
-            // having printed the initial state, before any ALIAS or postcondition reads it.
-            if matches!(kind, ViolationKind::Invariant(_))
-                && ir.model.alias.is_none()
+            if matches!(
+                kind,
+                ViolationKind::Invariant(_) | ViolationKind::ActionProperty(_)
+            ) && !recorded.is_simulated
+                && !recorded.is_continued
                 && postconditions.is_none()
+                && dumps.is_none_or(TraceDumps::is_empty)
             {
                 rebuilder.keep_lost_successor();
             }
@@ -348,6 +350,15 @@ fn rebuild(
             } else {
                 rebuilder.alias(&trace, cycle_start, prefixes.as_deref(), writing.is_tool)?
             };
+            if trace.is_successor_lost
+                && aliases
+                    .as_ref()
+                    .is_some_and(|aliases| aliases.output.iter().any(|lines| !lines.is_empty()))
+            {
+                return Err(Unsupported(
+                    "an ALIAS that prints while TLC recovers a lost successor".into(),
+                ));
+            }
             let views = if ir.model.print_view.is_some() {
                 trace
                     .states
@@ -389,7 +400,8 @@ fn rebuild(
                 kind,
                 ViolationKind::InitialInvariant(_) | ViolationKind::InitialPredicate(_)
             );
-            let has_worker_alias = !is_initial
+            let has_worker_alias = !trace.is_successor_lost
+                && !is_initial
                 && !recorded.is_simulated
                 && !recorded.is_continued
                 && matches!(
@@ -698,14 +710,6 @@ fn check_prepared(
 
 fn pretty(text: &str) -> String {
     pretty_print(&text.encode_utf16().collect::<Vec<_>>())
-}
-
-pub(crate) fn format_print(texts: &[String]) -> String {
-    texts
-        .iter()
-        .map(|text| pretty(text))
-        .collect::<Vec<_>>()
-        .join("  ")
 }
 
 /// Whether two values TLC compares (`TLCState.isUnchanged`) are equal exactly where their texts

@@ -5810,6 +5810,7 @@ impl<'a> Lowering<'a> {
             && predicates.is_empty()
             && symmetry.is_none();
         Ok(Startup {
+            split_effects: None,
             substitutes,
             recursive_substitutes,
             definitions,

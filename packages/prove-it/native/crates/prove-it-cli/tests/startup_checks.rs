@@ -204,3 +204,27 @@ Spec == Machine(Init, Next, [[a |-> 1] EXCEPT !.b = 2])",
         );
     }
 }
+
+#[test]
+fn declines_a_finite_countdown_with_a_configured_jvm_stack() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/startup_checks/assumption-recursion-past-tlc-stack");
+    let directory =
+        std::env::temp_dir().join(format!("prove-it-countdown-stack-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("a directory");
+    for file in ["M.tla", "M.cfg"] {
+        copy_fixture_entry(&source.join(file), &directory.join(file));
+    }
+    for variable in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .args(["-workers", "1", "-fp", "0", "-noGenerateSpecTE", "M"])
+            .current_dir(&directory)
+            .env(variable, "-Xss16m")
+            .output()
+            .expect("the binary runs");
+        assert_eq!(output.status.code(), Some(1), "{variable}");
+        assert!(output.stdout.is_empty(), "{variable}");
+        assert_eq!(output.stderr, b"prove-it: not native yet: an assumption that fails to evaluate: evaluating the assumption again: recursion too deep\n", "{variable}");
+    }
+    std::fs::remove_dir_all(directory).expect("removed");
+}

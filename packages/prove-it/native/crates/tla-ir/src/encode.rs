@@ -275,6 +275,14 @@ fn encode_here(ir: &Ir) -> Vec<u8> {
             }
         }
     }
+    if let Some(effects) = &startup.split_effects {
+        words.push(-2);
+        for state in [effects.random_before, effects.random_after] {
+            words.extend([state as i32, (state >> 32) as i32]);
+        }
+        words.push(effects.printed.len() as i32);
+        words.extend(effects.printed.iter().map(|&text| text as i32));
+    }
     words.push(startup.assumptions.len() as i32);
     for &(assumption, name) in &startup.assumptions {
         words.extend([offset(assumption), name as i32]);

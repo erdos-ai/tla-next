@@ -13,6 +13,10 @@ pub(crate) fn has_single_initial_assignment(
     {
         return false;
     }
+    is_literal_initial_assignment(ir)
+}
+
+pub(crate) fn is_literal_initial_assignment(ir: &Ir) -> bool {
     let kind = |node: NodeId| &ir.nodes.arena[node as usize].kind;
     let init = match kind(ir.model.init) {
         NodeKind::Identifier(name) if let Resolution::Definition(index) = name.resolution => {

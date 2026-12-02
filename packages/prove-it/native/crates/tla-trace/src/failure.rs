@@ -1,4 +1,4 @@
-use tla_ir::{AtomKind, DefinitionForm, NodeId, NodeKind, SourceRange, TextId};
+use tla_ir::{AtomKind, DefinitionForm, NodeId, NodeKind, Resolution, SourceRange, TextId};
 use tla_values::fingerprint::{Fingerprints, Polynomial};
 use tla_values::{Id, Store};
 
@@ -375,6 +375,60 @@ pub struct Assumption {
     pub random: u64,
 }
 
+// A literal countdown retains the conditional and operator calls at every step. The pinned
+// JVM's default stack overflows well below 6,000 such calls, including after JIT warmup.
+fn countdown_overflows(evaluator: &Evaluator<'_>, index: u32, arguments: &[NodeId]) -> bool {
+    let def = evaluator.definition(evaluator.ir.definitions[index as usize]);
+    let (DefinitionForm::Operator(params), [argument]) = (&def.form, arguments) else {
+        return false;
+    };
+    let ([param], NodeKind::Number(start)) = (&params[..], evaluator.kind(*argument)) else {
+        return false;
+    };
+    let NodeKind::If {
+        condition,
+        alternative,
+        ..
+    } = *evaluator.kind(def.body)
+    else {
+        return false;
+    };
+    let parameter_and_literal = |node, operator| {
+        if let NodeKind::Apply { name, args } = evaluator.kind(node)
+            && !name.is_local
+            && let Resolution::Builtin(i) = name.resolution
+            && let builtin = &evaluator.ir.builtins[i as usize]
+            && builtin.flags
+                & (tla_ir::Builtin::EXTERNAL_CLASS
+                    | tla_ir::Builtin::DECLINED
+                    | tla_ir::Builtin::TABLE)
+                == 0
+            && evaluator.name(builtin.name) == operator
+            && let [left, right] = &args[..]
+            && matches!(evaluator.kind(*left), NodeKind::Identifier(n) if n.is_local && n.text == param.name)
+            && let NodeKind::Number(n) = *evaluator.kind(*right)
+        {
+            Some(i64::from(n))
+        } else {
+            None
+        }
+    };
+    let NodeKind::Apply { name, args } = evaluator.kind(alternative) else {
+        return false;
+    };
+    let [next] = &args[..] else { return false };
+    if name.is_local || name.resolution != Resolution::Definition(index) {
+        return false;
+    }
+    let (Some(end), Some(step)) = (
+        parameter_and_literal(condition, "="),
+        parameter_and_literal(*next, "-"),
+    ) else {
+        return false;
+    };
+    step > 0 && i64::from(*start) - end >= 6_000 * step
+}
+
 impl<'ir> Rebuilder<'ir> {
     /// Replays a DFID implied action that failed, retaining the expression stack.
     pub fn dfid_action_failure(
@@ -624,8 +678,7 @@ impl<'ir> Rebuilder<'ir> {
         evaluator.next = vec![None; width];
         evaluator.level = 0;
         evaluator.is_tool = Some(is_tool);
-        run(evaluator.compute_startup_drawing())?;
-        evaluator.printed.clear();
+        run(evaluator.start_assumptions())?;
         evaluator.is_in_assumptions = true;
         let assumed = Self::check_assumption_after(evaluator, position);
         evaluator.is_in_assumptions = false;
@@ -840,6 +893,59 @@ impl<'ir> Rebuilder<'ir> {
             .collect()
     }
 
+    /// Follows only the operand TLC must evaluate first, even when startup failed to cache it.
+    pub fn assumption_overflows(&mut self, position: u32, default_stack: bool) -> bool {
+        let evaluator = self.evaluator();
+        let Some(&(mut node, _)) = evaluator
+            .ir
+            .model
+            .startup
+            .assumptions
+            .get(position as usize)
+        else {
+            return false;
+        };
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(node) {
+            node = match evaluator.kind(node) {
+                NodeKind::Identifier(name) if !name.is_local => {
+                    let Resolution::Definition(index) = name.resolution else {
+                        return false;
+                    };
+                    let def = evaluator.definition(evaluator.ir.definitions[index as usize]);
+                    if !matches!(&def.form, DefinitionForm::Operator(params) if params.is_empty()) {
+                        return false;
+                    }
+                    def.body
+                }
+                NodeKind::FunctionApplication { function, .. } => *function,
+                NodeKind::Tuple(parts) if !parts.is_empty() => parts[0],
+                NodeKind::Apply { name, args } if !name.is_local => match name.resolution {
+                    Resolution::Builtin(index)
+                        if !args.is_empty()
+                            && evaluator.ir.builtins[index as usize].flags
+                                & (tla_ir::Builtin::EXTERNAL_CLASS
+                                    | tla_ir::Builtin::DECLINED
+                                    | tla_ir::Builtin::TABLE)
+                                == 0
+                            && matches!(
+                                evaluator.name(evaluator.ir.builtins[index as usize].name),
+                                "=" | "+" | "-"
+                            ) =>
+                    {
+                        args[0]
+                    }
+                    Resolution::Definition(index) if default_stack => {
+                        return countdown_overflows(evaluator, index, args);
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            };
+        }
+        true
+    }
+
     /// Evaluates again the assumption at `position` of the model's assumptions, which failed to
     /// evaluate as TLC started, after the startup's definitions, and returns TLC's report of it
     /// (`checkAssumptions`), with what the assumptions before it printed and what it printed
@@ -873,8 +979,7 @@ impl<'ir> Rebuilder<'ir> {
         evaluator.is_tool = Some(is_tool);
         // The startup printed its definitions and the assumptions before this one already, and
         // those set what the registers hold when TLC evaluates this one.
-        run(evaluator.compute_startup_drawing())?;
-        evaluator.printed.clear();
+        run(evaluator.start_assumptions())?;
         evaluator.is_starting = true;
         evaluator.is_in_assumptions = true;
         let failure = Self::evaluate_assumption_after(evaluator, position, node, name);
@@ -1768,14 +1873,16 @@ impl<'ir> Rebuilder<'ir> {
         // next-state relation that fails in a method of a value with a source fails before TLC
         // fingerprints any successor of the expansion that holds such a set; elsewhere such a
         // failure is TLC's where the replay found no state it fails to fingerprint or print.
-        let local_normalization = error.is_set_normalization
-            && error.message.as_ref().is_some_and(|message| {
-                (message.code == Some(JAVA_METHOD_FAILED)
-                    && error.runtime_exception == RuntimeException::Runtime)
-                    || (message.is_eval_exception
-                        && error.runtime_exception == RuntimeException::Runtime)
-            })
-            && call_stack.scalar_state_at_value_failure == Some(true)
+        let reduced_union = site == Site::Init
+            && error.is_set_reduction
+            && matches!(call_stack.frames.last(), Some(StackFrame::Node(node))
+                if matches!(&ir.nodes.arena[*node as usize].kind, NodeKind::Apply { name, .. }
+                    if !name.is_local && ir.texts[name.text as usize].as_ref() == "UNION"));
+        let local_normalization = (reduced_union || error.is_set_normalization
+            && error.runtime_exception == RuntimeException::Runtime
+            && error.message.as_ref().is_some_and(|message|
+                message.code == Some(JAVA_METHOD_FAILED) || message.is_eval_exception))
+            && call_stack.plain_state_at_value_failure == Some(true)
             && call_stack.unfollowed.is_none()
             && call_stack.unprintable.is_none()
             && call_stack.fingerprint.is_none()

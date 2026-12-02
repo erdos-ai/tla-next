@@ -93,19 +93,11 @@ describe("CLI exit codes match TLC", () => {
     expect(getExitCode(`${recursion}\nASSUME R(0) = 0\n${STEP}`)).toBe(255);
   });
 
-  it("declines a stack overflow as TLC computes the initial states", () => {
+  it("exits with 75 for a stack overflow as TLC computes the initial states", () => {
     const recursion = "RECURSIVE R(_)\nR(n) == R(n + 1)";
     const config = "INIT Init\nNEXT Next\nINVARIANT Inv";
-    expectRunDeclined(
-      `${recursion}\nInit == x = R(0)\nNext == x' = x`,
-      "INIT Init\nNEXT Next",
-      "the engine stopped: recursion too deep: a recursion that overflows TLC's stack as it computes the initial states",
-    );
-    expectRunDeclined(
-      `${recursion}\n${STEP}\nInv == R(0) = 0`,
-      config,
-      "the engine stopped: recursion too deep: a recursion that overflows TLC's stack as it computes the initial states",
-    );
+    expect(getExitCode(`${recursion}\nInit == x = R(0)\nNext == x' = x`)).toBe(75);
+    expect(getExitCode(`${recursion}\n${STEP}\nInv == R(0) = 0`, config)).toBe(75);
   });
 
   it("exits with the status of an error in the liveness check of an initial state", async () => {

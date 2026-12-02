@@ -2321,6 +2321,15 @@ impl<'a> Compiler<'a> {
     }
 
     pub(crate) fn compile(&mut self, node: NodeId, context: &Context) -> Compiling<Compiled> {
+        self.compile_controlled(node, context, false)
+    }
+
+    fn compile_controlled(
+        &mut self,
+        node: NodeId,
+        context: &Context,
+        initial_guard: bool,
+    ) -> Compiling<Compiled> {
         if self.null_substituted.contains(&node) {
             return Ok(constant(TRUE));
         }
@@ -2329,7 +2338,14 @@ impl<'a> Compiler<'a> {
         let result = if self.depth > MAXIMUM_EXPANSION {
             unsupported("expansion too deep")
         } else {
-            let inner = if context.can_print && !self.is_evaluated_as_tlc(node, context) {
+            let builds_function = initial_guard
+                && matches!(self.node(node).1,
+                NodeKind::FunctionApplication { function, .. } if matches!(self.node(*function).1,
+                    NodeKind::FunctionConstruction { is_recursive: false, bounds, .. } if self.is_reduced_bounds(bounds)));
+            let inner = if context.can_print
+                && !builds_function
+                && !self.is_evaluated_as_tlc(node, context)
+            {
                 context.without_print()
             } else {
                 context.clone()
@@ -2594,6 +2610,11 @@ impl<'a> Compiler<'a> {
                         // engine may evaluate a set TLC keeps lazy another way, which shows only
                         // where it prints or draws.
                         // TLC evaluates DOMAIN's operand once, as it evaluates DOMAIN.
+                        "Append" => self.is_plain_builtin(name, "Append") && args.iter().all(|&arg| {
+                            !self.may_have_effect_in(arg, context, &mut HashSet::new())
+                                || !self.may_be_lazy(arg, &mut HashSet::new())
+                                    && !self.may_keep_effect_lazy(arg, context, &mut HashSet::new())
+                        }),
                         "DOMAIN" => matches!(args.as_slice(), [function] if self.is_test_draws(*function)),
                         "\\in" | "\\notin" | "\\subseteq" | "Cardinality" => {
                             !args.iter().any(|&arg| {

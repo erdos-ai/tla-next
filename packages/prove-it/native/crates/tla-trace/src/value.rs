@@ -979,6 +979,16 @@ pub(crate) fn unnormalized(set: &Value) -> Option<Vec<Value>> {
     written_of(elements).map(|written| written.to_vec())
 }
 
+pub(crate) fn singleton_element(value: &Value) -> Option<&Value> {
+    let Value::Set(set) = value else { return None };
+    let [element] = set.as_slice() else {
+        return None;
+    };
+    (set.java_class == Some(SetClass::Enumeration)
+        && written_of(set).is_none_or(|written| written.len() == 1))
+    .then_some(element)
+}
+
 thread_local! {
     static NORMALIZATION_JOURNALS: RefCell<Vec<Vec<Unnormalized>>> = const { RefCell::new(Vec::new()) };
     static IS_JOURNALING: Cell<bool> = const { Cell::new(false) };
@@ -2577,10 +2587,13 @@ pub(crate) fn holds_unnormalizable_part(value: &Value) -> bool {
     false
 }
 
-// The text of a value TLC names in a failure (`toString`): where it is a set enumeration TLC fails
-// to normalize, that failure, and the evaluator declines one that holds such a set deeper.
+// Printing a singleton needs no comparisons before its element's toString.
 fn named_text(value: &Value, reason: &str) -> Evaluated<String> {
-    if let Value::Unsorted(elements) = value {
+    let mut shown = value;
+    while let Some(element) = singleton_element(shown) {
+        shown = element;
+    }
+    if let Value::Unsorted(elements) = shown {
         let mut error = unsorted_failure(elements);
         error.is_named_normalization = true;
         return Err(error);

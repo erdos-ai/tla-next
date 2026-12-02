@@ -387,6 +387,10 @@ pub fn check_simulation(
     };
     let simulated = match started {
         Ok(simulated) => simulated,
+        Err(SearchOutcome::SubstituteTooDeep(_)) => {
+            let reason = tla_engine::search::TOO_DEEP_SUBSTITUTE;
+            return report_not_native(printer, &format!("the engine declined: {reason}"));
+        }
         Err(SearchOutcome::Declined(reason)) => {
             return report_not_native(printer, &format!("the engine declined: {reason}"));
         }
@@ -400,9 +404,12 @@ pub fn check_simulation(
             return print_assumption_failure(
                 printer,
                 ir,
-                position,
-                &failed_startup,
-                &assumed_printed,
+                crate::failure::FailedAssumption {
+                    position,
+                    failed_startup: &failed_startup,
+                    printed: &assumed_printed,
+                    default_stack: false,
+                },
                 workers,
                 start,
             )

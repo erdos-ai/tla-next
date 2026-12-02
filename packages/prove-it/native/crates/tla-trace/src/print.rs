@@ -54,6 +54,14 @@ pub fn format_printed(value: &Value) -> String {
     java_text(&value_units(value, true))
 }
 
+pub fn format_print(texts: &[String]) -> String {
+    texts
+        .iter()
+        .map(|text| crate::pretty_print(&text.encode_utf16().collect::<Vec<_>>()))
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
 pub(crate) fn value_units(value: &Value, printed: bool) -> Vec<u16> {
     render(value, printed).text
 }

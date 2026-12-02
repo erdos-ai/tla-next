@@ -689,6 +689,8 @@ pub enum SearchOutcome {
     /// The engine doesn't take the model, for this reason, before producing any state or
     /// reporting anything.
     Declined(String),
+    /// The recursive constant substitute at this position reached the engine's depth bound.
+    SubstituteTooDeep(usize),
     /// The assumption TLC reports by this name is false (2104).
     AssumptionViolated {
         name: String,
@@ -4979,10 +4981,15 @@ use unconfirmed::Unconfirmed;
 
 /// Why the engine declines a substitute it stops at its depth bound as it starts, where TLC may
 /// overflow its stack, which ends its startup (EC.SYSTEM_STACK_OVERFLOW).
-const TOO_DEEP_SUBSTITUTE: &str =
+pub const TOO_DEEP_SUBSTITUTE: &str =
     "unsupported: a substitute whose recursion may overflow TLC's stack as it starts";
 
 const SUBSTITUTE_RECURSION: u32 = 50;
+
+enum RefusedStartup {
+    Definition(usize),
+    Substitute(usize),
+}
 
 fn run_startup(
     machine: &mut Machine<'_>,
@@ -4990,7 +4997,7 @@ fn run_startup(
     settings: &Settings,
     skip_assumptions: bool,
     reporter: &mut dyn Reporter,
-    refused: &mut Option<usize>,
+    refused: &mut Option<RefusedStartup>,
 ) -> Outcome<Unconfirmed> {
     let is_native = settings.is_violation_reported;
     let take = |machine: &mut Machine<'_>| {
@@ -5014,12 +5021,15 @@ fn run_startup(
     // calls nest: under a 2 MB thread stack `S(n) == IF n = 0 THEN 0 ELSE S(n - 1) + 1`
     // evaluates at 900 calls and overflows at 1,000, `F[i \in Nat]` of the same shape overflows
     // at 800, and one whose body reaches the next call through eight operators overflows at 150.
-    for evaluate in &startup.recursive_substitutes {
+    for (position, evaluate) in startup.recursive_substitutes.iter().enumerate() {
         let output_at = machine.output.len();
         let result = machine.within_recursion(SUBSTITUTE_RECURSION, |machine| evaluate(machine));
         machine.output.truncate(output_at);
         if let Err(Bail(crate::machine::TOO_DEEP)) = result {
             machine.is_processing_constants = false;
+            if is_native {
+                *refused = Some(RefusedStartup::Substitute(position));
+            }
             return Err(Bail(TOO_DEEP_SUBSTITUTE));
         }
     }
@@ -5050,7 +5060,7 @@ fn run_startup(
                 .then(|| reporter.computes_left_startup(position, printed, before.1))
                 .flatten()
             else {
-                *refused = Some(position);
+                *refused = Some(RefusedStartup::Definition(position));
                 return Err(Bail(LEFT_STARTUP));
             };
             machine.output.extend(
@@ -5344,6 +5354,14 @@ fn run_startup(
             delegated: None,
             definitions,
         }));
+    }
+    if let Some((before, after)) = startup.split_random {
+        if machine.random.state() != before {
+            return Err(Bail(
+                "unsupported: action bounds split from a different random generator state",
+            ));
+        }
+        machine.random = JavaRandom::from_state(after);
     }
     let printed = take(machine);
     let assumed = if skip_assumptions {
@@ -5905,9 +5923,17 @@ pub(crate) fn start(
         started
     });
     let startup = match startup {
-        Err(Bail(reason)) => Err(refused
-            .and_then(|position| context.startup.definitions[position].left.clone())
-            .unwrap_or_else(|| reason.to_owned())),
+        Err(Bail(reason)) => match refused {
+            Some(RefusedStartup::Substitute(position)) => {
+                return Err(Box::new(SearchOutcome::SubstituteTooDeep(position)));
+            }
+            Some(RefusedStartup::Definition(position)) => Err(context.startup.definitions
+                [position]
+                .left
+                .clone()
+                .unwrap_or_else(|| reason.to_owned())),
+            None => Err(reason.to_owned()),
+        },
         Ok(unconfirmed) => unconfirmed.confirm(reporter),
     };
     let group = match startup {
@@ -6604,7 +6630,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     .as_ref()
                     .map(|pieces| (&pieces[..edge_count * graph.piece_width], graph.piece_width)),
                 levels: levels.as_deref(),
-                known: Some(&search.states.atom_answers),
+                known: (!machine.collecting_atom_warnings).then_some(&search.states.atom_answers),
                 is_distinct: is_comparable && settings.dfid.is_none(),
                 asked,
             },
@@ -8091,8 +8117,16 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             .as_ref()
                             .is_some_and(|held| held.iter().any(|printed| !printed.is_empty()));
                     let mut is_late_printed = false;
+                    let collect_warnings = is_warning
+                        && !is_printing_on
+                        && !settings.is_live_checked
+                        && reals.is_none()
+                        && !is_symmetric
+                        && !context.diameter_atoms.contains(&true)
+                        && !context.level_atoms.contains(&true);
                     let (tables, liveness) = loop {
-                        let tables = match graph_tables(
+                        machine.collecting_atom_warnings = collect_warnings;
+                        let tables = graph_tables(
                             &mut machine,
                             &search,
                             count,
@@ -8100,7 +8134,9 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             reals.as_ref(),
                             Some(search.depth.max(1) as u32),
                             None,
-                        ) {
+                        );
+                        machine.collecting_atom_warnings = false;
+                        let tables = match tables {
                             Ok(tables) => tables,
                             Err(reason) => {
                                 if is_dump_deferred {
@@ -8114,7 +8150,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             &search,
                             &tables,
                             reals.as_ref(),
-                            is_effectful,
+                            is_effectful || tables.iter().any(|table| !table.prints.is_empty()),
                             &context,
                             thread_count,
                         );
@@ -8166,6 +8202,17 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                                 &mut search,
                                 false,
                             ),
+                        };
+                    }
+                    if collect_warnings
+                        && tables.iter().any(|table| !table.prints.is_empty())
+                        && !report_atom_warnings(&mut search, &tables, &liveness)
+                    {
+                        return SearchOutcome::Stopped {
+                            reason: crate::compile::ATOM_WARNING.into(),
+                            checkpoint: None,
+                            collisions,
+                            violation: None,
                         };
                     }
                     if let Some(held) = search.held.take() {
@@ -9992,6 +10039,53 @@ fn is_printed_past_initial(
 enum Out<'p> {
     Printed(&'p Printed),
     InitialStates,
+}
+
+// During expansion, a single warning has the same output in any worker order. MP prints it at
+// most twice. A warning still printable during the lasso belongs after the violation.
+fn report_atom_warnings(
+    search: &mut Search<'_, States>,
+    tables: &[Table],
+    liveness: &Liveness,
+) -> bool {
+    if !matches!(liveness.verdict, Verdict::Holds | Verdict::Lasso { .. }) {
+        return false;
+    }
+    let mut warning = None;
+    let mut occurrences = 0;
+    let mut expanding = false;
+    for event in &liveness.events {
+        match *event {
+            Event::Initial(_) | Event::Lasso => expanding = false,
+            Event::Expanded(_) => expanding = true,
+            Event::Late(_) => {}
+            Event::Atom { atom, slot } => {
+                for printed in tables[atom as usize].printed(slot) {
+                    let Printed::Warning(current) = printed else {
+                        return false;
+                    };
+                    if warning.is_some_and(|warning| warning != current)
+                        || search.warned.keys().any(|seen| seen != current)
+                    {
+                        return false;
+                    }
+                    warning = Some(current);
+                    if occurrences + search.warned.get(current).copied().unwrap_or(0) < 2 {
+                        if !expanding {
+                            return false;
+                        }
+                        occurrences += 1;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(warning) = warning {
+        for _ in 0..occurrences {
+            search.reporter.warning(warning);
+        }
+    }
+    true
 }
 
 fn order_printed<'p>(

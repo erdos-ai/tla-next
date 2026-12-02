@@ -605,6 +605,7 @@ pub enum EvaluatedDefinition {
 /// then each definition, then the symmetry, then each assumption.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Startup {
+    pub split_effects: Option<SplitEffects>,
     /// The substitutes for declared constants that TLC evaluates and rejects if they fail: the
     /// constant's name and the 0-ary definition substituted for it, whose level bound is above
     /// constant.
@@ -644,6 +645,14 @@ pub struct Startup {
     pub next_cast: Option<NextCast>,
     /// The assumptions that aren't axioms, each with the name TLC reports it by.
     pub assumptions: Vec<(NodeId, TextId)>,
+}
+
+/// Effects of evaluating existential bounds while splitting the decoded next-state relation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitEffects<T = TextId> {
+    pub printed: Vec<T>,
+    pub random_before: u64,
+    pub random_after: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

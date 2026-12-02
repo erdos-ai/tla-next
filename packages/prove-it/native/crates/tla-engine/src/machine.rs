@@ -350,11 +350,9 @@ pub struct Machine<'p> {
     /// at a use (`constant_once`), which a read of a name TLC binds to a `LazyValue` counts.
     pub(crate) retried_reads: u32,
     pub(crate) guarding_function_body_warnings: bool,
-    /// Whether the liveness checker's atom being answered is evaluating: TLC prints a warning
-    /// such as an EXCEPT's missing path (2144) or an UNCHANGED that doesn't hold (2143) as its
-    /// liveness checker evaluates the atom, between what it reports there, which the engine
-    /// doesn't place.
+    /// Warnings an atom's caller cannot place in TLC's output must stop its evaluation.
     pub(crate) guarding_atom_warnings: bool,
+    pub(crate) collecting_atom_warnings: bool,
     /// TLC's registers, which TLCSet sets and TLCGet reads.
     pub registers: Registers,
     /// What TLCGet reads of TLC's simulation as it runs, where the machine simulates.
@@ -494,6 +492,7 @@ impl<'p> Machine<'p> {
             retried_reads: 0,
             guarding_function_body_warnings: false,
             guarding_atom_warnings: false,
+            collecting_atom_warnings: false,
             registers: Registers::default(),
             simulation: SimulationRun::default(),
             is_successor_seen: None,
