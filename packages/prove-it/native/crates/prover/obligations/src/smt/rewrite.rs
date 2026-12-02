@@ -26,9 +26,8 @@ use crate::substitution::normalize_apply;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Term {
-    is_bool: bool,
+    sort: ValueSort,
     text: String,
-    integer: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -94,19 +93,12 @@ pub enum ValueSort {
     Idv,
     Bool,
     Int,
+    Real,
 }
 
 impl ValueSort {
     fn term(self, text: String) -> Term {
-        match self {
-            Self::Idv => idv_term(text),
-            Self::Bool => bool_term(text),
-            Self::Int => Term {
-                is_bool: false,
-                text: format!("({CAST_INT} {text})"),
-                integer: Some(text),
-            },
-        }
+        Term { sort: self, text }
     }
 }
 
@@ -176,8 +168,7 @@ pub struct Encoder<'session> {
     pub declared: HashMap<String, Identifier>,
     pub flatten_error: Option<&'static str>,
     pub print_error: Option<&'static str>,
-    /// TLAPM's Type.Synthesize rejects `-+->` before SMT printing.
-    pub is_unsynthesizable: bool,
+    pub has_real_builtin: bool,
 }
 
 pub fn create_encoder(session: &mut EncodingSession) -> Encoder<'_> {
@@ -190,44 +181,36 @@ pub fn create_encoder(session: &mut EncodingSession) -> Encoder<'_> {
         declared: HashMap::new(),
         flatten_error: None,
         print_error: None,
-        is_unsynthesizable: false,
+        has_real_builtin: false,
     }
 }
 
 // Standardize wraps a cast term in an application, and set_extensionality_visitor visits the
 // arguments of an application with neither polarity, so a cast triggers every set equality in it.
 fn to_bool(term: &Term) -> String {
-    if term.is_bool {
-        term.text.clone()
-    } else if let Some(integer) = &term.integer {
-        format!("(= {integer} {})", tla("Tt_Int"))
-    } else {
-        format!("(= {} {TT_IDV})", resolve_triggers(&term.text, true))
+    match term.sort {
+        ValueSort::Bool => term.text.clone(),
+        ValueSort::Int => format!("(= {} {})", term.text, tla("Tt_Int")),
+        ValueSort::Real => format!("(= {} {})", term.text, tla("Tt_Real")),
+        ValueSort::Idv => format!("(= {} {TT_IDV})", resolve_triggers(&term.text, true)),
     }
 }
 
 fn to_idv(term: &Term) -> String {
-    if term.is_bool {
-        format!("({CAST_BOOL} {})", resolve_triggers(&term.text, true))
-    } else {
-        term.text.clone()
+    match term.sort {
+        ValueSort::Idv => term.text.clone(),
+        ValueSort::Bool => format!("({CAST_BOOL} {})", resolve_triggers(&term.text, true)),
+        ValueSort::Int => format!("({CAST_INT} {})", term.text),
+        ValueSort::Real => format!("({} {})", tla("Cast_Real"), term.text),
     }
 }
 
 fn bool_term(text: String) -> Term {
-    Term {
-        is_bool: true,
-        text,
-        integer: None,
-    }
+    ValueSort::Bool.term(text)
 }
 
 fn idv_term(text: String) -> Term {
-    Term {
-        is_bool: false,
-        text,
-        integer: None,
-    }
+    ValueSort::Idv.term(text)
 }
 
 fn get_bindings(env: &EnvRef, index: isize, primed: bool) -> Result<(&Binding, Binding)> {
@@ -513,13 +496,13 @@ impl Encoder<'_> {
         Ok(to_idv(&self.encode(expression, env, &neither(mode))?))
     }
 
-    // TLAPM's Smtlib.pp_print_obligation skips second-order facts entirely.
-    fn get_unprintable(&mut self, mode: &Mode) -> Term {
+    // Axiomatize collects the operands before Smtlib omits a second-order fact.
+    fn get_unprintable(&mut self, mode: &Mode, operands: &[String]) -> Term {
         if !mode.is_omitted {
             self.print_error
                 .get_or_insert("Backend.Smtlib: Unsupported expression");
         }
-        bool_term("true".to_string())
+        bool_term(call("?unprintable", operands))
     }
 
     pub fn encode_bool(&mut self, expression: &Expr, env: &EnvRef, mode: &Mode) -> Result<String> {
@@ -901,10 +884,15 @@ impl Encoder<'_> {
                 operands.extend(free);
                 idv_term(call(&symbol, &operands))
             }
+            Builtin::Ratio => {
+                return Err(ObligationError::prover(
+                    "Type.Synthesize: Unexpected left operand",
+                ));
+            }
             Builtin::Actplus => {
-                self.encode_idvs(args, env, &neither(mode))?;
-                self.is_unsynthesizable = true;
-                bool_term("true".to_string())
+                return Err(ObligationError::prover(
+                    "Type.Synthesize: Unsupported builtin Actplus",
+                ));
             }
             Builtin::Unprimable => {
                 let term = self.encode(get_arg(args, 0)?, env, &neither(mode))?;
@@ -1193,41 +1181,29 @@ impl Encoder<'_> {
             Some(other) => self.encode(other, env, mode)?,
             None => idv_term(self.get_case_error()),
         };
-        let is_bool = other.is_bool && bodies.iter().all(|body| body.is_bool);
-        let is_integer =
-            other.integer.is_some() && bodies.iter().all(|body| body.integer.is_some());
-        if is_integer {
-            let mut integer = other.integer.clone().unwrap_or_default();
-            for (index, arm) in arms.iter().enumerate().rev() {
-                let condition = self.encode_bool(&arm.condition, env, &neither(mode))?;
-                integer = format!(
-                    "(ite {condition} {} {integer})",
-                    bodies[index].integer.as_deref().unwrap_or("")
-                );
-            }
-            return Ok(Term {
-                is_bool: false,
-                text: format!("({CAST_INT} {integer})"),
-                integer: Some(integer),
-            });
-        }
+        let sort = if bodies.iter().all(|body| body.sort == other.sort) {
+            other.sort
+        } else {
+            ValueSort::Idv
+        };
         let convert = |term: &Term| {
-            if is_bool {
+            if term.sort == sort {
                 term.text.clone()
             } else {
                 to_idv(term)
             }
         };
         let mut text = convert(&other);
-        for (index, arm) in arms.iter().enumerate().rev() {
-            let condition = self.encode_bool(&arm.condition, env, mode)?;
-            text = format!("(ite {condition} {} {text})", convert(&bodies[index]));
+        let condition_mode = if matches!(sort, ValueSort::Int | ValueSort::Real) {
+            neither(mode)
+        } else {
+            mode.clone()
+        };
+        for (arm, body) in arms.iter().zip(&bodies).rev() {
+            let condition = self.encode_bool(&arm.condition, env, &condition_mode)?;
+            text = format!("(ite {condition} {} {text})", convert(body));
         }
-        Ok(Term {
-            is_bool,
-            text,
-            integer: None,
-        })
+        Ok(sort.term(text))
     }
 
     fn nested_definition(
@@ -1293,19 +1269,14 @@ impl Encoder<'_> {
                     mode.depth += 1;
                 }
                 let term = self.encode(body, &env, &mode)?;
-                let (sort, value) = match (term.is_bool, term.integer) {
-                    (true, _) => (ValueSort::Bool, term.text),
-                    (_, Some(integer)) => (ValueSort::Int, integer),
-                    _ => (ValueSort::Idv, term.text),
-                };
                 // Axiomatize visits a visible definition even when its enclosing fact is omitted.
                 state.wrappers.push(Wrapper::Definition {
                     variable: symbol,
-                    value,
+                    value: term.text,
                 });
                 Ok(Binding::TypedOperator {
                     operator: Box::new(binding),
-                    sort,
+                    sort: term.sort,
                 })
             }
         }
@@ -1323,6 +1294,7 @@ impl Encoder<'_> {
                     name,
                     shape,
                     domain,
+                    domain_visibility,
                     ..
                 } => {
                     if *shape > 0 {
@@ -1357,10 +1329,10 @@ impl Encoder<'_> {
                         }
                     } else {
                         let domain = match domain {
-                            Some(domain) => {
+                            Some(domain) if *domain_visibility == Visibility::Visible => {
                                 Some(self.encode_idv(domain, &state.env, &state.mode)?)
                             }
-                            None => None,
+                            _ => None,
                         };
                         let bound =
                             bind_variables(std::slice::from_ref(name), &state.env, &state.mode);
@@ -1462,6 +1434,13 @@ impl Encoder<'_> {
                 Builtin::STRING => Ok(idv_term(STR_SET.to_string())),
                 Builtin::Nat => Ok(idv_term(NAT_SET.to_string())),
                 Builtin::Int => Ok(idv_term(INT_SET.to_string())),
+                Builtin::Real | Builtin::Infinity => {
+                    self.has_real_builtin = true;
+                    Ok(idv_term(builtin.name().to_string()))
+                }
+                Builtin::Ratio => Err(ObligationError::prover(
+                    "Type.Synthesize: Unexpected builtin",
+                )),
                 _ => Err(ObligationError::unsupported(format!(
                     "the operator {}",
                     builtin.name()
@@ -1497,33 +1476,28 @@ impl Encoder<'_> {
                 let condition = self.encode_bool(condition, env, mode)?;
                 let consequent = self.encode(consequent, env, mode)?;
                 let alternative = self.encode(alternative, env, mode)?;
-                if let (Some(then_integer), Some(else_integer)) =
-                    (&consequent.integer, &alternative.integer)
-                {
-                    let integer = format!(
-                        "(ite {} {then_integer} {else_integer})",
+                if consequent.sort == alternative.sort {
+                    let condition = if matches!(consequent.sort, ValueSort::Int | ValueSort::Real) {
                         resolve_triggers(&condition, true)
-                    );
-                    return Ok(Term {
-                        is_bool: false,
-                        text: format!("({CAST_INT} {integer})"),
-                        integer: Some(integer),
-                    });
-                }
-                Ok(if consequent.is_bool && alternative.is_bool {
-                    bool_term(format!(
+                    } else {
+                        condition
+                    };
+                    Ok(consequent.sort.term(format!(
                         "(ite {condition} {} {})",
                         consequent.text, alternative.text
-                    ))
+                    )))
                 } else {
-                    idv_term(format!(
+                    Ok(idv_term(format!(
                         "(ite {condition} {} {})",
                         to_idv(&consequent),
                         to_idv(&alternative)
-                    ))
-                })
+                    )))
+                }
             }
             ExprCore::List { bullet, items } => {
+                if let (Bullet::Refs, [item]) = (bullet, items.as_slice()) {
+                    return self.encode(item, env, mode);
+                }
                 let items = self.encode_bools(items, env, mode)?;
                 Ok(bool_term(if *bullet == Bullet::Or {
                     disjoin(&items)
@@ -1609,14 +1583,22 @@ impl Encoder<'_> {
             ExprCore::Case { arms, other } => self.encode_case(arms, other.as_ref(), env, mode),
             ExprCore::String { value } => Ok(idv_term(tla(&format!("StrLit_{value}")))),
             ExprCore::Num { integer, fraction } => {
-                if !fraction.is_empty() {
-                    return Err(ObligationError::unsupported("a real number"));
+                if fraction.is_empty() {
+                    Ok(ValueSort::Int.term(get_big_int(integer)?))
+                } else {
+                    if !integer
+                        .bytes()
+                        .chain(fraction.bytes())
+                        .all(|digit| digit.is_ascii_digit())
+                    {
+                        return Err(ObligationError::unsupported("a malformed decimal literal"));
+                    }
+                    if !mode.is_omitted {
+                        self.print_error
+                            .get_or_insert("Backend.Smtlib: Unsupported expression");
+                    }
+                    Ok(ValueSort::Real.term(format!("{integer}.{fraction}")))
                 }
-                Ok(Term {
-                    is_bool: false,
-                    text: format!("({CAST_INT} {})", get_big_int(integer)?),
-                    integer: Some(get_big_int(integer)?),
-                })
             }
             ExprCore::At { is_except } => match &mode.at {
                 Some(at) if *is_except => Ok(idv_term(at.clone())),
@@ -1626,18 +1608,22 @@ impl Encoder<'_> {
             },
             ExprCore::Tquant { names, body, .. } => {
                 let bound = bind_variables(names, env, &neither(mode));
-                self.encode_bool(body, &bound.env, &bound.mode)?;
-                Ok(self.get_unprintable(mode))
+                let body = self.encode_bool(body, &bound.env, &bound.mode)?;
+                Ok(self.get_unprintable(mode, &[body]))
             }
             ExprCore::Tsub {
                 action, subscript, ..
+            } => {
+                let action = self.encode_bool(action, env, &neither(mode))?;
+                let subscript = self.encode(subscript, env, &neither(mode))?;
+                Ok(self.get_unprintable(mode, &[action, subscript.text]))
             }
-            | ExprCore::Fair {
+            ExprCore::Fair {
                 action, subscript, ..
             } => {
-                self.encode_bool(action, env, &neither(mode))?;
-                self.encode_idv(subscript, env, &neither(mode))?;
-                Ok(self.get_unprintable(mode))
+                let subscript = self.encode_bool(subscript, env, &neither(mode))?;
+                let action = self.encode(action, env, &neither(mode))?;
+                Ok(self.get_unprintable(mode, &[subscript, action.text]))
             }
             other => Err(ObligationError::unsupported(format!(
                 "the expression {}",

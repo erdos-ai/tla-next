@@ -416,6 +416,7 @@ struct SmtlibParser<'a> {
     depth: i32,
     numeral_as_real: bool,
     ints_enabled: bool,
+    has_real_sort: bool,
     arith_enabled: bool,
     retired_macros: HashSet<&'a str>,
 }
@@ -823,6 +824,7 @@ pub(super) fn parse_solver_script(
         depth: 0,
         numeral_as_real: false,
         ints_enabled: true,
+        has_real_sort: false,
         arith_enabled: true,
         retired_macros: HashSet::new(),
     };
@@ -834,7 +836,7 @@ pub(super) fn parse_solver_script(
         .filter_map(|cmd| parser.get_symbol(parser.get_list(Some(*cmd))?.first().copied()))
         .take_while(|cmd| !matches!(*cmd, "check-sat" | "check-sat-assuming" | "exit"))
         .any(|cmd| matches!(cmd, "pop" | "reset-assertions" | "reset"));
-    let mut tactic = super::script_subset::Tactic::Ufnia;
+    let mut logic_name = "UFNIA";
     let mut has_check_sat = false;
     let mut can_set_logic = true;
     for command in commands {
@@ -854,7 +856,7 @@ pub(super) fn parse_solver_script(
                 raw_logic = validate_logic
                     .then(|| super::script_subset::Logic::of(logic))
                     .filter(super::script_subset::Logic::restricts_terms);
-                tactic = super::script_subset::Tactic::of(logic);
+                logic_name = logic;
                 parser.arith_enabled = super::script_subset::has_arithmetic_names(logic);
                 parser.ints_enabled = super::script_subset::has_int_name(logic);
                 parser.numeral_as_real = super::script_subset::numeral_as_real(logic);
@@ -969,7 +971,8 @@ pub(super) fn parse_solver_script(
                     parser.commands.clear();
                     parser.commands.push(CommandScope::default());
                     level = 0;
-                    tactic = super::script_subset::Tactic::Ufnia;
+                    logic_name = "UFNIA";
+                    parser.has_real_sort = false;
                     parser.numeral_as_real = false;
                     parser.ints_enabled = true;
                     parser.arith_enabled = true;
@@ -1037,7 +1040,9 @@ pub(super) fn parse_solver_script(
     }
     Ok(SmtProblem {
         assertions,
-        tactic,
+        tactic: super::script_subset::Tactic::for_real_sorts(logic_name)
+            .filter(|_| parser.has_real_sort)
+            .unwrap_or_else(|| super::script_subset::Tactic::of(logic_name)),
         has_check_sat,
     })
 }

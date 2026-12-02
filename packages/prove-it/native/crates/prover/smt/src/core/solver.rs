@@ -7,7 +7,8 @@ use crate::core::asserted_formulas::AssertedFormulas;
 use crate::core::ast::AstManager;
 use crate::core::context::{Context, SmtParams};
 use crate::core::quant_tactics::{
-    apply_default_tactic, apply_quantified_tactic, apply_ufnia_tactic, initial_goal,
+    apply_default_tactic, apply_horn_tactic, apply_qffd_tactic, apply_quantified_tactic,
+    apply_ufnia_tactic, initial_goal,
 };
 use crate::core::script_subset::{Tactic, check_first_query, check_script};
 use crate::core::smtlib_parser::parse_solver_script;
@@ -25,8 +26,8 @@ pub struct SmtCheck {
 /// limit of the manager, which the caller may keep a clone of to read its count.
 pub fn check_smt(text: &str, limit: ResourceLimit) -> Result<SmtCheck, SmtError> {
     match check_first_query(text) {
-        Ok(script) => check_with_tactic(&script.text, limit, true, false),
-        Err(_) => check_with_tactic(text, limit, true, true),
+        Ok(script) => check_with_tactic(&script.text, limit, true, false, script.real_tactic),
+        Err(_) => check_with_tactic(text, limit, true, true, None),
     }
 }
 
@@ -35,6 +36,7 @@ fn check_with_tactic(
     limit: ResourceLimit,
     try_small_goal: bool,
     validate_logic: bool,
+    real_tactic: Option<Tactic>,
 ) -> Result<SmtCheck, SmtError> {
     let mut manager = AstManager::new(limit.clone());
     // combined_solver gives each assertion to the incremental smt kernel as well, which rewrites
@@ -57,7 +59,21 @@ fn check_with_tactic(
         problem.tactic,
         Tactic::Auflia | Tactic::Quantified | Tactic::Qflra
     );
-    let (goal, zero_cost) = match problem.tactic {
+    let (goal, zero_cost) = match real_tactic.unwrap_or(problem.tactic) {
+        tactic @ (Tactic::Qffd | Tactic::Horn) => {
+            let goal = if tactic == Tactic::Horn {
+                apply_horn_tactic(&mut manager, &problem.assertions)?
+            } else {
+                apply_qffd_tactic(&mut manager, &problem.assertions)?
+            };
+            let Some(goal) = goal else {
+                return Ok(SmtCheck {
+                    verdict: Verdict::Unknown,
+                    num_instances: 0,
+                });
+            };
+            (goal, false)
+        }
         Tactic::Auflia | Tactic::Quantified => apply_quantified_tactic(
             &mut manager,
             &problem.assertions,
@@ -102,7 +118,7 @@ fn check_with_tactic(
     let result = context.search()?;
     if context.qmanager.qi_queue.zero_cost && result == LBool::Undef {
         drop(context);
-        return check_with_tactic(text, limit, false, validate_logic);
+        return check_with_tactic(text, limit, false, validate_logic, real_tactic);
     }
     Ok(SmtCheck {
         verdict: match result {
@@ -159,26 +175,27 @@ pub fn decide_smt(text: &str, limits: &Limits) -> Result<Decision, SmtError> {
             .rlimit
             .map_or_else(|| limits.clone(), |steps| limits.with_step_limit(steps)),
     );
-    let verdict = match check_with_tactic(&script.text, limit.clone(), true, false) {
-        Ok(check) => {
-            set_statistic(
-                &mut statistics,
-                "instances",
-                Statistic::Count(u64::from(check.num_instances)),
-            );
-            check.verdict
-        }
-        Err(SmtError::Canceled) => Verdict::Unknown,
-        Err(SmtError::Unsupported(_)) => {
-            set_statistic(
-                &mut statistics,
-                "stop",
-                Statistic::Text("unsupported".into()),
-            );
-            Verdict::Unknown
-        }
-        Err(error) => return Err(error),
-    };
+    let verdict =
+        match check_with_tactic(&script.text, limit.clone(), true, false, script.real_tactic) {
+            Ok(check) => {
+                set_statistic(
+                    &mut statistics,
+                    "instances",
+                    Statistic::Count(u64::from(check.num_instances)),
+                );
+                check.verdict
+            }
+            Err(SmtError::Canceled) => Verdict::Unknown,
+            Err(SmtError::Unsupported(_)) => {
+                set_statistic(
+                    &mut statistics,
+                    "stop",
+                    Statistic::Text("unsupported".into()),
+                );
+                Verdict::Unknown
+            }
+            Err(error) => return Err(error),
+        };
     set_statistic(&mut statistics, "steps", Statistic::Count(limit.count()));
     if let Some(reason) = limit.stop_reason() {
         // The finite models explored by MBQI depend on Z3's AST population and table order.

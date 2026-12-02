@@ -93,6 +93,188 @@ fn header(command: &str) -> String {
     )
 }
 
+fn run_real_theorem(goal: &str, by: &str) -> Output {
+    let module = format!(
+        "---- MODULE M ----\nEXTENDS Reals, TLAPS\nCONSTANT x\nTHEOREM {goal}\nBY {by}\n====\n"
+    );
+    run_bytes(
+        module.as_bytes(),
+        &[
+            "--strict",
+            "--nofp",
+            "--threads",
+            "1",
+            "--toolbox",
+            "0",
+            "0",
+        ],
+    )
+}
+
+#[test]
+fn reports_the_backend_encoding_errors_for_reals() {
+    let decimal = "0.25 + 0.25 < 1.0";
+    for (goal, method, prover, reason) in [
+        (decimal, "SMT", "smt", "Encode.Axioms: Not implemented"),
+        (
+            decimal,
+            "Isa",
+            "isabelle",
+            "isabelle : unsupported operator real constants",
+        ),
+        (
+            decimal,
+            "Zenon",
+            "zenon",
+            "Zenon: unsupported operator Real number constants",
+        ),
+        (
+            r"x \in Real",
+            "SMT",
+            "smt",
+            "Encode.Standardize: Unexpected builtin 'Real'",
+        ),
+        (
+            "x = Infinity",
+            "SMT",
+            "smt",
+            "Encode.Standardize: Unexpected builtin 'Infinity'",
+        ),
+        (
+            "x / 2 = x",
+            "SMT",
+            "smt",
+            "Type.Synthesize: Unexpected left operand",
+        ),
+    ] {
+        let output = run_real_theorem(goal, method);
+        let messages = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(10),
+            "{goal} BY {method}: {messages}"
+        );
+        assert!(
+            messages.contains(&format!("@!!status:failed\n@!!prover:{prover}\n")),
+            "{messages}"
+        );
+        assert!(
+            messages.contains(&format!("@!!reason:{reason}\n@!!already:false\n")),
+            "{messages}"
+        );
+    }
+}
+
+#[test]
+fn continues_after_smt_cannot_encode_a_decimal_assumption() {
+    for (method, prover) in [("Zenon", "zenon"), ("Isa", "isabelle")] {
+        let output = run_real_theorem(
+            "ASSUME x = 1.5 PROVE (x = 1 => 1 = x)",
+            &format!("SMT, {method}"),
+        );
+        let messages = stderr(&output);
+        assert!(output.status.success(), "{messages}");
+        let (failed, remaining) = messages
+            .split_once("@!!reason:Encode.Axioms: Not implemented\n")
+            .expect("SMT's encoding error");
+        assert!(
+            failed.contains("@!!status:failed\n@!!prover:smt\n"),
+            "{messages}"
+        );
+        assert!(
+            remaining.contains(&format!("@!!status:proved\n@!!prover:{prover}\n")),
+            "{messages}"
+        );
+    }
+}
+
+#[test]
+fn proves_with_a_hidden_decimal_assumption() {
+    for (method, prover) in [("SMT", "smt"), ("Isa", "isabelle"), ("Zenon", "zenon")] {
+        let output = run_real_theorem(
+            "ASSUME x = 1.5 PROVE (x = 1 => 1 = x)",
+            &format!("ONLY {method}"),
+        );
+        let messages = stderr(&output);
+        assert!(output.status.success(), "{method}: {messages}");
+        assert!(
+            messages.contains(&format!("@!!status:proved\n@!!prover:{prover}\n")),
+            "{messages}"
+        );
+    }
+}
+
+#[test]
+fn smt_omits_a_second_order_assumption_with_a_decimal_formula() {
+    for (goal, status, exit) in [("x = 1 => 1 = x", "proved", 0), ("x /= x", "failed", 10)] {
+        let output = run_real_theorem(
+            &format!("ASSUME ASSUME NEW Op(_) PROVE 1.5 PROVE ({goal})"),
+            "SMT",
+        );
+        let messages = stderr(&output);
+        assert_eq!(output.status.code(), Some(exit), "{goal}: {messages}");
+        assert!(
+            messages.contains(&format!("@!!status:{status}\n@!!prover:smt\n")),
+            "{goal}: {messages}"
+        );
+        if status == "failed" {
+            assert!(messages.contains("@!!reason:false\n"), "{goal}: {messages}");
+        }
+    }
+}
+
+#[test]
+fn selected_logic_controls_verdicts_with_an_omitted_decimal_assumption() {
+    for (goal, horn_proves, qf_fd_proves) in [
+        ("FALSE", false, false),
+        ("TRUE", true, true),
+        ("x = x", false, true),
+        ("x = y => y = x", false, false),
+    ] {
+        let source = format!(
+            "---- MODULE M ----\nEXTENDS Reals, TLAPS\nCONSTANTS x, y\n\
+             THEOREM ASSUME ASSUME NEW Op(_) PROVE 1.5 PROVE {goal}\nBY SMT\n====\n"
+        );
+        for (logic, proved) in [("HORN", horn_proves), ("QF_FD", qf_fd_proves)] {
+            let output = run_bytes(
+                source.as_bytes(),
+                &[
+                    "--strict",
+                    "--nofp",
+                    "--threads",
+                    "1",
+                    "--toolbox",
+                    "0",
+                    "0",
+                    "--smt-logic",
+                    logic,
+                ],
+            );
+            let messages = stderr(&output);
+            let (exit, status) = if proved {
+                (0, "proved")
+            } else {
+                (10, "failed")
+            };
+            assert_eq!(
+                output.status.code(),
+                Some(exit),
+                "{logic}, {goal}: {messages}"
+            );
+            assert!(
+                messages.contains(&format!("@!!status:{status}\n@!!prover:smt\n")),
+                "{logic}, {goal}: {messages}"
+            );
+            if !proved {
+                assert!(
+                    messages.contains("@!!reason:false\n"),
+                    "{logic}, {goal}: {messages}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn proves_with_the_selected_smt_logic() {
     let directory = copy_fixtures("tlapm-methods");

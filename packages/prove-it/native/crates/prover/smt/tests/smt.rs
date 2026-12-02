@@ -1092,3 +1092,194 @@ fn default_logics_read_arithmetic_names_before_choosing_a_tactic() {
         }
     }
 }
+
+#[test]
+fn checks_real_declarations_under_the_selected_logic() {
+    let decl = "(declare-fun smt__TLA____Tt__Real () Real)";
+    for (logic, dropped) in [("UFNIA", 1), ("QF_UF", 1), ("QF_LRA", 0), ("AUFLIRA", 0)] {
+        let text = format!("(set-logic {logic}){decl}(assert false)(check-sat)");
+        assert_eq!(check_script(&text).unwrap().dropped.len(), dropped);
+        assert_eq!(decide_with(&text, None).unwrap().verdict, Verdict::Unsat);
+    }
+
+    let body = "(declare-fun smt__r () Real)(declare-fun smt__p (Real) Bool)
+                (assert (smt__p smt__r))(assert (not (smt__p smt__r)))";
+    for (logic, dropped, verdict) in [
+        ("UFNIA", 4, Verdict::Sat),
+        ("UF", 4, Verdict::Sat),
+        ("QF_LRA", 3, Verdict::Sat),
+        ("QF_UFLRA", 0, Verdict::Unsat),
+        ("AUFLIRA", 0, Verdict::Unsat),
+    ] {
+        let text = format!("(set-logic {logic}){body}(check-sat)");
+        assert_eq!(check_script(&text).unwrap().dropped.len(), dropped);
+        assert_eq!(decide_with(&text, None).unwrap().verdict, verdict);
+    }
+    let text = "(set-logic QF_NRA)(declare-fun smt__r () Real)(assert (= smt__r 0))(check-sat)";
+    assert_eq!(decide_with(text, None).unwrap().verdict, Verdict::Sat);
+}
+
+#[test]
+fn checks_real_sort_obligations_under_the_specialist_tactics() {
+    let negative_quantifier = "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
+                               (assert (not (forall ((smt__v Idv)) (=> true true))))(check-sat)";
+    let decision = decide_with(negative_quantifier, None).unwrap();
+    assert_eq!(decision.verdict, Verdict::Unknown);
+    assert!(decision.statistics.iter().all(|(key, _)| *key != "stop"));
+    for horn_bool in [
+        "(set-logic HORN)(declare-fun smt__r () Real)
+         (declare-fun smt__p () Bool)(declare-fun smt__q () Bool)
+         (assert smt__p)(assert (not smt__q))(assert (=> smt__p smt__q))
+         (check-sat)",
+        "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)(declare-fun smt__p (Idv) Bool)
+         (assert (forall ((smt__x Idv)) (smt__p smt__x)))
+         (assert (forall ((smt__x Idv)) (not (smt__p smt__x))))(check-sat)",
+        "(set-logic HORN)(declare-fun smt__p (Real) Bool)
+         (assert (smt__p 1.5))(assert (not (smt__p 1.5)))(check-sat)",
+        "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
+         (declare-fun smt__p (Idv) Bool)(declare-fun smt__q (Idv) Bool)
+         (assert (forall ((smt__x Idv)) (smt__p smt__x)))
+         (assert (forall ((smt__x Idv)) (smt__q smt__x)))
+         (assert (forall ((smt__x Idv)) (not (or (smt__p smt__x) (smt__q smt__x)))))(check-sat)",
+        "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
+         (declare-fun smt__p (Idv) Bool)(declare-fun smt__q (Idv) Bool)
+         (assert (forall ((smt__x Idv)) (smt__p smt__x)))
+         (assert (forall ((smt__x Idv)) (smt__q smt__x)))
+         (assert (forall ((smt__x Idv)) (=> (smt__p smt__x) (not (smt__q smt__x)))))(check-sat)",
+        "(set-logic HORN)(declare-fun smt__r () Real)
+         (declare-fun smt__p () Bool)(declare-fun smt__q () Bool)
+         (assert smt__p)(assert (not smt__q))(assert (=> smt__p smt__q))
+         (assert (or true smt__p smt__q))(check-sat)",
+        "(set-logic HORN)(declare-fun smt__r () Real)
+         (declare-fun smt__p () Bool)(declare-fun smt__q () Bool)
+         (assert (and false (or smt__p smt__q)))(check-sat)",
+        "(set-logic HORN)(declare-fun smt__r () Real)
+         (declare-fun smt__p () Bool)(declare-fun smt__q () Bool)
+         (assert smt__p)(assert (not smt__q))(assert (=> smt__p smt__q))
+         (assert (or smt__p smt__p))(check-sat)",
+        "(set-logic HORN)(declare-fun smt__r () Real)
+         (declare-fun smt__p () Bool)(declare-fun smt__q () Bool)
+         (assert smt__p)(assert (not smt__q))(assert (=> smt__p smt__q))
+         (assert (or (not smt__p) smt__p smt__q))(check-sat)",
+        "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
+         (declare-fun smt__p (Idv) Bool)(declare-fun smt__q () Bool)
+         (assert smt__q)(assert (=> smt__q (forall ((smt__x Idv)) (smt__p smt__x))))
+         (assert (forall ((smt__x Idv)) (not (smt__p smt__x))))(check-sat)",
+        "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
+         (declare-fun smt__p (Idv) Bool)(declare-fun smt__q () Bool)
+         (assert (forall ((smt__x Idv)) (smt__p smt__x)))(assert (not smt__q))
+         (assert (=> (exists ((smt__x Idv)) (smt__p smt__x)) smt__q))(check-sat)",
+    ] {
+        let decision = decide_with(horn_bool, None).unwrap();
+        assert_eq!(decision.verdict, Verdict::Unsat, "{horn_bool}");
+        assert!(
+            decision.statistics.iter().all(|(key, _)| *key != "stop"),
+            "{horn_bool}"
+        );
+    }
+    for horn_arith in [
+        "(set-logic HORN)(declare-fun smt__p (Real) Bool)
+         (assert (forall ((smt__x Real)) (=> (> smt__x 0) (smt__p smt__x))))
+         (assert (not (smt__p 1.0)))(check-sat)",
+        "(set-logic HORN)(declare-fun smt__p (Real) Bool)
+         (assert (smt__p 1.0))
+         (assert (forall ((smt__x Real)) (=> (and (> smt__x 0) (smt__p smt__x)) (smt__p (+ smt__x 1)))))
+         (assert (not (smt__p 2.0)))(check-sat)",
+        "(set-logic HORN)(declare-fun smt__p (Real) Bool)
+         (assert (forall ((smt__x Real)) (=> (> (ite (> smt__x 0) smt__x (- smt__x)) 0) (smt__p smt__x))))
+         (assert (not (smt__p 1.0)))(check-sat)",
+        "(set-logic HORN)(declare-fun smt__p (Real) Bool)(declare-fun smt__q (Real) Bool)
+         (assert (forall ((smt__x Real)) (ite (> smt__x 0) (smt__p smt__x) (smt__q smt__x))))
+         (assert (not (smt__p 1.0)))(check-sat)",
+    ] {
+        let check = check_smt(
+            horn_arith,
+            ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)),
+        )
+        .unwrap();
+        assert_eq!(check.verdict, Verdict::Unsat, "{horn_arith}");
+    }
+    let wide_decls = (0..65)
+        .map(|i| format!("(declare-fun smt__p{i} () Bool)"))
+        .collect::<String>();
+    let wide_disj = (0..65).map(|i| format!(" smt__p{i}")).collect::<String>();
+    let wide_horn = format!(
+        "(set-logic HORN)(declare-fun smt__r () Real){wide_decls}(declare-fun smt__q () Bool)
+         (assert smt__p0)(assert (not smt__q))(assert (=> (or{wide_disj}) smt__q))(check-sat)"
+    );
+    let decision = decide_with(&wide_horn, None).unwrap();
+    assert_eq!(decision.verdict, Verdict::Unsat);
+    assert!(decision.statistics.iter().all(|(key, _)| *key != "stop"));
+    for goal in [
+        "(declare-fun smt__p () Bool)(declare-fun smt__q () Bool)
+         (assert smt__p)(assert (not smt__q))(assert (= smt__p smt__q))",
+        "(declare-fun smt__a () Idv)(declare-fun smt__p (Idv) Bool)
+         (assert (forall ((smt__x Idv)) (smt__p smt__x)))(assert (not (smt__p smt__a)))",
+    ] {
+        let text = format!(
+            "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real){goal}(check-sat)"
+        );
+        let decision = decide_with(&text, None).unwrap();
+        assert_eq!(decision.verdict, Verdict::Unknown, "{text}");
+        assert!(
+            decision.statistics.iter().all(|(key, _)| *key != "stop"),
+            "{text}"
+        );
+    }
+    for sort in ["Real", "Int", "Bool", "Idv"] {
+        let text = format!(
+            "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
+             (declare-fun smt__a () {sort})(declare-fun smt__p ({sort}) Bool)
+             (assert (smt__p smt__a))(assert (not (smt__p smt__a)))(check-sat)"
+        );
+        let decision = decide_with(&text, None).unwrap();
+        assert_eq!(decision.verdict, Verdict::Unknown, "{text}");
+        assert!(
+            decision.statistics.iter().all(|(key, _)| *key != "stop"),
+            "{text}"
+        );
+    }
+    for (logic, reflexive) in [("HORN", Verdict::Unknown), ("QF_FD", Verdict::Unsat)] {
+        for (assertion, expected) in [
+            ("(not false)", Verdict::Sat),
+            ("(not (=> true true))", Verdict::Unsat),
+            ("(not (= smt__x smt__x))", reflexive),
+            (
+                "(not (=> (= smt__x smt__y) (= smt__y smt__x)))",
+                Verdict::Unknown,
+            ),
+        ] {
+            let text = format!(
+                "(set-logic {logic})(declare-sort Idv 0)(declare-fun smt__r () Real)
+                 (declare-fun smt__x () Idv)(declare-fun smt__y () Idv)
+                 (assert (! {assertion} :named |Goal|))(check-sat)"
+            );
+            let decision = decide_with(&text, None).unwrap();
+            assert_eq!(decision.verdict, expected, "{text}");
+            assert!(
+                decision.statistics.iter().all(|(key, _)| *key != "stop"),
+                "{text}"
+            );
+            let check = check_smt(
+                &text,
+                ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)),
+            );
+            assert_eq!(check.unwrap().verdict, expected, "{text}");
+        }
+    }
+}
+
+#[test]
+fn checks_coercions_in_real_function_applications() {
+    let body = "(declare-fun smt__r () Real)(declare-fun smt__p (Real) Bool)
+                (assert (smt__p (div smt__r smt__r)))(assert (not (smt__p (div smt__r smt__r))))";
+    for (logic, dropped, verdict) in [
+        ("QF_UFLRA", 2, Verdict::Sat),
+        ("AUFLIRA", 2, Verdict::Sat),
+        ("AUFNIRA", 0, Verdict::Unsat),
+    ] {
+        let text = format!("(set-logic {logic}){body}(check-sat)");
+        assert_eq!(check_script(&text).unwrap().dropped.len(), dropped);
+        assert_eq!(decide_with(&text, None).unwrap().verdict, verdict);
+    }
+}

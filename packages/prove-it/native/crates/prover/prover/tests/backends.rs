@@ -61,6 +61,55 @@ fn irregular_atoms_use_the_names_in_scope() {
 }
 
 #[test]
+fn first_order_encoders_omit_decimal_assumptions_and_preserve_real_operators() {
+    let module = ObligationSource {
+        file: "Symbolic.tla".into(),
+        source: r"---- MODULE Symbolic ----
+EXTENDS Reals
+THEOREM ASSUME 1.50 \in Real, Infinity \in Real PROVE Infinity / Infinity <= Infinity
+OBVIOUS
+THEOREM 1.50 \in Real
+OBVIOUS
+===="
+            .into(),
+    };
+    let modules = get_obligations(&[module], &mut |_| None, None, &mut |_| {}).unwrap();
+    let obligations = &modules[0].obligations;
+    let encode = |index: usize, backend| {
+        encode_for_backend(
+            &obligations[index],
+            backend,
+            &mut EncodingSession::default(),
+        )
+    };
+    let theory = encode(0, "isabelle").unwrap();
+    assert_eq!(
+        theory.split_once("lemma ob'1:\n").unwrap().1,
+        r#"(* omitted temporal assumption : real constants *)
+assumes v'1: "(((isInfinity) \<in> (isReal)))"
+shows "((leq (((isa_slas_a ((isInfinity), (isInfinity)))), (isInfinity))))"(is "PROP ?ob'1")
+proof -
+show "PROP ?ob'1"
+using assms by auto
+qed
+end
+"#
+    );
+    assert_eq!(
+        encode(0, "zenon").unwrap(),
+        ";; obligation #1\n; omitted temporal assumption : Real number constants \n\
+         $hyp \"v'1\" (TLA.in arith.Infinity\narith.R)\n\
+         $goal (arith.le (arith.div arith.Infinity arith.Infinity)\narith.Infinity)"
+    );
+    for (backend, error) in [
+        ("isabelle", "isabelle : unsupported operator real constants"),
+        ("zenon", "Zenon: unsupported operator Real number constants"),
+    ] {
+        assert_eq!(encode(1, backend), Err(ObligationError::prover(error)));
+    }
+}
+
+#[test]
 fn zenon_checks_normalized_updates_and_actions() {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../../tests/fixtures/zenon-encoder");

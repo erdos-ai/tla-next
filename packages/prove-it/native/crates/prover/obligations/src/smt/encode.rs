@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use crate::errors::{ObligationError, Result};
 use crate::expression::is_js_space;
 use crate::expression::{
-    Builtin, DefnCore, Expr, ExprCore, Field, Hyp, HypCore, Sequent, Visibility, apply_builtin,
-    at_expr, expr, map_children,
+    BoundDomain, Builtin, DefnCore, ExceptPoint, Expr, ExprCore, Field, Hyp, HypCore, Sequent,
+    Visibility, apply_builtin, at_expr, expr, get_children, map_children,
 };
 use crate::ocaml::compare_strings;
 use crate::smt::context::create_printer;
@@ -119,6 +119,124 @@ fn sort_record_fields(expression: &Expr) -> Result<Expr> {
         })),
         _ => map_children(expression, &mut sort_record_fields),
     }
+}
+
+// Replay Standardize only on its failure path. Its traversal follows the rewritten
+// operands and consumes incomplete CASE identifiers before the first rejected builtin.
+fn standardize_real_builtins(
+    expression: &Expr,
+    case_errors: &mut usize,
+    top_level: bool,
+) -> Result<()> {
+    let mut visit = |child: &Expr| standardize_real_builtins(child, case_errors, false);
+    match &expression.core {
+        ExprCore::Internal {
+            builtin: builtin @ (Builtin::Real | Builtin::Infinity),
+        } => {
+            return Err(ObligationError::prover(format!(
+                "Encode.Standardize: Unexpected builtin '{}'",
+                builtin.name()
+            )));
+        }
+        ExprCore::Sequent { sequent } => {
+            for hyp in &sequent.context {
+                match &hyp.core {
+                    HypCore::Fresh {
+                        domain: Some(domain),
+                        domain_visibility: Visibility::Visible,
+                        ..
+                    } => visit(domain)?,
+                    HypCore::Fact {
+                        expression,
+                        visibility: Visibility::Visible,
+                        ..
+                    } => visit(expression)?,
+                    HypCore::Defn {
+                        definition,
+                        visibility: Visibility::Visible,
+                        ..
+                    } if !top_level && let DefnCore::Operator { body, .. } = &definition.core => {
+                        visit(body)?
+                    }
+                    _ => {}
+                }
+            }
+            visit(&sequent.active)?;
+        }
+        ExprCore::Case { other: None, .. } => {
+            for child in get_children(expression) {
+                visit(&child)?;
+            }
+            *case_errors += 1;
+        }
+        ExprCore::Fair {
+            action, subscript, ..
+        } => {
+            visit(action)?;
+            visit(subscript)?;
+        }
+        ExprCore::Apply { operator, args } => {
+            if let (ExprCore::Internal { builtin }, [lhs, rhs]) = (&operator.core, args.as_slice())
+            {
+                let (first, second) = match builtin {
+                    Builtin::Gt | Builtin::Gteq => (rhs, lhs),
+                    _ => (lhs, rhs),
+                };
+                visit(first)?;
+                visit(second)?;
+                if matches!(builtin, Builtin::Lt | Builtin::Gt) {
+                    visit(first)?;
+                    visit(second)?;
+                }
+            } else {
+                for arg in args {
+                    visit(arg)?;
+                }
+                visit(operator)?;
+            }
+        }
+        ExprCore::Arrow { domain, range } => {
+            visit(domain)?;
+            visit(range)?;
+        }
+        ExprCore::FcnApp { function, args } => {
+            visit(function)?;
+            for arg in args {
+                visit(arg)?;
+            }
+        }
+        ExprCore::Quant { bounds, body, .. } => {
+            let mut domain = None;
+            for bound in bounds {
+                match &bound.domain {
+                    BoundDomain::Domain(value) => domain = Some(value),
+                    BoundDomain::NoDomain => domain = None,
+                    BoundDomain::Ditto => {}
+                }
+                if let Some(value) = domain {
+                    visit(value)?;
+                }
+            }
+            visit(body)?;
+        }
+        ExprCore::Except { function, specs } => {
+            visit(function)?;
+            for spec in specs {
+                for point in &spec.trail {
+                    if let ExceptPoint::Apply(key) = point {
+                        visit(key)?;
+                    }
+                }
+                visit(&spec.value)?;
+            }
+        }
+        _ => {
+            for child in get_children(expression) {
+                visit(&child)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn get_tokens(text: &str) -> Vec<&str> {
@@ -519,10 +637,13 @@ pub fn encode_smt(
     )?;
     let mut entries = context.entries;
     entries.extend(goal);
-    if encoder.is_unsynthesizable {
-        return Err(ObligationError::prover(
-            "Type.Synthesize: Unsupported builtin Actplus",
-        ));
+    if encoder.has_real_builtin {
+        let mut case_errors = session.case_errors;
+        if let Err(error) = standardize_real_builtins(&simplified, &mut case_errors, true) {
+            session.case_errors = case_errors;
+            return Err(error);
+        }
+        return Err(ObligationError::unsupported("an unresolved real builtin"));
     }
     session.case_errors = encoder.case_errors();
     let encoder = &encoder;
@@ -621,7 +742,7 @@ mod tests {
     use crate::errors::ObligationError;
     use crate::expression::{
         Bound, BoundDomain, Bullet, CaseArm, Defn, ExceptPoint, ExceptSpec, ExprNode, Level, Modal,
-        Param, ParenForm, Quantifier, Time, WhereDefined, XlabelIndex, hyp,
+        Param, ParenForm, Quantifier, Time, WhereDefined, XlabelIndex, get_fact, get_fresh, hyp,
     };
     use crate::pragma::OldMethod;
 
@@ -1286,7 +1407,7 @@ mod tests {
 [0,{"context":[{"kind":"Fresh","name":"a","shape":0,"level":"Constant","domainVisibility":"Visible"},{"kind":"Fresh","name":"b","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Conj"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"Lt"},"args":[{"kind":"Ix","index":2},{"kind":"Num","integer":"3","fraction":""}]},{"kind":"Apply","operator":{"kind":"Internal","builtin":"Gteq"},"args":[{"kind":"Ix","index":1},{"kind":"Num","integer":"007","fraction":""}]},{"kind":"Apply","operator":{"kind":"Internal","builtin":"Notmem"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":2}]}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____IntLteq (Idv Idv) Bool)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(assert (! (forall ((smt__x1 Int) (smt__x2 Int)) (! (= (smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2)) (<= smt__x1 smt__x2)) :pattern ((smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2))))) :named |Typing TIntLteq|))\n(declare-fun smt__a () Idv)\n(declare-fun smt__b () Idv)\n(assert (! (not (and (and (smt__TLA____IntLteq smt__a (smt__TLA____Cast__Int 3)) (distinct smt__a (smt__TLA____Cast__Int 3))) (smt__TLA____IntLteq (smt__TLA____Cast__Int 7) smt__b) (not (smt__TLA____Mem smt__b smt__a)))) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"a","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Equiv"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":1},{"kind":"Num","integer":"0x1F","fraction":""}]},{"kind":"Apply","operator":{"kind":"Internal","builtin":"Neq"},"args":[{"kind":"Ix","index":1},{"kind":"Num","integer":" 12 ","fraction":""}]}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(declare-fun smt__a () Idv)\n(assert (! (not (= (= smt__a (smt__TLA____Cast__Int 31)) (distinct smt__a (smt__TLA____Cast__Int 12)))) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"a","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":1},{"kind":"Num","integer":"\\h1F","fraction":""}]}},0,"SyntaxError: Failed to parse String to BigInt"],
-[0,{"context":[{"kind":"Fresh","name":"a","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":1},{"kind":"Num","integer":"1","fraction":"5"}]}},0,"TlaUnsupportedError: a real number"],
+[0,{"context":[{"kind":"Fresh","name":"a","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":1},{"kind":"Num","integer":"1","fraction":"5"}]}},0,"TlaProverError: Encode.Axioms: Not implemented"],
 [0,{"context":[],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Num","integer":"123456789012345678901234567890","fraction":""},{"kind":"Num","integer":"-0","fraction":""}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(assert (! (not (= (smt__TLA____Cast__Int 123456789012345678901234567890) (smt__TLA____Cast__Int 0))) :named |Goal|))\n(check-sat)\n(exit)"],
 [3,{"context":[{"kind":"Fresh","name":"a","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Case","arms":[{"condition":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":1},{"kind":"Num","integer":"1","fraction":""}]},"body":{"kind":"Num","integer":"2","fraction":""}},{"condition":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":1},{"kind":"Num","integer":"2","fraction":""}]},"body":{"kind":"Num","integer":"3","fraction":""}}]},{"kind":"Num","integer":"4","fraction":""}]}},4,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Anon__incomplete__case__error__4 () Idv)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(declare-fun smt__a () Idv)\n(assert (! (not (= (ite (= smt__a (smt__TLA____Cast__Int 1)) (smt__TLA____Cast__Int 2) (ite (= smt__a (smt__TLA____Cast__Int 2)) (smt__TLA____Cast__Int 3) smt__TLA____Anon__incomplete__case__error__4)) (smt__TLA____Cast__Int 4))) :named |Goal|))\n(check-sat)\n(exit)"],
 [3,{"context":[{"kind":"Fresh","name":"a","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Case","arms":[{"condition":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Ix","index":1},{"kind":"Num","integer":"1","fraction":""}]},"body":{"kind":"Num","integer":"2","fraction":""}}],"other":{"kind":"Num","integer":"5","fraction":""}},{"kind":"Num","integer":"4","fraction":""}]}},3,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(declare-fun smt__a () Idv)\n(assert (! (not (= (smt__TLA____Cast__Int (ite (= smt__a (smt__TLA____Cast__Int 1)) 2 5)) (smt__TLA____Cast__Int 4))) :named |Goal|))\n(check-sat)\n(exit)"],
@@ -1336,7 +1457,7 @@ mod tests {
 [0,{"context":[{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Arrow","domain":{"kind":"Ix","index":1},"range":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Seq"},"args":[{"kind":"Internal","builtin":"STRING"}]}},{"kind":"Apply","operator":{"kind":"Internal","builtin":"Range"},"args":[{"kind":"Num","integer":"1","fraction":""},{"kind":"Apply","operator":{"kind":"Internal","builtin":"Len"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"Append"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"Tail"},"args":[{"kind":"Ix","index":1}]},{"kind":"String","value":"a|b\\c"}]}]}]}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Append (Idv Idv) Idv)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____FunApp (Idv Idv) Idv)\n(declare-fun smt__TLA____FunDom (Idv) Idv)\n(declare-fun smt__TLA____FunIsafcn (Idv) Bool)\n(declare-fun smt__TLA____FunSet (Idv Idv) Idv)\n(declare-fun smt__TLA____IntLteq (Idv Idv) Bool)\n(declare-fun smt__TLA____IntRange (Idv Idv) Idv)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Len (Idv) Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____NatSet () Idv)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____Seq (Idv) Idv)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(declare-fun smt__TLA____StrLit__averticalbar__bbackslash__c () Idv)\n(declare-fun smt__TLA____StrSet () Idv)\n(declare-fun smt__TLA____Tail (Idv) Idv)\n(declare-fun smt__TLA____TrigEq__Setdollarsign__Idvdollarsign__ (Idv Idv) Bool)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Idv)) (! (= (smt__TLA____Mem smt__x smt__TLA____NatSet) (and (smt__TLA____Mem smt__x smt__TLA____IntSet) (smt__TLA____IntLteq (smt__TLA____Cast__Int 0) smt__x))) :pattern ((smt__TLA____Mem smt__x smt__TLA____NatSet)))) :named |NatSetDef|))\n(assert (! (forall ((smt__a Idv) (smt__b Idv) (smt__x Idv)) (! (= (smt__TLA____Mem smt__x (smt__TLA____IntRange smt__a smt__b)) (and (smt__TLA____Mem smt__x smt__TLA____IntSet) (smt__TLA____IntLteq smt__a smt__x) (smt__TLA____IntLteq smt__x smt__b))) :pattern ((smt__TLA____Mem smt__x (smt__TLA____IntRange smt__a smt__b))))) :named |IntRangeDef|))\n(assert (! (forall ((smt__f Idv) (smt__g Idv)) (! (=> (and (smt__TLA____FunIsafcn smt__f) (smt__TLA____FunIsafcn smt__g) (= (smt__TLA____FunDom smt__f) (smt__TLA____FunDom smt__g)) (forall ((smt__x Idv)) (=> (smt__TLA____Mem smt__x (smt__TLA____FunDom smt__f)) (= (smt__TLA____FunApp smt__f smt__x) (smt__TLA____FunApp smt__g smt__x))))) (= smt__f smt__g)) :pattern ((smt__TLA____FunIsafcn smt__f) (smt__TLA____FunIsafcn smt__g)))) :named |FunExt|))\n(assert (! (forall ((smt__a Idv) (smt__b Idv) (smt__f Idv)) (! (=> (and (smt__TLA____FunIsafcn smt__f) (= (smt__TLA____FunDom smt__f) smt__a) (forall ((smt__x Idv)) (=> (smt__TLA____Mem smt__x smt__a) (smt__TLA____Mem (smt__TLA____FunApp smt__f smt__x) smt__b)))) (smt__TLA____Mem smt__f (smt__TLA____FunSet smt__a smt__b))) :pattern ((smt__TLA____Mem smt__f (smt__TLA____FunSet smt__a smt__b))))) :named |FunSetIntro|))\n(assert (! (forall ((smt__a Idv) (smt__b Idv) (smt__f Idv)) (! (=> (smt__TLA____Mem smt__f (smt__TLA____FunSet smt__a smt__b)) (and (smt__TLA____FunIsafcn smt__f) (= (smt__TLA____FunDom smt__f) smt__a))) :pattern ((smt__TLA____Mem smt__f (smt__TLA____FunSet smt__a smt__b))))) :named |FunSetElim1|))\n(assert (! (forall ((smt__a Idv) (smt__b Idv) (smt__f Idv) (smt__x Idv)) (! (=> (and (smt__TLA____Mem smt__f (smt__TLA____FunSet smt__a smt__b)) (smt__TLA____Mem smt__x smt__a)) (smt__TLA____Mem (smt__TLA____FunApp smt__f smt__x) smt__b)) :pattern ((smt__TLA____Mem smt__f (smt__TLA____FunSet smt__a smt__b)) (smt__TLA____Mem smt__x smt__a)) :pattern ((smt__TLA____Mem smt__f (smt__TLA____FunSet smt__a smt__b)) (smt__TLA____FunApp smt__f smt__x)))) :named |FunSetElim2|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv)) (! (=> (and (smt__TLA____FunIsafcn smt__s) (>= (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 0) (forall ((smt__i Idv)) (= (smt__TLA____Mem smt__i (smt__TLA____FunDom smt__s)) (and (smt__TLA____Mem smt__i smt__TLA____IntSet) (<= 1 (smt__TLA____Proj__Int smt__i)) (<= (smt__TLA____Proj__Int smt__i) (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))))) (forall ((smt__i Int)) (=> (and (<= 1 smt__i) (<= smt__i (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))) (smt__TLA____Mem (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i)) smt__a)))) (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a))) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a))))) :named |SeqSetIntro|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv)) (! (=> (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (and (smt__TLA____FunIsafcn smt__s) (smt__TLA____Mem (smt__TLA____Len smt__s) smt__TLA____NatSet) (= (smt__TLA____FunDom smt__s) (smt__TLA____IntRange (smt__TLA____Cast__Int 1) (smt__TLA____Len smt__s))))) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a))))) :named |SetSetElim1|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv) (smt__i Int)) (! (=> (and (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (<= 1 smt__i) (<= smt__i (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))) (smt__TLA____Mem (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i)) smt__a)) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i))))) :named |SetSetElim2|))\n(assert (! (forall ((smt__s Idv) (smt__z Int)) (=> (and (>= smt__z 0) (= (smt__TLA____FunDom smt__s) (smt__TLA____IntRange (smt__TLA____Cast__Int 1) (smt__TLA____Cast__Int smt__z)))) (= (smt__TLA____Len smt__s) (smt__TLA____Cast__Int smt__z)))) :named |SeqLenDef|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv) (smt__x Idv)) (! (=> (and (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (smt__TLA____Mem smt__x smt__a)) (smt__TLA____Mem (smt__TLA____Append smt__s smt__x) (smt__TLA____Seq smt__a))) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (smt__TLA____Append smt__s smt__x)))) :named |SeqAppendTyping|))\n(assert (! (forall ((smt__s Idv) (smt__x Idv)) (! (=> (smt__TLA____Mem (smt__TLA____Len smt__s) smt__TLA____NatSet) (= (smt__TLA____Len (smt__TLA____Append smt__s smt__x)) (smt__TLA____Cast__Int (+ (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 1)))) :pattern ((smt__TLA____Append smt__s smt__x)))) :named |SeqAppendLen|))\n(assert (! (forall ((smt__s Idv) (smt__x Idv) (smt__i Int)) (! (=> (and (smt__TLA____Mem (smt__TLA____Len smt__s) smt__TLA____NatSet) (<= 1 smt__i) (<= smt__i (smt__TLA____Proj__Int (smt__TLA____Len smt__s)))) (= (smt__TLA____FunApp (smt__TLA____Append smt__s smt__x) (smt__TLA____Cast__Int smt__i)) (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i)))) :pattern ((smt__TLA____FunApp (smt__TLA____Append smt__s smt__x) (smt__TLA____Cast__Int smt__i))) :pattern ((smt__TLA____Append smt__s smt__x) (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int smt__i))))) :named |SeqAppendApp1|))\n(assert (! (forall ((smt__s Idv) (smt__x Idv)) (! (=> (smt__TLA____Mem (smt__TLA____Len smt__s) smt__TLA____NatSet) (= (smt__TLA____FunApp (smt__TLA____Append smt__s smt__x) (smt__TLA____Cast__Int (+ (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 1))) smt__x)) :pattern ((smt__TLA____Append smt__s smt__x)))) :named |SeqAppendApp2|))\n(assert (! (forall ((smt__a Idv) (smt__s Idv)) (! (=> (and (smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (distinct (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 0)) (smt__TLA____Mem (smt__TLA____Tail smt__s) (smt__TLA____Seq smt__a))) :pattern ((smt__TLA____Mem smt__s (smt__TLA____Seq smt__a)) (smt__TLA____Tail smt__s)))) :named |SeqTailTyping|))\n(assert (! (forall ((smt__s Idv)) (! (=> (and (smt__TLA____Mem (smt__TLA____Len smt__s) smt__TLA____NatSet) (distinct (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 0)) (= (smt__TLA____Len (smt__TLA____Tail smt__s)) (smt__TLA____Cast__Int (- (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 1)))) :pattern ((smt__TLA____Tail smt__s)))) :named |SeqTailLen|))\n(assert (! (forall ((smt__s Idv) (smt__i Int)) (! (=> (and (smt__TLA____Mem (smt__TLA____Len smt__s) smt__TLA____NatSet) (distinct (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 0) (<= 1 smt__i) (<= smt__i (- (smt__TLA____Proj__Int (smt__TLA____Len smt__s)) 1))) (= (smt__TLA____FunApp (smt__TLA____Tail smt__s) (smt__TLA____Cast__Int smt__i)) (smt__TLA____FunApp smt__s (smt__TLA____Cast__Int (+ smt__i 1))))) :pattern ((smt__TLA____FunApp (smt__TLA____Tail smt__s) (smt__TLA____Cast__Int smt__i))))) :named |SeqTailApp|))\n(assert (! (smt__TLA____Mem smt__TLA____StrLit__averticalbar__bbackslash__c smt__TLA____StrSet) :named |StrLitIsstr a|b\\c|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(assert (! (forall ((smt__x1 Int) (smt__x2 Int)) (! (= (smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2)) (<= smt__x1 smt__x2)) :pattern ((smt__TLA____IntLteq (smt__TLA____Cast__Int smt__x1) (smt__TLA____Cast__Int smt__x2))))) :named |Typing TIntLteq|))\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (= (smt__TLA____TrigEq__Setdollarsign__Idvdollarsign__ smt__x smt__y) (= smt__x smt__y)) :pattern ((smt__TLA____TrigEq__Setdollarsign__Idvdollarsign__ smt__x smt__y)))) :named |ExtTrigEqDef Set$Idv$|))\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (smt__TLA____SetExtTrigger smt__x smt__y) :pattern ((smt__TLA____TrigEq__Setdollarsign__Idvdollarsign__ smt__x smt__y)))) :named |ExtTrigEqTrigger Idv|))\n(declare-fun smt__S () Idv)\n(assert (! (not (smt__TLA____TrigEq__Setdollarsign__Idvdollarsign__ (smt__TLA____FunSet smt__S (smt__TLA____Seq smt__TLA____StrSet)) (smt__TLA____IntRange (smt__TLA____Cast__Int 1) (smt__TLA____Len (smt__TLA____Append (smt__TLA____Tail smt__S) smt__TLA____StrLit__averticalbar__bbackslash__c))))) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"List","bullet":"Or","items":[{"kind":"Parens","expression":{"kind":"Internal","builtin":"TRUE"},"form":{"kind":"Syntax"}},{"kind":"With","expression":{"kind":"Internal","builtin":"FALSE"},"method":{"name":"smt"}}]}},0,"(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__S () Idv)\n(assert (! (not (or true false)) :named |Goal|))\n(check-sat)\n(exit)"],
 [0,{"context":[{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Apply","operator":{"kind":"Internal","builtin":"Prime"},"args":[{"kind":"Ix","index":1}]},{"kind":"Ix","index":1}]}},0,"TlaUnsupportedError: the operator Prime"],
-[0,{"context":[{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Internal","builtin":"Real"},{"kind":"Ix","index":1}]}},0,"TlaUnsupportedError: the operator Real"],
+[0,{"context":[{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Eq"},"args":[{"kind":"Internal","builtin":"Real"},{"kind":"Ix","index":1}]}},0,"TlaProverError: Encode.Standardize: Unexpected builtin 'Real'"],
 [0,{"context":[{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Tquant","quantifier":"Forall","names":["t"],"body":{"kind":"Internal","builtin":"TRUE"}}},0,"TlaProverError: Backend.Smtlib: Unsupported expression"],
 [0,{"context":[{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Let","definitions":[],"body":{"kind":"Internal","builtin":"TRUE"}}},0,"TlaUnsupportedError: the expression Let"],
 [0,{"context":[{"kind":"Fresh","name":"S","shape":0,"level":"Constant","domainVisibility":"Visible"}],"active":{"kind":"Apply","operator":{"kind":"Apply","operator":{"kind":"Internal","builtin":"Cup"},"args":[{"kind":"Ix","index":1},{"kind":"Ix","index":1}]},"args":[{"kind":"Ix","index":1}]}},0,"TlaUnsupportedError: an application of Apply"],
@@ -1555,5 +1676,234 @@ mod tests {
     #[test]
     fn encodes_constructed_sequents() {
         check_all(CONSTRUCTED_CASES);
+    }
+
+    fn omitted_formula(active: Expr) -> Sequent {
+        let fact = expr(ExprCore::Sequent {
+            sequent: Sequent {
+                context: vec![get_fresh("Op", Level::Constant, 1)],
+                active,
+            },
+        });
+        Sequent {
+            context: vec![get_fact(fact, Visibility::Visible, Time::Now, None)],
+            active: expr(ExprCore::Internal {
+                builtin: Builtin::FALSE,
+            }),
+        }
+    }
+
+    fn decimal(fraction: &str) -> Expr {
+        expr(ExprCore::Num {
+            integer: "1".into(),
+            fraction: fraction.into(),
+        })
+    }
+
+    #[test]
+    fn collects_the_real_boolean_projection_from_an_omitted_fact() {
+        let truth = expr(ExprCore::Internal {
+            builtin: Builtin::TRUE,
+        });
+        let choose = expr(ExprCore::Choose {
+            name: "a".into(),
+            domain: None,
+            body: decimal("5"),
+        });
+        let cases = [
+            decimal("5"),
+            expr(ExprCore::Tquant {
+                quantifier: Quantifier::Forall,
+                names: vec!["s".into()],
+                body: decimal("5"),
+            }),
+            expr(ExprCore::If {
+                condition: truth.clone(),
+                consequent: decimal("5"),
+                alternative: decimal("05"),
+            }),
+            expr(ExprCore::Case {
+                arms: vec![CaseArm {
+                    condition: truth.clone(),
+                    body: decimal("5"),
+                }],
+                other: Some(decimal("05")),
+            }),
+            apply_builtin(
+                Builtin::Eq,
+                vec![choose.clone(), choose.clone()],
+                &choose.props(),
+            ),
+        ];
+        for case in cases {
+            let printed = encode_smt(
+                &omitted_formula(case),
+                "UFNIA",
+                &mut EncodingSession::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                printed,
+                "(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Tt__Real () Real)\n(assert (! (not false) :named |Goal|))\n(check-sat)\n(exit)"
+            );
+        }
+        let fairness = expr(ExprCore::Fair {
+            fairness: crate::expression::Fairness::Weak,
+            subscript: truth,
+            action: decimal("5"),
+        });
+        let printed = encode_smt(
+            &omitted_formula(fairness),
+            "UFNIA",
+            &mut EncodingSession::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            printed,
+            "(set-logic UFNIA)\n(declare-sort Idv 0)\n(assert (! (not false) :named |Goal|))\n(check-sat)\n(exit)"
+        );
+    }
+
+    #[test]
+    fn rejects_real_casts_in_omitted_facts_and_visible_decimals() {
+        let truth = expr(ExprCore::Internal {
+            builtin: Builtin::TRUE,
+        });
+        let refs = expr(ExprCore::List {
+            bullet: Bullet::Refs,
+            items: vec![decimal("5")],
+        });
+        for case in [
+            apply_builtin(Builtin::Eq, vec![refs, truth.clone()], &truth.props()),
+            expr(ExprCore::If {
+                condition: truth.clone(),
+                consequent: decimal("5"),
+                alternative: truth.clone(),
+            }),
+            expr(ExprCore::Case {
+                arms: vec![CaseArm {
+                    condition: truth,
+                    body: decimal("5"),
+                }],
+                other: None,
+            }),
+        ] {
+            assert_eq!(
+                encode_smt(
+                    &omitted_formula(case),
+                    "UFNIA",
+                    &mut EncodingSession::default()
+                ),
+                Err(ObligationError::prover("Encode.Axioms: Not implemented"))
+            );
+        }
+        let visible = Sequent {
+            context: vec![],
+            active: decimal("5"),
+        };
+        assert_eq!(
+            encode_smt(&visible, "UFNIA", &mut EncodingSession::default()),
+            Err(ObligationError::prover(
+                "Backend.Smtlib: Unsupported expression"
+            ))
+        );
+    }
+
+    #[test]
+    fn real_failures_preserve_pipeline_order_and_case_numbering() {
+        let builtin = |builtin| expr(ExprCore::Internal { builtin });
+        let truth = builtin(Builtin::TRUE);
+        let real = builtin(Builtin::Real);
+        let infinity = builtin(Builtin::Infinity);
+        let apply = |op, lhs, rhs| apply_builtin(op, vec![lhs, rhs], &truth.props());
+        let case = expr(ExprCore::Case {
+            arms: vec![CaseArm {
+                condition: truth.clone(),
+                body: truth.clone(),
+            }],
+            other: None,
+        });
+        let cast = apply(Builtin::Lt, decimal("05"), decimal("5"));
+        let ratio = apply(Builtin::Ratio, decimal("05"), decimal("5"));
+        let standardize_real = "Encode.Standardize: Unexpected builtin 'Real'";
+        let standardize_infinity = "Encode.Standardize: Unexpected builtin 'Infinity'";
+        let axioms = "Encode.Axioms: Not implemented";
+        let fmt = "Backend.Smtlib: Unsupported expression";
+        let synth = "Type.Synthesize: Unexpected left operand";
+        let incomplete = |condition, body| {
+            expr(ExprCore::Case {
+                arms: vec![CaseArm { condition, body }],
+                other: None,
+            })
+        };
+        for (active, reason, consumed) in [
+            (
+                incomplete(real.clone(), infinity.clone()),
+                standardize_infinity,
+                0,
+            ),
+            (
+                incomplete(infinity.clone(), real.clone()),
+                standardize_real,
+                0,
+            ),
+            (
+                expr(ExprCore::Fair {
+                    fairness: crate::expression::Fairness::Weak,
+                    subscript: real.clone(),
+                    action: infinity.clone(),
+                }),
+                standardize_infinity,
+                0,
+            ),
+            (
+                apply(Builtin::Eq, case.clone(), real.clone()),
+                standardize_real,
+                1,
+            ),
+            (
+                apply(Builtin::Eq, real.clone(), case.clone()),
+                standardize_real,
+                0,
+            ),
+            (
+                apply(Builtin::Gt, real.clone(), infinity.clone()),
+                standardize_infinity,
+                0,
+            ),
+            (
+                expr(ExprCore::If {
+                    condition: truth.clone(),
+                    consequent: real.clone(),
+                    alternative: infinity,
+                }),
+                standardize_infinity,
+                0,
+            ),
+            (apply(Builtin::Conj, case.clone(), ratio.clone()), synth, 0),
+            (apply(Builtin::Conj, real.clone(), ratio), synth, 0),
+            (
+                apply(Builtin::Conj, cast.clone(), real),
+                standardize_real,
+                0,
+            ),
+            (apply(Builtin::Conj, cast.clone(), case.clone()), axioms, 1),
+            (apply(Builtin::Conj, decimal("05"), cast), axioms, 0),
+            (apply(Builtin::Conj, decimal("05"), case), fmt, 1),
+        ] {
+            let mut session = EncodingSession {
+                case_errors: 3,
+                ..Default::default()
+            };
+            let sequent = Sequent {
+                context: vec![],
+                active,
+            };
+            assert_eq!(
+                encode_smt(&sequent, "UFNIA", &mut session),
+                Err(ObligationError::prover(reason))
+            );
+            assert_eq!(session.case_errors, 3 + consumed, "{reason}");
+        }
     }
 }

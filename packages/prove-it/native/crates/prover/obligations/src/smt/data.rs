@@ -783,6 +783,8 @@ pub fn get_symbol_spec(name: &str, state: &mut CollectState) -> Result<SymbolSpe
         }
         "BoolSet" | "StrSet" | "IntSet" | "Tt_Idv" => fixed(0, &[], vec![], "Idv"),
         "Tt_Int" => fixed(0, &[], vec![], "Int"),
+        "Cast_Real" => return Err(ObligationError::prover("Encode.Axioms: Not implemented")),
+        "Tt_Real" => fixed(0, &[], vec![], "Real"),
         "TIntLteq" => spec(None, &["IntLteq"], vec![get_typing("IntLteq")?]),
         _ if name.starts_with("TIntLit_") => spec(None, &[], vec![]),
         _ => return Err(ObligationError::unsupported(format!("the symbol {name}"))),

@@ -1,13 +1,14 @@
 //! Ported from Z3 (src/tactic/smtlogics/quant_tactics.cpp and qflia_tactic.cpp,
 //! src/tactic/core/simplify_tactic.cpp), MIT license.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::core::arith_rewriter::TACTIC_ARITH_OPTIONS;
 use crate::core::ast::{
-    AstManager, Expr, FAMILY_ARITH, KIND_APP, KIND_QUANTIFIER, OP_ADD, OP_AND, OP_GE, OP_GT,
-    OP_IDIV, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_NUM, OP_OR, OP_UNINTERPRETED, OP_XOR, SORT_BOOL,
-    SORT_REAL,
+    AstManager, Expr, FAMILY_ARITH, KIND_APP, KIND_QUANTIFIER, KIND_VAR, OP_ABS, OP_ADD, OP_AND,
+    OP_DISTINCT, OP_DIV, OP_EQ, OP_GE, OP_GT, OP_IDIV, OP_IMPLIES, OP_IS_INT, OP_ITE, OP_LE, OP_LT,
+    OP_MOD, OP_MUL, OP_NOT, OP_NUM, OP_OR, OP_SUB, OP_TO_INT, OP_TO_REAL, OP_UMINUS,
+    OP_UNINTERPRETED, OP_XOR, SORT_BOOL, SORT_REAL,
 };
 use crate::core::ctx_simplify::ctx_simplify;
 use crate::core::goal::Goal;
@@ -97,6 +98,649 @@ pub(super) fn initial_goal(m: &mut AstManager, assertions: &[Expr]) -> Result<Go
         goal.assert(m, assertion)?;
     }
     Ok(goal)
+}
+
+fn is_nonzero_divisor(m: &mut AstManager, divisor: Expr) -> Result<bool, SmtError> {
+    let mut rewriter = Rewriter::new(m, TACTIC_REWRITER_OPTIONS, false);
+    let value = rewriter.rewrite(m, divisor)?;
+    let total = m.is_numeral(value) && !m.get_rational_value(value).is_zero();
+    m.dec_ref(value)?;
+    rewriter.release(m)?;
+    Ok(total)
+}
+
+fn is_horn_theory_expr(m: &mut AstManager, root: Expr) -> Result<bool, SmtError> {
+    let mut stack = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(expr) = stack.pop() {
+        if !seen.insert(expr) {
+            continue;
+        }
+        if m.kinds[expr as usize] == KIND_VAR
+            || m.is_numeral(expr)
+            || m.is_true(expr)
+            || m.is_false(expr)
+        {
+            continue;
+        }
+        if !m.is_app(expr) {
+            return Ok(false);
+        }
+        match m.get_op(expr) {
+            OP_ADD | OP_SUB | OP_UMINUS | OP_MUL | OP_ABS | OP_TO_REAL | OP_TO_INT | OP_LE
+            | OP_GE | OP_LT | OP_GT | OP_IS_INT | OP_EQ | OP_DISTINCT | OP_ITE | OP_AND | OP_OR
+            | OP_XOR | OP_NOT | OP_IMPLIES => {
+                m.push_args(expr, &mut stack);
+            }
+            OP_IDIV | OP_MOD | OP_DIV => {
+                let args = m.get_arg_slice(expr);
+                if args.len() != 2 {
+                    return Ok(false);
+                }
+                let divisor = args[1];
+                if !is_nonzero_divisor(m, divisor)? {
+                    return Ok(false);
+                }
+                m.push_args(expr, &mut stack);
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn is_horn_predicate(m: &mut AstManager, expr: Expr) -> Result<bool, SmtError> {
+    if !m.is_uninterpreted(expr) || !m.is_bool(expr) {
+        return Ok(false);
+    }
+    let args = m.get_arg_slice(expr).to_vec();
+    for arg in args {
+        if !is_horn_theory_expr(m, arg)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn is_horn_theory_atom(m: &mut AstManager, expr: Expr) -> Result<bool, SmtError> {
+    if !m.is_bool(expr) || !m.is_app(expr) {
+        return Ok(false);
+    }
+    if !matches!(
+        m.get_op(expr),
+        OP_LE | OP_GE | OP_LT | OP_GT | OP_IS_INT | OP_EQ | OP_DISTINCT | OP_XOR
+    ) {
+        return Ok(false);
+    }
+    let args = m.get_arg_slice(expr).to_vec();
+    for arg in args {
+        if !is_horn_theory_expr(m, arg)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HornShape {
+    Taut,
+    NegOnly,
+    OneHead(Expr),
+    MultiHead,
+    NonHorn,
+}
+
+impl HornShape {
+    fn conj(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::NonHorn, _) | (_, Self::NonHorn) => Self::NonHorn,
+            (Self::Taut, x) | (x, Self::Taut) => x,
+            (Self::NegOnly, x) | (x, Self::NegOnly) => x,
+            (Self::OneHead(a), Self::OneHead(b)) if a == b => Self::OneHead(a),
+            (Self::OneHead(_), Self::OneHead(_)) | (Self::MultiHead, _) | (_, Self::MultiHead) => {
+                Self::MultiHead
+            }
+        }
+    }
+
+    fn disj(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Taut, _) | (_, Self::Taut) => Self::Taut,
+            (Self::NonHorn, _) | (_, Self::NonHorn) => Self::NonHorn,
+            (Self::NegOnly, x) | (x, Self::NegOnly) => x,
+            (Self::OneHead(a), Self::OneHead(b)) if a == b => Self::OneHead(a),
+            (Self::OneHead(_), Self::OneHead(_)) | (Self::MultiHead, _) | (_, Self::MultiHead) => {
+                Self::NonHorn
+            }
+        }
+    }
+
+    fn lift_quantifier(self) -> Self {
+        match self {
+            Self::OneHead(_) => Self::MultiHead,
+            other => other,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HornNode {
+    value: Option<bool>,
+    pos: HornShape,
+    neg: HornShape,
+    is_atom: bool,
+}
+
+impl HornNode {
+    fn shape(self, positive: bool) -> HornShape {
+        if positive { self.pos } else { self.neg }
+    }
+}
+
+fn horn_fragment_info(
+    m: &mut AstManager,
+    root: Expr,
+) -> Result<Option<HashMap<Expr, HornNode>>, SmtError> {
+    let mut info: HashMap<Expr, HornNode> = HashMap::new();
+    let mut stack = vec![(root, false)];
+    while let Some((expr, ready)) = stack.pop() {
+        if info.contains_key(&expr) {
+            continue;
+        }
+        if m.is_true(expr) {
+            info.insert(
+                expr,
+                HornNode {
+                    value: Some(true),
+                    pos: HornShape::Taut,
+                    neg: HornShape::NegOnly,
+                    is_atom: true,
+                },
+            );
+            continue;
+        }
+        if m.is_false(expr) {
+            info.insert(
+                expr,
+                HornNode {
+                    value: Some(false),
+                    pos: HornShape::NegOnly,
+                    neg: HornShape::Taut,
+                    is_atom: true,
+                },
+            );
+            continue;
+        }
+        if is_horn_predicate(m, expr)? {
+            info.insert(
+                expr,
+                HornNode {
+                    value: None,
+                    pos: HornShape::OneHead(expr),
+                    neg: HornShape::NegOnly,
+                    is_atom: true,
+                },
+            );
+            continue;
+        }
+        if (m.kinds[expr as usize] == KIND_VAR && m.is_bool(expr)) || is_horn_theory_atom(m, expr)?
+        {
+            info.insert(
+                expr,
+                HornNode {
+                    value: None,
+                    pos: HornShape::NegOnly,
+                    neg: HornShape::NegOnly,
+                    is_atom: true,
+                },
+            );
+            continue;
+        }
+        if m.kinds[expr as usize] == KIND_QUANTIFIER {
+            let quantifier = m.get_quantifier(expr)?;
+            let body = quantifier.body;
+            let is_forall = quantifier.is_forall;
+            if !ready {
+                stack.push((expr, true));
+                if !info.contains_key(&body) {
+                    stack.push((body, false));
+                }
+                continue;
+            }
+            let child = info[&body];
+            let (pos, neg) = if is_forall {
+                (child.pos.lift_quantifier(), HornShape::NonHorn)
+            } else {
+                (HornShape::NonHorn, child.neg.lift_quantifier())
+            };
+            info.insert(
+                expr,
+                HornNode {
+                    value: None,
+                    pos,
+                    neg,
+                    is_atom: false,
+                },
+            );
+            continue;
+        }
+        if !m.is_app(expr) {
+            return Ok(None);
+        }
+        let op = m.get_op(expr);
+        let args = m.get_arg_slice(expr);
+        let supported = (m.is_not(expr) && args.len() == 1)
+            || matches!(op, OP_AND | OP_OR)
+            || (op == OP_IMPLIES && args.len() == 2)
+            || (op == OP_ITE && args.len() == 3);
+        if !supported {
+            return Ok(None);
+        }
+        if !ready {
+            stack.push((expr, true));
+            for &arg in args {
+                if !info.contains_key(&arg) {
+                    stack.push((arg, false));
+                }
+            }
+            continue;
+        }
+        let value = if m.is_not(expr) {
+            info[&args[0]].value.map(|b| !b)
+        } else if op == OP_AND {
+            if args.iter().any(|arg| info[arg].value == Some(false)) {
+                Some(false)
+            } else if args.iter().all(|arg| info[arg].value == Some(true)) {
+                Some(true)
+            } else {
+                None
+            }
+        } else if op == OP_OR {
+            if args.iter().any(|arg| info[arg].value == Some(true)) {
+                Some(true)
+            } else if args.iter().all(|arg| info[arg].value == Some(false)) {
+                Some(false)
+            } else {
+                None
+            }
+        } else if op == OP_IMPLIES {
+            match (info[&args[0]].value, info[&args[1]].value) {
+                (Some(false), _) | (_, Some(true)) => Some(true),
+                (Some(true), Some(false)) => Some(false),
+                _ => None,
+            }
+        } else {
+            match info[&args[0]].value {
+                Some(true) => info[&args[1]].value,
+                Some(false) => info[&args[2]].value,
+                None if info[&args[1]].value == info[&args[2]].value => info[&args[1]].value,
+                None => None,
+            }
+        };
+        let (pos, neg) = match value {
+            Some(true) => (HornShape::Taut, HornShape::NegOnly),
+            Some(false) => (HornShape::NegOnly, HornShape::Taut),
+            None if m.is_not(expr) => {
+                let child = info[&args[0]];
+                (child.neg, child.pos)
+            }
+            None if op == OP_AND => {
+                let pos = args
+                    .iter()
+                    .fold(HornShape::Taut, |acc, arg| acc.conj(info[arg].pos));
+                let neg = args
+                    .iter()
+                    .fold(HornShape::NegOnly, |acc, arg| acc.disj(info[arg].neg));
+                (pos, neg)
+            }
+            None if op == OP_OR => {
+                let pos = args
+                    .iter()
+                    .fold(HornShape::NegOnly, |acc, arg| acc.disj(info[arg].pos));
+                let neg = args
+                    .iter()
+                    .fold(HornShape::Taut, |acc, arg| acc.conj(info[arg].neg));
+                (pos, neg)
+            }
+            None if op == OP_IMPLIES => {
+                let lhs = info[&args[0]];
+                let rhs = info[&args[1]];
+                (lhs.neg.disj(rhs.pos), lhs.pos.conj(rhs.neg))
+            }
+            None => {
+                let cond = info[&args[0]];
+                let then_node = info[&args[1]];
+                let else_node = info[&args[2]];
+                match cond.value {
+                    Some(true) => (then_node.pos, then_node.neg),
+                    Some(false) => (else_node.pos, else_node.neg),
+                    None => (
+                        cond.neg
+                            .disj(then_node.pos)
+                            .conj(cond.pos.disj(else_node.pos)),
+                        cond.neg
+                            .disj(then_node.neg)
+                            .conj(cond.pos.disj(else_node.neg)),
+                    ),
+                }
+            }
+        };
+        info.insert(
+            expr,
+            HornNode {
+                value,
+                pos,
+                neg,
+                is_atom: false,
+            },
+        );
+    }
+    Ok(Some(info))
+}
+
+fn is_horn_clause(
+    m: &AstManager,
+    info: &HashMap<Expr, HornNode>,
+    initial: Vec<(Expr, bool)>,
+) -> bool {
+    const MAX_CLAUSES: usize = 64;
+    let mut clauses = vec![(initial, HashSet::new(), HashSet::new())];
+    let mut expanded = 1usize;
+    while let Some((mut lits, mut seen, mut positives)) = clauses.pop() {
+        let mut satisfied = false;
+        while let Some((expr, pol)) = lits.pop() {
+            let node = info[&expr];
+            if let Some(value) = node.value {
+                if value == pol {
+                    satisfied = true;
+                    break;
+                }
+                continue;
+            }
+            if node.shape(pol) == HornShape::Taut {
+                satisfied = true;
+                break;
+            }
+            if m.is_not(expr) {
+                lits.push((m.get_arg(expr, 0), !pol));
+                continue;
+            }
+            if seen.contains(&(expr, !pol)) {
+                satisfied = true;
+                break;
+            }
+            if !seen.insert((expr, pol)) {
+                continue;
+            }
+            if node.is_atom {
+                if let HornShape::OneHead(pred) = node.shape(pol) {
+                    positives.insert(pred);
+                }
+                continue;
+            }
+            if !m.is_app(expr) {
+                if node.shape(pol) == HornShape::NegOnly {
+                    continue;
+                }
+                return false;
+            }
+            let op = m.get_op(expr);
+            let args = m.get_arg_slice(expr);
+            match (pol, op) {
+                (true, OP_OR) | (false, OP_AND) => {
+                    lits.extend(args.iter().map(|&arg| (arg, pol)));
+                }
+                (true, OP_IMPLIES) => {
+                    lits.push((args[0], false));
+                    lits.push((args[1], true));
+                }
+                (true, OP_AND) | (false, OP_OR) => {
+                    let mut symbolic = args.iter().copied().filter(|arg| info[arg].value.is_none());
+                    let Some(first) = symbolic.next() else {
+                        continue;
+                    };
+                    let rest: Vec<Expr> = symbolic.collect();
+                    if expanded + rest.len() > MAX_CLAUSES {
+                        if node.shape(pol) == HornShape::NegOnly {
+                            continue;
+                        }
+                        return false;
+                    }
+                    expanded += rest.len();
+                    for arg in rest {
+                        let mut branch = lits.clone();
+                        branch.push((arg, pol));
+                        clauses.push((branch, seen.clone(), positives.clone()));
+                    }
+                    lits.push((first, pol));
+                }
+                (false, OP_IMPLIES) => {
+                    if info[&args[0]].value == Some(true) {
+                        lits.push((args[1], false));
+                    } else if info[&args[1]].value == Some(false) {
+                        lits.push((args[0], true));
+                    } else {
+                        if expanded + 1 > MAX_CLAUSES {
+                            if node.shape(pol) == HornShape::NegOnly {
+                                continue;
+                            }
+                            return false;
+                        }
+                        expanded += 1;
+                        let mut branch = lits.clone();
+                        branch.push((args[1], false));
+                        clauses.push((branch, seen.clone(), positives.clone()));
+                        lits.push((args[0], true));
+                    }
+                }
+                (_, OP_ITE) => match info[&args[0]].value {
+                    Some(true) => lits.push((args[1], pol)),
+                    Some(false) => lits.push((args[2], pol)),
+                    None => {
+                        if expanded + 1 > MAX_CLAUSES {
+                            if node.shape(pol) == HornShape::NegOnly {
+                                continue;
+                            }
+                            return false;
+                        }
+                        expanded += 1;
+                        let mut branch = lits.clone();
+                        branch.push((args[0], true));
+                        branch.push((args[2], pol));
+                        clauses.push((branch, seen.clone(), positives.clone()));
+                        lits.push((args[0], false));
+                        lits.push((args[1], pol));
+                    }
+                },
+                _ => return false,
+            }
+        }
+        if !satisfied && positives.len() > 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_horn_formula(m: &mut AstManager, root: Expr, positive: bool) -> Result<bool, SmtError> {
+    let Some(info) = horn_fragment_info(m, root)? else {
+        return Ok(false);
+    };
+    if info[&root].shape(positive) != HornShape::NonHorn {
+        return Ok(true);
+    }
+    let mut stack = vec![(root, positive)];
+    while let Some((expr, pol)) = stack.pop() {
+        if info[&expr].shape(pol) != HornShape::NonHorn {
+            continue;
+        }
+        if m.is_not(expr) {
+            stack.push((m.get_arg(expr, 0), !pol));
+            continue;
+        }
+        if m.kinds[expr as usize] == KIND_QUANTIFIER {
+            let quantifier = m.get_quantifier(expr)?;
+            if quantifier.is_forall != pol {
+                return Ok(false);
+            }
+            stack.push((quantifier.body, pol));
+            continue;
+        }
+        let op = m.get_op(expr);
+        let args = m.get_arg_slice(expr);
+        match (pol, op) {
+            (true, OP_AND) | (false, OP_OR) => {
+                stack.extend(args.iter().map(|&arg| (arg, pol)));
+            }
+            (false, OP_IMPLIES) => {
+                stack.push((args[0], true));
+                stack.push((args[1], false));
+            }
+            (_, OP_ITE) => match info[&args[0]].value {
+                Some(true) => stack.push((args[1], pol)),
+                Some(false) => stack.push((args[2], pol)),
+                None => {
+                    if !is_horn_clause(m, &info, vec![(args[0], false), (args[1], pol)])
+                        || !is_horn_clause(m, &info, vec![(args[0], true), (args[2], pol)])
+                    {
+                        return Ok(false);
+                    }
+                }
+            },
+            (true, OP_OR) | (false, OP_AND) | (true, OP_IMPLIES) => {
+                if !is_horn_clause(m, &info, vec![(expr, pol)]) {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+// horn_tactic registers predicates in rules. A free constant inside a theory atom
+// survives as an uninterpreted symbol in the fixedpoint query.
+pub(super) fn apply_horn_tactic(
+    m: &mut AstManager,
+    assertions: &[Expr],
+) -> Result<Option<Goal>, SmtError> {
+    let goal = initial_goal(m, assertions)?;
+    if goal.is_decided() {
+        return Ok(Some(goal));
+    }
+    let mut unsupported = false;
+    for &form in &goal.forms.items {
+        let mut atom = form;
+        let mut positive = true;
+        loop {
+            if m.is_not(atom) {
+                positive = !positive;
+                atom = m.get_arg(atom, 0);
+            } else if m.kinds[atom as usize] == KIND_QUANTIFIER {
+                let quantifier = m.get_quantifier(atom)?;
+                if quantifier.is_forall != positive {
+                    return Ok(None);
+                }
+                atom = quantifier.body;
+            } else {
+                break;
+            }
+        }
+        if is_horn_formula(m, atom, positive)? {
+            continue;
+        }
+        let mut todo = vec![atom];
+        let mut seen = HashSet::new();
+        let mut unregistered = false;
+        let mut can_discard = false;
+        while let Some(expr) = todo.pop() {
+            if !seen.insert(expr) {
+                continue;
+            }
+            if m.kinds[expr as usize] == KIND_QUANTIFIER {
+                unsupported = true;
+                can_discard = true;
+            } else if !m.is_app(expr) {
+                unsupported = true;
+            } else {
+                if m.is_uninterpreted(expr) && !(expr == atom && m.is_bool(atom)) {
+                    if !m.is_bool(expr) || matches!(m.get_op(atom), OP_EQ | OP_DISTINCT) {
+                        unregistered = true;
+                    } else {
+                        unsupported = true;
+                    }
+                }
+                let args = m.get_arg_slice(expr);
+                if m.is_uninterpreted(expr) && args.iter().any(|&arg| m.is_uninterpreted_const(arg))
+                {
+                    unregistered = true;
+                }
+                if matches!(m.get_op(expr), OP_AND | OP_OR | OP_IMPLIES | OP_ITE) {
+                    can_discard |= args.iter().any(|arg| m.is_true(*arg) || m.is_false(*arg));
+                }
+                if matches!(m.get_op(expr), OP_IDIV | OP_MOD | OP_DIV) {
+                    let divisor = args[1];
+                    unsupported |= !is_nonzero_divisor(m, divisor)?;
+                }
+                m.push_args(expr, &mut todo);
+            }
+        }
+        if unregistered && !can_discard {
+            return Ok(None);
+        }
+        unsupported |= unregistered;
+    }
+    if unsupported {
+        return Err(SmtError::Unsupported(
+            "a rule outside the supported Horn fragment".into(),
+        ));
+    }
+    Ok(Some(apply_ufnia_tactic(m, assertions)?))
+}
+
+// inc_sat_solver simplifies and propagates before sending a finite-domain goal to SAT.
+pub(super) fn apply_qffd_tactic(
+    m: &mut AstManager,
+    assertions: &[Expr],
+) -> Result<Option<Goal>, SmtError> {
+    let mut goal = initial_goal(m, assertions)?;
+    simplify(m, &mut goal, TACTIC_REWRITER_OPTIONS)?;
+    if !goal.is_decided() {
+        propagate_values(m, &mut goal)?;
+    }
+    if !goal.is_decided() {
+        simplify(
+            m,
+            &mut goal,
+            RewriterOptions {
+                is_eliminating_and: true,
+                is_pulling_cheap_ite: true,
+                is_local_ctx: true,
+                ..TACTIC_REWRITER_OPTIONS
+            },
+        )?;
+    }
+    if !goal.is_decided() {
+        let mut todo = goal.forms.items.clone();
+        let mut seen = HashSet::new();
+        let mut interpreted = false;
+        while let Some(expr) = todo.pop() {
+            if !seen.insert(expr) {
+                continue;
+            }
+            if !m.is_app(expr) || m.get_family(expr) == FAMILY_ARITH {
+                return Err(SmtError::Unsupported(
+                    "a finite-domain arithmetic or quantified goal".into(),
+                ));
+            }
+            interpreted |= !m.is_bool(expr) || m.is_uninterpreted(expr) && m.get_num_args(expr) > 0;
+            m.push_args(expr, &mut todo);
+        }
+        if interpreted {
+            return Ok(None);
+        }
+    }
+    Ok(Some(goal))
 }
 
 fn preamble(

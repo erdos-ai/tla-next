@@ -425,6 +425,7 @@ struct Checker<'a> {
     quantified: bool,
     arithmetic: bool,
     expanded_let: bool,
+    has_real_sort: bool,
 }
 
 impl<'a> SortContext<'a, Sort> for Checker<'a> {
@@ -461,7 +462,9 @@ impl<'a> Checker<'a> {
 
     fn sort(&mut self, id: usize) -> Option<Sort> {
         if let Some(SortDecl::Fixed(sort)) = self.symbol(id).and_then(|name| self.sorts.get(name)) {
-            return Some(*sort);
+            let sort = *sort;
+            self.has_real_sort |= sort == Sort::Real;
+            return Some(sort);
         }
         let mut cache = std::mem::take(&mut self.sort_instances);
         let offset = self.nodes.len();
@@ -469,6 +472,7 @@ impl<'a> Checker<'a> {
             Sort::Uninterpreted(offset + index)
         });
         self.sort_instances = cache;
+        self.has_real_sort |= result == Ok(Sort::Real);
         result.ok()
     }
 
@@ -555,12 +559,7 @@ impl<'a> Checker<'a> {
                 Some(args[1])
             }
             "<=" | ">=" | "<" | ">" if args.len() >= 2 && arithmetic => Some(Sort::Bool),
-            "div" | "mod" if args.len() == 2 && all(Sort::Int) => Some(Sort::Int),
-            "div" | "mod"
-                if args.len() == 2 && all(Sort::Real) && !self.logic.allows(Sort::Int) =>
-            {
-                return Err(Fault::OutsideLogic);
-            }
+            "div" | "mod" if args.len() == 2 && arithmetic => Some(Sort::Int),
             "+" | "*" if args.len() >= 2 && arithmetic => Some(joined),
             "-" if arithmetic => Some(joined),
             "/" if args.len() == 2 && arithmetic => Some(Sort::Real),
@@ -671,7 +670,8 @@ impl<'a> Checker<'a> {
             }
             "/" | "div" | "mod"
                 if !self.logic.nonlinear
-                    && !self.is_numeral(terms[1], head == "/" && args[1] == Sort::Int) =>
+                    && (head != "/" && args[1] == Sort::Real
+                        || !self.is_numeral(terms[1], head == "/" && args[1] == Sort::Int)) =>
             {
                 return Err(Fault::OutsideLogic);
             }
@@ -1000,10 +1000,20 @@ pub(super) enum Tactic {
     Auflia,
     Quantified,
     Qflra,
+    Qffd,
+    Horn,
     Specialist,
 }
 
 impl Tactic {
+    pub(super) fn for_real_sorts(logic: &str) -> Option<Self> {
+        match logic {
+            "QF_FD" => Some(Self::Qffd),
+            "HORN" => Some(Self::Horn),
+            _ => None,
+        }
+    }
+
     pub(super) fn of(logic: &str) -> Self {
         match logic {
             "UFNIA" => Self::Ufnia,
@@ -1029,6 +1039,7 @@ pub struct Script<'a> {
     /// The bytes of each dropped command.
     pub dropped: Vec<Range<usize>>,
     pub(super) quantified_uf_search: bool,
+    pub(super) real_tactic: Option<Tactic>,
 }
 
 /// The script as Z3 reads it, or the first thing outside the subset.
@@ -1070,6 +1081,7 @@ fn check_commands(text: &str, first_query: bool) -> Result<Script<'_>, String> {
         quantified: false,
         arithmetic: false,
         expanded_let: false,
+        has_real_sort: false,
     };
     let mut rlimit = None;
     let mut logic = "";
@@ -1290,6 +1302,7 @@ fn check_commands(text: &str, first_query: bool) -> Result<Script<'_>, String> {
         rlimit,
         text,
         dropped,
+        real_tactic: Tactic::for_real_sorts(logic).filter(|_| checker.has_real_sort),
         quantified_uf_search: matches!(Tactic::of(logic), Tactic::Auflia | Tactic::Quantified)
             && assertions.quantified
             && !assertions.arithmetic,
