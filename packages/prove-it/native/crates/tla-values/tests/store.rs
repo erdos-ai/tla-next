@@ -90,6 +90,26 @@ fn gives_an_except_result_the_id_of_the_same_function_built_directly() {
 }
 
 #[test]
+fn except_rechecks_ordered_keys_after_the_value_ranks_a_string() {
+    let mut store = Store::new();
+    let ranked: Vec<_> = (0..256).map(|index| utf16(&index.to_string())).collect();
+    store.rank_strings(ranked.iter().map(Vec::as_slice));
+    store.freeze_string_order();
+    let mut keys: Vec<_> = ranked.iter().map(|text| store.str(text)).collect();
+    let text = utf16("new");
+    let key = store.str(&text);
+    keys.push(key);
+    let function = store.function_of_sorted(&keys, &vec![TRUE; keys.len()]);
+    let position = store.find_key(function, key).unwrap();
+    assert_eq!(position, 256);
+    store.rank_text(&text);
+    assert_eq!(
+        store.except_selected(function, key, position as u32, FALSE),
+        Err(Bail("an order of strings the search ranked"))
+    );
+}
+
+#[test]
 fn gives_a_record_the_id_of_the_same_function_built_directly() {
     let mut store = Store::new();
     let keys = [str(&mut store, "x"), str(&mut store, "y")];

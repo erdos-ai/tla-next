@@ -239,12 +239,7 @@ pub(crate) fn except_var_at(
     eval(move |machine| {
         let function = machine.read_current(variable)?;
         let key = key(machine)?;
-        if super::nodes::select_except(machine, function, key)?.is_none() {
-            super::nodes::except_warning(machine, warning)?;
-            return Ok(function);
-        }
-        let value = value(machine)?;
-        lazy_function::except(machine, function, key, value)
+        super::nodes::except_one(machine, function, key, None, &value, warning)
     })
 }
 

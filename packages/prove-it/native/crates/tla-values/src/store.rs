@@ -85,7 +85,6 @@ pub(crate) const SMALL_INT_MAX: i32 = 4096;
 const INITIAL_CAPACITY: usize = 1 << 12;
 static STORES: AtomicU64 = AtomicU64::new(0);
 pub(crate) const EMPTY_SLOT: Id = Id::MAX;
-const SHORT_IMPORT: usize = 16;
 const INSERTION_LENGTH: usize = 16;
 const LINEAR_SIZE: usize = 16;
 const SCANNED_SIZE: usize = 256;
@@ -126,6 +125,8 @@ const HOLDS_LAZY: u8 = 4;
 // A tuple that TLC built somewhere as a function (`FcnRcdValue` or `FcnLambdaValue`) and not as a
 // `TupleValue`. Equal ids don't tell TLC's classes apart, so the mark stays once made.
 const BUILT_AS_FUNCTION: u8 = 8;
+// All immediate parts were interned before the overlay was attached.
+const BASE_WORDS: u8 = 16;
 // Whether a composite holds ANY, whose equality fails even against the identical object.
 const HOLDS_ANY: u8 = 32;
 
@@ -439,58 +440,50 @@ impl Store {
     /// The id here of a value of an overlay laid on this store, which the overlay may have let go
     /// of: the overlay's own values are interned here, parts first, and `imported` keeps the id
     /// each was given, by its position among them.
+    #[inline]
     pub fn import(&mut self, overlay: &Store, id: Id, imported: &mut Vec<Id>) -> Id {
         let Some(index) = id.checked_sub(overlay.id_base).map(|index| index as usize) else {
             return id;
         };
-        if let Some(&known) = imported.get(index).filter(|&&known| known != EMPTY_SLOT) {
-            return known;
+        match imported.get(index) {
+            Some(&known) if known != EMPTY_SLOT => known,
+            _ => self.import_new(overlay, id, index, imported),
         }
+    }
+
+    fn import_new(&mut self, overlay: &Store, id: Id, index: usize, imported: &mut Vec<Id>) -> Id {
         let meta = overlay.meta[id as usize];
         let text = || &overlay.texts[meta.payload as usize].units;
         let value = match meta.kind {
             KIND_STRING => self.str(text()),
             KIND_MODEL => self.model(text()),
-            KIND_SET | KIND_FUNCTION | KIND_TUPLE if overlay.is_block_of_base(meta) => {
-                let length = meta.size as usize * if meta.kind == KIND_FUNCTION { 2 } else { 1 };
-                let source = &overlay.heap[meta.payload as usize..][..length];
-                let found = self.find(meta.hash, |id| {
-                    let own = self.meta(id);
-                    own.kind == meta.kind
-                        && own.size == meta.size
-                        && is_same(self.words(own.payload as usize, length), source)
-                });
-                match found {
-                    Ok(id) => id,
-                    Err(slot) => {
-                        let offset = self.heap.len() as i32;
-                        self.heap.extend_from_slice(source);
-                        self.allocate_flagged(
-                            meta.kind,
-                            offset,
-                            meta.size,
-                            meta.flags & !BUILT_AS_FUNCTION,
-                            meta.hash,
-                            slot,
-                        )
-                    }
-                }
-            }
             KIND_SET | KIND_FUNCTION | KIND_TUPLE => {
                 let length = meta.size as usize * if meta.kind == KIND_FUNCTION { 2 } else { 1 };
-                let source = &overlay.heap[meta.payload as usize..][..length];
-                let mut short = [0; SHORT_IMPORT];
-                let mut long = Vec::new();
-                let words = if length <= SHORT_IMPORT {
-                    &mut short[..length]
-                } else {
-                    long.resize(length, 0);
-                    &mut long[..]
-                };
-                for (word, &from) in words.iter_mut().zip(source) {
-                    *word = self.import(overlay, from, imported);
+                let source = overlay.words(meta.payload as usize, length);
+                let mut unchanged = true;
+                if meta.flags & BASE_WORDS == 0 {
+                    for &word in source {
+                        unchanged &= self.import(overlay, word, imported) == word;
+                    }
                 }
-                self.intern_block(meta.kind, words, meta.size)
+                if unchanged {
+                    self.intern_imported(meta, source, meta.hash)
+                } else {
+                    let mut scratch = self.take_scratch(source.len());
+                    let words = &mut scratch[..source.len()];
+                    let mut hash = seed(meta.kind, meta.size);
+                    for (word, &from) in words.iter_mut().zip(source) {
+                        *word = if from < overlay.id_base {
+                            from
+                        } else {
+                            imported[(from - overlay.id_base) as usize]
+                        };
+                        hash = fold(hash, *word);
+                    }
+                    let value = self.intern_imported(meta, words, mix(hash));
+                    self.scratch = scratch;
+                    value
+                }
             }
             KIND_BOOL | KIND_INT | KIND_LAZY_FUNCTION | KIND_INFINITE_SET | KIND_ANY => {
                 self.intern_scalar(meta.kind, meta.payload)
@@ -507,24 +500,33 @@ impl Store {
         value
     }
 
+    fn intern_imported(&mut self, meta: Meta, words: &[Id], hash: u32) -> Id {
+        match self.find_block(meta.kind, words, meta.size, hash) {
+            Ok(id) => id,
+            Err(slot) => {
+                let offset = self.heap.len() as i32;
+                self.heap.extend_from_slice(words);
+                self.allocate_flagged(
+                    meta.kind,
+                    offset,
+                    meta.size,
+                    meta.flags & !(BASE_WORDS | BUILT_AS_FUNCTION),
+                    hash,
+                    slot,
+                )
+            }
+        }
+    }
+
     /// Reads the slot of this store's table an overlay's own value would take into the cache,
     /// for an `import` of it a few values on, where the value is a block of this store's values.
     pub fn prefetch_import(&self, overlay: &Store, id: Id) {
         if id >= overlay.id_base {
             let meta = overlay.meta[id as usize];
-            if matches!(meta.kind, KIND_SET | KIND_FUNCTION | KIND_TUPLE)
-                && overlay.is_block_of_base(meta)
-            {
+            if meta.flags & BASE_WORDS != 0 {
                 prefetch(&self.table[meta.hash as usize & self.mask]);
             }
         }
-    }
-
-    fn is_block_of_base(&self, meta: Meta) -> bool {
-        let length = meta.size as usize * if meta.kind == KIND_FUNCTION { 2 } else { 1 };
-        self.heap[meta.payload as usize..][..length]
-            .iter()
-            .all(|&word| word < self.id_base)
     }
 
     /// Empties the store and ranks the given texts, in order, as `setStringOrder` and then
@@ -717,7 +719,7 @@ impl Store {
     }
 
     #[inline]
-    fn block(&self, id: Id) -> &[u32] {
+    pub(crate) fn block(&self, id: Id) -> &[u32] {
         let meta = self.meta(id);
         let length = if meta.kind == KIND_FUNCTION {
             2 * meta.size
@@ -826,18 +828,26 @@ impl Store {
         } else {
             size
         };
-        let holds_lazy = self
-            .words(offset, length)
-            .iter()
-            .any(|&word| self.is_kept_lazy(word));
-        let holds_any = self
-            .words(offset, length)
-            .iter()
-            .any(|&word| self.holds_any(word));
-        (if is_record { IS_RECORD } else { 0 })
-            | (if is_run { IS_INT_RUN } else { 0 })
-            | (if holds_lazy { HOLDS_LAZY } else { 0 })
-            | if holds_any { HOLDS_ANY } else { 0 }
+        let mut flags = 0;
+        let mut largest = 0;
+        for &word in self.words(offset, length) {
+            let part = self.meta(word);
+            largest = largest.max(word);
+            flags |= part.flags & (HOLDS_LAZY | HOLDS_ANY);
+            flags |= match part.kind {
+                KIND_LAZY_FUNCTION => HOLDS_LAZY,
+                KIND_ANY => HOLDS_ANY,
+                _ => 0,
+            };
+        }
+        flags
+            | if is_record { IS_RECORD } else { 0 }
+            | if is_run { IS_INT_RUN } else { 0 }
+            | if largest < self.id_base {
+                BASE_WORDS
+            } else {
+                0
+            }
     }
 
     #[inline(always)]
@@ -862,21 +872,21 @@ impl Store {
         }
     }
 
-    fn intern_block(&mut self, kind: u8, words: &[u32], size: u32) -> Id {
-        let unmixed = words
-            .iter()
-            .fold(seed(kind, size), |hash, &word| fold(hash, word));
-        self.intern_hashed(kind, words, size, unmixed)
-    }
-
-    fn intern_hashed(&mut self, kind: u8, words: &[u32], size: u32, unmixed: u32) -> Id {
-        let hash = mix(unmixed);
-        let found = self.find(hash, |id| {
+    fn find_block(&self, kind: u8, words: &[u32], size: u32, hash: u32) -> Result<Id, usize> {
+        self.find(hash, |id| {
             let meta = self.meta(id);
             meta.kind == kind
                 && meta.size == size
                 && is_same(self.words(meta.payload as usize, words.len()), words)
-        });
+        })
+    }
+
+    fn intern_block(&mut self, kind: u8, words: &[u32], size: u32) -> Id {
+        let unmixed = words
+            .iter()
+            .fold(seed(kind, size), |hash, &word| fold(hash, word));
+        let hash = mix(unmixed);
+        let found = self.find_block(kind, words, size, hash);
         match found {
             Ok(id) => id,
             Err(slot) => {
@@ -2244,17 +2254,38 @@ impl Store {
         if position == -1 {
             return Err(Bail("EXCEPT outside the domain"));
         }
-        let index = if kind == KIND_TUPLE {
-            position as u32
+        Ok(self.except_one_at(function, position as u32, value))
+    }
+
+    /// An EXCEPT whose key was found before evaluating its right-hand side. That evaluation may
+    /// rank a string, so a lookup that can compare keys must run again.
+    pub fn except_selected(
+        &mut self,
+        function: Id,
+        key: Id,
+        position: u32,
+        value: Id,
+    ) -> Outcome<Id> {
+        if self.kind_of(function) == KIND_TUPLE || self.size_of(function) as usize <= LINEAR_SIZE {
+            Ok(self.except_one_at(function, position, value))
         } else {
-            self.size_of(function) + position as u32
+            self.except(function, key, value)
+        }
+    }
+
+    fn except_one_at(&mut self, function: Id, position: u32, value: Id) -> Id {
+        let meta = self.meta(function);
+        let index = if meta.kind == KIND_TUPLE {
+            position
+        } else {
+            meta.size + position
         };
-        if self.word((self.offset_of(function) + index) as usize) == value {
-            return Ok(function);
+        if self.word((meta.payload as u32 + index) as usize) == value {
+            return function;
         }
         self.patch_indexes[0] = index;
         self.patch_values[0] = value;
-        Ok(self.intern_patched(function, 1))
+        self.intern_patched(function, 1)
     }
 
     /// `[fn EXCEPT ![k1] = v1, ..., ![kn] = vn]`, given the position of each key in the function,
@@ -2682,6 +2713,38 @@ mod tests {
         assert_eq!(overlay.int(10_000).unwrap(), held[0]);
         assert_eq!(overlay.int(70_000).unwrap(), own);
         assert_eq!(overlay.table.len(), INITIAL_CAPACITY * 2);
+    }
+
+    #[test]
+    fn imports_nested_blocks_with_stable_and_remapped_parts() {
+        fn build(store: &mut Store) -> Id {
+            let any = store.any();
+            let lazy = store.lazy_function(3);
+            let pair = store.tuple_of(&[any, lazy]);
+            store.mark_built_as_function(pair);
+            store.tuple_of(&[pair; 128])
+        }
+
+        let base = Arc::new(Store::new());
+        let mut overlay = Store::overlay(base.clone());
+        let source = build(&mut overlay);
+        overlay.detach();
+        for displaced in [false, true] {
+            let mut store = base.snapshot();
+            if displaced {
+                store.int(10_000).unwrap();
+            }
+            let mut expected = store.snapshot();
+            let mut imported = Vec::new();
+            let id = store.import(&overlay, source, &mut imported);
+            assert_eq!(id, build(&mut expected));
+            assert_eq!(store.value_count(), expected.value_count());
+            assert_eq!(store.tuple_elements(id), expected.tuple_elements(id));
+            assert!(store.is_built_as_function(store.tuple_elements(id)[0]));
+            assert!(store.holds_any(id));
+            assert!(store.is_kept_lazy(id));
+            assert_eq!(build(&mut store), id);
+        }
     }
 
     #[test]

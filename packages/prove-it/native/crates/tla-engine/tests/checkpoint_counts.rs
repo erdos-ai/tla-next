@@ -2,8 +2,9 @@
 
 use std::time::Duration;
 
-use tla_engine::checkpoint::CheckpointTo;
+use tla_engine::checkpoint::{CheckpointTo, file_in};
 use tla_engine::search::{Reporter, SearchOutcome, Settings, search};
+use tla_engine::spill::SpillTo;
 use tla_front::model::{ModelOptions, lower_model};
 
 struct Quiet;
@@ -65,16 +66,27 @@ fn recovers_to_the_distinct_count_tlcget_reads() {
     let (distinct, _) = counts(&through);
     let saved = directory.join("checkpoint");
     std::fs::create_dir_all(&saved).expect("a checkpoint directory");
-    let stopped = run(&Settings {
-        stop_at: Some(distinct as usize / 3),
-        checkpoint: Some(CheckpointTo {
-            directory: saved.clone(),
-            every: Duration::ZERO,
-            settings: Default::default(),
-        }),
-        ..Settings::default()
-    });
-    assert!(!matches!(stopped, SearchOutcome::Complete { .. }));
+    let checkpoint = |spill| {
+        let stopped = run(&Settings {
+            stop_at: Some(distinct as usize / 3),
+            spill,
+            checkpoint: Some(CheckpointTo {
+                directory: saved.clone(),
+                every: Duration::ZERO,
+                settings: Default::default(),
+            }),
+            ..Settings::default()
+        });
+        assert!(!matches!(stopped, SearchOutcome::Complete { .. }));
+        std::fs::read(file_in(&saved)).expect("the checkpoint")
+    };
+    let memory = checkpoint(None);
+    std::fs::remove_file(file_in(&saved)).expect("removed");
+    let spilled = checkpoint(Some(SpillTo {
+        directory: saved.clone(),
+        states: Some(2),
+    }));
+    assert_eq!(spilled, memory);
     let recovered = run(&Settings {
         recover: Some(saved),
         ..Settings::default()

@@ -13,18 +13,19 @@ use tla_values::Id;
 
 const PAGE_BYTES: usize = 1 << 20;
 pub trait Word: Copy {
-    fn encode(values: &[Self]) -> Vec<u8>;
+    fn encode_into(values: &[Self], out: &mut Vec<u8>);
     fn decode(bytes: &[u8]) -> Vec<Self>;
 }
 
 macro_rules! word {
     ($ty:ty) => {
         impl Word for $ty {
-            fn encode(values: &[Self]) -> Vec<u8> {
-                values
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect()
+            fn encode_into(values: &[Self], out: &mut Vec<u8>) {
+                out.clear();
+                out.reserve(values.len() * size_of::<Self>());
+                for value in values {
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
             }
 
             fn decode(bytes: &[u8]) -> Vec<Self> {
@@ -236,7 +237,7 @@ impl<T: Word> Values<T> {
             tail: Vec::with_capacity(page),
             written: 0,
             is_failed: false,
-            file: Mutex::new(file),
+            file: Mutex::new(PageFile::new(file)),
             path: Removed(path),
         };
         for chunk in ids[..written].chunks(page) {
@@ -258,9 +259,49 @@ struct Pages<T> {
     tail: Vec<T>,
     written: usize,
     is_failed: bool,
-    file: Mutex<File>,
+    file: Mutex<PageFile>,
     // Windows requires the file to close before removal. Field drop order ensures that.
     path: Removed,
+}
+
+struct PageFile {
+    file: File,
+    position: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+impl PageFile {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            position: Some(0),
+            bytes: Vec::new(),
+        }
+    }
+
+    fn seek_to(&mut self, offset: u64) -> io::Result<()> {
+        if self.position.take() != Some(offset) {
+            self.file.seek(SeekFrom::Start(offset))?;
+        }
+        Ok(())
+    }
+
+    fn write_words<T: Word>(&mut self, offset: u64, values: &[T]) -> io::Result<()> {
+        self.seek_to(offset)?;
+        T::encode_into(values, &mut self.bytes);
+        self.file.write_all(&self.bytes)?;
+        self.position = Some(offset + self.bytes.len() as u64);
+        Ok(())
+    }
+
+    fn read_words<T: Word>(&mut self, offset: u64, length: usize) -> io::Result<Vec<T>> {
+        self.seek_to(offset)?;
+        let size = length * size_of::<T>();
+        self.bytes.resize(size, 0);
+        self.file.read_exact(&mut self.bytes)?;
+        self.position = Some(offset + size as u64);
+        Ok(T::decode(&self.bytes))
+    }
 }
 
 pub(crate) struct Removed(pub(crate) PathBuf);
@@ -339,23 +380,18 @@ impl<T: Word> Pages<T> {
 
     fn write(&mut self, at: usize, values: &[T]) -> io::Result<()> {
         let file = self.file.get_mut().unwrap_or_else(PoisonError::into_inner);
-        file.seek(SeekFrom::Start(at as u64 * size_of::<T>() as u64))?;
-        file.write_all(&T::encode(values))
+        file.write_words(at as u64 * size_of::<T>() as u64, values)
     }
 
     fn read_file(&self, at: usize, length: usize) -> Vec<T> {
-        let mut bytes = vec![0; length * size_of::<T>()];
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        file.seek(SeekFrom::Start(at as u64 * size_of::<T>() as u64))
-            .and_then(|_| file.read_exact(&mut bytes))
+        file.read_words(at as u64 * size_of::<T>() as u64, length)
             .unwrap_or_else(|error| {
                 panic!(
                     "reading the states back from {}: {error}",
                     self.path.0.display()
                 )
-            });
-        drop(file);
-        T::decode(&bytes)
+            })
     }
 }
 

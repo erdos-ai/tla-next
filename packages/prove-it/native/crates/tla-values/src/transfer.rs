@@ -212,12 +212,17 @@ impl SharedEncoder {
         encoded.count as i32 - 1
     }
 
-    fn write_parts(
-        &mut self,
-        store: &Store,
-        parts: impl Iterator<Item = Id>,
-    ) -> Result<Vec<i32>, Bail> {
-        parts.map(|part| self.write(store, part)).collect()
+    fn write_block(&mut self, store: &Store, id: Id, header: &[i32]) -> Result<i32, Bail> {
+        let parts = store.block(id);
+        for &part in parts {
+            self.write(store, part)?;
+        }
+        let position = self.push(header);
+        self.encoder
+            .encoded
+            .words
+            .extend(parts.iter().map(|&part| self.positions[part as usize]));
+        Ok(position)
     }
 
     fn write(&mut self, store: &Store, id: Id) -> Result<i32, Bail> {
@@ -243,31 +248,21 @@ impl SharedEncoder {
                 self.encoder.encoded.count += 1;
                 self.encoder.encoded.count as i32 - 1
             }
-            KIND_SET => {
-                let elements =
-                    self.write_parts(store, (0..size).map(|index| store.element_at(id, index)))?;
-                self.push(&[&[SET_TAG, size as i32][..], &elements].concat())
-            }
+            KIND_SET => self.write_block(store, id, &[SET_TAG, size as i32])?,
             KIND_TUPLE if size > 0 => {
                 for key in SMALL_INT_MAX + 1..=size as i32 {
                     self.push(&[INTEGER_TAG, key]);
                 }
-                let values = self.write_parts(
+                self.write_block(
                     store,
-                    (0..size).map(|index| store.get_range_value(id, index)),
-                )?;
-                self.push(
+                    id,
                     &[
-                        &[
-                            INTERVAL_FUNCTION_TAG,
-                            tuple_class(store, id),
-                            1,
-                            size as i32,
-                        ][..],
-                        &values,
-                    ]
-                    .concat(),
-                )
+                        INTERVAL_FUNCTION_TAG,
+                        tuple_class(store, id),
+                        1,
+                        size as i32,
+                    ],
+                )?
             }
             kind @ (KIND_TUPLE | KIND_FUNCTION) => {
                 let class = if kind == KIND_TUPLE {
@@ -277,19 +272,7 @@ impl SharedEncoder {
                 } else {
                     NO_CLASS
                 };
-                let keys = self.write_parts(
-                    store,
-                    (0..size).map(|index| {
-                        store
-                            .peek_key(id, index)
-                            .expect("a function's key is interned")
-                    }),
-                )?;
-                let values = self.write_parts(
-                    store,
-                    (0..size).map(|index| store.get_range_value(id, index)),
-                )?;
-                self.push(&[&[FUNCTION_TAG, class, size as i32][..], &keys, &values].concat())
+                self.write_block(store, id, &[FUNCTION_TAG, class, size as i32])?
             }
             _ => return Err(UNENCODABLE),
         };

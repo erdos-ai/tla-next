@@ -282,6 +282,7 @@ impl ShiftTable {
 const MAXIMUM_LENGTH_TABLES: usize = 1024;
 const UNKNOWN_TABLE: i32 = 0;
 const NO_TABLE: i32 = -1;
+const IDENTITY_SHIFT: i32 = -2;
 
 /// A value's F and length, with the number of the table that shifts by its length, in a cache.
 #[derive(Clone, Copy, Default)]
@@ -311,6 +312,9 @@ pub trait Entries: Default {
     fn is_computed(&self, id: Id) -> bool;
     /// A computed value's entry.
     fn entry(&self, id: Id) -> ValueFingerprint;
+    fn computed(&self, id: Id) -> Option<ValueFingerprint> {
+        self.is_computed(id).then(|| self.entry(id))
+    }
     fn set(&mut self, id: Id, entry: ValueFingerprint);
     /// Keeps the number of the table a computed value's length takes, where the entry is the
     /// cache's own.
@@ -376,6 +380,12 @@ pub struct Overlaid {
 }
 
 impl Entries for Overlaid {
+    #[inline(always)]
+    fn computed(&self, id: Id) -> Option<ValueFingerprint> {
+        let entry = self.entry(id);
+        entry.is_computed.then_some(entry)
+    }
+
     #[inline(always)]
     fn is_computed(&self, id: Id) -> bool {
         self.entry(id).is_computed
@@ -568,6 +578,9 @@ impl<E: Entries> Fingerprints<E> {
     }
 
     fn get_table_under(&mut self, length: u64, cap: usize) -> i32 {
+        if length == 0 {
+            return IDENTITY_SHIFT;
+        }
         let is_short = length < SHORT_LENGTHS as u64;
         let known = if is_short {
             self.short_numbers.get(length as usize).copied()
@@ -607,6 +620,8 @@ impl<E: Entries> Fingerprints<E> {
     fn shift_by_table(&mut self, number: i32, fingerprint: u64, length: u64) -> u64 {
         if number > 0 {
             self.lengths[number as usize - 1].shift(fingerprint)
+        } else if number == IDENTITY_SHIFT {
+            fingerprint
         } else {
             self.shift_by_powers(fingerprint, length)
         }
@@ -624,8 +639,7 @@ impl<E: Entries> Fingerprints<E> {
         }
     }
 
-    fn extend_known(&mut self, fingerprint: u64, id: Id) -> u64 {
-        let entry = self.values.entry(id);
+    fn extend_known(&mut self, fingerprint: u64, id: Id, entry: ValueFingerprint) -> u64 {
         let number = if entry.table == UNKNOWN_TABLE {
             let number = self.get_length_table(entry.length);
             self.values.set_table(id, number);
@@ -653,17 +667,17 @@ impl<E: Entries> Fingerprints<E> {
 
     pub fn get_value(&mut self, store: &Store, id: Id) -> Outcome<(u64, u64)> {
         self.check_generation(store);
-        self.compute(store, id)?;
-        let entry = self.values.entry(id);
+        let entry = self.compute(store, id)?;
         Ok((entry.fingerprint, entry.length))
     }
 
     #[inline(always)]
-    fn compute(&mut self, store: &Store, id: Id) -> Outcome<()> {
-        if self.values.is_computed(id) {
-            return Ok(());
+    fn compute(&mut self, store: &Store, id: Id) -> Outcome<ValueFingerprint> {
+        if let Some(entry) = self.values.computed(id) {
+            return Ok(entry);
         }
-        self.compute_new(store, id)
+        self.compute_new(store, id)?;
+        Ok(self.values.entry(id))
     }
 
     #[inline(never)]
@@ -723,8 +737,9 @@ impl<E: Entries> Fingerprints<E> {
                 let mut length = 5;
                 Self::for_each_part(store, id, |part, index| match part {
                     Some(part) => {
-                        fingerprint = self.extend_known(fingerprint, part);
-                        length += self.values.entry(part).length;
+                        let entry = self.values.entry(part);
+                        fingerprint = self.extend_known(fingerprint, part, entry);
+                        length += entry.length;
                     }
                     None => {
                         fingerprint =
@@ -783,8 +798,9 @@ impl<E: Entries> Fingerprints<E> {
         order
             .iter()
             .try_fold(self.polynomial.value, |fingerprint, &index| {
-                self.compute(store, state[index])?;
-                Ok(self.extend_known(fingerprint, state[index]))
+                let id = state[index];
+                let entry = self.compute(store, id)?;
+                Ok(self.extend_known(fingerprint, id, entry))
             })
     }
 
@@ -853,10 +869,9 @@ impl<E: Entries> Fingerprints<E> {
         let mut tail = 0;
         for (position, &index) in order.iter().enumerate().rev() {
             let (id, earlier_id) = (row[index], earlier_row[index]);
-            self.compute(store, id)?;
+            let value = self.compute(store, id)?;
             if id != earlier_id {
-                self.compute(store, earlier_id)?;
-                let (value, earlier_value) = (self.values.entry(id), self.values.entry(earlier_id));
+                let earlier_value = self.compute(store, earlier_id)?;
                 if value.length != earlier_value.length {
                     return Ok(None);
                 }
@@ -866,7 +881,7 @@ impl<E: Entries> Fingerprints<E> {
                 let changed = value.fingerprint ^ earlier_value.fingerprint;
                 fingerprint ^= self.shift_by_table(tails[position].1, changed, tail);
             }
-            tail += self.values.entry(id).length;
+            tail += value.length;
         }
         Ok(Some(fingerprint))
     }
@@ -895,8 +910,7 @@ impl<E: Entries> Fingerprints<E> {
                 let table = self.get_table_under(tail, MAXIMUM_LENGTH_TABLES / 2);
                 parent.tails[position] = (tail, table);
             }
-            self.compute(store, state[index])?;
-            tail += self.values.entry(state[index]).length;
+            tail += self.compute(store, state[index])?.length;
         }
         Ok(())
     }
@@ -924,9 +938,8 @@ impl<E: Entries> Fingerprints<E> {
             }
             let position = parent.positions[index];
             first = first.min(position);
-            self.compute(store, id)?;
-            self.compute(store, parent_id)?;
-            let (value, parent_value) = (self.values.entry(id), self.values.entry(parent_id));
+            let value = self.compute(store, id)?;
+            let parent_value = self.compute(store, parent_id)?;
             let (tail, table) = parent.tails[position];
             is_in_place &= value.length == parent_value.length && table != NO_TABLE;
             if is_in_place {
@@ -939,14 +952,15 @@ impl<E: Entries> Fingerprints<E> {
         }
         while parent.prefixes.len() <= first {
             let position = parent.prefixes.len() - 1;
-            let prefix =
-                self.extend_known(parent.prefixes[position], parent_state[order[position]]);
+            let id = parent_state[order[position]];
+            let prefix = self.extend_known(parent.prefixes[position], id, self.values.entry(id));
             parent.prefixes.push(prefix);
         }
         Ok(order[first..]
             .iter()
             .fold(parent.prefixes[first], |fingerprint, &index| {
-                self.extend_known(fingerprint, state[index])
+                let id = state[index];
+                self.extend_known(fingerprint, id, self.values.entry(id))
             }))
     }
 

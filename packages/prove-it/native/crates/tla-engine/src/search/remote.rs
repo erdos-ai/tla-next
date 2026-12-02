@@ -581,24 +581,25 @@ impl Search<'_, States> {
         if completed > run.len() {
             return Err(BAD_REPLY);
         }
-        let successors = (0..completed)
-            .map(|_| read_u64(&mut reply))
-            .collect::<io::Result<Vec<_>>>()
-            .map_err(|_| BAD_REPLY)?;
-        if candidates > reply.len() / 16 {
+        let Some((successors, rest)) = completed
+            .checked_mul(8)
+            .and_then(|n| reply.split_at_checked(n))
+        else {
+            return Err(BAD_REPLY);
+        };
+        if candidates > rest.len() / 16 {
             return Err(BAD_REPLY);
         }
-        let mut admissions = Vec::with_capacity(candidates);
-        for _ in 0..candidates {
-            let parent = read_length(&mut reply).map_err(|_| BAD_REPLY)?;
-            if parent >= completed
-                || admissions
-                    .last()
-                    .is_some_and(|&(previous, _)| previous > parent)
-            {
+        let (admissions, rest) = rest.split_at(candidates * 16);
+        reply = rest;
+        let admissions = admissions.as_chunks::<8>().0.as_chunks::<2>().0;
+        let mut previous = 0;
+        for &[parent, _] in admissions {
+            let parent = u64::from_le_bytes(parent);
+            if parent >= completed as u64 || parent < previous {
                 return Err(BAD_REPLY);
             }
-            admissions.push((parent, read_u64(&mut reply).map_err(|_| BAD_REPLY)?));
+            previous = parent;
         }
         let width = self.states.width;
         let key_width = self.states.key_width.unwrap_or(0);
@@ -665,7 +666,7 @@ impl Search<'_, States> {
         let admitted = if let Some(shards) = &self.states.shards {
             let batch: Vec<_> = admissions
                 .iter()
-                .map(|&(_, fingerprint)| fingerprint)
+                .map(|&[_, fingerprint]| u64::from_le_bytes(fingerprint))
                 .collect();
             Some(
                 shards
@@ -676,12 +677,17 @@ impl Search<'_, States> {
             None
         };
         let previous = self.states.count();
-        let generated_in_block = self
-            .accounts_sharded_blocks
-            .then(|| successors.iter().sum());
-        let mut next_candidate = 0;
+        let generated_in_block = self.accounts_sharded_blocks.then(|| {
+            successors
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&bytes| u64::from_le_bytes(bytes))
+                .sum()
+        });
+        let mut index = 0;
         let mut resolved = Vec::new();
-        for (parent, generated) in successors.into_iter().enumerate() {
+        for (parent, &generated) in successors.as_chunks::<8>().0.iter().enumerate() {
             if self.graph.as_ref().is_some_and(|graph| {
                 graph_bounded && self.states.count() > MAXIMUM_GRAPH_STATES
                     || self.states.count() >= i32::MAX as usize
@@ -689,13 +695,17 @@ impl Search<'_, States> {
             }) {
                 break;
             }
+            let generated = u64::from_le_bytes(generated);
             let before = self.states.count();
-            while let Some(&(owner, fingerprint)) = admissions.get(next_candidate) {
-                if owner != parent {
-                    break;
+            while let Some(&[at, fingerprint]) = admissions.get(index)
+                && u64::from_le_bytes(at) == parent as u64
+            {
+                if admitted.is_none()
+                    && let Some(&[_, ahead]) = admissions.get(index + MERGE_PREFETCH)
+                {
+                    self.states.set.touch(u64::from_le_bytes(ahead));
                 }
-                let index = next_candidate;
-                next_candidate += 1;
+                let fingerprint = u64::from_le_bytes(fingerprint);
                 let state = &ids[index * width..(index + 1) * width];
                 let key = &keys[index * key_width..(index + 1) * key_width];
                 let found = match &admitted {
@@ -725,6 +735,7 @@ impl Search<'_, States> {
                         self.depth = self.depth.max(self.level + 1);
                     }
                 }
+                index += 1;
             }
             let new = self.states.count() - before;
             if let (Some(graph), Some(steps)) = (&mut self.graph, &steps) {

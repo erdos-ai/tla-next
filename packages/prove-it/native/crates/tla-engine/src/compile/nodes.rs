@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use tla_ir::{Bound, NodeId, NodeKind, PathStep, Pattern, TextId, Update};
 use tla_values::store::{
     EMPTY_SET, EMPTY_TUPLE, FALSE, KIND_INT, KIND_LAZY_FUNCTION, KIND_SET, KIND_STRING, KIND_TUPLE,
-    Outcome, TRUE, is_function_kind,
+    Outcome, Store, TRUE, is_function_kind,
 };
 use tla_values::{Bail, Id, check_set_insertion};
 
@@ -2230,16 +2230,9 @@ fn except_many(
         let mut values = Vec::with_capacity(updates.len());
         for (key, value, at_slot) in &updates {
             let key = key(machine)?;
-            if !is_function_kind(machine.store.kind_of(function)) {
-                return Err(Bail("EXCEPT on a non-function"));
-            }
-            let position = match machine.store.find_key(function, key)? {
-                -1 => {
-                    check_missing_except_key(machine, function, key)?;
-                    except_warning(machine, warning)?;
-                    continue;
-                }
-                position => position as u32,
+            let Some(position) = except_position(machine, function, key)? else {
+                except_warning(machine, warning)?;
+                continue;
             };
             if let Some(at_slot) = at_slot {
                 let mut old = machine.store.get_range_value(function, position);
@@ -2277,31 +2270,66 @@ fn except_each(
     let mut result = function;
     for (key, value, at_slot) in updates {
         let key = key(machine)?;
-        let Some(old) = select_except(machine, result, key)? else {
-            except_warning(machine, warning)?;
-            continue;
-        };
-        if let Some(at_slot) = at_slot {
-            machine.locals[*at_slot as usize] = old;
-        }
-        let value = value(machine)?;
-        result = lazy_function::except(machine, result, key, value)?;
+        result = except_one(machine, result, key, *at_slot, value, warning)?;
     }
     Ok(result)
 }
 
-// `Value.select`: unlike apply, an absent key is not an error.
-pub(super) fn select_except(
+pub(super) fn except_one(
     machine: &mut Machine<'_>,
     function: Id,
     key: Id,
-) -> Outcome<Option<Id>> {
+    at_slot: Option<u32>,
+    value: &Eval,
+    warning: Option<NodeId>,
+) -> Outcome<Id> {
+    let Some(selection) = select_except(machine, function, key)? else {
+        except_warning(machine, warning)?;
+        return Ok(function);
+    };
+    if let Some(slot) = at_slot {
+        machine.locals[slot as usize] = selection.value(&machine.store, function);
+    }
+    let value = value(machine)?;
+    match selection {
+        ExceptSelection::Position(position) => machine
+            .store
+            .except_selected(function, key, position, value),
+        ExceptSelection::LazyValue(_) => lazy_function::except(machine, function, key, value),
+    }
+}
+
+enum ExceptSelection {
+    Position(u32),
+    LazyValue(Id),
+}
+
+impl ExceptSelection {
+    fn value(&self, store: &Store, function: Id) -> Id {
+        match *self {
+            Self::Position(position) => store.get_range_value(function, position),
+            Self::LazyValue(value) => value,
+        }
+    }
+}
+
+// `Value.select`: unlike apply, an absent key is not an error.
+fn select_except(
+    machine: &mut Machine<'_>,
+    function: Id,
+    key: Id,
+) -> Outcome<Option<ExceptSelection>> {
     if lazy_function::is_lazy(machine, function) {
         if !lazy_function::is_in_domain(machine, function, key)? {
             return Ok(None);
         }
-        return lazy_function::apply(machine, function, key).map(Some);
+        let old = lazy_function::apply(machine, function, key)?;
+        return Ok(Some(ExceptSelection::LazyValue(old)));
     }
+    Ok(except_position(machine, function, key)?.map(ExceptSelection::Position))
+}
+
+fn except_position(machine: &mut Machine<'_>, function: Id, key: Id) -> Outcome<Option<u32>> {
     if !is_function_kind(machine.store.kind_of(function)) {
         return Err(Bail("EXCEPT on a non-function"));
     }
@@ -2310,9 +2338,7 @@ pub(super) fn select_except(
             check_missing_except_key(machine, function, key)?;
             Ok(None)
         }
-        position => Ok(Some(
-            machine.store.get_range_value(function, position as u32),
-        )),
+        position => Ok(Some(position as u32)),
     }
 }
 
@@ -2379,7 +2405,7 @@ fn except_nested(
                     except_warning(machine, warning)?;
                     continue 'updates;
                 };
-                current = selected;
+                current = selected.value(&machine.store, current);
             }
             machine.locals[*at_slot as usize] = current;
             let mut value = value(machine)?;
