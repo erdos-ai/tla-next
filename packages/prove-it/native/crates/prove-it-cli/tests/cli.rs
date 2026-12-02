@@ -5267,13 +5267,6 @@ fn declines_a_dump_whose_contents_tlc_writes_otherwise() {
             &["-dump", "${metadir}/states"],
             "-dump into the meta directory",
         ),
-        // TLC writes each state again as it adds its stuttering step to the behavior graph.
-        (
-            "dump-temporal",
-            "SPECIFICATION Spec\nPROPERTY Live\n",
-            &["-dump", "states"],
-            "-dump with temporal properties",
-        ),
         // TLC returns without closing the dump, which holds what Java's buffers flushed.
         (
             "dump-initial",
@@ -5317,19 +5310,173 @@ fn declines_a_dump_of_a_set_tlc_prints_by_its_parts() {
 // TLC's FingerprintExceptionHang: TypeOK fails to evaluate on the second state, and TLC expands the
 // first state again to print the call stack, writing the third state it finds then.
 #[test]
-fn declines_a_dump_where_tlc_replays_the_step_that_failed() {
-    let spec = "---- MODULE Stop ----\nEXTENDS Naturals\nCONSTANTS Nodes\nVARIABLES node_state\nvars == <<node_state>>\nLegalSets == {{}}\nTypeOK == node_state \\in [Nodes -> [set: LegalSets]]\nInit == \\E initial_members \\in LegalSets: node_state = [n \\in Nodes |-> [set |-> initial_members]]\nNext == \\E n \\in Nodes, new_members \\in {1}: node_state' = [node_state EXCEPT ![n].set = new_members]\nSpec == Init /\\ [][Next]_vars\n====\n";
+fn dumps_states_under_symmetry_and_a_view_as_tlc() {
+    let spec = "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nCONSTANTS P\nVARIABLES owner, n\nInit == owner = {} /\\ n = 0\nNext == \\/ \\E p \\in P : p \\notin owner /\\ owner' = owner \\cup {p} /\\ n' = (n + 1) % 3\n        \\/ owner /= {} /\\ owner' = {} /\\ UNCHANGED n\nSym == Permutations(P)\nView == owner\n====\n";
+    let symmetry =
+        "INIT Init\nNEXT Next\nCONSTANT P = {a, b, c}\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+    let view = "INIT Init\nNEXT Next\nCONSTANT P = {a, b, c}\nVIEW View\nCHECK_DEADLOCK FALSE\n";
+    for (test, config, args, file, expected) in [
+        (
+            "dump-symmetry",
+            symmetry,
+            &["-dump", "states"][..],
+            "states.dump",
+            include_str!("dump-owners/symmetry.dump"),
+        ),
+        (
+            "dump-symmetry-workers",
+            symmetry,
+            &["-workers", "2", "-dump", "states"],
+            "states.dump",
+            include_str!("dump-owners/symmetry.dump"),
+        ),
+        (
+            "dump-view",
+            view,
+            &["-dump", "states"],
+            "states.dump",
+            include_str!("dump-owners/view.dump"),
+        ),
+        (
+            "dump-dot-symmetry",
+            symmetry,
+            &["-fp", "1", "-dump", "dot,colorize", "states"],
+            "states.dot",
+            include_str!("dump-owners/symmetry.dot"),
+        ),
+        (
+            "dump-dot-view",
+            view,
+            &["-fp", "1", "-dump", "dot,stuttering", "states"],
+            "states.dot",
+            include_str!("dump-owners/view.dot"),
+        ),
+    ] {
+        let (output, directory) = run_spec_with(test, spec, config, args);
+        assert_eq!(output.status.code(), Some(0), "{test}: {}", stderr(&output));
+        assert_eq!(read_dump(&directory, file), expected, "{test}");
+        std::fs::remove_dir_all(directory).expect("removed");
+    }
+}
+
+const COUNTER: &str = "---- MODULE Stop ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' \\in {x + 1, x + 2}\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == <>(x = 3)\nNever == <>(x = 5)\nInv == x < 2\nEnds == <>(x >= 3)\nFails == x # 1 \\/ (CHOOSE y \\in {} : TRUE)\n====\n";
+
+#[test]
+fn dumps_each_state_again_where_tlc_checks_temporal_properties() {
+    let found = "State 1:\nx = 0\n\nState 2:\nx = 1\n\nState 3:\nx = 2\n\nState 4:\nx = 0\n\n";
+    let searched = format!(
+        "{found}State 5:\nx = 3\n\nState 6:\nx = 1\n\nState 7:\nx = 4\n\nState 8:\nx = 2\n\nState 9:\nx = 3\n\n"
+    );
+    let complete = format!("{searched}State 10:\nx = 4\n\n");
+    for (test, config, args, code, expected) in [
+        (
+            "dump-temporal",
+            "SPECIFICATION Spec\nPROPERTY Ends\nCHECK_DEADLOCK FALSE\n",
+            &["-dump", "states"][..],
+            0,
+            complete.as_str(),
+        ),
+        (
+            "dump-temporal-deadlock",
+            "SPECIFICATION Spec\nPROPERTY Live\n",
+            &["-dump", "states"],
+            11,
+            &searched,
+        ),
+        (
+            "dump-temporal-invariant",
+            "SPECIFICATION Spec\nPROPERTY Live\nINVARIANT Inv\n",
+            &["-dump", "states"],
+            12,
+            found,
+        ),
+        (
+            "dump-temporal-violated",
+            "SPECIFICATION Spec\nPROPERTY Never\nCHECK_DEADLOCK FALSE\n",
+            &["-dump", "states"],
+            13,
+            &complete,
+        ),
+        (
+            "dump-temporal-final",
+            "SPECIFICATION Spec\nPROPERTY Never\nCHECK_DEADLOCK FALSE\n",
+            &["-lncheck", "final", "-dump", "states"],
+            13,
+            &complete,
+        ),
+    ] {
+        let (output, directory) = run_spec_with(test, COUNTER, config, args);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{test}: {}",
+            stderr(&output)
+        );
+        assert_eq!(read_dump(&directory, "states.dump"), expected, "{test}");
+        std::fs::remove_dir_all(directory).expect("removed");
+    }
+}
+
+#[test]
+fn dumps_the_states_tlc_finds_as_it_replays_a_step() {
+    let nodes = "---- MODULE Stop ----\nEXTENDS Naturals\nCONSTANTS Nodes\nVARIABLES node_state\nvars == <<node_state>>\nLegalSets == {{}}\nTypeOK == node_state \\in [Nodes -> [set: LegalSets]]\nInit == \\E initial_members \\in LegalSets: node_state = [n \\in Nodes |-> [set |-> initial_members]]\nNext == \\E n \\in Nodes, new_members \\in {1}: node_state' = [node_state EXCEPT ![n].set = new_members]\nSpec == Init /\\ [][Next]_vars\n====\n";
+    let records = "---- MODULE Stop ----\nEXTENDS Naturals\nVARIABLES n, r\nInit == n = 0 /\\ r = [a |-> 0, z |-> 0]\nNext == n = 0 /\\ n' \\in {1, 2} /\\ r' = [z |-> n', a |-> n']\nInv == IF n = 1 THEN CHOOSE x \\in {} : TRUE ELSE TRUE\n====\n";
+    for (test, spec, config, args, code, expected) in [
+        (
+            "dump-replay",
+            nodes,
+            "SPECIFICATION Spec\nCONSTANT Nodes = {A, B}\nCHECK_DEADLOCK FALSE\nINVARIANT TypeOK\n",
+            &["-dump", "states"][..],
+            75,
+            "State 1:\nnode_state = (A :> [set |-> {}] @@ B :> [set |-> {}])\n\nState 2:\nnode_state = (A :> [set |-> 1] @@ B :> [set |-> {}])\n\nState 3:\nnode_state = (A :> [set |-> {}] @@ B :> [set |-> 1])\n\n",
+        ),
+        (
+            "dump-replay-workers",
+            COUNTER,
+            "SPECIFICATION Spec\nINVARIANT Fails\nCHECK_DEADLOCK FALSE\n",
+            &["-workers", "2", "-dump", "states"],
+            76,
+            "State 1:\nx = 0\n\nState 2:\nx = 1\n\nState 3:\nx = 2\n\n",
+        ),
+        (
+            "dump-replay-temporal",
+            COUNTER,
+            "SPECIFICATION Spec\nINVARIANT Fails\nPROPERTY Ends\nCHECK_DEADLOCK FALSE\n",
+            &["-dump", "states"],
+            76,
+            "State 1:\nx = 0\n\nState 2:\nx = 1\n\nState 3:\nx = 0\n\nState 4:\nx = 2\n\n",
+        ),
+        (
+            "dump-replay-record",
+            records,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &["-dump", "states"],
+            76,
+            "State 1:\n/\\ n = 0\n/\\ r = [a |-> 0, z |-> 0]\n\nState 2:\n/\\ n = 1\n/\\ r = [a |-> 1, z |-> 1]\n\nState 3:\n/\\ n = 2\n/\\ r = [a |-> 2, z |-> 2]\n\n",
+        ),
+    ] {
+        let (output, directory) = run_spec_with(test, spec, config, args);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{test}: {}",
+            stderr(&output)
+        );
+        assert_eq!(read_dump(&directory, "states.dump"), expected, "{test}");
+        std::fs::remove_dir_all(directory).expect("removed");
+    }
     let (output, directory) = run_spec_with(
-        "dump-replay",
-        spec,
-        "SPECIFICATION Spec\nCONSTANT Nodes = {A, B}\nCHECK_DEADLOCK FALSE\nINVARIANT TypeOK\n",
-        &["-dump", "states"],
+        "dump-dot-replay",
+        COUNTER,
+        "SPECIFICATION Spec\nINVARIANT Fails\nCHECK_DEADLOCK FALSE\n",
+        &["-dump", "dot", "states"],
     );
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
     assert_eq!(
         stderr(&output),
-        "prove-it: not native yet: -dump of states TLC finds as it replays a step\n"
+        "prove-it: not native yet: -dump dot of states TLC finds as it replays a step\n"
     );
+    assert!(!directory.join("states.dot").exists());
     std::fs::remove_dir_all(directory).expect("removed");
 }
 

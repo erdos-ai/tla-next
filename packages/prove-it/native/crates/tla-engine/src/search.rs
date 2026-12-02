@@ -290,12 +290,41 @@ impl Default for Settings {
 
 const COLLAPSED_DUMP: &str = "dumping a state that may hold a set TLC prints by its parts";
 
-fn dump(machine: &Machine<'_>, reporter: &mut dyn Reporter, states: &[Id], width: usize) {
+// TLC writes each stuttering step after its state's successors (`Worker.doNextCheckLiveness`).
+fn dump(
+    machine: &Machine<'_>,
+    reporter: &mut dyn Reporter,
+    (states, parents): (&[Id], &[i32]),
+    width: usize,
+    recovered: usize,
+    stuttered: Option<usize>,
+) {
     if machine.program.holds_collapsed() {
         reporter.undumped(COLLAPSED_DUMP);
-    } else {
-        reporter.dumped(&machine.store, states, width);
+        return;
     }
+    let Some(stuttered) = stuttered.filter(|_| width > 0) else {
+        reporter.dumped(&machine.store, &states[recovered * width..], width);
+        return;
+    };
+    let count = states.len() / width;
+    let state = |index: usize| &states[index * width..(index + 1) * width];
+    let mut written = Vec::with_capacity(states.len() + stuttered * width);
+    let mut next = recovered;
+    while next < count && parents[next] < 0 {
+        written.extend_from_slice(state(next));
+        next += 1;
+    }
+    for expanded in 0..stuttered.min(count) {
+        while next < count && parents[next] == expanded as i32 {
+            written.extend_from_slice(state(next));
+            next += 1;
+        }
+        if expanded >= recovered {
+            written.extend_from_slice(state(expanded));
+        }
+    }
+    reporter.dumped(&machine.store, &written, width);
 }
 
 fn dump_dot(machine: &Machine<'_>, reporter: &mut dyn Reporter, log: &DotLog) {
@@ -5985,6 +6014,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         .as_ref()
         .map(|group| name_group(&machine.store, group));
     let is_symmetric = group.is_some();
+    let is_live_dumped = settings.is_dumped && !ir.model.live_formula.is_empty();
     let canonicalizer = group.map(|group| {
         let order = ir.tlc_order.iter().map(|&index| index as usize).collect();
         Canonicalizer::new(&machine.store, group, order)
@@ -7371,8 +7401,10 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 dump(
                     &machine,
                     search.reporter,
-                    &search.states.ids.all(count)[recovered * width..],
+                    (&search.states.ids.all(count), &search.states.parents),
                     width,
+                    recovered,
+                    is_live_dumped.then_some(expanded),
                 );
             }
             let lasso_actions = match &liveness.verdict {
@@ -7444,14 +7476,24 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     },
                 );
             }
-            if settings.is_dumped {
+            // TLC emits no stuttering steps past the first liveness error found by the graph check.
+            let is_dump_deferred = is_live_dumped && search.graph.is_some() && online.is_none();
+            let dump_to = |machine: &Machine<'_>,
+                           search: &mut Search<'_, States>,
+                           stuttered: Option<usize>| {
+                let stuttered = stuttered.unwrap_or(search.expanding);
                 let recovered = search.recovered();
                 dump(
-                    &machine,
+                    machine,
                     search.reporter,
-                    &search.states.ids.all(count)[recovered * width..],
+                    (&search.states.ids.all(count), &search.states.parents),
                     width,
+                    recovered,
+                    is_live_dumped.then_some(stuttered),
                 );
+            };
+            if settings.is_dumped && !is_dump_deferred {
+                dump_to(&machine, &mut search, None);
             }
             if let Some(dot) = &search.dot {
                 dump_dot(&machine, search.reporter, dot);
@@ -7501,7 +7543,12 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             None,
                         ) {
                             Ok(tables) => tables,
-                            Err(reason) => return SearchOutcome::Invariant(reason.into()),
+                            Err(reason) => {
+                                if is_dump_deferred {
+                                    dump_to(&machine, &mut search, None);
+                                }
+                                return SearchOutcome::Invariant(reason.into());
+                            }
                         };
                         let (mut liveness, _) = check_liveness(
                             model,
@@ -7546,6 +7593,9 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     }) && let Some(found) =
                         to_atom_failure(&context, &search, initial_states, unanswered)
                     {
+                        if is_dump_deferred {
+                            dump_to(&machine, &mut search, Some(unanswered.state as usize + 1));
+                        }
                         return SearchOutcome::Stopped {
                             reason: ATOM_FAILED.into(),
                             checkpoint: None,
@@ -7586,6 +7636,9 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                                 _ if settings.is_live_checked => "PROVE_IT_LIVE_CHECK",
                                 _ => "prints it doesn't place in TLC's order",
                             };
+                            if is_dump_deferred {
+                                dump_to(&machine, &mut search, None);
+                            }
                             return SearchOutcome::Stopped {
                                 reason: format!(
                                     "printing where the native checker doesn't check the \
@@ -7671,6 +7724,13 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 initial_distinct: initial_states.1,
                 out_degrees,
             };
+            if is_dump_deferred {
+                let stuttered = match liveness.as_ref().map(|liveness| &liveness.verdict) {
+                    Some(Verdict::Accepted { state, .. }) => Some(*state as usize + 1),
+                    _ => None,
+                };
+                dump_to(&machine, &mut search, stuttered);
+            }
             let value_count = machine.store.value_count();
             let violation = match liveness.as_ref().map(|liveness| &liveness.verdict) {
                 Some(Verdict::Lasso {
@@ -7815,8 +7875,8 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 // TLC writes a state as it adds it to its set: the states the stopping expansion
                 // found too, and the state that stopped it where TLC counted that one as found.
                 let found = search.states.count();
-                let mut states =
-                    search.states.ids.all(found)[search.recovered() * width..].to_vec();
+                let mut states = search.states.ids.all(found).into_owned();
+                let mut parents = search.states.parents[..found].to_vec();
                 if let Some(Found {
                     last: Some(last),
                     counts,
@@ -7825,8 +7885,18 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     && counts.distinct == found as u64 + 1
                 {
                     states.extend_from_slice(last);
+                    parents.push(search.expanding as i32);
                 }
-                dump(&machine, search.reporter, &states, width);
+                // TLC writes the interrupted state's stuttering step before replay.
+                let recovered = search.recovered();
+                dump(
+                    &machine,
+                    search.reporter,
+                    (&states, &parents),
+                    width,
+                    recovered,
+                    is_live_dumped.then_some(search.expanding + 1),
+                );
             }
             if let Some(dot) = &search.dot {
                 dump_dot(&machine, search.reporter, dot);

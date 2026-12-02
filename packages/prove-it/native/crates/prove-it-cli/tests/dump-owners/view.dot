@@ -1,0 +1,38 @@
+strict digraph DiskGraph {
+node [shape=box,style=rounded]
+nodesep=0.35;
+subgraph cluster_graph {
+color="white";
+-3342487420062967482 [label="/\\ owner = {}\n/\\ n = 0",style = filled]
+-3342487420062967482 -> 8808473574499830697 [label="",color="black",fontcolor="black"];
+8808473574499830697 [label="/\\ owner = {a}\n/\\ n = 1",tooltip="/\\ owner = {a}\n/\\ n = 1"];
+-3342487420062967482 -> 1944088641951078538 [label="",color="black",fontcolor="black"];
+1944088641951078538 [label="/\\ owner = {b}\n/\\ n = 1",tooltip="/\\ owner = {b}\n/\\ n = 1"];
+-3342487420062967482 -> 4231175384529426027 [label="",color="black",fontcolor="black"];
+4231175384529426027 [label="/\\ owner = {c}\n/\\ n = 1",tooltip="/\\ owner = {c}\n/\\ n = 1"];
+8808473574499830697 -> -957631720472487767 [label="",color="black",fontcolor="black"];
+-957631720472487767 [label="/\\ owner = {a, b}\n/\\ n = 2",tooltip="/\\ owner = {a, b}\n/\\ n = 2"];
+8808473574499830697 -> -3245086730796526008 [label="",color="black",fontcolor="black"];
+-3245086730796526008 [label="/\\ owner = {a, c}\n/\\ n = 2",tooltip="/\\ owner = {a, c}\n/\\ n = 2"];
+8808473574499830697 -> -3342487420062967482 [label="",color="black",fontcolor="black"];
+1944088641951078538 -> -957631720472487767 [label="",color="black",fontcolor="black"];
+1944088641951078538 -> 5211182301012988936 [label="",color="black",fontcolor="black"];
+5211182301012988936 [label="/\\ owner = {b, c}\n/\\ n = 2",tooltip="/\\ owner = {b, c}\n/\\ n = 2"];
+1944088641951078538 -> -3342487420062967482 [label="",color="black",fontcolor="black"];
+4231175384529426027 -> -3245086730796526008 [label="",color="black",fontcolor="black"];
+4231175384529426027 -> 5211182301012988936 [label="",color="black",fontcolor="black"];
+4231175384529426027 -> -3342487420062967482 [label="",color="black",fontcolor="black"];
+-957631720472487767 -> 7566804969098913831 [label="",color="black",fontcolor="black"];
+7566804969098913831 [label="/\\ owner = {a, b, c}\n/\\ n = 0",tooltip="/\\ owner = {a, b, c}\n/\\ n = 0"];
+-957631720472487767 -> -3342487420062967482 [label="",color="black",fontcolor="black"];
+-3245086730796526008 -> 7566804969098913831 [label="",color="black",fontcolor="black"];
+-3245086730796526008 -> -3342487420062967482 [label="",color="black",fontcolor="black"];
+5211182301012988936 -> 7566804969098913831 [label="",color="black",fontcolor="black"];
+5211182301012988936 -> -3342487420062967482 [label="",color="black",fontcolor="black"];
+7566804969098913831 -> -3342487420062967482 [label="",color="black",fontcolor="black"];
+{rank = same; -3342487420062967482;}
+{rank = same; 8808473574499830697;4231175384529426027;1944088641951078538;}
+{rank = same; 5211182301012988936;-3245086730796526008;-957631720472487767;}
+{rank = same; 7566804969098913831;}
+}
+}

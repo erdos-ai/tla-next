@@ -155,7 +155,9 @@ fn replays_the_expansion_past_the_successor_that_fails_an_invariant() {
             queued: 0,
             is_failed: true,
             is_successor_generated: false,
-            initial_states: None
+            initial_states: None,
+            states: vec![vec!["(A :> [set |-> {}] @@ B :> [set |-> 1])".into()]],
+            is_state_unsorted: false,
         }
     );
     assert_eq!(failure.exit_code, 75);

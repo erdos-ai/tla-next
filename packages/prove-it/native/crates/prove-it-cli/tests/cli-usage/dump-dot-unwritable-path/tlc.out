@@ -1,0 +1,4 @@
+exit 1
+Error: Unable to write to file /sys/kernel/states.dot
+Error: Error: Given file name /sys/kernel/states.dot for dumping states invalid.
+Usage: java tlc2.TLC [-help] [-option] inputfile

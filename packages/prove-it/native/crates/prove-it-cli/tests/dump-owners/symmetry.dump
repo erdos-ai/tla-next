@@ -1,0 +1,48 @@
+State 1:
+/\ owner = {}
+/\ n = 0
+
+State 2:
+/\ owner = {a}
+/\ n = 1
+
+State 3:
+/\ owner = {a, b}
+/\ n = 2
+
+State 4:
+/\ owner = {}
+/\ n = 1
+
+State 5:
+/\ owner = {a, b, c}
+/\ n = 0
+
+State 6:
+/\ owner = {}
+/\ n = 2
+
+State 7:
+/\ owner = {a}
+/\ n = 2
+
+State 8:
+/\ owner = {a}
+/\ n = 0
+
+State 9:
+/\ owner = {a, b}
+/\ n = 0
+
+State 10:
+/\ owner = {a, b}
+/\ n = 1
+
+State 11:
+/\ owner = {a, b, c}
+/\ n = 1
+
+State 12:
+/\ owner = {a, b, c}
+/\ n = 2
+

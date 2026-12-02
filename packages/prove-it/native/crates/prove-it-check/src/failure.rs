@@ -1,3 +1,4 @@
+use std::path::Path;
 use tla_engine::clock::Instant;
 
 use tla_engine::search::{DeadlockAtom, Violation};
@@ -41,6 +42,8 @@ pub struct ErrorStop<'a> {
     /// graphs, which comes after the trace and before the replay of the expansion.
     pub added: Option<Vec<String>>,
     pub workers: usize,
+    /// Dump path and state count before TLC appends replay successors.
+    pub dump: Option<(&'a str, usize)>,
 }
 
 struct Report {
@@ -156,6 +159,32 @@ pub fn print_failure(
             .then(|| printer.made_paths.clone()),
     )?;
     let failure = &report.failure;
+    if let Some((path, written)) = stop.dump
+        && !failure.replay.states.is_empty()
+    {
+        if failure.replay.is_state_unsorted {
+            return Err("-dump of a state TLC fails to sort as it prints it".into());
+        }
+        let text: String = failure
+            .replay
+            .states
+            .iter()
+            .enumerate()
+            .map(|(index, texts)| {
+                format!(
+                    "State {}:\n{}\n",
+                    written + index + 1,
+                    format_texts(ir, texts)
+                )
+            })
+            .collect();
+        if !printer
+            .host
+            .write_file(Path::new(path), text.as_bytes(), true)
+        {
+            return Err("-dump into a file it can't write".into());
+        }
+    }
     if stop.replayed.is_some() && failure.fingerprint.is_some() {
         return Err("a state TLC fails to fingerprint with an ALIAS or a POSTCONDITION".into());
     }

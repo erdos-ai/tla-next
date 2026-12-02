@@ -24,9 +24,8 @@ const runCli = (args: string[], cwd: string) =>
   });
 
 const TRACE_DECLINED = "rebuilding a trace: TLCGet";
-const REPLAY_DECLINED = "-dump of states TLC finds as it replays a step";
+const REPLAY_DECLINED = "-dump dot of states TLC finds as it replays a step";
 const PARAMETERS_DECLINED = "-dump dot,actionlabels of an action with parameters";
-const VIEW_DECLINED = "-dump under SYMMETRY or a VIEW";
 
 // The calls that the native check declines, by spec and index.
 const DECLINED: Record<string, string> = {
@@ -34,8 +33,6 @@ const DECLINED: Record<string, string> = {
   "CounterDeadlock 2": TRACE_DECLINED,
   "CounterGuard 3": REPLAY_DECLINED,
   "CounterRules 5": PARAMETERS_DECLINED,
-  "HiddenClock 2": VIEW_DECLINED,
-  "Login 2": VIEW_DECLINED,
   "TwoPhase 3": PARAMETERS_DECLINED,
   "TwoPhaseFixed 2": PARAMETERS_DECLINED,
   "TypeGuard 3": REPLAY_DECLINED,

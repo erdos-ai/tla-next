@@ -173,7 +173,7 @@ pub struct Failure {
 /// TLC's replay of an expansion after an invariant failed to evaluate
 /// (`doNext(cTool, predErrState)`), which goes on past the successor that failed, and what its
 /// worker generated before the next-state relation failed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Replay {
     /// Whether TLC's worker generated a successor of the state it was expanding before the
     /// next-state relation failed: it then doesn't check the state for deadlock, nor the
@@ -190,6 +190,10 @@ pub struct Replay {
     /// The initial states TLC's replay of the initial states generated, where it went on past
     /// one it failed to fingerprint as a FingerprintException, which it counts as generated.
     pub initial_states: Option<u64>,
+    /// Replay successors formatted for TLC dumps, with values in IR variable order.
+    pub states: Vec<Vec<String>>,
+    /// Whether TLC prints a set in a replay successor without sorting it.
+    pub is_state_unsorted: bool,
 }
 
 /// The error TLC's simulator meets evaluating the model (`Simulator.simulate`,
@@ -2683,11 +2687,18 @@ fn replay_expansion(
                 let Some(fingerprint) = state_fingerprint(&mut fingerprints, &ordered) else {
                     return unsupported("a successor whose fingerprint the evaluator can't tell");
                 };
+                // TLC fingerprinting sorts record fields in place before dump output.
+                successor.iter().for_each(settle);
                 let is_unseen =
                     known.binary_search(&fingerprint).is_err() && !found.contains(&fingerprint);
                 if is_unseen {
                     found.push(fingerprint);
                     replay.found += 1;
+                    let printed_unsorted = crate::print::unsorted_prints();
+                    replay
+                        .states
+                        .push(successor.iter().map(format_value).collect());
+                    replay.is_state_unsorted |= crate::print::unsorted_prints() != printed_unsorted;
                 }
                 is_unseen
             } else {

@@ -567,6 +567,16 @@ pub(crate) fn package_version() -> &'static str {
         .map_or("0.0.0", |(version, _)| version)
 }
 
+// TLC treats failure to open a dump file as a command-line error.
+fn print_unopenable_dump(printer: &mut Printer, java: &Java, path: &str) -> i32 {
+    printer.line(&format!("Error: Unable to write to file {path}"));
+    print_command_line_error(
+        printer,
+        java,
+        &format!("Error: Given file name {path} for dumping states invalid."),
+    )
+}
+
 /// TLC.printErrorMsg: TLC says which version it is, then why it can't read its options.
 fn print_command_line_error(printer: &mut Printer, java: &Java, message: &str) -> i32 {
     if let Err(reason) = print_welcome(printer, java) {
@@ -671,7 +681,7 @@ pub(crate) struct Relay<'ir> {
     is_declined: bool,
     dfid: Option<u32>,
     is_dumped: bool,
-    dumped: Option<Result<(), &'static str>>,
+    dumped: Option<Result<usize, &'static str>>,
     dot: Option<DotOptions>,
     dotted: Option<Result<(String, bool), &'static str>>,
     ir: &'ir tla_ir::Ir,
@@ -1395,7 +1405,7 @@ impl Reporter for Relay<'_> {
         if !text.is_empty() {
             let _ = self.sender.send(Event::Dumped(text));
         }
-        self.dumped = Some(written);
+        self.dumped = Some(written.map(|()| states.len() / width));
     }
 }
 
@@ -1820,12 +1830,7 @@ fn check_spec(
                 && (!crate::host::is_directory_there(printer.host, Path::new(&path))
                     || printer.host.kind(Path::new(&path)) == crate::host::FileKind::Directory);
             if is_unopenable {
-                printer.line(&format!("Error: Unable to write to file {path}"));
-                return print_command_line_error(
-                    printer,
-                    java,
-                    &format!("Error: Given file name {path} for dumping states invalid."),
-                );
+                return print_unopenable_dump(printer, java, &path);
             }
             if let [word, _] = values {
                 // TLC's workers, its depth-first search and its simulator write the graph in
@@ -1879,6 +1884,9 @@ fn check_spec(
                 }
             }
             if !printer.host.write_file(Path::new(&path), b"", false) {
+                if printer.host.open_failure(Path::new(&path), true).is_some() {
+                    return print_unopenable_dump(printer, java, &path);
+                }
                 return report_not_native(printer, "-dump into a file it can't create");
             }
             Some(path)
@@ -3060,14 +3068,6 @@ fn check_spec(
         return report_not_native(printer, "-lncheck off with several workers");
     }
     let is_dumped = dump.is_some();
-    if is_dumped && (ir.model.view.is_some() || ir.model.startup.symmetry.is_some()) {
-        return report_not_native(printer, "-dump under SYMMETRY or a VIEW");
-    }
-    // TLC writes each state again as it adds the state's stuttering step to the behavior graph
-    // (`Worker.doNextCheckLiveness`).
-    if is_dumped && !ir.model.live_formula.is_empty() {
-        return report_not_native(printer, "-dump with temporal properties");
-    }
     // Under -continue TLC reports each invariant and action property violated with its trace and
     // goes on. Where it checks more than those, the binary doesn't follow.
     let is_continued = args.has("-continue");
@@ -3326,7 +3326,7 @@ fn check_spec(
             }
             drop(settings);
             let (dumped, dotted) = match relay.dotted {
-                Some(Ok(graph)) => (Some(Ok(())), Some(graph)),
+                Some(Ok(graph)) => (Some(Ok(0)), Some(graph)),
                 Some(Err(reason)) => (Some(Err(reason)), None),
                 None if dot.is_some() => (None, None),
                 None => (relay.dumped, None),
@@ -3661,7 +3661,7 @@ fn check_spec(
         );
     }
     // Where an invariant fails to evaluate, TLC expands the state again to print the call stack,
-    // and writes the new states it finds then too.
+    // and writes newly discovered states and DOT edges during replay.
     let is_replayed = matches!(
         &outcome,
         SearchOutcome::Stopped {
@@ -3671,8 +3671,11 @@ fn check_spec(
     );
     match dumped {
         Some(Err(reason)) => return report_not_native(printer, reason),
-        Some(Ok(())) if is_replayed => {
-            return report_not_native(printer, "-dump of states TLC finds as it replays a step");
+        Some(Ok(_)) if is_replayed && dot.is_some() => {
+            return report_not_native(
+                printer,
+                "-dump dot of states TLC finds as it replays a step",
+            );
         }
         None if is_dumped && !is_stateless => {
             return report_not_native(
@@ -4224,6 +4227,10 @@ fn check_spec(
                     let stop = ErrorStop {
                         added,
                         workers,
+                        dump: dump.as_deref().zip(match dumped {
+                            Some(Ok(written)) if dot.is_none() => Some(written),
+                            _ => None,
+                        }),
                         reason: &reason,
                         startup: &violation.startup,
                         store: &violation.store,
