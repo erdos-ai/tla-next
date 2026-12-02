@@ -1419,6 +1419,14 @@ impl Source {
                         self.convert_step(step, number, step_level)
                     })
                     .collect::<Result<Vec<_>>>()?;
+                if !matches!(last.body, ast::StepBody::Qed) {
+                    return Err(ObligationError::proof_failure(
+                        format!(
+                            "Unexpected end of (sub)proof at level {step_level} before QED step\n"
+                        ),
+                        "Proof.Parser",
+                    ));
+                }
                 let number =
                     self.get_step_number(tokens.last().and_then(Option::as_ref), step_level);
                 let head = self.get_range_locus(&last.head);
@@ -1591,7 +1599,10 @@ impl Source {
                     }
                 })
             }
-            ast::StepBody::Qed => Err(ObligationError::unsupported("QED in the middle of a proof")),
+            ast::StepBody::Qed => Err(ObligationError::proof_failure(
+                "extra step(s) after finished proof",
+                "Proof.Parser.toplevel",
+            )),
         }
     }
 
@@ -2694,6 +2705,37 @@ THEOREM 1 BY MODULE Naturals
             r##"{"error":{"message":"MODULE facts in proof obligations are not supported","name":"TlaUnsupportedError"}}"##,
         ),
     ];
+
+    #[test]
+    fn requires_qed_to_terminate_each_sequence_of_steps() {
+        let source = "---- MODULE M ----\nTHEOREM TRUE\n<1>1. TRUE OBVIOUS\n<1> QED OBVIOUS\n====";
+        let module = tla_front::parser::parse_tlapm_module(source, None).unwrap();
+        let converter = create_source("M.tla", source, Rc::new(Counter::default()), true);
+        let proof = module.theorems[0].proof.as_ref().unwrap();
+        for extra in [false, true] {
+            let mut proof = proof.clone();
+            let ast::ProofKind::Steps { steps, .. } = &mut proof.kind else {
+                panic!("a structured proof")
+            };
+            let error = if extra {
+                steps.swap(0, 1);
+                ObligationError::proof_failure(
+                    "extra step(s) after finished proof",
+                    "Proof.Parser.toplevel",
+                )
+            } else {
+                steps.pop();
+                ObligationError::proof_failure(
+                    "Unexpected end of (sub)proof at level 1 before QED step\n",
+                    "Proof.Parser",
+                )
+            };
+            assert_eq!(
+                converter.convert_proof(Some(&proof), 0, None).unwrap_err(),
+                error
+            );
+        }
+    }
 
     #[test]
     fn converts_modules_as_the_typescript_does() {

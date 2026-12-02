@@ -7,7 +7,7 @@ use crate::first_order::{
     get_unprintable_error, pickle, print_fact, repeat_parsed, split_first_bound,
 };
 use crate::format::{Doc, FormatArg, format, format_delimited, render_doc, text};
-use crate::printer::{Context, create_context, get_bound_name, pop_names, push_name};
+use crate::printer::{Context, create_context, crypthash, get_bound_name, pop_names, push_name};
 
 fn get_space() -> Doc {
     format("@ ", vec![])
@@ -170,6 +170,9 @@ impl Printer {
         }
         if let (Builtin::Unprimable, [arg]) = (builtin, args) {
             return self.print_expr(arg);
+        }
+        if let (Builtin::Irregular, [arg]) = (builtin, args) {
+            return Ok(text(&crypthash(&self.context, arg)?));
         }
         Err(get_unprintable_error(
             builtin,
@@ -466,11 +469,11 @@ impl Printer {
                 let [point] = spec.trail.as_slice() else {
                     return Err(ObligationError::unsupported("complex EXCEPT"));
                 };
+                let function = self.print_expr(function)?;
                 let argument = match point {
                     ExceptPoint::Dot(field) => text(&format!("\"{field}\"")),
                     ExceptPoint::Apply(expression) => self.print_expr(expression)?,
                 };
-                let function = self.print_expr(function)?;
                 let value = self.print_expr(&spec.value)?;
                 Ok(format(
                     "(TLA.except %a %a %a)",

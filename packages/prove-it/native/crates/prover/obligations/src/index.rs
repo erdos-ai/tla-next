@@ -629,6 +629,28 @@ mod tests {
         "Unexpected TAB character. TLAPS does not handle TAB characters in source files.";
 
     #[test]
+    fn a_nested_qed_closes_its_own_proof() {
+        let result = run(
+            "Nested.tla",
+            "---- MODULE Nested ----\nTHEOREM TRUE\n<1>1. FALSE\n  <2> QED OBVIOUS\n<1> QED OBVIOUS\n====\n",
+            &[],
+            None,
+        );
+        assert_eq!(
+            get_printed(&result),
+            [
+                (1, "5:9:5:16".into(), ObligationKind::Main, "TRUE\n".into()),
+                (
+                    2,
+                    "4:11:4:18".into(),
+                    ObligationKind::Main,
+                    "FALSE\n".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn prints_an_at_that_no_earlier_step_defines() {
         let texts = get_texts(
             &[

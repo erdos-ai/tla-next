@@ -1,0 +1,4 @@
+;; obligation #3
+$goal (=> (= a_VARIABLEunde_xunde_hash_primea a_VARIABLEunde_xunde_a) (\/ F.
+(= a_VARIABLEunde_xunde_hash_primea
+a_VARIABLEunde_xunde_a)))

@@ -8,7 +8,7 @@ use crate::expression::{
 use crate::first_order::{
     get_unprintable_error, pickle, print_fact, repeat_parsed, split_first_bound,
 };
-use crate::printer::{Context, create_context, get_bound_name, pop_names, push_name};
+use crate::printer::{Context, create_context, crypthash, get_bound_name, pop_names, push_name};
 
 fn cook(name: &str) -> Result<String> {
     Ok(format!("is{}", pickle(name)?))
@@ -216,9 +216,8 @@ impl Printer {
         if let (Builtin::Unprimable, [arg]) = (builtin, args) {
             return self.print_expr(arg);
         }
-        // tlapm prints an irregular expression as the hash of its TLA+ text, but never makes one.
-        if let (Builtin::Irregular, [_]) = (builtin, args) {
-            return Err(ObligationError::unsupported("Irregular"));
+        if let (Builtin::Irregular, [arg]) = (builtin, args) {
+            return crypthash(&self.context, arg);
         }
         Err(get_unprintable_error(
             builtin,
@@ -768,7 +767,53 @@ pub fn join_isabelle_theory(name: &str, proofs: Vec<Result<Vec<String>>>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::expression::{Defn, Time, expr, get_fact, get_local_defn};
     use crate::first_order::test_cases::{describe, get_cases, to_sequent};
+
+    #[test]
+    fn unexpanded_definitions_fail_goals_and_omit_assumptions() {
+        let truth = expr(ExprCore::Internal {
+            builtin: Builtin::TRUE,
+        });
+        let definition = Defn {
+            core: DefnCore::Operator {
+                name: "P".into(),
+                body: truth.clone(),
+            },
+            location: None,
+        };
+        let body = expr(ExprCore::Ix { index: 1 });
+        let local = expr(ExprCore::Let {
+            definitions: vec![definition.clone()],
+            body: body.clone(),
+        });
+        let nested = expr(ExprCore::Sequent {
+            sequent: Sequent {
+                context: vec![get_local_defn(definition)],
+                active: body,
+            },
+        });
+        for (goal, reason) in [(local, "LET"), (nested, "Inner definition")] {
+            let sequent = Sequent {
+                context: Vec::new(),
+                active: goal.clone(),
+            };
+            assert_eq!(
+                encode_isabelle(1, &sequent, "auto"),
+                Err(ObligationError::prover(format!(
+                    "isabelle : unsupported operator {reason}"
+                )))
+            );
+            let sequent = Sequent {
+                context: vec![get_fact(goal, Visibility::Visible, Time::Always, None)],
+                active: truth.clone(),
+            };
+            let theory = encode_isabelle(1, &sequent, "auto").unwrap();
+            assert!(theory.contains(&format!(
+                "(* omitted temporal assumption : {reason} *)\nshows \"(TRUE)\""
+            )));
+        }
+    }
 
     #[test]
     fn encodes_as_the_typescript_does() {

@@ -1283,6 +1283,21 @@ fn declines_a_module_that_holds_a_marker() {
     );
 }
 
+#[test]
+fn isabelle_proves_the_expanded_let_goal() {
+    let directory = copy_fixtures("tlapm-cli");
+    let output = run_in(
+        &directory,
+        &["--threads", "1", "--toolbox", "0", "0", "LetIsa.tla"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("@!!status:proved\n@!!prover:isabelle\n"));
+    assert_eq!(
+        fs::read_to_string(directory.join(".tlacache/LetIsa.tlaps/LetIsa.thy")).unwrap(),
+        read_recording("tlapm-cli", "LetIsa.thy")
+    );
+}
+
 // tlapm sends Isabelle's stdout to a file, and Isabelle writes nothing to stderr for a proof it
 // doesn't find, so the failure prints as any other.
 #[test]

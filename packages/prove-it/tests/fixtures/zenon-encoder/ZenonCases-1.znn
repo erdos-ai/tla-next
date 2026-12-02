@@ -1,0 +1,3 @@
+;; obligation #1
+$goal (= (TLA.DOMAIN (TLA.except (TLA.except a_CONSTANTunde_runde_a "a" (TLA.except (TLA.fapply a_CONSTANTunde_runde_a "a") "b" T.)) "b" (TLA.except (TLA.fapply (TLA.except a_CONSTANTunde_runde_a "a" (TLA.except (TLA.fapply a_CONSTANTunde_runde_a "a") "b" T.)) "b") a_CONSTANTunde_iunde_a (TLA.fapply (TLA.fapply (TLA.except a_CONSTANTunde_runde_a "a" (TLA.except (TLA.fapply a_CONSTANTunde_runde_a "a") "b" T.)) "b") a_CONSTANTunde_iunde_a))))
+(TLA.DOMAIN a_CONSTANTunde_runde_a))

@@ -16,3 +16,5 @@ packages/prove-it/native/crates/tla-tex/tests/golden/*.tex whitespace=-blank-at-
 packages/prove-it/native/crates/tla-tex/tests/golden/*.ascii.tla whitespace=-blank-at-eol
 # MP's -debug messages end the printMessage exit line with a space.
 packages/prove-it/native/crates/prove-it-cli/tests/debug-output/*.txt whitespace=-blank-at-eol
+# Zenon prints a trailing space after each omitted temporal assumption.
+packages/prove-it/tests/fixtures/zenon-encoder/ZenonCases-11.znn whitespace=-blank-at-eol

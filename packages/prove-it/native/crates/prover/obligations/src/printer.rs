@@ -9,6 +9,7 @@ use crate::expression::{
 };
 use crate::format::{Doc, format, format_delimited, render_doc, text};
 use crate::operators::{Fixity, get_standard_form, lookup_operator};
+use crate::prep::md5::get_md5;
 
 #[derive(Clone, Debug)]
 pub struct Ident {
@@ -1098,6 +1099,16 @@ pub fn print_expression(hyps: &[Hyp], expression: &Expr) -> Result<Doc> {
         is_temporal: false,
     }
     .print_expr(expression)
+}
+
+pub(crate) fn crypthash(context: &Context, expression: &Expr) -> Result<String> {
+    let printed = Printer {
+        context: context.clone(),
+        hyps: &[],
+        is_temporal: false,
+    }
+    .print_expr(expression)?;
+    Ok(format!("hash'{}", get_md5(&render_doc(&printed, 68)?)))
 }
 
 pub fn print_sequent(sequent: &Sequent) -> Result<Doc> {
