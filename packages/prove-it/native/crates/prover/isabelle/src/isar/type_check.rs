@@ -19,14 +19,15 @@ use crate::pure::interrupt::check_stack;
 use crate::pure::name::bump_string;
 use crate::pure::term::{
     Name, Term, TermNode, Typ, TypNode, betapplys, empty_sort, exists_subterm, fold_atyps,
-    fold_types, fun_t, map_types, mk_abs, mk_app, mk_bound, mk_const, mk_free, mk_tfree, mk_tvar,
-    mk_type, mk_var, strip_comb,
+    fold_types, fun_t, map_atyps, map_types, mk_abs, mk_app, mk_bound, mk_const, mk_free, mk_tfree,
+    mk_tvar, mk_type, mk_var, strip_comb,
 };
 use crate::tla::logic::ConstInfo;
 
 /// The name a type parameter carries until it is fixed, as Type_Infer.param does.
 const PARAM_NAME: &str = "?'a";
 
+#[derive(Clone)]
 pub struct NameScope {
     pub consts: HashMap<Name, ConstInfo>,
     /// The constant an unqualified name stands for.
@@ -204,7 +205,10 @@ fn elaborate(
             let constant = if fixed.contains(name) {
                 None
             } else {
-                scope.const_names.get(name)
+                scope
+                    .const_names
+                    .get(name)
+                    .or_else(|| name.contains('.').then_some(name))
             };
             if let Some(constant) = constant {
                 let ty = instantiate_scheme(inference, &const_type(scope, constant)?);
@@ -363,7 +367,7 @@ pub fn check_terms(
     ty: Option<&Typ>,
     mode: CheckMode,
 ) -> Res<Vec<Term>> {
-    check_constrained_terms(scope, props, mode, None, |_, _| ty.cloned())
+    check_constrained_terms(scope, props, mode, false, None, |_, _| ty.cloned())
 }
 
 /// Rule_Insts.read_terms constrains each term to its theorem variable's type, with
@@ -374,13 +378,15 @@ pub(super) fn check_inst_terms(
     types: &[Typ],
     mode: CheckMode,
     fixed_dummies: &mut Vec<Name>,
+    type_index: i32,
 ) -> Res<Vec<Term>> {
     let mut params = HashMap::new();
     check_constrained_terms(
         scope,
         props,
         mode,
-        Some(fixed_dummies),
+        false,
+        Some((fixed_dummies, type_index)),
         |inference, index| {
             Some(crate::pure::term::map_atyps(
                 &mut |ty| match &**ty {
@@ -396,15 +402,29 @@ pub(super) fn check_inst_terms(
     )
 }
 
+pub(super) fn check_literal(scope: &NameScope, prop: PropToCheck, mode: CheckMode) -> Res<Term> {
+    Ok(
+        check_constrained_terms(scope, &[prop], mode, true, None, |_, _| {
+            Some(crate::pure::term::prop_t())
+        })?
+        .remove(0),
+    )
+}
+
 fn check_constrained_terms(
     scope: &NameScope,
     props: &[PropToCheck],
     mode: CheckMode,
-    fixed_dummies: Option<&mut Vec<Name>>,
+    literal: bool,
+    instantiation: Option<(&mut Vec<Name>, i32)>,
     mut constraint: impl FnMut(&mut Inference<'_>, usize) -> Option<Typ>,
 ) -> Res<Vec<Term>> {
+    let type_index = instantiation
+        .as_ref()
+        .map(|(_, index)| *index)
+        .or((mode.pattern || literal).then_some(0));
     let mut inference = Inference {
-        fixed_dummies,
+        fixed_dummies: instantiation.map(|(dummies, _)| dummies),
         substitution: HashMap::new(),
         free_types: mode.fixed_types.clone(),
         var_types: HashMap::new(),
@@ -488,58 +508,37 @@ fn check_constrained_terms(
         names.insert(*param, candidate);
         candidate = next;
     }
-    fn fix_type(names: &HashMap<i32, String>, ty: &Typ) -> Typ {
-        if let TypNode::Type { name, args, .. } = &**ty {
-            return mk_type(
-                name.clone(),
-                args.iter().map(|arg| fix_type(names, arg)).collect(),
-            );
+    let mut fix_param = |ty: &Typ| {
+        let Some(index) = param_index(ty) else {
+            return ty.clone();
+        };
+        let name = names[&index].as_str();
+        match type_index {
+            Some(i) => mk_tvar(name, i, empty_sort()),
+            None => mk_tfree(name, empty_sort()),
         }
-        match param_index(ty) {
-            Some(index) => mk_tfree(names.get(&index).map_or("'a", String::as_str), empty_sort()),
-            None => ty.clone(),
-        }
-    }
-    fn fix_pattern_type(names: &HashMap<i32, String>, ty: &Typ) -> Typ {
-        if let TypNode::Type { name, args, .. } = &**ty {
-            return mk_type(
-                name.clone(),
-                args.iter()
-                    .map(|arg| fix_pattern_type(names, arg))
-                    .collect(),
-            );
-        }
-        match param_index(ty) {
-            Some(index) => mk_tvar(
-                names.get(&index).map_or("'a", String::as_str),
-                0,
-                empty_sort(),
-            ),
-            None => ty.clone(),
-        }
-    }
+    };
     let fixed: Vec<_> = expanded
         .iter()
-        .map(|term| {
-            if mode.pattern {
-                map_types(&mut |ty| fix_pattern_type(&names, ty), term)
-            } else {
-                map_types(&mut |ty| fix_type(&names, ty), term)
-            }
-        })
+        .map(|term| map_types(&mut |ty| map_atyps(&mut fix_param, ty), term))
         .collect();
     if mode.pattern {
         return Ok(replace_dummy_patterns(&fixed));
     }
-    fixed
+    let checked = fixed
         .iter()
         .map(|term| {
-            if exists_subterm(&mut is_dummy_pattern, term) {
+            if !literal && exists_subterm(&mut is_dummy_pattern, term) {
                 return Err(error_exn("Illegal dummy pattern(s) in term"));
             }
             let expanded = expand_binds(mode.binds, term)?;
             reject_schematic(&expanded)?;
             Ok(expanded)
         })
-        .collect()
+        .collect::<Res<Vec<_>>>()?;
+    Ok(if literal {
+        replace_dummy_patterns(&checked)
+    } else {
+        checked
+    })
 }

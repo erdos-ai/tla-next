@@ -3,8 +3,6 @@
 //! Technische Universitaet Muenchen, and contributors, see LICENSE.
 //!
 //! The goal of show "C" is C ==> #C, and using assms makes the assumptions its facts.
-//! Goal.conjunction_tac, which METHOD runs first, changes nothing here: tlapm's goals have no Pure
-//! conjunctions.
 
 use crate::error::Res;
 use crate::pure::drule::{comp_incr, forall_intr_vars, protect_i, revcut_rl};

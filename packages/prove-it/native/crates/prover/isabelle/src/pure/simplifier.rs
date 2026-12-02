@@ -78,7 +78,11 @@ fn simp_loop_tac(shared: Rc<SimpLoop>) -> GoalTactic {
     })
 }
 
-fn generic_simp_tac(is_safe: bool, mode: RewriteMode, context: &SimpContext) -> GoalTactic {
+pub(crate) fn generic_simp_tac(
+    is_safe: bool,
+    mode: RewriteMode,
+    context: &SimpContext,
+) -> GoalTactic {
     let context = context.clone();
     Rc::new(move |index| {
         let looper = loop_tac(&context);
@@ -153,7 +157,7 @@ pub fn safe_asm_full_simp_tac(context: &SimpContext) -> GoalTactic {
     )
 }
 
-fn simp_thm(mode: RewriteMode, context: &SimpContext, thm: &Thm) -> Res<Thm> {
+pub(crate) fn simp_thm(mode: RewriteMode, context: &SimpContext, thm: &Thm) -> Res<Thm> {
     let prover = single_prover(
         context
             .simpset

@@ -1,11 +1,15 @@
 mod attributes;
 pub mod binds;
+mod calculation;
+mod conjunction;
 pub(crate) mod execution;
+pub mod induct;
 pub mod inner_syntax;
 mod local_defs;
 pub mod method;
 pub mod proof;
 pub mod statement;
 pub mod structured;
+mod subst;
 pub mod theory;
 pub mod type_check;

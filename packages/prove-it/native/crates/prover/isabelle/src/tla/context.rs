@@ -1,7 +1,9 @@
 use std::rc::Rc;
 
 use crate::error::{Res, error_exn};
+use crate::isar::binds::BindContext;
 use crate::isar::method::ProofContext;
+use crate::isar::type_check::NameScope;
 use crate::provers::blast::blast::{blast_depth_tac, blast_tac};
 use crate::provers::blast::state::{BlastContext, BlastData};
 use crate::provers::classical::ClassicalContext;
@@ -57,11 +59,26 @@ pub fn get_proof_context(logic: &Rc<TlaLogic>) -> Res<ProofContext> {
     let to_depth_context = to_blast_context.clone();
     let facts = logic.clone();
     Ok(ProofContext {
+        is_body: false,
         local_facts: Vec::new(),
-        bind_context: None,
+        bind_context: Rc::new(BindContext::new(
+            Rc::new(NameScope {
+                consts: logic.consts.clone(),
+                const_names: logic.const_names.clone(),
+            }),
+            Rc::default(),
+        )),
         simpset: get_simpset(logic)?,
         classical,
+        classical_rules: to_net_pair(&logic.claset.extra)?,
         intuitionistic: IntuitionisticContext {
+            next: [&logic.context_rules.bang, &logic.context_rules.plain]
+                .into_iter()
+                .flat_map(|pair| pair.elim.iter().chain(&pair.intro))
+                .map(|item| item.tag)
+                .min()
+                .unwrap_or(0)
+                - 1,
             safe_rules: to_net_pair(&logic.context_rules.bang)?,
             rules: to_net_pair(&logic.context_rules.plain)?,
         },

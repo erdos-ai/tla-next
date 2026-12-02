@@ -9,15 +9,17 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::error::{Res, error_exn};
-use crate::isar::binds::BindContext;
-use crate::isar::inner_syntax::{parse_prop, parse_type};
+use crate::isar::binds::{BindContext, TermBinds};
+use crate::isar::inner_syntax::{parse_context_type, parse_prop, parse_type};
 use crate::isar::proof::get_facts;
 use crate::isar::structured::CheckingLemma;
 use crate::isar::theory::{StatementElement, TheoryConst, TheoryText};
-use crate::isar::type_check::{NameScope, PropToCheck, check_props};
+use crate::isar::type_check::{CheckMode, NameScope, PropToCheck, check_terms};
 use crate::pure::consts::typargs_of;
 use crate::pure::name::bump_string;
-use crate::pure::term::{Name, Term, TypNode, empty_sort, fold_atyps, fold_types, mk_tfree};
+use crate::pure::term::{
+    Name, Term, Typ, TypNode, empty_sort, fold_atyps, fold_types, mk_tfree, prop_t,
+};
 use crate::pure::thm::Thm;
 use crate::tla::logic::{ConstInfo, TlaLogic};
 
@@ -35,6 +37,15 @@ pub fn theory_scope(
         consts: logic.consts.clone(),
         const_names: logic.const_names.clone(),
     };
+    declare_constants(&mut scope, theory_name, constants)?;
+    Ok(scope)
+}
+
+pub(crate) fn declare_constants(
+    scope: &mut NameScope,
+    theory_name: &str,
+    constants: &[TheoryConst],
+) -> Res<()> {
     for constant in constants {
         let name = Name::from(format!("{theory_name}.{}", constant.name));
         if scope.consts.contains_key(&name) {
@@ -51,7 +62,7 @@ pub fn theory_scope(
             .const_names
             .insert(constant.name.as_str().into(), name);
     }
-    Ok(scope)
+    Ok(())
 }
 
 pub fn read_elements(
@@ -59,29 +70,56 @@ pub fn read_elements(
     elements: &[StatementElement],
     shows: &str,
 ) -> Res<(Statement, Rc<HashSet<Name>>)> {
+    let (statement, fixed, _) = prepare_elements(scope, elements, shows)?;
+    Ok((statement, fixed))
+}
+
+fn prepare_elements(
+    scope: &NameScope,
+    elements: &[StatementElement],
+    shows: &str,
+) -> Res<(Statement, Rc<HashSet<Name>>, HashMap<Name, Typ>)> {
     let mut fixed = Rc::new(HashSet::new());
+    let mut fixed_types = HashMap::new();
     let mut props = Vec::new();
     for element in elements {
         match element {
-            StatementElement::Fixes { names } => {
+            StatementElement::Fixes { names, ty } => {
+                let ty = ty.as_deref().map(parse_context_type).transpose()?;
                 let extended = Rc::make_mut(&mut fixed);
                 for name in names {
+                    if let Some(ty) = &ty {
+                        fixed_types.insert(Name::from(name.as_str()), ty.clone());
+                    }
                     if !extended.insert(Name::from(name.as_str())) {
                         return Err(error_exn(format!("Duplicate fixed variable: {name}")));
                     }
                 }
             }
-            StatementElement::Assumes { prop, .. } => props.push(PropToCheck {
-                ast: parse_prop(prop)?,
-                fixed: fixed.clone(),
-            }),
+            StatementElement::Assumes { props: group, .. } => {
+                for prop in group {
+                    props.push(PropToCheck {
+                        ast: parse_prop(prop)?,
+                        fixed: fixed.clone(),
+                    });
+                }
+            }
         }
     }
     props.push(PropToCheck {
         ast: parse_prop(shows)?,
         fixed: fixed.clone(),
     });
-    let mut checked = check_props(scope, &props)?;
+    let mut checked = check_terms(
+        scope,
+        &props,
+        Some(&prop_t()),
+        CheckMode {
+            pattern: false,
+            binds: &TermBinds::new(),
+            fixed_types: &fixed_types,
+        },
+    )?;
     let conclusion = checked.pop().expect("the shows is checked");
     Ok((
         Statement {
@@ -89,6 +127,7 @@ pub fn read_elements(
             conclusion,
         },
         fixed,
+        fixed_types,
     ))
 }
 
@@ -101,9 +140,10 @@ pub fn read_checking_statement(
     scope: Rc<NameScope>,
     lemma: &CheckingLemma,
 ) -> Res<(Statement, BindContext, HashMap<String, Vec<Thm>>)> {
-    let (statement, fixed) = read_elements(&scope, &lemma.elements, &lemma.shows.prop)?;
-    let mut binds = BindContext::new(scope, fixed);
-    let mut type_names = HashSet::new();
+    let (statement, fixed, fixed_types) =
+        prepare_elements(&scope, &lemma.elements, &lemma.shows.prop)?;
+    let mut binds = BindContext::new(scope, fixed).with_fixed_types(fixed_types);
+    let mut type_names = binds.fixed_tfrees();
     for prop in statement.assumptions.iter().chain([&statement.conclusion]) {
         binds.declare_term(prop);
         fold_types(
@@ -127,10 +167,10 @@ pub fn read_checking_statement(
     let mut next = "'a".to_string();
     let mut named = HashMap::new();
     let facts = get_facts(&statement)?;
-    let mut assumptions = facts.iter();
+    let mut assumptions = facts.as_slice();
     for element in &lemma.elements {
         match element {
-            StatementElement::Fixes { names } => {
+            StatementElement::Fixes { names, .. } => {
                 for name in names {
                     fixed_types.entry(name.as_str().into()).or_insert_with(|| {
                         while type_names.contains(next.as_str()) {
@@ -142,9 +182,12 @@ pub fn read_checking_statement(
                     });
                 }
             }
-            StatementElement::Assumes { name, .. } => {
-                let fact = assumptions.next().expect("each assumption has a fact");
-                named.insert(name.clone(), vec![fact.clone()]);
+            StatementElement::Assumes { name, props } => {
+                let (group, rest) = assumptions.split_at(props.len());
+                if !name.is_empty() {
+                    named.insert(name.clone(), group.to_vec());
+                }
+                assumptions = rest;
             }
         }
     }
@@ -168,6 +211,7 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::isar::theory::parse_theory;
+    use crate::isar::type_check::check_props;
     use crate::pure::logic::tests::show;
     use crate::pure::term::{empty_sort, mk_tfree, mk_type};
     use crate::tla::logic::load_logic;
@@ -221,7 +265,7 @@ mod tests {
                 })
                 .collect();
             let elements = theory.elements.iter().map(|element| match element {
-                StatementElement::Fixes { names } => format!("fixes {}", names.join(" ")),
+                StatementElement::Fixes { names, .. } => format!("fixes {}", names.join(" ")),
                 StatementElement::Assumes { name, .. } => format!("assumes {name}"),
             });
             let assumptions = statement
@@ -273,8 +317,10 @@ mod tests {
                end"#,
         )
         .unwrap();
-        let lemma = &theory.lemmas[0];
-        let scope = Rc::new(theory_scope(&load_logic(), &theory.name, &theory.consts).unwrap());
+        let [crate::isar::structured::TheoryCommand::Lemma(lemma)] = &theory.commands[..] else {
+            panic!("one lemma");
+        };
+        let scope = Rc::new(theory_scope(&load_logic(), &theory.name, &[]).unwrap());
         let (statement, mut binds, named) = read_checking_statement(scope, lemma).unwrap();
         assert!(aconv(&named["h"][0].prop, &statement.assumptions[2]));
         assert_eq!(named["assms"].len(), 3);

@@ -44,6 +44,63 @@ impl Brl for ContextRule {
 pub struct IntuitionisticContext {
     pub safe_rules: NetPair<ContextRule>,
     pub rules: NetPair<ContextRule>,
+    pub next: i64,
+}
+
+#[derive(Clone, Copy)]
+pub enum Declaration {
+    Intro,
+    Elim,
+    Dest,
+}
+
+pub fn modify_rule(
+    context: &mut IntuitionisticContext,
+    thm: &Thm,
+    add: Option<(bool, Declaration)>,
+) -> crate::error::Res<()> {
+    use crate::pure::drule::make_elim;
+    use crate::pure::net::delete_term_safe;
+    use crate::pure::tactic::{insert_tagged_brl, subgoals_of_brl};
+    use crate::pure::tactical::eq_thm_prop;
+    use crate::pure::thm::{concl_of, major_prem_of, nprems};
+
+    let destruction = make_elim(thm)?;
+    for pair in [&mut context.safe_rules, &mut context.rules] {
+        for rule in [thm, &destruction] {
+            let eq = |a: &ContextRule, b: &ContextRule| eq_thm_prop(&a.rule, &b.rule);
+            let item = ContextRule {
+                weight: 0,
+                tag: 0,
+                is_elim: false,
+                rule: rule.clone(),
+            };
+            pair.intro = delete_term_safe(eq, concl_of(rule), &item, &pair.intro);
+            if nprems(rule) > 0 {
+                pair.elim = delete_term_safe(eq, &major_prem_of(rule)?, &item, &pair.elim);
+            }
+        }
+    }
+    if let Some((safe, kind)) = add {
+        let mut item = ContextRule {
+            weight: 0,
+            tag: context.next,
+            is_elim: !matches!(kind, Declaration::Intro),
+            rule: match kind {
+                Declaration::Dest => destruction,
+                _ => thm.clone(),
+            },
+        };
+        item.weight = i64::from(subgoals_of_brl(&item));
+        context.next -= 1;
+        let pair = if safe {
+            &mut context.safe_rules
+        } else {
+            &mut context.rules
+        };
+        *pair = insert_tagged_brl(item, pair)?;
+    }
+    Ok(())
 }
 
 struct Visited {
@@ -157,10 +214,14 @@ fn intprover_tac(
 
 /// Intuitionistic.prover_tac with the default depth limit.
 pub fn prover_tac(context: &IntuitionisticContext) -> GoalTactic {
+    prover_tac_limit(context, 20)
+}
+
+pub fn prover_tac_limit(context: &IntuitionisticContext, max_depth: i32) -> GoalTactic {
     let context = context.clone();
     select_goal(deepen(
         2,
-        20,
+        max_depth,
         Rc::new(move |limit| intprover_tac(context.clone(), None, 0, limit)),
         4,
     )(1))

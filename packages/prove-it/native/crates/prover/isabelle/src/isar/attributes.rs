@@ -2,24 +2,43 @@
 //! (of_rule and where_rule) and Pure/drule.ML (OF). Copyright (c) 1986-2025 University of
 //! Cambridge, Technische Universitaet Muenchen, and contributors, see LICENSE.
 
-use super::inner_syntax::{Ast, parse_prop, parse_term, var_text};
+use std::rc::Rc;
+
+use super::inner_syntax::{Ast, parse_context_type, parse_prop, parse_term, scan_var, var_text};
+use super::local_defs::{Direction, init_simpset};
 use super::method::{ProofContext, resolve_fact, syntax_error};
 use super::structured::FactRef;
-use super::theory::{OuterToken, OuterTokenKind};
+use super::theory::{OuterParser, OuterToken, OuterTokenKind};
 use super::type_check::{CheckMode, PropToCheck, check_inst_terms};
 use crate::error::{Error, Res, error_exn, thm_exn};
-use crate::pure::drule::{asm_rl, comp_incr, multi_resolves, theorem_variables};
+use crate::pure::conv::fconv_rule;
+use crate::pure::drule::{
+    asm_rl, comp_incr, gen_all, multi_resolves, norm_hhf_eq, symmetric_thm, theorem_variables,
+    zero_var_indexes,
+};
+use crate::pure::name::{clean_index, empty_name_context, variant_name};
+use crate::pure::raw_simplifier::{SimpContext, add_simps, clear_simpset};
+use crate::pure::rewriter::{RewriteMode, rewrite_conv, simple_prover};
 use crate::pure::seq::chop_seq;
-use crate::pure::term::{Term, Typ, add_vars, eq_typ, fastype_of, mk_var, prop_t};
+use crate::pure::simplifier::simp_thm;
+use crate::pure::term::{
+    Name, Term, Typ, TypNode, add_vars, betapplys, binder_types, empty_sort, eq_typ, exists_type,
+    fastype_of, fold_atyps, fun_ts, mk_free, mk_tvar, mk_var, prop_t,
+};
 use crate::pure::thm::{
-    Instantiation, Thm, adjust_maxidx, concl_of, generalize, instantiate, instantiate_types,
+    Instantiation, Thm, adjust_maxidx, concl_of, generalize_types_and_terms, instantiate,
+    instantiate_types, rsn, symmetric,
 };
 use crate::pure::types::{empty_ty_env, match_types};
+use crate::tla::classical_setup::get_fact;
+use crate::tla::logic::load_logic;
 
 impl From<&str> for FactRef {
     fn from(name: &str) -> Self {
         Self {
+            literal: false,
             name: name.into(),
+            selection: Vec::new(),
             attributes: Vec::new(),
         }
     }
@@ -30,13 +49,23 @@ fn is_symbol(token: Option<&OuterToken>, symbol: &str) -> bool {
 }
 
 pub(super) fn read_fact_ref(tokens: &[OuterToken], position: &mut usize) -> Res<FactRef> {
-    let name = tokens
+    let token = tokens
         .get(*position)
-        .filter(|token| token.kind == OuterTokenKind::Word)
-        .ok_or_else(|| syntax_error(tokens.get(*position)))?
-        .text
-        .clone();
+        .filter(|token| matches!(token.kind, OuterTokenKind::Word | OuterTokenKind::Cartouche))
+        .ok_or_else(|| syntax_error(tokens.get(*position)))?;
+    let literal = token.kind == OuterTokenKind::Cartouche;
+    let name = token.text.clone();
     *position += 1;
+    let mut args = Args {
+        tokens,
+        position: *position,
+    };
+    let selection = if literal {
+        Vec::new()
+    } else {
+        args.selection()?
+    };
+    *position = args.position;
     let mut attributes = Vec::new();
     if is_symbol(tokens.get(*position), "[") {
         *position += 1;
@@ -56,7 +85,12 @@ pub(super) fn read_fact_ref(tokens: &[OuterToken], position: &mut usize) -> Res<
         }
         attributes.extend_from_slice(&tokens[start..*position - 1]);
     }
-    Ok(FactRef { name, attributes })
+    Ok(FactRef {
+        literal,
+        name,
+        selection,
+        attributes,
+    })
 }
 
 struct Args<'a> {
@@ -83,16 +117,49 @@ impl Args<'_> {
         }
     }
 
+    fn natural(&mut self) -> Option<usize> {
+        let token = self.peek()?;
+        if token.kind != OuterTokenKind::Word || !token.text.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let n = token.text.parse().ok()?;
+        self.position += 1;
+        Some(n)
+    }
+
+    fn selection(&mut self) -> Res<Vec<(usize, Option<usize>)>> {
+        let mut selection = Vec::new();
+        if self.take_symbol("(") {
+            let Some(mut first) = self.natural() else {
+                self.position -= 1;
+                return Ok(selection);
+            };
+            loop {
+                let last = if self.take_symbol("-") {
+                    self.natural()
+                } else {
+                    Some(first)
+                };
+                selection.push((first, last));
+                if self.take_symbol(")") {
+                    break;
+                }
+                if !self.take_symbol(",") {
+                    return Err(syntax_error(self.peek()));
+                }
+                first = self.natural().ok_or_else(|| syntax_error(self.peek()))?;
+            }
+        }
+        Ok(selection)
+    }
+
     fn at_end(&self) -> bool {
         self.peek().is_none() || is_symbol(self.peek(), ",")
     }
 
     fn embedded(&mut self) -> Res<String> {
-        if self.word("for") {
-            return Err(Error::Unsupported("Isabelle's attribute for fixes".into()));
-        }
         let token = self.peek().ok_or_else(|| syntax_error(None))?;
-        if token.kind == OuterTokenKind::Symbol {
+        if token.kind == OuterTokenKind::Symbol || self.word("for") || self.word("and") {
             return Err(syntax_error(Some(token)));
         }
         let text = token.text.clone();
@@ -100,58 +167,340 @@ impl Args<'_> {
         Ok(text)
     }
 
-    fn of(&mut self, rule: &Thm) -> Res<Vec<(Term, String)>> {
-        let mut vars = theorem_variables(rule).into_iter();
-        let mut result = Vec::new();
+    fn of(&mut self) -> Res<Attribute> {
+        let mut insts = Vec::new();
         let mut conclusion = false;
-        while !self.at_end() {
-            if self.word("concl")
-                && is_symbol(self.tokens.get(self.position + 1), ":")
-                && !conclusion
-            {
-                let mut concl_vars = add_vars(concl_of(rule), Vec::new());
-                concl_vars.reverse();
-                vars = concl_vars.into_iter();
+        let mut position = 0;
+        while !self.at_end() && !self.word("for") {
+            if self.word("concl") && is_symbol(self.tokens.get(self.position + 1), ":") {
+                if conclusion {
+                    return Err(syntax_error(self.peek()));
+                }
                 self.position += 2;
                 conclusion = true;
+                position = 0;
                 continue;
             }
             let skip = self.word("_");
-            let term = self.embedded()?;
-            let var = vars
-                .next()
-                .ok_or_else(|| error_exn("More instantiations than variables in theorem"))?;
-            if !skip {
-                result.push((var, term));
-            }
+            let text = self.embedded()?;
+            insts.push((
+                Selector::Position {
+                    conclusion,
+                    position,
+                },
+                (!skip).then_some(text),
+            ));
+            position += 1;
         }
-        Ok(result)
+        Ok(Attribute::Instantiate(insts, self.fixes()?))
     }
 
-    fn named(&mut self, rule: &Thm) -> Res<Vec<(Term, String)>> {
-        let vars = theorem_variables(rule);
-        let mut result = Vec::new();
+    fn named(&mut self) -> Res<Attribute> {
+        let mut insts = Vec::new();
         loop {
             if !self.peek().is_some_and(|token| {
                 matches!(token.kind, OuterTokenKind::Var | OuterTokenKind::Word)
             }) {
                 return Err(syntax_error(self.peek()));
             }
-            let name = self.embedded()?;
-            if name.trim_start_matches('?').starts_with('\'') {
-                return Err(Error::Unsupported(
-                    "Isabelle's explicit theorem type instantiations".into(),
-                ));
-            }
-            let variable = parse_term(&format!("?{}", name.trim_start_matches('?')))?;
-            let Ast::Var { name, index } = &*variable else {
+            let raw = self.embedded()?;
+            let raw = raw.strip_prefix('?').unwrap_or(&raw);
+            if !raw
+                .trim_start_matches('\'')
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            {
                 return Err(error_exn("Expected a schematic variable"));
-            };
-            if !self.take_symbol("=") {
+            }
+            let (name, index, end) = scan_var(raw, 0);
+            if end != raw.len() || !self.take_symbol("=") {
                 return Err(syntax_error(self.peek()));
             }
-            let term = self.embedded()?;
-            let var = vars
+            insts.push((Selector::Named(name, index), Some(self.embedded()?)));
+            if !self.word("and") {
+                break;
+            }
+            self.position += 1;
+        }
+        Ok(Attribute::Instantiate(insts, self.fixes()?))
+    }
+
+    fn fixes(&mut self) -> Res<Vec<Fix>> {
+        if !self.word("for") {
+            return Ok(Vec::new());
+        }
+        let mut parser = OuterParser {
+            tokens: self.tokens.to_vec(),
+            position: self.position + 1,
+        };
+        let raw = super::structured::fixes(&mut parser)?;
+        self.position = parser.position;
+        let mut fixes = Vec::<Fix>::new();
+        for (name, ty) in raw {
+            if !matches!(&*parse_term(&name)?, Ast::Name(n) if n.as_ref() == name && !name.contains('.'))
+            {
+                return Err(error_exn(format!("Bad fixed variable: {name}")));
+            }
+            if fixes.iter().any(|fix| fix.name.as_ref() == name) {
+                return Err(error_exn(format!("Duplicate fixed variable: {name}")));
+            }
+            fixes.push(Fix {
+                name: name.into(),
+                ty: ty.as_deref().map(parse_context_type).transpose()?,
+            });
+        }
+        Ok(fixes)
+    }
+
+    fn facts(&mut self, context: &ProofContext) -> Res<Vec<Thm>> {
+        let mut facts = Vec::new();
+        while !self.at_end() {
+            let fact = read_fact_ref(self.tokens, &mut self.position)?;
+            facts.extend(resolve_fact(context, &fact)?);
+        }
+        Ok(facts)
+    }
+
+    fn mode(&mut self) -> Res<Option<String>> {
+        if !self.take_symbol("(") {
+            return Ok(None);
+        }
+        let mode = self.embedded()?;
+        if !self.take_symbol(")") {
+            return Err(syntax_error(self.peek()));
+        }
+        Ok(Some(mode))
+    }
+
+    fn attribute(&mut self, context: &ProofContext, evaluate: bool) -> Res<Option<Attribute>> {
+        if !self.peek().is_some_and(|t| t.kind == OuterTokenKind::Word) {
+            return Err(syntax_error(self.peek()));
+        }
+        let name = self.embedded()?;
+        let read: fn(&mut Self, &ProofContext) -> Res<Attribute> = match name.as_str() {
+            "of" => |args, _| args.of(),
+            "where" => |args, _| args.named(),
+            "OF" => |args, context| Ok(Attribute::Of(args.facts(context)?)),
+            "THEN" => |args, context| {
+                let index = if args.take_symbol("[") {
+                    let index = args
+                        .natural()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| syntax_error(args.peek()))?;
+                    if !args.take_symbol("]") {
+                        return Err(syntax_error(args.peek()));
+                    }
+                    index
+                } else {
+                    1
+                };
+                let fact = read_fact_ref(args.tokens, &mut args.position)?;
+                let [target] = &*resolve_fact(context, &fact)? else {
+                    return Err(error_exn("Expected a single theorem"));
+                };
+                Ok(Attribute::Then(index, target.clone()))
+            },
+            "folded" => {
+                |args, context| Ok(Attribute::Rewrite(Direction::Fold, args.facts(context)?))
+            }
+            "unfolded" => {
+                |args, context| Ok(Attribute::Rewrite(Direction::Unfold, args.facts(context)?))
+            }
+            "symmetric" => |_, _| Ok(Attribute::Symmetric),
+            "simplified" => |args, context| {
+                let (simprem, useprem) = match args.mode()?.as_deref() {
+                    None => (true, true),
+                    Some("no_asm") => (false, false),
+                    Some("no_asm_use") => (true, false),
+                    Some("no_asm_simp") => (false, true),
+                    Some(_) => return Err(syntax_error(args.peek())),
+                };
+                Ok(Attribute::Simplified(
+                    RewriteMode {
+                        simprem,
+                        useprem,
+                        mutsimp: simprem && useprem,
+                    },
+                    args.facts(context)?,
+                ))
+            },
+            "rule_format" => |args, _| match args.mode()?.as_deref() {
+                Some("no_asm") => Ok(Attribute::RuleFormat(false)),
+                None => Ok(Attribute::RuleFormat(true)),
+                Some(_) => Err(syntax_error(args.peek())),
+            },
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "Isabelle's {name} fact attribute"
+                )));
+            }
+        };
+        if evaluate {
+            return read(self, context).map(Some);
+        }
+        let mut closing = Vec::new();
+        while let Some(token) = self.peek() {
+            if closing.is_empty() && self.at_end() {
+                break;
+            }
+            if token.kind == OuterTokenKind::Symbol {
+                match token.text.as_str() {
+                    "(" => closing.push(")"),
+                    "[" => closing.push("]"),
+                    ")" | "]" if closing.pop() != Some(token.text.as_str()) => {
+                        return Err(syntax_error(Some(token)));
+                    }
+                    _ => {}
+                }
+            }
+            self.position += 1;
+        }
+        if !closing.is_empty() {
+            return Err(syntax_error(None));
+        }
+        Ok(None)
+    }
+}
+
+struct Fix {
+    name: Name,
+    ty: Option<Typ>,
+}
+
+enum Selector {
+    Position { conclusion: bool, position: usize },
+    Named(Name, i32),
+}
+
+enum Attribute {
+    Instantiate(Vec<(Selector, Option<String>)>, Vec<Fix>),
+    Then(i32, Thm),
+    Of(Vec<Thm>),
+    Symmetric,
+    Rewrite(Direction, Vec<Thm>),
+    RuleFormat(bool),
+    Simplified(RewriteMode, Vec<Thm>),
+}
+
+fn unique_resolution(name: &str, facts: &[Thm], rules: &[Thm]) -> Res<Thm> {
+    let (results, _) = chop_seq(2, &multi_resolves(facts, rules))?;
+    match &*results {
+        [one] => Ok(one.clone()),
+        [] => Err(thm_exn(format!("{name}: no unifiers"))),
+        _ => Err(thm_exn(format!("{name}: multiple unifiers"))),
+    }
+}
+
+impl Attribute {
+    fn apply(&self, context: &ProofContext, rule: &Thm) -> Res<Thm> {
+        match self {
+            Self::Then(index, target) => rsn(rule, *index, target),
+            Self::Of(facts) => unique_resolution("OF", facts, std::slice::from_ref(rule)),
+            Self::Instantiate(insts, fixes) => apply_insts(context, rule, insts, fixes),
+            Self::Rewrite(dir, definitions) => dir.rewrite_rule(definitions, rule),
+            Self::Symmetric => {
+                let logic = load_logic();
+                let rules = [
+                    get_fact(&logic, "Tuples.converseD")?,
+                    get_fact(&logic, "PredicateLogic.not_sym")?,
+                    get_fact(&logic, "PredicateLogic.sym")?,
+                    symmetric_thm(),
+                ];
+                zero_var_indexes(&unique_resolution(
+                    "symmetric",
+                    std::slice::from_ref(rule),
+                    &rules,
+                )?)
+            }
+            Self::RuleFormat(full) => {
+                let logic = load_logic();
+                let rules = [
+                    symmetric(&get_fact(&logic, "PredicateLogic.atomize_imp")?)?,
+                    symmetric(&get_fact(&logic, "PredicateLogic.atomize_all")?)?,
+                    norm_hhf_eq(),
+                ];
+                let convert = rewrite_conv(
+                    RewriteMode {
+                        simprem: *full,
+                        useprem: false,
+                        mutsimp: false,
+                    },
+                    Rc::new(simple_prover),
+                    init_simpset(&rules)?,
+                );
+                zero_var_indexes(&gen_all(&fconv_rule(&convert, rule)?)?)
+            }
+            Self::Simplified(mode, facts) => {
+                let mut simp = SimpContext {
+                    simpset: context.simpset.clone(),
+                    bounds: 0,
+                };
+                if !facts.is_empty() {
+                    simp.simpset = clear_simpset(&simp.simpset);
+                    simp.simpset = add_simps(&simp, facts)?;
+                }
+                simp_thm(*mode, &simp, rule)
+            }
+        }
+    }
+}
+
+fn apply_insts(
+    context: &ProofContext,
+    rule: &Thm,
+    insts: &[(Selector, Option<String>)],
+    fixes: &[Fix],
+) -> Res<Thm> {
+    let mut tyenv = empty_ty_env();
+    let mut type_parameters = Vec::new();
+    let mut collect_tfrees = |ty: &Typ| {
+        fold_atyps(
+            &mut |atom, ()| {
+                if let TypNode::TFree { name, .. } = &**atom
+                    && !type_parameters.contains(name)
+                {
+                    type_parameters.push(name.clone());
+                }
+            },
+            ty,
+            (),
+        )
+    };
+    for ty in fixes.iter().filter_map(|fix| fix.ty.as_ref()) {
+        collect_tfrees(ty);
+    }
+    for (selector, text) in insts {
+        if let Selector::Named(name, index) = selector
+            && name.starts_with('\'')
+        {
+            let var = mk_tvar(name.clone(), *index, empty_sort());
+            let mut occurs =
+                |ty: &Typ| fold_atyps(&mut |atom, found| found || eq_typ(atom, &var), ty, false);
+            if !std::iter::once(&rule.prop)
+                .chain(rule.tpairs.iter().flat_map(|(a, b)| [a, b]))
+                .any(|t| exists_type(&mut occurs, t))
+            {
+                return Err(error_exn(format!(
+                    "No such type variable in theorem: {}",
+                    var_text(name, *index)
+                )));
+            }
+            let ty = parse_context_type(text.as_deref().expect("named instantiation"))?;
+            collect_tfrees(&ty);
+            tyenv = match_types(&var, &ty, &tyenv)?
+                .ok_or_else(|| error_exn("Conflicting type instantiations"))?;
+        }
+    }
+    let rule = instantiate_types(&tyenv, rule);
+    let vars = theorem_variables(&rule);
+    let mut conclusion_vars = add_vars(concl_of(&rule), Vec::new());
+    conclusion_vars.reverse();
+    let mut terms = Vec::new();
+    for (selector, text) in insts {
+        let var = match selector {
+            Selector::Named(name, _) if name.starts_with('\'') => continue,
+            Selector::Named(name, index) => vars
                 .iter()
                 .find(|var| var.name() == Some(name) && var.index() == Some(*index))
                 .ok_or_else(|| {
@@ -159,54 +508,49 @@ impl Args<'_> {
                         "No such variable in theorem: \"{}\"",
                         var_text(name, *index)
                     ))
-                })?;
-            result.push((var.clone(), term));
-            if !self.word("and") {
-                break;
-            }
-            self.position += 1;
-        }
-        if self.word("for") {
-            return Err(Error::Unsupported("Isabelle's attribute for fixes".into()));
-        }
-        Ok(result)
-    }
-
-    fn apply(&mut self, context: &ProofContext, rule: &Thm) -> Res<Thm> {
-        let name = self
-            .tokens
-            .get(self.position)
-            .ok_or_else(|| syntax_error(None))?;
-        self.position += 1;
-        match name.text.as_str() {
-            "of" => instantiate_rule(context, rule, self.of(rule)?),
-            "where" => instantiate_rule(context, rule, self.named(rule)?),
-            "OF" => {
-                let mut facts = Vec::new();
-                while !self.at_end() {
-                    let fact = read_fact_ref(self.tokens, &mut self.position)?;
-                    facts.extend(resolve_fact(context, &fact)?);
-                }
-                let (results, _) =
-                    chop_seq(2, &multi_resolves(&facts, std::slice::from_ref(rule)))?;
-                match &results[..] {
-                    [one] => Ok(one.clone()),
-                    [] => Err(thm_exn("OF: no unifiers")),
-                    _ => Err(thm_exn("OF: multiple unifiers")),
-                }
-            }
-            _ => Err(Error::Unsupported(format!(
-                "Isabelle's {} fact attribute",
-                name.text
-            ))),
+                })?,
+            Selector::Position {
+                conclusion,
+                position,
+            } => (if *conclusion { &conclusion_vars } else { &vars })
+                .get(*position)
+                .ok_or_else(|| error_exn("More instantiations than variables in theorem"))?,
+        };
+        if let Some(text) = text {
+            terms.push((var.clone(), text.clone()));
         }
     }
+    if !type_parameters.is_empty() {
+        let fixed = context.bind_context.fixed_tfrees();
+        type_parameters.retain(|name| !fixed.contains(name));
+    }
+    instantiate_rule(context, &rule, terms, fixes, &type_parameters)
 }
 
-fn instantiate_rule(context: &ProofContext, rule: &Thm, insts: Vec<(Term, String)>) -> Res<Thm> {
-    let binds = context.bind_context.as_ref().ok_or_else(|| {
-        Error::Unsupported("Isabelle's term instantiations outside a proof context".into())
-    })?;
+pub(super) fn instantiate_terms(
+    context: &ProofContext,
+    rule: &Thm,
+    insts: Vec<(Term, String)>,
+) -> Res<Thm> {
+    instantiate_rule(context, rule, insts, &[], &[])
+}
+
+fn instantiate_rule(
+    context: &ProofContext,
+    rule: &Thm,
+    insts: Vec<(Term, String)>,
+    fixes: &[Fix],
+    type_parameters: &[Name],
+) -> Res<Thm> {
+    let binds = &context.bind_context;
+    let fix_types = fixes
+        .iter()
+        .map(|fix| {
+            fix.ty
+                .clone()
+                .unwrap_or_else(|| mk_tvar(format!(":for:{}", fix.name), 0, empty_sort()))
+        })
+        .collect::<Vec<_>>();
     let mut props = Vec::new();
     let mut types: Vec<Typ> = Vec::new();
     for (var, text) in &insts {
@@ -216,11 +560,18 @@ fn instantiate_rule(context: &ProofContext, rule: &Thm, insts: Vec<(Term, String
         } else {
             parse_term(text)?
         };
+        let ast = fixes.iter().rev().fold(ast, |body, fix| {
+            Rc::new(Ast::Abs {
+                name: fix.name.clone(),
+                ty: fix.ty.clone(),
+                body,
+            })
+        });
         props.push(PropToCheck {
             ast,
             fixed: binds.fixed.clone(),
         });
-        types.push(ty.clone());
+        types.push(fun_ts(&fix_types, ty.clone()));
     }
     let mut fixed_dummies = Vec::new();
     let terms = check_inst_terms(
@@ -233,12 +584,24 @@ fn instantiate_rule(context: &ProofContext, rule: &Thm, insts: Vec<(Term, String
             fixed_types: &binds.fixed_types,
         },
         &mut fixed_dummies,
+        rule.maxidx + 1,
     )?;
+    let parameters = if let Some(term) = terms.first() {
+        fixes
+            .iter()
+            .zip(binder_types(&fastype_of(term)?))
+            .map(|(fix, ty)| mk_free(format!(":for:{}", fix.name), ty))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let mut tyenv = empty_ty_env();
     let mut instances = Vec::new();
-    for (((var, _), ty), term) in insts.into_iter().zip(types).zip(terms) {
+    for ((var, _), term) in insts.into_iter().zip(terms) {
+        let term = betapplys(&term, &parameters);
+        let ty = var.ty().expect("a schematic variable");
         let inferred = fastype_of(&term)?;
-        tyenv = match_types(&ty, &inferred, &tyenv)?
+        tyenv = match_types(ty, &inferred, &tyenv)?
             .ok_or_else(|| error_exn("Type unification failed"))?;
         instances.push(Instantiation {
             variable: mk_var(
@@ -253,7 +616,68 @@ fn instantiate_rule(context: &ProofContext, rule: &Thm, insts: Vec<(Term, String
         &instantiate(&instances, &instantiate_types(&tyenv, rule))?,
         &asm_rl(),
     )?);
-    generalize(&fixed_dummies, normalized.maxidx + 1, &normalized)
+    let export_index = normalized.maxidx + 1;
+    fixed_dummies.extend(
+        parameters
+            .iter()
+            .map(|p| p.name().expect("a fixed parameter").clone()),
+    );
+    let exported =
+        generalize_types_and_terms(type_parameters, &fixed_dummies, export_index, &normalized)?;
+    if fixes.is_empty() {
+        return Ok(exported);
+    }
+    let vars = theorem_variables(&exported);
+    let mut rename = Vec::new();
+    let mut used = empty_name_context();
+    for (parameter, fix) in parameters.iter().zip(fixes) {
+        let external = if context.is_body {
+            loop {
+                let (candidate, next) = variant_name(&fix.name, &used);
+                used = next;
+                if !binds.fixed.contains(&candidate) && !binds.fixed_types.contains_key(&candidate)
+                {
+                    break format!("{candidate}__");
+                }
+            }
+        } else {
+            fix.name.to_string()
+        };
+        let Some(var) = vars
+            .iter()
+            .find(|v| v.name() == parameter.name() && v.index() == Some(export_index))
+        else {
+            continue;
+        };
+        let (base, suffix) = clean_index(&external);
+        rename.push(Instantiation {
+            variable: var.clone(),
+            term: mk_var(
+                base,
+                export_index + i32::try_from(suffix).expect("a variable suffix"),
+                var.ty().expect("an exported parameter").clone(),
+            ),
+        });
+    }
+    instantiate(&rename, &exported)
+}
+
+pub(super) fn select_facts(reference: &FactRef, facts: Vec<Thm>) -> Res<Vec<Thm>> {
+    if reference.selection.is_empty() {
+        return Ok(facts);
+    }
+    let mut selected = Vec::new();
+    for &(first, last) in &reference.selection {
+        let last = last.unwrap_or(facts.len());
+        if first == 0 || last < first || last > facts.len() {
+            return Err(error_exn(format!(
+                "Bad selection for fact {}",
+                reference.name
+            )));
+        }
+        selected.extend_from_slice(&facts[first - 1..last]);
+    }
+    Ok(selected)
 }
 
 pub(super) fn apply_attributes(
@@ -261,39 +685,27 @@ pub(super) fn apply_attributes(
     facts: Vec<Thm>,
     tokens: &[OuterToken],
 ) -> Res<Vec<Thm>> {
-    if tokens.is_empty() {
-        return Ok(facts);
+    let mut args = Args {
+        tokens,
+        position: 0,
+    };
+    let mut facts = facts;
+    while args.peek().is_some() {
+        if let Some(attribute) = args.attribute(context, !facts.is_empty())? {
+            facts = facts
+                .iter()
+                .map(|fact| attribute.apply(context, fact))
+                .collect::<Res<_>>()?;
+        }
+        if args.peek().is_some() && (!args.take_symbol(",") || args.peek().is_none()) {
+            return Err(syntax_error(args.peek()));
+        }
     }
-    if facts.is_empty() {
-        return Err(Error::Unsupported(
-            "Isabelle's attributes on an empty fact list".into(),
-        ));
-    }
-    facts
-        .into_iter()
-        .map(|mut rule| {
-            let mut args = Args {
-                tokens,
-                position: 0,
-            };
-            loop {
-                rule = args.apply(context, &rule)?;
-                if args.peek().is_none() {
-                    return Ok(rule);
-                }
-                if !args.take_symbol(",") {
-                    return Err(syntax_error(args.peek()));
-                }
-            }
-        })
-        .collect()
+    Ok(facts)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
-    use std::rc::Rc;
-
     use super::*;
     use crate::isar::binds::BindContext;
     use crate::isar::method::local_context;
@@ -304,10 +716,80 @@ mod tests {
     use crate::pure::thm::assume;
     use crate::tla::context::load_proof_context;
     use crate::tla::logic::load_logic;
+    use std::collections::{HashMap, HashSet};
 
     fn read(context: &ProofContext, text: &str) -> Res<Thm> {
         let fact = read_fact_ref(&tokenize(text)?, &mut 0)?;
         Ok(resolve_fact(context, &fact)?.pop().unwrap())
+    }
+
+    #[test]
+    fn certifies_attributed_proofs() {
+        for lemma in [
+            r#"lemma test: fixes x y assumes eq: "x == y" and h: "x" shows "y" by (rule h[unfolded eq])"#,
+            r#"lemma test: fixes x y assumes eq: "x == y" and h: "y" shows "x" by (rule h[folded eq])"#,
+            r#"lemma test: fixes x :: c shows "x == x" by (rule Pure.reflexive[of v for v])"#,
+            r#"lemma test: fixes x :: c shows "x == x" by (rule Pure.reflexive[of y for y::"'b"])"#,
+            r#"lemma test: fixes x :: c shows "x == x" by (rule Pure.reflexive[where ?'a=c])"#,
+            r#"lemma test: fixes x :: c shows "x == x" by (rule Pure.reflexive[where 'a="'b"])"#,
+            r#"lemma test: fixes x :: c shows "x == x" by (rule Pure.reflexive[of y for y, where y4=x])"#,
+            r#"lemma test: fixes x y assumes e: "x = y" shows "y = x" by (rule e[symmetric])"#,
+            r#"lemma test: fixes x y assumes e: "x ~= y" shows "y ~= x" by (rule e[symmetric])"#,
+            r#"lemma test: fixes x y assumes e: "x == y" shows "y == x" by (rule e[symmetric])"#,
+            r#"lemma test: fixes p q assumes h: "p & q" shows "q" by (rule h[THEN conjD2])"#,
+            r#"lemma test: fixes p q assumes p: "p" and q: "q" shows "p & q" by (rule q[THEN [2] conjI, OF p])"#,
+            r#"lemma test: fixes p q assumes h: "p => q" and p: "p" shows "q" by (rule h[rule_format, OF p])"#,
+            r#"lemma test: fixes p assumes h: "TRUE & p" shows "p" by (rule h[simplified])"#,
+            r#"lemma test: fixes x y assumes e: "x == y" and h: "x" shows "y" by (rule h[simplified e])"#,
+            r#"lemma test: fixes p q assumes h: "p & q" shows "p" by (rule conjD1[where A=x for x::c, OF h])"#,
+            r#"lemma test: fixes p q assumes h: "p & q" shows "p" by (rule conjD1[of x y for x and y, OF h])"#,
+            r#"lemma test: fixes p q assumes "p" and "q" shows "q & p" by (rule conjI[OF assms(2,1)])"#,
+            r#"lemma test: fixes x :: c shows "x == x" by (rule Pure.reflexive[where 'a=c])"#,
+            r#"lemma test: fixes p q assumes h: "p => q" and p: "p" shows "q" by (rule h[rule_format (no_asm), OF p])"#,
+            r#"lemma test: fixes x y assumes e: "x == y" and h: "x" shows "y" by (rule h[simplified (no_asm) e])"#,
+            r#"lemma test: fixes x y assumes e: "x == y" and h: "x" shows "y" by (rule h[simplified (no_asm_use) e])"#,
+            r#"lemma test: fixes x y assumes e: "x == y" and h: "x" shows "y" by (rule h[simplified (no_asm_simp) e])"#,
+            r#"lemma test: fixes p q assumes "p" and "q" shows "p & q" by (rule conjI[OF assms(1-2)])"#,
+            r#"lemma test: fixes p q assumes "p" and "q" shows "p & q" by (rule conjI[OF assms(1-)])"#,
+            r#"lemma test: shows "TRUE" using nothing[symmetric] by (rule trueI)"#,
+            r#"lemma test: shows "TRUE" using nothing[THEN missing, simplified (no_asm)] by (rule trueI)"#,
+        ] {
+            let theory = format!("theory Attributes imports Constant Zenon begin\n{lemma}\nend");
+            let result = crate::decide(
+                &theory,
+                &prove_decide::Limits::new(f64::INFINITY, None, None),
+            )
+            .unwrap();
+            assert_eq!(result.verdict, prove_decide::Verdict::Unsat, "{lemma}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_attributed_proofs() {
+        for lemma in [
+            r#"lemma test: fixes x :: c shows "x == x" by (rule Pure.reflexive[of y for y, where y2=x])"#,
+            r#"lemma test: fixes x y assumes eq: "x == y" and h: "x" shows "FALSE" by (rule h[unfolded eq])"#,
+            r#"lemma test: fixes x y assumes eq: "x == y" and h: "y" shows "FALSE" by (rule h[folded eq])"#,
+            r#"lemma test: fixes x y assumes e: "x = y" shows "x = y" by (rule e[symmetric])"#,
+            r#"lemma test: fixes p q assumes h: "p & q" shows "q" by (rule h[THEN conjD1])"#,
+            r#"lemma test: fixes p q assumes h: "p => q" shows "q" by (rule h[rule_format])"#,
+            r#"lemma test: fixes p assumes h: "TRUE & p" shows "FALSE" by (rule h[simplified])"#,
+            r#"lemma test: fixes x y assumes e: "x == y" and h: "x" shows "FALSE" by (rule h[simplified e])"#,
+            r#"lemma test: fixes p q assumes h: "p & q" shows "q" by (rule conjD1[where A=x for x, OF h])"#,
+            r#"lemma test: fixes p q assumes "p" and "q" shows "p & q" by (rule conjI[OF assms(2,1)])"#,
+            r#"lemma test: fixes p q assumes "p" and "q" shows "q" by (rule assms(3))"#,
+            r#"lemma test: fixes p q assumes "p" and "q" shows "q" by (rule assms(2-1))"#,
+            r#"lemma test: fixes x :: c shows "x == x" by (rule Pure.reflexive[where 'a=prop])"#,
+            r#"lemma test: fixes x y assumes e: "x = y" shows "y = x" by (rule e[THEN [0] sym])"#,
+        ] {
+            let theory = format!("theory Attributes imports Constant Zenon begin\n{lemma}\nend");
+            let result = crate::decide(
+                &theory,
+                &prove_decide::Limits::new(f64::INFINITY, None, None),
+            )
+            .unwrap();
+            assert_eq!(result.verdict, prove_decide::Verdict::Unknown, "{lemma}");
+        }
     }
 
     #[test]

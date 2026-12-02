@@ -4,13 +4,11 @@ use std::rc::Rc;
 use prove_decide::{DecideError, Decision, Limits, Statistic, Verdict};
 
 use crate::error::{Error, Res, error_exn};
+use crate::isar::binds::BindContext;
 use crate::isar::execution;
-use crate::isar::inner_syntax::{Ast, parse_prop};
-use crate::isar::method::{ProofContext, ProofText, parse_by};
-use crate::isar::statement::{Statement, read_checking_statement, theory_scope};
-use crate::isar::structured::{
-    CheckingLemma, ClaimKind, FactRef, Proof, ProofBlock, Step, parse_checking_theory,
-};
+use crate::isar::method::{ProofContext, parse_by, resolve_fact};
+use crate::isar::statement::{Statement, declare_constants, read_checking_statement, theory_scope};
+use crate::isar::structured::{TheoryCommand, parse_checking_theory};
 use crate::pure::drule::zero_var_indexes;
 use crate::pure::interrupt::with_limits;
 use crate::pure::logic::protect;
@@ -36,6 +34,10 @@ fn export(statement: &Statement, theorem: Thm) -> Res<Thm> {
         .iter()
         .rev()
         .try_fold(theorem, |rule, hyp| implies_intr(hyp, &rule))?;
+    generalize_fact(rule)
+}
+
+fn generalize_fact(rule: Thm) -> Res<Thm> {
     let names = add_free_names(&rule.prop, Vec::new());
     let mut tfrees = Vec::new();
     let mut collect = |ty: &Typ, ()| {
@@ -56,32 +58,6 @@ fn export(statement: &Statement, theorem: Thm) -> Res<Thm> {
         rule.maxidx + 1,
         &rule,
     )?)
-}
-
-fn direct_show(lemma: &CheckingLemma) -> Res<Option<(&[FactRef], ProofText)>> {
-    if let Proof::Block(ProofBlock {
-        initial: None,
-        cases,
-    }) = &lemma.proof
-        && let [case] = cases.as_slice()
-        && let [
-            Step::Claim {
-                kind: ClaimKind::Show,
-                props,
-                using,
-                proof: Proof::By { initial, terminal },
-                ..
-            },
-        ] = case.as_slice()
-        && let [prop] = props.as_slice()
-        && prop.patterns.is_empty()
-        && lemma.shows.patterns.contains(&prop.prop)
-        && let Ast::Var { name, index } = &*parse_prop(&prop.prop)?
-        && (*index != 0 || !matches!(name.as_ref(), "thesis" | "this" | "dddot"))
-    {
-        return Ok(Some((using, parse_by(initial, terminal.as_deref())?)));
-    }
-    Ok(None)
 }
 
 fn with_previous(
@@ -114,47 +90,79 @@ fn is_proved(text: &str) -> Res<bool> {
             "Isabelle theory imports outside tlapm's Constant Zenon context".into(),
         ));
     }
-    let scope = Rc::new(theory_scope(&load_logic(), &theory.name, &theory.consts)?);
+    let mut scope = Rc::new(theory_scope(&load_logic(), &theory.name, &[])?);
     let context = load_proof_context()?;
     let mut previous = Rc::new(HashMap::new());
-    for (i, lemma) in theory.lemmas.iter().enumerate() {
-        let qualified = format!("{}.{}", theory.name, lemma.name);
+    let qualify = |name: &str, previous: &HashMap<String, Vec<Thm>>| -> Res<String> {
+        let qualified = format!("{}.{}", theory.name, name);
         if previous.contains_key(&qualified) {
             return Err(error_exn(format!("Duplicate fact: {qualified}")));
         }
-        let (statement, binds, named) = read_checking_statement(scope.clone(), lemma)?;
+        Ok(qualified)
+    };
+    for (i, command) in theory.commands.iter().enumerate() {
         let context = with_previous(&context, previous.clone());
-        let last = i + 1 == theory.lemmas.len();
-        if last && let Some((using, method)) = direct_show(lemma)? {
-            let result = execution::terminal_goal(
-                &context,
-                &binds,
-                &named,
-                &statement.conclusion,
-                using,
-                &method,
-            )?;
-            return Ok(result.is_some_and(|thm| {
-                concluded(&thm, &protect(statement.conclusion.clone()), &statement)
-            }));
-        }
-        let theorem = execution::prove(
-            &context,
-            &binds,
-            &named,
-            &statement.conclusion,
-            &lemma.proof,
-        )?;
-        if !concluded(&theorem, &statement.conclusion, &statement) {
-            return Ok(false);
-        }
-        if !last {
-            let exported = vec![export(&statement, theorem)?];
-            drop(context);
-            let previous = Rc::make_mut(&mut previous);
-            previous.insert(lemma.name.clone(), exported.clone());
-            previous.insert(qualified, exported);
-        }
+        let (name, qualified, facts) = match command {
+            TheoryCommand::Consts(consts) => {
+                declare_constants(Rc::make_mut(&mut scope), &theory.name, consts)?;
+                continue;
+            }
+            TheoryCommand::Lemmas { name, facts } => {
+                let qualified = qualify(name, &previous)?;
+                let binds = BindContext::new(scope.clone(), Rc::default());
+                let context = ProofContext {
+                    bind_context: Rc::new(binds),
+                    ..(*context).clone()
+                };
+                let mut resolved = Vec::new();
+                for reference in facts {
+                    for thm in resolve_fact(&context, reference)? {
+                        resolved.push(generalize_fact(thm)?);
+                    }
+                }
+                (name, qualified, resolved)
+            }
+            TheoryCommand::Lemma(lemma) => {
+                let qualified = qualify(&lemma.name, &previous)?;
+                let (statement, binds, named) = read_checking_statement(scope.clone(), lemma)?;
+                let last = i + 1 == theory.commands.len();
+                if last
+                    && lemma.using.is_empty()
+                    && let Some((using, initial, terminal)) = lemma.direct_show()?
+                {
+                    let result = execution::terminal_goal(
+                        &context,
+                        &binds,
+                        &named,
+                        &statement.conclusion,
+                        using,
+                        &parse_by(initial, terminal)?,
+                    )?;
+                    return Ok(result.is_some_and(|thm| {
+                        concluded(&thm, &protect(statement.conclusion.clone()), &statement)
+                    }));
+                }
+                let theorem = execution::prove(
+                    &context,
+                    &binds,
+                    &named,
+                    &statement.conclusion,
+                    &lemma.using,
+                    &lemma.proof,
+                )?;
+                if !concluded(&theorem, &statement.conclusion, &statement) {
+                    return Ok(false);
+                }
+                if last || lemma.name.is_empty() {
+                    continue;
+                }
+                (&lemma.name, qualified, vec![export(&statement, theorem)?])
+            }
+        };
+        drop(context);
+        let previous = Rc::make_mut(&mut previous);
+        previous.insert(qualified, facts.clone());
+        previous.insert(name.clone(), facts);
     }
     Ok(true)
 }
@@ -357,6 +365,91 @@ mod tests {
         );
         assert_eq!(
             decide_text(theory.replace("lemma second:", "lemma first:")).verdict,
+            Verdict::Unknown
+        );
+    }
+
+    #[test]
+    fn checks_theorem_declarations_in_source_order() {
+        let source = r#"theory Ordered imports Constant Zenon begin
+            theorem before: "A(x) == A(x)" by (rule Pure.reflexive)
+            consts A :: c
+            lemma id: fixes P :: c and unused :: "c => c" assumes "P" shows "P" using assms .
+            lemmas copies = id before
+            corollary after: assumes h: "A" and "TRUE" shows "A" using h by (rule Ordered.copies)
+            proposition "A == A" by (rule Pure.reflexive)
+            end"#;
+        assert_eq!(decide_text(source.into()).verdict, Verdict::Unsat);
+        for invalid in [
+            source.replace("A(x) == A(x)", "A(x) == x"),
+            source.replace("consts A :: c", "consts A :: c A :: c"),
+            source.replace("P :: c", r#"P :: "c => c""#),
+            source.replace("lemmas copies = id before", "lemmas copies = after"),
+            source.replace("lemmas copies = id before", "lemmas id = before"),
+            source.replace("Ordered.copies", "before"),
+            source.replace(r#"proposition "A == A""#, r#"proposition "A(x) == A(x)""#),
+        ] {
+            assert_eq!(
+                decide_text(invalid.clone()).verdict,
+                Verdict::Unknown,
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn qualified_constants_have_their_declared_types() {
+        let theory = r#"theory Scoped imports Constant Zenon begin
+            consts f :: c
+            lemma "Scoped.f == f" by (rule Pure.reflexive) end"#;
+        assert_eq!(decide_text(theory.into()).verdict, Verdict::Unsat);
+        for invalid in ["Scoped.f(x) == Scoped.f(x)", "Missing.f == Missing.f"] {
+            assert_eq!(
+                decide_text(theory.replace("Scoped.f == f", invalid)).verdict,
+                Verdict::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_qualified_declaration_bindings() {
+        for declaration in [
+            r#"consts Pure.A :: c lemma "Pure.A == Pure.A" by (rule Pure.reflexive)"#,
+            r#"lemma Pure.reflexive: TRUE by auto"#,
+            r#"lemma fixes Pure.X :: c shows TRUE by auto"#,
+            r#"lemma TRUE proof - fix Pure.X show TRUE by auto qed"#,
+            r#"lemma TRUE proof - define Pure.X where "Pure.X == TRUE" show TRUE by auto qed"#,
+            r#"lemmas Pure.reflexive = refl lemma "x=x" by (rule Pure.reflexive)"#,
+            r#"lemma TRUE proof - have Pure.reflexive: TRUE by auto thus TRUE . qed"#,
+            r#"lemma "x=x" proof - note Pure.reflexive = refl thus "x=x" . qed"#,
+        ] {
+            let text = format!("theory Names imports Constant Zenon begin {declaration} end");
+            assert_eq!(decide_text(text).verdict, Verdict::Unknown, "{declaration}");
+        }
+    }
+
+    #[test]
+    fn grouped_assumptions_preserve_their_fact_binding() {
+        let theory = r#"theory Groups imports Constant Zenon begin
+            lemma g: assumes hs: \<open>P\<close> Q and R shows \<open>P & Q\<close> using hs by auto
+            end"#;
+        assert_eq!(decide_text(theory.into()).verdict, Verdict::Unsat);
+        assert_eq!(
+            decide_text(theory.replace("P & Q", "R")).verdict,
+            Verdict::Unknown
+        );
+    }
+
+    #[test]
+    fn registers_the_result_of_theorem_attributes() {
+        let theory = r#"theory Aliases imports Constant Zenon begin
+            theorem refl: "x == x" by (rule Pure.reflexive)
+            lemmas truth = refl[where x = TRUE]
+            proposition "TRUE == TRUE" by (rule truth)
+            end"#;
+        assert_eq!(decide_text(theory.into()).verdict, Verdict::Unsat);
+        assert_eq!(
+            decide_text(theory.replace("TRUE == TRUE", "FALSE == FALSE")).verdict,
             Verdict::Unknown
         );
     }

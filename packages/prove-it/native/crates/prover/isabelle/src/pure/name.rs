@@ -103,7 +103,7 @@ pub fn bump_string(text: &str) -> String {
     result
 }
 
-fn clean_index(name: &str) -> (&str, usize) {
+pub(crate) fn clean_index(name: &str) -> (&str, usize) {
     let base = name.trim_end_matches('_');
     (base, name.len() - base.len())
 }

@@ -325,6 +325,35 @@ impl BindContext {
         );
     }
 
+    pub(super) fn add_fixes(&mut self, fixes: &[(String, Option<String>)]) -> Res<()> {
+        for (name, ty) in fixes {
+            if self.fixed_types.contains_key(name.as_str())
+                || !Rc::make_mut(&mut self.fixed).insert(name.as_str().into())
+            {
+                return Err(error_exn(format!("Duplicate fixed variable: {name}")));
+            }
+            if let Some(ty) = ty {
+                Rc::make_mut(&mut self.fixed_types).insert(
+                    name.as_str().into(),
+                    super::inner_syntax::parse_context_type(ty)?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_literal(&self, text: &str) -> Res<Term> {
+        super::type_check::check_literal(
+            &self.scope,
+            self.to_check(parse_prop(text)?),
+            CheckMode {
+                pattern: false,
+                binds: &self.binds,
+                fixed_types: &self.fixed_types,
+            },
+        )
+    }
+
     fn to_check(&self, ast: Rc<Ast>) -> PropToCheck {
         PropToCheck {
             ast,
@@ -471,6 +500,18 @@ fn read_block(context: &BindContext, block: &ProofBlock, result: &mut Vec<Vec<Te
         let mut inner = context.clone();
         for step in case {
             match step {
+                Step::Fix(fixes) => inner.add_fixes(fixes)?,
+                Step::Obtain { clause, .. } => {
+                    inner.add_fixes(&clause.fixes)?;
+                    result.push(inner.read_propp(&clause.props)?);
+                }
+                Step::Consider { clauses, .. } => {
+                    for clause in clauses {
+                        let mut branch = inner.clone();
+                        branch.add_fixes(&clause.fixes)?;
+                        result.push(branch.read_propp(&clause.props)?);
+                    }
+                }
                 Step::Assume { props, .. } => result.push(inner.read_propp(props)?),
                 Step::Claim { props, proof, .. } => {
                     result.push(inner.read_propp(props)?);
@@ -479,7 +520,19 @@ fn read_block(context: &BindContext, block: &ProofBlock, result: &mut Vec<Vec<Te
                     }
                 }
                 Step::Let { pattern, term } => result.push(vec![inner.let_bind(pattern, term)?]),
-                Step::Sorry | Step::MlCommand(_) => {}
+                Step::Define {
+                    variable, equation, ..
+                } => {
+                    let (_, fact) =
+                        super::local_defs::Definition::read(&mut inner, variable, equation)?;
+                    result.push(vec![fact.prop.clone()]);
+                }
+                Step::Case { .. }
+                | Step::Chain(..)
+                | Step::Calculate(..)
+                | Step::Note(_)
+                | Step::Sorry
+                | Step::MlCommand(_) => {}
             }
         }
     }
@@ -658,6 +711,12 @@ mod tests {
             let mut inner = context.clone();
             for step in case {
                 let (props, proof) = match step {
+                    Step::Case { .. }
+                    | Step::Fix(_)
+                    | Step::Obtain { .. }
+                    | Step::Consider { .. } => {
+                        unreachable!("absent from the recorded Zenon proofs")
+                    }
                     Step::Assume { props, .. } => (props, None),
                     Step::Claim { props, proof, .. } => (props, Some(proof)),
                     Step::Let { pattern, term } => {
@@ -667,7 +726,17 @@ mod tests {
                         *steps += 1;
                         continue;
                     }
-                    Step::Sorry | Step::MlCommand(_) => continue,
+                    Step::Define {
+                        variable, equation, ..
+                    } => {
+                        super::super::local_defs::Definition::read(&mut inner, variable, equation)?;
+                        continue;
+                    }
+                    Step::Chain(..)
+                    | Step::Calculate(..)
+                    | Step::Note(_)
+                    | Step::Sorry
+                    | Step::MlCommand(_) => continue,
                 };
                 let read = inner.read_propp(props)?;
                 for (prop, stated) in read.iter().zip(props) {

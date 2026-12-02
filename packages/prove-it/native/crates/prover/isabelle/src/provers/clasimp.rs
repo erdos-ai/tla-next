@@ -120,7 +120,7 @@ fn prune_params_tac(simp: &SimpContext) -> Res<Tactic> {
     }))
 }
 
-fn mk_auto_tac(context: &ClasimpContext, depth: i32, nodup_depth: i32) -> Res<Tactic> {
+pub fn mk_auto_tac(context: &ClasimpContext, depth: i32, nodup_depth: i32) -> Res<Tactic> {
     let nodup_context = context.clone();
     let main_tac = or_else_goal(
         (context.blast_depth_tac)(&context.classical, depth)?,

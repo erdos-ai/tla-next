@@ -51,6 +51,7 @@ pub struct LogicClaset {
     pub safep: LogicNetPair<LogicNetItem>,
     pub r#unsafe: LogicNetPair<LogicNetItem>,
     pub dup: LogicNetPair<LogicNetItem>,
+    pub extra: LogicNetPair<LogicExtraNetItem>,
 }
 
 pub struct LogicContextRules {
@@ -259,6 +260,7 @@ fn parse_logic() -> TlaLogic {
             safep: to_items(&claset.safep),
             r#unsafe: to_items(&claset.r#unsafe),
             dup: to_items(&claset.dup),
+            extra: to_extra_items(&claset.extra),
         },
         context_rules: LogicContextRules {
             bang: to_extra_items(&data.context_rules.bang),

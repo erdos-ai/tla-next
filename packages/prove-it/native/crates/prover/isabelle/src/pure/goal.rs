@@ -20,7 +20,7 @@ pub(crate) fn conclude(thm: &Thm) -> Res<Thm> {
 }
 
 fn restrict(index: i32, count: i32, state: &Thm) -> Res<Thm> {
-    if index < 1 || count < 1 || index + count - 1 > nprems(state) as i32 {
+    if index < 1 || count < 1 || (index - 1) as usize + count as usize > nprems(state) {
         return Err(thm_exn("Goal.restrict"));
     }
     protect(count as usize, &permute_prems(0, index - 1, state)?)
@@ -30,21 +30,26 @@ fn unrestrict(index: i32, state: &Thm) -> Res<Thm> {
     permute_prems(0, 1 - index, &conclude(state)?)
 }
 
+pub(crate) fn restrict_goals(tactic: Tactic, index: i32, count: i32) -> Tactic {
+    then_tac(
+        then_tac(
+            primitive(move |state| restrict(index, count, &state)),
+            tactic,
+        ),
+        primitive(move |state| unrestrict(index, &state)),
+    )
+}
+
 /// SELECT_GOAL: runs the tactic on goal index alone.
 pub fn select_goal(tactic: Tactic) -> GoalTactic {
     Rc::new(move |index| {
         let tactic = tactic.clone();
         Rc::new(move |state: Thm| {
             if nprems(&state) == 1 && index == 1 {
-                return tactic(state);
+                tactic(state)
+            } else {
+                restrict_goals(tactic.clone(), index, 1)(state)
             }
-            then_tac(
-                then_tac(
-                    primitive(move |current| restrict(index, 1, &current)),
-                    tactic.clone(),
-                ),
-                primitive(move |current| unrestrict(index, &current)),
-            )(state)
         })
     })
 }

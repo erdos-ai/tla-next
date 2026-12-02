@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::error::{Error, Res, error_exn};
 use crate::isar::theory::is_js_whitespace;
-use crate::pure::term::{Name, Typ, fun_ts, mk_type, prop_t};
+use crate::pure::term::{Name, Typ, empty_sort, fun_ts, mk_tfree, mk_type, prop_t};
 
 fn tla_type() -> Typ {
     thread_local!(static TLA_TYPE: Typ = mk_type("PredicateLogic.c", Vec::new()));
@@ -45,6 +45,7 @@ pub enum Ast {
 
 enum Token {
     Id(String),
+    TypeFree(String),
     Var(Name, i32),
     Dummy,
     Delimiter(String),
@@ -180,13 +181,21 @@ pub(super) fn scan_var(text: &str, start: usize) -> (Name, i32, usize) {
     (name.into(), index, end)
 }
 
-fn tokenize(text: &str) -> Res<Vec<Token>> {
+fn tokenize(text: &str, type_frees: bool) -> Res<Vec<Token>> {
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut position = 0;
     while let Some(char) = text[position..].chars().next() {
         if is_js_whitespace(char) {
             position += char.len_utf8();
+            continue;
+        }
+        if let Some(dots) = ["...", "\\<dots>"]
+            .iter()
+            .find(|s| text[position..].starts_with(**s))
+        {
+            tokens.push(Token::Var("dddot".into(), 0));
+            position += dots.len();
             continue;
         }
         if text[position..].starts_with("''") {
@@ -218,6 +227,15 @@ fn tokenize(text: &str) -> Res<Vec<Token>> {
                 "Inner lexical error at: {}",
                 js_prefix(&text[position..], 20)
             )));
+        }
+        if type_frees && bytes[position] == b'\'' && is_letter(bytes.get(position + 1)) {
+            let mut end = position + 2;
+            while end < bytes.len() && is_id_char(bytes[end]) {
+                end += 1;
+            }
+            tokens.push(Token::TypeFree(text[position..end].to_string()));
+            position = end;
+            continue;
         }
         if bytes[position] == b'?' && is_letter(bytes.get(position + 1)) {
             let (name, index, end) = scan_var(text, position + 1);
@@ -482,7 +500,9 @@ impl Parser {
         error_exn(match self.peek() {
             Token::End => "Inner syntax error at: end of input".to_string(),
             Token::String(text) => format!("Inner syntax error at: ''{text}''"),
-            Token::Id(text) | Token::Delimiter(text) => format!("Inner syntax error at: {text}"),
+            Token::Id(text) | Token::TypeFree(text) | Token::Delimiter(text) => {
+                format!("Inner syntax error at: {text}")
+            }
             Token::Var(name, index) => format!("Inner syntax error at: {}", var_text(name, *index)),
             Token::Dummy => "Inner syntax error at: _".to_string(),
         })
@@ -534,6 +554,11 @@ impl Parser {
     }
 
     fn type_atom(&mut self) -> Res<Typ> {
+        if let Token::TypeFree(name) = self.peek() {
+            let ty = mk_tfree(name.as_str(), empty_sort());
+            self.position += 1;
+            return Ok(ty);
+        }
         if self.is_delimiter("(") {
             self.position += 1;
             let ty = self.ty()?;
@@ -699,7 +724,7 @@ impl Parser {
     fn prefix(&mut self, minimum: i32) -> Res<Parsed> {
         let index = self.next();
         let text = match &self.tokens[index] {
-            Token::End => {
+            Token::End | Token::TypeFree(_) => {
                 self.position -= 1;
                 return Err(self.syntax_error());
             }
@@ -1033,9 +1058,13 @@ impl Parser {
     }
 }
 
-fn parse_with<Result>(text: &str, parse: impl FnOnce(&mut Parser) -> Res<Result>) -> Res<Result> {
+fn parse_with<Result>(
+    text: &str,
+    type_frees: bool,
+    parse: impl FnOnce(&mut Parser) -> Res<Result>,
+) -> Res<Result> {
     let mut parser = Parser {
-        tokens: tokenize(text)?,
+        tokens: tokenize(text, type_frees)?,
         position: 0,
     };
     let result = parse(&mut parser)?;
@@ -1049,12 +1078,12 @@ fn parse_with<Result>(text: &str, parse: impl FnOnce(&mut Parser) -> Res<Result>
 }
 
 pub fn parse_prop(text: &str) -> Res<Rc<Ast>> {
-    parse_with(text, |parser| parser.prop(0))
+    parse_with(text, false, |parser| parser.prop(0))
 }
 
 /// A term, as Syntax.parse_term reads `let`'s right side.
 pub fn parse_term(text: &str) -> Res<Rc<Ast>> {
-    parse_with(text, |parser| parser.logic(0))
+    parse_with(text, false, |parser| parser.logic(0))
 }
 
 /// How Isabelle prints a schematic variable: `?x.1` where the name ends in a digit or the index
@@ -1070,7 +1099,11 @@ pub fn var_text(name: &str, index: i32) -> String {
 }
 
 pub fn parse_type(text: &str) -> Res<Typ> {
-    parse_with(text, |parser| parser.ty())
+    parse_with(text, false, |parser| parser.ty())
+}
+
+pub(super) fn parse_context_type(text: &str) -> Res<Typ> {
+    parse_with(text, true, |parser| parser.ty())
 }
 
 #[cfg(test)]

@@ -8,22 +8,30 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::error::{Error, Res, error_exn};
-use crate::provers::clasimp::{BlastDepthTac, ClasimpContext, auto_tac, clarsimp_tac, force_tac};
+use crate::provers::clasimp::{
+    BlastDepthTac, ClasimpContext, clarsimp_tac, force_tac, mk_auto_tac,
+};
 use crate::provers::classical::{
-    ClassicalContext, add_unsafe_dest, add_unsafe_intro, fast_tac, with_claset,
+    ClassicalContext, add_safe_rule, add_unsafe_dest, add_unsafe_elim, add_unsafe_intro,
+    clarify_tac, delete_rule, fast_tac, safe_tac, with_claset,
 };
 use crate::pure::drule::{
-    asm_rl, is_norm_hhf, lift_all, multi_resolves, norm_hhf_eq, reflexive_thm, term_i,
+    asm_rl, is_norm_hhf, lift_all, make_elim, multi_resolves, norm_hhf_eq, reflexive_thm, term_i,
 };
+use crate::pure::goal::restrict_goals;
 use crate::pure::logic::{is_equals, strip_assums_concl, strip_imp_prems};
 use crate::pure::name::variant_list;
 use crate::pure::net::{empty_net, insert_term_net, unify_term_net};
 use crate::pure::object_logic::atomize_prems_tac;
-use crate::pure::raw_simplifier::{SimpContext, Simpset, add_simps, clear_simpset, empty_simpset};
+use crate::pure::raw_simplifier::{
+    SimpContext, Simpset, add_simps, clear_simpset, delete_simps, empty_simpset,
+};
 use crate::pure::rewriter::{RewriteMode, generic_rewrite_goal_tac};
 use crate::pure::seq::{Seq, filter_seq, maps_seq, seq_of_list, single_seq};
-use crate::pure::simplifier::{asm_full_simp_tac, norm_hhf};
-use crate::pure::tactic::{assume_tac, eresolve_tac, flexflex_tac, match_tac, resolve_tac};
+use crate::pure::simplifier::{generic_simp_tac, norm_hhf};
+use crate::pure::tactic::{
+    NetPair, assume_tac, ematch_tac, eresolve_tac, flexflex_tac, match_tac, resolve_tac,
+};
 use crate::pure::tactical::{
     GoalTactic, Tactic, all_goals, all_tac, append_goal, changed_prop, no_tac, or_else,
     repeat_all_new, repeat1, subgoal, then_all_new, then_goal, then_tac,
@@ -33,7 +41,9 @@ use crate::pure::term::{
     strip_all_vars, subst_bounds,
 };
 use crate::pure::thm::{Thm, nprems, trivial};
-use crate::tools::intuitionistic::{IntuitionisticContext, prover_tac};
+use crate::tools::intuitionistic::{
+    ContextRule, Declaration, IntuitionisticContext, modify_rule, prover_tac_limit,
+};
 
 use super::attributes::{apply_attributes, read_fact_ref};
 use super::binds::BindContext;
@@ -48,6 +58,13 @@ pub enum ModifierKind {
     /// `simp:` and `simp add:` of the clasimp methods, `add:` of simp.
     Simp,
     SimpOnly,
+    SimpDel,
+    SimpFlip,
+    SafeIntro,
+    SafeDest,
+    Elim,
+    SafeElim,
+    Delete,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,57 +77,38 @@ enum Sections {
 /// The methods Isabelle/Pure and the provers of Isabelle/TLA+'s session define that the port has
 /// no tactic for: a theory that names one declines, where any other name is Isabelle's error.
 const KNOWN_METHODS: &[&str] = &[
-    "-",
-    "assumption",
     "atomize",
     "best",
     "bestsimp",
-    "cases",
-    "clarify",
     "coinduct",
     "contradiction",
     "cut_tac",
     "deepen",
-    "drule",
     "drule_tac",
-    "elim",
-    "erule",
     "erule_tac",
-    "fail",
     "fastforce",
-    "fold",
-    "frule",
     "frule_tac",
     "goal_cases",
-    "hypsubst",
     "hypsubst_thin",
-    "induct",
     "induction",
-    "insert",
     "inst_step",
     "intro_classes",
     "intro_locales",
     "rename_tac",
     "rotate_tac",
     "rule_tac",
-    "safe",
     "safe_step",
-    "simp_all",
     "simplesubst",
     "sleep",
     "slow",
     "slow_step",
     "slowsimp",
     "split",
-    "standard",
     "step",
     "subgoal_tac",
-    "subst",
-    "succeed",
     "tactic",
     "raw_tactic",
     "thin_tac",
-    "this",
     "unfold_locales",
 ];
 
@@ -120,22 +118,113 @@ pub struct Modifier {
     pub facts: Vec<FactRef>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleMode {
+    Resolve,
+    Eliminate,
+    Destroy,
+    Forward,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MethodText {
-    Auto { modifiers: Vec<Modifier> },
-    Blast { modifiers: Vec<Modifier> },
-    Force { modifiers: Vec<Modifier> },
-    Clarsimp { modifiers: Vec<Modifier> },
-    Fast { modifiers: Vec<Modifier> },
-    Simp { modifiers: Vec<Modifier> },
-    Iprover,
-    Intro { facts: Vec<FactRef> },
-    Rule { facts: Vec<FactRef> },
-    Fact { facts: Vec<FactRef> },
-    Unfold { facts: Vec<FactRef> },
-    Repeat1 { method: Box<MethodText> },
-    Then { methods: Vec<MethodText> },
-    Try { method: Box<MethodText> },
+    Auto {
+        depths: (i32, i32),
+        modifiers: Vec<Modifier>,
+    },
+    Blast {
+        depth: Option<i32>,
+        modifiers: Vec<Modifier>,
+    },
+    Force {
+        modifiers: Vec<Modifier>,
+    },
+    Clarsimp {
+        modifiers: Vec<Modifier>,
+    },
+    Fast {
+        modifiers: Vec<Modifier>,
+    },
+    Simp {
+        mode: RewriteMode,
+        all: bool,
+        modifiers: Vec<Modifier>,
+    },
+    Clarify {
+        modifiers: Vec<Modifier>,
+    },
+    Safe {
+        modifiers: Vec<Modifier>,
+    },
+    Hypsubst,
+    Assumption,
+    This,
+    Insert {
+        facts: Vec<FactRef>,
+    },
+    InsertChained,
+    Fail,
+    Succeed,
+    Elim {
+        facts: Vec<FactRef>,
+    },
+    ForwardRule {
+        mode: RuleMode,
+        assumptions: i32,
+        facts: Vec<FactRef>,
+    },
+    Iprover {
+        depth: i32,
+        modifiers: Vec<Modifier>,
+    },
+    Fold {
+        facts: Vec<FactRef>,
+    },
+    Intro {
+        facts: Vec<FactRef>,
+    },
+    Rule {
+        facts: Vec<FactRef>,
+    },
+    Fact {
+        facts: Vec<FactRef>,
+    },
+    Unfold {
+        facts: Vec<FactRef>,
+    },
+    Induct {
+        kind: super::induct::Kind,
+        term: Option<String>,
+    },
+    InductRule {
+        kind: super::induct::Kind,
+        term: Option<String>,
+        rule: FactRef,
+    },
+    Subst {
+        asm: bool,
+        occurrences: Vec<usize>,
+        facts: Vec<FactRef>,
+    },
+    Repeat1 {
+        method: Box<MethodText>,
+    },
+    Then {
+        methods: Vec<MethodText>,
+    },
+    ThenAllNew {
+        methods: Vec<MethodText>,
+    },
+    OrElse {
+        methods: Vec<MethodText>,
+    },
+    SelectGoals {
+        method: Box<MethodText>,
+        count: i32,
+    },
+    Try {
+        method: Box<MethodText>,
+    },
 }
 
 /// The methods of by: the initial one, and the terminal one that qed runs.
@@ -148,10 +237,12 @@ pub struct ProofText {
 /// What a proof method reads from the Isabelle proof context.
 #[derive(Clone)]
 pub struct ProofContext {
-    pub bind_context: Option<Rc<BindContext>>,
+    pub is_body: bool,
+    pub bind_context: Rc<BindContext>,
     pub local_facts: Vec<Thm>,
     pub simpset: Simpset,
     pub classical: ClassicalContext,
+    pub classical_rules: NetPair<ContextRule>,
     pub intuitionistic: IntuitionisticContext,
     pub atomize_rules: Vec<Thm>,
     pub blast_depth_tac: BlastDepthTac,
@@ -244,7 +335,10 @@ impl MethodParser<'_> {
 
     fn facts(&mut self, sections: Option<Sections>) -> Res<Vec<FactRef>> {
         let mut names = Vec::new();
-        while self.is_word()
+        while (self.is_word()
+            || self
+                .peek()
+                .is_some_and(|t| t.kind == OuterTokenKind::Cartouche))
             && sections.is_none_or(|sections| self.header_length(self.position, sections) == 0)
         {
             names.push(read_fact_ref(self.tokens, &mut self.position)?);
@@ -272,6 +366,16 @@ impl MethodParser<'_> {
         }
     }
 
+    fn natural(&mut self) -> Res<i32> {
+        let token = self.peek().ok_or_else(|| syntax_error(None))?;
+        let value = token.text.parse().map_err(|_| syntax_error(Some(token)))?;
+        if token.kind != OuterTokenKind::Word || value < 0 {
+            return Err(syntax_error(Some(token)));
+        }
+        self.position += 1;
+        Ok(value)
+    }
+
     fn method(&mut self, name: &str, has_args: bool) -> Res<MethodText> {
         let modifiers = |parser: &mut Self, sections| {
             if has_args {
@@ -287,11 +391,25 @@ impl MethodParser<'_> {
                 Ok(Vec::new())
             }
         };
+        let has_number = has_args
+            && self
+                .peek()
+                .is_some_and(|token| token.text.starts_with(|c: char| c.is_ascii_digit()));
         Ok(match name {
             "auto" => MethodText::Auto {
+                depths: if has_number {
+                    (self.natural()?, self.natural()?)
+                } else {
+                    (4, 2)
+                },
                 modifiers: modifiers(self, Sections::Clasimp)?,
             },
             "blast" => MethodText::Blast {
+                depth: if has_number {
+                    Some(self.natural()?)
+                } else {
+                    None
+                },
                 modifiers: modifiers(self, Sections::Classical)?,
             },
             "fast" => MethodText::Fast {
@@ -303,30 +421,165 @@ impl MethodParser<'_> {
             "clarsimp" => MethodText::Clarsimp {
                 modifiers: modifiers(self, Sections::Clasimp)?,
             },
-            // Simplifier.simp_method: an option such as `(no_asm)` comes before the sections.
-            "simp" => {
-                if has_args && self.is_symbol("(", 0) {
-                    return Err(Error::Unsupported(
-                        "Isabelle's simp method with options".into(),
-                    ));
-                }
+            "clarify" => MethodText::Clarify {
+                modifiers: modifiers(self, Sections::Classical)?,
+            },
+            "safe" => MethodText::Safe {
+                modifiers: modifiers(self, Sections::Classical)?,
+            },
+            "hypsubst" => MethodText::Hypsubst,
+            "simp" | "simp_all" => {
+                let (simprem, useprem, mutsimp) = if has_args && self.is_symbol("(", 0) {
+                    self.position += 1;
+                    let option = self.peek();
+                    let mode = match option
+                        .filter(|token| token.kind == OuterTokenKind::Word)
+                        .map(|token| token.text.as_str())
+                    {
+                        Some("no_asm") => (false, false, false),
+                        Some("no_asm_simp") => (false, true, false),
+                        Some("no_asm_use") => (true, false, false),
+                        Some("asm_lr") => (true, true, false),
+                        _ => return Err(syntax_error(option)),
+                    };
+                    self.position += 1;
+                    self.expect_symbol(")")?;
+                    mode
+                } else {
+                    (true, true, true)
+                };
                 MethodText::Simp {
+                    mode: RewriteMode {
+                        simprem,
+                        useprem,
+                        mutsimp,
+                    },
+                    all: name == "simp_all",
                     modifiers: modifiers(self, Sections::Simp)?,
                 }
             }
+            "-" => MethodText::InsertChained,
+            "assumption" => MethodText::Assumption,
+            "this" => MethodText::This,
+            "insert" => MethodText::Insert {
+                facts: facts(self)?,
+            },
+            "fail" => MethodText::Fail,
+            "succeed" => MethodText::Succeed,
+            "elim" => MethodText::Elim {
+                facts: facts(self)?,
+            },
+            "erule" | "drule" | "frule" => {
+                let assumptions = if has_args && self.is_symbol("(", 0) {
+                    self.position += 1;
+                    let count = self.natural()?;
+                    self.expect_symbol(")")?;
+                    count
+                } else {
+                    0
+                };
+                let mode = match name {
+                    "erule" => RuleMode::Eliminate,
+                    "drule" => RuleMode::Destroy,
+                    _ => RuleMode::Forward,
+                };
+                MethodText::ForwardRule {
+                    mode,
+                    assumptions,
+                    facts: facts(self)?,
+                }
+            }
+            "standard" => MethodText::Rule { facts: Vec::new() },
             "fact" => MethodText::Fact {
                 facts: facts(self)?,
             },
             "unfold" => MethodText::Unfold {
                 facts: facts(self)?,
             },
-            "iprover" => MethodText::Iprover,
+            "fold" => MethodText::Fold {
+                facts: facts(self)?,
+            },
+            "iprover" => MethodText::Iprover {
+                depth: if has_number { self.natural()? } else { 20 },
+                modifiers: modifiers(self, Sections::Classical)?,
+            },
             "intro" => MethodText::Intro {
                 facts: facts(self)?,
             },
             "rule" => MethodText::Rule {
                 facts: facts(self)?,
             },
+            "subst" => {
+                let asm = has_args
+                    && self.is_symbol("(", 0)
+                    && self
+                        .token_at(self.position + 1)
+                        .is_some_and(|t| t.kind == OuterTokenKind::Word && t.text == "asm");
+                if asm {
+                    self.position += 2;
+                    self.expect_symbol(")")?;
+                }
+                let occurrences = if has_args && self.is_symbol("(", 0) {
+                    self.position += 1;
+                    let mut occurrences = Vec::new();
+                    while !self.is_symbol(")", 0) {
+                        occurrences.push(self.natural()? as usize);
+                    }
+                    self.position += 1;
+                    occurrences
+                } else {
+                    vec![0]
+                };
+                MethodText::Subst {
+                    asm,
+                    occurrences,
+                    facts: facts(self)?,
+                }
+            }
+            "cases" | "induct" => {
+                let kind = if name == "cases" {
+                    super::induct::Kind::Cases
+                } else {
+                    super::induct::Kind::Induct
+                };
+                let term = if has_args
+                    && !self.is_symbol(":", 1)
+                    && self
+                        .peek()
+                        .is_some_and(|t| t.kind != OuterTokenKind::Symbol)
+                {
+                    let term = self.tokens[self.position].text.clone();
+                    self.position += 1;
+                    Some(term)
+                } else {
+                    None
+                };
+                let rule = if has_args
+                    && self
+                        .peek()
+                        .is_some_and(|t| t.kind == OuterTokenKind::Word && t.text == "rule")
+                    && self.is_symbol(":", 1)
+                {
+                    self.position += 2;
+                    Some(read_fact_ref(self.tokens, &mut self.position)?)
+                } else {
+                    None
+                };
+                if has_args
+                    && self.peek().is_some_and(|t| {
+                        t.kind != OuterTokenKind::Symbol
+                            || !matches!(t.text.as_str(), "," | ";" | "|" | ")" | "[" | "?" | "+")
+                    })
+                {
+                    return Err(Error::Unsupported(format!(
+                        "Isabelle's {name} instantiation or rule arguments"
+                    )));
+                }
+                match rule {
+                    Some(rule) => MethodText::InductRule { kind, term, rule },
+                    None => MethodText::Induct { kind, term },
+                }
+            }
             _ if KNOWN_METHODS.contains(&name) => {
                 return Err(Error::Unsupported(format!("Isabelle's {name} method")));
             }
@@ -334,7 +587,29 @@ impl MethodParser<'_> {
         })
     }
 
-    fn suffixed(&mut self, text: MethodText) -> MethodText {
+    fn method_name(&mut self) -> Res<String> {
+        if self.is_symbol("-", 0) {
+            self.position += 1;
+            Ok("-".into())
+        } else {
+            self.word()
+        }
+    }
+
+    fn suffixed(&mut self, text: MethodText) -> Res<MethodText> {
+        if self.is_symbol("[", 0) {
+            self.position += 1;
+            let count = if self.is_symbol("]", 0) {
+                1
+            } else {
+                self.natural()?
+            };
+            self.expect_symbol("]")?;
+            return Ok(MethodText::SelectGoals {
+                method: Box::new(text),
+                count,
+            });
+        }
         let suffixed = if self.is_symbol("?", 0) {
             MethodText::Try {
                 method: Box::new(text),
@@ -344,50 +619,72 @@ impl MethodParser<'_> {
                 method: Box::new(text),
             }
         } else {
-            return text;
+            return Ok(text);
         };
         self.position += 1;
-        suffixed
+        Ok(suffixed)
     }
 
     fn element(&mut self) -> Res<MethodText> {
         let text = if self.is_symbol("(", 0) {
             self.parenthesized()?
         } else {
-            let name = self.word()?;
+            let name = self.method_name()?;
             let args = self.position;
             let method = self.method(&name, true)?;
-            if self.position != args {
+            if self.position != args || self.is_symbol("[", 0) {
                 return Ok(method);
             }
             method
         };
-        Ok(self.suffixed(text))
+        self.suffixed(text)
+    }
+
+    fn sequence(
+        &mut self,
+        separator: &str,
+        element: fn(&mut Self) -> Res<MethodText>,
+        combine: fn(Vec<MethodText>) -> MethodText,
+    ) -> Res<MethodText> {
+        let first = element(self)?;
+        if !self.is_symbol(separator, 0) {
+            return Ok(first);
+        }
+        let mut methods = vec![first];
+        while self.is_symbol(separator, 0) {
+            self.position += 1;
+            methods.push(element(self)?);
+        }
+        Ok(combine(methods))
+    }
+
+    fn then_sequence(&mut self) -> Res<MethodText> {
+        self.sequence(",", Self::element, |methods| MethodText::Then { methods })
+    }
+
+    fn then_all_new_sequence(&mut self) -> Res<MethodText> {
+        self.sequence(";", Self::then_sequence, |methods| MethodText::ThenAllNew {
+            methods,
+        })
     }
 
     fn parenthesized(&mut self) -> Res<MethodText> {
         self.expect_symbol("(")?;
-        let mut elements = vec![self.element()?];
-        while self.is_symbol(",", 0) {
-            self.position += 1;
-            elements.push(self.element()?);
-        }
+        let expression = self.sequence("|", Self::then_all_new_sequence, |methods| {
+            MethodText::OrElse { methods }
+        })?;
         self.expect_symbol(")")?;
-        Ok(if elements.len() == 1 {
-            elements.remove(0)
-        } else {
-            MethodText::Then { methods: elements }
-        })
+        Ok(expression)
     }
 
     fn atom(&mut self) -> Res<MethodText> {
         let text = if self.is_symbol("(", 0) {
             self.parenthesized()?
         } else {
-            let name = self.word()?;
+            let name = self.method_name()?;
             self.method(&name, false)?
         };
-        Ok(self.suffixed(text))
+        self.suffixed(text)
     }
 }
 
@@ -433,6 +730,13 @@ fn section_headers(sections: Sections) -> &'static [&'static str] {
 
 fn section_kind(sections: Sections, header: &str) -> Res<ModifierKind> {
     match (sections, header) {
+        (Sections::Classical | Sections::Clasimp, "intro !") => Ok(ModifierKind::SafeIntro),
+        (Sections::Classical | Sections::Clasimp, "dest !") => Ok(ModifierKind::SafeDest),
+        (Sections::Classical | Sections::Clasimp, "elim !") => Ok(ModifierKind::SafeElim),
+        (Sections::Classical | Sections::Clasimp, "elim") => Ok(ModifierKind::Elim),
+        (Sections::Classical | Sections::Clasimp, "del") => Ok(ModifierKind::Delete),
+        (Sections::Clasimp, "simp del") | (Sections::Simp, "del") => Ok(ModifierKind::SimpDel),
+        (Sections::Clasimp, "simp flip") | (Sections::Simp, "flip") => Ok(ModifierKind::SimpFlip),
         (Sections::Classical | Sections::Clasimp, "intro") => Ok(ModifierKind::Intro),
         (Sections::Classical | Sections::Clasimp, "dest") => Ok(ModifierKind::Dest),
         (Sections::Clasimp, "simp" | "simp add") | (Sections::Simp, "add") => {
@@ -479,7 +783,8 @@ pub fn local_context(
     let named = named.clone();
     let global = base.get_fact.clone();
     Rc::new(ProofContext {
-        bind_context: Some(Rc::new(binds.clone())),
+        is_body: true,
+        bind_context: Rc::new(binds.clone()),
         get_fact: Rc::new(move |name| match named.get(name) {
             Some(facts) => Ok(facts.clone()),
             None => global(name),
@@ -489,16 +794,59 @@ pub fn local_context(
     })
 }
 
+fn some_fact_tac(local_facts: &[Thm]) -> GoalTactic {
+    let mut net = empty_net();
+    for fact in local_facts {
+        net = insert_term_net(&fact.prop, fact.clone(), &net);
+    }
+    subgoal(move |goal, index| {
+        let body = strip_all_body(goal);
+        let mut candidates = unify_term_net(&net, body);
+        let vacuous = term_i();
+        if could_unify(body, &vacuous.prop) {
+            candidates.push(vacuous);
+        }
+        Ok(fact_tac(candidates)?(index))
+    })
+}
+
+fn literal_fact(context: &ProofContext, text: &str) -> Res<Thm> {
+    let prop = context.bind_context.read_literal(text)?;
+    let goal = super::proof::init_prop(&prop)?;
+    let mut states = some_fact_tac(&context.local_facts)(1)(goal)?;
+    let mut found: Option<Thm> = None;
+    while let Some((state, rest)) = states.pull()? {
+        states = rest;
+        if nprems(&state) != 0 || !state.tpairs.is_empty() {
+            continue;
+        }
+        let candidate = crate::pure::goal::conclude(&state)?;
+        if let Some(known) = &found {
+            if !crate::pure::term::aconv(&known.prop, &candidate.prop) {
+                return Err(error_exn("Ambiguous specification of literal fact"));
+            }
+        } else {
+            found = Some(candidate);
+        }
+    }
+    found.ok_or_else(|| error_exn("Failed to retrieve literal fact"))
+}
+
 pub fn resolve_fact(context: &ProofContext, fact: &FactRef) -> Res<Vec<Thm>> {
     let facts = match fact.name.as_str() {
+        text if fact.literal => vec![literal_fact(context, text)?],
         "_" => vec![asm_rl()],
         "nothing" => Vec::new(),
         name => (context.get_fact)(name)?,
     };
-    apply_attributes(context, facts, &fact.attributes)
+    apply_attributes(
+        context,
+        super::attributes::select_facts(fact, facts)?,
+        &fact.attributes,
+    )
 }
 
-fn get_facts(context: &ProofContext, names: &[FactRef]) -> Res<Vec<Thm>> {
+pub(super) fn get_facts(context: &ProofContext, names: &[FactRef]) -> Res<Vec<Thm>> {
     let mut facts = Vec::new();
     for name in names {
         facts.extend(resolve_fact(context, name)?);
@@ -506,22 +854,8 @@ fn get_facts(context: &ProofContext, names: &[FactRef]) -> Res<Vec<Thm>> {
     Ok(facts)
 }
 
-fn with_modifiers(context: &ProofContext, modifiers: &[Modifier]) -> Res<ClassicalContext> {
-    let mut classical = context.classical.clone();
-    for modifier in modifiers {
-        for fact in get_facts(context, &modifier.facts)? {
-            let claset = match modifier.kind {
-                ModifierKind::Intro => add_unsafe_intro(&classical, &fact)?,
-                ModifierKind::Dest => add_unsafe_dest(&classical, &fact)?,
-                ModifierKind::Simp | ModifierKind::SimpOnly => continue,
-            };
-            classical = with_claset(&classical, claset);
-        }
-    }
-    Ok(classical)
-}
-
-fn with_simps(context: &ProofContext, modifiers: &[Modifier]) -> Res<SimpContext> {
+fn get_clasimp(context: &ProofContext, modifiers: &[Modifier]) -> Res<ClasimpContext> {
+    let mut context = context.clone();
     let mut simp = SimpContext {
         simpset: context.simpset.clone(),
         bounds: 0,
@@ -529,23 +863,63 @@ fn with_simps(context: &ProofContext, modifiers: &[Modifier]) -> Res<SimpContext
     for modifier in modifiers {
         if modifier.kind == ModifierKind::SimpOnly {
             simp.simpset = clear_simpset(&simp.simpset);
+            context.simpset = simp.simpset.clone();
         }
-        if matches!(modifier.kind, ModifierKind::Simp | ModifierKind::SimpOnly) {
-            simp.simpset = add_simps(&simp, &get_facts(context, &modifier.facts)?)?;
+        for reference in &modifier.facts {
+            for fact in resolve_fact(&context, reference)? {
+                let rules = std::slice::from_ref(&fact);
+                let classical = &context.classical;
+                let claset = match modifier.kind {
+                    ModifierKind::Intro => add_unsafe_intro(classical, &fact)?,
+                    ModifierKind::Dest => add_unsafe_dest(classical, &fact)?,
+                    ModifierKind::Elim => add_unsafe_elim(classical, &fact)?,
+                    ModifierKind::SafeIntro => add_safe_rule(classical, &fact, false)?,
+                    ModifierKind::SafeElim => add_safe_rule(classical, &fact, true)?,
+                    ModifierKind::SafeDest => {
+                        if nprems(&fact) == 0 {
+                            return Err(error_exn("Ill-formed destruction rule"));
+                        }
+                        add_safe_rule(classical, &make_elim(&fact)?, true)?
+                    }
+                    ModifierKind::Delete => delete_rule(classical, &fact)?,
+                    ModifierKind::Simp
+                    | ModifierKind::SimpOnly
+                    | ModifierKind::SimpDel
+                    | ModifierKind::SimpFlip => {
+                        simp.simpset = match modifier.kind {
+                            ModifierKind::SimpDel | ModifierKind::SimpFlip => {
+                                delete_simps(&simp, rules, modifier.kind == ModifierKind::SimpFlip)?
+                            }
+                            _ => add_simps(&simp, rules)?,
+                        };
+                        context.simpset = simp.simpset.clone();
+                        continue;
+                    }
+                };
+                context.classical = with_claset(classical, claset);
+            }
         }
     }
-    Ok(simp)
-}
-
-fn get_clasimp(context: &ProofContext, modifiers: &[Modifier]) -> Res<ClasimpContext> {
     Ok(ClasimpContext {
-        classical: with_modifiers(context, modifiers)?,
-        simp: with_simps(context, modifiers)?,
-        blast_depth_tac: context.blast_depth_tac.clone(),
+        classical: context.classical,
+        simp,
+        blast_depth_tac: context.blast_depth_tac,
     })
 }
 
-fn rule_tac(rules: Vec<Thm>, facts: Vec<Thm>) -> Res<GoalTactic> {
+fn resolve_rule(mode: RuleMode, rules: &[Thm]) -> Res<GoalTactic> {
+    Ok(match mode {
+        RuleMode::Resolve => resolve_tac(rules),
+        RuleMode::Eliminate => eresolve_tac(rules),
+        RuleMode::Destroy => crate::pure::tactic::dresolve_tac(rules)?,
+        RuleMode::Forward => {
+            let rules = rules.iter().map(make_elim).collect::<Res<Vec<_>>>()?;
+            then_goal(resolve_tac(&rules), assume_tac())
+        }
+    })
+}
+
+fn rule_tac(mode: RuleMode, rules: Vec<Thm>, facts: Vec<Thm>) -> Res<GoalTactic> {
     let rules: Rc<[Thm]> = rules.into();
     let facts: Rc<[Thm]> = facts.into();
     Ok(then_all_new(
@@ -554,16 +928,46 @@ fn rule_tac(rules: Vec<Thm>, facts: Vec<Thm>) -> Res<GoalTactic> {
             let facts = facts.clone();
             Rc::new(move |state: Thm| {
                 if facts.is_empty() {
-                    return resolve_tac(&rules)(index)(state);
+                    return resolve_rule(mode, &rules)?(index)(state);
                 }
                 Ok(maps_seq(
-                    move |rule: Thm| resolve_tac(std::slice::from_ref(&rule))(index)(state.clone()),
+                    move |rule: Thm| {
+                        resolve_rule(mode, std::slice::from_ref(&rule))?(index)(state.clone())
+                    },
                     multi_resolves(&facts, &rules),
                 ))
             })
         }),
         norm_hhf_tac()?,
     ))
+}
+
+fn default_rules(context: &ProofContext, facts: &[Thm], goal: &Term) -> Vec<Thm> {
+    let mut rules = Vec::new();
+    for (pair, weighted) in [
+        (&context.intuitionistic.safe_rules, false),
+        (&context.intuitionistic.rules, false),
+        (&context.classical_rules, true),
+    ] {
+        let mut add = |items: Vec<ContextRule>| {
+            let mut items = items;
+            let key = |rule: &ContextRule| (if weighted { rule.weight } else { 0 }, rule.tag);
+            items.sort_by_key(key);
+            for (index, item) in items.iter().enumerate() {
+                if items
+                    .get(index + 1)
+                    .is_none_or(|next| key(item) != key(next))
+                {
+                    rules.push(item.rule.clone());
+                }
+            }
+        };
+        if let Some(fact) = facts.first() {
+            add(unify_term_net(&pair.elim, strip_assums_concl(&fact.prop)));
+        }
+        add(unify_term_net(&pair.intro, strip_assums_concl(goal)));
+    }
+    rules
 }
 
 fn insert_all_tac(facts: &[Thm]) -> Tactic {
@@ -580,14 +984,34 @@ fn simple_method_head(facts: &[Thm], tactic: GoalTactic) -> Res<Tactic> {
 
 type Method = Rc<dyn Fn(&[Thm]) -> Res<Tactic>>;
 
+fn combined_method(
+    context: &Rc<ProofContext>,
+    texts: &[MethodText],
+    combine: fn(Vec<Tactic>) -> Tactic,
+) -> Method {
+    let methods: Vec<_> = texts.iter().map(|text| evaluate(context, text)).collect();
+    Rc::new(move |facts| {
+        Ok(combine(
+            methods
+                .iter()
+                .map(|method| method(facts))
+                .collect::<Res<_>>()?,
+        ))
+    })
+}
+
 fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
     let context = context.clone();
     match text.clone() {
-        MethodText::Auto { modifiers } => Rc::new(move |facts| {
+        MethodText::Auto { depths, modifiers } => Rc::new(move |facts| {
             let insert = insert_all_tac(facts);
             Ok(then_tac(
                 insert,
-                changed_prop(auto_tac(&get_clasimp(&context, &modifiers)?)?),
+                changed_prop(mk_auto_tac(
+                    &get_clasimp(&context, &modifiers)?,
+                    depths.0,
+                    depths.1,
+                )?),
             ))
         }),
         MethodText::Clarsimp { modifiers } => Rc::new(move |facts| {
@@ -595,12 +1019,84 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
             let clasimp = get_clasimp(&context, &modifiers)?;
             Ok(then_tac(insert, changed_prop(clarsimp_tac(&clasimp)(1))))
         }),
-        MethodText::Simp { modifiers } => Rc::new(move |facts| {
-            let simp = with_simps(&context, &modifiers)?;
-            simple_method_head(
-                facts,
-                Rc::new(move |index| changed_prop(asm_full_simp_tac(&simp)(index))),
-            )
+        MethodText::Simp {
+            mode,
+            all,
+            modifiers,
+        } => Rc::new(move |facts| {
+            let simp = get_clasimp(&context, &modifiers)?.simp;
+            let tac = generic_simp_tac(false, mode, &simp);
+            Ok(if all {
+                then_tac(
+                    insert_all_tac(facts),
+                    changed_prop(crate::pure::tactical::determ(all_goals(tac))),
+                )
+            } else {
+                then_tac(insert_tac(facts, 1)?, changed_prop(tac(1)))
+            })
+        }),
+        MethodText::Clarify { modifiers } => Rc::new(move |facts| {
+            let tac = clarify_tac(&get_clasimp(&context, &modifiers)?.classical);
+            Ok(then_tac(insert_tac(facts, 1)?, changed_prop(tac(1))))
+        }),
+        MethodText::Safe { modifiers } => Rc::new(move |facts| {
+            Ok(then_tac(
+                insert_all_tac(facts),
+                changed_prop(safe_tac(&get_clasimp(&context, &modifiers)?.classical)),
+            ))
+        }),
+        MethodText::Hypsubst => Rc::new(move |facts| {
+            Ok(then_tac(
+                insert_tac(facts, 1)?,
+                changed_prop(crate::pure::tactical::first_goal(
+                    context.classical.data.hyp_subst_tacs.clone(),
+                )(1)),
+            ))
+        }),
+        MethodText::InsertChained => Rc::new(|facts| Ok(insert_all_tac(facts))),
+        MethodText::Assumption => Rc::new(|facts| {
+            Ok(match facts {
+                [] => assm_tac()?(1),
+                [_] => then_all_new(resolve_tac(facts), assume_tac())(1),
+                _ => no_tac(),
+            })
+        }),
+        MethodText::This => Rc::new(|facts| {
+            Ok(crate::pure::tactical::every(
+                facts
+                    .iter()
+                    .map(|fact| resolve_tac(std::slice::from_ref(fact))(1))
+                    .collect(),
+            ))
+        }),
+        MethodText::Insert { facts } => {
+            Rc::new(move |_| Ok(insert_all_tac(&get_facts(&context, &facts)?)))
+        }
+        MethodText::Fail => Rc::new(|_| Ok(no_tac())),
+        MethodText::Succeed => Rc::new(|_| Ok(all_tac())),
+        MethodText::Elim { facts: names } => Rc::new(move |facts| {
+            let tac = repeat_all_new(ematch_tac(&get_facts(&context, &names)?));
+            Ok(then_tac(insert_tac(facts, 1)?, changed_prop(tac(1))))
+        }),
+        MethodText::ForwardRule {
+            mode,
+            assumptions,
+            facts: names,
+        } => Rc::new(move |facts| {
+            let tac = rule_tac(mode, get_facts(&context, &names)?, facts.to_vec())?(1);
+            let discharge: Tactic = Rc::new(move |state| {
+                if nprems(&state) < assumptions as usize {
+                    return Ok(crate::pure::seq::empty_seq());
+                }
+                let assume = assume_tac()(1);
+                let mut results = single_seq(state);
+                for _ in 0..assumptions {
+                    let assume = assume.clone();
+                    results = maps_seq(move |state| assume(state), results);
+                }
+                Ok(results)
+            });
+            Ok(then_tac(tac, discharge))
         }),
         MethodText::Force { modifiers } => Rc::new(move |facts| {
             let tactic = force_tac(&get_clasimp(&context, &modifiers)?, &context.atomize_rules)?;
@@ -608,40 +1104,35 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
         }),
         MethodText::Fast { modifiers } => Rc::new(move |facts| {
             let tactic = fast_tac(
-                &with_modifiers(&context, &modifiers)?,
+                &get_clasimp(&context, &modifiers)?.classical,
                 &context.atomize_rules,
             )?;
             simple_method_head(facts, tactic)
         }),
         MethodText::Rule { facts: names } => Rc::new(move |facts| {
             let rules = get_facts(&context, &names)?;
-            if rules.is_empty() {
-                return Err(Error::Unsupported(
-                    "Isabelle's rule method without rules".into(),
-                ));
+            if !rules.is_empty() {
+                return Ok(rule_tac(RuleMode::Resolve, rules, facts.to_vec())?(1));
             }
-            Ok(rule_tac(rules, facts.to_vec())?(1))
+            let context = context.clone();
+            let facts = facts.to_vec();
+            Ok(subgoal(move |goal, i| {
+                let rules = default_rules(&context, &facts, goal);
+                Ok(rule_tac(RuleMode::Resolve, rules, facts.clone())?(i))
+            })(1))
         }),
-        MethodText::Blast { modifiers } => Rc::new(move |facts| {
-            let tactic = (context.blast_tac)(&with_modifiers(&context, &modifiers)?)?;
+        MethodText::Blast { depth, modifiers } => Rc::new(move |facts| {
+            let classical = get_clasimp(&context, &modifiers)?.classical;
+            let tactic = match depth {
+                Some(depth) => (context.blast_depth_tac)(&classical, depth)?,
+                None => (context.blast_tac)(&classical)?,
+            };
             simple_method_head(facts, tactic)
         }),
         MethodText::Fact { facts: names } => Rc::new(move |facts| {
             let rules = get_facts(&context, &names)?;
             let tactic = if rules.is_empty() {
-                let mut net = empty_net();
-                for fact in &context.local_facts {
-                    net = insert_term_net(&fact.prop, fact.clone(), &net);
-                }
-                subgoal(move |goal, index| {
-                    let body = strip_all_body(goal);
-                    let mut candidates = unify_term_net(&net, body);
-                    let vacuous = term_i();
-                    if could_unify(body, &vacuous.prop) {
-                        candidates.push(vacuous);
-                    }
-                    Ok(fact_tac(candidates)?(index))
-                })
+                some_fact_tac(&context.local_facts)
             } else {
                 fact_tac(rules)?
             };
@@ -649,17 +1140,54 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
         }),
         MethodText::Unfold { facts: names } => Rc::new(move |facts| {
             let definitions = get_facts(&context, &names)?;
-            let unfold = super::local_defs::unfold_tac(&definitions)?;
+            let unfold = super::local_defs::Direction::Unfold.tactic(&definitions)?;
             Ok(then_tac(insert_all_tac(facts), changed_prop(unfold)))
         }),
+        MethodText::Subst {
+            asm,
+            occurrences,
+            facts: names,
+        } => Rc::new(move |facts| {
+            let rules = get_facts(&context, &names)?;
+            Ok(then_tac(
+                insert_tac(facts, 1)?,
+                super::subst::tactic(&context, &rules, asm, &occurrences)?,
+            ))
+        }),
+        MethodText::InductRule { kind, term, rule } => Rc::new(move |facts| {
+            super::induct::explicit_method(&context, kind, term.as_deref(), &rule, facts)
+        }),
+        MethodText::Induct { kind, term } => {
+            Rc::new(move |facts| super::induct::method(&context, kind, term.as_deref(), facts))
+        }
         MethodText::Repeat1 { method } => {
             let method = evaluate(&context, &method);
             Rc::new(move |facts| Ok(repeat1(method(facts)?)))
         }
-        MethodText::Iprover => Rc::new(move |facts| {
+        MethodText::Fold { facts: names } => Rc::new(move |facts| {
+            let fold = super::local_defs::Direction::Fold.tactic(&get_facts(&context, &names)?)?;
+            Ok(then_tac(insert_all_tac(facts), changed_prop(fold)))
+        }),
+        MethodText::Iprover { depth, modifiers } => Rc::new(move |facts| {
+            let mut intuitionistic = context.intuitionistic.clone();
+            for modifier in &modifiers {
+                let add = match modifier.kind {
+                    ModifierKind::Intro => Some((false, Declaration::Intro)),
+                    ModifierKind::SafeIntro => Some((true, Declaration::Intro)),
+                    ModifierKind::Elim => Some((false, Declaration::Elim)),
+                    ModifierKind::SafeElim => Some((true, Declaration::Elim)),
+                    ModifierKind::Dest => Some((false, Declaration::Dest)),
+                    ModifierKind::SafeDest => Some((true, Declaration::Dest)),
+                    ModifierKind::Delete => None,
+                    _ => return Err(error_exn("Invalid iprover modifier")),
+                };
+                for fact in get_facts(&context, &modifier.facts)? {
+                    modify_rule(&mut intuitionistic, &fact, add)?;
+                }
+            }
             let tactic = then_goal(
                 atomize_prems_tac(&context.atomize_rules)?,
-                prover_tac(&context.intuitionistic),
+                prover_tac_limit(&intuitionistic, depth),
             );
             simple_method_head(facts, tactic)
         }),
@@ -670,22 +1198,36 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
                 Rc::new(move |index| changed_prop(repeat_all_new(match_tac(&rules))(index))),
             )
         }),
-        MethodText::Then { methods } => {
-            let methods: Rc<[Method]> = methods
-                .iter()
-                .map(|method| evaluate(&context, method))
-                .collect();
+        MethodText::Then { methods } => combined_method(&context, &methods, |tactics| {
+            Rc::new(move |state| {
+                let mut results = single_seq(state);
+                for tactic in &tactics {
+                    let tactic = tactic.clone();
+                    results = maps_seq(move |state| tactic(state), results);
+                }
+                Ok(results)
+            })
+        }),
+        MethodText::OrElse { methods } => {
+            combined_method(&context, &methods, crate::pure::tactical::first)
+        }
+        MethodText::ThenAllNew { methods } => combined_method(&context, &methods, |tactics| {
+            let chain = tactics
+                .into_iter()
+                .map(|tactic| -> GoalTactic {
+                    Rc::new(move |index| restrict_goals(tactic.clone(), index, 1))
+                })
+                .reduce(then_all_new)
+                .map_or_else(all_tac, |tactic| tactic(1));
+            then_tac(super::conjunction::preparation(), chain)
+        }),
+        MethodText::SelectGoals { method, count } => {
+            let method = evaluate(&context, &method);
             Rc::new(move |facts| {
-                let methods = methods.clone();
-                let facts: Rc<[Thm]> = facts.into();
-                Ok(Rc::new(move |state| {
-                    let mut results = single_seq(state);
-                    for method in methods.iter() {
-                        let tactic = method(&facts)?;
-                        results = maps_seq(move |result| tactic(result), results);
-                    }
-                    Ok(results)
-                }))
+                Ok(then_tac(
+                    super::conjunction::preparation(),
+                    restrict_goals(method(facts)?, 1, count),
+                ))
             })
         }
         MethodText::Try { method } => {
@@ -898,6 +1440,9 @@ pub fn terminal_proof(
 }
 
 #[cfg(test)]
+mod rule_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::Exception;
@@ -921,6 +1466,7 @@ mod tests {
         assert_eq!(
             parse("(auto intro: conjI dest: conjunct1)").unwrap(),
             MethodText::Auto {
+                depths: (4, 2),
                 modifiers: vec![
                     modifier(ModifierKind::Intro, &["conjI"]),
                     modifier(ModifierKind::Dest, &["conjunct1"]),
@@ -930,6 +1476,7 @@ mod tests {
         assert_eq!(
             parse("(auto simp add: add dest intro: dest)").unwrap(),
             MethodText::Auto {
+                depths: (4, 2),
                 modifiers: vec![
                     modifier(ModifierKind::Simp, &["add", "dest"]),
                     modifier(ModifierKind::Intro, &["dest"]),
@@ -939,6 +1486,12 @@ mod tests {
         assert_eq!(
             parse("(simp add: simp cong)").unwrap(),
             MethodText::Simp {
+                mode: RewriteMode {
+                    simprem: true,
+                    useprem: true,
+                    mutsimp: true
+                },
+                all: false,
                 modifiers: vec![modifier(ModifierKind::Simp, &["simp", "cong"])]
             }
         );
@@ -957,6 +1510,12 @@ mod tests {
         assert_eq!(
             parse("(simp)").unwrap(),
             MethodText::Simp {
+                mode: RewriteMode {
+                    simprem: true,
+                    useprem: true,
+                    mutsimp: true
+                },
+                all: false,
                 modifiers: Vec::new()
             }
         );
@@ -1015,13 +1574,10 @@ mod tests {
     #[test]
     fn declines_what_isabelle_takes_and_the_port_does_not() {
         for text in [
-            "(auto elim: conjE)",
-            "(auto intro!: conjI)",
-            "(auto simp del: x)",
-            "(simp flip: x)",
-            "(blast dest!: x)",
-            "(simp (no_asm))",
-            "clarify",
+            "(auto split: x)",
+            "(auto iff: x)",
+            "(simp cong: x)",
+            "raw_tactic",
         ] {
             assert!(
                 matches!(parse(text), Err(Error::Unsupported(_))),
@@ -1034,6 +1590,10 @@ mod tests {
     #[test]
     fn rejects_what_isabelle_rejects() {
         for text in [
+            r#"(simp ("no_asm"))"#,
+            r"(simp (\<open>no_asm\<close>))",
+            r#"(blast "3")"#,
+            "auto, blast",
             "(simp intro: x)",
             "(blast simp: x)",
             "(auto foo: x)",
@@ -1045,6 +1605,68 @@ mod tests {
                 matches!(parse(text), Err(Error::Isabelle(Exception::Error, _))),
                 "{text}: {:?}",
                 parse(text)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod combinator_tests {
+    use prove_decide::{Limits, Verdict};
+
+    #[test]
+    fn composes_methods_on_the_selected_goals() {
+        for (statement, proved) in [
+            (r#"fixes x shows "x = x" by (rule conjI | rule refl)"#, true),
+            (
+                r#"fixes x assumes h: "x" shows "x" by (rule conjI | fact h)"#,
+                true,
+            ),
+            (r#"fixes x shows "x" by (rule conjI | rule refl)"#, false),
+            (
+                r#"fixes x shows "(x=x) & (x=x)" by (rule conjI; rule refl)"#,
+                true,
+            ),
+            (
+                r#"fixes x shows "(x=x) & x" by (rule conjI; rule refl)"#,
+                false,
+            ),
+            (
+                r#"fixes x shows "(x=x) & (x=x)" by (rule conjI, (auto)[2])"#,
+                true,
+            ),
+            (
+                r#"fixes x shows "(x=x) & (x=x)" by (rule conjI, (auto)[])"#,
+                false,
+            ),
+            (
+                r#"fixes x shows "(x=x) & (x=x)" by (rule conjI, auto[2])"#,
+                false,
+            ),
+            (
+                r#"fixes x shows "(x=x) & (x=x)" by (rule refl | rule conjI; rule refl)"#,
+                true,
+            ),
+            (
+                r#"fixes A assumes r: "A ==> TRUE" shows "TRUE" by (rule r | rule trueI)"#,
+                false,
+            ),
+            (
+                r#"fixes x shows "x=x" by (rule refl | rule missing)"#,
+                false,
+            ),
+            (r#"fixes x shows "x=x" by (rule refl; rule missing)"#, false),
+            (r#"fixes x shows "x=x" by auto[2]"#, false),
+            (r#"fixes x shows "x=x" by auto[0]"#, false),
+            (r#"fixes x shows "x=x" by auto[]"#, true),
+        ] {
+            let text =
+                format!("theory Methods imports Constant Zenon begin lemma t: {statement} end");
+            let result = crate::decide(&text, &Limits::new(f64::INFINITY, None, None)).unwrap();
+            assert_eq!(
+                result.verdict == Verdict::Unsat,
+                proved,
+                "{statement}: {result:?}"
             );
         }
     }

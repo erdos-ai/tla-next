@@ -1,35 +1,10 @@
-//! Reads the structured Isar proofs tlapm hands Isabelle, after the outer syntax of Isabelle2025's
-//! Pure/Isar/isar_syntax.ML (the commands `proof`, `qed`, `next`, `assume`, `have`, `show`,
-//! `thus`, `let`, `using`, `by`, `.` and `sorry`, and the `is` patterns of a statement), as far as
-//! Zenon's Isar output (`lltoisar.ml`) and tlapm's checking theory (`Isabelle.thy_write`) use it.
-//!
-//! ```text
-//!   proof METHOD | proof -
-//!     STEP ... [next STEP ...] ...
-//!   qed
-//!
-//!   STEP = assume [NAME:] "prop" [(is "pat" ...)] ["prop" ...]
-//!        | have|show|thus [NAME:] "prop" [(is "pat" ...)] [using NAME ...] PROOF
-//!        | let ?NAME = "term"
-//!        | sorry
-//!        | ML_command CARTOUCHE
-//!   PROOF = by METHOD [METHOD] | . | sorry | proof ... qed
-//! ```
-//!
-//!
-//! ```text
-//!   theory NAME imports ... begin
-//!   ML_command CARTOUCHE
-//!   consts "name" :: type ...
-//!   lemma NAME: fixes ... assumes NAME: "prop" ... shows "prop" (is "PROP ?NAME")
-//!   proof - ML_command CARTOUCHE show "PROP ?NAME" [using assms] PROOF ML_command CARTOUCHE qed
-//!   ...
-//!   end
-//! ```
+//! Outer syntax for Isabelle/TLA+ checking theories and Zenon proofs, after Isabelle2025's
+//! Pure/Pure.thy and Pure/Isar/parse_spec.ML.
 
 use crate::error::{Error, Res};
 use crate::isar::theory::{
-    OuterParser, OuterToken, OuterTokenKind, StatementElement, TheoryConst, tokenize,
+    OuterParser, OuterToken, OuterTokenKind, StatementElement, TheoryConst, checked_binding,
+    tokenize,
 };
 
 /// A proposition a step states, with the patterns of its `(is ...)`.
@@ -43,7 +18,9 @@ pub struct StatedProp {
 /// `inProductI[where s="..."]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FactRef {
+    pub literal: bool,
     pub name: String,
+    pub selection: Vec<(usize, Option<usize>)>,
     pub attributes: Vec<OuterToken>,
 }
 
@@ -66,28 +43,79 @@ pub enum Proof {
 pub struct ProofBlock {
     pub initial: Option<Vec<OuterToken>>,
     pub cases: Vec<Vec<Step>>,
+    pub terminal: Option<Vec<OuterToken>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimKind {
     Have,
     Show,
+    Hence,
     /// `then show`: the previous fact is used.
     Thus,
 }
 
+pub type Fixes = Vec<(String, Option<String>)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObtainClause {
+    pub name: Option<String>,
+    pub fixes: Fixes,
+    pub groups: FactGroups,
+    pub props: Vec<StatedProp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainKind {
+    Then,
+    From,
+    With,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Calculation {
+    Also,
+    Finally,
+    Moreover,
+    Ultimately,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
+    Case {
+        name: String,
+        binding: Option<String>,
+        parameters: Vec<String>,
+    },
+    Fix(Fixes),
+    Obtain {
+        clause: ObtainClause,
+        using: Vec<FactRef>,
+        proof: Proof,
+    },
+    Consider {
+        clauses: Vec<ObtainClause>,
+        using: Vec<FactRef>,
+        proof: Proof,
+    },
     Assume {
-        name: Option<String>,
+        groups: Vec<(Option<String>, usize)>,
         props: Vec<StatedProp>,
     },
     Claim {
         kind: ClaimKind,
-        name: Option<String>,
+        groups: Vec<(Option<String>, usize)>,
         props: Vec<StatedProp>,
         using: Vec<FactRef>,
         proof: Proof,
+    },
+    Chain(ChainKind, Vec<FactRef>),
+    Note(Vec<(Option<String>, Vec<FactRef>)>),
+    Calculate(Calculation, Vec<FactRef>),
+    Define {
+        variable: String,
+        name: Option<String>,
+        equation: StatedProp,
     },
     Let {
         pattern: String,
@@ -106,7 +134,46 @@ pub struct CheckingLemma {
     pub name: String,
     pub elements: Vec<StatementElement>,
     pub shows: StatedProp,
+    pub using: Vec<FactRef>,
     pub proof: Proof,
+}
+
+impl CheckingLemma {
+    pub(crate) fn direct_show(
+        &self,
+    ) -> Res<Option<(&[FactRef], &[OuterToken], Option<&[OuterToken]>)>> {
+        let Proof::Block(ProofBlock {
+            initial: None,
+            terminal: None,
+            cases,
+        }) = &self.proof
+        else {
+            return Ok(None);
+        };
+        let [case] = cases.as_slice() else {
+            return Ok(None);
+        };
+        let mut method = None;
+        for step in case {
+            match step {
+                Step::MlCommand(command) => check_ml_command(command)?,
+                Step::Claim {
+                    kind: ClaimKind::Show,
+                    props,
+                    using,
+                    proof: Proof::By { initial, terminal },
+                    ..
+                } if method.is_none()
+                    && matches!(props.as_slice(), [p] if p.patterns.is_empty()
+                        && super::theory::is_whole_goal(&self.shows.patterns, &p.prop)) =>
+                {
+                    method = Some((using.as_slice(), initial.as_slice(), terminal.as_deref()));
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(method)
+    }
 }
 
 /// The theory `Isabelle.thy_header` and `thy_write` write for a module's proofs.
@@ -114,11 +181,33 @@ pub struct CheckingLemma {
 pub struct CheckingTheory {
     pub name: String,
     pub imports: Vec<String>,
-    pub consts: Vec<TheoryConst>,
-    pub lemmas: Vec<CheckingLemma>,
+    pub commands: Vec<TheoryCommand>,
 }
 
-const PROOF_KEYWORDS: [&str; 18] = [
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TheoryCommand {
+    Consts(Vec<TheoryConst>),
+    Lemma(CheckingLemma),
+    Lemmas { name: String, facts: Vec<FactRef> },
+}
+
+const PROOF_KEYWORDS: &[&str] = &[
+    "hence",
+    "then",
+    "from",
+    "with",
+    "note",
+    "also",
+    "finally",
+    "moreover",
+    "ultimately",
+    "define",
+    "where",
+    "fix",
+    "obtain",
+    "consider",
+    "case",
+    "..",
     ".",
     "proof",
     "qed",
@@ -133,7 +222,10 @@ const PROOF_KEYWORDS: [&str; 18] = [
     "sorry",
     "is",
     "ML_command",
-    "lemma",
+    "fixes",
+    "assumes",
+    "shows",
+    "lemmas",
     "end",
     "consts",
     "and",
@@ -147,8 +239,19 @@ fn is_symbol(parser: &OuterParser, symbol: &str) -> bool {
 
 fn is_proof_keyword(parser: &OuterParser) -> bool {
     parser.peek().is_some_and(|token| {
-        token.kind == OuterTokenKind::Word && PROOF_KEYWORDS.contains(&token.text.as_str())
+        token.kind == OuterTokenKind::Word
+            && (PROOF_KEYWORDS.contains(&token.text.as_str()) || is_thm_keyword(&token.text))
     })
+}
+
+pub(super) fn is_command(parser: &OuterParser) -> bool {
+    is_proof_keyword(parser)
+        && !parser.peek().is_some_and(|token| {
+            matches!(
+                token.text.as_str(),
+                "and" | "is" | "where" | "fixes" | "assumes" | "shows"
+            )
+        })
 }
 
 fn is_fact_name(parser: &OuterParser) -> bool {
@@ -166,11 +269,23 @@ fn fact_name(parser: &mut OuterParser) -> Res<String> {
     Ok(parser.tokens[parser.position - 1].text.clone())
 }
 
+fn is_fact_ref(parser: &OuterParser) -> bool {
+    is_fact_name(parser) || parser.is_kind(OuterTokenKind::Cartouche)
+}
+
 fn fact_ref(parser: &mut OuterParser) -> Res<FactRef> {
-    if !is_fact_name(parser) {
+    if !is_fact_ref(parser) {
         return Err(parser.syntax_error());
     }
     super::attributes::read_fact_ref(&parser.tokens, &mut parser.position)
+}
+
+fn fact_refs(parser: &mut OuterParser) -> Res<Vec<FactRef>> {
+    let mut facts = vec![fact_ref(parser)?];
+    while is_fact_ref(parser) {
+        facts.push(fact_ref(parser)?);
+    }
+    Ok(facts)
 }
 
 fn method(parser: &mut OuterParser) -> Res<Vec<OuterToken>> {
@@ -193,6 +308,8 @@ fn method(parser: &mut OuterParser) -> Res<Vec<OuterToken>> {
                 break;
             }
         }
+    } else if is_symbol(parser, "-") {
+        parser.position += 1;
     } else {
         fact_name(parser)?;
     }
@@ -201,7 +318,9 @@ fn method(parser: &mut OuterParser) -> Res<Vec<OuterToken>> {
             parser.position += 1;
         } else if is_symbol(parser, "[") {
             parser.position += 1;
-            parser.name()?;
+            if !is_symbol(parser, "]") {
+                parser.name()?;
+            }
             parser.expect_symbol("]")?;
         } else {
             break;
@@ -211,7 +330,7 @@ fn method(parser: &mut OuterParser) -> Res<Vec<OuterToken>> {
 }
 
 fn is_method_start(parser: &OuterParser) -> bool {
-    is_symbol(parser, "(") || is_fact_name(parser)
+    is_symbol(parser, "(") || is_symbol(parser, "-") || is_fact_name(parser)
 }
 
 fn patterns(parser: &mut OuterParser) -> Res<Vec<String>> {
@@ -232,24 +351,35 @@ fn patterns(parser: &mut OuterParser) -> Res<Vec<String>> {
     Ok(patterns)
 }
 
-fn stated_props(parser: &mut OuterParser) -> Res<Vec<StatedProp>> {
-    let mut props = Vec::new();
-    loop {
-        let prop = if is_fact_name(parser) {
-            fact_name(parser)?
-        } else {
-            parser.string()?
-        };
-        props.push(StatedProp {
-            prop,
-            patterns: patterns(parser)?,
-        });
-        if parser.is_word("and") {
-            parser.position += 1;
-        } else if !parser.is_kind(OuterTokenKind::String) {
-            return Ok(props);
-        }
+fn prop_text(parser: &mut OuterParser) -> Res<String> {
+    if is_fact_name(parser)
+        || parser.is_kind(OuterTokenKind::Var)
+        || parser.is_kind(OuterTokenKind::Cartouche)
+    {
+        parser.position += 1;
+        Ok(parser.tokens[parser.position - 1].text.clone())
+    } else {
+        parser.string()
     }
+}
+
+fn stated_prop(parser: &mut OuterParser) -> Res<StatedProp> {
+    Ok(StatedProp {
+        prop: prop_text(parser)?,
+        patterns: patterns(parser)?,
+    })
+}
+
+fn stated_props(parser: &mut OuterParser) -> Res<Vec<StatedProp>> {
+    let mut props = vec![stated_prop(parser)?];
+    while is_fact_name(parser)
+        || parser.is_kind(OuterTokenKind::Var)
+        || parser.is_kind(OuterTokenKind::String)
+        || parser.is_kind(OuterTokenKind::Cartouche)
+    {
+        props.push(stated_prop(parser)?);
+    }
+    Ok(props)
 }
 
 fn binding(parser: &mut OuterParser) -> Res<Option<String>> {
@@ -261,9 +391,34 @@ fn binding(parser: &mut OuterParser) -> Res<Option<String>> {
     if !is_named {
         return Ok(None);
     }
-    let name = fact_name(parser)?;
+    let name = checked_binding(fact_name(parser)?)?;
     parser.expect_symbol(":")?;
     Ok(Some(name))
+}
+
+type FactGroups = Vec<(Option<String>, usize)>;
+
+fn statement_groups(parser: &mut OuterParser) -> Res<(FactGroups, Vec<StatedProp>)> {
+    let mut groups = Vec::new();
+    let mut props = Vec::new();
+    loop {
+        let name = binding(parser)?;
+        let group = stated_props(parser)?;
+        groups.push((name, group.len()));
+        props.extend(group);
+        if !parser.is_word("and") {
+            break;
+        }
+        parser.position += 1;
+    }
+    Ok((groups, props))
+}
+
+fn default_method() -> Vec<OuterToken> {
+    vec![OuterToken {
+        kind: OuterTokenKind::Word,
+        text: "standard".into(),
+    }]
 }
 
 fn proof(parser: &mut OuterParser) -> Res<Proof> {
@@ -276,6 +431,12 @@ fn proof(parser: &mut OuterParser) -> Res<Proof> {
             None
         };
         Ok(Proof::By { initial, terminal })
+    } else if parser.is_word("..") {
+        parser.position += 1;
+        Ok(Proof::By {
+            initial: default_method(),
+            terminal: None,
+        })
     } else if parser.is_word(".") {
         parser.position += 1;
         Ok(Proof::Immediate)
@@ -297,14 +458,22 @@ pub(crate) fn proof_block(parser: &mut OuterParser) -> Res<ProofBlock> {
     } else if is_method_start(parser) {
         Some(method(parser)?)
     } else {
-        // Isabelle's default method, `proof` alone, which tlapm never writes.
-        return Err(parser.syntax_error());
+        Some(default_method())
     };
     let mut cases = vec![Vec::new()];
     loop {
         if parser.is_word("qed") {
             parser.position += 1;
-            return Ok(ProofBlock { initial, cases });
+            let terminal = if is_method_start(parser) {
+                Some(method(parser)?)
+            } else {
+                None
+            };
+            return Ok(ProofBlock {
+                initial,
+                cases,
+                terminal,
+            });
         }
         if parser.is_word("next") {
             parser.position += 1;
@@ -316,6 +485,96 @@ pub(crate) fn proof_block(parser: &mut OuterParser) -> Res<ProofBlock> {
     }
 }
 
+pub(super) fn fixes(parser: &mut OuterParser) -> Res<Fixes> {
+    let mut fixes = Vec::new();
+    loop {
+        let mut names = vec![checked_binding(fact_name(parser)?)?];
+        while is_fact_name(parser) {
+            names.push(checked_binding(fact_name(parser)?)?);
+        }
+        let ty = if is_symbol(parser, ":") {
+            parser.expect_symbol(":")?;
+            parser.expect_symbol(":")?;
+            Some(parser.name_or_string()?)
+        } else {
+            None
+        };
+        fixes.extend(names.into_iter().map(|name| (name, ty.clone())));
+        if !parser.is_word("and") {
+            break;
+        }
+        parser.position += 1;
+    }
+    Ok(fixes)
+}
+
+fn obtain_clause(parser: &mut OuterParser, consider: bool) -> Res<ObtainClause> {
+    let name = if is_symbol(parser, "(") {
+        parser.position += 1;
+        let name = checked_binding(fact_name(parser)?)?;
+        parser.expect_symbol(")")?;
+        Some(name)
+    } else {
+        None
+    };
+    let start = parser.position;
+    let fixes = match fixes(parser) {
+        Ok(fixes) if parser.is_word("where") => {
+            parser.position += 1;
+            fixes
+        }
+        _ => {
+            parser.position = start;
+            Vec::new()
+        }
+    };
+    let (groups, props) = statement_groups(parser)?;
+    if consider
+        && (groups.iter().any(|(name, _)| name.is_some())
+            || props.iter().any(|p| !p.patterns.is_empty()))
+    {
+        return Err(parser.syntax_error());
+    }
+    Ok(ObtainClause {
+        name,
+        fixes,
+        groups,
+        props,
+    })
+}
+
+fn obtain_step(parser: &mut OuterParser) -> Res<Step> {
+    let consider = parser.is_word("consider");
+    parser.position += 1;
+    let clause = obtain_clause(parser, consider)?;
+    let mut alternatives = Vec::new();
+    while consider && is_symbol(parser, "|") {
+        parser.position += 1;
+        alternatives.push(obtain_clause(parser, true)?);
+    }
+    let using = if parser.is_word("using") {
+        parser.position += 1;
+        fact_refs(parser)?
+    } else {
+        Vec::new()
+    };
+    let proof = proof(parser)?;
+    Ok(if consider {
+        let clauses = std::iter::once(clause).chain(alternatives).collect();
+        Step::Consider {
+            clauses,
+            using,
+            proof,
+        }
+    } else {
+        Step::Obtain {
+            clause,
+            using,
+            proof,
+        }
+    })
+}
+
 fn step(parser: &mut OuterParser) -> Res<Step> {
     let Some(token) = parser.peek() else {
         return Err(parser.syntax_error());
@@ -324,50 +583,136 @@ fn step(parser: &mut OuterParser) -> Res<Step> {
         return Err(parser.syntax_error());
     }
     match token.text.as_str() {
-        "assume" => {
+        "case" => {
             parser.position += 1;
-            let name = binding(parser)?;
-            Ok(Step::Assume {
+            let binding = binding(parser)?;
+            let parenthesized = is_symbol(parser, "(");
+            if parenthesized {
+                parser.position += 1;
+            }
+            let name = fact_name(parser)?;
+            let mut parameters = Vec::new();
+            if parenthesized {
+                while is_fact_name(parser) {
+                    parameters.push(checked_binding(fact_name(parser)?)?);
+                }
+                parser.expect_symbol(")")?;
+            }
+            Ok(Step::Case {
                 name,
-                props: stated_props(parser)?,
+                binding,
+                parameters,
             })
         }
-        "have" | "show" | "thus" => {
+        "fix" => {
+            parser.position += 1;
+            Ok(Step::Fix(fixes(parser)?))
+        }
+        "obtain" | "consider" => obtain_step(parser),
+        "assume" => {
+            parser.position += 1;
+            let (groups, props) = statement_groups(parser)?;
+            Ok(Step::Assume { groups, props })
+        }
+        "have" | "hence" | "show" | "thus" => {
             let kind = match token.text.as_str() {
                 "have" => ClaimKind::Have,
                 "show" => ClaimKind::Show,
+                "hence" => ClaimKind::Hence,
                 _ => ClaimKind::Thus,
             };
             parser.position += 1;
-            let name = binding(parser)?;
-            let props = stated_props(parser)?;
-            let mut using = Vec::new();
-            if parser.is_word("using") {
+            let (groups, props) = statement_groups(parser)?;
+            let using = if parser.is_word("using") {
                 parser.position += 1;
-                using.push(fact_ref(parser)?);
-                while is_fact_name(parser) {
-                    using.push(fact_ref(parser)?);
-                }
-            }
+                fact_refs(parser)?
+            } else {
+                Vec::new()
+            };
             Ok(Step::Claim {
                 kind,
-                name,
+                groups,
                 props,
                 using,
                 proof: proof(parser)?,
             })
         }
+        "then" | "from" | "with" => {
+            let kind = match token.text.as_str() {
+                "then" => ChainKind::Then,
+                "from" => ChainKind::From,
+                _ => ChainKind::With,
+            };
+            parser.position += 1;
+            let facts = if kind == ChainKind::Then {
+                Vec::new()
+            } else {
+                fact_refs(parser)?
+            };
+            Ok(Step::Chain(kind, facts))
+        }
+        "note" => {
+            parser.position += 1;
+            let mut bindings = Vec::new();
+            loop {
+                let name = if parser
+                    .tokens
+                    .get(parser.position + 1)
+                    .is_some_and(|t| t.kind == OuterTokenKind::Symbol && t.text == "=")
+                {
+                    let name = checked_binding(fact_name(parser)?)?;
+                    parser.expect_symbol("=")?;
+                    Some(name)
+                } else {
+                    None
+                };
+                bindings.push((name, fact_refs(parser)?));
+                if !parser.is_word("and") {
+                    break;
+                }
+                parser.position += 1;
+            }
+            Ok(Step::Note(bindings))
+        }
+        "also" | "finally" | "moreover" | "ultimately" => {
+            let kind = match token.text.as_str() {
+                "also" => Calculation::Also,
+                "finally" => Calculation::Finally,
+                "moreover" => Calculation::Moreover,
+                _ => Calculation::Ultimately,
+            };
+            parser.position += 1;
+            let rules = if matches!(kind, Calculation::Also | Calculation::Finally)
+                && is_symbol(parser, "(")
+            {
+                parser.position += 1;
+                let rules = fact_refs(parser)?;
+                parser.expect_symbol(")")?;
+                rules
+            } else {
+                Vec::new()
+            };
+            Ok(Step::Calculate(kind, rules))
+        }
+        "define" => {
+            parser.position += 1;
+            let variable = checked_binding(fact_name(parser)?)?;
+            parser.expect_word("where")?;
+            let name = binding(parser)?;
+            let equation = stated_prop(parser)?;
+            Ok(Step::Define {
+                variable,
+                name,
+                equation,
+            })
+        }
         "let" => {
             parser.position += 1;
-            if !parser.is_kind(OuterTokenKind::Var) {
-                return Err(parser.syntax_error());
-            }
-            let pattern = parser.tokens[parser.position].text.clone();
-            parser.position += 1;
+            let pattern = prop_text(parser)?;
             parser.expect_symbol("=")?;
             Ok(Step::Let {
                 pattern,
-                term: parser.string()?,
+                term: prop_text(parser)?,
             })
         }
         "sorry" => {
@@ -422,39 +767,59 @@ pub fn parse_proof(text: &str) -> Res<ProofBlock> {
     Ok(block)
 }
 
+fn is_thm_keyword(word: &str) -> bool {
+    matches!(word, "lemma" | "theorem" | "corollary" | "proposition")
+}
+
 fn lemma(parser: &mut OuterParser) -> Res<CheckingLemma> {
-    parser.expect_word("lemma")?;
-    let name = parser.name()?;
-    parser.expect_symbol(":")?;
+    parser.position += 1;
+    let name = binding(parser)?.unwrap_or_default();
     let mut elements = Vec::new();
+    let long = parser.is_word("fixes") || parser.is_word("assumes") || parser.is_word("shows");
     while parser.is_word("fixes") || parser.is_word("assumes") {
         if parser.is_word("fixes") {
             parser.position += 1;
-            let mut names = vec![parser.name()?];
-            while parser.is_name() {
-                names.push(parser.name()?);
+            for (name, ty) in fixes(parser)? {
+                elements.push(StatementElement::Fixes {
+                    names: vec![name],
+                    ty,
+                });
             }
-            elements.push(StatementElement::Fixes { names });
         } else {
             parser.position += 1;
-            let assumption = parser.name()?;
-            parser.expect_symbol(":")?;
-            elements.push(StatementElement::Assumes {
-                name: assumption,
-                prop: parser.string()?,
-            });
+            loop {
+                let name = binding(parser)?.unwrap_or_default();
+                let mut props = vec![prop_text(parser)?];
+                while is_fact_name(parser)
+                    || parser.is_kind(OuterTokenKind::Var)
+                    || parser.is_kind(OuterTokenKind::String)
+                    || parser.is_kind(OuterTokenKind::Cartouche)
+                {
+                    props.push(prop_text(parser)?);
+                }
+                elements.push(StatementElement::Assumes { name, props });
+                if !parser.is_word("and") {
+                    break;
+                }
+                parser.position += 1;
+            }
         }
     }
-    parser.expect_word("shows")?;
-    let prop = parser.string()?;
-    let shows = StatedProp {
-        prop,
-        patterns: patterns(parser)?,
+    if long {
+        parser.expect_word("shows")?;
+    }
+    let shows = stated_prop(parser)?;
+    let using = if parser.is_word("using") {
+        parser.position += 1;
+        fact_refs(parser)?
+    } else {
+        Vec::new()
     };
     Ok(CheckingLemma {
         name,
         elements,
         shows,
+        using,
         proof: proof(parser)?,
     })
 }
@@ -482,31 +847,24 @@ pub fn parse_checking_theory(text: &str) -> Res<CheckingTheory> {
         imports.push(parser.name()?);
     }
     parser.expect_word("begin")?;
-    let mut consts = Vec::new();
-    let mut lemmas = Vec::new();
+    let mut commands = Vec::new();
     loop {
         if parser.is_word("ML_command") {
             parser.position += 1;
             check_ml_command(&cartouche(&mut parser)?)?;
         } else if parser.is_word("consts") {
-            if !lemmas.is_empty() {
-                return Err(unsupported_theory());
-            }
+            commands.push(TheoryCommand::Consts(parser.const_declarations()?));
+        } else if parser
+            .peek()
+            .is_some_and(|t| t.kind == OuterTokenKind::Word && is_thm_keyword(&t.text))
+        {
+            commands.push(TheoryCommand::Lemma(lemma(&mut parser)?));
+        } else if parser.is_word("lemmas") {
             parser.position += 1;
-            if !parser.is_kind(OuterTokenKind::String) {
-                return Err(parser.syntax_error());
-            }
-            while parser.is_kind(OuterTokenKind::String) {
-                let const_name = parser.string()?;
-                parser.expect_symbol(":")?;
-                parser.expect_symbol(":")?;
-                consts.push(TheoryConst {
-                    name: const_name,
-                    ty: parser.name_or_string()?,
-                });
-            }
-        } else if parser.is_word("lemma") {
-            lemmas.push(lemma(&mut parser)?);
+            let name = checked_binding(fact_name(&mut parser)?)?;
+            parser.expect_symbol("=")?;
+            let facts = fact_refs(&mut parser)?;
+            commands.push(TheoryCommand::Lemmas { name, facts });
         } else if parser.is_name() {
             return Err(unsupported_theory());
         } else {
@@ -520,8 +878,7 @@ pub fn parse_checking_theory(text: &str) -> Res<CheckingTheory> {
     Ok(CheckingTheory {
         name,
         imports,
-        consts,
-        lemmas,
+        commands,
     })
 }
 
@@ -598,6 +955,10 @@ mod tests {
         counts.next += block.cases.len() - 1;
         for step in block.cases.iter().flatten() {
             match step {
+                Step::Fix(_) | Step::Case { .. } => {}
+                Step::Obtain { proof, .. } | Step::Consider { proof, .. } => {
+                    count_proof(proof, counts)
+                }
                 Step::Assume { .. } => counts.assume += 1,
                 Step::Claim { proof, .. } => {
                     counts.claim += 1;
@@ -605,7 +966,11 @@ mod tests {
                 }
                 Step::Let { .. } => counts.let_ += 1,
                 Step::Sorry => counts.sorry += 1,
-                Step::MlCommand(_) => {}
+                Step::Define { .. }
+                | Step::Chain(..)
+                | Step::Calculate(..)
+                | Step::Note(_)
+                | Step::MlCommand(_) => {}
             }
         }
     }
@@ -662,25 +1027,29 @@ mod tests {
         let theory = parse_checking_theory(SETEQUAL).unwrap();
         assert_eq!(theory.name, "setequal");
         assert_eq!(theory.imports, ["Constant", "Zenon"]);
-        assert_eq!(theory.consts.len(), 8);
-        let [lemma] = &theory.lemmas[..] else {
-            panic!("one lemma");
+        let [TheoryCommand::Consts(consts), TheoryCommand::Lemma(lemma)] = &theory.commands[..]
+        else {
+            panic!("one constant declaration and one lemma");
         };
+        assert_eq!(consts.len(), 8);
         assert_eq!(lemma.name, "ob'1");
         assert_eq!(
             lemma.elements,
             [
                 StatementElement::Fixes {
-                    names: vec!["a_CONSTANTunde_Sunde_a".into()]
+                    names: vec!["a_CONSTANTunde_Sunde_a".into()],
+                    ty: None
                 },
                 StatementElement::Fixes {
-                    names: vec!["a_CONSTANTunde_Tunde_a".into()]
+                    names: vec!["a_CONSTANTunde_Tunde_a".into()],
+                    ty: None
                 },
             ]
         );
         assert_eq!(lemma.shows.patterns, ["PROP ?ob'1"]);
         let Proof::Block(ProofBlock {
             initial: None,
+            terminal: None,
             cases,
         }) = &lemma.proof
         else {
@@ -690,7 +1059,7 @@ mod tests {
             Step::MlCommand(enter),
             Step::Claim {
                 kind: ClaimKind::Show,
-                name: None,
+                groups,
                 props,
                 using,
                 proof: Proof::Block(zenon),
@@ -710,14 +1079,15 @@ mod tests {
             }]
         );
         assert!(using.is_empty());
+        assert_eq!(groups, &[(None, 1)]);
         assert_eq!(
             zenon.initial.as_deref().map(method_text).as_deref(),
             Some("( rule zenon_nnpp )")
         );
-        let [Step::Assume { name, props }, ..] = &zenon.cases[0][..] else {
+        let [Step::Assume { groups, props }, ..] = &zenon.cases[0][..] else {
             panic!("the negated goal first");
         };
-        assert_eq!(name.as_deref(), Some("z_Ha"));
+        assert_eq!(groups, &[(Some("z_Ha".into()), 1)]);
         assert_eq!(props[0].patterns, ["?z_hb~=?z_he"]);
         let Some(Step::Claim {
             kind: ClaimKind::Show,
@@ -757,7 +1127,7 @@ mod tests {
         assert_eq!(
             first[0],
             Step::Assume {
-                name: Some("z_Ha".into()),
+                groups: vec![(Some("z_Ha".into()), 2)],
                 props: vec![
                     StatedProp {
                         prop: "a".into(),
@@ -803,7 +1173,6 @@ mod tests {
         assert_eq!(using[0].name, "inProductI");
         assert_eq!(method_text(&using[0].attributes), "where s = \"<<S, T>>\"");
         let Step::Claim {
-            name: None,
             proof: Proof::By { initial, .. },
             ..
         } = &first[4]
@@ -857,8 +1226,24 @@ mod tests {
                         collect_props(inner, props);
                     }
                 }
+                Step::Fix(_) | Step::Case { .. } => {}
+                Step::Obtain { clause, .. } => {
+                    props.extend(clause.props.iter().map(|p| p.prop.as_str()));
+                }
+                Step::Consider { clauses, .. } => {
+                    props.extend(
+                        clauses
+                            .iter()
+                            .flat_map(|clause| clause.props.iter().map(|p| p.prop.as_str())),
+                    );
+                }
                 Step::Let { term, .. } => props.push(term),
-                Step::Sorry | Step::MlCommand(_) => {}
+                Step::Define { equation, .. } => props.push(&equation.prop),
+                Step::Chain(..)
+                | Step::Calculate(..)
+                | Step::Note(_)
+                | Step::Sorry
+                | Step::MlCommand(_) => {}
             }
         }
     }
@@ -919,7 +1304,7 @@ mod tests {
     fn rejects_what_isar_rejects() {
         for text in [
             "proof (rule zenon_nnpp) show FALSE by auto",
-            "proof show FALSE by auto qed",
+            "proof .. show FALSE by auto qed",
             "proof - show FALSE by (auto qed",
             "proof - show FALSE qed",
             "proof - have FALSE by auto qed qed",

@@ -64,7 +64,7 @@ fn beta_eta_conversion(term: &Term) -> Res<Thm> {
     transitive(&beta, &eta_conversion(&rhs_of(&beta)?)?)
 }
 
-fn instantiate_match(env: &MatchEnv, rule: &Thm) -> Res<Thm> {
+pub(crate) fn instantiate_match(env: &MatchEnv, rule: &Thm) -> Res<Thm> {
     let typed = instantiate_types(&env.tyenv, rule);
     let insts: Vec<Instantiation> = table_entries(&env.tenv)
         .into_iter()

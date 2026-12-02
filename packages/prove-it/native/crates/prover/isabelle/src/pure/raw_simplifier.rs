@@ -13,7 +13,7 @@ use crate::error::{Exception, Res, error_exn};
 use super::drule::symmetric_thm;
 use super::envir::{empty_tenv, eta_contract};
 use super::logic::{dest_equals, is_equals, occs, strip_imp_concl, strip_imp_prems};
-use super::net::{Net, empty_net, insert_net, insert_term_net, key_of_term};
+use super::net::{Net, delete_term_safe, empty_net, insert_net, insert_term_net, key_of_term};
 use super::pattern::{is_first_order, is_pattern, matches};
 use super::table::{Table, empty_table};
 use super::tactical::{GoalTactic, eq_thm_prop, no_tac};
@@ -420,18 +420,39 @@ pub fn insert_rrule(raw: &RawRrule, simpset: &Simpset) -> Simpset {
     }
 }
 
-pub fn add_simps(context: &SimpContext, thms: &[Thm]) -> Res<Simpset> {
-    let mut rews = Vec::new();
-    for thm in thms {
-        rews.extend((context.simpset.mk_rews.mk)(thm, context)?);
-    }
+fn simp_rules(context: &SimpContext, thms: &[Thm], flip: bool) -> Res<Vec<RawRrule>> {
     let mut raws = Vec::new();
-    for rew in &rews {
-        raws.extend(mk_rrule(context, rew)?);
+    for thm in thms {
+        for rew in (context.simpset.mk_rews.mk)(thm, context)? {
+            let rew = if flip {
+                rs(&rew, &symmetric_thm())?
+            } else {
+                rew
+            };
+            raws.extend(mk_rrule(context, &rew)?);
+        }
     }
-    Ok(raws.iter().fold(context.simpset.clone(), |simpset, raw| {
-        insert_rrule(raw, &simpset)
-    }))
+    Ok(raws)
+}
+
+pub fn add_simps(context: &SimpContext, thms: &[Thm]) -> Res<Simpset> {
+    Ok(simp_rules(context, thms, false)?
+        .iter()
+        .fold(context.simpset.clone(), |ss, raw| insert_rrule(raw, &ss)))
+}
+
+pub fn delete_simps(context: &SimpContext, thms: &[Thm], flip: bool) -> Res<Simpset> {
+    let mut ss = context.simpset.clone();
+    for raw in simp_rules(context, thms, false)? {
+        let rule = mk_rrule2(&raw.thm, raw.lhs, raw.elhs, raw.perm);
+        ss.rules = delete_term_safe(eq_rrule, &rule.elhs, &rule, &ss.rules);
+    }
+    if flip {
+        for raw in simp_rules(context, thms, true)? {
+            ss = insert_rrule(&raw, &ss);
+        }
+    }
+    Ok(ss)
 }
 
 /// mk_procrule: the rewrite rule a simplification procedure proves.

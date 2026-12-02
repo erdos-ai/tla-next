@@ -9,6 +9,7 @@
 //!   end
 //! ```
 
+use super::structured::{Proof, TheoryCommand, parse_checking_theory};
 use crate::error::{Error, Res, error_exn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,8 +30,14 @@ pub struct OuterToken {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatementElement {
-    Fixes { names: Vec<String> },
-    Assumes { name: String, prop: String },
+    Fixes {
+        names: Vec<String>,
+        ty: Option<String>,
+    },
+    Assumes {
+        name: String,
+        props: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +55,13 @@ pub struct TheoryText {
     pub is_using_assms: bool,
     /// The method of by, then the terminal method if there is one, as outer tokens.
     pub method: Vec<OuterToken>,
+}
+
+pub(super) fn checked_binding(name: String) -> Res<String> {
+    if matches!(name.as_str(), "" | "??" | "__") || name.contains(['.', '"']) {
+        return Err(error_exn(format!("Bad name binding: {name}")));
+    }
+    Ok(name)
 }
 
 pub(crate) fn is_js_whitespace(char: char) -> bool {
@@ -161,10 +175,15 @@ pub(crate) fn tokenize(text: &str) -> Res<Vec<OuterToken>> {
             });
             position = end;
         } else if char == '?'
-            && text
+            && (text
                 .as_bytes()
                 .get(position + 1)
                 .is_some_and(u8::is_ascii_alphabetic)
+                || (text.as_bytes().get(position + 1) == Some(&b'\'')
+                    && text
+                        .as_bytes()
+                        .get(position + 2)
+                        .is_some_and(u8::is_ascii_alphabetic)))
         {
             let (_, _, end) = super::inner_syntax::scan_var(text, position + 1);
             tokens.push(OuterToken {
@@ -256,6 +275,30 @@ impl OuterParser {
         Ok(self.tokens[self.position - 1].text.clone())
     }
 
+    pub(super) fn const_declarations(&mut self) -> Res<Vec<TheoryConst>> {
+        self.expect_word("consts")?;
+        let mut consts = Vec::new();
+        loop {
+            let name = checked_binding(self.name_or_string()?)?;
+            self.expect_symbol(":")?;
+            self.expect_symbol(":")?;
+            consts.push(TheoryConst {
+                name,
+                ty: self.name_or_string()?,
+            });
+            if !self.is_kind(OuterTokenKind::String)
+                && !(self.is_name()
+                    && self
+                        .tokens
+                        .get(self.position + 1)
+                        .is_some_and(|t| t.kind == OuterTokenKind::Symbol && t.text == ":"))
+            {
+                break;
+            }
+        }
+        Ok(consts)
+    }
+
     pub(crate) fn string(&mut self) -> Res<String> {
         if !self.is_kind(OuterTokenKind::String) {
             return Err(self.syntax_error());
@@ -273,15 +316,73 @@ impl OuterParser {
     }
 }
 
+/// The flat goal format of `Isabelle.thy_temp`. Use `structured::parse_checking_theory`
+/// for a module with declarations, multiple lemmas or nested proof blocks.
 pub fn parse_theory(text: &str) -> Res<TheoryText> {
+    let error = match parse_tlapm_goal(text) {
+        Ok(goal) => return Ok(goal),
+        Err(error) => error,
+    };
+    let theory = parse_checking_theory(text).map_err(|_| error.clone())?;
+    let mut commands = theory.commands;
+    let Some(TheoryCommand::Lemma(lemma)) = commands.pop() else {
+        return Err(error);
+    };
+    let mut consts = Vec::new();
+    for command in commands {
+        let TheoryCommand::Consts(group) = command else {
+            return Err(flat_goal_required());
+        };
+        consts.extend(group);
+    }
+    let (using, initial, terminal) = match &lemma.proof {
+        Proof::By { initial, terminal } => (
+            lemma.using.as_slice(),
+            initial.as_slice(),
+            terminal.as_deref(),
+        ),
+        Proof::Block(_) if lemma.using.is_empty() && matches!(error, Error::Unsupported(_)) => {
+            lemma.direct_show()?.ok_or_else(flat_goal_required)?
+        }
+        _ => return Err(error),
+    };
+    let is_using_assms = match using {
+        [] => false,
+        [fact] if *fact == super::structured::FactRef::from("assms") => true,
+        _ => return Err(error),
+    };
+    let mut method = initial.to_vec();
+    if let Some(terminal) = terminal {
+        method.extend_from_slice(terminal);
+    }
+    Ok(TheoryText {
+        name: theory.name,
+        consts,
+        elements: lemma.elements,
+        shows: lemma.shows.prop,
+        is_using_assms,
+        method,
+    })
+}
+
+pub(super) fn is_whole_goal(patterns: &[String], shown: &str) -> bool {
+    use super::inner_syntax::{Ast, parse_prop};
+    patterns.iter().any(|pattern| pattern == shown) && parse_prop(shown).is_ok_and(|ast| {
+        matches!(&*ast, Ast::Var { name, index } if *index != 0 || !matches!(name.as_ref(), "thesis" | "this" | "dddot"))
+    })
+}
+
+fn flat_goal_required() -> Error {
+    Error::Unsupported("a flat Isabelle goal with one lemma and one by proof".into())
+}
+
+fn parse_tlapm_goal(text: &str) -> Res<TheoryText> {
     let mut parser = OuterParser {
         tokens: tokenize(text)?,
         position: 0,
     };
     if parser.is_name() && !parser.is_word("theory") {
-        return Err(Error::Unsupported(
-            "a theory beyond the consts and the one lemma tlapm writes a goal as".into(),
-        ));
+        return Err(flat_goal_required());
     }
     parser.expect_word("theory")?;
     let theory_name = parser.name()?;
@@ -290,50 +391,40 @@ pub fn parse_theory(text: &str) -> Res<TheoryText> {
         parser.name()?;
     }
     parser.expect_word("begin")?;
-    // Isabelle.thy_header's checking theory, which ML_command markers the obligations' proofs
-    // in, and anything else than the goal theory Isabelle.thy_temp writes.
-    if parser.is_word("ML_command") {
-        return Err(Error::Unsupported(
-            "the checking theory tlapm writes for a module's proofs".into(),
-        ));
-    }
-    if parser.is_name() && !parser.is_word("consts") && !parser.is_word("lemma") {
-        return Err(Error::Unsupported(
-            "a theory beyond the consts and the one lemma tlapm writes a goal as".into(),
-        ));
-    }
     let mut consts = Vec::new();
-    if parser.is_word("consts") {
-        parser.position += 1;
-        while parser.is_kind(OuterTokenKind::String) {
-            let const_name = parser.string()?;
-            parser.expect_symbol(":")?;
-            parser.expect_symbol(":")?;
-            consts.push(TheoryConst {
-                name: const_name,
-                ty: parser.name_or_string()?,
-            });
+    while parser.is_word("consts") {
+        if parser
+            .tokens
+            .get(parser.position + 1)
+            .is_some_and(|t| t.kind == OuterTokenKind::Word && t.text == "lemma")
+        {
+            parser.position += 1;
+        } else {
+            consts.extend(parser.const_declarations()?);
         }
     }
+    if parser.is_name() {
+        return Err(flat_goal_required());
+    }
     parser.expect_word("lemma")?;
-    parser.name()?;
+    checked_binding(parser.name()?)?;
     parser.expect_symbol(":")?;
     let mut elements = Vec::new();
     while parser.is_word("fixes") || parser.is_word("assumes") {
         if parser.is_word("fixes") {
             parser.position += 1;
-            let mut names = vec![parser.name()?];
+            let mut names = vec![checked_binding(parser.name()?)?];
             while parser.is_name() {
-                names.push(parser.name()?);
+                names.push(checked_binding(parser.name()?)?);
             }
-            elements.push(StatementElement::Fixes { names });
+            elements.push(StatementElement::Fixes { names, ty: None });
         } else {
             parser.position += 1;
-            let assumption = parser.name()?;
+            let assumption = checked_binding(parser.name()?)?;
             parser.expect_symbol(":")?;
             elements.push(StatementElement::Assumes {
                 name: assumption,
-                prop: parser.string()?,
+                props: vec![parser.string()?],
             });
         }
     }
@@ -341,33 +432,38 @@ pub fn parse_theory(text: &str) -> Res<TheoryText> {
     let shows = parser.string()?;
     parser.expect_symbol("(")?;
     parser.expect_word("is")?;
-    parser.string()?;
+    let pattern = parser.string()?;
     parser.expect_symbol(")")?;
     parser.expect_word("proof")?;
     parser.expect_symbol("-")?;
+    if parser.is_word("ML_command") {
+        return Err(flat_goal_required());
+    }
     parser.expect_word("show")?;
-    parser.string()?;
+    let shown = parser.string()?;
+    if shown != shows && !is_whole_goal(std::slice::from_ref(&pattern), &shown) {
+        return Err(flat_goal_required());
+    }
     let is_using_assms = parser.is_word("using");
     if is_using_assms {
         parser.position += 1;
         parser.expect_word("assms")?;
     }
     if parser.is_word("proof") {
-        return Err(Error::Unsupported(
-            "Isabelle's structured Isar proof".into(),
-        ));
+        return Err(flat_goal_required());
     }
     parser.expect_word("by")?;
     let method_start = parser.position;
     while parser.position < parser.tokens.len() && !parser.is_word("qed") {
+        if super::structured::is_command(&parser) {
+            return Err(flat_goal_required());
+        }
         parser.position += 1;
     }
     let method = parser.tokens[method_start..parser.position].to_vec();
     parser.expect_word("qed")?;
     if parser.is_word("lemma") {
-        return Err(Error::Unsupported(
-            "a theory beyond the consts and the one lemma tlapm writes a goal as".into(),
-        ));
+        return Err(flat_goal_required());
     }
     parser.expect_word("end")?;
     if parser.position != parser.tokens.len() {
@@ -480,15 +576,17 @@ mod tests {
         }
         for element in &theory.elements {
             match element {
-                StatementElement::Fixes { names } => {
+                StatementElement::Fixes { names, .. } => {
                     lines.push(format!("fixes {}", names.join(" ")))
                 }
-                StatementElement::Assumes { name, prop } => {
-                    lines.push(format!("assumes {name}: {}", escape(prop)));
-                    lines.push(format!(
-                        "  = {}",
-                        attempt(parse_prop(prop).map(|ast| render_ast(&ast)))
-                    ));
+                StatementElement::Assumes { name, props } => {
+                    for prop in props {
+                        lines.push(format!("assumes {name}: {}", escape(prop)));
+                        lines.push(format!(
+                            "  = {}",
+                            attempt(parse_prop(prop).map(|ast| render_ast(&ast)))
+                        ));
+                    }
                 }
             }
         }
@@ -570,6 +668,31 @@ mod tests {
         .unwrap();
         assert_eq!(theory.method[1].kind, OuterTokenKind::Symbol);
         assert_eq!(theory.method[1].text, "\u{1F600}");
+    }
+
+    #[test]
+    fn projects_only_single_method_goals() {
+        let checked = r#"theory T imports Constant Zenon begin
+            ML_command \<open>writeln ("*** TLAPS PARSED\n");\<close>
+            theorem a: fixes P :: c assumes "P" shows P using assms by assumption end"#;
+        let theory = parse_theory(checked).unwrap();
+        assert!(theory.is_using_assms);
+        assert_eq!(theory.method[0].text, "assumption");
+        let block = r#"theory T imports Constant Zenon begin lemma a: shows "TRUE" (is "PROP ?G")
+            proof - ML_command \<open>writeln "*** TLAPS ENTER 1";\<close>
+            show "PROP ?G" by auto ML_command \<open>writeln "*** TLAPS EXIT 1";\<close> qed end"#;
+        assert_eq!(parse_theory(block).unwrap().method[0].text, "auto");
+        for text in [
+            checked.replace("using assms", "using other"),
+            checked.replace("using assms", "using assms(1)"),
+            checked.replace("using assms", r"using \<open>assms\<close>"),
+            checked.replace("theorem a:", "lemmas r = refl theorem a:"),
+            block.replace(r#"show "PROP ?G""#, r#"show "FALSE""#),
+            block.replace("by auto", r#"by auto have bad: "FALSE" by auto"#),
+            block.replace(r#"writeln "*** TLAPS EXIT 1";"#, r#"error "failure""#),
+        ] {
+            assert!(parse_theory(&text).is_err(), "{text}");
+        }
     }
 
     #[test]

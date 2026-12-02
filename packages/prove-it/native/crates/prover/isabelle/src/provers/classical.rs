@@ -9,6 +9,7 @@ use crate::pure::drule::{make_elim, revcut_rl, thin_rl, zero_var_indexes};
 use crate::pure::goal::select_goal;
 use crate::pure::interrupt::without_limits;
 use crate::pure::logic::{strip_assums_concl, strip_assums_hyp};
+use crate::pure::net::delete_term_safe;
 use crate::pure::object_logic::{atomize_prems_conv, atomize_prems_tac};
 use crate::pure::search::best_first;
 use crate::pure::seq::{list_of_seq, seq_head};
@@ -23,7 +24,9 @@ use crate::pure::tactical::{
     subgoal, then_goal, then_tac,
 };
 use crate::pure::term::{Name, Term, TermNode, aconv, size_of_term};
-use crate::pure::thm::{BiresRule, Thm, assumption, biresolution, nprems, prems_of, rs, rsn};
+use crate::pure::thm::{
+    BiresRule, Thm, assumption, biresolution, concl_of, major_prem_of, nprems, prems_of, rs, rsn,
+};
 use crate::pure::variable::trade;
 
 /// A rule as the user gave it, as the nets use it, and as the complete search duplicates it, each
@@ -266,7 +269,7 @@ pub fn add_unsafe_intro(context: &ClassicalContext, rule: &Thm) -> Res<Claset> {
     })
 }
 
-fn add_unsafe_elim(context: &ClassicalContext, rule: &Thm) -> Res<Claset> {
+pub fn add_unsafe_elim(context: &ClassicalContext, rule: &Thm) -> Res<Claset> {
     let claset: &Claset = &context.claset;
     if nprems(rule) < 1 {
         return Err(error_exn("Ill-formed elimination rule"));
@@ -306,6 +309,107 @@ pub fn add_unsafe_dest(context: &ClassicalContext, rule: &Thm) -> Res<Claset> {
         return Err(error_exn("Ill-formed destruction rule"));
     }
     add_unsafe_elim(context, &make_elim(rule)?)
+}
+
+pub fn add_safe_rule(context: &ClassicalContext, rule: &Thm, is_elim: bool) -> Res<Claset> {
+    let mut claset = (*context.claset).clone();
+    let flat = flat_rule(&context.data, rule)?;
+    let (internal, swapped) = if is_elim {
+        if nprems(rule) == 0 {
+            return Err(error_exn("Ill-formed elimination rule"));
+        }
+        (classical_rule(&context.data, &flat)?, Vec::new())
+    } else {
+        let swapped = swapify(&context.data, std::slice::from_ref(&flat))?;
+        (flat, swapped)
+    };
+    let entry = ClassicalRule {
+        rule: rule.clone(),
+        dup: internal.clone(),
+        dup_swapped: swapped.clone(),
+        internal,
+        swapped,
+    };
+    let entries = if is_elim {
+        &mut claset.safe_es
+    } else {
+        &mut claset.safe_is
+    };
+    if is_member(entries, &entry) {
+        return Ok(claset);
+    }
+    entries.insert(0, entry.clone());
+    let net = if nprems(&entry.internal) == usize::from(is_elim) {
+        &mut claset.safe0
+    } else {
+        &mut claset.safep
+    };
+    let counts = (claset.safe_is.len(), claset.safe_es.len());
+    let rules = std::slice::from_ref(&entry.internal);
+    *net = if is_elim {
+        insert_rules(counts, &[], rules, net)?
+    } else {
+        insert_rules(counts, rules, &entry.swapped, net)?
+    };
+    Ok(claset)
+}
+
+fn delete_entry(
+    net: &mut NetPair<TaggedRule>,
+    rule: &Thm,
+    swapped: &[Thm],
+    is_elim: bool,
+) -> Res<()> {
+    let mut remove = |thm: &Thm, elim| -> Res<()> {
+        let key = if elim {
+            major_prem_of(thm)?
+        } else {
+            concl_of(thm).clone()
+        };
+        let item = TaggedRule {
+            tag: 0,
+            is_elim: elim,
+            rule: thm.clone(),
+        };
+        let rules = if elim { &mut net.elim } else { &mut net.intro };
+        *rules = delete_term_safe(|a, b| aconv(&a.rule.prop, &b.rule.prop), &key, &item, rules);
+        Ok(())
+    };
+    remove(rule, is_elim)?;
+    for thm in swapped {
+        remove(thm, true)?;
+    }
+    Ok(())
+}
+
+pub fn delete_rule(context: &ClassicalContext, rule: &Thm) -> Res<Claset> {
+    let mut claset = (*context.claset).clone();
+    let destruction = make_elim(rule)?;
+    for (rules, safe, elim) in [
+        (&mut claset.safe_is, true, false),
+        (&mut claset.safe_es, true, true),
+        (&mut claset.unsafe_is, false, false),
+        (&mut claset.unsafe_es, false, true),
+    ] {
+        for entry in std::mem::take(rules) {
+            if !aconv(&entry.rule.prop, &rule.prop)
+                && !(elim && aconv(&entry.rule.prop, &destruction.prop))
+            {
+                rules.push(entry);
+                continue;
+            }
+            let net = if !safe {
+                delete_entry(&mut claset.dup, &entry.dup, &entry.dup_swapped, elim)?;
+                &mut claset.r#unsafe
+            } else if nprems(&entry.internal) == usize::from(elim) {
+                &mut claset.safe0
+            } else {
+                &mut claset.safep
+            };
+            delete_entry(net, &entry.internal, &entry.swapped, elim)?;
+        }
+    }
+    Ok(claset)
 }
 
 fn update_wrappers(wrappers: &[Wrapper], wrapper: Wrapper) -> Vec<Wrapper> {
