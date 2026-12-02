@@ -947,7 +947,7 @@ fn get_subscript_key(ir: &Ir, node: NodeId, scope: Option<Index>) -> SubscriptKe
 
 /// Whether a compiled predicate holds, failing on a value that isn't a boolean.
 pub fn holds(machine: &mut Machine<'_>, predicate: &Eval) -> Outcome<bool> {
-    match predicate(machine)? {
+    match machine.reversible(|machine| predicate(machine))? {
         TRUE => Ok(true),
         FALSE => Ok(false),
         _ => Err(Bail("a predicate that isn't a boolean")),

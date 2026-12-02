@@ -9,7 +9,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tla_dap::{Debugger, Filter, Frame, Location, Options, Scope, Variable};
+use tla_dap::{Choice, Debugger, Filter, Frame, Location, Options, Scope, Variable};
 use tla_engine::debug::{Frame as Evaluation, GenerationStep, Observer};
 use tla_engine::machine::UNASSIGNED;
 use tla_ir::{Ir, NodeId, NodeKind, SourceRange};
@@ -318,9 +318,11 @@ impl Observer for Session {
         let mut variables = states
             .iter()
             .map(|state| self.state_variable(store, state, None, level))
+            .enumerate()
             .collect::<Vec<_>>();
-        variables.sort_by(|a, b| a.value.cmp(&b.value));
-        variables.dedup_by(|a, b| a.value == b.value);
+        variables.sort_by(|(_, a), (_, b)| a.value.cmp(&b.value));
+        variables.dedup_by(|(_, a), (_, b)| a.value == b.value);
+        let (positions, mut variables): (Vec<_>, Vec<_>) = variables.into_iter().unzip();
         let width = variables.len().to_string().len();
         for (i, var) in variables.iter_mut().enumerate() {
             var.name = format!(
@@ -350,7 +352,7 @@ impl Observer for Session {
             ),
         );
         let evaluate = self.sources.evaluator(&self.ir, &first, &action.at);
-        let step = self.debugger.inspect_filtered(
+        let choice = self.debugger.inspect_filtered(
             frame,
             Filter::Spec,
             Arc::clone(&evaluate),
@@ -368,8 +370,14 @@ impl Observer for Session {
                 })
             },
         );
-        match predecessor {
-            Some(current) if self.simulation => {
+        match (choice, predecessor) {
+            (Choice::State(position), _) => positions
+                .get(position)
+                .map_or(GenerationStep::Continue, |&i| GenerationStep::Select(i)),
+            (Choice::Trace(position), Some(_)) => {
+                GenerationStep::Rewind(level.saturating_sub(position + 1))
+            }
+            (Choice::Step(step), Some(current)) if self.simulation => {
                 selection::select(&self.ir, store, current, states, step)
             }
             _ => GenerationStep::Continue,
@@ -488,8 +496,20 @@ impl Observer for Session {
         let mut frame = self.frame(action.at.clone(), &eval, self.trace.lock().unwrap().clone());
         frame.name = action.name.clone();
         let evaluate = self.sources.evaluator(&self.ir, &eval, &frame.location);
-        self.debugger.push_frame_with(frame, Some(level), evaluate);
+        self.debugger.push_state(frame, level, evaluate);
         self.debugger.pop_frame();
+    }
+    fn anchor(&self, entering: bool) {
+        self.debugger.anchor(entering);
+    }
+    fn is_resetting(&self) -> bool {
+        self.debugger.is_resetting()
+    }
+    fn reset_reached(&self) -> bool {
+        self.debugger.reset_reached()
+    }
+    fn clear_reset(&self) {
+        self.debugger.clear_reset();
     }
 }
 

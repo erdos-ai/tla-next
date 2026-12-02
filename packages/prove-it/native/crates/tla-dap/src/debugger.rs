@@ -28,6 +28,14 @@ pub enum Filter {
     Unsatisfied,
 }
 
+/// `tlaplus/gotoState` selects by position in the halted frame's first scope or trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Step(Step),
+    State(usize),
+    Trace(usize),
+}
+
 /// How the run was started: `-debugger`'s `nosuspend` and `nohalt`, the workers and the mode.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -104,6 +112,7 @@ struct Breakpoint {
 
 struct StackEntry {
     generation: bool,
+    is_state: bool,
     frame: Frame,
     level: Option<usize>,
     evaluator: Option<Evaluator>,
@@ -138,6 +147,11 @@ struct State {
     stack: Vec<StackEntry>,
     history: Vec<StackEntry>,
     generation_step: Step,
+    generation_choice: Option<Choice>,
+    reverse: Option<bool>,
+    reset: Option<usize>,
+    anchors: usize,
+    inspecting_unsatisfied: bool,
     exiting: bool,
     inspecting_generation: bool,
     frame_ids: Vec<i64>,
@@ -198,6 +212,11 @@ impl Debugger {
             stack: Vec::new(),
             history: Vec::new(),
             generation_step: Step::Continue,
+            generation_choice: None,
+            reverse: None,
+            reset: None,
+            anchors: 0,
+            inspecting_unsatisfied: false,
             exiting: false,
             inspecting_generation: false,
             frame_ids: Vec::new(),
@@ -264,15 +283,52 @@ impl Debugger {
     /// The checking thread enters `frame`, and halts there where a step or a breakpoint says to
     /// (`TLCDebugger.pushFrame`, `haltExecution`).
     pub fn push_frame(&self, frame: Frame) {
-        self.enter(frame, None, None);
+        self.enter(frame, None, None, false);
+    }
+
+    pub fn anchor(&self, entering: bool) {
+        let mut state = self.lock();
+        if entering {
+            state.anchors += 1;
+        } else {
+            state.anchors -= 1;
+        }
+    }
+
+    pub fn is_resetting(&self) -> bool {
+        self.lock().reset.is_some()
+    }
+
+    pub fn reset_reached(&self) -> bool {
+        let mut state = self.lock();
+        let reached = state.reset == Some(state.stack.len());
+        if reached {
+            state.reset = None;
+        }
+        reached
+    }
+
+    pub fn clear_reset(&self) {
+        self.lock().reset = None;
     }
 
     /// A state-level breakpoint's hit condition denotes the state's one-based trace level.
     pub fn push_frame_with(&self, frame: Frame, level: Option<usize>, evaluator: Evaluator) {
-        self.enter(frame, level, Some(evaluator));
+        self.enter(frame, level, Some(evaluator), false);
     }
 
-    fn enter(&self, frame: Frame, level: Option<usize>, evaluator: Option<Evaluator>) {
+    /// TLC skips generated-state frames when reversing.
+    pub fn push_state(&self, frame: Frame, level: usize, evaluator: Evaluator) {
+        self.enter(frame, Some(level), Some(evaluator), true);
+    }
+
+    fn enter(
+        &self,
+        frame: Frame,
+        level: Option<usize>,
+        evaluator: Option<Evaluator>,
+        is_state: bool,
+    ) {
         let mut state = self.lock();
         let stepped = state.step == Step::In
             || state
@@ -280,6 +336,7 @@ impl Debugger {
                 .is_some_and(|depth| state.stack[depth - 1].frame.location == frame.location);
         state.stack.push(StackEntry {
             generation: false,
+            is_state,
             frame,
             level,
             evaluator,
@@ -295,6 +352,7 @@ impl Debugger {
             .into_iter()
             .map(|(frame, evaluator)| StackEntry {
                 generation: false,
+                is_state: false,
                 frame,
                 level: None,
                 evaluator: Some(evaluator),
@@ -305,6 +363,7 @@ impl Debugger {
     pub fn push_generation(&self, frame: Frame, evaluator: Evaluator) {
         self.lock().stack.push(StackEntry {
             generation: true,
+            is_state: false,
             frame,
             level: None,
             evaluator: Some(evaluator),
@@ -326,6 +385,7 @@ impl Debugger {
         if state.halt_violations {
             state.stack.push(StackEntry {
                 generation: false,
+                is_state: false,
                 frame,
                 evaluator: Some(evaluator),
                 level: None,
@@ -347,13 +407,13 @@ impl Debugger {
         filter: Filter,
         evaluator: Evaluator,
         matches: impl FnOnce(&str) -> bool,
-    ) -> Step {
+    ) -> Choice {
         let mut state = self.lock();
         if !state
             .condition(filter)
             .is_some_and(|condition| condition.is_empty() || matches(condition))
         {
-            return Step::Continue;
+            return Choice::Step(Step::Continue);
         }
         let generation = filter == Filter::Spec;
         let parent = if generation && state.stack.last().is_some_and(|entry| entry.generation) {
@@ -363,6 +423,7 @@ impl Debugger {
         };
         state.stack.push(StackEntry {
             generation,
+            is_state: false,
             frame,
             level: None,
             evaluator: Some(evaluator),
@@ -370,9 +431,12 @@ impl Debugger {
         if generation {
             state.inspecting_generation = true;
             state.generation_step = Step::Continue;
+            state.generation_choice = None;
             step_back_capability(&mut state, false);
         }
+        state.inspecting_unsatisfied = !generation;
         state = self.halt(state);
+        state.inspecting_unsatisfied = false;
         if generation {
             state.inspecting_generation = false;
             step_back_capability(&mut state, true);
@@ -380,10 +444,13 @@ impl Debugger {
             if let Some(parent) = parent {
                 state.stack.push(parent);
             }
-            state.generation_step
+            state
+                .generation_choice
+                .take()
+                .unwrap_or(Choice::Step(state.generation_step))
         } else {
             self.pop(state);
-            Step::Continue
+            Choice::Step(Step::Continue)
         }
     }
 
@@ -422,6 +489,7 @@ impl Debugger {
         let level = state.stack.last().and_then(|entry| entry.level);
         state.stack.push(StackEntry {
             generation: false,
+            is_state: false,
             frame,
             level,
             evaluator,
@@ -474,6 +542,15 @@ impl Debugger {
             state = condvar.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         state.halted = false;
+        if let Some(to_start) = state.reverse.take() {
+            // TLC reverses to the parent frame, or to the bottom frame on restart.
+            state.step = Step::In;
+            state.reset = if to_start {
+                Some(0)
+            } else {
+                state.stack.len().checked_sub(2)
+            };
+        }
         state
     }
 
@@ -577,6 +654,41 @@ impl Debugger {
                 self.wake(&mut state);
                 (command == "continue").then(|| Json::object([]))
             }
+            "stepBack" | "reverseContinue" => {
+                if state.halted {
+                    if let Some(reason) = irreversible(&state) {
+                        decline(&mut state, request_seq, command, reason);
+                        return;
+                    }
+                    state.reverse = Some(command == "reverseContinue");
+                    self.wake(&mut state);
+                }
+                None
+            }
+            "tlaplus/gotoState" => {
+                if state.halted {
+                    let choice = if state.inspecting_generation {
+                        arguments
+                            .get("variablesReference")
+                            .and_then(Json::as_i64)
+                            .and_then(|reference| generated_state(&state, reference))
+                    } else {
+                        None
+                    };
+                    if choice.is_some() && !self.options.simulation {
+                        decline(
+                            &mut state,
+                            request_seq,
+                            command,
+                            "selecting a state outside a simulation",
+                        );
+                        return;
+                    }
+                    state.generation_choice = choice;
+                    self.wake(&mut state);
+                }
+                None
+            }
             "continue" => {
                 self.resume(&mut state, Step::Continue);
                 Some(Json::object([]))
@@ -612,19 +724,8 @@ impl Debugger {
                 None
             }
             _ => {
-                let mut response = response(&mut state, request_seq, command, None);
-                if let Json::Object(members) = &mut response {
-                    for (key, value) in members.iter_mut() {
-                        if key == "success" {
-                            *value = Json::Bool(false);
-                        }
-                    }
-                }
-                response.push(
-                    "message",
-                    Json::str(&format!("Unsupported request '{command}'")),
-                );
-                send(&mut state, response);
+                let message = format!("Unsupported request '{command}'");
+                fail(&mut state, request_seq, command, &message);
                 return;
             }
         };
@@ -1194,6 +1295,62 @@ fn response(state: &mut State, request_seq: i64, command: &str, body: Option<Jso
         json.push("body", body);
     }
     json
+}
+
+fn irreversible(state: &State) -> Option<&'static str> {
+    if state.anchors == 0 {
+        Some("reversing outside a next-state action or a checked predicate")
+    } else if state.exiting {
+        Some("reversing from a frame being exited")
+    } else if state.inspecting_unsatisfied {
+        Some("reversing from an unsatisfied action")
+    } else if state.stack.last().is_some_and(|entry| entry.is_state) {
+        Some("reversing from a generated state")
+    } else if state
+        .stack
+        .last()
+        .is_some_and(|entry| entry.frame.exception.is_some())
+    {
+        Some("reversing from a violation or an evaluation error")
+    } else {
+        None
+    }
+}
+
+fn generated_state(state: &State, reference: i64) -> Option<Choice> {
+    let frame = &state.stack.last()?.frame;
+    frame
+        .scopes
+        .iter()
+        .zip(state.scope_ids.first()?)
+        .find_map(|(scope, id)| {
+            let position = state.references.get(id)?.iter().position(|variable| {
+                variable.get("variablesReference").and_then(Json::as_i64) == Some(reference)
+            })?;
+            match scope.name.as_str() {
+                "Successors" | "Initials" => Some(Choice::State(position)),
+                "Trace" => Some(Choice::Trace(position)),
+                _ => None,
+            }
+        })
+}
+
+fn decline(state: &mut State, request_seq: i64, command: &str, reason: &str) {
+    let message = format!("prove-it: not native yet: {reason}");
+    fail(state, request_seq, command, &message);
+}
+
+fn fail(state: &mut State, request_seq: i64, command: &str, message: &str) {
+    let mut json = response(state, request_seq, command, None);
+    if let Json::Object(members) = &mut json {
+        for (key, value) in members.iter_mut() {
+            if key == "success" {
+                *value = Json::Bool(false);
+            }
+        }
+    }
+    json.push("message", Json::str(message));
+    send(state, json);
 }
 
 fn respond(state: &mut State, request_seq: i64, command: &str, body: Option<Json>) {

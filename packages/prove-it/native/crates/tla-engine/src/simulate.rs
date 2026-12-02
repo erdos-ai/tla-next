@@ -952,8 +952,12 @@ impl Run<'_, '_> {
             }
             if let Some(debugger) = machine.debugger()
                 && !self.exploration_initials.is_empty()
+                && let GenerationStep::Select(i) =
+                    debugger.generated(&machine.store, None, &self.exploration_initials)
+                && let Some(state) = self.exploration_initials.get(i).cloned()
             {
-                debugger.generated(&machine.store, None, &self.exploration_initials);
+                self.exploration_initials.clear();
+                self.exploration_initials.push(state);
             }
         }
         let initial = if is_exploring {
@@ -1028,14 +1032,16 @@ impl Run<'_, '_> {
                         has_states: false,
                     });
                 }
-                let walked = actions[index](machine, &mut |machine: &mut Machine<'_>| {
-                    if let Some(debugger) = machine.debugger()
-                        && let Some(predecessors) = &predecessors
-                        && !machine.next().contains(&UNASSIGNED)
-                    {
-                        debugger.state(&machine.store, machine.next(), predecessors);
-                    }
-                    self.visit(machine, &current, epoch, (level_id, next_level_id))
+                let walked = machine.reversible(|machine| {
+                    actions[index](machine, &mut |machine: &mut Machine<'_>| {
+                        if let Some(debugger) = machine.debugger()
+                            && let Some(predecessors) = &predecessors
+                            && !machine.next().contains(&UNASSIGNED)
+                        {
+                            debugger.state(&machine.store, machine.next(), predecessors);
+                        }
+                        self.visit(machine, &current, epoch, (level_id, next_level_id))
+                    })
                 });
                 if let Some(generate) = machine.generate.take() {
                     *random = generate.random;
@@ -1116,14 +1122,18 @@ impl Run<'_, '_> {
                 GenerationStep::Continue
             };
             drop(generation);
-            if choice == GenerationStep::Out {
-                if path.length == 1 {
-                    return Ok(false);
-                }
-                path.length -= 1;
-                path.ids.truncate(path.length * path.width);
-                path.actions.pop();
-                machine.simulation.steps.pop();
+            let rewound = match choice {
+                GenerationStep::Out if path.length == 1 => return Ok(false),
+                GenerationStep::Out => Some(path.length - 1),
+                // TLC's `gotoState` retains the selected trace state's predecessors.
+                GenerationStep::Rewind(level) if (1..=path.length).contains(&level) => Some(level),
+                _ => None,
+            };
+            if let Some(level) = rewound {
+                path.length = level;
+                path.ids.truncate(level * path.width);
+                path.actions.truncate(level - 1);
+                machine.simulation.steps.truncate(level - 1);
                 random.next_index(1);
                 continue;
             }

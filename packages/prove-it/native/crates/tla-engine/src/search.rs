@@ -3044,9 +3044,11 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
                 machine.next.fill(UNASSIGNED);
                 machine.reset_assigned();
                 let mut next = Vec::new();
-                let walked = action(machine, &mut |machine: &mut Machine<'_>| {
-                    next.push(machine.next().to_vec());
-                    Ok(())
+                let walked = machine.reversible(|machine| {
+                    action(machine, &mut |machine: &mut Machine<'_>| {
+                        next.push(machine.next().to_vec());
+                        Ok(())
+                    })
                 });
                 walked.map_err(|bail| self.note_next_error(bail))?;
                 self.dfid_batch_size = next.len();
@@ -3073,8 +3075,10 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
             match actions {
                 None => {
                     let next = context.next.as_ref().expect("a next-state relation");
-                    let walked = next(machine, &mut |machine: &mut Machine<'_>| {
-                        self.visit_successor(machine, context)
+                    let walked = machine.reversible(|machine| {
+                        next(machine, &mut |machine: &mut Machine<'_>| {
+                            self.visit_successor(machine, context)
+                        })
                     });
                     self.check_pending(machine, context)?;
                     walked.map_err(|bail| self.note_next_error(bail))?;
@@ -3091,8 +3095,10 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
                     }
                     for (position, action) in actions.iter().enumerate() {
                         self.action = position as u32;
-                        let walked = action(machine, &mut |machine: &mut Machine<'_>| {
-                            self.visit_successor(machine, context)
+                        let walked = machine.reversible(|machine| {
+                            action(machine, &mut |machine: &mut Machine<'_>| {
+                                self.visit_successor(machine, context)
+                            })
                         });
                         self.check_pending(machine, context)?;
                         walked.map_err(|bail| self.note_next_error(bail))?;

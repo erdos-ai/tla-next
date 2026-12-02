@@ -32,6 +32,14 @@ The reference implementations are `tlc2.tool.impl.DebugTool`, `tlc2.debug.TLCDeb
   Expand a nonzero `variablesReference` to inspect the members of a compound TLA+ value.
 - The Spec exception filter stops after state generation. The Unsatisfied filter stops when
   an action predicate fails. The client can supply a TLA+ condition for each filter.
+- `stepBack` evaluates the frame below the current one again, and `reverseContinue`
+  evaluates the whole action or checked predicate again. The adapter declines reversing
+  outside an action or a checked predicate, from a frame being exited, an unsatisfied action,
+  a generated state, a violation or an evaluation error, where TLC loses track of its stack.
+- In simulation, `tlaplus/gotoState` continues from a selected initial state or successor, or
+  truncates the behavior at a selected trace state. Model checking declines it.
+- The debug console evaluates `repl` expressions in the selected frame, like watch
+  expressions. TLC does not forward the console to the checker's standard input.
 - The CLI forwards checker output as DAP `output` events. A newly attached client receives
   the output buffered since the listener started.
 
@@ -40,5 +48,4 @@ exchange DAP messages over a TCP socket.
 
 ## Remaining upstream features
 
-Reverse evaluation, `gotoState` in simulation, and input piped from the debug console
-are still open. The TCP listener requires a file-system host.
+The TCP listener requires a file-system host.

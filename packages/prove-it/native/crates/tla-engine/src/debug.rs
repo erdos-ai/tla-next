@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tla_ir::NodeId;
 use tla_values::store::{KIND_INT, Outcome};
-use tla_values::{Id, Store};
+use tla_values::{Bail, Id, Store};
 
 use crate::compile::LEVEL_SLOT;
 use crate::machine::{Eval, Machine, UNASSIGNED};
@@ -26,7 +26,11 @@ pub enum GenerationStep {
     Continue,
     Select(usize),
     Out,
+    /// Trace levels are one-based.
+    Rewind(usize),
 }
+
+pub(crate) const RESET: &str = "the debugger reversed the evaluation";
 
 pub trait Observer: Send + Sync {
     fn begin_generation(&self, frame: &Frame<'_>);
@@ -46,6 +50,10 @@ pub trait Observer: Send + Sync {
     ) -> GenerationStep;
     fn trace(&self, store: &Store, states: &[Vec<Id>]);
     fn state(&self, store: &Store, state: &[Id], predecessors: &[Vec<Id>]);
+    fn anchor(&self, entering: bool);
+    fn is_resetting(&self) -> bool;
+    fn reset_reached(&self) -> bool;
+    fn clear_reset(&self);
 }
 
 pub(crate) enum Binding {
@@ -64,6 +72,37 @@ pub(crate) struct Site {
 }
 
 pub(crate) struct Generation(Arc<dyn Observer>);
+
+struct Saved {
+    next: Vec<Id>,
+    locals: Vec<Id>,
+    stack: usize,
+    depth: u32,
+    assigned: u32,
+    held: Vec<Option<(Id, Option<crate::compile::lazy::Lazy>)>>,
+}
+
+impl Saved {
+    fn of(machine: &Machine<'_>) -> Self {
+        Saved {
+            next: machine.next.clone(),
+            locals: machine.locals.clone(),
+            stack: machine.stack.len(),
+            depth: machine.depth,
+            assigned: machine.assigned,
+            held: machine.held.clone(),
+        }
+    }
+
+    fn restore(&self, machine: &mut Machine<'_>) {
+        machine.next.clone_from(&self.next);
+        machine.locals.clone_from(&self.locals);
+        machine.stack.truncate(self.stack);
+        machine.depth = self.depth;
+        machine.assigned = self.assigned;
+        machine.held.clone_from(&self.held);
+    }
+}
 
 impl Drop for Generation {
     fn drop(&mut self) {
@@ -157,10 +196,33 @@ impl Machine<'_> {
         }
     }
 
+    // TLC restarts evaluation at the `DebugTool.isValid` and `getNextStates` boundaries.
+    pub(crate) fn reversible<T>(
+        &mut self,
+        mut run: impl FnMut(&mut Self) -> Outcome<T>,
+    ) -> Outcome<T> {
+        let Some(observer) = self.active_observer().cloned() else {
+            return run(self);
+        };
+        observer.anchor(true);
+        let saved = Saved::of(self);
+        let result = loop {
+            match run(self) {
+                Err(Bail(RESET)) => {
+                    observer.clear_reset();
+                    saved.restore(self);
+                }
+                result => break result,
+            }
+        };
+        observer.anchor(false);
+        result
+    }
+
     pub(crate) fn with_debug_frame<T>(
         &mut self,
         site: &Site,
-        run: impl FnOnce(&mut Self) -> Outcome<T>,
+        mut run: impl FnMut(&mut Self) -> Outcome<T>,
     ) -> Outcome<T> {
         let Some(observer) = self
             .program
@@ -173,20 +235,33 @@ impl Machine<'_> {
         if self.debug_node == Some(site.node) {
             return run(self);
         }
-        self.inspect(site, |frame| observer.enter(site.node, frame));
-        let outer = self.debug_node.replace(site.node);
-        self.debug_exception = false;
-        let result = run(self);
-        if let Err(error) = &result
-            && !self.debug_exception
-            && crate::search::is_noted_failure(error.0)
-        {
-            self.inspect(site, |frame| observer.exception(site.node, frame, error.0));
-            self.debug_exception = true;
+        let saved = Saved::of(self);
+        loop {
+            self.inspect(site, |frame| observer.enter(site.node, frame));
+            let outer = self.debug_node.replace(site.node);
+            self.debug_exception = false;
+            let result = if observer.is_resetting() {
+                Err(Bail(RESET))
+            } else {
+                run(self)
+            };
+            if let Err(error) = &result
+                && !self.debug_exception
+                && crate::search::is_noted_failure(error.0)
+            {
+                self.inspect(site, |frame| observer.exception(site.node, frame, error.0));
+                self.debug_exception = true;
+            }
+            observer.exit();
+            self.debug_node = outer;
+            if !observer.is_resetting() {
+                return result;
+            }
+            if !observer.reset_reached() {
+                return Err(Bail(RESET));
+            }
+            saved.restore(self);
         }
-        observer.exit();
-        self.debug_node = outer;
-        result
     }
 
     pub(crate) fn debug_violation(&mut self, node: NodeId, is_init: bool, message: &str) {

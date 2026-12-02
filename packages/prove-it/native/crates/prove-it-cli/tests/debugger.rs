@@ -131,6 +131,18 @@ impl Client {
     }
 
     fn request(&mut self, command: &str, args: Json) -> Json {
+        let msg = self.respond(command, args);
+        assert_eq!(msg.get("success"), Some(&Json::Bool(true)), "{msg:?}");
+        msg.get("body").cloned().unwrap_or(Json::Null)
+    }
+
+    fn refused(&mut self, command: &str, args: Json) -> String {
+        let msg = self.respond(command, args);
+        assert_eq!(msg.get("success"), Some(&Json::Bool(false)), "{msg:?}");
+        msg.get("message").unwrap().as_str().unwrap().to_string()
+    }
+
+    fn respond(&mut self, command: &str, args: Json) -> Json {
         self.seq += 1;
         wire::write_message(
             &mut self.stream,
@@ -145,8 +157,7 @@ impl Client {
         loop {
             let msg = self.read();
             if msg.get("request_seq").and_then(Json::as_i64) == Some(self.seq) {
-                assert_eq!(msg.get("success"), Some(&Json::Bool(true)), "{msg:?}");
-                return msg.get("body").cloned().unwrap_or(Json::Null);
+                return msg;
             }
             self.events.push(msg);
         }
@@ -182,7 +193,19 @@ impl Client {
     }
 
     fn resume(&mut self, command: &str) -> Json {
-        self.request(command, Json::object([("threadId", Json::int(0))]));
+        self.resume_with(command, Json::object([("threadId", Json::int(0))]))
+    }
+
+    fn goto_state(&mut self, state: &Json) -> Json {
+        let reference = state.get("variablesReference").unwrap().clone();
+        self.resume_with(
+            "tlaplus/gotoState",
+            Json::object([("variablesReference", reference)]),
+        )
+    }
+
+    fn resume_with(&mut self, command: &str, args: Json) -> Json {
+        self.request(command, args);
         // Launch can announce an earlier stop. A new halt follows the resume response.
         self.events
             .retain(|event| event.get("event").and_then(Json::as_str) != Some("stopped"));
@@ -605,4 +628,160 @@ fn inspects_compound_operator_arguments() {
     );
     client.request("disconnect", Json::object([]));
     check.finish(0, "1 distinct states found");
+}
+
+fn top(client: &mut Client) -> ([i64; 3], usize) {
+    let frames = client.frames();
+    (position(&frames[0]), frames.len())
+}
+
+#[test]
+fn reverses_the_evaluation_of_an_action() {
+    let (mut check, mut client) = Check::start("M.tla", "M.cfg", &[]);
+    let refused = client.refused("stepBack", Json::object([("threadId", Json::int(0))]));
+    assert_eq!(
+        refused,
+        "prove-it: not native yet: reversing outside a next-state action or a checked predicate"
+    );
+    client.breakpoints(
+        "M.tla",
+        vec![Json::object([
+            ("line", Json::int(6)),
+            ("column", Json::int(18)),
+        ])],
+    );
+    client.resume("continue");
+    assert_eq!(top(&mut client), ([6, 18, 28], 5));
+    for (command, position, depth) in [
+        ("stepIn", [6, 23, 28], 6),
+        ("stepBack", [6, 18, 28], 5),
+        ("stepBack", [6, 9, 14], 4),
+        ("stepBack", [6, 9, 28], 3),
+        ("reverseContinue", [6, 9, 28], 3),
+        ("stepIn", [6, 9, 14], 4),
+        ("continue", [6, 18, 28], 5),
+    ] {
+        client.resume(command);
+        assert_eq!(top(&mut client), (position, depth), "{command}");
+    }
+    let frames = client.frames();
+    let x = client.evaluate(&frames[0], "watch", "x");
+    assert_eq!(x.get("result").and_then(Json::as_str), Some("0"));
+    client.breakpoints("M.tla", Vec::new());
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "3 distinct states found");
+}
+
+#[test]
+fn simulation_goes_to_a_selected_state() {
+    let (mut check, mut client) = Check::start(
+        "Choose.tla",
+        "Choose.cfg",
+        &["-simulate", "num=1", "-seed", "4", "-depth", "6"],
+    );
+    client.exception_filter("SpecBreakpointsFilter", "TRUE");
+    client.resume("continue");
+    for (scope, index, trace) in [
+        ("Initials", 0, vec![("0", "0")]),
+        ("Successors", 1, vec![("1", "1"), ("0", "0")]),
+        ("Successors", 0, vec![("2", "1"), ("1", "1"), ("0", "0")]),
+        ("Trace", 1, vec![("1", "1"), ("0", "0")]),
+        ("Trace", 0, vec![("1", "1"), ("0", "0")]),
+    ] {
+        let frames = client.frames();
+        let scopes = client.scopes(&frames[0]);
+        let states = client.variables(named(&scopes, scope));
+        client.goto_state(&states[index]);
+        let frames = client.frames();
+        let scopes = client.scopes(&frames[0]);
+        let states = client.variables(named(&scopes, "Trace"));
+        let values: Vec<_> = states
+            .iter()
+            .map(|state| {
+                let state = client.variables(state);
+                ["x", "y"].map(|name| {
+                    named(&state, name)
+                        .get("value")
+                        .and_then(Json::as_str)
+                        .unwrap()
+                        .to_string()
+                })
+            })
+            .collect();
+        let expected: Vec<_> = trace
+            .iter()
+            .map(|(x, y)| [x.to_string(), y.to_string()])
+            .collect();
+        assert_eq!(values, expected, "{scope} {index}");
+    }
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "Finished in");
+}
+
+#[test]
+fn model_checking_declines_to_go_to_a_generated_state() {
+    let (mut check, mut client) = Check::start("Guard.tla", "Guard.cfg", &[]);
+    client.exception_filter("SpecBreakpointsFilter", "TRUE");
+    client.resume("continue");
+    let frames = client.frames();
+    let scopes = client.scopes(&frames[0]);
+    let initials = client.variables(named(&scopes, "Initials"));
+    let reference = initials[0].get("variablesReference").unwrap().clone();
+    let refused = client.refused(
+        "tlaplus/gotoState",
+        Json::object([("variablesReference", reference)]),
+    );
+    assert_eq!(
+        refused,
+        "prove-it: not native yet: selecting a state outside a simulation"
+    );
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "2 distinct states found");
+}
+
+#[test]
+fn evaluates_debug_console_input_in_the_selected_frame() {
+    let (mut check, mut client) = Check::start("M.tla", "M.cfg", &[]);
+    client.breakpoints(
+        "M.tla",
+        vec![Json::object([
+            ("line", Json::int(6)),
+            ("column", Json::int(18)),
+        ])],
+    );
+    client.resume("continue");
+    let frames = client.frames();
+    for (input, result) in [
+        ("x + 1", "1"),
+        (r"{1, 2} \cup {Limit}", "{1, 2, 5}"),
+        (
+            "1 +",
+            r#"Syntax error while parsing breakpoint expression \"1 +\""#,
+        ),
+    ] {
+        let value = client.evaluate(&frames[0], "repl", input);
+        assert_eq!(value.get("result").and_then(Json::as_str), Some(result));
+    }
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "3 distinct states found");
+}
+
+#[test]
+fn reverses_the_evaluation_of_an_invariant() {
+    let (mut check, mut client) = Check::start("M.tla", "M.cfg", &[]);
+    client.breakpoints("M.tla", vec![Json::object([("line", Json::int(8))])]);
+    client.resume("continue");
+    for (command, position) in [
+        ("stepIn", [8, 5, 6]),
+        ("stepBack", [8, 5, 14]),
+        ("stepBack", [9, 8, 17]),
+        ("reverseContinue", [9, 8, 17]),
+        ("stepIn", [8, 5, 14]),
+    ] {
+        client.resume(command);
+        assert_eq!(top(&mut client).0, position, "{command}");
+    }
+    client.breakpoints("M.tla", Vec::new());
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "3 distinct states found");
 }
