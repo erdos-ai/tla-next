@@ -2,7 +2,9 @@
 // z3-license.txt.
 use prove_num::Rational;
 
+use crate::lp::constraints::ConstraintKind;
 use crate::lp::lar_solver::LarSolver;
+use crate::lp::nla_factorization::OrderFactors;
 
 pub const THROTTLE_ORDER_LEMMA: u32 = 0;
 pub const THROTTLE_BINOMIAL_SIGN_LEMMA: u32 = 1;
@@ -71,33 +73,28 @@ impl NlaThrottle {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn insert_order(
         lra: &mut LarSolver<'_>,
         kind: u32,
         ac_var: usize,
-        a: usize,
-        c_sign: &Rational,
-        c: usize,
+        ac: &OrderFactors,
         bd_var: usize,
-        b_var: usize,
-        d_sign: &Rational,
-        d: usize,
-        ab_cmp: i32,
+        bd: &OrderFactors,
+        ab_cmp: ConstraintKind,
     ) -> bool {
-        let last = (pack_rational_sign(d_sign) << 24)
-            | ((get_var_key(d) & 0xffff) << 8)
+        let last = (pack_rational_sign(&bd.divisor_sign) << 24)
+            | ((get_var_key(bd.divisor) & 0xffff) << 8)
             | ((ab_cmp as u32) & 0xff);
         NlaThrottle::insert_new(
             lra,
             &[
                 kind,
                 get_var_key(ac_var),
-                get_var_key(a),
-                pack_rational_sign(c_sign),
-                get_var_key(c),
+                get_var_key(ac.quotient.variable),
+                pack_rational_sign(&ac.divisor_sign),
+                get_var_key(ac.divisor),
                 get_var_key(bd_var),
-                get_var_key(b_var),
+                get_var_key(bd.quotient.variable),
                 last,
             ],
         )
@@ -149,6 +146,7 @@ impl NlaThrottle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lp::nla_factorization::mk_factor;
 
     #[test]
     fn throttles_a_repeated_signature_until_the_scope_is_popped() {
@@ -176,15 +174,29 @@ mod tests {
             &mut lra,
             THROTTLE_ORDER_LEMMA,
             1,
+            &OrderFactors {
+                quotient: mk_factor(2, false),
+                divisor: 3,
+                divisor_sign: Rational::minus_one(),
+            },
+            4,
+            &OrderFactors {
+                quotient: mk_factor(5, false),
+                divisor: 6,
+                divisor_sign: Rational::one(),
+            },
+            -1,
+        ));
+        assert!(!lra.insert_nla_throttle_seen([
+            THROTTLE_ORDER_LEMMA,
+            1,
             2,
-            &Rational::minus_one(),
+            255,
             3,
             4,
             5,
-            &Rational::one(),
-            6,
-            -1,
-        ));
+            0x0100_06ff
+        ]));
         assert_eq!(lra.settings().stats.nla_throttled_lemmas, 1);
         lra.pop(1);
         assert!(!NlaThrottle::insert_monotone(

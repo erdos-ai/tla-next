@@ -112,6 +112,11 @@ struct Path {
     child: Option<usize>,
 }
 
+struct PatternPaths {
+    steps: Vec<Path>,
+    by_var: Vec<Vec<usize>>,
+}
+
 #[derive(Clone, Debug)]
 struct PathTree {
     label: Decl,
@@ -593,32 +598,21 @@ impl Context {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the parameters of the TypeScript method, with the matcher and the paths"
-    )]
     fn mam_update_pp(
         &mut self,
         mam: MamKind,
-        input_first_hash: u32,
-        input_second_hash: u32,
-        input_first: usize,
-        input_second: usize,
+        first: usize,
+        second: usize,
         paths: &[Path],
         mp: &MultiPattern,
     ) -> Result<(), SmtError> {
-        let is_swapped = input_first_hash > input_second_hash;
-        let (first_hash, second_hash) = if is_swapped {
-            (input_second_hash, input_first_hash)
+        let first_hash = self.get_label_hash(mam, paths[first].label);
+        let second_hash = self.get_label_hash(mam, paths[second].label);
+        let (key, first, second) = if first_hash > second_hash {
+            (second_hash * 64 + first_hash, second, first)
         } else {
-            (input_first_hash, input_second_hash)
+            (first_hash * 64 + second_hash, first, second)
         };
-        let (first, second) = if is_swapped {
-            (input_second, input_first)
-        } else {
-            (input_first, input_second)
-        };
-        let key = first_hash * 64 + second_hash;
         let matcher = self.qmanager.mam_mut(mam);
         if let Entry::Vacant(entry) = matcher.pp.entry(key) {
             entry.insert([None, None]);
@@ -635,18 +629,13 @@ impl Context {
         self.mam_insert_pp_path(mam, key, 1, paths, second, mp)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the parameters of the TypeScript method, with the matcher and the paths"
-    )]
     fn mam_update_filters(
         &mut self,
         mam: MamKind,
         pattern: Expr,
         parent_path: Option<usize>,
         pattern_index: usize,
-        var_paths: &mut [Vec<usize>],
-        paths: &mut Vec<Path>,
+        paths: &mut PatternPaths,
         mp: &MultiPattern,
     ) -> Result<(), SmtError> {
         let num_args = self.m.get_num_args(pattern);
@@ -667,7 +656,7 @@ impl Context {
         let label = self.m.decls[pattern as usize];
         for index in 0..num_args {
             let child = self.m.get_arg(pattern, index);
-            paths.push(Path {
+            paths.steps.push(Path {
                 label,
                 arg_index: index as u32,
                 ground_arg_index: if ground_arg_index == -1 {
@@ -679,22 +668,20 @@ impl Context {
                 pattern_index,
                 child: parent_path,
             });
-            let path = paths.len() - 1;
+            let path = paths.steps.len() - 1;
             if self.m.kinds[child as usize] == KIND_VAR {
                 let var_index = self.m.values[child as usize] as usize;
                 let mut is_found = false;
-                for existing in var_paths[var_index].clone() {
-                    if is_equal_path(paths, path, existing) {
+                for &existing in &paths.by_var[var_index] {
+                    if is_equal_path(&paths.steps, path, existing) {
                         is_found = true;
                     }
-                    self.mam_update_plbls(mam, paths[existing].label);
-                    self.mam_update_plbls(mam, paths[path].label);
-                    let existing_hash = self.get_label_hash(mam, paths[existing].label);
-                    let path_hash = self.get_label_hash(mam, paths[path].label);
-                    self.mam_update_pp(mam, existing_hash, path_hash, existing, path, paths, mp)?;
+                    self.mam_update_plbls(mam, paths.steps[existing].label);
+                    self.mam_update_plbls(mam, paths.steps[path].label);
+                    self.mam_update_pp(mam, existing, path, &paths.steps, mp)?;
                 }
                 if !is_found {
-                    var_paths[var_index].push(path);
+                    paths.by_var[var_index].push(path);
                 }
                 continue;
             }
@@ -705,7 +692,7 @@ impl Context {
                 self.mam_update_plbls(mam, label);
                 let label_hash = self.get_label_hash(mam, label);
                 let node_hash = self.get_lbl_hash(mam, node) as u32;
-                self.mam_update_pc(mam, label_hash, node_hash, paths, path, mp)?;
+                self.mam_update_pc(mam, label_hash, node_hash, &paths.steps, path, mp)?;
                 continue;
             }
             let child_label = self.m.decls[child as usize];
@@ -713,8 +700,8 @@ impl Context {
             self.mam_update_clbls(mam, child_label);
             let label_hash = self.get_label_hash(mam, label);
             let child_hash = self.get_label_hash(mam, child_label);
-            self.mam_update_pc(mam, label_hash, child_hash, paths, path, mp)?;
-            self.mam_update_filters(mam, child, Some(path), pattern_index, var_paths, paths, mp)?;
+            self.mam_update_pc(mam, label_hash, child_hash, &paths.steps, path, mp)?;
+            self.mam_update_filters(mam, child, Some(path), pattern_index, paths, mp)?;
         }
         Ok(())
     }
@@ -753,10 +740,12 @@ impl Context {
                 "a pattern has a variable of an outer quantifier".into(),
             ));
         }
-        let mut var_paths: Vec<Vec<usize>> = vec![Vec::new(); num_decls];
-        let mut paths = Vec::new();
+        let mut paths = PatternPaths {
+            steps: Vec::new(),
+            by_var: vec![Vec::new(); num_decls],
+        };
         for (index, pattern) in patterns.iter().enumerate() {
-            self.mam_update_filters(mam, *pattern, None, index, &mut var_paths, &mut paths, &mp)?;
+            self.mam_update_filters(mam, *pattern, None, index, &mut paths, &mp)?;
         }
         self.mam_collect_ground_exprs(mam, quantifier, patterns)?;
         self.qmanager.mam_mut(mam).new_patterns.push(mp);

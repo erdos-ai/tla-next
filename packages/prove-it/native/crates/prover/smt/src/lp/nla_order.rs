@@ -9,7 +9,9 @@ use crate::lp::constraints::{
 };
 use crate::lp::lar_term::LarTerm;
 use crate::lp::nla_core::{NLA_PARAMS, Nla};
-use crate::lp::nla_factorization::{Factor, Factorization, get_factor_sign, mk_factor};
+use crate::lp::nla_factorization::{
+    Factor, Factorization, OrderFactors, get_factor_sign, mk_factor,
+};
 use crate::lp::nla_throttle::{NlaThrottle, THROTTLE_BINOMIAL_SIGN_LEMMA, THROTTLE_ORDER_LEMMA};
 use crate::lp::nla_types::{
     LemmaBuilder, get_rat_sign, mk_ineq, mk_term_ineq, negate_kind, sign_to_rat,
@@ -142,24 +144,32 @@ impl Order {
         let b_times_d_sign = nla.val_factor(b).mul(&d_sign);
         let comparison = ac_value.compare(&bd_value);
         let factor_comparison = a_times_c_sign.compare(&b_times_d_sign);
-        if comparison != Ordering::Less && factor_comparison == Ordering::Less {
-            Order::generate_mon_ol(nla, ac, a, &c_sign, c, bd, b, &d_sign, d, KIND_LT);
+        let ab_cmp = if comparison != Ordering::Less && factor_comparison == Ordering::Less {
+            KIND_LT
         } else if comparison != Ordering::Greater && factor_comparison == Ordering::Greater {
-            Order::generate_mon_ol(nla, ac, a, &c_sign, c, bd, b, &d_sign, d, KIND_GT);
-        }
+            KIND_GT
+        } else {
+            return;
+        };
+        let ac_factors = OrderFactors {
+            quotient: mk_factor(a, false),
+            divisor: c,
+            divisor_sign: c_sign,
+        };
+        let bd_factors = OrderFactors {
+            quotient: *b,
+            divisor: d,
+            divisor_sign: d_sign,
+        };
+        Order::generate_mon_ol(nla, ac, &ac_factors, bd, &bd_factors, ab_cmp);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn generate_mon_ol(
         nla: &mut Nla<'_, '_>,
         ac: usize,
-        a: usize,
-        c_sign: &Rational,
-        c: usize,
+        ac_factors: &OrderFactors,
         bd: usize,
-        b: &Factor,
-        d_sign: &Rational,
-        d: usize,
+        bd_factors: &OrderFactors,
         ab_cmp: ConstraintKind,
     ) {
         let ac_var = nla.emons.monics[ac].variable;
@@ -168,24 +178,26 @@ impl Order {
             nla.lra,
             THROTTLE_ORDER_LEMMA,
             ac_var,
-            a,
-            c_sign,
-            c,
+            ac_factors,
             bd_var,
-            b.variable,
-            d_sign,
-            d,
+            bd_factors,
             ab_cmp,
         ) {
             return;
         }
+        let c = ac_factors.divisor;
+        let c_sign = &ac_factors.divisor_sign;
+        let b = &bd_factors.quotient;
         let lemma = LemmaBuilder::new(nla);
         let term = LarTerm::from_entries([(c, c_sign)]);
         lemma.add_ineq(nla, mk_term_ineq(term, KIND_LE, Rational::zero()));
         lemma.explain_var(nla, c);
         let term = LarTerm::from_entries([
-            (a, c_sign),
-            (b.variable, &d_sign.mul(&get_factor_sign(b)).neg()),
+            (ac_factors.quotient.variable, c_sign),
+            (
+                b.variable,
+                &bd_factors.divisor_sign.mul(&get_factor_sign(b)).neg(),
+            ),
         ]);
         lemma.add_ineq(
             nla,
@@ -196,7 +208,7 @@ impl Order {
         lemma.add_ineq(nla, mk_term_ineq(term, ab_cmp, Rational::zero()));
         lemma.explain_monic(nla, bd);
         lemma.explain_factor(nla, b);
-        lemma.explain_var(nla, d);
+        lemma.explain_var(nla, bd_factors.divisor);
     }
 
     fn order_lemma_on_ac_and_bc(

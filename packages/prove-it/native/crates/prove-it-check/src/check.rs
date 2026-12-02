@@ -10,6 +10,7 @@ use tla_engine::search::{
     Continued, ContinuedTrace, Delegated, ErrorSite, HostFiles, JsonFiles, LeftStartup,
     MINIMUM_SHARED_LEVEL, Reporter, SearchOutcome, Settings, Violation, ViolationKind, search,
 };
+use tla_ir::{StartupCheck, StartupEvaluation};
 use tla_live::{Liveness, Verdict};
 use tla_values::print::{is_printable, is_printable_normalized, write_value};
 use tla_values::{Id, Store};
@@ -83,7 +84,7 @@ pub fn run(args: &[String], output: &mut Output<'_>) -> i32 {
     if let Some(status) = crate::repl::run_session(args, output) {
         return status;
     }
-    crate::transaction::run(output, |staged| run_in_place(args, staged))
+    crate::transaction::run(output, |staged| run_in_place(args, staged)).status()
 }
 
 fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
@@ -397,7 +398,7 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
     let mut exit_codes = Vec::new();
     let mut printed = false;
     for (path, given) in &paths {
-        let (code, _, is_printed) = crate::transaction::run_scoped(output, |staged| {
+        let outcome = crate::transaction::run(output, |staged| {
             let _tokens = tla_front::lexer::SharedTokens::start();
             let mut printer = Printer::new(parsed.has("-tool"), !parsed.has("-nowarning"), staged);
             printer.suppressed = parsed.get_codes("-suppressMessages");
@@ -447,8 +448,8 @@ fn check_specs(args: &[String], java: &Java, is_tlc: bool, output: &mut Output<'
             }
             exit_code
         });
-        printed |= is_printed;
-        exit_codes.push(code);
+        printed |= outcome.printed();
+        exit_codes.push(outcome.status());
     }
     exit_codes
         .into_iter()
@@ -1095,36 +1096,18 @@ impl Reporter for Relay<'_> {
             })
     }
 
-    fn confirm_startup(
-        &mut self,
-        failed: &[bool],
-        unworded: &[bool],
-        limited: &[bool],
-        unwarned: &[bool],
-        effects: &[(usize, bool)],
-    ) -> Result<(), String> {
-        self.failed_startup = failed.to_vec();
-        if !failed.contains(&true)
-            && !unworded.contains(&true)
-            && !limited.contains(&true)
-            && !unwarned.contains(&true)
+    fn confirm_startup(&mut self, definitions: &[StartupEvaluation]) -> Result<(), String> {
+        self.failed_startup = definitions.iter().map(StartupEvaluation::failed).collect();
+        if definitions
+            .iter()
+            .all(|entry| entry.check == StartupCheck::None && !entry.unworded)
         {
             return Ok(());
         }
         Rebuilder::new(self.ir)
             .and_then(|mut rebuilder| {
                 rebuilder.set_workers(self.workers);
-                rebuilder.set_searched_failing(failed);
-                rebuilder.set_searched_effects(effects);
-                rebuilder.set_searched_limited(limited);
-                rebuilder.set_searched_unwarned(unwarned);
-                rebuilder.set_searched_printed(
-                    &effects
-                        .iter()
-                        .map(|&(printed, _)| printed)
-                        .collect::<Vec<_>>(),
-                );
-                rebuilder.set_searched_unworded(unworded);
+                rebuilder.set_searched_startup(definitions);
                 rebuilder.confirm_startup()
             })
             .map_err(|Unsupported(reason)| format!("a startup definition that fails: {reason}"))

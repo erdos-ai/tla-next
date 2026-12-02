@@ -19,7 +19,8 @@ use tla_values::{JAVA_PROPERTY_PREFIX, NAMED_REGISTER_PREFIX, is_settable_proper
 
 use tla_ir::{
     Bound, Builtin, Definition, DefinitionForm, EvaluatedDefinition, Index, Ir, Name, NodeId,
-    NodeKind, Param, PathStep, Pattern, Resolution, ScopeBinding, TextId,
+    NodeKind, Param, PathStep, Pattern, Resolution, ScopeBinding, StartupCheck, StartupEvaluation,
+    TextId,
 };
 
 use tla_values::store::NO_VALUE;
@@ -955,7 +956,6 @@ pub struct Evaluator<'ir> {
     /// The warning-only startup definitions the search failed on before any warning other than
     /// at a limit of its own, which TLC may compute and warn on as it starts.
     searched_unwarned: HashSet<NodeId>,
-    searched_printed: HashMap<NodeId, usize>,
     searched_effects: HashMap<NodeId, (usize, bool)>,
     searched_unworded: HashSet<NodeId>,
     pub(crate) startup_limit: Option<usize>,
@@ -2522,7 +2522,6 @@ impl<'ir> Evaluator<'ir> {
             searched_limited: HashSet::new(),
             searched_unwarned: HashSet::new(),
             varying_tlc_gets: 0,
-            searched_printed: HashMap::new(),
             searched_effects: HashMap::new(),
             searched_unworded: HashSet::new(),
             startup_limit: None,
@@ -6724,9 +6723,9 @@ impl<'ir> Evaluator<'ir> {
                     // startup what the search didn't.
                     if is_searched_failing
                         && self
-                            .searched_printed
+                            .searched_effects
                             .get(&node)
-                            .is_some_and(|&count| count != effects(self).0 - before.0)
+                            .is_some_and(|&(count, _)| count != effects(self).0 - before.0)
                     {
                         return fail(
                             "a startup definition the search found failing that prints otherwise here",
@@ -6904,12 +6903,26 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
-    pub fn set_searched_unworded(&mut self, unworded: &[bool]) {
-        for (&index, &is_unworded) in self.ir.model.startup.definitions.iter().zip(unworded) {
-            if is_unworded {
-                self.searched_unworded
-                    .insert(self.ir.definitions[index as usize]);
+    pub fn set_searched_startup(&mut self, definitions: &[StartupEvaluation]) {
+        for (&index, definition) in self.ir.model.startup.definitions.iter().zip(definitions) {
+            let node = self.ir.definitions[index as usize];
+            match definition.check {
+                StartupCheck::None => {}
+                StartupCheck::Failing => {
+                    self.searched_failing.insert(node);
+                }
+                StartupCheck::Limited => {
+                    self.searched_limited.insert(node);
+                }
+                StartupCheck::Unwarned => {
+                    self.searched_unwarned.insert(node);
+                }
             }
+            if definition.unworded {
+                self.searched_unworded.insert(node);
+            }
+            self.searched_effects
+                .insert(node, (definition.prints, definition.drew));
         }
     }
 
@@ -6917,38 +6930,6 @@ impl<'ir> Evaluator<'ir> {
         for (&index, &is_failed) in self.ir.model.startup.definitions.iter().zip(failed) {
             if is_failed {
                 self.searched_failing
-                    .insert(self.ir.definitions[index as usize]);
-            }
-        }
-    }
-
-    pub fn set_searched_printed(&mut self, printed: &[usize]) {
-        for (&index, &count) in self.ir.model.startup.definitions.iter().zip(printed) {
-            self.searched_printed
-                .insert(self.ir.definitions[index as usize], count);
-        }
-    }
-
-    pub fn set_searched_effects(&mut self, effects: &[(usize, bool)]) {
-        for (&index, &effect) in self.ir.model.startup.definitions.iter().zip(effects) {
-            self.searched_effects
-                .insert(self.ir.definitions[index as usize], effect);
-        }
-    }
-
-    pub fn set_searched_unwarned(&mut self, unwarned: &[bool]) {
-        for (&index, &is_unwarned) in self.ir.model.startup.definitions.iter().zip(unwarned) {
-            if is_unwarned {
-                self.searched_unwarned
-                    .insert(self.ir.definitions[index as usize]);
-            }
-        }
-    }
-
-    pub fn set_searched_limited(&mut self, limited: &[bool]) {
-        for (&index, &is_limited) in self.ir.model.startup.definitions.iter().zip(limited) {
-            if is_limited {
-                self.searched_limited
                     .insert(self.ir.definitions[index as usize]);
             }
         }

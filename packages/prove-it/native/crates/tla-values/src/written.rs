@@ -186,6 +186,12 @@ pub struct Mark {
     entered: Option<Entered>,
 }
 
+impl Drop for Mark {
+    fn drop(&mut self) {
+        drop(self.entered.take());
+    }
+}
+
 /// Marks where a scope starts in the thread's journal, which it makes where there is none.
 pub fn mark() -> Mark {
     let (journal, entered) = match current() {
@@ -308,6 +314,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&a_file).unwrap(), "a before");
         assert_eq!(std::fs::read_to_string(&b_file).unwrap(), "b committed");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unwinding_an_outer_scope_clears_the_threads_journal() {
+        let unwound = std::panic::catch_unwind(|| {
+            let _outer = mark();
+            panic!("unwind the check");
+        });
+        assert!(unwound.is_err());
+        assert!(current().is_none());
     }
 
     #[cfg(unix)]

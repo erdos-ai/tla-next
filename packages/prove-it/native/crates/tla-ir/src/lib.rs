@@ -55,6 +55,35 @@ pub enum RuntimeWarning {
     Unchanged { node: NodeId, variable: u32 },
 }
 
+/// What the reporter must confirm about a startup definition the engine evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupCheck {
+    None,
+    /// TLC also fails on the definition.
+    Failing,
+    /// The engine reached a limit before any warning. TLC computes or fails on it quietly.
+    Limited,
+    /// The engine failed on a warning-only definition before any warning. TLC emits none.
+    Unwarned,
+}
+
+/// What the engine observed while evaluating one entry of [`Startup::definitions`].
+pub struct StartupEvaluation {
+    pub check: StartupCheck,
+    /// The trace evaluator must supply the text of a print the engine could not compute.
+    pub unworded: bool,
+    pub prints: usize,
+    pub drew: bool,
+    /// Includes register writes as well as prints and random draws.
+    pub has_effects: bool,
+}
+
+impl StartupEvaluation {
+    pub fn failed(&self) -> bool {
+        self.check == StartupCheck::Failing
+    }
+}
+
 /// An index into [`Ir::definitions`], [`Ir::scopes`], [`Ir::constants`] or [`Ir::builtins`].
 pub type Index = u32;
 

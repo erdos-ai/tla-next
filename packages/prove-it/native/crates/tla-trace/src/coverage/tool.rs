@@ -252,6 +252,12 @@ pub(crate) struct Action {
 pub(crate) type NextFunctor<'f, 'a, 'ir> = dyn FnMut(&mut Tool<'a, 'ir>, &St) -> R<()> + 'f;
 pub(crate) type InitFunctor<'f, 'a, 'ir> = dyn FnMut(&mut Tool<'a, 'ir>, &St) -> R<()> + 'f;
 
+struct NextWalk<'w, 'a, 'ir> {
+    current: &'w St,
+    successor: St,
+    functor: &'w mut NextFunctor<'w, 'a, 'ir>,
+}
+
 pub(crate) struct Tool<'a, 'ir> {
     pub sem: &'a Sem<'ir>,
     pub model: Model,
@@ -2386,114 +2392,95 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         s0: &St,
         functor: &mut NextFunctor<'_, 'a, 'ir>,
     ) -> R<bool> {
-        let mut s1: St = vec![None; self.width];
-        let ctx = action.ctx.clone();
+        let mut walk = NextWalk {
+            current: s0,
+            successor: vec![None; self.width],
+            functor,
+        };
         self.next_walk(
             action.pred,
             &Acts::default(),
-            &ctx,
-            s0,
-            &mut s1,
-            functor,
+            &action.ctx,
+            &mut walk,
             action.cm,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn next_walk(
         &mut self,
         pred: SId,
         acts: &Acts,
         c: &Ctx,
-        s0: &St,
-        s1: &mut St,
-        functor: &mut NextFunctor<'_, 'a, 'ir>,
+        walk: &mut NextWalk<'_, 'a, 'ir>,
         cm: Cm,
     ) -> R<bool> {
         match &self.sem.node(pred).kind {
             SKind::Appl { .. } => {
                 let cm = self.get(cm, pred);
                 self.mismatch()?;
-                self.next_appl(pred, acts, c, s0, s1, functor, cm)
+                self.next_appl(pred, acts, c, walk, cm)
             }
-            SKind::Let { body, .. } => self.next_walk(*body, acts, c, s0, s1, functor, cm),
+            SKind::Let { body, .. } => self.next_walk(*body, acts, c, walk, cm),
             _ => no("a next-state relation that isn't a boolean expression"),
         }
     }
 
     // `getNextStates(action, acts, s0, s1, nss, cm)`: counts into `cm` where the rest added a
     // successor.
-    fn next_rest(
-        &mut self,
-        acts: &Acts,
-        s0: &St,
-        s1: &mut St,
-        functor: &mut NextFunctor<'_, 'a, 'ir>,
-        cm: Cm,
-    ) -> R<bool> {
-        let added = self.next_rest0(acts, s0, s1, functor)?;
+    fn next_rest(&mut self, acts: &Acts, walk: &mut NextWalk<'_, 'a, 'ir>, cm: Cm) -> R<bool> {
+        let added = self.next_rest0(acts, walk)?;
         if added {
             self.model.increment(cm);
         }
         Ok(added)
     }
 
-    fn next_rest0(
-        &mut self,
-        acts: &Acts,
-        s0: &St,
-        s1: &mut St,
-        functor: &mut NextFunctor<'_, 'a, 'ir>,
-    ) -> R<bool> {
+    fn next_rest0(&mut self, acts: &Acts, walk: &mut NextWalk<'_, 'a, 'ir>) -> R<bool> {
         let Some(item) = acts.0.clone() else {
-            functor(self, s1)?;
+            (walk.functor)(self, &walk.successor)?;
             return Ok(true);
         };
-        if self.is_warning_enabled && s1.iter().all(Option::is_some) {
-            return self.next_all_assigned(acts, s0, s1, functor);
+        if self.is_warning_enabled && walk.successor.iter().all(Option::is_some) {
+            return self.next_all_assigned(acts, walk);
         }
         let c = item.ctx.clone();
         match item.kind {
-            Kind::Conjunct | Kind::Pred => {
-                self.next_walk(item.pred, &item.next, &c, s0, s1, functor, item.cm)
-            }
-            Kind::Unchanged => self.unchanged(item.pred, &item.next, &c, s0, s1, functor, item.cm),
+            Kind::Conjunct | Kind::Pred => self.next_walk(item.pred, &item.next, &c, walk, item.cm),
+            Kind::Unchanged => self.unchanged(item.pred, &item.next, &c, walk, item.cm),
             Kind::Changed => {
                 let empty = Rc::clone(&self.empty);
-                let before = self.eval(item.pred, &c, s0, Some(&empty), CLEAR, item.cm)?;
-                let after = self.eval(item.pred, &c, s1, Some(&empty), CLEAR, item.cm)?;
+                let before =
+                    self.eval(item.pred, &c, walk.current, Some(&empty), CLEAR, item.cm)?;
+                let after =
+                    self.eval(item.pred, &c, &walk.successor, Some(&empty), CLEAR, item.cm)?;
                 if !self.tlc_equals_cval(&before, &after)? {
-                    return self.next_rest(&item.next, s0, s1, functor, item.cm);
+                    return self.next_rest(&item.next, walk, item.cm);
                 }
                 Ok(false)
             }
         }
     }
 
-    fn next_all_assigned(
-        &mut self,
-        acts: &Acts,
-        s0: &St,
-        s1: &mut St,
-        functor: &mut NextFunctor<'_, 'a, 'ir>,
-    ) -> R<bool> {
+    fn next_all_assigned(&mut self, acts: &Acts, walk: &mut NextWalk<'_, 'a, 'ir>) -> R<bool> {
         let mut acts = acts.clone();
         while let Some(item) = acts.0.clone() {
             let c = item.ctx.clone();
             match item.kind {
                 Kind::Conjunct | Kind::Pred => {
-                    let next = s1.clone();
-                    if !self.eval_bool(item.pred, &c, s0, Some(&next), CLEAR, item.cm)? {
+                    let next = walk.successor.clone();
+                    if !self.eval_bool(item.pred, &c, walk.current, Some(&next), CLEAR, item.cm)? {
                         return Ok(false);
                     }
                 }
                 Kind::Unchanged => {
-                    return self.unchanged(item.pred, &item.next, &c, s0, s1, functor, item.cm);
+                    return self.unchanged(item.pred, &item.next, &c, walk, item.cm);
                 }
                 Kind::Changed => {
                     let empty = Rc::clone(&self.empty);
-                    let before = self.eval(item.pred, &c, s0, Some(&empty), CLEAR, item.cm)?;
-                    let after = self.eval(item.pred, &c, s1, Some(&empty), CLEAR, item.cm)?;
+                    let before =
+                        self.eval(item.pred, &c, walk.current, Some(&empty), CLEAR, item.cm)?;
+                    let after =
+                        self.eval(item.pred, &c, &walk.successor, Some(&empty), CLEAR, item.cm)?;
                     if self.tlc_equals_cval(&before, &after)? {
                         return Ok(false);
                     }
@@ -2501,19 +2488,16 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             }
             acts = item.next.clone();
         }
-        functor(self, s1)?;
+        (walk.functor)(self, &walk.successor)?;
         Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn next_appl(
         &mut self,
         pred: SId,
         acts: &Acts,
         c: &Ctx,
-        s0: &St,
-        s1: &mut St,
-        functor: &mut NextFunctor<'_, 'a, 'ir>,
+        walk: &mut NextWalk<'_, 'a, 'ir>,
         cm: Cm,
     ) -> R<bool> {
         let (op, args, bounds, _) = self.appl(pred);
@@ -2527,48 +2511,46 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                     {
                         let c1 = self.op_context(def, args, c, cm);
                         let body = self.sem.def(def).body.expect("a body");
-                        return self.next_walk(body, acts, &c1, s0, s1, functor, cm);
+                        return self.next_walk(body, acts, &c1, walk, cm);
                     }
                     Op::Substituted(def) => {
                         let c1 = self.op_context(def, args, c, cm);
                         let body = self.sem.def(def).body.expect("a body");
-                        return self.next_walk(body, acts, &c1, s0, s1, functor, cm);
+                        return self.next_walk(body, acts, &c1, walk, cm);
                     }
                     Op::Sym(sym) => {
                         if let Some(Bind::Lazy(lazy)) = c.lookup(Key::Sym(sym)) {
-                            let cached = self.cached(&lazy, s0, Some(s1), CLEAR);
+                            let cached =
+                                self.cached(&lazy, walk.current, Some(&walk.successor), CLEAR);
                             match cached {
                                 None => {
                                     let ctx = lazy.ctx.clone();
-                                    return self.next_walk(
-                                        lazy.expr, acts, &ctx, s0, s1, functor, lazy.cm,
-                                    );
+                                    return self.next_walk(lazy.expr, acts, &ctx, walk, lazy.cm);
                                 }
                                 Some(value) => {
-                                    return self.next_value(value, acts, s0, s1, functor, cm);
+                                    return self.next_value(value, acts, walk, cm);
                                 }
                             }
                         }
                     }
                     Op::Def(def) => {
                         if let Some(Bind::Lazy(lazy)) = c.lookup(Key::Def(def)) {
-                            let cached = self.cached(&lazy, s0, Some(s1), CLEAR);
+                            let cached =
+                                self.cached(&lazy, walk.current, Some(&walk.successor), CLEAR);
                             match cached {
                                 None => {
                                     let ctx = lazy.ctx.clone();
-                                    return self.next_walk(
-                                        lazy.expr, acts, &ctx, s0, s1, functor, lazy.cm,
-                                    );
+                                    return self.next_walk(lazy.expr, acts, &ctx, walk, lazy.cm);
                                 }
                                 Some(value) => {
-                                    return self.next_value(value, acts, s0, s1, functor, cm);
+                                    return self.next_value(value, acts, walk, cm);
                                 }
                             }
                         }
                     }
                     _ => {}
                 }
-                let next = s1.clone();
+                let next = walk.successor.clone();
                 let value = match op {
                     Op::Builtin(index) => {
                         let mut values = Vec::with_capacity(args.len());
@@ -2576,7 +2558,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                             values.push(self.eval_value(
                                 arg.expect("an argument"),
                                 c,
-                                s0,
+                                walk.current,
                                 Some(&next),
                                 CLEAR,
                                 cm,
@@ -2584,7 +2566,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                         }
                         CVal::V(self.builtin(index, values)?)
                     }
-                    Op::Var(index) => match &s0[index as usize] {
+                    Op::Var(index) => match &walk.current[index as usize] {
                         Some(value) => CVal::V(value.clone()),
                         None => return no("a variable TLC reads unassigned"),
                     },
@@ -2604,7 +2586,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                     },
                     _ => return no("an operator the walk can't take"),
                 };
-                return self.next_value(value, acts, s0, s1, functor, cm);
+                return self.next_value(value, acts, walk, cm);
             }
         };
         match code {
@@ -2614,69 +2596,71 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                     let item_cm = self.get(cm, *operand);
                     acts1 = acts1.cons(*operand, c.clone(), item_cm, Kind::Conjunct);
                 }
-                self.next_walk(arg(0), &acts1, c, s0, s1, functor, cm)
+                self.next_walk(arg(0), &acts1, c, walk, cm)
             }
             Code::DisjList | Code::Lor => {
                 let mut added = false;
                 for operand in args.iter().flatten() {
-                    added |= self.next_walk(*operand, acts, c, s0, s1, functor, cm)?;
+                    added |= self.next_walk(*operand, acts, c, walk, cm)?;
                 }
                 Ok(added)
             }
             Code::BoundedExists => {
-                let next = s1.clone();
-                let mut contexts = self.contexts(bounds, c, s0, Some(&next), CLEAR, cm)?;
+                let next = walk.successor.clone();
+                let mut contexts =
+                    self.contexts(bounds, c, walk.current, Some(&next), CLEAR, cm)?;
                 let mut added = false;
                 while let Some(c1) = self.next_context(&mut contexts)? {
-                    added |= self.next_walk(arg(0), acts, &c1, s0, s1, functor, cm)?;
+                    added |= self.next_walk(arg(0), acts, &c1, walk, cm)?;
                 }
                 Ok(added)
             }
             Code::BoundedForall => {
-                let next = s1.clone();
-                let mut contexts = self.contexts(bounds, c, s0, Some(&next), CLEAR, cm)?;
+                let next = walk.successor.clone();
+                let mut contexts =
+                    self.contexts(bounds, c, walk.current, Some(&next), CLEAR, cm)?;
                 let Some(first) = self.next_context(&mut contexts)? else {
-                    return self.next_rest(acts, s0, s1, functor, cm);
+                    return self.next_rest(acts, walk, cm);
                 };
                 let mut acts1 = acts.clone();
                 while let Some(c2) = self.next_context(&mut contexts)? {
                     let item_cm = self.get(cm, arg(0));
                     acts1 = acts1.cons(arg(0), c2, item_cm, Kind::Pred);
                 }
-                self.next_walk(arg(0), &acts1, &first, s0, s1, functor, cm)
+                self.next_walk(arg(0), &acts1, &first, walk, cm)
             }
             Code::FcnApply => {
-                let next = s1.clone();
-                let function = self.eval(arg(0), c, s0, Some(&next), KEEP_LAZY, cm)?;
+                let next = walk.successor.clone();
+                let function = self.eval(arg(0), c, walk.current, Some(&next), KEEP_LAZY, cm)?;
                 if let CVal::Fcn(lambda) = &function
                     && lambda.fcn_rcd.borrow().is_none()
                 {
                     return no("a lazy function applied in the next-state relation's walk");
                 }
-                let argument = self.eval_value(arg(1), c, s0, Some(&next), CLEAR, cm)?;
+                let argument = self.eval_value(arg(1), c, walk.current, Some(&next), CLEAR, cm)?;
                 let holds = self.apply(&function, &argument, CLEAR)?.boolean()?;
                 if holds {
-                    return self.next_rest(acts, s0, s1, functor, cm);
+                    return self.next_rest(acts, walk, cm);
                 }
                 Ok(false)
             }
             Code::AngleAct => {
                 let item_cm = self.get(cm, arg(1));
                 let acts1 = acts.cons(arg(1), c.clone(), item_cm, Kind::Changed);
-                self.next_walk(arg(0), &acts1, c, s0, s1, functor, cm)
+                self.next_walk(arg(0), &acts1, c, walk, cm)
             }
             Code::SquareAct => {
-                let added = self.next_walk(arg(0), acts, c, s0, s1, functor, cm)?;
-                Ok(self.unchanged(arg(1), acts, c, s0, s1, functor, cm)? | added)
+                let added = self.next_walk(arg(0), acts, c, walk, cm)?;
+                Ok(self.unchanged(arg(1), acts, c, walk, cm)? | added)
             }
             Code::IfThenElse => {
-                let next = s1.clone();
-                let branch = if self.eval_bool(arg(0), c, s0, Some(&next), CLEAR, cm)? {
+                let next = walk.successor.clone();
+                let branch = if self.eval_bool(arg(0), c, walk.current, Some(&next), CLEAR, cm)? {
                     arg(1)
                 } else {
                     arg(2)
                 };
-                self.next_walk(branch, acts, c, s0, s1, functor, cm)
+                self.next_walk(branch, acts, c, walk, cm)
             }
             Code::Case => {
                 let mut other = None;
@@ -2687,17 +2671,22 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                     match pair_args[0] {
                         None => other = pair_args[1],
                         Some(condition) => {
-                            let next = s1.clone();
+                            let next = walk.successor.clone();
                             let pair_cm = self.get(cm, *pair);
-                            if self.eval_bool(condition, c, s0, Some(&next), CLEAR, pair_cm)? {
+                            if self.eval_bool(
+                                condition,
+                                c,
+                                walk.current,
+                                Some(&next),
+                                CLEAR,
+                                pair_cm,
+                            )? {
                                 let pair_cm = self.get(cm, *pair);
                                 return self.next_walk(
                                     pair_args[1].expect("a value"),
                                     acts,
                                     c,
-                                    s0,
-                                    s1,
-                                    functor,
+                                    walk,
                                     pair_cm,
                                 );
                             }
@@ -2707,37 +2696,38 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 match other {
                     Some(other) => {
                         let last_cm = self.get(cm, last.expect("an arm"));
-                        self.next_walk(other, acts, c, s0, s1, functor, last_cm)
+                        self.next_walk(other, acts, c, walk, last_cm)
                     }
                     None => no("a CASE with no condition true"),
                 }
             }
             Code::Eq | Code::In => {
                 let variable = self.get_primed_var(arg(0), c)?;
-                let next = s1.clone();
+                let next = walk.successor.clone();
                 let Some(variable) = variable else {
-                    let value = self.eval_appl_value(pred, c, s0, Some(&next), CLEAR, cm)?;
+                    let value =
+                        self.eval_appl_value(pred, c, walk.current, Some(&next), CLEAR, cm)?;
                     if !value.boolean()? {
                         return Ok(false);
                     }
-                    return self.next_rest(acts, s0, s1, functor, cm);
+                    return self.next_rest(acts, walk, cm);
                 };
                 let index = variable as usize;
-                let right = self.eval_value(arg(1), c, s0, Some(&next), CLEAR, cm)?;
-                match s1[index].clone() {
+                let right = self.eval_value(arg(1), c, walk.current, Some(&next), CLEAR, cm)?;
+                match walk.successor[index].clone() {
                     None if code == Code::Eq => {
-                        s1[index] = Some(right);
-                        let added = self.next_rest(acts, s0, s1, functor, cm);
-                        s1[index] = None;
+                        walk.successor[index] = Some(right);
+                        let added = self.next_rest(acts, walk, cm);
+                        walk.successor[index] = None;
                         added
                     }
                     None => {
                         let mut enumeration = self.elements(&right, false)?;
                         let mut added = false;
                         while let Some(element) = self.next(&mut enumeration)? {
-                            s1[index] = Some(element);
-                            let result = self.next_rest(acts, s0, s1, functor, cm);
-                            s1[index] = None;
+                            walk.successor[index] = Some(element);
+                            let result = self.next_rest(acts, walk, cm);
+                            walk.successor[index] = None;
                             added |= result?;
                         }
                         Ok(added)
@@ -2751,25 +2741,25 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                         if !holds {
                             return Ok(false);
                         }
-                        self.next_rest(acts, s0, s1, functor, cm)
+                        self.next_rest(acts, walk, cm)
                     }
                 }
             }
             Code::Subseteq => no("x' \\subseteq S in the next-state relation"),
             Code::Implies => {
-                let next = s1.clone();
-                if self.eval_bool(arg(0), c, s0, Some(&next), CLEAR, cm)? {
-                    self.next_walk(arg(1), acts, c, s0, s1, functor, cm)
+                let next = walk.successor.clone();
+                if self.eval_bool(arg(0), c, walk.current, Some(&next), CLEAR, cm)? {
+                    self.next_walk(arg(1), acts, c, walk, cm)
                 } else {
-                    self.next_rest(acts, s0, s1, functor, cm)
+                    self.next_rest(acts, walk, cm)
                 }
             }
-            Code::Unchanged => self.unchanged(arg(0), acts, c, s0, s1, functor, cm),
+            Code::Unchanged => self.unchanged(arg(0), acts, c, walk, cm),
             _ => {
-                let next = s1.clone();
-                let value = self.eval_appl_value(pred, c, s0, Some(&next), CLEAR, cm)?;
+                let next = walk.successor.clone();
+                let value = self.eval_appl_value(pred, c, walk.current, Some(&next), CLEAR, cm)?;
                 if value.boolean()? {
-                    return self.next_rest(acts, s0, s1, functor, cm);
+                    return self.next_rest(acts, walk, cm);
                 }
                 Ok(false)
             }
@@ -2873,43 +2863,38 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         &mut self,
         value: CVal,
         acts: &Acts,
-        s0: &St,
-        s1: &mut St,
-        functor: &mut NextFunctor<'_, 'a, 'ir>,
+        walk: &mut NextWalk<'_, 'a, 'ir>,
         cm: Cm,
     ) -> R<bool> {
         if value.boolean()? {
-            return self.next_rest(acts, s0, s1, functor, cm);
+            return self.next_rest(acts, walk, cm);
         }
         Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn unchanged(
         &mut self,
         expr: SId,
         acts: &Acts,
         c: &Ctx,
-        s0: &St,
-        s1: &mut St,
-        functor: &mut NextFunctor<'_, 'a, 'ir>,
+        walk: &mut NextWalk<'_, 'a, 'ir>,
         cm: Cm,
     ) -> R<bool> {
         let cm = self.get(cm, expr);
         self.mismatch()?;
         if let Some(variable) = self.get_var(expr, c, false)? {
             let index = variable as usize;
-            let before = s0[index].clone().expect("a current state");
-            return match s1[index].clone() {
+            let before = walk.current[index].clone().expect("a current state");
+            return match walk.successor[index].clone() {
                 None => {
-                    s1[index] = Some(before);
-                    let added = self.next_rest(acts, s0, s1, functor, cm);
-                    s1[index] = None;
+                    walk.successor[index] = Some(before);
+                    let added = self.next_rest(acts, walk, cm);
+                    walk.successor[index] = None;
                     added
                 }
                 Some(after) => {
                     if self.tlc_equals(&before, &after)? {
-                        self.next_rest(acts, s0, s1, functor, cm)
+                        self.next_rest(acts, walk, cm)
                     } else {
                         no(
                             "a variable changed that the action leaves UNCHANGED, which TLC warns of",
@@ -2922,57 +2907,49 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             if *op == Op::Code(Code::Tuple) {
                 let nested = self.get(cm, expr);
                 if args.is_empty() {
-                    return self.next_rest(acts, s0, s1, functor, cm);
+                    return self.next_rest(acts, walk, cm);
                 }
                 let mut acts1 = acts.clone();
                 for item in args[1..].iter().rev().flatten() {
                     let item_cm = self.get(nested, *item);
                     acts1 = acts1.cons(*item, c.clone(), item_cm, Kind::Unchanged);
                 }
-                return self.unchanged(
-                    args[0].expect("an item"),
-                    &acts1,
-                    c,
-                    s0,
-                    s1,
-                    functor,
-                    nested,
-                );
+                return self.unchanged(args[0].expect("an item"), &acts1, c, walk, nested);
             }
             if args.is_empty() {
                 match *op {
                     Op::Def(def) => match c.lookup(Key::Def(def)) {
                         Some(Bind::Lazy(lazy)) => {
                             let ctx = lazy.ctx.clone();
-                            return self.unchanged(lazy.expr, acts, &ctx, s0, s1, functor, cm);
+                            return self.unchanged(lazy.expr, acts, &ctx, walk, cm);
                         }
                         Some(Bind::Val(_)) => {}
                         None => {
                             if self.constant(def)?.is_none() {
                                 let body = self.sem.def(def).body.expect("a body");
-                                return self.unchanged(body, acts, c, s0, s1, functor, cm);
+                                return self.unchanged(body, acts, c, walk, cm);
                             }
                         }
                     },
                     Op::Sym(sym) => {
                         if let Some(Bind::Lazy(lazy)) = c.lookup(Key::Sym(sym)) {
                             let ctx = lazy.ctx.clone();
-                            return self.unchanged(lazy.expr, acts, &ctx, s0, s1, functor, cm);
+                            return self.unchanged(lazy.expr, acts, &ctx, walk, cm);
                         }
                     }
                     Op::Substituted(def) => {
                         let body = self.sem.def(def).body.expect("a body");
-                        return self.unchanged(body, acts, c, s0, s1, functor, cm);
+                        return self.unchanged(body, acts, c, walk, cm);
                     }
                     _ => {}
                 }
             }
         }
         let empty = Rc::clone(&self.empty);
-        let before = self.eval(expr, c, s0, Some(&empty), CLEAR, cm)?;
-        let after = self.eval(expr, c, s1, None, CLEAR, cm)?;
+        let before = self.eval(expr, c, walk.current, Some(&empty), CLEAR, cm)?;
+        let after = self.eval(expr, c, &walk.successor, None, CLEAR, cm)?;
         if self.tlc_equals_cval(&before, &after)? {
-            return self.next_rest(acts, s0, s1, functor, cm);
+            return self.next_rest(acts, walk, cm);
         }
         Ok(false)
     }

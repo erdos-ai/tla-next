@@ -29,6 +29,11 @@ struct Instance {
     generation: u32,
 }
 
+struct QuantifierSkolems {
+    quantifier: Expr,
+    constants: RefVector,
+}
+
 enum AuxResult {
     Sat(ProtoModelRef),
     Unsat,
@@ -287,17 +292,17 @@ impl ModelChecker {
         m.dec_ref(body)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn add_instance(
         &mut self,
         context: &mut Context,
         finder: &mut ModelFinder,
         root2value: &OrderedMap<EnodeId, Expr>,
-        quantifier: Expr,
+        skolems: &QuantifierSkolems,
         cex: &ProtoModelRef,
-        sks: &[Expr],
         is_using_inv: bool,
     ) -> Result<bool, SmtError> {
+        let quantifier = skolems.quantifier;
+        let sks = &skolems.constants.items;
         if sks.is_empty() {
             return Ok(false);
         }
@@ -353,12 +358,14 @@ impl ModelChecker {
             None => Box::new(AuxContext::new(&mut context.m)?),
         };
         aux.push(&mut context.m)?;
-        let mut sks = RefVector::new();
-        let result = self.check_in_scope(
-            context, finder, root2value, &mut aux, quantifier, model, &mut sks,
-        );
+        let mut skolems = QuantifierSkolems {
+            quantifier,
+            constants: RefVector::new(),
+        };
+        let result =
+            self.check_in_scope(context, finder, root2value, &mut aux, model, &mut skolems);
         let result = result.and_then(|is_satisfied| {
-            sks.reset(&mut context.m)?;
+            skolems.constants.reset(&mut context.m)?;
             aux.pop(&mut context.m)?;
             Ok(is_satisfied)
         });
@@ -366,39 +373,37 @@ impl ModelChecker {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn check_in_scope(
         &mut self,
         context: &mut Context,
         finder: &mut ModelFinder,
         root2value: &OrderedMap<EnodeId, Expr>,
         aux: &mut AuxContext,
-        quantifier: Expr,
         model: &ProtoModelRef,
-        sk_refs: &mut RefVector,
+        skolems: &mut QuantifierSkolems,
     ) -> Result<bool, SmtError> {
+        let quantifier = skolems.quantifier;
         let flat_q = finder.get_flat_quantifier(&mut context.m, quantifier)?;
-        ModelChecker::assert_neg_q_m(&mut context.m, aux, flat_q, model, sk_refs)?;
-        let sks = sk_refs.items.clone();
+        ModelChecker::assert_neg_q_m(&mut context.m, aux, flat_q, model, &mut skolems.constants)?;
+        let sks = &skolems.constants.items;
         let complete_cex = match aux.check(&mut context.m)? {
             AuxResult::Unsat => return Ok(true),
             AuxResult::Unknown => return Ok(false),
             AuxResult::Sat(model) => model,
         };
         complete_cex.borrow_mut().inc_ref();
-        finder.restrict_sks_to_inst_set(context, quantifier, &sks, &mut |m, expr| {
+        finder.restrict_sks_to_inst_set(context, quantifier, sks, &mut |m, expr| {
             aux.assert(m, expr)
         })?;
         let mut num_new_instances = 0;
         while let AuxResult::Sat(cex) = aux.check(&mut context.m)? {
             cex.borrow_mut().inc_ref();
-            let is_added =
-                self.add_instance(context, finder, root2value, quantifier, &cex, &sks, true)?;
+            let is_added = self.add_instance(context, finder, root2value, skolems, &cex, true)?;
             if is_added {
                 num_new_instances += 1;
             }
             if is_added && num_new_instances < self.max_cexs {
-                ModelChecker::add_blocking_clause(&mut context.m, aux, &cex, &sks)?;
+                ModelChecker::add_blocking_clause(&mut context.m, aux, &cex, sks)?;
             }
             cex.borrow_mut().dec_ref(&mut context.m)?;
             if !is_added || num_new_instances >= self.max_cexs {
@@ -406,15 +411,7 @@ impl ModelChecker {
             }
         }
         if num_new_instances == 0 {
-            self.add_instance(
-                context,
-                finder,
-                root2value,
-                quantifier,
-                &complete_cex,
-                &sks,
-                false,
-            )?;
+            self.add_instance(context, finder, root2value, skolems, &complete_cex, false)?;
         }
         complete_cex.borrow_mut().dec_ref(&mut context.m)?;
         Ok(false)

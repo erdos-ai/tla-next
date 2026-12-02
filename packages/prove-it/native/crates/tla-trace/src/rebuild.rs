@@ -14,8 +14,8 @@ use crate::eval::{CallStack, Context, Evaluator, Registers};
 use std::rc::Rc;
 
 use crate::value::{
-    Evaluated, Text, Value, compare, equals, from_store, matches, permute, settle, settle_built,
-    settle_deep, settle_normalized,
+    Evaluated, Text, Value, WalkedIntervalGuard, compare, equals, from_store, matches, permute,
+    settle, settle_built, settle_deep, settle_normalized,
 };
 use crate::{Ending, Trace, TraceState, Unsupported};
 
@@ -23,6 +23,7 @@ use crate::{Ending, Trace, TraceState, Unsupported};
 pub struct Rebuilder<'ir> {
     evaluator: Evaluator<'ir>,
     key: Key,
+    walked_intervals: Option<WalkedIntervalGuard>,
     startup_random: u64,
     violation_random: Option<u64>,
     pub(crate) fingerprints: Option<Vec<u64>>,
@@ -52,12 +53,6 @@ fn is_effectful(ir: &Ir) -> bool {
             .arena
             .iter()
             .any(|node| matches!(node.kind, NodeKind::Unchanged(_) | NodeKind::Except { .. })))
-}
-
-impl Drop for Rebuilder<'_> {
-    fn drop(&mut self) {
-        crate::value::decline_walked_intervals(false);
-    }
 }
 
 impl<'ir> Rebuilder<'ir> {
@@ -148,6 +143,7 @@ impl<'ir> Rebuilder<'ir> {
         Ok(Rebuilder {
             evaluator,
             key,
+            walked_intervals: None,
             startup_random: JavaRandom::seeded(ir.model.random_seed).state(),
             violation_random: None,
             fingerprints: None,
@@ -179,40 +175,15 @@ impl<'ir> Rebuilder<'ir> {
         Ok(())
     }
 
-    /// Takes whether the search printed each startup definition without computing what it prints,
-    /// which the evaluator's startup must compute.
-    pub fn set_searched_unworded(&mut self, unworded: &[bool]) {
-        self.evaluator.set_searched_unworded(unworded);
+    /// Supplies the search's observations for confirmation in the model's startup order.
+    pub fn set_searched_startup(&mut self, definitions: &[tla_ir::StartupEvaluation]) {
+        self.evaluator.set_searched_startup(definitions);
     }
 
     /// Takes whether the search found each startup definition failing as TLC started, which the
     /// evaluator's startup must find failing too.
     pub fn set_searched_failing(&mut self, failed: &[bool]) {
         self.evaluator.set_searched_failing(failed);
-    }
-
-    /// Takes how many prints each startup definition made as the search evaluated it, and whether
-    /// it drew, which the evaluator's startup must make too before each failure it confirms.
-    pub fn set_searched_effects(&mut self, effects: &[(usize, bool)]) {
-        self.evaluator.set_searched_effects(effects);
-    }
-
-    /// Takes which of those the search failed at a limit of its own before any warning, which the
-    /// evaluator's startup must find failing without a warning.
-    pub fn set_searched_limited(&mut self, limited: &[bool]) {
-        self.evaluator.set_searched_limited(limited);
-    }
-
-    /// Takes which of those are warning-only and the search failed on otherwise before any
-    /// warning, which the evaluator's startup must not find warning or printing.
-    pub fn set_searched_unwarned(&mut self, unwarned: &[bool]) {
-        self.evaluator.set_searched_unwarned(unwarned);
-    }
-
-    /// Takes how many prints the search made of each startup definition before it stopped, which
-    /// the evaluator's startup must make of each the search found failing.
-    pub fn set_searched_printed(&mut self, printed: &[usize]) {
-        self.evaluator.set_searched_printed(printed);
     }
 
     /// Takes, of the values the search computed at startup, ids of a store, which startup
@@ -232,7 +203,8 @@ impl<'ir> Rebuilder<'ir> {
     /// build, as it must where the search stopped at a value TLC can't enumerate or count, which
     /// TLC may walk without counting it (`IntervalValue.elements`) and answer.
     pub fn decline_walked_intervals(&mut self) {
-        crate::value::decline_walked_intervals(true);
+        self.walked_intervals
+            .get_or_insert_with(WalkedIntervalGuard::decline);
     }
 
     /// Takes the values the search computed of the constant definitions whose body is a CHOOSE

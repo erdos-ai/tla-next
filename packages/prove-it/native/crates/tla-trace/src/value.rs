@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::rc::{Rc, Weak};
 
 use tla_values::Store;
@@ -1195,7 +1196,7 @@ pub fn elements(value: &Value) -> Evaluated<Rc<Vec<Value>>> {
         Value::Interval(low, high, _)
             if i64::from(*high) - i64::from(*low) >= MAXIMUM_INTERVAL as i64 =>
         {
-            if WALKS_DECLINED.with(Cell::get) {
+            if WalkedIntervalGuard::is_active() {
                 return fail(WALKED_INTERVAL);
             }
             fail("an interval too large to build")
@@ -2002,7 +2003,7 @@ pub fn lambda_as_tuple<T>(lambda: &crate::eval::Lambda) -> Evaluated<T> {
 thread_local! {
     static UNPLACED_COMPONENT: Cell<bool> = const { Cell::new(false) };
     static COMPARED_FILTER: Cell<bool> = const { Cell::new(false) };
-    static WALKS_DECLINED: Cell<bool> = const { Cell::new(false) };
+    static WALK_DECLINE_SCOPES: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(crate) const WALKED_INTERVAL: &str = "an interval too large to build that TLC may walk";
@@ -2010,15 +2011,32 @@ pub(crate) const WALKED_INTERVAL: &str = "an interval too large to build that TL
 /// Where the evaluator walks an interval too large to build as TLC's `IntervalValue.Enumerator`
 /// does, the decline `decline_walked_intervals` asks for.
 pub(crate) fn check_walk(low: i32, high: i32) -> Evaluated<()> {
-    if i64::from(high) - i64::from(low) >= MAXIMUM_INTERVAL as i64 && WALKS_DECLINED.with(Cell::get)
+    if i64::from(high) - i64::from(low) >= MAXIMUM_INTERVAL as i64
+        && WalkedIntervalGuard::is_active()
     {
         return fail(WALKED_INTERVAL);
     }
     Ok(())
 }
 
-pub(crate) fn decline_walked_intervals(is_declined: bool) {
-    WALKS_DECLINED.with(|declined| declined.set(is_declined));
+#[must_use]
+pub(crate) struct WalkedIntervalGuard(PhantomData<Rc<()>>);
+
+impl WalkedIntervalGuard {
+    fn is_active() -> bool {
+        WALK_DECLINE_SCOPES.get() != 0
+    }
+
+    pub(crate) fn decline() -> Self {
+        WALK_DECLINE_SCOPES.set(WALK_DECLINE_SCOPES.get() + 1);
+        Self(PhantomData)
+    }
+}
+
+impl Drop for WalkedIntervalGuard {
+    fn drop(&mut self) {
+        WALK_DECLINE_SCOPES.set(WALK_DECLINE_SCOPES.get() - 1);
+    }
 }
 
 pub(crate) const UNPLACED_COMPONENT_FAILURE: &str =
@@ -3551,6 +3569,23 @@ pub fn permute(value: &Value, permutation: &[(Rc<Text>, Rc<Text>)]) -> Evaluated
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_interval_walks_decline_while_any_guard_is_active() {
+        let check = || check_walk(i32::MIN, i32::MAX);
+        assert!(check().is_ok());
+        let first = WalkedIntervalGuard::decline();
+        {
+            let _nested = WalkedIntervalGuard::decline();
+            assert_eq!(check().unwrap_err().reason, WALKED_INTERVAL);
+        }
+        assert_eq!(check().unwrap_err().reason, WALKED_INTERVAL);
+        let second = WalkedIntervalGuard::decline();
+        drop(first);
+        assert_eq!(check().unwrap_err().reason, WALKED_INTERVAL);
+        drop(second);
+        assert!(check().is_ok());
+    }
 
     #[test]
     fn interval_functions_retain_extreme_keys_and_empty_domains() {

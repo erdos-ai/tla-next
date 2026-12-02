@@ -1211,26 +1211,11 @@ impl AstManager {
         name
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the arguments of the TypeScript's intern"
-    )]
-    fn intern(
-        &mut self,
-        key: TableKey,
-        kind: u8,
-        decl: Decl,
-        args: &[Expr],
-        sort: Sort,
-        value: i32,
-        get_hash: impl FnOnce(&Self) -> u32,
-    ) -> Expr {
-        if let Some(existing) = self.table.get(&key) {
-            let existing = *existing;
+    fn intern(&mut self, key: TableKey, create: impl FnOnce(&mut Self) -> Expr) -> Expr {
+        if let Some(&existing) = self.table.get(&key) {
             return self.revive(existing);
         }
-        let hash = get_hash(self);
-        let id = self.create(kind, decl, args, sort, value, hash);
+        let id = create(self);
         self.table.insert(key, id);
         self.register_node(id);
         id
@@ -1355,22 +1340,19 @@ impl AstManager {
     }
 
     fn intern_numeral(&mut self, key: TableKey, value: Rational, sort: Sort) -> Expr {
-        if let Some(existing) = self.table.get(&key) {
-            let existing = *existing;
-            return self.revive(existing);
-        }
-        let value_hash = (u64::from(get_integer_hash(value.num()))
-            + 3 * u64::from(get_integer_hash(value.den()))) as u32;
-        self.numeral_values.push(value);
-        let is_int = sort == SORT_INT;
-        let index = (self.numeral_values.len() - 1) as i32;
-        self.intern(key, KIND_APP, OP_NUM, &[], sort, index, |manager| {
-            manager.get_func_decl_hash(
+        self.intern(key, |manager| {
+            let value_hash = (u64::from(get_integer_hash(value.num()))
+                + 3 * u64::from(get_integer_hash(value.den()))) as u32;
+            manager.numeral_values.push(value);
+            let is_int = sort == SORT_INT;
+            let index = (manager.numeral_values.len() - 1) as i32;
+            let hash = manager.get_func_decl_hash(
                 &SmtSymbol::Name(if is_int { "Int" } else { "Real" }.into()),
                 &[],
                 sort,
                 get_info_hash(Z3_ARITH_FAMILY, 0, &[value_hash, u32::from(is_int)]),
-            )
+            );
+            manager.create(KIND_APP, OP_NUM, &[], sort, index, hash)
         })
     }
 
@@ -1429,33 +1411,32 @@ impl AstManager {
     /// mk_model_value: the element with this index in the universe of an uninterpreted sort.
     pub fn mk_model_value(&mut self, index: i32, sort: Sort) -> Expr {
         let key = TableKey::ModelValue(sort, index);
-        if let Some(existing) = self.table.get(&key) {
-            let existing = *existing;
-            return self.revive(existing);
-        }
-        let name = SmtSymbol::Name(format!("{}!val!{index}", self.sort_names[sort as usize]));
-        let hash = self.get_func_decl_hash(
-            &name,
-            &[],
-            sort,
-            get_info_hash(
-                Z3_MODEL_VALUE_FAMILY,
-                0,
-                &[index as u32, self.sort_hashes[sort as usize]],
-            ),
-        );
-        self.func_decls.push(FuncDecl {
-            name,
-            family: FAMILY_MODEL_VALUE,
-            op: OP_MODEL_VALUE,
-            domain: Vec::new(),
-            range: sort,
-            is_skolem: false,
-            small_id: -1,
-        });
-        let decl = (self.func_decls.len() - 1) as Decl;
-        self.set_decl_hash(decl, hash);
-        self.intern(key, KIND_APP, decl, &[], sort, index, |_| hash)
+        self.intern(key, |manager| {
+            let name =
+                SmtSymbol::Name(format!("{}!val!{index}", manager.sort_names[sort as usize]));
+            let hash = manager.get_func_decl_hash(
+                &name,
+                &[],
+                sort,
+                get_info_hash(
+                    Z3_MODEL_VALUE_FAMILY,
+                    0,
+                    &[index as u32, manager.sort_hashes[sort as usize]],
+                ),
+            );
+            manager.func_decls.push(FuncDecl {
+                name,
+                family: FAMILY_MODEL_VALUE,
+                op: OP_MODEL_VALUE,
+                domain: Vec::new(),
+                range: sort,
+                is_skolem: false,
+                small_id: -1,
+            });
+            let decl = (manager.func_decls.len() - 1) as Decl;
+            manager.set_decl_hash(decl, hash);
+            manager.create(KIND_APP, decl, &[], sort, index, hash)
+        })
     }
 
     pub fn mk_fresh_const(
@@ -1468,15 +1449,10 @@ impl AstManager {
     }
 
     pub fn mk_var(&mut self, index: i32, sort: Sort) -> Expr {
-        self.intern(
-            TableKey::Var(index, sort),
-            KIND_VAR,
-            -1,
-            &[],
-            sort,
-            index,
-            |manager| combine_hash(index as u32, manager.sort_hashes[sort as usize]),
-        )
+        self.intern(TableKey::Var(index, sort), |manager| {
+            let hash = combine_hash(index as u32, manager.sort_hashes[sort as usize]);
+            manager.create(KIND_VAR, -1, &[], sort, index, hash)
+        })
     }
 
     pub fn mk_quantifier(&mut self, data: QuantifierData) -> Result<Expr, SmtError> {

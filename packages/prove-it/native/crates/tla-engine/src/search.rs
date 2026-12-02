@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::clock::Instant;
 
-use tla_ir::{Index, Ir, LiveTerm, Model, PredicateForm};
+use tla_ir::{Index, Ir, LiveTerm, Model, PredicateForm, StartupCheck, StartupEvaluation};
 use tla_live::{Event, Liveness, Term, Verdict};
 use tla_values::fingerprint::{
     Dense, Entries, Fingerprints, Overlaid, Parent, Polynomial, SharedFingerprints,
@@ -382,39 +382,21 @@ pub trait Reporter {
     ) -> Option<LeftStartup> {
         None
     }
-    /// Confirms that TLC fails as it starts on each startup definition the engine found failing
-    /// before any effect, which it swallows as TLC does and evaluates again at each use, whether or
-    /// not anything reads it: the engine may fail where TLC doesn't. The engine asks before it
-    /// reports anything of the startup, whatever follows; `Err` declines the model. A reporter that
-    /// can't confirm a failure declines it. It also confirms that TLC computes each startup
-    /// definition marked `unworded`, a print the engine couldn't compute (`Prints::unworded`).
-    /// `limited` marks each warning-only definition the engine failed at a limit of its own
-    /// before any warning, which TLC computes or fails on, and which the reporter confirms TLC
-    /// does without a warning or a print. `unwarned` marks each warning-only definition the
-    /// engine failed on otherwise before any warning, which the reporter confirms TLC doesn't
-    /// warn or print on as it starts, where it can tell. TLC makes as many prints of a definition it fails on as
-    /// the engine made before it stopped only where it fails where the engine stopped, which the
-    /// reporter confirms. `effects` holds how many prints each startup
-    /// definition made as the engine evaluated it, and whether it drew: the engine may stop at
-    /// a value TLC keeps lazy, and prints, before it fails (`IntervalValue`, `SetOfSeqValue`), so
-    /// the reporter confirms TLC prints and draws as much before each failure it confirms.
-    fn confirm_startup(
-        &mut self,
-        failed: &[bool],
-        unworded: &[bool],
-        limited: &[bool],
-        _unwarned: &[bool],
-        _effects: &[(usize, bool)],
-    ) -> Result<(), String> {
-        if limited.contains(&true) {
+    /// Confirms swallowed failures, warning-only definitions and prints the engine could not
+    /// compute before the search reports anything about startup.
+    fn confirm_startup(&mut self, definitions: &[StartupEvaluation]) -> Result<(), String> {
+        if definitions
+            .iter()
+            .any(|entry| entry.check == StartupCheck::Limited)
+        {
             return Err(
                 "a warning-only startup definition at a limit of the engine's, which nothing confirms TLC computes quietly".into(),
             );
         }
-        if unworded.contains(&true) {
+        if definitions.iter().any(|entry| entry.unworded) {
             return Err("a startup print the engine can't compute, which nothing words".into());
         }
-        if failed.contains(&true) {
+        if definitions.iter().any(StartupEvaluation::failed) {
             return Err(
                 "a startup definition that fails, which nothing confirms TLC fails on".into(),
             );
@@ -4439,11 +4421,7 @@ struct Started {
     config_error: Option<String>,
     exception: Option<String>,
     delegated: Option<(u32, Bail)>,
-    failed_startup: Vec<bool>,
-    unworded_startup: Vec<bool>,
-    limited_startup: Vec<bool>,
-    unwarned_startup: Vec<bool>,
-    startup_effects: Vec<(usize, bool)>,
+    definitions: Vec<StartupEvaluation>,
 }
 
 mod unconfirmed {
@@ -4457,13 +4435,7 @@ mod unconfirmed {
         }
 
         pub(super) fn confirm(self, reporter: &mut dyn Reporter) -> Result<Started, String> {
-            reporter.confirm_startup(
-                &self.0.failed_startup,
-                &self.0.unworded_startup,
-                &self.0.limited_startup,
-                &self.0.unwarned_startup,
-                &self.0.startup_effects,
-            )?;
+            reporter.confirm_startup(&self.0.definitions)?;
             Ok(self.0)
         }
     }
@@ -4520,12 +4492,7 @@ fn run_startup(
     // an operator, which evaluates it again, with its effects, at every use. The engine keeps no
     // value of one that fails before it sets any register, and evaluates it again at each use,
     // where it reads no state, so prints and draws as it did here and fails again.
-    let mut failed_startup = Vec::with_capacity(startup.definitions.len());
-    let mut unworded_startup = Vec::with_capacity(startup.definitions.len());
-    let mut limited_startup = Vec::with_capacity(startup.definitions.len());
-    let mut unwarned_startup = Vec::with_capacity(startup.definitions.len());
-    let mut startup_effects = Vec::with_capacity(startup.definitions.len());
-    let mut startup_without_effects = Vec::with_capacity(startup.definitions.len());
+    let mut definitions = Vec::with_capacity(startup.definitions.len());
     let mut startup_values = Vec::with_capacity(startup.definitions.len());
     let mut failed_dependents = Vec::new();
     for (position, definition) in startup.definitions.iter().enumerate() {
@@ -4533,8 +4500,7 @@ fn run_startup(
             machine,
             startup,
             position,
-            &failed_startup,
-            &startup_without_effects,
+            &definitions,
             &mut failed_dependents,
         )?;
         if definition.left.is_some() {
@@ -4555,12 +4521,13 @@ fn run_startup(
                 (0..left.prints).map(|_| Printed::Values(crate::machine::Prints::unworded())),
             );
             machine.random = JavaRandom::from_state(left.random);
-            unworded_startup.push(false);
-            unwarned_startup.push(false);
-            failed_startup.push(false);
-            limited_startup.push(false);
-            startup_without_effects.push(machine.effects() == before);
-            startup_effects.push((left.prints, left.random != before.1));
+            definitions.push(StartupEvaluation {
+                check: StartupCheck::None,
+                unworded: false,
+                prints: left.prints,
+                drew: left.random != before.1,
+                has_effects: machine.effects() != before,
+            });
             startup_values.push(TRUE);
             continue;
         }
@@ -4583,11 +4550,9 @@ fn run_startup(
         let warned = machine.output[output_at..]
             .iter()
             .any(|event| matches!(event, Printed::Warning(_)));
-        unworded_startup.push(
-            machine.output[output_at..]
-                .iter()
-                .any(|event| matches!(event, Printed::Values(prints) if prints.is_unworded())),
-        );
+        let unworded = machine.output[output_at..]
+            .iter()
+            .any(|event| matches!(event, Printed::Values(prints) if prints.is_unworded()));
         let mut is_limited = false;
         let value = match result {
             Ok(value) => value,
@@ -4617,22 +4582,25 @@ fn run_startup(
                 ));
             }
         };
-        unwarned_startup
-            .push(value == NO_VALUE && definition.is_warning_only && !warned && !is_limited);
-        failed_startup.push(
-            value == NO_VALUE
-                && !definition.is_kept_lazy
-                && (!definition.is_warning_only || warned),
-        );
-        limited_startup.push(is_limited);
-        startup_without_effects.push(machine.effects() == before);
-        startup_effects.push((
-            machine.output[output_at..]
+        let check = if is_limited {
+            StartupCheck::Limited
+        } else if value == NO_VALUE && definition.is_warning_only && !warned {
+            StartupCheck::Unwarned
+        } else if value == NO_VALUE && !definition.is_kept_lazy {
+            StartupCheck::Failing
+        } else {
+            StartupCheck::None
+        };
+        definitions.push(StartupEvaluation {
+            check,
+            unworded,
+            prints: machine.output[output_at..]
                 .iter()
                 .filter(|event| matches!(event, Printed::Values(_)))
                 .count(),
-            machine.random.state() != before.1,
-        ));
+            drew: machine.random.state() != before.1,
+            has_effects: machine.effects() != before,
+        });
         // TLC keeps no value of one that failed (`processConstantDefns`): every use evaluates it
         // again, though one before computed it (`Machine::constant_once`).
         if value == NO_VALUE
@@ -4646,8 +4614,7 @@ fn run_startup(
         machine,
         startup,
         startup.definitions.len(),
-        &failed_startup,
-        &startup_without_effects,
+        &definitions,
         &mut failed_dependents,
     )?;
     probe_registers(machine, startup, reporter)?;
@@ -4670,7 +4637,7 @@ fn run_startup(
         // definition that failed there, the OpDefNode, which they take as an action without
         // evaluating it again, so without its prints.
         if let Some(position) = predicate.startup_position
-            && failed_startup[position]
+            && definitions[position].failed()
             && predicate.form != PredicateForm::Conjunct
         {
             // TLC's report of a failure in the initial predicate or the next-state relation such
@@ -4679,7 +4646,7 @@ fn run_startup(
             if matches!(
                 predicate.form,
                 PredicateForm::Definition | PredicateForm::Specification
-            ) && startup_effects[position] != (0, false)
+            ) && (definitions[position].prints > 0 || definitions[position].drew)
             {
                 return Err(Bail(
                     "unsupported: a definition TLC computes at startup that prints or draws and fails there, named as the initial predicate, the next-state relation or the specification",
@@ -4694,7 +4661,7 @@ fn run_startup(
         // effect TLC would have in each state (`tla_ir::StartupPredicate::is_state_level`).
         if predicate.is_state_level {
             if let Some(position) = predicate.startup_position
-                && (failed_startup[position] || !startup_without_effects[position])
+                && (definitions[position].failed() || definitions[position].has_effects)
             {
                 return Err(Bail(STATE_LEVEL_PREDICATE));
             }
@@ -4778,11 +4745,7 @@ fn run_startup(
             config_error: Some(message),
             exception: None,
             delegated: None,
-            failed_startup,
-            unworded_startup,
-            limited_startup,
-            unwarned_startup,
-            startup_effects,
+            definitions,
         }));
     }
     let symmetry = match &startup.symmetry {
@@ -4801,11 +4764,7 @@ fn run_startup(
             config_error: None,
             exception: Some(failure.to_owned()),
             delegated: None,
-            failed_startup,
-            unworded_startup,
-            limited_startup,
-            unwarned_startup,
-            startup_effects,
+            definitions,
         }));
     }
     let Ok((group, small_sets)) = symmetry else {
@@ -4830,11 +4789,7 @@ fn run_startup(
             config_error: None,
             exception: Some(failure.clone()),
             delegated: None,
-            failed_startup,
-            unworded_startup,
-            limited_startup,
-            unwarned_startup,
-            startup_effects,
+            definitions,
         }));
     }
     let printed = take(machine);
@@ -4884,11 +4839,7 @@ fn run_startup(
         config_error: None,
         exception: None,
         delegated: assumed.delegated,
-        failed_startup,
-        unworded_startup,
-        limited_startup,
-        unwarned_startup,
-        startup_effects,
+        definitions,
     }))
 }
 
@@ -4977,8 +4928,7 @@ fn evaluate_dependents(
     machine: &mut Machine<'_>,
     startup: &Startup,
     position: usize,
-    failed_startup: &[bool],
-    startup_without_effects: &[bool],
+    definitions: &[StartupEvaluation],
     failed_dependents: &mut Vec<Index>,
 ) -> Outcome<()> {
     const FAILED_AGAIN: Bail =
@@ -4990,8 +4940,9 @@ fn evaluate_dependents(
             .any(|predicate| predicate.definition == dependent.index);
         if dependent.position != position
             || !dependent.named.iter().any(|&named| {
-                failed_startup.get(named) == Some(&true)
-                    && (is_configured || startup_without_effects.get(named) != Some(&true))
+                definitions
+                    .get(named)
+                    .is_some_and(|entry| entry.failed() && (is_configured || entry.has_effects))
             })
         {
             continue;
@@ -5027,8 +4978,9 @@ fn evaluate_dependents(
             Err(Bail(reason)) if !is_engine_limit(reason) && machine.effects().2 == before.2 => {
                 let has_effects = machine.effects() != before
                     || dependent.named.iter().any(|&named| {
-                        failed_startup.get(named) == Some(&true)
-                            && startup_without_effects.get(named) != Some(&true)
+                        definitions
+                            .get(named)
+                            .is_some_and(|entry| entry.failed() && entry.has_effects)
                     });
                 if has_effects {
                     failed_dependents.push(dependent.index);
@@ -5444,7 +5396,11 @@ pub(crate) fn start(
                     None => {
                         return Err(Box::new(SearchOutcome::AssumptionFailed {
                             position,
-                            failed_startup: started.failed_startup,
+                            failed_startup: started
+                                .definitions
+                                .iter()
+                                .map(StartupEvaluation::failed)
+                                .collect(),
                         }));
                     }
                 }
@@ -5478,7 +5434,11 @@ pub(crate) fn start(
             if let Some((position, _)) = assumed.failed {
                 return Err(Box::new(SearchOutcome::AssumptionFailed {
                     position,
-                    failed_startup: started.failed_startup,
+                    failed_startup: started
+                        .definitions
+                        .iter()
+                        .map(StartupEvaluation::failed)
+                        .collect(),
                 }));
             }
             if context.is_diameter_searched || context.is_view_search_read {

@@ -40,7 +40,8 @@ impl FileOperation {
 enum Node {
     Removed,
     File(Contents),
-    Directory { is_new: bool },
+    OpaqueDirectory,
+    PassThroughDirectory,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,14 +71,15 @@ impl Overlay {
                 node => Found::Node(node.clone()),
             };
         }
-        for ancestor in path.ancestors().skip(1) {
-            match nodes.get(ancestor) {
-                None => {}
-                Some(Node::Directory { is_new: false }) => return Found::Underlying,
-                Some(_) => return Found::Missing,
-            }
+        match path
+            .ancestors()
+            .skip(1)
+            .find_map(|ancestor| nodes.get(ancestor))
+            .unwrap_or(&Node::PassThroughDirectory)
+        {
+            Node::PassThroughDirectory => Found::Underlying,
+            Node::OpaqueDirectory | Node::File(_) | Node::Removed => Found::Missing,
         }
-        Found::Underlying
     }
 
     pub fn get_kind(&self, path: &Path, host: &dyn Host) -> FileKind {
@@ -100,8 +102,8 @@ impl Overlay {
 
     pub fn list(&self, path: &Path, now: f64, host: &dyn Host) -> Option<Vec<Entry>> {
         let mut entries = match self.find(path) {
-            Found::Node(Node::Directory { is_new: true }) => Vec::new(),
-            Found::Node(Node::Directory { is_new: false }) | Found::Underlying => {
+            Found::Node(Node::OpaqueDirectory) => Vec::new(),
+            Found::Node(Node::PassThroughDirectory) | Found::Underlying => {
                 if host.kind(path) != FileKind::Directory {
                     return None;
                 }
@@ -155,7 +157,7 @@ impl Overlay {
         }
         let mut nodes = self.nodes.borrow_mut();
         for directory in missing {
-            nodes.insert(directory, Node::Directory { is_new: true });
+            nodes.insert(directory, Node::OpaqueDirectory);
         }
         self.record(FileOperation::MakeDirectory(path.to_path_buf()));
         true

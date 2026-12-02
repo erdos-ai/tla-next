@@ -478,14 +478,37 @@ pub fn flush_held_on_interrupt() {
 #[cfg(not(unix))]
 pub fn flush_held_on_interrupt() {}
 
-pub(crate) fn run(output: &mut Output<'_>, action: impl FnOnce(&mut Output<'_>) -> i32) -> i32 {
-    run_scoped(output, action).0
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunOutcome {
+    Completed { status: i32 },
+    Declined { status: i32, streamed: bool },
+    RestoreFailed { status: i32 },
 }
 
-pub(crate) fn run_scoped(
+impl RunOutcome {
+    pub(crate) fn status(self) -> i32 {
+        match self {
+            Self::Completed { status }
+            | Self::Declined { status, .. }
+            | Self::RestoreFailed { status } => status,
+        }
+    }
+
+    pub(crate) fn printed(self) -> bool {
+        !matches!(
+            self,
+            Self::Declined {
+                streamed: false,
+                ..
+            }
+        )
+    }
+}
+
+pub(crate) fn run(
     output: &mut Output<'_>,
     action: impl FnOnce(&mut Output<'_>) -> i32,
-) -> (i32, bool, bool) {
+) -> RunOutcome {
     let scope = Scope::new();
     let written = tla_values::written::mark();
     let mut stdout = Spool::new(&mut *output.out, false);
@@ -520,7 +543,7 @@ pub(crate) fn run_scoped(
                 failure.error
             );
         }
-        return (status, false, true);
+        return RunOutcome::RestoreFailed { status };
     }
     match &scope.decline {
         Some(Decline::Message(_)) if stderr.is_streaming => {}
@@ -534,20 +557,20 @@ pub(crate) fn run_scoped(
             let _ = stdout.commit();
             let _ = stderr.commit();
             output.outcome = outcome;
+            return RunOutcome::Completed { status };
         }
     }
-    (
+    RunOutcome::Declined {
         status,
-        scope.decline.is_some(),
-        is_streamed || scope.decline.is_none(),
-    )
+        streamed: is_streamed,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::Write;
 
-    use super::{Spool, mark_declined, run};
+    use super::{RunOutcome, Spool, mark_declined, run};
     use crate::{Outcome, Output, SystemHost};
 
     #[test]
@@ -568,11 +591,17 @@ mod tests {
                 mark_declined("unsupported model");
                 1
             });
-            assert_eq!(child, 1);
+            assert_eq!(
+                child,
+                RunOutcome::Declined {
+                    status: 1,
+                    streamed: false
+                }
+            );
             writeln!(outer.out, "third").unwrap();
             1
         });
-        assert_eq!(status, 1);
+        assert_eq!(status, RunOutcome::Completed { status: 1 });
         assert_eq!(stdout, b"first\nthird\n");
         assert_eq!(stderr, b"prove-it: not native yet: unsupported model\n");
     }
@@ -592,7 +621,7 @@ mod tests {
             writeln!(inner.err, "prove-it: not native yet: text from an error").unwrap();
             1
         });
-        assert_eq!(status, 1);
+        assert_eq!(status, RunOutcome::Completed { status: 1 });
         assert_eq!(stdout, b"TLC error\n");
         assert_eq!(stderr, b"prove-it: not native yet: text from an error\n");
     }
@@ -608,16 +637,22 @@ mod tests {
             outcome: Outcome::default(),
         };
         let status = run(&mut output, |outer| {
-            let (status, declined, _) = super::run_scoped(outer, |inner| {
+            let child = run(outer, |inner| {
                 writeln!(inner.out, "discard").unwrap();
                 inner.outcome.thrown = Some(crate::Thrown::NotNative("source uncertainty"));
                 super::mark_thrown();
                 1
             });
-            assert!(declined);
-            status
+            assert_eq!(
+                child,
+                RunOutcome::Declined {
+                    status: 1,
+                    streamed: false
+                }
+            );
+            child.status()
         });
-        assert_eq!(status, 1);
+        assert_eq!(status, RunOutcome::Completed { status: 1 });
         assert!(matches!(
             output.outcome.thrown,
             Some(crate::Thrown::NotNative("source uncertainty"))
@@ -642,7 +677,7 @@ mod tests {
             host: &host,
             outcome: Outcome::default(),
         };
-        let (status, declined, printed) = super::run_scoped(&mut output, |inner| {
+        let outcome = run(&mut output, |inner| {
             tla_values::written::keep_file(&file).unwrap();
             std::fs::create_dir(&file).unwrap();
             writeln!(inner.out, "discard").unwrap();
@@ -650,7 +685,7 @@ mod tests {
             1
         });
         let _ = std::fs::remove_dir_all(&directory);
-        assert_eq!((status, declined, printed), (1, false, true));
+        assert_eq!(outcome, RunOutcome::RestoreFailed { status: 1 });
         assert!(stdout.is_empty());
         let stderr = String::from_utf8(stderr).unwrap();
         assert!(!stderr.contains("not native yet: "), "{stderr}");
@@ -735,7 +770,7 @@ mod tests {
             host: &host,
             outcome: Outcome::default(),
         };
-        let (status, declined, printed) = super::run_scoped(&mut output, |inner| {
+        let outcome = run(&mut output, |inner| {
             writeln!(inner.out, "held").unwrap();
             super::holding_through(|| {
                 let past = tla_engine::clock::Instant::now()
@@ -749,7 +784,13 @@ mod tests {
             });
             1
         });
-        assert_eq!((status, declined, printed), (1, true, false));
+        assert_eq!(
+            outcome,
+            RunOutcome::Declined {
+                status: 1,
+                streamed: false
+            }
+        );
         assert_eq!(stdout, b"");
         assert_eq!(stderr, b"prove-it: not native yet: unsupported model\n");
     }
@@ -765,7 +806,7 @@ mod tests {
             host: &host,
             outcome: Outcome::default(),
         };
-        let (status, declined, printed) = super::run_scoped(&mut output, |inner| {
+        let outcome = run(&mut output, |inner| {
             writeln!(inner.out, "held").unwrap();
             assert!(super::get_hold_left().is_some());
             let past = tla_engine::clock::Instant::now()
@@ -778,7 +819,13 @@ mod tests {
             writeln!(inner.err, "prove-it: not native yet: unsupported model").unwrap();
             1
         });
-        assert_eq!((status, declined, printed), (1, true, true));
+        assert_eq!(
+            outcome,
+            RunOutcome::Declined {
+                status: 1,
+                streamed: true
+            }
+        );
         assert_eq!(stdout, b"held\nstreamed\n");
         assert_eq!(stderr, b"prove-it: not native yet: unsupported model\n");
         assert!(super::HELD_SINCE.with(std::cell::Cell::get).is_none());

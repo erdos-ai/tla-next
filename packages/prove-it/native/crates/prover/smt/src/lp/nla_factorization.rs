@@ -23,6 +23,12 @@ pub fn get_factor_sign(factor: &Factor) -> Rational {
     sign_to_rat(factor.is_negated)
 }
 
+pub struct OrderFactors {
+    pub quotient: Factor,
+    pub divisor: usize,
+    pub divisor_sign: Rational,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Factorization {
     pub factors: Vec<Factor>,

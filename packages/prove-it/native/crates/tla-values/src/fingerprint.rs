@@ -431,6 +431,11 @@ impl Entries for Overlaid {
     }
 }
 
+enum FingerprintStep {
+    VisitParts,
+    ComputeValue,
+}
+
 /// F(v) and |v| of the store's values, computed as they are first asked for, and the tables that
 /// shift by their lengths.
 pub struct Fingerprints<E = Dense> {
@@ -441,7 +446,7 @@ pub struct Fingerprints<E = Dense> {
     lengths: Vec<Box<ShiftTable>>,
     short_numbers: Vec<i32>,
     length_numbers: HashMap<u64, i32>,
-    pending: Vec<(Id, bool)>,
+    pending: Vec<(Id, FingerprintStep)>,
 }
 
 const SHORT_LENGTHS: usize = 1 << 12;
@@ -665,28 +670,35 @@ impl<E: Entries> Fingerprints<E> {
     fn compute_new(&mut self, store: &Store, id: Id) -> Outcome<()> {
         let mut pending = std::mem::take(&mut self.pending);
         pending.clear();
-        pending.push((id, false));
+        pending.push((id, FingerprintStep::VisitParts));
         let computed = self.compute_pending(store, &mut pending);
         self.pending = pending;
         computed
     }
 
-    fn compute_pending(&mut self, store: &Store, pending: &mut Vec<(Id, bool)>) -> Outcome<()> {
-        while let Some((top, is_expanded)) = pending.pop() {
-            if self.values.is_computed(top) {
+    fn compute_pending(
+        &mut self,
+        store: &Store,
+        pending: &mut Vec<(Id, FingerprintStep)>,
+    ) -> Outcome<()> {
+        while let Some((id, step)) = pending.pop() {
+            if self.values.is_computed(id) {
                 continue;
             }
-            if is_expanded {
-                let computed = self.compute_one(store, top)?;
-                self.values.set(top, computed);
-                continue;
-            }
-            pending.push((top, true));
-            Self::for_each_part(store, top, |part, _| {
-                if let Some(part) = part {
-                    pending.push((part, false));
+            match step {
+                FingerprintStep::VisitParts => {
+                    pending.push((id, FingerprintStep::ComputeValue));
+                    Self::for_each_part(store, id, |part, _| {
+                        if let Some(part) = part {
+                            pending.push((part, FingerprintStep::VisitParts));
+                        }
+                    });
                 }
-            });
+                FingerprintStep::ComputeValue => {
+                    let computed = self.compute_one(store, id)?;
+                    self.values.set(id, computed);
+                }
+            }
         }
         Ok(())
     }

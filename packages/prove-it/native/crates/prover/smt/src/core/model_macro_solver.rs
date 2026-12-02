@@ -239,6 +239,7 @@ pub fn release_cond_macros(m: &mut AstManager, candidates: &[CondMacro]) -> Resu
 
 struct Collector<'a> {
     rewriter: &'a mut Rewriter,
+    num_decls: usize,
     clause: Option<Vec<Expr>>,
     candidates: Vec<CondMacro>,
     weight: i32,
@@ -266,14 +267,13 @@ fn collect_candidates(
     };
     let mut collector = Collector {
         rewriter,
+        num_decls,
         clause: clause.clone(),
         candidates: Vec::new(),
         weight,
     };
     for literal in clause.unwrap_or_else(|| vec![body]) {
-        collector.scope(m, |collector, m| {
-            collector.collect_core(m, literal, num_decls)
-        })?;
+        collector.scope(m, |collector, m| collector.collect_core(m, literal))?;
     }
     Ok(collector.candidates)
 }
@@ -408,12 +408,10 @@ impl Collector<'_> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn insert_quasi_macro(
         &mut self,
         m: &mut AstManager,
         head: Expr,
-        num_decls: usize,
         def: Expr,
         cond: Option<Expr>,
         is_ineq: bool,
@@ -427,7 +425,7 @@ impl Collector<'_> {
                 let mut seen = HashSet::new();
                 let mut new_args = Vec::new();
                 let mut new_conds = Vec::new();
-                let mut next_var_index = num_decls as i32;
+                let mut next_var_index = self.num_decls as i32;
                 for index in 0..m.get_num_args(head) {
                     let arg = m.get_arg(head, index);
                     if m.kinds[arg as usize] == KIND_VAR && !seen.contains(&m.values[arg as usize])
@@ -485,7 +483,6 @@ impl Collector<'_> {
         lhs: Expr,
         rhs: Expr,
         atom: Expr,
-        num_decls: usize,
         is_ineq: bool,
     ) -> Result<(), SmtError> {
         if m.get_op(lhs) != OP_ADD && m.get_op(atom) == OP_EQ {
@@ -497,7 +494,6 @@ impl Collector<'_> {
             rhs,
             atom,
             lhs_args: &lhs_args,
-            num_decls,
             is_ineq,
         };
         for arg in &lhs_args {
@@ -525,7 +521,7 @@ impl Collector<'_> {
         is_negated: bool,
     ) -> Result<bool, SmtError> {
         let decl = m.decls[head as usize];
-        let is_arith_macro = is_quasi_macro_head(m, head, arith.num_decls)
+        let is_arith_macro = is_quasi_macro_head(m, head, self.num_decls)
             && !arith
                 .lhs_args
                 .iter()
@@ -553,26 +549,10 @@ impl Collector<'_> {
                 return Ok(());
             }
             if is_hint {
-                return collector.insert_quasi_macro(
-                    m,
-                    head,
-                    arith.num_decls,
-                    def,
-                    None,
-                    arith.is_ineq,
-                    true,
-                );
+                return collector.insert_quasi_macro(m, head, def, None, arith.is_ineq, true);
             }
             collector.with_rest_clause_as_cond(m, arith.atom, |collector, m, cond| {
-                collector.insert_quasi_macro(
-                    m,
-                    head,
-                    arith.num_decls,
-                    def,
-                    cond,
-                    arith.is_ineq,
-                    false,
-                )
+                collector.insert_quasi_macro(m, head, def, cond, arith.is_ineq, false)
             })
         })?;
         Ok(true)
@@ -582,50 +562,38 @@ impl Collector<'_> {
         &mut self,
         m: &mut AstManager,
         atom: Expr,
-        num_decls: usize,
         lhs: Expr,
         rhs: Expr,
     ) -> Result<bool, SmtError> {
-        if !is_quasi_macro_head(m, lhs, num_decls)
+        if !is_quasi_macro_head(m, lhs, self.num_decls)
             || m.is_occurring(m.decls[lhs as usize], rhs)
             || self.is_rest_containing_decl(m, m.decls[lhs as usize], atom)
         {
             return Ok(false);
         }
         self.with_rest_clause_as_cond(m, atom, |collector, m, cond| {
-            collector.insert_quasi_macro(m, lhs, num_decls, rhs, cond, false, false)
+            collector.insert_quasi_macro(m, lhs, rhs, cond, false, false)
         })?;
         Ok(true)
     }
 
-    fn insert_hint(
-        &mut self,
-        m: &mut AstManager,
-        num_decls: usize,
-        lhs: Expr,
-        rhs: Expr,
-    ) -> Result<(), SmtError> {
+    fn insert_hint(&mut self, m: &mut AstManager, lhs: Expr, rhs: Expr) -> Result<(), SmtError> {
         if is_hint_atom(m, lhs, rhs)? {
-            self.insert_quasi_macro(m, lhs, num_decls, rhs, None, false, true)?;
+            self.insert_quasi_macro(m, lhs, rhs, None, false, true)?;
         }
         Ok(())
     }
 
-    fn collect_core(
-        &mut self,
-        m: &mut AstManager,
-        atom: Expr,
-        num_decls: usize,
-    ) -> Result<(), SmtError> {
+    fn collect_core(&mut self, m: &mut AstManager, atom: Expr) -> Result<(), SmtError> {
         let op = m.get_op(atom);
         if op == OP_EQ {
             let lhs = m.get_arg(atom, 0);
             let rhs = m.get_arg(atom, 1);
-            if !self.insert_quasi(m, atom, num_decls, lhs, rhs)? {
-                self.insert_hint(m, num_decls, lhs, rhs)?;
+            if !self.insert_quasi(m, atom, lhs, rhs)? {
+                self.insert_hint(m, lhs, rhs)?;
             }
-            if !self.insert_quasi(m, atom, num_decls, rhs, lhs)? {
-                self.insert_hint(m, num_decls, rhs, lhs)?;
+            if !self.insert_quasi(m, atom, rhs, lhs)? {
+                self.insert_hint(m, rhs, lhs)?;
             }
         }
         if op == OP_NOT {
@@ -636,11 +604,11 @@ impl Collector<'_> {
                     let rhs = m.get_arg(inner, 1);
                     let negated_lhs = m.mk_not(lhs)?;
                     let negated_rhs = m.mk_not(rhs)?;
-                    if !collector.insert_quasi(m, atom, num_decls, lhs, negated_rhs)? {
-                        collector.insert_hint(m, num_decls, lhs, negated_rhs)?;
+                    if !collector.insert_quasi(m, atom, lhs, negated_rhs)? {
+                        collector.insert_hint(m, lhs, negated_rhs)?;
                     }
-                    if !collector.insert_quasi(m, atom, num_decls, rhs, negated_lhs)? {
-                        collector.insert_hint(m, num_decls, rhs, negated_lhs)?;
+                    if !collector.insert_quasi(m, atom, rhs, negated_lhs)? {
+                        collector.insert_hint(m, rhs, negated_lhs)?;
                     }
                     Ok(())
                 })?;
@@ -649,8 +617,8 @@ impl Collector<'_> {
         if op == OP_EQ || op == OP_LE || op == OP_GE {
             let lhs = m.get_arg(atom, 0);
             let rhs = m.get_arg(atom, 1);
-            self.collect_arith(m, lhs, rhs, atom, num_decls, op != OP_EQ)?;
-            self.collect_arith(m, rhs, lhs, atom, num_decls, op != OP_EQ)?;
+            self.collect_arith(m, lhs, rhs, atom, op != OP_EQ)?;
+            self.collect_arith(m, rhs, lhs, atom, op != OP_EQ)?;
         }
         Ok(())
     }
@@ -661,7 +629,6 @@ struct Arith<'a> {
     rhs: Expr,
     atom: Expr,
     lhs_args: &'a [Expr],
-    num_decls: usize,
     is_ineq: bool,
 }
 

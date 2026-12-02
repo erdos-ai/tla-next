@@ -688,10 +688,12 @@ fn run_tlapm(io: &Io<'_>, args: &[String]) -> Run<i32> {
         &parsed,
         &modules,
         &module_names,
-        lines,
-        is_toolbox,
-        is_processing,
-        threads,
+        CheckOptions {
+            lines,
+            is_toolbox,
+            is_processing,
+            threads,
+        },
     );
     prove_it_obligations_reset();
     status
@@ -1107,16 +1109,19 @@ fn is_header_first(bytes: &[u8]) -> bool {
     index < bytes.len() && is_header_at(index) && !(0..index).any(is_header_at)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct CheckOptions {
+    lines: LineRange,
+    is_toolbox: bool,
+    is_processing: bool,
+    threads: usize,
+}
+
 fn check_modules(
     io: &Io<'_>,
     parsed: &Parsed,
     modules: &[ModuleObligations],
     module_names: &[String],
-    lines: LineRange,
-    is_toolbox: bool,
-    is_processing: bool,
-    threads: usize,
+    options: CheckOptions,
 ) -> Run<i32> {
     let cache_directory = match parsed.get("--cache-dir") {
         Some(values) => values[0].clone(),
@@ -1133,7 +1138,7 @@ fn check_modules(
     if cache_directory.is_empty() {
         return decline("an empty cache directory, which has tlapm write its cache at /");
     }
-    if is_processing && !read_cache(io, parsed, modules, module_names, &cache_directory) {
+    if options.is_processing && !read_cache(io, parsed, modules, module_names, &cache_directory) {
         return Ok(0);
     }
     for (index, module) in modules.iter().enumerate() {
@@ -1184,7 +1189,7 @@ fn check_modules(
         if parsed.has("--summary") {
             io.out(format!("{}\n", format_summary(module)));
         }
-        if is_toolbox {
+        if options.is_toolbox {
             let mut messages = String::new();
             for obligation in &module.obligations {
                 let fields = if parsed.has("--printallobs") {
@@ -1205,7 +1210,7 @@ fn check_modules(
             io.err(messages);
         }
         if parsed.has("--strict") {
-            let is_targeted = lines.start > 0.0 || lines.end < f64::INFINITY;
+            let is_targeted = options.lines.start > 0.0 || options.lines.end < f64::INFINITY;
             statuses.extend(check_strictly(
                 io,
                 module,
@@ -1213,7 +1218,7 @@ fn check_modules(
                 parsed.has("--summary"),
             ));
         }
-        if !is_processing {
+        if !options.is_processing {
             continue;
         }
         let sources = get_history_sources(module_names, &modules[..=index]);
@@ -1236,13 +1241,11 @@ fn check_modules(
             theory: format!("{directory}/{}.thy", module.name),
             fingerprints: fingerprints_path,
         };
-        let is_failed = prove_module(
-            io, module, &paths, settings, &mut table, &version, is_toolbox, threads,
-        )?;
+        let is_failed = prove_module(io, module, &paths, settings, &mut table, &version, &options)?;
         if is_failed && parsed.has("--strict") {
             statuses.push(STRICT_FAILED);
         }
-        if is_failed && !parsed.has("--strict") && !is_toolbox {
+        if is_failed && !parsed.has("--strict") && !options.is_toolbox {
             io.err(format!("{UNPROVED_ENDING}\n"));
             return Ok(FAILURE_STATUS);
         }
@@ -1651,7 +1654,6 @@ fn with_pool<T>(threads: usize, work: impl FnOnce(&mut Pool<'_>) -> Run<T>) -> R
     work(&mut pool)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prove_module(
     io: &Io<'_>,
     module: &ModuleObligations,
@@ -1659,12 +1661,11 @@ fn prove_module(
     settings: Settings,
     table: &mut FingerprintTable,
     version: &str,
-    is_toolbox: bool,
-    threads: usize,
+    options: &CheckOptions,
 ) -> Run<bool> {
     let is_proving = settings.is_proving;
-    let round = with_pool(threads, |pool| {
-        prove_scheduled(io, module, &settings, pool, is_toolbox, is_proving)
+    let round = with_pool(options.threads, |pool| {
+        prove_scheduled(io, module, &settings, pool, options.is_toolbox, is_proving)
     })?;
     let attempts: Vec<Vec<ProofAttempt>> = round
         .reports
@@ -1717,7 +1718,7 @@ fn prove_module(
         })
         .collect();
     let mut text = String::new();
-    if is_toolbox {
+    if options.is_toolbox {
         // collect_untreated_obligations prepends each, so they print last first.
         for (report, obligation) in unproved.iter().rev() {
             if report.attempts.is_empty() && !matches!(obligation.kind, ObligationKind::Error(_)) {
