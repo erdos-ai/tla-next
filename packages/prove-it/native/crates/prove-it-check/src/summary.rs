@@ -149,7 +149,7 @@ pub fn minimum_fingerprint_distance(fingerprints: &[u64], threads: usize) -> i64
         .fold(i64::MAX, i64::min)
 }
 
-pub fn sharded_fingerprint_distance(fingerprints: &[u64], shards: usize) -> u64 {
+pub fn sharded_fingerprint_distance(fingerprints: &[u64], shards: usize) -> i64 {
     let mut groups = vec![Vec::new(); shards];
     for &fp in fingerprints {
         groups[tla_engine::distributed::tlc_shard_index(fp, shards)].push(fp);
@@ -161,9 +161,9 @@ pub fn sharded_fingerprint_distance(fingerprints: &[u64], shards: usize) -> u64 
         .iter()
         .flat_map(|group| group.windows(2))
         .filter(|pair| (pair[0] ^ pair[1]) >> 63 == 0)
-        .map(|pair| pair[1] - pair[0])
+        .map(|pair| (pair[1] - pair[0]) as i64)
         .min()
-        .unwrap_or(i64::MAX as u64)
+        .unwrap_or(i64::MAX)
 }
 
 const RADIX_BITS: u32 = 16;
