@@ -5,7 +5,7 @@ use crate::errors::{ObligationError, Result};
 use crate::expression::is_js_space;
 use crate::expression::{
     Bound, BoundDomain, Builtin, Bullet, CaseArm, ExceptPoint, ExceptSpec, Expr, ExprCore, HypCore,
-    Level, Quantifier, Sequent, Visibility, expr,
+    Quantifier, Sequent, Visibility, expr,
 };
 use crate::smt::context::{Context, Identifier, create_context};
 use crate::smt::extensionality::{Polarity, get_equality, resolve_triggers};
@@ -128,6 +128,10 @@ pub struct Encoder<'session> {
     pub record_fields: HashMap<String, Vec<String>>,
     context: Context,
     pub declared: HashMap<String, Identifier>,
+    /// TLAPM's Smtlib.fmt_expr rejects temporal formulas that reach the printer.
+    pub is_unprintable: bool,
+    /// TLAPM's Type.Synthesize rejects `-+->` before SMT printing.
+    pub is_unsynthesizable: bool,
 }
 
 pub fn create_encoder(session: &mut EncodingSession) -> Encoder<'_> {
@@ -138,6 +142,8 @@ pub fn create_encoder(session: &mut EncodingSession) -> Encoder<'_> {
         record_fields: HashMap::new(),
         context: create_context(),
         declared: HashMap::new(),
+        is_unprintable: false,
+        is_unsynthesizable: false,
     }
 }
 
@@ -445,6 +451,12 @@ impl Encoder<'_> {
 
     pub fn encode_idv(&mut self, expression: &Expr, env: &EnvRef, mode: &Mode) -> Result<String> {
         Ok(to_idv(&self.encode(expression, env, &neither(mode))?))
+    }
+
+    // TLAPM's Smtlib.pp_print_obligation skips second-order facts entirely.
+    fn get_unprintable(&mut self, mode: &Mode) -> Term {
+        self.is_unprintable |= !mode.is_omitted;
+        bool_term("true".to_string())
     }
 
     pub fn encode_bool(&mut self, expression: &Expr, env: &EnvRef, mode: &Mode) -> Result<String> {
@@ -827,6 +839,11 @@ impl Encoder<'_> {
                 operands.extend(free);
                 idv_term(call(&symbol, &operands))
             }
+            Builtin::Actplus => {
+                self.encode_idvs(args, env, &neither(mode))?;
+                self.is_unsynthesizable = true;
+                bool_term("true".to_string())
+            }
             Builtin::Unprimable => {
                 let term = self.encode(get_arg(args, 0)?, env, &neither(mode))?;
                 Term {
@@ -1101,7 +1118,6 @@ impl Encoder<'_> {
                 HypCore::Fresh {
                     name,
                     shape,
-                    level,
                     domain,
                     ..
                 } => {
@@ -1130,11 +1146,6 @@ impl Encoder<'_> {
                             wrappers,
                         }
                     } else {
-                        if *level != Level::Constant {
-                            return Err(ObligationError::unsupported(
-                                "a NEW declaration that isn't constant",
-                            ));
-                        }
                         let domain = match domain {
                             Some(domain) => {
                                 Some(self.encode_idv(domain, &state.env, &state.mode)?)
@@ -1179,8 +1190,33 @@ impl Encoder<'_> {
                         wrappers,
                     }
                 }
-                HypCore::Flex { .. } => {
-                    return Err(ObligationError::unsupported("a Flex in a nested ASSUME"));
+                HypCore::Flex { name } => {
+                    let variable = get_variable(name, state.mode.depth);
+                    let primed = get_variable(&format!("{name}_prime"), state.mode.depth + 1);
+                    let mut wrappers = state.wrappers;
+                    wrappers.push(Wrapper::Forall {
+                        variable: variable.clone(),
+                        guard: None,
+                    });
+                    wrappers.push(Wrapper::Forall {
+                        variable: primed.clone(),
+                        guard: None,
+                    });
+                    NestedContext {
+                        env: push(
+                            &state.env,
+                            Binding::Variable {
+                                name: name.clone(),
+                                symbol: variable,
+                                primed,
+                            },
+                        ),
+                        mode: Mode {
+                            depth: state.mode.depth + 2,
+                            ..state.mode
+                        },
+                        wrappers,
+                    }
                 }
                 HypCore::Defn { .. } => {
                     return Err(ObligationError::unsupported("a Defn in a nested ASSUME"));
@@ -1368,8 +1404,20 @@ impl Encoder<'_> {
                 None => Err(ObligationError::unsupported("@ outside EXCEPT")),
                 Some(at) => Ok(idv_term(at.clone())),
             },
-            ExprCore::Tquant { .. } | ExprCore::Tsub { .. } | ExprCore::Fair { .. } => {
-                Err(ObligationError::unsupported("a temporal formula"))
+            ExprCore::Tquant { names, body, .. } => {
+                let bound = bind_variables(names, env, &neither(mode));
+                self.encode_bool(body, &bound.env, &bound.mode)?;
+                Ok(self.get_unprintable(mode))
+            }
+            ExprCore::Tsub {
+                action, subscript, ..
+            }
+            | ExprCore::Fair {
+                action, subscript, ..
+            } => {
+                self.encode_bool(action, env, &neither(mode))?;
+                self.encode_idv(subscript, env, &neither(mode))?;
+                Ok(self.get_unprintable(mode))
             }
             other => Err(ObligationError::unsupported(format!(
                 "the expression {}",
