@@ -491,6 +491,9 @@ pub(crate) fn check_parsed(
                 Some(reason) => report_not_native(&mut printer, &reason),
                 None => exit_code,
             };
+            if parsed.distributed && exit_code == SUCCESS {
+                crate::transaction::cleanup_shards();
+            }
             // TLC deletes its metadir, checkpoint and all, once a run finds no error, and keeps
             // it otherwise (`ModelChecker.cleanup`).
             if let Some(metadir) = printer.metadir.take().filter(|_| {
@@ -505,7 +508,7 @@ pub(crate) fn check_parsed(
                     DEADLOCK | SAFETY_VIOLATION | ASSUMPTION_VIOLATION | LIVENESS_VIOLATION
                 )
             {
-                crate::distributed::completed(&mut printer);
+                crate::distributed::completed(&mut printer, java);
                 if printer.is_distributed_safety {
                     return SUCCESS;
                 }
@@ -670,11 +673,19 @@ pub(crate) enum Event {
     DfidLevel(u32, u64, u64),
     DfidContinued(Box<DfidContinuedReport>),
     InitialStatesStarted,
+    WaitingForShards(usize),
+    ServerReady {
+        distinct: u64,
+        queued: u64,
+    },
     Distributed(tla_engine::distributed::Notice),
-    WorkerStats(Vec<tla_engine::distributed::WorkerStats>),
+    WorkerStats(
+        Vec<tla_engine::distributed::WorkerStats>,
+        Option<tla_engine::distributed::ShardCounts>,
+    ),
     InitialStatesProgress(u64),
     InitialStates(u64, u64),
-    Progress(u64, u64, u64, u64),
+    Progress(Statistics, Option<tla_engine::distributed::ShardCounts>),
     LivenessStarted(u64, u64, Statistics),
     LivenessFinished,
     Print(Option<String>),
@@ -717,6 +728,8 @@ pub(crate) struct Relay<'ir> {
     is_mp_debug: bool,
     server: Option<Arc<tla_engine::distributed::Coordinator>>,
     is_report_negative: bool,
+    is_recovering: bool,
+    is_checkpointing: bool,
     pub(crate) debugger: Option<Arc<crate::debug::Session>>,
     is_misprinted: bool,
     is_periodic: bool,
@@ -765,6 +778,8 @@ impl<'ir> Relay<'ir> {
             sender,
             server: None,
             is_report_negative: false,
+            is_recovering: false,
+            is_checkpointing: false,
             debugger: None,
             is_mp_debug: false,
             is_misprinted: false,
@@ -795,6 +810,38 @@ impl<'ir> Relay<'ir> {
             undelegated: None,
             is_scoped_substituted: false,
             checkpoint_pause: None,
+        }
+    }
+
+    fn wait_for_shards(&mut self) {
+        if let Some(server) = &self.server
+            && server.shard_count() > 0
+        {
+            let _ = self
+                .sender
+                .send(Event::WaitingForShards(server.shard_count()));
+            if let Err(error) = server.wait_for_shards() {
+                self.is_declined = true;
+                let _ = self.sender.send(Event::Declined(format!(
+                    "distributed FPSet registration: {error}"
+                )));
+            }
+        }
+    }
+
+    fn server_ready(&mut self, distinct: u64, queued: u64) {
+        if let Some(server) = &self.server {
+            let _ = self.sender.send(Event::ServerReady { distinct, queued });
+            if self.is_report_negative {
+                self.is_declined = true;
+            } else if !self.is_checkpointing
+                && let Err(error) = server.wait_for_workers(1)
+            {
+                self.is_declined = true;
+                let _ = self.sender.send(Event::Declined(format!(
+                    "distributed worker registration: {error}"
+                )));
+            }
         }
     }
 
@@ -991,6 +1038,9 @@ impl Reporter for Relay<'_> {
     }
 
     fn initial_states_started(&mut self) {
+        if !self.is_recovering {
+            self.wait_for_shards();
+        }
         let _ = self.sender.send(Event::InitialStatesStarted);
     }
 
@@ -1014,6 +1064,8 @@ impl Reporter for Relay<'_> {
         let _ = self
             .sender
             .send(Event::Recovered(distinct, queued, written));
+        self.wait_for_shards();
+        self.server_ready(distinct, queued);
     }
 
     fn initial_states_progress(&mut self, count: u64) {
@@ -1022,15 +1074,8 @@ impl Reporter for Relay<'_> {
 
     fn initial_states(&mut self, generated: u64, distinct: u64) {
         let _ = self.sender.send(Event::InitialStates(generated, distinct));
-        if self.server.is_some() && self.is_report_negative {
-            self.is_declined = true;
-        } else if let Some(server) = &self.server
-            && let Err(error) = server.wait_for_workers(1)
-        {
-            self.is_declined = true;
-            let _ = self.sender.send(Event::Declined(format!(
-                "distributed worker registration: {error}"
-            )));
+        if !self.is_recovering {
+            self.server_ready(distinct, distinct);
         }
     }
 
@@ -1052,9 +1097,17 @@ impl Reporter for Relay<'_> {
             }
             *countdown -= 1;
         }
-        let _ = self
-            .sender
-            .send(Event::Progress(generated, distinct, queued, depth));
+        let counts = Statistics {
+            generated,
+            distinct,
+            queued,
+            depth,
+        };
+        let shards = self
+            .server
+            .as_ref()
+            .and_then(|server| server.shard_counts());
+        let _ = self.sender.send(Event::Progress(counts, shards));
     }
 
     fn liveness_started(&mut self, branches: u64, expanded: u64, states: u64, counts: [u64; 3]) {
@@ -1642,9 +1695,17 @@ pub(crate) struct Statistics {
 }
 
 impl Statistics {
+    pub fn reported_counts(&self, printer: &Printer<'_>) -> Counts {
+        let mut counts = self.counts();
+        if let Some(shards) = &printer.shard_counts {
+            counts.generated = shards.generated;
+        }
+        counts
+    }
+
     pub fn counts(&self) -> Counts {
         Counts {
-            generated: self.generated,
+            generated: self.generated as i64,
             distinct: self.distinct,
             queued: self.queued,
             depth: self.depth,
@@ -1788,6 +1849,7 @@ fn make_metadir(
     metadir: Option<&str>,
     main_file: &str,
     started: std::time::SystemTime,
+    on_error: impl FnOnce(&mut Printer<'_>, &str) -> i32,
 ) -> Result<String, i32> {
     let platform = printer.host.platform();
     let root = match metadir {
@@ -1818,15 +1880,19 @@ fn make_metadir(
         } else {
             message
         };
-        printer.note_java_lines(&[
-            &format!("Exception in thread \"main\" util.Assert$TLCRuntimeException: {message}"),
-            "\tat util.Assert.fail(Assert.java:86)",
-            "\tat util.FileUtil.makeMetaDir(FileUtil.java:300)",
-            "\tat tlc2.TLC.handleParameters(TLC.java:1283)",
-            "\tat tlc2.TLC.main(TLC.java:320)",
-        ]);
-        1
+        on_error(printer, &message)
     })
+}
+
+fn tlc_metadir_error(printer: &mut Printer<'_>, message: &str) -> i32 {
+    printer.note_java_lines(&[
+        &format!("Exception in thread \"main\" util.Assert$TLCRuntimeException: {message}"),
+        "\tat util.Assert.fail(Assert.java:86)",
+        "\tat util.FileUtil.makeMetaDir(FileUtil.java:300)",
+        "\tat tlc2.TLC.handleParameters(TLC.java:1283)",
+        "\tat tlc2.TLC.main(TLC.java:320)",
+    ]);
+    1
 }
 
 fn check_spec(
@@ -1898,12 +1964,12 @@ fn check_spec(
     // -recover names (`tla_engine::checkpoint`), which it goes on from. A directory of TLC's own
     // checkpoint, which the binary can't read, declines below.
     // TLC holds the interval in milliseconds as Java's int arithmetic computes them
-    // (`chkptDuration = val * 1000 * 60`), which the command line has checked aren't negative.
+    // (`chkptDuration = val * 1000 * 60`). TLCApp warns on a negative interval but keeps it.
     let checkpoint_millis = args
         .first("-checkpoint")
         .and_then(|minutes| minutes.parse::<i32>().ok())
         .map(|minutes| minutes.wrapping_mul(1000).wrapping_mul(60))
-        .filter(|&millis| millis > 0);
+        .filter(|&millis| millis > 0 || args.distributed && millis < 0);
     let native_recover = recover.filter(|directory| {
         printer.host.is_file_system()
             && tla_engine::checkpoint::file_in(&printer.host.current_dir().join(directory))
@@ -1942,13 +2008,22 @@ fn check_spec(
     if needs_dump_metadir && !printer.host.has_direct_file_access() {
         return report_not_native(printer, "-dump into the meta directory on a host's files");
     }
-    let recovering = recover.map(|directory| format!("{directory}{}", std::path::MAIN_SEPARATOR));
-    let metadir = if checkpoint_millis.is_none() && !needs_dump_metadir {
+    let recovering =
+        native_recover.map(|directory| format!("{directory}{}", std::path::MAIN_SEPARATOR));
+    let mut metadir = if checkpoint_millis.is_none() && !needs_dump_metadir {
         None
     } else if let Some(directory) = &recovering {
         Some(directory.clone())
+    } else if args.distributed {
+        None
     } else {
-        match make_metadir(printer, args.first("-metadir"), main_file, started) {
+        match make_metadir(
+            printer,
+            args.first("-metadir"),
+            main_file,
+            started,
+            tlc_metadir_error,
+        ) {
             Ok(run) => Some(run),
             Err(status) => return status,
         }
@@ -2104,6 +2179,10 @@ fn check_spec(
                 tla_front::errors::UNEXPECTED_HEAD
             ),
         );
+        if args.distributed {
+            printer.note(crate::distributed::NO_SERVER);
+            return 1;
+        }
         print_finished(printer, start);
         return crate::failure::ERROR;
     }
@@ -2771,6 +2850,15 @@ fn check_spec(
         }
     };
     ir.model.is_generated = args.has("-generate");
+    if args.distributed
+        && ir.model.is_recording_graph
+        && (checkpoint_millis.is_some() || native_recover.is_some())
+    {
+        return report_not_native(
+            printer,
+            "the engine declined: unsupported: -checkpoint or -recover with temporal properties",
+        );
+    }
     let distributed_safety = args.distributed && ir.model.live_formula.is_empty();
     printer.is_distributed_safety = distributed_safety;
     if distributed_safety {
@@ -3113,46 +3201,12 @@ fn check_spec(
     for message in &front.override_messages {
         print_startup_message(printer, message);
     }
-    if distributed_safety && ir.may_access_registers() {
-        if !crate::distributed::initial_register_read(&ir) {
-            return report_not_native(
-                printer,
-                "TLCSet & TLCGet operators not supported by distributed TLC.",
-            );
-        }
-        if let Some(exit_code) = crate::distributed::begin(printer, java) {
-            return exit_code;
-        }
-        printer.print(
-            code::COMPUTING_INIT,
-            Level::None,
-            "Computing initial states...",
-        );
-        printer.print(
-            2156,
-            Level::Error,
+    let distributed_registers = distributed_safety && ir.may_access_registers();
+    if distributed_registers && !crate::distributed::initial_register_read(&ir) {
+        return report_not_native(
+            printer,
             "TLCSet & TLCGet operators not supported by distributed TLC.",
         );
-        if printer.is_tool {
-            print_progress(
-                printer,
-                &Statistics {
-                    generated: 0,
-                    distinct: 0,
-                    queued: 0,
-                    depth: 1,
-                },
-                Some(start),
-            );
-        }
-        printer.print(
-            code::STATS,
-            Level::None,
-            "0 states generated, 0 distinct states found, 0 states left on queue.",
-        );
-        print_finished(printer, start);
-        crate::distributed::completed(printer);
-        return SUCCESS;
     }
     ir.model.random_seed = seed as u64;
     ir.model.fingerprint_index = fingerprint_index;
@@ -3348,6 +3402,36 @@ fn check_spec(
             "-recover of a spec whose initial states print, write, set registers or draw at random",
         );
     }
+    if args.distributed && checkpoint_millis.is_some() && metadir.is_none() {
+        let now = printer.host.now();
+        let run = make_metadir(
+            printer,
+            args.first("-metadir"),
+            main_file,
+            now,
+            |printer, message| {
+                if !front.startup_messages.is_empty() || !ir.model.startup.definitions.is_empty() {
+                    return report_not_native(
+                        printer,
+                        "a distributed metadir error after startup definitions",
+                    );
+                }
+                printer.report(
+                    code::GENERAL,
+                    &format!(
+                        "{}java.lang.RuntimeException\n: {message}",
+                        tla_front::errors::UNEXPECTED_HEAD
+                    ),
+                );
+                printer.note_java_lines(&crate::distributed::NO_SERVER.lines().collect::<Vec<_>>());
+                1
+            },
+        );
+        match run {
+            Ok(run) => metadir = Some(run),
+            Err(status) => return status,
+        }
+    }
     let checkpoint = match (&metadir, checkpoint_millis) {
         (Some(run), Some(millis)) => {
             let directory = printer.host.current_dir().join(run);
@@ -3358,7 +3442,7 @@ fn check_spec(
             {
                 std::time::Duration::ZERO
             } else {
-                std::time::Duration::from_millis(millis as u64)
+                std::time::Duration::from_millis(millis.max(0) as u64)
             };
             printer.metadir = Some(directory.clone());
             Some(tla_engine::checkpoint::CheckpointTo {
@@ -3442,6 +3526,7 @@ fn check_spec(
     };
     let threads = settings.threads;
     let (sender, receiver) = mpsc::channel();
+    let shards = crate::distributed::shard_count(java);
     let mut ready_host = None;
     if args.distributed {
         if let Some(exit_code) = crate::distributed::begin(printer, java) {
@@ -3449,12 +3534,13 @@ fn check_spec(
         }
         let port = crate::distributed::port(java).expect("checked server port");
         let notices = sender.clone();
-        let server = match tla_engine::distributed::Coordinator::listen(
+        let server = match tla_engine::distributed::Coordinator::listen_with_shards(
             ("0.0.0.0", port),
             crate::distributed_worker::welcome(&ir, &settings),
             Arc::new(move |notice| {
                 let _ = notices.send(Event::Distributed(notice));
             }),
+            shards,
         ) {
             Ok(server) => server,
             Err(reason) => {
@@ -3466,13 +3552,17 @@ fn check_spec(
         } else {
             crate::distributed::hostname(printer.host)
         });
-        settings.distributed = Some(Arc::new(server));
+        printer.shard_counts = server.shard_counts().filter(|_| distributed_safety);
+        let server = Arc::new(server);
+        crate::transaction::retain_shards(&server);
+        settings.distributed = Some(server);
     }
     let is_tool = printer.is_tool;
     let is_plain = printer.host.is_plain();
     // How many initial states TLC generated, which TLCGet("stats") reports.
     let mut initial_generated = 0;
     let mut is_recovered = false;
+    let mut recovered_queue = None;
     let mut checking = None;
     let mut is_misprinted = false;
     let mut is_periodic_reached = false;
@@ -3492,9 +3582,10 @@ fn check_spec(
     let is_report_negative = matches!(report, Some(crate::distributed::Report::Negative));
     let mut is_report_thrown = false;
     let mut waiting_since: Option<Instant> = None;
+    let mut waiting_distinct = 0;
+    let mut waiting_queued = 0;
     let mut snapshot_failure = None;
     let dump_line_end = printer.host.platform().line_end();
-    let mut waiting_initial = 0;
     let mut last_progress = (0, 0);
     let (outcome, assumed_printed, (dumped, dotted), dfid_expansions) = alongside(
         move || {
@@ -3509,6 +3600,8 @@ fn check_spec(
             );
             relay.server = settings.distributed.clone();
             relay.is_report_negative = is_report_negative;
+            relay.is_recovering = settings.recover.is_some();
+            relay.is_checkpointing = settings.checkpoint.is_some();
             relay.is_periodic = is_periodic;
             relay.is_dumped = is_dumped && dot.is_none();
             relay.dump_line_end = dump_line_end;
@@ -3521,9 +3614,17 @@ fn check_spec(
             relay.checkpoint_pause = checkpoint_pause;
             relay.debugger = session;
             relay.is_mp_debug = args.has("-debug");
-            let outcome = search(ir, &settings, &mut relay);
+            let outcome = if distributed_registers {
+                relay.initial_states_started();
+                None
+            } else {
+                Some(search(ir, &settings, &mut relay))
+            };
             if let Some(server) = &relay.server {
-                let _ = relay.sender.send(Event::WorkerStats(server.statistics()));
+                let _ = relay.sender.send(Event::WorkerStats(
+                    server.statistics(),
+                    server.shard_counts(),
+                ));
             }
             drop(settings);
             let (dumped, dotted) = match relay.dotted {
@@ -3557,12 +3658,12 @@ fn check_spec(
                                             printer,
                                             &Statistics {
                                                 generated: if distributed_safety {
-                                                    waiting_initial
+                                                    waiting_distinct
                                                 } else {
                                                     initial_generated
                                                 },
-                                                distinct: waiting_initial,
-                                                queued: waiting_initial,
+                                                distinct: waiting_distinct,
+                                                queued: waiting_queued,
                                                 depth: 1,
                                             },
                                             report_interval.expect("distributed report interval"),
@@ -3583,11 +3684,42 @@ fn check_spec(
                     }
                 };
                 match event {
+                    Event::WaitingForShards(count) => {
+                        let date = printer.date();
+                        printer.print(
+                            7008,
+                            Level::None,
+                            &format!("Waiting for {count} FPSet server(s) to register ({date})"),
+                        );
+                        crate::transaction::stream_now();
+                        printer.flush();
+                    }
+                    Event::ServerReady { distinct, queued } => {
+                        waiting_distinct = distinct;
+                        waiting_queued = queued;
+                        waiting_since = checkpoint_millis.is_none().then(Instant::now);
+                        let host = ready_host.as_ref().expect("distributed server address");
+                        let date = printer.date();
+                        printer.print(
+                            7000,
+                            Level::None,
+                            &format!("TLC server at {host} is ready ({date})"),
+                        );
+                        crate::transaction::stream_now();
+                        printer.flush();
+                        if is_report_negative {
+                            is_report_thrown = true;
+                            break;
+                        }
+                    }
                     Event::Distributed(notice) => {
                         waiting_since = None;
-                        crate::distributed::print_notice(printer, notice);
+                        crate::distributed::print_notice(printer, notice, shards);
                     }
-                    Event::WorkerStats(stats) => printer.distributed_workers = stats,
+                    Event::WorkerStats(stats, shards) => {
+                        printer.distributed_workers = stats;
+                        printer.shard_counts = shards.filter(|_| distributed_safety);
+                    }
                     Event::DfidLevel(level, generated, distinct) => {
                         printer.print(2205, Level::None, &format!("Starting level {level}: {generated} states generated, {distinct} distinct states found."));
                     }
@@ -3606,6 +3738,7 @@ fn check_spec(
                     }
                     Event::Recovered(distinct, queued, written) => {
                         is_recovered = true;
+                        recovered_queue = Some(queued);
                         initial_generated = distinct;
                         let directory = recovering.as_deref().unwrap_or_default();
                         printer.print(
@@ -3614,15 +3747,18 @@ fn check_spec(
                             &format!("Starting recovery from checkpoint {directory}"),
                         );
                         // TLC recovery requires a trace file for each worker.
-                        if written.workers != run_settings.workers {
+                        if !args.distributed && written.workers != run_settings.workers {
                             declined.get_or_insert_with(|| {
                                 "-recover with another number of workers than the checkpoint's"
                                     .to_owned()
                             });
                         }
-                        if let Some(warning) = settings_warning(written, run_settings) {
+                        if !args.distributed
+                            && let Some(warning) = settings_warning(written, run_settings)
+                        {
                             printer.print(2285, Level::Warning, &warning);
                         }
+                        let distinct = if shards > 0 { 0 } else { distinct };
                         printer.print(
                             2198,
                             Level::None,
@@ -3631,7 +3767,12 @@ fn check_spec(
                     }
                     Event::Checkpointing => {
                         let run = metadir.as_deref().unwrap_or_default();
-                        printer.print(2195, Level::None, &format!("Checkpointing of run {run}"));
+                        let message = if args.distributed {
+                            format!("Checkpointing of run -- Checkpointing of run {run} compl")
+                        } else {
+                            format!("Checkpointing of run {run}")
+                        };
+                        printer.print(2195, Level::None, &message);
                     }
                     Event::Checkpointed => {
                         let date = printer.date();
@@ -3655,26 +3796,9 @@ fn check_spec(
                     Event::InitialStatesProgress(count) => printer.print_initial_progress(count),
                     Event::InitialStates(generated, distinct) => {
                         initial_generated = generated;
-                        if let Some(host) = &ready_host {
-                            waiting_initial = distinct;
-                            waiting_since = Some(Instant::now());
+                        if distributed_safety {
                             let date = printer.date();
-                            if distributed_safety {
-                                printer.print(code::INIT_GENERATED_1, Level::None, &format!("Finished computing initial states: {distinct} distinct state(s) generated at {date}."));
-                            } else {
-                                print_initial_states(printer, generated, distinct);
-                            }
-                            printer.print(
-                                7000,
-                                Level::None,
-                                &format!("TLC server at {host} is ready ({date})"),
-                            );
-                            crate::transaction::stream_now();
-                            printer.flush();
-                            if is_report_negative {
-                                is_report_thrown = true;
-                                break;
-                            }
+                            printer.print(code::INIT_GENERATED_1, Level::None, &format!("Finished computing initial states: {distinct} distinct state(s) generated at {date}."));
                         } else if dfid.is_some() {
                             printer.print(2208, Level::None, &format!("Finished computing initial states: {generated} states generated, with {distinct} of them distinct."));
                         } else {
@@ -3683,20 +3807,17 @@ fn check_spec(
                             printer.debug("running TLC");
                         }
                     }
-                    Event::Progress(generated, distinct, queued, depth) => {
-                        let mut statistics = Statistics {
-                            generated,
-                            distinct,
-                            queued,
-                            depth,
-                        };
+                    Event::Progress(mut statistics, shards) => {
+                        printer.shard_counts = shards.filter(|_| distributed_safety);
                         if args.distributed {
                             let Some(interval) = report_interval else {
                                 continue;
                             };
                             if distributed_safety {
-                                statistics.generated =
-                                    generated.saturating_sub(initial_generated) + queued;
+                                statistics.generated = statistics
+                                    .generated
+                                    .saturating_sub(recovered_queue.unwrap_or(initial_generated))
+                                    + statistics.queued;
                             }
                             crate::distributed::periodic_progress(
                                 printer,
@@ -3849,12 +3970,39 @@ fn check_spec(
             Level::Error,
             &format!("{}{thrown}", tla_front::errors::UNEXPECTED_HEAD),
         );
-        crate::distributed::completed(printer);
+        crate::distributed::completed(printer, java);
         return SUCCESS;
     }
     if let Some(reason) = declined {
         return report_not_native(printer, &reason);
     }
+    let Some(outcome) = outcome else {
+        printer.print(
+            2156,
+            Level::Error,
+            "TLCSet & TLCGet operators not supported by distributed TLC.",
+        );
+        if printer.is_tool {
+            print_progress(
+                printer,
+                &Statistics {
+                    generated: 0,
+                    distinct: 0,
+                    queued: 0,
+                    depth: 1,
+                },
+                Some(start),
+            );
+        }
+        printer.print(
+            code::STATS,
+            Level::None,
+            "0 states generated, 0 distinct states found, 0 states left on queue.",
+        );
+        print_finished(printer, start);
+        crate::distributed::completed(printer, java);
+        return SUCCESS;
+    };
     if is_periodic_reached {
         return report_not_native(
             printer,
@@ -3951,7 +4099,8 @@ fn check_spec(
     }
     // TLC takes a checkpoint as it stops at an error with states left on its queue, whatever the
     // interval (`ModelChecker.cleanup`), which the search doesn't.
-    if checkpoint_millis.is_some()
+    if !args.distributed
+        && checkpoint_millis.is_some()
         && matches!(
             &outcome,
             SearchOutcome::Stopped { violation: Some(violation), .. } if violation.counts.queued > 0
@@ -4920,12 +5069,19 @@ fn check_spec(
             };
         }
     };
-    let optimistic = if distributed_safety {
+    let optimistic = if let Some(shards) = &printer.shard_counts {
+        optimistic_probability(counts.distinct, shards.seen)
+    } else if distributed_safety {
         0.0
     } else {
         optimistic_probability(counts.distinct, counts.generated)
     };
-    let distance = if distributed_safety {
+    let distance = if printer.shard_counts.is_some() {
+        Some(crate::summary::sharded_fingerprint_distance(
+            &fingerprints,
+            crate::distributed::shard_count(java),
+        ))
+    } else if distributed_safety {
         Some(crate::summary::minimum_fingerprint_distance(
             &fingerprints,
             threads,
@@ -4941,7 +5097,8 @@ fn check_spec(
     };
     let optimistic = format!("val = {}", format_probability(optimistic));
     let actual = if counts.distinct == 0
-        && (distributed_safety || dfid.is_some() && counts.generated == 0)
+        && (distributed_safety && printer.shard_counts.is_none()
+            || dfid.is_some() && counts.generated == 0)
     {
         Some("val = 0.0".to_owned())
     } else {
@@ -4959,10 +5116,10 @@ fn check_spec(
     crate::distributed::print_stats(printer);
     printer.print_parameters(code::SUCCESS, Level::None, &text, &parameters);
     let statistics = Statistics {
-        // TLC's singleton-block schedule subtracts one per expanded state and adds the
-        // final fingerprint-set size, leaving all successor generations, excluding Init.
+        // The local FPSet adds its size to worker deltas. Each singleton request subtracts
+        // one, including after recovery, where only the recovered queue remains to expand.
         generated: if distributed_safety {
-            counts.generated - counts.initial_generated
+            counts.generated - recovered_queue.unwrap_or(counts.initial_generated)
         } else {
             counts.generated
         },
@@ -4987,7 +5144,7 @@ fn check_spec(
     printer.debug("exiting modelCheck()");
     print_finished(printer, start);
     if args.distributed {
-        crate::distributed::completed(printer);
+        crate::distributed::completed(printer, java);
     }
     SUCCESS
 }
@@ -5051,19 +5208,20 @@ fn print_liveness_finished(printer: &mut Printer, checking: Instant) {
 /// After a search, TLC prints how many states it found and how deep it went, after the progress
 /// with -tool.
 pub(crate) fn print_statistics(printer: &mut Printer, statistics: &Statistics, start: Instant) {
-    printer.outcome.counts = statistics.counts();
+    let counts = statistics.reported_counts(printer);
+    printer.outcome.counts = counts;
     if let Some(messages) = printer.coverage.take() {
         coverage::print(printer, &messages);
     }
     crate::distributed::print_stats(printer);
     if printer.is_tool {
         if printer.is_distributed_safety {
-            crate::distributed::progress(printer, statistics, 0, 0);
+            crate::distributed::progress(printer, counts, 0, 0);
         } else {
             print_progress(printer, statistics, Some(start));
         }
     }
-    let generated = statistics.generated.to_string();
+    let generated = counts.generated.to_string();
     let distinct = statistics.distinct.to_string();
     let queued = statistics.queued.to_string();
     let depth = statistics.depth.to_string();
@@ -5883,6 +6041,7 @@ pub(crate) fn print_violation(
             for line in &trace.trace_output {
                 printer.replayed(ir, line)?;
             }
+            printer.shard_counts = None;
             print_statistics(
                 printer,
                 &Statistics {

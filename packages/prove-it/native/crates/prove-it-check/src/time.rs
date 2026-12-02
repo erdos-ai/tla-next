@@ -72,18 +72,67 @@ pub fn format_logged_date(time: SystemTime, zone: &Zone) -> String {
     )
 }
 
-pub fn format_java_date(time: SystemTime) -> String {
+pub fn worker_date(time: SystemTime, id: &str) -> Option<String> {
+    let (offset, name) = match id {
+        "UTC" | "Etc/UTC" | "Etc/UCT" | "UCT" | "Universal" | "Zulu" => (0, "UTC"),
+        "GMT" | "Etc/GMT" | "GMT0" | "Greenwich" => (0, "GMT"),
+        id if id.starts_with("Etc/GMT") => {
+            let hours: i32 = id.strip_prefix("Etc/GMT")?.parse().ok()?;
+            if !(-14..=12).contains(&hours) || id != format!("Etc/GMT{hours:+}") {
+                return None;
+            }
+            let offset = -i64::from(hours) * 3600;
+            let name = if hours == 0 {
+                "GMT".to_owned()
+            } else {
+                format!("GMT{:+03}:00", -hours)
+            };
+            return Some(format_java_date(time, offset, &name));
+        }
+        _ => {
+            let seconds = time.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+            let offset = Zone::named(id)?.offset(seconds);
+            let name = match (id, offset) {
+                ("America/Los_Angeles" | "US/Pacific", -28800) => "PST",
+                ("America/Los_Angeles" | "US/Pacific", -25200) => "PDT",
+                ("America/Denver" | "US/Mountain", -25200) => "MST",
+                ("America/Denver" | "US/Mountain", -21600) => "MDT",
+                ("America/Chicago" | "US/Central", -21600) => "CST",
+                ("America/Chicago" | "US/Central", -18000) => "CDT",
+                ("America/New_York" | "US/Eastern", -18000) => "EST",
+                ("America/New_York" | "US/Eastern", -14400) => "EDT",
+                ("Europe/London", 0) => "GMT",
+                ("Europe/London", 3600) => "BST",
+                ("Europe/Berlin" | "Europe/Paris", 3600) => "CET",
+                ("Europe/Berlin" | "Europe/Paris", 7200) => "CEST",
+                ("Asia/Kathmandu" | "Asia/Katmandu", 20700) => "NPT",
+                ("Asia/Kolkata" | "Asia/Calcutta", 19800) => "IST",
+                ("Asia/Tokyo", 32400) => "JST",
+                ("Australia/Sydney", 36000) => "AEST",
+                ("Australia/Sydney", 39600) => "AEDT",
+                ("Pacific/Auckland", 43200) => "NZST",
+                ("Pacific/Auckland", 46800) => "NZDT",
+                _ => return None,
+            };
+            (offset, name)
+        }
+    };
+    Some(format_java_date(time, offset, name))
+}
+
+pub fn format_java_date(time: SystemTime, offset: i64, name: &str) -> String {
     const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let seconds = time
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64);
+        .map_or(0, |duration| duration.as_secs() as i64)
+        + offset;
     let (days, second) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
     let (year, month, day) = civil_from_days(days);
     format!(
-        "{} {} {day:02} {:02}:{:02}:{:02} UTC {year}",
+        "{} {} {day:02} {:02}:{:02}:{:02} {name} {year}",
         WEEKDAYS[days.rem_euclid(7) as usize],
         MONTHS[(month - 1) as usize],
         second / 3600,
@@ -120,7 +169,47 @@ mod tests {
     #[test]
     fn formats_a_date_as_java_in_utc() {
         let time = UNIX_EPOCH + Duration::from_secs(1_794_362_816);
-        assert_eq!(format_java_date(time), "Wed Nov 11 02:06:56 UTC 2026");
+        assert_eq!(
+            format_java_date(time, 0, "UTC"),
+            "Wed Nov 11 02:06:56 UTC 2026"
+        );
+    }
+
+    #[test]
+    fn formats_java_dates_in_fixed_offset_zones() {
+        let time = UNIX_EPOCH + Duration::from_secs(1_794_362_816);
+        assert_eq!(
+            worker_date(time, "Etc/GMT+5").as_deref(),
+            Some("Tue Nov 10 21:06:56 GMT-05:00 2026")
+        );
+    }
+
+    #[test]
+    fn uses_java_short_names_for_named_zones() {
+        for (seconds, id, expected) in [
+            (
+                1_794_362_816,
+                "America/Chicago",
+                "Tue Nov 10 20:06:56 CST 2026",
+            ),
+            (
+                1_783_810_016,
+                "America/Chicago",
+                "Sat Jul 11 17:46:56 CDT 2026",
+            ),
+            (
+                1_783_810_016,
+                "Asia/Kathmandu",
+                "Sun Jul 12 04:31:56 NPT 2026",
+            ),
+        ] {
+            if Zone::named(id).is_some() {
+                assert_eq!(
+                    worker_date(UNIX_EPOCH + Duration::from_secs(seconds), id).as_deref(),
+                    Some(expected)
+                );
+            }
+        }
     }
 
     #[test]

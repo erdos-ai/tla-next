@@ -289,6 +289,7 @@ pub struct Printer<'o> {
     continued_violations: usize,
     last_message: Option<u32>,
     temporal_violation: bool,
+    pub shard_counts: Option<tla_engine::distributed::ShardCounts>,
     pub is_distributed_safety: bool,
     pub distributed_workers: Vec<tla_engine::distributed::WorkerStats>,
     is_warning_enabled: bool,
@@ -326,6 +327,7 @@ impl<'o> Printer<'o> {
             continued_violations: 0,
             last_message: None,
             temporal_violation: false,
+            shard_counts: None,
             is_distributed_safety: false,
             distributed_workers: Vec::new(),
             is_warning_enabled,
@@ -501,7 +503,22 @@ impl<'o> Printer<'o> {
             .host
             .get_variable("TZ")
             .is_none_or(|name| matches!(name.trim_start_matches(':'), "UTC" | "Etc/UTC"));
-        (is_named_utc && self.host.zone().is_utc()).then(|| format_java_date(self.host.now()))
+        (is_named_utc && self.host.zone().is_utc())
+            .then(|| format_java_date(self.host.now(), 0, "UTC"))
+    }
+
+    pub fn worker_date(&self) -> Option<String> {
+        let zone_id = self.host.get_variable("TZ").or_else(|| {
+            let localtime = self
+                .host
+                .real_path(std::path::Path::new("/etc/localtime"))?;
+            let (_, id) = localtime.to_str()?.rsplit_once("/zoneinfo/")?;
+            Some(id.to_owned())
+        });
+        let Some(id) = zone_id else {
+            return self.java_date();
+        };
+        crate::time::worker_date(self.host.now(), id.strip_prefix(':').unwrap_or(&id))
     }
 
     /// `DebugPrinter.print(String)` on TLC's main thread.

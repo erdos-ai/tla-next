@@ -17,6 +17,8 @@ enum Decline {
 #[derive(Default)]
 struct ScopeState {
     decline: Option<Decline>,
+    shards: Option<Arc<tla_engine::distributed::ShardCheckpoints>>,
+    cleanup_shards: bool,
     interactive: bool,
     hold_until_end: bool,
 }
@@ -149,6 +151,24 @@ fn is_streaming() -> bool {
                 .last()
                 .is_some_and(|scope| scope.decline.is_some())
         })
+}
+
+pub(crate) fn retain_shards(server: &tla_engine::distributed::Coordinator) {
+    if server.shard_count() > 0 {
+        DECLINES.with(|stack| {
+            if let Some(scope) = stack.borrow_mut().last_mut() {
+                scope.shards = Some(server.shard_checkpoints());
+            }
+        });
+    }
+}
+
+pub(crate) fn cleanup_shards() {
+    DECLINES.with(|stack| {
+        if let Some(scope) = stack.borrow_mut().last_mut() {
+            scope.cleanup_shards = true;
+        }
+    });
 }
 
 pub(crate) fn mark_declined(reason: &str) {
@@ -557,6 +577,16 @@ pub(crate) fn run(
             Vec::new()
         }
     };
+    if let Some(shards) = scope.shards
+        && (scope.decline.is_some() || scope.cleanup_shards)
+        && let Err(error) = shards.rollback()
+    {
+        let _ = writeln!(
+            stderr.parent,
+            "prove-it: couldn't restore fingerprint server checkpoints: {error}"
+        );
+        return RunOutcome::RestoreFailed { status: 1 };
+    }
     if let (Some(decline), false) = (&scope.decline, unrestored.is_empty()) {
         let reason = match decline {
             Decline::Message(reason) => reason.as_str(),

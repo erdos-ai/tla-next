@@ -67,7 +67,7 @@ pub enum Progress {
 
 #[derive(Clone, Copy, Default)]
 pub struct Counts {
-    pub generated: u64,
+    pub generated: i64,
     pub distinct: u64,
     pub queued: u64,
     pub depth: u64,

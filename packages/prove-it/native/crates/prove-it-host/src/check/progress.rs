@@ -7,7 +7,10 @@ pub(super) fn progress(outcome: &Outcome) -> HostValue {
     let number = |count: u64| HostValue::Number(count as f64);
     let statistics = |counts: Counts| {
         HostValue::Object(vec![
-            ("generatedStates", number(counts.generated)),
+            (
+                "generatedStates",
+                HostValue::Number(counts.generated as f64),
+            ),
             ("distinctStates", number(counts.distinct)),
             ("queuedStates", number(counts.queued)),
             ("depth", number(counts.depth)),

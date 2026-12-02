@@ -1,8 +1,9 @@
 # Distributed model checking: a design
 
 The native engine distributes level-synchronous breadth-first search across worker processes. The
-coordinator holds the fingerprint set, trace and frontier. Fingerprint shards and coordinated
-checkpoints remain future work. The standalone protocol prototype is described in section 9.
+coordinator holds the trace and frontier. It can keep the fingerprint set locally or partition
+it across native `DistributedFPSet` processes. Both configurations support native safety
+checkpoints. The standalone protocol prototype is described in section 9.
 
 The TLC reference is `tlaplus/tlaplus` at `TLC_COMMIT`, under `tlc2/tool/distributed/`.
 The pinned revision (`d8fb231`) no longer exports its default `MultiFPSet` over RMI. The
@@ -10,7 +11,9 @@ stock server starts and computes initial states, but worker registration fails w
 `NotSerializableException`. To record completed checks with the same server and worker, the
 oracle used `-fpbits 0` and `-Dtlc2.tool.fp.FPSet.impl=ExportedMemFPSet`, a subclass of TLC's
 `MemFPSet` that calls `UnicastRemoteObject.exportObject(this, 0)` in its constructor. The
-subclass inherits all fingerprint and counting methods.
+subclass inherits all fingerprint and counting methods. For sharded runs the oracle exports
+the stock `MultiFPSet` immediately before `DistributedFPSet` registers it. The nested disk
+sets, worker cache, search and reporting code are those of the pinned revision.
 
 ## 1. What TLC does
 
@@ -78,11 +81,18 @@ the raw successor count. On the corpus `Counter` fixture with `-deadlock`, one w
 four successive singleton blocks and generated three successors. TLC printed
 `3 states generated, 4 distinct states found, 0 states left on queue.` The depth was four.
 
+With fingerprint servers, `FPSetManager.getStatesSeen()` starts at one and adds the number of
+fingerprints submitted to `containsBlock` after each worker's cache and within-block duplicate
+filter. For each successful request, TLC adds the raw successor count and subtracts the number
+of fingerprint servers. On the same Counter fixture with two shards this gives
+`-1 states generated, 4 distinct states found, 0 states left on queue.` The worker's `Rcvd`
+counts only states returned for TLC's first logical shard. The actual collision estimate uses
+the smallest distance within TLC's logical shards and their nested sets.
+
 ## 2. What compatible means here
 
 Prove It's rule is the reference's output byte for byte, or a decline. Distributed TLC's output
-is not a function of its input, so the rule needs a reading for this mode. Three levels, the
-first two proposed and the third declined:
+is not a function of its input, so the rule needs a reading for this mode. The following rules apply.
 
 1. **Same command lines.** `prove-it [<JVM option>]... tlc2.tool.distributed.TLCServer <option>...
    Spec`, `... tlc2.tool.distributed.TLCWorker <host>` and `...
@@ -96,8 +106,8 @@ first two proposed and the third declined:
    in order, which is the one-worker search's order (section 3). Parity then compares what is
    determined exactly, and checks the rest for membership: the reported trace is a real
    counterexample of the same invariant, and the generated count is one TLC's formula gives for
-   some schedule. In a completed singleton-block schedule the generated count is the number of
-   generated successors.
+   some schedule. With a coordinator-local set and singleton blocks, the generated count equals the
+   number of generated successors.
 3. **Not the same wire.** A Prove It worker cannot serve a Java `TLCServer`, nor the reverse.
    RMI's wire format is Java object serialization of `TLCState`, of TLC's `Value` classes, and of
    the `IFPSetManager` object itself, which the server ships to the workers as code-carrying
@@ -112,13 +122,15 @@ server, which skips that check. Properties TLC checks as invariants, such as `[]
 predicate `P`, follow the distributed safety rules when no liveness check is required.
 A temporal run that accesses TLC's registers runs on the coordinator, including the online
 tableau for atoms that use those registers. Safety-only runs decline unsupported register operations.
-Fingerprint servers and distributed checkpoint and recovery requests also decline until those
-milestones are implemented.
-A fingerprint server is declined once it would reach its server (a port or host it can't look up
-fails as TLC's does), and so is a server told to wait for one. Stock TLC at `d8fb231` can't
-complete either: its `MultiFPSet` isn't exported. With an exported one, a shard's count of seen
-states, its cache misses and its optimistic collision estimate all enter the server's summary,
-which the coordinator's one set doesn't model.
+
+Safety searches accept native checkpoint directories. A temporal search declines checkpointing
+because the checkpoint format does not capture the behavior graph. Java's serialized checkpoints
+and RMI peers require the upstream tools. Section 6 describes how recovery preserves admitted states.
+
+Native clients recognize Java RMI authority errors and bracketed IPv6 addresses. A path
+selecting a different registry binding declines. Zero-thread worker readiness uses Java's date
+abbreviations for UTC, fixed `Etc/GMT` offsets and supported region names. Unknown abbreviations
+decline.
 
 The server's `.port` and `.report` properties are TLC's: a port past 65535 fails as the registry
 opens, a report of 0 prints no progress, and a negative one fails as the server first waits. A
@@ -166,7 +178,9 @@ Section 4's proposed `ContainsBlock` would let a worker filter against the shard
 **Invariant checks.** The worker checks candidates in its run. A failure truncates its reply at
 the last fully expanded parent. During the ordered merge the coordinator reaches the first such
 parent and replays its expansion against the authoritative fingerprint set. This produces the
-same trace even when another worker returned a later failure first.
+same trace even when another worker returned a later failure first. A failed coordinator-only
+expansion declines if it cannot establish TLC's whole-block query count, for example under a
+VIEW with no worker reply.
 
 **Values on the wire.** Workers and coordinator each intern values in a store of their own, so
 ids mean nothing across processes. States travel in `tla_values::transfer`'s encoding, the one
@@ -178,36 +192,26 @@ Fingerprints are computed on the worker and trusted by the coordinator; all proc
 the same irreducible polynomial (`-fp`), which the coordinator sends at registration as TLC's
 `getIrredPolyForFP` does.
 
-**What runs on the coordinator alone.** The cases the parallel search keeps on one thread run on
-the coordinator without workers: levels under 2,048 states, anything that prints or reads a
-register once TLC has started, ToString's ranking. The initial states are the coordinator's, as
-`doInit` is the server's.
+**What runs on the coordinator alone.** The server evaluates initial states and expansions that
+need its evaluator, including printing and ranking. A sharded search dispatches eligible levels
+of any size to registered workers. Coordinator-only expansions use the same shard admission rule.
+A coordinator-only sharded safety expansion declines when it emits a value TLC writes to the
+worker's standard output.
 
 ## 4. Partitioning the fingerprint set
 
-The set is what outgrows one machine first: 8 bytes a state, against a queue that holds one level.
-So the set is split into *shards*, each on a fingerprint server (the `DistributedFPSet` role).
+With an expected count of zero the coordinator holds the set. With `N > 0`, it waits for all
+`N` fingerprint servers and assigns contiguous ranges of the unsigned 64-bit fingerprint space.
+The high word of `fp * N` selects the range. For `N = 2^k` this is the top `k` bits.
+For output, the coordinator calculates TLC's logical shard index from the low bits as in section 1.
 
-- **Which shard.** TLC takes the fingerprint's low bits. The engine's table takes a
-  fingerprint's home slot from its *leading* bits (`home_slot`), and `FingerprintSet::fill`
-  already gives each thread a contiguous range of slots to decide. A shard is such a range moved
-  to another machine: shard `i` of `2^k` holds the fingerprints whose top `k` bits are `i`, and
-  uses the remaining bits for its own table. The choice of bits is not observable in TLC's
-  output, so leading bits are compatible; they keep one rule for threads and machines.
-- **The request** is `PutBlock(fingerprints) -> bits`: insert each in order, answer one bit each,
-  set where it was new. Equal fingerprints go to the same shard, and the coordinator sends each
-  shard its candidates in merge order, so the first in merge order wins on every shard, exactly
-  as in `fill`. The shards answer in parallel, and the coordinator gathers the bits back into
-  merge order.
-- **Only the coordinator puts.** TLC's reason holds here too: a worker that dies leaves the set
-  untouched. `ContainsBlock` is the read-only request workers may use.
-- **Where the search records a graph**, the shard's bit is not enough: the merge needs each seen
-  state's index. A shard would store the state's index beside its fingerprint and answer with
-  it, as `fill` reads it locally. The native server currently resolves these indices locally.
-
-With no fingerprint servers started, the coordinator holds the one shard, as TLC's
-`NonDistributedFPSetManager` does. That is the first milestone and is useful alone: expansion,
-not the set, is what bounds most models' time.
+For a scalar expansion the coordinator probes existing fingerprints and commits its new states
+after the parent finishes. Only the coordinator inserts fingerprints. It partitions each
+ordered batch by range and sends a `PutBlock` to each participating shard. The shard returns one
+bit per fingerprint, set on its first insertion. The coordinator restores the bits to merge
+order and appends the newly admitted states and their parents to the trace. The trace retains
+their fingerprints for recovery. Features that need state indices, including the liveness
+graph, keep the index on the coordinator.
 
 ## 5. How the processes talk
 
@@ -216,23 +220,23 @@ port TLC's registry would have used (10997), so the same firewall rules serve. N
 connection is needed until `ContainsBlock` is built. The standard library's `TcpStream` is enough;
 there is no dependency to add.
 
-Each frame starts with a 4-byte little-endian length and a 1-byte kind. Payloads use little-endian
-integers and `transfer`'s words. The first implementation uses the worker messages. Shard messages
-and idle probes below are planned.
+Each frame starts with a 4-byte little-endian length and a 1-byte kind. The payload uses
+little-endian integers and the value transfer encoding.
 
 | Kind | From | Payload |
 |---|---|---|
-| `Hello` | worker | protocol version, role, Prove It version |
-| `Welcome` | coordinator | linked model IR including configuration and imported modules, fingerprint polynomial, root module and evaluator settings |
-| `Ready` / `Declined` | worker | registration after compiling the model, or a refusal |
-| `Expand` | coordinator | level number, run number, the run's states |
-| `Expanded` | worker | level and run numbers, number of completed parents, successor counts, candidates and any recorded behavior graph edges for those parents |
-| `PutBlock` / `ContainsBlock` | coordinator / worker | fingerprints |
-| `Bits` | shard | one bit a fingerprint |
-| `Load` | coordinator | fingerprints to rebuild a shard from (section 6) |
-| `Checkpoint` / `Committed` | coordinator / shard | checkpoint name |
-| `Ping` / `Pong` | either | none |
-| `Exit` | coordinator | end the worker session |
+| `Hello` | peer | protocol version, role, Prove It version and, for a shard, host name |
+| `Welcome` | coordinator | linked model, fingerprint polynomial and evaluator settings for a worker, empty for a shard |
+| `Ready` / `Declined` | peer | registration after compiling the model, or a refusal |
+| `Expand` | coordinator | level, run and states |
+| `Expanded` | worker | completed parents, successor counts, candidates, cache statistics and recorded behavior graph edges |
+| `Contains` / `Bits` | coordinator / shard | read-only membership test for scalar expansion |
+| `PutBlock` / `Bits` | coordinator / shard | range and fingerprints, then packed admission bits |
+| `Load` / `Bits` | coordinator / shard | replacement contents for a range, then acknowledgement |
+| `Checkpoint` / `Committed` | coordinator / shard | range and checkpoint name, then acknowledgement |
+| `Recover` / `Restored` or `Missing` | coordinator / shard | range and checkpoint name, then stored fingerprints or a cache miss |
+| `Rollback` / `Committed` | coordinator / shard | restore shard files changed by the run, then acknowledge |
+| `Exit` | coordinator | end the peer session |
 
 `Hello` carries the Prove It version because a worker must compile the spec to the same program as
 the coordinator: a version mismatch is refused at `Welcome` rather than discovered as a wrong
@@ -240,7 +244,7 @@ fingerprint. The coordinator parses and links the spec once. Each worker compile
 from `Welcome` and can run from a directory without any spec files.
 
 A frame larger than a peer will take is the case TLC's block halving handles. Here the
-sender splits a large `Welcome`, `Expand` or `Expanded` message over 1 MiB frames with a
+sender splits large model, expansion and fingerprint payloads over 1 MiB frames with a
 continuation flag. The receiver reassembles the whole message before acting on it.
 
 There is no authentication or encryption, as in TLC's RMI. The roles bind where TLC's do and the
@@ -248,11 +252,8 @@ documentation says what TLC's says: run it on a network you trust.
 
 ## 6. Recovering from failures
 
-The repo's rule is no timeouts: a check runs until it finishes or the user stops it. So a peer is
-lost when its connection closes or resets, which the kernel reports, and never because it was
-slow. TCP keepalive (the `Ping` above, sent when a connection has been idle) makes a machine that
-vanished without closing its sockets show up as a reset. TLC's own 60-second liveness timer has
-the same purpose.
+A peer is lost when its connection closes or reports an error. A slow peer can still finish
+its request. Periodic progress and checkpoint reports run independently of peer loss detection.
 
 - **A worker is lost.** Its outstanding runs go back to the level's unclaimed runs and another
   worker takes them. Expansion is a function of the run's states, so the second answer is the
@@ -264,46 +265,38 @@ the same purpose.
 - **A shard is lost.** Here the design departs from TLC on purpose. TLC's `reassign` lets the
   successor answer for the lost shard with none of its fingerprints, and the distinct count goes
   wrong. Prove It's coordinator holds every admitted state's fingerprint already, in the states'
-  arrays (`States::fingerprints`) that back the trace. It picks a replacement, a spare shard
-  server or a surviving one taking a second range, sends the lost range's fingerprints in a
-  `Load`, and then repeats the `PutBlock` that failed. The set is exactly what it was, so counts
-  stay exact. The cost is the coordinator's memory for those fingerprints, which is why TLC keeps
-  them on disk in the trace file; section 8 lists moving them there.
-- **The coordinator is lost.** The run is over; this is what checkpoints are for. A checkpoint is
-  taken at a barrier, when no `Expand` or `PutBlock` is outstanding, so it needs no suspension
-  protocol like `stateQueue.suspendAll`: the coordinator writes the level and the trace, sends
-  `Checkpoint` to every shard, and commits when each answers `Committed`. Recovery with `-recover`
-  restarts the coordinator, which waits for the same number of shards to register and recover
-  their ranges, or rebuilds them by `Load` from its trace if a shard's files are gone. One-machine
-  `-checkpoint` and `-recover` are already native; the distributed checkpoint extends them with
-  those two frames.
+  arrays (`States::fingerprints`) that back the trace. The next surviving server takes the lost
+  ranges. For each, the coordinator sends `Load` with the already admitted fingerprints before
+  replaying any outstanding put. A put whose acknowledgement was lost has the same effect as
+  one that never arrived. Losing every shard stops the run.
+- **The coordinator is lost.** With an explicit `-checkpoint` interval, the coordinator stages a
+  native checkpoint at a level boundary or while waiting for its first worker. It drains worker
+  requests, has each shard persist its ranges and replaces the previous coordinator checkpoint
+  after all acknowledgements arrive. Shard snapshots live under `FPSet` in the shard process's
+  temporary directory. On `-recover`, the coordinator restores the queue, state numbers,
+  fingerprints and parents from the committed checkpoint. It checks each returned shard range
+  against those fingerprints and reloads missing or stale ranges. This also works after moving a
+  checkpoint or changing the configured shard count. Upstream recovers before registering its
+  shards and can lose previously seen fingerprints. Native recovery preserves the BFS state log
+  and counterexample prefix. Distributed work counters start again with the new server.
 - **A violation or an evaluation error on a worker** is a reply, not a failure, as TLC's
   `WorkerException` is.
 
-A run lost and reassigned changes no output but the `connection lost` line and the final `Sent`
-and `Rcvd` figures, which count what each worker was sent.
+## 7. Verification
 
-## 7. Order of work
-
-1. Native dispatch for the server, worker and fingerprint server main classes, with TLCApp's
-   option table and refusals. The server and worker run with the fingerprint set on the coordinator.
-2. `Expand`/`Expanded` behind `expand_level`. Two local worker processes must produce the same
-   state log, byte for byte, as `-workers 1 -noTE` with the same `-fp`. Using `-tool` for both
-   runs also works. Distributed TLC omits trace-exploration modules. The ordinary checker loads
-   them by default, adding their strings to the state log's rank table before the first state.
-3. Worker loss and joining. Process tests hold replies open so they can kill or register a worker
-   with a particular run in flight.
-4. Shards: `PutBlock` in place of `fill`'s threads, then `Load`.
-5. Distributed checkpoint (`Checkpoint` / `Committed` over the native `-checkpoint` / `-recover`).
-6. `ContainsBlock` from workers, if step 2's measurements show duplicates of earlier levels
-   dominate the traffic.
+The CLI process tests run the three roles over loopback. They hold a shard's insertion reply,
+kill that shard and compare the completed state log byte for byte with single-process BFS
+(`-workers 1 -noTE` with the same `-fp`). They also interrupt a checkpointed server, remove
+one shard's checkpoint and compare the recovered invariant trace with the uninterrupted trace.
+A separate test recovers a checkpoint taken before a worker joins.
 
 ## 8. Open questions
 
 - **Whether the barrier costs too much across machines.** A level's merge is serial on the
   coordinator (10 to 25% of a level on Commit at four threads). With remote
-  workers the expansion side scales and the merge does not. Shards parallelize its lookups; the
-  import of values does not move. To be measured on Depot before step 4 is planned in detail.
+  workers the expansion side scales and the merge does not. Shards can process independent ranges concurrently.
+  The coordinator still imports the values. Worker-to-shard `ContainsBlock` remains a possible
+  optimization if Depot measurements show that repeated candidates dominate network traffic.
 - **Coordinator memory.** It holds every state's values for the trace, where TLC holds a queue on
   disk and 16 bytes a state in the trace file. Distribution makes larger models reachable, so the
   states' arrays moving to disk becomes the next bound; it is the same work one-machine runs need

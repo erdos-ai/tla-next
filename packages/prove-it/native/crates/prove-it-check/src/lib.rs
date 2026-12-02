@@ -3,6 +3,7 @@ mod check;
 mod coverage;
 pub mod debug;
 mod distributed;
+mod distributed_lookup;
 mod distributed_worker;
 mod dot;
 mod dump_trace;

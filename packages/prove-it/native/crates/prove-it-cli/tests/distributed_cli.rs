@@ -457,6 +457,36 @@ fn clients_report_a_server_they_cannot_look_up() {
                 format!("invalid authority: //my_host:70000/{name}"),
             ),
             (
+                "[::1]",
+                "70000",
+                "java.lang.IllegalArgumentException",
+                "port out of range:70000".to_owned(),
+            ),
+            (
+                "bad host",
+                "10997",
+                "java.net.MalformedURLException",
+                format!("invalid URL String: //bad host:10997/{name}"),
+            ),
+            (
+                "::1",
+                "10997",
+                "java.net.MalformedURLException",
+                format!("invalid authority: //::1:10997/{name}"),
+            ),
+            (
+                "user@localhost",
+                "10997",
+                "java.net.MalformedURLException",
+                format!("invalid character, '@', in URL host: //user@localhost:10997/{name}"),
+            ),
+            (
+                "host?q#fragment",
+                "10997",
+                "java.net.MalformedURLException",
+                format!("invalid character, '#', in URL name: //host?q#fragment:10997/{name}"),
+            ),
+            (
                 "a-.b",
                 "10997",
                 "java.net.MalformedURLException",
@@ -477,12 +507,6 @@ fn clients_report_a_server_they_cannot_look_up() {
             assert_eq!(output.status.code(), Some(0));
         }
     }
-}
-
-#[test]
-fn a_fingerprint_server_that_finds_its_server_declines() {
-    let output = run_client(&[], FP_SET, "localhost");
-    common::assert_declined(&output, "distributed fingerprint servers", "fp-set");
 }
 
 #[test]
@@ -507,6 +531,32 @@ fn a_worker_without_threads_is_ready_once_it_finds_the_server() {
     assert!(fields.len() == 6 && fields[4] == "UTC", "{text}");
     assert!(output.stderr.is_empty(), "{}", common::stderr(&output));
     assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn worker_readiness_formats_a_non_utc_java_date() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args([
+            &format!("-D{SERVER}.port={port}"),
+            &format!("-D{WORKER}.threadCount=0"),
+            WORKER,
+            "127.0.0.1",
+        ])
+        .env("TZ", "Etc/GMT-3")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{}", common::stderr(&output));
+    let text = common::stdout(&output);
+    let date = text
+        .lines()
+        .last()
+        .unwrap()
+        .strip_prefix("TLC worker with 0 threads ready at: ")
+        .unwrap();
+    assert_eq!(date.split(' ').nth(4), Some("GMT+03:00"), "{text}");
 }
 
 #[test]
@@ -640,5 +690,119 @@ Key == <<pc>>
         ] {
             assert!(text.lines().any(|s| s == line), "{case}: {text}");
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_fails_before_loading_the_module_when_the_checkpoint_is_missing() {
+    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args([SERVER, "-recover", "missing-checkpoint", "MissingModule"])
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/debug-output"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let text = common::stdout(&output);
+    let (_, error) = text.split_once('\n').unwrap();
+    assert_eq!(
+        error,
+        concat!(
+            "Error: TLC threw an unexpected exception.\n",
+            "This was probably caused by an error in the spec or model.\n",
+            "See the User Output or TLC Console for clues to what happened.\n",
+            "The exception was a java.io.FileNotFoundException\n",
+            ": missing-checkpoint/vars.chkpt (No such file or directory)\n"
+        )
+    );
+    assert_eq!(
+        common::stderr(&output),
+        concat!(
+            "Exception in thread \"main\" java.lang.NullPointerException: Cannot read field \"es\" because \"server\" is null\n",
+            "\tat tlc2.tool.distributed.TLCServer.main(TLCServer.java:746)\n"
+        )
+    );
+}
+
+#[test]
+fn temporal_checkpoints_decline_before_the_server_accepts_peers() {
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let (output, directory) = common::run_named(
+        "distributed-temporal-checkpoint",
+        "ViewLasso",
+        (
+            include_str!("../../../../tests/fixtures/cli-output/ViewLasso.tla"),
+            include_str!("../../../../tests/fixtures/cli-output/ViewLasso.cfg"),
+        ),
+        &[
+            &format!("-D{SERVER}.port={port}"),
+            &format!("-D{SERVER}.expectedFPSetCount=2"),
+            SERVER,
+            "-checkpoint",
+            "1",
+            "-metadir",
+            "meta",
+            "ViewLasso",
+        ],
+    );
+    common::assert_declined(
+        &output,
+        "the engine declined: unsupported: -checkpoint or -recover with temporal properties",
+        "temporal checkpoint",
+    );
+    assert!(!directory.join("meta").exists());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_server_reports_its_metadir_failure_after_sany() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures/counter");
+    let path = std::path::Path::new("Counter.cfg").join("70-01-01-00-00-00.000");
+    let message = format!(
+        "TLC could not make a directory {} for the disk files it needs to write.",
+        path.display()
+    );
+    for tool in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_prove-it"));
+        command
+            .current_dir(&fixture)
+            .args([SERVER, "-checkpoint", "1", "-metadir", "Counter.cfg"])
+            .env("TZ", "UTC")
+            .env("PROVE_IT_TEST_NOW", "0");
+        if tool {
+            command.arg("-tool");
+        }
+        let output = command.arg("Counter").output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let report = common::stdout(&output);
+        let exception = if tool {
+            format!("@!@!@STARTMSG 2163:0 @!@!@\n{message}\n@!@!@ENDMSG 2163 @!@!@")
+        } else {
+            message.clone()
+        };
+        let error = format!(
+            "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.RuntimeException\n: {exception}"
+        );
+        let error = if tool {
+            format!("@!@!@STARTMSG 1000:1 @!@!@\n{error}\n@!@!@ENDMSG 1000 @!@!@\n")
+        } else {
+            format!("Error: {error}\n")
+        };
+        let startup = report
+            .strip_suffix(&error)
+            .unwrap_or_else(|| panic!("{report}"));
+        assert!(
+            startup
+                .lines()
+                .any(|line| line == "Semantic processing of module Counter"),
+            "{startup}"
+        );
+        assert!(startup.contains("Starting... ("), "{startup}");
+        let end = if cfg!(windows) { "\r\n" } else { "\n" };
+        let stack = format!(
+            "Exception in thread \"main\" java.lang.NullPointerException: Cannot read field \"es\" because \"server\" is null{end}\tat tlc2.tool.distributed.TLCServer.main(TLCServer.java:746){end}"
+        );
+        assert_eq!(output.stderr, stack.as_bytes());
     }
 }

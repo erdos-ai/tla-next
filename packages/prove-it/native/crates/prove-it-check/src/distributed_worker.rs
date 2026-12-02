@@ -55,9 +55,10 @@ fn worker(bytes: &[u8]) -> io::Result<RemoteWorker> {
 }
 
 pub(crate) fn connect(host: &str, port: u16, out: &mut dyn io::Write) -> io::Result<TcpStream> {
+    let address = crate::distributed_lookup::socket_host(host);
     let mut attempt = 1u32;
     loop {
-        match TcpStream::connect((host, port)) {
+        match TcpStream::connect((address.as_ref(), port)) {
             Ok(stream) => return Ok(stream),
             Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
                 let seconds = attempt.isqrt();
@@ -87,8 +88,9 @@ pub(crate) fn run(
             Ok(move |level, run, payload: &[u8]| worker.expand(level, run, payload))
         })
     };
+    let address = crate::distributed_lookup::socket_host(host);
     let connections = (1..threads)
-        .map(|_| TcpStream::connect((host, port)))
+        .map(|_| TcpStream::connect((address.as_ref(), port)))
         .collect::<io::Result<Vec<_>>>()?;
     std::thread::scope(|scope| {
         let mut workers = Vec::new();

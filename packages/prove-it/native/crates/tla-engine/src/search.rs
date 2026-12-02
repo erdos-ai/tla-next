@@ -1792,6 +1792,10 @@ struct States {
     parents: Vec<i32>,
     fingerprints: Vec<u64>,
     set: FingerprintSet,
+    shards: Option<Arc<crate::distributed::Coordinator>>,
+    pending_puts: HashSet<u64>,
+    local_cache: Option<Box<remote::Cache>>,
+    replayed_block: Option<(usize, u64)>,
     order: Vec<usize>,
     is_verified: bool,
     collisions: u64,
@@ -1830,6 +1834,10 @@ impl States {
                     || settings.workers > 1,
                 settings.large_region_advice,
             ),
+            shards: None,
+            pending_puts: HashSet::new(),
+            local_cache: None,
+            replayed_block: None,
             order,
             is_verified: settings.is_fingerprint_verified,
             collisions: 0,
@@ -1872,10 +1880,44 @@ impl States {
         found
     }
 
+    fn admission(
+        &mut self,
+        key: &[Id],
+        fingerprint: u64,
+        new: bool,
+    ) -> Outcome<Result<usize, usize>> {
+        if self.set.indices.is_none() {
+            return Ok(if new { Err(0) } else { Ok(0) });
+        }
+        let found = self.find(key, fingerprint);
+        if found.is_err() != new {
+            return Err(remote::BAD_SHARD);
+        }
+        Ok(found)
+    }
+
     fn add(&mut self, state: &[Id], key: &[Id], fingerprint: u64, slot: usize, parent: i32) {
         let index = self.count() as u32;
         self.push(state, key, fingerprint, parent);
-        self.set.insert(slot, fingerprint, index);
+        if self.shards.is_none() || self.set.indices.is_some() {
+            self.set.insert(slot, fingerprint, index);
+        }
+    }
+
+    fn commit_parent(&mut self, shards: &crate::distributed::Coordinator) -> Outcome<()> {
+        if !self.pending_puts.is_empty() {
+            let (admitted, batch) = self
+                .fingerprints
+                .split_at(self.count() - self.pending_puts.len());
+            let bits = shards
+                .put_fingerprints(admitted, batch)
+                .map_err(|_| remote::BAD_SHARD)?;
+            if !bits.into_iter().all(|new| new) {
+                return Err(remote::BAD_SHARD);
+            }
+            self.pending_puts.clear();
+        }
+        Ok(())
     }
 
     fn truncate(&mut self, count: usize) {
@@ -1933,6 +1975,12 @@ trait Reached {
     fn count(&self) -> usize;
     fn touch(&self, fingerprint: u64);
     fn find(&mut self, key: &[Id], fingerprint: u64) -> Result<usize, usize>;
+    fn put_initial(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<usize, usize>> {
+        Ok(self.find(key, fingerprint))
+    }
+    fn probe_successor(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<usize, usize>> {
+        Ok(self.find(key, fingerprint))
+    }
     fn add(&mut self, state: &[Id], key: &[Id], fingerprint: u64, slot: usize, parent: i32);
     fn index(&self, slot: usize) -> u32;
     fn path(&self, index: usize) -> Vec<Vec<Id>>;
@@ -1951,6 +1999,10 @@ trait Reached {
 }
 
 impl Reached for States {
+    fn worker_cache(&mut self) -> Option<&mut remote::Cache> {
+        self.local_cache.as_deref_mut()
+    }
+
     fn key_width(&self) -> Option<usize> {
         self.key_width
     }
@@ -1977,7 +2029,32 @@ impl Reached for States {
         States::find(self, key, fingerprint)
     }
 
+    fn put_initial(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<usize, usize>> {
+        let Some(shards) = &self.shards else {
+            return Ok(self.find(key, fingerprint));
+        };
+        let bits = shards
+            .put_fingerprints(&self.fingerprints, &[fingerprint])
+            .map_err(|_| remote::BAD_SHARD)?;
+        self.admission(key, fingerprint, bits[0])
+    }
+
+    fn probe_successor(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<usize, usize>> {
+        let Some(shards) = &self.shards else {
+            return Ok(self.find(key, fingerprint));
+        };
+        let committed = self.count() - self.pending_puts.len();
+        let seen = self.pending_puts.contains(&fingerprint)
+            || shards
+                .contains_fingerprint(&self.fingerprints[..committed], fingerprint)
+                .map_err(|_| remote::BAD_SHARD)?;
+        self.admission(key, fingerprint, !seen)
+    }
+
     fn add(&mut self, state: &[Id], key: &[Id], fingerprint: u64, slot: usize, parent: i32) {
+        if parent >= 0 && self.shards.is_some() {
+            self.pending_puts.insert(fingerprint);
+        }
         States::add(self, state, key, fingerprint, slot, parent);
     }
 
@@ -2046,6 +2123,8 @@ struct Search<'r, T, E = Dense> {
     action: u32,
     checked: Option<Vec<Vec<Id>>>,
     is_pipelined: bool,
+    accounts_sharded_blocks: bool,
+    probes_block_first: bool,
     // Whether the spec may build a function TLC keeps lazy, which no state may hold: TLC can't
     // fingerprint one.
     is_lambda_built: bool,
@@ -2122,6 +2201,8 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
             action: 0,
             checked: None,
             is_pipelined,
+            accounts_sharded_blocks: false,
+            probes_block_first: false,
             is_lambda_built: false,
             is_picking: false,
             pending: Vec::with_capacity(width),
@@ -2359,7 +2440,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                 .states
                 .key_width()
                 .map_or(machine.current(), |_| &self.key);
-            Some((fingerprint, self.states.find(key, fingerprint)))
+            Some((fingerprint, self.states.put_initial(key, fingerprint)?))
         } else {
             None
         };
@@ -2743,15 +2824,20 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
         let successor_epoch = machine.next_epoch();
         self.swap_successor(machine, successor_epoch, self.next_level_id);
         // Distributed TLC probes SimpleCache on each raw successor before testing constraints.
-        if self.states.worker_cache().is_some() {
+        if !self.probes_block_first && self.states.worker_cache().is_some() {
             let fingerprint = match known {
                 Some(fingerprint) => fingerprint,
                 None => self.compute_key(machine, context, true)?,
             };
-            self.states
+            if self
+                .states
                 .worker_cache()
                 .expect("the remote cache")
-                .observe(fingerprint);
+                .observe(fingerprint)
+            {
+                self.swap_successor(machine, self.expansion_epoch, self.level_id);
+                return Ok(());
+            }
             known = Some(fingerprint);
         }
         // The state being expanded is in the model, so each constraint held of it. TLC reports
@@ -2830,7 +2916,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                     .states
                     .key_width()
                     .map_or(&self.successor, |_| &self.key);
-                Some(self.states.find(key, fingerprint))
+                Some(self.states.probe_successor(key, fingerprint)?)
             }
             _ => None,
         };
@@ -3194,6 +3280,40 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
                 }
             } else {
                 take_action(0, context.next.as_ref().expect("a next-state relation"))?;
+            }
+        } else if self.probes_block_first {
+            let next = context.next.as_ref().expect("a next-state relation");
+            let mut successors = machine
+                .reversible(|machine| {
+                    let mut states = Vec::new();
+                    next(machine, &mut |machine: &mut Machine<'_>| {
+                        states.push((machine.next().to_vec(), 0));
+                        Ok(())
+                    })?;
+                    Ok(states)
+                })
+                .map_err(|bail| self.note_next_error(bail))?;
+            for (state, fingerprint) in &mut successors {
+                if state.contains(&UNASSIGNED) {
+                    return Err(Bail(INCOMPLETE_SUCCESSOR));
+                }
+                machine.set_next(state);
+                let epoch = machine.next_epoch();
+                self.swap_successor(machine, epoch, self.next_level_id);
+                let key = self.compute_key(machine, context, false);
+                self.swap_successor(machine, self.expansion_epoch, self.level_id);
+                *fingerprint = key?;
+            }
+            let cache = self
+                .states
+                .worker_cache()
+                .expect("a scalar distributed block");
+            for &(_, fingerprint) in &successors {
+                cache.observe(fingerprint);
+            }
+            for (state, fingerprint) in successors {
+                machine.set_next(&state);
+                self.check_successor(machine, context, Some(fingerprint))?;
             }
         } else {
             match actions {
@@ -6094,7 +6214,11 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         && !(model.is_recording_graph && context.is_live_registered)
         && !settings.is_live_checked
         && context.possible.is_empty();
-    let is_shared = shareable && thread_count > 1;
+    let shards = settings
+        .distributed
+        .as_ref()
+        .filter(|server| server.shard_count() > 0);
+    let is_shared = shareable && thread_count > 1 && shards.is_none();
     let distributed = settings.distributed.as_deref().filter(|_| {
         shareable
             && !coordinator_registers
@@ -6129,7 +6253,13 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         .spill
         .as_ref()
         .filter(|_| !is_shared && distributed.is_none());
-    let states = States::new(ir, &context, settings, is_symmetric, spill);
+    let mut states = States::new(ir, &context, settings, is_symmetric, spill);
+    if shards.is_some() && is_picking && states.set.indices.is_none() {
+        states.set = FingerprintSet::new(true, settings.large_region_advice);
+    }
+    if settings.recover.is_none() {
+        states.shards = shards.cloned();
+    }
     let mut search = Search::new(
         states,
         reporter,
@@ -6140,6 +6270,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     search.is_continued = settings.is_continued;
     search.reports_debug_states = settings.is_debugged;
     search.is_dfid = settings.dfid.is_some();
+    search.accounts_sharded_blocks = distributed_safety && shards.is_some();
     search.is_contest_tracked = settings.workers > 1;
     search.is_counted = is_count_read;
     if settings.is_dot_dumped {
@@ -6923,6 +7054,17 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 checkpoint_declined = Some(reason);
                 return Err(Bail(reason));
             }
+            if let Some(shards) = shards {
+                let name = crate::checkpoint::shard_name(directory, model_id)
+                    .map_err(|_| remote::BAD_SHARD)?;
+                shards
+                    .recover_shards(&name, &search.states.fingerprints)
+                    .map_err(|_| remote::BAD_SHARD)?;
+                search.states.shards = Some(shards.clone());
+                if search.states.set.indices.is_none() {
+                    search.states.set = FingerprintSet::new(false, settings.large_region_advice);
+                }
+            }
             level_end = search.expanding;
             let count = search.states.count();
             search.recovered_initial = Some(count as u64);
@@ -6959,13 +7101,35 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         } else {
             None
         };
+        let mut waiting = settings
+            .distributed
+            .as_ref()
+            .filter(|_| settings.checkpoint.is_some());
+        let report_interval = settings.progress_interval.unwrap_or(PROGRESS_INTERVAL);
         let mut last_checkpoint = Instant::now();
-        while search.expanding < search.states.count() {
+        while waiting.is_some() || search.expanding < search.states.count() {
             let expanding = search.expanding;
+            if let Some(server) = waiting {
+                if search.reporter.is_cancelled() {
+                    return Err(Bail(CANCELLED));
+                }
+                if server
+                    .wait_for_worker_until(report_interval)
+                    .map_err(|_| remote::REGISTRATION_FAILED)?
+                {
+                    waiting = None;
+                    if expanding == search.states.count() {
+                        break;
+                    }
+                }
+            }
             if expanding == level_end
-                && expanding > 0
+                && (expanding > 0 || waiting.is_some())
                 && let Some(to) = &settings.checkpoint
-                && (to.every.is_zero() || last_checkpoint.elapsed() >= to.every)
+                && to.due(
+                    last_checkpoint.elapsed(),
+                    settings.distributed.as_ref().map(|_| report_interval),
+                )
             {
                 if let Some(reason) = checkpoint_unsupported(&machine, &search, settings) {
                     checkpoint_declined = Some(reason);
@@ -6980,13 +7144,31 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     model_id,
                     to.settings,
                 );
-                if crate::checkpoint::write(&to.directory, &saved).is_err() {
+                let written = crate::checkpoint::write_coordinated(&to.directory, &saved, || {
+                    if let Some(server) = &settings.distributed {
+                        let name = crate::checkpoint::shard_name(&to.directory, model_id)?;
+                        server.checkpoint_shards(&name, &saved.fingerprints)?;
+                    }
+                    Ok(())
+                });
+                if written.is_err() {
                     const UNWRITTEN: &str = "unsupported: -checkpoint into a file it can't write";
                     checkpoint_declined = Some(UNWRITTEN);
                     return Err(Bail(UNWRITTEN));
                 }
                 search.reporter.checkpoint_finished();
                 last_checkpoint = Instant::now();
+            }
+            if waiting.is_some() {
+                let count = search.states.count();
+                search.reporter.progress(
+                    search.generated,
+                    count as u64,
+                    (count - expanding) as u64,
+                    search.depth.max(1),
+                );
+                progress_at = Instant::now() + report_interval;
+                continue;
             }
             let starts_level = expanding == level_end;
             if starts_level {
@@ -7013,7 +7195,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 };
                 let threads = thread_count.min(by_count.max(by_work)).min(states);
                 let remote = distributed
-                    .filter(|_| states >= settings.minimum_shared_level)
+                    .filter(|_| shards.is_some() || states >= settings.minimum_shared_level)
                     .map(|coordinator| (coordinator, coordinator.worker_count()))
                     .filter(|(_, workers)| *workers > 0);
                 sample_at = (remote.is_none()
@@ -7136,6 +7318,24 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             }
             search.states.ids.expand(expanding, &mut search.current);
             let fingerprint = search.states.fingerprints[expanding];
+            search.probes_block_first = search.accounts_sharded_blocks
+                && search.graph.is_none()
+                && search.states.replayed_block.is_none()
+                && search.states.key_width.is_none()
+                && actions.is_none()
+                && !is_debugged
+                && !is_count_read
+                && !is_distinct_read
+                && !is_picking;
+            let output_before = machine.output.len();
+            let cache_before = search.accounts_sharded_blocks.then(|| {
+                let cache = search
+                    .states
+                    .local_cache
+                    .get_or_insert_with(|| Box::new(remote::Cache::new()));
+                cache.begin_block();
+                cache.counts()
+            });
             let expanded = search.expand(
                 &mut machine,
                 &context,
@@ -7144,6 +7344,52 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 is_live_checked,
                 model.check_deadlock,
             );
+            if let Some(shards) = shards {
+                if search.accounts_sharded_blocks
+                    && search.states.replayed_block.is_none()
+                    && machine
+                        .output
+                        .iter()
+                        .skip(output_before)
+                        .any(|event| matches!(event, Printed::Values(_)))
+                {
+                    return Err(remote::SCALAR_WORKER_PRINT);
+                }
+                if expanded.is_ok() {
+                    search.states.commit_parent(shards)?;
+                }
+            }
+            if let (Some(shards), Some((before_hits, before_misses))) = (shards, cache_before) {
+                if expanded.is_err()
+                    && search.states.replayed_block.is_none()
+                    && !search.probes_block_first
+                    && !search
+                        .violation
+                        .as_ref()
+                        .is_some_and(|found| matches!(found.kind, ViolationKind::Deadlock { .. }))
+                {
+                    return Err(remote::INCOMPLETE_BLOCK);
+                }
+                let cache = search.states.local_cache.as_ref().unwrap();
+                let added = if expanded.is_ok() {
+                    &search.states.fingerprints[checkpoint_count..]
+                } else {
+                    &[]
+                };
+                let queries = if let Some((worker, queries)) = search.states.replayed_block.take() {
+                    shards.received(worker, added);
+                    queries
+                } else {
+                    let (hits, misses) = cache.counts();
+                    shards.local_worker_statistics(
+                        hits - before_hits,
+                        misses - before_misses,
+                        added,
+                    );
+                    cache.queries()
+                };
+                shards.count_block(queries, expanded.is_ok().then_some(search.successors));
+            }
             // What TLC evaluates once its workers ended, on its main thread, prints in order.
             machine.is_print_raced = false;
             machine.is_worker_evaluating = false;
@@ -7342,7 +7588,14 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         return SearchOutcome::Declined(reason.into());
     }
     if settings.distributed.is_some()
-        && let Err(reason @ (remote::BAD_REPLY | tla_values::transfer::UNENCODABLE)) = result
+        && let Err(
+            reason @ (remote::BAD_REPLY
+            | remote::BAD_SHARD
+            | remote::REGISTRATION_FAILED
+            | remote::INCOMPLETE_BLOCK
+            | remote::SCALAR_WORKER_PRINT
+            | tla_values::transfer::UNENCODABLE),
+        ) = result
     {
         return SearchOutcome::Declined(reason.0.into());
     }
@@ -9822,11 +10075,45 @@ mod tests {
             parents: Vec::new(),
             fingerprints: Vec::new(),
             set: FingerprintSet::new(true, None),
+            shards: None,
+            pending_puts: HashSet::new(),
+            local_cache: None,
+            replayed_block: None,
             order: vec![0],
             is_verified: true,
             collisions: 0,
             atom_answers: Mutex::new(Vec::new()),
         }
+    }
+
+    #[test]
+    fn scalar_replay_puts_only_the_successors_of_a_completed_parent() {
+        use crate::distributed::{Coordinator, serve_shard};
+        std::thread::scope(|scope| {
+            let server = Arc::new(
+                Coordinator::listen_with_shards(("127.0.0.1", 0), vec![], Arc::new(|_| {}), 1)
+                    .unwrap(),
+            );
+            let stream = std::net::TcpStream::connect(server.local_addr()).unwrap();
+            scope.spawn(move || {
+                serve_shard(stream, std::path::Path::new("."), "localhost", |_| {}).unwrap()
+            });
+            let mut states = verified_states();
+            states.shards = Some(server.clone());
+            let slot = states.put_initial(&[1], 11).unwrap().unwrap_err();
+            Reached::add(&mut states, &[1], &[], 11, slot, -1);
+            assert!(states.put_initial(&[1], 11).unwrap().is_ok());
+
+            let slot = states.probe_successor(&[2], 22).unwrap().unwrap_err();
+            Reached::add(&mut states, &[2], &[], 22, slot, 0);
+            assert!(states.probe_successor(&[2], 22).unwrap().is_ok());
+            assert!(states.probe_successor(&[3], 33).unwrap().is_err());
+            assert!(!server.contains_fingerprint(&[11], 22).unwrap());
+            assert!(!server.contains_fingerprint(&[11], 33).unwrap());
+            states.commit_parent(&server).unwrap();
+            assert!(server.contains_fingerprint(&[11, 22], 22).unwrap());
+            assert!(!server.contains_fingerprint(&[11, 22], 33).unwrap());
+        });
     }
 
     #[test]

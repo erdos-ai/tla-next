@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io;
 use std::ops::Range;
 
@@ -6,7 +7,15 @@ use crate::checkpoint::{read_length, read_shared, read_u64, write_shared};
 use crate::distributed::Coordinator;
 use tla_values::transfer::{UNENCODABLE, decode_shared_states};
 
+pub(super) const REGISTRATION_FAILED: Bail =
+    Bail("unsupported: distributed worker registration failed");
+pub(super) const SCALAR_WORKER_PRINT: Bail =
+    Bail("unsupported: worker output during coordinator-only sharded expansion");
+pub(super) const INCOMPLETE_BLOCK: Bail =
+    Bail("unsupported: the fingerprint queries of a failed coordinator-only worker block");
 pub(super) const BAD_REPLY: Bail = Bail("unsupported: malformed distributed expansion");
+pub(super) const BAD_SHARD: Bail =
+    Bail("unsupported: distributed fingerprint shard unavailable or inconsistent");
 const UNENCODABLE_REPLY: u8 = 0xff;
 
 fn invalid() -> io::Error {
@@ -164,27 +173,65 @@ fn completed_run(mut request: &[u8], mut reply: &[u8]) -> bool {
 
 // TLC's SimpleCache is direct-mapped, with both counters initially one.
 pub(super) struct Cache {
+    queried: Option<HashSet<u64>>,
+    pending: Option<Vec<u64>>,
+    fingerprints_only: bool,
     slots: [u64; 1024],
     hits: u64,
     misses: u64,
 }
 
 impl Cache {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
+            queried: None,
+            pending: None,
+            fingerprints_only: false,
             slots: [0; 1024],
             hits: 1,
             misses: 1,
         }
     }
 
-    pub(super) fn observe(&mut self, fingerprint: u64) {
+    pub(super) fn begin_block(&mut self) {
+        self.queried.get_or_insert_with(HashSet::new).clear();
+    }
+
+    pub(super) fn counts(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+
+    pub(super) fn queries(&self) -> u64 {
+        self.queried.as_ref().map_or(0, |set| set.len() as u64)
+    }
+
+    pub(super) fn observe(&mut self, fingerprint: u64) -> bool {
+        if let Some(pending) = &mut self.pending {
+            pending.push(fingerprint);
+        } else {
+            self.record(fingerprint);
+        }
+        self.fingerprints_only
+    }
+
+    fn commit_parent(&mut self) {
+        let mut pending = self.pending.take().expect("a sharded worker");
+        for fingerprint in pending.drain(..) {
+            self.record(fingerprint);
+        }
+        self.pending = Some(pending);
+    }
+
+    fn record(&mut self, fingerprint: u64) {
         let index = fingerprint as usize & (self.slots.len() - 1);
         if self.slots[index] == fingerprint {
             self.hits += 1;
         } else {
             self.slots[index] = fingerprint;
             self.misses += 1;
+            if let Some(queried) = &mut self.queried {
+                queried.insert(fingerprint);
+            }
         }
     }
 
@@ -275,7 +322,13 @@ impl RemoteWorker {
         let mut machine = Machine::new(&self.program, Store::overlay(prepared.store.clone()));
         machine.adopt_onces(&prepared.onces, &prepared.deep_onces);
         let count = read_length(&mut input)?;
-        let is_pipelined = byte(&mut input)? != 0;
+        let mode = byte(&mut input)?;
+        let is_pipelined = mode & 1 != 0;
+        let sharded = mode & 2 != 0;
+        if sharded {
+            self.cache.begin_block();
+            self.cache.pending.get_or_insert_with(Vec::new).clear();
+        }
         if count > input.len() / 8 {
             return Err(invalid());
         }
@@ -312,25 +365,52 @@ impl RemoteWorker {
         search.states.cache = Some(&mut self.cache);
         search.canonicalizer = prepared.canonicalizer.as_ref().map(Canonicalizer::fresh);
         let mut successors = Vec::with_capacity(count);
+        let mut queries = 0;
+        let mut failed_queries = None;
         for parent in 0..count {
             search.expanding = parent;
             search.current.clear();
             search
                 .current
                 .extend_from_slice(&before.state(parent as u32));
-            if search
-                .expand(
-                    &mut machine,
+            let expand = |search: &mut Search<'_, Candidates<'_>>, machine: &mut Machine<'_>| {
+                search.expand(
+                    machine,
                     &self.context,
                     before.fingerprints[parent],
                     actions,
                     false,
                     self.check_deadlock,
                 )
-                .is_err()
+            };
+            let expanded = expand(&mut search, &mut machine);
+            let stopped = expanded.is_err()
                 || !machine.output.is_empty()
-                || !search.states.deferred.is_empty()
-            {
+                || !search.states.deferred.is_empty();
+            if sharded {
+                let cache = search.states.cache.as_deref_mut().unwrap();
+                if stopped {
+                    // TLC queries the whole block before checking its first invariant.
+                    cache.begin_block();
+                    if expanded.is_err() {
+                        cache.pending.as_mut().unwrap().clear();
+                        cache.fingerprints_only = true;
+                        let generated = expand(&mut search, &mut machine);
+                        let cache = search.states.cache.as_deref_mut().unwrap();
+                        cache.fingerprints_only = false;
+                        if generated.is_err() {
+                            cache.pending.as_mut().unwrap().clear();
+                        }
+                    }
+                    let cache = search.states.cache.as_deref_mut().unwrap();
+                    cache.commit_parent();
+                    failed_queries = Some(cache.queries());
+                    break;
+                }
+                cache.commit_parent();
+                queries = cache.queries();
+            }
+            if stopped {
                 break;
             }
             if let Some(graph) = &mut search.graph {
@@ -391,6 +471,11 @@ impl RemoteWorker {
         if encoded.is_err() {
             reply = cache.header(0);
             reply.push(UNENCODABLE_REPLY);
+        } else if sharded {
+            reply.extend_from_slice(&queries.to_le_bytes());
+            if let Some(queries) = failed_queries {
+                reply.extend_from_slice(&queries.to_le_bytes());
+            }
         }
         Ok(reply)
     }
@@ -414,7 +499,8 @@ impl Search<'_, States> {
             let length = claim_length(end - start, peers);
             let run = start..start + length;
             let mut bytes = (length as u64).to_le_bytes().to_vec();
-            bytes.push(u8::from(level.is_pipelined));
+            bytes
+                .push(u8::from(level.is_pipelined) | (u8::from(self.accounts_sharded_blocks) << 1));
             for fingerprint in &self.states.fingerprints[run.clone()] {
                 bytes.extend_from_slice(&fingerprint.to_le_bytes());
             }
@@ -435,27 +521,33 @@ impl Search<'_, States> {
             ranges.push(run);
             requests.push(bytes);
         }
-        let replies = coordinator.expand(level.number, requests, completed_run, || {
-            let at = progress_at.as_deref_mut()?;
-            let now = Instant::now();
-            if now >= *at {
-                self.reporter.progress(
-                    self.generated,
-                    self.states.count() as u64,
-                    (self.states.count() - self.expanding) as u64,
-                    self.depth.max(1),
-                );
-                *at = now + level.progress_interval;
-            }
-            Some(*at - now)
-        });
+        let replies = coordinator.expand_with_workers(
+            level.number,
+            requests,
+            self.accounts_sharded_blocks,
+            completed_run,
+            || {
+                let at = progress_at.as_deref_mut()?;
+                let now = Instant::now();
+                if now >= *at {
+                    self.reporter.progress(
+                        self.generated,
+                        self.states.count() as u64,
+                        (self.states.count() - self.expanding) as u64,
+                        self.depth.max(1),
+                    );
+                    *at = now + level.progress_interval;
+                }
+                Some(*at - now)
+            },
+        );
         for (run, reply) in ranges.into_iter().zip(replies) {
-            let Some(reply) = reply else { break };
+            let Some((worker, reply)) = reply else { break };
             let end = run.end;
             self.merge_remote(
                 machine,
                 run,
-                &reply,
+                (worker, &reply),
                 level.is_graph_bounded,
                 actions,
                 out_degrees,
@@ -474,7 +566,7 @@ impl Search<'_, States> {
         &mut self,
         machine: &mut Machine<'_>,
         run: Range<usize>,
-        mut reply: &[u8],
+        (worker, mut reply): (usize, &[u8]),
         graph_bounded: bool,
         actions: usize,
         out_degrees: &mut [u64; OUT_DEGREE_BUCKETS],
@@ -538,6 +630,16 @@ impl Search<'_, States> {
                 }
             }
         }
+        let queries = if self.accounts_sharded_blocks {
+            read_u64(&mut reply).map_err(|_| BAD_REPLY)?
+        } else {
+            0
+        };
+        let failed_queries = if self.accounts_sharded_blocks && completed < run.len() {
+            Some(read_u64(&mut reply).map_err(|_| BAD_REPLY)?)
+        } else {
+            None
+        };
         if !reply.is_empty() {
             return Err(BAD_REPLY);
         }
@@ -546,6 +648,34 @@ impl Search<'_, States> {
         if flags & 4 != 0 {
             machine.program.is_collapsed.store(true, Ordering::Relaxed);
         }
+        if self.states.shards.is_some()
+            && let (Some(graph), Some(steps)) = (&self.graph, &steps)
+        {
+            let count = self.states.count().saturating_add(candidates);
+            if graph_bounded && count > MAXIMUM_GRAPH_STATES
+                || count >= i32::MAX as usize
+                || graph.edges.len().saturating_add(steps.edges.len()) >= i32::MAX as usize
+            {
+                return Ok(());
+            }
+        }
+        let admitted = if let Some(shards) = &self.states.shards {
+            let batch: Vec<_> = admissions
+                .iter()
+                .map(|&(_, fingerprint)| fingerprint)
+                .collect();
+            Some(
+                shards
+                    .put_fingerprints(&self.states.fingerprints, &batch)
+                    .map_err(|_| BAD_SHARD)?,
+            )
+        } else {
+            None
+        };
+        let previous = self.states.count();
+        let generated_in_block = self
+            .accounts_sharded_blocks
+            .then(|| successors.iter().sum());
         let mut next_candidate = 0;
         let mut resolved = Vec::new();
         for (parent, generated) in successors.into_iter().enumerate() {
@@ -565,7 +695,11 @@ impl Search<'_, States> {
                 next_candidate += 1;
                 let state = &ids[index * width..(index + 1) * width];
                 let key = &keys[index * key_width..(index + 1) * key_width];
-                match self.states.find(key, fingerprint) {
+                let found = match &admitted {
+                    Some(bits) => self.states.admission(key, fingerprint, bits[index])?,
+                    None => self.states.find(key, fingerprint),
+                };
+                match found {
                     Ok(slot) => {
                         if steps.is_some() {
                             resolved.push(self.states.index(slot));
@@ -613,6 +747,13 @@ impl Search<'_, States> {
             }
             self.expanding += 1;
         }
+        if let (Some(shards), Some(generated)) = (&self.states.shards, generated_in_block)
+            && completed > 0
+        {
+            shards.count_block(queries, Some(generated));
+            shards.received(worker, &self.states.fingerprints[previous..]);
+        }
+        self.states.replayed_block = failed_queries.map(|queries| (worker, queries));
         Ok(())
     }
 }

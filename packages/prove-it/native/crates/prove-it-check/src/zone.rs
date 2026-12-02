@@ -44,7 +44,7 @@ impl Zone {
 
     pub fn local() -> Self {
         match std::env::var("TZ") {
-            Ok(name) => Self::named(name.strip_prefix(':').unwrap_or(&name)),
+            Ok(name) => Self::named(name.strip_prefix(':').unwrap_or(&name)).unwrap_or(Self::UTC),
             Err(_) => std::fs::read("/etc/localtime")
                 .ok()
                 .and_then(|bytes| read_tzif(&bytes))
@@ -52,9 +52,9 @@ impl Zone {
         }
     }
 
-    fn named(name: &str) -> Self {
+    pub fn named(name: &str) -> Option<Self> {
         if name.is_empty() {
-            return Self::UTC;
+            return Some(Self::UTC);
         }
         let path = if name.starts_with('/') {
             name.to_string()
@@ -66,7 +66,6 @@ impl Zone {
             .then(|| std::fs::read(path).ok())
             .flatten()
             .and_then(|bytes| read_tzif(&bytes))
-            .unwrap_or(Self::UTC)
     }
 
     pub fn from_rule(rule: Rule) -> Self {

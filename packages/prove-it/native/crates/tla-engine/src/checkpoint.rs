@@ -30,6 +30,18 @@ pub struct CheckpointTo {
     pub settings: RunSettings,
 }
 
+impl CheckpointTo {
+    pub(crate) fn due(&self, elapsed: Duration, report: Option<Duration>) -> bool {
+        match report.filter(|interval| !interval.is_zero()) {
+            Some(interval) => {
+                let tick = interval.as_nanos();
+                elapsed.as_nanos() / tick >= self.every.as_nanos().div_ceil(tick)
+            }
+            None => elapsed >= self.every,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunSettings {
     pub seed: i64,
@@ -83,12 +95,24 @@ pub fn identify(ir: &tla_ir::Ir) -> u64 {
         })
 }
 
+pub(crate) fn shard_name(directory: &Path, model: u64) -> io::Result<String> {
+    Ok(format!("{model:016x}/{:?}", directory.canonicalize()?))
+}
+
 pub fn file_in(directory: &Path) -> PathBuf {
     directory.join(FILE_NAME)
 }
 
 /// Writes a checkpoint into a directory, replacing the one there only once it is whole.
 pub fn write(directory: &Path, saved: &Saved) -> io::Result<()> {
+    write_coordinated(directory, saved, || Ok(()))
+}
+
+pub(crate) fn write_coordinated(
+    directory: &Path,
+    saved: &Saved,
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let path = file_in(directory);
     let partial = directory.join(format!("{FILE_NAME}.tmp"));
     // A declined check restores the previous checkpoint, including the absence of one.
@@ -103,6 +127,7 @@ pub fn write(directory: &Path, saved: &Saved) -> io::Result<()> {
         out.flush()?;
         out.get_ref().sync_all()?;
     }
+    before_commit()?;
     std::fs::rename(&partial, &path)
 }
 
@@ -290,6 +315,41 @@ fn malformed(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distributed_checkpoints_fall_on_report_ticks() {
+        let to = CheckpointTo {
+            directory: PathBuf::new(),
+            every: Duration::from_secs(60),
+            settings: RunSettings::default(),
+        };
+        let report = Some(Duration::from_secs(45));
+        assert!(to.due(Duration::from_secs(60), None));
+        assert!(!to.due(Duration::from_secs(89), report));
+        assert!(to.due(Duration::from_secs(90), report));
+    }
+
+    #[test]
+    fn failed_shard_commit_preserves_the_previous_checkpoint() {
+        let directory =
+            std::env::temp_dir().join(format!("prove-it-shard-barrier-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let previous = Saved::default();
+        write(&directory, &previous).unwrap();
+        let next = Saved {
+            model: 1,
+            ..Saved::default()
+        };
+        assert!(
+            write_coordinated(&directory, &next, || {
+                assert_eq!(read(&directory)?, previous);
+                Err(io::ErrorKind::BrokenPipe.into())
+            })
+            .is_err()
+        );
+        assert_eq!(read(&directory).unwrap(), previous);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn reads_back_what_it_writes() {

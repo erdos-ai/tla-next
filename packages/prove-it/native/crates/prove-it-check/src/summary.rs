@@ -149,6 +149,23 @@ pub fn minimum_fingerprint_distance(fingerprints: &[u64], threads: usize) -> i64
         .fold(i64::MAX, i64::min)
 }
 
+pub fn sharded_fingerprint_distance(fingerprints: &[u64], shards: usize) -> u64 {
+    let mut groups = vec![Vec::new(); shards];
+    for &fp in fingerprints {
+        groups[tla_engine::distributed::tlc_shard_index(fp, shards)].push(fp);
+    }
+    for group in &mut groups {
+        sort_keys(group);
+    }
+    groups
+        .iter()
+        .flat_map(|group| group.windows(2))
+        .filter(|pair| (pair[0] ^ pair[1]) >> 63 == 0)
+        .map(|pair| pair[1] - pair[0])
+        .min()
+        .unwrap_or(i64::MAX as u64)
+}
+
 const RADIX_BITS: u32 = 16;
 const RADIX_MINIMUM: usize = 1 << 12;
 
@@ -243,6 +260,15 @@ impl OutDegree {
                 &self.maximum.to_string(),
             ],
         );
+    }
+}
+
+pub fn format_signed_count(count: i64) -> String {
+    let digits = format_count(count.unsigned_abs());
+    if count < 0 {
+        format!("-{digits}")
+    } else {
+        digits
     }
 }
 

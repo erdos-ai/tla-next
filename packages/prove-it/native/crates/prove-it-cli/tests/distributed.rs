@@ -1,4 +1,6 @@
 mod common;
+#[path = "distributed/shards.rs"]
+mod shards;
 
 use common::Process;
 use std::fs;
@@ -26,67 +28,86 @@ Safe == id # 0 \/ tag[2] # {1}
 ====
 "#;
 
+fn peer_command(directory: &Path, port: u16, role: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_prove-it"));
+    command
+        .current_dir(directory)
+        .arg(format!("-D{SERVER}.port={port}"))
+        .arg(format!("-D{WORKER}.threadCount=1"))
+        .arg(format!("-Djava.io.tmpdir={}", directory.display()))
+        .args([role, "127.0.0.1"])
+        .stdout(Stdio::null());
+    command
+}
+
+fn peer(directory: &Path, port: u16, role: &str) -> Process {
+    Process::run(&mut peer_command(directory, port, role))
+}
+
 struct HeldReply {
-    worker: TcpStream,
+    peer: TcpStream,
+    kind: u8,
     server: TcpStream,
     frame: Vec<u8>,
 }
 
 impl HeldReply {
-    fn from_worker(directory: &Path, address: SocketAddr) -> (Process, Self) {
+    fn connect(directory: &Path, address: SocketAddr, role: &str, kind: u8) -> (Process, Self) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let mut child = Process::run(
-            Command::new(env!("CARGO_BIN_EXE_prove-it"))
-                .current_dir(directory)
-                .args([
-                    &format!("-D{SERVER}.port={port}"),
-                    &format!("-D{WORKER}.threadCount=1"),
-                    WORKER,
-                    "127.0.0.1",
-                ]),
-        );
+        let mut child = peer(directory, port, role);
         listener.set_nonblocking(true).unwrap();
-        let (worker, _) = loop {
+        let (peer, _) = loop {
             match listener.accept() {
                 Ok(pair) => break pair,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if let Some(status) = child.0.try_wait().unwrap() {
-                        panic!("worker exited before connecting: {status}");
+                        panic!("{role} exited before connecting: {status}");
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
-                Err(error) => panic!("accept worker: {error}"),
+                Err(error) => panic!("accept {role}: {error}"),
             }
         };
-        worker.set_nonblocking(false).unwrap();
+        peer.set_nonblocking(false).unwrap();
         let server = TcpStream::connect(address).unwrap();
         let mut requests = server.try_clone().unwrap();
-        let mut destination = worker.try_clone().unwrap();
+        let mut destination = peer.try_clone().unwrap();
         thread::spawn(move || {
             let _ = io::copy(&mut requests, &mut destination);
             let _ = destination.shutdown(Shutdown::Write);
         });
 
-        worker
-            .set_read_timeout(Some(Duration::from_secs(60)))
+        peer.set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
-        let mut reply = Self {
-            worker,
-            server,
-            frame: Vec::new(),
-        };
+        (
+            child,
+            Self {
+                peer,
+                kind,
+                server,
+                frame: Vec::new(),
+            },
+        )
+    }
+
+    fn from_peer(directory: &Path, address: SocketAddr, role: &str, kind: u8) -> (Process, Self) {
+        let (child, mut reply) = Self::connect(directory, address, role, kind);
         reply.hold_next();
         (child, reply)
     }
 
+    fn read_frame(&mut self) -> io::Result<()> {
+        let mut length = [0; 4];
+        self.peer.read_exact(&mut length)?;
+        self.frame.resize(u32::from_le_bytes(length) as usize, 0);
+        self.peer.read_exact(&mut self.frame)
+    }
+
     fn hold_next(&mut self) {
         loop {
-            let mut length = [0; 4];
-            self.worker.read_exact(&mut length).expect("a worker reply");
-            self.frame.resize(u32::from_le_bytes(length) as usize, 0);
-            self.worker.read_exact(&mut self.frame).unwrap();
-            if self.frame[0] == 3 {
+            self.read_frame().expect("a peer reply");
+            if self.frame[0] == self.kind {
                 return;
             }
             self.forward();
@@ -109,18 +130,18 @@ impl HeldReply {
 
     fn deliver(mut self) {
         self.forward();
-        self.worker.set_read_timeout(None).unwrap();
+        self.peer.set_read_timeout(None).unwrap();
         thread::spawn(move || {
-            let _ = io::copy(&mut self.worker, &mut self.server);
+            let _ = io::copy(&mut self.peer, &mut self.server);
             let _ = self.server.shutdown(Shutdown::Write);
         });
     }
 
-    fn discard_after_worker_loss(mut self) {
-        match io::copy(&mut self.worker, &mut io::sink()) {
+    fn discard_after_loss(mut self) {
+        match io::copy(&mut self.peer, &mut io::sink()) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
-            Err(error) => panic!("read from killed worker: {error}"),
+            Err(error) => panic!("read from killed peer: {error}"),
         }
         self.server.shutdown(Shutdown::Write).unwrap();
     }
@@ -134,23 +155,20 @@ enum Scenario {
     Violate,
 }
 
-fn kill_with_outstanding_run(mut child: Process, reply: HeldReply) {
-    child
-        .0
-        .kill()
-        .expect("kill a worker with a reply in flight");
+fn kill_with_reply(mut child: Process, reply: HeldReply) {
+    child.0.kill().expect("kill a peer with a reply in flight");
     child.0.wait().unwrap();
-    reply.discard_after_worker_loss();
+    reply.discard_after_loss();
 }
 
 fn expand(directory: &Path, address: SocketAddr, scenario: Scenario) {
-    let (mut first, held) = HeldReply::from_worker(directory, address);
+    let (mut first, held) = HeldReply::from_peer(directory, address, WORKER, 3);
     if scenario == Scenario::LoseAll {
-        kill_with_outstanding_run(first, held);
+        kill_with_reply(first, held);
         return;
     }
 
-    let (mut second, mut later) = HeldReply::from_worker(directory, address);
+    let (mut second, mut later) = HeldReply::from_peer(directory, address, WORKER, 3);
     let (level, run) = held.level_and_run();
     let (later_level, later_run) = later.level_and_run();
     assert_eq!(level, later_level);
@@ -162,7 +180,7 @@ fn expand(directory: &Path, address: SocketAddr, scenario: Scenario) {
     later.forward();
     later.hold_next();
     if scenario == Scenario::LoseOne {
-        kill_with_outstanding_run(first, held);
+        kill_with_reply(first, held);
         while later.level_and_run() != (level, run) {
             assert_eq!(later.level_and_run().0, level, "advanced past a lost run");
             later.forward();
