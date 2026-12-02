@@ -94,6 +94,75 @@ fn header(command: &str) -> String {
 }
 
 #[test]
+fn proves_with_the_selected_smt_logic() {
+    let directory = copy_fixtures("tlapm-methods");
+    fs::write(
+        directory.join("Cup.tla"),
+        "---- MODULE Cup ----\nEXTENDS TLAPS\nCONSTANTS x, S, T\n\
+         THEOREM x \\in S => x \\in S \\cup T\nBY SMT\n====\n",
+    )
+    .unwrap();
+    fs::write(
+        directory.join("Square.tla"),
+        "---- MODULE Square ----\nEXTENDS TLAPS, Integers\nCONSTANT x\n\
+         THEOREM x \\in Int => x * x >= 0\nBY SMT\n====\n",
+    )
+    .unwrap();
+    // Z3 drops the quantified union axioms in QF_UF, changing the verdict on the same theorem.
+    for (logic, module, status, warning_line) in [
+        ("UF", "Cup.tla", "proved", None),
+        ("BOGUS", "Cup.tla", "proved", Some(11)),
+        ("BOGUS", "Square.tla", "proved", Some(8)),
+        ("UFLIA", "Square.tla", "proved", None),
+        ("QF_UF", "Cup.tla", "failed", None),
+    ] {
+        let output = run_in(
+            &directory,
+            &[
+                "--toolbox",
+                "0",
+                "0",
+                "--threads",
+                "1",
+                "--nofp",
+                "--smt-logic",
+                logic,
+                module,
+            ],
+        );
+        let messages = stderr(&output);
+        let printed = stdout(&output);
+        let warning = printed
+            .lines()
+            .find(|line| line.starts_with("; ignoring unsupported logic"));
+        let expected = warning_line
+            .map(|line| format!("; ignoring unsupported logic {logic} line: {line} position: 0"));
+        assert_eq!(warning, expected.as_deref(), "{logic}: {module}");
+        if logic == "QF_UF" {
+            assert!(messages.contains("@!!reason:false\n@!!already:false\n@!!obl:\nASSUME"));
+        }
+        assert_eq!(output.status.code(), Some(0), "{logic}: {messages}");
+        assert!(
+            messages.contains(&format!("@!!status:{status}\n@!!prover:smt\n")),
+            "{logic}: {messages}"
+        );
+    }
+    let output = run_in(
+        &directory,
+        &[
+            "--nofp",
+            "--threads",
+            "1",
+            "--smt-logic",
+            "AUFLIA",
+            "Square.tla",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).starts_with(NOT_NATIVE));
+}
+
+#[test]
 fn prints_the_obligations_tlapm_prints() {
     let cases: [(&[&str], &str); 11] = [
         (

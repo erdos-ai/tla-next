@@ -370,3 +370,27 @@ fn th_rewriter_rewrites_as_the_typescript_does() {
         }
     }
 }
+
+#[test]
+fn local_context_matches_z3_simplify() {
+    for (input, expected) in [
+        ("(or a (not (or a b)))", "(or a (not b))"),
+        ("(or (ite a b c) a)", "(or c a)"),
+        ("(or (not (= a b)) b)", "(or a b)"),
+        ("(or a (ite c b a))", "(or a (not (or (not c) (not b))))"),
+    ] {
+        let limits = Limits::new(f64::INFINITY, None, None);
+        let mut m = AstManager::new(ResourceLimit::new(&limits));
+        let script = format!(
+            "(declare-fun a () Bool)(declare-fun b () Bool)(declare-fun c () Bool)(assert {input})"
+        );
+        let problem = parse_smtlib(&script, &mut m, |_, _| Ok(())).unwrap();
+        let options = RewriterOptions {
+            is_local_ctx: true,
+            ..TACTIC_REWRITER_OPTIONS
+        };
+        let mut rewriter = Rewriter::new(&m, options, false);
+        let result = rewriter.rewrite(&mut m, problem.assertions[0]).unwrap();
+        assert_eq!(m.to_string(result), expected, "{input}");
+    }
+}

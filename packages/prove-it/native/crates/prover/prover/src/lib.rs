@@ -3,6 +3,7 @@ pub mod spass;
 pub mod tlapm_cache;
 
 pub use prove_decide::{Cancel, DecideError, Decision, Limits, Statistic, Verdict};
+pub use prove_smt::{SMT_IGNORED_LOGIC, SMT_PARSER_ERRORS};
 
 /// Decides `text` with the backend `prover` names: a port, or for CVC4 (`cvc3`), Yices and veriT
 /// the solver installed on the machine. A prover without a backend declines.

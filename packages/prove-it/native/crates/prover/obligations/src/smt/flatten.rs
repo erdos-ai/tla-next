@@ -76,10 +76,10 @@ pub fn remove_unprimable(text: &str) -> String {
 }
 
 // Flatten.compare_expr: an application matches an earlier one with the same higher-order
-// arguments, whatever the variables bound outside them. It can't compare quantifiers or
+// arguments, whatever the variables bound outside them. It can't compare quantifiers, LETs or
 // conditionals, so an argument with one matches nothing.
 fn get_flat_key(text: &str, depth: usize) -> Option<String> {
-    if ["(forall ", "(exists ", "(ite "]
+    if ["(forall ", "(exists ", "(ite ", "(let "]
         .iter()
         .any(|opening| text.contains(opening))
     {

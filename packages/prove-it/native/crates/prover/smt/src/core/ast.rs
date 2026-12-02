@@ -1,5 +1,7 @@
 //! Ported from Z3 (src/ast/ast.h, src/ast/ast.cpp), MIT license.
 
+pub(crate) mod pinned_hash;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -247,7 +249,7 @@ pub fn is_arith_sort(sort: Sort) -> bool {
 
 // mpz_manager::hash: the absolute value of an integer below 2^32, else the hash of its 32-bit digits,
 // least significant first.
-fn get_integer_hash(value: &Int) -> u32 {
+fn get_integer_hash(value: &Int, hash: fn(&[u8], u32) -> u32) -> u32 {
     let magnitude = value.abs();
     if magnitude <= 0xffff_ffff_i64 {
         return magnitude.to_i64().map_or(0, |small| small as u32);
@@ -260,7 +262,7 @@ fn get_integer_hash(value: &Int) -> u32 {
         bytes.extend_from_slice(&digit.to_le_bytes());
         rest = &rest >> 32;
     }
-    bytes_hash(&bytes, 17)
+    hash(&bytes, 17)
 }
 
 fn get_info_hash(family: u32, kind: u32, parameter_hashes: &[u32]) -> u32 {
@@ -1341,8 +1343,9 @@ impl AstManager {
 
     fn intern_numeral(&mut self, key: TableKey, value: Rational, sort: Sort) -> Expr {
         self.intern(key, |manager| {
-            let value_hash = (u64::from(get_integer_hash(value.num()))
-                + 3 * u64::from(get_integer_hash(value.den()))) as u32;
+            let value_hash = (u64::from(get_integer_hash(value.num(), bytes_hash))
+                + 3 * u64::from(get_integer_hash(value.den(), bytes_hash)))
+                as u32;
             manager.numeral_values.push(value);
             let is_int = sort == SORT_INT;
             let index = (manager.numeral_values.len() - 1) as i32;

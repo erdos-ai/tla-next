@@ -1,6 +1,8 @@
 //! Ported from Z3 (src/ast/rewriter/th_rewriter.cpp, bool_rewriter.cpp, arith_rewriter.cpp), MIT
 //! license.
 
+mod local_ctx;
+
 use std::collections::{HashMap, HashSet};
 
 use crate::core::arith_rewriter::{ArithRewriter, KERNEL_ARITH_OPTIONS, TACTIC_ARITH_OPTIONS};
@@ -33,6 +35,7 @@ pub struct RewriterOptions {
     /// pull_cheap_ite: a binary predicate or a function of an ite with values distributes over
     /// the ite. Optional in the TypeScript, where absent is false.
     pub is_pulling_cheap_ite: bool,
+    pub is_local_ctx: bool,
 }
 
 pub const KERNEL_REWRITER_OPTIONS: RewriterOptions = RewriterOptions {
@@ -40,6 +43,7 @@ pub const KERNEL_REWRITER_OPTIONS: RewriterOptions = RewriterOptions {
     arith: KERNEL_ARITH_OPTIONS,
     is_rewriting_patterns: true,
     is_pulling_cheap_ite: false,
+    is_local_ctx: false,
 };
 
 pub const TACTIC_REWRITER_OPTIONS: RewriterOptions = RewriterOptions {
@@ -47,6 +51,7 @@ pub const TACTIC_REWRITER_OPTIONS: RewriterOptions = RewriterOptions {
     arith: TACTIC_ARITH_OPTIONS,
     is_rewriting_patterns: false,
     is_pulling_cheap_ite: false,
+    is_local_ctx: false,
 };
 
 struct ReduceFrame {
@@ -64,6 +69,7 @@ fn mk_recursion_error() -> SmtError {
 pub struct ThRewriterCfg {
     pub options: RewriterOptions,
     is_nested_der: bool,
+    local_ctx_cost: usize,
     arith: ArithRewriter,
     substitution: OrderedMap<Expr, Expr>,
     unused_vars_eliminator: UnusedVarsEliminator,
@@ -129,6 +135,7 @@ impl ThRewriterCfg {
         ThRewriterCfg {
             options,
             is_nested_der,
+            local_ctx_cost: 0,
             arith: ArithRewriter::new(options.arith),
             substitution: OrderedMap::new(),
             unused_vars_eliminator: UnusedVarsEliminator::new(m),
@@ -561,10 +568,7 @@ impl ThRewriterCfg {
             OP_GE => self.arith.mk_ge(m, args[0], args[1]),
             OP_LT => self.arith.mk_lt(m, args[0], args[1]),
             OP_GT => self.arith.mk_gt(m, args[0], args[1]),
-            OP_ADD => Ok(self
-                .arith
-                .mk_add(m, args)?
-                .map_or(Reduced::Failed, Reduced::Done)),
+            OP_ADD => self.arith.reduce_add(m, args),
             OP_SUB => self.arith.mk_sub(m, args),
             OP_UMINUS => self.arith.mk_uminus(m, args[0]),
             OP_MUL => self.arith.mk_mul(m, args),
@@ -632,6 +636,13 @@ impl ThRewriterCfg {
             }
         }
         let mut result = m.flat_literals.list.clone();
+        if self.options.is_local_ctx
+            && result.len() > 1
+            && self.local_ctx_cost <= 10_000_000
+            && let Some(simplified) = self.local_ctx_simp(m, &result)?
+        {
+            return Ok(simplified);
+        }
         let mut is_out_of_order = false;
         for index in 1..result.len() {
             if is_ast_less(m, result[index], result[index - 1])? {

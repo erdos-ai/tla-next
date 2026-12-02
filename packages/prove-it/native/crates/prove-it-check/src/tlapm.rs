@@ -25,7 +25,7 @@ use prove_obligations::prep::methods::is_frontend;
 use prove_obligations::prep::normalize::{expand_defs, normalize_expand, normalize_sequent};
 use prove_obligations::printer::{format_obligation, print_sequent};
 use prove_obligations::proof::ObligationKind;
-use prove_obligations::ship::{ProofAttempt, encode_proof_theory, is_smt_lib};
+use prove_obligations::ship::{DEFAULT_SMT_LOGIC, ProofAttempt, encode_proof_theory, is_smt_lib};
 use prove_obligations::tlaps_module::TLAPS_MODULE;
 use tla_engine::clock::Instant;
 
@@ -39,7 +39,7 @@ use crate::time::civil_from_days;
 
 const TLAPM_VERSION: &str = "9ed0376";
 
-const OPTIONS: [(&str, usize); 17] = [
+const OPTIONS: [(&str, usize); 18] = [
     ("-N", 0),
     ("--summary", 0),
     ("--strict", 0),
@@ -47,6 +47,7 @@ const OPTIONS: [(&str, usize); 17] = [
     ("--line", 1),
     ("--printallobs", 0),
     ("--threads", 1),
+    ("--smt-logic", 1),
     ("--version", 0),
     ("-I", 1),
     ("-k", 0),
@@ -1236,6 +1237,9 @@ fn check_modules(
                     })
             }),
             is_proving: !parsed.has("--noproving"),
+            smt_logic: parsed
+                .get("--smt-logic")
+                .map_or_else(|| DEFAULT_SMT_LOGIC.to_owned(), |values| values[0].clone()),
         };
         let paths = ModulePaths {
             theory: format!("{directory}/{}.thy", module.name),
@@ -1472,9 +1476,15 @@ struct Job {
     prover: String,
     text: String,
     time_limit_ms: f64,
+    uses_alternate_logic: bool,
 }
 
-type Decided = (String, Result<(Answer, Option<String>), String>);
+type Decided = (String, Result<(Answer, Option<BackendNote>), String>);
+
+enum BackendNote {
+    Text(String),
+    IgnoredLogic(String),
+}
 
 fn decide(job: Job, cancel: &Cancel) -> Decided {
     let started = Instant::now();
@@ -1495,6 +1505,9 @@ fn decide(job: Job, cancel: &Cancel) -> Decided {
             // It sends Isabelle's stdout to a file (Prep.isabelle_prove), and Isabelle writes
             // nothing to stderr for a proof it doesn't find.
             let note = match (job.prover.as_str(), decision.verdict, stop) {
+                ("smt" | "z3", _, Some("unsupported")) if job.uses_alternate_logic => {
+                    Err("an SMT script or tactic outside the native subset for --smt-logic".into())
+                }
                 ("cvc3" | "yices" | "verit", verdict, stop) => {
                     check_solver_output(&job.prover, verdict, stop, &decision.statistics)
                         .map(|()| None)
@@ -1522,13 +1535,30 @@ fn decide(job: Job, cancel: &Cancel) -> Decided {
                 )),
                 _ => Ok(None),
             };
+            let ignored_logic = decision
+                .statistics
+                .iter()
+                .find_map(|(name, value)| match value {
+                    Statistic::Text(logic) if *name == prove_it_prover::SMT_IGNORED_LOGIC => {
+                        Some(logic)
+                    }
+                    _ => None,
+                });
+            let starts_with_verdict = ignored_logic.is_none()
+                && !decision
+                    .statistics
+                    .iter()
+                    .any(|(name, _)| *name == prove_it_prover::SMT_PARSER_ERRORS);
             note.map(|note| {
                 (
                     Answer::Decided {
                         verdict: decision.verdict,
+                        starts_with_verdict,
                         time_used_ms,
                     },
-                    note,
+                    ignored_logic
+                        .map(|logic| BackendNote::IgnoredLogic(logic.clone()))
+                        .or_else(|| note.map(BackendNote::Text)),
                 )
             })
         }
@@ -1840,6 +1870,7 @@ fn prove_scheduled(
                         prover: request.prover.clone(),
                         text: request.text,
                         time_limit_ms: request.time_limit_ms,
+                        uses_alternate_logic: settings.smt_logic != DEFAULT_SMT_LOGIC,
                     });
                     running.insert(
                         0,
@@ -1877,6 +1908,18 @@ fn prove_scheduled(
             ..
         } = running.remove(index);
         let (answer, note) = decided.map_err(Decline)?;
+        let note = match note {
+            Some(BackendNote::IgnoredLogic(logic)) => {
+                let line = prover
+                    .smt_logic_line(&task)
+                    .map_err(|error| get_obligation_error(&error))?;
+                Some(format!(
+                    "; ignoring unsupported logic {logic} line: {line} position: 0\n"
+                ))
+            }
+            Some(BackendNote::Text(text)) => Some(text),
+            None => None,
+        };
         if let Some(note) = &note {
             io.out(note.clone());
         }
@@ -2234,7 +2277,7 @@ fn format_attempt(obligation: &PrintedObligation, attempt: &Attempt) -> Run<Stri
         .join("; ");
     let is_smt = is_smt_lib(&method.prover);
     let note = match (is_smt, attempt.reason.as_deref(), attempt.verdict) {
-        (true, Some("false"), Some(verdict)) => {
+        (true, Some("false"), Some(verdict)) if attempt.starts_with_verdict => {
             format!("(* SMT failed with status = {}\n *)\n", verdict.name())
         }
         _ => String::new(),

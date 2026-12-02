@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::errors::{ObligationError, Result};
 use crate::expression::is_js_space;
-use crate::smt::format::format_name;
+use crate::smt::format::{FUN_APP, format_name};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identifier {
@@ -73,14 +73,31 @@ enum Exit {
     Renames { raw: String, stack: Vec<String> },
 }
 
-struct QuantifierScope {
+struct BinderScope {
     depth: i64,
     exits: Vec<Exit>,
+}
+
+type Renames = HashMap<String, Vec<String>>;
+
+impl BinderScope {
+    fn bind(&mut self, raw: &str, context: &mut Context, renames: &mut Renames) -> String {
+        let identifier = context.adjoin(remove_depth(raw));
+        let stack = renames.entry(raw.to_owned()).or_default();
+        self.exits.push(Exit::Context(context.enter(&identifier)));
+        self.exits.push(Exit::Renames {
+            raw: raw.to_owned(),
+            stack: stack.clone(),
+        });
+        stack.push(identifier.name.clone());
+        identifier.name
+    }
 }
 
 pub struct Printer<'declared> {
     declared: &'declared HashMap<String, Identifier>,
     context: Context,
+    builtin_context: Vec<String>,
 }
 
 // Smtlib.pp_print_obligation names each declaration for the rest of the obligation, and each
@@ -89,6 +106,7 @@ pub fn create_printer(declared: &HashMap<String, Identifier>) -> Printer<'_> {
     Printer {
         declared,
         context: create_context(),
+        builtin_context: Vec::new(),
     }
 }
 
@@ -133,6 +151,67 @@ fn remove_depth(raw: &str) -> &str {
 }
 
 impl Printer<'_> {
+    pub fn add_builtin(&mut self, declaration: Option<String>) {
+        let name = declaration.unwrap_or_else(|| {
+            // Smtlib.bump gives an omitted second-order declaration an anonymous slot.
+            let identifier = self.context.adjoin("");
+            self.context.enter(&identifier);
+            identifier.name
+        });
+        self.builtin_context.push(name);
+    }
+
+    fn shift_declaration(&self, symbol: &str, offset: usize) -> Result<&str> {
+        self.builtin_context
+            .iter()
+            .position(|name| name == symbol)
+            .and_then(|index| index.checked_sub(offset))
+            .map(|index| self.builtin_context[index].as_str())
+            .ok_or_else(|| ObligationError::prover("nth"))
+    }
+
+    // Smtlib.pp_print_expr adjoins the LET names in order, then prints the definitions
+    // in reverse, each in the context before the LET. Their de Bruijn indices still
+    // include the preceding definitions. Ix 1 consequently always prints the tuple binder.
+    fn projection_bindings(
+        &mut self,
+        tokens: &[(usize, &str)],
+        mut index: usize,
+        scope: &mut BinderScope,
+        renames: &mut Renames,
+    ) -> Result<(usize, String)> {
+        let mut bindings = Vec::new();
+        while tokens.get(index).is_some_and(|t| t.1 == "(") {
+            let [
+                (_, "("),
+                (_, raw),
+                (_, "("),
+                (_, FUN_APP),
+                (_, tuple),
+                (_, key),
+                (_, ")"),
+                (_, ")"),
+                ..,
+            ] = &tokens[index..]
+            else {
+                return Err(ObligationError::assert_failure());
+            };
+            let offset = bindings.len();
+            let app = self.shift_declaration(FUN_APP, offset)?;
+            let key = self.shift_declaration(key, offset)?;
+            let tuple = renames
+                .get(*tuple)
+                .and_then(|stack| stack.last())
+                .map_or(*tuple, String::as_str);
+            let rhs = format!("({app} {tuple} {key})");
+            let name = scope.bind(raw, &mut self.context, renames);
+            bindings.push(format!("({name} {rhs})"));
+            index += 8;
+        }
+        bindings.reverse();
+        Ok((index, format!("({})", bindings.join(" "))))
+    }
+
     pub fn resolve(&mut self, line: &str) -> Result<String> {
         if let Some(rest) = line.strip_prefix("(declare-fun ") {
             let declaration = &rest[..rest.find(is_js_space).unwrap_or(rest.len())];
@@ -150,39 +229,37 @@ impl Printer<'_> {
         }
         let tokens = get_tokens(line);
         let token_at = |index: usize| tokens.get(index).map(|token| token.1);
-        let mut replacements: HashMap<usize, String> = HashMap::new();
+        let mut replacements: HashMap<usize, (usize, String)> = HashMap::new();
         let mut renames: HashMap<String, Vec<String>> = HashMap::new();
-        let mut scopes: Vec<QuantifierScope> = Vec::new();
+        let mut scopes: Vec<BinderScope> = Vec::new();
         let mut index = 0;
         let mut depth = 0i64;
         while index < tokens.len() {
             let token = tokens[index].1;
-            let is_quantifier = token == "("
-                && matches!(token_at(index + 1), Some("forall" | "exists"))
-                && token_at(index + 2) == Some("(");
-            if is_quantifier {
+            if token == "("
+                && matches!(token_at(index + 1), Some("forall" | "exists" | "let"))
+                && token_at(index + 2) == Some("(")
+            {
                 depth += 1;
-                let mut scope = QuantifierScope {
+                let mut scope = BinderScope {
                     depth,
                     exits: Vec::new(),
                 };
-                index += 3;
-                while token_at(index) == Some("(") {
-                    let raw = token_at(index + 1).ok_or_else(ObligationError::assert_failure)?;
-                    let identifier = self.context.adjoin(remove_depth(raw));
-                    let stack = renames.get(raw).cloned().unwrap_or_default();
-                    let mut renamed = stack.clone();
-                    renamed.push(identifier.name.clone());
-                    renames.insert(raw.to_string(), renamed);
-                    scope
-                        .exits
-                        .push(Exit::Context(self.context.enter(&identifier)));
-                    scope.exits.push(Exit::Renames {
-                        raw: raw.to_string(),
-                        stack,
-                    });
-                    replacements.insert(index + 1, identifier.name);
-                    index += 4;
+                let bindings = index + 2;
+                index = bindings + 1;
+                if token_at(bindings - 1) == Some("let") {
+                    let (end, text) =
+                        self.projection_bindings(&tokens, index, &mut scope, &mut renames)?;
+                    replacements.insert(bindings, (end, text));
+                    index = end;
+                } else {
+                    while token_at(index) == Some("(") {
+                        let raw =
+                            token_at(index + 1).ok_or_else(ObligationError::assert_failure)?;
+                        let name = scope.bind(raw, &mut self.context, &mut renames);
+                        replacements.insert(index + 1, (index + 1, name));
+                        index += 4;
+                    }
                 }
                 scopes.push(scope);
                 index += 1;
@@ -207,14 +284,23 @@ impl Printer<'_> {
                 depth -= 1;
             }
             if let Some(name) = renames.get(token).and_then(|stack| stack.last()) {
-                replacements.insert(index, name.clone());
+                replacements.insert(index, (index, name.clone()));
             }
             index += 1;
         }
         let mut resolved = String::with_capacity(line.len());
-        for (position, token) in tokens.iter().enumerate() {
-            let end = tokens.get(position + 1).map_or(line.len(), |next| next.0);
-            resolved.push_str(replacements.get(&position).map_or(token.1, String::as_str));
+        let mut position = 0;
+        while position < tokens.len() {
+            let mut token = tokens[position];
+            if let Some((last, name)) = replacements.get(&position) {
+                resolved.push_str(name);
+                position = *last;
+                token = tokens[position];
+            } else {
+                resolved.push_str(token.1);
+            }
+            position += 1;
+            let end = tokens.get(position).map_or(line.len(), |next| next.0);
             resolved.push_str(&line[token.0 + token.1.len()..end]);
         }
         Ok(resolved)

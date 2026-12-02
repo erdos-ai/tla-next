@@ -529,10 +529,8 @@ fn an_instanced_fairness_is_lambdified_through_its_enabled() {
     println!("TEXT: {text}");
 }
 
-// tlapm writes such a function's arguments in a LET Z3 rejects (parse_function_comma_args.tla #2),
-// so it fails an obligation the encoding without the LET proves.
 #[test]
-fn smt_has_no_encoding_of_a_function_constructor_of_several_arguments() {
+fn smt_prints_multiargument_projections_in_the_outer_let_context() {
     let source = [
         "---- MODULE M ----",
         "EXTENDS TLAPS",
@@ -542,6 +540,9 @@ fn smt_has_no_encoding_of_a_function_constructor_of_several_arguments() {
         "k == [<<m, n>> \\in {1} \\X {2} |-> m]",
         "THEOREM k[<<1, 2>>] = 1",
         "BY SMT DEF k",
+        "h == [a, b, c \\in {1} |-> a]",
+        "THEOREM h[1, 1, 1] = 1",
+        "BY SMT DEF h",
         "====",
     ]
     .join("\n");
@@ -551,10 +552,39 @@ fn smt_has_no_encoding_of_a_function_constructor_of_several_arguments() {
             source: TLAPS_MODULE.to_owned(),
         })
     });
-    let error = encode(find_obligation(&obligations, 1), "smt").expect_err("no encoding");
+    let text = encode(find_obligation(&obligations, 1), "smt").unwrap();
+    assert!(text.contains(concat!(
+        "(let ((smt__CONSTANT__fcnpound__a__ (smt__TLA____Cast__Int smt__x smt__TLA____IntLit__1)) ",
+        "(smt__CONSTANT__fcnpound__ab__ (smt__TLA____FunApp smt__x smt__TLA____IntLit__1))) ",
+        "(smt__TLA____FunApp smt__CONSTANT__fcnpound__ab__ (smt__TLA____Cast__Int 1)))"
+    )), "{text}");
+    let single = encode(find_obligation(&obligations, 3), "smt").unwrap();
+    assert!(!single.contains("(let "));
     assert_eq!(
-        error.to_string(),
-        "a function constructor of several arguments, whose LET tlapm misprints"
+        encode(find_obligation(&obligations, 5), "smt"),
+        Err(ObligationError::prover("nth"))
     );
-    encode(find_obligation(&obligations, 3), "smt").expect("one tuple of arguments encodes");
+}
+
+#[test]
+fn multiargument_functions_keep_tlapms_indices_for_outer_references() {
+    let module = r#"---- MODULE M ----
+EXTENDS TLAPS
+VARIABLES v, w
+f == [a, b \in {1} |-> v]
+g == [a, b \in {1} |-> v']
+THEOREM f[1,1] = v BY SMT DEF f
+THEOREM g[1,1] = v' BY SMT DEF g
+===="#;
+    let obligations = get_module_obligations("M", module.into(), &mut |name| {
+        (name == "TLAPS").then(|| ObligationSource {
+            file: "TLAPS.tla".into(),
+            source: TLAPS_MODULE.into(),
+        })
+    });
+    for (id, printed_body) in [(1, "smt__VARIABLE__v____prime"), (3, "smt__VARIABLE__w__")] {
+        let text = encode(find_obligation(&obligations, id), "smt").unwrap();
+        let binding_end = format!("smt__x smt__TLA____IntLit__1))) {printed_body})");
+        assert!(text.contains(&binding_end), "{text}");
+    }
 }

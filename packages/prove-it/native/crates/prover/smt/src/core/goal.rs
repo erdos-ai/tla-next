@@ -22,6 +22,10 @@ impl Goal {
         Goal::default()
     }
 
+    pub fn is_decided(&self) -> bool {
+        self.is_inconsistent || self.forms.is_empty()
+    }
+
     fn push_back(&mut self, m: &mut AstManager, form: Expr) -> Result<(), SmtError> {
         if m.is_true(form) {
             return Ok(());

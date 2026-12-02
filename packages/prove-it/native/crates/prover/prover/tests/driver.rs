@@ -66,6 +66,7 @@ fn get_decided(round: &Round) -> Vec<&Report> {
 
 fn decided(verdict: Verdict) -> Answer {
     Answer::Decided {
+        starts_with_verdict: true,
         verdict,
         time_used_ms: 1.0,
     }
@@ -179,6 +180,19 @@ fn a_failed_decision_fails_the_obligation_with_its_reason() {
     );
 }
 
+#[test]
+fn an_attempt_keeps_the_verdict_after_a_solver_diagnostic() {
+    let obligations = get_module_obligations(SPEC);
+    let (round, _) = prove(&obligations, |_| Answer::Decided {
+        verdict: Verdict::Sat,
+        starts_with_verdict: false,
+        time_used_ms: 1.0,
+    });
+    let attempt = &get_decided(&round)[0].attempts[0];
+    assert_eq!(attempt.verdict, Some(Verdict::Sat));
+    assert!(!attempt.starts_with_verdict);
+}
+
 fn get_pragma_module(body: &str) -> String {
     format!("---- MODULE M ----\nEXTENDS Naturals, TLAPS\n{body}\n====\n")
 }
@@ -282,6 +296,7 @@ fn holds_a_back_end_to_the_scheduler_wait_at_least() {
         "THEOREM \\A x \\in Nat : x + 0 = x\n  BY SMTT(0)\nTHEOREM \\A x \\in Nat : x * 1 = x\n  BY SMTT(1)\nTHEOREM \\A x \\in Nat : x - 0 = x\n  BY SMTT(5)",
     ));
     let (round, requested) = prove(&obligations, |request| Answer::Decided {
+        starts_with_verdict: true,
         verdict: Verdict::Sat,
         time_used_ms: if request.time_limit_ms > 3_000.0 {
             5_000.0

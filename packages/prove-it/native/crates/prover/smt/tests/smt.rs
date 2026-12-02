@@ -545,7 +545,7 @@ const OUTSIDE_THE_ENCODER: [&str; 49] = [
 /// a warning, drops what it couldn't read and answers (independent break-it round on the subset):
 /// a :named name that names something else, a bound name that is `true` or applied, a pattern Z3
 /// drops, and an ill-sorted term. The port declines each, never answering where Z3 read otherwise.
-const MISREAD_BY_Z3: [&str; 16] = [
+const MISREAD_BY_Z3: [&str; 17] = [
     "(declare-fun smt__p () Bool)(assert (! smt__p :named |a|))(assert (! (not smt__p) :named |a|))",
     "(declare-fun smt__p () Bool)(assert (! smt__p :named |smt__p|))(assert (not smt__p))",
     "(declare-fun smt__p () Bool)(assert (! smt__p :named |smt__q|))(declare-fun smt__q () Int)(assert (= smt__q 5))(assert (= smt__q 6))",
@@ -562,6 +562,7 @@ const MISREAD_BY_Z3: [&str; 16] = [
     "(declare-fun smt__p () Bool)(declare-fun smt__i () Int)(assert (= smt__p smt__i))(assert (not smt__p))",
     "(declare-fun smt__i () Int)(assert (and smt__i true))",
     "(declare-fun smt__i () Int)(assert (+ smt__i 1))",
+    "(declare-fun smt__p (Int) Bool)(assert (= (let ((smt__x true) (smt__y false)) smt__x) (smt__p true)))",
 ];
 
 #[test]
@@ -640,6 +641,39 @@ fn stops_at_the_size_cap() {
     assert_eq!(stop, (Err(SmtError::Canceled), Some(StopReason::Heap)));
 }
 
+#[test]
+fn reads_the_parallel_bindings_of_a_constructor() {
+    let script = "(set-logic UFNIA)\
+                  (assert (forall ((smt__x Bool))\
+                    (let ((smt__x true) (smt__y smt__x))\
+                      (let ((smt__z smt__y) (smt__y smt__x))\
+                        (exists ((smt__x Bool)) (and smt__z smt__y))))))(check-sat)";
+    assert_eq!(
+        decide_with(script, None).map(|decision| decision.verdict),
+        Ok(Verdict::Unsat)
+    );
+}
+
+#[test]
+fn drops_only_the_assertion_with_an_ill_sorted_projection() {
+    let declarations = "(set-logic UFNIA)(declare-sort Idv 0)\
+                        (declare-fun smt__cast (Int) Idv)(declare-fun smt__x () Idv)";
+    // Z3 parses even the unused RHS before entering the scope of the let.
+    for projection in ["(smt__cast smt__x smt__x)", "(smt__cast smt__x)"] {
+        let rejected = format!("(assert (let ((smt__a true) (smt__b {projection})) false))");
+        for (rest, verdict) in [("", Verdict::Sat), ("(assert false)", Verdict::Unsat)] {
+            let script = format!("{declarations}{rejected}{rest}(check-sat)");
+            let read = check_script(&script).expect("the constructor's bindings");
+            assert_eq!(read.dropped.len(), 1);
+            assert_eq!(&script[read.dropped[0].clone()], rejected);
+            assert_eq!(
+                decide_with(&script, None).map(|decision| decision.verdict),
+                Ok(verdict)
+            );
+        }
+    }
+}
+
 // A multi-pattern over 2,910 terms of each of its two functions, with a weight that delays every
 // one of its 8.5 million instances: Z3 5.3.3 answers sat in 4.5 s at 1.2 GB, and the port, which
 // holds as much, answers too, under the cap.
@@ -711,14 +745,10 @@ fn stops_a_large_term_at_the_deadline_without_a_step() {
 fn reads_a_script_under_its_logic_as_z3_does() {
     let declined: HashMap<&str, &str> = [
         ("auflia-square", "a logic Z3 runs through another tactic"),
-        ("bogus-cup", "a logic Z3 runs through another tactic"),
         (
             "qf_lra-numerals",
             "a numeral a logic of reals reads as a real",
         ),
-        ("qf_ufidl-square", "a logic Z3 runs through another tactic"),
-        ("uf-cup", "a logic Z3 runs through another tactic"),
-        ("uflia-square", "a logic Z3 runs through another tactic"),
     ]
     .into();
     let directory = get_directory().join("logics");
@@ -747,7 +777,7 @@ fn reads_a_script_under_its_logic_as_z3_does() {
             })
             .collect();
         let verdict = recorded.lines().last().expect("a verdict");
-        let decision = decide_with(&text, None).map(|decision| get_decision_text(&decision));
+        let decision = decide_with(&text, None).expect("the native decision");
         match check_script(&text) {
             Ok(script) => {
                 assert!(!declined.contains_key(name.as_str()), "{name}");
@@ -764,11 +794,33 @@ fn reads_a_script_under_its_logic_as_z3_does() {
                         .count();
                     assert_eq!(holders, 1, "{name}: Z3's error at line {line}");
                 }
+                let statistic = |key| {
+                    decision
+                        .statistics
+                        .iter()
+                        .find(|(name, _)| *name == key)
+                        .map(|(_, value)| value)
+                };
+                let ignored = recorded.lines().find_map(|line| {
+                    line.strip_prefix("; ignoring unsupported logic ")?
+                        .split_whitespace()
+                        .next()
+                });
                 assert_eq!(
-                    decision.as_deref().map(|text| text.split(' ').next()),
-                    Ok(Some(verdict)),
+                    statistic(prove_smt::SMT_IGNORED_LOGIC),
+                    ignored
+                        .map(|logic| Statistic::Text(logic.to_owned()))
+                        .as_ref(),
                     "{name}"
                 );
+                assert_eq!(
+                    statistic(prove_smt::SMT_PARSER_ERRORS),
+                    (!error_lines.is_empty())
+                        .then_some(Statistic::Count(error_lines.len() as u64))
+                        .as_ref(),
+                    "{name}"
+                );
+                assert_eq!(decision.verdict.name(), verdict, "{name}");
             }
             Err(reason) => {
                 assert_eq!(
@@ -777,11 +829,34 @@ fn reads_a_script_under_its_logic_as_z3_does() {
                     "{name}"
                 );
                 assert_eq!(
-                    decision,
-                    Ok("unknown stop=unsupported steps=0".into()),
+                    get_decision_text(&decision),
+                    "unknown stop=unsupported steps=0",
                     "{name}"
                 );
             }
         }
     }
+}
+
+// cmd_context installs no arithmetic names under UF, but numerals are still tokens. A refused
+// set-logic installs the complete vocabulary. Checked with the Z3 4.8.9 release.
+#[test]
+fn default_logics_read_arithmetic_names_before_choosing_a_tactic() {
+    let body = "(declare-fun smt__i () Int)(assert (= smt__i 1))(assert (= smt__i 0))
+        (assert (= (+ 0 1) 2))(assert (exists ((smt__i Int)) false))";
+    for (logic, dropped, verdict) in [
+        ("UF", 5, Verdict::Sat),
+        ("UFLIA", 0, Verdict::Unsat),
+        ("BOGUS", 0, Verdict::Unsat),
+    ] {
+        let text = format!("(set-option :rlimit 0)(set-logic {logic}){body}(check-sat)");
+        assert_eq!(check_script(&text).unwrap().dropped.len(), dropped);
+        assert_eq!(decide_with(&text, None).unwrap().verdict, verdict);
+    }
+    assert_eq!(
+        decide_with("(set-logic UF)(assert (= 0 1))(check-sat)", None)
+            .unwrap()
+            .verdict,
+        Verdict::Unsat
+    );
 }

@@ -24,6 +24,7 @@ pub struct SymbolSpec {
 pub struct CollectState<'encoder> {
     pub record_fields: &'encoder HashMap<String, Vec<String>>,
     pub strings: Vec<String>,
+    pub integers: Vec<i64>,
     pub is_fun_constr: bool,
     pub is_fun_set: bool,
     pub is_except: bool,
@@ -94,6 +95,48 @@ pub fn get_symbol_spec(name: &str, state: &mut CollectState) -> Result<SymbolSpe
                     ),
                 ),
             ],
+        ));
+    }
+    if let Some(n) = name
+        .strip_prefix("IntLit_")
+        .and_then(|s| s.parse::<i64>().ok())
+    {
+        let zero = tla("IntLit_0");
+        let mut axioms = vec![
+            axiom(
+                "IntLitIsint",
+                vec![AxiomArgument::Number(n)],
+                Some(format!("({MEM} {symbol} {INT_SET})")),
+                None,
+            ),
+            axiom(
+                "IntLitZeroCmp",
+                vec![AxiomArgument::Number(n)],
+                Some(if n <= 0 {
+                    format!("({INT_LTEQ} {symbol} {zero})")
+                } else {
+                    format!("({INT_LTEQ} {zero} {symbol})")
+                }),
+                None,
+            ),
+        ];
+        for previous in &state.integers {
+            axioms.push(axiom(
+                "IntLitDistinct",
+                vec![AxiomArgument::Number(*previous), AxiomArgument::Number(n)],
+                Some(format!(
+                    "(distinct {} {symbol})",
+                    tla(&format!("IntLit_{previous}"))
+                )),
+                None,
+            ));
+        }
+        state.integers.push(n);
+        return Ok(fixed(
+            0,
+            to_strings(&["Mem", "IntSet", "IntLit_0", "IntLteq"]),
+            axioms,
+            "Idv",
         ));
     }
     if let Some(value) = name.strip_prefix("StrLit_") {
@@ -781,6 +824,7 @@ mod tests {
                 let mut state = CollectState {
                     record_fields: &record_fields,
                     strings: vec![],
+                    integers: vec![],
                     is_fun_constr: false,
                     is_fun_set: false,
                     is_except: false,

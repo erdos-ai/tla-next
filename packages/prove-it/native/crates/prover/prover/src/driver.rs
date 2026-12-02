@@ -12,7 +12,7 @@ use prove_obligations::prep::normalize::{
     expand_defs, is_trivial, normalize_expand, normalize_sequent,
 };
 use prove_obligations::proof::ObligationKind;
-use prove_obligations::ship::{ProofAttempt, encode_normalized, is_smt_lib};
+use prove_obligations::ship::{DEFAULT_SMT_LOGIC, ProofAttempt, encode_normalized, is_smt_lib};
 use prove_obligations::smt::rewrite::EncodingSession;
 
 use crate::tlapm_cache::{KnownAttempt, KnownAttempts, KnownResults};
@@ -35,6 +35,7 @@ pub struct Request {
 pub enum Answer {
     Decided {
         verdict: Verdict,
+        starts_with_verdict: bool,
         time_used_ms: f64,
     },
     Failed(String),
@@ -58,6 +59,8 @@ pub struct Attempt {
     /// `timeout`, or the message of a failure that kept the backend from running (`Cantwork`).
     pub reason: Option<String>,
     pub verdict: Option<Verdict>,
+    /// tlapm quotes a failed SMT verdict only if it begins the solver output.
+    pub starts_with_verdict: bool,
     pub time_used_ms: Option<f64>,
     /// Whether Prove It couldn't try the method where tlapm does: it has no backend for it, or
     /// can't encode the obligation for it.
@@ -94,6 +97,7 @@ pub struct Settings {
     pub known: KnownResults,
     pub is_fingerprinted: Box<dyn Fn(&PrintedObligation) -> bool>,
     pub is_proving: bool,
+    pub smt_logic: String,
 }
 
 impl Default for Settings {
@@ -102,6 +106,7 @@ impl Default for Settings {
             known: KnownResults::default(),
             is_fingerprinted: Box::new(|_| true),
             is_proving: true,
+            smt_logic: DEFAULT_SMT_LOGIC.to_owned(),
         }
     }
 }
@@ -342,6 +347,7 @@ impl Run<'_> {
             },
             reason: Some(message.clone()),
             verdict: None,
+            starts_with_verdict: false,
             time_used_ms: None,
             is_skipped: false,
         };
@@ -602,6 +608,7 @@ impl Run<'_> {
                     },
                     reason: None,
                     verdict: None,
+                    starts_with_verdict: false,
                     time_used_ms: None,
                     is_skipped: false,
                 };
@@ -638,6 +645,7 @@ impl Run<'_> {
                         self.obligations[position].id,
                         &sequent,
                         method,
+                        &self.settings.smt_logic,
                         &mut session,
                     );
                     let entry = (encoded, session.case_errors);
@@ -710,6 +718,7 @@ impl Run<'_> {
         let attempt = match answer {
             Answer::Decided {
                 verdict,
+                starts_with_verdict,
                 time_used_ms,
             } => {
                 let is_proved = verdict == Verdict::Unsat;
@@ -733,6 +742,7 @@ impl Run<'_> {
                         }
                     }),
                     verdict: Some(verdict),
+                    starts_with_verdict,
                     time_used_ms: Some(time_used_ms),
                     is_skipped: false,
                 }
@@ -758,6 +768,7 @@ impl Run<'_> {
                     },
                     reason: Some(message),
                     verdict: None,
+                    starts_with_verdict: false,
                     time_used_ms: None,
                     is_skipped: false,
                 }
@@ -858,6 +869,7 @@ fn skip(task: &mut Task, method: &Method, reason: String) {
         },
         reason: Some(reason.clone()),
         verdict: None,
+        starts_with_verdict: false,
         time_used_ms: None,
         is_skipped: true,
     });
@@ -932,6 +944,17 @@ impl<'a> Prover<'a> {
             error => return Err(error),
         };
         Ok(self.run.get_base(task.position, status, Vec::new()))
+    }
+
+    /// The location of set-logic in the file tlapm writes for the pending SMT method.
+    pub fn smt_logic_line(&mut self, task: &Task) -> Result<usize> {
+        let (methods, _) = self.run.get_head(task.position)?;
+        let method = task
+            .pending
+            .and_then(|index| methods.provers.get(index))
+            .ok_or_else(ObligationError::assert_failure)?;
+        let prepared = self.run.get_prepared(task.position, &methods, false)?.0;
+        prove_obligations::ship::smt_logic_line(&prepared, method.rlimit.is_some())
     }
 
     /// The obligation's fingerprint and its methods' provers.

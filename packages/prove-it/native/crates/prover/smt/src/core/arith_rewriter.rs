@@ -17,6 +17,8 @@ pub const KERNEL_ARITH_OPTIONS: ArithRewriterOptions = ArithRewriterOptions {
     is_som: true,
     is_sort_sums: true,
     is_arith_ineq_lhs: true,
+    is_arith_lhs: false,
+    is_hoisting_ite: false,
     is_gcd_rounding: true,
 };
 
@@ -24,6 +26,8 @@ pub const TACTIC_ARITH_OPTIONS: ArithRewriterOptions = ArithRewriterOptions {
     is_som: false,
     is_sort_sums: false,
     is_arith_ineq_lhs: false,
+    is_arith_lhs: false,
+    is_hoisting_ite: false,
     is_gcd_rounding: false,
 };
 
@@ -148,7 +152,10 @@ impl ArithRewriter {
         left: Expr,
         right: Expr,
     ) -> Result<Reduced, SmtError> {
-        if !self.is_arith_term(m, left) && !self.is_arith_term(m, right) {
+        if !self.options.is_arith_lhs
+            && !self.is_arith_term(m, left)
+            && !self.is_arith_term(m, right)
+        {
             return Ok(Reduced::Failed);
         }
         self.mk_le_ge_eq(m, left, right, KIND_EQ)
@@ -1116,9 +1123,9 @@ impl ArithRewriter {
             }
             Ok::<(), SmtError>(())
         };
-        let is_arith_ineq_lhs = self.options.is_arith_ineq_lhs;
+        let lhs = self.options.is_arith_ineq_lhs || self.options.is_arith_lhs;
         let cancelled = m.with_temporaries_keeping(
-            |m| self.cancel_monomials(m, original_left, original_right, is_arith_ineq_lhs),
+            |m| self.cancel_monomials(m, original_left, original_right, lhs),
             |result| match result {
                 Some((lhs, rhs)) => vec![*lhs, *rhs],
                 None => Vec::new(),
@@ -1266,7 +1273,7 @@ impl ArithRewriter {
             let conjunction = m.mk_and(&[upper, lower])?;
             return Ok(Reduced::Rewrite(self.reduce(conjunction, 3)));
         }
-        let negated = if self.options.is_arith_ineq_lhs && m.is_numeral(right) {
+        let negated = if lhs && m.is_numeral(right) {
             self.get_negated_polynomial(m, left)?
         } else {
             None

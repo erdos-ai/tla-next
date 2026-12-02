@@ -281,6 +281,7 @@ fn get_answer(text: &str) -> Option<Answer> {
         _ => return None,
     };
     Some(Answer::Decided {
+        starts_with_verdict: true,
         verdict,
         time_used_ms: time_used_ms.parse().ok()?,
     })

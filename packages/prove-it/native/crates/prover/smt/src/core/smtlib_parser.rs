@@ -29,6 +29,7 @@ enum Binding {
 
 pub struct SmtProblem {
     pub assertions: Vec<Expr>,
+    pub(super) uses_default_tactic: bool,
     // Z3 prints no answer for a script without check-sat.
     pub has_check_sat: bool,
 }
@@ -812,12 +813,18 @@ pub fn parse_smtlib(
         num_nested: 0,
     };
     let mut assertions = Vec::new();
+    let mut uses_default_tactic = false;
     let mut has_check_sat = false;
     for command in commands {
         m.limit.check_time()?;
         let list = parser.expect_list(Some(command))?;
         let name = parser.expect_symbol(list.first().copied())?;
         match name {
+            "set-logic" => {
+                uses_default_tactic = parser
+                    .get_symbol(list.get(1).copied())
+                    .is_some_and(super::script_subset::uses_default_tactic);
+            }
             "declare-sort" => {
                 if let Some(arity) = list.get(2)
                     && parser.get_symbol(Some(*arity)) != Some("0")
@@ -878,6 +885,7 @@ pub fn parse_smtlib(
     }
     Ok(SmtProblem {
         assertions,
+        uses_default_tactic,
         has_check_sat,
     })
 }

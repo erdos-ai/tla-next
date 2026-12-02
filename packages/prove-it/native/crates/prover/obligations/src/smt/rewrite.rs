@@ -7,7 +7,6 @@ use crate::expression::{
     Bound, BoundDomain, Builtin, Bullet, CaseArm, ExceptPoint, ExceptSpec, Expr, ExprCore, HypCore,
     Level, Quantifier, Sequent, Visibility, expr,
 };
-use crate::smt::axioms::get_integers;
 use crate::smt::context::{Context, Identifier, create_context};
 use crate::smt::extensionality::{Polarity, get_equality, resolve_triggers};
 use crate::smt::flatten::{
@@ -46,6 +45,9 @@ pub struct Mode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Binding {
+    Reindexed {
+        symbol: String,
+    },
     Constant {
         symbol: String,
     },
@@ -71,6 +73,7 @@ pub enum Binding {
 pub struct Env {
     pub binding: Binding,
     pub rest: EnvRef,
+    inserted_tuple: bool,
 }
 
 pub type EnvRef = Option<Rc<Env>>;
@@ -172,20 +175,57 @@ fn idv_term(text: String) -> Term {
     }
 }
 
-fn get_binding(env: &EnvRef, index: isize) -> Result<Binding> {
-    let mut found = env.clone();
-    for _ in 1..index {
-        found = found.and_then(|current| current.rest.clone());
+fn get_binding(env: &EnvRef, index: isize, primed: bool) -> Result<Binding> {
+    let mut remaining = index.max(1);
+    let mut current = env.as_deref();
+    let mut inserted = 0;
+    let mut printed = Vec::new();
+    while let Some(node) = current {
+        let binding = &node.binding;
+        current = node.rest.as_deref();
+        inserted += usize::from(node.inserted_tuple);
+        if inserted > 0 {
+            if let Binding::Variable { primed, .. } = binding {
+                printed.push((binding, Some(primed)));
+            }
+            printed.push((binding, None));
+        }
+        if node.inserted_tuple {
+            continue;
+        }
+        remaining -= 1;
+        if remaining != 0 {
+            continue;
+        }
+        if inserted == 0 {
+            return Ok(match binding {
+                Binding::Variable { primed: symbol, .. } if primed => Binding::Constant {
+                    symbol: symbol.clone(),
+                },
+                _ => binding.clone(),
+            });
+        }
+        let slot = printed.len() - 1 - inserted - usize::from(primed);
+        let (binding, prime) = printed[slot];
+        return Ok(match binding {
+            Binding::Constant { symbol }
+            | Binding::Variable { symbol, .. }
+            | Binding::Operator { symbol, .. } => Binding::Reindexed {
+                symbol: prime.unwrap_or(symbol).clone(),
+            },
+            _ => binding.clone(),
+        });
     }
-    found
-        .map(|current| current.binding.clone())
-        .ok_or_else(|| ObligationError::unsupported("a reference outside the obligation"))
+    Err(ObligationError::unsupported(
+        "a reference outside the obligation",
+    ))
 }
 
 fn push(env: &EnvRef, binding: Binding) -> EnvRef {
     Some(Rc::new(Env {
         binding,
         rest: env.clone(),
+        inserted_tuple: false,
     }))
 }
 
@@ -270,19 +310,17 @@ fn bind_variables(names: &[String], env: &EnvRef, mode: &Mode) -> BoundVariables
     }
 }
 
-fn get_primed(env: &EnvRef, name: &str) -> Result<String> {
-    let mut current = env.clone();
+fn get_primed(env: &EnvRef, name: &str) -> Result<Binding> {
+    let mut current = env.as_deref();
+    let mut index = 0;
     while let Some(node) = current {
-        if let Binding::Variable {
-            name: variable,
-            primed,
-            ..
-        } = &node.binding
-            && variable == name
-        {
-            return Ok(primed.clone());
+        if !node.inserted_tuple {
+            index += 1;
         }
-        current = node.rest.clone();
+        if matches!(&node.binding, Binding::Variable { name: variable, .. } if variable == name) {
+            return get_binding(env, index, true);
+        }
+        current = node.rest.as_deref();
     }
     Err(ObligationError::unsupported(
         "a primed declaration that isn't a variable",
@@ -575,9 +613,6 @@ impl Encoder<'_> {
         Ok(idv_term(call(&symbol, &args)))
     }
 
-    // Rewrite.elim_multiarg: a function of several arguments is a function of a tuple. tlapm
-    // binds the arguments in a LET that Smtlib.pp_print_expr misprints, so Z3 reads another
-    // problem than the one written here, and may answer otherwise.
     fn encode_function(
         &mut self,
         bounds: &[Bound],
@@ -586,48 +621,47 @@ impl Encoder<'_> {
         mode: &Mode,
     ) -> Result<Term> {
         let domains = self.get_domains(bounds, env, mode, "a function")?;
-        if domains.len() > 1 {
-            return Err(ObligationError::unsupported(
-                "a function constructor of several arguments, whose LET tlapm misprints",
-            ));
-        }
-        let domain = if domains.len() == 1 {
-            domains[0].clone()
-        } else {
-            call(&tla(&format!("Product_{}", domains.len())), &domains)
+        let (domain, name) = match &domains[..] {
+            [domain] => (domain.clone(), bounds[0].name.as_str()),
+            _ => (
+                call(&tla(&format!("Product_{}", domains.len())), &domains),
+                "t",
+            ),
         };
-        let variable = get_variable(
-            if domains.len() == 1 {
-                bounds.first().map_or("", |bound| bound.name.as_str())
-            } else {
-                "x"
-            },
-            mode.depth,
-        );
+        let variable = get_variable(name, mode.depth);
         let inner = Mode {
             depth: mode.depth + 1,
             ..neither(mode)
         };
-        let body_env = if domains.len() == 1 {
-            push(
-                env,
-                Binding::Constant {
-                    symbol: variable.clone(),
-                },
-            )
-        } else {
-            get_integers(domains.len())
+        let tuple = Some(Rc::new(Env {
+            binding: Binding::Constant {
+                symbol: variable.clone(),
+            },
+            rest: env.clone(),
+            inserted_tuple: bounds.len() > 1,
+        }));
+        let body = if bounds.len() > 1 {
+            // Rewrite.elim_multiarg inserts a tuple binder and sequential LET definitions
+            // after type synthesis, so the projection indices are untyped Idv integer literals.
+            let names = bounds
                 .iter()
-                .fold(env.clone(), |current, key| {
-                    push(
-                        &current,
-                        Binding::Constant {
-                            symbol: format!("({FUN_APP} {variable} {key})"),
-                        },
-                    )
+                .map(|bound| bound.name.clone())
+                .collect::<Vec<_>>();
+            let args = bind_variables(&names, &tuple, &inner);
+            let body = self.encode_idv(body, &args.env, &args.mode)?;
+            let bindings = args
+                .variables
+                .iter()
+                .enumerate()
+                .map(|(index, argument)| {
+                    let key = tla(&format!("IntLit_{}", index + 1));
+                    format!("({argument} ({FUN_APP} {variable} {key}))")
                 })
+                .collect::<Vec<_>>();
+            format!("(let ({}) {body})", bindings.join(" "))
+        } else {
+            self.encode_idv(body, if bounds.is_empty() { env } else { &tuple }, &inner)?
         };
-        let body = self.encode_idv(body, &body_env, &inner)?;
         let free = get_free(&body, mode.depth);
         let axioms_free = free.clone();
         let axioms_body = body.clone();
@@ -821,6 +855,9 @@ impl Encoder<'_> {
         mode: &Mode,
     ) -> Result<Term> {
         match binding {
+            Binding::Reindexed { symbol } => {
+                Ok(idv_term(call(symbol, &self.encode_idvs(args, env, mode)?)))
+            }
             Binding::Constant { symbol } | Binding::Variable { symbol, .. } => {
                 if !args.is_empty() {
                     let kind = if matches!(binding, Binding::Constant { .. }) {
@@ -896,7 +933,7 @@ impl Encoder<'_> {
         match &arg.core {
             // An operator's name as the argument stands for the operator, which compare_expr
             // matches by name.
-            ExprCore::Ix { index } => match get_binding(env, *index)? {
+            ExprCore::Ix { index } => match get_binding(env, *index, false)? {
                 Binding::Operator { symbol, .. } => Ok(Operand {
                     is_first_order: false,
                     text: symbol,
@@ -925,7 +962,7 @@ impl Encoder<'_> {
         if args.is_empty()
             && let Some(variable) = name.strip_suffix("#prime")
         {
-            return Ok(idv_term(get_primed(env, variable)?));
+            return self.encode_reference(&get_primed(env, variable)?, &[], env, mode);
         }
         let anonymous_name = if args.is_empty() {
             format!("Anon_OPAQUE_{name}")
@@ -1161,7 +1198,7 @@ impl Encoder<'_> {
     fn encode(&mut self, expression: &Expr, env: &EnvRef, mode: &Mode) -> Result<Term> {
         match &expression.core {
             ExprCore::Ix { index } => {
-                let binding = get_binding(env, *index)?;
+                let binding = get_binding(env, *index, false)?;
                 self.encode_reference(&binding, &[], env, mode)
             }
             ExprCore::Internal { builtin } => match builtin {
@@ -1179,7 +1216,7 @@ impl Encoder<'_> {
             ExprCore::Apply { operator, args } => match &operator.core {
                 ExprCore::Internal { builtin } => self.encode_builtin(*builtin, args, env, mode),
                 ExprCore::Ix { index } => {
-                    let binding = get_binding(env, *index)?;
+                    let binding = get_binding(env, *index, false)?;
                     self.encode_reference(&binding, args, env, mode)
                 }
                 ExprCore::Opaque { name } => self.encode_opaque(name, args, env, mode),

@@ -56,6 +56,14 @@ pub fn combine_hash(first: u32, second: u32) -> u32 {
 }
 
 pub fn bytes_hash(data: &[u8], init_value: u32) -> u32 {
+    hash_bytes(data, init_value, u32::from)
+}
+
+pub(crate) fn signed_bytes_hash(data: &[u8], init_value: u32) -> u32 {
+    hash_bytes(data, init_value, |b| i32::from(b as i8) as u32)
+}
+
+fn hash_bytes(data: &[u8], init_value: u32, tail_byte: impl Fn(u8) -> u32) -> u32 {
     let read_unsigned = |offset: usize| {
         u32::from_le_bytes([
             data[offset],
@@ -80,7 +88,7 @@ pub fn bytes_hash(data: &[u8], init_value: u32) -> u32 {
     // The low byte of c is reserved for the length.
     const SHIFTS: [u32; 11] = [0, 8, 16, 24, 0, 8, 16, 24, 8, 16, 24];
     for index in (0..rest).rev() {
-        let byte = u32::from(data[offset + index]) << SHIFTS[index];
+        let byte = tail_byte(data[offset + index]) << SHIFTS[index];
         match index {
             0..4 => state.a = state.a.wrapping_add(byte),
             4..8 => state.b = state.b.wrapping_add(byte),

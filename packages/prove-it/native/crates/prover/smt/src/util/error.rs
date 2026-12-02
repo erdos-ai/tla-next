@@ -6,6 +6,7 @@ pub enum SmtError {
     Canceled,
     /// `SmtUnsupportedError`: input outside the subset tlapm emits.
     Unsupported(String),
+    UnsoundTactic(&'static str),
     Invariant(String),
     Parse(String),
     /// `NlsatUnsupportedError`: what nlsat does not implement, which nra_solver answers unknown on.
@@ -18,6 +19,7 @@ impl fmt::Display for SmtError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SmtError::Canceled => formatter.write_str("the SMT solver was canceled"),
+            SmtError::UnsoundTactic(message) => formatter.write_str(message),
             SmtError::NlsatUnsupported(reason) => {
                 write!(formatter, "nlsat does not implement {reason}")
             }

@@ -86,6 +86,7 @@ export const TLAPM_COMMAND = defineCommand("tla-ts tlapm {options} <Module.tla|g
   { flag: "--line <num>" },
   { flag: "--printallobs" },
   { flag: "--threads <num>" },
+  { flag: "--smt-logic <logic>" },
   { flag: "--version" },
   { flag: "-I <directory>", isRepeatable: true },
   { flag: "-k" },

@@ -1,15 +1,17 @@
 //! Ported from Z3 (src/ast/rewriter/poly_rewriter.h, poly_rewriter_def.h), MIT license.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use prove_num::Rational;
 
+use crate::core::ast::pinned_hash::PinnedHashes;
 use crate::core::ast::{
-    AstManager, Expr, KIND_APP, OP_ABS, OP_ADD, OP_DIV, OP_GE, OP_GT, OP_IDIV, OP_IS_INT, OP_LE,
-    OP_LT, OP_MOD, OP_MUL, OP_NUM, OP_SUB, OP_TO_INT, OP_TO_REAL, OP_UMINUS, SORT_INT, Sort,
+    AstManager, Expr, KIND_APP, OP_ABS, OP_ADD, OP_DIV, OP_GE, OP_GT, OP_IDIV, OP_IS_INT, OP_ITE,
+    OP_LE, OP_LT, OP_MOD, OP_MUL, OP_NUM, OP_SUB, OP_TO_INT, OP_TO_REAL, OP_UMINUS, SORT_INT, Sort,
 };
-use crate::core::rewriter_tpl::{Reduced, Rewrite};
+use crate::core::rewriter_tpl::{Reduced, Rewrite, UNBOUNDED_DEPTH};
 use crate::util::error::SmtError;
+use crate::util::hashtable::ObjHashtable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArithRewriterOptions {
@@ -19,6 +21,10 @@ pub struct ArithRewriterOptions {
     pub is_sort_sums: bool,
     /// arith_rewriter's arith_ineq_lhs: moves the monomials of an inequality to the left-hand side.
     pub is_arith_ineq_lhs: bool,
+    /// arith_lhs: also normalizes arithmetic equalities.
+    pub is_arith_lhs: bool,
+    /// hoist_ite: moves common summands out of the branches of an ite.
+    pub is_hoisting_ite: bool,
     /// arith_rewriter's gcd_rounding: divides integer atoms by the gcd of their coefficients.
     pub is_gcd_rounding: bool,
 }
@@ -305,7 +311,7 @@ impl PolyRewriter {
             }
             return Ok(Some(self.mk_add_app(m, &new_args)?));
         }
-        if is_ordered {
+        if is_ordered && !self.options.is_hoisting_ite {
             if num_coeffs == 0 {
                 return Ok(None);
             }
@@ -328,6 +334,115 @@ impl PolyRewriter {
             self.sort_monomials(m, &mut new_args, start);
         }
         Ok(Some(self.mk_add_app(m, &new_args)?))
+    }
+
+    pub fn reduce_add(&mut self, m: &mut AstManager, args: &[Expr]) -> Result<Reduced, SmtError> {
+        let Some(sum) = self.mk_add(m, args)? else {
+            return Ok(Reduced::Failed);
+        };
+        if !self.options.is_hoisting_ite {
+            return Ok(Reduced::Done(sum));
+        }
+        let mut terms: Vec<_> = (0..self.get_num_monomials(m, sum))
+            .map(|index| self.get_monomial(m, sum, index))
+            .collect();
+        let mut changed = false;
+        for term in &mut terms {
+            if m.get_op(*term) == OP_ITE
+                && let Some(hoisted) = self.hoist_ite(m, *term)?
+            {
+                *term = hoisted;
+                changed = true;
+            }
+        }
+        if changed {
+            Ok(Reduced::Rewrite(
+                self.reduce(self.mk_add_app(m, &terms)?, UNBOUNDED_DEPTH),
+            ))
+        } else {
+            Ok(Reduced::Done(sum))
+        }
+    }
+
+    // poly_rewriter::hoist_ite: intersect the summands of every leaf. A repeated summand in
+    // a leaf makes set subtraction unsound. The hash table gives Z3's order for the common sum.
+    fn hoist_ite(&self, m: &mut AstManager, root: Expr) -> Result<Option<Expr>, SmtError> {
+        let mut shared = ObjHashtable::new();
+        let mut hashes = PinnedHashes::default();
+        let mut visited = HashSet::new();
+        let mut todo = vec![root];
+        let mut first = true;
+        while let Some(term) = todo.pop() {
+            if !visited.insert(term) {
+                continue;
+            }
+            if m.get_op(term) == OP_ITE {
+                todo.push(m.get_arg(term, 2));
+                todo.push(m.get_arg(term, 1));
+                continue;
+            }
+            if m.is_numeral(term) {
+                return Ok(None);
+            }
+            let mut leaf = HashSet::new();
+            for index in 0..self.get_num_monomials(m, term) {
+                let arg = self.get_monomial(m, term, index);
+                if !leaf.insert(arg) {
+                    return Ok(None);
+                }
+                if first {
+                    shared.insert(arg as u32, hashes.get(m, arg)?);
+                }
+            }
+            if !first {
+                let removed: Vec<_> = shared
+                    .iter()
+                    .filter(|arg| !leaf.contains(&(*arg as Expr)))
+                    .collect();
+                for arg in removed.into_iter().rev() {
+                    shared.remove(arg, hashes.get(m, arg as Expr)?);
+                }
+            }
+            if shared.is_empty() {
+                return Ok(None);
+            }
+            first = false;
+        }
+
+        let shared_terms: HashSet<_> = shared.iter().collect();
+        let mut terms = HashMap::new();
+        let mut todo = vec![(root, false)];
+        while let Some((term, rebuilding)) = todo.pop() {
+            if terms.contains_key(&term) {
+                continue;
+            }
+            let result = if m.get_op(term) == OP_ITE {
+                let then_term = m.get_arg(term, 1);
+                let else_term = m.get_arg(term, 2);
+                if !rebuilding {
+                    todo.push((term, true));
+                    // The pinned build evaluates apply_hoist's else branch first.
+                    todo.push((then_term, false));
+                    todo.push((else_term, false));
+                    continue;
+                }
+                m.mk_app(
+                    OP_ITE,
+                    &[m.get_arg(term, 0), terms[&then_term], terms[&else_term]],
+                    self.curr_sort,
+                )?
+            } else {
+                let residual: Vec<_> = (0..self.get_num_monomials(m, term))
+                    .map(|index| self.get_monomial(m, term, index))
+                    .filter(|arg| !shared_terms.contains(&(*arg as u32)))
+                    .collect();
+                self.mk_add_app(m, &residual)?
+            };
+            terms.insert(term, result);
+        }
+        let mut sum = vec![terms[&root]];
+        sum.extend(shared.iter().map(|arg| arg as Expr));
+        Ok(Some(self.mk_add_app(m, &sum)?))
     }
 
     fn grow_stamps(&mut self, expr: Expr) {

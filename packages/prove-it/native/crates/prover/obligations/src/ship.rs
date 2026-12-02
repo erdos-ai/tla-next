@@ -1,5 +1,6 @@
 use crate::errors::{ObligationError, Result};
 use crate::expression::Sequent;
+use crate::format::render_doc;
 use crate::index::PrintedObligation;
 use crate::isabelle::encode::{
     IsabelleProof, encode_isabelle, join_isabelle_theory, write_isabelle_proof,
@@ -7,19 +8,27 @@ use crate::isabelle::encode::{
 use crate::prep::action::process_obligation;
 use crate::prep::methods::{Method, find_methods};
 use crate::prep::normalize::{flatten, normalize_expand};
-use crate::printer::format_obligation;
+use crate::printer::{format_obligation, print_sequent};
 use crate::ptl::encode::encode_ptl;
 use crate::smt::encode::encode_smt;
 use crate::smt::rewrite::EncodingSession;
 use crate::zenon::encode::encode_zenon;
 
-type Encoder = fn(usize, &Sequent, &Method, &mut EncodingSession) -> Result<String>;
+type Encoder = fn(usize, &Sequent, &Method, &str, &mut EncodingSession) -> Result<String>;
 
 fn ship_first_order(sequent: &Sequent) -> Result<Sequent> {
     flatten(&process_obligation(sequent)?)
 }
 
-const SMT_LOGIC: &str = "UFNIA";
+pub const DEFAULT_SMT_LOGIC: &str = "UFNIA";
+
+/// Prep.pp_print_ob writes a heading and the shipped sequent. Smtlib.pp_print_obligation adds
+/// three header lines and a blank line before set-logic, following any resource-limit option.
+pub fn smt_logic_line(normalized: &Sequent, has_rlimit: bool) -> Result<usize> {
+    let sequent = ship_first_order(normalized)?;
+    let printed = render_doc(&print_sequent(&sequent)?, 68)?;
+    Ok(1 + printed.lines().count() + usize::from(has_rlimit) + 4 + 1)
+}
 
 /// Whether `prover` receives Smtlib.pp_print_obligation's text, as the methods of Prep's
 /// gen_smt_solve that Prove It encodes for do: the default solver, Z3, CVC4 (the method `cvc3`),
@@ -33,13 +42,14 @@ fn encode_smt_problem(
     _id: usize,
     sequent: &Sequent,
     method: &Method,
+    logic: &str,
     session: &mut EncodingSession,
 ) -> Result<String> {
     let budget = match method.rlimit {
         None => String::new(),
         Some(rlimit) => format!("(set-option :rlimit {rlimit})\n"),
     };
-    Ok(budget + &encode_smt(&ship_first_order(sequent)?, SMT_LOGIC, session)?)
+    Ok(budget + &encode_smt(&ship_first_order(sequent)?, logic, session)?)
 }
 
 // Prep's cvc3_solve and yices_solve: the text the default solver receives, without a budget, which
@@ -48,9 +58,10 @@ fn encode_solver_problem(
     _id: usize,
     sequent: &Sequent,
     _method: &Method,
+    logic: &str,
     session: &mut EncodingSession,
 ) -> Result<String> {
-    encode_smt(&ship_first_order(sequent)?, SMT_LOGIC, session)
+    encode_smt(&ship_first_order(sequent)?, logic, session)
 }
 
 // Prep.verit_solve: Smtlib.pp_print_obligation sets veriT's logic to UFLIA.
@@ -58,6 +69,7 @@ fn encode_verit_problem(
     _id: usize,
     sequent: &Sequent,
     _method: &Method,
+    _logic: &str,
     session: &mut EncodingSession,
 ) -> Result<String> {
     encode_smt(&ship_first_order(sequent)?, "UFLIA", session)
@@ -67,6 +79,7 @@ fn encode_zenon_problem(
     id: usize,
     sequent: &Sequent,
     _method: &Method,
+    _logic: &str,
     _session: &mut EncodingSession,
 ) -> Result<String> {
     encode_zenon(id, &ship_first_order(sequent)?)
@@ -76,6 +89,7 @@ fn encode_isabelle_problem(
     id: usize,
     sequent: &Sequent,
     method: &Method,
+    _logic: &str,
     _session: &mut EncodingSession,
 ) -> Result<String> {
     encode_isabelle(
@@ -94,11 +108,12 @@ fn encode_spass_problem(
     id: usize,
     sequent: &Sequent,
     _method: &Method,
+    logic: &str,
     session: &mut EncodingSession,
 ) -> Result<String> {
     let shipped = ship_first_order(sequent)?;
     let start = session.case_errors;
-    let script = encode_smt(&shipped, SMT_LOGIC, session)?;
+    let script = encode_smt(&shipped, logic, session)?;
     if session.case_errors != start {
         return Err(ObligationError::unsupported(
             "an incomplete CASE, which the encoding for SPASS numbers",
@@ -119,6 +134,7 @@ fn encode_ls4_problem(
     _id: usize,
     sequent: &Sequent,
     _method: &Method,
+    _logic: &str,
     _session: &mut EncodingSession,
 ) -> Result<String> {
     encode_ptl(sequent)
@@ -146,9 +162,10 @@ pub fn encode_normalized(
     id: usize,
     normalized: &Sequent,
     method: &Method,
+    logic: &str,
     session: &mut EncodingSession,
 ) -> Result<String> {
-    get_encoder(prover)?(id, normalized, method, session)
+    get_encoder(prover)?(id, normalized, method, logic, session)
 }
 
 /// The text one backend receives for an obligation, for comparing with tlapm's. The SMT encoder
@@ -180,7 +197,14 @@ pub fn encode_for_backend(
         None,
         &mut |_| {},
     )?;
-    encode_normalized(prover, obligation.id, &sequent, &method, session)
+    encode_normalized(
+        prover,
+        obligation.id,
+        &sequent,
+        &method,
+        DEFAULT_SMT_LOGIC,
+        session,
+    )
 }
 
 #[derive(Clone, Debug)]

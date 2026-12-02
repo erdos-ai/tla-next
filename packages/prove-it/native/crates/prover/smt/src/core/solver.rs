@@ -6,7 +6,7 @@ use prove_decide::{Decision, Limits, Statistic, Verdict};
 use crate::core::asserted_formulas::AssertedFormulas;
 use crate::core::ast::AstManager;
 use crate::core::context::{Context, SmtParams};
-use crate::core::quant_tactics::apply_ufnia_tactic;
+use crate::core::quant_tactics::{apply_default_tactic, apply_ufnia_tactic};
 use crate::core::script_subset::check_script;
 use crate::core::smtlib_parser::parse_smtlib;
 use crate::util::error::SmtError;
@@ -39,8 +39,12 @@ pub fn check_smt(text: &str, limit: ResourceLimit) -> Result<SmtCheck, SmtError>
             num_instances: 0,
         });
     }
-    let goal = apply_ufnia_tactic(&mut manager, &problem.assertions)?;
-    if goal.is_inconsistent || goal.forms.is_empty() {
+    let goal = if problem.uses_default_tactic {
+        apply_default_tactic(&mut manager, &problem.assertions)?
+    } else {
+        apply_ufnia_tactic(&mut manager, &problem.assertions)?
+    };
+    if goal.is_decided() {
         return Ok(SmtCheck {
             verdict: if goal.is_inconsistent {
                 Verdict::Unsat
@@ -106,6 +110,15 @@ pub fn decide_smt(text: &str, limits: &Limits) -> Result<Decision, SmtError> {
             statistics,
         });
     };
+    if let Some(logic) = script.ignored_logic {
+        statistics.push((crate::SMT_IGNORED_LOGIC, Statistic::Text(logic.to_owned())));
+    }
+    if !script.dropped.is_empty() {
+        statistics.push((
+            crate::SMT_PARSER_ERRORS,
+            Statistic::Count(script.dropped.len() as u64),
+        ));
+    }
     // The steps are Z3's rlimit units, so the rlimit is a step limit.
     let limit = ResourceLimit::new(
         &script

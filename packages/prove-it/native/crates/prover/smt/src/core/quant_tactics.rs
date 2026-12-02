@@ -1,33 +1,27 @@
-//! Ported from Z3 (src/tactic/smtlogics/quant_tactics.cpp, src/tactic/core/simplify_tactic.cpp),
-//! MIT license.
+//! Ported from Z3 (src/tactic/smtlogics/quant_tactics.cpp and qflia_tactic.cpp,
+//! src/tactic/core/simplify_tactic.cpp), MIT license.
 
 use std::collections::HashSet;
 
-use crate::core::ast::{AstManager, Expr, KIND_APP, KIND_QUANTIFIER};
+use crate::core::arith_rewriter::TACTIC_ARITH_OPTIONS;
+use crate::core::ast::{
+    AstManager, Expr, FAMILY_ARITH, KIND_APP, KIND_QUANTIFIER, OP_ADD, OP_GE, OP_GT, OP_IDIV,
+    OP_LE, OP_LT, OP_MOD, OP_MUL, OP_NUM, OP_UNINTERPRETED, SORT_BOOL, SORT_REAL,
+};
 use crate::core::ctx_simplify::ctx_simplify;
 use crate::core::goal::Goal;
+use crate::core::poly_rewriter::ArithRewriterOptions;
 use crate::core::propagate_values::propagate_values;
 use crate::core::qe_lite::apply_qe_lite;
 use crate::core::rewriter::{Rewriter, RewriterOptions, TACTIC_REWRITER_OPTIONS};
 use crate::core::rewriter_tpl::{DefaultRewriterConfig, RewriterTpl};
 use crate::util::error::SmtError;
 
-fn simplify(
-    m: &mut AstManager,
-    goal: &mut Goal,
-    is_pulling_cheap_ite: bool,
-) -> Result<(), SmtError> {
+fn simplify(m: &mut AstManager, goal: &mut Goal, options: RewriterOptions) -> Result<(), SmtError> {
     if goal.is_inconsistent {
         return Ok(());
     }
-    let mut rewriter = Rewriter::new(
-        m,
-        RewriterOptions {
-            is_pulling_cheap_ite,
-            ..TACTIC_REWRITER_OPTIONS
-        },
-        false,
-    );
+    let mut rewriter = Rewriter::new(m, options, false);
     let size = goal.forms.len();
     let mut rewritten = -1;
     let mut index = 0;
@@ -47,33 +41,8 @@ fn simplify(
     rewriter.release(m)
 }
 
-fn has_unconstrained_const(m: &AstManager, goal: &Goal) -> Result<bool, SmtError> {
-    let mut visited = HashSet::new();
-    let mut consts: Vec<Expr> = Vec::new();
-    let mut repeated = HashSet::new();
-    let mut todo = goal.forms.items.clone();
-    while let Some(expr) = todo.pop() {
-        let is_const = m.is_uninterpreted_const(expr);
-        if visited.contains(&expr) {
-            if is_const {
-                repeated.insert(expr);
-            }
-            continue;
-        }
-        visited.insert(expr);
-        if is_const {
-            consts.push(expr);
-        } else if m.kinds[expr as usize] == KIND_APP {
-            m.push_args(expr, &mut todo);
-        } else if m.kinds[expr as usize] == KIND_QUANTIFIER {
-            todo.push(m.get_quantifier(expr)?.body);
-        }
-    }
-    Ok(consts.iter().any(|expr| !repeated.contains(expr)))
-}
-
 fn elim_uncnstr(m: &mut AstManager, goal: &Goal) -> Result<(), SmtError> {
-    let is_rewriting = has_unconstrained_const(m, goal)?;
+    let is_rewriting = !super::elim_uncnstr::unconstrained_consts(m, goal)?.is_empty();
     pin_quantifier_bodies(m, goal)?;
     if !is_rewriting {
         return Ok(());
@@ -121,26 +90,182 @@ fn pin_quantifier_bodies(m: &mut AstManager, goal: &Goal) -> Result<(), SmtError
     Ok(())
 }
 
-/// mk_ufnia_tactic, up to the SMT kernel: mk_quant_preprocessor without solve-eqs, then qe-lite.
-/// The goal holds its formulas; its owner releases them.
-pub fn apply_ufnia_tactic(m: &mut AstManager, assertions: &[Expr]) -> Result<Goal, SmtError> {
+fn initial_goal(m: &mut AstManager, assertions: &[Expr]) -> Result<Goal, SmtError> {
     let mut goal = Goal::new();
-    for assertion in assertions.iter().copied() {
+    for &assertion in assertions {
         goal.assert(m, assertion)?;
     }
-    simplify(m, &mut goal, false)?;
-    for step in 0..6 {
-        if goal.is_inconsistent || goal.forms.is_empty() {
-            break;
+    Ok(goal)
+}
+
+fn preamble(
+    m: &mut AstManager,
+    goal: &mut Goal,
+    pull_ite: RewriterOptions,
+) -> Result<(), SmtError> {
+    simplify(m, goal, TACTIC_REWRITER_OPTIONS)?;
+    if !goal.is_decided() {
+        propagate_values(m, goal)?;
+    }
+    if !goal.is_decided() {
+        ctx_simplify(m, goal)?;
+    }
+    if !goal.is_decided() {
+        simplify(m, goal, pull_ite)?;
+    }
+    Ok(())
+}
+
+/// mk_ufnia_tactic, up to the SMT kernel: mk_quant_preprocessor without solve-eqs, then qe-lite.
+pub fn apply_ufnia_tactic(m: &mut AstManager, assertions: &[Expr]) -> Result<Goal, SmtError> {
+    let mut goal = initial_goal(m, assertions)?;
+    preamble(
+        m,
+        &mut goal,
+        RewriterOptions {
+            is_pulling_cheap_ite: true,
+            ..TACTIC_REWRITER_OPTIONS
+        },
+    )?;
+    if !goal.is_decided() {
+        elim_uncnstr(m, &goal)?;
+    }
+    if !goal.is_decided() {
+        simplify(m, &mut goal, TACTIC_REWRITER_OPTIONS)?;
+    }
+    if !goal.is_decided() {
+        apply_qe_lite(m, &mut goal)?;
+    }
+    Ok(goal)
+}
+
+enum DefaultBranch {
+    Preamble,
+    GroundBool,
+    Specialist,
+}
+
+// default_tactic.cpp probes the simplified goal. On the encoder's sorts, a user sort
+// excludes all specialists. Otherwise QF_AUFLIA, QF_NIA and LIRA cover all the arithmetic
+// branches that can match. The pure Boolean case is complete in the kernel too.
+fn default_branch(m: &AstManager, goal: &Goal) -> Result<DefaultBranch, SmtError> {
+    let mut todo = goal.forms.items.clone();
+    let mut seen = HashSet::new();
+    let mut ground_bools = true;
+    let mut qfauflia = true;
+    let mut qfnia = true;
+    let mut nonlinear = false;
+    let mut lira = true;
+    while let Some(expr) = todo.pop() {
+        if !seen.insert(expr) {
+            continue;
         }
-        match step {
-            0 => propagate_values(m, &mut goal)?,
-            1 => ctx_simplify(m, &mut goal)?,
-            2 => simplify(m, &mut goal, true)?,
-            3 => elim_uncnstr(m, &goal)?,
-            4 => simplify(m, &mut goal, false)?,
-            _ => apply_qe_lite(m, &mut goal)?,
+        let sort = m.sorts[expr as usize];
+        if sort > SORT_REAL {
+            return Ok(DefaultBranch::Preamble);
         }
+        if sort == SORT_REAL {
+            return Ok(DefaultBranch::Specialist);
+        }
+        ground_bools &= sort == SORT_BOOL;
+        if m.kinds[expr as usize] == KIND_QUANTIFIER {
+            ground_bools = false;
+            qfauflia = false;
+            qfnia = false;
+            let quantifier = m.get_quantifier(expr)?;
+            lira &= quantifier.patterns.is_empty();
+            todo.push(quantifier.body);
+            todo.extend_from_slice(&quantifier.patterns);
+            continue;
+        }
+        if m.kinds[expr as usize] != KIND_APP {
+            continue;
+        }
+        m.push_args(expr, &mut todo);
+        let op = m.get_op(expr);
+        if op == OP_UNINTERPRETED && m.get_num_args(expr) != 0 {
+            lira = false;
+            qfnia = false;
+        }
+        if m.get_family(expr) != FAMILY_ARITH {
+            continue;
+        }
+        match op {
+            OP_LE | OP_GE | OP_LT | OP_GT | OP_ADD | OP_NUM => {}
+            OP_MUL => {
+                let coefficient_first =
+                    m.get_num_args(expr) == 2 && m.is_numeral(m.get_arg(expr, 0));
+                qfauflia &= coefficient_first;
+                nonlinear |= !coefficient_first;
+                lira &= coefficient_first
+                    || (m.get_num_args(expr) == 2 && m.is_numeral(m.get_arg(expr, 1)));
+            }
+            OP_IDIV | OP_MOD => {
+                let divisor = m.get_arg(expr, 1);
+                qfauflia = false;
+                nonlinear |= !m.is_numeral(divisor);
+                qfnia &= m.is_ground(expr);
+                lira &= m.is_ground(expr) && m.get_numeral(divisor).is_some_and(|n| !n.is_zero());
+            }
+            _ => qfauflia = false,
+        }
+    }
+    Ok(if ground_bools {
+        DefaultBranch::GroundBool
+    } else if qfauflia || (qfnia && nonlinear) || lira {
+        DefaultBranch::Specialist
+    } else {
+        DefaultBranch::Preamble
+    })
+}
+
+/// Z3 4.8.9's default_tactic.cpp and qflia_tactic.cpp, up to the SMT kernel.
+pub fn apply_default_tactic(m: &mut AstManager, assertions: &[Expr]) -> Result<Goal, SmtError> {
+    let mut goal = initial_goal(m, assertions)?;
+    simplify(m, &mut goal, TACTIC_REWRITER_OPTIONS)?;
+    if goal.is_decided() {
+        return Ok(goal);
+    }
+    match default_branch(m, &goal)? {
+        DefaultBranch::Preamble => {}
+        DefaultBranch::GroundBool => return Ok(goal),
+        DefaultBranch::Specialist => {
+            return Err(SmtError::Unsupported(
+                "the default tactic selected a specialist solver".into(),
+            ));
+        }
+    }
+    preamble(
+        m,
+        &mut goal,
+        RewriterOptions {
+            is_pulling_cheap_ite: true,
+            is_local_ctx: true,
+            arith: ArithRewriterOptions {
+                is_hoisting_ite: true,
+                ..TACTIC_ARITH_OPTIONS
+            },
+            ..TACTIC_REWRITER_OPTIONS
+        },
+    )?;
+    if !goal.is_decided() {
+        super::solve_eqs::solve_eqs(m, &mut goal)?;
+    }
+    if !goal.is_decided() {
+        super::elim_uncnstr::elim_uncnstr(m, &mut goal)?;
+    }
+    if !goal.is_decided() {
+        simplify(
+            m,
+            &mut goal,
+            RewriterOptions {
+                arith: ArithRewriterOptions {
+                    is_arith_lhs: true,
+                    ..TACTIC_ARITH_OPTIONS
+                },
+                ..TACTIC_REWRITER_OPTIONS
+            },
+        )?;
     }
     Ok(goal)
 }
