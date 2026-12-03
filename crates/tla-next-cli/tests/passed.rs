@@ -68,37 +68,65 @@ fn tests_the_elements_a_set_that_passed_lacks_as_tlc() {
         .collect();
     names.sort();
     assert_eq!(names.len(), 10);
-    let directory =
-        std::env::temp_dir().join(format!("tla-next-cli-passed-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).expect("a directory");
-    for name in names {
-        for extension in ["tla", "cfg"] {
-            let file = format!("{name}.{extension}");
-            std::fs::copy(tests.join(&file), directory.join(&file)).expect("a copy");
-        }
-        let expected = std::fs::read_to_string(tests.join(format!("{name}.txt")));
-        for threads in [None, Some("2"), Some("4")] {
-            let output = run(&directory, &name, threads);
-            let Ok(expected) = &expected else {
-                assert_eq!(name, "PassedDepth");
-                assert!(
-                    stderr(&output).contains(
-                        "tla-next: not native yet: the engine stopped: recursion too deep"
-                    ),
-                    "{name} on {threads:?} threads: {}{}",
-                    stdout(&output),
-                    stderr(&output)
-                );
-                // The recursion is in the one state, which no thread shares.
-                break;
-            };
-            assert_eq!(
-                &get_untimed(&stdout(&output)),
-                expected,
-                "{name} on {threads:?} threads: {}",
-                stderr(&output)
-            );
+    let mut tasks: Vec<(&str, Option<&str>)> = Vec::new();
+    for name in &names {
+        if name == "PassedDepth" {
+            // The recursion is in the one state, which no thread shares.
+            tasks.push((name.as_str(), None));
+        } else {
+            for threads in [None, Some("2"), Some("4")] {
+                tasks.push((name.as_str(), threads));
+            }
         }
     }
-    std::fs::remove_dir_all(directory).expect("removed");
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(tasks.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tasks = &tasks;
+            let tests = &tests;
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(name, threads)) = tasks.get(index) else {
+                        break;
+                    };
+                    let directory = std::env::temp_dir().join(format!(
+                        "tla-next-cli-passed-{name}-{}-{index}-{}",
+                        threads.unwrap_or("default"),
+                        std::process::id()
+                    ));
+                    std::fs::create_dir_all(&directory).expect("a directory");
+                    for extension in ["tla", "cfg"] {
+                        let file = format!("{name}.{extension}");
+                        std::fs::copy(tests.join(&file), directory.join(&file)).expect("a copy");
+                    }
+                    let expected = std::fs::read_to_string(tests.join(format!("{name}.txt")));
+                    let output = run(&directory, name, threads);
+                    std::fs::remove_dir_all(&directory).expect("removed");
+                    let Ok(expected) = &expected else {
+                        assert_eq!(name, "PassedDepth");
+                        assert!(
+                            stderr(&output).contains(
+                                "tla-next: not native yet: the engine stopped: recursion too deep"
+                            ),
+                            "{name} on {threads:?} threads: {}{}",
+                            stdout(&output),
+                            stderr(&output)
+                        );
+                        continue;
+                    };
+                    assert_eq!(
+                        &get_untimed(&stdout(&output)),
+                        expected,
+                        "{name} on {threads:?} threads: {}",
+                        stderr(&output)
+                    );
+                }
+            });
+        }
+    });
 }

@@ -20,6 +20,12 @@ env:
   # each release build's time here; release.yml and benchmark.yml build what ships with it.
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  # Each runner builds the test suite once. Omit debug symbols and incremental build files for its
+  # many integration binaries, keeping debug assertions and overflow checks, and optimize lightly
+  # so model-checking tests run in a third of the time.
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_INCREMENTAL: "false"
+  CARGO_PROFILE_TEST_OPT_LEVEL: "1"
   NPM_TOKEN: ""
   NODE_AUTH_TOKEN: ""
   OP_SERVICE_ACCOUNT_TOKEN: ""
@@ -58,9 +64,81 @@ jobs:
           PATH="$(scripts/ci/bootstrap.sh bun node):$PATH"
           bash -c "$COMMAND"
           test -z "$(git status --porcelain)"
-  # The native engine's Rust workspace, and its addon loaded by Bun, Node, and the npm packages.
+  # Rust workspace tests, lints (including the WebAssembly engine), and formatting. Runs in
+  # parallel with the shared Linux x64 engine build.
+  rust:
+    name: ${{ matrix.task }}
+    runs-on: depot-ubuntu-24.04-8
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - task: Cargo Test
+            tools: rust
+            command: cargo test --locked
+          - task: Cargo Clippy
+            tools: rust rust-wasm32
+            command: |
+              cargo clippy --locked --all-targets -- -D warnings
+              cargo clippy --locked --target wasm32-unknown-unknown -p tla-next-wasm -- -D warnings
+          - task: Cargo Fmt
+            tools: rust
+            command: cargo fmt --check
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run ${{ matrix.task }}
+        env:
+          TOOLS: ${{ matrix.tools }}
+          COMMAND: ${{ matrix.command }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          PATH="$(scripts/ci/bootstrap.sh $TOOLS):$PATH"
+          bash -euo pipefail -c "$COMMAND"
+          test -z "$(git status --porcelain)"
+  # Builds the Linux x64 native addon, CLI binary, and WebAssembly engine once so downstream
+  # verification jobs reuse them instead of cold-compiling Rust independently.
+  linux-x64-build:
+    name: Build Linux x64 Engine
+    runs-on: depot-ubuntu-24.04-8
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build native platform package and WebAssembly engine
+        run: |
+          set -euo pipefail
+          PATH="$(scripts/ci/bootstrap.sh bun rust rust-wasm32):$PATH"
+          cd js
+          bun scripts/platform-packages.ts build
+          bun scripts/platform-packages.ts build --target wasm32-unknown-unknown
+          test -z "$(git status --porcelain)"
+      - name: Upload Linux x64 platform package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-x64-gnu
+          path: js/npm/linux-x64-gnu/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload WebAssembly engine
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-x64-wasm
+          path: js/dist/tla-next-engine.wasm
+          if-no-files-found: error
+          retention-days: 1
+  # Verification jobs that consume the Linux x64 addon, binary, and WebAssembly engine built once
+  # by linux-x64-build.
   native:
     name: ${{ matrix.task }}
+    needs:
+      - linux-x64-build
     runs-on: depot-ubuntu-24.04-8
     timeout-minutes: 20
     strategy:
@@ -71,30 +149,31 @@ jobs:
             # The native tests load the addon in Bun from the sources and in Node from dist.
             command: |
               cd js
-              bun scripts/platform-packages.ts build
               bun run build
               TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/tla-next-engine.node" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts
-          # The engine as WebAssembly: its code for wasm32 linted, then the native tests with it
-          # standing in for the addon, as where there is no process.dlopen (DESIGN.md 7.4).
+          # The engine as WebAssembly: the native tests with it standing in for the addon, as where
+          # there is no process.dlopen (DESIGN.md 7.4).
           - task: WebAssembly
             command: |
-              cargo clippy --locked --target wasm32-unknown-unknown -p tla-next-wasm -- -D warnings
               cd js
-              bun scripts/platform-packages.ts build
               bun run build
-              bun scripts/platform-packages.ts build --target wasm32-unknown-unknown
+              cp "$RUNNER_TEMP/wasm/tla-next-engine.wasm" dist/tla-next-engine.wasm
               TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/tla-next-engine.node" TLA_NEXT_ENGINE_WASM="$PWD/dist/tla-next-engine.wasm" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts tests/unit/cli-rust-resolution.test.ts tests/unit/prove-driver.test.ts
               bun test tests/unit/prove-workers.test.ts -t "without process.dlopen"
-          # Every unit test, with the native engine that bun run test builds searching
+          # Every unit test, with the native engine built by linux-x64-build searching
           # (tests/setup.ts).
           - task: Test
-            command: bun run test
+            command: |
+              cd js
+              bun run build
+              bun test --parallel
           # The binary prints what TLC printed, as recorded, on SANY's corpus and the RECURSIVE grid,
           # and what SANY's XMLExporter printed on SANY's corpus and the XML fixtures, with each flag
           # set.
           - task: Front End
             command: |
-              cargo build --release --locked -p tla-next-cli --bin tla-next
+              mkdir -p target/release
+              cp js/npm/linux-x64-gnu/bin/tla-next target/release/tla-next
               cd js
               bun scripts/fetch-corpora.ts
               bun scripts/sany-corpus.ts --recorded ../tests/conformance/sany-stdout/corpus.json
@@ -113,15 +192,7 @@ jobs:
           - task: Binary
             command: |
               cd js
-              bun scripts/platform-packages.ts build
               bun run build:binary
-          # Optimized lightly, the tests, most of which check models, run in a third of the time.
-          - task: Cargo Test
-            command: CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --locked
-          - task: Cargo Clippy
-            command: cargo clippy --locked --all-targets -- -D warnings
-          - task: Cargo Fmt
-            command: cargo fmt --check
           # Packs the main package and the platform package as release.yml does, then installs them
           # without scripts: the main package without its WebAssembly engine or a platform package
           # exits 255 for want of an engine, naming TLA_NEXT_ENGINE=0, which checks with the
@@ -130,12 +201,11 @@ jobs:
           - task: Packages
             command: |
               cd js
-              bun scripts/platform-packages.ts build
               bun run build
               packs="$RUNNER_TEMP/packs"
               mkdir -p "$packs/bare"
               bare=$(npm pack --silent --pack-destination "$packs/bare")
-              bun scripts/platform-packages.ts build --target wasm32-unknown-unknown
+              cp "$RUNNER_TEMP/wasm/tla-next-engine.wasm" dist/tla-next-engine.wasm
               main=$(npm pack --silent --pack-destination "$packs")
               bun scripts/platform-packages.ts pack "$packs"
               install="$RUNNER_TEMP/install"
@@ -166,17 +236,28 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Download Linux x64 platform package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: linux-x64-gnu
+          path: js/npm/linux-x64-gnu
+      - name: Download WebAssembly engine
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: linux-x64-wasm
+          path: ${{ runner.temp }}/wasm
       - name: Install dependencies
         run: |
           set -euo pipefail
-          PATH="$(scripts/ci/bootstrap.sh bun node rust rust-wasm32):$PATH"
+          chmod +x js/npm/linux-x64-gnu/bin/tla-next js/npm/linux-x64-gnu/tla-next-engine.node
+          PATH="$(scripts/ci/bootstrap.sh bun node):$PATH"
           bun install --frozen-lockfile --ignore-scripts
       - name: Run ${{ matrix.task }}
         env:
           COMMAND: ${{ matrix.command }}
         run: |
           set -euo pipefail
-          PATH="$(scripts/ci/bootstrap.sh bun node rust rust-wasm32):$PATH"
+          PATH="$(scripts/ci/bootstrap.sh bun node):$PATH"
           bash -euo pipefail -c "$COMMAND"
           test -z "$(git status --porcelain)"
   # The native engine's musl packages, built and tested on Alpine by scripts/ci/alpine-package.sh,
@@ -231,6 +312,8 @@ jobs:
     if: always()
     needs:
       - checks
+      - rust
+      - linux-x64-build
       - native
       - musl
       - secret-history
@@ -240,6 +323,8 @@ jobs:
       - name: Require every result
         env:
           CHECKS: ${{ needs.checks.result }}
+          RUST: ${{ needs.rust.result }}
+          LINUX_X64_BUILD: ${{ needs.linux-x64-build.result }}
           NATIVE: ${{ needs.native.result }}
           MUSL: ${{ needs.musl.result }}
           SECRET_HISTORY: ${{ needs.secret-history.result }}
@@ -251,8 +336,10 @@ jobs:
             echo "| Job | Result |"
             echo "| --- | --- |"
             echo "| checks | $CHECKS |"
+            echo "| rust | $RUST |"
+            echo "| linux-x64-build | $LINUX_X64_BUILD |"
             echo "| native | $NATIVE |"
             echo "| musl | $MUSL |"
             echo "| secret-history | $SECRET_HISTORY |"
           } >> "$GITHUB_STEP_SUMMARY"
-          [[ "$CHECKS" == success && "$NATIVE" == success && "$MUSL" == success && "$SECRET_HISTORY" == success ]]
+          [[ "$CHECKS" == success && "$RUST" == success && "$LINUX_X64_BUILD" == success && "$NATIVE" == success && "$MUSL" == success && "$SECRET_HISTORY" == success ]]

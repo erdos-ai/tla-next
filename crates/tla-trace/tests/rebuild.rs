@@ -96,29 +96,55 @@ fn check(path: &std::path::Path) -> Result<usize, String> {
 
 #[test]
 fn rebuilds_paths_of_the_golden_irs() {
+    let root = ir_directory();
     let mut paths = Vec::new();
-    golden_irs(&ir_directory(), &mut paths);
-    let mut failures = Vec::new();
-    for path in &paths {
-        let name = path
-            .strip_prefix(ir_directory())
-            .unwrap_or(path)
-            .display()
-            .to_string();
-        // MCBakery's initial predicate has 1.7 million states, which the search takes a minute and
-        // a half to enumerate in a debug build.
-        if cfg!(debug_assertions) && name.contains("MCBakery") {
-            continue;
+    golden_irs(&root, &mut paths);
+    let cases: Vec<(String, std::path::PathBuf)> = paths
+        .into_iter()
+        .filter_map(|path| {
+            let name = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            // MCBakery's initial predicate has 1.7 million states, which the search takes a minute
+            // and a half to enumerate in a debug build.
+            (!(cfg!(debug_assertions) && name.contains("MCBakery"))).then_some((name, path))
+        })
+        .collect();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(cases.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::Mutex::new(Vec::<(usize, String)>::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((name, path)) = cases.get(index) else {
+                        break;
+                    };
+                    let result = tla_values::on_nesting_stack(|| check(path));
+                    match result {
+                        Ok(count) => eprintln!("{name}: rebuilt {count}"),
+                        Err(reason) => {
+                            eprintln!("{name}: {reason}");
+                            failures
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push((index, format!("{name}: {reason}")));
+                        }
+                    }
+                }
+            });
         }
-        let result = tla_values::on_nesting_stack(|| check(path));
-        match result {
-            Ok(count) => eprintln!("{name}: rebuilt {count}"),
-            Err(reason) => {
-                eprintln!("{name}: {reason}");
-                failures.push(format!("{name}: {reason}"));
-            }
-        }
-    }
+    });
+    let mut failures = failures
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    failures.sort_by_key(|(index, _)| *index);
+    let failures: Vec<String> = failures.into_iter().map(|(_, message)| message).collect();
     assert!(failures.is_empty(), "{failures:#?}");
 }
 

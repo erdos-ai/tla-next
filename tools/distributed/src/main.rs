@@ -187,6 +187,7 @@ fn expand_run(
 
 fn serve_worker(address: &str) -> io::Result<()> {
     let mut stream = TcpStream::connect(address)?;
+    let _ = stream.set_nodelay(true);
     send(&mut stream, HELLO, &[WORKER, u64::from(std::process::id())])?;
     let welcome = expect(&mut stream, WELCOME)?;
     let model = Model {
@@ -211,6 +212,7 @@ fn serve_worker(address: &str) -> io::Result<()> {
 
 fn serve_shard(address: &str) -> io::Result<()> {
     let mut stream = TcpStream::connect(address)?;
+    let _ = stream.set_nodelay(true);
     send(&mut stream, HELLO, &[SHARD, u64::from(std::process::id())])?;
     expect(&mut stream, WELCOME)?;
     let mut set = HashSet::new();
@@ -442,7 +444,7 @@ fn check(options: &Options) -> io::Result<()> {
     let (mut workers, mut shards) = (Vec::new(), Vec::new());
     for _ in 0..children.len() {
         let (mut stream, _) = listener.accept()?;
-        stream.set_nodelay(true)?;
+        let _ = stream.set_nodelay(true);
         let hello = expect(&mut stream, HELLO)?;
         send(
             &mut stream,

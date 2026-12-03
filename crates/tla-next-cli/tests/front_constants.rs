@@ -55,79 +55,112 @@ fn computes_constants_and_overrides_as_tlc() {
         .collect();
     names.sort();
     assert!(!names.is_empty());
-    let mut differences = Vec::new();
-    for name in &names {
-        let source = fixtures.join(name);
-        let directory = std::env::temp_dir().join(format!(
-            "tla-next-front-constants-{}-{}",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&directory).expect("a directory");
-        let mut spec = None;
-        for entry in std::fs::read_dir(&source).expect("a fixture") {
-            let file = Path::new(&entry.expect("an entry").file_name()).to_owned();
-            if file.extension().is_some_and(|extension| extension == "cfg") {
-                spec = file.file_stem().map(|stem| stem.to_owned());
-            }
-            if file != Path::new("tlc.out") && file != Path::new("declined") {
-                copy(&source.join(&file), &directory.join(&file));
-            }
-        }
-        let spec = spec.expect("a configuration");
-        let expected = std::fs::read_to_string(source.join("tlc.out")).ok();
-        let declined = std::fs::read_to_string(source.join("declined")).ok();
-        for workers in ["1", "4"] {
-            let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
-                .args([
-                    "-workers",
-                    workers,
-                    "-fp",
-                    "0",
-                    "-nowarning",
-                    "-noGenerateSpecTE",
-                ])
-                .arg(&spec)
-                .current_dir(&directory)
-                .output()
-                .expect("the binary runs");
-            let working = common::get_working_path(&directory);
-            let path = working.to_str().expect("a path");
-            let actual = format!(
-                "exit {}\n{}",
-                output.status.code().unwrap_or(-1),
-                get_untimed_lines(&String::from_utf8_lossy(&output.stdout), path)
-            );
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let windows = expected
-                .as_deref()
-                .filter(|_| cfg!(windows))
-                .map(|expected| {
-                    common::get_windows_expectation(&expected.lines().collect::<Vec<_>>())
-                });
-            let is_same = match (&expected, &declined) {
-                (Some(_), None) if let Some(common::OnWindows::Declined(reason)) = windows => {
-                    stderr.starts_with(&format!("tla-next: not native yet: {reason}"))
-                        && output.status.code() == Some(1)
+    let thread_count = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(names.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let differences = std::sync::Mutex::new(Vec::<(usize, String)>::new());
+    std::thread::scope(|scope| {
+        for _ in 0..thread_count {
+            let fixtures = &fixtures;
+            let names = &names;
+            let next = &next;
+            let differences = &differences;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(name) = names.get(index) else {
+                        break;
+                    };
+                    let source = fixtures.join(name);
+                    let directory = std::env::temp_dir().join(format!(
+                        "tla-next-front-constants-{}-{}",
+                        name.to_string_lossy(),
+                        std::process::id()
+                    ));
+                    std::fs::create_dir_all(&directory).expect("a directory");
+                    let mut spec = None;
+                    for entry in std::fs::read_dir(&source).expect("a fixture") {
+                        let file = Path::new(&entry.expect("an entry").file_name()).to_owned();
+                        if file.extension().is_some_and(|extension| extension == "cfg") {
+                            spec = file.file_stem().map(|stem| stem.to_owned());
+                        }
+                        if file != Path::new("tlc.out") && file != Path::new("declined") {
+                            copy(&source.join(&file), &directory.join(&file));
+                        }
+                    }
+                    let spec = spec.expect("a configuration");
+                    let expected = std::fs::read_to_string(source.join("tlc.out")).ok();
+                    let declined = std::fs::read_to_string(source.join("declined")).ok();
+                    for workers in ["1", "4"] {
+                        let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
+                            .args([
+                                "-workers",
+                                workers,
+                                "-fp",
+                                "0",
+                                "-nowarning",
+                                "-noGenerateSpecTE",
+                            ])
+                            .arg(&spec)
+                            .current_dir(&directory)
+                            .output()
+                            .expect("the binary runs");
+                        let working = common::get_working_path(&directory);
+                        let path = working.to_str().expect("a path");
+                        let actual = format!(
+                            "exit {}\n{}",
+                            output.status.code().unwrap_or(-1),
+                            get_untimed_lines(&String::from_utf8_lossy(&output.stdout), path)
+                        );
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        let windows = expected
+                            .as_deref()
+                            .filter(|_| cfg!(windows))
+                            .map(|expected| {
+                                common::get_windows_expectation(
+                                    &expected.lines().collect::<Vec<_>>(),
+                                )
+                            });
+                        let is_same = match (&expected, &declined) {
+                            (Some(_), None)
+                                if let Some(common::OnWindows::Declined(reason)) = windows =>
+                            {
+                                stderr.starts_with(&format!("tla-next: not native yet: {reason}"))
+                                    && output.status.code() == Some(1)
+                            }
+                            (Some(expected), None) => actual == *expected,
+                            (None, Some(reason)) => {
+                                stderr == format!("tla-next: not native yet: {reason}")
+                                    && output.status.code() == Some(1)
+                            }
+                            _ => panic!("{name:?} holds neither tlc.out nor declined"),
+                        };
+                        if !is_same {
+                            differences
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push((
+                                    index,
+                                    format!(
+                                        "{name:?} at {workers} workers:\n{actual}{stderr}\nexpected:\n{}",
+                                        expected
+                                            .as_deref()
+                                            .or(declined.as_deref())
+                                            .unwrap_or_default()
+                                    ),
+                                ));
+                        }
+                    }
+                    std::fs::remove_dir_all(&directory).expect("removed");
                 }
-                (Some(expected), None) => actual == *expected,
-                (None, Some(reason)) => {
-                    stderr == format!("tla-next: not native yet: {reason}")
-                        && output.status.code() == Some(1)
-                }
-                _ => panic!("{name:?} holds neither tlc.out nor declined"),
-            };
-            if !is_same {
-                differences.push(format!(
-                    "{name:?} at {workers} workers:\n{actual}{stderr}\nexpected:\n{}",
-                    expected
-                        .as_deref()
-                        .or(declined.as_deref())
-                        .unwrap_or_default()
-                ));
-            }
+            });
         }
-        std::fs::remove_dir_all(&directory).expect("removed");
-    }
+    });
+    let mut differences = differences
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    differences.sort_by_key(|(index, _)| *index);
+    let differences: Vec<String> = differences.into_iter().map(|(_, diff)| diff).collect();
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }

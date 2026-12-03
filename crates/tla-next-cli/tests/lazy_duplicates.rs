@@ -198,41 +198,69 @@ fn requires_an_atomic_decline_with_its_actual_exit_and_diagnostic() {
 // what differs from `lazy-grid/<cell>.out`, TLC's output or "not native yet" for a decline.
 fn get_differences(test: &str, configuration: &str, cells: &[(String, String)]) -> Vec<String> {
     let grid = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lazy-grid");
-    let directory =
-        std::env::temp_dir().join(format!("tla-next-cli-{test}-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).expect("a directory");
-    std::fs::write(directory.join("M.cfg"), configuration).expect("a configuration");
-    let mut differences = Vec::new();
-    for (cell, spec) in cells {
-        std::fs::write(directory.join("M.tla"), spec).expect("a spec");
-        let expected =
-            std::fs::read_to_string(grid.join(format!("{cell}.out"))).expect("TLC's output");
-        let is_declined_after_initial = expected == "not native yet after the initial states\n";
-        let is_declined = is_declined_after_initial || expected == "not native yet\n";
-        for threads in ["1", "4"] {
-            let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
-                .args(["-noGenerateSpecTE", "M"])
-                .current_dir(&directory)
-                .env("TLA_NEXT_WORKERS", threads)
-                .env("TLA_NEXT_SHARED_LEVEL", "1")
-                .output()
-                .expect("the binary runs");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // Both decline markers classify the streaming route; neither permits provisional
-            // output to escape the typed decline transaction.
-            let is_as_expected = if is_declined {
-                is_atomic_decline(output.status.code(), &stdout, &stderr)
-            } else {
-                get_untimed(&stdout) == expected
-            };
-            if !is_as_expected {
-                differences.push(format!("{cell} on {threads}:\n{stdout}{stderr}"));
-            }
+    let thread_count = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(cells.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let differences = std::sync::Mutex::new(Vec::<(usize, String)>::new());
+    std::thread::scope(|scope| {
+        for _ in 0..thread_count {
+            let grid = &grid;
+            let next = &next;
+            let differences = &differences;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((cell, spec)) = cells.get(index) else {
+                        break;
+                    };
+                    let directory = std::env::temp_dir().join(format!(
+                        "tla-next-cli-{test}-{index}-{}",
+                        std::process::id()
+                    ));
+                    std::fs::create_dir_all(&directory).expect("a directory");
+                    std::fs::write(directory.join("M.cfg"), configuration)
+                        .expect("a configuration");
+                    std::fs::write(directory.join("M.tla"), spec).expect("a spec");
+                    let expected = std::fs::read_to_string(grid.join(format!("{cell}.out")))
+                        .expect("TLC's output");
+                    let is_declined_after_initial =
+                        expected == "not native yet after the initial states\n";
+                    let is_declined = is_declined_after_initial || expected == "not native yet\n";
+                    for threads in ["1", "4"] {
+                        let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
+                            .args(["-noGenerateSpecTE", "M"])
+                            .current_dir(&directory)
+                            .env("TLA_NEXT_WORKERS", threads)
+                            .env("TLA_NEXT_SHARED_LEVEL", "1")
+                            .output()
+                            .expect("the binary runs");
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        // Both decline markers classify the streaming route; neither permits
+                        // provisional output to escape the typed decline transaction.
+                        let is_as_expected = if is_declined {
+                            is_atomic_decline(output.status.code(), &stdout, &stderr)
+                        } else {
+                            get_untimed(&stdout) == expected
+                        };
+                        if !is_as_expected {
+                            differences
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push((index, format!("{cell} on {threads}:\n{stdout}{stderr}")));
+                        }
+                    }
+                    std::fs::remove_dir_all(&directory).expect("removed");
+                }
+            });
         }
-    }
-    std::fs::remove_dir_all(directory).expect("removed");
-    differences
+    });
+    let mut differences = differences
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    differences.sort_by_key(|(index, _)| *index);
+    differences.into_iter().map(|(_, diff)| diff).collect()
 }
 
 #[test]

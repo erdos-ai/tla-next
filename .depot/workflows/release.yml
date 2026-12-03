@@ -47,8 +47,10 @@ jobs:
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh bun node rust):$PATH"
           bun install --frozen-lockfile --ignore-scripts
-          # Optimized lightly, the tests, most of which check models, run in a third of the time.
-          CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --locked
+          # Optimized lightly without debug symbols or incremental files for the many integration
+          # test binaries, keeping debug assertions and overflow checks.
+          CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_INCREMENTAL=false CARGO_PROFILE_TEST_OPT_LEVEL=1 \
+            cargo test --locked
           cd js
           bun scripts/platform-packages.ts build
           bun run build

@@ -61,64 +61,98 @@ fn get_untimed_lines(text: &str) -> String {
 fn reports_the_temporal_properties_tlc_fails_to_start_on_as_tlc() {
     let grid = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live-startup-grid");
     let names = get_grid_names(&grid, "cfg");
-    let directory = std::env::temp_dir().join(format!(
-        "tla-next-cli-live-startup-grid-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&directory).expect("a directory");
-    for module in get_grid_names(&grid, "tla") {
-        std::fs::copy(
-            grid.join(format!("{module}.tla")),
-            directory.join(format!("{module}.tla")),
-        )
-        .expect("a copy");
-    }
-    let mut differences = Vec::new();
-    for name in &names {
-        std::fs::copy(
-            grid.join(format!("{name}.cfg")),
-            directory.join(format!("{name}.cfg")),
-        )
-        .expect("a copy");
-        for (mode, suffix) in [(&[][..], "out"), (&["-tool"][..], "tool.out")] {
-            let expected = std::fs::read_to_string(grid.join(format!("{name}.{suffix}")))
-                .expect("TLC's output");
-            for check in [&[][..], &["-lncheck", "final"][..]] {
-                for threads in ["1", "4"] {
-                    let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
-                        .args([
-                            "-workers",
-                            "1",
-                            "-fp",
-                            "0",
-                            "-seed",
-                            "0",
-                            "-nowarning",
-                            "-noTE",
-                        ])
-                        .args(mode)
-                        .args(check)
-                        .arg(name)
-                        .current_dir(&directory)
-                        .env("TLA_NEXT_WORKERS", threads)
-                        .env("TLA_NEXT_SHARED_LEVEL", "1")
-                        .output()
-                        .expect("the binary runs");
-                    let stderr = common::stderr(&output);
-                    let actual = format!(
-                        "exit {}\n{}\n",
-                        output.status.code().unwrap_or(-1),
-                        get_untimed_lines(&common::stdout(&output))
-                    );
-                    if actual != expected && !stderr.contains("tla-next: not native yet: ") {
-                        differences.push(format!(
-                            "{name} {mode:?} {check:?} on {threads}: {stderr}\n{actual}"
-                        ));
+    let modules = get_grid_names(&grid, "tla");
+    let thread_count = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(names.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let differences = std::sync::Mutex::new(Vec::<(usize, String)>::new());
+    std::thread::scope(|scope| {
+        for worker in 0..thread_count {
+            let grid = &grid;
+            let names = &names;
+            let modules = &modules;
+            let next = &next;
+            let differences = &differences;
+            scope.spawn(move || {
+                let directory = std::env::temp_dir().join(format!(
+                    "tla-next-cli-live-startup-grid-{worker}-{}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&directory).expect("a directory");
+                for module in modules {
+                    std::fs::copy(
+                        grid.join(format!("{module}.tla")),
+                        directory.join(format!("{module}.tla")),
+                    )
+                    .expect("a copy");
+                }
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(name) = names.get(index) else {
+                        break;
+                    };
+                    std::fs::copy(
+                        grid.join(format!("{name}.cfg")),
+                        directory.join(format!("{name}.cfg")),
+                    )
+                    .expect("a copy");
+                    for (mode, suffix) in [(&[][..], "out"), (&["-tool"][..], "tool.out")] {
+                        let expected =
+                            std::fs::read_to_string(grid.join(format!("{name}.{suffix}")))
+                                .expect("TLC's output");
+                        for check in [&[][..], &["-lncheck", "final"][..]] {
+                            for threads in ["1", "4"] {
+                                let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
+                                    .args([
+                                        "-workers",
+                                        "1",
+                                        "-fp",
+                                        "0",
+                                        "-seed",
+                                        "0",
+                                        "-nowarning",
+                                        "-noTE",
+                                    ])
+                                    .args(mode)
+                                    .args(check)
+                                    .arg(name)
+                                    .current_dir(&directory)
+                                    .env("TLA_NEXT_WORKERS", threads)
+                                    .env("TLA_NEXT_SHARED_LEVEL", "1")
+                                    .output()
+                                    .expect("the binary runs");
+                                let stderr = common::stderr(&output);
+                                let actual = format!(
+                                    "exit {}\n{}\n",
+                                    output.status.code().unwrap_or(-1),
+                                    get_untimed_lines(&common::stdout(&output))
+                                );
+                                if actual != expected
+                                    && !stderr.contains("tla-next: not native yet: ")
+                                {
+                                    differences
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .push((
+                                            index,
+                                            format!(
+                                                "{name} {mode:?} {check:?} on {threads}: {stderr}\n{actual}"
+                                            ),
+                                        ));
+                                }
+                            }
+                        }
                     }
                 }
-            }
+                std::fs::remove_dir_all(&directory).expect("removed");
+            });
         }
-    }
-    std::fs::remove_dir_all(directory).expect("removed");
+    });
+    let mut differences = differences
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    differences.sort_by_key(|(index, _)| *index);
+    let differences: Vec<String> = differences.into_iter().map(|(_, diff)| diff).collect();
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }

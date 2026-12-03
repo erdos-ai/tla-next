@@ -59,7 +59,10 @@ pub(crate) fn connect(host: &str, port: u16, out: &mut dyn io::Write) -> io::Res
     let mut attempt = 1u32;
     loop {
         match TcpStream::connect((address.as_ref(), port)) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
             Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
                 let seconds = attempt.isqrt();
                 writeln!(
@@ -90,7 +93,11 @@ pub(crate) fn run(
     };
     let address = crate::distributed_lookup::socket_host(host);
     let connections = (1..threads)
-        .map(|_| TcpStream::connect((address.as_ref(), port)))
+        .map(|_| {
+            let stream = TcpStream::connect((address.as_ref(), port))?;
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        })
         .collect::<io::Result<Vec<_>>>()?;
     std::thread::scope(|scope| {
         let mut workers = Vec::new();

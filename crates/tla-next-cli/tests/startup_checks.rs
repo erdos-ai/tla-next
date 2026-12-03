@@ -77,107 +77,139 @@ fn checks_models_at_startup_as_tlc() {
         .collect();
     names.sort();
     assert!(!names.is_empty());
-    let mut differences = Vec::new();
-    for name in &names {
-        let source = fixtures.join(name);
-        let directory = std::env::temp_dir().join(format!(
-            "tla-next-startup-checks-{}-{}",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&directory).expect("a directory");
-        let mut spec = None;
-        for entry in std::fs::read_dir(&source).expect("a fixture") {
-            let file = Path::new(&entry.expect("an entry").file_name()).to_owned();
-            if file.extension().is_some_and(|extension| extension == "cfg") {
-                spec = file.file_stem().map(|stem| stem.to_owned());
-            }
-            assert!(
-                file.extension().is_none_or(|extension| extension != "out")
-                    || ["tlc.out", "tlc-4.out", "jar.out"]
-                        .contains(&file.to_str().unwrap_or_default()),
-                "{}: {} names no output the harness reads or leaves out",
-                name.to_string_lossy(),
-                file.display()
-            );
-            if ![
-                "tlc.out",
-                "tlc-4.out",
-                "jar.out",
-                "declined",
-                "declined-4",
-                "args",
-            ]
-            .contains(&file.to_str().unwrap_or_default())
-            {
-                copy_fixture_entry(&source.join(&file), &directory.join(&file));
-            }
-        }
-        let spec = spec.expect("a configuration");
-        let expected = std::fs::read_to_string(source.join("tlc.out")).ok();
-        let expected_four = std::fs::read_to_string(source.join("tlc-4.out")).ok();
-        let declined = std::fs::read_to_string(source.join("declined")).ok();
-        let declined_four = std::fs::read_to_string(source.join("declined-4")).ok();
-        let options = std::fs::read_to_string(source.join("args")).unwrap_or_default();
-        for workers in ["1", "4"] {
-            let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
-                .args(["-workers", workers, "-fp", "0", "-noGenerateSpecTE"])
-                .args(options.lines())
-                .arg(&spec)
-                .current_dir(&directory)
-                .output()
-                .expect("the binary runs");
-            let working = common::get_working_path(&directory);
-            let path = working.to_str().expect("a path");
-            let actual = format!(
-                "exit {}\n{}",
-                output.status.code().unwrap_or(-1),
-                get_untimed_lines(&String::from_utf8_lossy(&output.stdout), path)
-            );
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let (expected, declined) =
-                if workers == "4" && (expected_four.is_some() || declined_four.is_some()) {
-                    (expected_four.as_ref(), declined_four.as_ref())
-                } else {
-                    (expected.as_ref(), declined.as_ref())
-                };
-            // A path TLC prints differently on Windows the binary declines there.
-            let is_declined_on_windows = cfg!(windows)
-                && output.status.code() == Some(1)
-                && [
-                    common::DECLINED_FILE_URL,
-                    common::DECLINED_ROOT_FILE,
-                    common::DECLINED_JAR,
-                    common::DECLINED_CLASS_URL,
-                    common::DECLINED_TRACE_SPEC,
-                ]
-                .iter()
-                .any(|reason| stderr.starts_with(&format!("tla-next: not native yet: {reason}")));
-            let is_same = is_declined_on_windows
-                || match (expected, declined) {
-                    (Some(expected), None) => actual == *expected,
-                    (None, Some(reason)) => {
-                        stderr == format!("tla-next: not native yet: {reason}")
-                            && output.status.code() == Some(1)
-                            && output.stdout.is_empty()
+    let thread_count = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(names.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let differences = std::sync::Mutex::new(Vec::<(usize, String)>::new());
+    std::thread::scope(|scope| {
+        for _ in 0..thread_count {
+            let fixtures = &fixtures;
+            let names = &names;
+            let next = &next;
+            let differences = &differences;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(name) = names.get(index) else {
+                        break;
+                    };
+                    let source = fixtures.join(name);
+                    let directory = std::env::temp_dir().join(format!(
+                        "tla-next-startup-checks-{}-{}",
+                        name.to_string_lossy(),
+                        std::process::id()
+                    ));
+                    std::fs::create_dir_all(&directory).expect("a directory");
+                    let mut spec = None;
+                    for entry in std::fs::read_dir(&source).expect("a fixture") {
+                        let file = Path::new(&entry.expect("an entry").file_name()).to_owned();
+                        if file.extension().is_some_and(|extension| extension == "cfg") {
+                            spec = file.file_stem().map(|stem| stem.to_owned());
+                        }
+                        assert!(
+                            file.extension().is_none_or(|extension| extension != "out")
+                                || ["tlc.out", "tlc-4.out", "jar.out"]
+                                    .contains(&file.to_str().unwrap_or_default()),
+                            "{}: {} names no output the harness reads or leaves out",
+                            name.to_string_lossy(),
+                            file.display()
+                        );
+                        if ![
+                            "tlc.out",
+                            "tlc-4.out",
+                            "jar.out",
+                            "declined",
+                            "declined-4",
+                            "args",
+                        ]
+                        .contains(&file.to_str().unwrap_or_default())
+                        {
+                            copy_fixture_entry(&source.join(&file), &directory.join(&file));
+                        }
                     }
-                    _ => panic!(
-                        "{name:?} must have exactly one expected result at {workers} workers"
-                    ),
-                };
-            if !is_same {
-                let raw_stdout_bytes = output.stdout.len();
-                differences.push(format!(
-                    "{name:?} at {workers} workers ({raw_stdout_bytes} raw stdout bytes):\n{actual}{stderr}\nexpected:\n{}",
-                    expected
-                        .map(String::as_str)
-                        .or(declined.map(String::as_str))
-                        .unwrap_or_default()
-                ));
-            }
+                    let spec = spec.expect("a configuration");
+                    let expected = std::fs::read_to_string(source.join("tlc.out")).ok();
+                    let expected_four = std::fs::read_to_string(source.join("tlc-4.out")).ok();
+                    let declined = std::fs::read_to_string(source.join("declined")).ok();
+                    let declined_four = std::fs::read_to_string(source.join("declined-4")).ok();
+                    let options = std::fs::read_to_string(source.join("args")).unwrap_or_default();
+                    for workers in ["1", "4"] {
+                        let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
+                            .args(["-workers", workers, "-fp", "0", "-noGenerateSpecTE"])
+                            .args(options.lines())
+                            .arg(&spec)
+                            .current_dir(&directory)
+                            .output()
+                            .expect("the binary runs");
+                        let working = common::get_working_path(&directory);
+                        let path = working.to_str().expect("a path");
+                        let actual = format!(
+                            "exit {}\n{}",
+                            output.status.code().unwrap_or(-1),
+                            get_untimed_lines(&String::from_utf8_lossy(&output.stdout), path)
+                        );
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        let (expected, declined) = if workers == "4"
+                            && (expected_four.is_some() || declined_four.is_some())
+                        {
+                            (expected_four.as_ref(), declined_four.as_ref())
+                        } else {
+                            (expected.as_ref(), declined.as_ref())
+                        };
+                        // A path TLC prints differently on Windows the binary declines there.
+                        let is_declined_on_windows = cfg!(windows)
+                            && output.status.code() == Some(1)
+                            && [
+                                common::DECLINED_FILE_URL,
+                                common::DECLINED_ROOT_FILE,
+                                common::DECLINED_JAR,
+                                common::DECLINED_CLASS_URL,
+                                common::DECLINED_TRACE_SPEC,
+                            ]
+                            .iter()
+                            .any(|reason| {
+                                stderr.starts_with(&format!("tla-next: not native yet: {reason}"))
+                            });
+                        let is_same = is_declined_on_windows
+                            || match (expected, declined) {
+                                (Some(expected), None) => actual == *expected,
+                                (None, Some(reason)) => {
+                                    stderr == format!("tla-next: not native yet: {reason}")
+                                        && output.status.code() == Some(1)
+                                        && output.stdout.is_empty()
+                                }
+                                _ => panic!(
+                                    "{name:?} must have exactly one expected result at {workers} workers"
+                                ),
+                            };
+                        if !is_same {
+                            let raw_stdout_bytes = output.stdout.len();
+                            differences
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push((
+                                    index,
+                                    format!(
+                                        "{name:?} at {workers} workers ({raw_stdout_bytes} raw stdout bytes):\n{actual}{stderr}\nexpected:\n{}",
+                                        expected
+                                            .map(String::as_str)
+                                            .or(declined.map(String::as_str))
+                                            .unwrap_or_default()
+                                    ),
+                                ));
+                        }
+                    }
+                    std::fs::remove_dir_all(&directory).expect("removed");
+                }
+            });
         }
-        std::fs::remove_dir_all(&directory).expect("removed");
-    }
+    });
+    let mut differences = differences
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    differences.sort_by_key(|(index, _)| *index);
+    let differences: Vec<String> = differences.into_iter().map(|(_, diff)| diff).collect();
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 

@@ -3396,18 +3396,16 @@ fn reaches_as_deep_as_tlc_through_a_set_whose_parts_ran_once() {
     );
     assert_eq!(get_untimed(&stdout(&output)), read("SettledShallow.txt"));
     std::fs::remove_dir_all(run).expect("removed");
-    for name in [
+    let deep = [
         "SettledDepth",
         "SettledShared",
         "SettledLet",
         "SettledSharedLet",
-    ] {
-        let (output, run) = run_front(
-            &format!("settled-{name}"),
-            &read(&format!("{name}.tla")),
-            &read(&format!("{name}.cfg")),
-            &args,
-        );
+    ];
+    run_grid_parallel(&deep, |&name| {
+        let tla = std::fs::read_to_string(directory.join(format!("{name}.tla"))).expect("tla");
+        let cfg = std::fs::read_to_string(directory.join(format!("{name}.cfg"))).expect("cfg");
+        let (output, run) = run_front(&format!("settled-{name}"), &tla, &cfg, &args);
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(
             error.contains("tla-next: not native yet: the engine stopped: recursion too deep"),
@@ -3415,7 +3413,7 @@ fn reaches_as_deep_as_tlc_through_a_set_whose_parts_ran_once() {
             stdout(&output)
         );
         std::fs::remove_dir_all(run).expect("removed");
-    }
+    });
 }
 
 // tests/trace: TLCExt's Trace, TLC's output beside each at d8fb231: in the invariant, a state
@@ -3799,7 +3797,7 @@ fn reports_a_failing_action_constraint_as_tlc() {
         })
         .collect();
     assert_eq!(codes.len(), 58);
-    for (name, code) in codes {
+    run_grid_parallel(&codes, |&(name, code)| {
         let spec = std::fs::read_to_string(directory.join(format!("{name}.tla"))).expect("a spec");
         let config =
             std::fs::read_to_string(directory.join(format!("{name}.cfg"))).expect("a config");
@@ -3827,7 +3825,7 @@ fn reports_a_failing_action_constraint_as_tlc() {
                 std::fs::remove_dir_all(run).expect("removed");
             }
         }
-    }
+    });
 }
 
 // Under -workers 4 TLC's other workers race a stop past the expansion of a lone state: they take
@@ -3933,6 +3931,60 @@ fn answers_fairness_of_pieces_of_next_as_tlc_whatever_set_a_walk_assigns_from() 
 // can, and AliasWeak over copies `P(self) /\ TRUE` that are none, which it evaluates; each as it
 // stands and under `CONSTRAINT Always`, where the steps aren't labelled. TLC's output on each at
 // d8fb231 is beside it: each run prints it exactly, at 1 and 4 workers.
+fn grid_concurrency_limit() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(16)
+}
+
+// Bounds total concurrent CLI grid workers across tests in this binary so parallel libtest runs
+// cannot oversubscribe CPU or PID limits on wide hosts.
+fn run_grid_parallel<T: Sync>(items: &[T], run: impl Fn(&T) + Sync) {
+    static SLOTS: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    struct SlotGuard<'a>(&'a (std::sync::Mutex<usize>, std::sync::Condvar));
+    impl Drop for SlotGuard<'_> {
+        fn drop(&mut self) {
+            let mut available = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+            *available += 1;
+            self.0.1.notify_one();
+        }
+    }
+    let slots = SLOTS.get_or_init(|| {
+        (
+            std::sync::Mutex::new(grid_concurrency_limit()),
+            std::sync::Condvar::new(),
+        )
+    });
+    let workers = grid_concurrency_limit().min(items.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next = &next;
+            let run = &run;
+            scope.spawn(move || {
+                loop {
+                    let guard = {
+                        let mut available = slots.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while *available == 0 {
+                            available = slots.1.wait(available).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *available -= 1;
+                        SlotGuard(slots)
+                    };
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(item) = items.get(index) else {
+                        drop(guard);
+                        break;
+                    };
+                    run(item);
+                    drop(guard);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn answers_fairness_of_each_process_as_tlc_whatever_set_its_exists_ranges_over() {
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3947,7 +3999,7 @@ fn answers_fairness_of_each_process_as_tlc_whatever_set_its_exists_ranges_over()
         .collect();
     names.sort();
     assert_eq!(names.len(), 216);
-    for name in names {
+    run_grid_parallel(&names, |name| {
         let spec = std::fs::read_to_string(directory.join(format!("{name}.tla"))).expect("a spec");
         for (constraint, infix) in [("", ""), ("CONSTRAINT Always\n", ".c")] {
             for (specification, suffix) in [("Weak", ""), ("AliasWeak", ".alias")] {
@@ -3981,7 +4033,7 @@ fn answers_fairness_of_each_process_as_tlc_whatever_set_its_exists_ranges_over()
                 }
             }
         }
-    }
+    });
 }
 
 // Runs each spec of a grid under Weak and AliasWeak, at 1 and 4 workers: each run prints TLC's
@@ -3999,7 +4051,7 @@ fn check_grid(grid: &str, count: usize) {
         .collect();
     names.sort();
     assert_eq!(names.len(), count);
-    for name in names {
+    run_grid_parallel(&names, |name| {
         let spec = std::fs::read_to_string(directory.join(format!("{name}.tla"))).expect("a spec");
         let constant = if name.contains("Empty") {
             "{}"
@@ -4014,7 +4066,7 @@ fn check_grid(grid: &str, count: usize) {
                 let config = format!(
                     "CONSTANT C = {constant}\nSPECIFICATION {specification}\nPROPERTY Live\n"
                 );
-                let test = format!("grid-{name}-{specification}-{workers}");
+                let test = format!("{grid}-{name}-{specification}-{workers}");
                 let args = [
                     "-workers",
                     workers,
@@ -4041,7 +4093,7 @@ fn check_grid(grid: &str, count: usize) {
             }
             assert_eq!(declines[0], declines[1], "{name} at {workers} workers");
         }
-    }
+    });
 }
 
 // What a run printed from `Starting...` to computing the initial states.

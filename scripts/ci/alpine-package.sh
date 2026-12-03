@@ -12,11 +12,15 @@ case "$(uname -m)" in
     bun_package=@oven/bun-linux-x64-musl
     rustup_target=x86_64-unknown-linux-musl
     rustup_sha256=e6599a1c7be58a2d8eaca66a80e0dc006d87bbcf780a58b7343d6e14c1605cb2
+    test_rustflags_var=CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS
+    test_rustflags="-C target-cpu=x86-64-v2 -C target-feature=-crt-static -C link-arg=-fuse-ld=lld"
     ;;
   aarch64)
     bun_package=@oven/bun-linux-aarch64-musl
     rustup_target=aarch64-unknown-linux-musl
     rustup_sha256=a97c8f56d7462908695348dd8c71ea6740c138ce303715793a690503a94fc9a9
+    test_rustflags_var=CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS
+    test_rustflags="-C target-feature=-crt-static -C link-arg=-fuse-ld=lld"
     ;;
   *)
     echo "alpine-package: no musl package for $(uname -m)" >&2
@@ -42,10 +46,16 @@ cd /repo
 bun install --frozen-lockfile --ignore-scripts
 rustup toolchain install
 # The crates' tests run when CRATE_TESTS is true: in every release, and in Verification on arm64
-# on pushes to main (Verification's Cargo Test runs them on x64). Optimized lightly, they run in a
-# third of the time.
+# on pushes to main (Verification's Cargo Test runs them on x64). Optimized lightly without debug
+# symbols or incremental build files, and linked with lld, they build and run much faster.
 if [ "${CRATE_TESTS:-}" = true ]; then
-  CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --locked
+  apk add --no-cache lld
+  env \
+    CARGO_PROFILE_TEST_DEBUG=0 \
+    CARGO_PROFILE_TEST_INCREMENTAL=false \
+    CARGO_PROFILE_TEST_OPT_LEVEL=1 \
+    "$test_rustflags_var=$test_rustflags" \
+    cargo test --locked
 fi
 cd js
 bun scripts/platform-packages.ts build

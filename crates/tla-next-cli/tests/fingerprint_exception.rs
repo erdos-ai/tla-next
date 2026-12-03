@@ -116,47 +116,63 @@ fn directory(index: usize, cell: &Cell) -> PathBuf {
 fn fingerprint_exceptions() {
     let cells = parse(RECORDED);
     assert_eq!(cells.len(), 251, "the recorded cells");
-    for (index, cell) in cells.iter().enumerate() {
-        let directory = directory(index, cell);
-        for (workers, exit, expected) in &cell.expected {
-            let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
-                .args([
-                    "-workers",
-                    &workers.to_string(),
-                    "-nowarning",
-                    "-fp",
-                    "0",
-                    "-lncheck",
-                    "final",
-                    "-noGenerateSpecTE",
-                    "-config",
-                    "M.cfg",
-                    "M.tla",
-                ])
-                .current_dir(&directory)
-                .output()
-                .expect("the binary runs");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if DECLINED.contains(&cell.name) {
-                assert!(
-                    stderr.contains("not native yet"),
-                    "{} at {workers} workers, which DECLINED lists, ran natively",
-                    cell.name
-                );
-                continue;
-            }
-            let printed = String::from_utf8_lossy(&output.stdout);
-            let printed: Vec<&str> = printed
-                .lines()
-                .filter(|line| !VARYING.iter().any(|prefix| line.starts_with(prefix)))
-                .collect();
-            assert_eq!(
-                (output.status.code(), printed.join("\n").trim_end()),
-                (Some(*exit), expected.as_str()),
-                "{} at {workers} workers: {stderr}",
-                cell.name
-            );
+    let thread_count = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(cells.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..thread_count {
+            let cells = &cells;
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(cell) = cells.get(index) else {
+                        break;
+                    };
+                    let directory = directory(index, cell);
+                    for (workers, exit, expected) in &cell.expected {
+                        let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
+                            .args([
+                                "-workers",
+                                &workers.to_string(),
+                                "-nowarning",
+                                "-fp",
+                                "0",
+                                "-lncheck",
+                                "final",
+                                "-noGenerateSpecTE",
+                                "-config",
+                                "M.cfg",
+                                "M.tla",
+                            ])
+                            .current_dir(&directory)
+                            .output()
+                            .expect("the binary runs");
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        if DECLINED.contains(&cell.name) {
+                            assert!(
+                                stderr.contains("not native yet"),
+                                "{} at {workers} workers, which DECLINED lists, ran natively",
+                                cell.name
+                            );
+                            continue;
+                        }
+                        let printed = String::from_utf8_lossy(&output.stdout);
+                        let printed: Vec<&str> = printed
+                            .lines()
+                            .filter(|line| !VARYING.iter().any(|prefix| line.starts_with(prefix)))
+                            .collect();
+                        assert_eq!(
+                            (output.status.code(), printed.join("\n").trim_end()),
+                            (Some(*exit), expected.as_str()),
+                            "{} at {workers} workers: {stderr}",
+                            cell.name
+                        );
+                    }
+                    std::fs::remove_dir_all(&directory).expect("the directory removed");
+                }
+            });
         }
-        std::fs::remove_dir_all(&directory).expect("the directory removed");
-    }
+    });
 }

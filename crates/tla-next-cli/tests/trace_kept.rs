@@ -108,49 +108,81 @@ fn keeps_an_argument_only_where_tlc_does() {
         .map(|entry| entry.expect("a case").file_name())
         .collect();
     names.sort();
-    let mut differences = Vec::new();
-    for name in names {
-        let case = cases.join(&name);
-        let directory = std::env::temp_dir().join(format!(
-            "tla-next-cli-trace-kept-{}-{}",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&directory).expect("a directory");
-        for file in ["M.tla", "M.cfg"] {
-            std::fs::copy(case.join(file), directory.join(file)).expect("the spec");
+    let thread_count = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(names.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let differences = std::sync::Mutex::new(Vec::<(usize, String)>::new());
+    std::thread::scope(|scope| {
+        for _ in 0..thread_count {
+            let cases = &cases;
+            let names = &names;
+            let next = &next;
+            let differences = &differences;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(name) = names.get(index) else {
+                        break;
+                    };
+                    let case = cases.join(name);
+                    let directory = std::env::temp_dir().join(format!(
+                        "tla-next-cli-trace-kept-{}-{}",
+                        name.to_string_lossy(),
+                        std::process::id()
+                    ));
+                    std::fs::create_dir_all(&directory).expect("a directory");
+                    for file in ["M.tla", "M.cfg"] {
+                        std::fs::copy(case.join(file), directory.join(file)).expect("the spec");
+                    }
+                    let expected =
+                        std::fs::read_to_string(case.join("tlc.out")).expect("TLC's output");
+                    for workers in ["1", "4"] {
+                        let output =
+                            run(&directory, &["-noGenerateSpecTE", "-workers", workers, "M"]);
+                        let text = get_untimed(&stdout(&output));
+                        // On four workers TLC's others race a stop that leaves a state on the
+                        // queue: the Jar prints 5 states generated, 3 distinct and none left for
+                        // `choose`, `direct`, `filter`, `lambda`, `recursive` and `through3` in
+                        // each of six runs and more, where one worker prints 3, 3 and 1 left, and
+                        // 9, 6 and none or 8, 5 and none for `next-definition-lambda-of-x`, where
+                        // one worker prints 7, 5 and 1. Those decline.
+                        let is_raced = workers == "4"
+                            && stderr(&output).ends_with("a stop several workers race to\n")
+                            && [
+                                "choose",
+                                "direct",
+                                "filter",
+                                "lambda",
+                                "recursive",
+                                "through3",
+                                "next-definition-lambda-of-x",
+                            ]
+                            .contains(&&*name.to_string_lossy());
+                        if text != expected && !is_raced {
+                            differences
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push((
+                                    index,
+                                    format!(
+                                        "{} on {workers}:\n{text}{}",
+                                        name.to_string_lossy(),
+                                        stderr(&output)
+                                    ),
+                                ));
+                        }
+                    }
+                    std::fs::remove_dir_all(&directory).expect("removed");
+                }
+            });
         }
-        let expected = std::fs::read_to_string(case.join("tlc.out")).expect("TLC's output");
-        for workers in ["1", "4"] {
-            let output = run(&directory, &["-noGenerateSpecTE", "-workers", workers, "M"]);
-            let text = get_untimed(&stdout(&output));
-            // On four workers TLC's others race a stop that leaves a state on the queue: the Jar
-            // prints 5 states generated, 3 distinct and none left for `choose`, `direct`,
-            // `filter`, `lambda`, `recursive` and `through3` in each of six runs and more, where
-            // one worker prints 3, 3 and 1 left, and 9, 6 and none or 8, 5 and none for
-            // `next-definition-lambda-of-x`, where one worker prints 7, 5 and 1. Those decline.
-            let is_raced = workers == "4"
-                && stderr(&output).ends_with("a stop several workers race to\n")
-                && [
-                    "choose",
-                    "direct",
-                    "filter",
-                    "lambda",
-                    "recursive",
-                    "through3",
-                    "next-definition-lambda-of-x",
-                ]
-                .contains(&&*name.to_string_lossy());
-            if text != expected && !is_raced {
-                differences.push(format!(
-                    "{} on {workers}:\n{text}{}",
-                    name.to_string_lossy(),
-                    stderr(&output)
-                ));
-            }
-        }
-        std::fs::remove_dir_all(directory).expect("removed");
-    }
+    });
+    let mut differences = differences
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    differences.sort_by_key(|(index, _)| *index);
+    let differences: Vec<String> = differences.into_iter().map(|(_, diff)| diff).collect();
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
