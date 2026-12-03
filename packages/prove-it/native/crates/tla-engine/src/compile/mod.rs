@@ -1282,6 +1282,15 @@ fn add_read(reads: &mut Vec<Rc<FixedPoint>>, fixed_point: &Rc<FixedPoint>) {
     }
 }
 
+pub struct CompiledSymmetry {
+    pub definition: Compiled,
+    pub elements: SymmetryElements,
+    pub is_enumerated: bool,
+    /// Each function the body's set enumerations hold, with whether TLC builds it over an
+    /// interval, where the engine knows how TLC builds each.
+    pub members: Vec<(Eval, bool)>,
+}
+
 /// How TLC holds the elements of the SYMMETRY definition's value, which `Tool.getSymmetryPerms`
 /// requires to be function records (`FcnRcdValue`), as far as the expression tells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1445,22 +1454,29 @@ impl<'a> Compiler<'a> {
     /// with another as it sorts the set only where there are two or more.
     /// Whether TLC holds the value as a `SetEnumValue`, the class `getSymmetryPerms` requires,
     /// comes with it; where it isn't known, nor are the elements.
-    pub fn compile_symmetry(
-        &mut self,
-        body: NodeId,
-    ) -> Result<(Compiled, SymmetryElements, bool), CompileError> {
+    pub fn compile_symmetry(&mut self, body: NodeId) -> Result<CompiledSymmetry, CompileError> {
         let is_enumerated = self.is_set_enumeration_value(body, &mut HashSet::new());
         let elements = if is_enumerated {
             self.symmetry_elements(body, &mut HashSet::new())
         } else {
             SymmetryElements::Unknown
         };
-        let is_lazy = match self.node(body).1 {
-            NodeKind::SetEnumeration(members) if elements != SymmetryElements::Unknown => {
+        let members = self
+            .symmetry_members(body, &mut HashSet::new())
+            .filter(|_| is_enumerated && elements != SymmetryElements::Unknown);
+        let is_lazy = match (self.node(body).1, &members) {
+            (NodeKind::SetEnumeration(members), _) if elements != SymmetryElements::Unknown => {
                 members.len() > 1
                     && members
                         .iter()
                         .any(|&member| self.may_be_lazy_at_startup(member))
+            }
+            // `SetEnumValue.cup` of set enumerations holds the elements of both as built.
+            (_, Some(members)) => {
+                members.len() > 1
+                    && members
+                        .iter()
+                        .any(|&(member, _)| self.may_be_lazy_at_startup(member))
             }
             _ => self.may_be_lazy(body, &mut HashSet::new()),
         };
@@ -1473,7 +1489,97 @@ impl<'a> Compiler<'a> {
             return unsupported("a symmetry TLC may keep lazy");
         }
         let compiled = self.compile_root_printing(Root::Expression(body), true)?;
-        Ok((compiled, elements, is_enumerated))
+        // Each function again, to tell those TLC builds over an interval from the others.
+        let members = match members {
+            Some(members)
+                if !members
+                    .iter()
+                    .any(|&(member, _)| self.may_have_effect(member, &mut HashSet::new())) =>
+            {
+                members
+                    .into_iter()
+                    .map(|(member, is_interval)| {
+                        let compiled =
+                            self.compile_root_printing(Root::Expression(member), false)?;
+                        Ok((compiled.eval, is_interval))
+                    })
+                    .collect::<Result<_, CompileError>>()?
+            }
+            _ => Vec::new(),
+        };
+        Ok(CompiledSymmetry {
+            definition: compiled,
+            elements,
+            is_enumerated,
+            members,
+        })
+    }
+
+    // The functions a symmetry's set enumerations hold, through the unions TLC makes of them
+    // (`SetEnumValue.cup`), each with whether TLC builds it over an interval, which it holds as
+    // `FcnRcdValue.intv` without a domain array: a constructor of one name over `a..b`. A
+    // constructor over a set enumeration, `:>` and `@@` hold a domain array. None where an
+    // element is any other.
+    fn symmetry_members(
+        &self,
+        node: NodeId,
+        seen: &mut HashSet<NodeId>,
+    ) -> Option<Vec<(NodeId, bool)>> {
+        let (node, kind) = self.node(node);
+        if !seen.insert(node) {
+            return None;
+        }
+        let members = match kind {
+            NodeKind::SetEnumeration(members) => members
+                .iter()
+                .map(|&member| Some((member, self.is_interval_function(member)?)))
+                .collect(),
+            NodeKind::Apply { name, args }
+                if args.len() == 2 && self.is_plain_builtin(name, "\\cup") =>
+            {
+                let mut members = self.symmetry_members(args[0], seen)?;
+                members.extend(self.symmetry_members(args[1], seen)?);
+                Some(members)
+            }
+            _ => None,
+        };
+        seen.remove(&node);
+        members
+    }
+
+    // Whether TLC holds a symmetry's function over an interval (`FcnRcdValue.intv`), or over a
+    // domain array; None where it may be neither.
+    fn is_interval_function(&self, node: NodeId) -> Option<bool> {
+        match self.node(node).1 {
+            NodeKind::FunctionConstruction {
+                is_recursive: false,
+                bounds,
+                body,
+            } => match bounds.as_slice() {
+                [bound]
+                    if matches!(bound.pattern, Pattern::Name(_))
+                        && self.is_built_at_startup(bounds, *body) =>
+                {
+                    match self.node(bound.set).1 {
+                        NodeKind::SetEnumeration(_) => Some(false),
+                        NodeKind::Apply { name, args }
+                            if args.len() == 2 && self.is_plain_builtin(name, "..") =>
+                        {
+                            Some(true)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            NodeKind::Apply { name, args }
+                if args.len() == 2
+                    && (self.is_plain_builtin(name, ":>") || self.is_plain_builtin(name, "@@")) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        }
     }
 
     // Whether TLC's value of an expression is a `SetEnumValue`: a set enumeration (OPCODE_se), a

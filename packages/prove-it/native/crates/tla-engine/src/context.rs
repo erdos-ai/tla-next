@@ -212,6 +212,9 @@ pub struct StartupSymmetry {
     pub elements: SymmetryElements,
     /// Whether TLC holds the body's value as a `SetEnumValue`, as `getSymmetryPerms` requires.
     pub is_enumerated: bool,
+    /// Each function the body's set enumerations hold, with whether TLC builds it over an
+    /// interval (`CompiledSymmetry::members`).
+    pub members: Vec<(Eval, bool)>,
 }
 
 enum NextAction {
@@ -827,6 +830,10 @@ pub const NOT_FUNCTION_RECORDS: &str =
 /// value, or to one.
 pub const NOT_MODEL_VALUES: &str =
     "java.lang.RuntimeException\n: Symmetry function must have model values as domain and range.";
+/// `MVPerms.permutationSubgroup`'s failure on a function TLC holds over an interval
+/// (`FcnRcdValue.intv`), whose domain array it reads.
+pub const INTERVAL_DOMAIN: &str =
+    "java.lang.NullPointerException\n: Cannot read the array length because \"fcn.domain\" is null";
 /// What `MVPerms.permutationSubgroup` throws where it sizes its set of permutations one below
 /// the number of them, for fewer than two (`util.Set`'s capacity must be positive): an exception
 /// without a message, whose report holds its stack trace, from `TLC.process` building the model
@@ -1489,13 +1496,13 @@ impl EngineContext {
                         }
                         _ => None,
                     };
-                    let (definition, elements, is_enumerated) =
-                        compiler.compile_symmetry(body)?;
+                    let compiled = compiler.compile_symmetry(body)?;
                     Ok::<_, CompileError>(StartupSymmetry {
                         failure,
-                        definition: definition.eval,
-                        elements,
-                        is_enumerated,
+                        definition: compiled.definition.eval,
+                        elements: compiled.elements,
+                        is_enumerated: compiled.is_enumerated,
+                        members: compiled.members,
                         permuted_sets: symmetry
                             .permuted_sets
                             .iter()

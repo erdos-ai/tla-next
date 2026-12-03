@@ -2408,12 +2408,16 @@ impl<'ir> Rebuilder<'ir> {
             });
         }
         // TLC's rerun of an atom with its `CallStackTool` as it adds a state to the behavior graphs
-        // throws the FingerprintException, which `Worker#doNextCheckLiveness` doesn't catch: it
-        // prints no call stack, and leaves `keepCallStack` set, and `ModelChecker#doNextFailed`
-        // reports it as a general error without a message (`getMessage` is null), then the trace,
-        // and TLC replays the expansion as for any failure of an atom without a call stack.
+        // throws the FingerprintException, of the subscript's comparison or of a set of functions,
+        // records or tuples the action built testing an element that is none, which
+        // `Worker#doNextCheckLiveness` doesn't catch: it prints no call stack, and leaves
+        // `keepCallStack` set, and `ModelChecker#doNextFailed` reports it as a general error
+        // without a message (`getMessage` is null), then the trace, and TLC replays the expansion
+        // as for any failure of an atom without a call stack.
         if call_stack.is_fingerprinted
-            && call_stack.is_subscript_fingerprinted
+            && (call_stack.is_subscript_fingerprinted
+                || call_stack.holder_member_sources.as_ref()
+                    == Some(&call_stack.fingerprinted_sources))
             && !call_stack.fingerprinted_sources.is_empty()
             && matches!(site, Site::Atom { .. })
             && call_stack.unfollowed.is_none()

@@ -240,6 +240,9 @@ pub struct Store {
     // Whether the empty sequence the store holds may be TLC's empty record, which TLC prints and
     // writes apart from it: the store then writes neither.
     is_empty_tuple_ambiguous: bool,
+    // Whether a function the store holds may be one TLC holds with its keys out of their sorted
+    // order, as `@@` builds it (`CombineFcn`), which TLC prints so until it normalizes it.
+    is_function_order_ambiguous: bool,
 }
 
 impl Default for Store {
@@ -284,6 +287,7 @@ impl Store {
             marked: Vec::new(),
             marks_copied: 0,
             is_empty_tuple_ambiguous: false,
+            is_function_order_ambiguous: false,
         }
     }
 
@@ -317,6 +321,7 @@ impl Store {
             marked: Vec::new(),
             marks_copied: 0,
             is_empty_tuple_ambiguous: false,
+            is_function_order_ambiguous: false,
         }
     }
 
@@ -340,6 +345,7 @@ impl Store {
             small_ints: self.small_ints.clone(),
             generation: self.generation,
             is_empty_tuple_ambiguous: self.is_empty_tuple_ambiguous,
+            is_function_order_ambiguous: self.is_function_order_ambiguous,
             ..Store::empty()
         }
     }
@@ -393,6 +399,7 @@ impl Store {
         self.copied = Some((base.serial, base.generation));
         self.unordered_rank = base.unordered_rank;
         self.is_empty_tuple_ambiguous = base.is_empty_tuple_ambiguous;
+        self.is_function_order_ambiguous = base.is_function_order_ambiguous;
         self.string_ids.clear();
         self.model_ids.clear();
         self.base = Some(base);
@@ -407,6 +414,17 @@ impl Store {
 
     pub fn is_empty_tuple_ambiguous(&self) -> bool {
         self.is_empty_tuple_ambiguous
+    }
+
+    /// Notes that a function the store holds may be one TLC holds with its keys out of their
+    /// sorted order, as `@@` builds it (`CombineFcn`): the store then writes a function of
+    /// several keys but integers only where TLC has normalized it.
+    pub fn set_function_order_ambiguous(&mut self) {
+        self.is_function_order_ambiguous = true;
+    }
+
+    pub fn is_function_order_ambiguous(&self) -> bool {
+        self.is_function_order_ambiguous
     }
 
     /// Marks a value TLC builds as a function (`FcnRcdValue` or `FcnLambdaValue`), which over

@@ -2634,6 +2634,47 @@ impl Compiler<'_> {
         Some(RegisterRead::Register(key, default))
     }
 
+    // `f @@ g`, written in place or as a LET definition named once, with each operand compiled
+    // and how it is built, where ToString writes its keys in the order TLC holds them.
+    fn compile_merged(
+        &mut self,
+        node: NodeId,
+        context: &Context,
+    ) -> Compiling<Option<(Merged, Footprint)>> {
+        if let Some((expression, context)) = self.named_once_expression(node, Some(context), false)
+        {
+            return self.compile_merged(expression, &context);
+        }
+        let NodeKind::Apply { name, args } = self.node(node).1 else {
+            return Ok(None);
+        };
+        let ([left, right], true) = (args.as_slice(), self.is_plain_builtin(name, "@@")) else {
+            return Ok(None);
+        };
+        let mut parts = Vec::with_capacity(2);
+        let mut footprint = Footprint::default();
+        for &part in [left, right] {
+            match self.compile_merged(part, context)? {
+                Some((merged, part_footprint)) => {
+                    footprint = footprint.merge(&part_footprint);
+                    parts.push(merged);
+                }
+                None => {
+                    let compiled = self.compile(part, context)?;
+                    footprint = footprint.merge(&compiled.footprint);
+                    let construction = self.construction_of_node(part, Some(context), false);
+                    parts.push(Merged::Part(compiled.eval, construction));
+                }
+            }
+        }
+        let right = parts.pop().expect("the right operand");
+        let left = parts.pop().expect("the left operand");
+        Ok(Some((
+            Merged::Combined(Box::new(left), Box::new(right)),
+            footprint,
+        )))
+    }
+
     // How TLC builds the value of an operand, as far as its text depends on it: from the
     // expression written there, a set enumeration, an interval, a tuple, a record, a function
     // over a set enumeration or an interval, `k :> v`, a SUBSET or a set of functions of a set
@@ -5331,6 +5372,25 @@ impl Compiler<'_> {
             "ToString" => {
                 arity(1)?;
                 self.is_ranking = true;
+                if self.terse_printer.is_none()
+                    && self.is_native
+                    && !operands[0].is_param
+                    && operands[0].slot.is_none()
+                    && let Some((merged, footprint)) =
+                        self.compile_merged(operands[0].node, &operands[0].context)?
+                {
+                    let is_written = self.may_write_held(operands[0].node, false);
+                    return Ok(Some(Compiled {
+                        is_costly: true,
+                        ..leaf(
+                            eval(move |machine| {
+                                check_written(machine, is_written)?;
+                                to_string_merged(machine, &merged)
+                            }),
+                            footprint,
+                        )
+                    }));
+                }
                 let value = unguarded(self.operand(&operands[0])?);
                 let construction = if self.is_native {
                     self.construction_of(&operands[0])
@@ -5860,35 +5920,8 @@ impl Compiler<'_> {
                 arity(2)?;
                 let left = self.operand(&operands[0])?;
                 let right = self.operand(&operands[1])?;
-                binary(
-                    &left,
-                    &right,
-                    |machine, left, right| {
-                        if !is_function_kind(machine.store.kind_of(left))
-                            || !is_function_kind(machine.store.kind_of(right))
-                        {
-                            return Err(Bail("@@ of non-functions"));
-                        }
-                        let mut keys = Vec::new();
-                        let mut values = Vec::new();
-                        for index in 0..machine.store.size_of(left) {
-                            keys.push(machine.store.get_key(left, index));
-                            values.push(machine.store.get_range_value(left, index));
-                        }
-                        for index in 0..machine.store.size_of(right) {
-                            let key = machine.store.get_key(right, index);
-                            if machine.store.find_key(left, key)? != -1 {
-                                continue;
-                            }
-                            keys.push(key);
-                            values.push(machine.store.get_range_value(right, index));
-                        }
-                        let function = machine.store.function_of(&keys, &values)?;
-                        Ok(machine.store.mark_built_as_function(function))
-                    },
-                    true,
-                    false,
-                )
+                self.store.set_function_order_ambiguous();
+                binary(&left, &right, combine_functions, true, false)
             }
             _ => return Ok(None),
         }))
@@ -6611,6 +6644,130 @@ fn holds_install(machine: &Machine<'_>, value: Id) -> bool {
             .store
             .find_str(&"unknown".encode_utf16().collect::<Vec<_>>())
             .is_some_and(|install| machine.store.holds_value(value, install))
+}
+
+// `f @@ g` (`TLC.CombineFcn`): f's keys and values, then those of g's keys f lacks.
+fn combine_functions(machine: &mut Machine<'_>, left: Id, right: Id) -> Outcome<Id> {
+    if !is_function_kind(machine.store.kind_of(left))
+        || !is_function_kind(machine.store.kind_of(right))
+    {
+        return Err(Bail("@@ of non-functions"));
+    }
+    let mut keys = Vec::new();
+    let mut values = Vec::new();
+    for index in 0..machine.store.size_of(left) {
+        keys.push(machine.store.get_key(left, index));
+        values.push(machine.store.get_range_value(left, index));
+    }
+    for index in 0..machine.store.size_of(right) {
+        let key = machine.store.get_key(right, index);
+        if machine.store.find_key(left, key)? != -1 {
+            continue;
+        }
+        keys.push(key);
+        values.push(machine.store.get_range_value(right, index));
+    }
+    let function = machine.store.function_of(&keys, &values)?;
+    Ok(machine.store.mark_built_as_function(function))
+}
+
+/// `f @@ g` as ToString writes it: `CombineFcn` holds f's keys in the order f holds them (its
+/// `toFcnRcd`), then g's that f lacks, in g's order, unnormalized, where the store sorts them. Each
+/// operand that isn't such a combination is evaluated with how it is built.
+pub(crate) enum Merged {
+    Part(Eval, Construction),
+    Combined(Box<Merged>, Box<Merged>),
+}
+
+/// A key and its value as a combination holds them, with how each is built.
+type HeldEntry<'c> = (Id, Id, &'c Construction, &'c Construction);
+
+const UNKNOWN_KEY_ORDER: &str = "ToString of @@ of a function whose key order TLC holds unknown";
+
+// The combination's value, as `@@` gives it, and its keys and values in the order TLC holds them.
+// An operand's `toFcnRcd` holds its keys sorted where it is a function built over a set TLC
+// enumerates, one TLC keeps lazy (`FcnLambdaValue.toFcnRcd`), a tuple (`1..n`), a record, which
+// it normalizes (`RecordValue.toFcnRcd`), or a function of one key.
+fn held_entries<'c>(
+    machine: &mut Machine<'_>,
+    merged: &'c Merged,
+) -> Outcome<(Id, Vec<HeldEntry<'c>>)> {
+    match merged {
+        Merged::Part(evaluate, construction) => {
+            let value = evaluate(machine)?;
+            let store = &mut machine.store;
+            if !is_function_kind(store.kind_of(value)) {
+                return Ok((value, Vec::new()));
+            }
+            let size = store.size_of(value);
+            if size > 1
+                && !matches!(
+                    construction,
+                    Construction::Function(..)
+                        | Construction::LazyFunction(..)
+                        | Construction::Tuple(_)
+                        | Construction::Record(_)
+                )
+            {
+                return Err(Bail(UNKNOWN_KEY_ORDER));
+            }
+            let mut entries = Vec::with_capacity(size as usize);
+            for position in 0..size {
+                let key = store.get_key(value, position);
+                let (key_construction, value_construction) = match construction {
+                    Construction::Function(key, value) | Construction::LazyFunction(key, value) => {
+                        (&**key, &**value)
+                    }
+                    Construction::Tuple(elements) => (
+                        &Construction::Held,
+                        elements
+                            .get(position as usize)
+                            .ok_or(Bail(UNKNOWN_KEY_ORDER))?,
+                    ),
+                    Construction::Record(fields) => (
+                        &Construction::Held,
+                        fields
+                            .iter()
+                            .find(|(name, _)| {
+                                store.kind_of(key) == KIND_STRING && store.text_of(key) == name
+                            })
+                            .map(|(_, field)| field)
+                            .ok_or(Bail(UNKNOWN_KEY_ORDER))?,
+                    ),
+                    _ => (&Construction::Held, &Construction::Held),
+                };
+                entries.push((
+                    key,
+                    store.get_range_value(value, position),
+                    key_construction,
+                    value_construction,
+                ));
+            }
+            Ok((value, entries))
+        }
+        Merged::Combined(left, right) => {
+            let (left, mut entries) = held_entries(machine, left)?;
+            let (right, added) = held_entries(machine, right)?;
+            let combined = combine_functions(machine, left, right)?;
+            for entry in added {
+                if !entries.iter().any(|&(key, ..)| key == entry.0) {
+                    entries.push(entry);
+                }
+            }
+            Ok((combined, entries))
+        }
+    }
+}
+
+fn to_string_merged(machine: &mut Machine<'_>, merged: &Merged) -> Outcome<Id> {
+    let (_, entries) = held_entries(machine, merged)?;
+    let mut text = Vec::new();
+    if !tla_values::print::write_held_function(&machine.store, &entries, &mut text) {
+        return Err(Bail(
+            "ToString of a value whose text depends on how TLC built it",
+        ));
+    }
+    intern_printed(machine, &text)
 }
 
 fn to_string(machine: &mut Machine<'_>, value: Id, construction: &Construction) -> Outcome<Id> {

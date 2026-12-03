@@ -3200,6 +3200,7 @@ fn replace_path(value: &Value, path: &[Value], new: Value) -> R<Value> {
         search: std::cell::Cell::new(function.search.get()),
         interval: function.interval,
         is_domain_interval: std::cell::Cell::new(false),
+        lambda: std::cell::RefCell::new(None),
     })))
 }
 

@@ -2200,15 +2200,17 @@ describe("evaluation errors match TLC", () => {
     );
   });
 
-  it.each(["Step == x' = [k \\in SUBSET {1} |-> 1] /\\ x'[{2}] = 0"])(
-    "declines applying a successor's function outside its domain in %j",
-    async (definitions) => {
-      await expectDeclined(
-        getStepsOptions(definitions, "INIT Init\nNEXT Step"),
-        "the engine stopped: applied a function outside its domain: evaluating the failure again: applied a function outside its domain",
-      );
-    },
-  );
+  // FcnLambdaValue#apply words a key outside the domain of the function TLC keeps lazy, which
+  // it prints as its toString builds it.
+  it("reports a successor's lazy function applied outside its domain like TLC", async () => {
+    const result = await checkStepsOnEngine(
+      "Step == x' = [k \\in SUBSET {1} |-> 1] /\\ x'[{2}] = 0",
+      "INIT Init\nNEXT Step",
+    );
+    expect(result.violations[0]?.headline).toBe(
+      "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.RuntimeException\n: In applying the function\n({} :> 1 @@ {1} :> 1),\nthe first argument is:\n{2}\nwhich is not in its domain.\n",
+    );
+  });
 
   it("reports a successor's function applied outside its domain like TLC", async () => {
     const result = await checkStepsOnEngine(

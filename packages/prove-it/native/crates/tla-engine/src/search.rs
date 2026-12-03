@@ -5815,6 +5815,9 @@ fn symmetry_group(
         }
         return Ok(Err(crate::context::FEW_PERMUTATIONS));
     }
+    if let Some(failure) = interval_permutation_failure(machine, symmetry, value)? {
+        return Ok(Err(failure));
+    }
     let permutations = match permutations {
         Some(permutations) => permutations,
         None => match get_permutations(&mut machine.store, value) {
@@ -5845,6 +5848,55 @@ fn symmetry_group(
         }
     }
     Ok(Ok(((!group.is_empty()).then_some(group), names(small))))
+}
+
+// `MVPerms.permutationSubgroup` over the symmetry's functions in TLC's order, where the engine
+// knows how TLC builds each (`StartupSymmetry::members`): it reads the domain array of each, which
+// is null for one it builds over an interval, and fails at a value that isn't a model value. Two
+// functions of one size, one of them over an interval, TLC may fail to compare as it unites or
+// sorts them, which the engine declines.
+fn interval_permutation_failure(
+    machine: &mut Machine<'_>,
+    symmetry: &StartupSymmetry,
+    value: Id,
+) -> Outcome<Option<&'static str>> {
+    if symmetry.members.is_empty() {
+        return Ok(None);
+    }
+    let mut members: Vec<(Id, bool)> = Vec::with_capacity(symmetry.members.len());
+    for (evaluate, is_interval) in &symmetry.members {
+        members.push((evaluate(machine)?, *is_interval));
+    }
+    let store = &machine.store;
+    for &(function, is_interval) in &members {
+        if members.iter().any(|&(other, is_other_interval)| {
+            is_other_interval != is_interval && store.size_of(other) == store.size_of(function)
+        }) {
+            return Err(Bail(
+                "unsupported: a symmetry of functions over an interval and others of their size",
+            ));
+        }
+    }
+    for index in 0..store.size_of(value) {
+        let function = store.element_at(value, index);
+        let Some(&(_, is_interval)) = members.iter().find(|&&(member, _)| member == function)
+        else {
+            return Err(Bail(
+                "unsupported: a symmetry function the engine doesn't place",
+            ));
+        };
+        if is_interval {
+            return Ok(Some(crate::context::INTERVAL_DOMAIN));
+        }
+        for position in 0..store.size_of(function) {
+            let key = store.peek_key(function, position);
+            let image = store.get_range_value(function, position);
+            if !key.is_some_and(|key| store.is_model_id(key)) || !store.is_model_id(image) {
+                return Ok(Some(crate::context::NOT_MODEL_VALUES));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn startup_values(

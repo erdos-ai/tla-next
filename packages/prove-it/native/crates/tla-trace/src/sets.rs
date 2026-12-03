@@ -1395,6 +1395,42 @@ pub fn failing_sets(value: &Value, set: &Value) -> Option<(Vec<Value>, Value, Va
     None
 }
 
+/// Where TLC's `toString` of a set of functions, records or tuples it fails to expand fails, which
+/// its `member` prints of itself where an element is no function, record or tuple
+/// (`SetOfFcnsValue`, `SetOfRcdsValue`, `SetOfTuplesValue`): it prints its parts in turn, and the
+/// first that fails is a set enumeration it can't normalize (`SetEnumValue.toString`), or such a
+/// set of its own, outermost first. `Ok(None)` where it prints, and `Err` where a part may fail
+/// otherwise.
+pub(crate) fn holder_print_failure(holder: &Value) -> Result<Option<Vec<Value>>, ()> {
+    let Value::Lazy(lazy) = holder else {
+        return Err(());
+    };
+    let parts: Vec<&Value> = match &***lazy {
+        Lazy::FunctionSet(domain, range) => vec![domain, range],
+        Lazy::RecordSet(fields, _) => fields.iter().map(|(_, set)| set).collect(),
+        Lazy::Product(factors) => factors.iter().collect(),
+        _ => return Err(()),
+    };
+    for part in parts {
+        match part {
+            Value::Unsorted(_) => return Ok(Some(vec![part.clone()])),
+            Value::Lazy(inner)
+                if matches!(
+                    ***inner,
+                    Lazy::FunctionSet(..) | Lazy::RecordSet(..) | Lazy::Product(_)
+                ) =>
+            {
+                if let Some(chain) = holder_print_failure(part)? {
+                    return Ok(Some(std::iter::once(part.clone()).chain(chain).collect()));
+                }
+            }
+            _ if crate::eval::check_to_string(part, true).is_err() => return Err(()),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
 fn nested_failure(value: &Value, nested: &Value) -> Option<(Vec<Value>, Value, Value)> {
     // A nested product or Seq(S) fails in its own test on a value that isn't a tuple.
     let is_own = matches!(nested, Value::Lazy(lazy) if matches!(***lazy, Lazy::Product(_) | Lazy::Seq(_)))

@@ -12,8 +12,9 @@ use crate::{Bail, Id, Store};
 
 /// Whether TLC writes the value an id holds as [`format_value`] does: whether its text doesn't
 /// depend on how TLC built it, which the store forgets. It is false for a value holding a set of
-/// consecutive integers (an interval prints as `1..3`), a record of several fields (printed in
-/// the order written until TLC normalizes it), a function whose one key is a string that isn't a
+/// consecutive integers (an interval prints as `1..3`), a record of several fields, or another
+/// function of several keys but integers where TLC may hold one as `@@` builds it (printed in
+/// the order held until TLC normalizes it), a function whose one key is a string that isn't a
 /// field name (a record or not), a set of 2^n sets past n = 6 (a SUBSET prints as written), or a
 /// set of more than 1,999 functions (as does a set of functions, records or tuples).
 pub fn is_printable(store: &Store, id: Id) -> bool {
@@ -70,9 +71,19 @@ fn is_written_as_held(store: &Store, id: Id, is_normalized: bool) -> bool {
             return false;
         }
         if kind == KIND_FUNCTION {
-            if store.kind_of(element) == KIND_STRING
-                && ((size > 1 && !is_normalized) || !is_field_name(store.text_of(element)))
+            // TLC prints the keys of a function it holds unnormalized, as `@@` builds it, in the
+            // order it holds them, but integers, which `FcnRcdValue.isTuple` sorts first.
+            if size > 1
+                && !is_normalized
+                && match store.kind_of(element) {
+                    KIND_STRING => true,
+                    KIND_INT => false,
+                    _ => store.is_function_order_ambiguous(),
+                }
             {
+                return false;
+            }
+            if store.kind_of(element) == KIND_STRING && !is_field_name(store.text_of(element)) {
                 return false;
             }
             if !is_written_as_held(store, store.get_range_value(id, index), is_normalized) {
@@ -96,6 +107,86 @@ fn is_written_as_held(store: &Store, id: Id, is_normalized: bool) -> bool {
         KIND_SET => size < 128 || !size.is_power_of_two(),
         _ => !is_function_kind(element_kind) || size <= 1999,
     }
+}
+
+/// TLC's text of a function it holds unnormalized, as `CombineFcn` builds it, whose keys and
+/// values it holds in the order of `entries`, each with how its key and its value are built:
+/// `FcnRcdValue.toString` writes a record's fields and any other keys in that order, but sorts
+/// integers (`isTuple`). False, with part of the text written, where a part's text depends on
+/// more than how it is built.
+pub fn write_held_function(
+    store: &Store,
+    entries: &[(Id, Id, &Construction, &Construction)],
+    out: &mut Vec<u16>,
+) -> bool {
+    let push = |out: &mut Vec<u16>, text: &str| out.extend(text.encode_utf16());
+    if entries.is_empty() {
+        push(out, "<<>>");
+        return true;
+    }
+    let mut is_record = true;
+    for &(key, ..) in entries {
+        if store.kind_of(key) != KIND_STRING {
+            is_record = false;
+            break;
+        }
+        match get_field_name(store.text_of(key)) {
+            Some(true) => {}
+            Some(false) => {
+                is_record = false;
+                break;
+            }
+            None => return false,
+        }
+    }
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    if !is_record
+        && entries
+            .iter()
+            .all(|&(key, ..)| store.kind_of(key) == KIND_INT)
+    {
+        order.sort_by_key(|&index| store.int_of(entries[index].0));
+        let is_tuple = order.iter().enumerate().all(|(position, &index)| {
+            i64::from(store.int_of(entries[index].0)) == position as i64 + 1
+        });
+        if is_tuple {
+            push(out, "<<");
+            for (position, &index) in order.iter().enumerate() {
+                if position > 0 {
+                    push(out, ", ");
+                }
+                let (_, value, _, construction) = entries[index];
+                if !write_constructed(store, value, construction, false, out) {
+                    return false;
+                }
+            }
+            push(out, ">>");
+            return true;
+        }
+    }
+    let (open, arrow, separator, close) = if is_record {
+        ("[", " |-> ", ", ", "]")
+    } else {
+        ("(", " :> ", " @@ ", ")")
+    };
+    push(out, open);
+    for (position, &index) in order.iter().enumerate() {
+        if position > 0 {
+            push(out, separator);
+        }
+        let (key, value, key_construction, value_construction) = entries[index];
+        if is_record {
+            out.extend_from_slice(store.text_of(key));
+        } else if !write_constructed(store, key, key_construction, false, out) {
+            return false;
+        }
+        push(out, arrow);
+        if !write_constructed(store, value, value_construction, false, out) {
+            return false;
+        }
+    }
+    push(out, close);
+    true
 }
 
 /// What writing the empty sequence stops with where it may be TLC's empty record.
@@ -867,6 +958,57 @@ mod tests {
                 format_value(&store, id).unwrap()
             );
         }
+    }
+
+    // `CombineFcn` holds the keys of `f @@ g` as f and g hold them, which the store sorts: a
+    // function of keys but integers prints in the order held, and, where TLC may hold one so,
+    // only normalized as the store holds it.
+    #[test]
+    fn prints_a_combination_in_the_order_tlc_holds_it() {
+        let mut store = new_store();
+        let integers: Vec<Id> = (0..=3)
+            .map(|value| store.int(value).expect("an integer"))
+            .collect();
+        let (one, empty) = (store.tuple_of(&[integers[1]]), store.tuple_of(&[]));
+        let (a, b) = (text(&mut store, "a"), text(&mut store, "b"));
+        let held = Construction::Held;
+        let write = |store: &Store, entries: &[(Id, Id)]| {
+            let entries: Vec<(Id, Id, &Construction, &Construction)> = entries
+                .iter()
+                .map(|&(key, value)| (key, value, &held, &held))
+                .collect();
+            let mut text = Vec::new();
+            write_held_function(store, &entries, &mut text)
+                .then(|| String::from_utf16(&text).expect("UTF-16"))
+        };
+        for (entries, expected) in [
+            (
+                vec![(one, integers[1]), (empty, integers[2])],
+                "(<<1>> :> 1 @@ <<>> :> 2)",
+            ),
+            (
+                vec![(b, integers[1]), (a, integers[2])],
+                "[b |-> 1, a |-> 2]",
+            ),
+            (
+                vec![(integers[2], integers[1]), (integers[1], integers[2])],
+                "<<2, 1>>",
+            ),
+            (
+                vec![(integers[3], integers[1]), (integers[2], integers[2])],
+                "(2 :> 2 @@ 3 :> 1)",
+            ),
+            (Vec::new(), "<<>>"),
+        ] {
+            assert_eq!(write(&store, &entries).as_deref(), Some(expected));
+        }
+        let combined = store
+            .function_of(&[one, empty], &[integers[1], integers[2]])
+            .expect("a function");
+        assert!(is_printable(&store, combined));
+        store.set_function_order_ambiguous();
+        assert!(!is_printable(&store, combined));
+        assert!(is_printable_normalized(&store, combined));
     }
 
     // The texts are TLC's of values built as the constructions say.

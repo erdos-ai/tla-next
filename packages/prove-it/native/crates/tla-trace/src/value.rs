@@ -245,6 +245,46 @@ pub struct Function {
     /// Whether TLC builds the function over the `IntervalValue` its constructor's bound gave
     /// (`toFcnRcd` keeps it as `FcnRcdValue.intv`), whose `select` takes an integer alone.
     pub is_domain_interval: Cell<bool>,
+    /// The `FcnLambdaValue` TLC holds of a function it keeps lazy, as long as the evaluator knows
+    /// TLC hasn't built it (`toFcnRcd`, which keeps what it builds in `fcnRcd`) nor shared a value
+    /// of it: its applications evaluate the body again, and it prints its values as built.
+    pub lambda: RefCell<Option<Rc<crate::eval::Lambda>>>,
+}
+
+impl Function {
+    /// The `FcnLambdaValue` TLC certainly holds unbuilt, whose range is still as the evaluator
+    /// built it.
+    pub(crate) fn unbuilt_lambda(&self) -> Option<Rc<crate::eval::Lambda>> {
+        if self.class.get() != Class::Lambda || self.java_class.get() != Some(Class::Lambda) {
+            return None;
+        }
+        self.lambda.borrow().clone()
+    }
+
+    /// Where TLC may have built the function or shared one of its values, which the evaluator
+    /// then holds as it always did.
+    pub(crate) fn forget_lambda(&self) {
+        if self.lambda.borrow().is_some() {
+            *self.lambda.borrow_mut() = None;
+        }
+    }
+
+    /// `FcnLambdaValue.toFcnRcd`, which builds the function once and keeps it: TLC applies, prints
+    /// and words it as that `FcnRcdValue` from then on.
+    pub(crate) fn build_lambda(&self) {
+        if self.java_class.get() == Some(Class::Lambda) && self.class.get() == Class::Lambda {
+            self.class.set(Class::Plain);
+        }
+        self.forget_lambda();
+    }
+}
+
+/// `Function::forget_lambda` of a value that is a function, which something other than an
+/// application or a print takes whole.
+pub(crate) fn forget_lambda(value: &Value) {
+    if let Value::Function(function) = value {
+        function.forget_lambda();
+    }
 }
 
 /// How TLC searches a function's keys for an argument, which decides its message where two
@@ -669,6 +709,7 @@ impl Value {
             search: Cell::new(Search::Unknown),
             interval: None,
             is_domain_interval: Cell::new(false),
+            lambda: RefCell::new(None),
         }))
     }
 
@@ -693,6 +734,7 @@ impl Value {
             search: Cell::new(Search::Unknown),
             interval: Some((low, high)),
             is_domain_interval: Cell::new(false),
+            lambda: RefCell::new(None),
         }))
     }
 
@@ -803,6 +845,7 @@ pub fn written_function(keys: Vec<Value>, values: Vec<Value>, class: Class) -> E
         search: Cell::new(Search::Unknown),
         interval: None,
         is_domain_interval: Cell::new(false),
+        lambda: RefCell::new(None),
     })))
 }
 
@@ -1409,6 +1452,8 @@ fn comparison_normalizes(left: &Value, right: &Value) -> bool {
 }
 
 fn compare_values(left: &Value, right: &Value) -> Evaluated<Ordering> {
+    forget_lambda(left);
+    forget_lambda(right);
     if comparison_normalizes(left, right) {
         normalize_enumeration(left)?;
         normalize_enumeration(right)?;
@@ -1613,6 +1658,8 @@ pub fn equals(left: &Value, right: &Value) -> Evaluated<bool> {
 }
 
 fn equal_values(left: &Value, right: &Value) -> Evaluated<bool> {
+    forget_lambda(left);
+    forget_lambda(right);
     if comparison_normalizes(left, right) {
         normalize_enumeration(left)?;
     }
@@ -3315,6 +3362,7 @@ pub fn settle(value: &Value) {
         Value::Function(function) => {
             sort(function);
             function.search.set(Search::Sorted);
+            function.forget_lambda();
             if function.class.get() == Class::Lambda {
                 function.class.set(Class::Plain);
             }
@@ -3455,6 +3503,7 @@ fn build_lambdas(value: &Value) {
     match value {
         Value::Set(elements) => elements.iter().for_each(build_lambdas),
         Value::Function(function) => {
+            function.forget_lambda();
             if function.java_class.get() == Some(Class::Lambda) {
                 function.java_class.set(None);
             }
@@ -3736,6 +3785,7 @@ pub fn permute(value: &Value, permutation: &[(Rc<Text>, Rc<Text>)]) -> Evaluated
                 search: Cell::new(Search::Unknown),
                 interval: function.interval,
                 is_domain_interval: Cell::new(false),
+                lambda: RefCell::new(None),
             }))
         }
         Value::Function(function) => {

@@ -458,6 +458,7 @@ fn copied(value: &Value) -> Value {
             search: function.search.clone(),
             interval: function.interval,
             is_domain_interval: std::cell::Cell::new(false),
+            lambda: std::cell::RefCell::new(None),
         })),
         other => other.clone(),
     }

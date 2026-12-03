@@ -71,6 +71,11 @@ pub struct Frame {
     /// relation bound, which TLC's `getInitStates`, `getNextStates` and `getActions` don't add to
     /// their `Context`, as `evalImplLetInKind` does.
     is_walked: Cell<bool>,
+    /// The body of the recursive definition whose parameter this is, where a call of it bound it:
+    /// TLC finds a parameter by its symbol (`Context.lookup`), as `Operator::dynamic` does.
+    owner: Option<NodeId>,
+    /// Whether a use has begun reading the binding.
+    is_read: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -147,12 +152,28 @@ pub struct Operator {
     context: Context,
     is_self: bool,
     group_env: RefCell<Weak<Frame>>,
+    /// For a LAMBDA a recursive definition passes a call of itself, naming the definition's
+    /// parameters, that definition's body: TLC binds the argument to the LAMBDA's `OpDefNode`
+    /// alone and evaluates its body in the context it applies it in (`getOpContext`), where the
+    /// innermost call has bound the parameters.
+    dynamic: Option<NodeId>,
 }
 
 #[derive(Clone, Copy)]
 enum Body {
     Node(NodeId),
     Builtin(Index),
+}
+
+/// An application of a LAMBDA TLC evaluates with the parameters of the innermost call of a
+/// recursive definition (`Operator::dynamic`): which, in which call, at which arguments, and the
+/// frames those arguments are bound in, with the effects so far.
+struct DynamicCall {
+    operator: usize,
+    activation: usize,
+    args: Vec<NodeId>,
+    bound: Vec<Weak<Frame>>,
+    effects: (usize, usize, usize, Option<u64>),
 }
 
 pub struct Predicate {
@@ -168,7 +189,19 @@ pub struct Predicate {
     /// `CallStackTool.evalAppl` copies it (`retraced`).
     is_untraced: bool,
     filtered: Option<Rc<Vec<Value>>>,
+    /// Whether the predicate prints, which TLC does each time it enumerates the filter
+    /// (`SetPredValue.toSetEnum`) until it converts it (`convertAndCache`): the evaluator didn't
+    /// filter the set ahead, and only what enumerates it in the evaluator follows it.
+    is_printing: bool,
     converted: RefCell<Option<Rc<Vec<Value>>>>,
+}
+
+/// What the evaluator found of a filter TLC keeps lazy as it filtered it ahead (`filter_ahead`).
+enum Ahead {
+    /// The elements that pass, or none where the predicate fails.
+    Filtered(Option<Rc<Vec<Value>>>),
+    /// The predicate printed, and only that.
+    Printed,
 }
 
 enum SpeculativeChange {
@@ -257,6 +290,7 @@ impl Predicate {
             text: self.text.clone(),
             is_untraced: false,
             filtered: self.filtered.clone(),
+            is_printing: self.is_printing,
             converted: RefCell::new(None),
         }
     }
@@ -288,6 +322,7 @@ impl Predicate {
             text: self.text.clone(),
             is_untraced: false,
             filtered: self.filtered.clone(),
+            is_printing: self.is_printing,
             converted: RefCell::new(self.converted()),
         }
     }
@@ -517,6 +552,10 @@ impl Context {
     }
 
     fn bind(&self, name: TextId, binding: Binding) -> Context {
+        self.bind_owned(name, binding, None)
+    }
+
+    fn bind_owned(&self, name: TextId, binding: Binding, owner: Option<NodeId>) -> Context {
         self.with_env(Env(Some(Rc::new(Frame {
             name,
             binding,
@@ -528,6 +567,8 @@ impl Context {
             is_thunk_unforced: Cell::new(false),
             cached: RefCell::new(None),
             is_walked: Cell::new(false),
+            owner,
+            is_read: Cell::new(false),
         }))))
     }
 
@@ -667,6 +708,10 @@ pub struct CallStack {
     /// Whether the fingerprinted failure is a subscript's comparison (`subscript_equals`), which
     /// TLC's rerun of a liveness atom throws past its worker.
     pub is_subscript_fingerprinted: bool,
+    /// The fingerprinted sources where the failure is a set of functions, records or tuples
+    /// failing its own `member` on an element that is none, which TLC's rerun of a liveness atom
+    /// throws past its worker as that set's FingerprintException.
+    pub holder_member_sources: Option<Vec<NodeId>>,
     /// The sources of the values whose methods the failure passed through, outermost first, where
     /// the failure is fingerprinted: the last frames of the call stack TLC's replay prints with
     /// the FingerprintException.
@@ -976,6 +1021,14 @@ pub struct Evaluator<'ir> {
     pub(crate) is_level_bound: bool,
     pub(crate) level_bounds: HashMap<NodeId, bool>,
     lexical_recursions: HashMap<NodeId, bool>,
+    /// Of each RECURSIVE definition, by its body, the LAMBDAs it passes calls of itself that TLC
+    /// evaluates with the parameters of the innermost call (`dynamic_lambdas`), or None where it
+    /// passes another operator that means otherwise at each depth.
+    dynamic_recursions: HashMap<NodeId, Option<Rc<Vec<NodeId>>>>,
+    /// Of each such LAMBDA, the body of the definition whose parameters it names.
+    dynamic_lambda_owners: HashMap<NodeId, NodeId>,
+    /// The applications of such LAMBDAs the evaluator is in, outermost first.
+    dynamic_calls: Vec<DynamicCall>,
     texts: Vec<Option<Rc<Text>>>,
     literals: HashMap<NodeId, Rc<Text>>,
     ranks: HashMap<Box<[u16]>, i32>,
@@ -1146,6 +1199,9 @@ pub struct Evaluator<'ir> {
     /// How many function applications the evaluator is evaluating the function of, which TLC
     /// evaluates keeping a function constructor in it lazy (`EvalControl.KeepLazy`).
     keeping_lazy: u32,
+    /// Whether the operator whose operands the evaluator evaluates takes a function TLC keeps
+    /// lazy without building it or sharing its values (`Function::forget_lambda`).
+    holds_operand_lambdas: bool,
     /// Whether the evaluator is evaluating TLCEval's argument of constant level again as TLC
     /// does (`tlcEvalConst`), where TLC builds each function constructor it doesn't keep lazy
     /// (`toFcnRcd`) and fails as its domain's `normalize` does (`counted_unsorted_failure`).
@@ -1919,6 +1975,8 @@ fn forces_compared(value: &Value) -> bool {
 const ANY_EXPANSION_PRINT: &str =
     "printing a set of functions, records or tuples over ANY, which TLC expands as it builds it";
 const LAZY_BODY_EFFECTS: &str = "effects in the body of a function TLC keeps lazy (FcnLambdaValue)";
+const PRINTING_FILTER: &str =
+    "a filter TLC keeps lazy whose predicate prints, enumerated otherwise";
 
 /// The prints, TLCGet reads, TLCSet writes and random draws so far, which tell whether anything
 /// had effects between two points.
@@ -2607,6 +2665,28 @@ impl CacheGraph {
         }
     }
 
+    fn lambda(&mut self, parent: usize, lambda: &Rc<Lambda>) {
+        let (key, is_new) = self.add(Some(parent), lambda);
+        if is_new {
+            self.context(key, &lambda.context);
+            self.value(key, &lambda.domain);
+            if let Some(params) = &lambda.params {
+                let (params_key, is_new) = self.add(Some(key), params);
+                if is_new {
+                    for (_, _, domain) in params.iter() {
+                        self.value(params_key, domain);
+                    }
+                }
+            }
+            self.state(key, &lambda.current);
+            self.state(key, &lambda.next);
+            for (domain, range) in &lambda.excepts {
+                self.value(key, domain);
+                self.value(key, range);
+            }
+        }
+    }
+
     fn value(&mut self, parent: usize, value: &Value) {
         match value {
             Value::Null => {}
@@ -2627,21 +2707,12 @@ impl CacheGraph {
                     for value in function.domain.iter().chain(&function.range) {
                         self.value(key, value);
                     }
-                }
-            }
-            Value::Lambda(lambda) => {
-                let (key, is_new) = self.add(Some(parent), lambda);
-                if is_new {
-                    self.context(key, &lambda.context);
-                    self.value(key, &lambda.domain);
-                    self.state(key, &lambda.current);
-                    self.state(key, &lambda.next);
-                    for (domain, range) in &lambda.excepts {
-                        self.value(key, domain);
-                        self.value(key, range);
+                    if let Some(lambda) = function.lambda.borrow().as_ref() {
+                        self.lambda(key, lambda);
                     }
                 }
             }
+            Value::Lambda(lambda) => self.lambda(parent, lambda),
             Value::Lazy(lazy) => {
                 let (key, is_new) = self.add(Some(parent), lazy);
                 if !is_new {
@@ -2818,6 +2889,9 @@ impl<'ir> Evaluator<'ir> {
             is_level_bound: false,
             level_bounds: HashMap::new(),
             lexical_recursions: HashMap::new(),
+            dynamic_recursions: HashMap::new(),
+            dynamic_lambda_owners: HashMap::new(),
+            dynamic_calls: Vec::new(),
             ir,
             texts: vec![None; ir.texts.len()],
             literals: HashMap::new(),
@@ -2899,6 +2973,7 @@ impl<'ir> Evaluator<'ir> {
             printed_subset: false,
             printed_subset_base: None,
             keeping_lazy: 0,
+            holds_operand_lambdas: true,
             builds_unsorted_domains: false,
             is_lazy_body_failure_worded: false,
             preserves_lazy_domain: false,
@@ -4429,6 +4504,7 @@ impl<'ir> Evaluator<'ir> {
         stack.caught_fingerprint = true;
         stack.is_member_followed = false;
         stack.is_subscript_fingerprinted = false;
+        stack.holder_member_sources = None;
         let sources = std::mem::take(&mut stack.fingerprinted_sources);
         // A stack frozen before the FingerprintException was thrown takes none of its sources.
         if !std::mem::take(&mut stack.is_frozen_before_fingerprint) {
@@ -4874,8 +4950,34 @@ impl<'ir> Evaluator<'ir> {
             }
             _ => None,
         };
+        // A set of functions, records or tuples prints itself in its message on an element that
+        // is none (`SetOfFcnsValue.member`), whose `toString` throws on, as a FingerprintException
+        // of its own source, the failure of the set enumeration among its parts it can't
+        // normalize, which the trace goes on into.
+        let holder_printed = match tested {
+            Some((element, holder @ Value::Lazy(lazy)))
+                if printed_element.is_none()
+                    && matches!(
+                        &***lazy,
+                        Lazy::FunctionSet(..) | Lazy::RecordSet(..) | Lazy::Product(_)
+                    )
+                    && !matches!(
+                        element,
+                        Value::Function(_) | Value::Lambda(_) | Value::Model(_)
+                    ) =>
+            {
+                crate::sets::holder_print_failure(holder).ok()
+            }
+            _ => None,
+        };
+        let is_holder_member = holder_printed.is_some();
+        let printed_holder = holder_printed.flatten();
+        if printed_holder.is_some() {
+            stack.is_unsorted_held_member = false;
+        }
         let compared = match (given, received) {
             _ if let Some(printed) = printed_element => printed,
+            _ if let Some(printed) = printed_holder => printed,
             (Given::Element(element), _) => match &nested {
                 Some((_, inner_element, inner_set)) => {
                     crate::sets::failing_search(inner_element, inner_set)
@@ -4955,6 +5057,7 @@ impl<'ir> Evaluator<'ir> {
             .collect();
         stack.is_fingerprinted = true;
         stack.is_member_followed = is_membership && is_followed;
+        stack.holder_member_sources = is_holder_member.then(|| sources.clone());
         stack.fingerprinted_sources = sources;
     }
 
@@ -5460,6 +5563,8 @@ impl<'ir> Evaluator<'ir> {
                 ),
             );
         };
+        // `Tool`'s OPCODE_rs selects in the function a FcnLambdaValue builds (`toFcnRcd`).
+        inner.forget_lambda();
         if self.is_174() {
             return apply_value(record, field);
         }
@@ -5989,10 +6094,14 @@ impl<'ir> Evaluator<'ir> {
                             .collect::<Vec<_>>()
                             .join(", "),
                     };
-                    let filtered = if is_enumerable(&set) && is_finite(&set).unwrap_or(false) {
+                    let ahead = if is_enumerable(&set) && is_finite(&set).unwrap_or(false) {
                         self.filter_ahead(&set, &bound.pattern, *predicate, context)?
                     } else {
-                        None
+                        Ahead::Filtered(None)
+                    };
+                    let (filtered, is_printing) = match ahead {
+                        Ahead::Filtered(filtered) => (filtered, false),
+                        Ahead::Printed => (None, true),
                     };
                     self.captures += 1;
                     let predicate = Predicate {
@@ -6008,6 +6117,7 @@ impl<'ir> Evaluator<'ir> {
                         ),
                         is_untraced: self.is_starting || self.call_stack.is_none(),
                         filtered,
+                        is_printing,
                         converted: RefCell::new(None),
                     };
                     return Ok(Value::lazy_with_class(
@@ -6097,7 +6207,7 @@ impl<'ir> Evaluator<'ir> {
             NodeKind::Tuple(items) => Ok(Value::tuple(
                 items
                     .iter()
-                    .map(|&item| self.evaluate(item, context))
+                    .map(|&item| self.evaluate(item, context).map(held_part))
                     .collect::<Evaluated<_>>()?,
             )),
             NodeKind::FunctionConstruction {
@@ -6114,7 +6224,8 @@ impl<'ir> Evaluator<'ir> {
                 let mut values = vec![None; fields.len()];
                 for index in self.field_order(fields) {
                     let (name, value) = fields[index];
-                    values[index] = Some((self.text(name), self.evaluate(value, context)?));
+                    let value = held_part(self.evaluate(value, context)?);
+                    values[index] = Some((self.text(name), value));
                 }
                 self.check_fields(fields.iter().map(|field| field.0))?;
                 Value::record(values.into_iter().flatten().collect())
@@ -6156,6 +6267,7 @@ impl<'ir> Evaluator<'ir> {
                     Some(held) => held,
                     None => self.evaluate(*function, context)?,
                 };
+                crate::value::forget_lambda(&value);
                 let original = value.clone();
                 let mut is_taken = false;
                 for (index, update) in updates.iter().enumerate() {
@@ -6468,6 +6580,7 @@ impl<'ir> Evaluator<'ir> {
     // copy of TLC's one function (`LazyPrint::thunk`), and declines where something forces it in
     // place (`force_lazy_prints`).
     fn binding(&mut self, frame: &Rc<Frame>, context: &Context) -> Evaluated<Value> {
+        frame.is_read.set(true);
         let is_rebuilt =
             frame.holds_lazy_print.get() && self.cached_binding(frame, context).is_some();
         if is_rebuilt {
@@ -6671,6 +6784,7 @@ impl<'ir> Evaluator<'ir> {
     // The value a thunk's `LazyValue` keeps for the evaluator's states and control
     // (`LazyValue.getCachedValue`), adding the reads and captures computing it made.
     fn cached_thunk(&mut self, frame: &Rc<Frame>) -> Option<Value> {
+        frame.is_read.set(true);
         let (value, reads, captures) = self.peek_thunk(frame)?;
         self.reads += reads;
         self.captures += captures;
@@ -8138,6 +8252,7 @@ impl<'ir> Evaluator<'ir> {
                     context: inner.clone(),
                     is_self: definition.flags & Definition::RECURSIVE != 0,
                     group_env: RefCell::new(Weak::new()),
+                    dynamic: None,
                 })),
             };
             if let Binding::Operator(operator) = &binding
@@ -8193,6 +8308,7 @@ impl<'ir> Evaluator<'ir> {
                 context: context_of(self, *scope)?,
                 is_self: *scope == Some(index),
                 group_env: RefCell::new(Weak::new()),
+                dynamic: None,
             })),
             ScopeBinding::Opaque => return fail("a binding of an instance's scope"),
         };
@@ -8285,6 +8401,19 @@ impl<'ir> Evaluator<'ir> {
         caller: &Context,
         callee: Context,
     ) -> Evaluated<Context> {
+        self.bind_owned_arguments(params, args, caller, callee, None)
+    }
+
+    // The parameters bound to the arguments, as a call of the recursive definition whose body is
+    // `owner` binds them (`Frame::owner`), if any.
+    fn bind_owned_arguments(
+        &mut self,
+        params: &[Param],
+        args: &[NodeId],
+        caller: &Context,
+        callee: Context,
+        owner: Option<NodeId>,
+    ) -> Evaluated<Context> {
         if params.len() != args.len() {
             return fail("an operator applied to the wrong number of arguments");
         }
@@ -8299,7 +8428,7 @@ impl<'ir> Evaluator<'ir> {
                     is_self: false,
                 }
             };
-            inner = inner.bind(param.name, binding);
+            inner = inner.bind_owned(param.name, binding, owner);
         }
         Ok(inner)
     }
@@ -8320,6 +8449,10 @@ impl<'ir> Evaluator<'ir> {
                     context: context.clone(),
                     is_self: false,
                     group_env: RefCell::new(Weak::new()),
+                    dynamic: self
+                        .dynamic_lambda_owners
+                        .get(&self.resolved(argument))
+                        .copied(),
                 }));
             }
             NodeKind::Identifier(name) | NodeKind::OperatorReference(name) => *name,
@@ -8335,6 +8468,7 @@ impl<'ir> Evaluator<'ir> {
                     context: operator_context(operator, &frame),
                     is_self: false,
                     group_env: RefCell::new(Weak::new()),
+                    dynamic: None,
                 }));
             }
             return Ok(Rc::clone(operator));
@@ -8349,6 +8483,7 @@ impl<'ir> Evaluator<'ir> {
                         context: context.global(),
                         is_self: false,
                         group_env: RefCell::new(Weak::new()),
+                        dynamic: None,
                     }));
                 }
             }
@@ -8365,6 +8500,7 @@ impl<'ir> Evaluator<'ir> {
                     context: context.global(),
                     is_self: false,
                     group_env: RefCell::new(Weak::new()),
+                    dynamic: None,
                 }));
             }
             _ => {}
@@ -8450,6 +8586,109 @@ impl<'ir> Evaluator<'ir> {
         true
     }
 
+    // The LAMBDAs a RECURSIVE definition's body passes calls of RECURSIVE definitions that
+    // `passes_operators_lexically` finds name what the body binds: those that name, besides
+    // their own parameters, only the definition's, around which the body binds nothing and in
+    // which nothing is bound. TLC evaluates each where it applies it, finding those parameters
+    // bound by the innermost call (`Operator::dynamic`). None where an argument is any other.
+    fn dynamic_lambdas(&self, body: NodeId, params: &[Param]) -> Option<Vec<NodeId>> {
+        fn is_binder(kind: &NodeKind) -> bool {
+            matches!(
+                kind,
+                NodeKind::Lambda { .. }
+                    | NodeKind::Let { .. }
+                    | NodeKind::Forall { .. }
+                    | NodeKind::Exists { .. }
+                    | NodeKind::UnboundedQuantifier { .. }
+                    | NodeKind::Choose { .. }
+                    | NodeKind::SetFilter { .. }
+                    | NodeKind::SetMap { .. }
+                    | NodeKind::FunctionConstruction { .. }
+                    | NodeKind::Definition(_)
+            )
+        }
+        let is_recursive_call = |name: &Name| {
+            !name.is_local
+                && matches!(name.resolution, Resolution::Definition(index)
+                    if self.definition(self.ir.definitions[index as usize]).flags
+                        & Definition::RECURSIVE != 0)
+        };
+        // Whether a LAMBDA's body names, of what isn't its own, only the definition's parameters,
+        // and binds nothing.
+        let names_own_parameters = |lambda_params: &[TextId], lambda_body: NodeId| {
+            let mut seen = HashSet::new();
+            let mut pending = vec![lambda_body];
+            while let Some(at) = pending.pop() {
+                if !seen.insert(at) {
+                    continue;
+                }
+                match self.kind(at) {
+                    NodeKind::Identifier(name)
+                    | NodeKind::OperatorReference(name)
+                    | NodeKind::Apply { name, .. }
+                        if name.is_local
+                            && !lambda_params.contains(&name.text)
+                            && !params.iter().any(|param| param.name == name.text) =>
+                    {
+                        return false;
+                    }
+                    NodeKind::Reference(target) => pending.push(*target),
+                    kind if is_binder(kind) => return false,
+                    kind => pending.extend(kind.children()),
+                }
+            }
+            true
+        };
+        let mut lambdas = Vec::new();
+        let mut seen = HashSet::new();
+        let mut pending = vec![(body, false)];
+        while let Some((at, is_bound_around)) = pending.pop() {
+            if !seen.insert((at, is_bound_around)) {
+                continue;
+            }
+            let kind = self.kind(at);
+            if let NodeKind::Apply { name, args } = kind
+                && is_recursive_call(name)
+                && let Resolution::Definition(index) = name.resolution
+                && let DefinitionForm::Operator(callee) =
+                    &self.definition(self.ir.definitions[index as usize]).form
+            {
+                for (param, &argument) in callee.iter().zip(args) {
+                    if param.arity == 0 {
+                        continue;
+                    }
+                    let argument = self.resolved(argument);
+                    match self.kind(argument) {
+                        NodeKind::Identifier(name) | NodeKind::OperatorReference(name)
+                            if !name.is_local
+                                || params
+                                    .iter()
+                                    .any(|own| own.arity > 0 && own.name == name.text) => {}
+                        NodeKind::Lambda {
+                            params: lambda_params,
+                            body: lambda_body,
+                        } if !is_bound_around
+                            && names_own_parameters(lambda_params, *lambda_body) =>
+                        {
+                            lambdas.push(argument);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            let is_bound_around = is_bound_around || is_binder(kind);
+            match kind {
+                NodeKind::Reference(target) => pending.push((*target, is_bound_around)),
+                kind => pending.extend(
+                    kind.children()
+                        .into_iter()
+                        .map(|child| (child, is_bound_around)),
+                ),
+            }
+        }
+        Some(lambdas)
+    }
+
     fn apply(&mut self, name: &Name, args: &[NodeId], context: &Context) -> Evaluated<Value> {
         if name.is_local
             && let Some(frame) = lookup(&context.env, name.text)
@@ -8475,6 +8714,7 @@ impl<'ir> Evaluator<'ir> {
                 let DefinitionForm::Operator(params) = &definition.form else {
                     return fail("applying a function definition as an operator");
                 };
+                let mut owner = None;
                 if definition.flags & Definition::RECURSIVE != 0
                     && params.iter().any(|param| param.arity > 0)
                     && !match self.lexical_recursions.get(&definition.body) {
@@ -8487,9 +8727,25 @@ impl<'ir> Evaluator<'ir> {
                         }
                     }
                 {
-                    return fail(
-                        "a recursive operator passing a recursive call an operator that names its own bindings",
-                    );
+                    let lambdas = match self.dynamic_recursions.get(&definition.body) {
+                        Some(lambdas) => lambdas.clone(),
+                        None => {
+                            let lambdas =
+                                self.dynamic_lambdas(definition.body, params).map(Rc::new);
+                            self.dynamic_recursions
+                                .insert(definition.body, lambdas.clone());
+                            lambdas
+                        }
+                    };
+                    let Some(lambdas) = lambdas else {
+                        return fail(
+                            "a recursive operator passing a recursive call an operator that names its own bindings",
+                        );
+                    };
+                    for &lambda in lambdas.iter() {
+                        self.dynamic_lambda_owners.insert(lambda, definition.body);
+                    }
+                    owner = Some(definition.body);
                 }
                 let is_recursive = definition.flags & Definition::RECURSIVE != 0;
                 if self.is_text_serialized(definition.name, params.len(), definition.body) {
@@ -8501,7 +8757,8 @@ impl<'ir> Evaluator<'ir> {
                         })
                     });
                 }
-                let callee = self.bind_arguments(params, args, context, context.global())?;
+                let callee =
+                    self.bind_owned_arguments(params, args, context, context.global(), owner)?;
                 return self.nesting(is_recursive, |evaluator| {
                     evaluator.evaluate(definition.body, &callee)
                 });
@@ -8609,6 +8866,9 @@ impl<'ir> Evaluator<'ir> {
         args: &[NodeId],
         context: &Context,
     ) -> Evaluated<Value> {
+        if let (Some(owner), Body::Node(body)) = (operator.dynamic, operator.body) {
+            return self.call_dynamic(operator, owner, body, args, context);
+        }
         let base = operator_context(operator, frame)
             .primed(context.is_primed || operator.context.is_primed);
         match operator.body {
@@ -8628,6 +8888,93 @@ impl<'ir> Evaluator<'ir> {
         }
     }
 
+    // A LAMBDA TLC evaluates with the parameters of the innermost call of the recursive definition
+    // whose body is `owner` (`Operator::dynamic`): `getOpContext` conses its parameters onto the
+    // context it is applied in, where TLC finds that call's bindings by their symbols, the frames
+    // `bind_owned_arguments` marks. Applied again at the same arguments in the same call, none of
+    // them evaluated and with no effect between, it never finishes, and TLC overflows its stack.
+    fn call_dynamic(
+        &mut self,
+        operator: &Rc<Operator>,
+        owner: NodeId,
+        body: NodeId,
+        args: &[NodeId],
+        context: &Context,
+    ) -> Evaluated<Value> {
+        let mut current = context.env.0.as_ref();
+        let activation = loop {
+            match current {
+                Some(frame) if frame.owner == Some(owner) => break Rc::clone(frame),
+                Some(frame) => current = frame.parent.0.as_ref(),
+                None => {
+                    return fail(
+                        "a LAMBDA a recursive definition passes itself, applied where no call of it binds what it names",
+                    );
+                }
+            }
+        };
+        let base = Context {
+            env: Env(Some(Rc::clone(&activation))),
+            ..context.global()
+        }
+        .primed(context.is_primed || operator.context.is_primed);
+        let effects = self.lazy_effects();
+        let operator_address = Rc::as_ptr(operator) as usize;
+        let activation_address = Rc::as_ptr(&activation) as usize;
+        if let Some(entered) = self.dynamic_calls.iter().find(|entered| {
+            entered.operator == operator_address
+                && entered.activation == activation_address
+                && entered.args == args
+        }) && entered.effects == effects
+            && entered
+                .bound
+                .iter()
+                .all(|frame| frame.upgrade().is_some_and(|frame| !frame.is_read.get()))
+        {
+            ENDLESS.set(self.is_endless_application());
+            TOO_DEEP.set(true);
+            return fail("recursion too deep");
+        }
+        let callee = self.bind_arguments(&operator.params, args, context, base)?;
+        let mut bound = Vec::with_capacity(args.len());
+        let mut at = callee.env.0.as_ref();
+        for _ in args {
+            let Some(frame) = at else { break };
+            bound.push(Rc::downgrade(frame));
+            at = frame.parent.0.as_ref();
+        }
+        self.dynamic_calls.push(DynamicCall {
+            operator: operator_address,
+            activation: activation_address,
+            args: args.to_vec(),
+            bound,
+            effects,
+        });
+        let result = self.nesting(true, |evaluator| evaluator.evaluate(body, &callee));
+        self.dynamic_calls.pop();
+        result
+    }
+
+    // Whether TLC evaluates each frame of the call stack in `Tool` and the values it builds, an
+    // application of a LAMBDA (`Tool.evalAppl`) as well, without a Java method that catches what
+    // the evaluation throws.
+    fn is_endless_application(&self) -> bool {
+        let Some(stack) = &self.call_stack else {
+            return false;
+        };
+        !stack.is_frozen
+            && stack.unfollowed.is_none()
+            && stack.frames.iter().all(|frame| {
+                let node = match frame {
+                    StackFrame::Node(node)
+                    | StackFrame::Prefix(node, _)
+                    | StackFrame::Arguments(node) => self.node(*node).0,
+                };
+                self.is_tool_frame(node)
+                    || matches!(self.kind(node), NodeKind::Apply { name, .. } if name.is_local)
+            })
+    }
+
     // Whether an operator's body is a number or a string, whose value TLC takes for the operator
     // where it is an argument (`lookup` finds the body's tool object).
     fn is_literal_body(&self, operator: &Operator) -> bool {
@@ -8640,6 +8987,10 @@ impl<'ir> Evaluator<'ir> {
     fn call_with_values(&mut self, operator: &Operator, values: &[Value]) -> Evaluated<Value> {
         if operator.params.len() != values.len() {
             return fail("an operator applied to the wrong number of arguments");
+        }
+        // A Java method applies an `OpLambdaValue` of the context it was given in.
+        if operator.dynamic.is_some() {
+            return fail("a LAMBDA a recursive definition passes itself, given to a Java method");
         }
         match operator.body {
             Body::Node(body) => {
@@ -9943,6 +10294,7 @@ impl<'ir> Evaluator<'ir> {
                 if i64::from(high) - i64::from(low) >= crate::value::MAXIMUM_INTERVAL as i64 {
                     return fail("a function over an interval too large to build");
                 }
+                let quiet = self.lazy_effects();
                 let mut values = Vec::new();
                 for key in low..=high {
                     let context = context.bind_value(name, Value::Int(key));
@@ -9959,6 +10311,9 @@ impl<'ir> Evaluator<'ir> {
                 }
                 self.note_kept_lazy(&function, is_built, is_reducible);
                 self.hold_lazy_domain(&function, lazy_domain);
+                if !is_built && self.lazy_effects() == quiet {
+                    self.hold_unbuilt(&function, name, &set, body, context);
+                }
                 return Ok(function);
             }
             // The elements of the set as TLC holds it, written, before the evaluator enumerates it.
@@ -10003,6 +10358,9 @@ impl<'ir> Evaluator<'ir> {
             let function = sorted_function(keys, values, Class::Lambda)?;
             self.note_kept_lazy(&function, is_built, is_reducible);
             self.hold_lazy_domain(&function, lazy_domain);
+            if !is_built && self.lazy_effects() == effects {
+                self.hold_unbuilt(&function, name, &set, body, context);
+            }
             // Applied while TLC keeps it lazy, the function asks its bound's set for the
             // argument, which TLC has sorted where a definition that reads no state names it.
             if let Value::Function(inner) = &function
@@ -10451,6 +10809,40 @@ impl<'ir> Evaluator<'ir> {
             sets.retain(|_, (function, _)| function.strong_count() > 0);
         }
         sets.insert(Rc::as_ptr(inner) as usize, (Rc::downgrade(inner), domain));
+    }
+
+    // Keeps with a function TLC keeps lazy, of one name, whose body had no effect as the
+    // evaluator built it, the `FcnLambdaValue` TLC holds of it (`Function::lambda`).
+    fn hold_unbuilt(
+        &mut self,
+        function: &Value,
+        name: TextId,
+        set: &Value,
+        body: NodeId,
+        context: &Context,
+    ) {
+        let Value::Function(inner) = function else {
+            return;
+        };
+        let Ok(text) = self.expression_text(body) else {
+            return;
+        };
+        *inner.lambda.borrow_mut() = Some(Rc::new(Lambda {
+            name,
+            domain: set.clone(),
+            body,
+            context: context.clone(),
+            current: self.current.clone(),
+            next: self.next.clone(),
+            level: self.level,
+            excepts: Vec::new(),
+            text: (
+                format!("[{} \\in ", self.name(name)),
+                format!(" |-> <expression {text}>]"),
+            ),
+            params: None,
+            is_in_place: false,
+        }));
     }
 
     fn note_kept_lazy(&mut self, function: &Value, is_built: bool, is_reducible: bool) {
@@ -10926,7 +11318,7 @@ impl<'ir> Evaluator<'ir> {
         is_built: bool,
     ) -> Evaluated<Value> {
         let effects = self.lazy_body_effects;
-        let value = self.function_body(body, context, is_built)?;
+        let value = held_part(self.function_body(body, context, is_built)?);
         if self.lazy_body_effects != effects {
             self.lazy_print_keys.push(key.clone());
         }
@@ -12119,7 +12511,7 @@ impl<'ir> Evaluator<'ir> {
         // function was built: `CallStackTool` evaluates the function to a copy without a source.
         // TLC evaluates the body as it prints the function (`toFcnRcd`), after the argument,
         // where the evaluator built it before: the same where either had no effect.
-        match (&result, &function) {
+        let result = match (&result, &function) {
             (Err(error), Value::Function(inner))
                 if error.message.is_none()
                     && error.reason == "applied a function outside its domain"
@@ -12129,16 +12521,56 @@ impl<'ir> Evaluator<'ir> {
                     && (self.is_kept_lazy(function_node, context)
                         || self.is_kept_lazy_except(function_node, inner, &argument)) =>
             {
-                fail_runtime(
-                    &error.reason,
-                    format!(
-                        "In applying the function\n{},\nthe first argument is:\n{}\nwhich is not in its domain.\n",
-                        format_pretty(&function),
-                        format_pretty(&argument)
-                    ),
-                )
+                let text = format!(
+                    "In applying the function\n{},\nthe first argument is:\n{}\nwhich is not in its domain.\n",
+                    format_pretty(&function),
+                    format_pretty(&argument)
+                );
+                inner.build_lambda();
+                fail_runtime(&error.reason, text)
             }
             _ => result,
+        };
+        match &function {
+            Value::Function(inner) => match inner.unbuilt_lambda() {
+                Some(lambda) => self.apply_unbuilt(&function, &lambda, &argument, result),
+                None => result,
+            },
+            _ => result,
+        }
+    }
+
+    // `FcnLambdaValue.apply` of a function TLC certainly holds unbuilt (`Function::lambda`): the
+    // body evaluated again at a key of the domain, or else, as its domain's `member` finds it,
+    // TLC's message, which prints the function as `toString` builds it (`toFcnRcd`).
+    fn apply_unbuilt(
+        &mut self,
+        function: &Value,
+        lambda: &Lambda,
+        argument: &Value,
+        found: Evaluated<Value>,
+    ) -> Evaluated<Value> {
+        match found {
+            Ok(_) => self.apply_lambda_body(lambda, argument),
+            Err(error)
+                if error.message.is_none()
+                    && error.reason == "applied a function outside its domain"
+                    && !self.is_174() =>
+            {
+                if self.member(argument, &lambda.domain)? {
+                    return fail("a function TLC keeps lazy whose domain holds a key it lacks");
+                }
+                let text = format!(
+                    "In applying the function\n{},\nthe first argument is:\n{}\nwhich is not in its domain.\n",
+                    format_pretty(function),
+                    format_pretty(argument)
+                );
+                if let Value::Function(inner) = function {
+                    inner.build_lambda();
+                }
+                fail_runtime(&error.reason, text)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -12674,7 +13106,7 @@ impl<'ir> Evaluator<'ir> {
                 at: Some(value.clone()),
                 ..context.clone()
             };
-            return self.evaluate(update, &inner);
+            return self.evaluate(update, &inner).map(held_part);
         };
         let key = step.clone();
         // `FcnLambdaValue.select`, then `takeExcept`: the EXCEPT is kept, and `@` is the
@@ -12864,6 +13296,7 @@ impl<'ir> Evaluator<'ir> {
                 function.is_domain_interval.get()
                     && function.java_class.get() == Some(Class::Plain),
             ),
+            lambda: RefCell::new(None),
         })))
     }
 
@@ -13174,10 +13607,14 @@ impl<'ir> Evaluator<'ir> {
     }
 
     fn operand_unchecked(&mut self, operand: &Operand) -> Evaluated<Value> {
-        match operand {
-            Operand::Node(node, context) => self.evaluate(*node, context),
-            Operand::Value(value) => Ok(value.clone()),
+        let value = match operand {
+            Operand::Node(node, context) => self.evaluate(*node, context)?,
+            Operand::Value(value) => value.clone(),
+        };
+        if !self.holds_operand_lambdas {
+            crate::value::forget_lambda(&value);
         }
+        Ok(value)
     }
 
     fn operand(&mut self, operand: &Operand) -> Evaluated<Value> {
@@ -13709,6 +14146,7 @@ impl<'ir> Evaluator<'ir> {
     // does, each new element the receiver of `compareTo`, or search it element by element as
     // written, each the receiver of `equals`, as TLC does.
     fn held_set(&mut self, values: Vec<Value>) -> Evaluated<Value> {
+        values.iter().for_each(crate::value::forget_lambda);
         // The constructor keeps its written elements even outside a failure replay; an
         // unnormalized membership asks each element as the equality receiver.
         match crate::value::held_set_of(values) {
@@ -13728,7 +14166,7 @@ impl<'ir> Evaluator<'ir> {
     // it is, as what uses it enumerates them (`SetPredValue.toSetEnum`): the predicate evaluated
     // on each element of the set in turn, where the evaluator didn't filter the set ahead.
     fn settle(&mut self, value: &Value) -> Evaluated<Value> {
-        Ok(self.settled(value)?.unwrap_or_else(|| value.clone()))
+        Ok(self.settled(value, false)?.unwrap_or_else(|| value.clone()))
     }
 
     fn filter_input(&mut self, set: &Value) -> Evaluated<Rc<Vec<Value>>> {
@@ -13749,7 +14187,9 @@ impl<'ir> Evaluator<'ir> {
         crate::sets::stream(set)
     }
 
-    fn settled(&mut self, value: &Value) -> Evaluated<Option<Value>> {
+    // `settle`, where `is_converted` says that what enumerates the value converts each filter
+    // (`convertAndCache`), which then prints its predicate's lines this once.
+    fn settled(&mut self, value: &Value, is_converted: bool) -> Evaluated<Option<Value>> {
         match value {
             Value::Lazy(lazy) => match &***lazy {
                 Lazy::Filter(base, predicate)
@@ -13758,6 +14198,9 @@ impl<'ir> Evaluator<'ir> {
                         && is_enumerable(base)
                         && is_finite(base).unwrap_or(false) =>
                 {
+                    if predicate.is_printing && !is_converted {
+                        return fail(PRINTING_FILTER);
+                    }
                     let mut kept = Vec::new();
                     for element in self.filter_input(base)?.iter() {
                         if self.passes(element, predicate)? {
@@ -13774,7 +14217,7 @@ impl<'ir> Evaluator<'ir> {
                 let mut range = function.range.clone();
                 let mut is_settled = false;
                 for element in &mut range {
-                    if let Some(settled) = self.settled(element)? {
+                    if let Some(settled) = self.settled(element, is_converted)? {
                         *element = settled;
                         is_settled = true;
                     }
@@ -13791,6 +14234,7 @@ impl<'ir> Evaluator<'ir> {
                         search: function.search.clone(),
                         interval: function.interval,
                         is_domain_interval: function.is_domain_interval.clone(),
+                        lambda: RefCell::new(None),
                     }))
                 }))
             }
@@ -13850,15 +14294,16 @@ impl<'ir> Evaluator<'ir> {
 
     // The elements of a finite set that pass the predicate of a filter TLC keeps lazy, as TLC's
     // enumeration of the filter finds them. None where the predicate fails, which TLC meets only
-    // as it uses the filter (`settle`). The evaluator declines a predicate with effects, which
-    // TLC has each time it enumerates it.
+    // as it uses the filter (`settle`). A predicate that prints TLC evaluates each time it
+    // enumerates the filter: the evaluator undoes what it evaluated ahead. It declines one with
+    // other effects.
     fn filter_ahead(
         &mut self,
         set: &Value,
         pattern: &Pattern,
         predicate: NodeId,
         context: &Context,
-    ) -> Evaluated<Option<Rc<Vec<Value>>>> {
+    ) -> Evaluated<Ahead> {
         if let Some(stack) = &mut self.call_stack {
             stack.plain_state_at_value_failure = Some(false);
         }
@@ -13866,16 +14311,22 @@ impl<'ir> Evaluator<'ir> {
         let cache = self.cache.clone();
         let frames = self.cached_frames.clone();
         let unshared = self.unshared;
-        let reads = self.reads;
+        let reads = (self.reads, self.register_reads);
         let captures = self.captures;
+        let call_stack = self.call_stack.clone();
         let result = self.filter_ahead_inner(set, pattern, predicate, context);
-        if rollback.has_changes() {
+        let is_printed = matches!(result, Ok(Ahead::Printed));
+        if is_printed || rollback.has_changes() {
             self.cache = cache;
             self.cached_frames = frames;
             self.unshared = unshared;
-            self.reads = reads;
+            (self.reads, self.register_reads) = reads;
             self.captures = captures;
-            result.map(|_| None)
+            if is_printed {
+                self.call_stack = call_stack;
+                return Ok(Ahead::Printed);
+            }
+            result.map(|_| Ahead::Filtered(None))
         } else {
             rollback.commit();
             result
@@ -13888,16 +14339,17 @@ impl<'ir> Evaluator<'ir> {
         pattern: &Pattern,
         predicate: NodeId,
         context: &Context,
-    ) -> Evaluated<Option<Rc<Vec<Value>>>> {
+    ) -> Evaluated<Ahead> {
         // The filter's set as TLC's `SetPredValue.Enumerator` streams it.
         let Ok(elements) = crate::sets::stream(set) else {
-            return Ok(None);
+            return Ok(Ahead::Filtered(None));
         };
         let effects = (
             self.printed.len(),
             self.register_writes,
             self.random.as_ref().map(|random| random.state()),
         );
+        let lazy_prints = self.lazy_prints.len();
         let call_stack = self.call_stack.clone();
         let mut kept = Vec::new();
         let mut is_failed = false;
@@ -13923,16 +14375,21 @@ impl<'ir> Evaluator<'ir> {
                 }
             }
         }
-        if effects
+        let (printed, writes, random) = effects;
+        if (writes, random)
             != (
-                self.printed.len(),
                 self.register_writes,
                 self.random.as_ref().map(|random| random.state()),
             )
+            || self.lazy_prints.len() != lazy_prints
         {
             return fail("a filter TLC keeps lazy whose predicate has effects");
         }
-        Ok((!is_failed).then(|| Rc::new(kept)))
+        if self.printed.len() != printed {
+            self.printed.truncate(printed);
+            return Ok(Ahead::Printed);
+        }
+        Ok(Ahead::Filtered((!is_failed).then(|| Rc::new(kept))))
     }
 
     fn tlc_get(&mut self, operand: &Operand, context: &Context) -> Evaluated<Value> {
@@ -14346,6 +14803,26 @@ impl<'ir> Evaluator<'ir> {
         if builtin.flags & Builtin::TABLE_VALUE != 0 {
             return fail("an operator's table as a value");
         }
+        let name = self.name(builtin.name);
+        // A function TLC keeps lazy that an operator takes whole, but DOMAIN (`getDomain`) and a
+        // print, which builds a copy (`deepCopy`), may be one TLC builds there (`toFcnRcd`), or
+        // whose values it shares.
+        let holds_lambdas = std::mem::replace(
+            &mut self.holds_operand_lambdas,
+            matches!(name, "DOMAIN" | "Print" | "PrintT"),
+        );
+        let result = self.builtin_forcing(index, operands, context);
+        self.holds_operand_lambdas = holds_lambdas;
+        result
+    }
+
+    fn builtin_forcing(
+        &mut self,
+        index: Index,
+        operands: &[Operand],
+        context: &Context,
+    ) -> Evaluated<Value> {
+        let builtin = &self.ir.builtins[index as usize];
         // The operations that force a lazy function their arguments hold (`force_lazy_prints`).
         // Any other leaves a lazy function whose body printed as the evaluator built it where
         // TLC prints its lines later, or never, and declines.
@@ -15163,10 +15640,13 @@ impl<'ir> Evaluator<'ir> {
                 if self.is_builtin(&operands[0], "DOMAIN") {
                     self.lazy_domains = lazy_domains;
                 }
-                // `SetPredValue.size` enumerates a filter TLC keeps lazy. A set of functions with a
-                // source that fails to enumerate throws a FingerprintException, no EvalException,
-                // which `MethodValue` reports as the method's failure.
-                let settled = self.settle(&set);
+                // `SetPredValue.size` enumerates a filter TLC keeps lazy, once (`convertAndCache`).
+                // A set of functions with a source that fails to enumerate throws a
+                // FingerprintException, no EvalException, which `MethodValue` reports as the
+                // method's failure.
+                let settled = self
+                    .settled(&set, true)
+                    .map(|settled| settled.unwrap_or_else(|| set.clone()));
                 let is_set_bound = settled.as_ref().is_err_and(|error| {
                     error.runtime_exception == RuntimeException::WrongInvocation
                 });
@@ -18539,6 +19019,13 @@ fn is_held_constructor(value: &Value) -> bool {
     matches!(value, Value::Lambda(lambda) if is_held_lambda(lambda))
 }
 
+// A value a set, a tuple, a record or a function holds: a function TLC keeps lazy may be built or
+// shared as what holds it is compared, printed or fingerprinted (`Function::forget_lambda`).
+fn held_part(value: Value) -> Value {
+    crate::value::forget_lambda(&value);
+    value
+}
+
 // Whether a value holds, below itself, a record of more than one field: anywhere where `is_kept`,
 // and otherwise inside a function the evaluator built of a constructor TLC keeps lazy.
 fn holds_inner_record(value: &Value, is_kept: bool, is_inner: bool) -> bool {
@@ -18551,7 +19038,10 @@ fn holds_inner_record(value: &Value, is_kept: bool, is_inner: bool) -> bool {
             {
                 return true;
             }
-            let is_kept = is_kept || is_kept_lazy_build(value);
+            // A function TLC certainly holds unbuilt prints the values its body gives, which the
+            // evaluator holds as it built them.
+            let is_kept =
+                function.unbuilt_lambda().is_none() && (is_kept || is_kept_lazy_build(value));
             function
                 .domain
                 .iter()
@@ -18573,6 +19063,8 @@ fn holds_inner_written_record(value: &Value) -> bool {
             return true;
         }
         match value {
+            // Nothing a FcnLambdaValue TLC holds unbuilt prints is normalized (`deepNormalize`).
+            Value::Function(function) if function.unbuilt_lambda().is_some() => false,
             Value::Function(function) => {
                 let is_record = function.class.get() == Class::Record;
                 if in_function
@@ -19209,6 +19701,7 @@ mod tests {
             text: (String::new(), String::new()),
             is_untraced: false,
             filtered: None,
+            is_printing: false,
             converted: RefCell::new(None),
         });
         {
@@ -19242,6 +19735,7 @@ mod tests {
             text: ("{x in ".into(), " : PrintT(x)}".into()),
             is_untraced: false,
             filtered: None,
+            is_printing: false,
             converted: RefCell::new(None),
         };
         let filter = Value::lazy(Lazy::Filter(Value::lazy(Lazy::Nat), Rc::new(predicate)));
@@ -19527,6 +20021,7 @@ mod tests {
                 text: ("{v in ".into(), " : TRUE}".into()),
                 is_untraced: false,
                 filtered: None,
+                is_printing: false,
                 converted: RefCell::new(Some(Rc::clone(&converted))),
             };
             frame
@@ -19550,6 +20045,151 @@ mod tests {
                 "converted filter elements must not hide a cycle"
             );
         }
+    }
+
+    #[test]
+    fn releases_cached_finite_lazy_functions_that_capture_their_binding() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/conformance/ir/tlc/tlatools/org.lamport.tlatools/test-model/suite/etest14.ir"
+        ))
+        .expect("a golden IR");
+        let mut ir = tla_ir::decode(&bytes).expect("an IR that decodes");
+        let name = ir.texts.len() as u32;
+        ir.texts.push("Alias".into());
+        let domain = ir.texts.len() as u32;
+        ir.texts.push("Domain".into());
+        let parameter = ir.texts.len() as u32;
+        ir.texts.push("k".into());
+        let mut push = |kind| {
+            let index = ir.nodes.arena.len() as u32;
+            ir.nodes.arena.push(tla_ir::Node {
+                line: 1,
+                column: 1,
+                range: None,
+                kind,
+            });
+            index
+        };
+        let zero = push(NodeKind::Number(0));
+        let set = push(NodeKind::Identifier(Name {
+            text: domain,
+            resolution: Resolution::None,
+            is_local: true,
+        }));
+        let function = push(NodeKind::FunctionConstruction {
+            is_recursive: false,
+            bounds: vec![Bound {
+                pattern: Pattern::Name(parameter),
+                set,
+            }],
+            body: zero,
+        });
+        let finite_lazy_domain = || lazy(Lazy::Subset(Value::set(vec![Value::Int(1)])));
+        let mut evaluator = Evaluator::new(&ir);
+        let mut weak_frames = Vec::new();
+        let mut escaped = Vec::new();
+        for iteration in 0..256 {
+            let bound = Context::default().bind_value(domain, finite_lazy_domain());
+            let context = bound.bind(
+                name,
+                Binding::Thunk {
+                    node: function,
+                    context: Context::default(),
+                    is_self: true,
+                },
+            );
+            let frame = lookup(&context.env, name).expect("a self-closing instance binding");
+            weak_frames.push(Rc::downgrade(&frame));
+            let value = evaluator
+                .binding(&frame, &context)
+                .expect("a captured finite lazy function");
+            let repeated = evaluator
+                .binding(&frame, &context)
+                .expect("the same captured finite lazy function");
+            let (Value::Function(first), Value::Function(second)) = (&value, &repeated) else {
+                panic!("a finite function");
+            };
+            assert!(Rc::ptr_eq(first, second));
+            assert!(
+                first.unbuilt_lambda().is_some(),
+                "finite SUBSET domain function keeps its unbuilt lambda"
+            );
+            if iteration % 64 == 0 {
+                escaped.push(value);
+            }
+        }
+        assert!(
+            evaluator.cached_frames.len() <= 16,
+            "unreachable cycles through Function::lambda are swept during one session"
+        );
+        evaluator.collect_cached_frames();
+        for (iteration, frame) in weak_frames.iter().enumerate() {
+            assert_eq!(
+                frame.upgrade().is_some(),
+                iteration % 64 == 0,
+                "only externally retained finite lazy functions keep their contexts"
+            );
+        }
+        drop(evaluator);
+        assert!(
+            weak_frames[0].upgrade().is_some(),
+            "a returned finite lazy function survives its evaluator"
+        );
+        let mut later = Evaluator::new(&ir);
+        for value in &escaped {
+            let Value::Function(target) = value else {
+                panic!("a returned function");
+            };
+            let lambda = target
+                .unbuilt_lambda()
+                .expect("an escaped finite lazy function still holds its lambda");
+            assert!(matches!(
+                later.apply_lambda(&lambda, &Value::set(Vec::new())),
+                Ok(Value::Int(0))
+            ));
+        }
+        drop(escaped);
+        assert!(
+            weak_frames.iter().all(|frame| frame.upgrade().is_none()),
+            "retained Function::lambda must not leak self-closing frames"
+        );
+        let context = Context::default()
+            .bind_value(domain, finite_lazy_domain())
+            .bind(
+                name,
+                Binding::Thunk {
+                    node: function,
+                    context: Context::default(),
+                    is_self: true,
+                },
+            );
+        let frame = lookup(&context.env, name).expect("a self-closing binding");
+        let mut evaluator = Evaluator::new(&ir);
+        let value = evaluator
+            .binding(&frame, &context)
+            .expect("a captured finite lazy function");
+        let escaped = value.clone();
+        frame
+            .cached
+            .borrow_mut()
+            .as_mut()
+            .expect("a cached value")
+            .value = Value::tuple(vec![value]);
+        let weak = Rc::downgrade(&frame);
+        drop(frame);
+        drop(context);
+        evaluator.collect_cached_frames();
+        assert!(
+            weak.upgrade().is_some(),
+            "an escaped finite lazy function keeps its self-closing frame alive"
+        );
+        drop(escaped);
+        evaluator.collect_cached_frames();
+        assert!(
+            weak.upgrade().is_none(),
+            "nested finite lazy function cycles are collected once unreachable"
+        );
     }
 
     #[test]
