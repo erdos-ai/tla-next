@@ -1,4 +1,4 @@
-# Times Prove It against Java TLC, tla-ts and tla-rs on the models in
+# Times TLA Next against Java TLC, tla-ts and tla-rs on the models in
 # js/scripts/bench-suite.json, every checker pinned: TLC built from TLC_COMMIT, tla-ts
 # by scripts/ci/tla-ts/package-lock.json, tla-rs by the cargo install below, and the toolchains by
 # scripts/ci/bootstrap.sh. It runs by hand and weekly,
@@ -15,8 +15,8 @@ name: Benchmark
         description: Only the models whose id contains this text
         default: ""
       checkers:
-        description: Comma-separated, from tlc, tlc-auto, tla-ts, tla-rs, prove-it, prove-it-aot, prove-it-bun, prove-it-node
-        default: tlc,tlc-auto,tla-ts,tla-rs,prove-it,prove-it-aot,prove-it-node
+        description: Comma-separated, from tlc, tlc-auto, tla-ts, tla-rs, tla-next, tla-next-aot, tla-next-bun, tla-next-node
+        default: tlc,tlc-auto,tla-ts,tla-rs,tla-next,tla-next-aot,tla-next-node
       timeout:
         description: Seconds before one run of a checker is stopped
         default: "300"
@@ -77,7 +77,7 @@ jobs:
           export JAVA_HOME
           unset ANT_HOME
           ant --noconfig -f "$tlaplus/tlatools/org.lamport.tlatools/customBuild.xml" compile dist
-      - name: Build Prove It
+      - name: Build TLA Next
         run: |
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh bun node rust):$PATH"
@@ -97,7 +97,7 @@ jobs:
         env:
           RUNS: ${{ inputs.runs || '5' }}
           FILTER: ${{ inputs.filter || '' }}
-          CHECKERS: ${{ inputs.checkers || 'tlc,tlc-auto,tla-ts,tla-rs,prove-it,prove-it-aot,prove-it-node' }}
+          CHECKERS: ${{ inputs.checkers || 'tlc,tlc-auto,tla-ts,tla-rs,tla-next,tla-next-aot,tla-next-node' }}
           TIMEOUT: ${{ inputs.timeout || '300' }}
           SUITE: ${{ inputs.suite || 'bench-suite.json' }}
         run: |
@@ -109,7 +109,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/benchmark"
           cd js
           # The checkers that run dist/cli.js, under Node and Bun, check with the addon built above.
-          export PROVE_IT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/prove-it-engine.node"
+          export TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/tla-next-engine.node"
           status=0
           bun scripts/bench-suite.ts --runs "$RUNS" --checkers "$CHECKERS" --timeout "$TIMEOUT" \
             --suite "$SUITE" \

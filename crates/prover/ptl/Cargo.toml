@@ -1,6 +1,6 @@
 [package]
 name = "prove-ptl"
-description = "Prove It's decider for the propositional temporal logic tlapm sends LS4"
+description = "TLA Next's decider for the propositional temporal logic tlapm sends LS4"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

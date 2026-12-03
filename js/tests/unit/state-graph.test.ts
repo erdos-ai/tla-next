@@ -87,13 +87,13 @@ const runCli = (args: string[]) =>
 const getDeclined = (args: string[]) => {
   const result = runCli(args);
   expect(result.status).toBe(1);
-  return /^prove-it: not native yet: (.*)$/m.exec(result.stderr)?.[1];
+  return /^tla-next: not native yet: (.*)$/m.exec(result.stderr)?.[1];
 };
 
 describe("the CLI takes TLC's -dump flag", () => {
   // TLC's graph at d8fb231 under -fp 0, which its fingerprints name the nodes by.
   it("adds the extension of the format to the file name, and writes the dot graph", () => {
-    const directory = mkdtempSync(join(tmpdir(), "prove-it-dump-"));
+    const directory = mkdtempSync(join(tmpdir(), "tla-next-dump-"));
     const dotted = runCli([
       "-noGenerateSpecTE",
       "-fp",

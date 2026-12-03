@@ -1,8 +1,8 @@
 # The debugger (`-debugger`)
 
-Run `prove-it -debugger Counter.tla` and attach a TLA+ debugger client to port 4712. TLC's
+Run `tla-next -debugger Counter.tla` and attach a TLA+ debugger client to port 4712. TLC's
 optional argument accepts `port=N`, `nosuspend` and `nohalt`, separated by commas. For
-example, `prove-it -debugger port=5000,nosuspend Counter.tla` starts checking immediately.
+example, `tla-next -debugger port=5000,nosuspend Counter.tla` starts checking immediately.
 By default the first evaluation waits for a client, and a violation or evaluation error halts
 the checking thread. `nohalt` disables those exception stops by default. The listener
 prints its actual port on stdout, including when given `port=0`.
@@ -15,7 +15,7 @@ The reference implementations are `tlc2.tool.impl.DebugTool`, `tlc2.debug.TLCDeb
 - The engine compiler instruments a debugged expression with its IR node and the bindings
   visible there. The evaluator enters the frame before running the expression and leaves it
   after evaluation. The checker supplies the states on the path to a violation.
-- `prove-it-check/src/debug.rs` connects those events to the adapter. Source positions come
+- `tla-next-check/src/debug.rs` connects those events to the adapter. Source positions come
   from the front end. The selected frame supplies the unprimed and primed state and local
   bindings for inspection and evaluation. Watch and REPL expressions can call operators
   declared by an enclosing `LET`. The Constants scope includes pure constant definitions
@@ -43,7 +43,7 @@ The reference implementations are `tlc2.tool.impl.DebugTool`, `tlc2.debug.TLCDeb
 - The CLI forwards checker output as DAP `output` events. A newly attached client receives
   the output buffered since the listener started.
 
-The native CLI integration tests in `crates/prove-it-cli/tests` launch the executable and
+The native CLI integration tests in `crates/tla-next-cli/tests` launch the executable and
 exchange DAP messages over a TCP socket.
 
 ## Remaining upstream features

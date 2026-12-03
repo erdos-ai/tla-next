@@ -246,10 +246,10 @@ fn decline<T>(what: impl Display) -> Compiling<T> {
 /// Settings that change how compiled code caches, never what it computes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
-    /// PROVE_IT_MEMO=off: no memo table, epoch cache or value computed once, and no set kept
+    /// TLA_NEXT_MEMO=off: no memo table, epoch cache or value computed once, and no set kept
     /// that passed a test of its elements (`Machine::holds_all`).
     pub is_memo_off: bool,
-    /// PROVE_IT_EPOCH_CHECK=1: evaluate again on each hit of an epoch cache, or of a memo table
+    /// TLA_NEXT_EPOCH_CHECK=1: evaluate again on each hit of an epoch cache, or of a memo table
     /// keyed by the values of names bound once (`Machine::lookup_through`), and panic if the
     /// value differs; test again each element `Machine::holds_all` passes over, and panic if it
     /// doesn't pass.

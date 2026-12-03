@@ -85,8 +85,8 @@ describe("checkAllSources", () => {
     });
   });
 });
-const BINARY = join(dirname(getBuiltAddon() ?? ""), "bin", "prove-it");
-const JARS = join(import.meta.dirname, "../../../crates/prove-it-check/fixtures");
+const BINARY = join(dirname(getBuiltAddon() ?? ""), "bin", "tla-next");
+const JARS = join(import.meta.dirname, "../../../crates/tla-next-check/fixtures");
 
 interface Case {
   name: string;
@@ -147,7 +147,7 @@ const CASES: Case[] = [
 
 // The fixture copied into a directory of its own, with the case's files written and removed.
 const getDirectory = (test: Case) => {
-  const directory = mkdtempSync(join(tmpdir(), "prove-it-check-sources-"));
+  const directory = mkdtempSync(join(tmpdir(), "tla-next-check-sources-"));
   cpSync(join(FIXTURES, test.fixture), directory, { recursive: true });
   Object.entries(test.files ?? {}).forEach(([name, text]) =>
     writeFileSync(join(directory, name), text),
@@ -207,7 +207,7 @@ const checkWithBinary = (directory: string, args: string[]) => {
     args.map((arg) => (arg.endsWith(".tla") ? getSpecPath(directory, [arg]) : arg)),
     { cwd: directory, encoding: "utf8", env: { ...process.env, TZ: "UTC" } },
   );
-  const declined = /^prove-it: not native yet: (.*)$/m.exec(run.stderr);
+  const declined = /^tla-next: not native yet: (.*)$/m.exec(run.stderr);
   return declined
     ? `declined: ${declined[1]}`
     : getTranscript(String(run.status), run.stdout, run.stderr);
@@ -311,10 +311,10 @@ describe("checkSources", () => {
   });
 
   // WebAssembly's frames are on the host's stack, so its engine stops recursing sooner.
-  it.if(process.env.PROVE_IT_ENGINE_WASM !== undefined)(
+  it.if(process.env.TLA_NEXT_ENGINE_WASM !== undefined)(
     "declines recursion deeper than WebAssembly's stack holds, where the addon recurses",
     () => {
-      const directory = mkdtempSync(join(tmpdir(), "prove-it-check-sources-"));
+      const directory = mkdtempSync(join(tmpdir(), "tla-next-check-sources-"));
       writeFileSync(
         join(directory, "Deep.tla"),
         "---- MODULE Deep ----\nEXTENDS Naturals\nRECURSIVE F(_)\nF(n) == IF n = 0 THEN 0 ELSE 1 + F(n - 1)\nVARIABLE x\nInit == x = 0\nNext == x < 1 /\\ x' = F(5000) - 4999\n====\n",

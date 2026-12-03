@@ -8,9 +8,9 @@ const PACKAGE_DIRECTORY = join(import.meta.dirname, "..");
 const OUT_DIRECTORY = join(PACKAGE_DIRECTORY, "dist");
 
 const LICENSE_BANNER = `/**
- * @license prove-it
+ * @license tla-next
  *
- * Copyright (c) Aiden Bai and Prove It contributors
+ * Copyright (c) Aiden Bai and TLA Next contributors
  *
  * This source code is licensed under the MIT license found in the
  * LICENSE file in the root directory of this source tree.

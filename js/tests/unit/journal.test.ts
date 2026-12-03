@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { appendJournal, readJournal, repairJournal } from "../../scripts/journal";
 
-const directory = mkdtempSync(join(tmpdir(), "prove-it-journal-"));
+const directory = mkdtempSync(join(tmpdir(), "tla-next-journal-"));
 const path = join(directory, "journal.jsonl");
 
 afterEach(() => rmSync(path, { force: true }));

@@ -1,21 +1,21 @@
-# Prove It
+# TLA Next
 
-Prove It is a dependency-free, blazingly fast TLA+ toolkit without the JVM. It is a drop-in replacement for TLC, SANY, `tlapm`, PlusCal (`pcal.trans`), TLATeX, and TLC's REPL: it takes their options and prints what they print, byte for byte. On one worker it runs 4 to 31 times faster than TLC.
+TLA Next is a dependency-free, blazingly fast TLA+ toolkit without the JVM. It is a drop-in replacement for TLC, SANY, `tlapm`, PlusCal (`pcal.trans`), TLATeX, and TLC's REPL: it takes their options and prints what they print, byte for byte. On one worker it runs 4 to 31 times faster than TLC.
 
 ```shell
-bun add @atemp/prove-it
+bun add tla-next
 ```
 
 ```shell
-prove-it Spec.tla            # TLC's options
-prove-it tlapm Module.tla    # tlapm's options
+tla-next Spec.tla            # TLC's options
+tla-next tlapm Module.tla    # tlapm's options
 ```
 
 ## Speed
 
 Wall-clock time for a whole run, startup included, as the median of five runs on a 4-core machine. Every timed cell reports TLC's verdict, distinct states, depth and generated states.
 
-| Model | Distinct states | TLC, 1 worker | TLC, 4 workers | tla-ts | tla-rs | Prove It, 1 worker | Prove It, 4 workers | Prove It over TLC, 1 worker each |
+| Model | Distinct states | TLC, 1 worker | TLC, 4 workers | tla-ts | tla-rs | TLA Next, 1 worker | TLA Next, 4 workers | TLA Next over TLC, 1 worker each |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | btree/MCbtree | 374,727 | 22.31 s | 7.39 s | 9.35 s | fails | 0.72 s | 0.28 s | 31x |
 | lamport_mutex/MCLamportMutex | 724,274 | 9.66 s | 4.96 s | 12.92 s | 130.44 s | 2.25 s | 1.02 s | 4x |
@@ -28,13 +28,13 @@ Wall-clock time for a whole run, startup included, as the median of five runs on
 | ReadersWriters/MC (liveness) | 21,527 | 1.65 s | 1.39 s | 1.86 s | fails | 0.09 s | 0.10 s | 19x |
 | ewd426/TokenRing (liveness) | 46,656 | 1.39 s | 1.11 s | 1.57 s | 0.99 s | 0.20 s | 0.12 s | 7x |
 
-Over the eight models that take TLC more than two seconds, Prove It on one worker is 10 times faster than TLC on one worker at the geometric mean, and 2 to 10 times faster than TLC on all four cores. On the smallest models, where TLC takes about half a second, the ratio reaches 44 times, but most of that is the JVM starting.
+Over the eight models that take TLC more than two seconds, TLA Next on one worker is 10 times faster than TLC on one worker at the geometric mean, and 2 to 10 times faster than TLC on all four cores. On the smallest models, where TLC takes about half a second, the ratio reaches 44 times, but most of that is the JVM starting.
 
-Prove It gains less from more workers than it should on models this small: four workers are 1.5 times faster than one at the geometric mean, and no faster on Paxos_MC and ReadersWriters.
+TLA Next gains less from more workers than it should on models this small: four workers are 1.5 times faster than one at the geometric mean, and no faster on Paxos_MC and ReadersWriters.
 
 Larger models, as the median of three runs on a 16-core machine. tla-ts and tla-rs run on one worker, and a run is stopped after 300 seconds.
 
-| Model | Distinct states | TLC, 1 worker | TLC, 16 workers | tla-ts | tla-rs | Prove It, 1 worker | Prove It, 16 workers | Prove It over TLC, 1 worker each |
+| Model | Distinct states | TLC, 1 worker | TLC, 16 workers | tla-ts | tla-rs | TLA Next, 1 worker | TLA Next, 16 workers | TLA Next over TLC, 1 worker each |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | mongodb/MCExactInitialSync | 9,610,407 | 98.33 s | 17.71 s | 93.81 s | over 300 s | 13.45 s | 3.33 s | 7x |
 | cf1s-folklore/cf1s_folklore | 2,057,174 | 134.47 s | 13.39 s | 116.34 s | 167.90 s | 6.53 s | 2.71 s | 21x |
@@ -47,20 +47,20 @@ Larger models, as the median of three runs on a 16-core machine. tla-ts and tla-
 | SimplifiedFastPaxos/FastPaxos | 25,617 | 21.68 s | 2.21 s | 63.91 s | fails | 1.44 s | 1.43 s | 15x |
 | ccf consensus/MCabs | 349 | 34.55 s | 3.49 s | 92.33 s | fails | 10.34 s | 10.40 s | 3x |
 
-Over the fifteen models of this suite, Prove It on one worker is 12 times faster than TLC on one worker at the geometric mean, and on sixteen workers it is 5 times faster than TLC on sixteen. It also uses less memory: 907 MB against TLC's 1,748 MB on the largest model. Sixteen workers are 2.6 times faster than one at the geometric mean, and no faster on models with few states and expensive steps: on MCabs, TLC on sixteen workers is 3 times faster than Prove It.
+Over the fifteen models of this suite, TLA Next on one worker is 12 times faster than TLC on one worker at the geometric mean, and on sixteen workers it is 5 times faster than TLC on sixteen. It also uses less memory: 907 MB against TLC's 1,748 MB on the largest model. Sixteen workers are 2.6 times faster than one at the geometric mean, and no faster on models with few states and expensive steps: on MCabs, TLC on sixteen workers is 3 times faster than TLA Next.
 
 TLC is built from `tlaplus/tlaplus` d8fb231 and runs on JDK 21, [tla-ts](https://github.com/aidenybai/tla-ts) is 0.0.10 on one worker under Node 24, and [tla-rs](https://github.com/fabracht/tla-rs) is 0.24.11, which has no parallel mode. tla-rs fails five of the models in the first table: two do not parse, two stop on an evaluation error, and one was killed at 15.6 GB of memory. The machines are Depot `depot-ubuntu-24.04-4` and `depot-ubuntu-24.04-16` runners (AMD EPYC 9R45, 16 GB and 63 GB). The first benchmark runs weekly on eighteen models; [`.depot/README.md`](https://github.com/williamwmarx/prove-it/blob/main/.depot/README.md#benchmark) describes it and how to run it.
 
 ## What to expect
 
-**The same answer as TLC.** Prove It is compared against recorded TLC output on the `tlaplus/Examples` corpus and TLC's own tests. Where it cannot yet match TLC on a spec, it says so and stops with `prove-it: not native yet: <reason>` rather than print something different.
+**The same answer as TLC.** TLA Next is compared against recorded TLC output on the `tlaplus/Examples` corpus and TLC's own tests. Where it cannot yet match TLC on a spec, it says so and stops with `tla-next: not native yet: <reason>` rather than print something different.
 
 **Nothing to install but the package.** The engine is Rust. npm installs a native build for Linux (x64 and arm64, glibc and musl), macOS (arm64 and x64) and Windows (x64), and the package carries a WebAssembly build for the browser and every other platform.
 
 ## As a library
 
 ```ts
-import { check } from "@atemp/prove-it";
+import { check } from "tla-next";
 
 const result = await check({
   source: `---- MODULE Counter ----
@@ -81,7 +81,7 @@ violation.states.map((state) => state.variables.x.text); // ["0", "1", "2", "3"]
 
 Each violation or error TLC reports carries its message's code and text, and the behavior TLC prints with it. Each state gives every variable as TLC prints it (`text`) and as plain data (`value`): booleans, integers and strings as themselves, a sequence or tuple as an array, a record as an object, and, tagged, a set as `{ "@set": [...] }`, any other function as `{ "@function": [[key, value], ...] }`, a model value as `{ "@model": name }` and a set or function TLC keeps lazy, such as `Nat`, as `{ "@lazy": text }`, where `text` is exactly TLC's text of it before its pretty printer breaks the lines. Where the data can't be exactly TLC's, or holds more than 1,000,000 elements, `value` is `null`.
 
-`onPrint` receives what the spec prints once the check ends, in order, rather than as the spec prints it. What the spec prints while TLC rebuilds a trace isn't in the result. `onProgress` receives the points of the search at which TLC prints a message, once the check ends, in order among what the spec printed, rather than as the search reaches them. Where the native check doesn't take a model yet, `check` throws `TlaUnsupportedError` with `not native yet: <reason>`, and the CLI prints `prove-it: not native yet: <reason>` and exits 1.
+`onPrint` receives what the spec prints once the check ends, in order, rather than as the spec prints it. What the spec prints while TLC rebuilds a trace isn't in the result. `onProgress` receives the points of the search at which TLC prints a message, once the check ends, in order among what the spec printed, rather than as the search reaches them. Where the native check doesn't take a model yet, `check` throws `TlaUnsupportedError` with `not native yet: <reason>`, and the CLI prints `tla-next: not native yet: <reason>` and exits 1.
 
 `prove` checks a module's proofs the same way. Both run in Node, Bun and the browser.
 
@@ -101,7 +101,7 @@ bun run format:check
 
 ## Credits
 
-Prove It began as a fork of [tla-ts](https://github.com/aidenybai/tla-ts) by Aiden Bai. Its semantics follow TLC, SANY and tlapm, and its provers are ports of Zenon, Isabelle/TLA+ and Z3; see [`THIRD_PARTY_NOTICES.md`](https://github.com/williamwmarx/prove-it/blob/main/THIRD_PARTY_NOTICES.md).
+TLA Next began as a fork of [tla-ts](https://github.com/aidenybai/tla-ts) by Aiden Bai. Its semantics follow TLC, SANY and tlapm, and its provers are ports of Zenon, Isabelle/TLA+ and Z3; see [`THIRD_PARTY_NOTICES.md`](https://github.com/williamwmarx/prove-it/blob/main/THIRD_PARTY_NOTICES.md).
 
 ## License
 

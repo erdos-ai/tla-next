@@ -55,7 +55,7 @@ const runCli = (directory: string, name: string, args: string[] = []) =>
 // Asserts that the CLI declined the run for `reason`.
 const expectDeclined = (result: ReturnType<typeof spawnSync>, reason: string) => {
   expect(result.status).toBe(1);
-  expect(/^prove-it: not native yet: (.*)$/m.exec(String(result.stderr))?.[1]).toBe(reason);
+  expect(/^tla-next: not native yet: (.*)$/m.exec(String(result.stderr))?.[1]).toBe(reason);
 };
 
 const getStateLines = (output: string) =>
@@ -501,7 +501,7 @@ describe("the CLI reports results like TLC", () => {
     const result = runCli("water-jugs", "WaterJugs", ["-dumpTrace", "json", path]);
     expect(result.status).toBe(1);
     expect(result.stderr).toBe(
-      "prove-it: not native yet: the engine stopped: an invariant violated: -dumpTrace into a directory that doesn't exist\n",
+      "tla-next: not native yet: the engine stopped: an invariant violated: -dumpTrace into a directory that doesn't exist\n",
     );
   });
 
@@ -667,7 +667,7 @@ describe("the CLI reports results like TLC", () => {
     const lines = result.stdout.split("\n");
     expect(lines[0]).toMatch(/^TLC2 Version \d+\.\d+\.\d+ \(rev: tla-ts\)$/);
     expect(lines[1]).toMatch(
-      /^Running breadth-first search Model-Checking with fp 0 and seed 7 with 2 workers on \d+ cores with \d+MB heap and 0MB offheap memory \[pid: \d+\] \(.+, prove-it native 64bit, MemFPSet, MemStateQueue\)\.$/,
+      /^Running breadth-first search Model-Checking with fp 0 and seed 7 with 2 workers on \d+ cores with \d+MB heap and 0MB offheap memory \[pid: \d+\] \(.+, tla-next native 64bit, MemFPSet, MemStateQueue\)\.$/,
     );
     expect(lines[2]).toBe(`Parsing file ${realpathSync(join(directory, "Success.tla"))}`);
     // TLC's trace exploration spec adds _TLCTrace to the modules the spec extends.
@@ -790,7 +790,7 @@ const XML_EXPORT_FAILURES = [
   [
     "DefineStep.tla",
     1,
-    ["prove-it: not native yet: SANY's XMLExporter of the stack traces of XMLExporter's exception"],
+    ["tla-next: not native yet: SANY's XMLExporter of the stack traces of XMLExporter's exception"],
   ],
   [
     "FormFeed.tla",
@@ -860,7 +860,7 @@ describe("the CLI prints SANY's report as tla-front writes it", () => {
   // SANY's error corpus E4243_1_Required_0_Provided: TLC reports the substitute's arity, then the
   // constant it must substitute for.
   it.each([[[]], [["-tool"]]])("with %p", (args) => {
-    const directory = mkdtempSync(join(tmpdir(), "prove-it-sany-"));
+    const directory = mkdtempSync(join(tmpdir(), "tla-next-sany-"));
     copies.push(directory);
     writeFileSync(
       join(directory, "Substitute.tla"),
@@ -881,7 +881,7 @@ describe("the CLI prints SANY's report as tla-front writes it", () => {
 describe("the CLI exports XML like SANY's XMLExporter", () => {
   // SANY reads WF_B(A)(Act) with the subscript B(A).
   it("exports a spec with a subscript that applies an operator, as SANY's corpus FairnessTest", () => {
-    const directory = mkdtempSync(join(tmpdir(), "prove-it-xml-"));
+    const directory = mkdtempSync(join(tmpdir(), "tla-next-xml-"));
     copies.push(directory);
     writeFileSync(
       join(directory, "Fair.tla"),
@@ -974,7 +974,7 @@ describe("the CLI takes the TLC that -Dtla-ts.tlc names", () => {
       ]);
       expect(result.status).toBe(1);
       expect(result.stdout).toBe("");
-      expect(result.stderr).toBe("prove-it: not native yet: TLC 1.7.4\n");
+      expect(result.stderr).toBe("tla-next: not native yet: TLC 1.7.4\n");
     }
   });
 
@@ -1117,7 +1117,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     const result = runTlapm("obligations", ["-N", "--line", "3", "Omit.tla"]);
     expect(result.status).toBe(0);
     expect(result.stdout).toMatch(
-      /^\n\\\* TLAPM version 9ed0376\n\\\* launched at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d with command line:\n\\\* prove-it tlapm -N --line 3 Omit\.tla\n\n$/,
+      /^\n\\\* TLAPM version 9ed0376\n\\\* launched at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d with command line:\n\\\* tla-next tlapm -N --line 3 Omit\.tla\n\n$/,
     );
   });
 
@@ -1158,7 +1158,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
       expect(result.status).toBe(1);
       expect(result.stdout).toBe("");
       expect(result.stderr).toBe(
-        `prove-it: not native yet: the backtrace tlapm prints as it ends with ${exception}\n`,
+        `tla-next: not native yet: the backtrace tlapm prints as it ends with ${exception}\n`,
       );
     },
   );
@@ -1224,7 +1224,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
       "D.tla",
     ]);
     expect(toolbox.stderr).toBe(
-      "prove-it: not native yet: toolbox messages of two decisions in flight at once, whose order depends on timing\n",
+      "tla-next: not native yet: toolbox messages of two decisions in flight at once, whose order depends on timing\n",
     );
   });
 
@@ -1263,13 +1263,13 @@ describe("tlapm -N prints obligations as tlapm does", () => {
       const result = runTlapm("obligations", [
         "-N",
         "--cache-dir",
-        "/proc/prove-it-tlapm",
+        "/proc/tla-next-tlapm",
         "Proofs.tla",
       ]);
       expect(result.status).toBe(1);
       expect(result.stdout).toBe("");
       expect(result.stderr).toBe(
-        "prove-it: not native yet: a directory tlapm can't make: /proc/prove-it-tlapm\n",
+        "tla-next: not native yet: a directory tlapm can't make: /proc/tla-next-tlapm\n",
       );
     },
   );
@@ -1310,7 +1310,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     );
     const result = runTlapmIn(directory, ["M.tla"]);
     expect(result.stderr).toBe(
-      `prove-it: not native yet: a byte that isn't UTF-8 outside a comment in ${path}\n`,
+      `tla-next: not native yet: a byte that isn't UTF-8 outside a comment in ${path}\n`,
     );
     expect(result.stdout).toBe("");
     expect(result.status).toBe(1);
@@ -1357,7 +1357,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     expect(result.status).toBe(1);
     expect(result.stdout).toBe("");
     expect(result.stderr).toBe(
-      'prove-it: not native yet: the backtrace tlapm prints as it ends with Failure("Module.Parser.parse_file")\n',
+      'tla-next: not native yet: the backtrace tlapm prints as it ends with Failure("Module.Parser.parse_file")\n',
     );
   });
 
@@ -1405,7 +1405,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     ]);
     if (isDeclined) {
       expect(result.stderr).toBe(
-        "prove-it: not native yet: a byte that isn't UTF-8 outside a comment in M.tla\n",
+        "tla-next: not native yet: a byte that isn't UTF-8 outside a comment in M.tla\n",
       );
       expect(result.status).toBe(1);
     } else {
@@ -1428,7 +1428,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     );
     const result = runTlapmIn(directory, ["-N", "M.tla"]);
     expect(result.stderr).toBe(
-      "prove-it: not native yet: a byte that isn't UTF-8 outside a comment in ./Lib.tla\n",
+      "tla-next: not native yet: a byte that isn't UTF-8 outside a comment in ./Lib.tla\n",
     );
     expect(result.status).toBe(1);
   });
@@ -1463,7 +1463,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     const result = runTlapmIn(directory, ["-N", "--toolbox", "0", "0", "--printallobs", "M.tla"]);
     if (isDeclined) {
       expect(result.stderr).toBe(
-        "prove-it: not native yet: a byte that isn't UTF-8 outside a comment in M.tla\n",
+        "tla-next: not native yet: a byte that isn't UTF-8 outside a comment in M.tla\n",
       );
       expect(result.status).toBe(1);
     } else {
@@ -1519,7 +1519,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     );
     const result = runTlapmIn(directory, ["-N", "M.tla"]);
     expect(result.stderr).toBe(
-      "prove-it: not native yet: a byte that isn't UTF-8 outside a comment in one of M.tla, ./Lib.tla\n",
+      "tla-next: not native yet: a byte that isn't UTF-8 outside a comment in one of M.tla, ./Lib.tla\n",
     );
     expect(result.status).toBe(1);
   });
@@ -1541,7 +1541,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     const result = runTlapmIn(directory, ["-N", "M.tla"]);
     if (isDeclined) {
       expect(result.stderr).toBe(
-        "prove-it: not native yet: a byte that isn't UTF-8 outside a comment in M.tla\n",
+        "tla-next: not native yet: a byte that isn't UTF-8 outside a comment in M.tla\n",
       );
       expect(result.status).toBe(1);
     } else {
@@ -1559,7 +1559,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     );
     const result = runTlapmIn(directory, ["-N", "M.tla"]);
     expect(result.stderr).toBe(
-      'prove-it: not native yet: the backtrace tlapm prints as it ends with Failure("Module.Parser.parse_file")\n',
+      'tla-next: not native yet: the backtrace tlapm prints as it ends with Failure("Module.Parser.parse_file")\n',
     );
     expect(result.stdout).toBe("");
     expect(result.status).toBe(1);
@@ -1584,7 +1584,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     const result = runTlapmIn(directory, ["-N", "M.tla"]);
     if (isDeclined) {
       expect(result.stderr).toBe(
-        "prove-it: not native yet: a byte that isn't UTF-8 outside a comment in M.tla\n",
+        "tla-next: not native yet: a byte that isn't UTF-8 outside a comment in M.tla\n",
       );
       expect(result.status).toBe(1);
     } else {
@@ -1685,7 +1685,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
     );
     const result = runTlapmIn(directory, ["-N", "M.tla"]);
     expect(result.stderr).toBe(
-      "prove-it: not native yet: a byte that isn't UTF-8 outside a comment in M.tla\n",
+      "tla-next: not native yet: a byte that isn't UTF-8 outside a comment in M.tla\n",
     );
     expect(result.status).toBe(1);
   });
@@ -1697,7 +1697,7 @@ describe("tlapm -N prints obligations as tlapm does", () => {
 // over that cache, and .nofp and .cleanfp to stdout with --nofp and --cleanfp.
 const readRecording = (name: string) => readFileSync(join(FIXTURES, "tlapm-cli", name), "utf8");
 
-describe("tlapm proves with Prove It's provers and prints what tlapm prints", () => {
+describe("tlapm proves with TLA Next's provers and prints what tlapm prints", () => {
   // The time each backend took varies from run to run.
   const withoutTimeUsed = (output: string) =>
     output.replaceAll(/time-used: [\d.]+ \(\d+%\)/g, "time-used: <time>");
@@ -1726,7 +1726,7 @@ describe("tlapm proves with Prove It's provers and prints what tlapm prints", ()
     const result = runTlapm("tlapm-cli", ["--threads", "1", "--toolbox", "0", "0", "Failures.tla"]);
     expect(result.status).toBe(0);
     expect(result.stdout).toMatch(
-      /^\n\\\* TLAPM version 9ed0376\n\\\* launched at [\d-]+ [\d:]+ with command line:\n\\\* prove-it tlapm --threads 1 --toolbox 0 0 Failures\.tla\n\n(Zenon error: exhausted search space without finding a proof\n){2}\(\* created new "\.tlacache\/Failures\.tlaps\/Failures\.thy" \*\)\n\(\* fingerprints written in "\.tlacache\/Failures\.tlaps\/fingerprints" \*\)\n$/,
+      /^\n\\\* TLAPM version 9ed0376\n\\\* launched at [\d-]+ [\d:]+ with command line:\n\\\* tla-next tlapm --threads 1 --toolbox 0 0 Failures\.tla\n\n(Zenon error: exhausted search space without finding a proof\n){2}\(\* created new "\.tlacache\/Failures\.tlaps\/Failures\.thy" \*\)\n\(\* fingerprints written in "\.tlacache\/Failures\.tlaps\/fingerprints" \*\)\n$/,
     );
     expect(withoutTimeUsed(result.stderr)).toBe(withoutTimeUsed(readRecording("Failures.toolbox")));
   });
@@ -1740,7 +1740,7 @@ describe("tlapm proves with Prove It's provers and prints what tlapm prints", ()
   it("declines the tlapm options it doesn't support", () => {
     const result = runTlapm("obligations", ["-C", "Proofs.tla"]);
     expect(result.status).toBe(1);
-    expect(result.stderr).toBe("prove-it: not native yet: the tlapm option -C\n");
+    expect(result.stderr).toBe("tla-next: not native yet: the tlapm option -C\n");
   });
 });
 

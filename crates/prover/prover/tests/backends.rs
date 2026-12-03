@@ -1,4 +1,3 @@
-use prove_it_prover::{Limits, Verdict, decide};
 use prove_obligations::errors::ObligationError;
 use prove_obligations::expression::{
     Builtin, Expr, ExprCore, Level, Sequent, Time, Visibility, apply_builtin, expr, get_fact,
@@ -9,6 +8,7 @@ use prove_obligations::isabelle::encode::encode_isabelle;
 use prove_obligations::ship::encode_for_backend;
 use prove_obligations::smt::rewrite::EncodingSession;
 use prove_obligations::zenon::encode::encode_zenon;
+use tla_next_prover::{Limits, Verdict, decide};
 
 fn irregular_equality(index: isize) -> Expr {
     let args = vec![

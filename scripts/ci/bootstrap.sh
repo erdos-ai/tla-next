@@ -14,7 +14,7 @@
 # scripts/verification/toolchains.json.
 set -eu
 
-root=${RUNNER_TEMP:-${TMPDIR:-/tmp}}/prove-it-tools
+root=${RUNNER_TEMP:-${TMPDIR:-/tmp}}/tla-next-tools
 
 die() {
   printf 'bootstrap: %s\n' "$1" >&2

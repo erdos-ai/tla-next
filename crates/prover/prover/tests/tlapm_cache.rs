@@ -5,8 +5,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use prove_it_prover::tlapm_cache::{FingerprintTable, KnownResults, LocalTime, load_fingerprints};
 use prove_obligations::marshal::{MarshalValue, read_marshaled, write_marshaled};
+use tla_next_prover::tlapm_cache::{FingerprintTable, KnownResults, LocalTime, load_fingerprints};
 
 const VERSION: &str = "tla-ts 0.3.0";
 
@@ -34,7 +34,7 @@ fn from_hex(text: &str) -> Vec<u8> {
 
 fn temporary(name: &str) -> PathBuf {
     let directory =
-        std::env::temp_dir().join(format!("prove-it-tlapm-cache-{}", std::process::id()));
+        std::env::temp_dir().join(format!("tla-next-tlapm-cache-{}", std::process::id()));
     fs::create_dir_all(&directory).expect("a temporary directory");
     directory.join(name)
 }

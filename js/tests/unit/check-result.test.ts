@@ -261,9 +261,9 @@ describe("check's result", () => {
   });
 
   it("logs a check the native check declines once, with what it reads", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "prove-it-check-log-"));
+    const directory = mkdtempSync(join(tmpdir(), "tla-next-check-log-"));
     const logPath = join(directory, "checks.jsonl");
-    process.env.PROVE_IT_CHECK_LOG = logPath;
+    process.env.TLA_NEXT_CHECK_LOG = logPath;
     // TLC fails in the body of the function it keeps lazy as it fingerprints the successor, which
     // the native check declines.
     const source =
@@ -280,7 +280,7 @@ describe("check's result", () => {
         }),
       ).rejects.toBeInstanceOf(TlaUnsupportedError);
     } finally {
-      delete process.env.PROVE_IT_CHECK_LOG;
+      delete process.env.TLA_NEXT_CHECK_LOG;
     }
     const entries = readFileSync(logPath, "utf8")
       .trim()
@@ -322,13 +322,13 @@ describe("check's result", () => {
 
   // TLC reports the search's progress every minute, and the native check reports one event for
   // each report its search made, with the counts it printed, once the check ends.
-  // PROVE_IT_TEST_PROGRESS_AT has the native search report it once, at the level's state it
+  // TLA_NEXT_TEST_PROGRESS_AT has the native search report it once, at the level's state it
   // names.
   it("reports the search's progress where the native search reports it", async () => {
     const settings = {
-      PROVE_IT_TEST_PROGRESS_AT: "6000",
-      PROVE_IT_WORKERS: "4",
-      PROVE_IT_SHARED_LEVEL: "1",
+      TLA_NEXT_TEST_PROGRESS_AT: "6000",
+      TLA_NEXT_WORKERS: "4",
+      TLA_NEXT_SHARED_LEVEL: "1",
     };
     Object.assign(process.env, settings);
     try {

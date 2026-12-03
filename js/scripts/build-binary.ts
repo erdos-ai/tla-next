@@ -40,7 +40,7 @@ if (engine === undefined) {
 }
 
 const isAheadOfTime = process.argv.includes("--aot");
-const outfile = join(PACKAGE_DIRECTORY, isAheadOfTime ? "dist/prove-it-aot" : "dist/prove-it");
+const outfile = join(PACKAGE_DIRECTORY, isAheadOfTime ? "dist/tla-next-aot" : "dist/tla-next");
 
 const result = await Bun.build({
   entrypoints: ["src/cli.ts", "src/prover/prove-worker.ts"].map((entry) =>
@@ -60,7 +60,7 @@ const result = await Bun.build({
   naming: isAheadOfTime ? `${EMBEDDED_DIRECTORY}/[name].[ext]` : "[name].[ext]",
   bytecode: !isAheadOfTime,
   define: {
-    PROVE_IT_BINARY: "true",
+    TLA_NEXT_BINARY: "true",
     // HACK: the bytecode executable bundles each entry into one module, whose URL every module it
     // holds shares, while the ahead-of-time one keeps a module for each source file, at its path
     // from the package in Bun's embedded file system, /$bunfs/root. Each module would look for the
@@ -78,7 +78,7 @@ const result = await Bun.build({
 result.logs.forEach((log) => console.error(log));
 if (!result.success) process.exit(1);
 
-const cacheDirectory = mkdtempSync(join(tmpdir(), "prove-it-binary-"));
+const cacheDirectory = mkdtempSync(join(tmpdir(), "tla-next-binary-"));
 const checks = [
   ...(builtAddon === undefined
     ? []
@@ -86,12 +86,12 @@ const checks = [
         {
           directory: "tests/fixtures/commit",
           args: ["-workers", "2", "Commit.cfg"],
-          env: { PROVE_IT_ENGINE: "0" },
+          env: { TLA_NEXT_ENGINE: "0" },
         },
         {
           directory: "tests/fixtures/commit",
           args: ["Commit.cfg"],
-          env: { PROVE_IT_ENGINE_ADDON: undefined },
+          env: { TLA_NEXT_ENGINE_ADDON: undefined },
         },
       ]),
   {

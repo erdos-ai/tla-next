@@ -22,8 +22,8 @@ interface Answer {
 const operationCount = Number(getOption("--operations") ?? 100000);
 const seed = Number(getOption("--seed") ?? 1);
 const jar = process.env.TLA2TOOLS_JAR;
-if (!jar || !process.env.PROVE_IT_ENGINE_ADDON) {
-  console.error("Set TLA2TOOLS_JAR to tla2tools.jar and PROVE_IT_ENGINE_ADDON to the addon");
+if (!jar || !process.env.TLA_NEXT_ENGINE_ADDON) {
+  console.error("Set TLA2TOOLS_JAR to tla2tools.jar and TLA_NEXT_ENGINE_ADDON to the addon");
   process.exit(2);
 }
 

@@ -83,7 +83,7 @@ const spawnChecker = (
   environment: NodeJS.ProcessEnv,
 ) =>
   new Promise<{ status: string; isAborted: boolean; stdout: string; stderr: string }>((resolve) => {
-    const metadataDirectory = mkdtempSync(join(tmpdir(), "prove-it-differential-"));
+    const metadataDirectory = mkdtempSync(join(tmpdir(), "tla-next-differential-"));
     const child = spawn(
       command,
       [...args, LIBRARY_OPTION, "tlc2.TLC", ...getTlcArguments(model, mode, metadataDirectory)],
@@ -139,7 +139,7 @@ const runJar = (directory: string, args: string[]) =>
 // doesn't stand in for them. The value itself
 // may be too large to print, as a SUBSET of 20 elements. A file TLC can't read prints why, twice.
 const readTrace = async (model: CorpusModel, bytes: Buffer) => {
-  const directory = mkdtempSync(join(tmpdir(), "prove-it-read-trace-"));
+  const directory = mkdtempSync(join(tmpdir(), "tla-next-read-trace-"));
   const tracePath = join(directory, "trace.bin");
   writeFileSync(tracePath, bytes);
   const args = getTlcArguments(model, "default", join(directory, "states"));
@@ -158,14 +158,14 @@ const readTrace = async (model: CorpusModel, bytes: Buffer) => {
     "---- MODULE _TLCTrace ----\n_TLCTraceDeserialize(file) == TRUE\n====\n",
   );
   writeFileSync(
-    join(directory, "ProveItTraceValue.tla"),
+    join(directory, "TlaNextTraceValue.tla"),
     [
-      "---- MODULE ProveItTraceValue ----",
+      "---- MODULE TlaNextTraceValue ----",
       `EXTENDS ${basename(model.specPath, ".tla")}`,
-      "ProveItTLC == INSTANCE TLC",
-      "ProveItTLCExt == INSTANCE TLCExt",
-      "ProveItTrace == INSTANCE _TLCTrace",
-      `ASSUME ProveItTLC!PrintT(ProveItTLCExt!TLCFP(ProveItTrace!_TLCTraceDeserialize(${JSON.stringify(tracePath)}))) /\\ FALSE`,
+      "TlaNextTLC == INSTANCE TLC",
+      "TlaNextTLCExt == INSTANCE TLCExt",
+      "TlaNextTrace == INSTANCE _TLCTrace",
+      `ASSUME TlaNextTLC!PrintT(TlaNextTLCExt!TLCFP(TlaNextTrace!_TLCTraceDeserialize(${JSON.stringify(tracePath)}))) /\\ FALSE`,
       "====",
       // The spec's file after it, which SANY reads every module of only as the root file.
       readFileSync(model.specPath, "utf8"),
@@ -175,7 +175,7 @@ const readTrace = async (model: CorpusModel, bytes: Buffer) => {
     `${LIBRARY_OPTION}${delimiter}${dirname(model.specPath)}`,
     "tlc2.TLC",
     ...args.slice(0, -1),
-    join(directory, "ProveItTraceValue.tla"),
+    join(directory, "TlaNextTraceValue.tla"),
   ]);
   rmSync(directory, { recursive: true, force: true });
   return {
@@ -187,7 +187,7 @@ const readTrace = async (model: CorpusModel, bytes: Buffer) => {
 const unreadValues: string[] = [];
 
 const dumpWithTool = async (model: CorpusModel, command: string, args: string[]) => {
-  const directory = mkdtempSync(join(tmpdir(), "prove-it-tool-dump-"));
+  const directory = mkdtempSync(join(tmpdir(), "tla-next-tool-dump-"));
   const dumpPath = join(directory, "trace.bin");
   const tlcArgs = getTlcArguments(model, "tool", join(directory, "states"));
   const configIndex = tlcArgs.indexOf("-config");
@@ -353,7 +353,7 @@ const compareNative = (id: string, mode: OutputMode, tlc: string, native: Output
   const comparison = getComparison(id, mode, "tlc/native", tlc, native.transcript);
   nativeComparisons.push({
     ...comparison,
-    reason: /^prove-it: not native yet: (.*)$/m.exec(native.stderr)?.[1],
+    reason: /^tla-next: not native yet: (.*)$/m.exec(native.stderr)?.[1],
     isAborted: native.isAborted,
   });
 };

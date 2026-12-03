@@ -1,6 +1,6 @@
 [package]
-name = "prove-it-prover"
-description = "Prove It's prover: the backend each prover name selects"
+name = "tla-next-prover"
+description = "TLA Next's prover: the backend each prover name selects"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "tla-values"
-description = "Prove It's hash-consed store of TLA+ values, TLC's order and FP64 fingerprints"
+description = "TLA Next's hash-consed store of TLA+ values, TLC's order and FP64 fingerprints"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

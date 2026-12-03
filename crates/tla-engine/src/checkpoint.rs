@@ -17,7 +17,7 @@ use tla_values::transfer::{EncodedStates, SharedEncoder, SharedStates, decode_sh
 use crate::search::OUT_DEGREE_BUCKETS;
 use crate::spill::Values;
 
-pub const FILE_NAME: &str = "prove-it.chkpt";
+pub const FILE_NAME: &str = "tla-next.chkpt";
 
 const MAGIC: &[u8; 8] = b"PVITCHK\0";
 const VERSION: u32 = 3;
@@ -194,7 +194,7 @@ pub(crate) fn read_header(input: &mut impl Read) -> io::Result<(Saved, usize)> {
     let mut magic = [0u8; 8];
     input.read_exact(&mut magic)?;
     if &magic != MAGIC {
-        return Err(malformed("not a prove-it checkpoint"));
+        return Err(malformed("not a tla-next checkpoint"));
     }
     let mut version = [0u8; 4];
     input.read_exact(&mut version)?;
@@ -412,7 +412,7 @@ mod tests {
     #[test]
     fn spilled_columns_write_the_same_checkpoint() {
         let directory =
-            std::env::temp_dir().join(format!("prove-it-checkpoint-pages-{}", std::process::id()));
+            std::env::temp_dir().join(format!("tla-next-checkpoint-pages-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let spill = crate::spill::SpillTo {
             directory: directory.clone(),
@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn failed_shard_commit_preserves_the_previous_checkpoint() {
         let directory =
-            std::env::temp_dir().join(format!("prove-it-shard-barrier-{}", std::process::id()));
+            std::env::temp_dir().join(format!("tla-next-shard-barrier-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let previous = Saved::default();
         write(&directory, &previous).unwrap();

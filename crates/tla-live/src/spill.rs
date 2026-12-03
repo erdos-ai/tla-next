@@ -169,7 +169,7 @@ mod disk {
         pub(super) fn new(directory: &Path, records: &[Record]) -> Result<Self, Declined> {
             let mut name = RandomState::new().build_hasher().finish();
             let (file, path) = loop {
-                let path = directory.join(format!("prove-it-{name:016x}.live"));
+                let path = directory.join(format!("tla-next-{name:016x}.live"));
                 let mut options = OpenOptions::new();
                 options.read(true).write(true).create_new(true);
                 #[cfg(unix)]
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn reads_nodes_and_edges_across_pages_and_removes_files_on_drop() {
         let directory =
-            std::env::temp_dir().join(format!("prove-it-live-pages-{}", std::process::id()));
+            std::env::temp_dir().join(format!("tla-next-live-pages-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         let mut records = Records::default();
         let split = disk::PAGE - 1;
@@ -321,7 +321,7 @@ mod tests {
         let mut records = Records::default();
         records.push(record(5)).unwrap();
         let missing =
-            std::env::temp_dir().join(format!("prove-it-live-missing-{}/none", std::process::id()));
+            std::env::temp_dir().join(format!("tla-next-live-missing-{}/none", std::process::id()));
         assert!(records.spill(&missing).is_err());
         assert_eq!(records.get(0).unwrap(), record(5));
     }

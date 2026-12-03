@@ -11,7 +11,7 @@ if (!jarPath) {
 
 const OUTPUT_PATH = join(
   import.meta.dirname,
-  "../../crates/prove-it-cli/tests/fingerprint-exceptions.txt",
+  "../../crates/tla-next-cli/tests/fingerprint-exceptions.txt",
 );
 
 const VARYING = [
@@ -597,7 +597,7 @@ const laziness: Cell[] = [
 ];
 
 const record = (cell: Cell, workers: number) => {
-  const directory = mkdtempSync(join(tmpdir(), "prove-it-fingerprint-"));
+  const directory = mkdtempSync(join(tmpdir(), "tla-next-fingerprint-"));
   writeFileSync(join(directory, "M.tla"), `${cell.spec}\n`);
   writeFileSync(join(directory, "M.cfg"), `${cell.config}\n`);
   const result = spawnSync(

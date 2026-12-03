@@ -1,4 +1,4 @@
-//! The values of Prove It's native engine: a hash-consed store of TLA+ values that hands out the
+//! The values of TLA Next's native engine: a hash-consed store of TLA+ values that hands out the
 //! same ids as `src/engine/store.ts` for the same operations, TLC's order and the places where TLC
 //! fails to compare, TLC's FP64 fingerprints of values and states, TLC's text of values, and
 //! `src/transfer.ts`'s encoding of states.

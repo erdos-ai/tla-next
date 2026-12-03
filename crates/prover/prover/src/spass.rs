@@ -134,7 +134,7 @@ fn write_new_file(text: &str) -> Result<std::path::PathBuf, DecideError> {
         |error: std::io::Error| DecideError::Declined(format!("a file for SPASS: {error}"));
     loop {
         let path = std::env::temp_dir().join(format!(
-            "prove-it-spass-{}-{}.tptp",
+            "tla-next-spass-{}-{}.tptp",
             std::process::id(),
             COUNT.fetch_add(1, Ordering::Relaxed)
         ));

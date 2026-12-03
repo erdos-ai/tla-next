@@ -63,7 +63,7 @@ fn remove_line_comments(text: &str) -> String {
         .join("\n")
 }
 
-// tlapm's theories differ from Prove It's only in comments, line breaks, and the theory's name,
+// tlapm's theories differ from TLA Next's only in comments, line breaks, and the theory's name,
 // which tlapm takes from a temporary file.
 fn normalize_theory(text: &str) -> String {
     let mut uncommented = String::new();

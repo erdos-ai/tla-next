@@ -6,15 +6,15 @@ Linux verification, parity, benchmarking, corpus recording, and releases run on 
   history for credentials on every pull request and push to `main`. It holds no
   credential. Its Gate job reports Verification / Gate, the check a `main`
   ruleset should require. Depot CI doesn't run pull requests from forks yet.
-- `workflows/parity.yml` compares Prove It against recorded TLC output across
+- `workflows/parity.yml` compares TLA Next against recorded TLC output across
   the conformance corpora (`workflow_dispatch`).
 - `workflows/compare.yml` benchmarks a branch against `main` on one machine
   (`workflow_dispatch`).
-- `workflows/benchmark.yml` times Prove It against other TLA+ model checkers,
+- `workflows/benchmark.yml` times TLA Next against other TLA+ model checkers,
   by hand or weekly, never on a pull request ("Benchmark" below).
 - `workflows/record-tlc.yml` and `workflows/record-tlapm.yml` record reference
   outputs from pinned TLC and `tlapm` builds (`workflow_dispatch`).
-- `workflows/release.yml` publishes `@atemp/prove-it` and its platform packages
+- `workflows/release.yml` publishes `tla-next` and its platform packages
   to npm (pulling macOS and Windows packages from `platforms.yml`) when a commit
   on `main` changes the version in `js/package.json`, then tags
   the commit `v<version>`. A version npm already has publishes nothing, so
@@ -46,7 +46,7 @@ One credential: the npm token that publishes.
 
 | Where | Name | Holds |
 | --- | --- | --- |
-| 1Password Environment `prove-it-release` | `NPM_TOKEN` | npm granular access token, read and write; on all packages until the first publish, then `@atemp/prove-it` only |
+| 1Password Environment `prove-it-release` | `NPM_TOKEN` | npm granular access token, read and write; on all packages until the first publish, then `tla-next` only |
 | 1Password service account `prove-it-release` | | Read access to that Environment alone |
 | Depot CI secret | `ONEPASSWORD_PROVE_IT_RELEASE_TOKEN` | That service account's token, scoped to this repository, `main`, `release.yml` and the `npm` environment |
 
@@ -87,10 +87,10 @@ checkers:
 | `tlc`, `tlc-auto` | TLC 1.8.0 on Temurin JDK 21, one worker and one per core | `TLC_COMMIT` in the workflow; Ant and the JDK in `bootstrap.sh` |
 | `tla-ts` | tla-ts 0.0.10 under Node | `scripts/ci/tla-ts/package-lock.json` |
 | `tla-rs` | tla-rs 0.24.11 (crate `tla-checker`), built with Rust 1.99.1 | the workflow's `cargo install --locked`; Rust in `bootstrap.sh` |
-| `prove-it` | Prove It's compiled binary, from the commit the run checks out | |
-| `prove-it-aot` | Prove It compiled ahead of time by Bun (`build-binary.ts --aot`), embedding the native engine | the Bun canary in `bootstrap.sh` (`bun-canary`) |
-| `prove-it-node` | `dist/cli.js` under Node, as an npm user runs it | |
-| `prove-it-bun` | `dist/cli.js` under Bun, off by default | |
+| `tla-next` | TLA Next's compiled binary, from the commit the run checks out | |
+| `tla-next-aot` | TLA Next compiled ahead of time by Bun (`build-binary.ts --aot`), embedding the native engine | the Bun canary in `bootstrap.sh` (`bun-canary`) |
+| `tla-next-node` | `dist/cli.js` under Node, as an npm user runs it | |
+| `tla-next-bun` | `dist/cli.js` under Bun, off by default | |
 
 TLC 1.8.0 is a pre-release whose jar is rebuilt nightly, so it can't be pinned
 by checksum. The workflow builds it with Ant from the `tlaplus/tlaplus` commit
@@ -104,7 +104,7 @@ verdict, distinct states, depth (except TLC on every core, whose workers can
 report a deeper level than its search reached) and generated states (except
 tla-rs, which counts transitions) must match TLC's on one worker; one that disagrees, fails or
 times out says so in its cell, takes no more runs on that model and is left out
-of the speedups. The run fails only when Prove It fails or disagrees, or when
+of the speedups. The run fails only when TLA Next fails or disagrees, or when
 TLC fails on a model with no recorded TLC result (`expected.json`) to check
 against.
 

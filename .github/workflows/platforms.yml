@@ -62,7 +62,7 @@ jobs:
       - name: Test arm64 bindings
         if: matrix.arch == 'arm64'
         working-directory: js
-        run: PROVE_IT_ENGINE_ADDON="$PWD/npm/darwin-arm64/prove-it-engine.node" bun test tests/unit
+        run: TLA_NEXT_ENGINE_ADDON="$PWD/npm/darwin-arm64/tla-next-engine.node" bun test tests/unit
       - name: Test x64 bindings under Rosetta
         if: matrix.arch == 'x64'
         working-directory: js
@@ -80,7 +80,7 @@ jobs:
           # first launch and would otherwise land inside a test's time limit.
           arch -x86_64 bun --print 'process.arch' | grep -qx x64
           arch -x86_64 node --print 'process.arch' | grep -qx x64
-          PROVE_IT_ENGINE_ADDON="$PWD/npm/darwin-x64/prove-it-engine.node" arch -x86_64 bun test \
+          TLA_NEXT_ENGINE_ADDON="$PWD/npm/darwin-x64/tla-next-engine.node" arch -x86_64 bun test \
             tests/unit/native.test.ts tests/unit/native-check.test.ts
       - name: Pack platform package
         working-directory: js
@@ -120,8 +120,8 @@ jobs:
           bun install --frozen-lockfile --ignore-scripts
           bun scripts/platform-packages.ts build
           bun run build
-          addon="$PWD/npm/win32-x64-msvc/prove-it-engine.node"
-          PROVE_IT_ENGINE_ADDON="$addon" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts
+          addon="$PWD/npm/win32-x64-msvc/tla-next-engine.node"
+          TLA_NEXT_ENGINE_ADDON="$addon" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts
           # A temporary directory with a space in its path, as under C:\Users\<first> <last>.
           spaced="$(cygpath -w "$RUNNER_TEMP")\\install test"
           mkdir -p "$spaced"

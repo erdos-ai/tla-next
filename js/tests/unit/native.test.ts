@@ -1,8 +1,8 @@
 // The native engine checks the model, and where it can't be loaded check throws
 // EngineUnavailableError and the CLI exits 255. Each check runs in a process of its own, since a
 // process loads the engine once. The tests that load it run where the addon was built, with
-// PROVE_IT_ENGINE_ADDON naming it (tests/setup.ts), and those of the engine as WebAssembly where
-// PROVE_IT_ENGINE_WASM names the module it built.
+// TLA_NEXT_ENGINE_ADDON naming it (tests/setup.ts), and those of the engine as WebAssembly where
+// TLA_NEXT_ENGINE_WASM names the module it built.
 
 import { describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -16,8 +16,8 @@ import { WebAssemblyStackError } from "../../src";
 const COMMIT = join(import.meta.dirname, "../../../tests/fixtures/commit");
 const SOURCE_CLI = join(import.meta.dirname, "../../src/cli.ts");
 const BUILT_CLI = join(import.meta.dirname, "../../dist/cli.js");
-const ADDON = process.env.PROVE_IT_ENGINE_ADDON;
-const WASM = process.env.PROVE_IT_ENGINE_WASM;
+const ADDON = process.env.TLA_NEXT_ENGINE_ADDON;
+const WASM = process.env.TLA_NEXT_ENGINE_WASM;
 const MISSING = join(COMMIT, "missing.node");
 // Each test spawns a CLI. The first spawn transpiles the sources, about 0.8 s on Windows runners
 // against 0.2 s for the next, and a loaded runner can take several times that.
@@ -29,8 +29,8 @@ const checkCommit = (runtime: string, cli: string, env: Record<string, string | 
     encoding: "utf8",
     env: {
       ...process.env,
-      PROVE_IT_ENGINE_ADDON: undefined,
-      PROVE_IT_ENGINE_WASM: undefined,
+      TLA_NEXT_ENGINE_ADDON: undefined,
+      TLA_NEXT_ENGINE_WASM: undefined,
       ...env,
     },
   });
@@ -67,8 +67,8 @@ describe("the native engine", () => {
           `
             import { readFileSync } from "node:fs";
             import { check, prove } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../../dist/index.js")).href)};
-            const bytes = readFileSync(process.env.PROVE_IT_ENGINE_WASM);
-            delete process.env.PROVE_IT_ENGINE_WASM;
+            const bytes = readFileSync(process.env.TLA_NEXT_ENGINE_WASM);
+            delete process.env.TLA_NEXT_ENGINE_WASM;
             process.dlopen = undefined;
             let fetches = 0;
             globalThis.fetch = async () => {
@@ -89,9 +89,9 @@ describe("the native engine", () => {
                   trapNext = false;
                   throw new WebAssembly.RuntimeError("test trap");
                 }
-                return imports.env.prove_it_now();
+                return imports.env.tla_next_now();
               };
-              return instantiate(module, { env: { ...imports.env, prove_it_now: now } });
+              return instantiate(module, { env: { ...imports.env, tla_next_now: now } });
             };
             const mixed = async () => {
               trapNext = true;
@@ -128,7 +128,7 @@ describe("the native engine", () => {
           `
             import { readFileSync } from "node:fs";
             import assert from "node:assert/strict";
-            const bytes = readFileSync(process.env.PROVE_IT_ENGINE_WASM);
+            const bytes = readFileSync(process.env.TLA_NEXT_ENGINE_WASM);
             delete globalThis.process;
             let fetches = 0;
             globalThis.fetch = async () => {
@@ -140,14 +140,14 @@ describe("the native engine", () => {
             const instantiate = WebAssembly.instantiate.bind(WebAssembly);
             WebAssembly.instantiate = async (module, { env }) => {
               const { exports } = await instantiate(module, {
-                env: { ...env, prove_it_now: () => {
-                  if (!trap) return env.prove_it_now();
+                env: { ...env, tla_next_now: () => {
+                  if (!trap) return env.tla_next_now();
                   trap = false;
                   throw new WebAssembly.RuntimeError("test trap");
                 } },
               });
-              return { exports: { ...exports, prove_it_format_config: (...args) => {
-                if (!overflow) return exports.prove_it_format_config(...args);
+              return { exports: { ...exports, tla_next_format_config: (...args) => {
+                if (!overflow) return exports.tla_next_format_config(...args);
                 overflow = false;
                 throw new RangeError("Maximum call stack size exceeded");
               } } };
@@ -177,17 +177,17 @@ describe("the native engine", () => {
   );
 
   it.each([
-    ["PROVE_IT_MEMO", "off"],
-    ["PROVE_IT_EPOCH_CHECK", "1"],
-    ["PROVE_IT_FP_VERIFY", "1"],
-    ["PROVE_IT_LIVE_CHECK", "1"],
+    ["TLA_NEXT_MEMO", "off"],
+    ["TLA_NEXT_EPOCH_CHECK", "1"],
+    ["TLA_NEXT_FP_VERIFY", "1"],
+    ["TLA_NEXT_LIVE_CHECK", "1"],
   ])(
     "checks the model with the engine's self-check %s",
     (name, value) => {
       expectChecked(
         checkCommit("bun", SOURCE_CLI, {
-          PROVE_IT_ENGINE_ADDON: ADDON,
-          PROVE_IT_ENGINE_WASM: WASM,
+          TLA_NEXT_ENGINE_ADDON: ADDON,
+          TLA_NEXT_ENGINE_WASM: WASM,
           [name]: value,
         }),
       );
@@ -198,11 +198,11 @@ describe("the native engine", () => {
   it(
     "exits 255 where it can't load the engine named",
     () => {
-      const run = checkCommit("bun", SOURCE_CLI, { PROVE_IT_ENGINE_ADDON: MISSING });
+      const run = checkCommit("bun", SOURCE_CLI, { TLA_NEXT_ENGINE_ADDON: MISSING });
       expect(run.status).toBe(255);
       expect(run.stderr).toContain(`The native engine is unavailable: can't load ${MISSING}: `);
       expect(run.stderr).toContain(
-        ". Install @atemp/prove-it with its optional dependencies on a supported platform.",
+        ". Install tla-next with its optional dependencies on a supported platform.",
       );
     },
     SPAWN_LIMIT_MS,
@@ -211,10 +211,10 @@ describe("the native engine", () => {
   // An install without the platform package, as on a platform none is built for or with optional
   // dependencies left out, checks with the engine as WebAssembly the package ships beside the CLI,
   // here a copy of dist/ that no package resolves from.
-  it.if(existsSync(join(BUILT_CLI, "../prove-it-engine.wasm"))).each(["bun", "node"])(
+  it.if(existsSync(join(BUILT_CLI, "../tla-next-engine.wasm"))).each(["bun", "node"])(
     "checks in %s with the engine as WebAssembly where no addon is installed",
     (runtime) => {
-      const directory = mkdtempSync(join(tmpdir(), "prove-it-no-addon-"));
+      const directory = mkdtempSync(join(tmpdir(), "tla-next-no-addon-"));
       try {
         cpSync(join(BUILT_CLI, ".."), directory, { recursive: true });
         expectChecked(checkCommit(runtime, join(directory, "cli.js"), {}));
@@ -229,7 +229,7 @@ describe("the native engine", () => {
     "rejects check with EngineUnavailableError where it can't load the engine",
     () => {
       // A script of its own, since Windows passes no argument with a line break to bun.
-      const directory = mkdtempSync(join(tmpdir(), "prove-it-unavailable-"));
+      const directory = mkdtempSync(join(tmpdir(), "tla-next-unavailable-"));
       const script = join(directory, "check.ts");
       try {
         writeFileSync(
@@ -243,7 +243,7 @@ describe("the native engine", () => {
         );
         const run = spawnSync("bun", [script], {
           encoding: "utf8",
-          env: { ...process.env, PROVE_IT_ENGINE_ADDON: MISSING, PROVE_IT_ENGINE_WASM: undefined },
+          env: { ...process.env, TLA_NEXT_ENGINE_ADDON: MISSING, TLA_NEXT_ENGINE_WASM: undefined },
         });
         expect({ stdout: run.stdout, stderr: run.stderr }).toEqual({
           stdout: "true\n",
@@ -261,9 +261,9 @@ describe("the native engine", () => {
     () => {
       expectChecked(
         checkCommit("bun", SOURCE_CLI, {
-          PROVE_IT_WORKERS: "2",
-          PROVE_IT_SHARED_LEVEL: "1",
-          PROVE_IT_ENGINE_ADDON: ADDON,
+          TLA_NEXT_WORKERS: "2",
+          TLA_NEXT_SHARED_LEVEL: "1",
+          TLA_NEXT_ENGINE_ADDON: ADDON,
         }),
       );
     },
@@ -276,12 +276,12 @@ describe("the native engine", () => {
   ])(
     "checks the model with the addon in %s",
     (runtime, cli) => {
-      expectChecked(checkCommit(runtime, cli, { PROVE_IT_ENGINE_ADDON: ADDON }));
+      expectChecked(checkCommit(runtime, cli, { TLA_NEXT_ENGINE_ADDON: ADDON }));
     },
     SPAWN_LIMIT_MS,
   );
 
-  // WebAssembly has no threads, so the search runs on one whatever PROVE_IT_WORKERS asks.
+  // WebAssembly has no threads, so the search runs on one whatever TLA_NEXT_WORKERS asks.
   it.if(WASM !== undefined).each([
     ["bun", SOURCE_CLI],
     ["node", BUILT_CLI],
@@ -290,9 +290,9 @@ describe("the native engine", () => {
     (runtime, cli) => {
       expectChecked(
         checkCommit(runtime, cli, {
-          PROVE_IT_WORKERS: "2",
-          PROVE_IT_SHARED_LEVEL: "1",
-          PROVE_IT_ENGINE_WASM: WASM,
+          TLA_NEXT_WORKERS: "2",
+          TLA_NEXT_SHARED_LEVEL: "1",
+          TLA_NEXT_ENGINE_WASM: WASM,
         }),
       );
     },
@@ -305,8 +305,8 @@ describe("the native engine", () => {
     () => {
       expectChecked(
         checkCommit("bun", SOURCE_CLI, {
-          PROVE_IT_ENGINE_WASM: WASM,
-          PROVE_IT_STATE_LOG: join(COMMIT, "missing", "states.jsonl"),
+          TLA_NEXT_ENGINE_WASM: WASM,
+          TLA_NEXT_STATE_LOG: join(COMMIT, "missing", "states.jsonl"),
         }),
       );
     },
@@ -320,7 +320,7 @@ describe("the native engine", () => {
   it.if(WASM !== undefined && ADDON !== undefined)(
     "rejects with WebAssemblyStackError a recursion the addon checks",
     () => {
-      const directory = mkdtempSync(join(tmpdir(), "prove-it-wasm-depth-"));
+      const directory = mkdtempSync(join(tmpdir(), "tla-next-wasm-depth-"));
       const script = join(directory, "check.ts");
       try {
         writeFileSync(
@@ -345,7 +345,7 @@ describe("the native engine", () => {
         );
         const runDeep = (env: Record<string, string | undefined>) =>
           spawnSync("bun", [script], { encoding: "utf8", env: { ...process.env, ...env } }).stdout;
-        expect(runDeep({ PROVE_IT_ENGINE_WASM: undefined, PROVE_IT_ENGINE_ADDON: ADDON })).toBe(
+        expect(runDeep({ TLA_NEXT_ENGINE_WASM: undefined, TLA_NEXT_ENGINE_ADDON: ADDON })).toBe(
           `${JSON.stringify([
             ["success", 2],
             ["success", 1],
@@ -353,7 +353,7 @@ describe("the native engine", () => {
           ])}\n`,
         );
         const rejected = [true, new WebAssemblyStackError().message];
-        expect(runDeep({ PROVE_IT_ENGINE_WASM: WASM })).toBe(
+        expect(runDeep({ TLA_NEXT_ENGINE_WASM: WASM })).toBe(
           `${JSON.stringify([rejected, rejected, rejected])}\n`,
         );
       } finally {
@@ -368,7 +368,7 @@ describe("the native engine", () => {
   it.if(WASM !== undefined && ADDON !== undefined)(
     "writes SANY's report of a deeply nested module as WebAssembly as the addon does",
     () => {
-      const directory = mkdtempSync(join(tmpdir(), "prove-it-wasm-report-"));
+      const directory = mkdtempSync(join(tmpdir(), "tla-next-wasm-report-"));
       const nest = (depth: number) =>
         Array.from({ length: depth }).reduce<string>(
           (body, _, index) => `LET a${index} == ${body} IN a${index}`,
@@ -384,7 +384,7 @@ describe("the native engine", () => {
           const run = spawnSync("bun", [SOURCE_CLI, `${name}.cfg`], {
             cwd: directory,
             encoding: "utf8",
-            env: { ...process.env, PROVE_IT_ENGINE_ADDON: undefined, ...env },
+            env: { ...process.env, TLA_NEXT_ENGINE_ADDON: undefined, ...env },
           });
           return {
             status: run.status,
@@ -400,13 +400,13 @@ describe("the native engine", () => {
           );
           writeFileSync(join(directory, `${name}.cfg`), "INIT Init\nNEXT Next\n");
         });
-        const wasm = Object.keys(specs).map((name) => report(name, { PROVE_IT_ENGINE_WASM: WASM }));
+        const wasm = Object.keys(specs).map((name) => report(name, { TLA_NEXT_ENGINE_WASM: WASM }));
         expect(wasm.map(({ status }) => status)).toEqual([0, 1, 0]);
         expect(wasm[1].lines).toEqual([
-          "prove-it: not native yet: SANY's report of LETs nested 100 deep",
+          "tla-next: not native yet: SANY's report of LETs nested 100 deep",
         ]);
         expect(wasm).toEqual(
-          Object.keys(specs).map((name) => report(name, { PROVE_IT_ENGINE_ADDON: ADDON })),
+          Object.keys(specs).map((name) => report(name, { TLA_NEXT_ENGINE_ADDON: ADDON })),
         );
       } finally {
         rmSync(directory, { recursive: true, force: true });

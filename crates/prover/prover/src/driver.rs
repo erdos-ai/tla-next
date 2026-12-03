@@ -66,7 +66,7 @@ pub struct Attempt {
     pub starts_with_verdict: bool,
     pub solver_output: Option<String>,
     pub time_used_ms: Option<f64>,
-    /// Whether Prove It couldn't try the method where tlapm does: it has no backend for it, or
+    /// Whether TLA Next couldn't try the method where tlapm does: it has no backend for it, or
     /// can't encode the obligation for it.
     pub is_skipped: bool,
 }

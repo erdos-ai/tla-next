@@ -17,7 +17,7 @@ import { normalizeOutput } from "./normalize-output";
 const jar = process.env.TLA2TOOLS_JAR;
 const nativePath = getOption("--native");
 if (!jar || !nativePath) {
-  console.error("Set TLA2TOOLS_JAR to tla2tools.jar and pass --native with the prove-it binary");
+  console.error("Set TLA2TOOLS_JAR to tla2tools.jar and pass --native with the tla-next binary");
   process.exit(2);
 }
 const seed = Number(getOption("--seed") ?? 1);
@@ -546,7 +546,7 @@ const compare = async (name: string, text: string, config: string): Promise<Comp
     run(nativePath, tlcArguments(join(directory, "native-meta"), name), directory, process.env),
   ]);
   rmSync(directory, { recursive: true, force: true });
-  return { tlc, native, declined: native.includes("prove-it: not native yet") };
+  return { tlc, native, declined: native.includes("tla-next: not native yet") };
 };
 
 const saveCase = (name: string, text: string, config: string, result: Comparison) => {
@@ -555,14 +555,14 @@ const saveCase = (name: string, text: string, config: string, result: Comparison
   writeFileSync(join(directory, `${name}.tla`), text);
   writeFileSync(join(directory, `${name}.cfg`), config);
   writeFileSync(join(directory, "tlc.out"), result.tlc);
-  writeFileSync(join(directory, "prove-it.out"), result.native);
+  writeFileSync(join(directory, "tla-next.out"), result.native);
 };
 
 const firstDifference = (a: string, b: string) => {
   const al = a.split("\n");
   const bl = b.split("\n");
   for (let i = 0; i < Math.max(al.length, bl.length); i++)
-    if (al[i] !== bl[i]) return `  tlc:      ${al[i] ?? "<end>"}\n  prove-it: ${bl[i] ?? "<end>"}`;
+    if (al[i] !== bl[i]) return `  tlc:      ${al[i] ?? "<end>"}\n  tla-next: ${bl[i] ?? "<end>"}`;
   return "";
 };
 
@@ -622,7 +622,7 @@ const runOne = async (index: number) => {
     const text = exprModule(single, [e]);
     const alone = await compare(single, text, EXPR_CONFIG);
     if (alone.declined) {
-      const reason = /prove-it: not native yet: (.*)/.exec(alone.native)?.[1];
+      const reason = /tla-next: not native yet: (.*)/.exec(alone.native)?.[1];
       if (result.declined) console.log(`DECLINE ${single}: ${reason}`);
       continue;
     }

@@ -1,6 +1,6 @@
 [package]
 name = "prove-decide"
-description = "What Prove It's prover backends share: verdicts, limits and statistics"
+description = "What TLA Next's prover backends share: verdicts, limits and statistics"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

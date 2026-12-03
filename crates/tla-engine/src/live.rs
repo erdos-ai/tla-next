@@ -690,7 +690,7 @@ pub struct Diameters<'d> {
     pub last: Option<u32>,
 }
 
-/// The answers to every atom, or the reason PROVE_IT_LIVE_CHECK found the steps' answer to ENABLED
+/// The answers to every atom, or the reason TLA_NEXT_LIVE_CHECK found the steps' answer to ENABLED
 /// wrong. With helpers, the atoms that neither print nor read TLC's diameter are answered on them
 /// too.
 pub fn answer_atoms(

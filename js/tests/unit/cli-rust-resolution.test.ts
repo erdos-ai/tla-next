@@ -8,7 +8,7 @@ import { getErrors } from "../native-check";
 
 const CLI = join(import.meta.dirname, "../../src/cli.ts");
 const BUILT_CLI = join(import.meta.dirname, "../../dist/cli.js");
-const WASM = process.env.PROVE_IT_ENGINE_WASM;
+const WASM = process.env.TLA_NEXT_ENGINE_WASM;
 
 const useDirectory = (prefix: string, test: (directory: string) => void) => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -26,7 +26,7 @@ describe("a module not in UTF-8", () => {
     [["-noGenerateSpecTE", "-dump", "states", "M"], "1 distinct states found"],
     [["tla2sany.xml.XMLExporter", "-o", "M.tla"], "<filename>B</filename>"],
   ])("is read with %p", (args, printed) =>
-    useDirectory("prove-it-not-utf8-", (directory) => {
+    useDirectory("tla-next-not-utf8-", (directory) => {
       writeFileSync(
         join(directory, "M.tla"),
         "---- MODULE M ----\nEXTENDS B\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
@@ -51,7 +51,7 @@ describe("a module not in UTF-8", () => {
 // take for absolute on wasm32-unknown-unknown.
 describe("absolute paths", () => {
   const checkAbsolute = (runtime: string, cli: string, env: Record<string, string | undefined>) =>
-    useDirectory("prove-it-absolute-", (directory) => {
+    useDirectory("tla-next-absolute-", (directory) => {
       mkdirSync(join(directory, "spec"));
       mkdirSync(join(directory, "lib"));
       mkdirSync(join(directory, "work"));
@@ -84,8 +84,8 @@ describe("absolute paths", () => {
 
   it.if(WASM !== undefined)("are found with the engine as WebAssembly", () =>
     checkAbsolute("node", BUILT_CLI, {
-      PROVE_IT_ENGINE_ADDON: undefined,
-      PROVE_IT_ENGINE_WASM: WASM,
+      TLA_NEXT_ENGINE_ADDON: undefined,
+      TLA_NEXT_ENGINE_WASM: WASM,
     }),
   );
 });
@@ -93,7 +93,7 @@ describe("absolute paths", () => {
 // SimpleFilenameToStream lists the working directory, then each -I directory, of which there are
 // none here, so an empty one.
 it("XMLExporter names where it looked for a root module it doesn't find", () =>
-  useDirectory("prove-it-xml-missing-", (directory) => {
+  useDirectory("tla-next-xml-missing-", (directory) => {
     const run = spawnSync("bun", [CLI, "tla2sany.xml.XMLExporter", "-o", "Nope"], {
       cwd: directory,
       encoding: "utf8",
@@ -107,7 +107,7 @@ it("XMLExporter names where it looked for a root module it doesn't find", () =>
 // TLC checks the config -config names, here reporting Other.cfg's invariant violated, beside
 // another option on the command line.
 it("checks the config -config names beside another option", () =>
-  useDirectory("prove-it-config-option-", (directory) => {
+  useDirectory("tla-next-config-option-", (directory) => {
     writeFileSync(
       join(directory, "Spec.tla"),
       "---- MODULE Spec ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 1\n====\n",
@@ -128,7 +128,7 @@ it("checks the config -config names beside another option", () =>
 
 // A property of TLC's that SANY doesn't read leaves XMLExporter's XML as it is.
 it("XMLExporter exports with a system property of TLC's that SANY doesn't read", () =>
-  useDirectory("prove-it-xml-property-", (directory) => {
+  useDirectory("tla-next-xml-property-", (directory) => {
     writeFileSync(join(directory, "M.tla"), "---- MODULE M ----\nC == 1\n====\n");
     const run = spawnSync("bun", [CLI, "-Dtlc2.foo=1", "tla2sany.xml.XMLExporter", "-o", "M.tla"], {
       cwd: directory,
@@ -141,7 +141,7 @@ it("XMLExporter exports with a system property of TLC's that SANY doesn't read",
 // TLC rejects -config without a file name where it reads it among the other options, -view
 // among them, which the binary does as TLC does.
 it("rejects -config without a value beside -view as TLC does", () =>
-  useDirectory("prove-it-config-missing-", (directory) => {
+  useDirectory("tla-next-config-missing-", (directory) => {
     writeFileSync(
       join(directory, "Spec.tla"),
       "---- MODULE Spec ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
@@ -160,7 +160,7 @@ it("rejects -config without a value beside -view as TLC does", () =>
 
 // TLC names an absolute spec by Java's File.getName, which drops the separators the path ends with.
 it("names an absolute spec that ends in a separator by its last part", () =>
-  useDirectory("prove-it-trailing-", (directory) => {
+  useDirectory("tla-next-trailing-", (directory) => {
     const run = spawnSync(
       "bun",
       [CLI, "tlc2.TLC", "-noGenerateSpecTE", `${join(directory, "Nope")}/`],

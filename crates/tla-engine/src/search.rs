@@ -88,13 +88,13 @@ pub struct Settings {
     /// Maximum depth for TLC's depth-first iterative-deepening search.
     pub dfid: Option<u32>,
     pub compile: Options,
-    /// PROVE_IT_STOP_AT: the state before whose expansion the search stops.
+    /// TLA_NEXT_STOP_AT: the state before whose expansion the search stops.
     pub stop_at: Option<usize>,
-    /// PROVE_IT_FP_VERIFY=1: compare the keys of states whose fingerprints are equal.
+    /// TLA_NEXT_FP_VERIFY=1: compare the keys of states whose fingerprints are equal.
     pub is_fingerprint_verified: bool,
-    /// PROVE_IT_STATE_LOG: the file the search writes its states to.
+    /// TLA_NEXT_STATE_LOG: the file the search writes its states to.
     pub state_log: Option<String>,
-    /// PROVE_IT_LIVE_CHECK=1: take each state's steps through the next-state relation as well as
+    /// TLA_NEXT_LIVE_CHECK=1: take each state's steps through the next-state relation as well as
     /// through TLC's actions, and run each ENABLED answered from the steps, and fail where the two
     /// differ.
     pub is_live_checked: bool,
@@ -108,29 +108,29 @@ pub struct Settings {
     /// in the configuration, such as a substitute scoped to a module, makes what the model
     /// evaluates otherwise than the IR says.
     pub is_failed_startup_retried: bool,
-    /// PROVE_IT_WORKERS: how many threads expand a level of states, at most as many as the
+    /// TLA_NEXT_WORKERS: how many threads expand a level of states, at most as many as the
     /// machine runs at once.
     pub threads: usize,
     /// The distributed checker that can take runs of a shared level.
     pub distributed: Option<Arc<crate::distributed::Coordinator>>,
     /// How many workers TLC runs with (`-workers`), which TLCGet("config") reports.
     pub workers: usize,
-    /// PROVE_IT_SHARED_LEVEL: the fewest states a level shares between the threads, below which
+    /// TLA_NEXT_SHARED_LEVEL: the fewest states a level shares between the threads, below which
     /// one thread expands it, since a short level isn't worth the threads' start.
     pub minimum_shared_level: usize,
     /// Whether the temporal properties are checked as the search goes, as TLC does unless
     /// `-lncheck final`.
     pub is_liveness_periodic: bool,
-    /// PROVE_IT_TEST_LIVE_CHECK_AT, for tests: the number of expanded states after which the
+    /// TLA_NEXT_TEST_LIVE_CHECK_AT, for tests: the number of expanded states after which the
     /// search checks the temporal properties the first time, rather than after FIRST_PROGRESS.
     pub test_live_check_at: Option<usize>,
-    /// PROVE_IT_TEST_MEMO_ENTRIES, for tests: the room the memo tables of the search's machines
+    /// TLA_NEXT_TEST_MEMO_ENTRIES, for tests: the room the memo tables of the search's machines
     /// share, rather than MAXIMUM_ENTRIES, so that a small model fills them.
     pub test_memo_entries: Option<usize>,
-    /// PROVE_IT_TEST_EVALUATIONS, for tests: how many bodies of recursive definitions the search's
+    /// TLA_NEXT_TEST_EVALUATIONS, for tests: how many bodies of recursive definitions the search's
     /// machines may evaluate between them before it stops with EVALUATIONS_SPENT.
     pub test_evaluations: Option<u64>,
-    /// PROVE_IT_TEST_PROGRESS_AT, for tests: the state whose claim by a thread of a shared level
+    /// TLA_NEXT_TEST_PROGRESS_AT, for tests: the state whose claim by a thread of a shared level
     /// has the search report its progress then, as it does on TLC's schedule.
     pub test_progress_at: Option<usize>,
     /// Interval between the distributed server's progress reports, including the first.
@@ -775,7 +775,7 @@ pub enum SearchOutcome {
         value_count: usize,
         /// The most threads a level was shared between, 1 where none was.
         threads: usize,
-        /// Under PROVE_IT_FP_VERIFY, how many fingerprints two different keys shared.
+        /// Under TLA_NEXT_FP_VERIFY, how many fingerprints two different keys shared.
         collisions: u64,
         /// What each `_POSSIBLE` predicate counted, or -1 where it wasn't evaluated.
         possible: Vec<i64>,
@@ -4681,7 +4681,7 @@ impl Search<'_, States> {
                 .absorb(&worker.fingerprints, &worker.imported);
         }
         if stop < level.end && level.stop_at == Some(stop) {
-            return Err(Bail("stopped where PROVE_IT_STOP_AT asked"));
+            return Err(Bail("stopped where TLA_NEXT_STOP_AT asked"));
         }
         Ok(())
     }
@@ -7795,7 +7795,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             checkpoint_generated = search.generated;
             checkpoint_possible.clone_from(&search.possible);
             if Some(expanding) == settings.stop_at {
-                return Err(Bail("stopped where PROVE_IT_STOP_AT asked"));
+                return Err(Bail("stopped where TLA_NEXT_STOP_AT asked"));
             }
             if is_graph_bounded.get() && search.states.count() > MAXIMUM_GRAPH_STATES {
                 return Err(Bail(GRAPH_TOO_LARGE));
@@ -8526,7 +8526,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                                 Verdict::Declined(declined) => declined.0.as_str(),
                                 Verdict::Accepted { .. } => "a node that accepts every behavior",
                                 _ if is_late_printed => "steps from states it didn't store",
-                                _ if settings.is_live_checked => "PROVE_IT_LIVE_CHECK",
+                                _ if settings.is_live_checked => "TLA_NEXT_LIVE_CHECK",
                                 _ => "prints it doesn't place in TLC's order",
                             };
                             if is_dump_deferred {
@@ -11052,7 +11052,7 @@ Next == \E i \in {1, 2, 3, 4} :
     #[test]
     fn compares_keys_after_fingerprints_have_spilled() {
         let directory =
-            std::env::temp_dir().join(format!("prove-it-fps-verify-{}", std::process::id()));
+            std::env::temp_dir().join(format!("tla-next-fps-verify-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let spill = SpillTo {
             directory: directory.clone(),

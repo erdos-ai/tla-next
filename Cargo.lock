@@ -18,77 +18,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prove-it-check"
-version = "0.1.0"
-dependencies = [
- "prove-it-prover",
- "prove-obligations",
- "tla-dap",
- "tla-engine",
- "tla-front",
- "tla-ir",
- "tla-live",
- "tla-tex",
- "tla-trace",
- "tla-values",
-]
-
-[[package]]
-name = "prove-it-cli"
-version = "0.1.0"
-dependencies = [
- "prove-it-check",
- "prove-obligations",
- "tla-dap",
- "tla-front",
- "tla-ir",
-]
-
-[[package]]
-name = "prove-it-host"
-version = "0.1.0"
-dependencies = [
- "prove-it-check",
- "prove-it-prover",
- "prove-obligations",
- "tla-dap",
- "tla-engine",
- "tla-front",
- "tla-ir",
- "tla-live",
- "tla-values",
-]
-
-[[package]]
-name = "prove-it-napi"
-version = "0.1.0"
-dependencies = [
- "prove-it-host",
- "tla-values",
-]
-
-[[package]]
-name = "prove-it-prover"
-version = "0.1.0"
-dependencies = [
- "prove-decide",
- "prove-isabelle",
- "prove-obligations",
- "prove-ptl",
- "prove-smt",
- "prove-solver",
- "prove-zenon",
-]
-
-[[package]]
-name = "prove-it-wasm"
-version = "0.1.0"
-dependencies = [
- "prove-it-host",
- "tla-values",
-]
-
-[[package]]
 name = "prove-num"
 version = "0.1.0"
 
@@ -167,6 +96,77 @@ version = "0.1.0"
 [[package]]
 name = "tla-live"
 version = "0.1.0"
+
+[[package]]
+name = "tla-next-check"
+version = "0.1.0"
+dependencies = [
+ "prove-obligations",
+ "tla-dap",
+ "tla-engine",
+ "tla-front",
+ "tla-ir",
+ "tla-live",
+ "tla-next-prover",
+ "tla-tex",
+ "tla-trace",
+ "tla-values",
+]
+
+[[package]]
+name = "tla-next-cli"
+version = "0.1.0"
+dependencies = [
+ "prove-obligations",
+ "tla-dap",
+ "tla-front",
+ "tla-ir",
+ "tla-next-check",
+]
+
+[[package]]
+name = "tla-next-host"
+version = "0.1.0"
+dependencies = [
+ "prove-obligations",
+ "tla-dap",
+ "tla-engine",
+ "tla-front",
+ "tla-ir",
+ "tla-live",
+ "tla-next-check",
+ "tla-next-prover",
+ "tla-values",
+]
+
+[[package]]
+name = "tla-next-napi"
+version = "0.1.0"
+dependencies = [
+ "tla-next-host",
+ "tla-values",
+]
+
+[[package]]
+name = "tla-next-prover"
+version = "0.1.0"
+dependencies = [
+ "prove-decide",
+ "prove-isabelle",
+ "prove-obligations",
+ "prove-ptl",
+ "prove-smt",
+ "prove-solver",
+ "prove-zenon",
+]
+
+[[package]]
+name = "tla-next-wasm"
+version = "0.1.0"
+dependencies = [
+ "tla-next-host",
+ "tla-values",
+]
 
 [[package]]
 name = "tla-tex"

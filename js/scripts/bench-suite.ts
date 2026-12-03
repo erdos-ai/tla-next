@@ -66,9 +66,9 @@ type Verdict = "agrees" | "disagrees" | "unchecked" | "fails" | "times out";
 const PACKAGE_DIRECTORY = join(import.meta.dirname, "..");
 const REPO_ROOT = join(PACKAGE_DIRECTORY, "..");
 const CLI_PATH = join(PACKAGE_DIRECTORY, "dist/cli.js");
-const BINARY_PATH = join(PACKAGE_DIRECTORY, "dist/prove-it");
-const AOT_BINARY_PATH = join(PACKAGE_DIRECTORY, "dist/prove-it-aot");
-const NATIVE_PATH = process.env.PROVE_IT_NATIVE ?? join(REPO_ROOT, "target/release/prove-it");
+const BINARY_PATH = join(PACKAGE_DIRECTORY, "dist/tla-next");
+const AOT_BINARY_PATH = join(PACKAGE_DIRECTORY, "dist/tla-next-aot");
+const NATIVE_PATH = process.env.TLA_NEXT_NATIVE ?? join(REPO_ROOT, "target/release/tla-next");
 const MODELS: SuiteModel[] = JSON.parse(
   readFileSync(join(import.meta.dirname, getOption("--suite") ?? "bench-suite.json"), "utf8"),
 );
@@ -81,9 +81,9 @@ const markdownPath = getOption("--markdown");
 const jarPath = process.env.TLA2TOOLS_JAR ?? "";
 const tlaTsPath = process.env.TLA_TS_CLI ?? "";
 const tlaRsPath = process.env.TLA_RS_BIN ?? "";
-const baseBinaryPath = process.env.PROVE_IT_BASE_BINARY ?? "";
-const baseAotBinaryPath = process.env.PROVE_IT_BASE_AOT_BINARY ?? "";
-const baseNativePath = process.env.PROVE_IT_BASE_NATIVE ?? "";
+const baseBinaryPath = process.env.TLA_NEXT_BASE_BINARY ?? "";
+const baseAotBinaryPath = process.env.TLA_NEXT_BASE_AOT_BINARY ?? "";
+const baseNativePath = process.env.TLA_NEXT_BASE_NATIVE ?? "";
 
 if (
   !Number.isInteger(runs) ||
@@ -237,7 +237,7 @@ const getBunCommand = (model: SuiteModel, metadataDirectory: string) => [
   ...getCliArguments(model, metadataDirectory),
 ];
 
-const TLA_RS_DIRECTORY = mkdtempSync(join(tmpdir(), "prove-it-bench-tla-rs-"));
+const TLA_RS_DIRECTORY = mkdtempSync(join(tmpdir(), "tla-next-bench-tla-rs-"));
 const linkFiles = (source: string, target: string) =>
   readdirSync(source)
     .filter((name) => statSync(join(source, name)).isFile() && !existsSync(join(target, name)))
@@ -290,7 +290,7 @@ const ALL_CHECKERS: (Checker & { isAvailable: boolean })[] = [
     isAvailable: existsSync(tlaRsPath),
   },
   {
-    name: "prove-it",
+    name: "tla-next",
     getCommand: (model, metadataDirectory) => [
       BINARY_PATH,
       ...getCliArguments(model, metadataDirectory),
@@ -299,7 +299,7 @@ const ALL_CHECKERS: (Checker & { isAvailable: boolean })[] = [
     isAvailable: existsSync(BINARY_PATH),
   },
   {
-    name: "prove-it-aot",
+    name: "tla-next-aot",
     getCommand: (model, metadataDirectory) => [
       AOT_BINARY_PATH,
       ...getCliArguments(model, metadataDirectory),
@@ -308,7 +308,7 @@ const ALL_CHECKERS: (Checker & { isAvailable: boolean })[] = [
     isAvailable: existsSync(AOT_BINARY_PATH),
   },
   {
-    name: "prove-it-base",
+    name: "tla-next-base",
     getCommand: (model, metadataDirectory) => [
       baseBinaryPath,
       ...getCliArguments(model, metadataDirectory),
@@ -317,7 +317,7 @@ const ALL_CHECKERS: (Checker & { isAvailable: boolean })[] = [
     isAvailable: baseBinaryPath !== "" && existsSync(baseBinaryPath),
   },
   {
-    name: "prove-it-base-aot",
+    name: "tla-next-base-aot",
     getCommand: (model, metadataDirectory) => [
       baseAotBinaryPath,
       ...getCliArguments(model, metadataDirectory),
@@ -351,9 +351,9 @@ const ALL_CHECKERS: (Checker & { isAvailable: boolean })[] = [
     isDepthExact: false,
     isAvailable: baseNativePath !== "" && existsSync(baseNativePath),
   },
-  { name: "prove-it-bun", getCommand: getBunCommand, ...TLC_STYLE, isAvailable: true },
+  { name: "tla-next-bun", getCommand: getBunCommand, ...TLC_STYLE, isAvailable: true },
   {
-    name: "prove-it-node",
+    name: "tla-next-node",
     getCommand: getNodeCommand(CLI_PATH, getCliArguments),
     ...TLC_STYLE,
     isAvailable: true,
@@ -371,20 +371,20 @@ const missing = ALL_CHECKERS.filter(
 );
 missing.forEach((checker) =>
   console.warn(
-    `Leaving out ${checker.name}: set TLA2TOOLS_JAR, TLA_TS_CLI, TLA_RS_BIN, PROVE_IT_BASE_BINARY, PROVE_IT_BASE_AOT_BINARY and PROVE_IT_BASE_NATIVE, and build dist/prove-it and dist/prove-it-aot, and the native binary`,
+    `Leaving out ${checker.name}: set TLA2TOOLS_JAR, TLA_TS_CLI, TLA_RS_BIN, TLA_NEXT_BASE_BINARY, TLA_NEXT_BASE_AOT_BINARY and TLA_NEXT_BASE_NATIVE, and build dist/tla-next and dist/tla-next-aot, and the native binary`,
   ),
 );
 if (requested !== undefined && missing.length > 0) process.exit(1);
 const checkers = ALL_CHECKERS.filter(
   (checker) => checker.isAvailable && (requested === undefined || requested.includes(checker.name)),
 );
-const baseline = ["native", "prove-it", "prove-it-bun", "prove-it-node"].find((name) =>
+const baseline = ["native", "tla-next", "tla-next-bun", "tla-next-node"].find((name) =>
   checkers.some((checker) => checker.name === name),
 );
-const isProveIt = (name: string) => name.startsWith("prove-it") || name.startsWith("native");
+const isTlaNext = (name: string) => name.startsWith("tla-next") || name.startsWith("native");
 
 const environment = Object.fromEntries(
-  Object.entries(process.env).filter((entry) => entry[0] !== "PROVE_IT_ENGINE"),
+  Object.entries(process.env).filter((entry) => entry[0] !== "TLA_NEXT_ENGINE"),
 );
 
 const run = (command: string[], cwd: string, settings: Record<string, string> = {}) => {
@@ -407,7 +407,7 @@ const run = (command: string[], cwd: string, settings: Record<string, string> = 
 };
 
 const measure = (checker: Checker, model: SuiteModel): Measurement => {
-  const metadataDirectory = mkdtempSync(join(tmpdir(), "prove-it-bench-"));
+  const metadataDirectory = mkdtempSync(join(tmpdir(), "tla-next-bench-"));
   const command = checker.getCommand(model, metadataDirectory);
   const directory = checker.getDirectory?.(model) ?? model.directory;
   const startedAt = performance.now();
@@ -505,8 +505,8 @@ const machine = {
       .replace(/\$\{git\.shortRevision\}/, process.env.TLC_COMMIT?.slice(0, 7) ?? "?"),
   tlaTs: tlaTsPath ? getPackageVersion(tlaTsPath) : undefined,
   tlaRs: tlaRsPath ? getVersion([tlaRsPath, "--version"]) : undefined,
-  proveIt: getCommit(PACKAGE_DIRECTORY),
-  proveItBase: baseBinaryPath ? getCommit(dirname(baseBinaryPath)) : undefined,
+  tlaNext: getCommit(PACKAGE_DIRECTORY),
+  tlaNextBase: baseBinaryPath ? getCommit(dirname(baseBinaryPath)) : undefined,
   timeoutSeconds,
   loadAverageAtStart: loadavg(),
 };
@@ -617,7 +617,7 @@ const results = models.map((model, index) => {
       : run(
           prober?.getCommand(model, tmpdir()) ?? getBunCommand(model, tmpdir()),
           model.directory,
-          { PROVE_IT_ENGINE: "debug" },
+          { TLA_NEXT_ENGINE: "debug" },
         )
           .output.match(/^\[engine\] .*$/gm)
           ?.at(-1);
@@ -672,7 +672,7 @@ const results = models.map((model, index) => {
     ...checkers
       .filter(
         (checker) =>
-          isProveIt(checker.name) &&
+          isTlaNext(checker.name) &&
           measurements[checker.name].verdict !== "agrees" &&
           measurements[checker.name].verdict !== "unchecked",
       )
@@ -798,13 +798,13 @@ if (markdownPath !== undefined) {
   const lines = [
     "## Checker benchmark",
     "",
-    `Median wall seconds of ${runs} interleaved runs (CPU seconds; min–max wall, median peak resident memory), startup included, on ${machine.cores} cores (${machine.cpu}, ${machine.memoryGigabytes} GB). Speedups are over \`${baseline}\` at ${machine.proveIt}, on the models where both agree with TLC on one worker. A checker that fails${timeoutSeconds === undefined ? "" : `, times out (${timeoutSeconds} s)`} or disagrees with TLC on a model says so instead of a time and takes no more runs there.`,
+    `Median wall seconds of ${runs} interleaved runs (CPU seconds; min–max wall, median peak resident memory), startup included, on ${machine.cores} cores (${machine.cpu}, ${machine.memoryGigabytes} GB). Speedups are over \`${baseline}\` at ${machine.tlaNext}, on the models where both agree with TLC on one worker. A checker that fails${timeoutSeconds === undefined ? "" : `, times out (${timeoutSeconds} s)`} or disagrees with TLC on a model says so instead of a time and takes no more runs there.`,
     "",
     row(["Checker", "Version", `${baseline} is faster (wall)`, "(CPU)", "Models agreeing"]),
     row(["---", "---", "---:", "---:", "---:"]),
     row([
       baseline,
-      machine.proveIt,
+      machine.tlaNext,
       "",
       "",
       `${results.filter((result) => baseline !== undefined && result.measurements[baseline].verdict === "agrees").length}/${results.length}`,
@@ -818,9 +818,9 @@ if (markdownPath !== undefined) {
             ? machine.tlaTs
             : entry.name === "tla-rs"
               ? machine.tlaRs
-              : entry.name.startsWith("prove-it-base")
-                ? machine.proveItBase
-                : machine.proveIt,
+              : entry.name.startsWith("tla-next-base")
+                ? machine.tlaNextBase
+                : machine.tlaNext,
         formatRatio(entry.wall),
         formatRatio(entry.cpu),
         `${entry.agreeing}/${results.length}`,
@@ -860,7 +860,7 @@ if (markdownPath !== undefined) {
 const failing = results.filter((result) => result.problems.length > 0);
 if (failing.length > 0) {
   console.error(
-    `!!! Prove It failed or disagreed, or nothing checked it, on ${failing.map((result) => result.id).join(", ")}`,
+    `!!! TLA Next failed or disagreed, or nothing checked it, on ${failing.map((result) => result.id).join(", ")}`,
   );
 }
 process.exit(failing.length > 0 ? 1 : 0);

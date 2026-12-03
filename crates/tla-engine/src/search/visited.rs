@@ -221,7 +221,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn directory(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("prove-it-fps-{name}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("tla-next-fps-{name}-{}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         path
     }

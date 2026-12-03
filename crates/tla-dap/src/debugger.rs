@@ -1336,7 +1336,7 @@ fn generated_state(state: &State, reference: i64) -> Option<Choice> {
 }
 
 fn decline(state: &mut State, request_seq: i64, command: &str, reason: &str) {
-    let message = format!("prove-it: not native yet: {reason}");
+    let message = format!("tla-next: not native yet: {reason}");
     fail(state, request_seq, command, &message);
 }
 

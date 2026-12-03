@@ -1,0 +1,19 @@
+[package]
+name = "tla-next-host"
+description = "What TLA Next's native engine hands its host, whichever binding loads it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tla-next-prover = { path = "../prover/prover" }
+prove-obligations = { path = "../prover/obligations" }
+tla-next-check = { path = "../tla-next-check" }
+tla-dap = { path = "../tla-dap" }
+tla-engine = { path = "../tla-engine" }
+tla-front = { path = "../tla-front" }
+tla-ir = { path = "../tla-ir" }
+tla-live = { path = "../tla-live" }
+tla-values = { path = "../tla-values" }

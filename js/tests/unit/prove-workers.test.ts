@@ -47,7 +47,7 @@ describe("prove with workers matches one thread", () => {
 // it compiles before deciding: Zenon has no TypeScript decider to fall back to. The build has the
 // engine once `platform-packages.ts build --target wasm32-unknown-unknown` writes it.
 describe("prove without process.dlopen", () => {
-  it.if(existsSync(join(DIST, "../prove-it-engine.wasm")))(
+  it.if(existsSync(join(DIST, "../tla-next-engine.wasm")))(
     "proves with Zenon through the engine as WebAssembly",
     () => {
       const script = [
@@ -59,7 +59,7 @@ describe("prove without process.dlopen", () => {
       ].join("\n");
       const run = spawnSync("bun", ["-e", script], {
         encoding: "utf8",
-        env: { ...process.env, PROVE_IT_ENGINE_ADDON: undefined },
+        env: { ...process.env, TLA_NEXT_ENGINE_ADDON: undefined },
       });
       expect(run.stderr).toBe("");
       expect(JSON.parse(run.stdout)).toEqual([
@@ -73,7 +73,7 @@ describe("prove without process.dlopen", () => {
 // As with the addon, the engine as WebAssembly declines a source with a lone surrogate, which it
 // would read as U+FFFD, so that two different strings would be one.
 describe("prove a lone surrogate without process.dlopen", () => {
-  it.if(existsSync(join(DIST, "../prove-it-engine.wasm")))(
+  it.if(existsSync(join(DIST, "../tla-next-engine.wasm")))(
     "proves neither string = nor # the other",
     () => {
       const sources = ["=", "#"].map(
@@ -90,7 +90,7 @@ describe("prove a lone surrogate without process.dlopen", () => {
       ].join("\n");
       const run = spawnSync("bun", ["-e", script], {
         encoding: "utf8",
-        env: { ...process.env, PROVE_IT_ENGINE_ADDON: undefined },
+        env: { ...process.env, TLA_NEXT_ENGINE_ADDON: undefined },
       });
       expect(run.stderr).toBe("");
       const declined = [
@@ -124,8 +124,8 @@ describe("prove with workers and no engine", () => {
       encoding: "utf8",
       env: {
         ...process.env,
-        PROVE_IT_ENGINE_ADDON: join(DIRECTORY, "missing.node"),
-        PROVE_IT_ENGINE_WASM: undefined,
+        TLA_NEXT_ENGINE_ADDON: join(DIRECTORY, "missing.node"),
+        TLA_NEXT_ENGINE_WASM: undefined,
       },
     });
     expect(run.stdout.trim()).toBe("rejected true");

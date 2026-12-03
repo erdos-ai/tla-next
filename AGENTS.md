@@ -1,6 +1,6 @@
-# Prove It
+# TLA Next
 
-Prove It is a dependency-free, blazingly fast replacement for the entire TLA+ toolkit. The goal is to make formal verification fast, portable, and frictionless enough for agents and engineers iterating rapidly.
+TLA Next is a dependency-free, blazingly fast replacement for the entire TLA+ toolkit. The goal is to make formal verification fast, portable, and frictionless enough for agents and engineers iterating rapidly.
 
 ## North Star
 
@@ -14,7 +14,7 @@ Prove It is a dependency-free, blazingly fast replacement for the entire TLA+ to
 People and agents trust a verifier's verdict without re-deriving it, so a wrong answer is worse than no answer.
 
 - Upstream `tlaplus/tlaplus` (pinned at `TLC_COMMIT` in `.depot/workflows/benchmark.yml`) and `tlapm` define correct. Read their source and run the real tools on specs — never work from memory of TLA+ semantics.
-- Output either matches the reference byte for byte or declines cleanly with `prove-it: not native yet: <reason>` (restoring any files written before the decline).
+- Output either matches the reference byte for byte or declines cleanly with `tla-next: not native yet: <reason>` (restoring any files written before the decline).
 - Never regress a working match into a decline unless it only matched by chance.
 - Never weaken a test, recorded output, or known-differences list to get green. Fix the cause.
 - The one exception to byte identity is TLC's binary trace file (`.bin` from `-dumpTrace tlc` and trace exploration specs): its string intern numbers depend on JVM method order, so parity means TLC's `-loadTrace` reads it back to the same trace.

@@ -1,6 +1,6 @@
 [package]
 name = "prove-solver"
-description = "Prove It's back end for the SMT solvers tlapm runs that it has no port of: CVC4, Yices and veriT"
+description = "TLA Next's back end for the SMT solvers tlapm runs that it has no port of: CVC4, Yices and veriT"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

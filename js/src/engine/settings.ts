@@ -1,17 +1,17 @@
 const getEnvironment = () => globalThis.process?.env;
 
 export const reportEngine = (message: string) => {
-  if (getEnvironment()?.PROVE_IT_ENGINE === "debug") console.error(`[engine] ${message}`);
+  if (getEnvironment()?.TLA_NEXT_ENGINE === "debug") console.error(`[engine] ${message}`);
 };
 
-export const getEngineAddon = () => getEnvironment()?.PROVE_IT_ENGINE_ADDON;
+export const getEngineAddon = () => getEnvironment()?.TLA_NEXT_ENGINE_ADDON;
 
-export const getEngineWasm = () => getEnvironment()?.PROVE_IT_ENGINE_WASM;
+export const getEngineWasm = () => getEnvironment()?.TLA_NEXT_ENGINE_WASM;
 
 export const getEngineVariables = () =>
   Object.entries(getEnvironment() ?? {}).filter(
     (entry): entry is [string, string] =>
-      entry[0].startsWith("PROVE_IT_") && entry[1] !== undefined,
+      entry[0].startsWith("TLA_NEXT_") && entry[1] !== undefined,
   );
 
 const getMainThreadFileSystem = () => {
@@ -22,7 +22,7 @@ const getMainThreadFileSystem = () => {
 };
 
 export const getCheckLog = () => {
-  const path = getEnvironment()?.PROVE_IT_CHECK_LOG;
+  const path = getEnvironment()?.TLA_NEXT_CHECK_LOG;
   const fileSystem = path ? getMainThreadFileSystem() : undefined;
   return path && fileSystem
     ? (entry: object) => fileSystem.appendFileSync(path, `${JSON.stringify(entry)}\n`)

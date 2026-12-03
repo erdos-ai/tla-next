@@ -560,7 +560,7 @@ impl Search<'_, States> {
             }
         }
         if self.expanding < level.end && level.stop_at == Some(self.expanding) {
-            return Err(Bail("stopped where PROVE_IT_STOP_AT asked"));
+            return Err(Bail("stopped where TLA_NEXT_STOP_AT asked"));
         }
         Ok(())
     }

@@ -407,8 +407,8 @@ describe("prove with the Rust driver", () => {
 // module with a lone surrogate before it decides anything.
 describe("the engine's prove", () => {
   const WASM =
-    process.env.PROVE_IT_ENGINE_WASM ??
-    join(import.meta.dirname, "../../dist/prove-it-engine.wasm");
+    process.env.TLA_NEXT_ENGINE_WASM ??
+    join(import.meta.dirname, "../../dist/tla-next-engine.wasm");
   const getAddon = () => {
     const addon = getNativeAddon();
     if (typeof addon === "string") throw new Error(addon);

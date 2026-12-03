@@ -12,13 +12,13 @@ type Package = Awaited<ReturnType<typeof loadPackage>>;
 // TLC's -workers leaves the engine on one thread, so each check asks for as many engine threads
 // as it asks for workers.
 const checkWithThreads = async (tlaTs: Package, options: Parameters<Package["check"]>[0]) => {
-  const previous = process.env.PROVE_IT_WORKERS;
-  process.env.PROVE_IT_WORKERS = String(options.workers ?? 1);
+  const previous = process.env.TLA_NEXT_WORKERS;
+  process.env.TLA_NEXT_WORKERS = String(options.workers ?? 1);
   try {
     return await tlaTs.check(options);
   } finally {
-    if (previous === undefined) delete process.env.PROVE_IT_WORKERS;
-    else process.env.PROVE_IT_WORKERS = previous;
+    if (previous === undefined) delete process.env.TLA_NEXT_WORKERS;
+    else process.env.TLA_NEXT_WORKERS = previous;
   }
 };
 

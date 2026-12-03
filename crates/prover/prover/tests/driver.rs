@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 
 use prove_decide::Verdict;
-use prove_it_prover::driver::{
+use prove_obligations::index::{ObligationSource, PrintedObligation, get_obligations};
+use prove_obligations::tlaps_module::TLAPS_MODULE;
+use tla_next_prover::driver::{
     Answer, Cache, Report, Request, Round, Settings, Status, prove_obligations,
     prove_obligations_with,
 };
-use prove_obligations::index::{ObligationSource, PrintedObligation, get_obligations};
-use prove_obligations::tlaps_module::TLAPS_MODULE;
 
 fn get_module_obligations(source: &str) -> Vec<PrintedObligation> {
     get_obligations(
@@ -298,7 +298,7 @@ fn the_trivial_method_leaves_the_obligation_untreated() {
         )
     );
     // The methods before it keep their results: one that failed, which tlapm reports, and one
-    // Prove It couldn't try, which it declines over.
+    // TLA Next couldn't try, which it declines over.
     let obligations = get_module_obligations(&get_pragma_module(
         "THEOREM ASSUME NEW P, NEW Q, P /\\ Q PROVE Q /\\ P\n  BY ONLY Zenon, Trivial\nTHEOREM ASSUME NEW R PROVE R\n  BY ONLY Zipper, Trivial",
     ));

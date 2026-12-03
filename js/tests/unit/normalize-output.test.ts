@@ -62,7 +62,7 @@ const MUTATIONS: [RegExp, string][] = [
 ];
 
 describe("normalizeOutput", () => {
-  it.each(RUNS)("makes Prove It's output on %s the same as TLC's", (name, args) => {
+  it.each(RUNS)("makes TLA Next's output on %s the same as TLC's", (name, args) => {
     expect(normalizeOutput(runCli(name.replace(/-tool$/, ""), args))).toBe(
       normalizeOutput(readTlcOutput(name)),
     );
@@ -107,7 +107,7 @@ describe("normalizeOutput", () => {
     expect(
       [
         "Running Random Simulation with seed 4 with 1 worker on 4 cores with 1024MB heap and 64MB offheap memory [pid: 22845] (Linux 6.18.44 amd64, Ubuntu 21.0.12.1 64bit).",
-        "Running Random Simulation with seed 4 with 1 worker on 16 cores with 16086MB heap and 0MB offheap memory [pid: 7] (Linux 6.18.44 x64, prove-it native 64bit).",
+        "Running Random Simulation with seed 4 with 1 worker on 16 cores with 16086MB heap and 0MB offheap memory [pid: 7] (Linux 6.18.44 x64, tla-next native 64bit).",
       ].map(normalizeOutput),
     ).toEqual(
       new Array(2).fill(
@@ -158,10 +158,10 @@ describe("normalizeOutput on a stack trace", () => {
         `    at getSpanLocation (file://${directory}/dist/${chunk}.js:${line}:38)`,
         `    at main (${directory}/dist/cli.js:12:3)`,
       ].join("\n");
-    expect(normalizeOutput(trace("/home/user/prove-it", "index-18v97dsn", 4086))).toBe(
-      normalizeOutput(trace("/home/runner/work/prove-it", "index-bxdpbxvb", 4092)),
+    expect(normalizeOutput(trace("/home/user/tla-next", "index-18v97dsn", 4086))).toBe(
+      normalizeOutput(trace("/home/runner/work/tla-next", "index-bxdpbxvb", 4092)),
     );
-    expect(normalizeOutput(trace("/home/user/prove-it", "index-18v97dsn", 4086))).toBe(
+    expect(normalizeOutput(trace("/home/user/tla-next", "index-18v97dsn", 4086))).toBe(
       [
         "dist/index-_.js:_",
         "TypeError: Cannot read properties of undefined (reading 'line')",

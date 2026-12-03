@@ -1,5 +1,5 @@
 {
-  "name": "@atemp/prove-it",
+  "name": "tla-next",
   "version": "0.4.0",
   "description": "A dependency-free, fast TLA+ toolkit (TLC, SANY, tlapm, PlusCal, TLATeX) in Rust and WebAssembly",
   "keywords": [
@@ -11,18 +11,18 @@
     "tlaps",
     "tlc"
   ],
-  "homepage": "https://github.com/williamwmarx/prove-it#readme",
+  "homepage": "https://github.com/erdos-ai/tla-next#readme",
   "bugs": {
-    "url": "https://github.com/williamwmarx/prove-it/issues"
+    "url": "https://github.com/erdos-ai/tla-next/issues"
   },
   "license": "MIT AND LGPL-2.1-only WITH OCaml-LGPL-linking-exception",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/williamwmarx/prove-it.git",
+    "url": "git+https://github.com/erdos-ai/tla-next.git",
     "directory": "js"
   },
   "bin": {
-    "prove-it": "./dist/cli.js"
+    "tla-next": "./dist/cli.js"
   },
   "files": [
     "dist",

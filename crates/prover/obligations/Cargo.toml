@@ -1,6 +1,6 @@
 [package]
 name = "prove-obligations"
-description = "Prove It's port of tlapm's obligations, Prep and encoders"
+description = "TLA Next's port of tlapm's obligations, Prep and encoders"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

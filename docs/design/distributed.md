@@ -91,29 +91,29 @@ the smallest distance within TLC's logical shards and their nested sets.
 
 ## 2. What compatible means here
 
-Prove It's rule is the reference's output byte for byte, or a decline. Distributed TLC's output
+TLA Next's rule is the reference's output byte for byte, or a decline. Distributed TLC's output
 is not a function of its input, so the rule needs a reading for this mode. The following rules apply.
 
-1. **Same command lines.** `prove-it [<JVM option>]... tlc2.tool.distributed.TLCServer <option>...
+1. **Same command lines.** `tla-next [<JVM option>]... tlc2.tool.distributed.TLCServer <option>...
    Spec`, `... tlc2.tool.distributed.TLCWorker <host>` and `...
    tlc2.tool.distributed.fp.DistributedFPSet <host>` launch the three roles, with TLCApp's options
    and the `-Dtlc2.tool.distributed.*` properties (`TLCServer.port`, `.expectedFPSetCount`,
    `.report`, `.vetoCleanup`; `TLCWorker.threadCount`). A script that starts distributed TLC starts
-   distributed Prove It by changing `java -cp tla2tools.jar` to `prove-it`.
+   distributed TLA Next by changing `java -cp tla2tools.jar` to `tla-next`.
 2. **Same output where TLC's is determined.** The verdict, the distinct states, the depth, the
-   lines above in TLC's words, and exit codes. For what TLC leaves to timing, Prove It prints one
+   lines above in TLC's words, and exit codes. For what TLC leaves to timing, TLA Next prints one
    of the outputs TLC could have printed: specifically the one where the workers happen to answer
    in order, which is the one-worker search's order (section 3). Parity then compares what is
    determined exactly, and checks the rest for membership: the reported trace is a real
    counterexample of the same invariant, and the generated count is one TLC's formula gives for
    some schedule. With a coordinator-local set and singleton blocks, the generated count equals the
    number of generated successors.
-3. **Not the same wire.** A Prove It worker cannot serve a Java `TLCServer`, nor the reverse.
+3. **Not the same wire.** A TLA Next worker cannot serve a Java `TLCServer`, nor the reverse.
    RMI's wire format is Java object serialization of `TLCState`, of TLC's `Value` classes, and of
    the `IFPSetManager` object itself, which the server ships to the workers as code-carrying
    state. Speaking it means reimplementing JRMP and the serialized form of TLC's internals, which
    change between TLC commits, in a codebase that takes no dependencies. Mixed clusters are
-   declined: a Prove It role that is contacted by a JVM peer answers nothing RMI understands, and
+   declined: a TLA Next role that is contacted by a JVM peer answers nothing RMI understands, and
    the JVM side fails with its own connection error.
 
 When a specification requires a liveness check, the native server uses single-node TLC as its
@@ -225,7 +225,7 @@ little-endian integers and the value transfer encoding.
 
 | Kind | From | Payload |
 |---|---|---|
-| `Hello` | peer | protocol version, role, Prove It version and, for a shard, host name |
+| `Hello` | peer | protocol version, role, TLA Next version and, for a shard, host name |
 | `Welcome` | coordinator | linked model, fingerprint polynomial and evaluator settings for a worker, empty for a shard |
 | `Ready` / `Declined` | peer | registration after compiling the model, or a refusal |
 | `Expand` | coordinator | level, run and states |
@@ -238,7 +238,7 @@ little-endian integers and the value transfer encoding.
 | `Rollback` / `Committed` | coordinator / shard | restore shard files changed by the run, then acknowledge |
 | `Exit` | coordinator | end the peer session |
 
-`Hello` carries the Prove It version because a worker must compile the spec to the same program as
+`Hello` carries the TLA Next version because a worker must compile the spec to the same program as
 the coordinator: a version mismatch is refused at `Welcome` rather than discovered as a wrong
 fingerprint. The coordinator parses and links the spec once. Each worker compiles its own program
 from `Welcome` and can run from a directory without any spec files.
@@ -264,7 +264,7 @@ its request. Periodic progress and checkpoint reports run independently of peer 
   changes.
 - **A shard is lost.** Here the design departs from TLC on purpose. TLC's `reassign` lets the
   successor answer for the lost shard with none of its fingerprints, and the distinct count goes
-  wrong. Prove It's coordinator holds every admitted state's fingerprint already, in the states'
+  wrong. TLA Next's coordinator holds every admitted state's fingerprint already, in the states'
   arrays (`States::fingerprints`) that back the trace. The next surviving server takes the lost
   ranges. For each, the coordinator sends `Load` with the already admitted fingerprints before
   replaying any outstanding put. A put whose acknowledgement was lost has the same effect as
@@ -322,4 +322,4 @@ rather than a TLA+ spec. It shows the parts of the design that don't depend on t
   range is rebuilt on a survivor by `Load`, each leaving the result identical.
 
 Its tests (`cargo test -p distributed`) check each of those. It does not evaluate TLA+, encode
-values, or checkpoint, and it is not linked into the `prove-it` binary.
+values, or checkpoint, and it is not linked into the `tla-next` binary.

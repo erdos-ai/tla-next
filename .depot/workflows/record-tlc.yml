@@ -1,5 +1,5 @@
 # Records Java TLC's full output on the corpus models, in the default output and with -tool, for
-# js/scripts/differential.ts to compare Prove It's with: TLC is built from
+# js/scripts/differential.ts to compare TLA Next's with: TLC is built from
 # TLC_COMMIT in js/scripts/tlc-recordings.ts, as the Benchmark workflow builds it, and
 # record-tlc.ts --stdout records each model expected.json lists under max_tlc_ms that has no
 # recording yet, then adds TLC's fingerprint estimates to expected.json. With outcomes, it instead

@@ -61,7 +61,7 @@ describe("the CLI answers pstack's statechart skill like TLC", () => {
       const result = await runCli(args, work);
       const declined = DECLINED[`${spec} ${index}`];
       if (declined !== undefined) {
-        expect(/^prove-it: not native yet: (.*)$/m.exec(result.output)?.[1]).toBe(declined);
+        expect(/^tla-next: not native yet: (.*)$/m.exec(result.output)?.[1]).toBe(declined);
         expect(result.status).toBe(1);
         return;
       }

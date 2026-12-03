@@ -29,7 +29,7 @@ const PACKAGE_DIRECTORY = join(import.meta.dirname, "..");
 const NATIVE_DIRECTORY = join(PACKAGE_DIRECTORY, "..");
 export const NPM_DIRECTORY = join(PACKAGE_DIRECTORY, "npm");
 
-const LINUX_LIBRARY = "libprove_it_napi.so";
+const LINUX_LIBRARY = "libtla_next_napi.so";
 export const PLATFORMS: Platform[] = [
   {
     name: "linux-x64-gnu",
@@ -72,7 +72,7 @@ export const PLATFORMS: Platform[] = [
     target: "aarch64-apple-darwin",
     os: "darwin",
     cpu: "arm64",
-    library: "libprove_it_napi.dylib",
+    library: "libtla_next_napi.dylib",
     description: "macOS arm64",
   },
   {
@@ -80,7 +80,7 @@ export const PLATFORMS: Platform[] = [
     target: "x86_64-apple-darwin",
     os: "darwin",
     cpu: "x64",
-    library: "libprove_it_napi.dylib",
+    library: "libtla_next_napi.dylib",
     description: "macOS x64",
   },
   {
@@ -88,7 +88,7 @@ export const PLATFORMS: Platform[] = [
     target: "x86_64-pc-windows-msvc",
     os: "win32",
     cpu: "x64",
-    library: "prove_it_napi.dll",
+    library: "tla_next_napi.dll",
     description: "Windows x64",
   },
 ];
@@ -102,10 +102,10 @@ export const useBuiltAddon = () => {
   const addon = getBuiltAddon();
   if (
     addon !== undefined &&
-    process.env.PROVE_IT_ENGINE_ADDON === undefined &&
-    process.env.PROVE_IT_ENGINE_WASM === undefined
+    process.env.TLA_NEXT_ENGINE_ADDON === undefined &&
+    process.env.TLA_NEXT_ENGINE_WASM === undefined
   ) {
-    process.env.PROVE_IT_ENGINE_ADDON = addon;
+    process.env.TLA_NEXT_ENGINE_ADDON = addon;
   }
 };
 
@@ -132,13 +132,13 @@ const WASM_TARGET = "wasm32-unknown-unknown";
 const buildWasm = () => {
   run(
     "cargo",
-    ["build", "--release", "--locked", "--package", "prove-it-wasm", "--target", WASM_TARGET],
+    ["build", "--release", "--locked", "--package", "tla-next-wasm", "--target", WASM_TARGET],
     NATIVE_DIRECTORY,
   );
   const directory = join(PACKAGE_DIRECTORY, "dist");
   mkdirSync(directory, { recursive: true });
   copyFileSync(
-    join(NATIVE_DIRECTORY, "target", WASM_TARGET, "release", "prove_it_wasm.wasm"),
+    join(NATIVE_DIRECTORY, "target", WASM_TARGET, "release", "tla_next_wasm.wasm"),
     join(directory, WASM_FILE),
   );
   console.log(`Built ${join(directory, WASM_FILE)}`);
@@ -159,9 +159,9 @@ const build = (requested: string | undefined) => {
       "--release",
       "--locked",
       "--package",
-      "prove-it-napi",
+      "tla-next-napi",
       "--package",
-      "prove-it-cli",
+      "tla-next-cli",
       ...(requested ? ["--target", requested] : []),
     ],
     NATIVE_DIRECTORY,
@@ -172,7 +172,7 @@ const build = (requested: string | undefined) => {
   mkdirSync(directory, { recursive: true });
   const release = join(NATIVE_DIRECTORY, "target", ...(requested ? [requested] : []), "release");
   copyFileSync(join(release, platform.library), join(directory, ADDON_FILE));
-  const binary = `bin/prove-it${platform.os === "win32" ? ".exe" : ""}`;
+  const binary = `bin/tla-next${platform.os === "win32" ? ".exe" : ""}`;
   mkdirSync(join(directory, "bin"));
   copyFileSync(join(release, basename(binary)), join(directory, binary));
   chmodSync(join(directory, binary), 0o755);
@@ -180,7 +180,7 @@ const build = (requested: string | undefined) => {
   const manifest = {
     name: `${main.name}-${platform.name}`,
     version: main.version,
-    description: `The native engine and prove-it binary of ${main.name} for ${platform.description}`,
+    description: `The native engine and tla-next binary of ${main.name} for ${platform.description}`,
     license: "MIT",
     repository: main.repository,
     os: [platform.os],
@@ -235,7 +235,7 @@ const installTest = () => {
     );
     process.exit(1);
   }
-  const project = mkdtempSync(join(tmpdir(), "prove-it-install-"));
+  const project = mkdtempSync(join(tmpdir(), "tla-next-install-"));
   // The main package's prepack copies files with cp, which Windows lacks; they aren't needed here.
   const npmPack = (directory: string) =>
     join(
@@ -248,11 +248,11 @@ const installTest = () => {
   const tarballs = [npmPack(PACKAGE_DIRECTORY), npmPack(join(NPM_DIRECTORY, built[0].name))];
   writeFileSync(join(project, "package.json"), '{ "private": true }\n');
   run("npm", ["install", "--no-audit", "--no-fund", "--ignore-scripts", ...tarballs], project);
-  const cli = join(project, "node_modules/@atemp/prove-it/dist/cli.js");
+  const cli = join(project, "node_modules/tla-next/dist/cli.js");
   const failures = ["node", "bun"].flatMap((runtime) => {
     const result = spawnSync(runtime, [cli, "Commit.tla"], {
       cwd: join(NATIVE_DIRECTORY, "tests/fixtures/commit"),
-      env: { ...process.env, PROVE_IT_ENGINE_ADDON: undefined },
+      env: { ...process.env, TLA_NEXT_ENGINE_ADDON: undefined },
       encoding: "utf8",
     });
     const isNative = result.status === 0;
@@ -263,16 +263,16 @@ const installTest = () => {
   });
   const binary = join(
     project,
-    `node_modules/@atemp/prove-it-${built[0].name}/bin/prove-it${process.platform === "win32" ? ".exe" : ""}`,
+    `node_modules/tla-next-${built[0].name}/bin/tla-next${process.platform === "win32" ? ".exe" : ""}`,
   );
   const native = spawnSync(binary, ["Commit.tla"], {
     cwd: join(NATIVE_DIRECTORY, "tests/fixtures/commit"),
     encoding: "utf8",
   });
   const isStarted = native.stdout.startsWith("TLC2 Version ");
-  console.log(`bin/prove-it: ${isStarted ? "started" : "didn't start"}`);
+  console.log(`bin/tla-next: ${isStarted ? "started" : "didn't start"}`);
   if (!isStarted)
-    failures.push(`bin/prove-it exited ${native.status}:\n${native.stdout}\n${native.stderr}`);
+    failures.push(`bin/tla-next exited ${native.status}:\n${native.stdout}\n${native.stderr}`);
   rmSync(project, { recursive: true, force: true });
   if (failures.length > 0) {
     console.error(`The installed ${built[0].name} package failed:\n${failures.join("\n")}`);

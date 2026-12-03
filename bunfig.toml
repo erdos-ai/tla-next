@@ -22,11 +22,11 @@ ignorePatterns = [
   # The counterexamples TLC dumps, which tla-trace's tests compare byte for byte.
   "crates/tla-trace/tests/dump/",
   # What TLC prints and writes with -dumpTrace, which the binary's tests compare byte for byte.
-  "crates/prove-it-cli/tests/dump-trace/",
+  "crates/tla-next-cli/tests/dump-trace/",
   # The traces -loadTrace reads, one of them as TLC's -dumpTrace json wrote it.
-  "crates/prove-it-cli/tests/load-trace/",
+  "crates/tla-next-cli/tests/load-trace/",
   # Exact JSON inputs recorded with the ToJson startup fixtures.
-  "crates/prove-it-cli/tests/startup_checks/tojson-read-*/empty.json",
+  "crates/tla-next-cli/tests/startup_checks/tojson-read-*/empty.json",
   # Generated parent metadata is reproduced byte for byte by its generator.
   "crates/tla-front/src/java_parent/provenance.json",
 ]

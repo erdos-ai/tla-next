@@ -143,7 +143,7 @@ describe("prove follows tlapm's default method", () => {
   // A tlapm that proves the first obligation and fails the second, by its toolbox messages; the
   // obligations, their texts and the counts are the engine's.
   it("reads each obligation's status from tlapm with the tlapm backend", async () => {
-    const bin = mkdtempSync(join(tmpdir(), "prove-it-tlapm-"));
+    const bin = mkdtempSync(join(tmpdir(), "tla-next-tlapm-"));
     const message = (fields: string[]) =>
       `@!!BEGIN\n${fields.map((field) => `@!!${field}\n`).join("")}@!!END\n`;
     writeFileSync(

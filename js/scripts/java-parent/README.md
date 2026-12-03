@@ -39,7 +39,7 @@ name forms (including slash paths, array descriptors, and Unicode identifiers ou
 this bounded parser) cannot gain an absence certificate. Known exact jar entries such as
 `package-info` still block absence.
 
-Regenerate from `packages/prove-it`:
+Regenerate from `packages/tla-next`:
 
 ```sh
 bun scripts/java-parent.ts --jar /path/to/tla2tools.jar --jdk /path/to/pinned-jdk --tlc-source /path/to/pinned-tlaplus

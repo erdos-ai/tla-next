@@ -1,4 +1,4 @@
-//! tlapm's SMT solvers that Prove It has no port of: CVC4 (the method `cvc3`), Yices and veriT.
+//! tlapm's SMT solvers that TLA Next has no port of: CVC4 (the method `cvc3`), Yices and veriT.
 //! Each decision runs the solver installed on the machine as Prep.gen_smt_solve does: the text in
 //! a temporary file with the suffix tlapm gives it, the command line of Params, the solver's
 //! output in a file, and the verdict read from that output. A solver that isn't installed
@@ -53,7 +53,7 @@ pub fn get_solver(prover: &str) -> Option<Solver> {
 /// Decides `text` with the installed solver `prover` names. Beside the verdict the decision holds
 /// what the solver wrote, as tlapm prints it: `output` (its stdout, which a failure's message
 /// quotes), `errors` (its stderr, which tlapm copies to its own stdout) and `stop` (`answered`,
-/// or why Prove It killed it: `time limit` or `canceled`).
+/// or why TLA Next killed it: `time limit` or `canceled`).
 pub fn decide(prover: &str, text: &str, limits: &Limits) -> Result<Decision, DecideError> {
     let Some(solver) = get_solver(prover) else {
         return Err(DecideError::Declined(format!("the {prover} backend")));

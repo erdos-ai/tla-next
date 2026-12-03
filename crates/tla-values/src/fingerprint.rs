@@ -969,7 +969,7 @@ impl<E: Entries> Fingerprints<E> {
     }
 
     /// The fingerprints extended over every value of every state, which
-    /// `PROVE_IT_FINGERPRINT=reference` takes.
+    /// `TLA_NEXT_FINGERPRINT=reference` takes.
     pub fn get_states_reference(
         &mut self,
         store: &Store,

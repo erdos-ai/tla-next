@@ -20,7 +20,7 @@ const CLI = join(import.meta.dirname, "../../src/cli.ts");
 // M.class overrides CM with 5 (M.java), which violates Inv.
 const CLASS = join(
   import.meta.dirname,
-  "../../../crates/prove-it-cli/tests/resolver-order/M.class",
+  "../../../crates/tla-next-cli/tests/resolver-order/M.class",
 );
 
 const SPEC =
@@ -287,7 +287,7 @@ const PREFIXES = [
   "Error:",
 ];
 
-const temporary = realpathSync(mkdtempSync(join(tmpdir(), "prove-it-resolver-order-")));
+const temporary = realpathSync(mkdtempSync(join(tmpdir(), "tla-next-resolver-order-")));
 
 afterAll(() => rmSync(temporary, { recursive: true, force: true }));
 
@@ -314,7 +314,7 @@ describe("the native check", () => {
     });
     const text = `${result.stdout}${result.stderr}`;
     if (resolverCase.declined !== undefined) {
-      expect(/^prove-it: not native yet: (.*)$/m.exec(result.stderr)?.[1]).toBe(
+      expect(/^tla-next: not native yet: (.*)$/m.exec(result.stderr)?.[1]).toBe(
         resolverCase.declined,
       );
       expect(result.status).toBe(1);

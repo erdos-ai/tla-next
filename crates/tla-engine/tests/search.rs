@@ -346,7 +346,7 @@ fn stops_where_asked_with_the_states_before() {
     else {
         panic!("TCommit didn't stop");
     };
-    assert_eq!(reason, "stopped where PROVE_IT_STOP_AT asked");
+    assert_eq!(reason, "stopped where TLA_NEXT_STOP_AT asked");
     assert_eq!(checkpoint.expanding, 10);
     assert_eq!(checkpoint.parents.len() as u64, checkpoint.count);
     // TCommit has one variable.
@@ -390,7 +390,7 @@ fn search_on_threads(
 
 fn search_logged(path: &str, name: &str, settings: Settings) -> (String, String) {
     let log = std::env::temp_dir().join(format!(
-        "prove-it-{}-{name}-{}.ndjson",
+        "tla-next-{}-{name}-{}.ndjson",
         std::process::id(),
         path.replace('/', "-")
     ));
@@ -511,7 +511,7 @@ fn shares_the_unexpanded_initial_states_after_a_costly_first_parent() {
         else {
             panic!("ACP did not stop at the second parent");
         };
-        assert_eq!(reason, "stopped where PROVE_IT_STOP_AT asked");
+        assert_eq!(reason, "stopped where TLA_NEXT_STOP_AT asked");
         assert_eq!(
             (checkpoint.expanding, checkpoint.generated, checkpoint.count),
             (2, 22, 22)
@@ -556,7 +556,7 @@ fn finds_on_any_number_of_threads_what_one_thread_finds() {
     assert_eq!(logged.len(), 9);
 }
 
-// A search stopped where PROVE_IT_STOP_AT asks, inside a level the threads share or at its end,
+// A search stopped where TLA_NEXT_STOP_AT asks, inside a level the threads share or at its end,
 // hands over the states one thread found before that state, and the graph of their steps where it
 // records one. Without its fingerprints verified, the threads tell the new states and add them,
 // with the graph's steps, rather than the search's thread.
@@ -939,7 +939,7 @@ fn declines_a_checkpoint_of_another_model() {
 
 fn tempdir(name: &str) -> std::path::PathBuf {
     let directory =
-        std::env::temp_dir().join(format!("prove-it-checkpoint-{}-{name}", std::process::id()));
+        std::env::temp_dir().join(format!("tla-next-checkpoint-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&directory).expect("a temporary directory");
     directory
 }

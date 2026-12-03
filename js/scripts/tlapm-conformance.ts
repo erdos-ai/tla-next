@@ -29,14 +29,14 @@ const CONCURRENCY = 4;
 
 const PACKAGE_DIRECTORY = join(import.meta.dirname, "..");
 
-const BINARY = join(PACKAGE_DIRECTORY, "../target/release/prove-it");
+const BINARY = join(PACKAGE_DIRECTORY, "../target/release/tla-next");
 
-const NOT_NATIVE = "prove-it: not native yet: ";
+const NOT_NATIVE = "tla-next: not native yet: ";
 
 const isCli = process.argv.includes("--cli");
 
 const installTlapm = () => {
-  const root = mkdtempSync(join(tmpdir(), "prove-it-tlapm-install-"));
+  const root = mkdtempSync(join(tmpdir(), "tla-next-tlapm-install-"));
   mkdirSync(join(root, "bin"));
   writeFileSync(join(root, "bin/tlapm"), "");
   mkdirSync(join(root, "lib/tlapm"), { recursive: true });
@@ -47,11 +47,11 @@ const installTlapm = () => {
 const getCommand = () =>
   isCli
     ? [process.execPath, join(PACKAGE_DIRECTORY, "dist/cli.js")]
-    : [process.env.PROVE_IT_BINARY ?? BINARY];
+    : [process.env.TLA_NEXT_BINARY ?? BINARY];
 
 const runTlapm = (path: string) =>
   new Promise<string>((resolve) => {
-    const cacheDirectory = mkdtempSync(join(tmpdir(), "prove-it-tlapm-"));
+    const cacheDirectory = mkdtempSync(join(tmpdir(), "tla-next-tlapm-"));
     const [command, ...prefix] = getCommand();
     const child = spawn(
       command,
@@ -138,8 +138,8 @@ const getActual = (id: string, output: string): TlapmDigest | { declined: string
 
 const filter = getOption("--filter");
 const isVerbose = process.argv.includes("--verbose");
-if (!isCli && process.env.PROVE_IT_BINARY === undefined && !existsSync(BINARY)) {
-  console.error(`Build the binary first: cargo build --release -p prove-it-cli (${BINARY})`);
+if (!isCli && process.env.TLA_NEXT_BINARY === undefined && !existsSync(BINARY)) {
+  console.error(`Build the binary first: cargo build --release -p tla-next-cli (${BINARY})`);
   process.exit(1);
 }
 linkLibraryModules();
@@ -151,7 +151,7 @@ const results: {
   verdict: Verdict;
   reason?: string;
   tlapm?: TlapmDigest;
-  proveIt?: TlapmDigest;
+  tlaNext?: TlapmDigest;
 }[] = [];
 await Promise.all(
   Array.from({ length: CONCURRENCY }, async () => {
@@ -166,13 +166,13 @@ await Promise.all(
       results.push(
         isMatch
           ? { id: result.id, verdict: "match" }
-          : { id: result.id, verdict: "mismatch", tlapm: result, proveIt: actual },
+          : { id: result.id, verdict: "mismatch", tlapm: result, tlaNext: actual },
       );
       if (isMatch) continue;
       console.log(`mismatch ${result.id}`);
       if (isVerbose) {
         console.log(`  tlapm:     ${JSON.stringify(result).slice(0, 400)}`);
-        console.log(`  prove-it:  ${JSON.stringify(actual).slice(0, 400)}`);
+        console.log(`  tla-next:  ${JSON.stringify(actual).slice(0, 400)}`);
       }
     }
   }),

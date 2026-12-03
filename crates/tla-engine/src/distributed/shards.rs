@@ -35,7 +35,7 @@ fn checkpoint_file(directory: &Path, name: &[u8], range: u64) -> PathBuf {
     let hash = name.iter().fold(0xcbf29ce484222325u64, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     });
-    directory.join(format!("prove-it-{hash:016x}-{range}.fp.chkpt"))
+    directory.join(format!("tla-next-{hash:016x}-{range}.fp.chkpt"))
 }
 
 fn save(path: &Path, set: &HashSet<u64>) -> io::Result<()> {
@@ -563,7 +563,7 @@ mod tests {
     #[test]
     fn restores_stale_shard_files_after_a_run_rolls_back() {
         let dir =
-            std::env::temp_dir().join(format!("prove-it-shard-rollback-{}", std::process::id()));
+            std::env::temp_dir().join(format!("tla-next-shard-rollback-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = checkpoint_file(&dir, b"checkpoint", 0);
         let prior = 17u64.to_le_bytes();
@@ -593,7 +593,7 @@ mod tests {
     #[test]
     fn reports_rollback_failure_when_a_checkpointed_shard_disconnects() {
         let root = std::env::temp_dir().join(format!(
-            "prove-it-shard-disconnected-rollback-{}",
+            "tla-next-shard-disconnected-rollback-{}",
             std::process::id()
         ));
         let first_dir = root.join("first");

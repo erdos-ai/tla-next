@@ -398,7 +398,7 @@ impl<T: Word> Pages<T> {
 pub(crate) fn create(directory: &Path, extension: &str) -> io::Result<(File, PathBuf)> {
     let mut name = RandomState::new().build_hasher().finish();
     loop {
-        let path = directory.join(format!("prove-it-{name:016x}.{extension}"));
+        let path = directory.join(format!("tla-next-{name:016x}.{extension}"));
         match OpenOptions::new()
             .read(true)
             .write(true)
@@ -418,7 +418,7 @@ mod tests {
 
     fn directory(name: &str) -> PathBuf {
         let directory =
-            std::env::temp_dir().join(format!("prove-it-spill-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("tla-next-spill-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("a directory");
         directory
@@ -529,7 +529,7 @@ mod tests {
     fn keeps_the_states_in_memory_where_it_cant_make_the_file() {
         let spill = SpillTo {
             directory: std::env::temp_dir().join(format!(
-                "prove-it-spill-missing-{}/none",
+                "tla-next-spill-missing-{}/none",
                 std::process::id()
             )),
             states: Some(4),

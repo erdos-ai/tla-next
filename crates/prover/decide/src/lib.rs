@@ -124,10 +124,10 @@ fn now() -> f64 {
 fn now() -> f64 {
     #[link(wasm_import_module = "env")]
     unsafe extern "C" {
-        fn prove_it_now() -> f64;
+        fn tla_next_now() -> f64;
     }
     // SAFETY: the loader provides the import, which takes nothing and returns a number.
-    unsafe { prove_it_now() }
+    unsafe { tla_next_now() }
 }
 
 #[cfg(test)]

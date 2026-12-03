@@ -9,7 +9,7 @@ if (!jarPath) {
   process.exit(1);
 }
 
-const OUTPUT_PATH = join(import.meta.dirname, "../../crates/prove-it-cli/tests/startup-texts.txt");
+const OUTPUT_PATH = join(import.meta.dirname, "../../crates/tla-next-cli/tests/startup-texts.txt");
 
 const VARYING = [
   "TLC2 Version",
@@ -109,7 +109,7 @@ const cells: Cell[] = [
 ];
 
 const record = (cell: Cell, workers: number) => {
-  const directory = mkdtempSync(join(tmpdir(), "prove-it-startup-"));
+  const directory = mkdtempSync(join(tmpdir(), "tla-next-startup-"));
   writeFileSync(join(directory, "M.tla"), `${cell.spec}\n`);
   writeFileSync(join(directory, "M.cfg"), `${cell.config}\n`);
   const result = spawnSync(

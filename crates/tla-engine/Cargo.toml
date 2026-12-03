@@ -1,6 +1,6 @@
 [package]
 name = "tla-engine"
-description = "Prove It's native engine: expressions compiled from the engine IR to closures over tla-values ids"
+description = "TLA Next's native engine: expressions compiled from the engine IR to closures over tla-values ids"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

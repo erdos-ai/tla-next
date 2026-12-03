@@ -1,8 +1,8 @@
 //! The fixtures of tests/conformance/expressions, which `scripts/native-expressions.ts --record`
 //! writes with the TypeScript engine's compiler: `replay expressions` must compile every root
 //! and give every state the value, or the reason to stop, the TypeScript side gave it, with the
-//! caches on, off (PROVE_IT_MEMO=off), and with each epoch cache hit checked
-//! (PROVE_IT_EPOCH_CHECK=1).
+//! caches on, off (TLA_NEXT_MEMO=off), and with each epoch cache hit checked
+//! (TLA_NEXT_EPOCH_CHECK=1).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,8 +25,8 @@ fn evaluate(fixture: &Path, setting: Option<(&str, &str)>) -> String {
         .arg("expressions")
         .arg(fixture.join("model.ir"))
         .arg(fixture.join("states.jsonl"))
-        .env_remove("PROVE_IT_MEMO")
-        .env_remove("PROVE_IT_EPOCH_CHECK");
+        .env_remove("TLA_NEXT_MEMO")
+        .env_remove("TLA_NEXT_EPOCH_CHECK");
     if let Some((name, value)) = setting {
         command.env(name, value);
     }
@@ -71,10 +71,10 @@ fn evaluates_as_the_typescript_compiler() {
 
 #[test]
 fn evaluates_alike_without_caches() {
-    check(Some(("PROVE_IT_MEMO", "off")));
+    check(Some(("TLA_NEXT_MEMO", "off")));
 }
 
 #[test]
 fn every_epoch_cache_hit_holds() {
-    check(Some(("PROVE_IT_EPOCH_CHECK", "1")));
+    check(Some(("TLA_NEXT_EPOCH_CHECK", "1")));
 }

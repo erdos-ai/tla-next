@@ -1,8 +1,8 @@
-# Checks that Prove It still agrees with TLC on the conformance corpora, on one large machine:
+# Checks that TLA Next still agrees with TLC on the conformance corpora, on one large machine:
 # Conformance runs every model whose TLC result tests/conformance/expected.json records and fails
 # if a model tests/conformance/passing.json lists no longer matches it; Engine coverage runs every
 # model with the engine on and off and fails if the two reach different outcomes; Differential
-# compares Prove It's full output, with the engine, without it, and stopped part way, with TLC's
+# compares TLA Next's full output, with the engine, without it, and stopped part way, with TLC's
 # recorded in tests/conformance/tlc-stdout, and fails on a difference
 # tests/conformance/known-differences.json doesn't list; it then runs the native binary alone, as
 # it ships, with tla-front as its front end, and fails on a difference with TLC that file doesn't
@@ -45,7 +45,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Build Prove It and its native engine, and fetch the corpora
+      - name: Build TLA Next and its native engine, and fetch the corpora
         run: |
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh bun node rust):$PATH"
@@ -64,7 +64,7 @@ jobs:
           cd js
           mkdir -p "$RUNNER_TEMP/parity"
           status=0
-          export PROVE_IT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/prove-it-engine.node"
+          export TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/tla-next-engine.node"
           bun scripts/run.ts conformance --check --concurrency 12 --max-tlc-ms "$MAX_TLC_MS" \
             ${FILTER:+--filter "$FILTER"} | tee "$RUNNER_TEMP/parity/conformance.log" || status=$?
           cp ../tests/conformance/.results.json "$RUNNER_TEMP/parity/conformance.json"
@@ -94,13 +94,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Build Prove It and its native engine, and fetch the corpora
+      - name: Build TLA Next and its native engine, and fetch the corpora
         run: |
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh bun node rust):$PATH"
           bun install --frozen-lockfile --ignore-scripts
           bun run build
-          cargo build --release --locked -p prove-it-cli
+          cargo build --release --locked -p tla-next-cli
           cd js
           bun scripts/platform-packages.ts build
           bun scripts/fetch-corpora.ts
@@ -132,7 +132,7 @@ jobs:
           cd js
           mkdir -p "$RUNNER_TEMP/parity"
           status=0
-          export PROVE_IT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/prove-it-engine.node"
+          export TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/tla-next-engine.node"
           bun scripts/run.ts differential --concurrency 12 \
             --max-tlc-ms "$MAX_TLC_MS" \
             ${FILTER:+--filter "$FILTER"} --out "$RUNNER_TEMP/parity/differential.json" \
@@ -157,7 +157,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/parity"
           status=0
           bun scripts/run.ts differential --native-only --concurrency 12 \
-            --max-tlc-ms "$MAX_TLC_MS" --native "$PWD/../target/release/prove-it" \
+            --max-tlc-ms "$MAX_TLC_MS" --native "$PWD/../target/release/tla-next" \
             ${FILTER:+--filter "$FILTER"} --out "$RUNNER_TEMP/parity/differential-native.json" \
             | tee "$RUNNER_TEMP/parity/differential-native.log" || status=$?
           {
@@ -184,7 +184,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/parity"
           status=0
           bun scripts/run.ts differential --native-only --modes te --concurrency 12 \
-            --max-tlc-ms "$MAX_TLC_MS" --native "$PWD/../target/release/prove-it" \
+            --max-tlc-ms "$MAX_TLC_MS" --native "$PWD/../target/release/tla-next" \
             ${FILTER:+--filter "$FILTER"} --out "$RUNNER_TEMP/parity/differential-native-te.json" \
             | tee "$RUNNER_TEMP/parity/differential-native-te.log" || status=$?
           {
@@ -203,8 +203,8 @@ jobs:
         env:
           FILTER: ${{ inputs.filter || '' }}
           MAX_TLC_MS: ${{ inputs.max_tlc_ms || '20000' }}
-          PROVE_IT_WORKERS: "4"
-          PROVE_IT_SHARED_LEVEL: "64"
+          TLA_NEXT_WORKERS: "4"
+          TLA_NEXT_SHARED_LEVEL: "64"
         run: |
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh bun node):$PATH"
@@ -212,7 +212,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/parity"
           status=0
           bun scripts/run.ts differential --native-only --concurrency 4 \
-            --max-tlc-ms "$MAX_TLC_MS" --native "$PWD/../target/release/prove-it" \
+            --max-tlc-ms "$MAX_TLC_MS" --native "$PWD/../target/release/tla-next" \
             ${FILTER:+--filter "$FILTER"} --out "$RUNNER_TEMP/parity/differential-native-threads.json" \
             | tee "$RUNNER_TEMP/parity/differential-native-threads.log" || status=$?
           {

@@ -126,7 +126,7 @@ export class EngineInvariantError extends TlaError {
 export class EngineUnavailableError extends Error {
   constructor(reason: string) {
     super(
-      `The native engine is unavailable: ${reason}. Install @atemp/prove-it with its optional dependencies on a supported platform.`,
+      `The native engine is unavailable: ${reason}. Install tla-next with its optional dependencies on a supported platform.`,
     );
     this.name = "EngineUnavailableError";
   }
@@ -135,7 +135,7 @@ export class EngineUnavailableError extends Error {
 export class WebAssemblyStackError extends Error {
   constructor() {
     super(
-      "The WebAssembly engine ran out of stack: the spec recurses or nests deeper than the host's stack holds there, about 1,000 calls of a recursive operator. Check it with the native addon or the prove-it binary, which recurse to 20,000 calls.",
+      "The WebAssembly engine ran out of stack: the spec recurses or nests deeper than the host's stack holds there, about 1,000 calls of a recursive operator. Check it with the native addon or the tla-next binary, which recurse to 20,000 calls.",
     );
     this.name = "WebAssemblyStackError";
   }

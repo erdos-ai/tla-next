@@ -2,7 +2,7 @@ export const ENGINE_LABEL = "rust";
 
 export const getEngineEnvironment = () => ({
   ...process.env,
-  PROVE_IT_ENGINE: process.env.PROVE_IT_ENGINE ?? "debug",
+  TLA_NEXT_ENGINE: process.env.TLA_NEXT_ENGINE ?? "debug",
 });
 
 export const getEngineLine = (stderr: string) =>

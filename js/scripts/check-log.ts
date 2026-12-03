@@ -59,7 +59,7 @@ interface Answer {
 
 const PACKAGE_DIRECTORY = join(import.meta.dirname, "..");
 const REPO_ROOT = join(PACKAGE_DIRECTORY, "..");
-const NOT_NATIVE = "prove-it: not native yet: ";
+const NOT_NATIVE = "tla-next: not native yet: ";
 const THREADS = ["1", "4"];
 
 const getArgument = (name: string) => {
@@ -68,12 +68,12 @@ const getArgument = (name: string) => {
 };
 
 const workDirectory = mkdtempSync(join(tmpdir(), "check-log-"));
-const binary = getArgument("--binary") ?? join(REPO_ROOT, "target", "release", "prove-it");
+const binary = getArgument("--binary") ?? join(REPO_ROOT, "target", "release", "tla-next");
 const logPath = getArgument("--log") ?? join(workDirectory, "checks.jsonl");
 if (!getArgument("--log")) {
   const tests = spawnSync("bun", ["test", "--parallel"], {
     cwd: PACKAGE_DIRECTORY,
-    env: { ...process.env, PROVE_IT_CHECK_LOG: logPath },
+    env: { ...process.env, TLA_NEXT_CHECK_LOG: logPath },
     stdio: "inherit",
   });
   if (tests.status !== 0) process.exit(tests.status ?? 1);
@@ -173,9 +173,9 @@ const runBinary = (run: Run, directory: string, name: string, options: string[],
       cwd: directory,
       env: {
         ...process.env,
-        PROVE_IT_WORKERS: threads,
-        PROVE_IT_SHARED_LEVEL: "1",
-        PROVE_IT_TEST_LIVE_CHECK_AT:
+        TLA_NEXT_WORKERS: threads,
+        TLA_NEXT_SHARED_LEVEL: "1",
+        TLA_NEXT_TEST_LIVE_CHECK_AT:
           run.check.testLiveCheckAt > 0 ? String(run.check.testLiveCheckAt) : undefined,
       },
     });

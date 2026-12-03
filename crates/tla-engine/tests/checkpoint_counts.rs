@@ -57,7 +57,7 @@ fn counts(outcome: &SearchOutcome) -> (u64, u64) {
 #[test]
 fn recovers_to_the_distinct_count_tlcget_reads() {
     let directory =
-        std::env::temp_dir().join(format!("prove-it-checkpoint-counts-{}", std::process::id()));
+        std::env::temp_dir().join(format!("tla-next-checkpoint-counts-{}", std::process::id()));
     std::fs::create_dir_all(&directory).expect("a directory");
     let ir = lower(&directory);
     let run =

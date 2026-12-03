@@ -199,7 +199,7 @@ pub fn keep_large_file(path: &Path) -> std::io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     for index in 0.. {
         let backup =
-            std::env::temp_dir().join(format!(".prove-it-dump-{}-{index}", std::process::id()));
+            std::env::temp_dir().join(format!(".tla-next-dump-{}-{index}", std::process::id()));
         let mut copy = match options.open(&backup) {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             result => result?,
@@ -292,7 +292,7 @@ fn move_aside(path: &Path) -> std::io::Result<PathBuf> {
     let aside = (0..)
         .map(|attempt| {
             path.with_file_name(format!(
-                ".{}.prove-it-deleted-{}-{attempt}",
+                ".{}.tla-next-deleted-{}-{attempt}",
                 name.to_string_lossy(),
                 std::process::id()
             ))
@@ -352,7 +352,7 @@ pub fn rename_file(from: &Path, to: &Path) -> std::io::Result<()> {
                 .ok_or_else(|| std::io::Error::other("a path without a name"))?;
             for i in 0.. {
                 let aside = to.with_file_name(format!(
-                    ".{}.prove-it-replaced-{}-{i}",
+                    ".{}.tla-next-replaced-{}-{i}",
                     name.to_string_lossy(),
                     std::process::id()
                 ));
@@ -587,7 +587,7 @@ mod tests {
 
     fn directory(name: &str) -> PathBuf {
         let path =
-            std::env::temp_dir().join(format!("prove-it-written-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("tla-next-written-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("a directory for the test");
         path

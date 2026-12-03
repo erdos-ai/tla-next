@@ -91,7 +91,7 @@ describe("the deciders' steps and statistics", () => {
 });
 
 describe("Isabelle checks Zenon's proofs", () => {
-  const directory = "../crates/prove-it-cli/tests/upstream-tlapm/backends/isabelle/zenon";
+  const directory = "../crates/tla-next-cli/tests/upstream-tlapm/backends/isabelle/zenon";
   const cases = [
     ["bounded_forall", "unsat"],
     ["choose_same", "unsat"],
@@ -174,14 +174,14 @@ describe("the Rust ports", () => {
 
   // The addon reads the cancel cell, so a decision whose cell is set before it starts gives up at
   // once. WebAssembly decides on the thread that would set it, so it doesn't read the cell
-  // (prove-it-host's prover.rs) and decides as without one.
+  // (tla-next-host's prover.rs) and decides as without one.
   const getCanceledDecision = (prover: string, text: string) => {
     const cancel = new Int32Array(new SharedArrayBuffer(4));
     cancel[0] = 1;
     return getAddon().decide(prover, text, Infinity, undefined, cancel);
   };
 
-  it.if(process.env.PROVE_IT_ENGINE_WASM === undefined).each(INPUTS)(
+  it.if(process.env.TLA_NEXT_ENGINE_WASM === undefined).each(INPUTS)(
     "%s is unknown once its decision is canceled",
     (prover, text) => {
       expect(getCanceledDecision(prover, text)).toMatchObject({
@@ -191,7 +191,7 @@ describe("the Rust ports", () => {
     },
   );
 
-  it.if(process.env.PROVE_IT_ENGINE_WASM !== undefined).each(INPUTS)(
+  it.if(process.env.TLA_NEXT_ENGINE_WASM !== undefined).each(INPUTS)(
     "%s decides as WebAssembly whatever its cancel cell holds",
     (prover, text) => {
       expect(getCanceledDecision(prover, text)).toEqual(decide(prover, text));

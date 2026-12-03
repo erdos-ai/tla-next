@@ -8,7 +8,7 @@ coverage
 !tests/conformance/ir/**/coverage/
 # The native binary's port of TLC's coverage report, and its tests.
 !crates/tla-trace/src/coverage/
-!crates/prove-it-cli/tests/coverage/
+!crates/tla-next-cli/tests/coverage/
 *.tsbuildinfo
 
 # Copied into the package by prepack

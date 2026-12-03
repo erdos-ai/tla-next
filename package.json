@@ -1,14 +1,14 @@
 {
-  "name": "prove-it-monorepo",
+  "name": "tla-next-workspace",
   "private": true,
   "workspaces": [
     "js"
   ],
   "type": "module",
   "scripts": {
-    "build": "bun run --filter @atemp/prove-it build",
-    "test": "bun run --filter @atemp/prove-it test",
-    "typecheck": "bun run --filter @atemp/prove-it typecheck",
+    "build": "bun run --filter tla-next build",
+    "test": "bun run --filter tla-next test",
+    "typecheck": "bun run --filter tla-next typecheck",
     "lint": "bunx bun@1.4.4-canary.20261022.1 lint --no-script",
     "lint:fix": "bunx bun@1.4.4-canary.20261022.1 lint --no-script --fix",
     "format": "bun fmt --no-script",

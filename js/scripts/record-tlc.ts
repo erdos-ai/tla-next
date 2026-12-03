@@ -166,7 +166,7 @@ if (isStdout && process.env.TLC_COMMIT !== TLC_COMMIT) {
 
 const runOutput = (model: CorpusModel, mode: OutputMode) =>
   new Promise<TlcRecording>((resolve) => {
-    const metadataDirectory = mkdtempSync(join(tmpdir(), "prove-it-tlc-"));
+    const metadataDirectory = mkdtempSync(join(tmpdir(), "tla-next-tlc-"));
     const child = spawnTlc(model, mode, metadataDirectory);
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];

@@ -15,7 +15,7 @@ mod host {
     #[link(wasm_import_module = "env")]
     unsafe extern "C" {
         /// The host's monotonic time in milliseconds, as `performance.now()` gives it.
-        fn prove_it_now() -> f64;
+        fn tla_next_now() -> f64;
     }
 
     /// A moment of the host's clock, in milliseconds.
@@ -24,7 +24,7 @@ mod host {
 
     impl Instant {
         pub fn now() -> Instant {
-            Instant(unsafe { prove_it_now() })
+            Instant(unsafe { tla_next_now() })
         }
 
         pub fn elapsed(&self) -> Duration {

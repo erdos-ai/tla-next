@@ -32,7 +32,7 @@ fn get_stem() -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     std::env::temp_dir().join(format!(
-        "prove-it-{}-{}-{nanos}",
+        "tla-next-{}-{}-{nanos}",
         std::process::id(),
         COUNT.fetch_add(1, Ordering::Relaxed)
     ))
@@ -65,7 +65,7 @@ fn with_suffix(stem: &Path, suffix: &str) -> PathBuf {
 fn read(file: &Path) -> Result<String, DecideError> {
     fs::read(file)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .map_err(|error| fail("a solver's output Prove It can't read", &error))
+        .map_err(|error| fail("a solver's output TLA Next can't read", &error))
 }
 
 // Prep.gen_smt_solve's `finished`: `unsat` at the start of a line proves the obligation
@@ -98,7 +98,7 @@ pub fn run(
         output: with_suffix(&stem, &format!("{suffix}.out")),
         errors: with_suffix(&stem, &format!("{suffix}.err")),
     };
-    let cannot_write = |error| fail("a temporary file Prove It can't write", &error);
+    let cannot_write = |error| fail("a temporary file TLA Next can't write", &error);
     fs::write(&files.input, text).map_err(cannot_write)?;
     let output = File::create(&files.output).map_err(cannot_write)?;
     let errors = File::create(&files.errors).map_err(cannot_write)?;
@@ -109,7 +109,7 @@ pub fn run(
         .stdout(output)
         .stderr(errors)
         .spawn()
-        .map_err(|error| fail("a solver Prove It can't start", &error))?;
+        .map_err(|error| fail("a solver TLA Next can't start", &error))?;
     let mut pause = Duration::from_micros(200);
     let stop = loop {
         match child.try_wait() {
@@ -118,7 +118,7 @@ pub fn run(
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(fail("a solver Prove It can't wait for", &error));
+                return Err(fail("a solver TLA Next can't wait for", &error));
             }
         }
         let stop = if limits.is_canceled() {

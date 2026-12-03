@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 const CLI = join(import.meta.dirname, "../../src/cli.ts");
 
-const root = realpathSync(mkdtempSync(join(tmpdir(), "prove-it-library-links-")));
+const root = realpathSync(mkdtempSync(join(tmpdir(), "tla-next-library-links-")));
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 

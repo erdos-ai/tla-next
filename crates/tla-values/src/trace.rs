@@ -1,4 +1,4 @@
-//! The store's operations by the names `PROVE_IT_STORE_TRACE` writes, with their arguments as the
+//! The store's operations by the names `TLA_NEXT_STORE_TRACE` writes, with their arguments as the
 //! trace records them, so one table serves the replay of a trace, the N-API test hooks and the
 //! fuzzer. Arguments are checked before an operation runs: an id must name a value, and a
 //! position must be inside its function, so a wrong argument is an error and never a panic.

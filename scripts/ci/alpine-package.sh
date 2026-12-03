@@ -50,8 +50,8 @@ fi
 cd js
 bun scripts/platform-packages.ts build
 bun run build
-addon="$PWD/npm/linux-$(node -p process.arch)-musl/prove-it-engine.node"
-PROVE_IT_ENGINE_ADDON="$addon" bun test tests/unit/native.test.ts tests/unit/native-search.test.ts \
+addon="$PWD/npm/linux-$(node -p process.arch)-musl/tla-next-engine.node"
+TLA_NEXT_ENGINE_ADDON="$addon" bun test tests/unit/native.test.ts tests/unit/native-search.test.ts \
   tests/unit/engine-store.test.ts tests/unit/engine-fingerprints.test.ts
 bun scripts/platform-packages.ts install-test
 bun scripts/platform-packages.ts pack /repo/platform-packages

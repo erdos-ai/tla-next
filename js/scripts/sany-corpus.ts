@@ -38,7 +38,7 @@ if (
   process.exit(2);
 }
 const native = resolve(
-  getOption("--native") ?? join(import.meta.dirname, "../../target/release/prove-it"),
+  getOption("--native") ?? join(import.meta.dirname, "../../target/release/tla-next"),
 );
 const cli = join(import.meta.dirname, "../dist/cli.js");
 const main = getOption("--main") ?? "tlc2.TLC";
@@ -64,7 +64,7 @@ if (isCliChecked) {
   rmSync(probeDirectory, { recursive: true, force: true });
   if (probe.status !== 0) {
     console.error(
-      `--cli needs the CLI to load the native engine, as an install does; set PROVE_IT_ENGINE_ADDON to the addon:\n${probe.stderr}${probe.stdout}`,
+      `--cli needs the CLI to load the native engine, as an install does; set TLA_NEXT_ENGINE_ADDON to the addon:\n${probe.stderr}${probe.stdout}`,
     );
     process.exit(1);
   }
@@ -99,7 +99,7 @@ const recorded: Record<string, string> =
 const recording: Record<string, string> = {};
 const counts = { same: 0, declined: 0, differs: 0 };
 const count = (id: string, expected: string, actual: string) => {
-  const outcome = actual.includes("prove-it: not native yet: ")
+  const outcome = actual.includes("tla-next: not native yet: ")
     ? "declined"
     : actual === expected
       ? "same"

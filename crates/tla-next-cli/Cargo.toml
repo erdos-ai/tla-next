@@ -1,0 +1,21 @@
+[package]
+name = "tla-next-cli"
+description = "The native tla-next binary: checks a TLA+ spec and prints what TLC prints"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tla-next"
+path = "src/main.rs"
+
+[dependencies]
+tla-next-check = { path = "../tla-next-check" }
+
+[dev-dependencies]
+tla-dap = { path = "../tla-dap" }
+prove-obligations = { path = "../prover/obligations" }
+tla-front = { path = "../tla-front" }
+tla-ir = { path = "../tla-ir" }

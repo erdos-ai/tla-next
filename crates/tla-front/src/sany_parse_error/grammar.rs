@@ -592,7 +592,7 @@ fn get_use_item(b: &mut Builder) -> usize {
     choice!(b; module, "Expression")
 }
 
-fn get_assume_prove_item(b: &mut Builder) -> usize {
+fn get_assume_tla_nextem(b: &mut Builder) -> usize {
     let lookahead = b.lookahead_semantic(|state| {
         state.is_next_kind(&["ASSUME", "BOXASSUME"]) || {
             let second = state.get_token(2);
@@ -1017,10 +1017,10 @@ pub(super) fn create_grammar() -> Grammar {
     let labeled = seq!(b; "Identifier", "<COLONCOLON>", "AssumeProve");
     let assume = choice!(b; "<ASSUME>", "<BOXASSUME>");
     let e1 = b.expect("Expression, Declaration, or AssumeProve");
-    let item = get_assume_prove_item(b);
+    let item = get_assume_tla_nextem(b);
     let e2 = b.expect("PROVE or `,'");
     let e3 = b.expect("Expression, Declaration, or AssumeProve");
-    let item2 = get_assume_prove_item(b);
+    let item2 = get_assume_tla_nextem(b);
     let e4 = b.expect("PROVE or `,'");
     let rest = zero_or_more!(b; "<COMMA>", e3, item2, e4);
     let prove = choice!(b; "<PROVE>", "<BOXPROVE>");

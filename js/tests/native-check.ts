@@ -47,7 +47,7 @@ export const getAssumptionFailure = (line: number, assumption: string, message: 
 const CLI = join(import.meta.dirname, "../src/cli.ts");
 
 // What the CLI prints where the native check declines the model.
-const DECLINED = /^prove-it: not native yet: (.*)$/m;
+const DECLINED = /^tla-next: not native yet: (.*)$/m;
 
 export interface TlcRunOptions {
   source: string;
@@ -73,7 +73,7 @@ export const runTlcNatively = ({
   modules = {},
   args = [],
 }: TlcRunOptions): TlcRun => {
-  const directory = mkdtempSync(join(tmpdir(), "prove-it-tlc-"));
+  const directory = mkdtempSync(join(tmpdir(), "tla-next-tlc-"));
   try {
     writeFileSync(join(directory, "M.tla"), source);
     writeFileSync(join(directory, "M.cfg"), config);

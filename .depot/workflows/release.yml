@@ -25,7 +25,7 @@ concurrency:
   group: release
   cancel-in-progress: false
 env:
-  PACKAGE: "@atemp/prove-it"
+  PACKAGE: "tla-next"
   # An identifier, not a secret: reading the Environment takes the service account's token.
   ONEPASSWORD_ENVIRONMENT_ID: tt44zeqhf5ciy4i4jorhug2d6i # gitleaks:allow
 jobs:
@@ -52,7 +52,7 @@ jobs:
           cd js
           bun scripts/platform-packages.ts build
           bun run build
-          PROVE_IT_ENGINE_ADDON="$PWD/npm/linux-arm64-gnu/prove-it-engine.node" \
+          TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-arm64-gnu/tla-next-engine.node" \
             bun test tests/unit
           platform=$(bun scripts/platform-packages.ts pack "$RUNNER_TEMP/platform-packages")
           echo "Packed $(basename "$platform"), sha256 $(sha256sum "$platform" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -248,7 +248,7 @@ jobs:
             fs.writeFileSync("package.json", `${JSON.stringify(main, null, 2)}\n`);
           '
           tarball=$(npm pack --silent --pack-destination "$RUNNER_TEMP")
-          tar -tzf "$RUNNER_TEMP/$tarball" | grep -qx 'package/dist/prove-it-engine.wasm'
+          tar -tzf "$RUNNER_TEMP/$tarball" | grep -qx 'package/dist/tla-next-engine.wasm'
           git checkout -- package.json
           echo "tarball=$RUNNER_TEMP/$tarball" >> "$GITHUB_OUTPUT"
           echo "Packed $tarball, sha256 $(sha256sum "$RUNNER_TEMP/$tarball" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"

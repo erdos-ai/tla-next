@@ -73,17 +73,17 @@ jobs:
               cd js
               bun scripts/platform-packages.ts build
               bun run build
-              PROVE_IT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/prove-it-engine.node" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts
+              TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/tla-next-engine.node" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts
           # The engine as WebAssembly: its code for wasm32 linted, then the native tests with it
           # standing in for the addon, as where there is no process.dlopen (DESIGN.md 7.4).
           - task: WebAssembly
             command: |
-              cargo clippy --locked --target wasm32-unknown-unknown -p prove-it-wasm -- -D warnings
+              cargo clippy --locked --target wasm32-unknown-unknown -p tla-next-wasm -- -D warnings
               cd js
               bun scripts/platform-packages.ts build
               bun run build
               bun scripts/platform-packages.ts build --target wasm32-unknown-unknown
-              PROVE_IT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/prove-it-engine.node" PROVE_IT_ENGINE_WASM="$PWD/dist/prove-it-engine.wasm" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts tests/unit/cli-rust-resolution.test.ts tests/unit/prove-driver.test.ts
+              TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/tla-next-engine.node" TLA_NEXT_ENGINE_WASM="$PWD/dist/tla-next-engine.wasm" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts tests/unit/cli-rust-resolution.test.ts tests/unit/prove-driver.test.ts
               bun test tests/unit/prove-workers.test.ts -t "without process.dlopen"
           # Every unit test, with the native engine that bun run test builds searching
           # (tests/setup.ts).
@@ -94,7 +94,7 @@ jobs:
           # set.
           - task: Front End
             command: |
-              cargo build --release --locked -p prove-it-cli --bin prove-it
+              cargo build --release --locked -p tla-next-cli --bin tla-next
               cd js
               bun scripts/fetch-corpora.ts
               bun scripts/sany-corpus.ts --recorded ../tests/conformance/sany-stdout/corpus.json
@@ -124,7 +124,7 @@ jobs:
             command: cargo fmt --check
           # Packs the main package and the platform package as release.yml does, then installs them
           # without scripts: the main package without its WebAssembly engine or a platform package
-          # exits 255 for want of an engine, naming PROVE_IT_ENGINE=0, which checks with the
+          # exits 255 for want of an engine, naming TLA_NEXT_ENGINE=0, which checks with the
           # interpreter; with the engine as WebAssembly in its dist it searches the model with that,
           # and with its platform package it loads the addon.
           - task: Packages
@@ -145,22 +145,22 @@ jobs:
               npm init -y > /dev/null
               npm install --ignore-scripts --no-audit --no-fund "$packs/bare/$bare"
               status=0
-              npx --no prove-it Commit.cfg 2> engine.log > /dev/null || status=$?
+              npx --no tla-next Commit.cfg 2> engine.log > /dev/null || status=$?
               test "$status" -eq 255
-              grep -q '^The native engine is unavailable: no @atemp/prove-it-linux-x64-gnu' engine.log
+              grep -q '^The native engine is unavailable: no tla-next-linux-x64-gnu' engine.log
               # The package with the engine as WebAssembly checks without the platform package.
               npm install --ignore-scripts --no-audit --no-fund "$packs/$main"
-              npx --no prove-it Commit.cfg | grep -q '251 distinct states found'
+              npx --no tla-next Commit.cfg | grep -q '251 distinct states found'
               # With the platform package, its addon checks.
-              npm install --ignore-scripts --no-audit --no-fund "$packs"/atemp-prove-it-linux-x64-gnu-*.tgz
-              npx --no prove-it Commit.cfg | grep -q '251 distinct states found'
+              npm install --ignore-scripts --no-audit --no-fund "$packs"/tla-next-linux-x64-gnu-*.tgz
+              npx --no tla-next Commit.cfg | grep -q '251 distinct states found'
               # The platform package's native binary runs with an empty environment, no node or bun.
-              binary=node_modules/@atemp/prove-it-linux-x64-gnu/bin/prove-it
+              binary=node_modules/tla-next-linux-x64-gnu/bin/tla-next
               test -x "$binary"
               status=0
               env -i "$binary" 2> usage.log || status=$?
               test "$status" -eq 1
-              grep -q '^Usage: tla-ts ' usage.log
+              grep -q '^Usage: tla-next ' usage.log
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

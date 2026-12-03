@@ -34,21 +34,21 @@ type Argument =
 
 interface Exports {
   memory: WebAssembly.Memory;
-  prove_it_alloc: (length: number) => number;
-  prove_it_free: (pointer: number, length: number) => void;
-  prove_it_abi_version: () => number;
-  prove_it_parse_module: Call;
-  prove_it_parse_config: Call;
-  prove_it_format_config: Call;
-  prove_it_decide: Call;
-  prove_it_prove: Call;
-  prove_it_read_toolbox: Call;
-  prove_it_obligations: Call;
-  prove_it_fingerprint: Call;
-  prove_it_check_sources: Call;
-  prove_it_store_perform: Call;
-  prove_it_store_fingerprints: Call;
-  prove_it_store_reset_fingerprints: Call;
+  tla_next_alloc: (length: number) => number;
+  tla_next_free: (pointer: number, length: number) => void;
+  tla_next_abi_version: () => number;
+  tla_next_parse_module: Call;
+  tla_next_parse_config: Call;
+  tla_next_format_config: Call;
+  tla_next_decide: Call;
+  tla_next_prove: Call;
+  tla_next_read_toolbox: Call;
+  tla_next_obligations: Call;
+  tla_next_fingerprint: Call;
+  tla_next_check_sources: Call;
+  tla_next_store_perform: Call;
+  tla_next_store_fingerprints: Call;
+  tla_next_store_reset_fingerprints: Call;
 }
 
 type Call = (pointer: number, length: number) => number;
@@ -156,7 +156,7 @@ const getMemory = (exports: Exports) =>
 
 const callExport = (exports: Exports, call: Call, args: Argument[]) => {
   const size = getSize(args);
-  const pointer = exports.prove_it_alloc(size);
+  const pointer = exports.tla_next_alloc(size);
   const [memory, view] = getMemory(exports);
   write(memory, view, pointer, args);
   const result = call(pointer, size);
@@ -164,7 +164,7 @@ const callExport = (exports: Exports, call: Call, args: Argument[]) => {
   const length = afterView.getUint32(result, true);
   const [value] = read(after, afterView, result + 5);
   const isTypeError = afterView.getUint8(result + 4) === TYPE_ERROR;
-  exports.prove_it_free(result, 4 + length);
+  exports.tla_next_free(result, 4 + length);
   if (isTypeError) throw new TypeError(String(value));
   return value;
 };
@@ -174,8 +174,8 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
   let trap: unknown;
   const imports = {
     env: {
-      prove_it_now: () => performance.now(),
-      prove_it_write: (
+      tla_next_now: () => performance.now(),
+      tla_next_write: (
         pathPointer: number,
         pathLength: number,
         pointer: number,
@@ -196,8 +196,8 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
           return;
         }
       },
-      prove_it_report: () => undefined,
-      prove_it_print: () => undefined,
+      tla_next_report: () => undefined,
+      tla_next_print: () => undefined,
     },
   };
   const use = (instance: WebAssembly.Instance) => {
@@ -217,14 +217,14 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
     }
   };
   const addon: NativeAddon = {
-    abiVersion: () => current.prove_it_abi_version(),
+    abiVersion: () => current.tla_next_abi_version(),
     parseModule: (source) =>
-      callCurrent("prove_it_parse_module", [source]) as ReturnType<NativeAddon["parseModule"]>,
+      callCurrent("tla_next_parse_module", [source]) as ReturnType<NativeAddon["parseModule"]>,
     parseConfig: (source) =>
-      callCurrent("prove_it_parse_config", [source]) as ReturnType<NativeAddon["parseConfig"]>,
+      callCurrent("tla_next_parse_config", [source]) as ReturnType<NativeAddon["parseConfig"]>,
     formatConfig: (serialized) => {
       try {
-        return callCurrent("prove_it_format_config", [serialized]) as ReturnType<
+        return callCurrent("tla_next_format_config", [serialized]) as ReturnType<
           NativeAddon["formatConfig"]
         >;
       } catch (error) {
@@ -234,7 +234,7 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
     },
     checkSources: (args, known, machine) => {
       try {
-        return callCurrent("prove_it_check_sources", [args, known, machine]) as ReturnType<
+        return callCurrent("tla_next_check_sources", [args, known, machine]) as ReturnType<
           NativeAddon["checkSources"]
         >;
       } catch (error) {
@@ -243,27 +243,27 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
       }
     },
     decide: (prover, text, timeLimitMs, stepLimit) =>
-      callCurrent("prove_it_decide", [prover, text, timeLimitMs, stepLimit]) as ReturnType<
+      callCurrent("tla_next_decide", [prover, text, timeLimitMs, stepLimit]) as ReturnType<
         NativeAddon["decide"]
       >,
     prove: (file, source, known) =>
-      callCurrent("prove_it_prove", [file, source, known]) as ReturnType<NativeAddon["prove"]>,
+      callCurrent("tla_next_prove", [file, source, known]) as ReturnType<NativeAddon["prove"]>,
     readToolbox: (text) =>
-      callCurrent("prove_it_read_toolbox", [text]) as ReturnType<NativeAddon["readToolbox"]>,
+      callCurrent("tla_next_read_toolbox", [text]) as ReturnType<NativeAddon["readToolbox"]>,
     obligations: (file, source, known, encode) =>
-      callCurrent("prove_it_obligations", [file, source, known, encode]) as ReturnType<
+      callCurrent("tla_next_obligations", [file, source, known, encode]) as ReturnType<
         NativeAddon["obligations"]
       >,
     fingerprint: (file, source, known) =>
-      callCurrent("prove_it_fingerprint", [file, source, known]) as ReturnType<
+      callCurrent("tla_next_fingerprint", [file, source, known]) as ReturnType<
         NativeAddon["fingerprint"]
       >,
     storePerform: (name, args) =>
-      callCurrent("prove_it_store_perform", [name, args as Argument[]]) as
+      callCurrent("tla_next_store_perform", [name, args as Argument[]]) as
         number | boolean | null | string,
     storeFingerprints: (states, width, order, parents, isReference, fingerprints) => {
       fingerprints.set(
-        callCurrent("prove_it_store_fingerprints", [
+        callCurrent("tla_next_store_fingerprints", [
           states,
           width,
           order,
@@ -274,7 +274,7 @@ const bindEngine = (module: WebAssembly.Module, reset: () => void) => {
       );
     },
     storeResetFingerprints: () => {
-      callCurrent("prove_it_store_reset_fingerprints", []);
+      callCurrent("tla_next_store_reset_fingerprints", []);
     },
   };
   return {

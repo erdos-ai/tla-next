@@ -1,10 +1,10 @@
 [workspace]
 members = [
-  "crates/prove-it-check",
-  "crates/prove-it-cli",
-  "crates/prove-it-host",
-  "crates/prove-it-napi",
-  "crates/prove-it-wasm",
+  "crates/tla-next-check",
+  "crates/tla-next-cli",
+  "crates/tla-next-host",
+  "crates/tla-next-napi",
+  "crates/tla-next-wasm",
   "crates/prover/decide",
   "crates/prover/isabelle",
   "crates/prover/num",

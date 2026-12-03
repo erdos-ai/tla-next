@@ -1,4 +1,4 @@
-# Times this commit's Prove It against another commit's (main by default) on one machine: both
+# Times this commit's TLA Next against another commit's (main by default) on one machine: both
 # builds' binaries, the JIT one on the TypeScript and the Rust engine and the one Bun compiles ahead
 # of time, take turns on each model of js/scripts/bench-suite.json, and each must
 # agree with TLC's recorded result where there is one. Run it by hand, or with depot ci run on a
@@ -71,12 +71,16 @@ jobs:
           PATH="$(scripts/ci/bootstrap.sh bun node):$PATH"
           base_pkg=js
           [[ -d "$RUNNER_TEMP/base/$base_pkg" ]] || base_pkg=packages/prove-it
-          export PROVE_IT_BASE_BINARY="$RUNNER_TEMP/base/$base_pkg/dist/prove-it"
-          export PROVE_IT_BASE_AOT_BINARY="$RUNNER_TEMP/base/$base_pkg/dist/prove-it-aot"
+          base_bin="$RUNNER_TEMP/base/$base_pkg/dist/tla-next"
+          [[ -x "$base_bin" ]] || base_bin="$RUNNER_TEMP/base/$base_pkg/dist/prove-it"
+          base_aot="$RUNNER_TEMP/base/$base_pkg/dist/tla-next-aot"
+          [[ -x "$base_aot" ]] || base_aot="$RUNNER_TEMP/base/$base_pkg/dist/prove-it-aot"
+          export TLA_NEXT_BASE_BINARY="$base_bin"
+          export TLA_NEXT_BASE_AOT_BINARY="$base_aot"
           mkdir -p "$RUNNER_TEMP/compare"
           cd js
           status=0
-          bun scripts/bench-suite.ts --runs "$RUNS" --checkers prove-it,prove-it-base,prove-it-aot,prove-it-base-aot \
+          bun scripts/bench-suite.ts --runs "$RUNS" --checkers tla-next,tla-next-base,tla-next-aot,tla-next-base-aot \
             ${FILTER:+--filter "$FILTER"} \
             --out "$RUNNER_TEMP/compare/results.json" \
             --markdown "$RUNNER_TEMP/compare/results.md" || status=$?

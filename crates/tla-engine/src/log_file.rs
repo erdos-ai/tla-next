@@ -27,7 +27,7 @@ struct HostFile {
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
     /// Writes bytes to the file the path names, creating it unless `is_appended` is 1.
-    fn prove_it_write(
+    fn tla_next_write(
         path: *const u8,
         path_length: usize,
         bytes: *const u8,
@@ -42,7 +42,7 @@ impl Write for HostFile {
         let path = self.path.as_bytes();
         let is_appended = u32::from(self.is_created);
         unsafe {
-            prove_it_write(
+            tla_next_write(
                 path.as_ptr(),
                 path.len(),
                 bytes.as_ptr(),

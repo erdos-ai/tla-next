@@ -50,7 +50,7 @@ const getSeededKeys = (args: string[]) => {
 };
 
 const decline = (reason: string) => {
-  console.error(`prove-it: not native yet: ${reason}`);
+  console.error(`tla-next: not native yet: ${reason}`);
   return 1;
 };
 
@@ -97,7 +97,7 @@ const run = async (args: string[]) => {
     const path = getAddonPath();
     const binary =
       path &&
-      join(dirname(path), "bin", process.platform === "win32" ? "prove-it.exe" : "prove-it");
+      join(dirname(path), "bin", process.platform === "win32" ? "tla-next.exe" : "tla-next");
     if (binary && existsSync(binary)) {
       // Keep the worker's PID so a supervisor can stop it while a request is outstanding.
       if (process.platform !== "win32" && process.execve) {

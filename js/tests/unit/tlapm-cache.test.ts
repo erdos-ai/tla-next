@@ -4,7 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-// The fingerprints tlapm 9ed0376 wrote for tlapm-cli/Failures.tla, which `prove-it tlapm` reads and
+// The fingerprints tlapm 9ed0376 wrote for tlapm-cli/Failures.tla, which `tla-next tlapm` reads and
 // writes through the native engine.
 const FIXTURES = join(import.meta.dirname, "../../../tests/fixtures/tlapm-cli");
 
@@ -22,7 +22,7 @@ afterAll(() => copies.forEach((copy) => rmSync(copy, { recursive: true, force: t
 
 // A copy of the fixtures whose cache holds the fingerprints tlapm wrote.
 const copyWithCache = () => {
-  const copy = mkdtempSync(join(tmpdir(), "prove-it-fingerprints-"));
+  const copy = mkdtempSync(join(tmpdir(), "tla-next-fingerprints-"));
   copies.push(copy);
   cpSync(FIXTURES, copy, { recursive: true });
   mkdirSync(join(copy, ".tlacache/Failures.tlaps"), { recursive: true });

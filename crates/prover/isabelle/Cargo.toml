@@ -1,6 +1,6 @@
 [package]
 name = "prove-isabelle"
-description = "Prove It's port of the parts of Isabelle that TLAPS proofs use"
+description = "TLA Next's port of the parts of Isabelle that TLAPS proofs use"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

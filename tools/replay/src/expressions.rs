@@ -53,8 +53,8 @@ pub fn replay(arguments: &[String]) -> Result<String, String> {
     store.reset(ranked.iter().map(Vec::as_slice));
     let environment = |name: &str| std::env::var(name).ok();
     let options = Options {
-        is_memo_off: environment("PROVE_IT_MEMO").as_deref() == Some("off"),
-        is_epoch_checked: environment("PROVE_IT_EPOCH_CHECK").as_deref() == Some("1"),
+        is_memo_off: environment("TLA_NEXT_MEMO").as_deref() == Some("off"),
+        is_epoch_checked: environment("TLA_NEXT_EPOCH_CHECK").as_deref() == Some("1"),
     };
     let model = &ir.model;
     let mut roots: Vec<(String, bool, Result<Root, String>)> = Vec::new();

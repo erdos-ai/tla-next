@@ -60,8 +60,8 @@ pub(crate) const TRACE_OF_INCOMPLETE_STATE: &str = "Trace of a state not complet
 const TRACE_REBUILT_WITH_EFFECTS: &str =
     "TLCExt's Trace, whose rebuild evaluates again what may have an effect or change";
 /// What a search stops with once its machines evaluated as many bodies of recursive definitions
-/// as PROVE_IT_TEST_EVALUATIONS allows.
-pub const EVALUATIONS_SPENT: &str = "stopped where PROVE_IT_TEST_EVALUATIONS asked";
+/// as TLA_NEXT_TEST_EVALUATIONS allows.
+pub const EVALUATIONS_SPENT: &str = "stopped where TLA_NEXT_TEST_EVALUATIONS asked";
 
 /// What TLCGet reads of TLC's simulation (`Simulator.getStatistics`, `TLCGetSet`'s ACTION), as the
 /// simulation sets it: TLC's main thread once it has started, and its one worker.

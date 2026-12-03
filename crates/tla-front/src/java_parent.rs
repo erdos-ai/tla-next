@@ -3,7 +3,7 @@
 //! `TLAClass.loadClass` uses a parent-first URLClassLoader. Resolver bytes alone cannot prove
 //! that this loader selects a provider: a parent class can shadow those bytes. The tables here
 //! describe the pinned TLC jar and every package of the pinned JDK's system modules. They do
-//! not inspect the machine running prove-it and do not run a JVM.
+//! not inspect the machine running tla-next and do not run a JVM.
 
 use crate::TlcVersion;
 use crate::model::ClassOrigin;

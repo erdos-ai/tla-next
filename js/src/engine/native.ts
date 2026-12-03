@@ -70,7 +70,7 @@ type SourceValue = string | Uint8Array | undefined;
 type ReadText = (path: string) => string | undefined;
 type ReadBytes = (path: string) => Uint8Array | undefined;
 
-// Each request from prove-it-host's SourcesHost has one response type. An omitted reader
+// Each request from tla-next-host's SourcesHost has one response type. An omitted reader
 // answers undefined, as for a host without a file system.
 export type SourceReaders = {
   text?: ReadText;
@@ -250,11 +250,11 @@ export interface NativeAddon extends NativeStoreHooks {
 
 const ABI_VERSION = 28;
 
-export const ADDON_FILE = "prove-it-engine.node";
-export const WASM_FILE = "prove-it-engine.wasm";
+export const ADDON_FILE = "tla-next-engine.node";
+export const WASM_FILE = "tla-next-engine.wasm";
 
-declare const PROVE_IT_BINARY: boolean | undefined;
-const isBinary = typeof PROVE_IT_BINARY === "boolean" && PROVE_IT_BINARY;
+declare const TLA_NEXT_BINARY: boolean | undefined;
+const isBinary = typeof TLA_NEXT_BINARY === "boolean" && TLA_NEXT_BINARY;
 
 // The platform packages scripts/platform-packages.ts packs. Linux has one for glibc and one for
 // musl, and a package manager installs only the one for the libc it runs on.
@@ -264,7 +264,7 @@ const getPackages = () =>
     : process.platform === "win32"
       ? ["-msvc"]
       : [""]
-  ).map((suffix) => `@atemp/prove-it-${process.platform}-${process.arch}${suffix}`);
+  ).map((suffix) => `tla-next-${process.platform}-${process.arch}${suffix}`);
 
 const resolveAddon = (name: string) => {
   try {
@@ -279,7 +279,7 @@ const toPath = (url: URL) => {
   return process.platform === "win32" ? path.slice(1) : path;
 };
 
-// The addon PROVE_IT_ENGINE_ADDON names, the one an executable embeds, or the one in the platform
+// The addon TLA_NEXT_ENGINE_ADDON names, the one an executable embeds, or the one in the platform
 // package installed. process.getBuiltinModule would take Bun a millisecond or two to load node:url,
 // so a file URL becomes a path by hand; on Windows its path starts with a slash before the drive.
 export const getAddonPath = () => {
@@ -360,7 +360,7 @@ let compiled: Promise<WebAssembly.Module> | undefined;
 
 const loadBrowserWasm = async (state: EngineState) => {
   // Bundlers use this literal URL to copy the module beside the entry point.
-  const url = new URL("./prove-it-engine.wasm", import.meta.url);
+  const url = new URL("./tla-next-engine.wasm", import.meta.url);
   const failed = (error: unknown) => {
     state.addon = `can't load ${url.href}: ${error instanceof Error ? error.message : String(error)}`;
   };
