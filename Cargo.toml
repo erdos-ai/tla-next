@@ -18,6 +18,7 @@ members = [
   "crates/tla-engine",
   "crates/tla-front",
   "crates/tla-ir",
+  "crates/tla-syntax",
   "crates/tla-tex",
   "crates/tla-live",
   "crates/tla-trace",

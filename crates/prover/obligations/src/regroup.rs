@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use tla_front::ast::{Expr, Expression, ExpressionKind, Position};
+use tla_syntax::ast::{Expr, Expression, ExpressionKind, Position};
 
 use crate::operators::{Fixity, Operator, lookup_operator};
 
@@ -31,7 +31,7 @@ fn with_end(expression: Expr, end: Option<Position>) -> Expr {
     match (&expression.location.range, end) {
         (Some(range), Some(end)) => {
             let mut changed = (*expression).clone();
-            changed.location.range = Some(tla_front::ast::SourceRange {
+            changed.location.range = Some(tla_syntax::ast::SourceRange {
                 end,
                 ..range.clone()
             });
@@ -119,7 +119,7 @@ impl Regrouping<'_> {
             _ => {}
         }
         if let (Some(range), Some(start)) = (&self.expression.location.range, start) {
-            changed.location.range = Some(tla_front::ast::SourceRange {
+            changed.location.range = Some(tla_syntax::ast::SourceRange {
                 start,
                 ..range.clone()
             });
@@ -203,8 +203,8 @@ pub fn regroup(expression: &Expr) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tla_front::ast::ModuleUnit;
-    use tla_front::parser::parse_tlapm_module;
+    use tla_syntax::ast::ModuleUnit;
+    use tla_syntax::parser::parse_tlapm_module;
 
     fn show(expression: &Expression) -> String {
         let at = expression

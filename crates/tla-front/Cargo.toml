@@ -1,6 +1,6 @@
 [package]
 name = "tla-front"
-description = "TLA Next's TLA+ front end: lexer, parser, resolver, levels, SANY, config and TLC order to the engine IR"
+description = "TLA+ parser, name resolver, and IR lowerer matching SANY and TLC's front end"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 tla-ir = { path = "../tla-ir" }
 tla-live = { path = "../tla-live" }
+tla-syntax = { path = "../tla-syntax" }
 # For TLCGet("spec")'s record (`add_spec`). tla-trace must not depend on tla-front, which would
 # make a cycle.
 tla-trace = { path = "../tla-trace" }

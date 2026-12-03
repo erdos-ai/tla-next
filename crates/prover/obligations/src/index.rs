@@ -5,11 +5,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use tla_front::ast::Module;
-use tla_front::errors::{SyntaxError, SyntaxFailure};
-use tla_front::lexer::{TokenKind, tokenize};
-use tla_front::ordered_map::OrderedMap;
-use tla_front::parser::parse_tlapm_module;
+use tla_syntax::ast::Module;
+use tla_syntax::errors::{SyntaxError, SyntaxFailure};
+use tla_syntax::lexer::{TokenKind, tokenize};
+use tla_syntax::ordered_map::OrderedMap;
+use tla_syntax::parser::parse_tlapm_module;
 
 use crate::anonymize::create_anonymizer;
 use crate::errors::{ObligationError, Result, quote_json};

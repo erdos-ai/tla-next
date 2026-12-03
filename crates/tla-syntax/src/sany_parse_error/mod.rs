@@ -13,9 +13,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::SANY_OPERATOR_SYNONYMS;
 use crate::TlcVersion;
-use crate::config::escape_lexeme;
-use crate::tlc_data::SANY_OPERATOR_SYNONYMS;
+use crate::utf16::escape_lexeme;
 use lexer::{KIND_COUNT, Lexer, Token, get_kind};
 
 pub use lexer::get_sany_174_lexical_error;
@@ -1106,7 +1106,7 @@ fn parse_error(source: &str, version: TlcVersion) -> Option<String> {
     parse_recording(source, version, None).0
 }
 
-pub(crate) fn syntax_interns(source: &str) -> Option<Vec<String>> {
+pub fn syntax_interns(source: &str) -> Option<Vec<String>> {
     let (error, interned) = parse_recording(source, TlcVersion::Master, Some(Vec::new()));
     error.is_none().then_some(interned).flatten()
 }

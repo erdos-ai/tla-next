@@ -1,4 +1,53 @@
 use std::fmt::Write;
+use std::rc::Rc;
+
+pub enum Json {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(Rc<str>),
+    Array(Vec<Json>),
+    Object(Vec<(&'static str, Json)>),
+}
+
+impl Json {
+    pub fn write(&self, out: &mut String) {
+        match self {
+            Json::Undefined | Json::Null => out.push_str("null"),
+            Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+            Json::Number(value) => write_js_number(out, *value),
+            Json::Text(text) => write_js_string(out, text),
+            Json::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    item.write(out);
+                }
+                out.push(']');
+            }
+            Json::Object(fields) => {
+                let mut sorted: Vec<&(&str, Json)> = fields
+                    .iter()
+                    .filter(|(_, value)| !matches!(value, Json::Undefined))
+                    .collect();
+                sorted.sort_by_key(|field| field.0);
+                out.push('{');
+                for (index, (key, value)) in sorted.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write_js_string(out, key);
+                    out.push(':');
+                    value.write(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
 
 pub fn write_js_string(out: &mut String, text: &str) {
     out.push('"');

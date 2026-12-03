@@ -36,12 +36,12 @@ pub fn with_source<R>(source: &[u16], run: impl FnOnce(&str) -> R) -> R {
     run(&source)
 }
 
-pub(crate) fn surrogate(character: char) -> Option<u16> {
+pub fn surrogate(character: char) -> Option<u16> {
     let offset = u32::from(character).wrapping_sub(BASE);
     (offset < 0x800 && ENCODED.get()).then(|| 0xd800 + offset as u16)
 }
 
-pub(crate) fn width(character: char) -> usize {
+pub fn width(character: char) -> usize {
     if surrogate(character).is_some() {
         1
     } else {
@@ -49,12 +49,12 @@ pub(crate) fn width(character: char) -> usize {
     }
 }
 
-pub(crate) fn first_unit(text: &str) -> Option<u16> {
+pub fn first_unit(text: &str) -> Option<u16> {
     let first = text.chars().next()?;
     Some(surrogate(first).unwrap_or_else(|| first.encode_utf16(&mut [0; 2])[0]))
 }
 
-pub(crate) fn from_units(units: &[u16]) -> String {
+pub fn from_units(units: &[u16]) -> String {
     if ENCODED.get() {
         source_string(units)
     } else {
@@ -75,4 +75,24 @@ pub fn to_units(text: &str) -> Vec<u16> {
         }
     }
     result
+}
+
+pub fn escape_lexeme(text: &str) -> String {
+    let mut escaped = String::new();
+    for unit in to_units(text) {
+        match unit {
+            0 => {}
+            0x08 => escaped.push_str("\\b"),
+            0x09 => escaped.push_str("\\t"),
+            0x0a => escaped.push_str("\\n"),
+            0x0c => escaped.push_str("\\f"),
+            0x0d => escaped.push_str("\\r"),
+            0x22 => escaped.push_str("\\\""),
+            0x27 => escaped.push_str("\\'"),
+            0x5c => escaped.push_str("\\\\"),
+            0x01..=0x1f | 0x7f.. => escaped.push_str(&format!("\\u{unit:04x}")),
+            _ => escaped.push(char::from(unit as u8)),
+        }
+    }
+    escaped
 }

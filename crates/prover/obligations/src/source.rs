@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use tla_front::ast;
+use tla_syntax::ast;
 
 use crate::errors::{ObligationError, Result};
 use crate::expression::{
@@ -1809,7 +1809,7 @@ impl Source {
 mod tests {
     use super::*;
     use crate::pragma::{PragmaSetting, PragmaValue};
-    use tla_front::dump::Json;
+    use tla_syntax::json::Json;
 
     type Entries = Vec<(&'static str, Option<Json>)>;
 
@@ -2608,7 +2608,7 @@ mod tests {
     }
 
     fn convert(source: &str, is_expanding: bool) -> String {
-        let module = tla_front::parser::parse_tlapm_module(source, None).expect("parses");
+        let module = tla_syntax::parser::parse_tlapm_module(source, None).expect("parses");
         let counter = Rc::new(Counter::default());
         let json = match create_source("M.tla", source, counter.clone(), is_expanding)
             .convert_module(&module)
@@ -2732,7 +2732,7 @@ THEOREM 1 BY MODULE Naturals
     #[test]
     fn requires_qed_to_terminate_each_sequence_of_steps() {
         let source = "---- MODULE M ----\nTHEOREM TRUE\n<1>1. TRUE OBVIOUS\n<1> QED OBVIOUS\n====";
-        let module = tla_front::parser::parse_tlapm_module(source, None).unwrap();
+        let module = tla_syntax::parser::parse_tlapm_module(source, None).unwrap();
         let converter = create_source("M.tla", source, Rc::new(Counter::default()), true);
         let proof = module.theorems[0].proof.as_ref().unwrap();
         for extra in [false, true] {

@@ -190,7 +190,7 @@ const SYMBOL_OPERATORS: &[&str] = &[
 static SYMBOL_OPERATORS_BY_START: OnceLock<[Vec<&str>; 128]> = OnceLock::new();
 
 /// The Unicode forms of the operators SANY's grammar, javacc/tla+.jj, reads, as their ASCII forms.
-pub(crate) const UNICODE_OPERATORS: &[(&str, &str)] = &[
+pub const UNICODE_OPERATORS: &[(&str, &str)] = &[
     ("∃", "\\E"),
     ("∀", "\\A"),
     ("∷", "::"),
@@ -269,7 +269,7 @@ pub(crate) const UNICODE_OPERATORS: &[(&str, &str)] = &[
     ("≀", "\\wr"),
 ];
 
-pub(crate) const UNICODE_NAMES: &[&str] = &["ℕ", "ℤ", "ℝ"];
+pub const UNICODE_NAMES: &[&str] = &["ℕ", "ℤ", "ℝ"];
 
 const TAB_SIZE: u32 = 8;
 
@@ -405,7 +405,7 @@ fn match_step(bytes: &[u8], index: usize) -> usize {
     ) - index
 }
 
-pub(crate) fn match_based_number(bytes: &[u8], index: usize) -> usize {
+pub fn match_based_number(bytes: &[u8], index: usize) -> usize {
     if bytes.get(index) != Some(&b'\\') {
         return 0;
     }
@@ -420,7 +420,7 @@ pub(crate) fn match_based_number(bytes: &[u8], index: usize) -> usize {
 }
 
 /// The whitespace JavaScript's `trimStart` removes.
-pub(crate) fn is_js_whitespace(character: char) -> bool {
+pub fn is_js_whitespace(character: char) -> bool {
     matches!(
         character,
         '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'

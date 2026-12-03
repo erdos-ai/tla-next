@@ -25,7 +25,7 @@ version = "0.1.0"
 name = "prove-obligations"
 version = "0.1.0"
 dependencies = [
- "tla-front",
+ "tla-syntax",
 ]
 
 [[package]]
@@ -86,6 +86,7 @@ version = "0.1.0"
 dependencies = [
  "tla-ir",
  "tla-live",
+ "tla-syntax",
  "tla-trace",
 ]
 
@@ -167,6 +168,10 @@ dependencies = [
  "tla-next-host",
  "tla-values",
 ]
+
+[[package]]
+name = "tla-syntax"
+version = "0.1.0"
 
 [[package]]
 name = "tla-tex"

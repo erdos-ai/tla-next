@@ -174,25 +174,7 @@ fn is_keyword(word: &str, version: TlcVersion) -> bool {
 
 /// JavaCC's `TokenMgrError.addEscapes`, which escapes the characters of a lexical error's
 /// message, a UTF-16 code unit at a time.
-pub fn escape_lexeme(text: &str) -> String {
-    let mut escaped = String::new();
-    for unit in crate::utf16::to_units(text) {
-        match unit {
-            0 => {}
-            0x08 => escaped.push_str("\\b"),
-            0x09 => escaped.push_str("\\t"),
-            0x0a => escaped.push_str("\\n"),
-            0x0c => escaped.push_str("\\f"),
-            0x0d => escaped.push_str("\\r"),
-            0x22 => escaped.push_str("\\\""),
-            0x27 => escaped.push_str("\\'"),
-            0x5c => escaped.push_str("\\\\"),
-            0x01..=0x1f | 0x7f.. => escaped.push_str(&format!("\\u{unit:04x}")),
-            _ => escaped.push(char::from(unit as u8)),
-        }
-    }
-    escaped
-}
+pub use crate::utf16::escape_lexeme;
 
 /// `TokenMgrError.LexicalError`: the character (a UTF-16 code unit) the lexer stopped at, or the
 /// end of the file, and the characters of the token it had read.

@@ -1,0 +1,8 @@
+[package]
+name = "tla-syntax"
+description = "TLA Next's zero-dependency TLA+ syntax layer: lexer, AST, parser, and SANY parse errors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
