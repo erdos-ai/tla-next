@@ -36,7 +36,7 @@ pub(crate) use builtins::{
     ENUMERATED_INT, ENUMERATED_NAT, ENUMERATED_SEQ, ENUMERATED_STRING, NON_SET_OPERAND,
 };
 pub use walker::ActionOptions;
-pub(crate) use walker::INFINITE_BOUND;
+pub(crate) use walker::{INFINITE_BOUND, WalkPartition};
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -1074,6 +1074,8 @@ pub struct Compiler<'a> {
     pub store: &'a mut Store,
     options: Options,
     program: Program,
+    pub(crate) partition_next: bool,
+    collecting_partition: bool,
     texts: Vec<Option<Vec<u16>>>,
     definition_cache: HashMap<NodeId, [Option<(u64, Compiled)>; 4]>,
     // The definitions TLC evaluates once at startup, each compiled to read the value it computed
@@ -1272,6 +1274,8 @@ impl<'a> Compiler<'a> {
                 reads_config: ir.may_read_tlc_get("config"),
                 ..Program::default()
             },
+            partition_next: false,
+            collecting_partition: false,
             texts: vec![None; ir.texts.len()],
             definition_cache: HashMap::new(),
             startup_definitions: ir

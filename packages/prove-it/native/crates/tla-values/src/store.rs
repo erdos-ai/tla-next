@@ -351,9 +351,15 @@ impl Store {
     /// the store it was last laid on copies only what the store added since.
     pub fn attach(&mut self, base: Arc<Store>) {
         assert!(base.base.is_none(), "an overlay laid on an overlay");
+        if self.table.is_empty() {
+            *self = Self::empty();
+        } else if self.meta.len() > self.id_base as usize {
+            self.table.fill([0, EMPTY_SLOT]);
+        }
         let (values, words, texts) = if self.copied == Some((base.serial, base.generation)) {
             (self.id_base as usize, self.heap_base, self.text_base)
         } else {
+            self.small_ints.clone_from(&base.small_ints);
             (0, 0, 0)
         };
         self.meta.truncate(values);
@@ -381,8 +387,6 @@ impl Store {
         self.copied = Some((base.serial, base.generation));
         self.unordered_rank = base.unordered_rank;
         self.is_empty_tuple_ambiguous = base.is_empty_tuple_ambiguous;
-        self.small_ints.clone_from(&base.small_ints);
-        self.table.fill([0, EMPTY_SLOT]);
         self.string_ids.clear();
         self.model_ids.clear();
         self.base = Some(base);

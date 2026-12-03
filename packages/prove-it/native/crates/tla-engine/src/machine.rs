@@ -216,6 +216,8 @@ pub(crate) struct TraceRecord {
 /// What a compiled program needs besides its closures.
 #[derive(Default)]
 pub struct Program {
+    pub(crate) next_partition: Option<crate::compile::WalkPartition>,
+    pub(crate) reads_tuple_class: bool,
     pub(crate) debugger: Option<Arc<dyn crate::debug::Observer>>,
     pub(crate) debug_constants: Vec<(String, Id)>,
     pub(crate) debug_startup_names: Vec<String>,
@@ -583,6 +585,10 @@ impl<'p> Machine<'p> {
 
     /// Forgets what the caches hold of ids from `bound` on, which the store has let go of.
     pub fn forget_from(&mut self, bound: Id) {
+        self.fingerprints.forget_from(bound);
+        if !self.tlc_caches.is_empty() {
+            self.tlc_caches.retain(|_, value| *value < bound);
+        }
         for table in &mut self.tables {
             table.forget_from(bound);
         }
@@ -1332,6 +1338,41 @@ impl<'p> Machine<'p> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_results_and_fingerprints_follow_the_overlay_that_interned_them() {
+        let base = Arc::new(Store::new());
+        let bound = base.value_count() as Id;
+        let program = Program::default();
+        let mut machine = Machine::new(&program, Store::overlay(Arc::clone(&base)));
+        let old = machine.store.tuple_of(&[tla_values::store::TRUE]);
+        let hash = machine
+            .fingerprints
+            .get_state(&machine.store, &[old], &[0])
+            .unwrap();
+        machine.tlc_caches.insert((0, hash), old);
+        machine
+            .tlc_caches
+            .insert((1, hash), tla_values::store::TRUE);
+
+        machine.store.detach();
+        machine.forget_from(bound);
+        machine.store.attach(base);
+        let new = machine.store.tuple_of(&[tla_values::store::FALSE]);
+        assert_eq!(new, old);
+        assert_ne!(
+            machine
+                .fingerprints
+                .get_state(&machine.store, &[new], &[0])
+                .unwrap(),
+            hash
+        );
+        assert_eq!(machine.tlc_caches.get(&(0, hash)), None);
+        assert_eq!(
+            machine.tlc_caches.get(&(1, hash)),
+            Some(&tla_values::store::TRUE)
+        );
+    }
 
     #[test]
     fn a_machine_starts_with_only_its_programs_empty_tables() {

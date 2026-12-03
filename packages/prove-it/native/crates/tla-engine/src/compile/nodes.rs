@@ -714,6 +714,9 @@ impl Compiler<'_> {
                 }
             }
             Pattern::Tuple(names) => {
+                // Equal tuples and functions share an id. Only the store that built the
+                // function has its class mark until worker results are imported.
+                self.program.reads_tuple_class = true;
                 let mut scope = context.scope.clone();
                 let slots = names
                     .iter()

@@ -136,6 +136,63 @@ impl Ordered {
 
 type Rest = Option<Step>;
 
+pub(crate) struct WalkPartition {
+    whole: Step,
+    bound: Option<Level>,
+    branches: Arc<[Rest]>,
+}
+
+impl crate::machine::Program {
+    pub(crate) fn next_partitions(&self, next: &Step, count: usize) -> Option<Vec<Step>> {
+        let plan = self.next_partition.as_ref()?;
+        let count = if plan.bound.is_none() {
+            count.min(plan.branches.len())
+        } else {
+            count
+        };
+        if count < 2 || !Arc::ptr_eq(next, &plan.whole) {
+            return None;
+        }
+        Some((0..count).map(|part| plan.slice(part, count)).collect())
+    }
+}
+
+impl WalkPartition {
+    fn slice(&self, part: usize, count: usize) -> Step {
+        let bound = self.bound.clone();
+        let branches = Arc::clone(&self.branches);
+        step(move |machine, on_complete| {
+            let domain = match &bound {
+                Some((set, ..)) => {
+                    let id = (set.eval)(machine)?;
+                    Some((id, set.size(machine, id)?))
+                }
+                None => None,
+            };
+            let width = branches.len() as u64;
+            let total = width * domain.map_or(1, |(_, size)| u64::from(size));
+            let at = |part: usize| {
+                let (part, count) = (part as u64, count as u64);
+                (total / count) * part + part.min(total % count)
+            };
+            let (mut start, end) = (at(part), at(part + 1));
+            while start < end {
+                let branch = start % width;
+                let length = (width - branch).min(end - start);
+                if let (Some((id, _)), Some((_, slots, tuple))) = (domain, &bound) {
+                    let element = machine.store.element_at(id, (start / width) as u32);
+                    assign_bound(machine, slots, *tuple, element)?;
+                }
+                for action in &branches[branch as usize..(branch + length) as usize] {
+                    run_rest(action, machine, on_complete)?;
+                }
+                start += length;
+            }
+            Ok(())
+        })
+    }
+}
+
 #[inline(always)]
 fn run_rest(rest: &Rest, machine: &mut Machine<'_>, on_complete: &mut Continue<'_>) -> Outcome<()> {
     match rest {
@@ -2439,7 +2496,33 @@ impl<'a> Compiler<'a> {
                 .and_then(|(_, predicate)| Reject::of(predicate, slots[0])),
             _ => None,
         };
-        Ok(Some(exists_step(levels, body, reject)))
+        let partition = if self.collecting_partition
+            && reject.is_none()
+            && let [level] = &levels[..]
+        {
+            let inner = self.program.next_partition.as_ref().filter(|partition| {
+                partition.bound.is_none()
+                    && body
+                        .as_ref()
+                        .is_some_and(|step| Arc::ptr_eq(step, &partition.whole))
+            });
+            let branches = inner.map_or_else(
+                || Arc::from([body.clone()]),
+                |inner| Arc::clone(&inner.branches),
+            );
+            Some((level.clone(), branches))
+        } else {
+            None
+        };
+        let walk = exists_step(levels, body, reject);
+        if let Some((bound, branches)) = partition {
+            self.program.next_partition = Some(WalkPartition {
+                whole: Arc::clone(&walk),
+                bound: Some(bound),
+                branches,
+            });
+        }
+        Ok(Some(walk))
     }
 
     // `is_nested` where SANY nests the disjunction as binary ones, as it does an infix chain
@@ -2459,7 +2542,9 @@ impl<'a> Compiler<'a> {
             .map(|&operand| self.walk(operand, walk, known, &mut then))
             .collect::<Compiling<Vec<Rest>>>()?;
         let switch = self.switch(&branches);
-        Ok(Some(step(move |machine, on_complete| {
+        let partition = (self.collecting_partition && switch.is_none() && branches.len() > 1)
+            .then(|| Arc::from(branches.clone()));
+        let walk = step(move |machine, on_complete| {
             if machine.generate.is_some() {
                 let Some(is_nested) = is_nested else {
                     return Err(Bail(
@@ -2475,7 +2560,15 @@ impl<'a> Compiler<'a> {
                 run_rest(branch, machine, on_complete)?;
             }
             Ok(())
-        })))
+        });
+        if let Some(branches) = partition {
+            self.program.next_partition = Some(WalkPartition {
+                whole: Arc::clone(&walk),
+                bound: None,
+                branches,
+            });
+        }
+        Ok(Some(walk))
     }
 
     fn led(
@@ -3517,6 +3610,14 @@ impl<'a> Compiler<'a> {
         } else {
             HashSet::new()
         };
+        let collect = self.partition_next
+            && !is_init
+            && self.ir.model.next == Some(node)
+            && self.ir.model.scope == scope;
+        if collect {
+            self.partition_next = false;
+            self.collecting_partition = true;
+        }
         let step = self.compile_step(
             node,
             &context,
@@ -3525,6 +3626,14 @@ impl<'a> Compiler<'a> {
                 is_shortcut,
             },
         );
+        if collect {
+            self.collecting_partition = false;
+            // A wrapper around the partitioned walk can carry a guard or a liveness label.
+            self.program.next_partition = self.program.next_partition.take().filter(|partition| {
+                step.as_ref()
+                    .is_ok_and(|walk| Arc::ptr_eq(walk, &partition.whole))
+            });
+        }
         if is_init {
             self.init_predicates = outer;
         }
@@ -3674,5 +3783,94 @@ impl<'a> Compiler<'a> {
             ..context
         };
         self.compile_enabled(action, &context).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tla_front::model::{ModelOptions, ModelSources, lower_front_ranking_of};
+    use tla_values::Store;
+
+    fn lower(source: &str) -> tla_ir::Ir {
+        let model = lower_front_ranking_of(
+            &ModelSources {
+                source,
+                load_module: &|_| None,
+                load_class: &|_| None,
+            },
+            "INIT Init\nNEXT Next\n",
+            &ModelOptions {
+                libraries: &[],
+                version: None,
+                is_warning_enabled: true,
+                is_spec_described: false,
+                random_seed: 0,
+                root_extendees: &[],
+            },
+            &|_, _, _| vec![],
+        )
+        .unwrap();
+        tla_ir::decode(&model.ir).unwrap()
+    }
+
+    #[test]
+    fn tuple_pattern_bindings_depend_on_the_runtime_function_class() {
+        let ir = lower(
+            r"---- MODULE Classes ----
+VARIABLE phase, x
+Init == phase = FALSE /\ x = 0
+Next == \/ ~phase /\ phase' = TRUE /\ x' = [i \in {1} |-> x]
+        \/ ~phase /\ phase' = TRUE /\ \E <<v>> \in {<<x>>} : x' = v
+        \/ phase /\ UNCHANGED <<phase, x>>
+====
+",
+        );
+        let mut store = Store::new();
+        let mut compiler = Compiler::new(&ir, &mut store, Default::default());
+        crate::context::EngineContext::build(&mut compiler, &ir).unwrap();
+        assert!(compiler.finish().reads_tuple_class);
+    }
+
+    #[test]
+    fn next_partitions_reproduce_the_order_of_every_bound_and_branch() {
+        let ir = lower(
+            r"---- MODULE Partition ----
+VARIABLE x
+Init == x = 0
+Next == \E i \in {2, 0, 1} :
+    \/ x' = i
+    \/ x' = <<i>>
+====
+",
+        );
+        let mut store = Store::new();
+        let mut compiler = Compiler::new(&ir, &mut store, Default::default());
+        compiler.partition_next = true;
+        let context = crate::context::EngineContext::build(&mut compiler, &ir).unwrap();
+        let program = compiler.finish();
+        assert!(!program.reads_tuple_class);
+        let next = context.next.unwrap();
+        let mut machine = Machine::new(&program, store);
+        let mut successors = |steps: &[Step]| {
+            let mut found = Vec::new();
+            for step in steps {
+                step(&mut machine, &mut |machine| {
+                    found.push(machine.next()[0]);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            found
+        };
+        let scalar = successors(std::slice::from_ref(&next));
+        assert_eq!(scalar.len(), 6);
+        for parts in [2, 4, 6, 11] {
+            let steps = program.next_partitions(&next, parts).unwrap();
+            assert_eq!(steps.len(), parts);
+            assert_eq!(successors(&steps[..1]).len(), scalar.len().div_ceil(parts));
+            assert_eq!(successors(&steps), scalar);
+        }
+        assert!(program.next_partitions(&context.init, 2).is_none());
     }
 }

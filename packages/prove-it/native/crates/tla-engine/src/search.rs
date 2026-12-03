@@ -3800,6 +3800,7 @@ impl Worker<'_> {
 }
 
 struct Claimed {
+    part: usize,
     start: usize,
     end: usize,
     successors: usize,
@@ -3898,6 +3899,8 @@ fn copy_new(
 }
 
 struct Level {
+    partitions: Vec<Step>,
+    completed_parts: Vec<AtomicUsize>,
     candidate_budget: usize,
     start: usize,
     end: usize,
@@ -3906,6 +3909,7 @@ struct Level {
     cursor: Padded<AtomicUsize>,
     stop: Padded<AtomicUsize>,
     is_pipelined: bool,
+    is_live_checked: bool,
     check_deadlock: bool,
     is_graph_bounded: bool,
     stop_at: Option<usize>,
@@ -3914,7 +3918,13 @@ struct Level {
 }
 
 impl Level {
-    fn claim(&self) -> Option<std::ops::Range<usize>> {
+    fn claim(&self) -> Option<(std::ops::Range<usize>, usize)> {
+        if !self.partitions.is_empty() {
+            let job = self.cursor.fetch_add(1, Ordering::Relaxed) - self.start;
+            let parent = self.start + job / self.partitions.len();
+            return (parent < self.stop.load(Ordering::Relaxed))
+                .then(|| (parent..parent + 1, job % self.partitions.len()));
+        }
         let mut start = self.cursor.load(Ordering::Relaxed);
         loop {
             if start >= self.end || start >= self.stop.load(Ordering::Relaxed) {
@@ -3928,7 +3938,7 @@ impl Level {
                 Ordering::Relaxed,
             );
             match claimed {
-                Ok(_) => return Some(start..start + length),
+                Ok(_) => return Some((start..start + length, 0)),
                 Err(next) => start = next,
             }
         }
@@ -3951,11 +3961,11 @@ struct ThreadCounts {
 struct Signal {
     state: Mutex<Signaled>,
     wake: Condvar,
+    remaining: AtomicUsize,
 }
 
 #[derive(Default)]
 struct Signaled {
-    finished: usize,
     is_test_claimed: bool,
     is_test_reported: bool,
 }
@@ -3984,8 +3994,10 @@ struct Finishing<'s>(&'s Signal);
 
 impl Drop for Finishing<'_> {
     fn drop(&mut self) {
-        self.0.lock().finished += 1;
-        self.0.wake.notify_all();
+        if self.0.remaining.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let _guard = self.0.lock();
+            self.0.wake.notify_one();
+        }
     }
 }
 
@@ -4006,6 +4018,7 @@ struct Shared<'s> {
     level: &'s Level,
     actions: Option<&'s [Step]>,
     is_recording: bool,
+    reports_progress: bool,
     warned: &'s HashMap<crate::RuntimeWarning, u32>,
     claims: Option<&'s Claims>,
 }
@@ -4040,11 +4053,13 @@ fn expand_claimed(
     let mut suspects = Vec::new();
     let width = before.width;
     let mut generated = 0;
-    'claiming: while let Some(run) = level.claim() {
+    let mut completed = 0;
+    'claiming: while let Some((run, part)) = level.claim() {
         if level.test_progress_at.is_some_and(|at| run.contains(&at)) {
             signal.hold_for_report();
         }
         claimed.push(Claimed {
+            part,
             start: run.start,
             end: run.end,
             successors: successors.len(),
@@ -4069,9 +4084,13 @@ fn expand_claimed(
                 machine,
                 context,
                 fingerprint,
-                shared.actions,
-                false,
-                level.check_deadlock,
+                level
+                    .partitions
+                    .get(part)
+                    .map(std::slice::from_ref)
+                    .or(shared.actions),
+                level.is_live_checked,
+                level.check_deadlock && level.partitions.is_empty(),
             ) {
                 // A warning TLC may print, raised in the walk of this state or in its
                 // successors' checks, must come out in its place among what the search prints,
@@ -4096,12 +4115,23 @@ fn expand_claimed(
                     if let Some(graph) = &mut search.graph {
                         graph.edge_offsets.push(graph.edges.len() as u32);
                     }
+                    if !shared.reports_progress {
+                        continue;
+                    }
                     generated += search.successors;
                     counts.generated.store(generated, Ordering::Relaxed);
                     counts
                         .found
                         .store(search.states.parents.len(), Ordering::Relaxed);
-                    counts.expanded.store(successors.len(), Ordering::Relaxed);
+                    if level.partitions.is_empty()
+                        || level.completed_parts[expanding - level.start]
+                            .fetch_add(1, Ordering::Relaxed)
+                            + 1
+                            == level.partitions.len()
+                    {
+                        completed += 1;
+                    }
+                    counts.expanded.store(completed, Ordering::Relaxed);
                 }
                 Err(_) => {
                     machine.output.clear();
@@ -4158,11 +4188,15 @@ impl Search<'_, States> {
             }
         };
         let workers = &mut workers[..level.threads];
-        let claims = (self.states.key_width.is_none()
+        let claims = (level.partitions.is_empty()
+            && !level.is_live_checked
+            && self.states.key_width.is_none()
             && !self.states.is_verified
             && !context.invariants.is_empty())
         .then(|| Claims::new(level.end - level.start));
+        let reports_progress = progress_at.is_some() || level.test_progress_at.is_some();
         let shared = Shared {
+            reports_progress,
             context,
             before: &self.states,
             level,
@@ -4171,14 +4205,17 @@ impl Search<'_, States> {
             warned: &self.warned,
             claims: claims.as_ref(),
         };
-        let store = Arc::new(std::mem::take(&mut machine.store));
+        let store = Arc::new(std::mem::replace(&mut machine.store, Store::placeholder()));
         let fingerprints = self.fingerprints.share();
         let onces = (&machine.onces[..], &machine.deep_onces[..]);
         let counts: Vec<Padded<ThreadCounts>> = workers
             .iter()
             .map(|_| Padded(ThreadCounts::default()))
             .collect();
-        let signal = Signal::default();
+        let signal = Signal {
+            remaining: AtomicUsize::new(workers.len()),
+            ..Signal::default()
+        };
         let reporter = &mut *self.reporter;
         let (generated, depth) = (self.generated, self.depth);
         let stored = self.states.count();
@@ -4210,14 +4247,13 @@ impl Search<'_, States> {
             );
         };
         let journal = tla_values::written::current();
-        let count = workers.len();
         let expanded: Vec<Expanded> = pool.scope(|scope| {
             let round = scope.post(workers.iter_mut().zip(&counts).map(|(worker, counts)| {
                 let (shared, store, fingerprints, signal, journal) =
                     (&shared, &store, &fingerprints, &signal, &journal);
                 move || {
                     let _entered = journal.as_ref().map(tla_values::written::Journal::enter);
-                    let _finishing = Finishing(signal);
+                    let _finishing = reports_progress.then(|| Finishing(signal));
                     worker.attach(store, fingerprints, onces);
                     expand_claimed(worker, shared, counts, signal)
                 }
@@ -4225,9 +4261,12 @@ impl Search<'_, States> {
             // TLC reports its progress on a timer while its workers run, whatever their depth
             // (AbstractChecker.runTLC, ModelChecker.runTLCContinueDoing). The timer only wakes
             // this thread to report.
+            if !reports_progress {
+                return round.join();
+            }
             let mut progress_at = progress_at;
             let mut state = signal.lock();
-            while state.finished < count {
+            while signal.remaining.load(Ordering::Relaxed) > 0 {
                 if state.is_test_claimed && !state.is_test_reported {
                     report(reporter);
                     state.is_test_reported = true;
@@ -4286,7 +4325,38 @@ impl Search<'_, States> {
             .enumerate()
             .flat_map(|(thread, found)| (0..found.claimed.len()).map(move |run| (thread, run)))
             .collect();
-        owners.sort_unstable_by_key(|&(thread, run)| expanded[thread].claimed[run].start);
+        owners.sort_unstable_by_key(|&(thread, run)| {
+            let run = &expanded[thread].claimed[run];
+            (run.start, run.part)
+        });
+        let mut partition_successors = Vec::new();
+        if !level.partitions.is_empty() {
+            // Only a complete parent may enter the BFS queue. Replay an uncertain parent
+            // from its first action, including when separate empty partitions together deadlock.
+            if let Some(parent) = expanded
+                .iter()
+                .flat_map(|found| &found.deferred)
+                .map(|&(parent, _)| parent as usize)
+                .min()
+            {
+                stop = stop.min(parent);
+            }
+            partition_successors.resize(stop - level.start, 0u64);
+            for &(thread, run) in &owners {
+                let found = &expanded[thread];
+                let run = &found.claimed[run];
+                if run.start >= stop {
+                    break;
+                }
+                partition_successors[run.start - level.start] +=
+                    u64::from(found.successors[run.successors]);
+            }
+            if level.check_deadlock
+                && let Some(deadlock) = partition_successors.iter().position(|&n| n == 0)
+            {
+                stop = level.start + deadlock;
+            }
+        }
         let width = self.states.width;
         let key_width = self.states.key_width;
         let is_verified = self.states.is_verified;
@@ -4306,7 +4376,8 @@ impl Search<'_, States> {
                     && graph.edges.len() + steps < i32::MAX as usize
             }
         };
-        let filled = (!is_verified
+        let filled = (level.partitions.is_empty()
+            && !is_verified
             && is_within_bounds
             && expanded.iter().all(|found| found.deferred.is_empty()))
         .then(|| {
@@ -4545,6 +4616,13 @@ impl Search<'_, States> {
             }
         }
         new_counts.truncate(stop - level.start);
+        if self.chain_expansions == level.start {
+            self.chain_expansions += new_counts
+                .iter()
+                .zip(partition_successors)
+                .take_while(|&(&new, generated)| new == 1 && generated == 1)
+                .count();
+        }
         for &count in &new_counts {
             out_degrees[(count as usize).min(OUT_DEGREE_BUCKETS - 1)] += 1;
         }
@@ -6260,6 +6338,12 @@ fn ranked_store(ir: &Ir) -> Store {
 
 fn search_compiler<'a>(ir: &'a Ir, store: &'a mut Store, settings: &Settings) -> Compiler<'a> {
     let mut compiler = Compiler::new(ir, store, settings.compile);
+    compiler.partition_next = settings.threads > 1
+        && settings.distributed.is_none()
+        && !ir.model.is_recording_graph
+        && !settings.is_live_checked
+        && !settings.is_debugged
+        && settings.dfid.is_none();
     compiler.workers = settings.workers;
     compiler.is_native = settings.is_violation_reported;
     compiler.is_dfid = settings.dfid.is_some();
@@ -6414,16 +6498,22 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         && !settings.is_dot_dumped
         && !(model.is_recording_graph && settings.test_live_check_at.is_some())
         && !(model.is_recording_graph && context.is_live_registered)
-        && !settings.is_live_checked
         && context.possible.is_empty();
     let shards = settings
         .distributed
         .as_ref()
         .filter(|server| server.shard_count() > 0);
-    let is_shared = shareable && thread_count > 1 && shards.is_none();
+    let reads_tuple_class = program.reads_tuple_class || tla_values::written::is_terse();
+    let is_shared = shareable
+        && !reads_tuple_class
+        && !(settings.is_live_checked
+            && (settings.is_fingerprint_verified || settings.test_evaluations.is_some()))
+        && thread_count > 1
+        && shards.is_none();
     let distributed = settings.distributed.as_deref().filter(|_| {
         shareable
             && !coordinator_registers
+            && !settings.is_live_checked
             && portable_startup
             && program.delegated.is_empty()
             && !settings.is_fingerprint_verified
@@ -6433,12 +6523,17 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     // TLCCache caches (TLC keeps one cache for the run, which the search's machine holds, and fills
     // it in the order it first evaluates each expression), or anything prints, draws or reads or
     // sets TLC's registers: a helper machine has none of the search's registers or generator.
-    let atom_threads =
-        if is_ranking || is_warning || is_printing_on || is_lambda_built || is_tlc_cache_used {
-            1
-        } else {
-            thread_count
-        };
+    let atom_threads = if is_ranking
+        || is_warning
+        || is_printing_on
+        || is_lambda_built
+        || is_tlc_cache_used
+        || reads_tuple_class
+    {
+        1
+    } else {
+        thread_count
+    };
     let startup_random = machine.random.state();
     machine.startup_random = startup_random;
     let named_group = group
@@ -6651,6 +6746,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         let outer = (machine.is_print_raced, machine.is_worker_evaluating);
         machine.is_print_raced = settings.workers > 1 && count > 1;
         machine.is_worker_evaluating = settings.workers > 1;
+        let helpers = atom_threads.min(count);
         let answered = answer_atoms(
             machine,
             &live,
@@ -6661,9 +6757,9 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 atoms: &context.diameter_atoms,
                 last: last_diameter,
             },
-            &mut (0..atom_threads)
-                .filter(|_| atom_threads > 1)
-                .map(|_| Machine::new(&program, Store::new()))
+            &mut (0..helpers)
+                .filter(|_| helpers > 1 && !settings.is_live_checked && !context.is_live_printing)
+                .map(|_| Machine::new(&program, Store::placeholder()))
                 .collect::<Vec<_>>(),
         );
         (machine.is_print_raced, machine.is_worker_evaluating) = outer;
@@ -7186,6 +7282,12 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             return Err(Bail("DFID depth limit reached before reporting completion"));
         }
 
+        let can_partition = is_shared
+            && program.next_partition.is_some()
+            && !settings.is_fingerprint_verified
+            && !is_cached
+            && !is_count_read
+            && settings.test_evaluations.is_none();
         let mut level_end = 0;
         search.level = 0;
         let mut level_start = (0, Instant::now(), 1);
@@ -7398,8 +7500,13 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     previous_at.elapsed() * previous_threads / (expanding - previous_start) as u32
                 });
                 let work = per_state.map_or(Duration::ZERO, |per_state| per_state * states as u32);
-                let by_count = if states >= settings.minimum_shared_level {
-                    states / settings.minimum_shared_level.div_ceil(2).max(1)
+                let choices = if can_partition && per_state.is_none() && states < thread_count {
+                    states.saturating_mul(context.actions.as_ref().map_or(1, Vec::len))
+                } else {
+                    states
+                };
+                let by_count = if choices >= settings.minimum_shared_level {
+                    choices / settings.minimum_shared_level.div_ceil(2).max(1)
                 } else {
                     1
                 };
@@ -7408,16 +7515,32 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 } else {
                     1
                 };
-                let threads = thread_count.min(by_count.max(by_work)).min(states);
                 let remote = distributed
                     .filter(|_| shards.is_some() || states >= settings.minimum_shared_level)
                     .map(|coordinator| (coordinator, coordinator.worker_count()))
                     .filter(|(_, workers)| *workers > 0);
+                let requested = if can_partition && settings.minimum_shared_level <= 1 {
+                    thread_count
+                } else {
+                    thread_count.min(by_count.max(by_work))
+                };
+                let partitions = if can_partition && requested > 1 && states < requested * 2 {
+                    context
+                        .next
+                        .as_ref()
+                        .and_then(|next| {
+                            program.next_partitions(next, (requested * 2).div_ceil(states))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let threads = requested.min(states.saturating_mul(partitions.len().max(1)));
                 sample_at = (remote.is_none()
                     && is_shared
                     && per_state.is_none()
                     && threads == 1
-                    && states > 2)
+                    && (states > 2 || can_partition && states == 2))
                     .then_some(expanding + 1);
                 if starts_level || remote.is_some() || threads > 1 {
                     level_start = (
@@ -7435,7 +7558,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         workers = (0..thread_count)
                             .map(|_| Worker {
                                 machine: {
-                                    let mut worker = Machine::new(&program, Store::new());
+                                    let mut worker = Machine::new(&program, Store::placeholder());
                                     worker.limit_memo(memo_entries / thread_count);
                                     worker.assigned_shapes =
                                         machine.assigned_shapes.as_ref().map(|joins| {
@@ -7453,9 +7576,17 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             })
                             .collect();
                     }
-                    search.contested = None;
+                    if search.level_first + 1 != level_end {
+                        search.contested = None;
+                    }
                     let end = level_end.min(expanding.saturating_add(window));
                     let level = Level {
+                        completed_parts: if partitions.is_empty() {
+                            Vec::new()
+                        } else {
+                            (expanding..end).map(|_| AtomicUsize::new(0)).collect()
+                        },
+                        partitions,
                         candidate_budget: window.div_ceil(threads),
                         start: expanding,
                         end,
@@ -7469,6 +7600,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                                 .map_or(end, |at| at.min(end)),
                         )),
                         is_pipelined,
+                        is_live_checked,
                         check_deadlock: model.check_deadlock,
                         is_graph_bounded: is_graph_bounded.get(),
                         stop_at: settings.stop_at,
@@ -10372,6 +10504,142 @@ fn check_liveness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_the_labelled_actions_on_shared_levels() {
+        let mut ir = tla_ir::decode(include_bytes!(concat!(
+            "../../../../tests/conformance/ir/tlc/tlatools/org.lamport.tlatools/",
+            "test-model/examples/SpecifyingSystems/Liveness/LiveHourClock.ir"
+        )))
+        .unwrap();
+        ir.model.is_labelled = true;
+        let settings = Settings {
+            threads: 2,
+            minimum_shared_level: 1,
+            is_live_checked: true,
+            ..Settings::default()
+        };
+        let check = |ir: &Ir| crate::on_nesting_stack(|| search(ir, &settings, &mut Quiet));
+        let SearchOutcome::Complete {
+            threads, counts, ..
+        } = check(&ir)
+        else {
+            panic!("expected the labelled actions to match Next");
+        };
+        assert_eq!(
+            (counts.generated, counts.distinct, counts.depth),
+            (24, 12, 1)
+        );
+        if std::thread::available_parallelism().is_ok_and(|cores| cores.get() > 1) {
+            assert_eq!(threads, 2);
+        }
+        let next = ir.model.next.unwrap();
+        ir.model.next = Some(ir.nodes.arena.len() as NodeId);
+        ir.nodes.arena.push(tla_ir::Node {
+            kind: tla_ir::NodeKind::Or(vec![next, next]),
+            ..ir.nodes.arena[next as usize].clone()
+        });
+        assert!(matches!(check(&ir), SearchOutcome::Invariant(reason) if reason == OTHER_STEPS));
+    }
+
+    #[test]
+    fn merges_action_partitions_and_replays_a_deadlocked_parent() {
+        use tla_front::model::{ModelOptions, ModelSources, lower_front_ranking_of};
+
+        let model = lower_front_ranking_of(
+            &ModelSources {
+                source: r"---- MODULE Choices ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \E i \in {1, 2, 3, 4} :
+    \/ x < 3 /\ x' = x + 1
+    \/ i = 2 /\ x < 2 /\ x' = x
+====
+",
+                load_module: &|_| None,
+                load_class: &|_| None,
+            },
+            "INIT Init\nNEXT Next\n",
+            &ModelOptions {
+                libraries: &[],
+                version: None,
+                is_warning_enabled: true,
+                is_spec_described: false,
+                random_seed: 0,
+                root_extendees: &[],
+            },
+            &|_, _, _| Vec::new(),
+        )
+        .unwrap();
+        let mut ir = tla_ir::decode(&model.ir).unwrap();
+        let run = |ir: &Ir, threads| {
+            crate::on_nesting_stack(|| {
+                search(
+                    ir,
+                    &Settings {
+                        threads,
+                        minimum_shared_level: 1,
+                        is_violation_reported: true,
+                        ..Settings::default()
+                    },
+                    &mut Quiet,
+                )
+            })
+        };
+        ir.model.check_deadlock = false;
+        let outcomes = [1, 4].map(|threads| {
+            let SearchOutcome::Complete {
+                counts,
+                fingerprints,
+                threads,
+                ..
+            } = run(&ir, threads)
+            else {
+                panic!("a complete search");
+            };
+            (counts, fingerprints.discovery_order().into_owned(), threads)
+        });
+        let [scalar, shared] = outcomes;
+        assert_eq!(scalar.0, shared.0);
+        assert_eq!(scalar.1, shared.1);
+        assert_eq!(
+            (shared.0.generated, shared.0.distinct, shared.0.depth),
+            (15, 4, 4)
+        );
+        assert_eq!(
+            shared.2,
+            std::thread::available_parallelism().map_or(1, |cores| cores.get().min(4))
+        );
+
+        ir.model.check_deadlock = true;
+        for threads in [1, 2, 4] {
+            let SearchOutcome::Stopped {
+                violation: Some(found),
+                ..
+            } = run(&ir, threads)
+            else {
+                panic!("a deadlock");
+            };
+            assert!(matches!(found.kind, ViolationKind::Deadlock { .. }));
+            let counts = found.counts;
+            assert_eq!(
+                (
+                    counts.generated,
+                    counts.distinct,
+                    counts.queued,
+                    counts.depth
+                ),
+                (15, 4, 0, 4)
+            );
+            let trace: Vec<_> = found
+                .states
+                .iter()
+                .map(|row| found.store.int_of(row[0]))
+                .collect();
+            assert_eq!(trace, [0, 1, 2, 3]);
+        }
+    }
 
     #[test]
     fn replays_only_fingerprints_recorded_before_the_stop() {
