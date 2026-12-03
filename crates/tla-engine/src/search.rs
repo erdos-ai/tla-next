@@ -253,10 +253,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 const MERGE_PREFETCH: usize = 16;
 
-pub const MINIMUM_SHARED_LEVEL: usize = 2048;
+pub const MINIMUM_SHARED_LEVEL: usize = 512;
 
-const SHARED_WORK: Duration = Duration::from_millis(8);
-const THREAD_WORK: Duration = Duration::from_millis(2);
+const SHARED_WORK: Duration = Duration::from_micros(500);
+const THREAD_WORK: Duration = Duration::from_micros(100);
 
 impl Default for Settings {
     fn default() -> Settings {
@@ -1354,6 +1354,16 @@ impl FingerprintSet {
         }
     }
 
+    fn forget_indices(&mut self) {
+        self.indices = None;
+    }
+
+    fn clear(&mut self) {
+        self.fingerprints.fill(0);
+        self.len = 0;
+        self.zero = None;
+    }
+
     fn insert(&mut self, slot: usize, fingerprint: u64, index: u32) {
         if slot == ZERO_SLOT {
             self.zero = Some(index);
@@ -2247,6 +2257,8 @@ struct Search<'r, T, E = Dense> {
     chain_expansions: usize,
     level_first: usize,
     contested: Option<HashSet<usize>>,
+    // The claims of a level its threads shared, kept for the next level to clear and reuse.
+    spare_claims: Option<Claims>,
     is_contest_tracked: bool,
     is_print_race_tracked: bool,
     expanding: usize,
@@ -2325,6 +2337,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
             chain_expansions: 0,
             level_first: 0,
             contested: Some(HashSet::new()),
+            spare_claims: None,
             is_contest_tracked: false,
             is_print_race_tracked: false,
             expanding: 0,
@@ -3624,16 +3637,38 @@ struct Candidates<'b> {
 struct Claims {
     slots: Vec<AtomicU64>,
     shift: u32,
+    capacity: usize,
 }
 
 impl Claims {
     const PROBES: usize = 16;
 
     fn new(level: usize) -> Self {
-        let capacity = (level * 4).next_power_of_two().max(1 << 12);
+        let capacity = Self::capacity_for(level);
         Self {
             slots: (0..capacity).map(|_| AtomicU64::new(0)).collect(),
             shift: u64::BITS - capacity.trailing_zeros(),
+            capacity,
+        }
+    }
+
+    fn capacity_for(level: usize) -> usize {
+        (level * 4).next_power_of_two().max(1 << 12)
+    }
+
+    /// Claims for a level, in the slots of these where they hold enough, cleared.
+    fn reuse(spare: Option<Claims>, level: usize) -> Self {
+        let capacity = Self::capacity_for(level);
+        match spare {
+            Some(mut claims) if (capacity..=capacity * 8).contains(&claims.slots.len()) => {
+                for slot in &mut claims.slots[..claims.capacity] {
+                    *slot.get_mut() = 0;
+                }
+                claims.shift = u64::BITS - capacity.trailing_zeros();
+                claims.capacity = capacity;
+                claims
+            }
+            _ => Self::new(level),
         }
     }
 
@@ -3641,7 +3676,7 @@ impl Claims {
         if fingerprint == 0 {
             return true;
         }
-        let mask = self.slots.len() - 1;
+        let mask = self.capacity - 1;
         let mut slot = home_slot(fingerprint, self.shift);
         for _ in 0..Self::PROBES {
             match self.slots[slot].compare_exchange(
@@ -3661,16 +3696,37 @@ impl Claims {
 
 impl<'b> Candidates<'b> {
     fn new(before: &'b States, claims: Option<&'b Claims>, budget: usize) -> Self {
-        let capacity = (2 * budget.min(FingerprintSet::INITIAL_CAPACITY / 2)).next_power_of_two();
+        Self::reuse(before, claims, budget, &mut Spare::default())
+    }
+
+    /// Candidates in what a thread kept of the level before, cleared.
+    fn reuse(
+        before: &'b States,
+        claims: Option<&'b Claims>,
+        budget: usize,
+        spare: &mut Spare,
+    ) -> Self {
+        let is_indexed = before.set.indexed();
+        let seen = match spare.seen.take() {
+            Some(mut seen) if seen.indices.is_some() == is_indexed => {
+                seen.clear();
+                seen
+            }
+            _ => {
+                let capacity =
+                    (2 * budget.min(FingerprintSet::INITIAL_CAPACITY / 2)).next_power_of_two();
+                FingerprintSet::with_capacity(is_indexed, None, capacity)
+            }
+        };
         Self {
             before,
             budget,
-            seen: FingerprintSet::with_capacity(before.set.indexed(), None, capacity),
-            ids: Vec::new(),
-            keys: Vec::new(),
-            fingerprints: Vec::new(),
-            parents: Vec::new(),
-            deferred: Vec::new(),
+            seen,
+            ids: cleared(&mut spare.ids),
+            keys: cleared(&mut spare.keys),
+            fingerprints: cleared(&mut spare.fingerprints),
+            parents: cleared(&mut spare.parents),
+            deferred: cleared(&mut spare.deferred),
             collisions: 0,
             claims,
             cache: None,
@@ -3781,6 +3837,38 @@ struct Worker<'p> {
     canonicalizer: Option<Canonicalizer>,
     bound: Id,
     imported: Vec<Id>,
+    spare: Spare,
+}
+
+fn cleared<T>(items: &mut Vec<T>) -> Vec<T> {
+    let mut items = std::mem::take(items);
+    items.clear();
+    items
+}
+
+/// What a thread found in a level, kept for the next level to clear and fill again.
+#[derive(Default)]
+struct Spare {
+    seen: Option<FingerprintSet>,
+    ids: Vec<Id>,
+    keys: Vec<Id>,
+    fingerprints: Vec<u64>,
+    parents: Vec<u32>,
+    deferred: Vec<(u32, u64)>,
+    claimed: Vec<Claimed>,
+    successors: Vec<u32>,
+}
+
+impl Spare {
+    fn keep(&mut self, found: Expanded) {
+        self.ids = found.ids;
+        self.keys = found.keys;
+        self.fingerprints = found.fingerprints;
+        self.parents = found.parents;
+        self.deferred = found.deferred;
+        self.claimed = found.claimed;
+        self.successors = found.successors;
+    }
 }
 
 impl Worker<'_> {
@@ -4035,7 +4123,12 @@ fn expand_claimed(
     signal: &Signal,
 ) -> Expanded {
     let (before, level) = (shared.before, shared.level);
-    let candidates = Candidates::new(before, shared.claims, level.candidate_budget);
+    let candidates = Candidates::reuse(
+        before,
+        shared.claims,
+        level.candidate_budget,
+        &mut worker.spare,
+    );
     let mut quiet = Quiet;
     let mut search = Search::new(
         candidates,
@@ -4054,7 +4147,10 @@ fn expand_claimed(
     });
     std::mem::swap(&mut search.fingerprints, &mut worker.fingerprints);
     search.canonicalizer = worker.canonicalizer.take();
-    let (mut claimed, mut successors) = (Vec::new(), Vec::new());
+    let (mut claimed, mut successors) = (
+        cleared(&mut worker.spare.claimed),
+        cleared(&mut worker.spare.successors),
+    );
     let mut suspects = Vec::new();
     let width = before.width;
     let mut generated = 0;
@@ -4150,6 +4246,7 @@ fn expand_claimed(
     std::mem::swap(&mut worker.fingerprints, &mut search.fingerprints);
     worker.canonicalizer = search.canonicalizer.take();
     let found = search.states;
+    worker.spare.seen = Some(found.seen);
     Expanded {
         claimed,
         successors,
@@ -4198,7 +4295,7 @@ impl Search<'_, States> {
             && self.states.key_width.is_none()
             && !self.states.is_verified
             && !context.invariants.is_empty())
-        .then(|| Claims::new(level.end - level.start));
+        .then(|| Claims::reuse(self.spare_claims.take(), level.end - level.start));
         let reports_progress = progress_at.is_some() || level.test_progress_at.is_some();
         let shared = Shared {
             reports_progress,
@@ -4676,9 +4773,15 @@ impl Search<'_, States> {
             }
         }
         self.expanding = stop;
+        if claims.is_some() {
+            self.spare_claims = claims;
+        }
         for worker in workers.iter() {
             self.fingerprints
                 .absorb(&worker.fingerprints, &worker.imported);
+        }
+        for (worker, found) in workers.iter_mut().zip(expanded) {
+            worker.spare.keep(found);
         }
         if stop < level.end && level.stop_at == Some(stop) {
             return Err(Bail("stopped where TLA_NEXT_STOP_AT asked"));
@@ -6712,6 +6815,12 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     search.is_dfid = settings.dfid.is_some();
     search.accounts_sharded_blocks = distributed_safety && shards.is_some();
     search.is_contest_tracked = settings.workers > 1;
+    // Only the contest tracking keeps the states' indices for workers, until a level is shared.
+    let is_index_read = settings.is_fingerprint_verified
+        || model.is_recording_graph
+        || settings.dfid.is_some()
+        || settings.distributed.is_some()
+        || shards.is_some();
     search.is_counted = is_count_read;
     if settings.is_dot_dumped {
         search.dot = Some(DotLog::default());
@@ -7713,11 +7822,15 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                                     .map(Canonicalizer::fresh),
                                 bound: machine.store.value_count() as Id,
                                 imported: Vec::new(),
+                                spare: Spare::default(),
                             })
                             .collect();
                     }
                     if search.level_first + 1 != level_end {
                         search.contested = None;
+                        if !is_index_read {
+                            search.states.set.forget_indices();
+                        }
                     }
                     let end = level_end.min(expanding.saturating_add(window));
                     let level = Level {

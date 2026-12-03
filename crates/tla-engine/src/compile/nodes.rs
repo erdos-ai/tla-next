@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use tla_ir::{Bound, NodeId, NodeKind, PathStep, Pattern, TextId, Update};
 use tla_values::store::{
@@ -569,7 +568,7 @@ impl Compiler<'_> {
                     .with_null_substituted(&nulls, |compiler| compiler.compile(*record, context))?;
                 let units = self.units(*field);
                 let key = self.store.str(&units);
-                let hint = Arc::new(AtomicU32::new(0));
+                let hint = self.allocate_hint();
                 let name = String::from_utf16_lossy(&units);
                 let record = match record.shape {
                     Shape::SimulationRun(SimulationRun::Stats) if name == "behavior" => {
@@ -589,18 +588,18 @@ impl Compiler<'_> {
                     return Ok(leaf(
                         eval(move |machine| {
                             let value = machine.read_current(variable)?;
-                            field_of(machine, value, key, &hint)
+                            field_of(machine, value, key, hint)
                         }),
                         record.footprint,
                     ));
                 }
                 if let Shape::Slot(slot) = record.shape {
                     return Ok(Compiled {
-                        shape: Shape::Field { slot, key },
+                        shape: Shape::Field { slot, key, hint },
                         ..leaf(
                             eval(move |machine| {
                                 let value = machine.locals[slot as usize];
-                                field_of(machine, value, key, &hint)
+                                field_of(machine, value, key, hint)
                             }),
                             record.footprint,
                         )
@@ -610,7 +609,7 @@ impl Compiler<'_> {
                 Ok(leaf(
                     eval(move |machine| {
                         let value = evaluate(machine)?;
-                        field_of(machine, value, key, &hint)
+                        field_of(machine, value, key, hint)
                     }),
                     record.footprint,
                 ))
@@ -2101,19 +2100,13 @@ impl Compiler<'_> {
     }
 }
 
-pub(crate) fn field_of(
-    machine: &mut Machine<'_>,
-    record: Id,
-    key: Id,
-    hint: &AtomicU32,
-) -> Outcome<Id> {
-    let hinted = hint.load(Ordering::Relaxed);
+#[inline(always)]
+pub(crate) fn field_of(machine: &mut Machine<'_>, record: Id, key: Id, hint: u32) -> Outcome<Id> {
+    let hinted = machine.field_hint(hint);
     let mut position = hinted;
     let value = machine.store.apply_field(record, key, &mut position);
-    // Threads share the hint, so it is written only when it changes: a write on every read would
-    // move its cache line between them.
     if position != hinted {
-        hint.store(position, Ordering::Relaxed);
+        machine.set_field_hint(hint, position);
     }
     value
 }

@@ -1,28 +1,33 @@
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 const SPIN: Duration = Duration::from_micros(50);
 
-type Job = Box<dyn FnOnce() + Send + 'static>;
-type Slot<R> = Arc<Mutex<Option<std::thread::Result<R>>>>;
+const SIGNAL_IDLE: u8 = 0;
+const SIGNAL_WORK: u8 = 1;
+const SIGNAL_STOP: u8 = 2;
 
-#[derive(Default)]
-struct Posted {
-    jobs: Vec<Option<Job>>,
-    is_stopping: bool,
+#[repr(align(64))]
+struct WorkerSignal(AtomicU8);
+
+/// Where the threads find a round's jobs: `run` runs the job of an index of the jobs at `data`.
+struct Header {
+    run: unsafe fn(*const (), usize),
+    data: *const (),
 }
 
 struct Shared {
-    posted: Mutex<Posted>,
-    number: AtomicU64,
-    is_posted: Condvar,
+    workers: Box<[WorkerSignal]>,
+    count: AtomicUsize,
+    caller_first: AtomicBool,
+    header: AtomicPtr<Header>,
     remaining: AtomicUsize,
-    finished: Condvar,
-    finished_lock: Mutex<()>,
+    // The thread that waits for the rounds of the scope the pool runs.
+    waiter: Mutex<Option<Thread>>,
 }
 
 pub struct Pool {
@@ -33,13 +38,16 @@ pub struct Pool {
 
 impl Pool {
     pub fn new(threads: usize, stack_bytes: usize) -> Self {
+        let workers = (0..threads)
+            .map(|_| WorkerSignal(AtomicU8::new(SIGNAL_IDLE)))
+            .collect();
         let shared = Arc::new(Shared {
-            posted: Mutex::new(Posted::default()),
-            number: AtomicU64::new(0),
-            is_posted: Condvar::new(),
+            workers,
+            count: AtomicUsize::new(0),
+            caller_first: AtomicBool::new(false),
+            header: AtomicPtr::new(std::ptr::null_mut()),
             remaining: AtomicUsize::new(0),
-            finished: Condvar::new(),
-            finished_lock: Mutex::new(()),
+            waiter: Mutex::new(None),
         });
         let threads = (0..threads)
             .map(|index| {
@@ -62,8 +70,9 @@ impl Pool {
     }
 
     /// Runs the jobs, job `i` on thread `i % threads`, and returns what each gave, in order, once
-    /// every job is done. A job that panics makes this panic, after the round's other jobs are
-    /// done. The jobs may borrow from the caller: none outlives this call.
+    /// every job is done. Where there are no more jobs than threads, the caller runs the first
+    /// itself. A job that panics makes this panic, after the round's other jobs are done. The
+    /// jobs may borrow from the caller: none outlives this call.
     pub fn run<'env, R, F>(&self, jobs: impl IntoIterator<Item = F>) -> Vec<R>
     where
         R: Send + 'env,
@@ -85,9 +94,16 @@ impl Pool {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => panic!("a pool runs one scope at a time"),
         };
+        *self
+            .shared
+            .waiter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(std::thread::current());
         let scope = Scope {
             pool: self,
             is_posting: Cell::new(false),
+            active_raw: Cell::new(std::ptr::null()),
+            deferred_drop: Cell::new(None),
             _scoped: scoped,
             scope: PhantomData,
         };
@@ -96,12 +112,24 @@ impl Pool {
     }
 }
 
+type DeferredDrop = (*mut (), unsafe fn(*mut ()));
+
 /// A scope that posts rounds of jobs to a pool ([`Pool::scope`]).
 pub struct Scope<'scope, 'env: 'scope> {
     pool: &'scope Pool,
     is_posting: Cell<bool>,
+    active_raw: Cell<*const ()>,
+    deferred_drop: Cell<Option<DeferredDrop>>,
     _scoped: MutexGuard<'scope, ()>,
     scope: PhantomData<&'scope mut &'env ()>,
+}
+
+struct ResetPosting<'a>(&'a Cell<bool>);
+
+impl Drop for ResetPosting<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 struct Joining<'s, 'scope, 'env>(&'s Scope<'scope, 'env>);
@@ -112,16 +140,63 @@ impl Drop for Joining<'_, '_, '_> {
     }
 }
 
+/// The jobs of a round and what each gave, by index. Each index is run by one thread only, and
+/// what it gave is read once the round is done.
+struct Jobs<F, R> {
+    header: Header,
+    jobs: Box<[UnsafeCell<Option<F>>]>,
+    results: Box<[UnsafeCell<Option<std::thread::Result<R>>>]>,
+}
+
+trait Results<R> {
+    fn take(&mut self) -> Vec<std::thread::Result<R>>;
+}
+
+impl<F, R> Results<R> for Jobs<F, R> {
+    fn take(&mut self) -> Vec<std::thread::Result<R>> {
+        self.results
+            .iter_mut()
+            .map(|result| result.get_mut().take().expect("a result of each job"))
+            .collect()
+    }
+}
+
+/// Drops a boxed `Jobs<F, R>` after its round finishes when the `Round` handle was dropped early.
+///
+/// # Safety
+///
+/// `data` must have been produced by `Box::into_raw(Box::new(Jobs<F, R>))`, no worker thread may
+/// still access it, and it must be called at most once.
+unsafe fn drop_jobs<F, R>(data: *mut ()) {
+    // SAFETY: the caller's contract.
+    drop(unsafe { Box::from_raw(data.cast::<Jobs<F, R>>()) });
+}
+
+/// Runs the job of an index of a round's jobs.
+///
+/// # Safety
+///
+/// `data` is a live `Jobs<F, R>`, and no other thread runs this index of it.
+unsafe fn run_job<F: FnOnce() -> R, R>(data: *const (), index: usize) {
+    // SAFETY: the caller's contract.
+    let jobs = unsafe { &*data.cast::<Jobs<F, R>>() };
+    // SAFETY: only this thread reads or writes this index while the round runs.
+    let job = unsafe { (*jobs.jobs[index].get()).take() }.expect("a job run once");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+    // SAFETY: as above.
+    unsafe { *jobs.results[index].get() = Some(result) };
+}
+
 impl<'scope, 'env> Scope<'scope, 'env> {
     /// Runs the jobs, job `i` on thread `i % threads`, and returns what each gave, in order, once
-    /// every job is done. A job that panics makes this panic, after the round's other jobs are
-    /// done.
+    /// every job is done. Where there are no more jobs than threads, the caller runs the first
+    /// itself. A job that panics makes this panic, after the round's other jobs are done.
     pub fn run<R, F>(&'scope self, jobs: impl IntoIterator<Item = F>) -> Vec<R>
     where
         R: Send + 'env,
         F: FnOnce() -> R + Send + 'env,
     {
-        self.post(jobs).join()
+        self.install(jobs, true).join()
     }
 
     /// Starts a round of jobs, job `i` on thread `i % threads`, and returns it to join: the
@@ -134,59 +209,96 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         R: Send + 'env,
         F: FnOnce() -> R + Send + 'env,
     {
-        let mut results: Vec<Slot<R>> = Vec::new();
-        let posted: Vec<Option<Job>> = jobs
+        self.install(jobs, false)
+    }
+
+    fn install<R, F>(
+        &'scope self,
+        jobs: impl IntoIterator<Item = F>,
+        may_run_first: bool,
+    ) -> Round<'scope, 'env, R>
+    where
+        R: Send + 'env,
+        F: FnOnce() -> R + Send + 'env,
+    {
+        let jobs: Box<[UnsafeCell<Option<F>>]> = jobs
             .into_iter()
-            .map(|job| {
-                let slot: Slot<R> = Arc::default();
-                results.push(slot.clone());
-                let job: Box<dyn FnOnce() + Send + 'env> = Box::new(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-                    *slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
-                });
-                Some(unsafe { erase(job) })
-            })
+            .map(|job| UnsafeCell::new(Some(job)))
             .collect();
-        let count = posted.len();
+        let count = jobs.len();
+        // Keep the allocation boxed until `wait()` finishes, so a panic in a deferred result
+        // destructor drops the incoming jobs rather than leaking them.
+        let posted = Box::new(Jobs {
+            header: Header {
+                run: run_job::<F, R>,
+                data: std::ptr::null(),
+            },
+            results: (0..count).map(|_| UnsafeCell::new(None)).collect(),
+            jobs,
+        });
         assert!(
             !self.is_posting.replace(true),
             "a round posted while another is installed"
         );
+        let posting = ResetPosting(&self.is_posting);
         self.wait();
+        // The threads reach the jobs through this pointer, so they stay out of any `Box` until the
+        // round or scope drops them after completion.
+        let posted = Box::into_raw(posted);
+        // SAFETY: `posted` is live and no thread reads it yet.
+        let header = unsafe {
+            (*posted).header.data = posted.cast_const().cast();
+            &raw const (*posted).header
+        };
         let shared = &self.pool.shared;
+        let threads = self.pool.threads.len();
+        let is_caller_first = may_run_first && (1..=threads).contains(&count);
         if count != 0 {
-            let mut queue = shared
-                .posted
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            queue.jobs = posted;
-            shared.remaining.store(count, Ordering::Release);
-            shared.number.fetch_add(1, Ordering::Release);
-            drop(queue);
-            shared.is_posted.notify_all();
+            self.active_raw.set(posted.cast_const().cast());
+            shared.remaining.store(count, Ordering::Relaxed);
+            shared.header.store(header.cast_mut(), Ordering::Relaxed);
+            shared.count.store(count, Ordering::Relaxed);
+            shared
+                .caller_first
+                .store(is_caller_first, Ordering::Relaxed);
+            let woken = usize::from(is_caller_first)..count.min(threads);
+            for index in woken {
+                shared.workers[index]
+                    .0
+                    .store(SIGNAL_WORK, Ordering::Release);
+                self.pool.threads[index].thread().unpark();
+            }
         }
-        self.is_posting.set(false);
-        Round {
+        drop(posting);
+        let round = Round {
             scope: self,
-            results,
+            raw: posted.cast(),
+            drop_raw: drop_jobs::<F, R>,
+            results: Some(posted),
+        };
+        if is_caller_first {
+            // SAFETY: the round's first job is the caller's, which no thread of the pool runs.
+            unsafe { run_job::<F, R>(posted.cast_const().cast(), 0) };
+            finish(shared);
         }
+        round
     }
 
     fn wait(&self) {
         let shared = &self.pool.shared;
-        if shared.remaining.load(Ordering::Acquire) != 0 {
-            let guard = shared
-                .finished_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            drop(
-                shared
-                    .finished
-                    .wait_while(guard, |_| shared.remaining.load(Ordering::Acquire) != 0)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+        let at = Instant::now();
+        while shared.remaining.load(Ordering::Acquire) != 0 {
+            if at.elapsed() < SPIN {
+                std::hint::spin_loop();
+            } else {
+                std::thread::park();
+            }
+        }
+        self.active_raw.set(std::ptr::null());
+        if let Some((raw, drop_raw)) = self.deferred_drop.take() {
+            // SAFETY: `remaining == 0` with Acquire guarantees every worker finished touching
+            // `raw`, and `deferred_drop` is taken once.
+            unsafe { drop_raw(raw) };
         }
     }
 }
@@ -194,94 +306,114 @@ impl<'scope, 'env> Scope<'scope, 'env> {
 /// A round of jobs a scope posted, joined for what they gave.
 pub struct Round<'scope, 'env, R> {
     scope: &'scope Scope<'scope, 'env>,
-    results: Vec<Slot<R>>,
+    raw: *mut (),
+    drop_raw: unsafe fn(*mut ()),
+    // The round's jobs, freed once they are done (or handed to the scope on early drop).
+    results: Option<*mut (dyn Results<R> + 'env)>,
 }
 
 impl<R> Round<'_, '_, R> {
     /// What each job gave, in order, once every job is done. A job that panicked makes this
     /// panic, after the round's other jobs are done.
-    pub fn join(self) -> Vec<R> {
-        self.scope.wait();
-        self.results
+    pub fn join(mut self) -> Vec<R> {
+        let results = self.results.take().expect("a round joined once");
+        if self.raw.cast_const() == self.scope.active_raw.get() {
+            self.scope.wait();
+        }
+        // SAFETY: the jobs of this round are done, so no thread reads them any longer.
+        let taken = unsafe { (*results).take() };
+        // SAFETY: `self.results` was taken above, so `Drop` will not free it again.
+        drop(unsafe { Box::from_raw(results) });
+        taken
             .into_iter()
-            .map(|slot| {
-                slot.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                    .expect("a result of each job")
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
+            .map(|result| result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
             .collect()
     }
 }
 
-unsafe fn erase<'b>(job: Box<dyn FnOnce() + Send + 'b>) -> Job {
-    unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'b>, Job>(job) }
+impl<R> Drop for Round<'_, '_, R> {
+    fn drop(&mut self) {
+        let Some(results) = self.results.take() else {
+            return;
+        };
+        let is_current = self.raw.cast_const() == self.scope.active_raw.get();
+        if is_current && self.scope.pool.shared.remaining.load(Ordering::Acquire) != 0 {
+            // Preserve non-blocking drop: the scope waits and frees `raw` before the next round or
+            // before exiting the scope.
+            let previous = self
+                .scope
+                .deferred_drop
+                .replace(Some((self.raw, self.drop_raw)));
+            debug_assert!(previous.is_none());
+        } else {
+            if is_current {
+                self.scope.active_raw.set(std::ptr::null());
+            }
+            // SAFETY: this round is already complete, and `self` alone holds `results`.
+            drop(unsafe { Box::from_raw(results) });
+        }
+    }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        {
-            let mut queue = self
-                .shared
-                .posted
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            queue.is_stopping = true;
-            self.shared.number.fetch_add(1, Ordering::Release);
+        let shared = &self.shared;
+        for (index, thread) in self.threads.iter().enumerate() {
+            shared.workers[index]
+                .0
+                .store(SIGNAL_STOP, Ordering::Release);
+            thread.thread().unpark();
         }
-        self.shared.is_posted.notify_all();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }
 }
 
+fn finish(shared: &Shared) {
+    if shared.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+        && let Some(waiter) = &*shared.waiter.lock().unwrap_or_else(PoisonError::into_inner)
+    {
+        waiter.unpark();
+    }
+}
+
 fn serve(shared: &Shared, index: usize, threads: usize) {
-    let mut seen = 0u64;
+    let signal = &shared.workers[index].0;
     loop {
         let at = Instant::now();
-        while shared.number.load(Ordering::Acquire) == seen {
+        let state = loop {
+            let state = signal.load(Ordering::Acquire);
+            if state != SIGNAL_IDLE {
+                break state;
+            }
             if at.elapsed() < SPIN {
                 std::hint::spin_loop();
-                continue;
+            } else {
+                std::thread::park();
             }
-            let queue = shared
-                .posted
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            drop(
-                shared
-                    .is_posted
-                    .wait_while(queue, |_| shared.number.load(Ordering::Acquire) == seen)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+        };
+        if state == SIGNAL_STOP {
+            return;
         }
-        seen = shared.number.load(Ordering::Acquire);
-        for next in (index..).step_by(threads) {
-            let job = {
-                let mut queue = shared
-                    .posted
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if queue.is_stopping {
-                    return;
-                }
-                match queue.jobs.get_mut(next) {
-                    Some(job) => job.take(),
-                    None => break,
-                }
-            };
-            if let Some(job) = job {
-                job();
-                if shared.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    let _guard = shared
-                        .finished_lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    shared.finished.notify_one();
-                }
-            }
+        // Reset before completing our jobs: `finish` synchronizes with `Scope::wait`, so the next
+        // round cannot publish `SIGNAL_WORK` here until after `finish` runs.
+        signal.store(SIGNAL_IDLE, Ordering::Relaxed);
+        let count = shared.count.load(Ordering::Relaxed);
+        let caller_first = shared.caller_first.load(Ordering::Relaxed);
+        let first = if index == 0 && caller_first {
+            threads
+        } else {
+            index
+        };
+        // A thread with a job of the round keeps it from finishing, so its jobs stay where the
+        // header points until this thread's last job is done.
+        let header = shared.header.load(Ordering::Relaxed);
+        for job in (first..count).step_by(threads) {
+            // SAFETY: the header is the round's, which is live until its last job is done, and
+            // the index is this thread's alone.
+            unsafe { ((*header).run)((*header).data, job) };
+            finish(shared);
         }
     }
 }
@@ -496,5 +628,73 @@ mod tests {
         }));
         assert!(result.is_err());
         assert_eq!(pool.run([3u32].map(|i| move || i)), vec![3]);
+    }
+
+    #[test]
+    fn dropping_a_posted_round_does_not_block_or_deadlock() {
+        let pool = Pool::new(2, 1 << 20);
+        let done = AtomicBool::new(false);
+        pool.scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let done_ref = &done;
+            let round = scope.post([move || {
+                rx.recv().unwrap();
+                done_ref.store(true, Ordering::Release);
+            }]);
+            drop(round);
+            tx.send(()).unwrap();
+        });
+        assert!(done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dropping_an_earlier_round_does_not_wait_for_a_later_round() {
+        let pool = Pool::new(2, 1 << 20);
+        pool.scope(|scope| {
+            let first = scope.post([|| 1u32]);
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let second = scope.post([move || rx.recv().unwrap()]);
+            drop(first);
+            tx.send(()).unwrap();
+            second.join();
+        });
+    }
+
+    #[test]
+    fn deferred_result_drop_panic_cleans_up_incoming_round_and_posting_flag() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("deferred result drop");
+            }
+        }
+        struct DropFlag<'a>(&'a AtomicBool);
+        impl Drop for DropFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let pool = Pool::new(2, 1 << 20);
+        let incoming_dropped = AtomicBool::new(false);
+        pool.scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let first = scope.post([move || {
+                rx.recv().unwrap();
+                PanicOnDrop
+            }]);
+            drop(first);
+            tx.send(()).unwrap();
+            let flag = DropFlag(&incoming_dropped);
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = scope.post([move || {
+                    let _keep = &flag;
+                    1u32
+                }]);
+            }));
+            assert!(panicked.is_err());
+            assert!(incoming_dropped.load(Ordering::Acquire));
+            assert_eq!(scope.run([|| 42u32]), vec![42]);
+        });
     }
 }

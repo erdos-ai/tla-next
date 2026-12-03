@@ -104,6 +104,7 @@ struct Table {
     width: usize,
     rows: Vec<u32>,
     cells: Vec<Id>,
+    spare: Vec<Id>,
 }
 
 impl Table {
@@ -112,6 +113,7 @@ impl Table {
             width,
             rows: Vec::new(),
             cells: Vec::new(),
+            spare: Vec::new(),
         }
     }
 
@@ -141,7 +143,8 @@ impl Table {
 
     fn forget_from(&mut self, bound: Id) {
         self.rows.truncate(bound as usize);
-        let mut cells = Vec::new();
+        let mut cells = std::mem::take(&mut self.spare);
+        cells.clear();
         for row in self.rows.iter_mut().filter(|row| **row != NONE) {
             let start = *row as usize * self.width;
             *row = (cells.len() / self.width) as u32;
@@ -151,7 +154,7 @@ impl Table {
                     .map(|&cell| if cell >= bound { NONE } else { cell }),
             );
         }
-        self.cells = cells;
+        self.spare = std::mem::replace(&mut self.cells, cells);
     }
 }
 
@@ -309,15 +312,13 @@ impl Canonicalizer {
     }
 
     /// Forgets the images of ids from `bound` on, and the images that are such ids, which the
-    /// store has let go of.
+    /// store has let go of. The shapes of the ids below it stay, as they would on one thread.
     pub fn forget_from(&mut self, bound: Id) {
         self.images.forget_from(bound);
         self.larger_than.forget_from(bound);
         self.steps
             .retain(|&key, &mut (image, _)| (key as Id) < bound && image < bound);
-        self.value_shapes.clear();
-        self.shapes.clear();
-        self.shape_indices.clear();
+        self.value_shapes.truncate(bound as usize);
     }
 
     fn remember(&mut self, store: &Store, id: Id, index: usize, image: Id) {

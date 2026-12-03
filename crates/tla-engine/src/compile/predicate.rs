@@ -1,6 +1,3 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-
 use tla_values::store::{FALSE, KIND_STRING, Outcome, TRUE, is_tested_set_kind};
 use tla_values::{Bail, Id};
 
@@ -33,7 +30,7 @@ pub(crate) enum Leaf {
     Field {
         slot: u32,
         key: Id,
-        hint: Arc<AtomicU32>,
+        hint: u32,
     },
     Eval(Eval),
 }
@@ -99,11 +96,7 @@ impl Leaf {
                 slot,
                 second,
             },
-            Shape::Field { slot, key } => Leaf::Field {
-                slot,
-                key,
-                hint: Arc::new(AtomicU32::new(0)),
-            },
+            Shape::Field { slot, key, hint } => Leaf::Field { slot, key, hint },
             Shape::Other | Shape::SimulationRun(_) => Leaf::Eval(compiled.eval.clone()),
         }
     }
@@ -126,7 +119,7 @@ impl Leaf {
             } => apply_var2(machine, *variable, *slot, *second),
             Leaf::Field { slot, key, hint } => {
                 let record = machine.locals[*slot as usize];
-                field_of(machine, record, *key, hint)
+                field_of(machine, record, *key, *hint)
             }
             Leaf::Eval(eval) => eval(machine),
         }
@@ -284,10 +277,10 @@ fn build_equal(left: &Leaf, right: &Leaf, is_equal: bool) -> Test {
             })
         }
         (Leaf::Field { slot, key, hint }, Leaf::Constant(constant)) => {
-            let (slot, key, hint, constant) = (*slot as usize, *key, hint.clone(), *constant);
+            let (slot, key, hint, constant) = (*slot as usize, *key, *hint, *constant);
             test(move |machine| {
                 let record = machine.locals[slot];
-                let value = field_of(machine, record, key, &hint)?;
+                let value = field_of(machine, record, key, hint)?;
                 if is_other_scalar(machine, value, constant) {
                     return Ok(!is_equal);
                 }
@@ -349,7 +342,7 @@ fn is_other_scalar(machine: &Machine<'_>, value: Id, constant: Id) -> bool {
 pub(crate) struct Reject {
     key: Id,
     constant: Id,
-    hint: AtomicU32,
+    hint: u32,
 }
 
 impl Reject {
@@ -360,13 +353,13 @@ impl Reject {
         };
         match first {
             Predicate::Equal {
-                left: Leaf::Field { slot, key, .. },
+                left: Leaf::Field { slot, key, hint },
                 right: Leaf::Constant(constant),
                 is_equal: true,
             } if *slot == bound => Some(Reject {
                 key: *key,
                 constant: *constant,
-                hint: AtomicU32::new(0),
+                hint: *hint,
             }),
             _ => None,
         }
@@ -374,13 +367,13 @@ impl Reject {
 
     #[inline(always)]
     pub(crate) fn rejects(&self, machine: &Machine<'_>, element: Id) -> bool {
-        let hinted = self.hint.load(Ordering::Relaxed);
+        let hinted = machine.field_hint(self.hint);
         let mut position = hinted;
         let Some(value) = machine.store.field_by_id(element, self.key, &mut position) else {
             return false;
         };
         if position != hinted {
-            self.hint.store(position, Ordering::Relaxed);
+            machine.set_field_hint(self.hint, position);
         }
         is_other_scalar(machine, value, self.constant)
     }
@@ -407,7 +400,7 @@ mod tests {
                 left: Leaf::Field {
                     slot: 0,
                     key: store.str(&units("type")),
-                    hint: Arc::new(AtomicU32::new(0)),
+                    hint: 0,
                 },
                 right: Leaf::Constant(constant),
                 is_equal: true,
@@ -447,7 +440,10 @@ mod tests {
         ];
         let reject = Reject::of(&type_test(&mut store, phase1a), 0).expect("a leading field test");
         assert!(Reject::of(&type_test(&mut store, phase1a), 1).is_none());
-        let program = Program::default();
+        let program = Program {
+            hint_count: 1,
+            ..Program::default()
+        };
         let machine = crate::machine::Machine::new(&program, store);
         for (element, is_rejected) in elements {
             assert_eq!(reject.rejects(&machine, element), is_rejected, "{element}");

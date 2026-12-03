@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -250,6 +251,8 @@ pub struct Program {
     pub(crate) workers: usize,
     pub(crate) reads_config: bool,
     pub(crate) pass_count: usize,
+    /// How many field reads keep a hint of where their key was last found.
+    pub(crate) hint_count: usize,
 }
 
 impl Program {
@@ -406,6 +409,8 @@ pub struct Machine<'p> {
     /// generator, and whether the walk kept a successor, past which TLC's walk stops.
     pub(crate) generate: Option<Generate>,
     passed: Vec<Id>,
+    // Where each field read last found its key, which each machine keeps for its own thread.
+    field_hints: Box<[Cell<u32>]>,
 }
 
 pub(crate) struct Generate {
@@ -476,6 +481,19 @@ impl Registers {
 }
 
 impl<'p> Machine<'p> {
+    /// Where a field read last found its key, an index into the record's keys.
+    #[inline(always)]
+    pub(crate) fn field_hint(&self, hint: u32) -> u32 {
+        self.field_hints.get(hint as usize).map_or(0, Cell::get)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_field_hint(&self, hint: u32, position: u32) {
+        if let Some(cell) = self.field_hints.get(hint as usize) {
+            cell.set(position);
+        }
+    }
+
     pub fn new(program: &'p Program, store: Store) -> Machine<'p> {
         Machine {
             debug_constants: program.debug_constants.clone(),
@@ -558,6 +576,7 @@ impl<'p> Machine<'p> {
             is_pause_prompted: false,
             is_starting: false,
             passed: vec![EMPTY; program.pass_count],
+            field_hints: (0..program.hint_count).map(|_| Cell::new(0)).collect(),
         }
     }
 

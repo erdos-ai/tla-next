@@ -70,6 +70,10 @@ impl Visited {
         self.memory.indices.is_some()
     }
 
+    pub(super) fn forget_indices(&mut self) {
+        self.memory.forget_indices();
+    }
+
     pub(super) fn touch(&self, fingerprint: u64) {
         self.memory.touch(fingerprint);
     }

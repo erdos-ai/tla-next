@@ -306,6 +306,7 @@ pub(crate) enum Shape {
     Field {
         slot: u32,
         key: Id,
+        hint: u32,
     },
     /// TLCGet of a simulation's run, which evaluates only where its parts read
     /// (`builtins::SimulationRun`).
@@ -2003,6 +2004,11 @@ impl<'a> Compiler<'a> {
     fn allocate_table(&mut self, width: usize, is_kept: bool) -> usize {
         self.program.memo_tables.push((width, is_kept));
         self.program.memo_tables.len() - 1
+    }
+
+    fn allocate_hint(&mut self) -> u32 {
+        self.program.hint_count += 1;
+        (self.program.hint_count - 1) as u32
     }
 
     fn allocate_once(&mut self) -> usize {

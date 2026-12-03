@@ -362,11 +362,14 @@ impl Store {
     /// values from now on. A store only adds values until it is reset, so an overlay laid again on
     /// the store it was last laid on copies only what the store added since.
     pub fn attach(&mut self, base: Arc<Store>) {
-        assert!(base.base.is_none(), "an overlay laid on an overlay");
+        assert!(
+            base.base.is_none() && base.copied.is_none(),
+            "an overlay laid on an overlay"
+        );
         if self.table.is_empty() {
             *self = Self::empty();
-        } else if self.meta.len() > self.id_base as usize {
-            self.table.fill([0, EMPTY_SLOT]);
+        } else {
+            self.clear_own_slots();
         }
         let (values, words, texts) = if self.copied == Some((base.serial, base.generation)) {
             (self.id_base as usize, self.heap_base, self.text_base)
@@ -403,6 +406,24 @@ impl Store {
         self.string_ids.clear();
         self.model_ids.clear();
         self.base = Some(base);
+    }
+
+    /// Empties the slots of the table the overlay's own values took, or the whole table where they
+    /// fill much of it.
+    fn clear_own_slots(&mut self) {
+        let own = &self.meta[(self.id_base as usize).min(self.meta.len())..];
+        if own.len() * 8 >= self.table.len() {
+            self.table.fill([0, EMPTY_SLOT]);
+            return;
+        }
+        for (index, meta) in own.iter().enumerate() {
+            let id = self.id_base + index as Id;
+            let mut slot = meta.hash as usize & self.mask;
+            while self.table[slot][1] != id {
+                slot = (slot + 1) & self.mask;
+            }
+            self.table[slot] = [0, EMPTY_SLOT];
+        }
     }
 
     /// Notes that the empty sequence the store holds may be TLC's empty record
@@ -2869,5 +2890,17 @@ mod tests {
             crate::print::format_value(&store, both).unwrap(),
             "{{Nat}, {Int}}"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "an overlay laid on an overlay")]
+    fn rejects_detached_overlay_as_attach_base() {
+        let mut base = Store::new();
+        let one = base.int(1).unwrap();
+        let _tuple = base.tuple_of(&[one, one]);
+        let base = Arc::new(base);
+        let mut overlay = Store::overlay(base);
+        overlay.detach();
+        let _nested = Store::overlay(Arc::new(overlay));
     }
 }
