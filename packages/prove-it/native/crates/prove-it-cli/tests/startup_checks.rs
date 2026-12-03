@@ -7,7 +7,7 @@
 //! TLC's exit code and output with `-fp 0 -noGenerateSpecTE` but the lines that depend on the time
 //! or the machine, with the directory's path as `{directory}`, or `declined`, the reason the
 //! binary gives for a spec it leaves to TLC, with TLC's output beside it as `jar.out` where it
-//! was recorded. A `declined-4` holds a four-worker-only decline.
+//! was recorded. A `tlc-4.out` or `declined-4` holds a different four-worker result.
 //! Each runs on one thread and on four.
 
 mod common;
@@ -92,22 +92,30 @@ fn checks_models_at_startup_as_tlc() {
             if file.extension().is_some_and(|extension| extension == "cfg") {
                 spec = file.file_stem().map(|stem| stem.to_owned());
             }
-            // TLC's output is kept only under the two names the module's doc gives.
             assert!(
                 file.extension().is_none_or(|extension| extension != "out")
-                    || ["tlc.out", "jar.out"].contains(&file.to_str().unwrap_or_default()),
+                    || ["tlc.out", "tlc-4.out", "jar.out"]
+                        .contains(&file.to_str().unwrap_or_default()),
                 "{}: {} names no output the harness reads or leaves out",
                 name.to_string_lossy(),
                 file.display()
             );
-            if !["tlc.out", "jar.out", "declined", "declined-4", "args"]
-                .contains(&file.to_str().unwrap_or_default())
+            if ![
+                "tlc.out",
+                "tlc-4.out",
+                "jar.out",
+                "declined",
+                "declined-4",
+                "args",
+            ]
+            .contains(&file.to_str().unwrap_or_default())
             {
                 copy_fixture_entry(&source.join(&file), &directory.join(&file));
             }
         }
         let spec = spec.expect("a configuration");
         let expected = std::fs::read_to_string(source.join("tlc.out")).ok();
+        let expected_four = std::fs::read_to_string(source.join("tlc-4.out")).ok();
         let declined = std::fs::read_to_string(source.join("declined")).ok();
         let declined_four = std::fs::read_to_string(source.join("declined-4")).ok();
         let options = std::fs::read_to_string(source.join("args")).unwrap_or_default();
@@ -127,16 +135,12 @@ fn checks_models_at_startup_as_tlc() {
                 get_untimed_lines(&String::from_utf8_lossy(&output.stdout), path)
             );
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let expected = if workers == "4" && declined_four.is_some() {
-                None
-            } else {
-                expected.as_ref()
-            };
-            let declined = if workers == "4" {
-                declined_four.as_ref().or(declined.as_ref())
-            } else {
-                declined.as_ref()
-            };
+            let (expected, declined) =
+                if workers == "4" && (expected_four.is_some() || declined_four.is_some()) {
+                    (expected_four.as_ref(), declined_four.as_ref())
+                } else {
+                    (expected.as_ref(), declined.as_ref())
+                };
             // A path TLC prints differently on Windows the binary declines there.
             let is_declined_on_windows = cfg!(windows)
                 && output.status.code() == Some(1)
@@ -157,7 +161,9 @@ fn checks_models_at_startup_as_tlc() {
                             && output.status.code() == Some(1)
                             && output.stdout.is_empty()
                     }
-                    _ => panic!("{name:?} holds neither tlc.out nor declined"),
+                    _ => panic!(
+                        "{name:?} must have exactly one expected result at {workers} workers"
+                    ),
                 };
             if !is_same {
                 let raw_stdout_bytes = output.stdout.len();

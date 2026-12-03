@@ -712,6 +712,7 @@ pub enum SearchOutcome {
     /// `Settings::is_violation_reported`; elsewhere the engine declines.
     AssumptionFailed {
         position: u32,
+        existing_serialize_file: Option<String>,
         /// Whether each startup definition failed as TLC started, where the engine evaluates it
         /// again at each use.
         failed_startup: Vec<bool>,
@@ -1038,6 +1039,7 @@ const REPLAYED_LIMITS: &[&str] = &[
     SEQ_COMPARED,
     crate::compile::builtins::TLC_EVAL_OF_LAZY_FUNCTION,
     tla_values::json::JSON_OF_UNBUILT.0,
+    crate::compile::builtins::COLLAPSED_WRITE.0,
     RECORD_COMPARED,
     crate::machine::TOO_DEEP,
     crate::compile::EXCEPT_INCOMPATIBLE_KEY,
@@ -5165,7 +5167,8 @@ fn run_startup(
             startup_values.push(if left.failed { NO_VALUE } else { TRUE });
             continue;
         }
-        let is_retried = definition.is_retried && settings.is_failed_startup_retried;
+        let is_retried = definition.is_retried
+            && (settings.is_failed_startup_retried || is_native && definition.is_closed);
         let output_at = machine.output.len();
         let before = machine.effects();
         let result = evaluate_retried(
@@ -5205,6 +5208,15 @@ fn run_startup(
                     && machine.effects() == before =>
             {
                 is_limited = true;
+                NO_VALUE
+            }
+            Err(Bail("variable not assigned"))
+                if is_native
+                    && settings.is_failed_startup_retried
+                    && definition.once.is_some()
+                    && !definition.is_named_at_startup
+                    && machine.effects().2 == before.2 =>
+            {
                 NO_VALUE
             }
             Err(bail) if bail.0 == crate::compile::builtins::UNNUMBERED_MODEL_VALUE => {
@@ -5354,6 +5366,26 @@ fn run_startup(
             }
         };
         let format = |machine: &Machine<'_>| {
+            if !machine.program.holds_collapsed()
+                && predicate
+                    .startup_position
+                    .is_some_and(|index| !definitions[index].failed())
+                && !matches!(
+                    predicate.construction,
+                    tla_values::print::Construction::Held
+                )
+            {
+                let mut text = Vec::new();
+                if tla_values::print::write_constructed(
+                    &machine.store,
+                    value,
+                    &predicate.construction,
+                    true,
+                    &mut text,
+                ) {
+                    return Ok(tla_values::print::java_text(&text));
+                }
+            }
             if tla_values::print::is_printable(&machine.store, value)
                 && !machine.program.holds_collapsed()
             {
@@ -5661,6 +5693,11 @@ fn evaluate_dependents(
                     failed_dependents.push(dependent.index);
                 }
             }
+            Err(Bail(crate::machine::TOO_DEEP))
+                if machine.effects() == before
+                    && reporter
+                        .failing_startup_dependent(order, before.0, before.1)
+                        .is_some_and(|retry| retry.prints == 0 && retry.random == before.1) => {}
             _ => return Err(FAILED_AGAIN),
         }
     }
@@ -5685,6 +5722,7 @@ fn check_assumptions(
         delegated: None,
     };
     for (position, (evaluate, name, node)) in startup.assumptions.iter().enumerate().skip(from) {
+        machine.existing_serialize_file = None;
         match crate::context::holds(machine, evaluate) {
             Ok(true) => {}
             Ok(false) => {
@@ -6086,6 +6124,7 @@ pub(crate) fn start(
                     None => {
                         return Err(Box::new(SearchOutcome::AssumptionFailed {
                             position,
+                            existing_serialize_file: None,
                             failed_startup: started
                                 .definitions
                                 .iter()
@@ -6130,6 +6169,14 @@ pub(crate) fn start(
                 }
                 return Err(Box::new(SearchOutcome::AssumptionFailed {
                     position,
+                    existing_serialize_file: machine
+                        .existing_serialize_file
+                        .take()
+                        .filter(|(node, _)| {
+                            bail.0 == crate::compile::TEXT_SERIALIZED
+                                && *node == context.startup.assumptions[position as usize].2
+                        })
+                        .map(|(_, path)| path),
                     failed_startup: started
                         .definitions
                         .iter()

@@ -120,6 +120,15 @@ pub fn get_unique<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<String> {
         .collect()
 }
 
+pub(crate) const MODEL_LITERAL_MODULES: [&str; 6] = [
+    "Naturals",
+    "Integers",
+    "TLC",
+    "TLCExt",
+    "FiniteSets",
+    "Sequences",
+];
+
 const SEMANTIC_PRELUDE: [&str; 5] = [
     "LAMBDA",
     "$$InAssume",
@@ -618,6 +627,10 @@ impl<'a> TlcOrder<'a> {
     /// parses the modules, with Location's after the root's, and string literals in semantic
     /// analysis order.
     pub fn get_sany_string_order(&self, config: &ModelConfig) -> Result<Vec<String>> {
+        self.sany_order(config, false)
+    }
+
+    fn sany_order(&self, config: &ModelConfig, numbered: bool) -> Result<Vec<String>> {
         let mut order: OrderedMap<String, ()> = OrderedMap::new();
         let mut intern = |text: &str| {
             if !order.contains_key(text) {
@@ -669,8 +682,23 @@ impl<'a> TlcOrder<'a> {
             };
         let mut relations: FastSet<String> = FastSet::default();
         let mut dependencies: FastMap<String, Vec<String>> = FastMap::default();
-        let root_tokens = self.get_parsed(None)?.tokens().to_vec();
-        for (index, text) in get_parsed_texts(&root_tokens).iter().enumerate() {
+        let parse_texts = |parsed: &ParsedModule, module: Option<&str>| {
+            if !numbered {
+                return Ok(get_parsed_texts(parsed.tokens()));
+            }
+            let source = match module {
+                None => Some(self.source),
+                Some(name) if MODEL_LITERAL_MODULES.contains(&name) => {
+                    crate::get_standard_module(name, self.version)
+                }
+                Some(_) => None,
+            };
+            source
+                .and_then(crate::sany_parse_error::syntax_interns)
+                .ok_or_else(|| FrontError::NotYet("an uncertified syntax token order".to_owned()))
+        };
+        let root = self.get_parsed(None)?;
+        for (index, text) in parse_texts(&root, None)?.iter().enumerate() {
             if index == 3 {
                 SANY_NODE_NAMES.iter().for_each(|name| intern(name));
             }
@@ -722,7 +750,7 @@ impl<'a> TlcOrder<'a> {
                     .unwrap_or_else(|| "undefined".to_owned());
                 return Err(missing_module_error(&name, &importer));
             }
-            for text in get_parsed_texts(parsed.tokens()) {
+            for text in parse_texts(&parsed, Some(&name))? {
                 intern(&text);
             }
         }
@@ -737,6 +765,104 @@ impl<'a> TlcOrder<'a> {
             &mut intern,
         )?;
         Ok(order.keys().cloned().collect())
+    }
+
+    /// StringNode interns unquoted literals after every module's syntax trees have been built.
+    pub(crate) fn numbered_model_order(&self, config: &ModelConfig) -> Option<Vec<String>> {
+        use crate::ast::{DefinitionKind, ExpressionKind, ModuleUnit};
+
+        if self.version != TlcVersion::Master
+            || !self.root_extendees.is_empty()
+            || !config.substitutions.is_empty()
+            || config
+                .constants
+                .iter()
+                .any(|c| c.module.is_some() || c.args.is_some())
+            || !self.source.is_ascii()
+            || self.source.contains("--->")
+        {
+            return None;
+        }
+        let root = self.get_file(None).ok()?;
+        let module = root.text.get_module(self.version).ok()?;
+        if root.text.ranges.len() != 1
+            || module.constants.iter().any(|constant| constant.arity != 0)
+        {
+            return None;
+        }
+        if module.units.iter().any(|unit| {
+            !matches!(
+                unit,
+                ModuleUnit::Variables { .. }
+                    | ModuleUnit::Constants { .. }
+                    | ModuleUnit::Definition(_)
+                    | ModuleUnit::Assumption(_)
+            )
+        }) {
+            return None;
+        }
+        let mut expressions: Vec<_> = module
+            .assumptions
+            .iter()
+            .map(|a| a.expression.clone())
+            .collect();
+        for definition in &module.definitions {
+            if definition.is_recursive
+                || !matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
+            {
+                return None;
+            }
+            expressions.push(definition.body.clone());
+        }
+        let mut model_literals = Vec::new();
+        while let Some(expr) = expressions.pop() {
+            match &expr.kind {
+                ExpressionKind::Apply {
+                    operator,
+                    args,
+                    selector_ranges: None,
+                    ..
+                } if operator.as_ref() == "TLCModelValue" => {
+                    let [arg] = args.as_slice() else { return None };
+                    let ExpressionKind::String { value } = &arg.kind else {
+                        return None;
+                    };
+                    model_literals.push(value.clone());
+                }
+                ExpressionKind::String { value }
+                    if !value.contains(['\\', '"', '\n', '\t', '\r', '\u{c}']) => {}
+                ExpressionKind::Identifier {
+                    name,
+                    selector_ranges: None,
+                    ..
+                }
+                | ExpressionKind::Apply {
+                    operator: name,
+                    selector_ranges: None,
+                    ..
+                } if !name.contains('!') && name.as_ref() != "TLCModelValue" => {}
+                ExpressionKind::Number { .. }
+                | ExpressionKind::Junction { .. }
+                | ExpressionKind::Prime(_) => {}
+                _ => return None,
+            }
+            expressions.extend(expr.children());
+        }
+        if model_literals.is_empty() {
+            return None;
+        }
+        let order = self.sany_order(config, true).ok()?;
+        let prelude_end = order.iter().position(|s| s == "nullLabelNode")?;
+        if !order[..=prelude_end].ends_with(&SEMANTIC_PRELUDE.map(str::to_owned))
+            || model_literals.iter().any(|literal| {
+                !order[prelude_end + 1..]
+                    .iter()
+                    .any(|s| s == literal.as_ref())
+            })
+        {
+            return None;
+        }
+        Some(order)
     }
 
     #[allow(clippy::too_many_arguments)]

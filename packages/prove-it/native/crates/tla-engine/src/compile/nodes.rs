@@ -99,6 +99,58 @@ pub(crate) fn push_all(machine: &mut Machine<'_>, evaluators: &[Eval]) -> Outcom
     Ok(at)
 }
 
+fn json_composite<'a>(
+    mut compiled: Compiled,
+    parts: impl Iterator<Item = (Option<Id>, &'a Compiled)> + Clone,
+) -> Compiled {
+    if !compiled.footprint.slots.is_empty()
+        || !parts
+            .clone()
+            .any(|(_, part)| part.deserialized_json().is_some())
+    {
+        return compiled;
+    }
+    let parts: Vec<_> = parts
+        .map(|(key, part)| (key, part.eval.clone(), part.deserialized_json()))
+        .collect();
+    let record = parts.first().is_some_and(|(key, _, _)| key.is_some());
+    let render: super::JsonWriter = Arc::new(move |machine, fresh, depth, out| {
+        use tla_values::json;
+        json::check_json_depth(depth)?;
+        if record && !fresh && parts.len() > 1 {
+            return Err(Bail(
+                "a Json conversion whose nested key order was not retained",
+            ));
+        }
+        out.push(if record { b'{' } else { b'[' }.into());
+        for (position, (key, evaluate, render)) in parts.iter().enumerate() {
+            if position != 0 {
+                out.push(b','.into());
+            }
+            if let Some(key) = key {
+                json::write_json(&machine.store, *key, out)?;
+                out.push(b':'.into());
+            }
+            if let Some(render) = render {
+                render(machine, fresh, depth + 1, out)?;
+            } else {
+                let value = evaluate(machine)?;
+                json::check_json_subvalue(&machine.store, value, depth + 1)?;
+                if json::holds_ordered_keys(&machine.store, value) {
+                    return Err(Bail(
+                        "a Json conversion whose nested key order was not retained",
+                    ));
+                }
+                json::write_json(&machine.store, value, out)?;
+            }
+        }
+        out.push(if record { b'}' } else { b']' }.into());
+        Ok(())
+    });
+    compiled.set_json_writer(render);
+    compiled
+}
+
 pub(crate) fn evaluate_tuple(machine: &mut Machine<'_>, evaluators: &[Eval]) -> Outcome<Id> {
     let at = push_all(machine, evaluators)?;
     let tuple = machine.store.tuple_of(&machine.stack[at..]);
@@ -123,7 +175,7 @@ pub(crate) fn evaluate_set(
     expect_set(machine, id, reason)
 }
 
-type Construct = Arc<dyn Fn(&mut Machine<'_>, &[Id]) -> Outcome<Id> + Send + Sync>;
+pub(super) type Construct = Arc<dyn Fn(&mut Machine<'_>, &[Id]) -> Outcome<Id> + Send + Sync>;
 
 struct Within<'c> {
     context: Option<&'c Context>,
@@ -394,6 +446,7 @@ impl Compiler<'_> {
                         Footprint::merge_all(elements.iter().map(|element| &element.footprint)),
                     )
                 };
+                let tuple = json_composite(tuple, elements.iter().map(|item| (None, item)));
                 Ok(self.folded(tuple, &elements.iter().collect::<Vec<_>>()))
             }
             NodeKind::Record(fields) => {
@@ -428,7 +481,7 @@ impl Compiler<'_> {
                 for (place, &field) in order.iter().enumerate() {
                     evaluators[field].1 = place;
                 }
-                Ok(Compiled {
+                let record = Compiled {
                     is_costly: true,
                     ..leaf(
                         eval(move |machine| {
@@ -448,7 +501,11 @@ impl Compiler<'_> {
                         }),
                         Footprint::merge_all(compiled.iter().map(|field| &field.1.footprint)),
                     )
-                })
+                };
+                Ok(json_composite(
+                    record,
+                    compiled.iter().map(|(key, value)| (Some(*key), value)),
+                ))
             }
             NodeKind::FunctionApplication { function, args } => {
                 // `RecordValue.apply` of a field, or `TupleValue.apply` of a position, written so,
@@ -1211,7 +1268,7 @@ impl Compiler<'_> {
                         let member = Arc::clone(member);
                         Arc::new(move |_| Ok(Lazy::Tested(Arc::clone(&member))))
                     }
-                    (Some(name), None, _) => Arc::new(move |_| Ok(Lazy::Infinite(name))),
+                    (Some(name), None, _) => Arc::new(move |_| Ok(Lazy::named(name))),
                     (None, _, Some(reference)) => Arc::clone(reference),
                     (None, _, None) if has_non_set_bound => {
                         let set = set.eval.clone();
@@ -1258,6 +1315,8 @@ impl Compiler<'_> {
                 .map(|(_, slots, tuple)| (slots.clone(), *tuple))
                 .collect(),
             body: body_for_lambda,
+            printed: (self.is_native && is_effect_kept_lazy && has_effect)
+                .then(|| Arc::clone(&construct)),
             captured: read
                 .slots
                 .iter()
@@ -1692,6 +1751,7 @@ impl Compiler<'_> {
                 .merge(&recursive.footprint());
             let (runtime, slot) = (recursive.runtime, recursive.slot);
             let converted = recursive.converted;
+            let can_print = context.can_print;
             let evaluators: Vec<Eval> = args.into_iter().map(|argument| argument.eval).collect();
             return Ok(leaf(
                 eval(move |machine| {
@@ -1701,13 +1761,13 @@ impl Compiler<'_> {
                     };
                     // One TLC keeps lazy as it starts it applies as the function it converted
                     // to, once it converted it (`FcnLambdaValue.apply`'s `fcnRcd`), and before
-                    // that evaluates its body anew, which prints only as TLC starts.
+                    // that evaluates its body anew.
                     if let Some(once) = converted {
                         let function = machine.onces[once];
                         if function != crate::memo::EMPTY {
                             return lazy_function::apply(machine, function, value);
                         }
-                        if !machine.is_starting {
+                        if !(machine.is_starting || can_print && machine.is_before_initial_state) {
                             return Err(Bail(super::KEPT_LAZY_AFTER_STARTUP));
                         }
                     }

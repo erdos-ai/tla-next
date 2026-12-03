@@ -219,7 +219,10 @@ impl Converter<'_> {
         reason: &str,
     ) -> Result<Option<bool>> {
         self.count_decision(expression);
-        match self.get_evaluator(reason)?.evaluate(expression, scope) {
+        match self
+            .get_evaluator(reason)?
+            .evaluate_temporal_constant(expression, scope)
+        {
             Ok(ConfigValue::Boolean(value)) => Ok(Some(value)),
             Ok(_) => Ok(None),
             Err(error) => Err(error),
@@ -590,8 +593,14 @@ impl Converter<'_> {
         match &expression.kind {
             ExpressionKind::Label { body, .. } => self.convert(body, scope),
             ExpressionKind::Let {
-                definitions, body, ..
+                definitions,
+                recursive,
+                body,
+                ..
             } => {
+                if let Some(evaluator) = self.evaluator {
+                    evaluator.note_forward_thunks(definitions, recursive);
+                }
                 let bound = bind_definitions(definitions, scope)?;
                 self.convert(body, bound.as_ref())
             }

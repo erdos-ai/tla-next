@@ -39,14 +39,14 @@ pub(crate) fn random_element(
     default_method: bool,
 ) -> Outcome<Id> {
     if default_method
-        && (matches!(set, Lazy::Infinite(_) | Lazy::Tested(_))
+        && (matches!(set, Lazy::Named { .. } | Lazy::Tested(_))
             || matches!(set, Lazy::Set(id) if machine.store.kind_of(*id) != KIND_SET))
     {
         return Err(Bail("RandomElement of a value that isn't a finite set"));
     }
     match set {
         Lazy::FunctionSet(domain, range) => {
-            if default_method && matches!(&**domain, Lazy::Infinite(_) | Lazy::Tested(_)) {
+            if default_method && matches!(&**domain, Lazy::Named { .. } | Lazy::Tested(_)) {
                 return Err(Bail("RandomElement of a value that isn't a finite set"));
             }
             let keys = normalized(machine, domain)?;

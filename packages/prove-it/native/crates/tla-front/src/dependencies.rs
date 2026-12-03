@@ -192,6 +192,10 @@ fn collect_local_facts(
             // level of that definition's body, not the level of the Java method it replaces.
             if variable_index.is_some()
                 || builtin_flags(environment, &target) & BUILTIN_STATE_LEVEL != 0
+                    && !environment
+                        .builtins
+                        .get(&target)
+                        .is_some_and(|builtin| environment.is_packaged_json(&target, builtin))
             {
                 row[0] |= NONCONSTANT;
             }
@@ -337,9 +341,10 @@ fn close_rows(local: &[u32], words: usize, edges: &[Vec<usize>], mask: u32) -> V
 
 /// TLC evaluates a constant definition without parameters once, so only other definitions pass on
 /// the side effects and random choices of the builtins they call.
-fn is_evaluated_once(definition: &Definition, flags: u32) -> bool {
+fn is_evaluated_once(definition: &Rc<Definition>, flags: u32, environment: &Environment) -> bool {
     matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
         && flags & NONCONSTANT == 0
+        && crate::startup::get_definition_level_bound(environment, definition) == 0
 }
 
 fn is_fact(definition: &Definition) -> bool {
@@ -426,7 +431,9 @@ pub fn create_definition_facts(environment: &Environment) -> DefinitionFacts {
         .map(|own| {
             own.iter()
                 .filter_map(get_id)
-                .filter(|callee| !is_evaluated_once(&definitions[*callee], reads[callee * words]))
+                .filter(|callee| {
+                    !is_evaluated_once(&definitions[*callee], reads[callee * words], environment)
+                })
                 .collect()
         })
         .collect();
@@ -483,7 +490,7 @@ impl DefinitionFacts {
                     row[word] |= callee[word];
                 }
             }
-            if !is_evaluated_once(&edge.callee, callee[0]) {
+            if !is_evaluated_once(&edge.callee, callee[0], environment) {
                 row[0] |= callee[0] & PURITY_MASK;
             }
         }

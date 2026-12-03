@@ -621,6 +621,7 @@ pub(crate) fn print_call_stack(printer: &mut Printer, ir: &Ir, call_stack: &[Sou
 }
 
 pub(crate) struct FailedAssumption<'a> {
+    pub existing_serialize_file: Option<String>,
     pub position: u32,
     pub failed_startup: &'a [bool],
     pub printed: &'a [crate::trace::PrintedOutput],
@@ -644,7 +645,22 @@ pub fn print_assumption_failure(
         failed_startup,
         printed,
         default_stack,
+        existing_serialize_file,
     } = assumption;
+    if let Some(path) = existing_serialize_file.filter(|_| printed.is_empty() && !may_print(ir)) {
+        let (_, name) = ir.model.startup.assumptions[position as usize];
+        let cause = tla_trace::Failure::serialize_file_exists(&path, printer.is_tool);
+        printer.outcome.status = Some("assumption-violation");
+        printer.report(
+            2105,
+            &format!(
+                "Evaluating assumption {} failed.\n{cause}",
+                ir.texts[name as usize]
+            ),
+        );
+        print_finished(printer, start);
+        return Ok(crate::check::ASSUMPTION_VIOLATION);
+    }
     let reads_files = printer
         .host
         .is_file_system()
@@ -718,11 +734,47 @@ fn is_endless<T>(result: &Result<T, Unsupported>) -> bool {
 }
 
 pub(crate) fn may_print(ir: &Ir) -> bool {
-    ir.nodes.arena.iter().any(|node| {
-        matches!(&node.kind, NodeKind::Apply { name, .. } if !name.is_local
-            && matches!(name.resolution, tla_ir::Resolution::Builtin(index)
-                if matches!(&*ir.texts[ir.builtins[index as usize].name as usize], "Print" | "PrintT")))
-    })
+    let prints = |kind: &NodeKind| {
+        matches!(kind, NodeKind::Apply { name, .. } if !name.is_local
+        && matches!(name.resolution, tla_ir::Resolution::Builtin(index)
+            if matches!(&*ir.texts[ir.builtins[index as usize].name as usize], "Print" | "PrintT")))
+    };
+    if !ir.nodes.arena.iter().any(|node| prints(&node.kind)) {
+        return false;
+    }
+    let mut pending = ir.nodes.top.clone();
+    pending.extend(&ir.definitions);
+    for scope in &ir.scopes {
+        match scope.binding {
+            tla_ir::ScopeBinding::Thunk { expression, .. } => pending.push(expression),
+            tla_ir::ScopeBinding::Closure { body, .. } => pending.push(body),
+            _ => {}
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        let kind = &ir.nodes.arena[node as usize].kind;
+        if prints(kind) {
+            return true;
+        }
+        match kind {
+            NodeKind::And(parts) | NodeKind::Or(parts) => {
+                for &part in parts {
+                    pending.push(part);
+                    if ir.starts_with_endless_call(part) {
+                        break;
+                    }
+                }
+            }
+            NodeKind::Reference(target) => pending.push(*target),
+            NodeKind::SetFilter { bound, predicate } => pending.extend([bound.set, *predicate]),
+            _ => pending.extend(kind.children()),
+        }
+    }
+    false
 }
 
 /// Prints TLC's report of a recursion without end the search stopped at in the next-state
@@ -783,7 +835,29 @@ fn print_overflow(
         tla_trace::take_endless_recursion();
         let failure =
             rebuilder.evaluate_failure(stop.store, &stop.states, &stop.actions, stop.site);
-        if !is_endless(&failure) {
+        let is_endless_invariant = match stop.site {
+            Site::InitialInvariant(position) => {
+                let position = position as usize;
+                if let Some(invariant) = ir.model.invariants.get(position) {
+                    invariant.root.definition.is_some_and(|index| {
+                        let NodeKind::Definition(definition) =
+                            &ir.nodes.arena[ir.definitions[index as usize] as usize].kind
+                        else {
+                            return false;
+                        };
+                        ir.starts_with_endless_call(definition.body)
+                            || ir.starts_with_endless_thunk(definition.body)
+                    })
+                } else {
+                    ir.model
+                        .property_invariants
+                        .get(position - ir.model.invariants.len())
+                        .is_some_and(|invariant| ir.starts_with_endless_thunk(invariant.root))
+                }
+            }
+            _ => false,
+        };
+        if !is_endless(&failure) && !is_endless_invariant {
             return Err(Unsupported(
                 "a recursion too deep that may end, or that TLC may report otherwise".into(),
             ));

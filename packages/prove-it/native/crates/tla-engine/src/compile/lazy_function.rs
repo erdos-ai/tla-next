@@ -12,6 +12,7 @@ use crate::machine::{Eval, Machine};
 pub(crate) struct LambdaDefinition {
     pub(crate) levels: Vec<(Vec<u32>, bool)>,
     pub(crate) body: Eval,
+    pub(super) printed: Option<super::nodes::Construct>,
     pub(crate) captured: Vec<u32>,
     pub(crate) vars: Vec<u32>,
     pub(crate) primes: Vec<u32>,
@@ -20,7 +21,7 @@ pub(crate) struct LambdaDefinition {
 
 /// `FcnLambdaValue.apply` of a key outside the domain words the whole function
 /// (`Values.ppr(this.toString())`), which evaluates the body at every element of the domain, with
-/// its effects, before it fails: the engine doesn't.
+/// its effects, before it fails.
 const OUTSIDE_WITH_EFFECTS: Bail = Bail(
     "unsupported: a function TLC keeps lazy whose body has effects, applied outside its domain",
 );
@@ -164,6 +165,7 @@ fn apply_lazy(machine: &mut Machine<'_>, function: Id, key: Id) -> Outcome<Id> {
             return Ok(value);
         }
     }
+    let is_unmodified = machine.lazy_functions[index].excepts.is_empty();
     in_built_context(machine, index, |machine, definition, domains| {
         // One bound takes the key; several take a tuple of an element for each, and TLC ignores
         // the elements past them.
@@ -186,11 +188,25 @@ fn apply_lazy(machine: &mut Machine<'_>, function: Id, key: Id) -> Outcome<Id> {
         };
         for (domain, &element) in domains.iter().zip(&elements) {
             if !domain.contains(machine, element)? {
-                return Err(if definition.has_effect {
-                    OUTSIDE_WITH_EFFECTS
-                } else {
-                    Bail("applied a function outside its domain")
-                });
+                if definition.has_effect {
+                    let (Some(construct), [Lazy::Set(keys)]) = (&definition.printed, domains)
+                    else {
+                        return Err(OUTSIDE_WITH_EFFECTS);
+                    };
+                    if !is_unmodified
+                        || tla_values::written::is_terse()
+                        || machine.store.kind_of(*keys) != KIND_SET
+                    {
+                        return Err(OUTSIDE_WITH_EFFECTS);
+                    }
+                    let (_, random, writes) = machine.effects();
+                    construct(machine, &[*keys]).map_err(|_| OUTSIDE_WITH_EFFECTS)?;
+                    let (_, after_random, after_writes) = machine.effects();
+                    if random != after_random || writes != after_writes {
+                        return Err(OUTSIDE_WITH_EFFECTS);
+                    }
+                }
+                return Err(Bail("applied a function outside its domain"));
             }
         }
         for ((slots, tuple), &element) in definition.levels.iter().zip(&elements) {

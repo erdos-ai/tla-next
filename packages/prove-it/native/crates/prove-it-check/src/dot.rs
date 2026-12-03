@@ -27,6 +27,10 @@ pub(crate) fn is_literal_initial_assignment(ir: &Ir) -> bool {
         }
         init => init,
     };
+    let init = match init {
+        NodeKind::And(parts) if let [only] = parts.as_slice() => kind(*only),
+        other => other,
+    };
     let NodeKind::Apply { name, args } = init else {
         return false;
     };

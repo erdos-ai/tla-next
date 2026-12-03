@@ -1,5 +1,7 @@
 //! Boolean demands against TLC built at d8fb231.
 
+mod common;
+
 use std::process::Command;
 
 #[test]
@@ -53,25 +55,44 @@ fn reports_boolean_demands_of_known_value_classes() {
 }
 
 #[test]
-fn declines_a_materialized_function_without_class_proof() {
-    let directory = std::env::temp_dir().join(format!(
-        "prove-it-boolean-unknown-function-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&directory).expect("a directory");
-    std::fs::write(
-        directory.join("M.tla"),
-        "---- MODULE M ----\nASSUME LET S == {x \\in SUBSET {1}: TRUE} IN IF [v \\in S |-> v] THEN TRUE ELSE TRUE\n====\n",
-    )
-    .expect("the spec");
-    std::fs::write(directory.join("M.cfg"), "").expect("the config");
-    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
-        .args(["-workers", "1", "-noGenerateSpecTE", "M"])
-        .current_dir(&directory)
-        .output()
-        .expect("the checker");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("prove-it: not native yet:"), "{stderr}");
+fn reports_a_materialized_function_with_lambda_class() {
+    let (output, directory) = common::run_named(
+        "boolean-materialized-lambda",
+        "M",
+        (
+            include_str!("startup_checks/boolean-unproven-function/M.tla"),
+            "",
+        ),
+        &["-workers", "1", "-fp", "0", "-noGenerateSpecTE", "M"],
+    );
     std::fs::remove_dir_all(directory).expect("removed");
+    assert_eq!(output.status.code(), Some(10));
+    assert!(output.stderr.is_empty(), "{}", common::stderr(&output));
+    let stdout = common::stdout(&output);
+    let (_, error) = stdout.split_once("Error: ").expect("an assumption error");
+    let (diagnostic, _) = error.split_once("Finished in ").expect("the final timing");
+    let (_, expected) = include_str!("startup_checks/boolean-unproven-function/tlc.out")
+        .split_once("Error: ")
+        .expect("TLC's recorded error");
+    assert_eq!(diagnostic, expected);
+}
+
+#[test]
+fn declines_a_materialized_function_without_class_proof() {
+    let spec = "---- MODULE M ----\nASSUME IF [[v \\in SUBSET {1} |-> v] EXCEPT ![{}] = 2] THEN TRUE ELSE TRUE\n====\n";
+    for workers in ["1", "4"] {
+        let (output, directory) = common::run_named(
+            "boolean-unknown-function",
+            "M",
+            (spec, ""),
+            &["-workers", workers, "-fp", "0", "-noGenerateSpecTE", "M"],
+        );
+        std::fs::remove_dir_all(directory).expect("removed");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty(), "{}", common::stdout(&output));
+        assert_eq!(
+            common::stderr(&output),
+            "prove-it: not native yet: an assumption that fails to evaluate: evaluating the assumption again: expected a boolean, not a function\n"
+        );
+    }
 }

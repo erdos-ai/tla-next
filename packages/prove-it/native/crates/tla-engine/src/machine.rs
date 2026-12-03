@@ -329,6 +329,7 @@ pub struct Machine<'p> {
     pub(crate) spare_states: Vec<Vec<Id>>,
     /// What was printed since the search last handed it on (`tlc.output`).
     pub output: Vec<Printed>,
+    pub(crate) existing_serialize_file: Option<(NodeId, String)>,
     pub(crate) deferred: Option<DeferredCall>,
     pub(crate) random: JavaRandom,
     pub(crate) startup_random: u64,
@@ -482,6 +483,7 @@ impl<'p> Machine<'p> {
             piece_bits: 0,
             spare_states: Vec::new(),
             output: Vec::new(),
+            existing_serialize_file: None,
             deferred: None,
             random: JavaRandom::seeded(program.random_seed),
             startup_random: 0,

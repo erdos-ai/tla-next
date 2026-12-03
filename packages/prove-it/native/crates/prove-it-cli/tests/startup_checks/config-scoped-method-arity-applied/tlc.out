@@ -1,0 +1,14 @@
+exit 10
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module fx
+Semantic processing of module M
+Linting of module fx
+Linting of module M
+Error: Evaluating assumption line 4, col 8 to line 4, col 20 of module M failed.
+Attempted to apply the operator overridden by the Java method
+public static tlc2.value.impl.IntValue tlc2.module.Sequences.Len(tlc2.value.impl.Value),
+but it produced the following error:
+handle's method type (IValue[])IntValue but found ()Value

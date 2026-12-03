@@ -1,0 +1,7 @@
+exit 151
+Semantic processing of module Aid
+Semantic processing of module Naturals
+Semantic processing of module M
+Linting of module Aid
+Linting of module M
+Error: The invariant of Inv is equal to FALSE

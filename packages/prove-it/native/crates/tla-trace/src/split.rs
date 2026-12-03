@@ -56,6 +56,7 @@ struct Splitter<'e, 'ir> {
     evaluator: &'e mut Evaluator<'ir>,
     effects: Option<tla_ir::SplitEffects<String>>,
     has_effects: bool,
+    drew_argument: bool,
     scopes: Vec<(Option<Index>, TextId, Added)>,
     nodes: Vec<Node>,
 }
@@ -107,10 +108,16 @@ pub fn add_actions(ir: &Ir) -> Result<Ir, Unsupported> {
             }),
             evaluator: &mut evaluator,
             has_effects: false,
+            drew_argument: false,
             scopes: Vec::new(),
             nodes: Vec::new(),
         };
         let actions = splitter.split_next();
+        if ir.model.startup.drawn_action_argument.is_some() && !splitter.drew_argument {
+            return Err(Unsupported(
+                "an action argument whose startup draw was not observed".into(),
+            ));
+        }
         let effects = splitter.effects.take().filter(|_| splitter.has_effects);
         let actions = actions.map_err(|error| split_error(error, effects.is_some()))?;
         let enabled: Vec<EnabledActions> = ir
@@ -230,6 +237,7 @@ pub fn add_spec(ir: &Ir, description: &SpecDescription) -> Result<Ir, Unsupporte
             effects: None,
             evaluator: &mut evaluator,
             has_effects: false,
+            drew_argument: false,
             scopes: Vec::new(),
             nodes: Vec::new(),
         };
@@ -908,6 +916,25 @@ impl Splitter<'_, '_> {
         node: NodeId,
         context: &Context,
     ) -> Result<Evaluated<Value>, Unsupported> {
+        let ir = self.evaluator.ir;
+        if ir.model.startup.drawn_action_argument.is_some_and(|range| {
+            ir.nodes.arena[self.evaluator.resolved(node) as usize].range == Some(range)
+        }) {
+            if self.drew_argument {
+                return Err(Unsupported(
+                    "a drawn action argument reached twice during the split".into(),
+                ));
+            }
+            let value = self.evaluate_bound(node, context)?;
+            if value.is_err() {
+                return Err(Unsupported(
+                    "an action argument that failed to draw at startup".into(),
+                ));
+            }
+            self.drew_argument = true;
+            self.has_effects = true;
+            return Ok(value);
+        }
         if may_have_effect(self.evaluator, node, &mut HashSet::new()) {
             return Err(Unsupported(SPLIT_EFFECTS.into()));
         }

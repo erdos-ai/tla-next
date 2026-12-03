@@ -111,15 +111,23 @@ pub fn write_json_with_key(store: &Store, id: Id, key: &[u16], out: &mut Vec<u16
 }
 
 pub fn check_json_string_value(store: &Store, root: Id) -> Outcome<()> {
-    const MAX_DEPTH: usize = 256;
-    let mut pending = vec![(root, 0usize)];
+    check_json_subvalue(store, root, 0)
+}
+
+pub fn check_json_depth(depth: usize) -> Outcome<()> {
+    if depth > 256 {
+        return Err(Bail(
+            "ToJson of a value nested too deeply for the JSON writer",
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_json_subvalue(store: &Store, root: Id, depth: usize) -> Outcome<()> {
+    let mut pending = vec![(root, depth)];
     let mut seen = std::collections::HashMap::new();
     while let Some((id, depth)) = pending.pop() {
-        if depth > MAX_DEPTH {
-            return Err(Bail(
-                "ToJson of a value nested too deeply for the JSON writer",
-            ));
-        }
+        check_json_depth(depth)?;
         if seen.get(&id).is_some_and(|previous| *previous >= depth) {
             continue;
         }
@@ -1015,6 +1023,89 @@ fn from_json(store: &mut Store, json: Json) -> Outcome<Id> {
         }
         Json::Null => Err(JSON_UNCONVERTED),
     }
+}
+
+/// Writes the deserialized value before interning can merge record and tuple shapes.
+pub fn write_deserialized(
+    store: &mut Store,
+    text: &[u16],
+    is_lines: bool,
+    fresh: bool,
+    depth: usize,
+    out: &mut Vec<u16>,
+) -> Outcome<()> {
+    fn write(
+        store: &mut Store,
+        value: Json,
+        fresh: bool,
+        depth: usize,
+        out: &mut Vec<u16>,
+    ) -> Outcome<()> {
+        check_json_depth(depth)?;
+        match value {
+            Json::Array(items) => {
+                out.push(b'['.into());
+                for (index, item) in items.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(b','.into());
+                    }
+                    write(store, item, fresh, depth + 1, out)?;
+                }
+                out.push(b']'.into());
+            }
+            Json::Object(fields) => {
+                if !fresh && fields.len() > 1 {
+                    return Err(Bail(
+                        "a Json conversion whose nested key order was not retained",
+                    ));
+                }
+                out.push(b'{'.into());
+                for (index, (key, item)) in fields.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(b','.into());
+                    }
+                    ranked_string(store, &key)?;
+                    if String::from_utf16(&key).is_err() {
+                        return Err(Bail("ToJson of a string with a lone surrogate"));
+                    }
+                    write_string(&key, out);
+                    out.push(b':'.into());
+                    write(store, item, fresh, depth + 1, out)?;
+                }
+                out.push(b'}'.into());
+            }
+            scalar => {
+                let id = from_json(store, scalar)?;
+                check_json_string_value(store, id)?;
+                write_json(store, id, out)?;
+            }
+        }
+        Ok(())
+    }
+    let read = |store: &mut Store, line: &[u16], out: &mut Vec<u16>| {
+        check_byte_order_marks(line)?;
+        write(
+            store,
+            parse_json(line).map_err(|_| JSON_UNPARSED)?,
+            fresh,
+            depth + usize::from(is_lines),
+            out,
+        )
+    };
+    check_json_depth(depth)?;
+    if is_lines {
+        out.push(b'['.into());
+        for (index, line) in lines(text).enumerate() {
+            if index > 0 {
+                out.push(b','.into());
+            }
+            read(store, line, out)?;
+        }
+        out.push(b']'.into());
+    } else {
+        read(store, text, out)?;
+    }
+    Ok(())
 }
 
 /// `Json.deserialize`'s value of a file's text.

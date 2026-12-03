@@ -847,7 +847,7 @@ pub struct RankedTexts<'a> {
     pub wide: &'a FastMap<Rc<str>, Box<[u16]>>,
 }
 
-fn startup_receiver_body(
+pub(crate) fn startup_receiver_body(
     definition: &Rc<Definition>,
     environment: &Environment,
 ) -> Option<Rc<Definition>> {
@@ -914,8 +914,34 @@ fn reaches_missing_operator_body(definition: &Rc<Definition>, environment: &Envi
     false
 }
 
-const VARIABLE_SPELLING: &str =
-    "a constant definition TLC takes for a variable's, naming a name spelled as a variable";
+pub(crate) const UNKNOWN_INSTANCE_STARTUP: &str =
+    "effects or version-specific startup inspection before an INSTANCE built-in operator body";
+
+pub(crate) fn missing_body_error() -> FrontError {
+    FrontError::Evaluation(format!(
+        "{}java.lang.NullPointerException\n: Cannot invoke \"tla2sany.semantic.SemanticNode.getKind()\" because \"expr\" is null",
+        crate::errors::UNEXPECTED_HEAD
+    ))
+}
+
+pub(crate) fn missing_body_prefix(environment: &Environment) -> Option<(usize, bool)> {
+    if environment.missing_operator_bodies.is_empty() {
+        return None;
+    }
+    let mut has_effects = false;
+    for (position, definition) in environment.startup_definitions.iter().enumerate() {
+        if !matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
+        {
+            continue;
+        }
+        if reaches_missing_operator_body(definition, environment) {
+            return Some((position, has_effects));
+        }
+        has_effects |= startup_receiver_body(definition, environment)
+            .is_some_and(|actual| reaches_shown_effect(&actual, environment, None));
+    }
+    None
+}
 
 pub fn is_startup_definition(
     definition: &Rc<Definition>,
@@ -930,6 +956,7 @@ pub fn is_startup_definition(
         && !environment.constants.contains_key(&definition.name)
         && !environment.substitutions.contains_key(&definition.name)
         && facts.is_constant_level(definition, environment)
+        && crate::startup::get_definition_level_bound(environment, definition) == 0
 }
 
 /// Whether TLC holds a definition as the value of its literal body (`IrDefinition::LITERAL`):
@@ -2154,7 +2181,7 @@ fn decides_for_every_draw(
 }
 
 /// The builtins that draw from TLC's generator.
-const DRAWS: [&str; 5] = [
+pub(crate) const DRAWS: [&str; 5] = [
     "RandomElement",
     "RandomSubset",
     "RandomSetOfSubsets",
@@ -2557,6 +2584,33 @@ const STRICT_JAVA_METHODS: [&str; 22] = [
     "..",
     "-.",
 ];
+
+pub(crate) fn failing_strict_conjunct(
+    expression: &Expr,
+    environment: &Environment,
+    evaluator: &crate::eval::Evaluator,
+) -> Option<Expr> {
+    let body = nullary_body(expression, environment)?;
+    let ExpressionKind::Apply { args, .. } = &body.kind else {
+        return None;
+    };
+    let name = get_plain_builtin(&body, environment)?;
+    if body.is_locally_resolved()
+        || !(STRICT_JAVA_METHODS.contains(&name) || matches!(name, "Print" | "PrintT"))
+    {
+        return None;
+    }
+    for arg in args {
+        if reaches_in(arg, environment, &STARTUP_VALUE_EFFECTS, None) {
+            return None;
+        }
+        if fails_as_built(arg, evaluator, 0) {
+            return Some(body);
+        }
+        evaluator.evaluate(arg, None).ok()?;
+    }
+    None
+}
 
 fn fails_first_evaluated(
     expression: &Expr,
@@ -3786,17 +3840,7 @@ impl<'a> Lowering<'a> {
         let builtin = self.environment.builtins.get(name)?.clone();
         let index = self.builtins.len() as Index;
         self.builtin_ids.insert(name.clone(), index);
-        let is_packaged_json = self.environment.pinned_standard_sources
-            && self.environment.operator_objects.is_complete
-            && self
-                .environment
-                .modules
-                .iter()
-                .all(|module| !crate::model::has_unlinked_instances(module))
-            && builtin.flags & !(IrBuiltin::STATE_LEVEL as u32) == 0
-            && builtin.arity == 1
-            && builtin.table.is_none()
-            && self.environment.has_json_source_opcode(name, &builtin.name);
+        let is_packaged_json = self.environment.is_packaged_json(name, &builtin);
         let pinned_json_definitions = || {
             let Some(Some(source)) = self.environment.module_texts.get("Json") else {
                 return false;
@@ -3817,7 +3861,8 @@ impl<'a> Lowering<'a> {
             Some(
                 crate::environment::Intrinsic::DefnsBuiltin
                 | crate::environment::Intrinsic::StandardMethod
-                | crate::environment::Intrinsic::IndexedBoolean,
+                | crate::environment::Intrinsic::IndexedBoolean
+                | crate::environment::Intrinsic::IndexedLiteral,
             ) => &builtin.name,
             None => self
                 .environment
@@ -3871,6 +3916,9 @@ impl<'a> Lowering<'a> {
             } else {
                 0
             };
+        if builtin.intrinsic == Some(crate::environment::Intrinsic::IndexedLiteral) {
+            flags &= !IrBuiltin::EXTERNAL_CLASS;
+        }
         if name.as_ref() != "TLCDefer"
             || builtin.arity != 1
             || flags & (IrBuiltin::TABLE | IrBuiltin::DECLINED | IrBuiltin::EXTERNAL_CLASS) != 0
@@ -4056,6 +4104,105 @@ impl<'a> Lowering<'a> {
         id
     }
 
+    // Each SubstInNode binds one LazyValue per substitution, shared by its reads in this call.
+    fn bind_startup_draws(&self, definition: &Rc<Definition>) -> Result<Expr> {
+        let body = &definition.body;
+        let environment = self.environment;
+        if !environment.is_substituted(definition)
+            || environment.is_nested_substitution(definition)
+            || reaches_recursion(definition, environment)
+            || !matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
+            || !is_startup_definition(definition, environment, &self.facts)
+        {
+            return Ok(body.clone());
+        }
+        fn binding(node: &Expr, tables: &crate::resolve::Tables) -> Option<(Location, Expr)> {
+            tables.substitute_use(node).or_else(|| {
+                (tables.is_substitution(node)
+                    && !node.is_locally_resolved()
+                    && matches!(node.kind, ExpressionKind::Identifier { .. }))
+                .then(|| (node.location.clone(), node.clone()))
+            })
+        }
+        let mut counts = FastMap::default();
+        let mut targets = Vec::new();
+        let mut pending = vec![body.clone()];
+        while let Some(node) = pending.pop() {
+            if let Some((_, target)) = binding(&node, &environment.tables) {
+                let count = counts.entry(Rc::as_ptr(&target)).or_insert(0);
+                *count += 1;
+                if *count == 2
+                    && reaches_in(&target, environment, &crate::environment::DRAWS, None)
+                    && (!reaches_in(&target, environment, &EFFECTS_OTHER_THAN_DRAWS, None)
+                        || matches!(target.kind, ExpressionKind::Identifier { .. })
+                            && target
+                                .reference()
+                                .and_then(|name| environment.definitions.get(&name))
+                                .is_some_and(|d| {
+                                    is_startup_definition(d, environment, &self.facts)
+                                })
+                            && !reaches_in(
+                                &target,
+                                environment,
+                                &[
+                                    "TLCSet",
+                                    "TLCGet",
+                                    "TLCGetAndSet",
+                                    "TLCGetOrDefault",
+                                    "JavaTime",
+                                    "TLCCache",
+                                    "AssertEq",
+                                    "_Track",
+                                ],
+                                None,
+                            ))
+                {
+                    targets.push(target);
+                }
+            } else {
+                pending.extend(node.children());
+            }
+        }
+        if targets.is_empty() {
+            return Ok(body.clone());
+        }
+        let mut names = FastMap::default();
+        let definitions = targets
+            .iter()
+            .enumerate()
+            .map(|(i, target)| {
+                let name: Name = Rc::from(format!("\0instance-argument:{i}"));
+                names.insert(Rc::as_ptr(target), name.clone());
+                Rc::new(crate::instances::operator_definition(
+                    name,
+                    Vec::new(),
+                    target.clone(),
+                    true,
+                    &target.location,
+                ))
+            })
+            .collect();
+        fn replace(
+            node: &Expr,
+            tables: &crate::resolve::Tables,
+            names: &FastMap<*const Expression, Name>,
+        ) -> Result<Expr> {
+            if let Some((location, target)) = binding(node, tables)
+                && let Some(name) = names.get(&Rc::as_ptr(&target))
+            {
+                return Ok(crate::instances::local_identifier(name.clone(), &location));
+            }
+            crate::instances::map_children(node, tables, &mut |child, _| {
+                replace(child, tables, names)
+            })
+        }
+        Ok(crate::instances::let_expression(
+            definitions,
+            replace(body, &environment.tables, &names)?,
+            &body.location,
+        ))
+    }
+
     fn bind_junction_substitute(&self, definition: &Rc<Definition>) -> Option<Expr> {
         if !self.environment.is_substituted(definition)
             || !self.normalized.contains(&(Rc::as_ptr(definition) as usize))
@@ -4167,8 +4314,11 @@ impl<'a> Lowering<'a> {
                 DefinitionForm::Function(self.write_bounds(bounds)?)
             }
         };
-        let body = self.bind_junction_substitute(definition);
-        let body = self.write_node(body.as_ref().unwrap_or(&definition.body))?;
+        let expression = match self.bind_junction_substitute(definition) {
+            Some(bound) => bound,
+            None => self.bind_startup_draws(definition)?,
+        };
+        let body = self.write_node(&expression)?;
         self.arena[id as usize].kind = NodeKind::Definition(IrDefinition {
             name,
             flags,
@@ -4877,25 +5027,12 @@ impl<'a> Lowering<'a> {
         tlc_order: Vec<i32>,
     ) -> Result<Model> {
         self.tlc_order = tlc_order;
-        if !self.environment.missing_operator_bodies.is_empty() {
-            let mut preceding_effect = false;
-            for definition in &self.environment.startup_definitions {
-                if !matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
-                {
-                    continue;
-                }
-                if reaches_missing_operator_body(definition, self.environment) {
-                    if preceding_effect || version.is_some() {
-                        return Err(FrontError::NotYet("effects or version-specific startup inspection before an INSTANCE built-in operator body".into()));
-                    }
-                    return Err(FrontError::Evaluation(format!(
-                        "{}java.lang.NullPointerException\n: Cannot invoke \"tla2sany.semantic.SemanticNode.getKind()\" because \"expr\" is null",
-                        crate::errors::UNEXPECTED_HEAD
-                    )));
-                }
-                preceding_effect |= startup_receiver_body(definition, self.environment)
-                    .is_some_and(|actual| reaches_shown_effect(&actual, self.environment, None));
-            }
+        if let Some((_, has_effects)) = missing_body_prefix(self.environment) {
+            return Err(if has_effects || version.is_some() {
+                FrontError::NotYet(UNKNOWN_INSTANCE_STARTUP.to_owned())
+            } else {
+                missing_body_error()
+            });
         }
         self.next_substitution =
             crate::spec::get_next_substitution(config, self.environment, &self.facts)?;
@@ -5096,10 +5233,12 @@ impl<'a> Lowering<'a> {
             .and_then(|name| crate::spec::get_definition(name, self.environment))
             .cloned();
         let next_cast = specification.next_cast;
+        let drawn_argument = self.write_range(specification.drawn_action_argument.as_ref());
         let specification =
             definition.and_then(|definition| self.write_range(definition.location.range.as_ref()));
         let mut startup = self.write_startup(config, is_warning_enabled)?;
         startup.next_cast = next_cast;
+        startup.drawn_action_argument = drawn_argument;
         Ok(Model {
             init,
             next,
@@ -5148,87 +5287,6 @@ impl<'a> Lowering<'a> {
         is_warning_enabled: bool,
     ) -> Result<Startup> {
         let environment = self.environment;
-        // `getLevelBound` takes a name spelled as a variable of the spec for one (`getVarLoc`),
-        // a bound name, a LET definition's or a parameter's too, so that TLC computes no
-        // definition that names one as it starts and takes no predicate that does for a
-        // constant (`processConstantDefns`, `processConfigInvariants`). The front end's levels
-        // don't follow that: it declines where TLC would show it, at a definition with effects
-        // or warnings, and at a predicate the configuration names.
-        let is_spelled_as_variable = |definition: &Rc<Definition>| {
-            !environment.variables.is_empty()
-                && crate::startup::get_definition_level_bound(environment, definition) > 0
-        };
-        // An invariant, a property or a constraint TLC doesn't compute reads as one it computed
-        // where that computation fails, which TLC swallows and keeps the definition it checks in
-        // each state either way (`processConstantDefns`, `processConfigInvariants`,
-        // `processConfigProps`, `processModelConstraints`), and, but for an invariant, which TLC
-        // warns of as a TRUE constant, where it is TRUE, which holds in each state. The engine
-        // computes it as a constant and stops at any other value or at an effect
-        // (`StartupPredicate::is_state_level`); a predicate that may warn declines here.
-        //
-        // TLC evaluates such a definition named elsewhere, as by the next-state relation, at each
-        // use, where it may read the name as the variable's (`getVarLoc`), which the engine,
-        // binding it, doesn't follow: one the spec names declines.
-        let is_read_alike = |kind: &str| matches!(kind, "invariant" | "property" | "constraint");
-        let is_named_only_by_configuration = |definition: &Rc<Definition>| {
-            let reaches_definition = Reach::new(environment, None, |expression| {
-                if let Some(name) = expression.reference()
-                    && !expression.is_locally_resolved()
-                {
-                    let resolved = environment.substitutions.get(&name).unwrap_or(&name);
-                    if environment
-                        .definitions
-                        .get(resolved)
-                        .is_some_and(|callee| Rc::ptr_eq(callee, definition))
-                    {
-                        return Visit::Found;
-                    }
-                }
-                Visit::Follow(expression.children())
-            });
-            environment
-                .definitions
-                .values()
-                .filter(|other| !Rc::ptr_eq(other, definition))
-                .all(|other| !reaches_definition.expression(&other.body))
-                && environment
-                    .assumptions
-                    .iter()
-                    .all(|assumption| !reaches_definition.expression(&assumption.expression))
-        };
-        let predicates = crate::spec::get_constant_predicates(
-            config,
-            environment,
-            &self.facts,
-            &self
-                .evaluator
-                .map(crate::eval::Evaluator::deferred_conjuncts)
-                .unwrap_or_default(),
-        );
-        if predicates.iter().any(|(_, kind, _, definition)| {
-            is_spelled_as_variable(definition)
-                && (!is_read_alike(kind)
-                    || self.facts.may_warn_definition(definition, environment)
-                    || !is_named_only_by_configuration(definition))
-        }) {
-            return Err(FrontError::NotYet(VARIABLE_SPELLING.to_owned()));
-        }
-        let is_read_alike_predicate = |definition: &Rc<Definition>| {
-            predicates.iter().any(|(_, kind, _, predicate)| {
-                Rc::ptr_eq(predicate, definition) && is_read_alike(kind)
-            })
-        };
-        for definition in &environment.startup_definitions {
-            if is_startup_definition(definition, environment, &self.facts)
-                && (self.facts.is_impure_definition(definition, environment)
-                    || self.facts.may_warn_definition(definition, environment))
-                && is_spelled_as_variable(definition)
-                && (self.facts.may_warn_definition(definition, environment)
-                    || !is_read_alike_predicate(definition))
-            {
-                return Err(FrontError::NotYet(VARIABLE_SPELLING.to_owned()));
-            }
-        }
         // TLC computes a constant definition or an assumption that reads or sets TLCExt's
         // registers once as it starts (`TLCGetOrDefault` has no minimum level), and warns of a
         // constant invariant that does; the engine computes them where the model reads them.
@@ -5452,6 +5510,7 @@ impl<'a> Lowering<'a> {
                             })))
         };
         let mut register_probes = Vec::new();
+        let mut register_definitions = FastSet::default();
         for definition in &environment.startup_definitions {
             if startup_posts.contains(&(Rc::as_ptr(definition) as usize))
                 || !sets_register_at_startup(definition)
@@ -5471,7 +5530,22 @@ impl<'a> Lowering<'a> {
                     "a constant definition TLC computes as it starts that sets a register".into(),
                 ));
             }
-            register_probes.push(Rc::clone(definition));
+            if matches!(definition.body.kind, ExpressionKind::Junction { .. })
+                && crate::startup::get_definition_level_bound(environment, definition) == 0
+                && !is_read_by_config(config, &|named| named == &*definition.name)
+                && reached_property_keys(
+                    vec![definition.body.clone()],
+                    environment,
+                    "TLCSet",
+                    None,
+                    false,
+                )
+                .is_some_and(|keys| keys.is_empty())
+            {
+                register_definitions.insert(Rc::as_ptr(definition) as usize);
+            } else {
+                register_probes.push(Rc::clone(definition));
+            }
         }
         // TLC tells a definition's level by where TLCSet is written, taken branch or not, so it
         // computes once as it starts a constant definition whose TLCSet is only in a branch it
@@ -5694,6 +5768,7 @@ impl<'a> Lowering<'a> {
         }
         let mut substitutes = Vec::new();
         let mut recursive_substitutes = Vec::new();
+        let mut startup_draws = FastMap::default();
         for (name, target) in environment.substitutions.iter() {
             let Some(definition) = environment.definitions.get(target) else {
                 continue;
@@ -5708,10 +5783,19 @@ impl<'a> Lowering<'a> {
                 .iter()
                 .any(|constant| constant.name == *name);
             let is_cached = || {
-                matches!(
+                let unread_copy = environment.computed_table_copies.contains(target)
+                    && !is_read(name, config, environment, self.evaluator)
+                    && environment
+                        .substitutions
+                        .values()
+                        .filter(|other| *other == target)
+                        .count()
+                        == 1;
+                let evaluates_once = matches!(
                     &definition.body.kind,
                     ExpressionKind::Apply { operator, args, .. } if &**operator == "TLCEval" && args.len() == 1
-                ) && self.facts.is_constant_level(definition, environment)
+                ) && self.facts.is_constant_level(definition, environment);
+                (unread_copy || evaluates_once)
                     && !environment.startup_definitions.iter().any(|other| {
                         !Rc::ptr_eq(other, definition)
                             && is_startup_definition(other, environment, &self.facts)
@@ -5784,11 +5868,16 @@ impl<'a> Lowering<'a> {
                 && !self.evaluator.is_some_and(|evaluator| {
                     crate::environment::is_drawn_alike(environment, evaluator, definition)
                 })
+                && let std::collections::hash_map::Entry::Vacant(entry) =
+                    startup_draws.entry(Rc::as_ptr(definition))
             {
-                return Err(FrontError::NotYet(format!(
-                    "a configuration substitute with effects, which TLC computes again where it \
-                     reaches the definition it replaces: {name} <- {target}"
-                )));
+                let count = self.evaluator.and_then(|evaluator| {
+                        crate::environment::repeated_draw_count(environment, evaluator, config, definition)
+                    }).ok_or_else(|| FrontError::NotYet(format!(
+                        "a configuration substitute with effects, which TLC computes again where it \
+                         reaches the definition it replaces: {name} <- {target}"
+                    )))?;
+                entry.insert(count);
             }
             if is_printed(true) && !is_cached() {
                 self.alias_decline.get_or_insert_with(|| {
@@ -5885,14 +5974,16 @@ impl<'a> Lowering<'a> {
         let startup_definitions: Vec<Rc<Definition>> = startup_order
             .iter()
             .filter(|definition| {
-                (is_startup_definition(definition, environment, &self.facts)
-                    || pruned_startup.contains(&(Rc::as_ptr(definition) as usize))
-                    || startup_posts.contains(&(Rc::as_ptr(definition) as usize)))
-                    && (self.debug
-                        || self.facts.is_impure_definition(definition, environment)
-                        || is_warning_enabled
-                            && self.facts.may_warn_definition(definition, environment))
-                    && seen.insert(Rc::as_ptr(definition) as usize)
+                let identity = Rc::as_ptr(definition) as usize;
+                (register_definitions.contains(&identity)
+                    || (pruned_startup.contains(&identity)
+                        || startup_posts.contains(&identity)
+                        || is_startup_definition(definition, environment, &self.facts))
+                        && (self.debug
+                            || self.facts.is_impure_definition(definition, environment)
+                            || is_warning_enabled
+                                && self.facts.may_warn_definition(definition, environment)))
+                    && seen.insert(identity)
             })
             .cloned()
             .collect();
@@ -5964,10 +6055,24 @@ impl<'a> Lowering<'a> {
                 dependents.push((computed_before, Rc::clone(repeated)));
             }
         }
-        let definitions: Vec<_> = startup_definitions
-            .iter()
-            .map(|definition| self.get_definition_index(definition))
-            .collect();
+        if !startup_draws.is_empty() && !dependents.is_empty() {
+            return Err(FrontError::NotYet(
+                "startup dependents of a repeatedly drawn substitution".into(),
+            ));
+        }
+        let mut definitions = Vec::new();
+        for definition in &startup_definitions {
+            if let Some(&count) = startup_draws.get(&Rc::as_ptr(definition)) {
+                for i in 1..count {
+                    let copy = Rc::new(Definition {
+                        name: Rc::from(format!("\0startup-draw:{i}:{}", definition.name)),
+                        ..(**definition).clone()
+                    });
+                    definitions.push(self.get_definition_index(&copy));
+                }
+            }
+            definitions.push(self.get_definition_index(definition));
+        }
         // A probe reads no definition the engine computes as it starts with effects that TLC
         // computes after the probed definition: TLC computes that one with its effects inside the
         // probed one, where the engine reads the value it kept. One TLC computes before it, TLC
@@ -6040,14 +6145,12 @@ impl<'a> Lowering<'a> {
                 .map(crate::eval::Evaluator::deferred_conjuncts)
                 .unwrap_or_default(),
         ) {
-            let is_state_level = !environment.variables.is_empty()
-                && crate::startup::get_definition_level_bound(environment, &definition) > 0;
             predicates.push(tla_ir::StartupPredicate {
                 form,
                 kind: self.get_text(kind),
                 name: self.get_text(&name),
                 definition: self.get_definition_index(&definition),
-                is_state_level,
+                is_state_level: false,
             });
         }
         let symmetry = match &config.symmetry {
@@ -6075,6 +6178,7 @@ impl<'a> Lowering<'a> {
             && symmetry.is_none();
         Ok(Startup {
             split_effects: None,
+            drawn_action_argument: None,
             substitutes,
             recursive_substitutes,
             definitions,

@@ -256,6 +256,7 @@ pub fn check_simulation(
                 is_tool,
                 is_plain,
                 workers,
+                &config.properties,
                 startup_messages,
             );
             relay.debugger = debugger;
@@ -400,6 +401,7 @@ pub fn check_simulation(
         Err(SearchOutcome::AssumptionFailed {
             position,
             failed_startup,
+            existing_serialize_file,
         }) => {
             return print_assumption_failure(
                 printer,
@@ -407,6 +409,7 @@ pub fn check_simulation(
                 crate::failure::FailedAssumption {
                     position,
                     failed_startup: &failed_startup,
+                    existing_serialize_file,
                     printed: &assumed_printed,
                     default_stack: false,
                 },

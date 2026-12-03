@@ -650,6 +650,7 @@ pub struct Expanded {
 
 /// `getSpecification`: the initial predicate, the next-state action, the scope they read, and
 /// the temporal conjuncts of the specification.
+#[derive(Default)]
 pub struct Specification {
     /// The syntactic property provenance test of SpecProcessor warning 2258.
     pub is_fairness_tautology: bool,
@@ -660,6 +661,7 @@ pub struct Specification {
     /// substituted constant applied to an argument TLC evaluates as it splits the action, fails
     /// or shows (`ActionSplitFailure::UnknownArgument`).
     pub action_unknown_argument: Option<&'static str>,
+    pub drawn_action_argument: Option<SourceRange>,
     pub scope: Option<Rc<Scope>>,
     pub temporals: Vec<Expanded>,
     /// What TLC finds of the subscript of each `[][Next]_v` of the specification, in order, which
@@ -852,7 +854,8 @@ impl Expansion<'_> {
                             );
                         }
                         return self.environment.constants.contains_key(name.as_ref())
-                            || self.environment.builtins.contains_key(name.as_ref());
+                            || self.environment.builtins.contains_key(name.as_ref())
+                            || self.environment.is_unbound_constant(expression, &name);
                     }
                     ExpressionKind::Apply { operator, args, .. } => {
                         let definition = get_definition(&name, self.environment);
@@ -1018,6 +1021,77 @@ impl Expansion<'_> {
         result
     }
 
+    // processConfigProps enters SubstInNode without binding its substitutions, but the
+    // resulting actions retain them. Enumerate the written bounds and bind the copied body.
+    fn written_property_bindings(
+        &self,
+        definition: &Rc<Definition>,
+        quantifier: &Expr,
+        bounds: &[Bound],
+        scope: Option<&Rc<Scope>>,
+    ) -> Option<Result<crate::eval::Bindings>> {
+        if self.environment.has_java_override_index
+            || !matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
+        {
+            return None;
+        }
+        let mut copy = &definition.body;
+        let written = self.environment.get_written(definition);
+        let mut source = &written.body;
+        let mut source_scope = None;
+        while !Rc::ptr_eq(copy, quantifier) {
+            match (&copy.kind, &source.kind) {
+                (
+                    ExpressionKind::Let { body: next, .. },
+                    ExpressionKind::Let {
+                        definitions, body, ..
+                    },
+                ) => {
+                    source_scope = bind_definitions(definitions, source_scope.as_ref()).ok()?;
+                    copy = next;
+                    source = body;
+                }
+                _ => return None,
+            }
+        }
+        let ExpressionKind::Quantified {
+            bounds: original, ..
+        } = &source.kind
+        else {
+            return None;
+        };
+        if original.len() != bounds.len() || Rc::ptr_eq(quantifier, source) {
+            return None;
+        }
+        if !original.iter().all(|bound| {
+            self.unroll_domain_is_independent(
+                &bound.set,
+                source_scope.as_ref(),
+                &[],
+                &mut Vec::new(),
+                false,
+            )
+        }) {
+            return None;
+        }
+        let evaluator = self.evaluator?;
+        let mut probe = Evaluator::new(
+            self.environment,
+            crate::values::ValueOrder {
+                ranks: evaluator.order.ranks,
+            },
+            self.version,
+            false,
+        );
+        probe.is_unsubstituted_property = true;
+        let result = probe.get_temporal_bindings(original, source_scope.as_ref());
+        match result {
+            Ok(bindings) => Some(bindings.with_property_scope(bounds, scope)),
+            Err(error @ FrontError::Evaluation(_)) => Some(Err(error)),
+            _ => None,
+        }
+    }
+
     fn unroll_definition_is_independent(&self, definition: &Rc<Definition>, name: &str) -> bool {
         let source = self.environment.tables.get_source_name(definition);
         if source.as_ref() == name {
@@ -1047,7 +1121,7 @@ impl Expansion<'_> {
         &self,
         expression: &Expr,
         scope: Option<&Rc<Scope>>,
-        expanding: &[*const Definition],
+        expanding: &[&Rc<Definition>],
         is_substituted: bool,
         name: Option<Name>,
     ) -> Result<Vec<Expanded>> {
@@ -1080,26 +1154,6 @@ impl Expansion<'_> {
         self.has_action_substitutions
             .set(had_action_substitutions || is_substituted || local_substitution);
         let independent = self.unroll_is_independent.get();
-        if self.is_property
-            && let ExpressionKind::Quantified {
-                quantifier: Quantifier::Forall,
-                bounds,
-                ..
-            } = &expression.kind
-        {
-            self.unroll_is_independent.set(
-                independent
-                    && bounds.iter().all(|bound| {
-                        self.unroll_domain_is_independent(
-                            &bound.set,
-                            scope,
-                            &[],
-                            &mut Vec::new(),
-                            is_substituted,
-                        )
-                    }),
-            );
-        }
         let expanded = self.expand_inner(expression, scope, expanding, is_substituted, name);
         self.unroll_is_independent.set(independent);
         self.has_action_substitutions.set(had_action_substitutions);
@@ -1120,6 +1174,36 @@ impl Expansion<'_> {
             }
         }
         Ok(expanded)
+    }
+
+    fn follows_lifted_alias(&self, body: &Expr, definitions: &[Rc<Definition>]) -> bool {
+        let locals: FastMap<_, _> = definitions
+            .iter()
+            .map(|def| (&def.name, &def.body))
+            .collect();
+        let mut seen = FastSet::default();
+        let mut pending = vec![body.clone()];
+        while let Some(node) = pending.pop() {
+            if !seen.insert(Rc::as_ptr(&node)) {
+                continue;
+            }
+            // TLC's getVar follows a nullary alias. The lifted call takes the instance's arguments.
+            if self
+                .environment
+                .tables
+                .synthetic_zero_arity(&node)
+                .is_some()
+            {
+                return true;
+            }
+            if let Some(name) = node.reference()
+                && let Some(target) = locals.get(&name)
+            {
+                pending.push((*target).clone());
+            }
+            pending.extend(node.children());
+        }
+        false
     }
 
     fn synthetic_property_name(&self, expression: &Expr) -> Option<Name> {
@@ -1188,7 +1272,7 @@ impl Expansion<'_> {
         &self,
         expression: &Expr,
         scope: Option<&Rc<Scope>>,
-        expanding: &[*const Definition],
+        expanding: &[&Rc<Definition>],
         is_substituted: bool,
         name: Option<Name>,
     ) -> Result<Vec<Expanded>> {
@@ -1239,14 +1323,15 @@ impl Expansion<'_> {
                 ..
             } => {
                 if self.is_specification
-                    && instances
-                        .iter()
-                        .flatten()
-                        .any(|instance| !instance.params.is_empty())
+                    && instances.iter().flatten().any(|instance| !instance.params.is_empty())
+                    && (instances.iter().flatten().any(|instance| {
+                        !instance.params.is_empty() && instance.substitutions.iter().any(|substitution| {
+                            !matches!(&substitution.expression.kind, ExpressionKind::Identifier { name, .. }
+                                if instance.params.iter().any(|param| param.arity == 0 && param.name == *name))
+                        })
+                    }) || self.follows_lifted_alias(body, definitions))
                 {
-                    return Err(not_yet(
-                        "a parameterized INSTANCE in a LET of the specification",
-                    ));
+                    return Err(not_yet("a parameterized INSTANCE in a LET of the specification"));
                 }
                 let bound = bind_definitions(definitions, scope)?;
                 return self.expand(body, bound.as_ref(), expanding, is_substituted, name);
@@ -1326,7 +1411,7 @@ impl Expansion<'_> {
                         && matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
                         && self.expands_definition(&reference, definition)
                 }) {
-                    if expanding.contains(&Rc::as_ptr(definition)) {
+                    if expanding.iter().any(|item| Rc::ptr_eq(item, definition)) {
                         return Err(FrontError::StackOverflow);
                     }
                     if expanding.len() + self.expanding_bindings.borrow().len()
@@ -1336,7 +1421,7 @@ impl Expansion<'_> {
                             "a temporal formula through definitions nested more deeply than TLC's stack may hold",
                         ));
                     }
-                    let expanding = [expanding, &[Rc::as_ptr(definition)]].concat();
+                    let expanding = [expanding, &[definition]].concat();
                     let expanded = self.expand(
                         &definition.body,
                         None,
@@ -1428,7 +1513,29 @@ impl Expansion<'_> {
                 let Some(evaluator) = self.evaluator else {
                     return Err(not_yet("a property's \\A that TLC unrolls"));
                 };
-                match evaluator.get_temporal_bindings(bounds, scope) {
+                let independent = self.unroll_is_independent.get();
+                let same_domains = independent
+                    && bounds.iter().all(|bound| {
+                        self.unroll_domain_is_independent(
+                            &bound.set,
+                            scope,
+                            &[],
+                            &mut Vec::new(),
+                            is_substituted,
+                        )
+                    });
+                let written = if independent && !same_domains && is_substituted {
+                    expanding.last().and_then(|definition| {
+                        self.written_property_bindings(definition, expression, bounds, scope)
+                    })
+                } else {
+                    None
+                };
+                self.unroll_is_independent
+                    .set(same_domains || written.is_some());
+                let bindings =
+                    written.unwrap_or_else(|| evaluator.get_temporal_bindings(bounds, scope));
+                match bindings {
                     // `processConfigProps` leaves a \A whose sets fail with a TLCRuntimeException
                     // to the liveness checker, and an EvalException escapes TLC's startup.
                     Err(FrontError::Evaluation(message)) if !is_eval_exception(&message) => {}
@@ -2603,6 +2710,10 @@ pub fn read_specification(
                 Some(ActionSplitFailure::Constant) => Some(tla_ir::NextCast::Declaration),
                 _ => None,
             },
+            drawn_action_argument: match &failure {
+                Some(ActionSplitFailure::DrawnArgument(range)) => Some(range.clone()),
+                _ => None,
+            },
             action_unknown_argument: match failure {
                 Some(ActionSplitFailure::UnknownArgument(reason)) => Some(reason),
                 _ => None,
@@ -2702,6 +2813,7 @@ pub fn read_specification(
     let mut next_actions = Vec::new();
     let mut next_cast = None;
     let mut action_unknown_argument = None;
+    let mut drawn_action_argument = None;
     let mut temporals = Vec::new();
     let startup = crate::startup::get_startup_model(environment);
     // TLC prints the warnings of a subscript as it reads it, before an error in a later conjunct.
@@ -2847,6 +2959,17 @@ pub fn read_specification(
                     &[],
                 )
             };
+            if matches!(item.expression.kind, ExpressionKind::Identifier { .. })
+                && item.scope.is_none()
+                && !item.has_substitutions
+                && level() == Level::Constant
+                && let Some(body) = evaluator.and_then(|evaluator| {
+                    crate::lower::failing_strict_conjunct(&item.expression, environment, evaluator)
+                })
+            {
+                init_conjuncts.push((body, None));
+                continue;
+            }
             match &item.expression.kind {
                 ExpressionKind::Identifier { name, .. }
                     if level() == Level::Constant
@@ -2886,6 +3009,9 @@ pub fn read_specification(
                                 Some(ActionSplitFailure::Variable | ActionSplitFailure::Constant) => Some(tla_ir::NextCast::Declaration),
                                 _ => None,
                             };
+                            if let Some(ActionSplitFailure::DrawnArgument(range)) = &failure {
+                                drawn_action_argument = Some(range.clone());
+                            }
                             if let Some(ActionSplitFailure::UnknownArgument(reason)) = failure {
                                 action_unknown_argument.get_or_insert(reason);
                             }
@@ -2988,6 +3114,7 @@ pub fn read_specification(
     Ok(Specification {
         next_cast,
         action_unknown_argument,
+        drawn_action_argument,
         is_fairness_tautology,
         init: (!init_conjuncts.is_empty()).then(|| {
             Rc::new(Expression::new(
@@ -3073,6 +3200,7 @@ enum ActionSplitFailure {
     /// `getActionsAppl` casts to OpDefNode where it doesn't split the definition.
     Constant,
     UnknownArgument(&'static str),
+    DrawnArgument(SourceRange),
     Other,
 }
 
@@ -3124,25 +3252,24 @@ fn substituted_constant_split_failure(
     {
         return cast;
     }
-    // TLC evaluates each argument inside the try as it starts, so one that fails (`C(1 \div 0)`)
-    // is a cast too. One that prints or draws there doesn't fail: TLC binds what it drew or
-    // printed once to the parameter and splits the body. The engine shows that only where the
-    // argument is a draw that can't fail, the body never reads its parameter, and every other
-    // draw in the spec shows nothing of what it draws either (`count_hidden_draws`), so that
-    // the draw TLC makes as it starts, which moves on the generator the initial states and the
-    // assumptions draw from, shows nowhere; any other such argument declines (`SHOWN_ARGUMENT`).
-    // One the front end doesn't compute it takes for one that doesn't fail only where it is
-    // built of what can't fail (`C(Nat)`, `C(<<1>>[1])`, `is_unfailing_argument`); of another
-    // (`C(Len(1))`, `C(CHOOSE n \in Nat : n > 2)`) it can't tell whether TLC casts, and declines
-    // (`UNKNOWN_ARGUMENT`).
-    let is_unread_draw = |param: &OperatorParam, arg: &Expr| {
-        is_infallible_draw(arg, environment)
-            && !is_named_in(&definition.body, &param.name)
-            && count_all_draws(environment) == count_hidden_draws(environment)
-    };
+    // Tool.getActionsAppl evaluates constant arguments before assumptions. An unread,
+    // infallible draw can be skipped only if subsequent draws cannot reveal its generator state.
+    let mut drawn_argument = None;
     for (param, arg) in params.iter().zip(args) {
-        if is_unread_draw(param, arg) {
-            continue;
+        if is_infallible_draw(arg, environment) {
+            if !is_named_in(&definition.body, &param.name)
+                && count_all_draws(environment) == count_hidden_draws(environment)
+            {
+                continue;
+            }
+            if depth == 0
+                && scope.is_none()
+                && args.len() == 1
+                && let Some(range) = &arg.location.range
+            {
+                drawn_argument = Some(range.clone());
+                continue;
+            }
         }
         if crate::lower::reaches_in(arg, environment, &crate::lower::SHOWN_EFFECTS, None) {
             return Some(Some(ActionSplitFailure::UnknownArgument(SHOWN_ARGUMENT)));
@@ -3182,21 +3309,25 @@ fn substituted_constant_split_failure(
                     }))
                 })
         }
+        Err(_) if drawn_argument.is_some() => {
+            return Some(Some(ActionSplitFailure::UnknownArgument(SHOWN_ARGUMENT)));
+        }
         Err(_) => return Some(None),
     };
-    Some(
-        action_split_failure(
-            &definition.body,
-            bound.as_ref(),
-            environment,
-            evaluator,
-            depth + 1,
-        )
-        .map(|failure| match failure {
-            ActionSplitFailure::UnknownArgument(_) => failure,
-            _ => ActionSplitFailure::Constant,
-        }),
-    )
+    let failure = action_split_failure(
+        &definition.body,
+        bound.as_ref(),
+        environment,
+        evaluator,
+        depth + 1,
+    );
+    Some(match (drawn_argument, failure) {
+        (Some(range), None) => Some(ActionSplitFailure::DrawnArgument(range)),
+        (Some(_), Some(_)) => Some(ActionSplitFailure::UnknownArgument(SHOWN_ARGUMENT)),
+        (None, Some(failure @ ActionSplitFailure::UnknownArgument(_))) => Some(failure),
+        (None, Some(_)) => Some(ActionSplitFailure::Constant),
+        (None, None) => None,
+    })
 }
 
 fn is_unfailing_argument(
@@ -4675,6 +4806,7 @@ pub fn get_constant_predicates(
         let definition = get_definition(&name, environment)?;
         let is_evaluated = matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
             && facts.is_constant_level(definition, environment)
+            && crate::startup::get_definition_level_bound(environment, definition) == 0
             && !matches!(
                 definition.body.kind,
                 ExpressionKind::Number { .. } | ExpressionKind::String { .. }

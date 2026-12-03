@@ -275,6 +275,10 @@ fn encode_here(ir: &Ir) -> Vec<u8> {
             }
         }
     }
+    if let Some(range) = startup.drawn_action_argument {
+        words.push(-3);
+        words.extend(range_words(Some(range)));
+    }
     if let Some(effects) = &startup.split_effects {
         words.push(-2);
         for state in [effects.random_before, effects.random_after] {

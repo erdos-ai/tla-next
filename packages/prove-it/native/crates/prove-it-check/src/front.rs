@@ -23,6 +23,7 @@ pub enum Read {
 
 pub struct Failure {
     pub sany: String,
+    pub prints: Vec<String>,
     pub warnings: Vec<StartupMessage>,
     pub error: Option<CodedError>,
     pub exception: Option<String>,
@@ -258,6 +259,7 @@ pub fn read_front(
         if sany.is_failed {
             return Ok(Read::Failed(Failure {
                 sany: sany.text,
+                prints: Vec::new(),
                 warnings: Vec::new(),
                 error: None,
                 exception: sany.exception,
@@ -293,6 +295,7 @@ pub fn read_front(
             .lines()
             .filter_map(|line| line.strip_prefix("Semantic processing of module "))
             .collect();
+        module_source_reads.finish_semantic_processing(requested_modules.iter().copied());
         let has_standard_classes = origin.is_closed_for(requested_modules);
         let default_strings_origin = has_default_strings_origin(&origin);
         if !host.is_complete() {
@@ -332,6 +335,7 @@ pub fn read_front(
             };
             return Ok(Read::Failed(Failure {
                 sany: sany.text,
+                prints: Vec::new(),
                 warnings: Vec::new(),
                 error: Some(coded),
                 exception: None,
@@ -410,7 +414,7 @@ pub fn read_front(
                 &visible,
             )
         });
-        let (warnings, error) = match legacy_error.map_or_else(
+        let error = match legacy_error.map_or_else(
             || {
                 lower(
                     model_sources.as_ref(),
@@ -454,8 +458,15 @@ pub fn read_front(
             }
             Ok(None) => unreachable!("normal lowering returns a model"),
             Err(FrontError::NotYet(reason)) => return Err(reason),
-            Err(FrontError::Warned(warnings, error)) => (warnings, *error),
-            Err(error) => (Vec::new(), error),
+            Err(error) => error,
+        };
+        let (prints, error) = match error {
+            FrontError::Printed(prints, error) => (prints, *error),
+            error => (Vec::new(), error),
+        };
+        let (warnings, error) = match error {
+            FrontError::Warned(warnings, error) => (warnings, *error),
+            error => (Vec::new(), error),
         };
         if let Some(first_line) = appended_line
             && !sany.is_failed
@@ -473,9 +484,10 @@ pub fn read_front(
             _ if sany.is_warned || !host.is_plain() => None,
             FrontError::Evaluation(message) if message.starts_with("Integer overflow: ") => None,
             _ if get_rejected_literal(&error).is_some() => None,
-            _ if model_sources
-                .as_ref()
-                .is_some_and(|sources| may_print_constant_definitions(sources, config_text)) =>
+            _ if prints.is_empty()
+                && model_sources.as_ref().is_some_and(|sources| {
+                    may_print_constant_definitions(sources, config_text)
+                }) =>
             {
                 Some(Thrown::NotNative(
                     "what the spec prints as TLC computes its constants",
@@ -488,6 +500,7 @@ pub fn read_front(
         };
         Ok(Read::Failed(Failure {
             sany: sany.text,
+            prints,
             warnings,
             error: Some(coded),
             exception: None,

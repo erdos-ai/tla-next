@@ -144,6 +144,7 @@ pub struct Startup {
 /// A compiled configuration predicate, with the kind and name TLC prints in its diagnostics.
 pub struct StartupPredicate {
     pub evaluate: Eval,
+    pub construction: tla_values::print::Construction,
     pub form: PredicateForm,
     pub kind: String,
     pub name: String,
@@ -159,6 +160,7 @@ pub struct StartupPredicate {
 pub struct StartupDefinition {
     pub evaluate: Eval,
     pub is_retried: bool,
+    pub is_closed: bool,
     pub is_direct_infinite_operation: bool,
     pub has_failing_set_print: bool,
     pub is_warning_only: bool,
@@ -1161,6 +1163,7 @@ fn named(kind: &str, ir: &Ir, name: &ConfigName) -> Result<Index, CompileError> 
 
 fn compile_conjunct(
     compiler: &mut Compiler<'_>,
+    ir: &Ir,
     conjunct: Conjunct,
     can_print: bool,
 ) -> Result<Compiled, CompileError> {
@@ -1169,6 +1172,14 @@ fn compile_conjunct(
         Conjunct::Node(node) => (Root::Expression(node), None),
         Conjunct::Scoped(node, scope) => (Root::Expression(node), Some(scope)),
     };
+    if let Root::Expression(node) = root
+        && ir.starts_with_endless_thunk(node)
+    {
+        return Ok(crate::compile::leaf(
+            crate::compile::eval(|_| Err(Bail(crate::machine::TOO_DEEP))),
+            Default::default(),
+        ));
+    }
     compiler.compile_scoped(root, scope, can_print)
 }
 
@@ -1294,6 +1305,11 @@ impl EngineContext {
     /// TypeScript engine's, since the native engine leaves printing to the interpreter.
     pub fn build(compiler: &mut Compiler<'_>, ir: &Ir) -> Result<EngineContext, CompileError> {
         let model = &ir.model;
+        if model.startup.drawn_action_argument.is_some() && model.startup.split_effects.is_none() {
+            return Err(CompileError::Decline(
+                "a draw in an action argument that was not evaluated at startup".into(),
+            ));
+        }
         let width = ir.variables.len();
         let startup = Startup {
             substitutes: model
@@ -1330,7 +1346,8 @@ impl EngineContext {
                 .definitions
                 .iter()
                 .map(|&index| {
-                    let is_retried = compiler.is_retried_at_use(index);
+                    let is_closed = compiler.has_closed_startup_body(index);
+                    let is_retried = compiler.is_retried_at_use(index, is_closed);
                     let has_failing_set_print = compiler.has_failing_set_print(index);
                     let is_direct_infinite_operation =
                         compiler.has_direct_infinite_operation(index);
@@ -1340,6 +1357,7 @@ impl EngineContext {
                         return Ok(StartupDefinition {
                             evaluate,
                             is_retried: false,
+                            is_closed: false,
                             is_direct_infinite_operation: false,
                             has_failing_set_print: false,
                             is_pure_print: false,
@@ -1358,6 +1376,7 @@ impl EngineContext {
                         return Ok(StartupDefinition {
                             evaluate: crate::compile::eval(|_| Ok(TRUE)),
                             is_retried: false,
+                            is_closed: false,
                             is_direct_infinite_operation: false,
                             has_failing_set_print: false,
                             is_pure_print: false,
@@ -1375,6 +1394,7 @@ impl EngineContext {
                             once: compiler.startup_once(index),
                             evaluate: compiled.eval,
                             is_retried,
+                            is_closed,
                             is_direct_infinite_operation,
                             has_failing_set_print,
                             is_pure_print,
@@ -1426,6 +1446,7 @@ impl EngineContext {
                         .compile_root_printing(Root::Definition(predicate.definition), true)
                         .map(|compiled| StartupPredicate {
                             evaluate: compiled.eval,
+                            construction: compiler.startup_construction(predicate.definition),
                             form: predicate.form,
                             kind: ir.texts[predicate.kind as usize].to_string(),
                             name: ir.texts[predicate.name as usize].to_string(),
@@ -1602,7 +1623,7 @@ impl EngineContext {
         let invariant_conjuncts = conjuncts.found;
         let mut invariants = invariant_conjuncts
             .iter()
-            .map(|&conjunct| compile_conjunct(compiler, conjunct, printed.contains(&conjunct)))
+            .map(|&conjunct| compile_conjunct(compiler, ir, conjunct, printed.contains(&conjunct)))
             .collect::<Result<Vec<Compiled>, CompileError>>()?;
         let is_next_read = invariants
             .iter()
@@ -1683,7 +1704,7 @@ impl EngineContext {
         let mut printed = HashSet::new();
         for (owner, constraint) in model.constraints.iter().enumerate() {
             let root = Conjunct::Named(named("constraint", ir, constraint)?);
-            if compiler.is_native && compile_conjunct(compiler, root, true)?.is_printing() {
+            if compiler.is_native && compile_conjunct(compiler, ir, root, true)?.is_printing() {
                 printed.insert(root);
                 conjuncts.add(root);
             } else {
@@ -1701,7 +1722,8 @@ impl EngineContext {
             .found
             .into_iter()
             .map(|conjunct| {
-                compile_conjunct(compiler, conjunct, printed.contains(&conjunct)).map(|compiled| {
+                let can_print = printed.contains(&conjunct);
+                compile_conjunct(compiler, ir, conjunct, can_print).map(|compiled| {
                     let is_alone = is_next_read || !compiled.footprint.primes.is_empty();
                     Predicate {
                         vars: if is_debugged {

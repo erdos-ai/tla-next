@@ -1820,6 +1820,9 @@ pub(super) fn create_grammar() -> Grammar {
         exit(|frame, state| {
             let node = frame.heirs.first()?.clone();
             let void = state.operators.void.clone();
+            if let Some(interned) = &mut state.interned {
+                interned.push(void.name.clone());
+            }
             state.operator_stacks.last_mut()?.push(StackElement {
                 node,
                 operator: Some(void),

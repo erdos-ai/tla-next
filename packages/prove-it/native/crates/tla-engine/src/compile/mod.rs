@@ -349,9 +349,19 @@ impl Filter {
     }
 }
 
+type JsonWriter =
+    Arc<dyn Fn(&mut Machine<'_>, bool, usize, &mut Vec<u16>) -> Outcome<()> + Send + Sync>;
+
+struct JsonSource {
+    evaluate: Eval,
+    write: JsonWriter,
+}
+
 #[derive(Clone)]
 pub struct Compiled {
     pub(crate) eval: Eval,
+    // An evaluator wrapping or replacing this read may change which value is written.
+    json_read: Option<Arc<JsonSource>>,
     pub footprint: Footprint,
     pub(crate) is_costly: bool,
     /// For a set: whether TLC's value is a normalized set, enumerated in its order.
@@ -415,6 +425,18 @@ pub struct Compiled {
 }
 
 impl Compiled {
+    fn deserialized_json(&self) -> Option<JsonWriter> {
+        let source = self.json_read.as_ref()?;
+        Arc::ptr_eq(&self.eval, &source.evaluate).then(|| source.write.clone())
+    }
+
+    fn set_json_writer(&mut self, write: JsonWriter) {
+        self.json_read = Some(Arc::new(JsonSource {
+            evaluate: self.eval.clone(),
+            write,
+        }));
+    }
+
     pub(crate) fn may_be_infinite(&self) -> bool {
         self.infinite.is_some() || self.has_infinite_part
     }
@@ -622,6 +644,7 @@ impl Compiled {
 pub(crate) fn leaf(eval: Eval, footprint: Footprint) -> Compiled {
     Compiled {
         eval,
+        json_read: None,
         footprint,
         is_costly: false,
         is_normalized: true,
@@ -1867,7 +1890,7 @@ impl<'a> Compiler<'a> {
         let once = self.allocate_once();
         let inner = compiled.eval.clone();
         let warning_sensitive = compiled.footprint.slots.contains(&WARNING_SLOT);
-        Compiled {
+        let mut kept = Compiled {
             is_costly: false,
             is_constant,
             ..compiled.with_eval(eval(move |machine| {
@@ -1877,7 +1900,11 @@ impl<'a> Compiler<'a> {
                     machine.once(once, &inner)
                 }
             }))
+        };
+        if let Some(render) = compiled.deserialized_json() {
+            kept.set_json_writer(render);
         }
+        kept
     }
 
     fn cached_in_epoch(&mut self, compiled: Compiled) -> Compiled {
@@ -2585,7 +2612,7 @@ impl<'a> Compiler<'a> {
                                 self.are_arguments_effect_free(args, context)
                             }
                     }
-                    Resolution::Builtin(_) if self.is_eager_json_print(node) => true,
+                    Resolution::Builtin(_) if self.is_eager_method_print(node) => true,
                     Resolution::Builtin(index)
                         if self.ir.builtins[index as usize].flags & Builtin::TABLE != 0
                             && matches!(args.as_slice(), [arg] if self.is_eager_print_operand(*arg)) => true,
@@ -3159,6 +3186,31 @@ impl<'a> Compiler<'a> {
         children
     }
 
+    pub(crate) fn has_closed_startup_body(&self, index: Index) -> bool {
+        let body = self.definition(self.ir.definitions[index as usize]).body;
+        let mut pending = vec![body];
+        let mut seen = HashSet::new();
+        while let Some(node) = pending.pop() {
+            let (node, kind) = self.node(node);
+            if !seen.insert(node) {
+                continue;
+            }
+            match kind {
+                NodeKind::Number(_) | NodeKind::String(_) => {}
+                NodeKind::If { .. } | NodeKind::And(_) | NodeKind::Or(_) => {}
+                NodeKind::Apply { name, .. } | NodeKind::Identifier(name)
+                    if matches!(name.resolution, Resolution::Builtin(index)
+                        if self.is_plain_builtin(name, self.builtin_name(index))
+                            && !EFFECT_BUILTINS.contains(&self.builtin_name(index))
+                            && (pruned::is_steady_builtin(self.builtin_name(index))
+                                || self.builtin_name(index) == "Assert")) => {}
+                _ => return false,
+            }
+            pending.extend(kind.children());
+        }
+        true
+    }
+
     /// Whether TLC, having failed to compute a startup definition (`processConstantDefns` swallows
     /// what it throws and keeps the definition as an operator), evaluates it again where it is used
     /// as the engine's evaluation at the use does, should no effect run before it fails: an
@@ -3167,14 +3219,14 @@ impl<'a> Compiler<'a> {
     /// drawing or setting a register, which the search sees run, nor has a value TLC may keep
     /// lazy, which may fail only where TLC applies it. An INSTANCE's copy with substitutions, which
     /// may fail in a substitute, and one that names such a copy, read what the state may hold.
-    pub(crate) fn is_retried_at_use(&self, index: Index) -> bool {
+    pub(crate) fn is_retried_at_use(&self, index: Index, is_closed: bool) -> bool {
         let definition = self.definition(self.ir.definitions[index as usize]);
         let is_print_t = matches!(self.node(definition.body).1,
             NodeKind::Apply { name, .. }
                 if !name.is_local && matches!(name.resolution,
                     Resolution::Builtin(index) if self.builtin_name(index) == "PrintT"));
         matches!(&definition.form, DefinitionForm::Operator(params) if params.is_empty())
-            && definition.flags & Definition::SUBSTITUTED == 0
+            && (definition.flags & Definition::SUBSTITUTED == 0 || is_closed)
             && self.is_repeatable(
                 definition.body,
                 &mut HashSet::new(),
@@ -5316,6 +5368,11 @@ impl<'a> Compiler<'a> {
             | NodeKind::Case { .. }
             | NodeKind::And(_)
             | NodeKind::Or(_) => recurse(self.children(node), seen),
+            NodeKind::SetFilter { bound, .. }
+                if !is_rebuilt && self.is_set_enumeration_value(node, &mut HashSet::new()) =>
+            {
+                self.has_deferred_effect(bound.set, effectful, false, seen)
+            }
             NodeKind::Identifier(name) if name.is_local => false,
             NodeKind::Identifier(name) | NodeKind::Apply { name, .. } if !name.is_local => {
                 let args = match self.node(node).1 {
@@ -7042,7 +7099,18 @@ impl<'a> Compiler<'a> {
                 .truncate(is_named("TRUNCATE_EXISTING"))
                 .append(is_named("APPEND"));
         }
-        Some(TextWrite { open })
+        let assumption = self.startup_descent.as_ref().and_then(|descent| {
+            let &call = descent.path.last()?;
+            let &root = descent.path.first()?;
+            (descent.strays == 0
+                && matches!(self.node(call).1, NodeKind::Apply { args, .. } if args.get(2) == Some(&options))
+                && descent.path.windows(2).all(|pair| {
+                    pair[0] == pair[1] || matches!(self.node(pair[0]).1, NodeKind::And(items) if items.iter().any(|&child| self.node(child).0 == pair[1]))
+                })
+                && self.ir.model.startup.assumptions.iter().any(|&(node, _)| self.node(node).0 == root))
+                .then_some(root)
+        });
+        Some(TextWrite { open, assumption })
     }
 
     // A RECURSIVE definition without parameters that names itself in its body, which TLC
@@ -8043,6 +8111,7 @@ pub(crate) fn call_recursive_element(
 /// How `Json.textSerialize` opens its file, for the NDJSON it writes there.
 struct TextWrite {
     open: std::fs::OpenOptions,
+    assumption: Option<NodeId>,
 }
 
 impl TextWrite {
@@ -8081,7 +8150,16 @@ impl TextWrite {
                 "unsupported: IOUtils's Serialize of a file that can't be read before it is written",
             ));
         }
-        let mut file = self.open.open(path).map_err(|_| Bail(TEXT_SERIALIZED))?;
+        let mut file = self.open.open(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && let Some(node) = self.assumption
+                && let Some(path) = path.to_str()
+                && (!cfg!(windows) || !path.contains('/'))
+            {
+                machine.existing_serialize_file = Some((node, path.to_owned()));
+            }
+            Bail(TEXT_SERIALIZED)
+        })?;
         std::io::Write::write_all(&mut file, text.as_bytes())
             .map_err(|_| Bail("unsupported: IOUtils's Serialize that fails to write"))?;
         Ok(TRUE)

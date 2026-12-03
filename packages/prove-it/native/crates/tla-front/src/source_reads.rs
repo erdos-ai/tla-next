@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::TlcVersion;
 
@@ -15,6 +15,7 @@ enum Observation {
 #[derive(Default)]
 pub struct ModuleSourceReads {
     observations: RefCell<HashMap<String, Observation>>,
+    processed: RefCell<HashSet<String>>,
 }
 
 impl ModuleSourceReads {
@@ -32,6 +33,31 @@ impl ModuleSourceReads {
                 observations.insert(name.to_owned(), next);
             }
         }
+    }
+
+    /// Call once SANY finishes, before model linking reads any source.
+    pub fn finish_semantic_processing<'a>(&self, modules: impl IntoIterator<Item = &'a str>) {
+        let observations = self.observations.borrow();
+        self.processed.borrow_mut().extend(
+            modules
+                .into_iter()
+                .filter(|name| {
+                    matches!(
+                        observations.get(*name),
+                        Some(Observation::Text(_) | Observation::Absent)
+                    )
+                })
+                .map(str::to_owned),
+        );
+    }
+
+    pub(crate) fn processed_source(&self, module: &str, source: Option<&str>) -> bool {
+        self.processed.borrow().contains(module)
+            && match (self.observations.borrow().get(module), source) {
+                (Some(Observation::Absent), None) => true,
+                (Some(Observation::Text(read)), Some(text)) => read == text,
+                _ => false,
+            }
     }
 
     /// The caller supplies actual successful standard-shortcut construction events, including
@@ -80,6 +106,21 @@ mod tests {
         let reads = ModuleSourceReads::default();
         reads.record("TLC", Ok(Some("---- MODULE TLC ----\nFoo == TRUE\n====")));
         assert!(!reads.canonical_or_absent(["TLC"], TlcVersion::Master));
+    }
+
+    #[test]
+    fn a_linked_replacement_must_match_the_successful_semantic_read() {
+        let reads = ModuleSourceReads::default();
+        reads.record("TLC", Ok(Some("custom")));
+        assert!(!reads.processed_source("TLC", Some("custom")));
+        reads.finish_semantic_processing(["TLC", "Json"]);
+        assert!(reads.processed_source("TLC", Some("custom")));
+        assert!(!reads.processed_source("TLC", Some("other")));
+        reads.record("Json", Ok(None));
+        assert!(!reads.processed_source("Json", None));
+        reads.record("TLC", Ok(Some("other")));
+        assert!(!reads.processed_source("TLC", Some("custom")));
+        assert!(!reads.processed_source("TLC", Some("other")));
     }
 
     #[test]

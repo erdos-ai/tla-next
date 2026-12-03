@@ -42,6 +42,7 @@ pub enum Intrinsic {
     Any,
     DefnsBuiltin,
     IndexedBoolean,
+    IndexedLiteral,
     /// The Java method of a standard module TLC's jar holds, bound to the definition of a file
     /// of the user's that replaces the module (`processModuleOverrides`).
     StandardMethod,
@@ -155,6 +156,8 @@ pub struct Environment {
     pub builtins: OrderedMap<Name, Builtin>,
     pub(crate) operator_objects: TableObjects,
     standard_shortcut_modules: Vec<Name>,
+    user_replaced_modules: Vec<Name>,
+    linked_standard_sources: FastSet<Name>,
     json_source_opcodes: OrderedMap<Name, JsonSourceOpcode>,
     pub(crate) pinned_standard_sources: bool,
     /// The text each module the linker parsed was read from, by the module's name, which its
@@ -200,6 +203,7 @@ pub struct Environment {
     /// except a module an INSTANCE gives parameters to; empty for a spec linked without a
     /// configuration.
     pub startup_definitions: Vec<Rc<Definition>>,
+    pub computed_table_copies: FastSet<Name>,
     /// The definitions `processConstantDefns` looks up again for a module whose context holds
     /// them from a module it extends (`ModuleNode.getOpDefs`), each with how many of
     /// `startup_definitions` TLC takes up before that module's: TLC evaluates one again there,
@@ -244,6 +248,19 @@ pub struct Environment {
 }
 
 impl Environment {
+    pub(crate) fn is_packaged_json(&self, key: &Name, builtin: &Builtin) -> bool {
+        self.has_json_source_opcode(key, &builtin.name)
+            && self.pinned_standard_sources
+            && self.operator_objects.is_complete
+            && builtin.flags & !(tla_ir::Builtin::STATE_LEVEL as u32) == 0
+            && builtin.arity == 1
+            && builtin.table.is_none()
+            && self
+                .modules
+                .iter()
+                .all(|module| !crate::model::has_unlinked_instances(module))
+    }
+
     pub(crate) fn has_json_source_opcode(&self, key: &Name, shown: &str) -> bool {
         let direct = self.json_source_opcodes.get(key).copied();
         let alias = self
@@ -257,6 +274,95 @@ impl Environment {
         direct
             .or(alias)
             .is_some_and(|opcode| opcode.name() == shown)
+    }
+
+    /// TLAClass uses a dotted resolver marker to choose the directory, then loads the packaged
+    /// binary name. Certify property bounds only if the indexed methods are unreachable even
+    /// when the same index is installed at its packaged location.
+    pub(crate) fn properties_ignore_orphan_index(
+        &self,
+        origin: &crate::model::ModelOrigin<'_>,
+        config: &ModelConfig,
+        version: TlcVersion,
+        load_class: &ClassLoader<'_>,
+    ) -> bool {
+        use crate::model::ClassOrigin;
+        const MARKER: &str = "tlc2.overrides.TLCOverrides";
+        const PACKAGED: &str = "tlc2/overrides/TLCOverrides";
+        if config.properties.is_empty()
+            || !config.constants.is_empty()
+            || !config.substitutions.is_empty()
+            || !origin.single_class_directory
+            || (origin.class_origin)(MARKER) != ClassOrigin::Present
+            || !self.has_pinned_standard_sources(origin, version)
+            || crate::java_parent::class_origin(
+                crate::java_parent::ParentProfile::ModeledTlcMasterJdk21,
+                version,
+                MARKER,
+            ) != ClassOrigin::Absent
+            || !origin.is_closed_except(self.module_texts.keys().map(|name| &**name), &[MARKER])
+        {
+            return false;
+        }
+        let Some(marker) = load_class(MARKER) else {
+            return false;
+        };
+        let Ok(targets) = crate::java_overrides::get_index_targets(&|name| {
+            if name == PACKAGED {
+                Some(marker.clone())
+            } else {
+                load_class(name)
+            }
+        }) else {
+            return false;
+        };
+        let mut keys = FastSet::default();
+        let facts = crate::dependencies::create_definition_facts(self);
+        for target in targets {
+            let Some(symbol) = self.root_symbols.get(target.identifier.as_str()) else {
+                return false;
+            };
+            let Some(definition) = self.definitions.get(&symbol.key) else {
+                return false;
+            };
+            if !target.is_lazy
+                || target.arity != Some(symbol.arity)
+                || symbol
+                    .range
+                    .as_ref()
+                    .is_none_or(|range| *range.module != target.module)
+                || facts.is_impure_definition(definition, self)
+                || facts.may_warn_definition(definition, self)
+            {
+                return false;
+            }
+            keys.extend(
+                self.definitions
+                    .iter()
+                    .filter(|(_, candidate)| candidate.location == definition.location)
+                    .map(|(name, _)| name.clone()),
+            );
+        }
+        if keys.is_empty() || get_configured_names(config).any(|name| keys.contains(name)) {
+            return false;
+        }
+        keys.extend(
+            ["TLCGet", "TLCEvalDefinition", "TLCDefByName"]
+                .into_iter()
+                .map(Rc::from),
+        );
+        let expressions = self
+            .definitions
+            .values()
+            .chain(&self.startup_definitions)
+            .flat_map(get_definition_expressions)
+            .chain(
+                self.assumptions
+                    .iter()
+                    .map(|assumption| assumption.expression.clone()),
+            )
+            .collect::<Vec<_>>();
+        !references_shown(&expressions, &keys, &self.definitions, &|_| false)
     }
 
     pub(crate) fn unused_standard_override(
@@ -277,6 +383,7 @@ impl Environment {
         let mut external = self
             .standard_shortcut_modules
             .iter()
+            .chain(&self.user_replaced_modules)
             .filter(|name| (origin.class_origin)(name) == ClassOrigin::Present);
         let module = external.next()?;
         if external.next().is_some() {
@@ -290,6 +397,7 @@ impl Environment {
             ("Naturals", "Nat") => self
                 .standard_shortcut_modules
                 .iter()
+                .chain(&self.user_replaced_modules)
                 .any(|name| &**name == "Integers"),
             _ => false,
         };
@@ -349,7 +457,19 @@ impl Environment {
                 reads.canonical_or_absent(
                     self.standard_shortcut_modules.iter().map(|name| &**name),
                     version,
-                )
+                ) && self
+                    .linked_standard_sources
+                    .iter()
+                    .all(|name| reads.processed_source(name, None))
+                    && self.user_replaced_modules.iter().all(|name| {
+                        reads.canonical_or_absent([&**name], version)
+                            || !self.linked_standard_sources.is_empty()
+                                && self
+                                    .module_texts
+                                    .get(name)
+                                    .and_then(Option::as_deref)
+                                    .is_some_and(|text| reads.processed_source(name, Some(text)))
+                    })
             })
     }
 
@@ -673,6 +793,7 @@ struct Linker<'a> {
     builtins: RefCell<OrderedMap<Name, Builtin>>,
     builtin_java_methods: RefCell<OrderedMap<Name, Name>>,
     user_replaced_modules: RefCell<Vec<Name>>,
+    standard_sources_to_link: RefCell<FastSet<Name>>,
     standard_exports: RefCell<FastMap<Name, Rc<Symbols>>>,
     packaged_methods: RefCell<Vec<PackagedMethod>>,
     json_source_opcodes: RefCell<OrderedMap<Name, JsonSourceOpcode>>,
@@ -817,6 +938,26 @@ impl Environment {
             return None;
         }
         get_standard_module_definition(name).map(|(_, definition)| definition)
+    }
+
+    pub(crate) fn is_unbound_constant(&self, expression: &Expr, key: &Name) -> bool {
+        let ExpressionKind::Identifier { name, .. } = &expression.kind else {
+            return false;
+        };
+        !expression.is_locally_resolved()
+            && !self.constants.contains_key(key)
+            && !self.substitutions.contains_key(key)
+            && !self.definitions.contains_key(key)
+            && !self.builtins.contains_key(key)
+            && expression.location.range.as_ref().is_some_and(|range| {
+                self.modules.iter().any(|module| {
+                    module.name == range.module
+                        && module
+                            .constants
+                            .iter()
+                            .any(|decl| decl.name == *name && decl.arity == 0)
+                })
+            })
     }
 
     pub fn is_substituted(&self, definition: &Rc<Definition>) -> bool {
@@ -1121,6 +1262,25 @@ impl Linker<'_> {
                     })
             })
         {
+            if (&**name == "Json"
+                || &**name == "TLCExt"
+                    && self
+                        .options
+                        .linked_extendees
+                        .contains(&crate::model::TRACE_MODULE))
+                && self.options.version == TlcVersion::Master
+                && self.options.origin.is_some_and(|origin| {
+                    origin.is_closed_for([&**name])
+                        && origin
+                            .module_source_reads
+                            .is_some_and(|reads| reads.processed_source(name, None))
+                })
+            {
+                self.standard_sources_to_link
+                    .borrow_mut()
+                    .insert(name.clone());
+                return Ok(None);
+            }
             return Err(FrontError::NotYet(format!(
                 "a standard module that uses a module a file of the user's replaces: {name}"
             )));
@@ -1169,6 +1329,14 @@ impl Linker<'_> {
 
     fn load_module(&self, name: &Name, importer: &str) -> Result<Rc<Module>> {
         let source = (self.options.load_module)(name)
+            .or_else(|| {
+                self.standard_sources_to_link
+                    .borrow()
+                    .contains(name)
+                    .then(|| crate::get_standard_module(name, self.options.version))
+                    .flatten()
+                    .map(str::to_owned)
+            })
             .or_else(|| {
                 standard_modules::BUNDLED
                     .iter()
@@ -1700,6 +1868,20 @@ impl Linker<'_> {
             }
             extended.push(linked);
         }
+        // ParameterizedSpecObj loads the trace module before the root. Its declarations
+        // enter the external module table, but only written EXTENDS enter the root's scope.
+        if Rc::ptr_eq(parsed, &self.root)
+            && self
+                .options
+                .linked_extendees
+                .contains(&crate::model::TRACE_MODULE)
+        {
+            let name = Name::from(crate::model::TRACE_MODULE);
+            self.standard_sources_to_link
+                .borrow_mut()
+                .insert(name.clone());
+            self.get_linked_module(&name, &parsed.name)?;
+        }
         let bound = Rc::new(visible.clone());
         let declaration_symbol = |declaration: &Declaration, kind: SymbolKind| ModuleSymbol {
             key: declaration.name.clone(),
@@ -2207,8 +2389,9 @@ impl Linker<'_> {
         let Ok([target]) = self.loaded_index_targets(load) else {
             return;
         };
-        let Some(integer) = target
-            .returned_integer
+        let Some(crate::java_overrides::JavaLiteral::Integer(integer)) = target
+            .returned_literal
+            .as_ref()
             .filter(|_| target.is_lazy && target.arity == Some(0))
         else {
             return;
@@ -2234,7 +2417,7 @@ impl Linker<'_> {
         let key = self.create_name(&symbol.key);
         let expr = Expression::new(
             ExpressionKind::Number {
-                value: f64::from(integer),
+                value: f64::from(*integer),
                 text: Rc::from(integer.to_string()),
             },
             instance.location.clone(),
@@ -2285,25 +2468,10 @@ impl Linker<'_> {
             Some(nested) => nested,
             None => self.get_linked_module(&instance.module, &module.name)?,
         };
-        // For an unnamed LOCAL INSTANCE of a module without parameters, SANY's
-        // `Generator.generateInstance` makes a new OpDefNode of each definition (`if (localness)`),
-        // which TLC's `processConstantDefns` computes again in the instantiating module, where an
-        // unnamed INSTANCE that isn't LOCAL shares the module's own. The front end doesn't order
-        // those copies, so it takes them as it takes an inner module's. `SymbolTable.addSymbol`
-        // keeps a name the instantiating module already binds to a definition of the same
-        // module, as an earlier EXTENDS or INSTANCE of it does, and drops the copy.
-        if instance.is_local
+        let copies_local_definitions = instance.is_local
             && instance.name.is_none()
             && linked.constants.is_empty()
-            && linked.variables.is_empty()
-            && linked.exported.iter().any(|(name, symbol)| {
-                symbol.kind == SymbolKind::Definition && !context.imported.contains_key(name)
-            })
-        {
-            self.unordered_instancees
-                .borrow_mut()
-                .insert(instance.module.clone());
-        }
+            && linked.variables.is_empty();
         for name in &linked.facts {
             context.facts.borrow_mut().insert(match &instance.name {
                 None => name.clone(),
@@ -2492,9 +2660,12 @@ impl Linker<'_> {
             &linked.exported,
             &declarations,
             &mut |key, name| {
-                let copy = match instance.name {
-                    None => instantiator.get_key(key)?,
-                    Some(_) => instantiator.get_qualified_key(key)?,
+                let copy = if instance.name.is_some()
+                    || copies_local_definitions && !context.imported.contains_key(name)
+                {
+                    instantiator.get_qualified_key(key)?
+                } else {
+                    instantiator.get_key(key)?
                 };
                 if has_declarations {
                     self.instance_actions.borrow_mut().insert(
@@ -2621,7 +2792,17 @@ impl Linker<'_> {
                         range: None,
                         ..location.clone()
                     };
-                    let replacement = if is_parameter_dependent(declaration) {
+                    let value = get_replacement(declaration);
+                    let direct = self.options.config.specification.is_some()
+                        && declaration.arity == 0
+                        && matches!(&value.kind, ExpressionKind::Identifier { name, .. }
+                            if instance.params.iter().any(|p| p.arity == 0 && p.name == *name));
+                    let replacement = if direct {
+                        local_identifier(
+                            value.reference().expect("a parameter name"),
+                            &value.location,
+                        )
+                    } else if is_parameter_dependent(declaration) {
                         let call = apply(
                             name,
                             local_arguments(&instance.params, &unwritten),
@@ -3027,6 +3208,7 @@ fn create_linker<'a>(
         ),
         standard_exports: RefCell::default(),
         user_replaced_modules: RefCell::default(),
+        standard_sources_to_link: RefCell::default(),
         packaged_methods: RefCell::default(),
         json_source_opcodes: RefCell::default(),
         linked_modules: RefCell::default(),
@@ -3307,6 +3489,7 @@ fn reject_class_overrides(
 
 #[derive(Default)]
 struct IndexReplaced {
+    literal_values: OrderedMap<Name, ConfigValue>,
     builtins: FastMap<Name, (String, bool)>,
     definitions: FastMap<Name, (String, bool)>,
     global: FastMap<Name, (String, bool)>,
@@ -3555,6 +3738,74 @@ fn decline_index_overrides(
                 "an operator a TLCOverrides index's Java class replaces: {label}"
             )));
         }
+        let literal = target
+            .returned_literal
+            .as_ref()
+            .filter(|_| linker.allows_index_literal());
+        if let Some(literal) = literal
+            && config.constants.is_empty()
+            && config.substitutions.is_empty()
+            && builtins.iter().all(|key| key == &symbol.key)
+            && replaced.iter().all(|(key, _)| {
+                definitions
+                    .get(key)
+                    .zip(resolved.as_ref())
+                    .is_some_and(|(copy, original)| Rc::ptr_eq(copy, original))
+            })
+        {
+            use crate::java_overrides::JavaLiteral;
+            enum ResultBinding {
+                Constant(i32),
+                Method(Name),
+            }
+            let binding = match (symbol.arity, literal) {
+                (0, JavaLiteral::Integer(value)) => Some(ResultBinding::Constant(*value)),
+                (1.., JavaLiteral::Integer(value)) => {
+                    Some(ResultBinding::Method(value.to_string().into()))
+                }
+                (1.., JavaLiteral::Boolean(value)) => {
+                    Some(ResultBinding::Method(value.to_string().into()))
+                }
+                (1.., JavaLiteral::EmptySet) => Some(ResultBinding::Method("{}".into())),
+                _ => None,
+            };
+            if let Some(binding) = binding {
+                for key in builtins
+                    .into_iter()
+                    .chain(replaced.into_iter().map(|(key, _)| key))
+                {
+                    definitions.remove(&key);
+                    let (intrinsic, name, flags) = match &binding {
+                        ResultBinding::Method(result) => (
+                            Some(Intrinsic::IndexedLiteral),
+                            result.clone(),
+                            tla_ir::Builtin::INDEXED_LITERAL,
+                        ),
+                        ResultBinding::Constant(value) => {
+                            replaced_index
+                                .literal_values
+                                .insert(key.clone(), ConfigValue::Number(f64::from(*value)));
+                            (
+                                None,
+                                key.clone(),
+                                tla_ir::Builtin::DECLINED | tla_ir::Builtin::INDEX_REPLACED,
+                            )
+                        }
+                    };
+                    linker.construct_builtin(
+                        key,
+                        Builtin {
+                            intrinsic,
+                            name,
+                            arity: symbol.arity,
+                            flags: flags as u32,
+                            table: None,
+                        },
+                    );
+                }
+                continue;
+            }
+        }
         for key in builtins {
             if is_replaced {
                 replaced_index
@@ -3566,9 +3817,12 @@ fn decline_index_overrides(
                 .builtins
                 .insert(key, (label.clone(), target.is_quiet));
         }
-        let returned = target
-            .returned_boolean
-            .filter(|_| linker.allows_index_literal());
+        let returned = match literal {
+            Some(crate::java_overrides::JavaLiteral::Boolean(value)) if symbol.arity == 0 => {
+                Some(*value)
+            }
+            _ => None,
+        };
         for (key, arity) in replaced {
             definitions.remove(&key);
             replaced_index
@@ -3639,7 +3893,7 @@ fn reject_index_builtins(
     let mut owned = IndexReplaced {
         builtins: replaced.builtins.clone(),
         definitions: replaced.definitions.clone(),
-        global: FastMap::default(),
+        ..IndexReplaced::default()
     };
     if is_instanced {
         owned.builtins.extend(replaced.global.clone());
@@ -3738,6 +3992,7 @@ fn check_body_evaluated_keys(
     environment: &mut Environment,
     config: &ModelConfig,
     body_evaluated: &FastMap<Name, (bool, Name)>,
+    literal_aliases: &FastSet<Name>,
 ) -> Result<()> {
     if body_evaluated.is_empty() {
         return Ok(());
@@ -3766,15 +4021,19 @@ fn check_body_evaluated_keys(
                     .iter()
                     .any(|other| other.module.is_none() && other.name == substitution.name))
         };
+    let checks_target = |substitution: &crate::config::Substitution| {
+        !is_shadowed(substitution)
+            && !literal_aliases.contains(&root_key(environment, &substitution.target))
+    };
     for substitution in &config.substitutions {
-        if !is_shadowed(substitution)
+        if checks_target(substitution)
             && body_evaluated.contains_key(&root_key(environment, &substitution.target))
         {
             return decline(&substitution.target);
         }
     }
     let mut shadowed_targets: FastMap<&str, usize> = FastMap::default();
-    for substitution in config.substitutions.iter().filter(|s| is_shadowed(s)) {
+    for substitution in config.substitutions.iter().filter(|s| !checks_target(s)) {
         *shadowed_targets
             .entry(substitution.target.as_str())
             .or_default() += 1;
@@ -4387,6 +4646,7 @@ fn link_environment_once(
         options
             .linked_extendees
             .iter()
+            .filter(|&&name| name != crate::model::TRACE_MODULE)
             .map(|&name| Name::from(name)),
     );
     let parsed = Rc::new(parsed);
@@ -4417,7 +4677,7 @@ fn link_environment_once(
             definitions.insert(name.clone(), definition);
         }
     }
-    let index_builtins = match options.load_class {
+    let mut index_builtins = match options.load_class {
         Some(load_class) => decline_index_overrides(
             &linker,
             options.config,
@@ -4497,6 +4757,47 @@ fn link_environment_once(
         .flat_map(|name| get_scoped_keys(name, None))
         .collect();
     let mut builtins = linker.builtins.take();
+    let closed_methods = std::cell::LazyCell::new(|| {
+        options.origin.is_some_and(|origin| {
+            origin
+                .parent_runtime
+                .in_profile(options.version, origin.java_profile)
+                == crate::model::ParentRuntime::ModeledTlcMasterJdk21
+                && origin.is_closed_for(external_modules.iter().map(|name| &**name))
+        })
+    });
+    for (module, linked) in linker.linked_modules.borrow().iter() {
+        if !BUILT_IN_CLASSES.contains(&&**module) {
+            continue;
+        }
+        for definition in &linked.module.definitions {
+            let name = &definition.name;
+            let Some(symbol) = linked.visible.get(name) else {
+                continue;
+            };
+            if symbol.kind != SymbolKind::Definition || symbol.arity != 0 {
+                continue;
+            }
+            let declared = Builtin {
+                intrinsic: None,
+                name: name.clone(),
+                arity: 0,
+                flags: 0,
+                table: None,
+            };
+            if let Some(method) = PackagedMethod::registered(module, declared)
+                && let Some(mismatch) = method.nullary_mismatch()
+                && *closed_methods
+                && !get_configured_names(config)
+                    .chain(config.constants.iter().map(|item| item.name.as_str()))
+                    .chain(config.substitutions.iter().map(|item| item.name.as_str()))
+                    .any(|selected| selected.rsplit('!').next() == Some(name))
+            {
+                builtins.insert(symbol.key.clone(), mismatch);
+                definitions.remove(&symbol.key);
+            }
+        }
+    }
     let original_builtins = builtins.clone();
     let json_source_opcodes = RefCell::new(linker.json_source_opcodes.take());
     let original_json_source_opcodes = json_source_opcodes.borrow().clone();
@@ -4608,7 +4909,7 @@ fn link_environment_once(
                     .map_or(0, |constant| constant.arity)
             }),
         };
-    let mut constants: OrderedMap<Name, ConfigValue> = OrderedMap::new();
+    let mut constants = std::mem::take(&mut index_builtins.literal_values);
     let mut operator_keys: FastSet<Name> = FastSet::default();
     let mut operator_constants: OrderedMap<Name, ConfigValue> = OrderedMap::new();
     let mut set_operator = |key: &Name,
@@ -5896,6 +6197,49 @@ fn link_environment_once(
         .flat_map(|item| get_scoped_keys(&item.name, item.module.as_deref()))
         .filter(|key| !global_keys.contains(key) && !hidden_scoped_keys.contains(key))
         .collect();
+    let prints_constant = |definition: &Definition| {
+        matches!(&definition.body.kind, ExpressionKind::Apply { operator, args, .. }
+            if &**operator == "PrintT" && !definition.body.is_locally_resolved()
+                && definition.body.reference().as_deref() == Some("PrintT")
+                && original_builtins.get(operator).is_some_and(|builtin| {
+                    builtin.intrinsic.is_none() && builtin.table.is_none()
+                        && builtin.flags & tla_ir::Builtin::EXTERNAL_CLASS as u32 == 0
+                })
+                && !pre_override_headers.contains_key(operator)
+                && !global_keys.contains(operator)
+                && !config.substitutions.iter().any(|item| item.name == **operator)
+                && !config.constants.iter().any(|item| item.name == **operator)
+                && matches!(args.as_slice(), [argument] if certainly_computes(argument, &[])))
+    };
+    // The root constants loop evaluates a substitute's copied body before the root definitions,
+    // then attaches its value to that copy. A nonliteral original body ignores the scoped table.
+    let computed_table_copies: FastSet<Name> = config
+        .substitutions
+        .iter()
+        .filter(|substitution| {
+            substitution.module.is_none()
+                && declared_constants.iter().any(|key| **key == *substitution.name)
+        })
+        .filter_map(|substitution| {
+            let key = get_root_key(&substitution.target);
+            let copies = linker.copy_sources.borrow();
+            let (source, prefix) = copies.get(&key)?;
+            let original = pre_override_headers.get(source)?;
+            let copy = pre_override_headers.get(&key)?;
+            let instancer = linker.instance_actions.borrow();
+            let module = &instancer.get(&key)?.location.range.as_ref()?.module;
+            (*module == root.name
+                && *prefix == 0
+                && scoped_table_keys.contains(source)
+                && !scoped_table_keys.contains(&key)
+                && !global_keys.contains(&key)
+                && matches!(&copy.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
+                && !matches!(original.body.kind, ExpressionKind::Number { .. } | ExpressionKind::Decimal { .. } | ExpressionKind::String { .. })
+                && (certainly_computes_definition(copy)
+                    || prints_constant(copy))
+            ).then_some(key)
+        })
+        .collect();
     let is_table_copy_shown = |substitution: &crate::config::Substitution, target: &Name| {
         let keys: FastSet<Name> =
             get_scoped_keys(&substitution.name, substitution.module.as_deref())
@@ -6055,6 +6399,7 @@ fn link_environment_once(
                               target: &Name|
      -> Result<()> {
         if !scoped_table_keys.contains(target)
+            && !computed_table_copies.contains(target)
             && is_copy_of_any(&linker.copy_sources.borrow(), target, &|key| {
                 scoped_table_keys.contains(key)
             })
@@ -6112,6 +6457,7 @@ fn link_environment_once(
     // TLC evaluates names T (but the configuration, whose selections take `def.getBody()`), the
     // substitution shows nowhere: `processConstantDefns` computes S through T as it starts,
     // which shows nothing where S has no effect, and every evaluation of T reads its body.
+    let mut startup_shadows = Vec::new();
     let inert_targets: FastSet<Name> = {
         let targets: FastSet<Name> = config
             .substitutions
@@ -6249,18 +6595,71 @@ fn link_environment_once(
                                     DefinitionKind::Operator { params, .. } if params.is_empty()
                                 )
                         });
-                    is_plain_body
+                    let root_body = |d: &Definition| {
+                        d.location.range.as_ref().is_some_and(|r| r.module == root.name)
+                    };
+                    let root_constant = |s: &crate::config::Substitution| {
+                        s.module.is_none() && declared_constants.iter().any(|k| **k == s.name)
+                    };
+                    let shadow = body_operators.get(target).and_then(|key| {
+                        let substitute = definitions.get(key)?;
+                        (prints_constant(substitute)
+                            && matches!(&substitute.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
+                            && !body_operators.contains_key(key)
+                            && !body_values.contains_key(key)
+                            && !global_keys.contains(key)
+                            && !references_key(&roots, key)
+                            && config.substitutions.iter()
+                                .filter(|s| get_root_key(&s.target) == *key).count() == 1
+                            && !config.substitutions.iter()
+                                .any(|s| get_root_key(&s.target) == *target && root_constant(s))
+                            && root_body(definition) && root_body(substitute))
+                            .then(|| substitute.clone())
+                    });
+                    let inert = is_plain_body
                         && entries == 1
                         && !has_value
                         && !is_copied
-                        && is_pure_substitute
-                        && !references_key(&roots, target)
+                        && !references_key(&roots, target);
+                    if inert && !is_pure_substitute && let Some(shadow) = shadow {
+                        startup_shadows.push((definition.clone(), shadow));
+                        return true;
+                    }
+                    inert && is_pure_substitute
                 })
                 .collect()
         }
     };
     for target in &inert_targets {
         body_operators.remove(target);
+    }
+    let cast_body: Name = Rc::from(tla_ir::Builtin::OPDEF_LITERAL);
+    let literal_aliases: FastSet<Name> = body_operators
+        .keys()
+        .filter(|key| {
+            definitions.get(*key).is_some_and(|definition| {
+                matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
+                    && matches!(
+                        definition.body.kind,
+                        ExpressionKind::Number { .. }
+                            | ExpressionKind::Decimal { .. }
+                            | ExpressionKind::String { .. }
+                    )
+            }) && !crate::lower::is_read_by_config(config, &|name| get_root_key(name) == **key)
+        })
+        .cloned()
+        .collect();
+    if !literal_aliases.is_empty() {
+        builtins.insert(
+            cast_body.clone(),
+            Builtin {
+                name: cast_body.clone(),
+                intrinsic: None,
+                flags: 0,
+                table: None,
+                arity: 0,
+            },
+        );
     }
     for substitution in config
         .substitutions
@@ -6269,6 +6668,17 @@ fn link_environment_once(
     {
         let target = get_root_key(&substitution.target);
         decline_table_copy(substitution, &target)?;
+        if literal_aliases.contains(&target)
+            && declared_constants
+                .iter()
+                .all(|constant| **constant != *substitution.name)
+            && !crate::lower::is_read_by_config(config, &|name| name == substitution.name)
+        {
+            for key in get_scoped_keys(&substitution.name, None) {
+                substitutions.insert(key, cast_body.clone());
+            }
+            continue;
+        }
         if is_copy_of_any(&linker.copy_sources.borrow(), &target, &|key| {
             body_operators.contains_key(key)
         }) {
@@ -6361,15 +6771,25 @@ fn link_environment_once(
                 body_evaluated_keys.insert(key.clone(), (is_plain, target.clone()));
             }
             if is_method_mismatch {
+                let arity = get_key_arity(&definitions, &key);
+                let known = if arity == 0
+                    && *closed_methods
+                    && let Some(crate::operator_tables::Object::Method(method)) =
+                        operator_objects.defns.get(&substitution.target[..])
+                {
+                    method.nullary_mismatch()
+                } else {
+                    None
+                };
                 builtins.insert(
                     key.clone(),
-                    Builtin {
+                    known.unwrap_or_else(|| Builtin {
                         intrinsic: None,
                         name: key.clone(),
-                        arity: get_key_arity(&definitions, &key),
+                        arity,
                         flags: tla_ir::Builtin::DECLINED as u32,
                         table: None,
-                    },
+                    }),
                 );
                 definitions.remove(&key);
                 operator_keys.insert(key.clone());
@@ -6406,6 +6826,13 @@ fn link_environment_once(
                     operator_constants.insert(key, value);
                 }
             } else {
+                if literal_aliases.contains(&target)
+                    && get_key_arity(&definitions, &key) == 0
+                    && !crate::lower::is_read_by_config(config, &|name| name == substitution.name)
+                {
+                    substitutions.insert(key, cast_body.clone());
+                    continue;
+                }
                 if is_copy_of_any(&linker.copy_sources.borrow(), &target, &|key| {
                     body_operators.contains_key(key)
                 }) {
@@ -6478,6 +6905,9 @@ fn link_environment_once(
         else {
             continue;
         };
+        if computed_table_copies.contains(key) {
+            continue;
+        }
         let params = match &definition.kind {
             DefinitionKind::Operator { params, .. } => params.clone(),
             DefinitionKind::Function { .. } => Vec::new(),
@@ -6593,19 +7023,16 @@ fn link_environment_once(
     }
     let mut environment = Environment {
         scoped_target_checks,
+        computed_table_copies,
         module_texts,
         startup_definitions,
         startup_repeats,
         startup_inner_siblings,
         instanced_definitions,
         operator_objects,
-        standard_shortcut_modules: linker
-            .standard_exports
-            .borrow()
-            .keys()
-            .cloned()
-            .chain(linker.user_replaced_modules.borrow().iter().cloned())
-            .collect(),
+        standard_shortcut_modules: linker.standard_exports.borrow().keys().cloned().collect(),
+        user_replaced_modules: linker.user_replaced_modules.into_inner(),
+        linked_standard_sources: linker.standard_sources_to_link.into_inner(),
         json_source_opcodes: json_source_opcodes.into_inner(),
         pinned_standard_sources: false,
         assumptions,
@@ -6650,11 +7077,58 @@ fn link_environment_once(
         is_scoped_selection_let_instanced: false,
         level_bounds: Default::default(),
     };
+    for (original, substitute) in startup_shadows {
+        let positions = |def: &Rc<Definition>| {
+            environment
+                .startup_definitions
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| Rc::ptr_eq(def, item))
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>()
+        };
+        let (from, to) = (positions(&original), positions(&substitute));
+        let ([from], [to]) = (from.as_slice(), to.as_slice()) else {
+            return Err(FrontError::NotYet(
+                "a scoped override whose target has a module-scoped override".into(),
+            ));
+        };
+        if crate::startup::get_definition_level_bound(&environment, &original) != 1
+            || !environment.startup_inner_siblings.is_empty()
+            || environment
+                .startup_repeats
+                .iter()
+                .any(|(_, item)| Rc::ptr_eq(item, &original) || Rc::ptr_eq(item, &substitute))
+        {
+            return Err(FrontError::NotYet(
+                "a scoped override whose target has a module-scoped override".into(),
+            ));
+        }
+        // Looking up the state definition finds its attached operator. TLC evaluates the
+        // operator's raw body even if its own earlier turn already cached its value.
+        let evaluated = if from < to {
+            substitute
+        } else {
+            let name: Name = Rc::from(format!("\0startup-substitute:{}", original.name));
+            let copy = Rc::new(Definition {
+                name: name.clone(),
+                ..(*substitute).clone()
+            });
+            environment.definitions.insert(name, copy.clone());
+            copy
+        };
+        environment.startup_definitions[*from] = evaluated;
+    }
     if !is_cost_model {
         reject_class_overrides(&environment, &root, config, options.version)?;
     }
     reject_index_builtins(&environment, config, &index_builtins)?;
-    check_body_evaluated_keys(&mut environment, config, &body_evaluated_keys)?;
+    check_body_evaluated_keys(
+        &mut environment,
+        config,
+        &body_evaluated_keys,
+        &literal_aliases,
+    )?;
     if is_copy_scoped {
         return Err(FrontError::NotYet(
             "a module-scoped configuration value of a definition an unnamed INSTANCE copies under a name the configuration selects".to_owned(),
@@ -7415,6 +7889,10 @@ pub(crate) fn is_drawn_alike(
     {
         return false;
     }
+    has_unread_drawing_substitutes(environment, definition)
+}
+
+fn has_unread_drawing_substitutes(environment: &Environment, definition: &Rc<Definition>) -> bool {
     let draws: FastSet<Name> = DRAWS.iter().map(|name| Name::from(*name)).collect();
     let substitutes: FastSet<Name> = environment
         .substitutions
@@ -7444,6 +7922,97 @@ pub(crate) fn is_drawn_alike(
     !roots
         .iter()
         .any(|root| references_any(root, &draws) || references_any(root, &substitutes))
+}
+
+/// Before a definition's own turn, lookup finds its cached value if a substitute already
+/// computed it. Every substituted name still holds the OpDefNode and evaluates its body anew.
+pub(crate) fn repeated_draw_count(
+    environment: &Environment,
+    evaluator: &Evaluator,
+    config: &ModelConfig,
+    definition: &Rc<Definition>,
+) -> Option<usize> {
+    if !has_unread_drawing_substitutes(environment, definition)
+        || !crate::eval::is_builtin_draw(environment, "RandomElement", "TLC")
+        || !is_without_effects_but(
+            &environment.definitions,
+            &definition.body,
+            &["RandomElement"],
+        )
+        || !crate::eval::for_every_draw(
+            environment,
+            evaluator,
+            &definition.body,
+            |result, sizes| result.is_ok() && !sizes.is_empty(),
+        )
+        || !environment.startup_inner_siblings.is_empty()
+    {
+        return None;
+    }
+    let mut sites = FastSet::default();
+    let names: FastSet<_> = environment
+        .definitions
+        .iter()
+        .filter(|(_, d)| Rc::ptr_eq(d, definition))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for (name, target) in environment
+        .substitutions
+        .iter()
+        .filter(|(_, target)| names.contains(*target))
+    {
+        if !config
+            .substitutions
+            .iter()
+            .any(|s| s.module.is_none() && s.name == **name && s.target == **target)
+            || environment.root_constants.iter().any(|c| c.name == *name)
+            || crate::lower::is_read_by_config(config, &|key| key == name.as_ref())
+            || config.substitutions.iter().any(|s| s.target == **name)
+        {
+            return None;
+        }
+        sites.insert(Rc::as_ptr(environment.definitions.get(name)?));
+    }
+    if sites.is_empty()
+        || config
+            .constants
+            .iter()
+            .any(|c| names.contains(c.name.as_str()))
+        || environment.definitions.values().any(|other| {
+            !Rc::ptr_eq(other, definition)
+                && definition_roots_of(other).iter().any(|expression| {
+                    references_any(expression, &names)
+                        || crate::lower::reaches_in(
+                            expression,
+                            environment,
+                            &crate::lower::DRAWS,
+                            None,
+                        )
+                })
+        })
+    {
+        return None;
+    }
+    let target = Rc::as_ptr(definition);
+    sites.insert(target);
+    if environment
+        .startup_repeats
+        .iter()
+        .any(|(_, d)| sites.contains(&Rc::as_ptr(d)))
+    {
+        return None;
+    }
+    let mut order = environment
+        .startup_definitions
+        .iter()
+        .map(Rc::as_ptr)
+        .filter(|p| sites.contains(p));
+    let first = order.next()?;
+    let mut seen = [first].into_iter().collect::<FastSet<_>>();
+    if !order.all(|p| seen.insert(p)) || seen != sites {
+        return None;
+    }
+    Some(sites.len() - 1 + usize::from(first == target))
 }
 
 /// Whether TLC certainly fails to build a function `[x \in S |-> e]` over set enumerations,

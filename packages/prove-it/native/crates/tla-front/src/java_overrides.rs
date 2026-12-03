@@ -465,12 +465,37 @@ fn get_member(pool: &[PoolEntry], index: u16) -> Result<(String, String)> {
 enum Item {
     Integer(i32),
     Text(String),
-    Literal(Expr),
-    Object(String, Option<Expr>),
+    Literal(JavaLiteral),
+    Object(String, Option<JavaLiteral>),
 }
 
-fn literal(kind: ExpressionKind, location: &Location) -> Expr {
-    Rc::new(Expression::new(kind, location.clone()))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JavaLiteral {
+    EmptySet,
+    Boolean(bool),
+    Integer(i32),
+    String(String),
+}
+
+impl JavaLiteral {
+    fn expression(self, location: &Location) -> Expr {
+        let kind = match self {
+            Self::EmptySet => ExpressionKind::SetEnumeration(Vec::new()),
+            Self::Boolean(value) => ExpressionKind::Identifier {
+                name: Rc::from(if value { "TRUE" } else { "FALSE" }),
+                spelling: None,
+                selector_ranges: None,
+            },
+            Self::Integer(value) => ExpressionKind::Number {
+                value: f64::from(value),
+                text: Rc::from(value.to_string()),
+            },
+            Self::String(text) => ExpressionKind::String {
+                value: Rc::from(text),
+            },
+        };
+        Rc::new(Expression::new(kind, location.clone()))
+    }
 }
 
 fn get_boolean_field(pool: &[PoolEntry], index: u16) -> Result<Option<bool>> {
@@ -482,13 +507,8 @@ fn get_boolean_field(pool: &[PoolEntry], index: u16) -> Result<Option<bool>> {
     })
 }
 
-fn get_returned_literal(
-    code: Option<&[u8]>,
-    pool: &[PoolEntry],
-    location: &Location,
-) -> Result<Expr> {
+fn get_returned_literal(code: &[u8], pool: &[PoolEntry]) -> Result<(JavaLiteral, usize)> {
     let unsupported = || not_yet("a Java override that computes its value");
-    let code = code.ok_or_else(unsupported)?;
     let mut stack: Vec<Item> = Vec::new();
     let constant = |index: u16| -> Result<Item> {
         let entry = get_entry(pool, index)?;
@@ -544,19 +564,20 @@ fn get_returned_literal(
             }
             // getstatic
             0xb2 => {
-                let name = if get_boolean_field(pool, index()?)?.ok_or_else(unsupported)? {
-                    "TRUE"
+                let field = index()?;
+                let value = if let Some(value) = get_boolean_field(pool, field)? {
+                    JavaLiteral::Boolean(value)
+                } else if get_member(pool, field)?
+                    == (
+                        "tlc2/value/impl/SetEnumValue".into(),
+                        "EmptySetLtlc2/value/impl/SetEnumValue;".into(),
+                    )
+                {
+                    JavaLiteral::EmptySet
                 } else {
-                    "FALSE"
+                    return Err(unsupported());
                 };
-                stack.push(Item::Literal(literal(
-                    ExpressionKind::Identifier {
-                        name: Rc::from(name),
-                        spelling: None,
-                        selector_ranges: None,
-                    },
-                    location,
-                )));
+                stack.push(Item::Literal(value));
                 offset += 3;
             }
             // invokestatic IntValue.gen
@@ -570,13 +591,7 @@ fn get_returned_literal(
                 {
                     return Err(unsupported());
                 }
-                stack.push(Item::Literal(literal(
-                    ExpressionKind::Number {
-                        value: f64::from(value),
-                        text: Rc::from(value.to_string()),
-                    },
-                    location,
-                )));
+                stack.push(Item::Literal(JavaLiteral::Integer(value)));
                 offset += 3;
             }
             // new
@@ -596,12 +611,7 @@ fn get_returned_literal(
                 {
                     return Err(unsupported());
                 }
-                let value = literal(
-                    ExpressionKind::String {
-                        value: Rc::from(text),
-                    },
-                    location,
-                );
+                let value = JavaLiteral::String(text);
                 match stack.last_mut() {
                     Some(Item::Object(_, slot @ None)) => *slot = Some(value),
                     _ => return Err(unsupported()),
@@ -617,7 +627,7 @@ fn get_returned_literal(
                 if !stack.is_empty() {
                     return Err(unsupported());
                 }
-                return Ok(value);
+                return Ok((value, offset + 1));
             }
             _ => return Err(unsupported()),
         }
@@ -652,8 +662,7 @@ pub struct IndexTarget {
     /// Whether the method only makes a value or throws (`is_quiet_code`), so that a call TLC
     /// makes as it starts, whose value or exception it then drops, shows nothing.
     pub is_quiet: bool,
-    pub(crate) returned_boolean: Option<bool>,
-    pub(crate) returned_integer: Option<i32>,
+    pub(crate) returned_literal: Option<JavaLiteral>,
 }
 
 const INDEX_CALLS: [(&str, &str); 7] = [
@@ -764,6 +773,14 @@ fn skip_fields(reader: &mut Reader) -> Result<u16> {
     Ok(count)
 }
 
+fn is_object_constructor(code: &[u8], pool: &[PoolEntry]) -> Result<bool> {
+    let [0x2a, 0xb7, hi, lo, 0xb1] = code else {
+        return Ok(false);
+    };
+    Ok(get_member(pool, u16::from_be_bytes([*hi, *lo]))?
+        == ("java/lang/Object".into(), "<init>()V".into()))
+}
+
 struct IndexClasses {
     classes: Vec<(String, bool)>,
     direct: bool,
@@ -825,11 +842,7 @@ fn read_index_classes(bytes: &[u8]) -> Result<Option<IndexClasses>> {
             let length = body.u32()? as usize;
             let code = body.bytes(length)?;
             direct &= match (method_name.as_str(), descriptor.as_str(), code) {
-                ("<init>", "()V", [0x2a, 0xb7, hi, lo, 0xb1]) => {
-                    body.u16()? == 0
-                        && get_member(&pool, u16::from_be_bytes([*hi, *lo]))?
-                            == ("java/lang/Object".into(), "<init>()V".into())
-                }
+                ("<init>", "()V", code) => body.u16()? == 0 && is_object_constructor(code, &pool)?,
                 (
                     "get",
                     "()[Ljava/lang/Class;",
@@ -957,6 +970,7 @@ fn read_index_targets(
     let mut targets = Vec::new();
     let methods = reader.u16()?;
     direct &= methods == 2;
+    let mut plain_constructor = false;
     for _ in 0..methods {
         let method_access = reader.u16()?;
         let name = get_entry(&pool, reader.u16()?)?.text.clone();
@@ -968,7 +982,6 @@ fn read_index_targets(
         let first = targets.len();
         let mut is_quiet = false;
         let mut returned = None;
-        let mut integer = None;
         let mut constant_operator = false;
         for _ in 0..reader.u16()? {
             let attribute = get_entry(&pool, reader.u16()?)?.text.clone();
@@ -977,9 +990,27 @@ fn read_index_targets(
                 bytes: reader.bytes(length)?,
                 offset: 0,
             };
+            direct &= matches!(attribute.as_str(), "Code" | "RuntimeVisibleAnnotations");
             if attribute == "Code" {
+                if direct && name == "<init>" && descriptor == "()V" {
+                    let mut code = Reader {
+                        bytes: body.bytes,
+                        offset: 4,
+                    };
+                    let len = code.u32()? as usize;
+                    let instructions = code.bytes(len)?;
+                    plain_constructor =
+                        code.u16()? == 0 && is_object_constructor(instructions, &pool)?;
+                }
                 if direct
-                    && descriptor == "()Ltlc2/value/impl/Value;"
+                    && descriptor
+                        .strip_prefix('(')
+                        .and_then(|params| params.strip_suffix(")Ltlc2/value/impl/Value;"))
+                        .is_some_and(|params| {
+                            params
+                                .trim_start_matches("Ltlc2/value/impl/Value;")
+                                .is_empty()
+                        })
                     && method_access & ACCESS_STATIC != 0
                 {
                     let mut code = Reader {
@@ -988,21 +1019,11 @@ fn read_index_targets(
                     };
                     let len = code.u32()? as usize;
                     let instructions = code.bytes(len)?;
-                    if code.u16()? == 0 {
-                        if let [0xb2, hi, lo, 0xb0] = instructions {
-                            returned = get_boolean_field(&pool, u16::from_be_bytes([*hi, *lo]))?;
-                        } else if let Ok(literal) = get_returned_literal(
-                            Some(instructions),
-                            &pool,
-                            &Location {
-                                line: 0,
-                                column: 0,
-                                range: None,
-                            },
-                        ) && let ExpressionKind::Number { value, .. } = literal.kind
-                        {
-                            integer = Some(value as i32);
-                        }
+                    if code.u16()? == 0
+                        && let Ok((literal, consumed)) = get_returned_literal(instructions, &pool)
+                        && consumed == instructions.len()
+                    {
+                        returned = Some(literal);
                     }
                 }
                 is_quiet = is_quiet_code(&mut body, &pool).unwrap_or(false);
@@ -1060,21 +1081,18 @@ fn read_index_targets(
                         && method_access & ACCESS_PUBLIC != 0
                         && (arity > 0 || method_access & ACCESS_FINAL == 0),
                     is_quiet: false,
-                    returned_boolean: None,
-                    returned_integer: None,
+                    returned_literal: None,
                 });
             }
         }
         for target in &mut targets[first..] {
             target.is_quiet = is_quiet;
-            target.returned_boolean = returned.filter(|_| constant_operator);
-            target.returned_integer = integer.filter(|_| constant_operator);
+            target.returned_literal = returned.clone().filter(|_| constant_operator);
         }
     }
-    if !direct || targets.len() != 1 {
+    if !direct || !plain_constructor || targets.len() != 1 {
         for target in &mut targets {
-            target.returned_boolean = None;
-            target.returned_integer = None;
+            target.returned_literal = None;
         }
     }
     Ok(targets)
@@ -1340,10 +1358,17 @@ pub(crate) fn override_definitions_in(
             ));
         }
         definitions.push(match method {
-            Some(method) => Rc::new(Definition {
-                body: get_returned_literal(method.code.as_deref(), &pool, &definition.location)?,
-                ..(**definition).clone()
-            }),
+            Some(method) => {
+                let code = method
+                    .code
+                    .as_deref()
+                    .ok_or_else(|| not_yet("a Java override that computes its value"))?;
+                let (literal, _) = get_returned_literal(code, &pool)?;
+                Rc::new(Definition {
+                    body: literal.expression(&definition.location),
+                    ..(**definition).clone()
+                })
+            }
             None => definition.clone(),
         });
     }

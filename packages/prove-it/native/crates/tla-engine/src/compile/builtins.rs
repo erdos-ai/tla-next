@@ -354,6 +354,12 @@ impl Compiler<'_> {
     ) -> Compiling<Compiled> {
         let builtin = &self.ir.builtins[index as usize];
         let name = self.text(builtin.name);
+        if builtin.flags & Builtin::NULLARY_METHOD_MISMATCH != 0 {
+            return Ok(leaf(
+                eval(|_| Err(Bail(Builtin::NULLARY_METHOD_FAILURE))),
+                Footprint::default(),
+            ));
+        }
         if builtin.flags & Builtin::UNINITIALIZED_LITERAL != 0 {
             return Ok(leaf(
                 eval(|_| Err(Bail("an INSTANCE fact literal TLC did not initialize"))),
@@ -419,6 +425,14 @@ impl Compiler<'_> {
             return unsupported(name);
         }
         Ok(match name {
+            Builtin::OPDEF_LITERAL => leaf(
+                eval(|_| {
+                    Err(Bail(
+                        "a literal whose tool object is an operator definition",
+                    ))
+                }),
+                Footprint::default(),
+            ),
             "TRUE" => super::constant(TRUE),
             "FALSE" => super::constant(FALSE),
             "BOOLEAN" => super::constant(self.store.set_of(&[FALSE, TRUE])?),
@@ -503,7 +517,7 @@ impl Compiler<'_> {
             is_normalized: false,
             infinite: Some(name),
             infinite_value: Some(value),
-            reference: Some(Arc::new(move |_| Ok(Lazy::Infinite(name)))),
+            reference: Some(Arc::new(move |_| Ok(Lazy::named(name)))),
             ..leaf(eval(move |_| Err(Bail(reason))), Footprint::default())
         }
     }
@@ -594,6 +608,38 @@ impl Compiler<'_> {
     ) -> Compiling<Compiled> {
         let builtin = &self.ir.builtins[index as usize];
         let name = self.text(builtin.name);
+        if builtin.flags & Builtin::NULLARY_METHOD_MISMATCH != 0 && operands.is_empty() {
+            return self.compile_nullary_builtin(index, context);
+        }
+        if builtin.flags & Builtin::INDEXED_LITERAL != 0 {
+            if operands.len() != builtin.arity as usize {
+                return unsupported(
+                    "an indexed Java method applied to the wrong number of arguments",
+                );
+            }
+            let literal =
+                Builtin::indexed_literal(name).ok_or(Bail("an unknown indexed Java literal"))?;
+            let value = self.intern(&literal)?;
+            let arguments = operands
+                .iter()
+                .map(|operand| self.operand(operand))
+                .collect::<Compiling<Vec<_>>>()?;
+            let footprint =
+                Footprint::merge_all(arguments.iter().map(|argument| &argument.footprint));
+            let evals: Vec<Eval> = arguments
+                .into_iter()
+                .map(|argument| argument.eval)
+                .collect();
+            return Ok(leaf(
+                eval(move |machine| {
+                    for evaluate in &evals {
+                        evaluate(machine)?;
+                    }
+                    Ok(value)
+                }),
+                footprint,
+            ));
+        }
         if builtin.flags & Builtin::INDEX_REPLACED != 0 {
             return Ok(Self::index_replaced());
         }
@@ -621,6 +667,32 @@ impl Compiler<'_> {
             }
             self.is_ranking = true;
             let operand = self.operand(&operands[0])?;
+            if name == "ToJson"
+                && builtin.flags & Builtin::EXTERNAL_CLASS == 0
+                && builtin.flags & Builtin::PINNED_STANDARD_SOURCES != 0
+                && let Some(render) = operand.deserialized_json()
+            {
+                let mut input = operands[0].node;
+                let mut context = operands[0].context.clone();
+                for _ in 0..32 {
+                    let Some((next, outer)) =
+                        self.named_once_expression(input, Some(&context), false)
+                    else {
+                        break;
+                    };
+                    input = next;
+                    context = outer;
+                }
+                let fresh = self.is_built_afresh(input, &context);
+                return Ok(leaf(
+                    eval(move |machine| {
+                        let mut text = Vec::new();
+                        render(machine, fresh, 0, &mut text)?;
+                        ranked_json(machine, text)
+                    }),
+                    operand.footprint,
+                ));
+            }
             let construction = self.construction_of(&operands[0]);
             let combined = name == "ToJsonArray"
                 && operands[0].slot.is_none()
@@ -751,7 +823,7 @@ impl Compiler<'_> {
             "JsonSerialize" | "ndJsonSerialize" | "JsonDeserialize" | "ndJsonDeserialize"
         ) && self.is_native
         {
-            return self.compile_json_file(name, operands, context);
+            return self.compile_json_file(name, operands, context, builtin.flags);
         }
         if builtin.flags & Builtin::TABLE != 0 {
             return self.compile_table(index, operands);
@@ -1568,12 +1640,29 @@ impl Compiler<'_> {
         ))
     }
 
-    pub(super) fn is_eager_json_print(&self, node: NodeId) -> bool {
-        matches!(self.node(node).1, NodeKind::Apply { name, args }
-            if !name.is_local && matches!(name.resolution, Resolution::Builtin(index)
-                if matches!(self.builtin_name(index), "ToJson" | "ToJsonArray" | "ToJsonObject")
-                    && self.ir.builtins[index as usize].flags & Builtin::PINNED_STANDARD_SOURCES != 0)
-                && matches!(args.as_slice(), [arg] if self.is_eager_print_operand(*arg)))
+    pub(super) fn is_eager_method_print(&self, node: NodeId) -> bool {
+        let NodeKind::Apply { name, args } = self.node(node).1 else {
+            return false;
+        };
+        let Resolution::Builtin(index) = name.resolution else {
+            return false;
+        };
+        if name.is_local {
+            return false;
+        }
+        let flags = self.ir.builtins[index as usize].flags;
+        if flags == Builtin::INDEXED_LITERAL {
+            return args.iter().all(|&arg| {
+                self.is_eager_print_operand(arg)
+                    || self.is_walk_repeatable(arg, &mut HashSet::new())
+            });
+        }
+        flags & Builtin::PINNED_STANDARD_SOURCES != 0
+            && matches!(
+                self.builtin_name(index),
+                "ToJson" | "ToJsonArray" | "ToJsonObject"
+            )
+            && matches!(args.as_slice(), [arg] if self.is_eager_print_operand(*arg))
     }
 
     pub(super) fn is_eager_print_operand(&self, node: NodeId) -> bool {
@@ -1808,7 +1897,7 @@ impl Compiler<'_> {
             .iter()
             .map(|operand| {
                 let mut inner = operand.context.without_print();
-                if self.is_eager_json_print(operand.node)
+                if self.is_eager_method_print(operand.node)
                     || self.is_random_element_print_operand(operand.node)
                     || self.is_kept_draw_print_operand(operand.node, &operand.context)
                     || self.is_random_set_cardinality(operand.node)
@@ -1841,6 +1930,67 @@ impl Compiler<'_> {
         let footprint = Footprint::merge_all(compiled.iter().map(|operand| &operand.footprint))
             .merge(&Footprint::slot(super::PRINT_SLOT));
         let is_boolean = !is_print || compiled[1].is_boolean;
+        if self.startup_bodies > 0
+            && self.is_native
+            && self.terse_printer.is_none()
+            && !is_print
+            && !operands[0].is_param
+            && let NodeKind::Apply { name, args } = self.node(operands[0].node).1
+        {
+            let print: Option<Eval> = if self.is_plain_builtin(name, "..")
+                && let Some(bounds) = compiled[0].interval.clone()
+            {
+                Some(eval(move |machine| {
+                    let low = (bounds.low)(machine)?;
+                    let high = (bounds.high)(machine)?;
+                    let low = expect_int(machine, low)?;
+                    let high = expect_int(machine, high)?;
+                    let text = if low <= high {
+                        format!("{low}..{high}")
+                    } else {
+                        "{}".into()
+                    };
+                    record_print(machine, Vec::new(), Some(vec![utf16(&text)]))?;
+                    Ok(TRUE)
+                }))
+            } else if self.is_plain_builtin(name, "Seq")
+                && let [base] = args[..]
+            {
+                let operand = Operand {
+                    node: base,
+                    ..operands[0].clone()
+                };
+                let mut construction = self.printed_construction_of(&operand);
+                if construction == Construction::Held
+                    && let NodeKind::Identifier(name) = self.node(base).1
+                    && name.is_local
+                    && let Some(bound) = lookup(&operand.context.scope, name.text)
+                    && let super::Binding::Argument(argument) = &bound.binding
+                    && self.is_set_enumeration_value(argument.expression, &mut HashSet::new())
+                {
+                    construction = Construction::Set(Box::new(Construction::Held), None);
+                }
+                let base = self.operand(&operand)?;
+                Some(eval(move |machine| {
+                    let value = (base.eval)(machine)?;
+                    let mut text = utf16("Seq(");
+                    if !write_constructed(&machine.store, value, &construction, false, &mut text) {
+                        return Err(Bail(ENUMERATED_SEQ));
+                    }
+                    text.push(u16::from(b')'));
+                    record_print(machine, Vec::new(), Some(vec![text]))?;
+                    Ok(TRUE)
+                }))
+            } else {
+                None
+            };
+            if let Some(print) = print {
+                return Ok(Compiled {
+                    is_boolean,
+                    ..leaf(print, footprint)
+                });
+            }
+        }
         // TLC prints a set of functions, records or tuples it holds lazy by sizing its parts
         // (`Lazy::check_printed`), which may fail where the engine enumerated the set: such an
         // operand is first built as TLC holds it. Where the engine can't tell, a startup
@@ -2472,6 +2622,13 @@ impl Compiler<'_> {
         }
     }
 
+    pub(crate) fn startup_construction(&self, definition: tla_ir::Index) -> Construction {
+        let body = self
+            .definition(self.ir.definitions[definition as usize])
+            .body;
+        self.construction_of_node(body, None, false)
+    }
+
     fn construction_of_node(
         &self,
         node: NodeId,
@@ -2493,6 +2650,7 @@ impl Compiler<'_> {
                     _ => return Construction::Held,
                 };
                 match (builtin, args.as_slice()) {
+                    ("Print", [_, result]) => of(result),
                     ("..", [_, _]) => Construction::Interval,
                     ("RandomSubsetSet" | "RandomSetOfSubsets", [_, _, base]) => as_set(base)
                         .and_then(|base| base.of_elements().cloned())
@@ -2675,6 +2833,7 @@ impl Compiler<'_> {
         name: &str,
         operands: &[Operand],
         context: &Context,
+        flags: i32,
     ) -> Compiling<Compiled> {
         let files = self.json_files.clone();
         if let JsonFiles::Declined = files {
@@ -2713,26 +2872,30 @@ impl Compiler<'_> {
         };
         if !is_written {
             self.is_ranking = true;
-            return Ok(leaf(
+            let read = Arc::new(move |machine: &mut Machine<'_>| -> Outcome<Vec<u16>> {
+                let path = evaluators[0](machine)?;
+                let path = read_path(machine, path)?;
+                let bytes = match &files {
+                    JsonFiles::Host(host) => match host.read(&path) {
+                        HostRead::Bytes(bytes) => Ok(bytes),
+                        HostRead::Missing => Err(()),
+                        HostRead::Unread => {
+                            return Err(Bail(
+                                "unsupported: a Json operator's file the host hasn't read",
+                            ));
+                        }
+                    },
+                    _ => std::fs::read(&path).map_err(|_| ()),
+                };
+                // TLC reads the file through a `FileReader`, which decodes it as Java does.
+                bytes
+                    .map_err(|()| Bail(JSON_FILE_UNREAD))
+                    .map(|bytes| json::decode_file_text(&bytes))
+            });
+            let source = read.clone();
+            let mut result = leaf(
                 eval(move |machine| {
-                    let path = evaluators[0](machine)?;
-                    let path = read_path(machine, path)?;
-                    let bytes = match &files {
-                        JsonFiles::Host(host) => match host.read(&path) {
-                            HostRead::Bytes(bytes) => Ok(bytes),
-                            HostRead::Missing => Err(()),
-                            HostRead::Unread => {
-                                return Err(Bail(
-                                    "unsupported: a Json operator's file the host hasn't read",
-                                ));
-                            }
-                        },
-                        _ => std::fs::read(&path).map_err(|_| ()),
-                    };
-                    // TLC reads the file through a `FileReader`, which decodes it as Java does.
-                    let text: Vec<u16> = bytes
-                        .map_err(|()| Bail(JSON_FILE_UNREAD))
-                        .map(|bytes| json::decode_file_text(&bytes))?;
+                    let text = source(machine)?;
                     if is_lines {
                         json::read_nd_json(&mut machine.store, &text)
                     } else {
@@ -2740,7 +2903,17 @@ impl Compiler<'_> {
                     }
                 }),
                 footprint,
-            ));
+            );
+            if !is_ordered
+                && result.footprint.slots.is_empty()
+                && flags & (Builtin::TABLE | Builtin::DECLINED | Builtin::EXTERNAL_CLASS) == 0
+            {
+                result.set_json_writer(Arc::new(move |machine, fresh, depth, out| {
+                    let text = read(machine)?;
+                    json::write_deserialized(&mut machine.store, &text, is_lines, fresh, depth, out)
+                }));
+            }
+            return Ok(result);
         }
         Ok(Compiled {
             is_boolean: true,
@@ -3480,15 +3653,17 @@ impl Compiler<'_> {
                         return get_register(machine, key);
                     };
                     let value = evaluate_value(machine)?;
-                    if machine.is_probing_registers {
+                    if machine.is_processing_constants {
                         // TLCSet of a named register, "exit" or "pause" sets nothing as TLC
                         // starts, with no checker or simulator yet, and gives TRUE.
                         let probed = probe_register(&machine.store, key);
-                        if probed != PROBED_REGISTER_UNSET {
+                        if probed == PROBED_REGISTER_UNSET {
+                            machine.has_probed_unset_register = true;
+                            return Ok(TRUE);
+                        }
+                        if machine.is_probing_registers || probed == PROBED_REGISTER_FAILS {
                             return Err(Bail(probed));
                         }
-                        machine.has_probed_unset_register = true;
-                        return Ok(TRUE);
                     }
                     set_register(machine, key, value)?;
                     Ok(TRUE)
@@ -3603,14 +3778,17 @@ impl Compiler<'_> {
     // doesn't: TRUE, having counted. The LAMBDA tests expr first, then reads the register. TLC
     // builds the register's function in an order of its own, which shows only where the spec
     // reads it otherwise than through `_Counts`, so a spec that reads or sets registers itself,
-    // checks `_POSSIBLE` predicates in the same register, or runs on several workers, whose
-    // registers `_Counts` merges in an order of theirs, declines; so does a condition or a name
-    // that fails in _Possible.tla's frames.
+    // or checks `_POSSIBLE` predicates in the same register declines. On several workers the
+    // aggregate has TLC's hash iteration order when every worker starts with every key.
     fn compile_track(&mut self, operands: &[Operand], context: &Context) -> Compiling<Compiled> {
         if !context.can_print {
             return unsupported("_Track");
         }
-        if self.workers > 1 && !self.is_dfid {
+        let [condition, name] = operands else {
+            return unsupported("an operator applied to the wrong number of arguments");
+        };
+        let workers = if self.is_dfid { 1 } else { self.workers };
+        if workers > 1 && !matches!(self.node(name.node).1, NodeKind::String(_)) {
             return unsupported("_Track on several workers");
         }
         if !self.ir.model.possible.is_empty()
@@ -3623,9 +3801,6 @@ impl Compiler<'_> {
         {
             return unsupported("_Track in a spec that reads or sets registers otherwise");
         }
-        let [condition, name] = operands else {
-            return unsupported("an operator applied to the wrong number of arguments");
-        };
         // DFID does not check postconditions. The counter write itself has no output.
         if !self.is_dfid {
             self.note_effect();
@@ -3674,6 +3849,9 @@ impl Compiler<'_> {
                     if machine.is_processing_constants {
                         return Ok(TRUE);
                     }
+                    if workers > 1 && machine.simulation.is_simulated {
+                        return Err(Bail("unsupported: _Track on several simulation workers"));
+                    }
                     let register: Vec<u16> = "s:_possible".encode_utf16().collect();
                     let register = machine.store.str(&register);
                     let old = machine
@@ -3692,22 +3870,35 @@ impl Compiler<'_> {
                             counts.push(machine.store.get_range_value(old, index));
                         }
                     }
+                    // The main thread updates every worker's register before the workers start.
+                    let increment = if machine.is_worker_evaluating {
+                        1
+                    } else {
+                        workers
+                    };
+                    let increment = if holds { increment as i64 } else { 0 };
                     match keys.iter().position(|&key| key == name) {
                         Some(position) if holds => {
                             let count = counts[position];
                             if machine.store.kind_of(count) != KIND_INT
-                                || machine.store.int_of(count) == i32::MAX
+                                || i64::from(machine.store.int_of(count)) + increment
+                                    > i64::from(i32::MAX)
                             {
                                 return Err(Bail("unsupported: _Track of a count past an int"));
                             }
                             counts[position] = machine
                                 .store
-                                .int(i64::from(machine.store.int_of(count)) + 1)?;
+                                .int(i64::from(machine.store.int_of(count)) + increment)?;
                         }
                         Some(_) => {}
                         None => {
+                            if workers > 1 && machine.is_worker_evaluating {
+                                return Err(Bail(
+                                    "unsupported: _Track of a new name on several workers",
+                                ));
+                            }
                             keys.push(name);
-                            counts.push(machine.store.int(i64::from(holds))?);
+                            counts.push(machine.store.int(increment)?);
                         }
                     }
                     let new = machine.store.function_of(&keys, &counts)?;
@@ -4969,8 +5160,7 @@ impl Compiler<'_> {
                 let name = self.operand(&operands[0])?;
                 // TLC fingerprints a model value by the intern number of its name
                 // (`ModelValue.fingerPrint`, `UniqueString.fingerPrint`'s `tok`), which TLCFP
-                // shows and which seeds the draws of each state a worker expands. The IR ranks
-                // texts in TLC's order, but as TLC numbers them only those it interns first.
+                // shows and which seeds the draws of each state a worker expands.
                 let is_fingerprint_shown = self.ir.builtins.iter().any(|builtin| {
                     matches!(
                         &*self.ir.texts[builtin.name as usize],
@@ -5037,13 +5227,17 @@ impl Compiler<'_> {
                             }
                     });
                 let root_name = self.ir.get_root_name_rank().filter(|_| !is_drawn);
+                let numbered_literal = flags & Builtin::NUMBERED_MODEL_LITERALS != 0
+                    && !is_drawn
+                    && operands[0].slot.is_none()
+                    && matches!(self.node(operands[0].node).1, NodeKind::String(_));
                 let evaluate = name.eval.clone();
                 leaf(
                     eval(move |machine| {
                         let name = evaluate(machine)?;
                         let value = model_value(machine, name)?;
                         let rank = machine.store.text_rank_of(value);
-                        if rank >= numbered && Some(rank) != root_name {
+                        if rank >= numbered && Some(rank) != root_name && !numbered_literal {
                             return Err(Bail(UNNUMBERED_MODEL_VALUE));
                         }
                         Ok(value)
@@ -5201,11 +5395,26 @@ impl Compiler<'_> {
                 let base = self.operand(&operands[0])?;
                 let base_member = self.member_test(&base);
                 let base_parts = Self::parts_of(&base);
+                let finite = match base.shape {
+                    Shape::Constant(id) if self.store.kind_of(id) == KIND_SET => {
+                        Some(self.store.size_of(id) == 0)
+                    }
+                    _ if !operands[0].is_param => match self.node(operands[0].node).1 {
+                        tla_ir::NodeKind::SetEnumeration(items) => Some(items.is_empty()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 Compiled {
                     is_normalized: false,
                     infinite: Some("Seq"),
                     // Seq(S) is never empty, and TLC can't enumerate it.
-                    reference: Some(Arc::new(|_| Ok(Lazy::Infinite("Seq")))),
+                    reference: Some(Arc::new(move |_| {
+                        Ok(Lazy::Named {
+                            name: "Seq",
+                            finite,
+                        })
+                    })),
                     parts: Some(base_parts.clone()),
                     member: Some(member(move |machine, element| {
                         machine.run_parts(&base_parts)?;

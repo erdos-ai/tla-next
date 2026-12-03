@@ -66,7 +66,10 @@ const MAXIMUM_ASKED_SUBSET_BASE: u64 = 20;
 #[derive(Clone)]
 pub(crate) enum Lazy {
     Set(Id),
-    Infinite(&'static str),
+    Named {
+        name: &'static str,
+        finite: Option<bool>,
+    },
     /// AnySet.ANY: membership and finiteness are defined, but emptiness and comparison fail.
     Any,
     Tested(Test),
@@ -88,6 +91,13 @@ pub(crate) enum Lazy {
 }
 
 impl Lazy {
+    pub(crate) fn named(name: &'static str) -> Self {
+        Lazy::Named {
+            name,
+            finite: (name != "Seq").then_some(false),
+        }
+    }
+
     /// Whether the set is one TLC may stream an element of twice: a UNION or `\cup` it keeps
     /// lazy (`UnionValue`, `SetCupValue`), or a filter, `\cap` or `\` of a set it keeps lazy
     /// (`SetPredValue`, `SetCapValue`, `SetDiffValue`), each enumerating what it is built of as
@@ -127,13 +137,13 @@ impl Lazy {
     }
 
     fn is_enumerable(&self) -> bool {
-        !matches!(self, Lazy::Infinite(_) | Lazy::Any | Lazy::Tested(_))
+        !matches!(self, Lazy::Named { .. } | Lazy::Any | Lazy::Tested(_))
     }
 
     pub(crate) fn is_infinite(&self) -> bool {
         match self {
             Lazy::Set(_) => false,
-            Lazy::Infinite(_) | Lazy::Any | Lazy::Tested(_) => true,
+            Lazy::Named { .. } | Lazy::Any | Lazy::Tested(_) => true,
             Lazy::Subset(base) | Lazy::Filtered(base, _) | Lazy::Union(base) => base.is_infinite(),
             Lazy::Enumeration(elements) => elements.iter().any(Lazy::is_infinite),
             Lazy::FunctionSet(domain, range) => domain.is_infinite() || range.is_infinite(),
@@ -297,7 +307,7 @@ impl Lazy {
                 .set_elements(Self::set(machine, *set)?)
                 .to_vec()),
             Lazy::Any => Err(Bail("enumerated ANY")),
-            Lazy::Infinite(_) | Lazy::Tested(_) => Err(Bail("enumerated an infinite set")),
+            Lazy::Named { .. } | Lazy::Tested(_) => Err(Bail("enumerated an infinite set")),
             Lazy::Subset(base) => {
                 // SubsetValue sizes and lists its base, never streaming it.
                 let base = base.elements(machine, false)?;
@@ -484,7 +494,7 @@ impl Lazy {
         Ok(match self {
             Lazy::Set(set) => machine.store.size_of(Self::set(machine, *set)?) == 0,
             Lazy::Any => return Err(Bail("isEmpty of ANY")),
-            Lazy::Infinite(_) | Lazy::Subset(_) => false,
+            Lazy::Named { .. } | Lazy::Subset(_) => false,
             Lazy::Enumeration(elements) => elements.is_empty(),
             Lazy::FunctionSet(domain, range) => {
                 !domain.is_empty(machine)? && range.is_empty(machine)?
@@ -529,7 +539,7 @@ impl Lazy {
         match self {
             Lazy::Set(set) => Ok(u64::from(machine.store.size_of(Self::set(machine, *set)?))),
             Lazy::Any => Err(Bail("size of ANY")),
-            Lazy::Infinite(_) | Lazy::Tested(_) => {
+            Lazy::Named { .. } | Lazy::Tested(_) => {
                 Err(Bail("counted the elements of an infinite set"))
             }
             Lazy::Subset(base) => {
@@ -585,7 +595,7 @@ impl Lazy {
     pub(crate) fn streamed_at_most(&self, machine: &mut Machine<'_>) -> Outcome<u128> {
         Ok(match self {
             Lazy::Set(set) => u128::from(machine.store.size_of(Self::set(machine, *set)?)),
-            Lazy::Any | Lazy::Infinite(_) | Lazy::Tested(_) => u128::MAX,
+            Lazy::Any | Lazy::Named { .. } | Lazy::Tested(_) => u128::MAX,
             Lazy::Subset(base) => {
                 let base = base.streamed_at_most(machine)?;
                 if base >= 127 { u128::MAX } else { 1 << base }
@@ -648,7 +658,7 @@ impl Lazy {
             }
             // `Naturals.compareTo`, `Integers.compareTo`: Nat is Nat, Int is Int, and each is
             // unequal to the other.
-            (Lazy::Infinite(name), Lazy::Infinite(other))
+            (Lazy::Named { name, .. }, Lazy::Named { name: other, .. })
                 if matches!(*name, "Nat" | "Int") && matches!(*other, "Nat" | "Int") =>
             {
                 Some(name == other)
@@ -722,7 +732,7 @@ impl Lazy {
                 let set = Self::set(machine, *set)?;
                 machine.store.is_member(element, set)
             }
-            Lazy::Infinite(name) => is_in_named(machine, name, element),
+            Lazy::Named { name, .. } => is_in_named(machine, name, element),
             Lazy::Any => Ok(true),
             Lazy::Tested(test) => test(machine, element),
             Lazy::Subset(base) => {
@@ -935,7 +945,7 @@ impl Lazy {
                 Some(true)
             }
             Lazy::Enumeration(_) => Some(true),
-            Lazy::Infinite(name) => (*name != "Seq").then_some(false),
+            Lazy::Named { finite, .. } => *finite,
             Lazy::Any => Some(false),
             Lazy::Tested(_) => return None,
             // `UnionValue.isFinite`: each set S holds asked in S's order, which stops at the
@@ -1060,7 +1070,7 @@ impl Lazy {
             }
             Lazy::Enumeration(_) => self.size(machine),
             // `UserValue.size`: Nat, Int, STRING and Seq(S).
-            Lazy::Infinite(_) | Lazy::Any => Err(Bail(UNSIZED_PRINT)),
+            Lazy::Named { .. } | Lazy::Any => Err(Bail(UNSIZED_PRINT)),
             Lazy::Subset(base) => match base.printed_size(machine)? {
                 size if size < 31 => Ok(1 << size),
                 _ => Err(UNSURE_PRINT),
@@ -1092,7 +1102,7 @@ impl Lazy {
             Lazy::Enumeration(elements) => Ok(elements.is_empty()),
             // Nat, Int, STRING and Seq(S) aren't empty (`UserValue.isEmpty`), nor is SUBSET S.
             Lazy::Any => Err(Bail(UNSIZED_PRINT)),
-            Lazy::Infinite(_) | Lazy::Subset(_) => Ok(false),
+            Lazy::Named { .. } | Lazy::Subset(_) => Ok(false),
             Lazy::FunctionSet(..) | Lazy::RecordSet(..) | Lazy::Product(..) => {
                 self.is_empty(machine).map_err(|_| UNSURE_PRINT)
             }
@@ -1237,7 +1247,7 @@ mod tests {
         assert_eq!(union.is_empty(&mut machine).ok(), Some(false));
         let of_integers = Lazy::Union(Box::new(Lazy::Set(left)));
         assert!(of_integers.stream(&mut machine).is_err());
-        let infinite = Lazy::Union(Box::new(Lazy::Infinite("Nat")));
+        let infinite = Lazy::Union(Box::new(Lazy::named("Nat")));
         assert!(infinite.enumerate(&mut machine).is_err());
     }
 
@@ -1288,7 +1298,7 @@ mod tests {
         let integers: Vec<Id> = (1..=3)
             .map(|value| machine.store.int(value).expect("an integer"))
             .collect();
-        let nat = || Box::new(Lazy::Infinite("Nat"));
+        let nat = || Box::new(Lazy::named("Nat"));
         let empty = || Box::new(Lazy::Set(EMPTY_SET));
         let one = machine.store.set_of(&integers[..1]).expect("a set");
         let three = machine.store.set_of(&integers).expect("a set");
@@ -1327,7 +1337,7 @@ mod tests {
         let integers: Vec<Id> = (1..=3)
             .map(|value| machine.store.int(value).expect("an integer"))
             .collect();
-        let int = || Lazy::Infinite("Int");
+        let int = || Lazy::named("Int");
         let empty = || Lazy::Set(EMPTY_SET);
         let three = Lazy::Set(machine.store.set_of(&integers).expect("a set"));
         let number = Lazy::Set(integers[0]);

@@ -977,6 +977,53 @@ fn get_linked_scope_leak(
     None
 }
 
+fn no_behavior() -> Specification {
+    let empty = Some(create_identifier("FALSE"));
+    Specification {
+        init: empty.clone(),
+        next: empty,
+        ..Specification::default()
+    }
+}
+
+// Replay processConstantDefns in order, before the specification or the assumptions are read.
+fn completed_startup_prints(
+    environment: &crate::environment::Environment,
+    evaluator: &Evaluator,
+    texts: RankedTexts<'_>,
+    config: &crate::config::ModelConfig,
+    options: &ModelOptions<'_>,
+    interned: usize,
+) -> Option<Vec<String>> {
+    let mut lowering = Lowering::new(environment, texts);
+    lowering.evaluator = Some(evaluator);
+    lowering.random_seed = options.random_seed;
+    let startup_config = crate::config::ModelConfig {
+        constants: config.constants.clone(),
+        ..Default::default()
+    };
+    let model = lowering
+        .write_model(
+            &startup_config,
+            &no_behavior(),
+            &Properties::default(),
+            options.is_warning_enabled,
+            None,
+            Vec::new(),
+        )
+        .ok()?;
+    if lowering.is_tlcext_declined {
+        return None;
+    }
+    let (ir, definitions) = lowering.finish_indexing(model).ok()?;
+    if !tla_trace::get_startup_texts(&ir, &definitions, interned).is_empty() {
+        return None;
+    }
+    tla_trace::Rebuilder::new(&ir)
+        .ok()?
+        .completed_startup_prints()
+}
+
 fn lower_ranked(
     sources: &ModelSources,
     config_text: &str,
@@ -994,7 +1041,7 @@ fn lower_ranked(
         Some(reason) => FrontError::NotYet(reason.to_owned()),
         None => FrontError::Config(error.message),
     })?;
-    let linked_extendees: Vec<&str> = options
+    let mut linked_extendees: Vec<&str> = options
         .root_extendees
         .iter()
         .copied()
@@ -1005,6 +1052,37 @@ fn lower_ranked(
             get_linked_scope_leak(source, load, version, &config, &linked_extendees)
     {
         return Err(FrontError::NotYet(reason.to_owned()));
+    }
+    let shadowed_trace = version == TlcVersion::Master
+        && options.root_extendees == [TRACE_MODULE]
+        && load("TLC")
+            .is_some_and(|text| crate::get_standard_module("TLC", version) != Some(text.as_str()))
+        && origin.is_some_and(|origin| {
+            origin
+                .parent_runtime
+                .in_profile(version, origin.java_profile)
+                == ParentRuntime::ModeledTlcMasterJdk21
+                && origin.is_closed_for(
+                    get_trace_module_instancees(TRACE_MODULE)
+                        .iter()
+                        .copied()
+                        .chain([TRACE_MODULE]),
+                )
+                && origin.module_source_reads.is_some_and(|reads| {
+                    reads.processed_source(TRACE_MODULE, None)
+                        && reads.processed_source("TLC", load("TLC").as_deref())
+                        && reads.processed_source("TLCExt", None)
+                        && reads.canonical_or_absent(
+                            get_trace_module_instancees(TRACE_MODULE)
+                                .iter()
+                                .copied()
+                                .filter(|&name| name != "TLC"),
+                            version,
+                        )
+                })
+        });
+    if shadowed_trace {
+        linked_extendees.push(TRACE_MODULE);
     }
     let extended_trace_modules = get_extended_trace_modules(source, &config);
     let link_load = |name: &str| {
@@ -1079,7 +1157,18 @@ fn lower_ranked(
     {
         environment = link(false)?;
     }
-    if !is_java_origin_closed && !origin.is_some_and(|origin| origin.legacy_metadata) {
+    if !is_java_origin_closed
+        && origin.is_some_and(|origin| {
+            environment.properties_ignore_orphan_index(origin, &config, version, &load_class)
+        })
+    {
+        environment.has_java_override_index = false;
+        for &(name, _, _) in crate::standard_builtins::CORE_OPERATORS {
+            if let Some(builtin) = environment.builtins.get_mut(name) {
+                builtin.flags &= !(tla_ir::Builtin::EXTERNAL_CLASS as u32);
+            }
+        }
+    } else if !is_java_origin_closed && !origin.is_some_and(|origin| origin.legacy_metadata) {
         environment.has_java_override_index = true;
         for builtin in environment.builtins.values_mut() {
             builtin.flags |= tla_ir::Builtin::EXTERNAL_CLASS as u32;
@@ -1094,13 +1183,13 @@ fn lower_ranked(
     }
     // The trace modules TLC adds to the root module's EXTENDS (`_TLCTrace` where it writes its
     // trace exploration spec, and the -dumpTrace modules) instance TLC, TLCExt and through it
-    // Integers, which the linking doesn't follow. TLC computes a constant definition again for
-    // each module whose definitions hold it (`processConstantDefns`), so one a file of the user's
+    // Integers. Without their linked sources, a constant definition the trace modules copy
+    // can show its effects again (`processConstantDefns`), so one a file of the user's
     // that replaces TLC, TLCExt, Integers, Naturals, Sequences or FiniteSets adds, that prints or
     // draws, has those effects again for them: the Jar prints a `Foo ==
     // PrintT("hidden")` of a user's TLC.tla three times beside `EXTENDS Integers, TLC`, once with
     // -noGenerateSpecTE.
-    if !options.root_extendees.is_empty() {
+    if !shadowed_trace && !options.root_extendees.is_empty() {
         let replaced = |name: &str| {
             crate::standard_builtins::REPLACEABLE_TLC_MODULES.contains(&name) || name == "TLCExt"
         };
@@ -1180,7 +1269,30 @@ fn lower_ranked(
         }
     }
     let order = TlcOrder::new(source, load, version)?.with_root_extendees(options.root_extendees);
-    let sany = order.get_sany_string_order(&config)?;
+    let literal_sources_pinned = || {
+        origin
+            .and_then(|origin| origin.module_source_reads)
+            .is_some_and(|reads| {
+                reads.canonical_or_absent(crate::order::MODEL_LITERAL_MODULES, version)
+            })
+    };
+    let numbered = (is_java_origin_closed
+        && literal_sources_pinned()
+        && runtime.invariants.is_empty()
+        && environment.builtins.contains_key("TLCFP")
+        && environment.builtins.contains_key("TLCModelValue")
+        && origin.is_some_and(|origin| environment.has_pinned_standard_sources(origin, version)))
+    .then(|| order.numbered_model_order(&config))
+    .flatten();
+    let sany = match numbered {
+        Some(texts) => {
+            if let Some(builtin) = environment.builtins.get_mut("TLCModelValue") {
+                builtin.flags |= tla_ir::Builtin::NUMBERED_MODEL_LITERALS as u32;
+            }
+            texts
+        }
+        None => order.get_sany_string_order(&config)?,
+    };
     let decoded: Vec<Option<String>> = startup_texts
         .iter()
         .map(|units| String::from_utf16(units).ok())
@@ -1291,8 +1403,48 @@ fn lower_ranked(
         )));
     }
     crate::eval::take_membership_too_deep();
-    let evaluator = Evaluator::new(&environment, ValueOrder { ranks: &ranks }, version, true);
     check_constant_values(&config, &environment, &facts, &ValueOrder { ranks: &ranks })?;
+    if let Some((at, true)) = crate::lower::missing_body_prefix(&environment)
+        && options.version.is_none()
+        && !runtime.debug
+        && is_java_origin_closed
+        && environment.java_overrides.is_empty()
+        && environment
+            .root_constants
+            .iter()
+            .all(|constant| !environment.substitutions.contains_key(&constant.name))
+    {
+        // getLevelBound fails before TLC evaluates this body or reaches the later definitions.
+        // A configured definition is looked up at the original definition's position.
+        environment.startup_definitions = environment.startup_definitions[..at]
+            .iter()
+            .filter_map(|definition| crate::lower::startup_receiver_body(definition, &environment))
+            .collect();
+        environment.startup_repeats.clear();
+        environment.assumptions.clear();
+        environment.missing_operator_bodies.clear();
+        let evaluator = Evaluator::new(&environment, ValueOrder { ranks: &ranks }, version, true);
+        return Err(
+            match completed_startup_prints(
+                &environment,
+                &evaluator,
+                RankedTexts {
+                    texts: &texts,
+                    ranks: ranks.clone(),
+                    wide: &wide,
+                },
+                &config,
+                options,
+                sany.len(),
+            ) {
+                Some(prints) => {
+                    FrontError::Printed(prints, Box::new(crate::lower::missing_body_error()))
+                }
+                None => FrontError::NotYet(crate::lower::UNKNOWN_INSTANCE_STARTUP.to_owned()),
+            },
+        );
+    }
+    let evaluator = Evaluator::new(&environment, ValueOrder { ranks: &ranks }, version, true);
     let lowered = (|| {
         let prints = StartupPrints::new(&environment, &facts);
         let may_print = !environment.java_overrides.is_empty()
@@ -1347,7 +1499,36 @@ fn lower_ranked(
             &evaluator,
             options.is_warning_enabled,
         )
-        .map_err(printed_first)?;
+        .map_err(|error| {
+            if prints_first
+                && matches!(&error, FrontError::Config(_) | FrontError::Warned(_, _))
+                && !evaluator.is_deferring()
+                && !runtime.debug
+                && is_java_origin_closed
+                && environment.java_overrides.is_empty()
+                && config.substitutions.is_empty()
+                && let Some(lines) = completed_startup_prints(
+                    &environment,
+                    &evaluator,
+                    RankedTexts {
+                        texts: &texts,
+                        ranks: ranks.clone(),
+                        wide: &wide,
+                    },
+                    &config,
+                    options,
+                    sany.len(),
+                )
+            {
+                return FrontError::Printed(lines, Box::new(error));
+            }
+            if prints_first && matches!(error, FrontError::Warned(_, _)) {
+                return FrontError::NotYet(
+                    "what the spec prints as TLC computes its constants".into(),
+                );
+            }
+            printed_first(error)
+        })?;
         let mut read_subscripts = Vec::new();
         let mut specification = read_specification(
             &config,
@@ -1404,7 +1585,19 @@ fn lower_ranked(
                 return error;
             }
             if matches!(&error, FrontError::Evaluation(message) if message == TAUTOLOGY) {
-                if may_print {
+                if may_print
+                    && (!is_java_origin_closed
+                        || !environment.java_overrides.is_empty()
+                        || environment.startup_definitions.iter().any(|definition| {
+                            prints.may_print(definition)
+                                && crate::lower::reaches_in(
+                                    &definition.body,
+                                    &environment,
+                                    &["Print", "PrintT", "AssertEq"],
+                                    Some(&evaluator),
+                                )
+                        }))
+                {
                     return FrontError::NotYet(
                         "what the spec prints as TLC computes its constants".to_owned(),
                     );
@@ -1603,6 +1796,13 @@ fn lower_ranked(
         })?;
         // A substituted constant's argument TLC evaluates as it splits the next-state action,
         // which may fail there, where TLC casts the constant's declaration.
+        if specification.drawn_action_argument.is_some()
+            && (environment.variables.is_empty()
+                || version != TlcVersion::Master
+                || !is_java_origin_closed)
+        {
+            return Err(FrontError::NotYet(crate::spec::SHOWN_ARGUMENT.to_owned()));
+        }
         if let Some(reason) = specification.action_unknown_argument {
             return Err(FrontError::NotYet(reason.to_owned()));
         }
@@ -1620,20 +1820,9 @@ fn lower_ranked(
         // The shared IR uses FALSE for Init and Next of variable-free specs. DFID coverage
         // needs the original actions and their source locations even when none were evaluated.
         let mut model = if environment.variables.is_empty() && !runtime.dfid_coverage {
-            let no_behavior = Some(create_identifier("FALSE"));
-            let constant = Specification {
-                next_cast: None,
-                action_unknown_argument: None,
-                init: no_behavior.clone(),
-                next: no_behavior,
-                scope: None,
-                temporals: Vec::new(),
-                is_fairness_tautology: false,
-                subscripts: Vec::new(),
-            };
             lowering.write_model(
                 &config,
-                &constant,
+                &no_behavior(),
                 &Properties::default(),
                 options.is_warning_enabled,
                 version_text,
@@ -1840,6 +2029,16 @@ fn lower_ranked(
             Ok(messages) => (startup_messages, messages),
             Err(reason) => (Err(reason), Vec::new()),
         };
+        if ir
+            .builtins
+            .iter()
+            .any(|builtin| builtin.flags & tla_ir::Builtin::NUMBERED_MODEL_LITERALS != 0)
+            && !literal_sources_pinned()
+        {
+            return Err(FrontError::NotYet(
+                "model literal source reads changed before metadata publication".to_owned(),
+            ));
+        }
         let source_certificates = tla_ir::Builtin::PINNED_STANDARD_SOURCES
             | tla_ir::Builtin::TABLE_PHASE_KNOWN
             | tla_ir::Builtin::CLOSED_JAVA_CONTEXT;

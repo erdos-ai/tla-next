@@ -325,6 +325,20 @@ impl Decoder<'_> {
                     table.push((arguments, self.value_ordinal()?));
                 }
             }
+            if flags & Builtin::NUMBERED_MODEL_LITERALS != 0
+                && (arity != 1
+                    || &*texts[name as usize] != "TLCModelValue"
+                    || flags != Builtin::NUMBERED_MODEL_LITERALS)
+            {
+                return self.error("an invalid numbered model literal marker".to_owned());
+            }
+            if flags & Builtin::INDEXED_LITERAL != 0
+                && (arity <= 0
+                    || flags != Builtin::INDEXED_LITERAL
+                    || Builtin::indexed_literal(&texts[name as usize]).is_none())
+            {
+                return self.error("an invalid indexed Java literal".to_owned());
+            }
             if flags & Builtin::PINNED_STANDARD_SOURCES != 0
                 && (arity != 1
                     || !matches!(
@@ -889,6 +903,15 @@ impl Decoder<'_> {
             }
             other => return self.error(format!("symmetry definition {other}")),
         };
+        let drawn_action_argument = if self.words.get(self.at) == Some(&-3) {
+            self.at += 1;
+            let Some(range) = self.range()? else {
+                return self.error("a drawn action argument without a source range");
+            };
+            Some(range)
+        } else {
+            None
+        };
         let split_effects = if self.words.get(self.at) == Some(&-2) {
             self.at += 1;
             let random_before = self.long()?;
@@ -976,6 +999,7 @@ impl Decoder<'_> {
             specification,
             startup: Startup {
                 split_effects,
+                drawn_action_argument,
                 substitutes,
                 recursive_substitutes,
                 definitions,

@@ -221,6 +221,24 @@ impl Bindings {
         }
     }
 
+    pub(crate) fn with_property_scope(
+        self,
+        bounds: &[Bound],
+        scope: Option<&Rc<Scope>>,
+    ) -> Result<Self> {
+        if self.is_empty() {
+            return Ok(self);
+        }
+        let names = bounds
+            .iter()
+            .map(|bound| match &bound.pattern {
+                BoundPattern::Name { name, .. } => Ok(name.clone()),
+                _ => Err(not_yet("a tuple of bound names")),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self::new(names, self.sets, scope.cloned()))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.positions.is_none()
     }
@@ -257,6 +275,12 @@ impl Iterator for Bindings {
     }
 }
 
+struct ActiveThunk {
+    scope: *const Scope,
+    draws: usize,
+    sets: usize,
+}
+
 pub struct Evaluator<'a> {
     pub environment: &'a Environment,
     pub order: ValueOrder<'a>,
@@ -266,11 +290,14 @@ pub struct Evaluator<'a> {
     /// Whether it computes TLCSet as TLC does as it processes the spec, before it has made its
     /// checker or simulator (`TLCGetSet.TLCSet`), where it otherwise leaves TLCSet uncomputed.
     pub computes_tlc_set: bool,
+    pub(crate) is_unsubstituted_property: bool,
     /// How many TLCSets it computed, where it computes them.
     pub tlc_sets: Cell<usize>,
     /// Where it computes RandomElement, the element of the set it draws each from, by the
     /// position of the draw (`Draws`); otherwise it leaves RandomElement uncomputed.
     pub draws: RefCell<Option<Draws>>,
+    active_thunks: RefCell<Option<Vec<ActiveThunk>>>,
+    forward_thunks: RefCell<HashMap<*const Expression, (Expr, Option<Expr>)>>,
     depth: Cell<usize>,
     filtering: Cell<usize>,
     is_deferring: Cell<bool>,
@@ -304,8 +331,11 @@ impl<'a> Evaluator<'a> {
             version,
             is_started,
             computes_tlc_set: false,
+            is_unsubstituted_property: false,
             tlc_sets: Cell::new(0),
             draws: RefCell::new(None),
+            active_thunks: RefCell::new(None),
+            forward_thunks: RefCell::default(),
             depth: Cell::new(0),
             filtering: Cell::new(0),
             is_deferring: Cell::new(false),
@@ -1128,7 +1158,32 @@ impl Evaluator<'_> {
         if let Some(value) = self.computed_thunk(node) {
             return Ok(value);
         }
-        let value = self.evaluate(expression, scope.resolve(node).as_ref())?;
+        let key = Rc::as_ptr(node);
+        if let Some(active) = self.active_thunks.borrow_mut().as_mut() {
+            let draws = self
+                .draws
+                .borrow()
+                .as_ref()
+                .map_or(0, |draws| draws.sizes.len());
+            let sets = self.tlc_sets.get();
+            if let Some(frame) = active.iter().find(|frame| frame.scope == key) {
+                return if frame.draws == draws && frame.sets == sets {
+                    Err(FrontError::StackOverflow)
+                } else {
+                    Err(not_yet(TOO_DEEP))
+                };
+            }
+            active.push(ActiveThunk {
+                scope: key,
+                draws,
+                sets,
+            });
+        }
+        let value = self.evaluate(expression, scope.resolve(node).as_ref());
+        if let Some(active) = self.active_thunks.borrow_mut().as_mut() {
+            active.pop();
+        }
+        let value = value?;
         self.thunks
             .borrow_mut()
             .insert(Rc::as_ptr(node) as usize, (node.clone(), value.clone()));
@@ -1141,6 +1196,59 @@ impl Evaluator<'_> {
             .borrow()
             .get(&(Rc::as_ptr(node) as usize))
             .map(|(_, value)| value.clone())
+    }
+
+    // A LET LazyValue captures the preceding bindings. A forward recursive name absent
+    // from that context resolves to its OpDefNode, whose body TLC evaluates in the caller.
+    pub(crate) fn note_forward_thunks(
+        &self,
+        definitions: &[Rc<Definition>],
+        recursive: &[Rc<Declaration>],
+    ) {
+        if recursive.is_empty() {
+            return;
+        }
+        let mut later = HashMap::<Name, Expr>::new();
+        let mut forwards = self.forward_thunks.borrow_mut();
+        for definition in definitions.iter().rev() {
+            if !later.is_empty() {
+                let mut pending = vec![definition.body.clone()];
+                while let Some(node) = pending.pop() {
+                    if node.is_locally_resolved()
+                        && let ExpressionKind::Identifier { .. } = &node.kind
+                        && let Some(body) = node.reference().and_then(|name| later.get(&name))
+                    {
+                        forwards
+                            .entry(Rc::as_ptr(&node))
+                            .and_modify(|(_, previous)| {
+                                if previous.as_ref().is_some_and(|old| !Rc::ptr_eq(old, body)) {
+                                    *previous = None;
+                                }
+                            })
+                            .or_insert((node, Some(body.clone())));
+                    } else if !matches!(node.kind, ExpressionKind::Let { .. }) {
+                        pending.extend(node.children());
+                    }
+                }
+            }
+            if recursive
+                .iter()
+                .any(|declaration| declaration.arity == 0 && declaration.name == definition.name)
+            {
+                later.insert(definition.name.clone(), definition.body.clone());
+            }
+        }
+    }
+
+    pub(crate) fn evaluate_temporal_constant(
+        &self,
+        expression: &Expr,
+        scope: Option<&Rc<Scope>>,
+    ) -> Result<ConfigValue> {
+        self.active_thunks.replace(Some(Vec::new()));
+        let value = self.evaluate(expression, scope);
+        self.active_thunks.replace(None);
+        value
     }
 
     pub fn evaluate(&self, expression: &Expr, scope: Option<&Rc<Scope>>) -> Result<ConfigValue> {
@@ -1172,10 +1280,22 @@ impl Evaluator<'_> {
                             Ok(value.clone())
                         }
                         Some((node, Binding::Thunk { .. })) => self.evaluate_thunk(node),
+                        None if self.active_thunks.borrow().is_some() => {
+                            let body = self
+                                .forward_thunks
+                                .borrow()
+                                .get(&Rc::as_ptr(expression))
+                                .and_then(|(_, body)| body.clone())
+                                .ok_or_else(|| not_yet("an operator as a value"))?;
+                            self.evaluate(&body, scope)
+                        }
                         _ => Err(not_yet("an operator as a value")),
                     };
                 }
-                if self.environment.variable_index.contains_key(&name) {
+                if self.environment.variable_index.contains_key(&name)
+                    || (self.is_unsubstituted_property
+                        && self.environment.is_unbound_constant(expression, &name))
+                {
                     return Err(FrontError::Evaluation(format!(
                         "In evaluation, the identifier {name} is either undefined or not an operator.\n{}",
                         describe_range(expression)
@@ -1309,8 +1429,14 @@ impl Evaluator<'_> {
                 }
             }
             ExpressionKind::Let {
-                definitions, body, ..
+                definitions,
+                recursive,
+                body,
+                ..
             } => {
+                if self.active_thunks.borrow().is_some() {
+                    self.note_forward_thunks(definitions, recursive);
+                }
                 let bound = bind_definitions(definitions, scope)?;
                 self.evaluate(body, bound.as_ref())
             }

@@ -751,6 +751,7 @@ pub(crate) struct Relay<'ir> {
     is_tool: bool,
     is_plain: bool,
     workers: usize,
+    properties: &'ir [String],
     startup_messages: Vec<StartupMessage>,
     startup_worded: Option<Vec<Option<String>>>,
     assumed_worded: Vec<Option<String>>,
@@ -772,6 +773,7 @@ impl<'ir> Relay<'ir> {
         is_tool: bool,
         is_plain: bool,
         workers: usize,
+        properties: &'ir [String],
         startup_messages: Vec<StartupMessage>,
     ) -> Self {
         Relay {
@@ -800,6 +802,7 @@ impl<'ir> Relay<'ir> {
             is_tool,
             is_plain,
             workers,
+            properties,
             startup_messages,
             startup_worded: Some(Vec::new()),
             assumed_worded: Vec::new(),
@@ -1204,16 +1207,23 @@ impl Reporter for Relay<'_> {
         let ir = self.ir;
         // TLC reports an invariant it failed to compute as it starts in the search, with the
         // frames of the substitute.
-        let is_invariant_failed = holding.iter().enumerate().any(|(position, holds)| {
-            !holds
-                && ir
-                    .model
-                    .startup
-                    .predicates
-                    .get(position)
-                    .is_some_and(|predicate| &*ir.texts[predicate.kind as usize] == "invariant")
-        });
-        if self.is_scoped_substituted && is_invariant_failed {
+        let is_invariant_failed = self.is_scoped_substituted
+            && holding.iter().enumerate().any(|(position, holds)| {
+                !holds
+                    && ir
+                        .model
+                        .startup
+                        .predicates
+                        .get(position)
+                        .is_some_and(|predicate| {
+                            &*ir.texts[predicate.kind as usize] == "invariant"
+                                && !ir.names_failed_startup(
+                                    predicate.definition,
+                                    &self.failed_startup,
+                                )
+                        })
+            });
+        if is_invariant_failed {
             self.is_declined = true;
             let _ = self.sender.send(Event::Declined(
                 "a predicate that fails at startup in a model the configuration substitutes for \
@@ -1222,30 +1232,19 @@ impl Reporter for Relay<'_> {
             ));
             return;
         }
-        let is_past_properties =
-            ir.model
-                .startup
-                .predicates
-                .get(holding.len())
-                .is_some_and(|rejected| {
-                    matches!(
-                        &*ir.texts[rejected.kind as usize],
-                        "property" | "constraint" | "action constraint" | "possible"
-                    )
-                });
-        if is_past_properties
-            && self
-                .startup_messages
-                .iter()
-                .any(|message| message.code == code::STATE_LEVEL_PROPERTY)
-        {
-            self.is_declined = true;
-            let _ = self.sender.send(Event::Declined(
-                "a configuration error after the warnings about the state-level properties"
-                    .to_owned(),
-            ));
-            return;
-        }
+        let rejected = ir.model.startup.predicates.get(holding.len());
+        let processed_properties = match rejected {
+            None => Some(self.properties),
+            Some(predicate) => match &*ir.texts[predicate.kind as usize] {
+                "property" => self
+                    .properties
+                    .iter()
+                    .position(|name| name == &*ir.texts[predicate.name as usize])
+                    .map(|position| &self.properties[..position]),
+                "constraint" | "action constraint" | "possible" => Some(self.properties),
+                _ => None,
+            },
+        };
         // What the symmetry's definition prints as TLC builds its `Tool`, after it printed its
         // warnings about the configuration, the engine reports with the constant definitions'
         // prints, before them.
@@ -1291,11 +1290,18 @@ impl Reporter for Relay<'_> {
         // (`SpecProcessor.processConfig`), and printed its warnings, before it builds its `Tool`:
         // the symmetry's warnings and exceptions, and `getActions`'s, follow them. The liveness
         // checker's messages come once the model checker is built.
-        if holding.len() >= self.ir.model.startup.predicates.len() {
-            let (configured, rest): (Vec<_>, Vec<_>) = self
-                .startup_messages
-                .drain(..)
-                .partition(|message| !matches!(message.code, 2212 | 2279));
+        if let Some(properties) = processed_properties {
+            let (configured, rest): (Vec<_>, Vec<_>) =
+                self.startup_messages.drain(..).partition(|message| {
+                    match (&message.progress, message.code) {
+                        (
+                            Some(tla_front::model::StartupProgress::StateProperty(name)),
+                            code::STATE_LEVEL_PROPERTY,
+                        ) => properties.contains(name),
+                        (_, 2212 | 2279) => false,
+                        _ => true,
+                    }
+                });
             self.startup_messages = rest;
             for message in configured {
                 let _ = self.sender.send(Event::StartupMessage(message));
@@ -2250,12 +2256,6 @@ fn check_spec(
     };
     let embedded_name =
         crate::resolve::config_name(printer.host.platform(), args.first("-config"), main_file);
-    if embedded_name.ends_with(".tla") && workers > 1 {
-        return report_not_native(
-            printer,
-            "a configuration in a module's CONFIG section, which TLC reads from a -config ending in .tla",
-        );
-    }
     let start = Instant::now();
     // TLC reads the configuration file before it parses the spec, and reports one it can't parse
     // as it reports a TlaConfigError (`printFailure`).
@@ -2854,6 +2854,14 @@ fn check_spec(
             return report_not_native(printer, &format!("the engine IR doesn't decode: {error}"));
         }
     };
+    if workers > 1
+        && simulation.is_none()
+        && dfid.is_none()
+        && !args.distributed
+        && ir.has_endless_action_constraint()
+    {
+        crate::transaction::hold_until_end();
+    }
     ir.model.is_generated = args.has("-generate");
     if args.distributed
         && ir.model.is_recording_graph
@@ -3590,6 +3598,7 @@ fn check_spec(
         .iter()
         .any(|substitution| substitution.module.is_some());
     let ir_ref: &tla_ir::Ir = &ir;
+    let properties = &config.properties;
     let report_interval = match report {
         Some(crate::distributed::Report::Every(interval)) => Some(interval),
         _ => None,
@@ -3611,6 +3620,7 @@ fn check_spec(
                 is_tool,
                 is_plain,
                 workers,
+                properties,
                 front.startup_messages,
             );
             relay.server = settings.distributed.clone();
@@ -4427,6 +4437,7 @@ fn check_spec(
         SearchOutcome::AssumptionFailed {
             position,
             failed_startup,
+            existing_serialize_file,
         } => {
             return print_assumption_failure(
                 printer,
@@ -4434,6 +4445,7 @@ fn check_spec(
                 crate::failure::FailedAssumption {
                     position,
                     failed_startup: &failed_startup,
+                    existing_serialize_file,
                     printed: &assumed_printed,
                     default_stack: !is_java_launch
                         && crate::front::JVM_OPTION_VARIABLES.into_iter().all(|name| {
@@ -7111,6 +7123,9 @@ fn print_failed_front(printer: &mut Printer, failure: &Failure, start: Instant) 
     }
     printer.set_thrown(failure.thrown.clone());
     print_sany(printer, &failure.sany);
+    for text in &failure.prints {
+        printer.printed(text);
+    }
     for warning in &failure.warnings {
         print_startup_message(printer, warning);
     }

@@ -1274,7 +1274,7 @@ fn front_error(value: &crate::errors::FrontError) -> Json {
             Some(text(crate::tlc_messages::STACK_OVERFLOW_MESSAGE)),
         )]),
         FrontError::NotYet(reason) => object(vec![("notYet", Some(text(reason)))]),
-        FrontError::Warned(_, error) => front_error(error),
+        FrontError::Warned(_, error) | FrontError::Printed(_, error) => front_error(error),
     }
 }
 

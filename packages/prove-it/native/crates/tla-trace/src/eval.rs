@@ -663,6 +663,7 @@ pub struct CallStack {
     /// Whether the fingerprinted failure is of a membership followed to the set whose own test
     /// fails, through no set TLC searches otherwise than the evaluator does.
     pub is_member_followed: bool,
+    is_lazy_selection_placed: bool,
     /// Whether the fingerprinted failure is a subscript's comparison (`subscript_equals`), which
     /// TLC's rerun of a liveness atom throws past its worker.
     pub is_subscript_fingerprinted: bool,
@@ -1476,6 +1477,24 @@ fn as_java_failure<T>(signature: &str, result: Evaluated<T>) -> Evaluated<T> {
         },
         None => error,
     })
+}
+
+impl crate::Failure {
+    pub fn serialize_file_exists(path: &str, is_tool: bool) -> String {
+        let result = fail_runtime::<()>(
+            "Serialize",
+            format!("java.nio.file.FileAlreadyExistsException: {path}"),
+        );
+        let message = as_java_failure(TEXT_SERIALIZE, result)
+            .unwrap_err()
+            .message
+            .expect("a file exception");
+        if is_tool {
+            crate::failure::nested(&message)
+        } else {
+            message.text
+        }
+    }
 }
 
 // `MethodValue.apply` reports what fails in the Java method, but an EvalException, as the
@@ -2574,6 +2593,45 @@ impl Drop for Evaluator<'_> {
     }
 }
 
+impl crate::Rebuilder<'_> {
+    /// TLC completes every effectful startup definition before a configuration error.
+    pub fn completed_startup_prints(&mut self) -> Option<Vec<String>> {
+        let evaluator = self.evaluator();
+        let ir = evaluator.ir;
+        let startup = &ir.model.startup;
+        if !startup.substitutes.is_empty()
+            || !startup.recursive_substitutes.is_empty()
+            || !startup.register_probes.is_empty()
+            || startup
+                .definitions
+                .iter()
+                .any(|&index| evaluator.may_reach_unseen_effects(ir.definitions[index as usize]))
+        {
+            return None;
+        }
+        evaluator.level = 0;
+        evaluator.compute_startup_drawing().ok()?;
+        if evaluator.register_writes != 0
+            || evaluator.unfollowed_constructions != 0
+            || evaluator.unfollowed_print_normalizations != 0
+            || startup
+                .definitions
+                .iter()
+                .any(|&index| !evaluator.is_startup_computed(ir.definitions[index as usize]))
+        {
+            return None;
+        }
+        evaluator
+            .printed
+            .iter()
+            .map(|event| match event {
+                crate::OutputEvent::Print(values) => Some(crate::format_print(values)),
+                crate::OutputEvent::Warning(_) => None,
+            })
+            .collect()
+    }
+}
+
 impl<'ir> Evaluator<'ir> {
     fn collect_cached_frames(&mut self) {
         let mut seen = HashSet::new();
@@ -3400,6 +3458,57 @@ impl<'ir> Evaluator<'ir> {
             stack.values.insert(node, value.clone());
         }
         result
+    }
+
+    pub(crate) fn placed_startup_receiver(&self, stack: &CallStack) -> bool {
+        let [source] = &stack.fingerprinted_sources[..] else {
+            return false;
+        };
+        if stack.is_lazy_selection_placed
+            && self.is_built_here(*source)
+            && stack.values.get(source).is_some_and(|value| {
+                stack.source(value) == Some(*source) && !stack.is_resourced(value)
+            })
+        {
+            return true;
+        }
+        let Some(StackFrame::Node(call)) = stack.frames.last() else {
+            return false;
+        };
+        let NodeKind::Apply { name, args } = self.kind(*call) else {
+            return false;
+        };
+        let [left, right] = args[..] else {
+            return false;
+        };
+        if name.is_local || !matches!(name.resolution, Resolution::Builtin(_)) {
+            return false;
+        }
+        let (receiver, argument) = match self.name(name.text) {
+            "\\in" | "\\notin" => (right, left),
+            "=" | "#" => (left, right),
+            _ => return false,
+        };
+        let receiver = self.resolved(receiver);
+        *source == receiver
+            && matches!(
+                stack.values.get(&self.resolved(argument)),
+                Some(Value::Bool(_) | Value::Int(_) | Value::Str(_))
+            )
+            && match self.kind(receiver) {
+                NodeKind::Product(_) | NodeKind::RecordSet(_) | NodeKind::FunctionSet { .. } => {
+                    stack.values.get(&receiver).is_some_and(|value| {
+                        stack.source(value) == Some(receiver) && !stack.is_resourced(value)
+                    })
+                }
+                NodeKind::Apply { name, .. } => {
+                    !name.is_local
+                        && matches!(name.resolution, Resolution::Builtin(_))
+                        && self.name(name.text) == "DOMAIN"
+                        && matches!(stack.values.get(&receiver), Some(Value::Interval(..)))
+                }
+                _ => false,
+            }
     }
 
     fn is_built_here(&self, node: NodeId) -> bool {
@@ -6958,6 +7067,10 @@ impl<'ir> Evaluator<'ir> {
                     }
                     if is_searched_failing {
                         match (&error.message, is_unaffected) {
+                            (None, true)
+                                if error.reason == "recursion too deep"
+                                    && effects(self) == before
+                                    && self.ir.starts_with_endless_call(definition.body) => {}
                             (None, _) => {
                                 return fail(format!(
                                     "a startup definition the search found failing that the evaluator can't follow: {}",
@@ -7018,6 +7131,11 @@ impl<'ir> Evaluator<'ir> {
     // TLCSet (`TLCGetSet.TLCSet`): a register's value, set; TLCSet("exit", FALSE) and
     // TLCSet("pause", FALSE) do nothing.
     fn set_register(&mut self, key: Value, value: Value) -> Evaluated<()> {
+        if self.is_processing_constants
+            && !matches!(&key, Value::Str(text) if String::from_utf16_lossy(&text.units).starts_with(JAVA_PROPERTY_PREFIX))
+        {
+            return self.set_before_checker(key, value);
+        }
         self.register_writes += 1;
         if self.repl.is_some() || self.is_splitting_bound {
             return self.set_before_checker(key, value);
@@ -11569,7 +11687,7 @@ impl<'ir> Evaluator<'ir> {
                 && !self.is_174()
             {
                 let mut is_excepted = false;
-                for (excepted, _) in &lambda.excepts {
+                for (excepted, _) in lambda.excepts.iter().rev() {
                     if equals(excepted, &argument)? {
                         is_excepted = true;
                         break;
@@ -11986,13 +12104,7 @@ impl<'ir> Evaluator<'ir> {
             }
     }
 
-    // `exArg.equals(arg)` of `FcnLambdaValue.apply` and `select`, over the keys of its EXCEPTs:
-    // a failing comparison whose receiver, the EXCEPT's key, is a tuple, a record, a function or
-    // a set, which TLC's replay gives a source where it builds it, the tuple of a key of several
-    // arguments too, is a FingerprintException with that value's frames
-    // (`FingerprintException.getNewHead`), which the replay doesn't word. A string's or an
-    // integer's failure has none.
-    fn excepted_equals(&self, excepted: &Value, key: &Value) -> Evaluated<bool> {
+    fn excepted_equals(&mut self, excepted: &Value, key: &Value) -> Evaluated<bool> {
         let result = equals(excepted, key);
         if result.is_err()
             && !self.is_assumption
@@ -12002,7 +12114,43 @@ impl<'ir> Evaluator<'ir> {
                 .as_ref()
                 .is_some_and(|stack| !stack.is_unsourced)
         {
-            return fail("a failing comparison of a lazy function's EXCEPT key that has a source");
+            self.mark_failing_member(None, excepted, Given::Equated(key), false);
+            if let Some(stack) = &mut self.call_stack {
+                stack.fingerprinted_sources.dedup();
+                stack.is_lazy_selection_placed = stack.is_fingerprinted;
+            }
+            if self
+                .call_stack
+                .as_ref()
+                .is_some_and(|stack| !stack.is_fingerprinted)
+            {
+                return fail(
+                    "a failing comparison of a lazy function's EXCEPT key that has a source",
+                );
+            }
+        }
+        result
+    }
+
+    fn lambda_domain_member(&mut self, key: &Value, domain: &Value) -> Evaluated<bool> {
+        let result = self.member(key, domain);
+        if result.is_err() && self.is_sourced_lazy_domain(domain) {
+            self.mark_failing_member(None, domain, Given::Element(key), true);
+            if let Some(stack) = &mut self.call_stack {
+                stack.is_lazy_selection_placed = stack.is_fingerprinted;
+            }
+            if self
+                .call_stack
+                .as_ref()
+                .is_some_and(|stack| !stack.is_fingerprinted)
+            {
+                return fail(
+                    "a failing test of a lazy function's domain TLC built from an expression",
+                );
+            }
+        }
+        if result.is_err() && self.is_sourced_non_set_domain(domain) {
+            return fail("a failing test of a lazy function's domain that isn't a set");
         }
         result
     }
@@ -12018,43 +12166,7 @@ impl<'ir> Evaluator<'ir> {
         if let Some(groups) = &lambda.params {
             return self.apply_several(lambda, groups, key);
         }
-        let is_member = self.member(key, &lambda.domain);
-        if is_member.is_err() && self.is_sourced_lazy_domain(&lambda.domain) {
-            return fail("a failing test of a lazy function's domain TLC built from an expression");
-        }
-        // A domain TLC built of other sets, such as `Nat \ {0}` or `Nat \X Nat`, keeps its source,
-        // and TLC reports a test of it that fails as a value it can't fingerprint
-        // (`FingerprintException.getNewHead`), which the replay doesn't word. Nat, Int, STRING and
-        // Seq(S) report the failure itself, as any does where no value has a source: without
-        // `CallStackTool`, as TLC starts and in an assumption.
-        // A set enumeration the replay built has a source too (`SetEnumValue.member`), as the
-        // domain of a constructor TLC keeps lazy where it is applied (`held_constructor`). An
-        // interval, which `..`'s Java method builds, has none.
-        if is_member.is_err()
-            && !self.is_assumption
-            && self
-                .call_stack
-                .as_ref()
-                .is_some_and(|stack| !stack.is_unsourced)
-            && match &lambda.domain {
-                Value::Lazy(lazy) => !matches!(
-                    ***lazy,
-                    Lazy::Nat | Lazy::Int | Lazy::Real | Lazy::Strings | Lazy::Seq(_)
-                ),
-                Value::Set(_) | Value::Unsorted(_) => true,
-                _ => false,
-            }
-        {
-            return fail("a failing test of a lazy function's domain TLC built from an expression");
-        }
-        // So does a domain that isn't a set, which TLC keeps as the value it evaluated, such as a
-        // tuple or a record its replay gave a source (`TupleValue.member` throws
-        // `FingerprintException.getNewHead` where `hasSource`). One TLC built without a source,
-        // as Tail, Append, `\o` or an EXCEPT builds it, fails with the test's own message.
-        if is_member.is_err() && self.is_sourced_non_set_domain(&lambda.domain) {
-            return fail("a failing test of a lazy function's domain that isn't a set");
-        }
-        if !is_member? {
+        if !self.lambda_domain_member(key, &lambda.domain)? {
             return fail("applied a function outside its domain");
         }
         self.apply_lambda_body(lambda, key)
@@ -12370,7 +12482,7 @@ impl<'ir> Evaluator<'ir> {
                 );
             }
             let mut is_excepted = false;
-            for (excepted, _) in &lambda.excepts {
+            for (excepted, _) in lambda.excepts.iter().rev() {
                 if self.excepted_equals(excepted, &key)? {
                     is_excepted = true;
                     break;
@@ -12378,20 +12490,7 @@ impl<'ir> Evaluator<'ir> {
             }
             // A domain that isn't a set fails its test as `apply_lambda` declines it, and so
             // does one TLC built from an expression, which `select` tests as `apply` does.
-            let is_member = if is_excepted {
-                Ok(true)
-            } else {
-                self.member(&key, &lambda.domain)
-            };
-            if is_member.is_err() && self.is_sourced_lazy_domain(&lambda.domain) {
-                return fail(
-                    "a failing test of a lazy function's domain TLC built from an expression",
-                );
-            }
-            if is_member.is_err() && self.is_sourced_non_set_domain(&lambda.domain) {
-                return fail("a failing test of a lazy function's domain that isn't a set");
-            }
-            if !is_member? {
+            if !is_excepted && !self.lambda_domain_member(&key, &lambda.domain)? {
                 self.emit_warning(tla_ir::RuntimeWarning::Except { node: warning_node });
                 return Ok(value.clone());
             }
@@ -12501,7 +12600,7 @@ impl<'ir> Evaluator<'ir> {
         // where a failing comparison whose receiver is the key, a set, a tuple, a record or a
         // function TLC's replay gave a source, is a FingerprintException with the key's frames
         // (`FingerprintException.getNewHead`), which the replay doesn't word.
-        if selected.is_err()
+        if let Err(error) = &selected
             && function.class.get() == Class::Lambda
             && address(&key).is_some()
             && !self.is_assumption
@@ -12510,6 +12609,21 @@ impl<'ir> Evaluator<'ir> {
                 .as_ref()
                 .is_some_and(|stack| !stack.is_unsourced)
         {
+            if function.search.get() == Search::SortedDomain {
+                let compared = failing_comparisons(|| find_key(function, &key));
+                if let (Err(compared), Some(stack)) = (compared, &mut self.call_stack) {
+                    let sources: Vec<_> = compared
+                        .iter()
+                        .filter_map(|value| stack.source(value))
+                        .collect();
+                    if !sources.is_empty() {
+                        stack.is_fingerprinted = true;
+                        stack.fingerprinted_sources = sources;
+                        stack.is_lazy_selection_placed = true;
+                        return Err(error.clone());
+                    }
+                }
+            }
             return fail("a failing test of a lazy function's domain at a key that has a source");
         }
         let Some(position) = selected? else {
@@ -12548,6 +12662,17 @@ impl<'ir> Evaluator<'ir> {
     fn fresh_print_difference(&self, operand: &Operand) -> bool {
         let Operand::Node(root, _) = operand else {
             return false;
+        };
+        let root = match self.kind(*root) {
+            NodeKind::SetFilter { bound, predicate }
+                if matches!(bound.pattern, Pattern::Name(_))
+                    && matches!(self.kind(*predicate), NodeKind::Identifier(name)
+                        if !name.is_local && matches!(name.resolution, Resolution::Builtin(index)
+                            if matches!(self.name(self.ir.builtins[index as usize].name), "TRUE" | "FALSE"))) =>
+            {
+                &bound.set
+            }
+            _ => root,
         };
         let NodeKind::Apply { name, args } = self.kind(*root) else {
             return false;
@@ -14036,6 +14161,35 @@ impl<'ir> Evaluator<'ir> {
         context: &Context,
     ) -> Evaluated<Value> {
         let builtin = &self.ir.builtins[index as usize];
+        if builtin.flags & Builtin::NULLARY_METHOD_MISMATCH != 0 && operands.is_empty() {
+            let signature = self.name(builtin.name);
+            let Some(result) = signature
+                .split_once('(')
+                .and_then(|(method, _)| method.split_whitespace().rev().nth(1))
+                .and_then(|class| class.rsplit('.').next())
+            else {
+                return fail("a Java method without a return type");
+            };
+            return as_java_failure(
+                signature,
+                fail_runtime(
+                    Builtin::NULLARY_METHOD_FAILURE,
+                    format!("handle's method type (IValue[]){result} but found ()Value"),
+                ),
+            );
+        }
+        if builtin.flags & Builtin::INDEXED_LITERAL != 0 {
+            if operands.len() != builtin.arity as usize {
+                return fail("an indexed Java method applied to the wrong number of arguments");
+            }
+            for operand in operands {
+                self.operand(operand)?;
+            }
+            let Some(literal) = Builtin::indexed_literal(self.name(builtin.name)) else {
+                return fail("an unknown indexed Java literal");
+            };
+            return self.convert(&literal);
+        }
         if builtin.flags & Builtin::TABLE != 0 {
             let mut arguments = Vec::with_capacity(operands.len());
             for operand in operands {
@@ -14108,6 +14262,12 @@ impl<'ir> Evaluator<'ir> {
             Err(_) => fail("integer overflow"),
         };
         Ok(match name {
+            Builtin::OPDEF_LITERAL => {
+                return fail_runtime(
+                    "a literal whose tool object is an operator definition",
+                    "class tla2sany.semantic.OpDefNode cannot be cast to class tlc2.value.impl.Value (tla2sany.semantic.OpDefNode and tlc2.value.impl.Value are in unnamed module of loader 'app')".into(),
+                ).map_err(|error| EvalError { runtime_exception: RuntimeException::ClassCast, ..error });
+            }
             "$Nop" => {
                 arity(1)?;
                 self.operand(&operands[0])?
@@ -14401,6 +14561,7 @@ impl<'ir> Evaluator<'ir> {
             }
             "DOMAIN" => {
                 arity(1)?;
+                let before = self.lazy_effects();
                 // `RecordValue.getDomain` and `TupleValue.getDomain` read none of the values, so
                 // a record or tuple constructor written in place may hold a null TLC never
                 // initialized.
@@ -14435,6 +14596,15 @@ impl<'ir> Evaluator<'ir> {
                     self.printed.truncate(self.lazy_prints[lazy].start.0);
                     self.lazy_prints.remove(lazy);
                     return Ok(domain);
+                }
+                if matches!(&operands[0], Operand::Node(node, _)
+                    if matches!(self.kind(*node), NodeKind::FunctionConstruction { .. }))
+                    && self.lazy_effects() == before
+                    && let Value::Function(inner) = &function
+                    && let Some((_, domain)) =
+                        self.lazy_domain_sets.get(&(Rc::as_ptr(inner) as usize))
+                {
+                    return Ok(domain.clone());
                 }
                 if let Value::Function(inner) = &function
                     && self.kept_lazy.contains(&(Rc::as_ptr(inner) as usize))
@@ -15243,6 +15413,7 @@ impl<'ir> Evaluator<'ir> {
                 }
             }
             "Print" | "PrintT" => {
+                let signature = if name == "Print" { PRINT } else { PRINT_T };
                 let fresh: Vec<(bool, bool)> = operands
                     .iter()
                     .map(|operand| {
@@ -15260,7 +15431,7 @@ impl<'ir> Evaluator<'ir> {
                         && self.is_builtin(operand, "SUBSET");
                     self.printed_subset_base = None;
                     let printed_subset = std::mem::replace(&mut self.printed_subset, is_subset);
-                    let value = self.operand(operand);
+                    let value = self.operand_unchecked(operand);
                     self.printed_subset = printed_subset;
                     match value {
                         Err(error) if is_subset && error.reason == SUBSET_NON_SET => {
@@ -15275,6 +15446,43 @@ impl<'ir> Evaluator<'ir> {
                 let expected = if name == "Print" { 2 } else { 1 };
                 if values.len() != expected {
                     return fail("an operator applied to the wrong number of arguments");
+                }
+                if self.has_uninitialized_literals
+                    && let Some(index) =
+                        values.iter().position(crate::value::contains_uninitialized)
+                {
+                    let reason = "a null tool value used by a consumer the replay does not model";
+                    if self.is_174()
+                        || !self.lazy_prints.is_empty()
+                        || !values[..index].iter().all(is_plain_value)
+                    {
+                        return fail(reason);
+                    }
+                    let slot = match &values[index] {
+                        Value::Null if index == 0 => "v1",
+                        Value::Null => "v2",
+                        Value::Function(f)
+                            if f.domain.iter().all(is_plain_value)
+                                && f.range.iter().any(|v| matches!(v, Value::Null))
+                                && f.range
+                                    .iter()
+                                    .all(|v| matches!(v, Value::Null) || is_plain_value(v)) =>
+                        {
+                            match f.java_class.get() {
+                                Some(Class::Tuple) => "this.elems[i]",
+                                Some(Class::Record) => "r.values[i]",
+                                Some(Class::Plain) => "f.values[i]",
+                                _ => return fail(reason),
+                            }
+                        }
+                        _ => return fail(reason),
+                    };
+                    let text = format!(
+                        r#"Cannot invoke "tlc2.value.impl.Value.deepCopy()" because "{slot}" is null"#
+                    );
+                    let mut error = fail_runtime::<()>(reason, text).unwrap_err();
+                    error.runtime_exception = RuntimeException::NullPointer;
+                    return as_java_failure(signature, Err(error));
                 }
                 if values.iter().any(crate::print::holds_any_expansion) {
                     return fail(ANY_EXPANSION_PRINT);
@@ -15328,7 +15536,6 @@ impl<'ir> Evaluator<'ir> {
                 } else {
                     None
                 };
-                let signature = if name == "Print" { PRINT } else { PRINT_T };
                 // `deepNormalize` walks a function's values in the order TLC holds its keys,
                 // which `CombineFcn` leaves as its operands give them: where two values fail to
                 // normalize, the evaluator doesn't know which TLC reaches first.
@@ -15409,8 +15616,15 @@ impl<'ir> Evaluator<'ir> {
                 let unsettled = values.clone();
                 // Print's Java method enumerates a filter TLC keeps lazy as it prints it.
                 for (value, fresh) in values.iter_mut().zip(&fresh) {
-                    let _settlement_diagnostics =
-                        suppress_new_function_diagnostic(!(fresh.0 || fresh.1));
+                    let placed = if fresh.0
+                        && let Value::Lazy(lazy) = value
+                        && let Lazy::Filter(base, _) = &***lazy
+                    {
+                        normalize_simple_print_difference(base)
+                    } else {
+                        fresh.0 || fresh.1
+                    };
+                    let _settlement_diagnostics = suppress_new_function_diagnostic(!placed);
                     self.printing_values += 1;
                     let settled = if tla_values::written::is_terse() {
                         Ok(value.clone())
@@ -16070,17 +16284,13 @@ impl<'ir> Evaluator<'ir> {
                         if matches!(value, Value::Interval(low, high, _) if i64::from(high) - i64::from(low) < crate::value::MAXIMUM_INTERVAL as i64) {
                             return Ok(Value::set(elements(&value)?.as_ref().clone()));
                         }
-                        if is_enumerated
-                            && matches!(&value, Value::Lazy(lazy) if !lazy.is_overridden())
+                        if matches!(&value, Value::Lazy(lazy) if !lazy.is_overridden())
+                            && (is_enumerated || matches!(crate::sets::enumeration_chain(&value), Ok(Some(_))))
                             && let Err(error) = elements(&value)
                             && error.message.is_some()
                         {
                             return Err(error);
                         }
-                        // One whose operand may have an effect, as TLCEvalDefinition's, TLC
-                        // enumerates there all the same, failing as the Java method
-                        // (`TLCEval(TLCEvalDefinition("D"))` of `D == {1} \cup 2`), where the
-                        // evaluator keeps the set lazy.
                         if !is_enumerated
                             && matches!(&value, Value::Lazy(lazy) if !lazy.is_overridden())
                         {
@@ -16410,14 +16620,15 @@ impl<'ir> Evaluator<'ir> {
             // rank, as TLC ranks it.
             "TLCModelValue" => {
                 arity(1)?;
+                let numbered_literal = builtin.flags & Builtin::NUMBERED_MODEL_LITERALS != 0
+                    && matches!(&operands[0], Operand::Node(node, _) if matches!(self.kind(*node), NodeKind::String(_)));
                 match self.operand(&operands[0])? {
                     // TLC fingerprints a model value by the intern number of its name
-                    // (`UniqueString.tok`), which TLCFP shows and which seeds a state's draws:
-                    // the IR numbers as TLC does only the texts TLC interns first, those of the
-                    // configuration's values and those it interns as it starts, up to "@".
+                    // (`UniqueString.tok`), which TLCFP shows and which seeds a state's draws.
                     Value::Str(name)
                         if name.rank >= 0
                             && self.is_fingerprint_shown()
+                            && !numbered_literal
                             && name.rank >= self.ir.get_numbered_rank_count() =>
                     {
                         return fail(
@@ -17035,6 +17246,7 @@ pub(crate) fn kind_string(value: &Value) -> Option<&'static str> {
     match value {
         Value::Lambda(_) => Some("a function of the form  [x \\in S |-> expr]"),
         Value::Function(function) => match function.java_class.get() {
+            Some(Class::Lambda) => Some("a function of the form  [x \\in S |-> expr]"),
             Some(Class::Tuple) => Some("a tuple"),
             Some(Class::Record) => Some("a record"),
             Some(Class::Plain) if function.is_eager_record.get() => {

@@ -138,6 +138,142 @@ impl Ir {
         }
     }
 
+    pub fn has_endless_action_constraint(&self) -> bool {
+        self.model.action_constraints.iter().any(|name| {
+            let Some(index) = name.definition else {
+                return false;
+            };
+            let NodeKind::Definition(definition) = self.resolve(self.definitions[index as usize]).1
+            else {
+                return false;
+            };
+            definition.flags & Definition::NORMALIZED != 0
+                && definition.flags & (Definition::SUBSTITUTED | Definition::CONFIGURED_SUBSTITUTE)
+                    == 0
+                && self.starts_with_cycle(definition.body, true)
+        })
+    }
+
+    /// The first operand forced by a LET enters a cycle of nullary definitions without evaluating
+    /// any arguments or guards (`Tool.evalImplLetInKind`, `Tool.evalAppl`).
+    pub fn starts_with_endless_thunk(&self, node: NodeId) -> bool {
+        let NodeKind::Let {
+            definitions, body, ..
+        } = self.resolve(node).1
+        else {
+            return false;
+        };
+        let mut thunks = HashMap::new();
+        for (position, &id) in definitions.iter().enumerate() {
+            if let NodeKind::Definition(definition) = self.resolve(id).1
+                && matches!(&definition.form, DefinitionForm::Operator(params) if params.is_empty())
+            {
+                thunks.insert(definition.name, (position, definition));
+            }
+        }
+        let mut node = *body;
+        let mut visible = definitions.len();
+        let mut entered = std::collections::HashSet::new();
+        loop {
+            match self.resolve(node).1 {
+                NodeKind::And(parts) | NodeKind::Or(parts) if !parts.is_empty() => node = parts[0],
+                NodeKind::Identifier(name) if name.is_local => {
+                    let Some(&(position, definition)) = thunks.get(&name.text) else {
+                        return false;
+                    };
+                    if position >= visible && definition.flags & Definition::RECURSIVE == 0 {
+                        return false;
+                    }
+                    if !entered.insert(definition.name) {
+                        return true;
+                    }
+                    node = definition.body;
+                    visible = position;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    pub fn starts_with_endless_call(&self, node: NodeId) -> bool {
+        self.starts_with_cycle(node, false)
+    }
+
+    fn starts_with_cycle(&self, mut node: NodeId, follow_value_arguments: bool) -> bool {
+        let mut entered = std::collections::HashSet::new();
+        loop {
+            let (name, arity) = match self.resolve(node).1 {
+                NodeKind::And(parts) | NodeKind::Or(parts) if !parts.is_empty() => {
+                    node = parts[0];
+                    continue;
+                }
+                NodeKind::Identifier(name) if !name.is_local => (name, 0),
+                NodeKind::Apply { name, args } if follow_value_arguments && !name.is_local => {
+                    if let Resolution::Builtin(index) = name.resolution {
+                        let builtin = &self.builtins[index as usize];
+                        if builtin.flags & Builtin::TABLE == 0
+                            && matches!(&*self.texts[builtin.name as usize], "=" | "#")
+                            && let [left, _] = args.as_slice()
+                        {
+                            node = *left;
+                            continue;
+                        }
+                        return false;
+                    }
+                    (name, args.len())
+                }
+                _ => return false,
+            };
+            let Resolution::Definition(index) = name.resolution else {
+                return false;
+            };
+            let NodeKind::Definition(definition) = self.resolve(self.definitions[index as usize]).1
+            else {
+                return false;
+            };
+            if definition.flags & (Definition::SUBSTITUTED | Definition::CONFIGURED_SUBSTITUTE) != 0
+                || !matches!(&definition.form, DefinitionForm::Operator(params) if params.len() == arity && params.iter().all(|param| param.arity == 0))
+            {
+                return false;
+            }
+            // getOpContext binds each value argument to a LazyValue. None is forced on this path.
+            if !entered.insert(index) {
+                return true;
+            }
+            node = definition.body;
+        }
+    }
+
+    pub fn names_failed_startup(&self, mut index: Index, failed: &[bool]) -> bool {
+        for _ in 0..=self.definitions.len() {
+            if self
+                .model
+                .startup
+                .definitions
+                .iter()
+                .zip(failed)
+                .any(|(&position, &failed)| position == index && failed)
+            {
+                return true;
+            }
+            let NodeKind::Definition(definition) = self.resolve(self.definitions[index as usize]).1
+            else {
+                return false;
+            };
+            let NodeKind::Identifier(name) = self.resolve(definition.body).1 else {
+                return false;
+            };
+            let Resolution::Definition(next) = name.resolution else {
+                return false;
+            };
+            if name.is_local {
+                return false;
+            }
+            index = next;
+        }
+        false
+    }
+
     /// How many of the ranked texts TLC numbers as the IR ranks them, which the fingerprint of a
     /// model value of that name shows (`UniqueString.tok`): those TLC interns first, the texts of
     /// the configuration's values (`ModelConfig`), and then those it interns as it starts, up to
@@ -258,6 +394,7 @@ pub struct Builtin {
 }
 
 impl Builtin {
+    pub const OPDEF_LITERAL: &str = "\0opdef-literal";
     pub const STATE_LEVEL: i32 = 1;
     pub const LEVEL_CONSTANT: i32 = 2;
     pub const LAZY: i32 = 4;
@@ -265,6 +402,8 @@ impl Builtin {
     /// The frontend modeled this actual configuration table object and all declared receivers
     /// which initialize it, before startup effects. Missing/failed lazy row data stays at eval.
     pub const TABLE_PHASE_KNOWN: i32 = 16384;
+    /// Every TLCModelValue takes a literal whose SANY intern number the text table keeps.
+    pub const NUMBERED_MODEL_LITERALS: i32 = 262144;
     /// Existing source-resolver reads proved every actual standard shortcut and dependency
     /// absent from external source paths or byte-identical to this pinned reference profile.
     /// Only the new Json replay/Array/Object paths consume this source-prefix certificate.
@@ -296,6 +435,24 @@ impl Builtin {
     /// than its duration, and `TLCGet("revision")` only through its domain, so the values TLC
     /// alone knows, the time it has run and its build, show nowhere.
     pub const RUN_UNKNOWNS_UNREAD: i32 = 131072;
+    /// The indexed Java operator evaluates all arguments, then returns the literal named here.
+    pub const INDEXED_LITERAL: i32 = 1 << 19;
+    /// A nullary operator resolved to the packaged MethodValue whose signature is its name.
+    pub const NULLARY_METHOD_MISMATCH: i32 = 1 << 20;
+    pub const NULLARY_METHOD_FAILURE: &str = "a packaged Java method called without its arguments";
+
+    pub fn indexed_literal(text: &str) -> Option<Value> {
+        match text {
+            "true" => Some(Value::Bool(true)),
+            "false" => Some(Value::Bool(false)),
+            "{}" => Some(Value::Set(Vec::new())),
+            integer => integer
+                .parse::<i32>()
+                .ok()
+                .filter(|value| value.to_string() == integer)
+                .map(Value::Int),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -606,6 +763,8 @@ pub enum EvaluatedDefinition {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Startup {
     pub split_effects: Option<SplitEffects>,
+    /// A draw Tool.getActionsAppl must evaluate before assumptions.
+    pub drawn_action_argument: Option<SourceRange>,
     /// The substitutes for declared constants that TLC evaluates and rejects if they fail: the
     /// constant's name and the 0-ary definition substituted for it, whose level bound is above
     /// constant.

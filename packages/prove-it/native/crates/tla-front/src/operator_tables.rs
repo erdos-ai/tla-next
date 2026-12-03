@@ -23,6 +23,7 @@ pub(crate) struct PackagedMethod {
     pub module: Name,
     pub class: CallableClass,
     pub minimum_level: u8,
+    pub java_arity: usize,
     pub provider: Name,
     pub method: Name,
     pub installation: Name,
@@ -31,6 +32,21 @@ pub(crate) struct PackagedMethod {
 }
 
 impl PackagedMethod {
+    pub fn nullary_mismatch(&self) -> Option<Builtin> {
+        (self.class == CallableClass::Method
+            && self.java_arity > 0
+            && self.minimum_level == 0
+            && self.method == self.builtin.name
+            && &*self.installation == "Legacy")
+            .then(|| Builtin {
+                name: Rc::from(self.signature),
+                intrinsic: Some(crate::environment::Intrinsic::DefnsBuiltin),
+                arity: 0,
+                flags: tla_ir::Builtin::NULLARY_METHOD_MISMATCH as u32,
+                table: None,
+            })
+    }
+
     pub fn operators(module: &str) -> impl Iterator<Item = &str> {
         include_str!("tlc_callable_classes.tsv")
             .lines()
@@ -62,6 +78,7 @@ impl PackagedMethod {
             module: Rc::from(module),
             class,
             minimum_level: row[3].parse().ok()?,
+            java_arity: row[6].parse().ok()?,
             provider: Rc::from(row[4]),
             method: Rc::from(row[5]),
             installation: Rc::from(row[7]),

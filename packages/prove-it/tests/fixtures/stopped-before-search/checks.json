@@ -4057,7 +4057,13 @@
       "source": "---- MODULE M ----\nEXTENDS TLC\nD == PrintT(\"hi\")\nVARIABLE x\nInit == x = 0\nNext == x' = x\n\n====\n",
       "config": "INIT Init\nNEXT Next\nINVARIANT Nope\n"
     },
-    "declined": "what the spec prints as TLC computes its constants"
+    "error": {
+      "name": "TlaConfigError",
+      "message": "The invariant Nope specified in the configuration file\nis not defined in the specification."
+    },
+    "prints": [
+      "\"hi\""
+    ]
   },
   {
     "test": "const def print + eval err in def",
@@ -5081,7 +5087,15 @@
       "source": "---- MODULE M ----\nEXTENDS TLCExt\nD == AssertEq(1, 2)\nVARIABLE x\nInit == x = 0\nNext == x' = x\n\n====\n",
       "config": "INIT Init\nNEXT Next\nINVARIANT Nope\n"
     },
-    "declined": "what the spec prints as TLC computes its constants"
+    "error": {
+      "name": "TlaConfigError",
+      "message": "The invariant Nope specified in the configuration file\nis not defined in the specification."
+    },
+    "prints": [
+      "\"Assertion failed\"",
+      "1",
+      "2"
+    ]
   },
   {
     "test": "asserteq const def + no next",

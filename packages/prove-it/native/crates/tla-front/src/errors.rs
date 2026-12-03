@@ -95,6 +95,7 @@ pub enum FrontError {
     /// An error TLC reports after the warnings it prints first, as it starts the liveness
     /// checker.
     Warned(Vec<crate::model::StartupMessage>, Box<FrontError>),
+    Printed(Vec<String>, Box<FrontError>),
 }
 
 impl From<SyntaxError> for FrontError {

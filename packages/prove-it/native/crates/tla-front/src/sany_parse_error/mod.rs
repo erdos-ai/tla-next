@@ -348,6 +348,7 @@ struct State {
     expecting: String,
     messages: Vec<(&'static str, usize)>,
     module_name: Option<String>,
+    interned: Option<Vec<String>>,
     junctions: Vec<(usize, i64)>,
     frames: Vec<Frame>,
     operator_stacks: Vec<Vec<StackElement>>,
@@ -480,15 +481,15 @@ fn is_looser(left: &Operator, right: &Operator) -> bool {
 }
 
 /// Operators.getMixfix, which turns "-" into the prefix "-.".
-fn get_mixfix(state: &State, operator: &Rc<Operator>) -> Option<Rc<Operator>> {
+fn get_mixfix(state: &mut State, operator: &Rc<Operator>) -> Option<Rc<Operator>> {
     if operator.fix == Fix::Prefix {
         return Some(operator.clone());
     }
-    state
-        .operators
-        .master
-        .get(&format!("{}.", operator.name))
-        .cloned()
+    let name = format!("{}.", operator.name);
+    if let Some(interned) = &mut state.interned {
+        interned.push(name.clone());
+    }
+    state.operators.master.get(&name).cloned()
 }
 
 fn reduce_postfix(state: &State, stack: &mut Vec<StackElement>, top: usize) {
@@ -561,7 +562,7 @@ fn reduce_stack(state: &mut State) -> Option<String> {
     message
 }
 
-fn reduce_stack_of(state: &State, stack: &mut Vec<StackElement>) -> Option<String> {
+fn reduce_stack_of(state: &mut State, stack: &mut Vec<StackElement>) -> Option<String> {
     loop {
         let top = stack.len().checked_sub(1)?;
         let right = stack[top].clone();
@@ -569,7 +570,13 @@ fn reduce_stack_of(state: &State, stack: &mut Vec<StackElement>) -> Option<Strin
         if right_operator.fix == Fix::Prefix {
             return None;
         }
-        let middle = stack.get(top.checked_sub(1)?)?.clone();
+        if top == 0 {
+            if state.interned.is_some() && right_operator.fix == Fix::Infix {
+                get_mixfix(state, &right_operator);
+            }
+            return None;
+        }
+        let middle = stack[top - 1].clone();
         let left = top.checked_sub(2).map(|index| stack[index].clone());
         if middle
             .operator
@@ -980,6 +987,11 @@ impl Grammar {
             return self.fail(state, None);
         }
         state.token = next;
+        if let Some(interned) = &mut state.interned
+            && state.tokens[next].kind != get_kind("DEFBREAK")
+        {
+            interned.push(state.tokens[next].image.clone());
+        }
         state.generation += 1;
         if let Some(frame) = state.frames.last_mut() {
             frame.heirs.push(Rc::new(Node {
@@ -1091,6 +1103,19 @@ pub fn get_sany_parse_error(source: &str, version: TlcVersion) -> Option<String>
 }
 
 fn parse_error(source: &str, version: TlcVersion) -> Option<String> {
+    parse_recording(source, version, None).0
+}
+
+pub(crate) fn syntax_interns(source: &str) -> Option<Vec<String>> {
+    let (error, interned) = parse_recording(source, TlcVersion::Master, Some(Vec::new()));
+    error.is_none().then_some(interned).flatten()
+}
+
+fn parse_recording(
+    source: &str,
+    version: TlcVersion,
+    interned: Option<Vec<String>>,
+) -> (Option<String>, Option<Vec<String>>) {
     let grammar = grammar::create_grammar();
     let start = Token {
         kind: get_kind("EOF"),
@@ -1119,6 +1144,7 @@ fn parse_error(source: &str, version: TlcVersion) -> Option<String> {
         expecting: "nothing".to_owned(),
         messages: Vec::new(),
         module_name: None,
+        interned,
         junctions: Vec::new(),
         frames: Vec::new(),
         operator_stacks: Vec::new(),
@@ -1132,12 +1158,15 @@ fn parse_error(source: &str, version: TlcVersion) -> Option<String> {
     let is_parsed = grammar.parse_production(&mut state, "CompilationUnit");
     if let Some(error) = state.lexical_error {
         state.parse_errors.push(error);
-        return Some(state.parse_errors.join("\n"));
+        return (Some(state.parse_errors.join("\n")), state.interned);
     }
     if !is_parsed && let Some(report) = state.report {
         state
             .parse_errors
             .push(format!("***Parse Error***\n{report}"));
     }
-    (!state.parse_errors.is_empty()).then(|| state.parse_errors.join("\n"))
+    (
+        (!state.parse_errors.is_empty()).then(|| state.parse_errors.join("\n")),
+        state.interned,
+    )
 }
