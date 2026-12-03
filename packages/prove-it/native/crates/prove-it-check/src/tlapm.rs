@@ -2102,7 +2102,7 @@ fn prove_scheduled(
                 })
                 .map_err(|error| get_obligation_error(&error))?;
             if let Some(Err(DecideError::Declined(reason))) = options.spass.get() {
-                return decline(reason);
+                return decline(format!("spass declined: {reason}"));
             }
             print_frontend_warnings(io, &mut prover, is_toolbox);
             for (attempt_count, method, warning) in dispatches {
