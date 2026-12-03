@@ -328,27 +328,13 @@ fn get_number(value: &HostValue, what: &str) -> Result<f64, String> {
     }
 }
 
-/// `checkSources(args, known, machine)`, on this thread: wasm's stack is the one it links.
-#[cfg(target_arch = "wasm32")]
+/// `checkSources(args, known, machine)`, on a persistent thread with a deep stack (inline on wasm).
 pub fn check_sources(arguments: &[HostValue]) -> HookResult {
-    check(arguments)
+    let (args, host) = parse_check_input(arguments)?;
+    tla_next_check::on_search_stack(move || check(args, host))
 }
 
-/// `checkSources(args, known, machine)`, on a thread with a deep stack.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn check_sources(arguments: &[HostValue]) -> HookResult {
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(tla_next_check::RUN_STACK_BYTES)
-            .spawn_scoped(scope, || check(arguments))
-            .expect("a thread for the check")
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
-}
-
-fn check(arguments: &[HostValue]) -> HookResult {
-    let _tokens = tla_front::lexer::SharedTokens::start();
+fn parse_check_input(arguments: &[HostValue]) -> Result<(Vec<String>, SourcesHost), String> {
     let [args, known, machine] = arguments else {
         return Err("checkSources takes the arguments, what is known and the machine".into());
     };
@@ -402,6 +388,11 @@ fn check(arguments: &[HostValue]) -> HookResult {
         writes: RefCell::default(),
         files: RefCell::default(),
     };
+    Ok((args, host))
+}
+
+fn check(args: Vec<String>, host: SourcesHost) -> HookResult {
+    let _tokens = tla_front::lexer::SharedTokens::start();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut output = Output {
         out: &mut out,
@@ -807,6 +798,50 @@ mod tests {
             is_library,
             writes: RefCell::default(),
             files: RefCell::default(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn persistent_check_thread_reuses_worker_and_recovers_from_panics() {
+        let get_id = || {
+            tla_next_check::on_search_stack(|| {
+                Ok::<_, String>(HostValue::text(&format!(
+                    "{:?}",
+                    std::thread::current().id()
+                )))
+            })
+            .unwrap()
+        };
+        let first = get_id();
+        let second = get_id();
+        assert_eq!(first, second);
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _: HookResult = tla_next_check::on_search_stack(|| panic!("boom"));
+        });
+        assert!(panicked.is_err());
+
+        let recovered = get_id();
+        assert_ne!(recovered, first);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn persistent_check_thread_handles_concurrent_callers() {
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let result = tla_next_check::on_search_stack(move || {
+                        Ok::<_, String>(HostValue::Number(i as f64))
+                    })
+                    .unwrap();
+                    assert_eq!(result, HostValue::Number(i as f64));
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
         }
     }
 }

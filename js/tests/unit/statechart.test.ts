@@ -53,28 +53,38 @@ const DECLINED: Record<string, string> = {
 // MIT license in tests/fixtures/statechart/LICENSE),
 // with each call the skill makes to TLC and SANY and what Java's TLC nightly prints for it.
 describe("the CLI answers pstack's statechart skill like TLC", () => {
-  describe.each(getStatechartSpecs())("for %s", (spec) => {
-    const { root, work, getArgs, normalize } = prepareStatechart(spec, "/lib/tla2tools.jar");
-    afterAll(() => rmSync(root, { recursive: true, force: true }));
-    it.each([...readStatechartCalls(spec).entries()])("call %i", async (index, call) => {
-      const args = getArgs(call);
-      const result = await runCli(args, work);
-      const declined = DECLINED[`${spec} ${index}`];
-      if (declined !== undefined) {
-        expect(/^tla-next: not native yet: (.*)$/m.exec(result.output)?.[1]).toBe(declined);
-        expect(result.status).toBe(1);
-        return;
-      }
-      expect(normalize(result.output)).toBe<string | undefined>(
-        readExpected(spec, call, index, "out"),
+  const prepared = new Map(
+    getStatechartSpecs().map((spec) => [spec, prepareStatechart(spec, "/lib/tla2tools.jar")]),
+  );
+  afterAll(() => {
+    for (const { root } of prepared.values()) {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  const cases = getStatechartSpecs().flatMap((spec) =>
+    readStatechartCalls(spec).map((call, index) => [spec, index, call] as const),
+  );
+
+  it.concurrent.each(cases)("for %s call %i", async (spec, index, call) => {
+    const { work, getArgs, normalize } = prepared.get(spec)!;
+    const args = getArgs(call);
+    const result = await runCli(args, work);
+    const declined = DECLINED[`${spec} ${index}`];
+    if (declined !== undefined) {
+      expect(/^tla-next: not native yet: (.*)$/m.exec(result.output)?.[1]).toBe(declined);
+      expect(result.status).toBe(1);
+      return;
+    }
+    expect(normalize(result.output)).toBe<string | undefined>(
+      readExpected(spec, call, index, "out"),
+    );
+    expect(result.status).toBe(call.status);
+    const dump = getDumpPath(args);
+    if (dump !== undefined) {
+      expect(readFileSync(dump, "utf8")).toBe<string | undefined>(
+        readExpected(spec, call, index, "dot"),
       );
-      expect(result.status).toBe(call.status);
-      const dump = getDumpPath(args);
-      if (dump !== undefined) {
-        expect(readFileSync(dump, "utf8")).toBe<string | undefined>(
-          readExpected(spec, call, index, "dot"),
-        );
-      }
-    });
+    }
   });
 });

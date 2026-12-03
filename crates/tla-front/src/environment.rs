@@ -16,7 +16,7 @@ use crate::levels::{
     InstanceCheck, LevelAnalyzer, LevelContext, ModuleLevelContext, Scope, check_instance,
     get_level_units,
 };
-use crate::lexer::tokenize;
+use crate::lexer::{Token, tokenize};
 use crate::operator_tables::{PackagedMethod, TableObjects};
 use crate::order::TlcOrder;
 use crate::ordered_map::OrderedMap;
@@ -891,21 +891,68 @@ fn is_sany_standard_module(name: &str, version: TlcVersion) -> bool {
     modules.iter().any(|module| module.0 == name)
 }
 
+type StandardModuleKey = (u8, &'static str);
+type StandardModuleCache = FastMap<StandardModuleKey, Option<Rc<Module>>>;
+type StandardTokenCache = FastMap<StandardModuleKey, Option<Rc<[Token]>>>;
+
+fn standard_cache_key(version: TlcVersion, bundled: bool) -> u8 {
+    match (version, bundled) {
+        (TlcVersion::Master, false) => 0,
+        (TlcVersion::V1_7_4, false) => 1,
+        (TlcVersion::Master, true) => 2,
+        (TlcVersion::V1_7_4, true) => 3,
+    }
+}
+
 thread_local! {
-    static PARSED_STANDARD_MODULES: RefCell<FastMap<&'static str, Option<Rc<Module>>>> =
-        RefCell::new(FastMap::default());
+    static STANDARD_MODULE_TOKENS: RefCell<StandardTokenCache> = RefCell::new(FastMap::default());
+    // Read-only parsed standard modules (never handed to the in-place resolver).
+    static PARSED_STANDARD_MODULES: RefCell<StandardModuleCache> = RefCell::new(FastMap::default());
     static STANDARD_DEFINITIONS: RefCell<FastMap<Box<str>, Option<StandardDefinition>>> =
         RefCell::new(FastMap::default());
 }
 
 pub(crate) type StandardDefinition = (Rc<Module>, Rc<Definition>);
 
-fn get_parsed_standard_module(name: &'static str, source: &'static str) -> Option<Rc<Module>> {
+fn get_standard_module_tokens(
+    name: &'static str,
+    source: &'static str,
+    version: TlcVersion,
+    bundled: bool,
+) -> Option<Rc<[Token]>> {
+    STANDARD_MODULE_TOKENS.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry((standard_cache_key(version, bundled), name))
+            .or_insert_with(|| tokenize(source).ok())
+            .clone()
+    })
+}
+
+// Parses a fresh AST from cached tokens so in-place resolution never leaks across checks.
+fn parse_fresh_standard_module(
+    name: &'static str,
+    source: &'static str,
+    version: TlcVersion,
+    bundled: bool,
+) -> Option<Rc<Module>> {
+    let tokens = get_standard_module_tokens(name, source, version, bundled)?;
+    parse_module_tokens(source, &tokens, version)
+        .ok()
+        .map(Rc::new)
+}
+
+fn get_parsed_standard_module(
+    name: &'static str,
+    source: &'static str,
+    version: TlcVersion,
+    bundled: bool,
+) -> Option<Rc<Module>> {
     PARSED_STANDARD_MODULES.with(|modules| {
         modules
             .borrow_mut()
-            .entry(name)
-            .or_insert_with(|| crate::parser::parse_module(source).ok().map(Rc::new))
+            .entry((standard_cache_key(version, bundled), name))
+            .or_insert_with(|| parse_fresh_standard_module(name, source, version, bundled))
             .clone()
     })
 }
@@ -924,7 +971,7 @@ pub(crate) fn get_standard_module_definition(name: &str) -> Option<StandardDefin
                 })
             })
             .find_map(|(module, source)| {
-                let module = get_parsed_standard_module(module, source)?;
+                let module = get_parsed_standard_module(module, source, TlcVersion::Master, false)?;
                 let definition = module
                     .definitions
                     .iter()
@@ -1103,8 +1150,8 @@ impl Linker<'_> {
             TlcVersion::Master => standard_modules::MASTER,
             TlcVersion::V1_7_4 => standard_modules::TLC_174,
         };
-        let text = texts.iter().find(|module| module.0 == name)?.1;
-        self.parse_text(text).ok()
+        let &(standard_name, text) = texts.iter().find(|module| module.0 == name)?;
+        get_parsed_standard_module(standard_name, text, self.options.version, false)
     }
 
     fn has_native_subset_set(&self, module: &str) -> bool {
@@ -1402,26 +1449,47 @@ impl Linker<'_> {
     }
 
     fn load_module(&self, name: &Name, importer: &str) -> Result<Rc<Module>> {
-        let source = (self.options.load_module)(name)
-            .or_else(|| {
-                self.standard_sources_to_link
-                    .borrow()
-                    .contains(name)
-                    .then(|| crate::get_standard_module(name, self.options.version))
-                    .flatten()
-                    .map(str::to_owned)
+        let module = if let Some(source) = (self.options.load_module)(name) {
+            self.parse_text(&source)
+                .map_err(|_| FrontError::NotYet(format!("SANY's parse error for module {name}")))?
+        } else if let Some((standard_name, text, bundled)) = self
+            .standard_sources_to_link
+            .borrow()
+            .contains(name)
+            .then(|| {
+                let texts = match self.options.version {
+                    TlcVersion::Master => standard_modules::MASTER,
+                    TlcVersion::V1_7_4 => standard_modules::TLC_174,
+                };
+                texts
+                    .iter()
+                    .find(|module| module.0 == &**name)
+                    .map(|&(standard_name, text)| (standard_name, text, false))
             })
+            .flatten()
             .or_else(|| {
                 standard_modules::BUNDLED
                     .iter()
                     .find(|module| module.0 == &**name)
-                    .map(|module| module.1.to_owned())
+                    .map(|&(standard_name, text)| (standard_name, text, true))
             })
-            .or_else(|| extract_module(self.options.source, name))
-            .ok_or_else(|| missing_module_error(name, importer))?;
-        let module = self
-            .parse_text(&source)
-            .map_err(|_| FrontError::NotYet(format!("SANY's parse error for module {name}")))?;
+        {
+            let module =
+                parse_fresh_standard_module(standard_name, text, self.options.version, bundled)
+                    .ok_or_else(|| {
+                        FrontError::NotYet(format!("SANY's parse error for module {name}"))
+                    })?;
+            self.texts
+                .borrow_mut()
+                .entry(text.to_owned())
+                .or_insert_with(|| module.clone());
+            module
+        } else {
+            let source = extract_module(self.options.source, name)
+                .ok_or_else(|| missing_module_error(name, importer))?;
+            self.parse_text(&source)
+                .map_err(|_| FrontError::NotYet(format!("SANY's parse error for module {name}")))?
+        };
         let module = self.override_module(module, false)?;
         if module.name != *name {
             return Err(sany_error(
@@ -9838,6 +9906,78 @@ mod json_source_binding_tests {
                 ));
                 assert!(environment.has_json_source_opcode(target, "ToJsonObject"));
             },
+        );
+    }
+
+    #[test]
+    fn parsed_standard_modules_cache_hits_by_version_and_kind() {
+        let master = standard_modules::MASTER
+            .iter()
+            .find(|module| module.0 == "Integers")
+            .unwrap();
+        let v174 = standard_modules::TLC_174
+            .iter()
+            .find(|module| module.0 == "Integers")
+            .unwrap();
+        let first = get_parsed_standard_module(master.0, master.1, TlcVersion::Master, false)
+            .expect("master Integers");
+        let second = get_parsed_standard_module(master.0, master.1, TlcVersion::Master, false)
+            .expect("cached master Integers");
+        assert!(Rc::ptr_eq(&first, &second));
+
+        let legacy = get_parsed_standard_module(v174.0, v174.1, TlcVersion::V1_7_4, false)
+            .expect("1.7.4 Integers");
+        assert!(!Rc::ptr_eq(&first, &legacy));
+    }
+
+    #[test]
+    fn linked_standard_modules_do_not_leak_resolved_bindings_across_checks() {
+        let config = crate::config::parse_config("", TlcVersion::Master).unwrap();
+        let source = "---- MODULE Spec ----\nEXTENDS Toolbox\nA == _TETrace\n====\n";
+        let local_naturals = "---- MODULE Naturals ----\nCardinality(S) == 0\n====\n";
+
+        let _first = link_environment(&EnvironmentOptions {
+            linked_extendees: &[],
+            origin: None,
+            source,
+            load_module: &|name| (name == "Naturals").then(|| local_naturals.to_owned()),
+            config: &config,
+            is_unconfigured: false,
+            version: TlcVersion::Master,
+            is_level_checked: false,
+            load_class: None,
+        });
+
+        let second = link_environment(&EnvironmentOptions {
+            linked_extendees: &[],
+            origin: None,
+            source,
+            load_module: &|_| None,
+            config: &config,
+            is_unconfigured: false,
+            version: TlcVersion::Master,
+            is_level_checked: false,
+            load_class: None,
+        })
+        .expect("second link without local Naturals should succeed cleanly");
+
+        let mut leaked_keys = Vec::new();
+        for definition in second.definitions.values() {
+            fn collect_keys(expr: &Rc<Expression>, leaked: &mut Vec<Rc<str>>) {
+                if let Some(key) = expr.resolved.key.borrow().as_ref()
+                    && key.contains("Cardinality@Toolbox")
+                {
+                    leaked.push(key.clone());
+                }
+                for child in expr.children() {
+                    collect_keys(&child, leaked);
+                }
+            }
+            collect_keys(&definition.body, &mut leaked_keys);
+        }
+        assert!(
+            leaked_keys.is_empty(),
+            "leaked resolved keys from previous link: {leaked_keys:?}"
         );
     }
 }

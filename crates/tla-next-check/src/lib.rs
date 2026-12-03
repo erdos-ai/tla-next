@@ -47,6 +47,6 @@ pub use messages::Output;
 pub use outcome::{Counts, Outcome, Progress, Reported, ReportedState, Thrown};
 pub use overlay::FileOperation;
 pub use plain::Variable;
-pub use stack::RUN_STACK_BYTES;
+pub use stack::{RUN_STACK_BYTES, on_search_stack};
 pub use transaction::flush_held_on_interrupt;
 pub use zone::Zone;
