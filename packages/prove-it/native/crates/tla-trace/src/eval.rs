@@ -1077,6 +1077,9 @@ pub struct Evaluator<'ir> {
     /// first (`deepNormalize`), which may fail there.
     pub(crate) unfollowed_print_normalizations: usize,
     pub register_reads: usize,
+    /// How many times the evaluator read a register whose value the search set without knowing
+    /// how TLC built it (`Registers::unsure`).
+    pub(crate) unsure_register_reads: usize,
     /// Whether TLC runs with -tool, under which the message of an error TLC raises with a code
     /// holds the code's markers, which AssertError compares with. `None` where the caller doesn't
     /// say, and AssertError isn't followed.
@@ -1212,6 +1215,14 @@ pub struct Registers {
     /// The system properties TLCSet("-D<name>", v) set, by name, each the string of the value's
     /// text (`System.setProperty`).
     pub properties: Vec<(Vec<u16>, Value)>,
+    /// The keys of the registers the search set to a value it doesn't know how TLC built, where
+    /// the value's text depends on it.
+    pub unsure: Vec<Value>,
+    /// The value TLC keeps of each TLCEval it computed of an argument of constant level in an
+    /// empty `Context`, by the argument's node (`TLCEval.tlcEvalConst`).
+    pub kept: Vec<(NodeId, Value)>,
+    /// The arguments of those the search kept a value of whose text depends on how TLC built it.
+    pub unsure_kept: Vec<NodeId>,
 }
 
 const SELECTION_NAME: &str = "$subexpression";
@@ -1261,29 +1272,111 @@ impl Registers {
                 .all(|((name, value), (other, held))| name == other && is_equal(value, held))
     }
 
-    /// The registers whose values are ids of `store`: by number, and by name.
+    /// The registers whose values are ids of `store`: by number, and by name, each as TLC built
+    /// it where `built` says how, by its key.
     pub fn from_store(
         store: &Store,
         numbered: &[Option<Id>],
         named: &[(Id, Id)],
         properties: &[(Vec<u16>, Id)],
+        built: &[(Id, std::sync::Arc<tla_values::print::Construction>)],
+        kept: &[(NodeId, Id)],
     ) -> Result<Registers, Unsupported> {
+        let mut unsure = Vec::new();
+        let mut value_of = |key: Value, is_key: &dyn Fn(Id) -> bool, value: Id| {
+            let construction = built
+                .iter()
+                .find(|&&(key, _)| is_key(key))
+                .map_or(&tla_values::print::Construction::Held, |(_, built)| {
+                    &**built
+                });
+            match crate::value::from_store_built(store, value, construction)? {
+                Some(value) => Ok(value),
+                None => {
+                    unsure.push(key);
+                    from_store(store, value)
+                }
+            }
+        };
+        let mut numbered_values = Vec::with_capacity(numbered.len());
+        for (index, value) in numbered.iter().enumerate() {
+            let is_key = |key: Id| {
+                store.kind_of(key) == tla_values::store::KIND_INT
+                    && usize::try_from(store.int_of(key)) == Ok(index)
+            };
+            numbered_values.push(match value {
+                Some(value) => Some(value_of(Value::Int(index as i32), &is_key, *value)?),
+                None => None,
+            });
+        }
+        let mut named_values = Vec::with_capacity(named.len());
+        for &(name, value) in named {
+            let key = from_store(store, name)?;
+            named_values.push((key.clone(), value_of(key, &|key| key == name, value)?));
+        }
         Ok(Registers {
             properties: properties
                 .iter()
                 .map(|(name, value)| Ok((name.clone(), from_store(store, *value)?)))
                 .collect::<Result<_, Unsupported>>()?,
-            numbered: numbered
+            numbered: numbered_values,
+            named: named_values,
+            unsure,
+            kept: kept
                 .iter()
-                .map(|value| value.map(|id| from_store(store, id)).transpose())
-                .collect::<Result<_, _>>()?,
-            named: named
-                .iter()
-                .map(|&(name, value)| Ok((from_store(store, name)?, from_store(store, value)?)))
+                .map(|&(argument, value)| Ok((argument, from_store(store, value)?)))
                 .collect::<Result<_, Unsupported>>()?,
+            unsure_kept: kept
+                .iter()
+                .filter(|&&(_, value)| !tla_values::print::is_printable(store, value))
+                .map(|&(argument, _)| argument)
+                .collect(),
         })
     }
+
+    fn get_kept(&self, argument: NodeId) -> Option<Value> {
+        self.kept
+            .iter()
+            .find(|(kept, _)| *kept == argument)
+            .map(|(_, value)| value.clone())
+    }
+
+    fn is_unsure(&self, key: &Value) -> bool {
+        self.unsure
+            .iter()
+            .any(|unsure| equals(unsure, key).unwrap_or(true))
+    }
+
+    /// Whether a value holds the value of a register the search set, or of a TLCEval it kept,
+    /// without knowing how TLC built it, or a part of one, as the evaluator shares it: its text
+    /// is TLC's only where TLC built it as the evaluator holds it.
+    pub(crate) fn holds_unsure(&self, value: &Value) -> bool {
+        if self.unsure.is_empty() && self.unsure_kept.is_empty() {
+            return false;
+        }
+        let registers = self.unsure.iter().filter_map(|key| match key {
+            Value::Int(index) => self.numbered.get(*index as usize).cloned().flatten(),
+            key => self
+                .named
+                .iter()
+                .find(|(name, _)| equals(name, key).unwrap_or(false))
+                .map(|(_, value)| value.clone()),
+        });
+        let kept = (self.unsure_kept.iter()).filter_map(|&argument| self.get_kept(argument));
+        let mut parts = HashSet::new();
+        for held in registers.chain(kept) {
+            crate::value::any_shared_part(&held, &mut |part| {
+                parts.insert(part);
+                false
+            });
+        }
+        crate::value::any_shared_part(value, &mut |part| parts.contains(&part))
+    }
 }
+
+/// What printing a value that holds a register's value, which the search set without knowing
+/// how TLC built it, stops with.
+const UNSURE_REGISTER_PRINT: &str = "printing a register's value TLC may hold otherwise";
 
 fn is_register_name(key: &Value) -> bool {
     matches!(key, Value::Str(text) if String::from_utf16_lossy(&text.units).starts_with(NAMED_REGISTER_PREFIX))
@@ -2786,6 +2879,7 @@ impl<'ir> Evaluator<'ir> {
             unfollowed_print_normalizations: 0,
             normalized_print_failure: None,
             register_reads: 0,
+            unsure_register_reads: 0,
             is_tool: None,
             is_assumption: false,
             is_successor_seen: None,
@@ -7190,6 +7284,39 @@ impl<'ir> Evaluator<'ir> {
         Ok(())
     }
 
+    // TLCEval of an argument SANY finds of constant level, which TLC evaluates in an empty
+    // `Context` once, and keeps the value of for every later evaluation (`TLCEval.tlcEvalConst`):
+    // the argument's node, where that shows, as of one with an effect or that reads the
+    // registers. Elsewhere TLC evaluates it each time, as the evaluator does; where the evaluator
+    // doesn't know which, such an argument declines.
+    fn kept_evaluation(&mut self, operands: &[Operand]) -> Evaluated<Option<NodeId>> {
+        let [Operand::Node(node, inner)] = operands else {
+            return Ok(None);
+        };
+        let argument = self.resolved(*node);
+        if !self.ir.model.constant_evaluations.contains(&argument)
+            || !crate::split::may_have_effect(self, *node, &mut HashSet::new())
+        {
+            return Ok(None);
+        }
+        let held = if self.get_substituted_nodes().contains(node) {
+            Held::Unknown
+        } else {
+            inner.held()
+        };
+        match held {
+            Held::Empty => Ok(Some(argument)),
+            Held::Bound => Ok(None),
+            Held::Unknown => fail("TLCEval of an argument TLC may keep or evaluate again"),
+        }
+    }
+
+    fn note_unsure_read(&mut self, key: &Value) {
+        if self.registers.is_unsure(key) {
+            self.unsure_register_reads += 1;
+        }
+    }
+
     fn get_named_register(&self, key: &Value) -> Evaluated<Option<Value>> {
         for (name, value) in &self.registers.named {
             if equals(name, key)? {
@@ -7202,6 +7329,9 @@ impl<'ir> Evaluator<'ir> {
     // TLCSet (`TLCGetSet.TLCSet`): a register's value, set; TLCSet("exit", FALSE) and
     // TLCSet("pause", FALSE) do nothing.
     fn set_register(&mut self, key: Value, value: Value) -> Evaluated<()> {
+        self.registers
+            .unsure
+            .retain(|unsure| !equals(unsure, &key).unwrap_or(false));
         if self.is_processing_constants
             && !matches!(&key, Value::Str(text) if String::from_utf16_lossy(&text.units).starts_with(JAVA_PROPERTY_PREFIX))
         {
@@ -8332,7 +8462,14 @@ impl<'ir> Evaluator<'ir> {
                 _ => fail("applying a local value"),
             };
         }
-        match name.resolution {
+        // TLC evaluates the TLA+ definition of a builtin the IR links one to.
+        let resolution = match name.resolution {
+            Resolution::Builtin(index) => self.ir.builtins[index as usize]
+                .definition
+                .map_or(name.resolution, Resolution::Definition),
+            resolution => resolution,
+        };
+        match resolution {
             Resolution::Definition(index) => {
                 let definition = self.definition(self.ir.definitions[index as usize]);
                 let DefinitionForm::Operator(params) = &definition.form else {
@@ -13819,6 +13956,7 @@ impl<'ir> Evaluator<'ir> {
             key @ Value::Int(index) if index >= 0 => {
                 self.reads += 1;
                 self.register_reads += 1;
+                self.note_unsure_read(&key);
                 match self.registers.numbered.get(index as usize) {
                     Some(Some(value)) => value.clone(),
                     _ => return undefined_register(&key),
@@ -13827,6 +13965,7 @@ impl<'ir> Evaluator<'ir> {
             key if is_register_name(&key) => {
                 self.reads += 1;
                 self.register_reads += 1;
+                self.note_unsure_read(&key);
                 match self.get_named_register(&key)? {
                     Some(value) => value,
                     None => return undefined_register(&key),
@@ -13968,6 +14107,9 @@ impl<'ir> Evaluator<'ir> {
                             self.reads += 1;
                             self.register_reads += 1;
                         }
+                        for (key, _) in &set {
+                            self.note_unsure_read(key);
+                        }
                         let workers = match self.workers {
                             _ if set.is_empty() => 0,
                             Some(_) if self.is_simulation => {
@@ -13993,6 +14135,16 @@ impl<'ir> Evaluator<'ir> {
             Value::Str(key) if self.runtime.is_some() => {
                 self.reads += 1;
                 let key = String::from_utf16_lossy(&key.units);
+                if key == "all:named" || key == "all" {
+                    let is_named = key == "all:named";
+                    let unsure = self
+                        .registers
+                        .unsure
+                        .iter()
+                        .filter(|unsure| matches!(unsure, Value::Str(_)) == is_named)
+                        .count();
+                    self.unsure_register_reads += unsure;
+                }
                 let runtime = self.runtime.as_ref().expect("the runtime");
                 match key.as_str() {
                     "all:named" => runtime.named.clone(),
@@ -14198,6 +14350,21 @@ impl<'ir> Evaluator<'ir> {
         // Any other leaves a lazy function whose body printed as the evaluator built it where
         // TLC prints its lines later, or never, and declines.
         let name = self.name(builtin.name);
+        if name == "TLCEval"
+            && let Some(argument) = self.kept_evaluation(operands)?
+        {
+            // The value `tlcEvalConst` kept has no source within it.
+            if let Some(value) = self.registers.get_kept(argument) {
+                if self.registers.unsure_kept.contains(&argument) {
+                    self.unsure_register_reads += 1;
+                }
+                self.unsource_deep(&value);
+                return Ok(value);
+            }
+            let value = self.builtin_value(index, operands, context)?;
+            self.registers.kept.push((argument, value.clone()));
+            return Ok(value);
+        }
         let follows_lazy_argument = self.is_in_assumptions
             && matches!(name, "DOMAIN" | "RandomSubsetSet" | "RandomSetOfSubsets");
         if builtin.flags & Builtin::TABLE != 0
@@ -15803,6 +15970,13 @@ impl<'ir> Evaluator<'ir> {
                 if values.iter().any(holds_unknown_key) {
                     return fail("printing a key whose letters Unicode's categories decide");
                 }
+                if unsettled
+                    .iter()
+                    .chain(&values)
+                    .any(|value| self.registers.holds_unsure(value))
+                {
+                    return fail(UNSURE_REGISTER_PRINT);
+                }
                 if let Some(printed_at) =
                     self.forcing.as_ref().and_then(|forcing| forcing.printed_at)
                     && printed_at != self.lazy_effects()
@@ -15854,6 +16028,12 @@ impl<'ir> Evaluator<'ir> {
                 let right = self.operand(&operands[1]).map_err(placed)?;
                 if equals(&left, &right).map_err(placed)? {
                     return Ok(Value::Bool(true));
+                }
+                if [&left, &right]
+                    .into_iter()
+                    .any(|value| self.registers.holds_unsure(value))
+                {
+                    return fail(UNSURE_REGISTER_PRINT);
                 }
                 let message = Value::Str(self.text_of("Assertion failed".encode_utf16().collect()));
                 for value in [message, left, right] {
@@ -16503,6 +16683,9 @@ impl<'ir> Evaluator<'ir> {
             "ToString" => {
                 arity(1)?;
                 let value = self.operand(&operands[0])?;
+                if self.registers.holds_unsure(&value) {
+                    return fail(UNSURE_REGISTER_PRINT);
+                }
                 let value = if !tla_values::written::is_terse()
                     && matches!(&value, Value::Lazy(lazy)
                     if lazy.java_class == Some(SetClass::Predicate)
@@ -16797,7 +16980,7 @@ impl<'ir> Evaluator<'ir> {
             // `TLCExt.tlcGetOrDefault`: the register's value, or the default where the key names
             // none or none is set. TLCGetAndSet, TLA+ in TLCExt, then sets the register to
             // Op(oldVal, val) and is oldVal. TLC reports a failure within TLCGetAndSet at the
-            // positions of its definition, which the IR doesn't hold.
+            // positions of its definition, which `apply` evaluates where the IR links it.
             "TLCGetOrDefault" | "TLCGetAndSet" => {
                 let is_set = name == "TLCGetAndSet";
                 arity(if is_set { 4 } else { 2 })?;
@@ -16822,6 +17005,7 @@ impl<'ir> Evaluator<'ir> {
                     .map_err(unfollowed)?;
                 self.reads += 1;
                 self.register_reads += 1;
+                self.note_unsure_read(&key);
                 // As TLC processes the spec, before it has made its checker, TLCExt's
                 // `tlcGetOrDefault` finds no register for any key, and gives the default.
                 let old = match &key {
@@ -18738,6 +18922,7 @@ mod tests {
             arity: 2,
             flags: 0,
             table: Vec::new(),
+            definition: None,
         });
         let mut push = |kind| {
             let index = ir.nodes.arena.len() as u32;
@@ -18837,6 +19022,7 @@ mod tests {
                 arity,
                 flags,
                 table: Vec::new(),
+                definition: None,
             });
         }
         let mut push = |kind| {
@@ -19086,6 +19272,7 @@ mod tests {
             arity: 2,
             flags: 0,
             table: Vec::new(),
+            definition: None,
         });
         let mut push = |kind| {
             let index = ir.nodes.arena.len() as u32;

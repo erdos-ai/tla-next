@@ -250,6 +250,14 @@ pub enum Construction {
     Subset(Box<Construction>),
     /// `[S -> T]` (`SetOfFcnsValue`) of set enumerations or intervals.
     FunctionSet(Box<Construction>, Box<Construction>),
+    /// A function TLC builds as a `FcnRcdValue` over the keys of a map, in the map's order until
+    /// TLC normalizes it, such as its registers (`getAllValues`, `getAllNamedRegisterValues`):
+    /// how the value at each key is built.
+    Keyed(Vec<(Id, Construction)>),
+    /// How a value the run builds is built, which only the run knows, by an id of its own: the
+    /// run resolves it before writing the value ([`Construction::resolved`]), and unresolved it
+    /// is unknown.
+    Deferred(u32),
 }
 
 impl Construction {
@@ -259,6 +267,59 @@ impl Construction {
             Construction::Interval => Some(&Construction::Held),
             Construction::Set(element, _) => Some(element),
             _ => None,
+        }
+    }
+
+    pub fn is_deferred(&self) -> bool {
+        match self {
+            Construction::Held | Construction::Interval => false,
+            Construction::Deferred(_) => true,
+            Construction::Set(element, _) | Construction::Subset(element) => element.is_deferred(),
+            Construction::Tuple(elements) => elements.iter().any(Construction::is_deferred),
+            Construction::Record(fields) => fields
+                .iter()
+                .any(|(_, construction)| construction.is_deferred()),
+            Construction::Keyed(values) => values
+                .iter()
+                .any(|(_, construction)| construction.is_deferred()),
+            Construction::Function(key, value)
+            | Construction::LazyFunction(key, value)
+            | Construction::FunctionSet(key, value) => key.is_deferred() || value.is_deferred(),
+        }
+    }
+
+    pub fn resolved(&self, resolve: &mut dyn FnMut(u32) -> Construction) -> Construction {
+        let mut of = |construction: &Construction| Box::new(construction.resolved(resolve));
+        match self {
+            Construction::Held | Construction::Interval => self.clone(),
+            Construction::Deferred(id) => resolve(*id),
+            Construction::Set(element, written) => Construction::Set(of(element), *written),
+            Construction::Subset(base) => Construction::Subset(of(base)),
+            Construction::Tuple(elements) => Construction::Tuple(
+                elements
+                    .iter()
+                    .map(|element| element.resolved(resolve))
+                    .collect(),
+            ),
+            Construction::Record(fields) => Construction::Record(
+                fields
+                    .iter()
+                    .map(|(name, construction)| (name.clone(), construction.resolved(resolve)))
+                    .collect(),
+            ),
+            Construction::Keyed(values) => Construction::Keyed(
+                values
+                    .iter()
+                    .map(|&(key, ref construction)| (key, construction.resolved(resolve)))
+                    .collect(),
+            ),
+            Construction::Function(key, value) => Construction::Function(of(key), of(value)),
+            Construction::LazyFunction(key, value) => {
+                Construction::LazyFunction(of(key), of(value))
+            }
+            Construction::FunctionSet(domain, range) => {
+                Construction::FunctionSet(of(domain), of(range))
+            }
         }
     }
 }
@@ -339,6 +400,72 @@ fn write_normalized(
         Construction::Held => {
             is_written_as_held(store, id, normalized == Normalized::Yes)
                 && write_value(store, id, out).is_ok()
+        }
+        Construction::Deferred(_) => false,
+        Construction::Keyed(values) => {
+            let value_at = |key: Id| {
+                values
+                    .iter()
+                    .find(|&&(built, _)| built == key)
+                    .map(|(_, construction)| construction)
+            };
+            if kind == KIND_TUPLE {
+                // `FcnRcdValue.isTuple` of the keys 1 to n.
+                return join(out, tuple, &mut |out, index| {
+                    let position = values.iter().find(|&&(built, _)| {
+                        store.kind_of(built) == KIND_INT
+                            && i64::from(store.int_of(built)) == i64::from(index) + 1
+                    });
+                    position.is_some_and(|(_, construction)| {
+                        write(out, store.get_range_value(id, index), construction)
+                    })
+                });
+            }
+            if kind != KIND_FUNCTION {
+                return false;
+            }
+            let keys: Vec<Id> = (0..size)
+                .filter_map(|index| store.peek_key(id, index))
+                .collect();
+            // TLC writes the keys in its map's order but where it normalized the function, as a
+            // print does, or the keys are integers, which `isTuple` sorts.
+            if normalized != Normalized::Yes
+                && size > 1
+                && !keys.iter().all(|&key| store.kind_of(key) == KIND_INT)
+            {
+                return false;
+            }
+            let is_string = |key: Id| store.kind_of(key) == KIND_STRING;
+            if keys
+                .iter()
+                .any(|&key| is_string(key) && get_field_name(store.text_of(key)).is_none())
+            {
+                return false;
+            }
+            let is_record = keys
+                .iter()
+                .all(|&key| is_string(key) && is_field_name(store.text_of(key)));
+            let delimiters = if is_record {
+                ("[", ", ", "]")
+            } else {
+                ("(", " @@ ", ")")
+            };
+            join(out, delimiters, &mut |out, index| {
+                let key = keys[index as usize];
+                let Some(construction) = value_at(key) else {
+                    return false;
+                };
+                if is_record {
+                    out.extend_from_slice(store.text_of(key));
+                    push(out, " |-> ");
+                } else {
+                    if !write_element(out, key, &Construction::Held) {
+                        return false;
+                    }
+                    push(out, " :> ");
+                }
+                write(out, store.get_range_value(id, index), construction)
+            })
         }
         Construction::Interval => {
             if kind != KIND_SET || (size > 0 && store.kind_of(store.element_at(id, 0)) != KIND_INT)

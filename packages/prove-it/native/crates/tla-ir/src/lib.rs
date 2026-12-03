@@ -364,6 +364,9 @@ pub struct Builtin {
     /// With `TABLE`, a configuration's definition of a constant operator by its values: each
     /// row's arguments as a tuple and its value, or `None` for one the IR can't hold.
     pub table: Vec<(Option<Index>, Option<Index>)>,
+    /// The TLA+ definition TLC evaluates for an operator the engine computes itself, such as
+    /// TLCExt's TLCGetAndSet: the replay of a failure evaluates it, at TLC's positions.
+    pub definition: Option<Index>,
 }
 
 impl Builtin {
@@ -416,6 +419,8 @@ impl Builtin {
     /// entry with arguments set the table on it and TLC evaluates the literal
     /// (`Tool.evalImpl`'s NumeralKind and StringKind), rather than an application of the table.
     pub const TABLE_VALUE: i32 = 1 << 21;
+    /// Set only in the encoding, where the flags are followed by the index of `definition`.
+    pub const DEFINED: i32 = 1 << 22;
     pub const NULLARY_METHOD_FAILURE: &str = "a packaged Java method called without its arguments";
 
     pub fn indexed_literal(text: &str) -> Option<Value> {
@@ -720,6 +725,10 @@ pub struct Model {
     /// written with (`ModuleNode.getOpDef`), by the name's text. A name it doesn't list is one
     /// the front end didn't look up.
     pub evaluated_definitions: Vec<(TextId, EvaluatedDefinition)>,
+    /// The argument of each TLCEval whose level SANY finds constant: TLC keeps its value, once it
+    /// computes it, wherever it evaluates the TLCEval with an empty `Context`
+    /// (`TLCEval.tlcEvalConst`).
+    pub constant_evaluations: Vec<NodeId>,
     /// What TLC evaluates when it starts, before the search.
     pub startup: Startup,
 }

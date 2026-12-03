@@ -252,6 +252,7 @@ fn unavailable_literal_marker_retains_its_decline_boundary() {
         arity: 0,
         flags: Builtin::UNINITIALIZED_LITERAL | Builtin::DECLINED,
         table: Vec::new(),
+        definition: None,
     };
     ir.builtins.push(marker.clone());
     assert_eq!(decode(&encode(&ir)).unwrap().builtins.last(), Some(&marker));
@@ -279,6 +280,25 @@ fn unavailable_literal_marker_retains_its_decline_boundary() {
 }
 
 #[test]
+fn builtin_definition_round_trips_within_the_definitions() {
+    use tla_ir::Builtin;
+    let (_, mut ir) = read_golden("examples/specifications/transaction_commit/TCommit.ir");
+    let name = ir.texts.len() as u32;
+    ir.texts.push("TLCGetAndSet".into());
+    let linked = Builtin {
+        name,
+        arity: 4,
+        flags: Builtin::STATE_LEVEL,
+        table: Vec::new(),
+        definition: Some(ir.definitions.len() as u32 - 1),
+    };
+    ir.builtins.push(linked.clone());
+    assert_eq!(decode(&encode(&ir)).unwrap().builtins.last(), Some(&linked));
+    ir.builtins.last_mut().unwrap().definition = Some(ir.definitions.len() as u32);
+    assert!(decode(&encode(&ir)).is_err());
+}
+
+#[test]
 fn packaged_defer_provenance_round_trips_only_on_its_builtin() {
     use tla_ir::Builtin;
     let (_, mut ir) = read_golden("examples/specifications/transaction_commit/TCommit.ir");
@@ -289,6 +309,7 @@ fn packaged_defer_provenance_round_trips_only_on_its_builtin() {
         arity: 1,
         flags: Builtin::STATE_LEVEL | Builtin::LAZY | Builtin::PACKAGED_TLC_DEFER,
         table: Vec::new(),
+        definition: None,
     };
     ir.builtins.push(marker.clone());
     assert_eq!(decode(&encode(&ir)).unwrap().builtins.last(), Some(&marker));
@@ -392,6 +413,7 @@ fn closed_java_membership_marker_accepts_only_core_membership() {
             arity: 2,
             flags: Builtin::CLOSED_JAVA_CONTEXT,
             table: Vec::new(),
+            definition: None,
         };
         ir.builtins.push(marker.clone());
         assert_eq!(decode(&encode(&ir)).unwrap().builtins.last(), Some(&marker));
@@ -484,6 +506,7 @@ fn table_value_marker_round_trips_only_on_a_nullary_table() {
         arity: 0,
         flags: Builtin::TABLE | Builtin::TABLE_VALUE,
         table: vec![row],
+        definition: None,
     };
     ir.builtins.push(marker.clone());
     assert_eq!(decode(&encode(&ir)).unwrap().builtins.last(), Some(&marker));

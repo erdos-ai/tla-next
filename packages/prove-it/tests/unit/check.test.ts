@@ -2862,7 +2862,7 @@ describe("evaluation errors match TLC", () => {
         config: "INIT Init\nNEXT Next\nPROPERTY Prop",
         onPrint: () => {},
       },
-      "the engine stopped: printing where the native checker doesn't check the temporal properties: a predicate the engine leaves to the interpreter",
+      "the engine stopped: printing where the native checker doesn't check the temporal properties: prints it doesn't place in TLC's order",
     );
   });
 

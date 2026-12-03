@@ -17,6 +17,7 @@ fn marker(ir: &mut tla_ir::Ir, name: &str) -> Builtin {
         arity: 1,
         flags: Builtin::PINNED_STANDARD_SOURCES,
         table: vec![],
+        definition: None,
     }
 }
 

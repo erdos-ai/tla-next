@@ -9,6 +9,9 @@ enum Mode {
 
 impl Evaluator<'_> {
     pub(super) fn json_conversion(&mut self, name: &str, value: &Value) -> Evaluated<Value> {
+        if self.registers.holds_unsure(value) {
+            return fail(super::UNSURE_REGISTER_PRINT);
+        }
         let (method, mode) = match name {
             "ToJsonArray" => ("toJsonArray", Mode::Array),
             "ToJsonObject" => ("toJsonObject", Mode::Object),

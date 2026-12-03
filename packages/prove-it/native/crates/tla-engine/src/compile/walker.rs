@@ -14,8 +14,8 @@ use super::pieces::Pin;
 use super::predicate::{Leaf, Predicate, Reject, Test};
 use super::{
     Argument, Binding, CompileError, Compiled, Compiler, Compiling, Context, Definition,
-    DefinitionForm, Operator, OperatorBody, OperatorKey, Root, SEARCH_SLOTS, Scope, bind, decline,
-    eval, leaf, lookup, pruned, unsupported,
+    DefinitionForm, Operator, OperatorBody, OperatorKey, PRINT_SLOT, REGISTER_SLOT, Root,
+    SEARCH_SLOTS, Scope, bind, decline, eval, leaf, lookup, pruned, unsupported,
 };
 use crate::footprint::Footprint;
 use crate::machine::{Continue, Eval, Machine, Member, Printed, RuntimeWarning, Step, UNASSIGNED};
@@ -3257,11 +3257,12 @@ impl<'a> Compiler<'a> {
         self.enabled_depth -= 1;
         self.silent_enabled_depth -= silent;
         let (walk, footprint) = compiled?;
-        if footprint
-            .slots
-            .iter()
-            .any(|slot| SEARCH_SLOTS.contains(slot))
-        {
+        // Where ENABLED may print, the walk prints, and reads and sets the registers, each time
+        // it is evaluated, as the result of one that does isn't kept.
+        if footprint.slots.iter().any(|&slot| {
+            SEARCH_SLOTS.contains(&slot)
+                && (silent > 0 || slot != PRINT_SLOT && slot != REGISTER_SLOT)
+        }) {
             return unsupported("ENABLED of an action that reads TLCGet");
         }
         let width = self.variable_extent;

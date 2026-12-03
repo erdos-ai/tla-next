@@ -1527,7 +1527,7 @@ fn reaches_register_write<'a>(
     Reach::new(environment, None, move |expression| {
         if let Some(name) = expression.reference()
             && !expression.is_locally_resolved()
-            && &*name == "TLCSet"
+            && matches!(&*name, "TLCSet" | "TLCGetAndSet")
         {
             let is_inert = match &expression.kind {
                 ExpressionKind::Apply { args, .. } => match args.as_slice() {
@@ -3465,6 +3465,10 @@ pub struct Lowering<'a> {
     names: FastMap<Name, (TextId, Resolution)>,
     operators: FastMap<Name, (TextId, Resolution)>,
     evaluated_definitions: Vec<(TextId, EvaluatedDefinition)>,
+    /// The argument of each TLCEval written whose level SANY finds constant
+    /// (`Model::constant_evaluations`).
+    constant_evaluations: Vec<NodeId>,
+    sany_levels: std::cell::OnceCell<crate::levels::LevelAnalyzer<'a>>,
 }
 
 /// The definition of the jar's own Naturals or Integers that a Java method overrides, Nat or
@@ -3640,6 +3644,8 @@ impl<'a> Lowering<'a> {
             names: FastMap::default(),
             operators: FastMap::default(),
             evaluated_definitions: Vec::new(),
+            constant_evaluations: Vec::new(),
+            sany_levels: std::cell::OnceCell::new(),
         }
     }
 
@@ -3951,6 +3957,7 @@ impl<'a> Lowering<'a> {
             arity: builtin.arity as i32,
             flags,
             table: table.unwrap_or_default(),
+            definition: None,
         });
         Some(index)
     }
@@ -3998,21 +4005,26 @@ impl<'a> Lowering<'a> {
             .unwrap_or_else(|| name.clone());
         if let Some(definition) = self.environment.definitions.get(&target).cloned() {
             let address = Rc::as_ptr(&definition) as usize;
+            // The name's lookup finds the substitute's OpDefNode, whose body TLC evaluates at each
+            // read, as a copy does; the engine reads the value it kept of one that shows anything
+            // there, but through a TLCEval TLC keeps the value of, which shows nothing again.
             let definition = if self.printing_redefinitions.contains_key(name)
                 || target != *name
                     && self.normalized.contains(&address)
                     && !self
                         .facts
-                        .is_impure_definition(&definition, self.environment)
-                    && !self
-                        .facts
                         .may_warn_definition(&definition, self.environment)
-                    && !reaches_in(
-                        &definition.body,
-                        self.environment,
-                        &["TLCEval", "TLCGet", "TLCSet", "TLCCache", "TLCGetOrDefault"],
-                        None,
-                    ) {
+                    && (!self
+                        .facts
+                        .is_impure_definition(&definition, self.environment)
+                        && !reaches_in(
+                            &definition.body,
+                            self.environment,
+                            &["TLCEval", "TLCGet", "TLCSet", "TLCCache", "TLCGetOrDefault"],
+                            None,
+                        )
+                        || self.shows_only_kept(&definition.body, false, &mut FastSet::default()))
+            {
                 self.substitute_copies
                     .entry(address)
                     .or_insert_with(|| Rc::new((*definition).clone()))
@@ -4381,6 +4393,148 @@ impl<'a> Lowering<'a> {
         Ok(Some(NodeKind::Lambda { params, body }))
     }
 
+    // Whether evaluating an expression again shows nothing and gives the same value, but through
+    // a TLCEval TLC keeps the value of, which shows only as TLC first computes it: one of an
+    // argument of constant level, reached where TLC's `Context` holds no binding
+    // (`TLCEval.tlcEvalConst`). `is_bound` is whether it holds one where the expression is read.
+    fn shows_only_kept(
+        &self,
+        expression: &Expr,
+        is_bound: bool,
+        seen: &mut FastSet<(usize, bool)>,
+    ) -> bool {
+        let environment = self.environment;
+        if let ExpressionKind::Apply { args, .. } = &expression.kind
+            && let [argument] = args.as_slice()
+            && get_plain_builtin(expression, environment) == Some("TLCEval")
+            && !is_bound
+            && self.is_constant_level(argument)
+        {
+            return true;
+        }
+        if let Some(name) = expression.reference()
+            && !expression.is_locally_resolved()
+        {
+            let target = environment.substitutions.get(&name).unwrap_or(&name);
+            if let Some(definition) = environment.definitions.get(target) {
+                let has_params = matches!(&definition.kind,
+                    DefinitionKind::Operator { params, .. } if !params.is_empty())
+                    || matches!(definition.kind, DefinitionKind::Function { .. });
+                let is_callee_bound = is_bound || has_params;
+                if seen.insert((Rc::as_ptr(definition) as usize, is_callee_bound))
+                    && !self.shows_only_kept(&definition.body, is_callee_bound, seen)
+                {
+                    return false;
+                }
+            } else if !(environment.builtins.contains_key(target)
+                || environment.constants.contains_key(target)
+                || environment.variable_index.contains_key(target))
+                || crate::dependencies::is_impure_builtin(target, environment)
+                || matches!(&**target, "TLCCache" | "TLCEvalDefinition")
+            {
+                return false;
+            }
+        }
+        if matches!(expression.kind, ExpressionKind::Subexpression { .. }) {
+            return false;
+        }
+        let mut walk =
+            |expression: &Expr, is_bound: bool| self.shows_only_kept(expression, is_bound, seen);
+        // The bindings TLC adds to its `Context` (`Context.cons`).
+        let bound: Vec<Expr> = match &expression.kind {
+            ExpressionKind::Quantified { bounds, body, .. }
+            | ExpressionKind::FunctionConstruction { bounds, body } => {
+                return bounds.iter().all(|bound| walk(&bound.set, is_bound)) && walk(body, true);
+            }
+            ExpressionKind::SetMap { expression, bounds } => {
+                return bounds.iter().all(|bound| walk(&bound.set, is_bound))
+                    && walk(expression, true);
+            }
+            ExpressionKind::SetFilter { bound, predicate } => {
+                return walk(&bound.set, is_bound) && walk(predicate, true);
+            }
+            ExpressionKind::Choose { set, body, .. } => {
+                return set.iter().all(|set| walk(set, is_bound)) && walk(body, true);
+            }
+            ExpressionKind::Let {
+                definitions, body, ..
+            } => definitions
+                .iter()
+                .map(|definition| definition.body.clone())
+                .chain([body.clone()])
+                .collect(),
+            ExpressionKind::Lambda { body, .. }
+            | ExpressionKind::UnboundedQuantifier { body, .. } => vec![body.clone()],
+            ExpressionKind::Except { function, updates } => {
+                return walk(function, is_bound)
+                    && updates.iter().all(|update| walk(&update.value, true));
+            }
+            _ => {
+                return expression
+                    .children()
+                    .iter()
+                    .all(|child| walk(child, is_bound));
+            }
+        };
+        bound.iter().all(|child| walk(child, true))
+    }
+
+    // Whether SANY finds an expression of constant level (`LevelNode.getLevel`), as written
+    // outside any binding, where TLC's `Context` holds none.
+    fn is_constant_level(&self, expression: &Expr) -> bool {
+        let environment = self.environment;
+        self.sany_levels
+            .get_or_init(|| environment.create_unsubstituted_level_analyzer())
+            .analyze(expression, &crate::levels::Scope::default())
+            .is_ok_and(|data| data.level == crate::levels::CONSTANT_LEVEL)
+    }
+
+    // TLC evaluates TLCExt's TLA+ definition of TLCGetAndSet, which the engine computes itself:
+    // the IR keeps the bundled definition beside the builtin, for the replay of a failure within
+    // it to evaluate at TLC's positions, where every name it reads is TLC's. Whether it linked
+    // one now.
+    fn link_get_and_set(&mut self) -> bool {
+        let environment = self.environment;
+        let Some(&index) = self.builtin_ids.get("TLCGetAndSet") else {
+            return false;
+        };
+        let builtin = &self.builtins[index as usize];
+        let is_packaged = |name: &str| {
+            !environment.substitutions.contains_key(name)
+                && !environment.definitions.contains_key(name)
+                && !environment.operator_constants.contains_key(name)
+                && environment.builtins.get(name).is_some_and(|builtin| {
+                    &*builtin.name == name
+                        && builtin.intrinsic.is_none()
+                        && builtin.flags == IrBuiltin::STATE_LEVEL as u32
+                        && builtin.table.is_none()
+                })
+        };
+        if builtin.definition.is_some()
+            || builtin.flags != IrBuiltin::STATE_LEVEL
+            || self.is_tlcext_declined
+            || !environment.pinned_standard_sources
+            || environment.module_texts.contains_key("TLCExt")
+            || !["TLCGetAndSet", "TLCGetOrDefault", "TLCSet"]
+                .into_iter()
+                .all(is_packaged)
+        {
+            return false;
+        }
+        thread_local! {
+            static GET_AND_SET: Option<Rc<Definition>> = crate::environment::link_bundled_module(
+                "TLCExt",
+                &|_| crate::model::ClassOrigin::Absent,
+            ).ok().and_then(|module| module.definitions.get("TLCGetAndSet").cloned());
+        }
+        let Some(definition) = GET_AND_SET.with(Clone::clone) else {
+            return false;
+        };
+        let definition = self.get_definition_index(&definition);
+        self.builtins[index as usize].definition = Some(definition);
+        true
+    }
+
     // The bundled TLCExt body gives a failed state comparison its TLCExt frames.
     fn state_assert_eq(&self, args: &[Expr]) -> Option<Rc<Definition>> {
         let environment = self.environment;
@@ -4462,6 +4616,7 @@ impl<'a> Lowering<'a> {
                         arity: 0,
                         flags: IrBuiltin::DECLINED | IrBuiltin::UNINITIALIZED_LITERAL,
                         table: Vec::new(),
+                        definition: None,
                     });
                     index
                 };
@@ -4532,9 +4687,24 @@ impl<'a> Lowering<'a> {
                         {
                             self.look_up_evaluated_definition(value);
                         }
+                        let written = self.write_nodes(args)?;
+                        if let ([argument], [written]) = (args.as_slice(), written.as_slice())
+                            && get_plain_builtin(expression, self.environment) == Some("TLCEval")
+                            && self.is_constant_level(argument)
+                        {
+                            let mut argument = *written;
+                            while let NodeKind::Reference(target) =
+                                self.arena[argument as usize].kind
+                            {
+                                argument = target;
+                            }
+                            if !self.constant_evaluations.contains(&argument) {
+                                self.constant_evaluations.push(argument);
+                            }
+                        }
                         NodeKind::Apply {
                             name,
-                            args: self.write_nodes(args)?,
+                            args: written,
                         }
                     }
                 }
@@ -4925,6 +5095,7 @@ impl<'a> Lowering<'a> {
                     arity: 1,
                     flags: 0,
                     table: Vec::new(),
+                    definition: None,
                 });
                 index
             };
@@ -5343,6 +5514,7 @@ impl<'a> Lowering<'a> {
             instance_names: Vec::new(),
             tlc_spec: None,
             evaluated_definitions: Vec::new(),
+            constant_evaluations: Vec::new(),
         })
     }
 
@@ -5393,9 +5565,9 @@ impl<'a> Lowering<'a> {
                     .get_or_init(|| get_referred_names(environment, self.evaluator))
                     .contains(name)
         };
-        let mut is_register_constant = false;
+        let mut register_constants: Vec<&Rc<Definition>> = Vec::new();
         for definition in environment.definitions.values() {
-            is_register_constant |= matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
+            if matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
                 && !is_computed_at_startup(definition)
                 && !fails_first_at_startup(&definition.body, environment)
                 && reaches_registers.definition(definition)
@@ -5404,7 +5576,10 @@ impl<'a> Lowering<'a> {
                         .substitutions
                         .iter()
                         .any(|(name, target)| *target == definition.name && is_read_here(name)))
-                && !reaches_non_constant.definition(definition);
+                && !reaches_non_constant.definition(definition)
+            {
+                register_constants.push(definition);
+            }
         }
         // An assumption TLC checks with its checker made (`AbstractChecker.checkAssumptions`), as
         // the engine checks it, with registers set from it on: TLCSet of a number sets every
@@ -5412,51 +5587,52 @@ impl<'a> Lowering<'a> {
         // TLC tells a predicate the configuration names is constant by where the registers'
         // builtins are written, taken branch or not, and computes and warns of one as it starts;
         // the front end's level counts them as state-level.
-        is_register_constant |= [
-            &config.invariants,
-            &config.properties,
-            &config.constraints,
-            &config.action_constraints,
-            &config.postconditions,
-            &config.possible,
-        ]
-        .into_iter()
-        .flatten()
-        .chain(
+        register_constants.extend(
             [
-                &config.init,
-                &config.next,
-                &config.specification,
-                &config.view,
-                &config.alias,
+                &config.invariants,
+                &config.properties,
+                &config.constraints,
+                &config.action_constraints,
+                &config.postconditions,
+                &config.possible,
             ]
             .into_iter()
-            .flatten(),
-        )
-        .filter_map(|name| environment.definitions.get(name.as_str()))
-        .any(|definition| {
-            let mut seen = FastSet::default();
-            let mut pending = vec![definition.body.clone()];
-            let mut is_written = false;
-            while let Some(expression) = pending.pop() {
-                if let Some(name) = expression.reference()
-                    && !expression.is_locally_resolved()
-                {
-                    is_written |= registers.contains(&&*name);
-                    let target = environment.substitutions.get(&name).unwrap_or(&name);
-                    if let Some(callee) = environment.definitions.get(target)
-                        && seen.insert(Rc::as_ptr(callee) as usize)
+            .flatten()
+            .chain(
+                [
+                    &config.init,
+                    &config.next,
+                    &config.specification,
+                    &config.view,
+                    &config.alias,
+                ]
+                .into_iter()
+                .flatten(),
+            )
+            .filter_map(|name| environment.definitions.get(name.as_str()))
+            .filter(|definition| {
+                let mut seen = FastSet::default();
+                let mut pending = vec![definition.body.clone()];
+                let mut is_written = false;
+                while let Some(expression) = pending.pop() {
+                    if let Some(name) = expression.reference()
+                        && !expression.is_locally_resolved()
                     {
-                        pending.push(callee.body.clone());
+                        is_written |= registers.contains(&&*name);
+                        let target = environment.substitutions.get(&name).unwrap_or(&name);
+                        if let Some(callee) = environment.definitions.get(target)
+                            && seen.insert(Rc::as_ptr(callee) as usize)
+                        {
+                            pending.push(callee.body.clone());
+                        }
                     }
+                    pending.extend(expression.children());
                 }
-                pending.extend(expression.children());
-            }
-            is_written
-                && !is_computed_at_startup(definition)
-                && !reaches_in(&definition.body, environment, &variables, None)
-        });
-        self.is_tlcext_declined |= is_register_constant;
+                is_written
+                    && !is_computed_at_startup(definition)
+                    && !reaches_in(&definition.body, environment, &variables, None)
+            }),
+        );
         // TLCSet's Java method has no minimum level, so `processConstantDefns` computes a
         // constant definition that reaches it as TLC starts, before `TLC.java` makes the
         // checker: TLCSet of a number then throws (there is no checker or simulator to set),
@@ -5479,8 +5655,10 @@ impl<'a> Lowering<'a> {
             "TLCGetAndSet",
             "_Track",
         ];
-        let reaches_tlc_set = Reach::builtins(environment, &["TLCSet", "_Track"], self.evaluator);
-        let reaches_any_tlc_set = Reach::builtins(environment, &["TLCSet", "_Track"], None);
+        // TLCGetAndSet sets the register through TLCExt's TLCSet.
+        let register_writes = ["TLCSet", "TLCGetAndSet", "_Track"];
+        let reaches_tlc_set = Reach::builtins(environment, &register_writes, self.evaluator);
+        let reaches_any_tlc_set = Reach::builtins(environment, &register_writes, None);
         let reaches_startup_effects = Reach::builtins(environment, &startup_effects, None);
         let reaches_taken_startup_effects =
             Reach::builtins(environment, &startup_effects, self.evaluator);
@@ -5582,7 +5760,13 @@ impl<'a> Lowering<'a> {
             {
                 continue;
             }
-            if reaches_in(&definition.body, environment, &UNPROBED_EFFECTS, None)
+            // The engine stops at TLCGetAndSet's write of the register as it probes, as at
+            // TLCSet's.
+            let unprobed: Vec<&str> = UNPROBED_EFFECTS
+                .into_iter()
+                .filter(|name| *name != "TLCGetAndSet")
+                .collect();
+            if reaches_in(&definition.body, environment, &unprobed, None)
                 || reaches_deferred_tlc_set(
                     &definition.body,
                     environment,
@@ -5612,6 +5796,13 @@ impl<'a> Lowering<'a> {
                 register_probes.push(Rc::clone(definition));
             }
         }
+        // TLC computes a constant definition that reads or sets the registers as it starts, which
+        // the engine follows only where it probes it there.
+        self.is_tlcext_declined |= register_constants.iter().any(|definition| {
+            !register_probes
+                .iter()
+                .any(|probe| Rc::ptr_eq(probe, definition))
+        });
         // TLC tells a definition's level by where TLCSet is written, taken branch or not, so it
         // computes once as it starts a constant definition whose TLCSet is only in a branch it
         // doesn't take (`IF FALSE THEN TLCSet(1, 2) ELSE e`, `FALSE /\ TLCSet(1, 2)`), and one
@@ -5856,10 +6047,8 @@ impl<'a> Lowering<'a> {
                         .filter(|other| *other == target)
                         .count()
                         == 1;
-                let evaluates_once = matches!(
-                    &definition.body.kind,
-                    ExpressionKind::Apply { operator, args, .. } if &**operator == "TLCEval" && args.len() == 1
-                ) && self.facts.is_constant_level(definition, environment);
+                let evaluates_once = self.facts.is_constant_level(definition, environment)
+                    && self.shows_only_kept(&definition.body, false, &mut FastSet::default());
                 (unread_copy || evaluates_once)
                     && !environment.startup_definitions.iter().any(|other| {
                         !Rc::ptr_eq(other, definition)
@@ -6673,7 +6862,7 @@ impl<'a> Lowering<'a> {
                 let id = self.write_definition(&definition)?;
                 self.top.push(id);
                 definitions.push(id);
-            } else {
+            } else if !self.link_get_and_set() {
                 break;
             }
         }
@@ -6690,6 +6879,7 @@ impl<'a> Lowering<'a> {
             }
         }
         model.evaluated_definitions = std::mem::take(&mut self.evaluated_definitions);
+        model.constant_evaluations = std::mem::take(&mut self.constant_evaluations);
         let next_substitution = self.next_substitution.take();
         model.next_substitution = self.write_range(
             next_substitution

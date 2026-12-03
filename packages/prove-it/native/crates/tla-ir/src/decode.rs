@@ -326,6 +326,8 @@ impl Decoder<'_> {
             let name = self.text()?;
             let arity = self.next()?;
             let flags = self.next()?;
+            let is_defined = flags & Builtin::DEFINED != 0;
+            let flags = flags & !Builtin::DEFINED;
             let mut table = Vec::new();
             if flags & Builtin::TABLE != 0 {
                 for _ in 0..self.count()? {
@@ -335,6 +337,11 @@ impl Decoder<'_> {
                     table.push((arguments, self.value_ordinal()?));
                 }
             }
+            let definition = if is_defined {
+                Some(self.index()?)
+            } else {
+                None
+            };
             if flags & Builtin::NUMBERED_MODEL_LITERALS != 0
                 && (arity != 1
                     || &*texts[name as usize] != "TLCModelValue"
@@ -405,6 +412,7 @@ impl Decoder<'_> {
                 arity,
                 flags,
                 table,
+                definition,
             });
         }
 
@@ -556,6 +564,11 @@ impl Decoder<'_> {
                     .actions
                     .iter()
                     .filter_map(|action| action.definition.as_ref()),
+            )
+            .chain(
+                builtins
+                    .iter()
+                    .filter_map(|builtin| builtin.definition.as_ref()),
             )
             .find(|&&index| index as usize >= definition_count)
         {
@@ -1015,6 +1028,15 @@ impl Decoder<'_> {
             value if value >= 0 => Some(value as u32),
             other => return self.error(format!("TLCGet(\"spec\") value {other}")),
         };
+        let mut constant_evaluations = Vec::new();
+        if let Some(&word) = self.words.get(self.at)
+            && word < -1
+        {
+            self.at += 1;
+            for _ in 0..(-2 - i64::from(word)) {
+                constant_evaluations.push(node(self)?);
+            }
+        }
         Ok(Model {
             init,
             next,
@@ -1069,6 +1091,7 @@ impl Decoder<'_> {
             instance_names,
             tlc_spec,
             evaluated_definitions,
+            constant_evaluations,
         })
     }
 
@@ -1527,6 +1550,9 @@ impl Model {
         }
         for (assumption, _) in &mut self.startup.assumptions {
             visit(assumption)?;
+        }
+        for argument in &mut self.constant_evaluations {
+            visit(argument)?;
         }
         Ok(())
     }

@@ -947,7 +947,17 @@ impl Compiler<'_> {
             // what TLC kept lazy of the operand is forgotten: a set of functions is then drawn
             // from and enumerated as its elements.
             if name == "TLCEval" && operands.len() == 1 {
-                let operand = self.operand(&operands[0])?;
+                let kept = self.kept_evaluation(&operands[0], context)?;
+                let operand = match kept {
+                    Some(_) => self.operand(&Operand {
+                        context: Context {
+                            can_print: true,
+                            ..operands[0].context.clone()
+                        },
+                        ..operands[0].clone()
+                    })?,
+                    None => self.operand(&operands[0])?,
+                };
                 // Nat, Int and STRING are no set enumeration (`UserValue`), which TLCEval
                 // leaves as they are.
                 if operand.infinite_value.is_some() {
@@ -971,22 +981,36 @@ impl Compiler<'_> {
                     ));
                 }
                 let evaluate = operand.eval;
+                // What the argument prints TLC prints once, as it first computes the value it
+                // keeps, wherever that is.
+                let footprint = match kept {
+                    Some(_) => operand.footprint.without_slots(&[super::PRINT_SLOT]),
+                    None => operand.footprint,
+                };
                 return Ok(Compiled {
-                    is_costly: operand.is_costly,
+                    is_costly: operand.is_costly || kept.is_some(),
                     is_boolean: operand.is_boolean,
-                    is_constant: operand.is_constant,
+                    is_constant: operand.is_constant && kept.is_none(),
                     is_enumerated: true,
                     is_in_order: true,
                     ..leaf(
                         eval(move |machine| {
+                            if let Some(argument) = kept
+                                && let Some(value) = machine.registers.get_kept(argument)
+                            {
+                                return Ok(value);
+                            }
                             let value = evaluate(machine)?;
                             if machine.store.kind_of(value) == tla_values::store::KIND_LAZY_FUNCTION
                             {
                                 return Err(Bail(TLC_EVAL_OF_LAZY_FUNCTION));
                             }
+                            if let Some(argument) = kept {
+                                machine.registers.kept.push((argument, value));
+                            }
                             Ok(value)
                         }),
-                        operand.footprint,
+                        footprint,
                     )
                 });
             }
@@ -2022,7 +2046,9 @@ impl Compiler<'_> {
                     node: base,
                     ..operands[0].clone()
                 };
-                let mut construction = self.printed_construction_of(&operand);
+                let mut construction = self
+                    .printed_construction_of(&operand)
+                    .resolved(&mut |_| Construction::Held);
                 if construction == Construction::Held
                     && let NodeKind::Identifier(name) = self.node(base).1
                     && name.is_local
@@ -2086,12 +2112,16 @@ impl Compiler<'_> {
             .iter()
             .map(|operand| !operand.is_param && self.is_fresh_record_function(operand.node))
             .collect();
-        let constructions = self.is_native.then(|| {
+        let mut constructions = self.is_native.then(|| {
             operands
                 .iter()
                 .map(|operand| self.printed_construction_of(operand))
                 .collect::<Vec<_>>()
         });
+        let reads = match &mut constructions {
+            Some(constructions) => self.defer_register_reads(constructions, operands),
+            None => Arc::default(),
+        };
         let terse = self.terse_printer.clone().map(|printer| {
             let nodes = operands
                 .iter()
@@ -2103,6 +2133,16 @@ impl Compiler<'_> {
             is_boolean,
             ..leaf(
                 eval(move |machine| {
+                    let resolved = match &constructions {
+                        Some(constructions) if !reads.is_empty() => Some(
+                            constructions
+                                .iter()
+                                .map(|construction| reads.resolve(machine, construction))
+                                .collect::<Outcome<Vec<_>>>()?,
+                        ),
+                        _ => None,
+                    };
+                    let constructions = resolved.as_ref().or(constructions.as_ref());
                     if let Some((printer, nodes)) = &terse {
                         if tla_values::written::is_expanding_worker() {
                             machine.declined_worker_print = true;
@@ -2162,7 +2202,7 @@ impl Compiler<'_> {
                     push_prints(
                         machine,
                         values,
-                        constructions.as_deref(),
+                        constructions.map(Vec::as_slice),
                         may_hold_kept,
                         &fresh_functions,
                     )?;
@@ -2402,11 +2442,12 @@ impl Compiler<'_> {
                 .footprint
                 .merge(&right.footprint)
                 .merge(&Footprint::slot(super::PRINT_SLOT));
-            let constructions = [
+            let mut constructions = [
                 Construction::Held,
                 self.printed_construction_of(&operands[0]),
                 self.printed_construction_of(&operands[1]),
             ];
+            let reads = self.defer_register_reads(&mut constructions, operands);
             let (left, right) = (left.eval, right.eval);
             return Ok(Compiled {
                 is_boolean: true,
@@ -2420,10 +2461,11 @@ impl Compiler<'_> {
                         for (value, construction) in
                             [message, left, right].into_iter().zip(&constructions)
                         {
+                            let construction = reads.resolve(machine, construction)?;
                             push_prints(
                                 machine,
                                 vec![value],
-                                Some(std::slice::from_ref(construction)),
+                                Some(std::slice::from_ref(&construction)),
                                 true,
                                 &[false],
                             )?;
@@ -2475,6 +2517,121 @@ impl Compiler<'_> {
                 footprint,
             )
         })
+    }
+
+    // TLCEval of an argument SANY finds of constant level, which TLC evaluates in an empty
+    // `Context` once, as its own evaluation, and keeps the value of for every later one and
+    // every worker (`TLCEval.tlcEvalConst`): the argument's node, where that shows, as of one
+    // that has an effect or reads a register, which may give another value later. Where the
+    // `Context` holds a binding TLC evaluates it each time, as the engine does.
+    fn kept_evaluation(
+        &mut self,
+        operand: &Operand,
+        context: &Context,
+    ) -> Compiling<Option<NodeId>> {
+        let argument = self.node(operand.node).0;
+        if operand.is_param
+            || operand.slot.is_some()
+            || !self.ir.model.constant_evaluations.contains(&argument)
+            || context.held() == super::Held::Bound
+            || operand.context.held() == super::Held::Bound
+            || !self.may_have_effect_in(operand.node, &operand.context, &mut HashSet::new())
+                && !self.may_read_register(operand.node, &operand.context, &mut HashSet::new())
+        {
+            return Ok(None);
+        }
+        // The value depends on where TLC first evaluates it.
+        self.is_cached = true;
+        self.kept_evaluations += 1;
+        Ok(Some(argument))
+    }
+
+    // The register reads `constructions` defer to the run (`Construction::Deferred`), which it
+    // resolves to how TLC built the value each read as the registers then hold it: that is the
+    // value read where nothing `operands` evaluate may set a register, and otherwise unknown.
+    fn defer_register_reads(
+        &mut self,
+        constructions: &mut [Construction],
+        operands: &[Operand],
+    ) -> Arc<RegisterReads> {
+        let mut nodes = Vec::new();
+        for construction in constructions.iter() {
+            construction.resolved(&mut |node| {
+                nodes.push(node);
+                Construction::Deferred(node)
+            });
+        }
+        if nodes.is_empty() {
+            return Arc::default();
+        }
+        let may_set = operands.iter().any(|operand| {
+            operand.is_param
+                || self.may_have_effect_in(operand.node, &operand.context, &mut HashSet::new())
+        });
+        let mut reads: Vec<(NodeId, RegisterRead)> = Vec::new();
+        for node in nodes {
+            if !may_set
+                && !reads.iter().any(|&(read, _)| read == node)
+                && let Some(read) = self.register_read(node)
+            {
+                reads.push((node, read));
+            }
+        }
+        for construction in constructions.iter_mut() {
+            *construction = construction.resolved(&mut |node| {
+                if reads.iter().any(|&(read, _)| read == node) {
+                    Construction::Deferred(node)
+                } else {
+                    Construction::Held
+                }
+            });
+        }
+        Arc::new(RegisterReads(reads))
+    }
+
+    // What TLCGet or TLCGetOrDefault of a register written as a literal reads.
+    fn register_read(&mut self, node: NodeId) -> Option<RegisterRead> {
+        let NodeKind::Apply { name, args } = self.node(node).1 else {
+            return None;
+        };
+        let Resolution::Builtin(index) = name.resolution else {
+            return None;
+        };
+        if name.is_local
+            || self.ir.builtins[index as usize].flags
+                & (Builtin::TABLE | Builtin::DECLINED | Builtin::EXTERNAL_CLASS)
+                != 0
+        {
+            return None;
+        }
+        let builtin = self.builtin_name(index);
+        let key = match (builtin, args.as_slice()) {
+            ("TLCGet", [key]) | ("TLCGetOrDefault", [key, _]) => *key,
+            _ => return None,
+        };
+        let key = match self.node(key).1 {
+            NodeKind::String(text) => match self.text(*text) {
+                "all" | "all:named" if builtin == "TLCGet" => {
+                    return Some(RegisterRead::All {
+                        is_named: self.text(*text) == "all:named",
+                    });
+                }
+                text if text.starts_with(NAMED_REGISTER_PREFIX) => {
+                    self.store.str(&text.encode_utf16().collect::<Vec<u16>>())
+                }
+                _ => return None,
+            },
+            &NodeKind::Number(index) if index >= 0 => self.store.int(i64::from(index)).ok()?,
+            _ => return None,
+        };
+        let default = match args.as_slice() {
+            [_, default] => Some(
+                self.construction_of_node(*default, None, true)
+                    .resolved(&mut |_| Construction::Held),
+            ),
+            _ => None,
+        };
+        Some(RegisterRead::Register(key, default))
     }
 
     // How TLC builds the value of an operand, as far as its text depends on it: from the
@@ -2713,6 +2870,11 @@ impl Compiler<'_> {
                 };
                 match (builtin, args.as_slice()) {
                     ("Print", [_, result]) => of(result),
+                    // How TLC built a register's value only the run knows, which a print
+                    // resolves (`defer_register_reads`).
+                    ("TLCGet", [_]) | ("TLCGetOrDefault", [_, _]) if is_printed => {
+                        Construction::Deferred(self.node(node).0)
+                    }
                     ("..", [_, _]) => Construction::Interval,
                     ("RandomSubsetSet" | "RandomSetOfSubsets", [_, _, base]) => as_set(base)
                         .and_then(|base| base.of_elements().cloned())
@@ -3703,6 +3865,14 @@ impl Compiler<'_> {
         } else {
             footprint
         };
+        // TLC keeps the value as given, which a print of the register later writes as built.
+        let mut built = vec![if is_set {
+            self.printed_construction_of(&operands[1])
+        } else {
+            Construction::Held
+        }];
+        let reads = self.defer_register_reads(&mut built, &operands[1..]);
+        let built = Arc::new(built.pop().expect("a construction"));
         let mut evaluators = compiled.into_iter().map(|operand| operand.eval);
         let evaluate_key = evaluators.next().expect("a key");
         let evaluate_value = evaluators.next();
@@ -3715,6 +3885,7 @@ impl Compiler<'_> {
                         return get_register(machine, key);
                     };
                     let value = evaluate_value(machine)?;
+                    let built = reads.resolve_shared(machine, &built)?;
                     if machine.is_processing_constants {
                         // TLCSet of a named register, "exit" or "pause" sets nothing as TLC
                         // starts, with no checker or simulator yet, and gives TRUE.
@@ -3727,7 +3898,7 @@ impl Compiler<'_> {
                             return Err(Bail(probed));
                         }
                     }
-                    set_register(machine, key, value)?;
+                    set_register(machine, key, value, &built)?;
                     Ok(TRUE)
                 }),
                 footprint,
@@ -3786,6 +3957,7 @@ impl Compiler<'_> {
         let (key, default) = (key.eval, default.eval);
         let operator =
             operator.map(|(operator, value)| (operator.slots, operator.body, value.eval));
+        let held = Arc::new(Construction::Held);
         Ok(leaf(
             eval(move |machine| {
                 let key = key(machine)?;
@@ -3819,7 +3991,7 @@ impl Compiler<'_> {
                     }
                     machine.has_probed_unset_register |= machine.is_probing_registers;
                 } else {
-                    set_register(machine, key, new)?;
+                    set_register(machine, key, new, &held)?;
                 }
                 Ok(old)
             }),
@@ -3878,6 +4050,7 @@ impl Compiler<'_> {
             .merge(&Footprint::slot(super::REGISTER_SLOT))
             .merge(&Footprint::slot(super::PRINT_SLOT));
         let (condition, name) = (condition.eval, name.eval);
+        let held = Arc::new(Construction::Held);
         Ok(Compiled {
             is_boolean: true,
             ..leaf(
@@ -3957,7 +4130,7 @@ impl Compiler<'_> {
                         }
                     }
                     let new = machine.store.function_of(&keys, &counts)?;
-                    set_register(machine, register, new)?;
+                    set_register(machine, register, new, &held)?;
                     Ok(TRUE)
                 }),
                 footprint,
@@ -7019,7 +7192,121 @@ fn get_register(machine: &mut Machine<'_>, key: Id) -> Outcome<Id> {
 // builds the function from a HashMap, in its order, but sorts a function whose keys are all
 // integers wherever it compares, fingerprints or writes it (`FcnRcdValue.isTuple` normalizes),
 // so the function of the sorted keys is the same.
-fn set_register(machine: &mut Machine<'_>, key: Id, value: Id) -> Outcome<()> {
+/// What a register read whose construction a print defers to the run reads.
+enum RegisterRead {
+    /// TLCGet of a register's key, or TLCGetOrDefault of it with how its default is built.
+    Register(Id, Option<Construction>),
+    /// TLCGet("all") or TLCGet("all:named"), of TLC's one worker.
+    All { is_named: bool },
+}
+
+/// The register reads a construction defers to the run (`Construction::Deferred`), by the node
+/// that reads each.
+#[derive(Default)]
+pub(crate) struct RegisterReads(Vec<(NodeId, RegisterRead)>);
+
+impl RegisterReads {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn resolve(
+        &self,
+        machine: &mut Machine<'_>,
+        construction: &Construction,
+    ) -> Outcome<Construction> {
+        if self.is_empty() {
+            return Ok(construction.clone());
+        }
+        let mut failure = None;
+        let resolved = construction.resolved(&mut |node| match self.read(machine, node) {
+            Ok(construction) => construction,
+            Err(error) => {
+                failure.get_or_insert(error);
+                Construction::Held
+            }
+        });
+        failure.map_or(Ok(resolved), Err)
+    }
+
+    fn resolve_shared(
+        &self,
+        machine: &mut Machine<'_>,
+        construction: &Arc<Construction>,
+    ) -> Outcome<Arc<Construction>> {
+        if self.is_empty() {
+            return Ok(Arc::clone(construction));
+        }
+        Ok(Arc::new(self.resolve(machine, construction)?))
+    }
+
+    // How TLC built the value a node reads, as the registers hold it: the registers TLCGet("all")
+    // and TLCGet("all:named") map each to the tuple of its value (`worker_registers`).
+    fn read(&self, machine: &mut Machine<'_>, node: NodeId) -> Outcome<Construction> {
+        let built = |machine: &Machine<'_>, key: Id| {
+            machine
+                .registers
+                .get_built(key)
+                .map_or(Construction::Held, |built| (**built).clone())
+        };
+        let Some((_, read)) = self.0.iter().find(|&&(read, _)| read == node) else {
+            return Ok(Construction::Held);
+        };
+        match read {
+            RegisterRead::Register(key, default) => {
+                let is_set =
+                    !machine.is_processing_constants && held_register(machine, *key).is_some();
+                Ok(match default {
+                    Some(default) if !is_set => default.clone(),
+                    _ if is_set => built(machine, *key),
+                    _ => Construction::Held,
+                })
+            }
+            RegisterRead::All { is_named } => {
+                let keys: Vec<Id> = if *is_named {
+                    machine
+                        .registers
+                        .named
+                        .iter()
+                        .map(|&(name, _)| name)
+                        .collect()
+                } else {
+                    let indices: Vec<usize> = (machine.registers.numbered.iter().enumerate())
+                        .filter_map(|(index, value)| value.map(|_| index))
+                        .collect();
+                    indices
+                        .into_iter()
+                        .map(|index| machine.store.int(index as i64))
+                        .collect::<Outcome<_>>()?
+                };
+                Ok(Construction::Keyed(
+                    keys.into_iter()
+                        .map(|key| (key, Construction::Tuple(vec![built(machine, key)])))
+                        .collect(),
+                ))
+            }
+        }
+    }
+}
+
+fn held_register(machine: &Machine<'_>, key: Id) -> Option<Id> {
+    let registers = &machine.registers;
+    match get_register_key(&machine.store, key)? {
+        RegisterKey::Numbered(index) => registers.numbered.get(index).copied().flatten(),
+        RegisterKey::Named(name) => registers
+            .named
+            .iter()
+            .find(|&&(named, _)| named == name)
+            .map(|&(_, value)| value),
+    }
+}
+
+fn set_register(
+    machine: &mut Machine<'_>,
+    key: Id,
+    value: Id,
+    built: &Arc<Construction>,
+) -> Outcome<()> {
     if machine.is_probing_registers {
         return Err(Bail(PROBED_REGISTER_SET));
     }
@@ -7031,12 +7318,14 @@ fn set_register(machine: &mut Machine<'_>, key: Id, value: Id) -> Outcome<()> {
                 registers.numbered.resize(index + 1, None);
             }
             registers.numbered[index] = Some(value);
+            registers.set_built(key, built);
         }
         Some(RegisterKey::Named(name)) => {
             match registers.named.iter_mut().find(|(named, _)| *named == name) {
                 Some(entry) => entry.1 = value,
                 None => registers.named.push((name, value)),
             }
+            registers.set_built(key, built);
         }
         None if machine.store.kind_of(key) == KIND_STRING => {
             let text = String::from_utf16_lossy(machine.store.text_of(key));
@@ -7107,7 +7396,9 @@ fn random_hash_shape_is_known(construction: &Construction) -> bool {
         }
         Construction::LazyFunction(..)
         | Construction::Subset(_)
-        | Construction::FunctionSet(..) => false,
+        | Construction::FunctionSet(..)
+        | Construction::Keyed(_)
+        | Construction::Deferred(_) => false,
     }
 }
 
@@ -7290,12 +7581,14 @@ mod tests {
                         0
                     },
                 table: vec![(Some(0), Some(1)), (Some(2), Some(3))],
+                definition: None,
             },
             Builtin {
                 name: text + 2,
                 arity: 2,
                 flags: 0,
                 table: Vec::new(),
+                definition: None,
             },
         ];
         let one = ir.nodes.arena.len() as u32;

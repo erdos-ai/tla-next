@@ -948,6 +948,8 @@ fn evaluate(ir: &Ir, stop: &ErrorStop<'_>, printer: &Printer) -> Result<Report, 
             &registers.numbered,
             &registers.named,
             &registers.properties,
+            &registers.built,
+            &registers.kept,
         ) {
             rebuilder.set_search_registers(searched, registers.writes);
         }
@@ -971,6 +973,8 @@ fn evaluate(ir: &Ir, stop: &ErrorStop<'_>, printer: &Printer) -> Result<Report, 
                 &violation.registers.numbered,
                 &violation.registers.named,
                 &violation.registers.properties,
+                &violation.registers.built,
+                &violation.registers.kept,
             )?);
         }
         let failure =
@@ -1277,6 +1281,8 @@ pub(crate) fn dfid_next_failure(ir: &Ir, violation: &Violation) -> Result<Option
             &violation.registers.numbered,
             &violation.registers.named,
             &violation.registers.properties,
+            &violation.registers.built,
+            &violation.registers.kept,
         )?);
         let states = violation
             .states
@@ -1312,6 +1318,8 @@ pub(crate) fn dfid_action_failure(
             &violation.registers.numbered,
             &violation.registers.named,
             &violation.registers.properties,
+            &violation.registers.built,
+            &violation.registers.kept,
         )?);
         let states = violation
             .states
@@ -1359,6 +1367,8 @@ pub(crate) fn dfid_initial_invariant_failure(
             &violation.registers.numbered,
             &violation.registers.named,
             &violation.registers.properties,
+            &violation.registers.built,
+            &violation.registers.kept,
         )?);
         let states = violation
             .states

@@ -364,8 +364,14 @@ impl Rebuilder<'_> {
             counter_example,
             possible_counts,
         });
+        let unsure_reads = evaluator.unsure_register_reads;
         let result = evaluator.evaluate(body, &Context::default());
         evaluator.runtime = None;
+        // A register the search set to a value it doesn't know how TLC built may show in the
+        // message of a failure after the postcondition read it.
+        if evaluator.unsure_register_reads != unsure_reads && result.is_err() {
+            return unsupported("that fails after reading a register TLC may hold otherwise");
+        }
         prefix.append(&mut evaluator.printed);
         let printed = prefix;
         // TLCGet("stats").duration counts the seconds since TLC started (`AbstractChecker`),

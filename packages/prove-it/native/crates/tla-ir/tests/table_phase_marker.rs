@@ -21,6 +21,7 @@ fn table(ir: &mut tla_ir::Ir, name: &str) -> Builtin {
         arity: 1,
         flags: Builtin::TABLE | Builtin::TABLE_PHASE_KNOWN,
         table: vec![(Some(row), None), (None, None)],
+        definition: None,
     }
 }
 #[test]
@@ -110,6 +111,7 @@ fn existing_defer_strictness_unknown_bits_and_version_rules_stay() {
         arity: 1,
         flags: Builtin::PACKAGED_TLC_DEFER | Builtin::STATE_LEVEL | Builtin::LAZY,
         table: vec![],
+        definition: None,
     };
     ir.builtins.push(marker.clone());
     assert!(decode(&encode(&ir)).is_ok());
@@ -128,6 +130,7 @@ fn existing_defer_strictness_unknown_bits_and_version_rules_stay() {
         arity: 1,
         flags: 1 << 29,
         table: vec![],
+        definition: None,
     };
     *ir.builtins.last_mut().unwrap() = legacy.clone();
     assert_eq!(decode(&encode(&ir)).unwrap().builtins.last(), Some(&legacy));

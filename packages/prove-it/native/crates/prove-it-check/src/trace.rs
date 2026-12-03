@@ -324,6 +324,8 @@ fn rebuild(
                 &recorded.registers.numbered,
                 &recorded.registers.named,
                 &recorded.registers.properties,
+                &recorded.registers.built,
+                &recorded.registers.kept,
             )?);
             if let Some(workers) = writing.workers {
                 rebuilder.set_workers(workers);
@@ -698,6 +700,8 @@ pub fn check_postconditions(
                         &stored.registers.numbered,
                         &stored.registers.named,
                         &stored.registers.properties,
+                        &stored.registers.built,
+                        &stored.registers.kept,
                     )?);
                 }
                 check(&mut rebuilder, ir, run, None)

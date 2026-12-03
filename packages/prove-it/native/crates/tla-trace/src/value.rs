@@ -489,6 +489,50 @@ pub(crate) fn contains_uninitialized(value: &Value) -> bool {
     false
 }
 
+/// Whether `found` holds of the address of any set enumeration or function a value holds,
+/// itself or within it, as the evaluator shares them.
+pub(crate) fn any_shared_part(value: &Value, found: &mut dyn FnMut(usize) -> bool) -> bool {
+    let mut pending = vec![value];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Set(set) | Value::Unsorted(set) => {
+                let address = Rc::as_ptr(set) as usize;
+                if found(address) {
+                    return true;
+                }
+                if seen.insert(address) {
+                    pending.extend(set.iter());
+                }
+            }
+            Value::Function(function) => {
+                let address = Rc::as_ptr(function) as usize;
+                if found(address) {
+                    return true;
+                }
+                if seen.insert(address) {
+                    pending.extend(function.domain.iter().chain(&function.range));
+                }
+            }
+            Value::Lazy(lazy) => match &***lazy {
+                Lazy::Subset(base)
+                | Lazy::Seq(base)
+                | Lazy::Union(base)
+                | Lazy::Filter(base, _) => pending.push(base),
+                Lazy::FunctionSet(left, right)
+                | Lazy::Cap(left, right)
+                | Lazy::Cup(left, right)
+                | Lazy::Diff(left, right) => pending.extend([left, right]),
+                Lazy::RecordSet(fields, _) => pending.extend(fields.iter().map(|(_, value)| value)),
+                Lazy::Product(sets) => pending.extend(sets),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The field names tlc2.value.impl.RecordValue interns as it initializes, in the order it declares
 /// them.
 pub const RECORD_VALUE_FIELDS: [&str; 10] = [
@@ -3462,6 +3506,130 @@ pub fn is_same(left: &Value, right: &Value) -> bool {
 /// The value an id of the store holds, as TLC holds it normalized: a tuple as a tuple, a function
 /// of strings as a record. A function the engine kept lazy is the machine's that built it, which
 /// the store alone can't give.
+/// The value an id of `store` holds, as TLC built it so (`construction`), where its text depends
+/// on it: `None` where it does and the construction doesn't say.
+pub fn from_store_built(
+    store: &Store,
+    id: u32,
+    construction: &tla_values::print::Construction,
+) -> Result<Option<Value>, Unsupported> {
+    use tla_values::print::Construction;
+    let kind = store.kind_of(id);
+    let size = store.size_of(id);
+    let built = |id: u32, construction: &Construction| from_store_built(store, id, construction);
+    let held = || {
+        tla_values::print::is_printable(store, id)
+            .then(|| from_store(store, id))
+            .transpose()
+    };
+    let rebuilt = match construction {
+        Construction::Interval if kind == KIND_SET && size > 0 => {
+            let bound = |index| store.element_at(id, index);
+            if store.kind_of(bound(0)) != KIND_INT {
+                return Ok(None);
+            }
+            Value::interval(store.int_of(bound(0)), store.int_of(bound(size - 1)))
+        }
+        Construction::Set(element, _) if kind == KIND_SET => {
+            let mut elements = Vec::with_capacity(size as usize);
+            for index in 0..size {
+                let Some(value) = built(store.element_at(id, index), element)? else {
+                    return Ok(None);
+                };
+                elements.push(value);
+            }
+            Value::set(elements)
+        }
+        Construction::Tuple(elements) if kind == KIND_TUPLE && size as usize == elements.len() => {
+            let mut values = Vec::with_capacity(elements.len());
+            for (index, element) in elements.iter().enumerate() {
+                let Some(value) = built(store.get_range_value(id, index as u32), element)? else {
+                    return Ok(None);
+                };
+                values.push(value);
+            }
+            Value::tuple(values)
+        }
+        // A `RecordValue` keeps its fields as written until TLC normalizes it.
+        Construction::Record(fields) if kind == KIND_FUNCTION && size as usize == fields.len() => {
+            let mut written = Vec::with_capacity(fields.len());
+            for (name, construction) in fields {
+                let Some(index) = (0..size).find(|&index| {
+                    store
+                        .peek_key(id, index)
+                        .is_some_and(|key| store.text_of(key) == name.as_slice())
+                }) else {
+                    return Ok(None);
+                };
+                let key = store.peek_key(id, index).expect("a field's key");
+                let Value::Str(name) = from_store(store, key)? else {
+                    return Ok(None);
+                };
+                let Some(value) = built(store.get_range_value(id, index), construction)? else {
+                    return Ok(None);
+                };
+                written.push((name, value));
+            }
+            let Ok(record) = Value::record(written) else {
+                return Ok(None);
+            };
+            record
+        }
+        Construction::Function(..) | Construction::Keyed(_)
+            if kind == KIND_TUPLE || kind == KIND_FUNCTION =>
+        {
+            let mut domain = Vec::with_capacity(size as usize);
+            let mut range = Vec::with_capacity(size as usize);
+            for index in 0..size {
+                let key = store.peek_key(id, index);
+                let (key_construction, value_construction) = match construction {
+                    Construction::Function(key, value) => (&**key, Some(&**value)),
+                    Construction::Keyed(values) => (
+                        &Construction::Held,
+                        values.iter().find_map(|(built, construction)| {
+                            let is_key = match key {
+                                Some(key) => *built == key,
+                                None => {
+                                    store.kind_of(*built) == KIND_INT
+                                        && i64::from(store.int_of(*built)) == i64::from(index) + 1
+                                }
+                            };
+                            is_key.then_some(construction)
+                        }),
+                    ),
+                    _ => unreachable!("a function's construction"),
+                };
+                let Some(value_construction) = value_construction else {
+                    return Ok(None);
+                };
+                if let Some(key) = key {
+                    let Some(key) = built(key, key_construction)? else {
+                        return Ok(None);
+                    };
+                    domain.push(key);
+                }
+                let Some(value) = built(store.get_range_value(id, index), value_construction)?
+                else {
+                    return Ok(None);
+                };
+                range.push(value);
+            }
+            let value = if kind == KIND_TUPLE {
+                Value::tuple(range)
+            } else {
+                Value::function(domain, range, Class::Plain)
+            };
+            if let Value::Function(function) = &value {
+                function.java_class.set(None);
+                function.is_counter_example.set(None);
+            }
+            value
+        }
+        _ => return held(),
+    };
+    Ok(Some(rebuilt))
+}
+
 pub fn from_store(store: &Store, id: u32) -> Result<Value, Unsupported> {
     let text = || {
         Rc::new(Text {

@@ -677,8 +677,12 @@ pub(crate) fn leaf(eval: Eval, footprint: Footprint) -> Compiled {
     }
 }
 
-fn definition_index(context: &Context) -> usize {
-    usize::from(context.is_primed) + 2 * usize::from(context.is_init)
+// The definition cache's entry for a context; where TLC keeps a TLCEval's value only in an empty
+// `Context` (`keeps_evaluations`), apart for one that holds a binding.
+fn definition_index(context: &Context, keeps_evaluations: bool) -> usize {
+    usize::from(context.is_primed)
+        + 2 * usize::from(context.is_init)
+        + 4 * usize::from(keeps_evaluations && context.held() != Held::Empty)
 }
 
 // A set's reference, or None for a set TLC keeps lazy that the engine has no reference for, such
@@ -797,6 +801,15 @@ pub(crate) struct Context {
     /// which TLC reads through `getInitStates` and `getNextStates` (`guard_retried_effects`).
     is_walked: bool,
     expanding: Option<Rc<Expansion>>,
+    /// Whether TLC's `Context` holds a binding where the definition the scope is of is read.
+    caller: Held,
+}
+
+/// Whether TLC's `Context` holds a binding (`isDeepEmpty`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    Empty,
+    Bound,
 }
 
 #[derive(Default)]
@@ -819,7 +832,21 @@ impl Context {
         can_print: false,
         is_walked: false,
         expanding: None,
+        caller: Held::Empty,
     };
+
+    /// Whether TLC's `Context` holds a binding here: one of the scope's, or of where the
+    /// definition the scope is of is read.
+    pub(crate) fn held(&self) -> Held {
+        let mut current = self.scope.as_ref();
+        while let Some(scope) = current {
+            if !matches!(&scope.binding, Binding::Operator(operator) if operator.is_let) {
+                return Held::Bound;
+            }
+            current = scope.parent.as_ref();
+        }
+        self.caller
+    }
 
     fn is_expanding(&self, node: NodeId) -> bool {
         let mut expansion = &self.expanding;
@@ -864,6 +891,7 @@ impl Context {
         Context {
             scope: None,
             can_print,
+            caller: self.held(),
             ..self.clone()
         }
     }
@@ -960,6 +988,9 @@ struct Operator {
     context: Context,
     is_recursive: bool,
     own_scope: RefCell<Weak<Scope>>,
+    /// Whether a LET defines it, which binds nothing in TLC's `Context` (`Tool.evalImpl` of a
+    /// `LetInNode` binds only the definitions without parameters).
+    is_let: bool,
 }
 
 impl Operator {
@@ -970,6 +1001,7 @@ impl Operator {
             context,
             is_recursive: false,
             own_scope: RefCell::new(Weak::new()),
+            is_let: false,
         })
     }
 }
@@ -1101,7 +1133,7 @@ pub struct Compiler<'a> {
     pub(crate) partition_next: bool,
     collecting_partition: bool,
     texts: Vec<Option<Vec<u16>>>,
-    definition_cache: HashMap<NodeId, [Option<(u64, Compiled)>; 4]>,
+    definition_cache: HashMap<NodeId, [Option<(u64, Compiled)>; 8]>,
     // The definitions TLC evaluates once at startup, each compiled to read the value it computed
     // then, once compiled.
     startup_definitions: HashMap<NodeId, Option<Compiled>>,
@@ -1224,6 +1256,12 @@ pub struct Compiler<'a> {
     /// Whether anything compiled applies TLCCache, whose cache is the machine's own, where TLC
     /// keeps one for every worker.
     pub is_tlc_cache_used: bool,
+    /// How many TLCEval the compiler made keep their value (`kept_evaluation`).
+    kept_evaluations: usize,
+    /// The constant definitions TLC computes as it starts whose body keeps the value of a
+    /// TLCEval, which TLC evaluates again, without that value, where it reads the definition in a
+    /// `Context` that holds a binding after failing to compute it there.
+    startup_keeps: HashSet<NodeId>,
     scope_contexts: HashMap<Index, Option<Context>>,
     // The definitions the spec names where TLC may cache the value it keeps for a constant
     // definition as its normalized set (`Compiler::normalized_definitions`).
@@ -1379,6 +1417,8 @@ impl<'a> Compiler<'a> {
             is_cached: false,
             is_picking: false,
             is_tlc_cache_used: false,
+            kept_evaluations: 0,
+            startup_keeps: HashSet::new(),
             scope_contexts: HashMap::new(),
             normalized_definitions: OnceCell::new(),
             printed_variables: OnceCell::new(),
@@ -2407,6 +2447,11 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    /// Whether TLC keeps the value of any TLCEval the IR holds (`Model::constant_evaluations`).
+    fn keeps_evaluations(&self) -> bool {
+        !self.ir.model.constant_evaluations.is_empty()
+    }
+
     pub(crate) fn note_effect(&mut self) {
         self.is_printing = true;
         match &mut self.startup_descent {
@@ -2538,6 +2583,9 @@ impl<'a> Compiler<'a> {
             // once each, as it builds the set (`Tool`'s OPCODE_cp, OPCODE_sof and OPCODE_sor),
             // as the engine does where a part prints (`compile_lazy_set`).
             NodeKind::Product(_) | NodeKind::FunctionSet { .. } | NodeKind::RecordSet(_) => true,
+            // TLC walks the action until its first successor (`Tool.enabled`), each time it
+            // evaluates ENABLED, as the engine's walk does (`compile_enabled`).
+            NodeKind::Enabled(_) => true,
             // TLC builds a function that isn't recursive over set enumerations and intervals at
             // once, unless it evaluates it as the function of an application (OPCODE_fc's
             // `toFcnRcd`, which no application compiles to print here): the body at each element
@@ -5148,10 +5196,11 @@ impl<'a> Compiler<'a> {
     ) -> Compiling<Compiled> {
         let definition = self.definition(node);
         if let Some(startup) = self.startup_definitions.get(&node) {
-            return match startup {
-                Some(compiled) => Ok(compiled.clone()),
-                None => self.compile_startup_definition(node, context),
+            let compiled = match startup {
+                Some(compiled) => compiled.clone(),
+                None => self.compile_startup_definition(node, context)?,
             };
+            return Ok(self.read_in_context(node, compiled, context));
         }
         let params = match &definition.form {
             DefinitionForm::Function(_) => return self.compile_function_definition(node, context),
@@ -5160,7 +5209,7 @@ impl<'a> Compiler<'a> {
         if !params.is_empty() {
             return unsupported("an operator used as a value");
         }
-        let index = definition_index(context);
+        let index = definition_index(context, self.keeps_evaluations());
         if let Some((entry, known)) = self
             .definition_cache
             .get(&node)
@@ -5192,6 +5241,28 @@ impl<'a> Compiler<'a> {
         };
         self.cache_definition(node, index, compiled.clone(), &read);
         Ok(compiled)
+    }
+
+    // A constant definition TLC computes as it starts, read where TLC's `Context` holds a
+    // binding: where computing it as TLC started failed, TLC evaluates its body there, where a
+    // TLCEval keeps no value, which the engine's body, which keeps it, doesn't follow.
+    fn read_in_context(&self, node: NodeId, compiled: Compiled, context: &Context) -> Compiled {
+        let Some(&once) = self.startup_onces.get(&node) else {
+            return compiled;
+        };
+        if context.held() == Held::Empty || !self.startup_keeps.contains(&node) {
+            return compiled;
+        }
+        let evaluate = compiled.eval.clone();
+        compiled.with_eval(eval(move |machine| {
+            if machine.onces[once] == crate::machine::RETRIED_ONCE {
+                return Err(Bail(
+                    "unsupported: a constant definition TLC computes again where it keeps no \
+                     TLCEval",
+                ));
+            }
+            evaluate(machine)
+        }))
     }
 
     // `processConstantDefns`: TLC computes each constant definition as it starts and keeps the
@@ -5791,8 +5862,10 @@ impl<'a> Compiler<'a> {
         }
         let body_context = Context {
             expanding: context.expanding_with(node),
+            caller: Held::Empty,
             ..context.global(true)
         };
+        let kept_evaluations = self.kept_evaluations;
         self.startup_bodies += 1;
         let body = matches!(&definition.form, DefinitionForm::Operator(_))
             .then_some(definition.body)
@@ -5810,6 +5883,9 @@ impl<'a> Compiler<'a> {
             });
         self.startup_bodies -= 1;
         let compiled = compiled?;
+        if self.kept_evaluations != kept_evaluations {
+            self.startup_keeps.insert(node);
+        }
         let once = self.allocate_once();
         self.startup_onces.insert(node, once);
         let inner = compiled.eval.clone();
@@ -6637,6 +6713,7 @@ impl<'a> Compiler<'a> {
                         context: definition_context,
                         is_recursive,
                         own_scope: RefCell::new(Weak::new()),
+                        is_let: true,
                     });
                     scope = bind(
                         &scope,
@@ -7402,6 +7479,11 @@ impl<'a> Compiler<'a> {
             can_print: context.can_print,
             is_walked: context.is_walked,
             expanding,
+            caller: if params.is_empty() {
+                context.held()
+            } else {
+                Held::Bound
+            },
         };
         let mut read = Vec::new();
         let settled = self.settle_operator(&created, body, &body_context, &mut read);
@@ -7528,7 +7610,7 @@ impl<'a> Compiler<'a> {
             let recursive = self.get_recursive_function(node, context, Some(scope))?;
             return self.materialize_recursive(&recursive);
         }
-        let index = definition_index(context);
+        let index = definition_index(context, self.keeps_evaluations());
         if let Some((entry, known)) = self
             .definition_cache
             .get(&node)

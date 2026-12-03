@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use tla_ir::NodeId;
 pub use tla_ir::RuntimeWarning;
 use tla_values::fingerprint::{Fingerprints, Polynomial};
+use tla_values::print::Construction;
 use tla_values::store::{Outcome, ShapeJoin};
 use tla_values::{Bail, Id, Store};
 
@@ -413,11 +414,18 @@ pub(crate) struct Generate {
 }
 
 /// TLC's registers (`IdThread`'s local values and named registers): the value TLCSet stored under
-/// each natural number, and under each name that starts with "s:", ids of the machine's store.
+/// each natural number, and under each name that starts with "s:", ids of the machine's store;
+/// and the values TLC keeps of TLCEval in the semantic graph, which every worker reads alike.
 #[derive(Clone, Debug, Default)]
 pub struct Registers {
     pub numbered: Vec<Option<Id>>,
     pub named: Vec<(Id, Id)>,
+    /// The value TLC keeps of each TLCEval it computed of an argument of constant level in an
+    /// empty `Context`, by the argument's node (`TLCEval.tlcEvalConst`).
+    pub kept: Vec<(NodeId, Id)>,
+    /// How TLC built the value TLCSet last stored under each key, where the TLCSet knew: TLC
+    /// keeps the value it was given, which prints as it was built.
+    pub built: Vec<(Id, Arc<Construction>)>,
     /// Whether TLCSet("exit", TRUE) ran, which stops TLC's search once the worker finishes the
     /// state it is expanding (`ModelChecker.stop`).
     pub is_exit: bool,
@@ -433,6 +441,37 @@ impl Registers {
         self.numbered.iter().all(Option::is_none)
             && self.named.is_empty()
             && self.properties.is_empty()
+            && self.kept.is_empty()
+    }
+
+    /// The value TLC keeps of the TLCEval of an argument, once it computed it.
+    pub fn get_kept(&self, argument: NodeId) -> Option<Id> {
+        self.kept
+            .iter()
+            .find(|&&(kept, _)| kept == argument)
+            .map(|&(_, value)| value)
+    }
+
+    /// How TLC built the value under a key, where TLCSet knew.
+    pub fn get_built(&self, key: Id) -> Option<&Arc<Construction>> {
+        self.built
+            .iter()
+            .find(|&&(built, _)| built == key)
+            .map(|(_, construction)| construction)
+    }
+
+    pub fn set_built(&mut self, key: Id, construction: &Arc<Construction>) {
+        match self.built.iter_mut().find(|(built, _)| *built == key) {
+            Some(entry) => entry.1 = Arc::clone(construction),
+            None => self.built.push((key, Arc::clone(construction))),
+        }
+    }
+
+    /// Unsets the named registers, as a new run of DFID's worker starts.
+    pub fn clear_named(&mut self) {
+        let named = std::mem::take(&mut self.named);
+        self.built
+            .retain(|(key, _)| !named.iter().any(|&(name, _)| name == *key));
     }
 }
 

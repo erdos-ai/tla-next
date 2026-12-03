@@ -7191,7 +7191,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     return Ok(());
                 }
                 machine.dfid_waiting_for_worker = false;
-                machine.registers.named.clear();
+                machine.registers.clear_named();
                 search.dfid_level = limit_now;
                 search.reporter.dfid_level(
                     limit_now,

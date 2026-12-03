@@ -209,6 +209,7 @@ fn lower_definitions(
         instance_names: Vec::new(),
         tlc_spec: None,
         evaluated_definitions: Vec::new(),
+        constant_evaluations: Vec::new(),
     };
     Ok(tla_ir::encode(&lowering.finish(model)?))
 }

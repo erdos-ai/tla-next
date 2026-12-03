@@ -56,12 +56,17 @@ fn encode_here(ir: &Ir) -> Vec<u8> {
     }
     words.push(ir.builtins.len() as i32);
     for builtin in &ir.builtins {
-        words.extend([builtin.name as i32, builtin.arity, builtin.flags]);
+        debug_assert_eq!(builtin.flags & Builtin::DEFINED, 0);
+        let defined = builtin.definition.map_or(0, |_| Builtin::DEFINED);
+        words.extend([builtin.name as i32, builtin.arity, builtin.flags | defined]);
         if builtin.flags & Builtin::TABLE != 0 {
             words.push(builtin.table.len() as i32);
             for &(arguments, value) in &builtin.table {
                 words.extend([optional(arguments), optional(value)]);
             }
+        }
+        if let Some(definition) = builtin.definition {
+            words.push(definition as i32);
         }
     }
     words.push(ir.constants.len() as i32);
@@ -328,6 +333,10 @@ fn encode_here(ir: &Ir) -> Vec<u8> {
         }
     }
     words.push(model.tlc_spec.map_or(-1, |value| value as i32));
+    if !model.constant_evaluations.is_empty() {
+        words.push(-2 - model.constant_evaluations.len() as i32);
+        words.extend(model.constant_evaluations.iter().map(|&node| offset(node)));
+    }
     words.push(ir.definitions.len() as i32);
     words.extend(ir.definitions.iter().map(|&id| offset(id)));
     words.push(nodes.words.len() as i32);

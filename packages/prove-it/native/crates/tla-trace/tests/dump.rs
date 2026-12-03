@@ -90,6 +90,8 @@ fn dump(spec: &str, is_json_first: bool) -> (Vec<u8>, String) {
                 &violation.registers.numbered,
                 &violation.registers.named,
                 &violation.registers.properties,
+                &violation.registers.built,
+                &violation.registers.kept,
             )
             .expect("registers"),
         );

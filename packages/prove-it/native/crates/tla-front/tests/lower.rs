@@ -73,6 +73,7 @@ fn lower(source: &str, name: &str) -> Ir {
             instance_names: Vec::new(),
             tlc_spec: None,
             evaluated_definitions: Vec::new(),
+            constant_evaluations: Vec::new(),
         })
         .expect("an IR")
 }
