@@ -73,12 +73,14 @@ impl<'ir> Rebuilder<'ir> {
     /// succeeds, but for one TLC holds as the value it gave its literal body
     /// (`Definition::LITERAL`). `Unsupported` where the evaluator can't tell.
     pub fn is_computed_at_startup(&mut self, definition: u32) -> Result<bool, Unsupported> {
-        if !self.is_precomputed(definition) {
+        let ir = self.evaluator.ir;
+        let node = ir.definitions[definition as usize];
+        let is_listed = ir.model.startup.definitions.contains(&definition);
+        if !is_listed && !self.is_precomputed(definition) {
             return Ok(false);
         }
         let evaluator = &mut self.evaluator;
-        let ir = evaluator.ir;
-        let defined = evaluator.definition(ir.definitions[definition as usize]);
+        let defined = evaluator.definition(node);
         if let NodeKind::WideNumber(_) = ir.nodes.arena[defined.body as usize].kind {
             return Err(Unsupported(
                 "a definition of a numeral TLC can't hold".into(),
@@ -87,9 +89,16 @@ impl<'ir> Rebuilder<'ir> {
         if defined.flags & Definition::LITERAL != 0 {
             return Ok(false);
         }
+        if is_listed {
+            run(evaluator.compute_startup())?;
+            // TLC deep-normalizes the result before replacing the definition in defns.
+            return match evaluator.cache.get(&(node, false)) {
+                Some(Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)) => Ok(true),
+                _ => unsupported("a definition TLC may compute as it starts"),
+            };
+        }
         let is_marked = defined.flags & Definition::NORMALIZED != 0
-            && matches!(&defined.form, DefinitionForm::Operator(params) if params.is_empty())
-            && !ir.model.startup.definitions.contains(&definition);
+            && matches!(&defined.form, DefinitionForm::Operator(params) if params.is_empty());
         let unsure = || {
             Err(Unsupported(
                 "a definition TLC may compute as it starts".into(),
@@ -372,6 +381,7 @@ impl<'ir> Rebuilder<'ir> {
                 states: Vec::new(),
                 trace_output: Vec::new(),
                 is_successor_lost: false,
+                initial_count: None,
                 quiet_prefixes: None,
             });
         };
@@ -379,7 +389,7 @@ impl<'ir> Rebuilder<'ir> {
         // counterexample its postconditions read: the spec prints again, as the registers then
         // are, and sets them again.
         let ir = self.evaluator.ir;
-        let again = if !matches!(ending, Ending::Lasso)
+        let again = if !matches!(ending, Ending::Lasso | Ending::Accepted)
             && first.rebuilt.len() > 1
             && is_effectful(ir)
             && !(first.is_successor_lost && states.len() > 2)
@@ -460,6 +470,7 @@ impl<'ir> Rebuilder<'ir> {
                 states: Vec::new(),
                 trace_output: Vec::new(),
                 is_successor_lost: false,
+                initial_count: None,
                 quiet_prefixes: None,
             });
         };
@@ -543,7 +554,7 @@ impl<'ir> Rebuilder<'ir> {
             && match ending {
                 Ending::Violation | Ending::Failed => states.len() > 2,
                 Ending::Kept => states.len() > 1,
-                Ending::Lasso => true,
+                Ending::Lasso | Ending::Accepted => true,
             };
         evaluator.random = if matches!(replay, Replay::AfterLost(_)) {
             seeded(first)?
@@ -560,6 +571,7 @@ impl<'ir> Rebuilder<'ir> {
             .violation_random
             .filter(|_| matches!(self.key, Key::State));
         let registers = evaluator.registers.clone();
+        let mut initial_count = Some(0);
         let initial = find(
             evaluator,
             key_of(0),
@@ -567,6 +579,7 @@ impl<'ir> Rebuilder<'ir> {
             is_printing,
             store,
             first,
+            (states.len() == 1).then_some(&mut initial_count),
         )?;
         if is_initial_held {
             evaluator.registers = registers;
@@ -646,6 +659,7 @@ impl<'ir> Rebuilder<'ir> {
                     is_printing,
                     store,
                     pair[1],
+                    None,
                 )?;
                 if found.is_some() {
                     step = index;
@@ -681,6 +695,7 @@ impl<'ir> Rebuilder<'ir> {
                     steps.push(None);
                     outputs.push(std::mem::take(&mut evaluator.printed));
                     return Ok(Some(Pass {
+                        initial_count: None,
                         rebuilt,
                         steps,
                         initial_output,
@@ -730,6 +745,11 @@ impl<'ir> Rebuilder<'ir> {
         }
         evaluator.printed.clear();
         Ok(Some(Pass {
+            initial_count: if states.len() == 1 {
+                initial_count
+            } else {
+                None
+            },
             rebuilt,
             steps,
             initial_output,
@@ -747,6 +767,7 @@ enum Replay {
 }
 
 struct Pass {
+    initial_count: Option<u64>,
     rebuilt: Vec<Vec<Value>>,
     steps: Vec<Option<u32>>,
     initial_output: Vec<crate::OutputEvent>,
@@ -797,6 +818,7 @@ fn settle_recovered(
 // is printed, which `again` holds what the spec printed in where it may differ.
 fn compose(pass: Pass, again: Option<Vec<crate::OutputEvent>>, ending: Ending) -> Trace {
     let Pass {
+        initial_count,
         rebuilt,
         steps,
         initial_output,
@@ -826,6 +848,7 @@ fn compose(pass: Pass, again: Option<Vec<crate::OutputEvent>>, ending: Ending) -
                 .collect(),
             trace_output: initial_output,
             is_successor_lost,
+            initial_count,
             quiet_prefixes: Some(quiet_prefixes),
         };
     }
@@ -833,9 +856,13 @@ fn compose(pass: Pass, again: Option<Vec<crate::OutputEvent>>, ending: Ending) -
     let known = match ending {
         Ending::Kept => 1,
         Ending::Violation | Ending::Failed => 2,
-        Ending::Lasso => 0,
+        Ending::Lasso | Ending::Accepted => 0,
     };
-    let recovered = count - known;
+    let prefix_len = if ending == Ending::Accepted {
+        1
+    } else {
+        count - known
+    };
     let trace_output = match again {
         Some(again) => again,
         None if is_successor_lost => Vec::new(),
@@ -846,10 +873,10 @@ fn compose(pass: Pass, again: Option<Vec<crate::OutputEvent>>, ending: Ending) -
             .collect(),
         None => Vec::new(),
     };
-    let mut prefix = Some(if recovered > 0 {
+    let mut prefix = Some(if prefix_len > 0 {
         initial_output
             .into_iter()
-            .chain(outputs[1..recovered].iter().flatten().cloned())
+            .chain(outputs[1..prefix_len].iter().flatten().cloned())
             .collect::<Vec<_>>()
     } else {
         Vec::new()
@@ -864,7 +891,7 @@ fn compose(pass: Pass, again: Option<Vec<crate::OutputEvent>>, ending: Ending) -
             action,
             printed: match position {
                 0 => prefix.take().unwrap_or_default(),
-                _ if position < recovered => Vec::new(),
+                _ if position < prefix_len => Vec::new(),
                 _ => output,
             },
         })
@@ -873,6 +900,7 @@ fn compose(pass: Pass, again: Option<Vec<crate::OutputEvent>>, ending: Ending) -
         states,
         trace_output,
         is_successor_lost,
+        initial_count,
         quiet_prefixes: Some(quiet_prefixes),
     }
 }
@@ -890,6 +918,7 @@ fn find(
     is_exhaustive: bool,
     store: &Store,
     target: &[Id],
+    mut initial_count: Option<&mut Option<u64>>,
 ) -> Result<Option<Vec<Value>>, Unsupported> {
     let target_view = match key {
         Key::View(view) => {
@@ -914,6 +943,13 @@ fn find(
     let mut is_ambiguous = false;
     run(
         evaluator.walk_action(expression, context, is_init, &mut |evaluator| {
+            if found.is_none()
+                && let Some(count) = initial_count.as_deref_mut()
+            {
+                *count = count
+                    .filter(|_| evaluator.choices.iter().all(|(_, ordered)| *ordered))
+                    .map(|count| count + 1);
+            }
             let state: Vec<Value> = if is_init {
                 evaluator.current.iter().flatten().cloned().collect()
             } else {
@@ -1185,6 +1221,7 @@ mod tests {
             .collect();
         compose(
             Pass {
+                initial_count: None,
                 rebuilt: vec![Vec::new(); count],
                 steps: vec![None; count],
                 initial_output: vec![print("i")],

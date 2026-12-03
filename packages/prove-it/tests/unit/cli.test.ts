@@ -112,6 +112,25 @@ const TLC_REPORTS = [
     ],
   ],
   [
+    "IllegalInitialState",
+    255,
+    [
+      "Starting... (_)",
+      "Computing initial states...",
+      "Error: current state is not a legal state",
+      "While working on the initial state:",
+      "/\\ x = 1",
+      "/\\ y = null",
+      "",
+      "Error: Evaluating postcondition _TLCTraceSilent at line 28, col 5 to line 28, col 21 of module _TLCTrace failed.",
+      "Attempted to apply the operator overridden by the Java method",
+      "public static final tlc2.value.IValue tlc2.module._TLCTrace.ioSerialize(tlc2.value.IValue,tlc2.value.impl.StringValue) throws java.io.IOException,",
+      "but it produced the following error:",
+      'Cannot invoke "tlc2.value.impl.Value.fingerPrint(long)" because "this.values[i]" is null',
+      "Finished in _ at (_)",
+    ],
+  ],
+  [
     "InitialInvariant",
     12,
     [
@@ -472,14 +491,8 @@ describe("the CLI reports results like TLC", () => {
     expect(getReportLines(result.stdout)).toEqual([...lines, ""]);
   });
 
-  it.each([
-    ["SafetyProperty", "the engine stopped: deadlock"],
-    [
-      "IllegalInitialState",
-      "the engine stopped: an initial state that isn't complete: an incomplete initial state the trace exploration spec's postcondition reads",
-    ],
-  ])("declines %s", (name, reason) => {
-    expectDeclined(runCli("cli-output", name), reason);
+  it("declines SafetyProperty", () => {
+    expectDeclined(runCli("cli-output", "SafetyProperty"), "the engine stopped: deadlock");
   });
 
   // TLC prints that the postcondition of _JsonTrace failed, with the message of the Java

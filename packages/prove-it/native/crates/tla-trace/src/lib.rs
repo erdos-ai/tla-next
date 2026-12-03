@@ -69,6 +69,8 @@ pub enum Ending {
     Failed,
     /// A lasso's last state: TLC recovers every state, and doesn't rebuild the trace again.
     Lasso,
+    /// A finite temporal counterexample. TLC evaluates the ALIAS as it recovers each successor.
+    Accepted,
 }
 
 /// A Print or warning produced by evaluating the actual source expression, in evaluation order.
@@ -88,6 +90,8 @@ pub struct Trace {
     pub trace_output: Vec<crate::OutputEvent>,
     /// The final state is the held successor that TLC failed to recover by replay.
     pub is_successor_lost: bool,
+    /// States enumerated through the first match for a one-state trace, when in TLC order.
+    pub initial_count: Option<u64>,
     pub(crate) quiet_prefixes: Option<Vec<bool>>,
 }
 
@@ -101,6 +105,7 @@ impl Trace {
             states,
             trace_output,
             is_successor_lost,
+            initial_count: None,
             quiet_prefixes: None,
         }
     }

@@ -140,7 +140,38 @@ impl Rebuilder<'_> {
     }
 }
 
+pub(crate) fn reaches_missing_field(ir: &tla_ir::Ir, state: &[Option<Value>]) -> bool {
+    fn is_concrete(value: &Value) -> bool {
+        match value {
+            Value::Null | Value::Lazy(_) | Value::Unsorted(_) | Value::Lambda(_) => false,
+            Value::Set(elements) => elements.iter().all(is_concrete),
+            Value::Function(function) => function
+                .domain
+                .iter()
+                .chain(&function.range)
+                .all(is_concrete),
+            _ => true,
+        }
+    }
+    // RecordValue.normalize sorts field names by UniqueString token before fingerprinting.
+    let fields = ir.variables.iter().zip(state);
+    let first_missing = fields
+        .clone()
+        .filter(|(_, value)| value.is_none())
+        .map(|(name, _)| *name)
+        .min();
+    first_missing.is_some_and(|missing| {
+        fields
+            .filter(|(name, _)| **name < missing || **name >= ir.ranked_count)
+            .all(|(_, value)| value.as_ref().is_some_and(is_concrete))
+    })
+}
+
 impl TraceDump {
+    pub fn empty_tlc_file() -> Vec<u8> {
+        gzip(&[])
+    }
+
     /// The file `-dumpTrace tlc` writes, as the trace exploration spec's `.bin` is: the value
     /// fingerprinted, which sorts it in place as TLC's does, so a JSON dump after it writes it
     /// sorted; then serialized and gzipped. `model_values` are the configuration's model values in

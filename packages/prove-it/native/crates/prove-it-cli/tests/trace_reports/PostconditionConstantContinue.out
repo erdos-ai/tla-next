@@ -1,0 +1,20 @@
+exit 255
+Semantic processing of module Naturals
+Semantic processing of module PostconditionConstantContinue
+Linting of module PostconditionConstantContinue
+Computing initial states...
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+x = 0
+
+State 2: <Next line 5, col 9 to line 5, col 24 of module PostconditionConstantContinue>
+x = 1
+
+Error: TLC threw an unexpected exception.
+This was probably caused by an error in the spec or model.
+See the User Output or TLC Console for clues to what happened.
+The exception was a java.lang.RuntimeException
+: The post condition Post cannot be a constant.
+4 states generated, 3 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 3.

@@ -69,21 +69,41 @@ pub fn is_modelled_out(out: &str) -> bool {
     }
 }
 
-fn is_trace_module_name(name: &str) -> bool {
-    const TRACE_MODULES: [&str; 6] = [
-        "TLC",
-        "TLCExt",
-        "Sequences",
-        "Naturals",
-        "Integers",
-        "FiniteSets",
-    ];
-    name.starts_with("_TLCTrace")
-        || tla_front::standard_builtins::MASTER
+pub(crate) const TRACE_MODULES: [&str; 7] = [
+    "_TLCTrace",
+    "TLC",
+    "TLCExt",
+    "Sequences",
+    "Naturals",
+    "Integers",
+    "FiniteSets",
+];
+
+fn trace_module_definition(name: &str, standard: bool) -> Option<bool> {
+    let declares = |module: &tla_front::standard_builtins::StandardModule| {
+        module
+            .operators
             .iter()
-            .filter(|module| TRACE_MODULES.contains(&module.name))
-            .flat_map(|module| module.operators)
             .any(|operator| operator.name == name)
+    };
+    let modules = tla_front::standard_builtins::MASTER
+        .iter()
+        .filter(|module| TRACE_MODULES.contains(&module.name));
+    if !standard
+        && (name.starts_with("_TLCTrace") || name == "_TLCState" || modules.clone().any(declares))
+    {
+        return None;
+    }
+    // Only Java methods bound to a declared operator enter Defns, along with the file constant
+    // injected by ParameterizedSpecObj. The _TLCTrace overrides are annotation-based.
+    Some(
+        name == "_TLCTraceFile"
+            || tla_front::startup::get_overrides().any(|(class, op, _)| {
+                op == name
+                    && (class == "_TLCTrace"
+                        || modules.clone().any(|m| m.name == class && declares(m)))
+            }),
+    )
 }
 
 /// A file in the directory `get_files_place` names, as `Path.resolve` prints it: the root's
@@ -104,6 +124,7 @@ pub struct TraceSpec {
     /// The model values in the order TLC made them (`ModelValue.mvs`).
     pub model_values: Vec<ModelValueName>,
     pub unsupported: Option<String>,
+    has_standard_modules: bool,
 }
 
 pub struct ModelValueName {
@@ -119,7 +140,7 @@ impl TraceSpec {
         place: (String, &str, String),
         ir: &tla_ir::Ir,
         config: &ModelConfig,
-        defined_names: &[String],
+        front: &crate::front::Front,
         fingerprint_index: usize,
         is_trace_recorded: bool,
     ) -> TraceSpec {
@@ -141,14 +162,15 @@ impl TraceSpec {
                     polynomial.extend_byte(polynomial.value(), MODEL_VALUE),
                     token.map_or(0, |rank| rank as i32 + 1),
                 );
-                let is_defined = defined_names.iter().any(|defined| defined == name);
-                // TLC's `Defns` also holds the Java overrides of the modules `_TLCTrace` loads,
-                // which the root module doesn't see, and `_TLCTrace`'s constants.
-                if is_trace_recorded && !is_defined && is_trace_module_name(name) {
-                    unsupported = Some(
-                        "a model value named as an operator of the trace exploration spec's modules"
-                            .into(),
-                    );
+                let mut is_defined = front.defined_names.iter().any(|defined| defined == name);
+                if is_trace_recorded && !is_defined {
+                    match trace_module_definition(name, front.has_standard_trace_modules) {
+                        Some(defined) => is_defined = defined,
+                        None => {
+                            unsupported =
+                                Some("a model value in a replaced trace exploration module".into())
+                        }
+                    }
                 }
                 ModelValueName {
                     name: name.to_string(),
@@ -183,6 +205,7 @@ impl TraceSpec {
                 .collect(),
             model_values,
             unsupported,
+            has_standard_modules: front.has_standard_trace_modules,
         }
     }
 
@@ -263,6 +286,35 @@ impl RecordedTrace {
             }
         }
     }
+}
+
+pub fn write_incomplete_trace(printer: &mut Printer) -> Result<(), String> {
+    let spec = printer
+        .trace_spec
+        .as_ref()
+        .ok_or("a trace file without a trace spec")?;
+    if !spec.has_standard_modules {
+        return Err("an incomplete initial state in a replaced trace exploration module".into());
+    }
+    let path = spec.get_path(".bin");
+    let file = Path::new(&path);
+    // ioSerialize opens its gzip stream before fingerprinting the record and closes it in a
+    // finally block, with no value written when a variable is null.
+    let error = if printer
+        .host
+        .write_file(file, &tla_trace::TraceDump::empty_tlc_file(), false)
+    {
+        r#"Cannot invoke "tlc2.value.impl.Value.fingerPrint(long)" because "this.values[i]" is null"#.into()
+    } else {
+        let reason = printer
+            .host
+            .open_failure(file, true)
+            .ok_or("a trace file it can't write")?;
+        format!("{path} ({reason})")
+    };
+    printer.unplaced_trace_file = None;
+    crate::check::print_trace_file_failure(printer, &error);
+    Ok(())
 }
 
 pub fn write_after_finish(printer: &mut Printer) {
@@ -786,6 +838,7 @@ mod tests {
             constants: Vec::new(),
             model_values: Vec::new(),
             unsupported: None,
+            has_standard_modules: true,
         }
     }
 

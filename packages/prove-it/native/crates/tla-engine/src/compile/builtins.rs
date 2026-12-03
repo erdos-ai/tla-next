@@ -3342,6 +3342,15 @@ impl Compiler<'_> {
         is_set: bool,
     ) -> Compiling<Compiled> {
         if is_set && !context.can_print {
+            if let [key, value] = operands
+                && key.slot.is_none()
+                && value.slot.is_none()
+                && matches!(self.node(key.node).1, NodeKind::String(text) if matches!(self.text(*text), "exit" | "pause"))
+                && matches!(self.node(value.node).1, NodeKind::Identifier(name) if !name.is_local
+                    && matches!(name.resolution, Resolution::Builtin(index) if self.builtin_name(index) == "FALSE"))
+            {
+                return Ok(super::constant(TRUE));
+            }
             return unsupported("TLCSet");
         }
         if operands.len() != if is_set { 2 } else { 1 } {

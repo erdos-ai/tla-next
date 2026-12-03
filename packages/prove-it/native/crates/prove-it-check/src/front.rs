@@ -32,6 +32,7 @@ pub struct Failure {
 pub struct Front {
     pub ir: Vec<u8>,
     pub defined_names: Vec<String>,
+    pub has_standard_trace_modules: bool,
     pub sany: Option<String>,
     pub is_sany_warned: bool,
     pub override_messages: Vec<StartupMessage>,
@@ -226,6 +227,7 @@ pub fn read_front(
             return Ok(Read::Model(Front {
                 ir,
                 defined_names: Vec::new(),
+                has_standard_trace_modules: false,
                 sany: None,
                 is_sany_warned: false,
                 override_messages: Vec::new(),
@@ -291,7 +293,7 @@ pub fn read_front(
             .lines()
             .filter_map(|line| line.strip_prefix("Semantic processing of module "))
             .collect();
-        let _ = origin.is_closed_for(requested_modules);
+        let has_standard_classes = origin.is_closed_for(requested_modules);
         let default_strings_origin = has_default_strings_origin(&origin);
         if !host.is_complete() {
             return Err("class origin metadata is not available yet".to_owned());
@@ -434,6 +436,9 @@ pub fn read_front(
                 return Ok(Read::Model(Front {
                     ir: lowered.ir,
                     defined_names: lowered.defined_names,
+                    has_standard_trace_modules: has_standard_classes
+                        && module_source_reads
+                            .canonical_or_absent(crate::te_spec::TRACE_MODULES, TlcVersion::Master),
                     is_sany_warned: sany.is_warned,
                     sany: Some(sany.text),
                     startup_messages: lowered.startup_messages?,

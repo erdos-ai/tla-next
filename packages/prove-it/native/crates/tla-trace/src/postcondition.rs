@@ -463,13 +463,6 @@ impl Rebuilder<'_> {
                 if let Some(Alias::Record(fields)) =
                     aliases.as_ref().map(|aliases| &aliases[position])
                 {
-                    // Where the ALIAS fails, TLC adds the error's message to the state's record
-                    // (`Tool.evalAlias`); the binary trace file holds it as the evaluator words it.
-                    if fields.iter().any(|(name, _)| name == "_ALIASEvalError")
-                        && (!is_dumped || is_sharing_followed)
-                    {
-                        return unsupported("of a model whose ALIAS fails");
-                    }
                     let fields = fields
                         .iter()
                         .map(|(name, value)| {

@@ -3191,7 +3191,7 @@ fn check_spec(
                 te_spec::get_files_place(main_file, started, te_spec_out),
                 &ir,
                 &config,
-                &front.defined_names,
+                &front,
                 fingerprint_index,
                 is_trace_recorded(args, spec_path, printer.host.platform()),
             ));
@@ -3352,7 +3352,7 @@ fn check_spec(
             Some("-continue with temporal properties")
         } else if model.view.is_some() || model.startup.symmetry.is_some() {
             Some("-continue under SYMMETRY or a VIEW")
-        } else if !model.postconditions.is_empty() {
+        } else if !model.postconditions.is_empty() && rejected_postcondition.is_none() {
             Some("-continue with a POSTCONDITION")
         } else if dumps.has_command_line_dumps() {
             Some("-continue with -dumpTrace")
@@ -4231,52 +4231,21 @@ fn check_spec(
             registers,
             ..
         } => {
-            // Once the search completes, TLC checks one `_CheckName` for each _POSSIBLE
-            // predicate, which reports the first the search never witnessed, and then the
-            // postconditions (`Tool.checkPostConditionWithContext`): the pinned Jar checks
-            // neither those nor what they print after it. Where it checks temporal properties
-            // first, or with DFID or -continue, the binary doesn't follow.
+            let statistics = Statistics {
+                generated: counts.generated,
+                distinct: counts.distinct,
+                queued: counts.queued,
+                depth: counts.depth,
+            };
             let unwitnessed = possible.iter().position(|&count| count <= 0);
-            if unwitnessed.is_some()
-                && (liveness.is_some()
-                    || dfid.is_some()
-                    || is_continued
-                    || rejected_postcondition.is_some())
+            if rejected_postcondition.is_none()
+                && unwitnessed.is_some()
+                && (liveness.is_some() || dfid.is_some() || is_continued)
             {
                 return report_not_native(
                     printer,
                     "a _POSSIBLE predicate the search didn't witness",
                 );
-            }
-            // TLC fails on a POSTCONDITION it rejects as it is to check them, with an unexpected
-            // exception, and then reports the statistics (`ModelChecker.modelCheck`).
-            if let Some((text, code)) = &rejected_postcondition {
-                if liveness.is_some() || !config.possible.is_empty() || is_continued {
-                    return report_not_native(
-                        printer,
-                        "a POSTCONDITION TLC rejects after temporal properties, _POSSIBLE or \
-                         under -continue",
-                    );
-                }
-                let message = if printer.is_tool {
-                    format!("@!@!@STARTMSG {code}:0 @!@!@\n{text}\n@!@!@ENDMSG {code} @!@!@")
-                } else {
-                    text.clone()
-                };
-                printer.print(
-                    code::GENERAL,
-                    Level::Error,
-                    &format!("{UNEXPECTED_EXCEPTION}{message}"),
-                );
-                let statistics = Statistics {
-                    generated: counts.generated,
-                    distinct: counts.distinct,
-                    queued: counts.queued,
-                    depth: counts.depth,
-                };
-                print_statistics(printer, &statistics, start);
-                print_finished(printer, start);
-                return crate::failure::ERROR;
             }
             if let Some(liveness) = liveness {
                 // TLC stops at a node that accepts every behavior as it searches, so it checks
@@ -4285,15 +4254,16 @@ fn check_spec(
                     matches!(liveness.verdict, Verdict::Lasso { .. }) && !is_liveness_off;
                 let is_accepted = matches!(liveness.verdict, Verdict::Accepted { .. });
                 if let Some(violation) = violation.filter(|_| is_lasso || is_accepted) {
+                    if rejected_postcondition.is_some() {
+                        return report_not_native(
+                            printer,
+                            "a POSTCONDITION TLC rejects on a temporal counterexample",
+                        );
+                    }
                     let run = postcondition_run(
                         &ir,
                         Some(&possible),
-                        &Statistics {
-                            generated: counts.generated,
-                            distinct: counts.distinct,
-                            queued: counts.queued,
-                            depth: counts.depth,
-                        },
+                        &statistics,
                         postcondition_initial(&counts),
                         start,
                     );
@@ -4307,6 +4277,7 @@ fn check_spec(
                             workers: Some(workers),
                             dumps: &dumps,
                             run: Some(&run),
+                            rejected: None,
                         },
                         start,
                     )
@@ -4344,12 +4315,6 @@ fn check_spec(
                 if let Some(why) = why {
                     return report_not_native(printer, &why);
                 }
-                let statistics = Statistics {
-                    generated: counts.generated,
-                    distinct: counts.distinct,
-                    queued: counts.queued,
-                    depth: counts.depth,
-                };
                 let Some(branches) = liveness.branches else {
                     return report_not_native(
                         printer,
@@ -4364,13 +4329,23 @@ fn check_spec(
                     print_liveness_finished(printer, checking);
                 }
             }
-            if let Some(position) = unwitnessed {
-                let statistics = Statistics {
-                    generated: counts.generated,
-                    distinct: counts.distinct,
-                    queued: counts.queued,
-                    depth: counts.depth,
+            // TLC collects every postcondition before it tests the first _POSSIBLE predicate.
+            if let Some((text, code)) = &rejected_postcondition {
+                let message = if printer.is_tool {
+                    format!("@!@!@STARTMSG {code}:0 @!@!@\n{text}\n@!@!@ENDMSG {code} @!@!@")
+                } else {
+                    text.clone()
                 };
+                printer.print(
+                    code::GENERAL,
+                    Level::Error,
+                    &format!("{UNEXPECTED_EXCEPTION}{message}"),
+                );
+                print_statistics(printer, &statistics, start);
+                print_finished(printer, start);
+                return crate::failure::ERROR;
+            }
+            if let Some(position) = unwitnessed {
                 return print_unwitnessed(
                     printer,
                     &ir,
@@ -4408,12 +4383,6 @@ fn check_spec(
                 );
             }
             if dfid.is_none() && !ir.model.postconditions.is_empty() && !has_no_actions {
-                let statistics = Statistics {
-                    generated: counts.generated,
-                    distinct: counts.distinct,
-                    queued: counts.queued,
-                    depth: counts.depth,
-                };
                 let run = postcondition_run(
                     &ir,
                     Some(&possible),
@@ -4585,7 +4554,9 @@ fn check_spec(
                     && (!config.possible.is_empty()
                         || !matches!(
                             violation.kind,
-                            ViolationKind::Invariant(_)
+                            ViolationKind::InitialInvariant(_)
+                                | ViolationKind::InitialPredicate(_)
+                                | ViolationKind::Invariant(_)
                                 | ViolationKind::ActionProperty(_)
                                 | ViolationKind::Deadlock { .. }
                         )) =>
@@ -4749,6 +4720,7 @@ fn check_spec(
                     };
                     let counts = &violation.counts;
                     let stop = ErrorStop {
+                        has_command_line_dumps: dumps.has_command_line_dumps(),
                         added,
                         workers,
                         dumped: match dumped {
@@ -4851,6 +4823,7 @@ fn check_spec(
                             workers: Some(workers),
                             dumps: &dumps,
                             run: rejected_postcondition.is_none().then_some(&run),
+                            rejected: rejected_postcondition.as_ref(),
                         },
                         start,
                     )
@@ -6013,7 +5986,7 @@ pub(crate) fn print_violation(
         // `checkPostConditionWithCounterExample`'s): what they print and the report of one that
         // fails follow the violation's. The counts of the initial states they may read, and the
         // trace files, aren't followed.
-        let postconditions = if ir.model.postconditions.is_empty() {
+        let postconditions = if ir.model.postconditions.is_empty() || checks.rejected.is_some() {
             None
         } else {
             let reads_run = ir.builtins.iter().any(|builtin| {
@@ -6110,13 +6083,82 @@ pub(crate) fn print_violation(
             let state_text = state
                 .view
                 .unwrap_or_else(|| format_variables(&state.variables));
-            printer.print_parameters(
-                code,
-                Level::Error,
-                &format!("{text}\n{state_text}"),
-                &[name, &state_text],
-            );
+            let report_initial = |printer: &mut Printer| {
+                printer.print_parameters(
+                    code,
+                    Level::Error,
+                    &format!("{text}\n{state_text}"),
+                    &[name, &state_text],
+                );
+            };
+            report_initial(printer);
             printer.debug("exiting, because init failed");
+            if let Some((message, rejection_code)) = checks.rejected {
+                if printer.is_debug
+                    || printer.coverage.is_some()
+                    || model.alias.is_some()
+                    || model.view.is_some()
+                    || model.startup.symmetry.is_some()
+                    || crate::simulation::is_effectful(ir)
+                    || ir.may_access_registers()
+                    || crate::failure::may_print(ir)
+                    || ir.builtins.iter().any(|builtin| {
+                        matches!(
+                            &*ir.texts[builtin.name as usize],
+                            "AssertEq" | "JavaTime" | "Trace" | "CounterExample"
+                        )
+                    })
+                {
+                    return Err("a rejected POSTCONDITION whose initial-state replay may differ");
+                }
+                let generated = trace
+                    .initial_count
+                    .ok_or("an initial-state replay whose count is uncertain")?;
+                let message = if printer.is_tool {
+                    format!(
+                        "@!@!@STARTMSG {rejection_code}:0 @!@!@\n{message}\n@!@!@ENDMSG {rejection_code} @!@!@"
+                    )
+                } else {
+                    message.to_owned()
+                };
+                let reported = || Reported {
+                    code,
+                    headline: text.clone(),
+                    states: vec![ReportedState {
+                        label: "Initial predicate".into(),
+                        variables: state.variables.clone(),
+                    }],
+                    loop_start: None,
+                };
+                printer.record(reported());
+                printer.report(
+                    2102,
+                    &format!("{message}\nWhile working on the initial state:\n{state_text}"),
+                );
+                // ModelChecker reruns doInit with forced checks after the postcondition lookup throws.
+                for shift in 1..64 {
+                    let prior = 1u64 << shift;
+                    if prior >= generated {
+                        break;
+                    }
+                    printer.print_initial_progress(prior);
+                }
+                report_initial(printer);
+                printer.record(reported());
+                print_statistics(
+                    printer,
+                    &Statistics {
+                        generated,
+                        distinct: counts.distinct,
+                        queued: counts.distinct,
+                        depth: 1,
+                    },
+                    start,
+                );
+                printer.outcome.status = Some("error");
+                print_finished(printer, start);
+                return Ok(CONFIG_PARSE_ERROR);
+            }
         }
         if unplaced.is_some() {
             return Err("-teSpecOutDir into a directory that isn't there");
@@ -6838,7 +6880,7 @@ pub(crate) fn print_postcondition_failure(
 /// `_TLCTrace`'s failure to write the trace's file for the trace exploration spec: the
 /// IOException of `ioSerialize`, which TLC reports as a failure of the Java method, within that
 /// of the postcondition.
-fn print_trace_file_failure(printer: &mut Printer, error: &str) {
+pub(crate) fn print_trace_file_failure(printer: &mut Printer, error: &str) {
     const JAVA_METHOD_FAILED: u32 = 2154;
     let failure = format!(
         "Attempted to apply the operator overridden by the Java method\npublic static final tlc2.value.IValue tlc2.module._TLCTrace.ioSerialize(tlc2.value.IValue,tlc2.value.impl.StringValue) throws java.io.IOException,\nbut it produced the following error:\n{error}"

@@ -1,0 +1,17 @@
+exit 151
+Semantic processing of module Naturals
+Semantic processing of module PostconditionConstantInitial
+Linting of module PostconditionConstantInitial
+Computing initial states...
+Error: Invariant Inv is violated by the initial state:
+x = 0
+
+Error: The post condition Never cannot be a constant.
+While working on the initial state:
+x = 0
+
+Error: Invariant Inv is violated by the initial state:
+x = 0
+
+1 states generated, 1 distinct states found, 1 states left on queue.
+The depth of the complete state graph search is 1.

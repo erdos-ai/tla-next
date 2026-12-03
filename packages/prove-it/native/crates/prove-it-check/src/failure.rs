@@ -25,6 +25,7 @@ use crate::trace::{
 };
 
 pub struct ErrorStop<'a> {
+    pub has_command_line_dumps: bool,
     pub reason: &'a str,
     pub store: &'a Store,
     pub states: Vec<&'a [Id]>,
@@ -148,15 +149,11 @@ pub fn print_failure(
     if stop.reason == TOO_DEEP {
         return print_overflow(printer, ir, stop, start);
     }
-    // TLC hands an initial state it fails on to the trace exploration spec's postcondition, which
-    // fails in turn on a variable without a value.
-    if printer.is_trace_recorded && stop.reason == "an initial state that isn't complete" {
-        return Err(
-            "an incomplete initial state the trace exploration spec's postcondition reads".into(),
-        );
-    }
     let report = evaluate(ir, stop, printer)?;
     let failure = &report.failure;
+    if failure.replay.incomplete_initial.is_some() && stop.has_command_line_dumps {
+        return Err("a -dumpTrace postcondition on an incomplete initial state".into());
+    }
     let continued_worker = printer.is_continued && !is_initial;
     if continued_worker
         && (failure.fingerprint.is_some()
@@ -267,14 +264,25 @@ pub fn print_failure(
     {
         // An initial state some variable lacks a value in is the one such report TLC checks the
         // postconditions after (`ModelChecker.modelCheck`), which `evaluate` checked.
-        for line in report
-            .postconditions
-            .iter()
-            .flat_map(|checked| &checked.printed)
+        if printer.is_trace_recorded
+            && let Some(reaches_missing) = failure.replay.incomplete_initial
         {
-            printer.replayed(ir, line)?;
+            if !reaches_missing {
+                return Err(
+                    "an incomplete state whose assigned values may fail to fingerprint".into(),
+                );
+            }
+            crate::te_spec::write_incomplete_trace(printer)?;
+        } else {
+            for line in report
+                .postconditions
+                .iter()
+                .flat_map(|checked| &checked.printed)
+            {
+                printer.replayed(ir, line)?;
+            }
+            print_postcondition_failure(printer, ir, report.postconditions.as_ref());
         }
-        print_postcondition_failure(printer, ir, report.postconditions.as_ref());
         print_finished(printer, start);
         return Ok(ERROR);
     }

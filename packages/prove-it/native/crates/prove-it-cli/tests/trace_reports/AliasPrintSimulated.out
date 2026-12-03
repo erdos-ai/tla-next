@@ -1,0 +1,31 @@
+exit 12
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module AliasPrintSimulated
+Linting of module AliasPrintSimulated
+Computed 1 initial states...
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+<<"alias", 0>>
+State 1: <Init line 4, col 9 to line 4, col 22 of module AliasPrintSimulated>
+/\ x = 0
+/\ p = TRUE
+
+<<"alias", 1>>
+State 2: <Next line 5, col 9 to line 5, col 37 of module AliasPrintSimulated>
+/\ x = 1
+/\ p = TRUE
+
+<<"alias", 2>>
+State 3: <Next line 5, col 9 to line 5, col 37 of module AliasPrintSimulated>
+/\ x = 2
+/\ p = TRUE
+
+The number of states generated: 3
+Simulation using seed 1 and aril 0
+<<"alias", 0>>
+<<"alias", 1>>
+<<"alias", 2>>
+Progress: 3 states checked, 1 traces generated (trace length: mean=0, var(x)=0, sd=0)

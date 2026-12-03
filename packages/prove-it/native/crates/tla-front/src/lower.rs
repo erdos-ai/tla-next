@@ -1841,6 +1841,27 @@ fn is_plain_literal(expression: &Expr, environment: &Environment) -> bool {
     }
 }
 
+fn startup_postconditions_with_inert_sets(
+    config: &crate::config::ModelConfig,
+    environment: &Environment,
+) -> FastSet<usize> {
+    let writes_register = reaches_register_write(environment, None);
+    config
+        .postconditions
+        .iter()
+        .filter_map(|name| environment.definitions.get(name.as_str()))
+        .filter(|definition| {
+            matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
+                && !environment.constants.contains_key(&definition.name)
+                && !environment.substitutions.contains_key(&definition.name)
+                && reaches_in(&definition.body, environment, &["TLCSet"], None)
+                && !writes_register.definition(definition)
+                && crate::startup::get_definition_level_bound(environment, definition) == 0
+        })
+        .map(|definition| Rc::as_ptr(definition) as usize)
+        .collect()
+}
+
 /// A predicate the configuration names that writes TLCSet, taken branch or not, and reads no
 /// variable is constant-level to TLC (TLCSet's Java method has no minimum level), which computes
 /// it as it starts and then judges its value (`processConfigInvariants`, `processConfigProps`,
@@ -1871,15 +1892,20 @@ pub(crate) fn check_constant_through_tlc_set(
         .into_iter()
         .flatten()
         .collect();
+    let startup_posts = startup_postconditions_with_inert_sets(config, environment);
     let is_declined = [
         &config.invariants,
         &config.properties,
         &config.constraints,
         &config.action_constraints,
-        &config.postconditions,
     ]
     .into_iter()
     .flatten()
+    .chain(config.postconditions.iter().filter(|name| {
+        !environment.definitions.get(name.as_str()).is_some_and(|definition| {
+            startup_posts.contains(&(Rc::as_ptr(definition) as usize))
+        })
+    }))
     .chain([&config.init, &config.next].into_iter().flatten())
     .filter_map(|name| Some((name, environment.definitions.get(name.as_str())?)))
     .any(|(name, definition)| {
@@ -5057,13 +5083,15 @@ impl<'a> Lowering<'a> {
         {
             non_constant.push("TLCGet");
         }
+        let startup_posts = startup_postconditions_with_inert_sets(config, environment);
         let startup_addresses: FastSet<usize> = environment
             .startup_definitions
             .iter()
             .map(|definition| Rc::as_ptr(definition) as usize)
             .collect();
         let is_computed_at_startup = |definition: &Rc<Definition>| {
-            is_startup_definition(definition, environment, &self.facts)
+            (is_startup_definition(definition, environment, &self.facts)
+                || startup_posts.contains(&(Rc::as_ptr(definition) as usize)))
                 && startup_addresses.contains(&(Rc::as_ptr(definition) as usize))
         };
         let reaches_non_constant = Reach::builtins(environment, &non_constant, None);
@@ -5245,7 +5273,9 @@ impl<'a> Lowering<'a> {
         };
         let mut register_probes = Vec::new();
         for definition in &environment.startup_definitions {
-            if !sets_register_at_startup(definition) {
+            if startup_posts.contains(&(Rc::as_ptr(definition) as usize))
+                || !sets_register_at_startup(definition)
+            {
                 continue;
             }
             if reaches_in(&definition.body, environment, &UNPROBED_EFFECTS, None)
@@ -5623,7 +5653,8 @@ impl<'a> Lowering<'a> {
             .startup_definitions
             .iter()
             .filter(|definition| {
-                is_startup_definition(definition, environment, &self.facts)
+                (is_startup_definition(definition, environment, &self.facts)
+                    || startup_posts.contains(&(Rc::as_ptr(definition) as usize)))
                     && (self.debug
                         || self.facts.is_impure_definition(definition, environment)
                         || is_warning_enabled

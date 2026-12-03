@@ -36,6 +36,7 @@ pub struct PrintedTrace {
     pub violated: Option<Vec<usize>>,
     /// Whether TLC could not recover the final state for its trace.
     pub is_successor_lost: bool,
+    pub initial_count: Option<u64>,
 }
 
 pub struct PostconditionRun {
@@ -48,6 +49,7 @@ pub struct TraceChecks<'a> {
     pub workers: Option<usize>,
     pub dumps: &'a TraceDumps,
     pub run: Option<&'a PostconditionRun>,
+    pub rejected: Option<&'a (String, u32)>,
 }
 
 pub struct Postconditions {
@@ -81,8 +83,14 @@ struct Recorded<'v> {
     registers: &'v EngineRegisters,
     /// Whether a simulation took the trace: TLC's simulation prints each of its states through
     /// the ALIAS, a deadlocked initial state included (`SimulationWorker`'s `evalAlias`).
-    is_simulated: bool,
+    simulation: Option<SimulatedStates>,
     is_continued: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SimulatedStates {
+    Rebuild,
+    Held,
 }
 
 impl<'v> From<&'v Violation> for Recorded<'v> {
@@ -95,7 +103,7 @@ impl<'v> From<&'v Violation> for Recorded<'v> {
             random: violation.random,
             symmetry: violation.symmetry.as_ref(),
             registers: &violation.registers,
-            is_simulated: false,
+            simulation: None,
             is_continued: false,
         }
     }
@@ -133,12 +141,22 @@ pub fn rebuild_trace(
 pub fn rebuild_simulated(
     ir: &Ir,
     violation: &Violation,
-    checks: TraceChecks,
+    dumps: &TraceDumps,
     is_tool: bool,
-    is_plain: bool,
+    states: SimulatedStates,
 ) -> Result<PrintedTrace, String> {
+    if matches!(states, SimulatedStates::Held)
+        && (violation.holds_collapsed
+            || violation
+                .states
+                .iter()
+                .flatten()
+                .any(|&id| !tla_values::print::is_printable(&violation.store, id)))
+    {
+        return Err("a trace file with values TLC may hold differently".into());
+    }
     let recorded = Recorded {
-        is_simulated: true,
+        simulation: Some(states),
         ..violation.into()
     };
     rebuild(
@@ -147,11 +165,16 @@ pub fn rebuild_simulated(
         &violation.kind,
         &violation.states,
         violation.labels.clone(),
-        Some(checks),
+        Some(TraceChecks {
+            workers: None,
+            dumps,
+            run: None,
+            rejected: None,
+        }),
         Writing {
             is_tool,
-            is_plain,
-            workers: checks.workers,
+            is_plain: false,
+            workers: None,
         },
     )
 }
@@ -195,7 +218,7 @@ pub fn rebuild_continued(
         random: trace.random,
         symmetry: None,
         registers: trace.registers,
-        is_simulated: false,
+        simulation: None,
         is_continued: true,
     };
     let labels = vec![None; trace.states.len().saturating_sub(1)];
@@ -265,7 +288,8 @@ fn rebuild(
             | ViolationKind::ActionProperty(_)
             | ViolationKind::InitialInvariant(_)
             | ViolationKind::InitialPredicate(_) => Ending::Violation,
-            ViolationKind::Lasso { .. } | ViolationKind::Accepted { .. } => Ending::Lasso,
+            ViolationKind::Lasso { .. } => Ending::Lasso,
+            ViolationKind::Accepted { .. } => Ending::Accepted,
             ViolationKind::NoNextState
             | ViolationKind::Error { .. }
             | ViolationKind::SimulatedLasso { .. } => {
@@ -288,7 +312,7 @@ fn rebuild(
             if matches!(
                 kind,
                 ViolationKind::Invariant(_) | ViolationKind::ActionProperty(_)
-            ) && !recorded.is_simulated
+            ) && recorded.simulation.is_none()
                 && !recorded.is_continued
                 && postconditions.is_none()
                 && dumps.is_none_or(TraceDumps::is_empty)
@@ -304,7 +328,28 @@ fn rebuild(
             if let Some(workers) = writing.workers {
                 rebuilder.set_workers(workers);
             }
-            let mut trace = rebuilder.rebuild(recorded.store, &states, &labels, ending)?;
+            let mut trace = if matches!(recorded.simulation, Some(SimulatedStates::Held)) {
+                rebuilder.set_simulation();
+                let actions = std::iter::once(None).chain(labels.iter().copied());
+                let held = states
+                    .iter()
+                    .zip(actions)
+                    .map(|(state, action)| {
+                        let values = state
+                            .iter()
+                            .map(|&id| tla_trace::from_store(recorded.store, id))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(tla_trace::TraceState {
+                            values,
+                            action,
+                            printed: Vec::new(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Unsupported>>()?;
+                tla_trace::Trace::new(held, Vec::new(), false)
+            } else {
+                rebuilder.rebuild(recorded.store, &states, &labels, ending)?
+            };
             let loop_action = match closing {
                 Some(_) => trace.states.pop().and_then(|state| state.action),
                 None => None,
@@ -320,7 +365,7 @@ fn rebuild(
             };
             // TLC's model checker prints a deadlocked initial state as it is
             // (`TLCTrace.printTrace`); its simulation prints it through the ALIAS.
-            let is_alone = !recorded.is_simulated
+            let is_alone = recorded.simulation.is_none()
                 && matches!(kind, ViolationKind::Deadlock { .. })
                 && trace.states.len() == 1;
             // TLC binds the builtin Trace in the ALIAS to the states up to each it prints, that
@@ -330,7 +375,9 @@ fn rebuild(
             // gives the state alone (`TLCExt.getTrace`).
             let length = trace.states.len();
             let prefixes: Option<Vec<usize>> = match *kind {
-                ViolationKind::Invariant(_) | ViolationKind::ActionProperty(_) if length == 2 => {
+                ViolationKind::Invariant(_) | ViolationKind::ActionProperty(_)
+                    if length == 2 && recorded.simulation.is_none() =>
+                {
                     Some(vec![0; 2])
                 }
                 ViolationKind::Deadlock { .. }
@@ -345,11 +392,25 @@ fn rebuild(
                 ),
                 _ => None,
             };
-            let aliases = if is_alone {
+            let mut aliases = if is_alone {
                 None
             } else {
                 rebuilder.alias(&trace, cycle_start, prefixes.as_deref(), writing.is_tool)?
             };
+            if ending == Ending::Accepted {
+                let mut output = std::mem::take(&mut trace.states[0].printed);
+                output.append(&mut trace.trace_output);
+                // LiveCheck recovers each successor before evaluating ALIAS on its predecessor.
+                for position in 0..trace.states.len() {
+                    if let Some(next) = trace.states.get_mut(position + 1) {
+                        output.append(&mut next.printed);
+                    }
+                    if let Some(aliases) = &mut aliases {
+                        output.append(&mut aliases.output[position]);
+                    }
+                }
+                trace.states[0].printed = output;
+            }
             if trace.is_successor_lost
                 && aliases
                     .as_ref()
@@ -402,7 +463,7 @@ fn rebuild(
             );
             let has_worker_alias = !trace.is_successor_lost
                 && !is_initial
-                && !recorded.is_simulated
+                && recorded.simulation.is_none()
                 && !recorded.is_continued
                 && matches!(
                     kind,
@@ -412,7 +473,8 @@ fn rebuild(
                 )
                 && cycle.is_none()
                 && ir.model.alias.is_some();
-            let held = if (has_worker_alias || dumps.is_some_and(|dumps| !dumps.is_empty()))
+            let held = if recorded.simulation.is_none()
+                && (has_worker_alias || dumps.is_some_and(|dumps| !dumps.is_empty()))
                 && matches!(
                     kind,
                     ViolationKind::Invariant(_)
@@ -436,6 +498,11 @@ fn rebuild(
                 .flat_map(|aliases| aliases.output.iter().flatten())
                 .cloned()
                 .collect();
+            let counterexample_aliases = if ending == Ending::Accepted {
+                aliases.as_deref()
+            } else {
+                worker_aliases.as_deref()
+            };
             // TLC holds an invariant's violation for the postconditions as it found it, the
             // trace before it rebuilt again (`Worker.doPostCondition`).
             let dumped = match dumps.filter(|dumps| !dumps.is_empty()) {
@@ -453,7 +520,7 @@ fn rebuild(
                         &mut rebuilder,
                         &counter_example,
                         is_initial,
-                        worker_aliases.as_deref(),
+                        counterexample_aliases,
                     )?
                 }
                 None => Vec::new(),
@@ -468,7 +535,7 @@ fn rebuild(
                             trace: &trace,
                             cycle,
                         }),
-                        worker_aliases.as_deref(),
+                        counterexample_aliases,
                     )
                 })
                 .transpose()?;
@@ -492,6 +559,7 @@ fn rebuild(
                         loop_action,
                         violated,
                         is_successor_lost: trace.is_successor_lost,
+                        initial_count: trace.initial_count,
                         states: trace
                             .states
                             .iter()

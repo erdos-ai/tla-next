@@ -37,6 +37,7 @@
   "examples/specifications/LoopInvariance/MCBinarySearch.cfg",
   "examples/specifications/LoopInvariance/MCQuicksort.cfg",
   "examples/specifications/Majority/MCMajority.cfg",
+  "examples/specifications/MisraReachability/MCParReach.cfg",
   "examples/specifications/MissionariesAndCannibals/MissionariesAndCannibals.cfg",
   "examples/specifications/Paxos/MCConsensus.cfg",
   "examples/specifications/Paxos/MCPaxos.cfg",

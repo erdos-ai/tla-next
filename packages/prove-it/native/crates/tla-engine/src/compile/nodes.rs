@@ -1785,28 +1785,47 @@ impl Compiler<'_> {
         // arguments, before it evaluates the argument (`Tool`'s OPCODE_fa), which shows where the
         // argument prints. The store doesn't tell a record from a function TLC built of strings.
         let is_printing = args.iter().any(Compiled::is_printing);
-        if let [argument] = &args[..]
+        // FcnRcdValue.fingerPrint fingerprints every range value, caching its set enumeration.
+        // Constraints and _POSSIBLE can read a state before TLC fingerprints it.
+        let model = &self.ir.model;
+        let is_fingerprinted = matches!(function.shape, Shape::Current(_))
+            && function.is_in_order
+            && self.is_native
+            && self.simulation.is_none()
+            && model.view.is_none()
+            && model.startup.symmetry.is_none()
+            && model.constraints.is_empty()
+            && model.action_constraints.is_empty()
+            && model.possible.is_empty();
+        let mut applied = if let [argument] = &args[..]
             && !is_printing
         {
-            return Ok(super::fused::apply(&function, argument, footprint));
+            super::fused::apply(&function, argument, footprint)
+        } else {
+            let is_several = args.len() > 1;
+            let evaluators: Vec<Eval> = args.iter().map(|argument| argument.eval.clone()).collect();
+            let function = function.eval;
+            leaf(
+                eval(move |machine| {
+                    let value = function(machine)?;
+                    if is_printing {
+                        check_applied(machine, value, is_several)?;
+                    }
+                    let key = match &evaluators[..] {
+                        [argument] => argument(machine)?,
+                        evaluators => evaluate_tuple(machine, evaluators)?,
+                    };
+                    lazy_function::apply(machine, value, key)
+                }),
+                footprint,
+            )
+        };
+        if is_fingerprinted {
+            applied.is_in_order = true;
+            applied.are_elements_in_order = true;
+            applied.are_elements_of_elements_in_order = true;
         }
-        let is_several = args.len() > 1;
-        let evaluators: Vec<Eval> = args.iter().map(|argument| argument.eval.clone()).collect();
-        let function = function.eval;
-        Ok(leaf(
-            eval(move |machine| {
-                let value = function(machine)?;
-                if is_printing {
-                    check_applied(machine, value, is_several)?;
-                }
-                let key = match &evaluators[..] {
-                    [argument] => argument(machine)?,
-                    evaluators => evaluate_tuple(machine, evaluators)?,
-                };
-                lazy_function::apply(machine, value, key)
-            }),
-            footprint,
-        ))
+        Ok(applied)
     }
 
     fn compile_except(

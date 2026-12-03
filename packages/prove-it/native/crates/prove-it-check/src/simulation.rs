@@ -25,8 +25,8 @@ use crate::failure::print_assumption_failure;
 use crate::messages::{self as code, Level, Printer};
 use crate::stack::{alongside, on_search_stack};
 use crate::trace::{
-    PostconditionRun, Postconditions, TraceChecks, check, format_texts, format_variables,
-    rebuild_simulated,
+    PostconditionRun, Postconditions, SimulatedStates, TraceChecks, check, format_texts,
+    format_variables, rebuild_simulated,
 };
 
 const ERROR_STATE: u32 = 2120;
@@ -525,7 +525,14 @@ pub fn check_simulation(
     }
     // The simulator checks the trace exploration spec's postcondition on the violation's trace,
     // which writes the trace's file.
-    if dumps.is_trace_recorded() {
+    if dumps.is_trace_recorded()
+        && (matches!(
+            violation.kind,
+            ViolationKind::InitialInvariant(_) | ViolationKind::SimulatedLasso { .. }
+        ) || simulation.depth == i32::MAX
+            || config.alias.is_some()
+            || !model.postconditions.is_empty())
+    {
         return report_not_native(
             printer,
             "the trace file of a simulation's violation, which the trace exploration spec's postcondition writes",
@@ -569,6 +576,7 @@ pub fn check_simulation(
                     workers: None,
                     dumps,
                     run: None,
+                    rejected: None,
                 },
                 start,
             )
@@ -654,52 +662,59 @@ pub fn check_simulation(
         }
         _ => return report_not_native(printer, "a simulation's violation of another kind"),
     };
-    let texts = match get_state_texts(ir, config, dumps, violation, printer.is_tool)
-        .and_then(without_alias_output)
-    {
-        Ok(texts) => texts,
+    let record = simulation.depth != i32::MAX
+        && (dumps.is_trace_recorded()
+            || printer.trace_spec.is_some() && violation.states.len() > 1);
+    let mut files = Vec::new();
+    let displayed = if record {
+        rebuild_simulated(ir, violation, dumps, printer.is_tool, SimulatedStates::Held).map(
+            |mut trace| {
+                files = trace.dumped;
+                for (position, state) in trace.states.iter_mut().enumerate() {
+                    printer
+                        .recorded_trace
+                        .record_state(position + 1, std::mem::take(&mut state.values));
+                }
+                displayed_states(trace.states)
+            },
+        )
+    } else {
+        get_state_texts(ir, config, dumps, violation, printer.is_tool)
+    };
+    let (texts, alias_output) = match displayed {
+        Ok(trace) => trace,
         Err(why) => return report_not_native(printer, &format!("a simulation's trace: {why}")),
     };
-    // TLC prints the behavior unless the depth is unbounded, and then the error state alone,
-    // as it is, without an ALIAS.
-    let is_unbounded = simulation.depth == i32::MAX;
-    if is_unbounded && config.alias.is_some() {
+    if simulation.depth == i32::MAX && config.alias.is_some() {
         return report_not_native(printer, "a simulation's error state under an ALIAS");
     }
-    let mut labels = Vec::with_capacity(texts.len());
-    if !is_unbounded {
-        let Some(initial_label) = initial_label else {
-            return report_not_native(printer, "the label of an initial predicate");
-        };
-        labels.push(initial_label.as_str().to_string());
-        for label in &violation.labels {
-            let action = label.and_then(|action| model.actions.get(action as usize));
-            let Some(action) = action else {
-                return report_not_native(printer, "a step whose action the trace lacks");
-            };
-            labels.push(ir.texts[action.label as usize].to_string());
-        }
+    if alias_output.iter().any(|output| !output.is_empty()) && is_effectful(ir) {
+        return report_not_native(
+            printer,
+            "a simulated ALIAS that prints with registers or random draws",
+        );
     }
     printer.print(headline_code, Level::Error, &headline);
-    if is_unbounded {
-        printer.print(ERROR_STATE, Level::None, "The error state is:\n");
-        let text = texts.last().map_or("", String::as_str);
-        printer.print(code::STATE_PRINT_1, Level::State, &format!(":\n{text}"));
-    } else {
-        printer.print(
-            code::BEHAVIOR_UP_TO_THIS_POINT,
-            Level::Error,
-            "The behavior up to this point is:",
-        );
-        for (position, (text, label)) in texts.iter().zip(&labels).enumerate() {
-            printer.print(
-                code::STATE_PRINT_2,
-                Level::State,
-                &format!("{}: <{label}>\n{text}", position + 1),
-            );
-        }
+    if let Err(why) = print_behavior(
+        printer,
+        ir,
+        &simulation,
+        violation,
+        &texts,
+        &alias_output,
+        initial_label.as_deref(),
+    ) {
+        return report_not_native(printer, &why);
     }
     print_summary(printer, &simulated, &simulation, coverage);
+    for line in alias_output.iter().flatten() {
+        if let Err(why) = printer.replayed(ir, line) {
+            return report_not_native(printer, why);
+        }
+    }
+    if !crate::dump_trace::write(printer.host, &files) {
+        return report_not_native(printer, "a simulation's trace file it can't write");
+    }
     // TLC checks the postconditions of the violation's trace (`getCounterExample`).
     let ending = match violation.kind {
         ViolationKind::Deadlock { .. } => Ending::Kept,
@@ -1010,7 +1025,7 @@ fn is_raced_on_workers(ir: &tla_ir::Ir) -> bool {
     })
 }
 
-fn is_effectful(ir: &tla_ir::Ir) -> bool {
+pub(crate) fn is_effectful(ir: &tla_ir::Ir) -> bool {
     ir.builtins.iter().any(|builtin| {
         builtin.flags & tla_ir::Builtin::EXTERNAL_CLASS != 0
             || matches!(
@@ -1333,7 +1348,15 @@ fn print_simulated_failure(
     printer.outcome.status = Some("error");
     printer.report(code, &headline);
     if !is_main {
-        print_behavior(printer, ir, simulation, violation, &texts, initial_label)?;
+        print_behavior(
+            printer,
+            ir,
+            simulation,
+            violation,
+            &texts,
+            &[],
+            initial_label,
+        )?;
     }
     if is_summarized {
         print_summary(printer, simulated, simulation, None);
@@ -1454,7 +1477,15 @@ fn print_simulated_incomplete(
             names.join(", ")
         ),
     );
-    print_behavior(printer, ir, simulation, violation, &texts, initial_label)?;
+    print_behavior(
+        printer,
+        ir,
+        simulation,
+        violation,
+        &texts,
+        &[],
+        initial_label,
+    )?;
     print_summary(printer, simulated, simulation, None);
     print_progress(
         printer,
@@ -1566,6 +1597,7 @@ fn print_behavior(
     simulation: &Simulation,
     violation: &Violation,
     texts: &[String],
+    alias_output: &[Vec<crate::trace::PrintedOutput>],
     initial_label: Option<&str>,
 ) -> Result<(), String> {
     if simulation.depth == i32::MAX {
@@ -1587,6 +1619,9 @@ fn print_behavior(
         "The behavior up to this point is:",
     );
     for (position, (text, label)) in texts.iter().zip(&labels).enumerate() {
+        for line in alias_output.get(position).into_iter().flatten() {
+            printer.replayed(ir, line)?;
+        }
         printer.print(
             code::STATE_PRINT_2,
             Level::State,
@@ -1598,10 +1633,6 @@ fn print_behavior(
 
 type AliasOutput = Vec<Vec<crate::trace::PrintedOutput>>;
 
-// A simulation's trace whose ALIAS prints nothing. TLC prints what an ALIAS prints before each
-// state of a simulated behavior (`Simulator.printBehavior`), and again as it holds the
-// behavior's counterexample for the postconditions after its summary
-// (`SimulationWorkerError.getTrace`), which the binary doesn't follow.
 fn without_alias_output(
     (texts, alias_output): (Vec<String>, AliasOutput),
 ) -> Result<Vec<String>, String> {
@@ -1685,19 +1716,12 @@ fn get_state_texts(
     {
         return Err("a record of several fields, which TLC may or may not have sorted".into());
     }
-    let trace = rebuild_simulated(
-        ir,
-        violation,
-        TraceChecks {
-            workers: None,
-            dumps,
-            run: None,
-        },
-        is_tool,
-        false,
-    )?;
-    Ok(trace
-        .states
+    let trace = rebuild_simulated(ir, violation, dumps, is_tool, SimulatedStates::Rebuild)?;
+    Ok(displayed_states(trace.states))
+}
+
+fn displayed_states(states: Vec<crate::trace::PrintedState>) -> (Vec<String>, AliasOutput) {
+    states
         .into_iter()
         .map(|state| {
             (
@@ -1707,7 +1731,7 @@ fn get_state_texts(
                 state.alias_output,
             )
         })
-        .unzip())
+        .unzip()
 }
 
 fn holds_record(store: &Store, value: Id) -> bool {

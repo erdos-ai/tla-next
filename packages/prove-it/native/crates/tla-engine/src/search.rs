@@ -6371,6 +6371,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         Ok(group) => group,
         Err(outcome) => return *outcome,
     };
+    let startup_register_writes = machine.registers.writes;
     let is_printing_on = is_printing
         && (is_effect_past_startup
             || startup_effect_onces.iter().any(|&once| {
@@ -8225,18 +8226,23 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         };
                     }
                     if let Some(held) = search.held.take() {
+                        let (held, is_decided) = match liveness.verdict {
+                            Verdict::Accepted { state, .. } => (
+                                &held[..(state as usize + 2).min(held.len())],
+                                settings.workers == 1
+                                    && machine.registers.writes == startup_register_writes
+                                    && tables.iter().all(|table| table.prints.is_empty()),
+                            ),
+                            Verdict::Declined(_) | Verdict::Unexpanded => (held.as_slice(), false),
+                            _ => (held.as_slice(), true),
+                        };
                         let order = (!is_late_printed && !settings.is_live_checked)
                             .then(|| {
                                 order_printed(
-                                    &held,
+                                    held,
                                     &tables,
                                     &liveness.events,
-                                    !matches!(
-                                        liveness.verdict,
-                                        Verdict::Declined(_)
-                                            | Verdict::Unexpanded
-                                            | Verdict::Accepted { .. }
-                                    ),
+                                    is_decided,
                                     context.is_invariant_printing
                                         || is_distinct_read
                                         || model.actions.len() > 1,
@@ -9633,11 +9639,20 @@ fn to_accepted(
     path: &[u32],
     violated: Vec<usize>,
 ) -> Option<Box<Violation>> {
-    let mut labels = label_path(machine, context, search, path, None, false).ok()?;
-    if labels.len() != path.len() || machine.store.has_unordered_strings() {
+    if path.is_empty() {
         return None;
     }
-    labels.remove(0);
+    let labels = match &context.actions {
+        Some(_) => label_path(machine, context, search, path, None, false)
+            .ok()?
+            .into_iter()
+            .skip(1)
+            .collect(),
+        None => vec![None; path.len() - 1],
+    };
+    if machine.store.has_unordered_strings() {
+        return None;
+    }
     let startup = startup_values(machine, context).ok()?;
     let chosen = chosen_values(machine, context);
     let graph = search.graph.as_ref()?;

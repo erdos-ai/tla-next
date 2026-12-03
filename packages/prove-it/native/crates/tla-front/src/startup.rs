@@ -11,7 +11,7 @@ const TLC_OVERRIDES: &str = include_str!("tlc_overrides.tsv");
 
 static OVERRIDES: OnceLock<Vec<(&'static str, &'static str, u8)>> = OnceLock::new();
 
-pub(crate) fn get_overrides() -> impl Iterator<Item = (&'static str, &'static str, u8)> {
+pub fn get_overrides() -> impl Iterator<Item = (&'static str, &'static str, u8)> {
     OVERRIDES
         .get_or_init(|| {
             TLC_OVERRIDES

@@ -200,6 +200,9 @@ pub struct Replay {
     /// The initial states TLC's replay of the initial states generated, where it went on past
     /// one it failed to fingerprint as a FingerprintException, which it counts as generated.
     pub initial_states: Option<u64>,
+    /// Whether the partial initial state's assigned fields can be fingerprinted before
+    /// ioSerialize reaches its first missing field.
+    pub incomplete_initial: Option<bool>,
     /// Replay successors formatted for TLC dumps, with values in IR variable order.
     pub states: Vec<Vec<String>>,
     /// Whether TLC prints a set in a replay successor without sorting it.
@@ -2026,6 +2029,7 @@ impl<'ir> Rebuilder<'ir> {
             && let Some(state) = call_stack.incomplete
         {
             let message = "current state is not a legal state".to_string();
+            let reaches_missing = crate::dump::reaches_missing_field(evaluator.ir, &state);
             let state = match evaluator.printed_view(&state, 1)? {
                 Some(text) => FailureState::View(text),
                 None => FailureState::Variables(
@@ -2044,7 +2048,10 @@ impl<'ir> Rebuilder<'ir> {
                 printed,
                 fingerprint: None,
                 state: Some(state),
-                replay: Replay::default(),
+                replay: Replay {
+                    incomplete_initial: Some(reaches_missing),
+                    ..Replay::default()
+                },
             });
         }
         if let Some((sources, state)) = call_stack.fingerprint.take() {
