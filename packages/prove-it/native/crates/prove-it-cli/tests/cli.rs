@@ -3770,8 +3770,6 @@ fn evaluates_the_next_state_relation_where_a_walk_assigned_from_a_set_it_cant_co
 #[test]
 fn reports_a_failing_action_constraint_as_tlc() {
     let declined = [
-        "cfg_constTrue",
-        "cfg_defTrueFails",
         "failStringRes_live",
         "failStringRes_nodl",
         "failStringRes_plain",

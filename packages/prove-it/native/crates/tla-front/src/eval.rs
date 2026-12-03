@@ -507,6 +507,44 @@ impl Evaluator<'_> {
         self.order.normalize(&ConfigValue::Set(elements))
     }
 
+    /// The elements `SetPredValue.convertAndCache` keeps of `{x \in SUBSET S : p}`, with p
+    /// without effects, so the order TLC enumerates the subsets in shows nowhere.
+    pub(crate) fn evaluate_power_set_filter(&self, expression: &Expr) -> Result<ConfigValue> {
+        let ExpressionKind::SetFilter { bound, predicate } = &expression.kind else {
+            return Err(not_yet("a filter of a power set"));
+        };
+        let (
+            BoundPattern::Name { name, .. },
+            ExpressionKind::Apply {
+                operator,
+                args: bases,
+                ..
+            },
+        ) = (&bound.pattern, &bound.set.kind)
+        else {
+            return Err(not_yet("a filter of a power set"));
+        };
+        if &**operator != "SUBSET" || bases.len() != 1 || bound.set.is_locally_resolved() {
+            return Err(not_yet("a filter of a power set"));
+        }
+        let base = get_elements(self.evaluate(&bases[0], None)?)?;
+        if base.len() > MAXIMUM_DRAWN_BASE {
+            return Err(not_yet("a power set too large to filter"));
+        }
+        let mut kept = Vec::new();
+        for subset in self.get_subsets(&base, None)? {
+            let binding = Rc::new(Scope {
+                name: name.clone(),
+                binding: Binding::Value(subset.clone()),
+                parent: None,
+            });
+            if self.is_true(predicate, Some(&binding))? {
+                kept.push(subset);
+            }
+        }
+        self.create_set(kept)
+    }
+
     fn get_sorted_fields<'b>(&self, fields: &'b [RecordField]) -> Result<Vec<&'b RecordField>> {
         let mut sorted: Vec<&RecordField> = fields.iter().collect();
         crate::values::try_sort_by(&mut sorted, &mut |left, right| {

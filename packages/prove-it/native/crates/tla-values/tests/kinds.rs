@@ -72,3 +72,37 @@ fn refuse_membership_in_what_isnt_a_set() {
     let nat = store.infinite_set(NAT);
     assert_eq!(store.is_member(one, nat), Ok(true));
 }
+
+#[test]
+fn print_an_operators_table_as_tlc_does_and_refuse_comparing_it() {
+    use tla_values::fingerprint::TABLE_FINGERPRINT;
+    use tla_values::store::TABLE_COMPARISON;
+    let mut store = Store::new();
+    let text: Vec<u16> = "{ <0, 7>}".encode_utf16().collect();
+    let table = store.table(&text);
+    assert_eq!(store.table(&text), table);
+    let expected = [
+        "{ <0, 7>}",
+        "<<{ <0, 7>}>>",
+        "{{ <0, 7>}}",
+        "[a |-> { <0, 7>}]",
+    ];
+    for (value, text) in nested(&mut store, table).into_iter().zip(expected) {
+        assert!(is_printable(&store, value));
+        assert_eq!(format_value(&store, value).unwrap(), text);
+        assert!(store.comparison_can_fail(value));
+        assert_eq!(store.equals(value, value), Err(TABLE_COMPARISON));
+        assert!(write_json(&store, value, &mut Vec::new()).is_err());
+        assert_eq!(
+            StateEncoder::new().encode(&store, &[value]),
+            Err(UNENCODABLE)
+        );
+        assert_eq!(
+            Fingerprints::new(Polynomial::get(0)).get_state(&store, &[value], &[0]),
+            Err(TABLE_FINGERPRINT)
+        );
+    }
+    let one = store.int(1).unwrap();
+    assert_eq!(store.compare(table, one), Err(TABLE_COMPARISON));
+    assert_eq!(store.equals(one, table), Err(TABLE_COMPARISON));
+}

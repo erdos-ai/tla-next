@@ -373,6 +373,9 @@ impl Compiler<'_> {
         if builtin.flags & Builtin::INDEX_REPLACED != 0 {
             return Ok(Self::index_replaced());
         }
+        if builtin.flags & Builtin::TABLE_VALUE != 0 {
+            return self.compile_table_value(index, &[]);
+        }
         // TLC evaluates a primed Trace in the successor, which the walk assigns part by part, and
         // fails there as it isn't assigned (`TLCExt.getTrace`), with an exception it reports
         // otherwise than the failures the engine words.
@@ -824,6 +827,9 @@ impl Compiler<'_> {
         ) && self.is_native
         {
             return self.compile_json_file(name, operands, context, builtin.flags);
+        }
+        if builtin.flags & Builtin::TABLE_VALUE != 0 {
+            return self.compile_table_value(index, operands);
         }
         if builtin.flags & Builtin::TABLE != 0 {
             return self.compile_table(index, operands);
@@ -1322,6 +1328,46 @@ impl Compiler<'_> {
         }
     }
 
+    // An operator's table as the value a literal gives, which TLC prints as each row's
+    // arguments and then its value (`OpRcdValue.toString`).
+    fn compile_table_value(&mut self, index: Index, operands: &[Operand]) -> Compiling<Compiled> {
+        if !operands.is_empty() {
+            return unsupported("an operator's table as a value, applied");
+        }
+        let ir = self.ir;
+        let mut text = utf16("{ ");
+        for (position, &(arguments, value)) in ir.builtins[index as usize].table.iter().enumerate()
+        {
+            let (Some(arguments), Some(value)) = (arguments, value) else {
+                return unsupported("a value of an operator's table the IR can't hold");
+            };
+            let arguments = self.intern_value(arguments)?;
+            let value = self.intern_value(value)?;
+            let parts: Vec<Id> = (0..self.store.size_of(arguments))
+                .map(|at| self.store.get_range_value(arguments, at))
+                .chain([value])
+                .collect();
+            if self.store.kind_of(arguments) != KIND_TUPLE
+                || parts.iter().any(|&part| !is_printable(self.store, part))
+            {
+                return unsupported("an operator's table whose text depends on how TLC built it");
+            }
+            if position > 0 {
+                text.extend(utf16(", "));
+            }
+            text.extend(utf16("<"));
+            for (at, &part) in parts.iter().enumerate() {
+                if at > 0 {
+                    text.extend(utf16(", "));
+                }
+                tla_values::print::write_value(self.store, part, &mut text)?;
+            }
+            text.extend(utf16(">"));
+        }
+        text.extend(utf16("}"));
+        Ok(super::constant(self.store.table(&text)))
+    }
+
     // A configuration's definition of a constant operator by its values, F(0) = 1, which TLC applies
     // by the first row whose arguments equal the arguments, and fails to apply where none does.
     fn compile_table(&mut self, index: Index, operands: &[Operand]) -> Compiling<Compiled> {
@@ -1688,22 +1734,28 @@ impl Compiler<'_> {
     }
 
     // A LET definition or an argument kept from its first use (`Argument::once_slot`) whose
-    // expression is a direct draw Print may print, or a tuple of such names, direct draws,
-    // numbers and strings: Print evaluates the draw at the name's first use, as TLC's
-    // `LazyValue` does, and prints the value it keeps.
+    // expression is a direct draw Print may print, or a call that draws as TLC evaluates it and
+    // gives a value TLC holds computed, or a tuple of such names, direct draws, numbers and
+    // strings: Print evaluates the draw at the name's first use, as TLC's `LazyValue` does, and
+    // prints the value it keeps.
     fn is_kept_draw_print_operand(&self, node: NodeId, context: &Context) -> bool {
         match self.node(node).1 {
             NodeKind::Identifier(name) if name.is_local => lookup(&context.scope, name.text)
                 .is_some_and(|found| {
                     matches!(&found.binding, Binding::Argument(argument)
-                        if argument.once_slot.is_some()
-                            && self.is_random_element_print_operand(argument.expression))
+                    if argument.once_slot.is_some()
+                        && (self.is_random_element_print_operand(argument.expression)
+                            || self.is_drawn_call(
+                                argument.expression,
+                                &super::argument_context(argument),
+                            )))
                 }),
             NodeKind::Tuple(elements) => {
                 !elements.is_empty()
                     && elements.iter().all(|&element| {
                         self.is_kept_draw_print_operand(element, context)
                             || self.is_random_element_print_operand(element)
+                            || self.is_drawn_call(element, context)
                             || matches!(
                                 self.node(element).1,
                                 NodeKind::Number(_) | NodeKind::String(_)
@@ -1712,6 +1764,15 @@ impl Compiler<'_> {
             }
             _ => false,
         }
+    }
+
+    // A call of a defined operator TLC evaluates as the engine does, whose value neither TLC
+    // keeps lazy nor a name carries into it: what it draws, it draws before Print writes it.
+    fn is_drawn_call(&self, node: NodeId, context: &Context) -> bool {
+        matches!(self.node(node).1, NodeKind::Apply { name, .. }
+            if !name.is_local && matches!(name.resolution, Resolution::Definition(_)))
+            && self.is_evaluated_as_tlc(node, context)
+            && !self.may_carry_lazy(node)
     }
 
     fn is_random_element_print_operand(&self, node: NodeId) -> bool {
@@ -1899,6 +1960,7 @@ impl Compiler<'_> {
                 let mut inner = operand.context.without_print();
                 if self.is_eager_method_print(operand.node)
                     || self.is_random_element_print_operand(operand.node)
+                    || self.is_drawn_call(operand.node, &operand.context)
                     || self.is_kept_draw_print_operand(operand.node, &operand.context)
                     || self.is_random_set_cardinality(operand.node)
                     || self.is_applied_test_draws(operand.node)

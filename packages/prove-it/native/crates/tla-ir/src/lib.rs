@@ -412,6 +412,10 @@ impl Builtin {
     pub const INDEXED_LITERAL: i32 = 1 << 19;
     /// A nullary operator resolved to the packaged MethodValue whose signature is its name.
     pub const NULLARY_METHOD_MISMATCH: i32 = 1 << 20;
+    /// With `TABLE`, the table itself as a value: what a literal gives where a module-scoped
+    /// entry with arguments set the table on it and TLC evaluates the literal
+    /// (`Tool.evalImpl`'s NumeralKind and StringKind), rather than an application of the table.
+    pub const TABLE_VALUE: i32 = 1 << 21;
     pub const NULLARY_METHOD_FAILURE: &str = "a packaged Java method called without its arguments";
 
     pub fn indexed_literal(text: &str) -> Option<Value> {
@@ -760,6 +764,12 @@ pub struct Startup {
     /// swallows it and evaluates it again inside each, with its effects
     /// (`processConstantDefns`).
     pub dependents: Vec<(u32, Index)>,
+    /// The constant definitions of `definitions` TLC computes only for the names the
+    /// configuration substitutes them for, once for each, and whose draws decide only whether
+    /// they fail: each keeps the value of the last computation that didn't fail, else the value
+    /// of the module-scoped configuration entry its lookup finds on its body
+    /// (`processConstantDefns`, `SymbolNodeValueLookupProvider.lookup`).
+    pub fallbacks: Vec<StartupFallback>,
     /// The constant definitions that reach TLCSet, which TLC computes as it starts, before it
     /// has a checker, so that TLCSet of a number throws there, where the front end can't tell
     /// whether TLC fails or completes before any effect. The engine computes each there, after
@@ -781,6 +791,15 @@ pub struct Startup {
     pub next_cast: Option<NextCast>,
     /// The assumptions that aren't axioms, each with the name TLC reports it by.
     pub assumptions: Vec<(NodeId, TextId)>,
+}
+
+/// A constant definition TLC computes as it starts for each of the names substituted by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupFallback {
+    pub definition: Index,
+    pub computations: u32,
+    /// The entry's value, in [`Values::list`].
+    pub value: u32,
 }
 
 /// Effects of evaluating existential bounds while splitting the decoded next-state relation.

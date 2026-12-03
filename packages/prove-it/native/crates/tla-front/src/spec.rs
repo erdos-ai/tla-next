@@ -4413,7 +4413,7 @@ pub struct Properties {
     pub state_level: Vec<Name>,
 }
 
-fn get_config_predicate<'a>(
+pub(crate) fn get_config_predicate<'a>(
     kind: &str,
     name: &str,
     environment: &'a Environment,

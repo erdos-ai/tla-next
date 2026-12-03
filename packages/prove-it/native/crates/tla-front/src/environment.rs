@@ -119,9 +119,13 @@ enum ScopedTargetState {
 
 #[derive(Clone, Debug)]
 enum ScopedEntry {
-    Hidden,
+    /// The entry shows only where every computation of the target fails.
+    Hidden { entry: ConfigValue },
     ReadBeforeTarget {
         readers: Vec<Rc<Definition>>,
+        /// The readers whose lazy filter an earlier reader converts before the target
+        /// (`Deferral::is_forced`).
+        forced: Vec<Rc<Definition>>,
         outcomes: ReaderOutcomes,
     },
 }
@@ -999,6 +1003,71 @@ impl Environment {
                         .get(target)
                         .is_some_and(|other| Rc::ptr_eq(other, definition))
             })
+    }
+
+    /// Of a substitution's target Y whose module-scoped entry shows only where every computation
+    /// of Y fails: the positions in `startup_definitions` where `processConstantDefns` computes
+    /// Y, once at each definition X substituted by it, which it reaches once, and never at Y's own
+    /// turn, where `lookup` finds the entry or a computed value; and the entry.
+    pub(crate) fn get_scoped_fallback(
+        &self,
+        config: &ModelConfig,
+        definition: &Rc<Definition>,
+    ) -> Option<(Vec<usize>, &ConfigValue)> {
+        let mut checks = self
+            .scoped_target_checks
+            .iter()
+            .filter(|check| Rc::ptr_eq(&check.definition, definition));
+        let check = checks.next()?;
+        let ScopedTargetState::Constant(ScopedEntry::Hidden { entry }) = &check.state else {
+            return None;
+        };
+        if checks.next().is_some() {
+            return None;
+        }
+        let mut sites = FastSet::default();
+        for (name, target) in self.substitutions.iter().filter(|(_, target)| {
+            self.definitions
+                .get(*target)
+                .is_some_and(|other| Rc::ptr_eq(other, definition))
+        }) {
+            if self
+                .root_constants
+                .iter()
+                .any(|constant| constant.name == *name)
+                || !config.substitutions.iter().any(|substitution| {
+                    substitution.module.is_none()
+                        && *substitution.name == **name
+                        && *substitution.target == **target
+                })
+                || config
+                    .substitutions
+                    .iter()
+                    .any(|substitution| *substitution.target == **name)
+            {
+                return None;
+            }
+            sites.insert(Rc::as_ptr(self.definitions.get(name)?));
+        }
+        let mut listed = FastSet::default();
+        let mut positions = Vec::new();
+        for (position, other) in self.startup_definitions.iter().enumerate() {
+            let site = Rc::as_ptr(other);
+            if sites.contains(&site) {
+                if !listed.insert(site) {
+                    return None;
+                }
+                positions.push(position);
+            }
+        }
+        (!sites.is_empty()
+            && listed == sites
+            && self.startup_inner_siblings.is_empty()
+            && !self
+                .startup_repeats
+                .iter()
+                .any(|(_, repeated)| sites.contains(&Rc::as_ptr(repeated))))
+        .then_some((positions, entry))
     }
 
     pub fn is_nested_substitution(&self, definition: &Rc<Definition>) -> bool {
@@ -5263,7 +5332,9 @@ fn link_environment_once(
                     scoped_target_checks.push(ScopedTargetCheck {
                         key: key.clone(),
                         definition,
-                        state: ScopedTargetState::Constant(ScopedEntry::Hidden),
+                        state: ScopedTargetState::Constant(ScopedEntry::Hidden {
+                            entry: assignment.value.clone(),
+                        }),
                     });
                     continue;
                 }
@@ -5423,7 +5494,9 @@ fn link_environment_once(
                     scoped_target_checks.push(ScopedTargetCheck {
                         key: key.clone(),
                         definition,
-                        state: ScopedTargetState::Constant(ScopedEntry::Hidden),
+                        state: ScopedTargetState::Constant(ScopedEntry::Hidden {
+                            entry: assignment.value.clone(),
+                        }),
                     });
                     continue;
                 }
@@ -5451,14 +5524,21 @@ fn link_environment_once(
                         return decline();
                     }
                     body_read_targets.insert(key.clone());
+                    let readers: Vec<Rc<Definition>> = shown_early
+                        .into_iter()
+                        .filter(|reader| !is_deferred(reader))
+                        .collect();
+                    let forced = readers
+                        .iter()
+                        .filter(|reader| deferral.is_forced(reader))
+                        .cloned()
+                        .collect();
                     scoped_target_checks.push(ScopedTargetCheck {
                         key: key.clone(),
                         definition,
                         state: ScopedTargetState::Constant(ScopedEntry::ReadBeforeTarget {
-                            readers: shown_early
-                                .into_iter()
-                                .filter(|reader| !is_deferred(reader))
-                                .collect(),
+                            readers,
+                            forced,
                             outcomes: ReaderOutcomes::Reread,
                         }),
                     });
@@ -5554,11 +5634,17 @@ fn link_environment_once(
                     (false, false) => ReaderOutcomes::Cached,
                 };
                 body_read_targets.insert(key.clone());
+                let forced = cached
+                    .iter()
+                    .filter(|reader| deferral.is_forced(reader))
+                    .cloned()
+                    .collect();
                 scoped_target_checks.push(ScopedTargetCheck {
                     key: key.clone(),
                     definition,
                     state: ScopedTargetState::Constant(ScopedEntry::ReadBeforeTarget {
                         readers: cached,
+                        forced,
                         outcomes,
                     }),
                 });
@@ -6437,6 +6523,58 @@ fn link_environment_once(
         })
         .map(|substitution| substitution as *const _)
         .collect();
+    // A substitution's `evalAppl` evaluates the body of the copy it names, through the
+    // INSTANCEs' `SubstInNode`s, down to the literal a module-scoped entry with arguments set its
+    // table on, which returns the table as its value (`Tool.evalImpl`'s NumeralKind and
+    // StringKind). The table's rows the front end holds as TLC prints them only where each part
+    // is a scalar.
+    let literal_tables: FastMap<Name, Rc<OperatorTable>> = scoped_table_keys
+        .iter()
+        .filter(|key| {
+            pre_override_headers.get(*key).is_some_and(|original| {
+                matches!(
+                    original.body.kind,
+                    ExpressionKind::Number { .. }
+                        | ExpressionKind::Decimal { .. }
+                        | ExpressionKind::String { .. }
+                ) && matches!(
+                    &original.kind,
+                    DefinitionKind::Operator { params, .. } if params.is_empty()
+                )
+            })
+        })
+        .filter_map(|key| {
+            let table = builtins.get(key)?.table.clone()?;
+            let is_scalar = |value: &ConfigValue| {
+                matches!(
+                    value,
+                    ConfigValue::Number(_)
+                        | ConfigValue::String(_)
+                        | ConfigValue::Boolean(_)
+                        | ConfigValue::ModelValue(_)
+                )
+            };
+            (!table.is_empty()
+                && table.iter().all(|(arguments, value)| {
+                    !arguments.is_empty() && arguments.iter().chain([value]).all(is_scalar)
+                }))
+            .then(|| (key.clone(), table))
+        })
+        .collect();
+    let get_literal_table = |target: &Name| -> Option<Rc<OperatorTable>> {
+        let copies = linker.copy_sources.borrow();
+        let mut current = target.clone();
+        let mut seen = FastSet::default();
+        while !scoped_table_keys.contains(&current) {
+            if !seen.insert(current.clone()) {
+                return None;
+            }
+            current = copies.get(&current)?.0.clone();
+        }
+        (current != *target)
+            .then(|| literal_tables.get(&current).cloned())
+            .flatten()
+    };
     let decline_table_copy = |substitution: &crate::config::Substitution,
                               target: &Name|
      -> Result<()> {
@@ -6779,6 +6917,27 @@ fn link_environment_once(
             });
         for key in get_scoped_keys(&substitution.name, substitution.module.as_deref()) {
             if global_keys.contains(&key) || inert_targets.contains(&key) {
+                continue;
+            }
+            if get_key_arity(&definitions, &key) == 0
+                && !declared_constants.contains(&key)
+                && let Some(table) = get_literal_table(&target)
+            {
+                json_source_opcodes.borrow_mut().remove(&key);
+                constants.remove(&key);
+                operator_constants.remove(&key);
+                let name: Name = Rc::from(format!("\0table-value:{key}"));
+                builtins.insert(
+                    name.clone(),
+                    Builtin {
+                        intrinsic: None,
+                        name: name.clone(),
+                        arity: 0,
+                        flags: tla_ir::Builtin::TABLE_VALUE as u32,
+                        table: Some(table),
+                    },
+                );
+                substitutions.insert(key, name);
                 continue;
             }
             decline_table_copy(substitution, &target)?;
@@ -7639,7 +7798,7 @@ fn check_constant_substitutes(
             (ScopedTargetState::Constant(entry), true) => entry,
             _ => return not_yet(),
         };
-        let hidden = matches!(entry, ScopedEntry::Hidden);
+        let hidden = matches!(entry, ScopedEntry::Hidden { .. });
         if matches!(check.definition.kind, DefinitionKind::Function { .. }) {
             if !certainly_computes_definition(&check.definition) {
                 return not_yet();
@@ -7662,24 +7821,39 @@ fn check_constant_substitutes(
                 }
             }
         }
-        let ScopedEntry::ReadBeforeTarget { readers, outcomes } = entry else {
+        let ScopedEntry::ReadBeforeTarget {
+            readers,
+            forced,
+            outcomes,
+        } = entry
+        else {
             continue;
         };
         let mut failures = 0;
         let mut kept = Vec::new();
         let may_reread = matches!(outcomes, ReaderOutcomes::Reread | ReaderOutcomes::Either);
         for cached in readers {
+            let is_forced = forced.iter().any(|reader| Rc::ptr_eq(reader, cached));
             if !is_constant(cached)? || matches!(cached.kind, DefinitionKind::Function { .. }) {
                 return not_yet();
             }
-            match evaluator.evaluate(&cached.body, None) {
+            let value = if is_forced {
+                evaluator.evaluate_power_set_filter(strip_labels(&cached.body))
+            } else {
+                evaluator.evaluate(&cached.body, None)
+            };
+            match value {
+                // A filter TLC converts before it computes the target, at its own turn where it
+                // filters a set enumeration and at an earlier reader's that sizes it otherwise,
+                // keeps the elements the predicate gave reading the entry.
                 Ok(ConfigValue::Set(elements))
                     if matches!(outcomes, ReaderOutcomes::Reread)
                         && environment.scoped_target_checks.len() == 1
-                        && is_eager_filter(&cached.body)
-                        && elements
-                            .iter()
-                            .all(|value| matches!(value, ConfigValue::Number(_)))
+                        && (is_eager_filter(&cached.body)
+                            && elements
+                                .iter()
+                                .all(|value| matches!(value, ConfigValue::Number(_)))
+                            || is_forced && elements.iter().all(is_ordered_alike))
                         && !configured(&cached.name) =>
                 {
                     let keys: Vec<_> = environment
@@ -8164,6 +8338,16 @@ fn strip_labels(expression: &Expr) -> &Expr {
     expression
 }
 
+/// Whether TLC orders a value as the engine orders the configuration's: a number, a boolean, or a
+/// set of such values, which TLC orders by size and then element by element.
+fn is_ordered_alike(value: &ConfigValue) -> bool {
+    match value {
+        ConfigValue::Number(_) | ConfigValue::Boolean(_) => true,
+        ConfigValue::Set(elements) => elements.iter().all(is_ordered_alike),
+        _ => false,
+    }
+}
+
 fn is_eager_filter(expression: &Expr) -> bool {
     let mut set = expression;
     let mut filtered = false;
@@ -8322,6 +8506,52 @@ impl Deferral<'_> {
             }
             _ => false,
         }
+    }
+
+    /// Whether an early reader converts a reader's lazy filter, without effects, before the
+    /// target is computed: `Cardinality(R)`, computed after R, sizes the `SetPredValue` TLC keeps
+    /// of R, which `convertAndCache` replaces with its elements, the predicate reading the entry
+    /// there, and every later read of R finds those.
+    fn is_forced(&self, reader: &Rc<Definition>) -> bool {
+        let Some(at) = self
+            .early
+            .iter()
+            .position(|other| Rc::ptr_eq(other, reader))
+        else {
+            return false;
+        };
+        let ExpressionKind::SetFilter { bound, .. } = &strip_labels(&reader.body).kind else {
+            return false;
+        };
+        if reader.is_recursive
+            || !matches!(&reader.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
+            || !is_without_effects(self.definitions, &reader.body)
+            || !self.is_unreduced(&bound.set, &[], 0)
+        {
+            return false;
+        }
+        let is_cardinality = |name: &Name| {
+            &**name == "Cardinality"
+                && !self.definitions.contains_key(name)
+                && self.builtin_keys.contains(name)
+        };
+        self.early[at + 1..].iter().any(|other| {
+            let body = strip_labels(&other.body);
+            matches!(&body.kind, ExpressionKind::Apply { operator, args, .. }
+                if !body.is_locally_resolved()
+                    && is_cardinality(operator)
+                    && matches!(args.as_slice(), [set]
+                        if self.get_definition(set).is_some_and(|set| Rc::ptr_eq(set, reader))))
+                && matches!(
+                    &other.kind,
+                    DefinitionKind::Operator { params, .. } if params.is_empty()
+                )
+                && self
+                    .definitions
+                    .iter()
+                    .filter(|(_, definition)| Rc::ptr_eq(definition, other))
+                    .all(|(name, _)| (self.is_plain)(name))
+        })
     }
 
     fn tests_lazily(

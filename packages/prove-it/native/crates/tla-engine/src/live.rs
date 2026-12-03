@@ -710,6 +710,9 @@ pub fn answer_atoms(
         None => &mut [],
     };
     let (diameter_atoms, last_diameter) = (diameters.atoms, diameters.last);
+    // Where its atoms warn, TLC evaluates each on every step and state, as where they print.
+    let is_collecting = machine.collecting_atom_warnings;
+    let is_printing = is_printing || is_collecting;
     let mut evaluator = Evaluator {
         machine,
         graph,
@@ -1038,7 +1041,9 @@ pub fn answer_atoms(
                     let subscript = subscript
                         .as_ref()
                         .map(|eval| (Subscript::of(graph, eval, slots.as_deref()), eval));
-                    let taken = Taken::of(graph, *is_next, split.as_ref(), *piece, helpers.len());
+                    let taken = (!is_collecting)
+                        .then(|| Taken::of(graph, *is_next, split.as_ref(), *piece, helpers.len()))
+                        .flatten();
                     // The checker asks about no step from a state where the ENABLED of the action's
                     // fairness is false, and the interpreter answers any it does; where the atom
                     // prints, it evaluates the action on every step TLC does.

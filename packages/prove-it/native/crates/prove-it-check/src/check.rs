@@ -4653,36 +4653,40 @@ fn check_spec(
                 // leaves TLC evaluating the definition.
                 ViolationKind::Error {
                     site: ErrorSite::ActionConstraint(position),
-                } if config
+                } if ir
+                    .model
                     .action_constraints
                     .get(position as usize)
+                    .map(|name| &*ir.texts[name.name as usize])
                     .is_some_and(|name| {
                         config
                             .constants
                             .iter()
-                            .any(|constant| constant.module.is_none() && &constant.name == name)
+                            .any(|constant| constant.module.is_none() && constant.name == name)
                             || config
                                 .substitutions
                                 .iter()
-                                .any(|substitution| &substitution.name == name)
+                                .any(|substitution| substitution.name == name)
                     }) =>
                 {
                     Err("a failing action constraint the configuration binds".to_string())
                 }
                 ViolationKind::Error {
                     site: ErrorSite::Constraint(position),
-                } if config
+                } if ir
+                    .model
                     .constraints
                     .get(position as usize)
+                    .map(|name| &*ir.texts[name.name as usize])
                     .is_some_and(|name| {
                         config
                             .constants
                             .iter()
-                            .any(|constant| constant.module.is_none() && &constant.name == name)
+                            .any(|constant| constant.module.is_none() && constant.name == name)
                             || config
                                 .substitutions
                                 .iter()
-                                .any(|substitution| &substitution.name == name)
+                                .any(|substitution| substitution.name == name)
                     }) =>
                 {
                     Err("a failing constraint the configuration binds".to_string())

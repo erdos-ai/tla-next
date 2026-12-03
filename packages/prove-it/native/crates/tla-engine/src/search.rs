@@ -5918,12 +5918,42 @@ const UNSURE_COMPARISONS: &[&str] = &[
     "equality of values TLC can't compare",
 ];
 
+// `processConstantDefns` computes the definition once for each name substituted by it, and keeps
+// the value of the last computation that didn't fail, else its lookup finds the entry.
+fn evaluate_with_fallback(
+    machine: &mut Machine<'_>,
+    definition: &StartupDefinition,
+    computations: u32,
+    entry: Id,
+) -> Outcome<Id> {
+    let Some(once) = definition.once else {
+        return Err(Bail(
+            "unsupported: a definition TLC computes at startup that fails there",
+        ));
+    };
+    let mut kept = None;
+    for _ in 0..computations {
+        machine.onces[once] = crate::memo::EMPTY;
+        match (definition.evaluate)(machine) {
+            Ok(value) => kept = Some(value),
+            Err(Bail(reason)) if !is_engine_limit(reason) => {}
+            Err(bail) => return Err(bail),
+        }
+    }
+    let value = kept.unwrap_or(entry);
+    machine.onces[once] = value;
+    Ok(value)
+}
+
 fn evaluate_retried(
     machine: &mut Machine<'_>,
     definition: &StartupDefinition,
     is_retried: bool,
     computes_print: Option<&mut dyn FnMut() -> Option<Vec<tla_ir::RuntimeWarning>>>,
 ) -> Outcome<Id> {
+    if let Some((computations, entry)) = definition.fallback {
+        return evaluate_with_fallback(machine, definition, computations, entry);
+    }
     let before = machine.effects();
     let output_at = machine.output.len();
     let result = match (definition.evaluate)(machine) {
@@ -8969,14 +8999,75 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             count = search.states.count();
                         }
                     }
-                    let tables =
-                        graph_tables(&mut machine, &search, expanded, count, None, None, None).ok();
                     let is_keyed = search.states.key_width.is_none()
                         && !is_symmetric
                         && !context.diameter_atoms.contains(&true);
-                    let is_unprinted = tables
-                        .as_ref()
-                        .is_some_and(|tables| tables.iter().all(|table| table.prints.is_empty()));
+                    // TLC's worker adds each state it expanded before the deadlocked one to the
+                    // behavior graphs as it goes, so the warnings their atoms give print before it
+                    // reports the deadlock, and the deadlocked state's after the trace
+                    // (`Worker.run`). Several workers race the warnings to the report.
+                    let collects_warnings = is_deadlock
+                        && is_keyed
+                        && is_warning
+                        && !is_printing_on
+                        && !settings.is_live_checked
+                        && !context.level_atoms.contains(&true)
+                        && search
+                            .held
+                            .as_ref()
+                            .is_none_or(|held| held.iter().all(|printed| printed.is_empty()));
+                    machine.collecting_atom_warnings = collects_warnings;
+                    let tables =
+                        graph_tables(&mut machine, &search, expanded, count, None, None, None).ok();
+                    machine.collecting_atom_warnings = false;
+                    let mut is_warned = false;
+                    if collects_warnings
+                        && let Some(tables) = tables
+                            .as_ref()
+                            .filter(|tables| tables.iter().any(|table| !table.prints.is_empty()))
+                    {
+                        let graph = search.graph.as_ref().expect("a graph");
+                        let answers: Vec<Option<&[u8]>> = tables
+                            .iter()
+                            .map(|table| table.unknown.is_none().then_some(&table.answers[..]))
+                            .collect();
+                        let events = tla_live::added_events_with_spill(
+                            &to_terms(&model.live_formula),
+                            &tla_live::Graph {
+                                parents: &search.states.parents.all(count),
+                                edge_offsets: &graph.edge_offsets[..=expanded],
+                                edges: &graph.edges,
+                                fingerprints: &search.states.fingerprints.all(count),
+                                reals: None,
+                                diameters: None,
+                                levels: None,
+                            },
+                            &answers,
+                            graph.spill.as_ref(),
+                        );
+                        let deadlocked = search.expanding as u32;
+                        let warnings = events.ok().and_then(|events| {
+                            deadlock_atom_warnings(&search, tables, &events, deadlocked)
+                        });
+                        match warnings {
+                            Some(_) if settings.workers > 1 => {
+                                online_declined = Some(RACED_ATOM_WARNINGS.into());
+                            }
+                            Some(warnings) => {
+                                if let Some((warning, occurrences)) = warnings {
+                                    for _ in 0..occurrences {
+                                        search.reporter.warning(warning);
+                                    }
+                                }
+                                is_warned = true;
+                            }
+                            None => {}
+                        }
+                    }
+                    let is_unprinted = tables.as_ref().is_some_and(|tables| {
+                        is_warned || tables.iter().all(|table| table.prints.is_empty())
+                    });
+                    let has_unplaced_prints = !is_unprinted && tables.is_some();
                     let is_followed = is_keyed
                         && is_unprinted
                         && search
@@ -9027,6 +9118,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         accepted_at(model, &context, &search, &tables, expanded, count)
                     });
                     match verdict {
+                        _ if has_unplaced_prints => None,
                         _ if is_next_failure && !is_followed => None,
                         _ if unanswered.is_some() => unanswered.flatten().and_then(|unanswered| {
                             let is_stopped = unanswered.state as usize == search.expanding;
@@ -10339,6 +10431,53 @@ fn report_atom_warnings(
         }
     }
     true
+}
+
+const RACED_ATOM_WARNINGS: &str = "warnings TLC's workers may print in any order with the stop";
+
+// The warnings the atoms give as TLC adds the states it expanded to the behavior graphs before
+// the deadlocked one, as `report_atom_warnings` counts them: none of the deadlocked state's may
+// print, which TLC adds once it printed the trace.
+fn deadlock_atom_warnings<'t>(
+    search: &Search<'_, States>,
+    tables: &'t [Table],
+    events: &[Event],
+    deadlocked: u32,
+) -> Option<Option<(&'t tla_ir::RuntimeWarning, u32)>> {
+    let mut warning: Option<&tla_ir::RuntimeWarning> = None;
+    let mut occurrences = 0;
+    let mut expanding = false;
+    let mut is_after = false;
+    for event in events {
+        match *event {
+            Event::Initial(_) => expanding = false,
+            Event::Expanded(state) => {
+                expanding = true;
+                is_after |= state == deadlocked;
+            }
+            Event::Late(_) | Event::Lasso => return None,
+            Event::Atom { atom, slot } => {
+                for printed in tables[atom as usize].printed(slot) {
+                    let Printed::Warning(current) = printed else {
+                        return None;
+                    };
+                    if warning.is_some_and(|warning| warning != current)
+                        || search.warned.keys().any(|seen| seen != current)
+                    {
+                        return None;
+                    }
+                    warning = Some(current);
+                    if occurrences + search.warned.get(current).copied().unwrap_or(0) < 2 {
+                        if !expanding || is_after {
+                            return None;
+                        }
+                        occurrences += 1;
+                    }
+                }
+            }
+        }
+    }
+    Some(warning.map(|warning| (warning, occurrences)))
 }
 
 fn order_printed<'p>(

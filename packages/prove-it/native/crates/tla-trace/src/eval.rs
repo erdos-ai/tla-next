@@ -14191,6 +14191,9 @@ impl<'ir> Evaluator<'ir> {
         context: &Context,
     ) -> Evaluated<Value> {
         let builtin = &self.ir.builtins[index as usize];
+        if builtin.flags & Builtin::TABLE_VALUE != 0 {
+            return fail("an operator's table as a value");
+        }
         // The operations that force a lazy function their arguments hold (`force_lazy_prints`).
         // Any other leaves a lazy function whose body printed as the evaluator built it where
         // TLC prints its lines later, or never, and declines.

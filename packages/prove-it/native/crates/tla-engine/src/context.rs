@@ -5,8 +5,8 @@ use tla_ir::{
     AtomKind, ConfigName, Definition, DefinitionForm, EnabledActions, Index, Ir, NodeId, NodeKind,
     Pattern, PredicateForm, Resolution, ScopeBinding, TextId,
 };
-use tla_values::Bail;
 use tla_values::store::{FALSE, Outcome, ShapeJoin, TRUE};
+use tla_values::{Bail, Id};
 
 use crate::compile::{ActionOptions, CompileError, Compiled, Compiler, Root, SymmetryElements};
 use crate::machine::{Eval, Machine, Step, UNASSIGNED};
@@ -171,6 +171,9 @@ pub struct StartupDefinition {
     pub is_named_at_startup: bool,
     /// The machine's slot its value is kept in (`Compiler::startup_once`).
     pub once: Option<usize>,
+    /// How many times TLC computes it, keeping the value of the last computation that didn't
+    /// fail, and the value it reads where none did (`Compiler::startup_fallback`).
+    pub fallback: Option<(u32, Id)>,
     /// A recursive function TLC keeps lazy, of which the search keeps no value though it doesn't
     /// fail (`Compiler::compile_kept_lazy_startup`).
     pub is_kept_lazy: bool,
@@ -1368,6 +1371,7 @@ impl EngineContext {
                             is_kept_lazy: true,
                             left: None,
                             once: None,
+                            fallback: None,
                         });
                     }
                     let compiled = compiler.compile_root_printing(Root::Definition(index), true);
@@ -1387,13 +1391,16 @@ impl EngineContext {
                             is_kept_lazy: false,
                             left: Some(reason.clone()),
                             once: None,
+                            fallback: None,
                         });
                     }
+                    let fallback = compiler.startup_fallback(index)?;
                     compiled
                         .map(|compiled| StartupDefinition {
                             is_kept_lazy: false,
                             left: None,
                             once: compiler.startup_once(index),
+                            fallback,
                             evaluate: compiled.eval,
                             is_retried,
                             is_closed,
@@ -2090,7 +2097,7 @@ fn resolve_id(ir: &Ir, node: NodeId) -> NodeId {
     id
 }
 
-// State and ENABLED evaluations can replay a slot's warnings each time TLC reads it.
+// State, ENABLED and action evaluations can replay a slot's warnings each time TLC reads it.
 fn guard_atom_warnings(atom: Atom) -> Atom {
     let wrap = |evaluate: Eval, can_collect: bool| -> Eval {
         Arc::new(move |machine: &mut Machine<'_>| {
@@ -2120,7 +2127,7 @@ fn guard_atom_warnings(atom: Atom) -> Atom {
             split,
             piece,
         } => Atom::Action {
-            action: guard(action),
+            action: collect(action),
             subscript: subscript.map(guard),
             key,
             slots,

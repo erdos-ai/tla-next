@@ -368,6 +368,16 @@ impl Decoder<'_> {
             {
                 return self.error("an invalid closed Java membership marker".to_owned());
             }
+            if flags & Builtin::TABLE_VALUE != 0
+                && (flags != Builtin::TABLE | Builtin::TABLE_VALUE
+                    || arity != 0
+                    || table.is_empty()
+                    || table
+                        .iter()
+                        .any(|(arguments, value)| arguments.is_none() || value.is_none()))
+            {
+                return self.error("an invalid table value marker".to_owned());
+            }
             if flags & Builtin::TABLE_PHASE_KNOWN != 0
                 && (flags != Builtin::TABLE | Builtin::TABLE_PHASE_KNOWN
                     || arity <= 0
@@ -474,6 +484,14 @@ impl Decoder<'_> {
 
         let mut model_nodes = Vec::new();
         let mut model = self.model(scope_count, &mut model_nodes)?;
+        if let Some(fallback) = model
+            .startup
+            .fallbacks
+            .iter()
+            .find(|fallback| fallback.value as usize >= values.list.len())
+        {
+            return self.error(format!("startup fallback value {}", fallback.value));
+        }
 
         let definition_count = self.count()?;
         let definition_offsets = (0..definition_count)
@@ -494,6 +512,13 @@ impl Decoder<'_> {
             .map(|(_, index)| index)
             .chain(&model.startup.recursive_substitutes)
             .chain(&model.startup.definitions)
+            .chain(
+                model
+                    .startup
+                    .fallbacks
+                    .iter()
+                    .map(|fallback| &fallback.definition),
+            )
             .chain(&model.startup.register_probes)
             .chain(model.startup.dependents.iter().map(|(_, index)| index))
             .chain(
@@ -936,6 +961,21 @@ impl Decoder<'_> {
         } else {
             None
         };
+        let mut fallbacks = Vec::new();
+        if self.words.get(self.at) == Some(&-4) {
+            self.at += 1;
+            let count = self.count()?;
+            for _ in 0..count {
+                let definition = self.index()?;
+                let computations = self.count()? as u32;
+                let value = self.count()? as u32;
+                fallbacks.push(crate::StartupFallback {
+                    definition,
+                    computations,
+                    value,
+                });
+            }
+        }
         let count = self.count()?;
         let assumptions = (0..count)
             .map(|_| Ok((node(self)?, self.text()?)))
@@ -1016,6 +1056,7 @@ impl Decoder<'_> {
                 recursive_substitutes,
                 definitions,
                 dependents,
+                fallbacks,
                 register_probes,
                 is_probe_assumed_once,
                 predicates,

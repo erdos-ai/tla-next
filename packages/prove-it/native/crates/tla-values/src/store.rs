@@ -38,6 +38,11 @@ pub const KIND_LAZY_FUNCTION: u8 = 7;
 /// is [`NAT`], [`INT`] or [`STRINGS`]. The store tests membership in one and compares two as TLC
 /// does. It can't fingerprint or print one, as TLC can't.
 pub const KIND_INFINITE_SET: u8 = 8;
+/// An operator's table that a configuration gives a literal, as the literal's value (TLC's
+/// `OpRcdValue`): its payload names the text TLC prints of it (`OpRcdValue.toString`). The store
+/// can't compare, fingerprint or enumerate one, where TLC fails.
+pub const KIND_TABLE: u8 = 9;
+pub const TABLE_COMPARISON: Bail = Bail("unsupported: comparing an operator's table");
 /// TLC's singleton AnySet.ANY, which cannot be compared, sized or fingerprinted.
 pub const KIND_ANY: u8 = 10;
 pub const ANY_COMPARISON: Bail = Bail("unsupported: comparing ANY");
@@ -129,6 +134,7 @@ const BUILT_AS_FUNCTION: u8 = 8;
 const BASE_WORDS: u8 = 16;
 // Whether a composite holds ANY, whose equality fails even against the identical object.
 const HOLDS_ANY: u8 = 32;
+const HOLDS_TABLE: u8 = 64;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -461,6 +467,7 @@ impl Store {
         let value = match meta.kind {
             KIND_STRING => self.str(text()),
             KIND_MODEL => self.model(text()),
+            KIND_TABLE => self.table(text()),
             KIND_SET | KIND_FUNCTION | KIND_TUPLE => {
                 let length = meta.size as usize * if meta.kind == KIND_FUNCTION { 2 } else { 1 };
                 let source = overlay.words(meta.payload as usize, length);
@@ -809,9 +816,14 @@ impl Store {
         meta.kind == KIND_ANY || meta.flags & HOLDS_ANY != 0
     }
 
+    pub fn holds_table(&self, id: Id) -> bool {
+        let meta = self.meta(id);
+        meta.kind == KIND_TABLE || meta.flags & HOLDS_TABLE != 0
+    }
+
     /// Whether equality or ordering can fail even for two copies of the same interned id.
     pub fn comparison_can_fail(&self, id: Id) -> bool {
-        self.is_kept_lazy(id) || self.holds_any(id)
+        self.is_kept_lazy(id) || self.holds_any(id) || self.holds_table(id)
     }
 
     fn get_flags(&self, kind: u8, offset: usize, size: usize) -> u8 {
@@ -837,10 +849,11 @@ impl Store {
         for &word in self.words(offset, length) {
             let part = self.meta(word);
             largest = largest.max(word);
-            flags |= part.flags & (HOLDS_LAZY | HOLDS_ANY);
+            flags |= part.flags & (HOLDS_LAZY | HOLDS_ANY | HOLDS_TABLE);
             flags |= match part.kind {
                 KIND_LAZY_FUNCTION => HOLDS_LAZY,
                 KIND_ANY => HOLDS_ANY,
+                KIND_TABLE => HOLDS_TABLE,
                 _ => 0,
             };
         }
@@ -974,6 +987,25 @@ impl Store {
         id
     }
 
+    pub fn table(&mut self, units: &[u16]) -> Id {
+        let hash = mix(units
+            .iter()
+            .fold(seed(KIND_TABLE, units.len() as u32), |hash, &unit| {
+                fold(hash, u32::from(unit))
+            }));
+        let found = self.find(hash, |id| {
+            let meta = self.meta(id);
+            meta.kind == KIND_TABLE && *self.text(meta.payload).units == *units
+        });
+        match found {
+            Ok(id) => id,
+            Err(slot) => {
+                let index = self.intern_text(units, -1);
+                self.allocate(KIND_TABLE, index, 0, hash, slot)
+            }
+        }
+    }
+
     /// A model value, ranked as TLC ranks its name.
     pub fn model(&mut self, units: &[u16]) -> Id {
         let known = self
@@ -1025,6 +1057,9 @@ impl Store {
         }
         if left_meta.kind == KIND_LAZY_FUNCTION || right_meta.kind == KIND_LAZY_FUNCTION {
             return Err(self.lazy_comparison(left, right));
+        }
+        if left_meta.kind == KIND_TABLE || right_meta.kind == KIND_TABLE {
+            return Err(TABLE_COMPARISON);
         }
         if left_meta.kind == right_meta.kind {
             return match left_meta.kind {
@@ -1220,7 +1255,9 @@ impl Store {
         if left == right {
             // TLC builds a function it kept lazy to compare it, with itself too.
             if self.comparison_can_fail(left) {
-                return Err(if self.holds_any(left) {
+                return Err(if self.holds_table(left) {
+                    TABLE_COMPARISON
+                } else if self.holds_any(left) {
                     ANY_COMPARISON
                 } else {
                     self.lazy_comparison(left, right)
@@ -1249,9 +1286,10 @@ impl Store {
     pub fn equals_asked(&mut self, left: Id, right: Id) -> Outcome<bool> {
         let (left_meta, right_meta) = (self.meta(left), self.meta(right));
         if left == right {
-            if left_meta.flags & (HOLDS_LAZY | HOLDS_ANY) == 0
+            if left_meta.flags & (HOLDS_LAZY | HOLDS_ANY | HOLDS_TABLE) == 0
                 && left_meta.kind != KIND_LAZY_FUNCTION
                 && left_meta.kind != KIND_ANY
+                && left_meta.kind != KIND_TABLE
             {
                 return Ok(true);
             }
@@ -1302,6 +1340,9 @@ impl Store {
         }
         if left_kind == KIND_LAZY_FUNCTION || right_kind == KIND_LAZY_FUNCTION {
             return Err(self.lazy_comparison(left, right));
+        }
+        if left_kind == KIND_TABLE || right_kind == KIND_TABLE {
+            return Err(TABLE_COMPARISON);
         }
         if left_kind == right_kind {
             return match left_kind {
@@ -2499,7 +2540,7 @@ impl Store {
     pub fn holds_lazy_function(&self, id: Id) -> bool {
         let meta = self.meta(id);
         let length = match meta.kind {
-            KIND_LAZY_FUNCTION | KIND_INFINITE_SET | KIND_ANY => return true,
+            KIND_LAZY_FUNCTION | KIND_INFINITE_SET | KIND_ANY | KIND_TABLE => return true,
             KIND_SET | KIND_TUPLE => meta.size as usize,
             KIND_FUNCTION => 2 * meta.size as usize,
             _ => return false,

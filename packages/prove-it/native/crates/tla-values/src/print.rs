@@ -6,7 +6,7 @@
 use crate::store::Outcome;
 use crate::store::{
     KIND_ANY, KIND_BOOL, KIND_FUNCTION, KIND_INFINITE_SET, KIND_INT, KIND_MODEL, KIND_SET,
-    KIND_STRING, KIND_TUPLE, TRUE, infinite_set_name, is_function_kind,
+    KIND_STRING, KIND_TABLE, KIND_TUPLE, TRUE, infinite_set_name, is_function_kind,
 };
 use crate::{Bail, Id, Store};
 
@@ -33,7 +33,8 @@ fn is_written_as_held(store: &Store, id: Id, is_normalized: bool) -> bool {
     }
     let kind = store.kind_of(id);
     match kind {
-        KIND_BOOL | KIND_INT | KIND_STRING | KIND_MODEL | KIND_INFINITE_SET | KIND_ANY => {
+        KIND_BOOL | KIND_INT | KIND_STRING | KIND_MODEL | KIND_INFINITE_SET | KIND_ANY
+        | KIND_TABLE => {
             return true;
         }
         KIND_SET | KIND_TUPLE | KIND_FUNCTION => {}
@@ -151,7 +152,7 @@ pub fn write_value(store: &Store, id: Id, out: &mut Vec<u16>) -> Outcome<()> {
         KIND_ANY => push(out, "ANY"),
         KIND_BOOL => push(out, if id == TRUE { "TRUE" } else { "FALSE" }),
         KIND_INT => push(out, &store.int_of(id).to_string()),
-        KIND_MODEL => out.extend_from_slice(store.text_of(id)),
+        KIND_MODEL | KIND_TABLE => out.extend_from_slice(store.text_of(id)),
         KIND_INFINITE_SET => push(out, infinite_set_name(store.infinite_name_of(id))),
         KIND_STRING => {
             out.push(u16::from(b'"'));

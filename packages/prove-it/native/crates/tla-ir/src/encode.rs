@@ -293,6 +293,16 @@ fn encode_here(ir: &Ir) -> Vec<u8> {
         words.push(effects.printed.len() as i32);
         words.extend(effects.printed.iter().map(|&text| text as i32));
     }
+    if !startup.fallbacks.is_empty() {
+        words.extend([-4, startup.fallbacks.len() as i32]);
+        for fallback in &startup.fallbacks {
+            words.extend([
+                fallback.definition as i32,
+                fallback.computations as i32,
+                fallback.value as i32,
+            ]);
+        }
+    }
     words.push(startup.assumptions.len() as i32);
     for &(assumption, name) in &startup.assumptions {
         words.extend([offset(assumption), name as i32]);

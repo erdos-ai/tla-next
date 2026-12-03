@@ -445,3 +445,72 @@ fn writes_the_startup_dependents_only_in_their_version() {
     );
     assert_eq!(decode(&encoded).unwrap(), ir);
 }
+
+#[test]
+fn startup_fallbacks_round_trip_after_an_ir_without_them() {
+    let (bytes, mut ir) = read_golden("examples/specifications/transaction_commit/2PCwithBTM.ir");
+    assert!(ir.model.startup.fallbacks.is_empty());
+    assert_eq!(encode(&ir), bytes);
+    ir.values.list.push(tla_ir::Value::Int(9));
+    ir.model.startup.fallbacks.push(tla_ir::StartupFallback {
+        definition: 0,
+        computations: 2,
+        value: ir.values.list.len() as u32 - 1,
+    });
+    let encoded = encode(&ir);
+    assert_eq!(decode(&encoded).unwrap(), ir);
+    ir.model.startup.fallbacks[0].value = ir.values.list.len() as u32;
+    assert!(decode(&encode(&ir)).is_err());
+}
+
+#[test]
+fn table_value_marker_round_trips_only_on_a_nullary_table() {
+    use tla_ir::{Builtin, Value};
+    let (_, mut ir) = read_golden("examples/specifications/transaction_commit/TCommit.ir");
+    let name = ir.texts.len() as u32;
+    ir.texts.push("\0table-value:K".into());
+    ir.values.list.push(Value::IntervalFunction {
+        class: 2,
+        low: 1,
+        range: vec![Value::Int(0)],
+    });
+    ir.values.list.push(Value::Int(7));
+    let row = (
+        Some(ir.values.list.len() as u32 - 2),
+        Some(ir.values.list.len() as u32 - 1),
+    );
+    let marker = Builtin {
+        name,
+        arity: 0,
+        flags: Builtin::TABLE | Builtin::TABLE_VALUE,
+        table: vec![row],
+    };
+    ir.builtins.push(marker.clone());
+    assert_eq!(decode(&encode(&ir)).unwrap().builtins.last(), Some(&marker));
+    for malformed in [
+        Builtin {
+            arity: 1,
+            ..marker.clone()
+        },
+        Builtin {
+            flags: Builtin::TABLE_VALUE,
+            table: Vec::new(),
+            ..marker.clone()
+        },
+        Builtin {
+            table: Vec::new(),
+            ..marker.clone()
+        },
+        Builtin {
+            table: vec![(row.0, None)],
+            ..marker.clone()
+        },
+        Builtin {
+            flags: marker.flags | Builtin::DECLINED,
+            ..marker.clone()
+        },
+    ] {
+        *ir.builtins.last_mut().unwrap() = malformed;
+        assert!(decode(&encode(&ir)).is_err());
+    }
+}

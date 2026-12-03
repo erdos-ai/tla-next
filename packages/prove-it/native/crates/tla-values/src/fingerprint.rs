@@ -12,7 +12,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::store::{
     Bail, EMPTY_SLOT, Id, KIND_ANY, KIND_BOOL, KIND_FUNCTION, KIND_INFINITE_SET, KIND_INT,
-    KIND_LAZY_FUNCTION, KIND_MODEL, KIND_SET, KIND_STRING, KIND_TUPLE, Outcome, Store, TRUE,
+    KIND_LAZY_FUNCTION, KIND_MODEL, KIND_SET, KIND_STRING, KIND_TABLE, KIND_TUPLE, Outcome, Store,
+    TRUE,
 };
 
 /// Why a value has no fingerprint here: it holds, at any depth, a function TLC keeps lazy or
@@ -21,6 +22,8 @@ pub const ANY_FINGERPRINT: Bail = Bail("fingerprinting ANY");
 
 pub const UNFINGERPRINTABLE: Bail =
     Bail("unsupported: fingerprinting a function TLC keeps lazy, or Nat, Int or STRING");
+
+pub const TABLE_FINGERPRINT: Bail = Bail("unsupported: fingerprinting an operator's table");
 
 const BOOL_VALUE: u8 = 0;
 const INT_VALUE: u8 = 1;
@@ -725,6 +728,7 @@ impl<E: Entries> Fingerprints<E> {
             KIND_MODEL => self.polynomial.of_model(store.text_rank_of(id)),
             KIND_ANY => return Err(ANY_FINGERPRINT),
             KIND_LAZY_FUNCTION | KIND_INFINITE_SET => return Err(UNFINGERPRINTABLE),
+            KIND_TABLE => return Err(TABLE_FINGERPRINT),
             kind @ (KIND_SET | KIND_FUNCTION | KIND_TUPLE) => {
                 let tag = if kind == KIND_SET {
                     SET_ENUM_VALUE

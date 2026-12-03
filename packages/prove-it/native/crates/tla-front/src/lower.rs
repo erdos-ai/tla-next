@@ -4131,7 +4131,6 @@ impl<'a> Lowering<'a> {
         let environment = self.environment;
         if !environment.is_substituted(definition)
             || environment.is_nested_substitution(definition)
-            || reaches_recursion(definition, environment)
             || !matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
             || !is_startup_definition(definition, environment, &self.facts)
         {
@@ -5156,13 +5155,34 @@ impl<'a> Lowering<'a> {
             });
             property_invariant_names.push(self.get_text(&invariant.name));
         }
-        let constraints = config
-            .constraints
+        // `processConstraints` and `processActionConstraints` drop a name `defns` holds TRUE for:
+        // a constant, or a constant definition it computed, the configuration set to TRUE.
+        let kept = |kind: &str, names: &[String]| -> Vec<String> {
+            names
+                .iter()
+                .filter(|name| {
+                    self.evaluator.is_none()
+                        || !matches!(
+                            crate::spec::get_config_predicate(
+                                kind,
+                                name,
+                                self.environment,
+                                &self.facts,
+                                self.evaluator,
+                            ),
+                            Ok(None)
+                        )
+                })
+                .cloned()
+                .collect()
+        };
+        let constraint_names = kept("constraint", &config.constraints);
+        let action_constraint_names = kept("action constraint", &config.action_constraints);
+        let constraints = constraint_names
             .iter()
             .map(|name| self.config_name(name).root)
             .collect();
-        let action_constraints = config
-            .action_constraints
+        let action_constraints = action_constraint_names
             .iter()
             .map(|name| self.config_name(name).root)
             .collect();
@@ -6126,6 +6146,67 @@ impl<'a> Lowering<'a> {
             }
             definitions.push(self.get_definition_index(definition));
         }
+        // A target whose draws decide only whether it fails, which TLC computes for each name
+        // substituted by it, reads its module-scoped entry where every computation failed. A
+        // definition TLC computes between two of those computations may read either, which the
+        // engine, computing them all at once, doesn't follow.
+        let mut fallbacks = Vec::new();
+        if let Some(evaluator) = self.evaluator {
+            for definition in &startup_definitions {
+                let Some((positions, entry)) = environment.get_scoped_fallback(config, definition)
+                else {
+                    continue;
+                };
+                if !crate::environment::is_drawn_alike(environment, evaluator, definition) {
+                    continue;
+                }
+                let reads_target = Reach::new(environment, None, |expression| {
+                    if let Some(name) = expression.reference()
+                        && !expression.is_locally_resolved()
+                    {
+                        let resolved = environment.substitutions.get(&name).unwrap_or(&name);
+                        if environment
+                            .definitions
+                            .get(resolved)
+                            .is_some_and(|callee| Rc::ptr_eq(callee, definition))
+                        {
+                            return Visit::Found;
+                        }
+                    }
+                    Visit::Follow(get_reached_children(expression, environment, None))
+                });
+                let (Some(&first), Some(&last)) = (positions.first(), positions.last()) else {
+                    continue;
+                };
+                if environment
+                    .startup_definitions
+                    .get(first + 1..last)
+                    .is_some_and(|between| {
+                        between
+                            .iter()
+                            .filter(|other| !Rc::ptr_eq(other, definition))
+                            .any(|other| {
+                                let bounds = match &other.kind {
+                                    DefinitionKind::Function { bounds } => bounds.as_slice(),
+                                    DefinitionKind::Operator { .. } => &[],
+                                };
+                                reads_target.definition(other)
+                                    || bounds
+                                        .iter()
+                                        .any(|bound| reads_target.expression(&bound.set))
+                            })
+                    })
+                {
+                    continue;
+                }
+                let entry = self.normalize(entry)?;
+                fallbacks.push(tla_ir::StartupFallback {
+                    definition: self.get_definition_index(definition),
+                    computations: positions.len() as u32,
+                    value: self.encode_value(&entry),
+                });
+            }
+        }
         // A probe reads no definition the engine computes as it starts with effects that TLC
         // computes after the probed definition: TLC computes that one with its effects inside the
         // probed one, where the engine reads the value it kept. One TLC computes before it, TLC
@@ -6237,6 +6318,7 @@ impl<'a> Lowering<'a> {
             recursive_substitutes,
             definitions,
             dependents,
+            fallbacks,
             register_probes,
             is_probe_assumed_once,
             predicates,

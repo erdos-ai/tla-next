@@ -803,6 +803,7 @@ pub(crate) struct Context {
 struct LazyWalk {
     answers: HashMap<NodeId, bool>,
     met_again: usize,
+    reads_local: bool,
 }
 
 struct Expansion {
@@ -3344,6 +3345,25 @@ impl<'a> Compiler<'a> {
             .copied()
     }
 
+    /// How many times TLC computes a startup definition, and the entry its lookup finds where
+    /// each computation fails (`tla_ir::Startup::fallbacks`).
+    pub(crate) fn startup_fallback(&mut self, index: Index) -> Compiling<Option<(u32, Id)>> {
+        let ir = self.ir;
+        let Some(fallback) = ir
+            .model
+            .startup
+            .fallbacks
+            .iter()
+            .find(|fallback| fallback.definition == index)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            fallback.computations,
+            self.intern_value(fallback.value)?,
+        )))
+    }
+
     /// Whether a startup definition's body is a PrintT of an expression without effects, whose value,
     /// TRUE, the engine knows wherever TLC prints the argument: where the engine can't compute the
     /// argument (its own limit, as enumerating Nat), the trace evaluator, which holds such values
@@ -3955,8 +3975,9 @@ impl<'a> Compiler<'a> {
     // Whether TLC may keep the value of an expression lazy, a set it enumerates in its own order
     // or a function it applies anew each time, rather than normalize it as the engine's value is:
     // through the branches and bodies that give the value, any set or function it builds lazily.
-    // `seen` holds the nodes being looked through: one met again is a recursion, which may build
-    // anything, while one looked through before, as an operator applied twice, answers again.
+    // `seen` holds the nodes being looked through: one met again is a recursion, which gives what
+    // its other branches give, unless a parameter or a LET's name carries a value through it, while
+    // one looked through before, as an operator applied twice, answers again.
     fn may_be_lazy(&self, node: NodeId, seen: &mut HashSet<NodeId>) -> bool {
         self.may_be_lazy_or_print(node, seen, false)
     }
@@ -3989,6 +4010,13 @@ impl<'a> Compiler<'a> {
         !bounds.is_empty() && bounds.iter().all(|bound| self.is_reduced_set(bound.set))
     }
 
+    // `may_be_lazy`, where a value a parameter or a LET's name carries may be lazy too.
+    fn may_carry_lazy(&self, node: NodeId) -> bool {
+        let mut walk = LazyWalk::default();
+        self.may_be_lazy_or_print_within(node, &mut HashSet::new(), false, &mut walk)
+            || walk.reads_local
+    }
+
     // `may_be_lazy`, or, where `is_print_seen`, a value TLC may keep lazy that PrintT prints, which
     // TLC fails on only as PrintT prints it.
     fn may_be_lazy_or_print(
@@ -3997,7 +4025,9 @@ impl<'a> Compiler<'a> {
         seen: &mut HashSet<NodeId>,
         is_print_seen: bool,
     ) -> bool {
-        self.may_be_lazy_or_print_within(node, seen, is_print_seen, &mut LazyWalk::default())
+        let mut walk = LazyWalk::default();
+        let is_lazy = self.may_be_lazy_or_print_within(node, seen, is_print_seen, &mut walk);
+        is_lazy || walk.met_again > 0 && walk.reads_local
     }
 
     fn may_be_lazy_or_print_within(
@@ -4012,7 +4042,10 @@ impl<'a> Compiler<'a> {
         }
         if !seen.insert(node) {
             walk.met_again += 1;
-            return true;
+            return false;
+        }
+        if matches!(self.node(node).1, NodeKind::Identifier(name) if name.is_local) {
+            walk.reads_local = true;
         }
         let met_again = walk.met_again;
         let is_lazy = self.is_lazy_or_print(node, seen, is_print_seen, walk);
@@ -4463,7 +4496,7 @@ impl<'a> Compiler<'a> {
                                 self.applied_definition(index, kind, scope, seen);
                             let key = (body, bound.iter().map(|&(_, may_hold)| may_hold).collect());
                             if seen.contains(&key) {
-                                true
+                                false
                             } else {
                                 seen.insert(key.clone());
                                 let is_read = self.reads_unsized_name(body, &mut bound, seen);
