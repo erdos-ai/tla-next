@@ -22,7 +22,7 @@ use crate::util::ordered_map::OrderedMap;
 fn push_children(m: &AstManager, expr: Expr, todo: &mut Vec<Expr>) -> Result<(), SmtError> {
     if m.kinds[expr as usize] == KIND_QUANTIFIER {
         let q = m.get_quantifier(expr)?;
-        todo.extend(q.patterns.iter().rev());
+        todo.extend(q.annotations().iter().rev());
         todo.push(q.body);
     } else if m.is_app(expr) {
         todo.extend(m.get_arg_slice(expr).iter().rev());

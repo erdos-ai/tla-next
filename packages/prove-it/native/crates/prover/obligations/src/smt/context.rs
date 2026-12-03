@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::errors::{ObligationError, Result};
 use crate::expression::is_js_space;
-use crate::smt::format::{FUN_APP, format_name};
+use crate::smt::format::{TLA_PREFIX, format_name};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identifier {
@@ -40,7 +40,10 @@ pub fn create_context() -> Context {
 
 impl Context {
     pub fn adjoin(&self, raw: &str) -> Identifier {
-        let base = format_name(raw);
+        self.adjoin_formatted(format_name(raw))
+    }
+
+    fn adjoin_formatted(&self, base: String) -> Identifier {
         let start = self.salts.get(&base).map_or(0, |salt| salt + 1);
         let salt = (start..start + self.names.len() + 1)
             .find(|candidate| !self.names.contains(&get_salted_name(&base, *candidate)))
@@ -78,12 +81,19 @@ struct BinderScope {
     exits: Vec<Exit>,
 }
 
-type Renames = HashMap<String, Vec<String>>;
+#[derive(Default)]
+struct Renames {
+    by_name: HashMap<String, Vec<String>>,
+    indexed: Vec<String>,
+    printed: Vec<String>,
+}
 
 impl BinderScope {
     fn bind(&mut self, raw: &str, context: &mut Context, renames: &mut Renames) -> String {
         let identifier = context.adjoin(remove_depth(raw));
-        let stack = renames.entry(raw.to_owned()).or_default();
+        renames.indexed.push(raw.to_owned());
+        renames.printed.push(identifier.name.clone());
+        let stack = renames.by_name.entry(raw.to_owned()).or_default();
         self.exits.push(Exit::Context(context.enter(&identifier)));
         self.exits.push(Exit::Renames {
             raw: raw.to_owned(),
@@ -97,7 +107,9 @@ impl BinderScope {
 pub struct Printer<'declared> {
     declared: &'declared HashMap<String, Identifier>,
     context: Context,
-    builtin_context: Vec<String>,
+    builtin_names: HashMap<String, String>,
+    global_slots: Vec<String>,
+    anonymous_slots: usize,
     pub fact_salts: Vec<usize>,
 }
 
@@ -107,12 +119,14 @@ pub fn create_printer(declared: &HashMap<String, Identifier>) -> Printer<'_> {
     Printer {
         declared,
         context: create_context(),
-        builtin_context: Vec::new(),
+        builtin_names: HashMap::new(),
+        global_slots: Vec::new(),
+        anonymous_slots: 0,
         fact_salts: Vec::new(),
     }
 }
 
-fn get_tokens(line: &str) -> Vec<(usize, &str)> {
+pub(super) fn get_tokens(line: &str) -> Vec<(usize, &str)> {
     let mut tokens = Vec::new();
     let mut index = 0;
     while let Some(character) = line.get(index..).and_then(|tail| tail.chars().next()) {
@@ -153,62 +167,79 @@ fn remove_depth(raw: &str) -> &str {
 }
 
 impl Printer<'_> {
-    pub fn add_builtin(&mut self, declaration: Option<String>) {
-        let name = declaration.unwrap_or_else(|| {
-            // Smtlib.bump gives an omitted second-order declaration an anonymous slot.
-            let identifier = self.context.adjoin("");
-            self.context.enter(&identifier);
-            identifier.name
+    pub(super) fn enter_slot(&mut self, name: Option<String>) {
+        let name = name.unwrap_or_else(|| {
+            let name = get_salted_name("smt__", self.anonymous_slots);
+            self.anonymous_slots += 1;
+            name
         });
-        self.builtin_context.push(name);
+        self.global_slots.push(name);
     }
 
-    fn shift_declaration(&self, symbol: &str, offset: usize) -> Result<&str> {
-        self.builtin_context
+    // The LET right-hand sides keep their sequential indices, but Smtlib prints them
+    // all in the outer context. Local binders inside an RHS extend both contexts.
+    fn let_reference(&self, token: &str, scope: &Renames) -> Result<Option<String>> {
+        if scope.indexed.len() == scope.printed.len() {
+            return Ok(None);
+        }
+        let mut indexed = self.global_slots.iter().chain(&scope.indexed).rev();
+        let Some(index) = indexed.position(|name| name == token) else {
+            return Ok(None);
+        };
+        let name = self
+            .global_slots
             .iter()
-            .position(|name| name == symbol)
-            .and_then(|index| index.checked_sub(offset))
-            .map(|index| self.builtin_context[index].as_str())
-            .ok_or_else(|| ObligationError::prover("nth"))
+            .chain(&scope.printed)
+            .rev()
+            .nth(index)
+            .ok_or_else(|| ObligationError::prover("nth"))?;
+        Ok(Some(self.builtin_names.get(name).unwrap_or(name).clone()))
     }
 
-    // Smtlib.pp_print_expr adjoins the LET names in order, then prints the definitions
-    // in reverse, each in the context before the LET. Their de Bruijn indices still
-    // include the preceding definitions. Ix 1 consequently always prints the tuple binder.
-    fn projection_bindings(
+    fn let_bindings(
         &mut self,
+        line: &str,
         tokens: &[(usize, &str)],
         mut index: usize,
         scope: &mut BinderScope,
         renames: &mut Renames,
     ) -> Result<(usize, String)> {
-        let mut bindings = Vec::new();
+        let mut values = Vec::new();
         while tokens.get(index).is_some_and(|t| t.1 == "(") {
-            let [
-                (_, "("),
-                (_, raw),
-                (_, "("),
-                (_, FUN_APP),
-                (_, tuple),
-                (_, key),
-                (_, ")"),
-                (_, ")"),
-                ..,
-            ] = &tokens[index..]
-            else {
-                return Err(ObligationError::assert_failure());
-            };
-            let offset = bindings.len();
-            let app = self.shift_declaration(FUN_APP, offset)?;
-            let key = self.shift_declaration(key, offset)?;
-            let tuple = renames
-                .get(*tuple)
-                .and_then(|stack| stack.last())
-                .map_or(*tuple, String::as_str);
-            let rhs = format!("({app} {tuple} {key})");
+            let raw = tokens
+                .get(index + 1)
+                .ok_or_else(ObligationError::assert_failure)?
+                .1;
+            let start = tokens
+                .get(index + 2)
+                .ok_or_else(ObligationError::assert_failure)?
+                .0;
+            index += 2;
+            let mut depth = 0;
+            while let Some((_, token)) = tokens.get(index) {
+                match *token {
+                    "(" => depth += 1,
+                    ")" if depth == 0 => break,
+                    ")" => depth -= 1,
+                    _ => {}
+                }
+                index += 1;
+            }
+            let end = tokens
+                .get(index)
+                .ok_or_else(ObligationError::assert_failure)?
+                .0;
+            values.push((raw, self.resolve_scoped(&line[start..end], renames)?));
+            renames.indexed.push(raw.to_owned());
+            index += 1;
+        }
+        renames
+            .indexed
+            .truncate(renames.indexed.len() - values.len());
+        let mut bindings = Vec::with_capacity(values.len());
+        for (raw, value) in values {
             let name = scope.bind(raw, &mut self.context, renames);
-            bindings.push(format!("({name} {rhs})"));
-            index += 8;
+            bindings.push(format!("({name} {value})"));
         }
         bindings.reverse();
         Ok((index, format!("({})", bindings.join(" "))))
@@ -222,6 +253,20 @@ impl Printer<'_> {
                     Some(identifier) => {
                         self.context.enter(identifier);
                     }
+                    None if declaration.starts_with(TLA_PREFIX) => {
+                        let identifier =
+                            self.context.adjoin_formatted(declaration.replace('?', ""));
+                        self.context.enter(&identifier);
+                        if identifier.name != declaration {
+                            self.builtin_names
+                                .insert(declaration.to_owned(), identifier.name.clone());
+                            return Ok(format!(
+                                "(declare-fun {}{}",
+                                identifier.name,
+                                &rest[declaration.len()..]
+                            ));
+                        }
+                    }
                     None => {
                         self.context.names.insert(declaration.to_string());
                     }
@@ -229,10 +274,13 @@ impl Printer<'_> {
                 return Ok(line.to_string());
             }
         }
+        self.resolve_scoped(line, &mut Renames::default())
+    }
+
+    fn resolve_scoped(&mut self, line: &str, renames: &mut Renames) -> Result<String> {
         let tokens = get_tokens(line);
         let token_at = |index: usize| tokens.get(index).map(|token| token.1);
         let mut replacements: HashMap<usize, (usize, String)> = HashMap::new();
-        let mut renames: HashMap<String, Vec<String>> = HashMap::new();
         let mut scopes: Vec<BinderScope> = Vec::new();
         let mut index = 0;
         let mut depth = 0i64;
@@ -251,14 +299,14 @@ impl Printer<'_> {
                 index = bindings + 1;
                 if token_at(bindings - 1) == Some("let") {
                     let (end, text) =
-                        self.projection_bindings(&tokens, index, &mut scope, &mut renames)?;
+                        self.let_bindings(line, &tokens, index, &mut scope, renames)?;
                     replacements.insert(bindings, (end, text));
                     index = end;
                 } else {
                     while token_at(index) == Some("(") {
                         let raw =
                             token_at(index + 1).ok_or_else(ObligationError::assert_failure)?;
-                        let name = scope.bind(raw, &mut self.context, &mut renames);
+                        let name = scope.bind(raw, &mut self.context, renames);
                         replacements.insert(index + 1, (index + 1, name));
                         index += 4;
                     }
@@ -278,20 +326,29 @@ impl Printer<'_> {
                         match exit {
                             Exit::Context(exit) => self.context.exit(exit),
                             Exit::Renames { raw, stack } => {
-                                renames.insert(raw, stack);
+                                renames.by_name.insert(raw, stack);
+                                renames.indexed.pop();
+                                renames.printed.pop();
                             }
                         }
                     }
                 }
                 depth -= 1;
             }
-            if let Some(salt) = token
+            if let Some(name) = self.let_reference(token, renames)? {
+                replacements.insert(index, (index, name));
+            } else if let Some(salt) = token
                 .strip_prefix("?fact_")
                 .and_then(|index| index.parse::<usize>().ok())
                 .and_then(|index| self.fact_salts.get(index))
             {
                 replacements.insert(index, (index, get_salted_name("smt__", *salt)));
-            } else if let Some(name) = renames.get(token).and_then(|stack| stack.last()) {
+            } else if let Some(name) = renames
+                .by_name
+                .get(token)
+                .and_then(|stack| stack.last())
+                .or_else(|| self.builtin_names.get(token))
+            {
                 replacements.insert(index, (index, name.clone()));
             }
             index += 1;

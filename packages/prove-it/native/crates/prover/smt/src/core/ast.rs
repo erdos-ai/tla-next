@@ -66,6 +66,7 @@ pub const OP_IDIV0: i32 = 28;
 pub const OP_MOD0: i32 = 29;
 pub const OP_UNINTERPRETED: i32 = 30;
 const OP_MODEL_VALUE: i32 = 31;
+pub const OP_REM: i32 = 32;
 
 /// A Z3 symbol: a string, or a number for a numerical symbol, which Z3 prints as k!n.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -109,8 +110,28 @@ pub struct QuantifierData {
     pub names: Vec<SmtSymbol>,
     pub body: Expr,
     pub patterns: Vec<Expr>,
+    pub no_patterns: Vec<Expr>,
     pub weight: i32,
     pub qid: String,
+}
+
+impl QuantifierData {
+    pub fn annotations(&self) -> &[Expr] {
+        if self.no_patterns.is_empty() {
+            &self.patterns
+        } else {
+            &self.no_patterns
+        }
+    }
+
+    pub(super) fn with_annotations(mut self, annotations: Vec<Expr>) -> Self {
+        if self.no_patterns.is_empty() {
+            self.patterns = annotations;
+        } else {
+            self.no_patterns = annotations;
+        }
+        self
+    }
 }
 
 const BUILTIN_DECLS: [(&str, i32, i32, Sort); 30] = [
@@ -179,6 +200,7 @@ fn get_z3_builtin(op: i32) -> Option<(&'static str, u32, i32)> {
         OP_MUL => ("*", 9, 2),
         OP_IDIV => ("div", 11, 2),
         OP_MOD => ("mod", 16, 2),
+        OP_REM => ("rem", 15, 2),
         OP_ABS => ("abs", 21, 1),
         OP_PATTERN => ("pattern", 0, -1),
         OP_DIV => ("/", 10, 2),
@@ -327,6 +349,7 @@ enum TableKey {
         names: Vec<SmtSymbol>,
         body: Expr,
         patterns: Vec<Expr>,
+        no_patterns: Vec<Expr>,
         weight: i32,
     },
 }
@@ -354,6 +377,7 @@ pub struct AstManager {
     pub quantifiers: HashMap<Expr, QuantifierData>,
     pub flat_literals: FlatLiterals,
     pub func_decls: Vec<FuncDecl>,
+    rem_decl: Option<Decl>,
     pub sort_names: Vec<String>,
     sort_hashes: Vec<u32>,
     decl_hashes: Vec<u32>,
@@ -423,6 +447,7 @@ impl AstManager {
             quantifiers: HashMap::new(),
             flat_literals: FlatLiterals::new(),
             func_decls: Vec::new(),
+            rem_decl: None,
             sort_names: vec!["Bool".into(), "Int".into(), "Real".into()],
             sort_hashes: vec![
                 combine_hash(
@@ -861,7 +886,7 @@ impl AstManager {
                 continue;
             }
             let data = self.get_quantifier(node)?;
-            let (body, patterns) = (data.body, data.patterns.clone());
+            let (body, patterns) = (data.body, data.annotations().to_vec());
             self.release_child(body, &mut worklist);
             for pattern in patterns {
                 self.release_child(pattern, &mut worklist);
@@ -890,7 +915,7 @@ impl AstManager {
         let data = self.quantifier_of(expr);
         match index {
             0 => Some(data.body),
-            _ => data.patterns.get(index - 1).copied(),
+            _ => data.annotations().get(index - 1).copied(),
         }
     }
 
@@ -1154,6 +1179,22 @@ impl AstManager {
     /// the TypeScript's `undefined` hashes in its tables.
     pub fn get_decl_hash(&self, decl: Decl) -> u32 {
         self.decl_hashes.get(decl as usize).copied().unwrap_or(0)
+    }
+
+    pub(super) fn rem_decl(&mut self) -> Decl {
+        *self.rem_decl.get_or_insert_with(|| {
+            let decl = self.func_decls.len() as Decl;
+            self.func_decls.push(FuncDecl {
+                name: SmtSymbol::Name("rem".into()),
+                family: FAMILY_ARITH,
+                op: OP_REM,
+                domain: vec![SORT_INT; 2],
+                range: SORT_INT,
+                is_skolem: false,
+                small_id: 40,
+            });
+            decl
+        })
     }
 
     pub fn mk_func_decl(
@@ -1466,12 +1507,18 @@ impl AstManager {
                 "a quantifier needs a name for each variable".into(),
             ));
         }
+        if !data.patterns.is_empty() && !data.no_patterns.is_empty() {
+            return Err(SmtError::Parse(
+                "simultaneous patterns and no-patterns not supported".into(),
+            ));
+        }
         let key = TableKey::Quantifier {
             is_forall: data.is_forall,
             sorts: data.sorts.clone(),
             names: data.names.clone(),
             body: data.body,
             patterns: data.patterns.clone(),
+            no_patterns: data.no_patterns.clone(),
             weight: data.weight,
         };
         if let Some(existing) = self.table.get(&key) {
@@ -1490,7 +1537,7 @@ impl AstManager {
         let id = self.create(KIND_QUANTIFIER, -1, &[data.body], SORT_BOOL, 0, hash);
         self.table.insert(key, id);
         let bound = data
-            .patterns
+            .annotations()
             .iter()
             .fold(self.free_var_bounds[data.body as usize], |bound, pat| {
                 bound.max(self.free_var_bounds[*pat as usize])

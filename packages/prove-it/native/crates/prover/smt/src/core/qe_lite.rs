@@ -110,9 +110,8 @@ impl ElimCfg {
             let pushed = push_not_owned(m, result)?;
             result = assign_owned(m, result, pushed)?;
         }
-        let mut updated_data = data;
+        let mut updated_data = data.with_annotations(patterns.to_vec());
         updated_data.body = result;
-        updated_data.patterns = patterns.to_vec();
         let quantifier = m.mk_quantifier(updated_data)?;
         let updated = assign(m, -1, quantifier)?;
         let rewritten = self.rewriter.rewrite(m, updated)?;

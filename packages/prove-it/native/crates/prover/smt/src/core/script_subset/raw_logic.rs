@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use super::Logic;
 use crate::core::ast::{
     AstManager, Expr, FAMILY_USER, KIND_QUANTIFIER, KIND_VAR, OP_ADD, OP_DISTINCT, OP_DIV, OP_EQ,
-    OP_GE, OP_GT, OP_IDIV, OP_ITE, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB, OP_TO_INT, OP_TO_REAL,
-    OP_UMINUS, SORT_INT, SORT_REAL, Sort,
+    OP_GE, OP_GT, OP_IDIV, OP_ITE, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_REM, OP_SUB, OP_TO_INT,
+    OP_TO_REAL, OP_UMINUS, SORT_INT, SORT_REAL, Sort,
 };
 use crate::util::error::SmtError;
 
@@ -103,11 +103,11 @@ impl Logic {
         }
     }
 
-    pub(in crate::core) fn validate_expr(
+    pub(in crate::core) fn allows_expr(
         &self,
         m: &AstManager,
         root: Expr,
-    ) -> Result<(), SmtError> {
+    ) -> Result<bool, SmtError> {
         let mut seen = HashSet::new();
         let mut todo = vec![root];
         while let Some(expr) = todo.pop() {
@@ -122,7 +122,7 @@ impl Logic {
                 OP_MUL if !self.nonlinear => {
                     args.iter().filter(|a| !numeral(m, **a)).nth(1).is_none()
                 }
-                OP_DIV | OP_IDIV | OP_MOD if !self.nonlinear => numeral(m, args[1]),
+                OP_DIV | OP_IDIV | OP_MOD | OP_REM if !self.nonlinear => numeral(m, args[1]),
                 OP_EQ | OP_LE | OP_LT | OP_GT | OP_GE
                     if self.diff && matches!(m.sorts[args[0] as usize], SORT_INT | SORT_REAL) =>
                 {
@@ -137,15 +137,25 @@ impl Logic {
                 || !self.allows_ast_sort(sort)
                 || (!self.quantifiers && matches!(kind, KIND_VAR | KIND_QUANTIFIER))
             {
-                return Err(SmtError::Unsupported(
-                    "an expression outside the selected logic".into(),
-                ));
+                return Ok(false);
             }
             if kind == KIND_QUANTIFIER {
-                todo.extend(&m.get_quantifier(expr)?.patterns);
+                todo.extend(m.get_quantifier(expr)?.annotations());
             }
             todo.extend(args);
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+pub(super) fn rejected_assertions(text: &str) -> Result<Vec<usize>, String> {
+    use crate::core::smtlib_parser::{ParserMode, parse_solver_script};
+    use crate::util::rlimit::ResourceLimit;
+    use prove_decide::Limits;
+
+    let limit = ResourceLimit::new(&Limits::new(f64::INFINITY, None, None));
+    let mut manager = AstManager::new(limit);
+    let script = parse_solver_script(text, &mut manager, ParserMode::ValidateLogic, |_, _| Ok(()))
+        .map_err(|error| error.to_string())?;
+    Ok(script.rejected_assertions)
 }

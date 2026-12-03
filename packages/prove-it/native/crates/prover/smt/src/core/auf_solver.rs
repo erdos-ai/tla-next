@@ -882,6 +882,7 @@ mod tests {
                 sorts: vec![u, SORT_BOOL],
                 names: vec![SmtSymbol::Name("x".into()), SmtSymbol::Name("y".into())],
                 body,
+                no_patterns: Vec::new(),
                 patterns: Vec::new(),
                 weight: 0,
                 qid: String::new(),

@@ -104,6 +104,47 @@ fn normalize_theory(text: &str) -> String {
 }
 
 #[test]
+fn based_numerals_ship_as_their_decimal_values() {
+    let obligations = |numerals| {
+        get_module_obligations(
+            "Numerals",
+            format!(
+                "---- MODULE Numerals ----\nTHEOREM T == {numerals} = <<5, 8, 10>>\nOBVIOUS\n===="
+            ),
+            &mut |_| None,
+        )
+    };
+    let based = obligations(r"<<\b101, \o10, \h0A>>");
+    let decimal = obligations("<<5, 8, 10>>");
+    for prover in ["isabelle", "zenon", "z3"] {
+        assert_eq!(
+            encode(&based[0], prover).unwrap(),
+            encode(&decimal[0], prover).unwrap(),
+            "{prover}"
+        );
+    }
+    let limits = obligations(r"<<\h3fffffffffffffff, \h4000000000000000, \h7fffffffffffffff>>");
+    assert!(
+        collapse_whitespace(&limits[0].text)
+            .contains("<<4611686018427387903, -4611686018427387904, -1>>")
+    );
+    let overflow = get_obligations(
+        &[ObligationSource {
+            file: "Overflow.tla".into(),
+            source: r"---- MODULE Overflow ----
+THEOREM T == \h8000000000000000 = 0
+OBVIOUS
+===="
+                .into(),
+        }],
+        &mut |_| None,
+        None,
+        &mut |_| {},
+    );
+    assert!(matches!(overflow, Err(error) if error == ObligationError::proof("int_of_string")));
+}
+
+#[test]
 fn zenon_obligations_match_tlapm() {
     let fixtures = get_fixtures("zenon-encoder");
     let obligations =
@@ -180,6 +221,46 @@ fn isabelle_theories_match_tlapm() {
             "{file}"
         );
     }
+}
+
+#[test]
+fn isabelle_expands_local_definitions_and_omits_temporal_quantifier_assumptions() {
+    let obligations = get_module_obligations(
+        "IsabelleShapes",
+        r"---- MODULE IsabelleShapes ----
+CONSTANT C
+VARIABLE v
+THEOREM Local == LET A(x) == <<x, C>>
+                     B == A(C)
+                 IN B = <<C, C>>
+OBVIOUS
+THEOREM Always == (\AA x : x = v)
+OBVIOUS
+THEOREM Eventually == (\EE x : x = v)
+OBVIOUS
+THEOREM InAssume == ASSUME (\AA x : x = v) PROVE v = C
+OBVIOUS
+===="
+            .to_owned(),
+        &mut |_| None,
+    );
+    let encode_theory = |id| encode(find_obligation(&obligations, id), "isabelle");
+    let tuple = "<<(a_CONSTANTunde_Cunde_a), (a_CONSTANTunde_Cunde_a)>>";
+    assert!(encode_theory(1).unwrap().contains(&format!(
+        r#"shows "((({tuple}) = ({tuple})))"(is "PROP ?ob'1")"#
+    )));
+    for (id, operator) in [(2, r"\\AA"), (3, r"\\EE")] {
+        assert_eq!(
+            encode_theory(id),
+            Err(ObligationError::prover(format!(
+                "isabelle : unsupported operator {operator}"
+            )))
+        );
+    }
+    assert!(encode_theory(4).unwrap().contains(
+        r#"(* omitted temporal assumption : \\AA *)
+shows "(((a_VARIABLEunde_vunde_a) = (a_CONSTANTunde_Cunde_a)))"(is "PROP ?ob'4")"#,
+    ));
 }
 
 #[test]
@@ -656,4 +737,101 @@ THEOREM [x, y \in S |-> Op(S)] = S BY A
             "Encode.Flatten: Missing type annotation on '??? FACT ???'"
         ))
     );
+}
+
+#[test]
+fn labeled_sequent_hypothesis_matches_tlapm() {
+    let module = r#"---- MODULE Labeled ----
+CONSTANT P(_), Q(_)
+THEOREM ASSUME rule :: ASSUME NEW x, P(x) PROVE Q(x),
+               NEW y, P(y)
+        PROVE Q(y)
+OBVIOUS
+===="#;
+    let obligations = get_module_obligations("Labeled", module.into(), &mut |_| None);
+    let [obligation] = obligations.as_slice() else {
+        panic!("expected one obligation")
+    };
+    assert_eq!(
+        obligation.text,
+        "ASSUME NEW CONSTANT P(_),\n       NEW CONSTANT Q(_),\n       rule::ASSUME NEW CONSTANT x,\n                    P(x) \n             PROVE  Q(x) ,\n       NEW CONSTANT y,\n       P(y) \nPROVE  Q(y)\n"
+    );
+}
+
+#[test]
+fn distinguishes_literal_spellings_in_strings_and_record_fields() {
+    let source = r#"---- MODULE EscapedSymbols ----
+EXTENDS TLAPS
+THEOREM "plussign_" # "+" /\ [plussign_ |-> "+"].plussign_ = "+" BY SMT
+THEOREM "plussign_" = "+" BY SMT
+====
+"#;
+    let obligations = get_module_obligations("EscapedSymbols", source.into(), &mut |name| {
+        (name == "TLAPS").then(|| ObligationSource {
+            file: "TLAPS.tla".into(),
+            source: TLAPS_MODULE.into(),
+        })
+    });
+    for (id, expected) in [
+        (1, include_str!("fixtures/escaped-symbols.smt2")),
+        (3, include_str!("fixtures/distinct-strings.smt2")),
+    ] {
+        let actual = encode(find_obligation(&obligations, id), "smt").unwrap();
+        assert_eq!(actual, expected.trim_end());
+    }
+}
+
+#[test]
+fn fof_methods_share_case_numbering_with_z3() {
+    let module = r#"---- MODULE Fof ----
+EXTENDS Integers
+CONSTANT p, x
+Sp == TRUE (*{ by (prover:"spass") }*)
+E == TRUE (*{ by (prover:"tptp") }*)
+THEOREM (CASE p -> x) = x BY Sp
+THEOREM (CASE p -> x) = x + 2 - (-x) BY E
+THEOREM (CASE p -> x) = x \div 4 OBVIOUS
+===="#;
+    let obligations = get_module_obligations("Fof", module.into(), &mut |_| None);
+    let mut session = EncodingSession::default();
+    let mut ship = |id, method| {
+        encode_for_backend(find_obligation(&obligations, id), method, &mut session).unwrap()
+    };
+    let spass = ship(1, "spass");
+    assert!(spass.starts_with("%% Proof obligation:\n%%\t"));
+    assert!(spass.contains("(declare-fun smt__TLA____Anon__incomplete__case__error__1 () Idv)"));
+    let tptp = ship(3, "tptp");
+    assert!(tptp.starts_with("%  Proof obligation:\n% \t"));
+    let (_, script) = tptp.split_once(";; Proof obligation #3\n\n").unwrap();
+    assert_eq!(
+        script,
+        include_str!("fixtures/fof-arithmetic.smt2").trim_end()
+    );
+    let smt = ship(5, "z3");
+    assert!(smt.contains("(declare-fun smt__TLA____Anon__incomplete__case__error__3 () Idv)"));
+    assert!(smt.contains("(smt__TLA____Cast__Int 4)"));
+    assert_eq!(session.case_errors, 3);
+}
+
+#[test]
+fn fof_declares_only_arithmetic_symbols_collected_before_axiomatization() {
+    let module = r#"---- MODULE M ----
+EXTENDS Integers
+CONSTANT S, x
+THEOREM [a,b \in S |-> a] = x OBVIOUS
+THEOREM 2 \div x = 4 OBVIOUS
+===="#;
+    let obligations = get_module_obligations("M", module.into(), &mut |_| None);
+    let product = encode(&obligations[0], "spass").unwrap();
+    for index in [1, 2] {
+        assert!(product.contains(&format!(
+            "(declare-fun smt__TLA____TIntLit__{index} () Int)"
+        )));
+        assert!(product.contains(&format!(
+            "(smt__TLA____Cast__Int smt__TLA____TIntLit__{index})"
+        )));
+    }
+    let quotient = encode(&obligations[1], "tptp").unwrap();
+    assert!(quotient.contains("(declare-fun smt__TLA____TIntQuotient (Int Int) Int)"));
+    assert!(quotient.contains("(=> (> smt__y 0)"));
 }

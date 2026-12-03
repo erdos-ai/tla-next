@@ -151,9 +151,11 @@ impl<'a> Checker<'a> {
             .iter()
             .map(|(_, sort)| *sort)
             .collect();
-        if domain.iter().chain([&range]).any(|sort| {
-            !self.logic.allows(*sort) || sort.is_arithmetic() && !self.logic.arith_names
-        }) {
+        if domain
+            .iter()
+            .chain([&range])
+            .any(|sort| !self.logic.has_sort_name(*sort))
+        {
             return Err("a function definition outside the selected logic".into());
         }
         self.quantified = false;

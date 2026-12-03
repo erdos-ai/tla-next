@@ -279,6 +279,7 @@ fn th_rewriter_rewrites_as_the_typescript_does() {
                         sorts: list(fields[2]),
                         names,
                         body: number(fields[4]),
+                        no_patterns: Vec::new(),
                         patterns: list(fields[5]),
                         weight: 0,
                         qid: "q".into(),

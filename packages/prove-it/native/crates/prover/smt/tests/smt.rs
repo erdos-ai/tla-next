@@ -774,8 +774,8 @@ fn reports_the_verdict_before_model_queries() {
 #[test]
 fn preserves_a_contradiction_with_an_unused_out_of_logic_binding() {
     let text = "(set-logic UFNIA)(assert (let ((x 1.0)) false))(check-sat)";
-    // Z3 expands the let before checking the logic.
-    assert_eq!(decide_with(text, None).unwrap().verdict, Verdict::Unknown);
+    assert!(check_script(text).unwrap().dropped.is_empty());
+    assert_eq!(decide_with(text, None).unwrap().verdict, Verdict::Unsat);
 }
 
 // What the encoder writes is decided: a goal named |Goal|, a pattern, a negative numeral as
@@ -1126,78 +1126,78 @@ fn checks_real_sort_obligations_under_the_specialist_tactics() {
     let decision = decide_with(negative_quantifier, None).unwrap();
     assert_eq!(decision.verdict, Verdict::Unknown);
     assert!(decision.statistics.iter().all(|(key, _)| *key != "stop"));
-    for horn_bool in [
-        "(set-logic HORN)(declare-fun smt__r () Real)
+    for (horn_bool, expected) in [
+        ("(set-logic HORN)(declare-fun smt__r () Real)
          (declare-fun smt__p () Bool)(declare-fun smt__q () Bool)
          (assert smt__p)(assert (not smt__q))(assert (=> smt__p smt__q))
-         (check-sat)",
-        "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)(declare-fun smt__p (Idv) Bool)
+         (check-sat)", Verdict::Unsat),
+        ("(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)(declare-fun smt__p (Idv) Bool)
          (assert (forall ((smt__x Idv)) (smt__p smt__x)))
-         (assert (forall ((smt__x Idv)) (not (smt__p smt__x))))(check-sat)",
-        "(set-logic HORN)(declare-fun smt__p (Real) Bool)
-         (assert (smt__p 1.5))(assert (not (smt__p 1.5)))(check-sat)",
-        "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
+         (assert (forall ((smt__x Idv)) (not (smt__p smt__x))))(check-sat)", Verdict::Unsat),
+        ("(set-logic HORN)(declare-fun smt__p (Real) Bool)
+         (assert (smt__p 1.5))(assert (not (smt__p 1.5)))(check-sat)", Verdict::Unsat),
+        ("(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
          (declare-fun smt__p (Idv) Bool)(declare-fun smt__q (Idv) Bool)
          (assert (forall ((smt__x Idv)) (smt__p smt__x)))
          (assert (forall ((smt__x Idv)) (smt__q smt__x)))
-         (assert (forall ((smt__x Idv)) (not (or (smt__p smt__x) (smt__q smt__x)))))(check-sat)",
-        "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
+         (assert (forall ((smt__x Idv)) (not (or (smt__p smt__x) (smt__q smt__x)))))(check-sat)", Verdict::Unsat),
+        ("(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
          (declare-fun smt__p (Idv) Bool)(declare-fun smt__q (Idv) Bool)
          (assert (forall ((smt__x Idv)) (smt__p smt__x)))
          (assert (forall ((smt__x Idv)) (smt__q smt__x)))
-         (assert (forall ((smt__x Idv)) (=> (smt__p smt__x) (not (smt__q smt__x)))))(check-sat)",
-        "(set-logic HORN)(declare-fun smt__r () Real)
+         (assert (forall ((smt__x Idv)) (=> (smt__p smt__x) (not (smt__q smt__x)))))(check-sat)", Verdict::Unsat),
+        ("(set-logic HORN)(declare-fun smt__r () Real)
          (declare-fun smt__p () Bool)(declare-fun smt__q () Bool)
          (assert smt__p)(assert (not smt__q))(assert (=> smt__p smt__q))
-         (assert (or true smt__p smt__q))(check-sat)",
-        "(set-logic HORN)(declare-fun smt__r () Real)
+         (assert (or true smt__p smt__q))(check-sat)", Verdict::Unsat),
+        ("(set-logic HORN)(declare-fun smt__r () Real)
          (declare-fun smt__p () Bool)(declare-fun smt__q () Bool)
-         (assert (and false (or smt__p smt__q)))(check-sat)",
-        "(set-logic HORN)(declare-fun smt__r () Real)
-         (declare-fun smt__p () Bool)(declare-fun smt__q () Bool)
-         (assert smt__p)(assert (not smt__q))(assert (=> smt__p smt__q))
-         (assert (or smt__p smt__p))(check-sat)",
-        "(set-logic HORN)(declare-fun smt__r () Real)
+         (assert (and false (or smt__p smt__q)))(check-sat)", Verdict::Unsat),
+        ("(set-logic HORN)(declare-fun smt__r () Real)
          (declare-fun smt__p () Bool)(declare-fun smt__q () Bool)
          (assert smt__p)(assert (not smt__q))(assert (=> smt__p smt__q))
-         (assert (or (not smt__p) smt__p smt__q))(check-sat)",
-        "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
+         (assert (or smt__p smt__p))(check-sat)", Verdict::Unknown),
+        ("(set-logic HORN)(declare-fun smt__r () Real)
+         (declare-fun smt__p () Bool)(declare-fun smt__q () Bool)
+         (assert smt__p)(assert (not smt__q))(assert (=> smt__p smt__q))
+         (assert (or (not smt__p) smt__p smt__q))(check-sat)", Verdict::Unknown),
+        ("(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
          (declare-fun smt__p (Idv) Bool)(declare-fun smt__q () Bool)
          (assert smt__q)(assert (=> smt__q (forall ((smt__x Idv)) (smt__p smt__x))))
-         (assert (forall ((smt__x Idv)) (not (smt__p smt__x))))(check-sat)",
-        "(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
+         (assert (forall ((smt__x Idv)) (not (smt__p smt__x))))(check-sat)", Verdict::Unknown),
+        ("(set-logic HORN)(declare-sort Idv 0)(declare-fun smt__r () Real)
          (declare-fun smt__p (Idv) Bool)(declare-fun smt__q () Bool)
          (assert (forall ((smt__x Idv)) (smt__p smt__x)))(assert (not smt__q))
-         (assert (=> (exists ((smt__x Idv)) (smt__p smt__x)) smt__q))(check-sat)",
+         (assert (=> (exists ((smt__x Idv)) (smt__p smt__x)) smt__q))(check-sat)", Verdict::Unsat),
     ] {
         let decision = decide_with(horn_bool, None).unwrap();
-        assert_eq!(decision.verdict, Verdict::Unsat, "{horn_bool}");
+        assert_eq!(decision.verdict, expected, "{horn_bool}");
         assert!(
             decision.statistics.iter().all(|(key, _)| *key != "stop"),
             "{horn_bool}"
         );
     }
-    for horn_arith in [
-        "(set-logic HORN)(declare-fun smt__p (Real) Bool)
+    for (horn_arith, expected) in [
+        ("(set-logic HORN)(declare-fun smt__p (Real) Bool)
          (assert (forall ((smt__x Real)) (=> (> smt__x 0) (smt__p smt__x))))
-         (assert (not (smt__p 1.0)))(check-sat)",
-        "(set-logic HORN)(declare-fun smt__p (Real) Bool)
+         (assert (not (smt__p 1.0)))(check-sat)", Verdict::Unsat),
+        ("(set-logic HORN)(declare-fun smt__p (Real) Bool)
          (assert (smt__p 1.0))
          (assert (forall ((smt__x Real)) (=> (and (> smt__x 0) (smt__p smt__x)) (smt__p (+ smt__x 1)))))
-         (assert (not (smt__p 2.0)))(check-sat)",
-        "(set-logic HORN)(declare-fun smt__p (Real) Bool)
+         (assert (not (smt__p 2.0)))(check-sat)", Verdict::Unsat),
+        ("(set-logic HORN)(declare-fun smt__p (Real) Bool)
          (assert (forall ((smt__x Real)) (=> (> (ite (> smt__x 0) smt__x (- smt__x)) 0) (smt__p smt__x))))
-         (assert (not (smt__p 1.0)))(check-sat)",
-        "(set-logic HORN)(declare-fun smt__p (Real) Bool)(declare-fun smt__q (Real) Bool)
+         (assert (not (smt__p 1.0)))(check-sat)", Verdict::Unsat),
+        ("(set-logic HORN)(declare-fun smt__p (Real) Bool)(declare-fun smt__q (Real) Bool)
          (assert (forall ((smt__x Real)) (ite (> smt__x 0) (smt__p smt__x) (smt__q smt__x))))
-         (assert (not (smt__p 1.0)))(check-sat)",
+         (assert (not (smt__p 1.0)))(check-sat)", Verdict::Unknown),
     ] {
         let check = check_smt(
             horn_arith,
             ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)),
         )
         .unwrap();
-        assert_eq!(check.verdict, Verdict::Unsat, "{horn_arith}");
+        assert_eq!(check.verdict, expected, "{horn_arith}");
     }
     let wide_decls = (0..65)
         .map(|i| format!("(declare-fun smt__p{i} () Bool)"))
@@ -1281,5 +1281,392 @@ fn checks_coercions_in_real_function_applications() {
         let text = format!("(set-logic {logic}){body}(check-sat)");
         assert_eq!(check_script(&text).unwrap().dropped.len(), dropped);
         assert_eq!(decide_with(&text, None).unwrap().verdict, verdict);
+    }
+}
+
+#[test]
+fn checks_expanded_arithmetic_and_specialist_logics_as_z3_4_8_9_does() {
+    for (logic, body, expected, errors) in [
+        (
+            "QF_IDL",
+            "(declare-const x Int)
+             (declare-const y Int)
+             (assert (<= (- x y) 0))
+             (assert (< y x))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "QF_IDL",
+            "(declare-const x Int)
+             (declare-const y Int)
+             (assert (< (+ x y) (+ x y)))",
+            Verdict::Sat,
+            1,
+        ),
+        (
+            "QF_RDL",
+            "(declare-const x Real)
+             (declare-const y Real)
+             (assert (<= (- (+ x x) (+ y y)) 0))
+             (assert (< y x))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "QF_UFIDL",
+            "(declare-fun f (Int) Int)
+             (declare-const x Int)
+             (assert (< (+ (f x) 3) (f x)))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "QF_IDL",
+            "(declare-const x Int)
+             (declare-const y Int)
+             (declare-const p Bool)
+             (assert (< (ite p x y) x))
+             (assert (<= x y))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "QF_LRA",
+            "(declare-const x Real)
+             (define-fun scale ((a Real) (b Real)) Real (* a b))
+             (assert (< (scale x 2) (+ x x)))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "QF_LRA",
+            "(declare-const x Real)
+             (define-fun scale ((a Real) (b Real)) Real (* a b))
+             (assert (< (scale x x) 0))",
+            Verdict::Sat,
+            1,
+        ),
+        (
+            "QF_NRA",
+            "(declare-const x Real)
+             (define-fun scale ((a Real) (b Real)) Real (* a b))
+             (assert (< (scale x x) 0))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "UFLRA",
+            "(declare-const x Real)
+             (assert (let ((a (+ x 1)) (b 1)) (< (* b a) (+ x 1))))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "AUFLIRA",
+            "(declare-const x Real)
+             (define-fun twice ((a Real)) Real (* a 2))
+             (assert (let ((k 1)) (< (twice x) (* (+ k k) x))))",
+            Verdict::Sat,
+            1,
+        ),
+        (
+            "AUFLIRA",
+            "(declare-const x Real)
+             (assert (let ((k 1)) (< (* k x) x)))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "QF_LRA",
+            "(declare-const x Real)
+             (push 1)
+             (assert (< (* x x) 0))
+             (pop 1)
+             (define-fun f ((n Real)) Real n)
+             (assert (< (f x) x))",
+            Verdict::Unsat,
+            1,
+        ),
+        ("QF_LRA", "(assert (< (abs (- 1.5)) 0))", Verdict::Unsat, 0),
+        (
+            "QF_LRA",
+            "(declare-const x Real)
+             (assert (or (xor (and (< (+ (* x)) x)))))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "QF_NRA",
+            "(declare-const x Real)
+             (assert (not (distinct (abs x))))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "AUFLIRA",
+            "(assert (distinct (div 19 3 2) 3))
+             (assert (distinct (/ 24.0 2.0 3.0) 4.0))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "AUFLIRA",
+            "(assert (distinct (to_int 1) 1))
+             (assert (distinct (to_real 1.5) 1.0))
+             (assert (not (is_int 1)))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "AUFLIRA",
+            "(declare-const p Bool)
+             (assert (distinct (ite p 1 1.0) 1.0))",
+            Verdict::Unsat,
+            0,
+        ),
+        ("QF_LRA", "(assert (= (to_real 1.0) 0.0))", Verdict::Sat, 1),
+        (
+            "HORN",
+            "(declare-fun p (Int) Bool)
+             (assert (forall ((x Int)) (=> (> x 0) (p x))))
+             (assert (not (p 1)))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "HORN",
+            "(declare-const x Int)
+             (assert (= x 1))",
+            Verdict::Unknown,
+            0,
+        ),
+        (
+            "QF_FD",
+            "(declare-sort U 0)
+             (declare-const x U)
+             (declare-const y U)
+             (assert (distinct x y))",
+            Verdict::Unknown,
+            0,
+        ),
+        (
+            "QF_FD",
+            "(declare-const x Int)
+             (assert (> x 0))",
+            Verdict::Unknown,
+            0,
+        ),
+        (
+            "QF_FD",
+            "(declare-const x Int)
+             (assert (> x 0))
+             (assert (< x 3))",
+            Verdict::Sat,
+            0,
+        ),
+        (
+            "QF_FD",
+            "(declare-const x Int)
+             (assert (= x 1))",
+            Verdict::Sat,
+            0,
+        ),
+        (
+            "AUFLIRA",
+            "(assert (distinct (rem (- 7) 3) 2))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "UFNIA",
+            "(assert (distinct (rem 7 (- 3)) (- 1)))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "QF_LIA",
+            "(declare-const x Int)
+             (assert (distinct (rem x (- 3)) (- (mod x (- 3)))))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "QF_LIA",
+            "(declare-const x Int)
+             (assert (distinct (rem x 1) 0))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "AUFLIRA",
+            "(declare-const x Int)
+             (declare-const y Int)
+             (assert (distinct (rem x y) (rem x y)))",
+            Verdict::Sat,
+            1,
+        ),
+        (
+            "QF_FD",
+            "(declare-const x Int)
+             (assert (distinct (is_int x) (is_int x)))",
+            Verdict::Sat,
+            1,
+        ),
+        (
+            "QF_LIA",
+            "(declare-const x Int)
+             (assert (distinct (is_int x) (is_int x)))",
+            Verdict::Sat,
+            1,
+        ),
+        (
+            "HORN",
+            "(declare-const p Bool)
+             (declare-const q Bool)
+             (assert (ite q p (not p)))",
+            Verdict::Unknown,
+            0,
+        ),
+        (
+            "HORN",
+            "(declare-const p Bool)
+             (declare-const q Bool)
+             (assert (or p q))",
+            Verdict::Unknown,
+            0,
+        ),
+        (
+            "QF_FD",
+            "(declare-const x Int)
+             (assert (and (> x 2) (< x 1)))",
+            Verdict::Unknown,
+            0,
+        ),
+        (
+            "QF_FD",
+            "(declare-const x Int)
+             (assert (< 1 x))
+             (assert (not (< 3 x)))",
+            Verdict::Sat,
+            0,
+        ),
+        (
+            "QF_FD",
+            "(declare-const x Int)
+             (assert (>= x (- 3)))
+             (assert (<= x (- 2)))",
+            Verdict::Sat,
+            0,
+        ),
+        (
+            "QF_NRA",
+            "(assert (let ((k (forall ((x Real)) (> x 0)))) false))",
+            Verdict::Unsat,
+            0,
+        ),
+        (
+            "QF_NRA",
+            "(assert (forall ((x Real)) (> x 0)))(assert (let ((x 1)) (< x 0)))",
+            Verdict::Unsat,
+            1,
+        ),
+        (
+            "QF_NRA",
+            "(define-fun q ((r Real)) Bool (forall ((x Real)) (< x r)))(assert (q 0))",
+            Verdict::Sat,
+            1,
+        ),
+    ] {
+        let script = format!("(set-logic {logic}){body}(check-sat)");
+        let decision = decide_with(&script, None).unwrap();
+        assert_eq!(decision.verdict, expected, "{script}");
+        assert!(
+            decision.statistics.iter().all(|(key, _)| *key != "stop"),
+            "{script}"
+        );
+        assert_eq!(
+            check_script(&script).unwrap().dropped.len(),
+            errors,
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn finite_domain_bounds_do_not_cross_incremental_flushes() {
+    let script = "(set-logic QF_FD)(declare-const x Int)
+                  (assert (> x 0))(push 1)(assert (< x 3))(check-sat)";
+    assert_eq!(decide_with(script, None).unwrap().verdict, Verdict::Unknown);
+}
+
+#[test]
+fn declines_uncalibrated_resource_limits_on_new_arithmetic_forms() {
+    for (steps, term) in [
+        (6, "(rem 5 2)"),
+        (20, "(abs x)"),
+        (8, "(+ x)"),
+        (14, "(div x 2 3)"),
+    ] {
+        let script = format!(
+            "(set-option :rlimit {steps})(set-logic UFNIA)
+            (declare-const x Int)(assert (= x 3))(assert (= {term} 20))(check-sat)"
+        );
+        let decision = decide_with(&script, None).unwrap();
+        assert_eq!(decision.verdict, Verdict::Unknown);
+        assert!(
+            decision
+                .statistics
+                .contains(&("stop", Statistic::Text("unsupported".into())))
+        );
+    }
+}
+
+#[test]
+fn horn_accepts_unary_arithmetic_and_remainder() {
+    for term in ["(rem 5 2)", "(+ 3)"] {
+        let script = format!("(set-logic HORN)(assert (= {term} 2))(check-sat)");
+        let decision = decide_with(&script, None).unwrap();
+        assert_eq!(decision.verdict, Verdict::Unsat);
+        assert!(decision.statistics.iter().all(|(key, _)| *key != "stop"));
+    }
+}
+
+#[test]
+fn specialist_and_rejected_commands_decline_uncalibrated_script_limits() {
+    for (logic, body) in [
+        (
+            "QF_FD",
+            "(declare-const x Int)(assert (>= x 1))(assert (<= x 2))",
+        ),
+        (
+            "QF_LRA",
+            "(declare-const x Real)(define-fun scale ((a Real) (b Real)) Real (* a b))(assert (< (scale x x) 0))",
+        ),
+        (
+            "UFNIA",
+            "(declare-const x Int)(assert (= x 3))(assert (= (ite false x 0.5) 20))",
+        ),
+        (
+            "UFNIA",
+            "(declare-const x Int)(assert (= x 3))(assert (is_int x))",
+        ),
+    ] {
+        let script = format!("(set-option :rlimit 1)(set-logic {logic}){body}(check-sat)");
+        let decision = decide_with(&script, None).unwrap();
+        assert_eq!(decision.verdict, Verdict::Unknown, "{script}");
+        assert!(
+            decision
+                .statistics
+                .contains(&("stop", Statistic::Text("unsupported".into())))
+        );
+        let limits = Limits::new(f64::INFINITY, None, None);
+        assert!(
+            matches!(
+                check_smt(&script, ResourceLimit::new(&limits)),
+                Err(SmtError::Unsupported(_))
+            ),
+            "{script}"
+        );
     }
 }

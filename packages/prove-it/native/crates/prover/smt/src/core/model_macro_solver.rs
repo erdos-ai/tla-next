@@ -25,7 +25,7 @@ pub struct CondMacro {
     pub is_ineq: bool,
     pub is_satisfy_atom: bool,
     pub is_hint: bool,
-    pub weight: i32,
+    pub weight: u32,
 }
 
 pub type Infos = HashMap<Expr, QuantifierInfo>;
@@ -214,7 +214,7 @@ struct Collector<'a> {
     num_decls: usize,
     clause: Option<Vec<Expr>>,
     candidates: Vec<CondMacro>,
-    weight: i32,
+    weight: u32,
 }
 
 fn collect_candidates(
@@ -224,7 +224,7 @@ fn collect_candidates(
 ) -> Result<Vec<CondMacro>, SmtError> {
     let data = m.get_quantifier(quantifier)?;
     let body = data.body;
-    let weight = data.weight;
+    let weight = data.weight as u32;
     let num_decls = data.sorts.len();
     let is_clause = is_literal(m, body)
         || (m.get_op(body) == OP_OR && m.every_arg(body, |arg, _| is_literal(m, arg)));
@@ -1028,7 +1028,7 @@ fn non_auf_macro_solver(
                 continue;
             }
             if is_unconditional(m, macro_)
-                && (!info.is_auf || macro_.weight >= solve.force_template)
+                && (!info.is_auf || macro_.weight >= solve.force_template as u32)
             {
                 full_macros.insert(macro_.decl, (*macro_, *quantifier));
                 cond_macros.remove(&macro_.decl);

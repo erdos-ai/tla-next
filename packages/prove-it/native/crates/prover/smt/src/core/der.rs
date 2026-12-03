@@ -340,13 +340,12 @@ impl Der {
         m.inc_ref(combined);
         let body = self.subst.apply(m, combined, &self.subst_map.items)?;
         let mut patterns = Vec::new();
-        for pattern in &data.patterns {
+        for pattern in data.annotations() {
             patterns.push(self.subst.apply(m, *pattern, &self.subst_map.items)?);
         }
         let result = m.mk_quantifier(QuantifierData {
             body,
-            patterns: patterns.clone(),
-            ..data.clone()
+            ..data.clone().with_annotations(patterns.clone())
         })?;
         for pattern in patterns {
             m.release_later(pattern)?;

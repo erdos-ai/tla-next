@@ -66,7 +66,7 @@ impl ExprSafeReplace {
             let mut body = None;
             if let Some(root) = scope.pending.take() {
                 let result = scope.replace.cached_result(m, root)?;
-                if scope.patterns.len() == data.patterns.len() {
+                if scope.patterns.len() == data.annotations().len() {
                     body = Some(result);
                 } else {
                     if scope.pattern != -1 {
@@ -76,7 +76,7 @@ impl ExprSafeReplace {
                     scope.patterns.push(m, result);
                 }
             }
-            if let Some(&next) = data.patterns.get(scope.patterns.len()) {
+            if let Some(&next) = data.annotations().get(scope.patterns.len()) {
                 scope.start(m, next, &mut todo);
                 continue;
             }
@@ -207,7 +207,7 @@ impl ExprSafeReplace {
                     return Ok(Some(current));
                 }
                 let mut pending = false;
-                for child in std::iter::once(data.body).chain(data.patterns.iter().copied()) {
+                for child in std::iter::once(data.body).chain(data.annotations().iter().copied()) {
                     if pending || !self.cache.contains_key(&child) {
                         todo.push(child);
                         pending = true;
@@ -219,7 +219,7 @@ impl ExprSafeReplace {
                 let body = self.cache[&data.body];
                 m.inc_ref(body);
                 let mut patterns = RefVector::new();
-                for pattern in &data.patterns {
+                for pattern in data.annotations() {
                     patterns.push(m, self.cache[pattern]);
                 }
                 self.finish_quantifier(m, current, data, body, &mut patterns)?;
@@ -276,8 +276,7 @@ impl ExprSafeReplace {
     ) -> Result<(), SmtError> {
         let result = m.mk_quantifier(QuantifierData {
             body,
-            patterns: patterns.items.clone(),
-            ..data
+            ..data.with_annotations(patterns.items.clone())
         })?;
         self.refs.push(m, result);
         self.cache.insert(quantifier, result);

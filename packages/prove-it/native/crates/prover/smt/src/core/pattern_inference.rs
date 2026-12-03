@@ -48,6 +48,7 @@ pub struct InferredPatterns {
 #[derive(Clone, Debug)]
 pub struct PatternInference {
     candidates: RefVector,
+    excluded: HashSet<Expr>,
     candidate_infos: HashMap<Expr, Rc<CandidateInfo>>,
     num_bindings: usize,
     is_arith_forbidden: bool,
@@ -65,6 +66,7 @@ impl PatternInference {
     pub fn new() -> PatternInference {
         PatternInference {
             candidates: RefVector::new(),
+            excluded: HashSet::new(),
             candidate_infos: HashMap::new(),
             num_bindings: 0,
             is_arith_forbidden: true,
@@ -210,7 +212,7 @@ impl PatternInference {
         free_vars: OrderedSet<i32>,
         size: f64,
     ) {
-        if self.candidate_infos.contains_key(&expr) {
+        if self.excluded.contains(&expr) || self.candidate_infos.contains_key(&expr) {
             return;
         }
         self.candidate_infos.insert(
@@ -480,10 +482,28 @@ impl PatternInference {
         body: Expr,
         weight: i32,
     ) -> Result<InferredPatterns, SmtError> {
+        self.infer_with_exclusions(m, num_bindings, body, weight, &[])
+    }
+
+    pub(super) fn infer_with_exclusions(
+        &mut self,
+        m: &mut AstManager,
+        num_bindings: usize,
+        body: Expr,
+        weight: i32,
+        excluded: &[Expr],
+    ) -> Result<InferredPatterns, SmtError> {
+        self.excluded.clear();
+        self.excluded.extend(excluded);
         self.is_arith_forbidden = true;
         self.is_nested_arith_only = true;
         self.is_blocking_loop_patterns = true;
-        let patterns = self.mk_patterns(m, num_bindings, body)?;
+        let mut patterns = self.mk_patterns(m, num_bindings, body)?;
+        if patterns.is_empty() && !excluded.is_empty() {
+            self.excluded.clear();
+            patterns = self.mk_patterns(m, num_bindings, body)?;
+            self.excluded.extend(excluded);
+        }
         if !patterns.is_empty() {
             return Ok(InferredPatterns { patterns, weight });
         }
@@ -517,9 +537,47 @@ impl PatternInference {
         num_bindings: usize,
         body: Expr,
     ) -> Result<Vec<Expr>, SmtError> {
+        self.excluded.clear();
         self.is_arith_forbidden = false;
         self.is_nested_arith_only = true;
         self.is_blocking_loop_patterns = true;
         self.mk_patterns(m, num_bindings, body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::smtlib_parser::parse_smtlib;
+    use crate::util::rlimit::ResourceLimit;
+    use prove_decide::Limits;
+
+    #[test]
+    fn excluded_candidates_and_fallback_match_z3_4_8_9() {
+        for (attrs, expected) in [
+            (":no-pattern (p x)", vec!["(q (:var 0))"]),
+            (
+                ":no-pattern (p x) :no-pattern (q x)",
+                vec!["(p (:var 0))", "(q (:var 0))"],
+            ),
+        ] {
+            let script = format!(
+                "(set-logic UFNIA)(declare-sort U 0)(declare-fun p (U) Bool)(declare-fun q (U) Bool)
+                 (assert (forall ((x U)) (! (or (p x) (q x)) {attrs} :qid chooseq)))"
+            );
+            let mut m =
+                AstManager::new(ResourceLimit::new(&Limits::new(f64::INFINITY, None, None)));
+            let parsed = parse_smtlib(&script, &mut m, |_, _| Ok(())).unwrap();
+            let q = m.get_quantifier(parsed.assertions[0]).unwrap().clone();
+            let inferred = PatternInference::new()
+                .infer_with_exclusions(&mut m, q.sorts.len(), q.body, q.weight, &q.no_patterns)
+                .unwrap();
+            let terms: Vec<_> = inferred
+                .patterns
+                .iter()
+                .map(|p| m.to_string(m.get_arg(*p, 0)))
+                .collect();
+            assert_eq!(terms, expected);
+        }
     }
 }

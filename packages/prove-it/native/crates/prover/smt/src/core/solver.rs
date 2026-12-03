@@ -11,7 +11,7 @@ use crate::core::quant_tactics::{
     apply_ufnia_tactic, initial_goal,
 };
 use crate::core::script_subset::{Tactic, check_first_query, check_script};
-use crate::core::smtlib_parser::parse_solver_script;
+use crate::core::smtlib_parser::{ParserMode, parse_solver_script};
 use crate::util::error::SmtError;
 use crate::util::lbool::LBool;
 use crate::util::rlimit::{ResourceLimit, StopReason};
@@ -26,8 +26,8 @@ pub struct SmtCheck {
 /// limit of the manager, which the caller may keep a clone of to read its count.
 pub fn check_smt(text: &str, limit: ResourceLimit) -> Result<SmtCheck, SmtError> {
     match check_first_query(text) {
-        Ok(script) => check_with_tactic(&script.text, limit, true, false, script.real_tactic),
-        Err(_) => check_with_tactic(text, limit, true, true, None),
+        Ok(script) => check_with_tactic(&script.text, limit, true, ParserMode::Default),
+        Err(_) => check_with_tactic(text, limit, true, ParserMode::ValidateLogic),
     }
 }
 
@@ -35,8 +35,7 @@ fn check_with_tactic(
     text: &str,
     limit: ResourceLimit,
     try_small_goal: bool,
-    validate_logic: bool,
-    real_tactic: Option<Tactic>,
+    mode: ParserMode,
 ) -> Result<SmtCheck, SmtError> {
     let mut manager = AstManager::new(limit.clone());
     // combined_solver gives each assertion to the incremental smt kernel as well, which rewrites
@@ -45,10 +44,20 @@ fn check_with_tactic(
     // solver::assert_expr counts one for each assertion.
     let mut incremental = AssertedFormulas::new(&manager);
     manager.limit.inc();
-    let problem = parse_solver_script(text, &mut manager, validate_logic, |manager, assertion| {
+    let problem = parse_solver_script(text, &mut manager, mode, |manager, assertion| {
         manager.limit.inc();
         incremental.assert_expr(manager, assertion)
     })?;
+    if problem.has_rlimit && mode == ParserMode::ValidateLogic {
+        return Err(SmtError::Unsupported(
+            "rlimit for a script outside the resource-counted subset".into(),
+        ));
+    }
+    if problem.has_rlimit && problem.unmetered_annotations {
+        return Err(SmtError::Unsupported(
+            "rlimit for labels or negative quantifier patterns".into(),
+        ));
+    }
     if !problem.has_check_sat {
         return Ok(SmtCheck {
             verdict: Verdict::Unknown,
@@ -59,12 +68,12 @@ fn check_with_tactic(
         problem.tactic,
         Tactic::Auflia | Tactic::Quantified | Tactic::Qflra
     );
-    let (goal, zero_cost) = match real_tactic.unwrap_or(problem.tactic) {
+    let (goal, zero_cost) = match problem.tactic {
         tactic @ (Tactic::Qffd | Tactic::Horn) => {
             let goal = if tactic == Tactic::Horn {
                 apply_horn_tactic(&mut manager, &problem.assertions)?
             } else {
-                apply_qffd_tactic(&mut manager, &problem.assertions)?
+                apply_qffd_tactic(&mut manager, &problem.assertions, problem.fd_scope_boundary)?
             };
             let Some(goal) = goal else {
                 return Ok(SmtCheck {
@@ -118,7 +127,7 @@ fn check_with_tactic(
     let result = context.search()?;
     if context.qmanager.qi_queue.zero_cost && result == LBool::Undef {
         drop(context);
-        return check_with_tactic(text, limit, false, validate_logic, real_tactic);
+        return check_with_tactic(text, limit, false, mode);
     }
     Ok(SmtCheck {
         verdict: match result {
@@ -175,27 +184,26 @@ pub fn decide_smt(text: &str, limits: &Limits) -> Result<Decision, SmtError> {
             .rlimit
             .map_or_else(|| limits.clone(), |steps| limits.with_step_limit(steps)),
     );
-    let verdict =
-        match check_with_tactic(&script.text, limit.clone(), true, false, script.real_tactic) {
-            Ok(check) => {
-                set_statistic(
-                    &mut statistics,
-                    "instances",
-                    Statistic::Count(u64::from(check.num_instances)),
-                );
-                check.verdict
-            }
-            Err(SmtError::Canceled) => Verdict::Unknown,
-            Err(SmtError::Unsupported(_)) => {
-                set_statistic(
-                    &mut statistics,
-                    "stop",
-                    Statistic::Text("unsupported".into()),
-                );
-                Verdict::Unknown
-            }
-            Err(error) => return Err(error),
-        };
+    let verdict = match check_with_tactic(&script.text, limit.clone(), true, ParserMode::Tlapm) {
+        Ok(check) => {
+            set_statistic(
+                &mut statistics,
+                "instances",
+                Statistic::Count(u64::from(check.num_instances)),
+            );
+            check.verdict
+        }
+        Err(SmtError::Canceled) => Verdict::Unknown,
+        Err(SmtError::Unsupported(_)) => {
+            set_statistic(
+                &mut statistics,
+                "stop",
+                Statistic::Text("unsupported".into()),
+            );
+            Verdict::Unknown
+        }
+        Err(error) => return Err(error),
+    };
     set_statistic(&mut statistics, "steps", Statistic::Count(limit.count()));
     if let Some(reason) = limit.stop_reason() {
         // The finite models explored by MBQI depend on Z3's AST population and table order.

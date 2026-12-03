@@ -647,6 +647,7 @@ mod tests {
                         .collect(),
                     body,
                     patterns: Vec::new(),
+                    no_patterns: Vec::new(),
                     weight: 0,
                     qid: String::new(),
                 })

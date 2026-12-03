@@ -372,6 +372,7 @@ fn the_rewriters_rewrite_as_the_typescript_does() {
                         sorts: list(fields[2]),
                         names,
                         body: number(fields[4]),
+                        no_patterns: Vec::new(),
                         patterns: list(fields[5]),
                         weight: 0,
                         qid: "q".into(),
@@ -616,6 +617,7 @@ fn nested_substitution_shifts_free_variables_in_bodies_and_patterns() {
                 names: vec![SmtSymbol::Number(0)],
                 sorts: vec![SORT_BOOL],
                 body: expr,
+                no_patterns: Vec::new(),
                 patterns: if index == 0 {
                     vec![pattern]
                 } else {
@@ -651,6 +653,7 @@ fn free_variable_caches_distinguish_binder_offsets_above_sixty_three() {
             sorts: vec![SORT_BOOL; 64],
             names: vec![SmtSymbol::Number(0); 64],
             body: repeated,
+            no_patterns: Vec::new(),
             patterns: vec![],
             qid: String::new(),
             weight: 1,

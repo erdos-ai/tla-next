@@ -61,6 +61,19 @@ fn get_builtin(name: &str) -> Option<Builtin> {
     })
 }
 
+fn numeral_text(text: &str) -> Result<String> {
+    let (radix, digits) = match text.as_bytes() {
+        [b'\\', b'b', ..] => (2, &text[2..]),
+        [b'\\', b'o', ..] => (8, &text[2..]),
+        [b'\\', b'h', ..] => (16, &text[2..]),
+        _ => return Ok(text.to_owned()),
+    };
+    let value =
+        i64::from_str_radix(digits, radix).map_err(|_| ObligationError::proof("int_of_string"))?;
+    // OCaml interprets a based literal as an unsigned 63-bit bit pattern.
+    Ok(((value << 1) >> 1).to_string())
+}
+
 fn get_canonical_name(name: &str) -> String {
     lookup_operator(name).name
 }
@@ -613,7 +626,7 @@ impl Source {
         let modal = |is_box: bool| if is_box { Modal::Box } else { Modal::Dia };
         Ok(match &expression.kind {
             ast::ExpressionKind::Number { text, .. } => at_location(ExprCore::Num {
-                integer: text.to_string(),
+                integer: numeral_text(text)?,
                 fraction: String::new(),
             }),
             ast::ExpressionKind::Decimal { text } => {
@@ -1229,20 +1242,16 @@ impl Source {
                 .map(|assumption| {
                     let expression = match assumption {
                         ast::Assumed::NewSymbol(symbol) => return self.convert_new_symbol(symbol),
-                        ast::Assumed::AssumeProve(assume_prove) => located(
-                            ExprCore::Sequent {
-                                sequent: self.convert_assume_prove(assume_prove)?,
-                            },
-                            Some(self.get_locus(&assume_prove.location)),
-                        ),
+                        ast::Assumed::AssumeProve(body) => self.convert_nested_sequent(body)?,
                         ast::Assumed::Expression(expression) => {
                             self.convert_fact_label(expression)?
                         }
-                        ast::Assumed::Label { .. } => {
-                            return Err(ObligationError::unsupported(
-                                "labeled ASSUME/PROVE in proof obligations",
-                            ));
-                        }
+                        ast::Assumed::Label {
+                            name,
+                            body,
+                            location,
+                            ..
+                        } => self.label_fact(name, self.convert_nested_sequent(body)?, location),
                     };
                     let location = expression.location.clone();
                     Ok(get_fact(
@@ -1257,8 +1266,15 @@ impl Source {
         })
     }
 
-    /// A labeled hypothesis is an Xlabel without parameters, not an Nlabel like a labeled
-    /// expression.
+    fn convert_nested_sequent(&self, body: &ast::AssumeProve) -> Result<Expr> {
+        Ok(located(
+            ExprCore::Sequent {
+                sequent: self.convert_assume_prove(body)?,
+            },
+            Some(self.get_locus(&body.location)),
+        ))
+    }
+
     fn convert_fact_label(&self, expression: &ast::Expr) -> Result<Expr> {
         let ast::ExpressionKind::Label {
             name, params, body, ..
@@ -1269,17 +1285,24 @@ impl Source {
         if !params.is_empty() {
             return self.convert_expression(expression, false);
         }
-        let location = self.get_locus(&expression.location);
-        Ok(located(
+        Ok(self.label_fact(
+            name,
+            self.convert_expression(body, false)?,
+            &expression.location,
+        ))
+    }
+
+    fn label_fact(&self, name: &str, expression: Expr, location: &ast::Location) -> Expr {
+        located(
             ExprCore::Parens {
-                expression: self.convert_expression(body, false)?,
+                expression,
                 form: ParenForm::Xlabel {
                     label: name.to_string(),
                     indices: Vec::new(),
                 },
             },
-            Some(location),
-        ))
+            Some(self.get_locus(location)),
+        )
     }
 
     fn convert_fact(&self, fact: &ast::Fact) -> Result<Expr> {

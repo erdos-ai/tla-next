@@ -11,7 +11,7 @@ use crate::prep::methods::{Method, find_methods};
 use crate::prep::normalize::{flatten, normalize_expand};
 use crate::printer::{format_obligation, print_sequent};
 use crate::ptl::encode::encode_ptl;
-use crate::smt::encode::encode_smt;
+use crate::smt::encode::{SmtSolver, encode_smt, encode_smt_for_solver};
 use crate::smt::rewrite::EncodingSession;
 use crate::zenon::encode::encode_zenon;
 
@@ -54,12 +54,12 @@ pub fn smt_logic_line(
     Ok(1 + printed.lines().count() + usize::from(has_rlimit) + 4 + 1)
 }
 
-/// Whether `prover` receives Smtlib.pp_print_obligation's text, as the methods of Prep's
-/// gen_smt_solve that Prove It encodes for do: the default solver, Z3, CVC4 (the method `cvc3`),
-/// Yices and veriT. Each of their encodings runs Encode.Standardize, which numbers the CASE
-/// errors of a run.
+/// Methods whose SMT-LIB standardization shares the run's incomplete CASE counter.
 pub fn is_smt_lib(prover: &str) -> bool {
-    matches!(prover, "smt" | "z3" | "cvc3" | "yices" | "verit")
+    matches!(
+        prover,
+        "smt" | "z3" | "cvc3" | "yices" | "verit" | "spass" | "tptp"
+    )
 }
 
 fn encode_smt_problem(
@@ -119,29 +119,19 @@ fn encode_isabelle_problem(
     encode_isabelle(id, sequent, method.tactic.as_deref().unwrap_or("auto"))
 }
 
-// Prep.spass_solve: Prep.pp_print_ob's comment, the obligation as Proof.Fmt prints it with each
-// line marked `%%\t`, and then Smtlib.pp_print_obligation's script for the solver `fof`. That is
-// SMT-LIB, whose first line is a `;;` comment, which SPASS's TPTP parser rejects; what follows
-// the comment changes nothing SPASS answers, so this writes the SMT encoder's script there, which
-// fails where `fof`'s would.
-fn encode_spass_problem(
+fn encode_fof_problem(
     id: usize,
     sequent: &Sequent,
-    _method: &Method,
     logic: &str,
     session: &mut EncodingSession,
+    comment: &str,
 ) -> Result<String> {
-    let start = session.case_errors;
-    let script = encode_smt(sequent, logic, session)?;
-    if session.case_errors != start {
-        return Err(ObligationError::unsupported(
-            "an incomplete CASE, which the encoding for SPASS numbers",
-        ));
-    }
+    let script = encode_smt_for_solver(sequent, logic, session, SmtSolver::Fof)?;
     let printed = format_obligation(sequent, false)?;
-    let mut text = String::from("%% Proof obligation:\n");
+    let mut text = format!("{comment} Proof obligation:\n");
     for line in printed.split('\n') {
-        text.push_str("%%\t");
+        text.push_str(comment);
+        text.push('\t');
         text.push_str(line);
         text.push('\n');
     }
@@ -167,7 +157,12 @@ fn get_encoder(prover: &str) -> Result<Encoder> {
         "zenon" => Ok(encode_zenon_problem),
         "isabelle" => Ok(encode_isabelle_problem),
         "ls4" => Ok(encode_ls4_problem),
-        "spass" => Ok(encode_spass_problem),
+        "spass" => Ok(|id, sequent, _, logic, session| {
+            encode_fof_problem(id, sequent, logic, session, "%%")
+        }),
+        "tptp" => Ok(|id, sequent, _, logic, session| {
+            encode_fof_problem(id, sequent, logic, session, "% ")
+        }),
         _ => Err(ObligationError::unsupported(format!(
             "the {prover} backend"
         ))),

@@ -25,7 +25,7 @@ impl RewriterConfig for PatternInferenceRwCfg {
         m: &mut AstManager,
         expr: Expr,
         body: Expr,
-        _patterns: &[Expr],
+        annotations: &[Expr],
     ) -> Result<Expr, SmtError> {
         let data = m.get_quantifier(expr)?.clone();
         if !data.is_forall || !data.patterns.is_empty() {
@@ -33,9 +33,20 @@ impl RewriterConfig for PatternInferenceRwCfg {
         }
         let inference = &mut self.inference;
         let quantifier = m.with_temporaries(|m| {
-            let inferred = inference.infer(m, data.sorts.len(), body, data.weight)?;
+            let inferred = inference.infer_with_exclusions(
+                m,
+                data.sorts.len(),
+                body,
+                data.weight,
+                annotations,
+            )?;
             let mut with_patterns = data.clone();
             with_patterns.body = body;
+            with_patterns.no_patterns = if inferred.patterns.is_empty() {
+                annotations.to_vec()
+            } else {
+                Vec::new()
+            };
             with_patterns.patterns = inferred.patterns.clone();
             let with_patterns = m.mk_quantifier(with_patterns)?;
             if inferred.weight == data.weight {
@@ -43,6 +54,7 @@ impl RewriterConfig for PatternInferenceRwCfg {
             }
             let mut weighted = data.clone();
             weighted.body = body;
+            weighted.no_patterns.clear();
             weighted.patterns = inferred.patterns;
             weighted.weight = inferred.weight;
             m.mk_quantifier(weighted)
@@ -64,6 +76,7 @@ impl RewriterConfig for PatternInferenceRwCfg {
                         return Ok(-1);
                     }
                     let mut with_patterns = pulled_data;
+                    with_patterns.no_patterns.clear();
                     with_patterns.patterns = patterns;
                     m.mk_quantifier(with_patterns)
                 },

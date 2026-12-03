@@ -27,9 +27,18 @@ const SPELLED: [(char, &str); 22] = [
     (' ', "space_"),
 ];
 
-pub fn format_name(name: &str) -> String {
+fn spell_name(name: &str, preserve_literal_spellings: bool) -> String {
     let mut spelled = String::with_capacity(name.len());
-    for character in name.chars() {
+    for (index, character) in name.char_indices() {
+        // Keep literal "plussign_" distinct from '+' until SMT declares their names.
+        if preserve_literal_spellings
+            && character.is_ascii_lowercase()
+            && SPELLED
+                .iter()
+                .any(|(_, word)| name[index..].starts_with(word))
+        {
+            spelled.push('?');
+        }
         match SPELLED.iter().find(|entry| entry.0 == character) {
             Some(entry) => spelled.push_str(entry.1),
             None => spelled.push(character),
@@ -38,10 +47,14 @@ pub fn format_name(name: &str) -> String {
     format!("smt__{}", spelled.replace('_', "__"))
 }
 
-const TLA_PREFIX: &str = "smt__TLA____";
+pub fn format_name(name: &str) -> String {
+    spell_name(name, false)
+}
+
+pub(super) const TLA_PREFIX: &str = "smt__TLA____";
 
 pub fn tla(name: &str) -> String {
-    format_name(&format!("TLA__{name}"))
+    spell_name(&format!("TLA__{name}"), true)
 }
 
 // The builtin a symbol that tla names stands for, or undefined for any other symbol.
@@ -50,6 +63,12 @@ pub fn get_tla_name(symbol: &str) -> Option<String> {
     let mut unspelled = String::with_capacity(rest.len());
     let mut index = 0;
     while let Some(tail) = rest.get(index..).filter(|tail| !tail.is_empty()) {
+        if let Some(literal) = tail.strip_prefix('?') {
+            let character = literal.chars().next()?;
+            unspelled.push(character);
+            index += 1 + character.len_utf8();
+            continue;
+        }
         match SPELLED.iter().find(|entry| tail.starts_with(entry.1)) {
             Some(entry) => {
                 unspelled.push(entry.0);
@@ -258,6 +277,15 @@ mod tests {
             tla("TrigEq_Set$Idv$"),
             "smt__TLA____TrigEq__Setdollarsign__Idvdollarsign__"
         );
+    }
+
+    #[test]
+    fn preserves_literal_spellings_until_declaration() {
+        for &(character, word) in &SPELLED {
+            let name = format!("StrLit_{word}{character}{word}");
+            assert_eq!(get_tla_name(&tla(&name)), Some(name));
+            assert_ne!(tla(word), tla(&character.to_string()));
+        }
     }
 
     #[test]

@@ -373,6 +373,43 @@ impl ArithRewriter {
         Ok(Reduced::Rewrite(self.reduce(ite, UNBOUNDED_DEPTH)))
     }
 
+    pub fn mk_rem(
+        &mut self,
+        m: &mut AstManager,
+        left: Expr,
+        right: Expr,
+    ) -> Result<Reduced, SmtError> {
+        let Some(divisor) = m.get_numeral(right).filter(|n| !n.is_zero()) else {
+            return Err(SmtError::Unsupported(
+                "rem without a nonzero numeral divisor".into(),
+            ));
+        };
+        let negative = divisor.is_negative();
+        if let Some(dividend) = m.get_numeral(left) {
+            let value = get_euclidean_mod(dividend, divisor);
+            return Ok(Reduced::Done(m.mk_numeral(&if negative {
+                -value
+            } else {
+                value
+            })));
+        }
+        if *divisor == 1 {
+            return Ok(Reduced::Done(m.mk_numeral(&Int::zero())));
+        }
+        if matches!(m.get_op(left), OP_ADD | OP_MUL) {
+            return Err(SmtError::Unsupported(
+                "rem of an arithmetic polynomial".into(),
+            ));
+        }
+        let modulo = m.mk_app(OP_MOD, &[left, right], SORT_INT)?;
+        if negative {
+            let negation = m.mk_app(OP_UMINUS, &[modulo], SORT_INT)?;
+            Ok(Reduced::Rewrite(self.reduce(negation, 2)))
+        } else {
+            Ok(Reduced::Rewrite(self.reduce(modulo, 1)))
+        }
+    }
+
     pub fn mk_mod(
         &mut self,
         m: &mut AstManager,

@@ -269,6 +269,18 @@ fn declines_the_unsound_proof_zenon_prints_of_a_subset_of_an_intersection() {
 }
 
 #[test]
+fn checks_record_equalities_with_repeated_field_comparisons() {
+    let text = r#"$hyp "v'5" (= a_CONSTANTunde_aunde_a a_CONSTANTunde_bunde_a)
+$hyp "v'6" (= a_CONSTANTunde_cunde_a a_CONSTANTunde_dunde_a)
+$goal (= (TLA.record "x" a_CONSTANTunde_aunde_a "y" a_CONSTANTunde_aunde_a "z" a_CONSTANTunde_cunde_a)
+         (TLA.record "z" a_CONSTANTunde_dunde_a "y" a_CONSTANTunde_bunde_a "x" a_CONSTANTunde_bunde_a))"#;
+    let run = run_zenon(text, &limits()).expect("a valid input");
+    let proof = run.isar.expect("a checked proof");
+    assert_eq!(prove_zenon::decide::get_text_digest(&proof), "773:09030555");
+    assert_eq!((run.nodes_searched, run.proof_nodes), (5, 5));
+}
+
+#[test]
 fn prints_the_proof_that_tlapm_writes() {
     for fixture in fixtures() {
         if is_unknown(&fixture) || COLLECTOR_NAMED.contains(&fixture.path.as_str()) {

@@ -62,7 +62,6 @@ impl<'a> SmtlibParser<'a> {
         let mut cache = std::mem::take(&mut self.sort_instances);
         let result = self.instantiate_sort(id, &mut cache, |name, _| m.mk_sort(name));
         self.sort_instances = cache;
-        self.has_real_sort |= result == Ok(SORT_REAL);
         result.map_err(SmtError::Parse)
     }
 }

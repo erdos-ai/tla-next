@@ -401,7 +401,7 @@ fn contains_redex(m: &AstManager, expr: Expr) -> Result<bool, SmtError> {
         } else if m.kinds[current as usize] == KIND_QUANTIFIER {
             let data = m.get_quantifier(current)?;
             todo.push(data.body);
-            todo.extend_from_slice(&data.patterns);
+            todo.extend_from_slice(data.annotations());
         }
     }
     Ok(false)

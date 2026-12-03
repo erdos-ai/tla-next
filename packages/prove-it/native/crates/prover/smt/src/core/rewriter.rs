@@ -9,8 +9,9 @@ use crate::core::arith_rewriter::{ArithRewriter, KERNEL_ARITH_OPTIONS, TACTIC_AR
 use crate::core::ast::{
     AstManager, Decl, Expr, FAMILY_ARITH, FAMILY_BASIC, KIND_APP, KIND_QUANTIFIER, KIND_VAR,
     OP_ABS, OP_ADD, OP_AND, OP_DISTINCT, OP_DIV, OP_EQ, OP_GE, OP_GT, OP_IDIV, OP_IMPLIES,
-    OP_IS_INT, OP_ITE, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_NOT, OP_OR, OP_SUB, OP_TO_INT, OP_TO_REAL,
-    OP_UMINUS, OP_UNINTERPRETED, OP_XOR, QuantifierData, SORT_BOOL, Sort, is_arith_sort,
+    OP_IS_INT, OP_ITE, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_NOT, OP_OR, OP_REM, OP_SUB, OP_TO_INT,
+    OP_TO_REAL, OP_UMINUS, OP_UNINTERPRETED, OP_XOR, QuantifierData, SORT_BOOL, Sort,
+    is_arith_sort,
 };
 use crate::core::ast_lt::is_ast_less;
 use crate::core::der::Der;
@@ -285,8 +286,8 @@ impl ThRewriterCfg {
         let merged = match nested {
             Some(nested)
                 if nested.is_forall == data.is_forall
-                    && data.patterns.is_empty()
-                    && nested.patterns.is_empty() =>
+                    && data.annotations().is_empty()
+                    && nested.annotations().is_empty() =>
             {
                 let mut sorts = data.sorts.clone();
                 sorts.extend_from_slice(&nested.sorts);
@@ -302,18 +303,15 @@ impl ThRewriterCfg {
                 })?
             }
             _ => {
-                let patterns = self.substitute_patterns(m, &patterns)?;
-                m.mk_quantifier(QuantifierData {
-                    body,
-                    patterns,
-                    ..data
-                })?
+                let mut data = data.with_annotations(self.substitute_patterns(m, &patterns)?);
+                data.body = body;
+                m.mk_quantifier(data)?
             }
         };
         let reduced = self.unused_vars_eliminator.apply(m, merged)?;
         m.release_later(reduced)?;
         if m.kinds[reduced as usize] != KIND_QUANTIFIER
-            || !m.get_quantifier(reduced)?.patterns.is_empty()
+            || !m.get_quantifier(reduced)?.annotations().is_empty()
         {
             return Ok(reduced);
         }
@@ -339,6 +337,10 @@ impl ThRewriterCfg {
         let mut cache: HashMap<Expr, Expr> = HashMap::new();
         let mut result = Vec::new();
         for pattern in patterns {
+            if m.get_op(*pattern) != crate::core::ast::OP_PATTERN {
+                result.push(self.replace_in_pattern(m, &mut cache, *pattern)?);
+                continue;
+            }
             let mut terms = Vec::new();
             for index in 0..m.get_num_args(*pattern) {
                 let arg = m.get_arg(*pattern, index);
@@ -593,6 +595,7 @@ impl ThRewriterCfg {
             OP_MUL => self.arith.mk_mul(m, args),
             OP_IDIV => self.arith.mk_idiv(m, args[0], args[1]),
             OP_MOD => self.arith.mk_mod(m, args[0], args[1]),
+            OP_REM => self.arith.mk_rem(m, args[0], args[1]),
             OP_ABS => self.arith.mk_abs(m, args[0]),
             OP_DIV => self.arith.mk_div(m, args[0], args[1]),
             OP_TO_REAL => self.arith.mk_to_real(m, args[0]),

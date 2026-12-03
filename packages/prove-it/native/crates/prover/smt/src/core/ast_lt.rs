@@ -200,6 +200,7 @@ fn compare_header(
         )
         .then_with(|| compare_values(first_data.sorts.len(), second_data.sorts.len()))
         .then_with(|| compare_values(first_data.patterns.len(), second_data.patterns.len()))
+        .then_with(|| compare_values(first_data.no_patterns.len(), second_data.no_patterns.len()))
         .then_with(|| compare_values(first_data.weight, second_data.weight));
         if by_header != Ordering::Equal {
             return Ok(by_header);
@@ -211,8 +212,11 @@ fn compare_header(
                 return Ok(by_decl);
             }
         }
-        for index in 0..first_data.patterns.len() {
-            children.push((first_data.patterns[index], second_data.patterns[index]));
+        for index in 0..first_data.annotations().len() {
+            children.push((
+                first_data.annotations()[index],
+                second_data.annotations()[index],
+            ));
         }
         children.push((first_data.body, second_data.body));
         return Ok(Ordering::Equal);

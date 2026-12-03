@@ -175,7 +175,7 @@ fn is_name(text: &str) -> bool {
         && !is_builtin_sort_name(text)
         && ![
             "_", "as", "let", "exists", "forall", "match", "par", "lambda", "true", "false", "and",
-            "or", "not", "xor", "ite", "distinct", "div", "mod", "abs", "to_real", "to_int",
+            "or", "not", "xor", "ite", "distinct", "div", "mod", "rem", "abs", "to_real", "to_int",
             "is_int",
         ]
         .contains(&text)
@@ -286,6 +286,26 @@ const LOGICS_WITHOUT_ARITH: &[&str] = &[
 
 pub(super) fn has_arithmetic_names(logic: &str) -> bool {
     !LOGICS_WITHOUT_ARITH.contains(&logic)
+}
+
+fn unmetered_builtin(name: &str, args: &[Sort]) -> bool {
+    let arity = args.len();
+    matches!(name, "abs" | "rem")
+        || arity == 1
+            && matches!(
+                name,
+                "+" | "*" | "and" | "or" | "xor" | "distinct" | "<" | "<=" | ">" | ">="
+            )
+        || arity > 2 && matches!(name, "div" | "/")
+        || matches!(
+            (name, args),
+            ("to_real", [Sort::Real])
+                | ("to_int" | "is_int", [Sort::Int])
+                | (
+                    "ite",
+                    [Sort::Bool, Sort::Int, Sort::Real] | [Sort::Bool, Sort::Real, Sort::Int]
+                )
+        )
 }
 
 pub(super) fn numeral_as_real(logic: &str) -> bool {
@@ -408,13 +428,16 @@ enum Task<'a> {
         body: usize,
     },
     EndLet,
-    Quantifier,
+    BoolBody,
+    UnsupportedAttribute,
+    Discard,
 }
 
 struct Checker<'a> {
     commands: CommandScopes<'a>,
     nodes: Vec<Node<'a>>,
     logic: Logic,
+    labels: super::smtlib_parser::Labels,
     sorts: HashMap<&'a str, SortDecl<'a, Sort>>,
     sort_instances: HashMap<(usize, Vec<Sort>), Sort>,
     funcs: HashMap<&'a str, (Vec<Sort>, Sort)>,
@@ -424,8 +447,9 @@ struct Checker<'a> {
     scopes: Vec<Scope<'a>>,
     quantified: bool,
     arithmetic: bool,
-    expanded_let: bool,
-    has_real_sort: bool,
+    check_expanded_logic: bool,
+    has_rlimit: bool,
+    referenced_assertion: bool,
 }
 
 impl<'a> SortContext<'a, Sort> for Checker<'a> {
@@ -462,9 +486,7 @@ impl<'a> Checker<'a> {
 
     fn sort(&mut self, id: usize) -> Option<Sort> {
         if let Some(SortDecl::Fixed(sort)) = self.symbol(id).and_then(|name| self.sorts.get(name)) {
-            let sort = *sort;
-            self.has_real_sort |= sort == Sort::Real;
-            return Some(sort);
+            return Some(*sort);
         }
         let mut cache = std::mem::take(&mut self.sort_instances);
         let offset = self.nodes.len();
@@ -472,7 +494,6 @@ impl<'a> Checker<'a> {
             Sort::Uninterpreted(offset + index)
         });
         self.sort_instances = cache;
-        self.has_real_sort |= result == Ok(Sort::Real);
         result.ok()
     }
 
@@ -522,6 +543,9 @@ impl<'a> Checker<'a> {
     }
 
     fn apply(&self, head: &str, args: &[Sort], in_constructor_let: bool) -> Result<Sort, Fault> {
+        if self.has_rlimit && unmetered_builtin(head, args) {
+            return Err("rlimit for this arithmetic or connective form".into());
+        }
         if !self.logic.arith_names
             && matches!(
                 head,
@@ -530,6 +554,8 @@ impl<'a> Checker<'a> {
                     | ">"
                     | "div"
                     | "mod"
+                    | "rem"
+                    | "abs"
                     | "+"
                     | "*"
                     | "-"
@@ -551,21 +577,29 @@ impl<'a> Checker<'a> {
         let same = args.windows(2).all(|pair| pair[0] == pair[1]);
         let sort = match head {
             "not" if args.len() == 1 && all(Sort::Bool) => Some(Sort::Bool),
-            "and" | "or" if args.len() >= 2 && all(Sort::Bool) => Some(Sort::Bool),
-            "=>" | "xor" if args.len() >= 2 && all(Sort::Bool) => Some(Sort::Bool),
+            "and" | "or" | "xor" if !args.is_empty() && all(Sort::Bool) => Some(Sort::Bool),
+            "=>" if args.len() >= 2 && all(Sort::Bool) => Some(Sort::Bool),
             "=" if args.len() >= 2 && (same || arithmetic) => Some(Sort::Bool),
-            "distinct" if args.len() >= 2 && same => Some(Sort::Bool),
-            "ite" if args.len() == 3 && args[0] == Sort::Bool && args[1] == args[2] => {
-                Some(args[1])
+            "distinct" if !args.is_empty() && same => Some(Sort::Bool),
+            "ite" if args.len() == 3 && args[0] == Sort::Bool => {
+                if args[1] == args[2] {
+                    Some(args[1])
+                } else if args[1].is_arithmetic() && args[2].is_arithmetic() {
+                    Some(Sort::Real)
+                } else {
+                    None
+                }
             }
-            "<=" | ">=" | "<" | ">" if args.len() >= 2 && arithmetic => Some(Sort::Bool),
-            "div" | "mod" if args.len() == 2 && arithmetic => Some(Sort::Int),
-            "+" | "*" if args.len() >= 2 && arithmetic => Some(joined),
+            "<=" | ">=" | "<" | ">" if arithmetic => Some(Sort::Bool),
+            "mod" | "rem" if args.len() == 2 && arithmetic => Some(Sort::Int),
+            "div" if args.len() >= 2 && arithmetic => Some(Sort::Int),
+            "+" | "*" if arithmetic => Some(joined),
             "-" if arithmetic => Some(joined),
-            "/" if args.len() == 2 && arithmetic => Some(Sort::Real),
-            "to_real" if args == [Sort::Int] => Some(Sort::Real),
-            "to_int" if args == [Sort::Real] => Some(Sort::Int),
-            "is_int" if args == [Sort::Real] => Some(Sort::Bool),
+            "abs" if args.len() == 1 && arithmetic => Some(joined),
+            "/" if args.len() >= 2 && arithmetic => Some(Sort::Real),
+            "to_real" if args.len() == 1 && arithmetic => Some(Sort::Real),
+            "to_int" if args.len() == 1 && arithmetic => Some(Sort::Int),
+            "is_int" if args.len() == 1 && arithmetic => Some(Sort::Bool),
             _ => match self.funcs.get(head) {
                 Some((domain, range)) if !args.is_empty() && domain == args => Some(*range),
                 Some((domain, range))
@@ -630,7 +664,7 @@ impl<'a> Checker<'a> {
         if sort.is_arithmetic() {
             self.arithmetic = true;
         }
-        if self.logic.allows(sort) {
+        if self.check_expanded_logic || self.logic.allows(sort) {
             Ok(())
         } else {
             Err(Fault::OutsideLogic)
@@ -645,17 +679,17 @@ impl<'a> Checker<'a> {
         sort: Sort,
     ) -> Result<(), Fault> {
         self.check_sort(sort)?;
-        if self.logic.unknown {
+        if self.logic.unknown || self.check_expanded_logic {
             return Ok(());
-        }
-        if self.logic.diff
-            && sort.is_arithmetic()
-            && (head == "ite" || self.funcs.contains_key(head))
-        {
-            return Err("an arithmetic argument a difference logic checks".into());
         }
         let terms = self.list(id).map_or(&[][..], |list| &list[1..]);
         match head {
+            "is_int" if args == [Sort::Int] && !self.logic.reals => {
+                return Err(Fault::OutsideLogic);
+            }
+            "to_int" | "to_real" if !self.logic.ints || !self.logic.reals => {
+                return Err(Fault::OutsideLogic);
+            }
             "*" if !self.logic.nonlinear => {
                 let non_numerals = terms
                     .iter()
@@ -668,15 +702,14 @@ impl<'a> Checker<'a> {
                     return Err(Fault::OutsideLogic);
                 }
             }
-            "/" | "div" | "mod"
+            "/" | "div" | "mod" | "rem"
                 if !self.logic.nonlinear
-                    && (head != "/" && args[1] == Sort::Real
-                        || !self.is_numeral(terms[1], head == "/" && args[1] == Sort::Int)) =>
+                    && terms[1..].iter().zip(&args[1..]).any(|(term, arg)| {
+                        head != "/" && *arg == Sort::Real
+                            || !self.is_numeral(*term, head == "/" && *arg == Sort::Int)
+                    }) =>
             {
                 return Err(Fault::OutsideLogic);
-            }
-            "<=" | "<" | ">=" | ">" | "=" if self.logic.diff && args[0].is_arithmetic() => {
-                return Err("a comparison a difference logic checks".into());
             }
             _ => {}
         }
@@ -710,6 +743,9 @@ impl<'a> Checker<'a> {
                     body,
                 } => {
                     let values = sorts.split_off(sorts.len() - names.len());
+                    if self.has_rlimit && values.contains(&Sort::Real) {
+                        return Err("rlimit for a real let binding".into());
+                    }
                     self.scopes.push(Scope {
                         parent: Some(parent),
                         names: names.into_iter().zip(values).collect(),
@@ -721,9 +757,16 @@ impl<'a> Checker<'a> {
                     let_depth -= 1;
                     continue;
                 }
-                Task::Quantifier => {
+                Task::UnsupportedAttribute => return Err("an unsupported term annotation".into()),
+                Task::Discard => {
+                    sorts.pop();
+                    continue;
+                }
+                Task::BoolBody => {
                     if sorts.pop() != Some(Sort::Bool) {
-                        return Err("a quantifier over a term that is not Bool".into());
+                        return Err(
+                            "a Boolean annotation or quantifier over a non-Boolean term".into()
+                        );
                     }
                     sorts.push(Sort::Bool);
                     continue;
@@ -793,7 +836,6 @@ impl<'a> Checker<'a> {
                     let [bindings, body] = args else {
                         return Err("a malformed let".into());
                     };
-                    self.expanded_let = true;
                     let bindings = self.list(*bindings).ok_or("malformed let bindings")?;
                     if bindings.is_empty() {
                         return Err("a let without bindings".into());
@@ -823,17 +865,29 @@ impl<'a> Checker<'a> {
                     });
                     tasks.extend(values.into_iter().rev());
                 }
+                "!" if pattern.is_none() => {
+                    let [term, attrs @ ..] = args else {
+                        return Err("a malformed label".into());
+                    };
+                    if !attrs.is_empty() && attrs.chunks(2).all(|pair| self.is_label(pair)) {
+                        tasks.push(Task::BoolBody);
+                    } else {
+                        tasks.push(Task::UnsupportedAttribute);
+                    }
+                    tasks.push(Task::Term(*term, scope));
+                }
                 "forall" | "exists" if pattern.is_none() => {
                     let [declarations, body] = args else {
                         return Err(format!("a malformed {head}").into());
                     };
                     self.quantified = true;
-                    if !self.logic.unknown && !self.logic.quantifiers {
+                    if !self.logic.unknown && !self.check_expanded_logic && !self.logic.quantifiers
+                    {
                         return Err(Fault::OutsideLogic);
                     }
                     let inner = self.bind(*declarations, scope)?;
-                    let term = self.check_patterns(*body, inner)?;
-                    tasks.push(Task::Quantifier);
+                    let term = self.check_patterns(*body, inner, &mut tasks)?;
+                    tasks.push(Task::BoolBody);
                     tasks.push(Task::Term(term, inner));
                 }
                 _ if pattern.is_some() && !self.funcs.contains_key(head) => {
@@ -852,7 +906,18 @@ impl<'a> Checker<'a> {
         sorts.pop().ok_or_else(|| "an empty term".into())
     }
 
-    fn check_patterns(&mut self, body: usize, scope: usize) -> Result<usize, Fault> {
+    fn is_label(&self, pair: &[usize]) -> bool {
+        matches!(pair, [key, value] if self.labels != super::smtlib_parser::Labels::Unsupported
+            && matches!(self.symbol(*key), Some(":lblpos" | ":lblneg"))
+            && (self.symbol(*value).is_some_and(is_name) || matches!(self.nodes[*value], Node::Atom(Token::Quoted(_)))))
+    }
+
+    fn check_patterns(
+        &mut self,
+        body: usize,
+        scope: usize,
+        tasks: &mut Vec<Task<'a>>,
+    ) -> Result<usize, Fault> {
         let Some(list) = self.list(body).map(<[usize]>::to_vec) else {
             return Ok(body);
         };
@@ -865,12 +930,23 @@ impl<'a> Checker<'a> {
         if attributes.is_empty() || attributes.len() % 2 != 0 {
             return Err("a malformed annotation".into());
         }
+        let mut has_pattern = false;
+        let mut has_no_pattern = false;
         for pair in attributes.chunks(2) {
+            if self.is_label(pair) {
+                continue;
+            }
             match self.symbol(pair[0]) {
+                Some(":no-pattern") => {
+                    has_no_pattern = true;
+                    tasks.push(Task::Discard);
+                    tasks.push(Task::Term(pair[1], scope));
+                    continue;
+                }
                 Some(":weight")
                     if self
                         .symbol(pair[1])
-                        .is_some_and(|s| is_numeral(s) && s.parse::<i32>().is_ok()) =>
+                        .is_some_and(|s| is_numeral(s) && s.parse::<u32>().is_ok()) =>
                 {
                     continue;
                 }
@@ -907,6 +983,7 @@ impl<'a> Checker<'a> {
             if items.is_empty() || items.iter().any(|item| self.list(*item).is_none()) {
                 return Err("a pattern of something other than applications".into());
             }
+            has_pattern = true;
             let mut names = HashSet::new();
             for item in items {
                 self.get_sort(item, scope, Some((scope, &mut names)))?;
@@ -914,6 +991,9 @@ impl<'a> Checker<'a> {
             if names.len() != self.scopes[scope].names.len() {
                 return Err("a pattern without every name its quantifier binds".into());
             }
+        }
+        if has_pattern && has_no_pattern {
+            return Err("simultaneous patterns and no-patterns".into());
         }
         Ok(*term)
     }
@@ -925,9 +1005,25 @@ impl<'a> Checker<'a> {
         if list.first().and_then(|head| self.symbol(*head)) != Some("!") {
             return Ok((term, None));
         }
-        let [_, inner, keyword, name] = list.as_slice() else {
-            return Err("an annotation other than one :named name".into());
+        let [_, inner, attrs @ ..] = list.as_slice() else {
+            return Err("a missing annotated term".into());
         };
+        if attrs.chunks(2).all(|pair| {
+            matches!(
+                pair.first().and_then(|&key| self.symbol(key)),
+                Some(":lblpos" | ":lblneg")
+            )
+        }) {
+            return Ok((term, None));
+        }
+        let mut names = attrs.chunks(2).filter(|pair| !self.is_label(pair));
+        let pair = names.next().ok_or("a missing assertion name")?;
+        let [keyword, name] = pair else {
+            return Err("a missing assertion name".into());
+        };
+        if names.next().is_some() {
+            return Err("multiple assertion names or unsupported attributes".into());
+        }
         let name = match self.nodes[*name] {
             Node::Atom(Token::Quoted(name)) => name,
             Node::Atom(Token::Symbol(name)) if is_name(name) => name,
@@ -961,8 +1057,8 @@ impl<'a> Checker<'a> {
     fn check_assertion(&mut self, term: usize) -> Result<bool, String> {
         self.quantified = false;
         self.arithmetic = false;
-        self.expanded_let = false;
         let (term, name) = self.check_name(term)?;
+        self.referenced_assertion = name.is_some();
         match self.get_sort(term, 0, None) {
             Ok(Sort::Bool) => {
                 if let Some(name) = name {
@@ -977,14 +1073,6 @@ impl<'a> Checker<'a> {
                 Err("a reference to the name of a rejected assertion".into())
             }
             Ok(_) => Err("an assertion that is not Bool".into()),
-            // The logic checker sees the expanded term, so an unused binding or a bound
-            // numeral can make a syntactic logic violation disappear.
-            Err(Fault::Dropped | Fault::OutsideLogic) if self.commands.has_definitions => {
-                Err("a rejected assertion containing a function definition".into())
-            }
-            Err(Fault::OutsideLogic) if self.expanded_let => {
-                Err("a logic restriction on a let expansion".into())
-            }
             Err(Fault::Dropped | Fault::OutsideLogic) => Ok(false),
             Err(Fault::Unread(message)) => Err(message),
         }
@@ -1006,23 +1094,17 @@ pub(super) enum Tactic {
 }
 
 impl Tactic {
-    pub(super) fn for_real_sorts(logic: &str) -> Option<Self> {
-        match logic {
-            "QF_FD" => Some(Self::Qffd),
-            "HORN" => Some(Self::Horn),
-            _ => None,
-        }
-    }
-
     pub(super) fn of(logic: &str) -> Self {
         match logic {
             "UFNIA" => Self::Ufnia,
             "AUFLIA" => Self::Auflia,
             "AUFLIRA" | "AUFNIRA" | "UFLRA" => Self::Quantified,
             "QF_LRA" => Self::Qflra,
+            "QF_FD" => Self::Qffd,
+            "HORN" => Self::Horn,
             "QF_UF" | "QF_BV" | "QF_IDL" | "QF_LIA" | "QF_NIA" | "QF_NRA" | "QF_AUFLIA"
             | "QF_AUFBV" | "QF_ABV" | "QF_UFBV" | "LRA" | "NRA" | "LIA" | "UFBV" | "BV"
-            | "QF_FP" | "QF_FPBV" | "QF_BVFP" | "HORN" | "QF_FD" | "SMTFD" => Self::Specialist,
+            | "QF_FP" | "QF_FPBV" | "QF_BVFP" | "SMTFD" => Self::Specialist,
             _ => Self::Default,
         }
     }
@@ -1039,7 +1121,6 @@ pub struct Script<'a> {
     /// The bytes of each dropped command.
     pub dropped: Vec<Range<usize>>,
     pub(super) quantified_uf_search: bool,
-    pub(super) real_tactic: Option<Tactic>,
 }
 
 /// The script as Z3 reads it, or the first thing outside the subset.
@@ -1064,6 +1145,7 @@ fn check_commands(text: &str, first_query: bool) -> Result<Script<'_>, String> {
         commands: CommandScopes::default(),
         nodes,
         logic: Logic::of(""),
+        labels: super::smtlib_parser::Labels::Unsupported,
         sorts: HashMap::from([
             ("Int", SortDecl::Fixed(Sort::Int)),
             ("Real", SortDecl::Fixed(Sort::Real)),
@@ -1080,13 +1162,15 @@ fn check_commands(text: &str, first_query: bool) -> Result<Script<'_>, String> {
         }],
         quantified: false,
         arithmetic: false,
-        expanded_let: false,
-        has_real_sort: false,
+        check_expanded_logic: false,
+        has_rlimit: false,
+        referenced_assertion: false,
     };
     let mut rlimit = None;
     let mut logic = "";
     let mut ignored_logic = None;
     let mut dropped = Vec::new();
+    let mut referenced_assertions = HashSet::new();
     let mut assertions = Assertions::default();
     let mut stage = 0;
     for (index, (command, span)) in commands.iter().enumerate() {
@@ -1134,6 +1218,7 @@ fn check_commands(text: &str, first_query: bool) -> Result<Script<'_>, String> {
                     .and_then(|steps| steps.parse::<u32>().ok())
                     .ok_or("an rlimit Z3 doesn't read")?;
                 rlimit = (steps > 0).then_some(u64::from(steps));
+                checker.has_rlimit = rlimit.is_some();
                 1
             }
             ("set-logic", 1) if stage <= 1 => {
@@ -1146,6 +1231,11 @@ fn check_commands(text: &str, first_query: bool) -> Result<Script<'_>, String> {
                     ignored_logic = Some(requested);
                 }
                 checker.logic = Logic::of(logic);
+                checker.labels = super::smtlib_parser::Labels::for_logic(logic);
+                checker.check_expanded_logic = !checker.logic.unknown
+                    && (checker.logic.diff
+                        || checker.symbols.contains_key("let")
+                        || checker.symbols.contains_key("define-fun"));
                 2
             }
             ("declare-sort", 2) | ("define-sort", 3) if stage == 2 => {
@@ -1213,6 +1303,9 @@ fn check_commands(text: &str, first_query: bool) -> Result<Script<'_>, String> {
             }
             ("assert", 1) if stage == 2 => {
                 if checker.check_assertion(args[0])? {
+                    if checker.referenced_assertion {
+                        referenced_assertions.insert(span.start);
+                    }
                     assertions.kept += 1;
                     assertions.quantified |= checker.quantified;
                     assertions.arithmetic |= checker.arithmetic || checker.commands.has_definitions;
@@ -1222,7 +1315,11 @@ fn check_commands(text: &str, first_query: bool) -> Result<Script<'_>, String> {
                 2
             }
             ("define-fun", 4) if stage == 2 && rlimit.is_none() => {
-                checker.define_function(args, Tactic::of(logic) != Tactic::Specialist)?;
+                checker.define_function(
+                    args,
+                    Tactic::of(logic) != Tactic::Specialist
+                        || !checker.logic.unknown && !checker.logic.quantifiers,
+                )?;
                 2
             }
             ("push", 1) if stage == 2 && rlimit.is_none() => {
@@ -1275,6 +1372,7 @@ fn check_commands(text: &str, first_query: bool) -> Result<Script<'_>, String> {
             return Err("an rlimit under a logic Z3 runs through another tactic".into());
         }
         if Tactic::of(logic) == Tactic::Specialist
+            && (checker.logic.unknown || checker.logic.quantifiers)
             && assertions.kept > 0
             && assertions.quantified
             && assertions.arithmetic
@@ -1285,26 +1383,51 @@ fn check_commands(text: &str, first_query: bool) -> Result<Script<'_>, String> {
     if first_query && checker.logic.unknown {
         dropped.clear();
     }
-    let text = if dropped.is_empty() {
-        Cow::Borrowed(text)
-    } else {
-        let mut kept_text = String::with_capacity(text.len());
-        let mut position = 0;
-        for span in &dropped {
-            kept_text.push_str(&text[position..span.start]);
-            position = span.end;
+    let mut filtered = without_commands(text, &dropped);
+    if checker.check_expanded_logic {
+        let rejected = raw_logic::rejected_assertions(&filtered)?;
+        if !rejected.is_empty() {
+            let mut omitted = dropped.iter().peekable();
+            let kept: Vec<_> = commands
+                .iter()
+                .map(|(_, span)| span)
+                .filter(|span| omitted.next_if(|next| next.start == span.start).is_none())
+                .collect();
+            for command in rejected {
+                let span = kept[command];
+                if referenced_assertions.contains(&span.start) {
+                    return Err("a reference to the name of a rejected assertion".into());
+                }
+                dropped.push(span.clone());
+            }
+            dropped.sort_by_key(|span| span.start);
+            filtered = without_commands(text, &dropped);
         }
-        kept_text.push_str(&text[position..]);
-        Cow::Owned(kept_text)
-    };
+    }
+    if rlimit.is_some() && !dropped.is_empty() {
+        return Err("rlimit for a script with rejected commands".into());
+    }
     Ok(Script {
         ignored_logic,
         rlimit,
-        text,
+        text: filtered,
         dropped,
-        real_tactic: Tactic::for_real_sorts(logic).filter(|_| checker.has_real_sort),
         quantified_uf_search: matches!(Tactic::of(logic), Tactic::Auflia | Tactic::Quantified)
             && assertions.quantified
             && !assertions.arithmetic,
     })
+}
+
+fn without_commands<'a>(text: &'a str, dropped: &[Range<usize>]) -> Cow<'a, str> {
+    if dropped.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut kept_text = String::with_capacity(text.len());
+    let mut position = 0;
+    for span in dropped {
+        kept_text.push_str(&text[position..span.start]);
+        position = span.end;
+    }
+    kept_text.push_str(&text[position..]);
+    Cow::Owned(kept_text)
 }

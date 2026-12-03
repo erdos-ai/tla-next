@@ -1,18 +1,25 @@
 use super::*;
 
+enum Annotation {
+    Pattern,
+    NoPattern,
+}
+
 enum Task<'a> {
     Term(Option<SExprId>),
     Arg(SExprId),
     App(&'a str, usize, Option<Sort>),
     BindLet(Vec<&'a str>, Option<SExprId>),
     LeaveLet,
-    Name(&'a str),
+    Name(&'a str, usize),
     Pattern(usize),
-    CheckBody,
+    CheckBool(usize),
+    Label(&'a str, &'a str, usize),
+    NoPattern,
     Quantifier {
         data: QuantifierData,
         bound: Vec<Expr>,
-        patterns: usize,
+        annotations: Vec<Annotation>,
     },
 }
 
@@ -33,15 +40,67 @@ impl<'a> SmtlibParser<'a> {
                 .copied()
                 .filter(|id| !matches!(self.nodes[*id], SExpr::Symbol(v) if v.starts_with(':')));
             index += usize::from(value.is_some());
-            if matches!(key, ":lblpos" | ":lblneg") {
-                return Err(SmtError::Unsupported(format!("label attribute {key}")));
-            }
             if value.is_none() && key != ":named" {
                 return Err(SmtError::Parse("expected an attribute value".into()));
             }
             attrs.push((key, value));
         }
         Ok(attrs)
+    }
+
+    fn label(
+        &self,
+        key: &'a str,
+        value: Option<SExprId>,
+        offset: usize,
+    ) -> Result<Task<'a>, SmtError> {
+        let name = self.identifier(value)?;
+        Ok(Task::Label(key, name, offset))
+    }
+
+    fn apply_label(
+        &mut self,
+        m: &mut AstManager,
+        key: &'a str,
+        name: &'a str,
+        expr: Expr,
+    ) -> Result<Expr, SmtError> {
+        expect_bool(m, expr)?;
+        self.unmetered_annotations = true;
+        match self.labels {
+            Labels::Application => {
+                let decl = *self.label_decls.entry((key, name)).or_insert_with(|| {
+                    m.mk_func_decl(
+                        SmtSymbol::Name(key[1..].into()),
+                        &[SORT_BOOL],
+                        SORT_BOOL,
+                        false,
+                    )
+                });
+                m.mk_app(decl, &[expr], SORT_BOOL)
+            }
+            Labels::Nnf => Ok(expr),
+            Labels::Horn => {
+                // The Horn tactic registers predicates before removing labels from rules.
+                let mut todo = vec![expr];
+                let mut seen = HashSet::new();
+                while let Some(term) = todo.pop() {
+                    if !seen.insert(term) {
+                        continue;
+                    }
+                    if m.is_uninterpreted(term) || m.kinds[term as usize] == KIND_QUANTIFIER {
+                        return Err(SmtError::Unsupported(
+                            "predicate or quantifier under a Horn label".into(),
+                        ));
+                    }
+                    todo.extend(m.get_arg_slice(term));
+                }
+                Ok(expr)
+            }
+            Labels::Unsupported => {
+                Err(SmtError::Unsupported("label in the selected tactic".into()))
+            }
+        }
     }
 
     fn schedule_pattern(
@@ -63,7 +122,7 @@ impl<'a> SmtlibParser<'a> {
             return Ok(true);
         }
         let head = self.expect_symbol(Some(*head))?;
-        if matches!(head, "true" | "false")
+        if (matches!(head, "true" | "false") && self.functions(head).next().is_none())
             || self.functions(head).any(|f| match f {
                 Function::Decl(d) => m.func_decls[*d as usize].domain.is_empty(),
                 Function::Definition { domain, .. } => domain.is_empty(),
@@ -95,8 +154,8 @@ impl<'a> SmtlibParser<'a> {
             m.inc_ref(*var);
         }
         let mut body = list.get(2).copied();
-        let mut after_body = vec![Task::CheckBody];
-        let mut patterns = 0;
+        let mut after_body = vec![Task::CheckBool(0)];
+        let mut annotations = Vec::new();
         let mut weight = 1;
         let mut qid = String::new();
         if let Some(attrs) = self
@@ -106,6 +165,9 @@ impl<'a> SmtlibParser<'a> {
             body = attrs.get(1).copied();
             for (key, value) in self.attributes(attrs)? {
                 match key {
+                    ":lblpos" | ":lblneg" => {
+                        after_body.push(self.label(key, value, annotations.len())?)
+                    }
                     ":weight" => {
                         let digits = match value.map(|id| &self.nodes[id]) {
                             Some(SExpr::Symbol(text)) if is_digits(text) => text,
@@ -118,24 +180,26 @@ impl<'a> SmtlibParser<'a> {
                         let unsigned: u32 = digits
                             .parse()
                             .map_err(|_| SmtError::Parse("invalid quantifier weight".into()))?;
-                        weight = i32::try_from(unsigned).map_err(|_| {
-                            SmtError::Unsupported("quantifier weight exceeds i32".into())
-                        })?;
+                        weight = unsigned as i32;
                     }
                     ":qid" => qid = self.identifier(value)?.to_string(),
                     ":skolemid" => {
                         self.identifier(value)?;
                     }
                     ":pattern" => {
-                        patterns +=
-                            usize::from(self.schedule_pattern(m, value, &mut after_body)?);
+                        if self.schedule_pattern(m, value, &mut after_body)? {
+                            annotations.push(Annotation::Pattern);
+                        }
                     }
                     ":no-pattern" => {
-                        return Err(SmtError::Unsupported("quantifier :no-pattern".into()));
+                        self.unmetered_annotations = true;
+                        after_body.push(Task::Term(value));
+                        after_body.push(Task::NoPattern);
+                        annotations.push(Annotation::NoPattern);
                     }
                     ":named" => {
                         let name = self.identifier(value)?;
-                        after_body.insert(0, Task::Name(name));
+                        after_body.push(Task::Name(name, annotations.len()));
                     }
                     _ => {}
                 }
@@ -150,12 +214,13 @@ impl<'a> SmtlibParser<'a> {
                     .map(|s| SmtSymbol::Name(s.into()))
                     .collect(),
                 body: -1,
+                no_patterns: Vec::new(),
                 patterns: Vec::new(),
                 weight,
                 qid,
             },
             bound,
-            patterns,
+            annotations,
         });
         tasks.extend(after_body.into_iter().rev());
         tasks.push(Task::Term(body));
@@ -204,7 +269,11 @@ impl<'a> SmtlibParser<'a> {
         match head {
             "as" => {
                 let (name, range) = self.qualified_identifier(m, list)?;
-                results.push(self.user_application(m, name, &[], Some(range))?);
+                let expr = self.user_application(m, name, &[], Some(range))?;
+                if m.sorts[expr as usize] != range {
+                    return Err(SmtError::Parse(format!("sort mismatch for {name}")));
+                }
+                results.push(expr);
             }
             "forall" | "exists" => self.enter_quantifier(m, list, head == "forall", tasks)?,
             "let" => {
@@ -225,7 +294,8 @@ impl<'a> SmtlibParser<'a> {
             "!" => {
                 for (key, value) in self.attributes(list)?.into_iter().rev() {
                     match key {
-                        ":named" => tasks.push(Task::Name(self.identifier(value)?)),
+                        ":named" => tasks.push(Task::Name(self.identifier(value)?, 0)),
+                        ":lblpos" | ":lblneg" => tasks.push(self.label(key, value, 0)?),
                         ":pattern" | ":weight" | ":qid" | ":skolemid" | ":no-pattern" => {
                             return Err(SmtError::Parse(format!(
                                 "quantifier attribute {key} outside a quantifier"
@@ -284,29 +354,30 @@ impl<'a> SmtlibParser<'a> {
                 Task::LeaveLet => {
                     self.pop_scope();
                 }
-                Task::Name(name) => {
-                    let expr = *results.last().unwrap();
+                Task::Name(name, offset) => {
+                    let expr = results[results.len() - 1 - offset];
                     if !m.is_ground(expr) {
                         return Err(SmtError::Parse(
                             "named expression contains free variables".into(),
                         ));
-                    }
-                    if self.functions(name).next().is_some() {
-                        return Err(SmtError::Parse(format!("{name} is already declared")));
                     }
                     m.inc_ref(expr);
                     m.mk_macro(name, expr);
                     self.declare_function(
                         m,
                         name,
-                        Function::Definition {
-                            domain: Vec::new(),
-                            body: expr,
-                        },
+                        Function::definition(Vec::new(), m.sorts[expr as usize], expr),
                     )?;
                 }
-                Task::CheckBody => {
-                    expect_bool(m, *results.last().unwrap())?;
+                Task::Label(key, name, offset) => {
+                    let index = results.len() - 1 - offset;
+                    results[index] = self.apply_label(m, key, name, results[index])?;
+                }
+                Task::CheckBool(offset) => {
+                    expect_bool(m, results[results.len() - 1 - offset])?;
+                }
+                Task::NoPattern => {
+                    m.inc_ref(*results.last().unwrap());
                 }
                 Task::Pattern(count) => {
                     let start = results.len() - count;
@@ -318,11 +389,18 @@ impl<'a> SmtlibParser<'a> {
                 Task::Quantifier {
                     mut data,
                     bound,
-                    patterns,
+                    annotations,
                 } => {
                     self.leave_vars(bound.len());
-                    let mut pats = results.split_off(results.len() - patterns);
+                    let terms = results.split_off(results.len() - annotations.len());
                     data.body = results.pop().unwrap();
+                    let mut pats = Vec::new();
+                    for (annotation, term) in annotations.into_iter().zip(terms) {
+                        match annotation {
+                            Annotation::Pattern => pats.push(term),
+                            Annotation::NoPattern => data.no_patterns.push(term),
+                        }
+                    }
                     let mut num_kept = 0;
                     for index in 0..pats.len() {
                         let pat = pats[index];
@@ -337,9 +415,10 @@ impl<'a> SmtlibParser<'a> {
                         m.dec_ref(pat)?;
                     }
                     data.patterns.clone_from(&pats);
+                    pats.extend(&data.no_patterns);
                     results.push(m.mk_quantifier(data)?);
-                    for var in pats.into_iter().chain(bound) {
-                        m.dec_ref(var)?;
+                    for term in pats.into_iter().chain(bound) {
+                        m.dec_ref(term)?;
                     }
                 }
             }

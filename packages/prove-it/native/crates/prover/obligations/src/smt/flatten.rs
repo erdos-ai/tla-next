@@ -12,15 +12,15 @@ pub struct Flattened {
     pub symbol: String,
     pub kind: String,
     pub visit: String,
-    lines: Option<(String, usize, GetAxioms)>,
+    lines: Option<(String, usize, &'static str, GetAxioms)>,
 }
 
 impl Flattened {
     pub fn get_lines(&self, axioms: &HashSet<String>) -> Vec<String> {
-        let Some((raw, arity, get_axioms)) = &self.lines else {
+        let Some((raw, arity, result_sort, get_axioms)) = &self.lines else {
             return Vec::new();
         };
-        let mut lines = vec![declare(&self.symbol, *arity, "Idv", "Idv")];
+        let mut lines = vec![declare(&self.symbol, *arity, result_sort, "Idv")];
         lines.extend(get_axioms(&self.symbol, axioms).iter().map(|entry| {
             format!(
                 "(assert (! {} :named |{} {raw}|))",
@@ -39,6 +39,7 @@ pub struct OmittedFact {
 
 pub enum Entry {
     Text(String),
+    DefinitionBody(String),
     Flattened(Rc<Flattened>),
     Omitted(OmittedFact),
     AnonymousSlot { is_fact: bool },
@@ -182,9 +183,12 @@ impl Flattener {
         site: Site,
         get_axioms: GetAxioms,
         arity: usize,
-        name: Option<&str>,
+        operator: Option<(&str, &'static str)>,
     ) -> String {
-        let name = name.map_or_else(|| format!("TLA__{kind}"), str::to_string);
+        let (name, result_sort) = operator.map_or_else(
+            || (format!("TLA__{kind}"), "Idv"),
+            |(name, sort)| (name.to_owned(), sort),
+        );
         // Flatten.find_hoapp skips a second-order ASSUME, so the application stays and only
         // N_axiomatize.collect, which runs before Flatten, visits it.
         if site.is_omitted {
@@ -209,7 +213,7 @@ impl Flattener {
             symbol: symbol.clone(),
             kind: kind.to_string(),
             visit: remove_unprimable(visit),
-            lines: Some((raw, arity, get_axioms)),
+            lines: Some((raw, arity, result_sort, get_axioms)),
         });
         if let Some(key) = key {
             self.flat_keys.insert(key, Rc::clone(&flat));
@@ -356,7 +360,7 @@ mod tests {
                             )
                         }),
                         1,
-                        Some("TLA__Fcn"),
+                        Some(("TLA__Fcn", "Idv")),
                     ),
                     flattener.flatten(
                         "SetSt",

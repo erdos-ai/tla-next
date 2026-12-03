@@ -228,7 +228,7 @@ impl Fm {
                 } else if kind == KIND_QUANTIFIER {
                     let data = m.get_quantifier(expr)?;
                     todo.push(data.body);
-                    todo.extend(data.patterns.iter().copied());
+                    todo.extend(data.annotations().iter().copied());
                 } else {
                     m.push_args(expr, &mut todo);
                 }

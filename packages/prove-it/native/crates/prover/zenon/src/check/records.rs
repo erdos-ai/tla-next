@@ -51,22 +51,6 @@ fn get_record_inequality_spec(formula: &Term, is_record_right: bool) -> Checked<
     spec(vec![formula.clone()], branches)
 }
 
-fn expect_same_set(
-    checker: &mut Checker<'_>,
-    given: &[Term],
-    expected: &[Term],
-) -> Checked<Vec<Vec<Term>>> {
-    let keys = expected
-        .iter()
-        .map(|formula| checker.get_top_key(formula))
-        .collect::<Checked<HashSet<_>>>()?;
-    ensure(given.len() == keys.len())?;
-    for formula in given {
-        ensure(keys.contains(&checker.get_top_key(formula)?))?;
-    }
-    Ok(given.iter().map(|formula| vec![formula.clone()]).collect())
-}
-
 fn get_values_by_label(fields: &[(Term, Term)]) -> Checked<HashMap<Rc<str>, Term>> {
     fields
         .iter()
@@ -212,9 +196,19 @@ fn record_neq_match(args: &[Term], checker: &mut Checker<'_>) -> Checked<RuleSpe
             Ok(not(&equal(&field.1, other)))
         })
         .collect::<Checked<Vec<_>>>()?;
+    let mut sorted_keys = |formulas: &[Term]| -> Checked<Vec<Rc<str>>> {
+        let mut keys = formulas
+            .iter()
+            .map(|formula| checker.get_top_key(formula))
+            .collect::<Checked<Vec<_>>>()?;
+        keys.sort();
+        Ok(keys)
+    };
+    let given = &args[1..];
+    ensure(sorted_keys(given)? == sorted_keys(&inequalities)?)?;
     spec(
         vec![args[0].clone()],
-        expect_same_set(checker, &args[1..], &inequalities)?,
+        given.iter().map(|formula| vec![formula.clone()]).collect(),
     )
 }
 

@@ -1,0 +1,222 @@
+[
+  [
+    0,
+    {
+      "context": [
+        {
+          "kind": "Defn",
+          "definition": {
+            "kind": "Operator",
+            "name": "D",
+            "body": { "kind": "Internal", "builtin": "TRUE" }
+          },
+          "visibility": "Visible",
+          "whereDefined": "User",
+          "isLocal": false
+        }
+      ],
+      "active": { "kind": "Ix", "index": 1 }
+    },
+    0,
+    "(set-logic UFNIA)\n(declare-fun smt__D () Bool)\n(assert (! (not smt__D) :named |Goal|))\n(check-sat)\n(exit)"
+  ],
+  [
+    0,
+    {
+      "context": [
+        {
+          "kind": "Defn",
+          "definition": {
+            "kind": "Operator",
+            "name": "D",
+            "body": { "kind": "Num", "integer": "3", "fraction": "" }
+          },
+          "visibility": "Visible",
+          "whereDefined": "User",
+          "isLocal": false
+        }
+      ],
+      "active": { "kind": "Ix", "index": 1 }
+    },
+    0,
+    "(set-logic UFNIA)\n(declare-fun smt__TLA____Tt__Int () Int)\n(declare-fun smt__D () Int)\n(assert (! (not (= smt__D smt__TLA____Tt__Int)) :named |Goal|))\n(check-sat)\n(exit)"
+  ],
+  [
+    0,
+    {
+      "context": [
+        {
+          "kind": "Defn",
+          "definition": {
+            "kind": "Operator",
+            "name": "D",
+            "body": { "kind": "Num", "integer": "0", "fraction": "5" }
+          },
+          "visibility": "Visible",
+          "whereDefined": "User",
+          "isLocal": false
+        }
+      ],
+      "active": { "kind": "Ix", "index": 1 }
+    },
+    0,
+    "(set-logic UFNIA)\n(declare-fun smt__TLA____Tt__Real () Real)\n(declare-fun smt__D () Real)\n(assert (! (not (= smt__D smt__TLA____Tt__Real)) :named |Goal|))\n(check-sat)\n(exit)"
+  ],
+  [
+    0,
+    {
+      "context": [
+        {
+          "kind": "Defn",
+          "definition": {
+            "kind": "Operator",
+            "name": "D",
+            "body": {
+              "kind": "Lambda",
+              "params": [{ "name": "x", "shape": 0 }],
+              "body": {
+                "kind": "Apply",
+                "operator": { "kind": "Internal", "builtin": "Eq" },
+                "args": [
+                  { "kind": "Ix", "index": 1 },
+                  { "kind": "Ix", "index": 1 }
+                ]
+              }
+            }
+          },
+          "visibility": "Visible",
+          "whereDefined": "User",
+          "isLocal": false
+        }
+      ],
+      "active": {
+        "kind": "Apply",
+        "operator": { "kind": "Ix", "index": 1 },
+        "args": [{ "kind": "Internal", "builtin": "TRUE" }]
+      }
+    },
+    0,
+    "(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____BoolSet () Idv)\n(declare-fun smt__TLA____Cast__Bool (Bool) Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(declare-fun smt__TLA____Tt__Idv () Idv)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (and (= (smt__TLA____Cast__Bool true) smt__TLA____Tt__Idv) (distinct (smt__TLA____Cast__Bool false) smt__TLA____Tt__Idv)) :named |CastInjAlt Bool|))\n(assert (! (forall ((smt__z Bool)) (! (smt__TLA____Mem (smt__TLA____Cast__Bool smt__z) smt__TLA____BoolSet) :pattern ((smt__TLA____Cast__Bool smt__z)))) :named |TypeGuardIntro Bool|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____BoolSet) (or (= smt__x (smt__TLA____Cast__Bool true)) (= smt__x (smt__TLA____Cast__Bool false)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____BoolSet)))) :named |TypeGuardElim Bool|))\n(declare-fun smt__D (Idv) Bool)\n(assert (! (not (smt__D (smt__TLA____Cast__Bool true))) :named |Goal|))\n(check-sat)\n(exit)"
+  ],
+  [
+    0,
+    {
+      "context": [
+        {
+          "kind": "Defn",
+          "definition": {
+            "kind": "Operator",
+            "name": "D",
+            "body": {
+              "kind": "Lambda",
+              "params": [{ "name": "x", "shape": 0 }],
+              "body": { "kind": "Ix", "index": 1 }
+            }
+          },
+          "visibility": "Visible",
+          "whereDefined": "User",
+          "isLocal": false
+        }
+      ],
+      "active": {
+        "kind": "Apply",
+        "operator": { "kind": "Internal", "builtin": "Eq" },
+        "args": [
+          {
+            "kind": "Apply",
+            "operator": { "kind": "Ix", "index": 1 },
+            "args": [{ "kind": "Num", "integer": "1", "fraction": "" }]
+          },
+          { "kind": "Num", "integer": "1", "fraction": "" }
+        ]
+      }
+    },
+    0,
+    "(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____Cast__Int (Int) Idv)\n(declare-fun smt__TLA____IntSet () Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____Proj__Int (Idv) Int)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (forall ((smt__x Int)) (! (= smt__x (smt__TLA____Proj__Int (smt__TLA____Cast__Int smt__x))) :pattern ((smt__TLA____Cast__Int smt__x)))) :named |CastInjAlt Int|))\n(assert (! (forall ((smt__z Int)) (! (smt__TLA____Mem (smt__TLA____Cast__Int smt__z) smt__TLA____IntSet) :pattern ((smt__TLA____Cast__Int smt__z)))) :named |TypeGuardIntro Int|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____IntSet) (= smt__x (smt__TLA____Cast__Int (smt__TLA____Proj__Int smt__x)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____IntSet)))) :named |TypeGuardElim Int|))\n(declare-fun smt__D (Idv) Idv)\n(assert (! (not (= (smt__D (smt__TLA____Cast__Int 1)) (smt__TLA____Cast__Int 1))) :named |Goal|))\n(check-sat)\n(exit)"
+  ],
+  [
+    0,
+    {
+      "context": [
+        {
+          "kind": "Defn",
+          "definition": {
+            "kind": "Operator",
+            "name": "D",
+            "body": {
+              "kind": "Choose",
+              "name": "x",
+              "body": {
+                "kind": "Apply",
+                "operator": { "kind": "Internal", "builtin": "Eq" },
+                "args": [
+                  { "kind": "Ix", "index": 1 },
+                  { "kind": "Ix", "index": 1 }
+                ]
+              }
+            }
+          },
+          "visibility": "Visible",
+          "whereDefined": "User",
+          "isLocal": false
+        }
+      ],
+      "active": {
+        "kind": "Apply",
+        "operator": { "kind": "Internal", "builtin": "Eq" },
+        "args": [
+          { "kind": "Ix", "index": 1 },
+          { "kind": "Ix", "index": 1 }
+        ]
+      }
+    },
+    0,
+    "(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__D () Idv)\n(assert (! (not (= smt__D smt__D)) :named |Goal|))\n(check-sat)\n(exit)"
+  ],
+  [
+    0,
+    {
+      "context": [
+        {
+          "kind": "Defn",
+          "definition": {
+            "kind": "Operator",
+            "name": "D",
+            "body": {
+              "kind": "Lambda",
+              "params": [{ "name": "op", "shape": 1 }],
+              "body": {
+                "kind": "Apply",
+                "operator": { "kind": "Internal", "builtin": "Eq" },
+                "args": [
+                  {
+                    "kind": "Apply",
+                    "operator": { "kind": "Ix", "index": 1 },
+                    "args": [{ "kind": "Internal", "builtin": "TRUE" }]
+                  },
+                  { "kind": "Internal", "builtin": "TRUE" }
+                ]
+              }
+            }
+          },
+          "visibility": "Visible",
+          "whereDefined": "User",
+          "isLocal": false
+        }
+      ],
+      "active": {
+        "kind": "Apply",
+        "operator": { "kind": "Ix", "index": 1 },
+        "args": [
+          {
+            "kind": "Lambda",
+            "params": [{ "name": "x", "shape": 0 }],
+            "body": { "kind": "Ix", "index": 1 }
+          }
+        ]
+      }
+    },
+    0,
+    "(set-logic UFNIA)\n(declare-sort Idv 0)\n(declare-fun smt__TLA____BoolSet () Idv)\n(declare-fun smt__TLA____Cast__Bool (Bool) Idv)\n(declare-fun smt__TLA____Mem (Idv Idv) Bool)\n(declare-fun smt__TLA____SetExtTrigger (Idv Idv) Bool)\n(declare-fun smt__TLA____Tt__Idv () Idv)\n(assert (! (forall ((smt__x Idv) (smt__y Idv)) (! (=> (forall ((smt__z Idv)) (= (smt__TLA____Mem smt__z smt__x) (smt__TLA____Mem smt__z smt__y))) (= smt__x smt__y)) :pattern ((smt__TLA____SetExtTrigger smt__x smt__y)))) :named |SetExt|))\n(assert (! (and (= (smt__TLA____Cast__Bool true) smt__TLA____Tt__Idv) (distinct (smt__TLA____Cast__Bool false) smt__TLA____Tt__Idv)) :named |CastInjAlt Bool|))\n(assert (! (forall ((smt__z Bool)) (! (smt__TLA____Mem (smt__TLA____Cast__Bool smt__z) smt__TLA____BoolSet) :pattern ((smt__TLA____Cast__Bool smt__z)))) :named |TypeGuardIntro Bool|))\n(assert (! (forall ((smt__x Idv)) (! (=> (smt__TLA____Mem smt__x smt__TLA____BoolSet) (or (= smt__x (smt__TLA____Cast__Bool true)) (= smt__x (smt__TLA____Cast__Bool false)))) :pattern ((smt__TLA____Mem smt__x smt__TLA____BoolSet)))) :named |TypeGuardElim Bool|))\n(declare-fun smt__D__flatnd__1 () Bool)\n(assert (! (not smt__D__flatnd__1) :named |Goal|))\n(check-sat)\n(exit)"
+  ]
+]

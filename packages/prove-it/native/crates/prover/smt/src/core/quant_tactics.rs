@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 use crate::core::arith_rewriter::TACTIC_ARITH_OPTIONS;
 use crate::core::ast::{
     AstManager, Expr, FAMILY_ARITH, KIND_APP, KIND_QUANTIFIER, KIND_VAR, OP_ABS, OP_ADD, OP_AND,
-    OP_DISTINCT, OP_DIV, OP_EQ, OP_GE, OP_GT, OP_IDIV, OP_IMPLIES, OP_IS_INT, OP_ITE, OP_LE, OP_LT,
-    OP_MOD, OP_MUL, OP_NOT, OP_NUM, OP_OR, OP_SUB, OP_TO_INT, OP_TO_REAL, OP_UMINUS,
-    OP_UNINTERPRETED, OP_XOR, SORT_BOOL, SORT_REAL,
+    OP_DISTINCT, OP_DIV, OP_EQ, OP_FALSE, OP_GE, OP_GT, OP_IDIV, OP_IMPLIES, OP_IS_INT, OP_ITE,
+    OP_LE, OP_LT, OP_MOD, OP_MUL, OP_NOT, OP_NUM, OP_OR, OP_SUB, OP_TO_INT, OP_TO_REAL, OP_TRUE,
+    OP_UMINUS, OP_UNINTERPRETED, OP_XOR, SORT_BOOL, SORT_REAL,
 };
 use crate::core::ctx_simplify::ctx_simplify;
 use crate::core::goal::Goal;
@@ -618,6 +618,81 @@ fn is_horn_formula(m: &mut AstManager, root: Expr, positive: bool) -> Result<boo
     Ok(true)
 }
 
+// horn_tactic::get_formula_kind flattens disjunctions before choosing a rule head.
+fn horn_rule(m: &mut AstManager, root: Expr, positive: bool) -> Result<bool, SmtError> {
+    let mut todo = vec![(root, positive)];
+    let mut body = Vec::new();
+    let mut heads = 0;
+    let mut visits = HashMap::new();
+    while let Some((expr, positive)) = todo.pop() {
+        let count = visits.entry((expr, positive)).or_insert(0u8);
+        if *count == 2 {
+            continue;
+        }
+        *count += 1;
+        let args = m.get_arg_slice(expr);
+        match (positive, m.get_op(expr)) {
+            (true, OP_OR) | (false, OP_AND) => {
+                todo.extend(args.iter().map(|arg| (*arg, positive)));
+            }
+            (true, OP_IMPLIES) => todo.extend([(args[0], false), (args[1], true)]),
+            (_, OP_NOT) => todo.push((args[0], !positive)),
+            (true, OP_TRUE) | (false, OP_FALSE) => return Ok(true),
+            (false, OP_TRUE) | (true, OP_FALSE) => {}
+            (true, OP_UNINTERPRETED) if m.is_bool(expr) => heads += 1,
+            _ => body.push((expr, !positive)),
+        }
+    }
+    if heads > 1 {
+        return Ok(false);
+    }
+    let mut seen = HashSet::new();
+    while let Some((expr, positive)) = body.pop() {
+        if !seen.insert((expr, positive)) {
+            continue;
+        }
+        if m.kinds[expr as usize] == KIND_QUANTIFIER {
+            let q = m.get_quantifier(expr)?;
+            if q.is_forall == positive || m.is_ground(q.body) {
+                body.push((q.body, positive));
+                continue;
+            }
+            if !positive && m.is_uninterpreted(q.body) {
+                return Ok(false);
+            }
+        }
+        let args = m.get_arg_slice(expr);
+        match m.get_op(expr) {
+            OP_NOT => body.push((args[0], !positive)),
+            OP_AND | OP_OR => body.extend(args.iter().map(|arg| (*arg, positive))),
+            OP_IMPLIES => body.extend([(args[0], !positive), (args[1], positive)]),
+            OP_ITE => {
+                let [c, t, e] = [args[0], args[1], args[2]];
+                if is_horn_theory_expr(m, expr)? {
+                    continue;
+                }
+                if m.is_true(c) || m.is_false(c) {
+                    body.push((if m.is_true(c) { t } else { e }, positive));
+                } else if heads == 0
+                    && (m.is_uninterpreted_const(c)
+                        || !positive && m.is_uninterpreted(t) && m.is_uninterpreted(e))
+                {
+                    return Ok(false);
+                } else {
+                    return Err(SmtError::Unsupported("a conditional Horn rule body".into()));
+                }
+            }
+            OP_UNINTERPRETED if !positive => {
+                return Err(SmtError::Unsupported(
+                    "a negated predicate in a Horn rule body".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
 // horn_tactic registers predicates in rules. A free constant inside a theory atom
 // survives as an uninterpreted symbol in the fixedpoint query.
 pub(super) fn apply_horn_tactic(
@@ -645,6 +720,9 @@ pub(super) fn apply_horn_tactic(
             } else {
                 break;
             }
+        }
+        if !horn_rule(m, atom, positive)? {
+            return Ok(None);
         }
         if is_horn_formula(m, atom, positive)? {
             continue;
@@ -698,10 +776,80 @@ pub(super) fn apply_horn_tactic(
     Ok(Some(apply_ufnia_tactic(m, assertions)?))
 }
 
+// bounded_int2bv_solver converts integer constants with a nonempty, closed interval.
+fn finite_domain_bounds(m: &AstManager, assertions: &[Expr]) -> Option<bool> {
+    use crate::util::ordered_map::OrderedMap;
+    use prove_num::Int;
+
+    let mut bounds = OrderedMap::<Expr, (Option<Int>, Option<Int>)>::new();
+    let mut todo = assertions.to_vec();
+    let mut seen = HashSet::new();
+    while let Some(mut expr) = todo.pop() {
+        if !seen.insert(expr) {
+            continue;
+        }
+        if m.get_op(expr) == OP_AND {
+            todo.extend(m.get_arg_slice(expr));
+            continue;
+        }
+        let mut negated = false;
+        while m.is_not(expr) {
+            negated = !negated;
+            expr = m.get_arg(expr, 0);
+        }
+        let op = m.get_op(expr);
+        if !matches!(op, OP_EQ | OP_LE | OP_LT | OP_GE | OP_GT) || negated && op == OP_EQ {
+            return None;
+        }
+        let [mut variable, mut numeral] = *m.get_arg_slice(expr) else {
+            return None;
+        };
+        let swapped = !m.is_uninterpreted_const(variable);
+        if swapped {
+            std::mem::swap(&mut variable, &mut numeral);
+        }
+        if !m.is_uninterpreted_const(variable) || !m.is_int(variable) {
+            return None;
+        }
+        let mut negative = false;
+        while m.get_op(numeral) == OP_UMINUS {
+            negative = !negative;
+            numeral = m.get_arg(numeral, 0);
+        }
+        let n = m.get_numeral(numeral)?;
+        let value = if negative { -n } else { n.clone() };
+        let (lower, upper) = bounds.get_or_insert_with(variable, Default::default);
+        let is_lower = matches!(op, OP_GE | OP_GT) ^ swapped ^ negated;
+        let strict = matches!(op, OP_LT | OP_GT) ^ negated;
+        if op == OP_EQ || is_lower {
+            let value = if strict {
+                &value + &Int::one()
+            } else {
+                value.clone()
+            };
+            if lower.as_ref().is_none_or(|bound| value > *bound) {
+                *lower = Some(value);
+            }
+        }
+        if op == OP_EQ || !is_lower {
+            let value = if strict { &value - &Int::one() } else { value };
+            if upper.as_ref().is_none_or(|bound| value < *bound) {
+                *upper = Some(value);
+            }
+        }
+    }
+    Some(
+        bounds
+            .iter()
+            .all(|(_, bounds)| matches!(bounds, (Some(lo), Some(hi)) if lo <= hi)),
+    )
+}
+
 // inc_sat_solver simplifies and propagates before sending a finite-domain goal to SAT.
 pub(super) fn apply_qffd_tactic(
     m: &mut AstManager,
     assertions: &[Expr],
+    scoped: bool,
 ) -> Result<Option<Goal>, SmtError> {
     let mut goal = initial_goal(m, assertions)?;
     simplify(m, &mut goal, TACTIC_REWRITER_OPTIONS)?;
@@ -727,6 +875,12 @@ pub(super) fn apply_qffd_tactic(
         while let Some(expr) = todo.pop() {
             if !seen.insert(expr) {
                 continue;
+            }
+            if !scoped
+                && m.get_family(expr) == FAMILY_ARITH
+                && let Some(bounded) = finite_domain_bounds(m, assertions)
+            {
+                return Ok(bounded.then_some(goal));
             }
             if !m.is_app(expr) || m.get_family(expr) == FAMILY_ARITH {
                 return Err(SmtError::Unsupported(
@@ -802,9 +956,9 @@ fn quantifier_probes(m: &AstManager, goal: &Goal) -> Result<GoalProbes, SmtError
             KIND_QUANTIFIER => {
                 num_exprs += 1;
                 let quantifier = m.get_quantifier(expr)?;
-                has_patterns |= !quantifier.patterns.is_empty();
+                has_patterns |= !quantifier.annotations().is_empty();
                 todo.push(quantifier.body);
-                todo.extend_from_slice(&quantifier.patterns);
+                todo.extend_from_slice(quantifier.annotations());
             }
             KIND_APP => {
                 // expr_counter_proc counts the binary applications in a flattened associative term.
@@ -882,9 +1036,9 @@ fn needs_default_preamble(m: &AstManager, goal: &Goal) -> Result<bool, SmtError>
             qfauflia = false;
             qfnia = false;
             let quantifier = m.get_quantifier(expr)?;
-            lira &= quantifier.patterns.is_empty();
+            lira &= quantifier.annotations().is_empty();
             todo.push(quantifier.body);
-            todo.extend_from_slice(&quantifier.patterns);
+            todo.extend_from_slice(quantifier.annotations());
             continue;
         }
         if m.kinds[expr as usize] != KIND_APP {

@@ -312,6 +312,38 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn rejects_a_record_proof_that_checks_one_field_twice_and_skips_another() {
+        let exprs = Expressions::new();
+        let label = |name| exprs.eapp("$string", &[exprs.evar(name)]);
+        let (a, b, c) = (exprs.evar("a"), exprs.evar("b"), exprs.evar("c"));
+        let record = |first, second| {
+            exprs.eapp(
+                "TLA.record",
+                &[label("\"x\""), first, label("\"y\""), second],
+            )
+        };
+        let premise =
+            exprs.enot(&exprs.eapp("=", &[record(a.clone(), a.clone()), record(b.clone(), c)]));
+        let equality = exprs.eapp("=", &[a, b]);
+        let first = exprs.enot(&equality);
+        let branch = get_closure(&equality);
+        let proof = Rc::new(Proof {
+            conclusions: Vec::new(),
+            rule: Rule::new(
+                RuleName::RecordNeqMatch,
+                vec![premise.clone(), first.clone(), first],
+            ),
+            uses: Vec::new(),
+            subproofs: vec![branch.clone(), branch],
+        });
+        assert!(!check_proof(
+            &proof,
+            &get_context(vec![equality, premise]),
+            &unlimited()
+        ));
+    }
+
     fn get_relation_context(symbol: &str) -> (Rc<Proof>, CheckContext) {
         let exprs = Expressions::new();
         let left = exprs.evar("a");

@@ -1310,6 +1310,7 @@ tree regs=5 choices=1
                 sorts: vec![sort; 2],
                 names: vec![SmtSymbol::Name("x0".into()), SmtSymbol::Name("x1".into())],
                 body,
+                no_patterns: Vec::new(),
                 patterns: vec![pattern],
                 weight: 0,
                 qid: String::new(),

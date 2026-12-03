@@ -102,12 +102,27 @@ struct ReplaceFrame {
     next: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FreeVarChange {
+    Rename,
+    Substitute,
+}
+
 /// Rebuilds expr with each free variable replaced. replace gets the variable, its de Bruijn index
 /// relative to expr, and the number of binders above it. Like Z3's rewriter_tpl, it keeps its own
 /// stack, so deep terms do not exhaust the call stack.
 pub fn replace_free_vars(
     m: &mut AstManager,
     expr: Expr,
+    replace: impl FnMut(&mut AstManager, Expr, i32, i32) -> Result<Expr, SmtError>,
+) -> Result<Expr, SmtError> {
+    map_free_vars(m, expr, FreeVarChange::Rename, replace)
+}
+
+pub(super) fn map_free_vars(
+    m: &mut AstManager,
+    expr: Expr,
+    change: FreeVarChange,
     mut replace: impl FnMut(&mut AstManager, Expr, i32, i32) -> Result<Expr, SmtError>,
 ) -> Result<Expr, SmtError> {
     let mut cache: HashMap<(Expr, i32), Expr> = HashMap::new();
@@ -149,7 +164,7 @@ pub fn replace_free_vars(
         let is_quantifier = m.kinds[current as usize] == KIND_QUANTIFIER;
         let (num_children, num_decls) = if is_quantifier {
             let data = m.get_quantifier(current)?;
-            (1 + data.patterns.len(), data.sorts.len() as i32)
+            (1 + data.annotations().len(), data.sorts.len() as i32)
         } else {
             (m.get_num_args(current), 0)
         };
@@ -161,7 +176,7 @@ pub fn replace_free_vars(
                 let child = if index == 0 {
                     data.body
                 } else {
-                    data.patterns[index - 1]
+                    data.annotations()[index - 1]
                 };
                 visit(
                     m,
@@ -180,10 +195,18 @@ pub fn replace_free_vars(
         let children = results.split_off(start);
         let result = if is_quantifier {
             let data = m.get_quantifier(current)?;
+            let annotations = if change == FreeVarChange::Substitute
+                && !data.no_patterns.is_empty()
+                && (children[0] != data.body || children[1..] != *data.annotations())
+            {
+                // Z3 4.8.9's beta reducer retains only pattern applications when rebuilding a quantifier.
+                Vec::new()
+            } else {
+                children[1..].to_vec()
+            };
             let data = QuantifierData {
                 body: children[0],
-                patterns: children[1..].to_vec(),
-                ..data.clone()
+                ..data.clone().with_annotations(annotations)
             };
             m.mk_quantifier(data)?
         } else {
@@ -239,7 +262,7 @@ pub fn get_free_var_sorts(
             }
         } else {
             let data = m.get_quantifier(current)?;
-            for child in std::iter::once(data.body).chain(data.patterns.iter().copied()) {
+            for child in std::iter::once(data.body).chain(data.annotations().iter().copied()) {
                 exprs.push(child);
                 deltas.push(delta + data.sorts.len() as i32);
             }
@@ -285,7 +308,7 @@ impl UnusedVarsEliminator {
             return Ok(data.body);
         }
         let mut used_sorts: Vec<Option<Sort>> = Vec::new();
-        for term in std::iter::once(data.body).chain(data.patterns.iter().copied()) {
+        for term in std::iter::once(data.body).chain(data.annotations().iter().copied()) {
             let bound = usize::try_from(m.free_var_bounds[term as usize]).unwrap_or(0);
             for (index, sort) in get_free_var_sorts(m, term, bound)?.into_iter().enumerate() {
                 if let Some(sort) = sort {
@@ -333,7 +356,7 @@ impl UnusedVarsEliminator {
         let body = self.subst.apply(m, data.body, &mapping)?;
         let mut patterns = Vec::new();
         if num_removed != num_decls {
-            for pattern in &data.patterns {
+            for pattern in data.annotations() {
                 patterns.push(self.subst.apply(m, *pattern, &mapping)?);
             }
         }
@@ -344,8 +367,7 @@ impl UnusedVarsEliminator {
                 sorts: kept_sorts,
                 names: kept_names,
                 body,
-                patterns: patterns.clone(),
-                ..data
+                ..data.with_annotations(patterns.clone())
             })?
         };
         if result != body {

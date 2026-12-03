@@ -342,7 +342,7 @@ fn get_quantifier_child(m: &AstManager, quantifier: Expr, index: usize) -> Resul
     Ok(if index == 0 {
         data.body
     } else {
-        data.patterns[index - 1]
+        data.annotations()[index - 1]
     })
 }
 
@@ -452,7 +452,7 @@ impl VarShifterCore {
     ) -> Result<(), SmtError> {
         let (body, num_decls, num_children) = {
             let data = m.get_quantifier(expr)?;
-            (data.body, data.sorts.len(), 1 + data.patterns.len())
+            (data.body, data.sorts.len(), 1 + data.annotations().len())
         };
         if self.core.frames[top].child_index == 0 {
             self.core.begin_scope(m)?;
@@ -471,8 +471,9 @@ impl VarShifterCore {
             let data = m.get_quantifier(expr)?;
             let data = QuantifierData {
                 body: self.core.result_stack[frame.spos],
-                patterns: self.core.result_stack[frame.spos + 1..].to_vec(),
-                ..data.clone()
+                ..data
+                    .clone()
+                    .with_annotations(self.core.result_stack[frame.spos + 1..].to_vec())
             };
             m.mk_quantifier(data)?
         } else {
@@ -1255,7 +1256,7 @@ impl RewriterEngine {
     ) -> Result<(), SmtError> {
         let (body, num_decls, num_patterns) = {
             let data = m.get_quantifier(expr)?;
-            (data.body, data.sorts.len(), data.patterns.len())
+            (data.body, data.sorts.len(), data.annotations().len())
         };
         if self.core.frames[top].child_index == 0 {
             self.core.begin_scope(m)?;
@@ -1286,7 +1287,7 @@ impl RewriterEngine {
         let patterns = if is_rewriting_patterns {
             self.core.result_stack[frame.spos + 1..].to_vec()
         } else {
-            m.get_quantifier(expr)?.patterns.clone()
+            m.get_quantifier(expr)?.annotations().to_vec()
         };
         for pattern in &patterns {
             m.inc_ref(*pattern);
@@ -1297,8 +1298,7 @@ impl RewriterEngine {
                 let data = m.get_quantifier(expr)?;
                 let data = QuantifierData {
                     body: new_body,
-                    patterns: patterns.clone(),
-                    ..data.clone()
+                    ..data.clone().with_annotations(patterns.clone())
                 };
                 m.mk_quantifier(data)?
             } else {
@@ -1652,7 +1652,7 @@ impl BetaReducer {
     ) -> Result<(), SmtError> {
         let (body, num_decls, num_patterns) = {
             let data = m.get_quantifier(expr)?;
-            (data.body, data.sorts.len(), data.patterns.len())
+            (data.body, data.sorts.len(), data.annotations().len())
         };
         if self.beta_frames[top].child_index == 0 {
             self.core.begin_scope(m)?;
@@ -1683,8 +1683,13 @@ impl BetaReducer {
             let data = m.get_quantifier(expr)?;
             let data = QuantifierData {
                 body: new_body,
-                patterns: patterns.clone(),
-                ..data.clone()
+                ..data
+                    .clone()
+                    .with_annotations(if data.no_patterns.is_empty() {
+                        patterns.clone()
+                    } else {
+                        Vec::new()
+                    })
             };
             m.mk_quantifier(data)?
         } else {

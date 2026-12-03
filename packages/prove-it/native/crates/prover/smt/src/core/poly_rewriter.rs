@@ -211,7 +211,10 @@ impl PolyRewriter {
 
     /// The rewrites return None or `Reduced::Failed` when they do not apply, like BR_FAILED.
     pub fn mk_add(&mut self, m: &mut AstManager, args: &[Expr]) -> Result<Option<Expr>, SmtError> {
-        if args.len() < 2 {
+        if let [arg] = args {
+            return Ok(Some(*arg));
+        }
+        if args.is_empty() {
             return Ok(None);
         }
         self.curr_sort = m.sorts[args[0] as usize];
@@ -454,7 +457,10 @@ impl PolyRewriter {
     }
 
     pub fn mk_mul(&mut self, m: &mut AstManager, args: &[Expr]) -> Result<Reduced, SmtError> {
-        if args.len() < 2 {
+        if let [arg] = args {
+            return Ok(Reduced::Done(*arg));
+        }
+        if args.is_empty() {
             return Ok(Reduced::Failed);
         }
         self.curr_sort = m.sorts[args[0] as usize];

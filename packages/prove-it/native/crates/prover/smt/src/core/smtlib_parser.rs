@@ -1,5 +1,6 @@
 //! Ported from Z3 (src/parsers/smt2/smt2parser.cpp), MIT license.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use prove_num::{Int, Rational};
@@ -7,11 +8,11 @@ use prove_num::{Int, Rational};
 use crate::core::ast::{
     AstManager, Decl, Expr, FAMILY_ARITH, FAMILY_BASIC, KIND_QUANTIFIER, KIND_VAR, OP_ABS, OP_ADD,
     OP_AND, OP_DISTINCT, OP_DIV, OP_EQ, OP_FALSE, OP_GE, OP_GT, OP_IDIV, OP_IMPLIES, OP_IS_INT,
-    OP_ITE, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_NOT, OP_OR, OP_SUB, OP_TO_INT, OP_TO_REAL, OP_TRUE,
-    OP_UMINUS, OP_UNINTERPRETED, OP_XOR, QuantifierData, SORT_BOOL, SORT_INT, SORT_REAL, SmtSymbol,
-    Sort, is_arith_sort,
+    OP_ITE, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_NOT, OP_OR, OP_REM, OP_SUB, OP_TO_INT, OP_TO_REAL,
+    OP_TRUE, OP_UMINUS, OP_UNINTERPRETED, OP_XOR, QuantifierData, SORT_BOOL, SORT_INT, SORT_REAL,
+    SmtSymbol, Sort, is_arith_sort,
 };
-use crate::core::var_subst::replace_free_vars;
+use crate::core::var_subst::{FreeVarChange, map_free_vars, replace_free_vars};
 use crate::util::error::SmtError;
 
 mod sorts;
@@ -23,17 +24,45 @@ type SExprId = usize;
 #[derive(Clone)]
 enum Function {
     Decl(Decl),
-    Definition { domain: Vec<Sort>, body: Expr },
+    Definition {
+        domain: Vec<Sort>,
+        range: Sort,
+        body: Option<Expr>,
+        declaration: OnceCell<Decl>,
+    },
 }
 
 impl Function {
+    fn definition(domain: Vec<Sort>, range: Sort, body: Expr) -> Self {
+        Self::Definition {
+            domain,
+            range,
+            body: Some(body),
+            declaration: OnceCell::new(),
+        }
+    }
+
+    fn declaration(&self, m: &mut AstManager, name: &str) -> Decl {
+        match self {
+            Self::Decl(decl) => *decl,
+            Self::Definition {
+                domain,
+                range,
+                declaration,
+                ..
+            } => *declaration.get_or_init(|| {
+                m.mk_func_decl(SmtSymbol::Name(name.into()), domain, *range, false)
+            }),
+        }
+    }
+
     fn signature<'a>(&'a self, m: &'a AstManager) -> (&'a [Sort], Sort) {
         match self {
             Function::Decl(d) => {
                 let decl = &m.func_decls[*d as usize];
                 (&decl.domain, decl.range)
             }
-            Function::Definition { domain, body } => (domain, m.sorts[*body as usize]),
+            Function::Definition { domain, range, .. } => (domain, *range),
         }
     }
 }
@@ -58,7 +87,11 @@ enum Binding {
 }
 
 pub struct SmtProblem {
+    pub(super) unmetered_annotations: bool,
+    pub(super) has_rlimit: bool,
     pub assertions: Vec<Expr>,
+    pub(super) rejected_assertions: Vec<usize>,
+    pub(super) fd_scope_boundary: bool,
     pub(super) tactic: super::script_subset::Tactic,
     // Z3 prints no answer for a script without check-sat.
     pub has_check_sat: bool,
@@ -213,7 +246,7 @@ fn get_domain_sort(m: &AstManager, op: i32, args: &[Expr]) -> Option<Sort> {
     if op == OP_ABS {
         return args.first().map(|arg| m.sorts[*arg as usize]);
     }
-    if op == OP_IDIV || op == OP_MOD || op == OP_TO_REAL {
+    if matches!(op, OP_IDIV | OP_MOD | OP_REM | OP_TO_REAL) {
         return Some(SORT_INT);
     }
     if op == OP_DIV || op == OP_IS_INT || op == OP_TO_INT {
@@ -225,7 +258,7 @@ fn get_domain_sort(m: &AstManager, op: i32, args: &[Expr]) -> Option<Sort> {
 fn get_range(op: i32, domain_sort: Sort) -> Sort {
     if op == OP_TO_REAL || op == OP_DIV {
         SORT_REAL
-    } else if op == OP_TO_INT || op == OP_IDIV || op == OP_MOD {
+    } else if matches!(op, OP_TO_INT | OP_IDIV | OP_MOD | OP_REM) {
         SORT_INT
     } else if op == OP_ITE
         || op == OP_ABS
@@ -311,6 +344,7 @@ fn mk_app(
         || op == OP_XOR
         || op == OP_IDIV
         || op == OP_MOD
+        || op == OP_REM
         || op == OP_DIV
         || op == OP_LE
         || op == OP_GE
@@ -407,6 +441,31 @@ fn is_valid_pattern(m: &AstManager, pattern: Expr, num_decls: usize) -> Result<b
     Ok(found.len() == num_decls)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Labels {
+    Horn,
+    Application,
+    Nnf,
+    Unsupported,
+}
+
+impl Labels {
+    pub(super) fn for_logic(logic: &str) -> Self {
+        match logic {
+            "HORN" => Self::Horn,
+            "QF_LRA" | "QF_FD" => Self::Application,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParserMode {
+    Default,
+    ValidateLogic,
+    Tlapm,
+}
+
 struct SmtlibParser<'a> {
     nodes: &'a [SExpr<'a>],
     commands: Vec<CommandScope<'a>>,
@@ -416,9 +475,12 @@ struct SmtlibParser<'a> {
     depth: i32,
     numeral_as_real: bool,
     ints_enabled: bool,
-    has_real_sort: bool,
     arith_enabled: bool,
-    retired_macros: HashSet<&'a str>,
+    unmetered_annotations: bool,
+    labels: Labels,
+    label_decls: HashMap<(&'a str, &'a str), Decl>,
+    has_rlimit: bool,
+    retired_macros: HashMap<&'a str, Vec<Function>>,
 }
 
 impl<'a> SmtlibParser<'a> {
@@ -474,7 +536,9 @@ impl<'a> SmtlibParser<'a> {
         let Some(SExpr::Symbol(token)) = id.map(|id| &self.nodes[id]) else {
             unreachable!()
         };
-        if token.starts_with(|c: char| c.is_ascii_digit() || matches!(c, ':' | '"' | '#')) {
+        if matches!(name, "as" | "_")
+            || token.starts_with(|c: char| c.is_ascii_digit() || matches!(c, ':' | '"' | '#'))
+        {
             return Err(SmtError::Parse("expected an identifier".into()));
         }
         Ok(name)
@@ -528,6 +592,7 @@ impl<'a> SmtlibParser<'a> {
         self.commands
             .iter()
             .flat_map(move |scope| scope.funcs.get(name).into_iter().flatten())
+            .chain(self.retired_macros.get(name).into_iter().flatten())
     }
 
     fn declare_function(
@@ -536,26 +601,11 @@ impl<'a> SmtlibParser<'a> {
         name: &'a str,
         function: Function,
     ) -> Result<(), SmtError> {
-        if matches!(
-            name,
-            "true" | "false" | "forall" | "exists" | "!" | "let" | "as" | "-"
-        ) || get_op(&BUILTIN_OPS, name).is_some()
-            || get_op(&CHAINABLE_OPS, name).is_some()
-        {
-            return Err(SmtError::Unsupported(format!("overloading builtin {name}")));
-        }
-        if self.retired_macros.contains(name) {
-            return Err(SmtError::Unsupported(format!(
-                "redeclaration of popped macro {name}"
-            )));
-        }
         if self.functions(name).any(|f| {
             let (domain, range) = f.signature(m);
             let (new_domain, new_range) = function.signature(m);
             domain == new_domain
-                && (range == new_range
-                    || matches!(f, Function::Definition { .. })
-                    || matches!(function, Function::Definition { .. }))
+                && (range == new_range || matches!(f, Function::Definition { body: Some(_), .. }))
         }) {
             return Err(SmtError::Parse(format!("{name} is already declared")));
         }
@@ -579,6 +629,18 @@ impl<'a> SmtlibParser<'a> {
                 "bound variable {name} is not a function"
             )));
         }
+        if self.functions(name).next().is_some() {
+            return self.user_application(m, name, args, None);
+        }
+        self.builtin_application(m, name, args)
+    }
+
+    fn builtin_application(
+        &self,
+        m: &mut AstManager,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Expr, SmtError> {
         if !self.arith_enabled
             && matches!(
                 name,
@@ -587,6 +649,7 @@ impl<'a> SmtlibParser<'a> {
                     | "/"
                     | "div"
                     | "mod"
+                    | "rem"
                     | "abs"
                     | "<"
                     | "<="
@@ -600,6 +663,10 @@ impl<'a> SmtlibParser<'a> {
             return Err(SmtError::Parse(
                 "arithmetic is unavailable in this logic".into(),
             ));
+        }
+        if name == "rem" {
+            let decl = m.rem_decl();
+            return mk_app(m, decl, args, None);
         }
         if let Some(chainable) = get_op(&CHAINABLE_OPS, name) {
             return mk_chain(m, chainable, args);
@@ -643,7 +710,11 @@ impl<'a> SmtlibParser<'a> {
         if let Some(op) = get_op(&BUILTIN_OPS, name) {
             return mk_app(m, op, args, None);
         }
-        self.user_application(m, name, args, None)
+        match name {
+            "true" if args.is_empty() => Ok(m.true_expr),
+            "false" if args.is_empty() => Ok(m.false_expr),
+            _ => Err(SmtError::Parse(format!("unknown function {name}"))),
+        }
     }
 
     fn user_application(
@@ -665,57 +736,46 @@ impl<'a> SmtlibParser<'a> {
             }
             return Ok(expr);
         }
-        if self.retired_macros.contains(name) {
-            return Err(SmtError::Unsupported(format!(
-                "reference to popped macro {name}"
-            )));
-        }
         let mut count = 0;
         let mut exact = None;
         let mut single = None;
-        let mut unmatched_definition = false;
         for function in self.functions(name) {
             count += 1;
             let (domain, result) = function.signature(m);
-            if let Function::Definition { domain, body } = function {
-                unmatched_definition = true;
-                if domain.len() == args.len()
-                    && domain.iter().zip(args).all(|(sort, arg)| {
-                        let actual = m.sorts[*arg as usize];
-                        *sort == actual || (*sort == SORT_REAL && actual == SORT_INT)
-                    })
-                {
-                    if range.is_some_and(|sort| sort != result) {
-                        return Err(SmtError::Parse(format!("sort mismatch for {name}")));
+            if let Function::Definition {
+                domain,
+                body: Some(body),
+                ..
+            } = function
+                && domain.len() == args.len()
+                && domain.iter().zip(args).all(|(sort, arg)| {
+                    let actual = m.sorts[*arg as usize];
+                    *sort == actual || (*sort == SORT_REAL && actual == SORT_INT)
+                })
+            {
+                let args: Vec<_> = args
+                    .iter()
+                    .zip(domain)
+                    .map(|(arg, sort)| coerce(m, *arg, *sort))
+                    .collect::<Result<_, _>>()?;
+                return map_free_vars(m, *body, FreeVarChange::Substitute, |m, _, index, shift| {
+                    let arg = args[args.len() - 1 - index as usize];
+                    if shift == 0 {
+                        return Ok(arg);
                     }
-                    let args: Vec<_> = args
-                        .iter()
-                        .zip(domain)
-                        .map(|(arg, sort)| coerce(m, *arg, *sort))
-                        .collect::<Result<_, _>>()?;
-                    return replace_free_vars(m, *body, |m, _, index, shift| {
-                        let arg = args[args.len() - 1 - index as usize];
-                        if shift == 0 {
-                            return Ok(arg);
-                        }
-                        replace_free_vars(m, arg, |m, var, idx, nested| {
-                            Ok(m.mk_var(idx + nested + shift, m.sorts[var as usize]))
-                        })
-                    });
-                }
-                continue;
+                    replace_free_vars(m, arg, |m, var, idx, nested| {
+                        Ok(m.mk_var(idx + nested + shift, m.sorts[var as usize]))
+                    })
+                });
             }
-            let Function::Decl(decl) = function else {
-                unreachable!()
-            };
             if range.is_none_or(|sort| sort == result) {
-                single = Some(*decl);
+                single = Some(function);
                 if domain.len() == args.len()
                     && domain
                         .iter()
                         .zip(args)
                         .all(|(sort, arg)| *sort == m.sorts[*arg as usize])
-                    && exact.replace(*decl).is_some()
+                    && exact.replace(function).is_some()
                 {
                     return Err(SmtError::Parse(format!("ambiguous application of {name}")));
                 }
@@ -724,16 +784,12 @@ impl<'a> SmtlibParser<'a> {
         if args.is_empty() && range.is_none() && count > 1 {
             return Err(SmtError::Parse(format!("ambiguous application of {name}")));
         }
-        if let Some(decl) = exact.or(single.filter(|_| count == 1)) {
+        if let Some(function) = exact.or(single.filter(|_| count == 1)) {
+            let decl = function.declaration(m, name);
             return mk_app(m, decl, args, None);
         }
-        if unmatched_definition {
-            return Err(SmtError::Unsupported(format!(
-                "no matching macro application of {name}"
-            )));
-        }
         if count == 0 {
-            Err(SmtError::Parse(format!("unknown function {name}")))
+            self.builtin_application(m, name, args)
         } else {
             Err(SmtError::Parse(format!("ill-sorted application of {name}")))
         }
@@ -787,8 +843,6 @@ impl<'a> SmtlibParser<'a> {
             .unwrap_or(text);
         match self.lookup(text) {
             Some(binding) => self.bound_expr(m, binding),
-            None if text == "true" => Ok(m.true_expr),
-            None if text == "false" => Ok(m.false_expr),
             None => self.parse_app(m, text, &[]),
         }
     }
@@ -803,16 +857,17 @@ pub fn parse_smtlib(
     m: &mut AstManager,
     assert_expr: impl FnMut(&mut AstManager, Expr) -> Result<(), SmtError>,
 ) -> Result<SmtProblem, SmtError> {
-    parse_solver_script(text, m, false, assert_expr)
+    parse_solver_script(text, m, ParserMode::Default, assert_expr)
 }
 
 pub(super) fn parse_solver_script(
     text: &str,
     m: &mut AstManager,
-    validate_logic: bool,
+    mode: ParserMode,
     mut assert_expr: impl FnMut(&mut AstManager, Expr) -> Result<(), SmtError>,
 ) -> Result<SmtProblem, SmtError> {
     let mut raw_logic = None;
+    let mut rejected_assertions = Vec::new();
     let tokens = tokenize(text)?;
     let (nodes, commands) = read_sexprs(&tokens)?;
     let mut parser = SmtlibParser {
@@ -824,12 +879,16 @@ pub(super) fn parse_solver_script(
         depth: 0,
         numeral_as_real: false,
         ints_enabled: true,
-        has_real_sort: false,
         arith_enabled: true,
-        retired_macros: HashSet::new(),
+        unmetered_annotations: false,
+        labels: Labels::Unsupported,
+        label_decls: HashMap::new(),
+        has_rlimit: false,
+        retired_macros: HashMap::new(),
     };
     let mut assertions = Vec::new();
     let mut assertion_levels = Vec::new();
+    let mut first_flush = None;
     let mut level: usize = 0;
     let defer_assertions = commands
         .iter()
@@ -839,11 +898,19 @@ pub(super) fn parse_solver_script(
     let mut logic_name = "UFNIA";
     let mut has_check_sat = false;
     let mut can_set_logic = true;
-    for command in commands {
+    let mut initialized = false;
+    let mut proofs = false;
+    for (command_index, command) in commands.into_iter().enumerate() {
         m.limit.check_time()?;
         let list = parser.expect_list(Some(command))?;
         let name = parser.expect_symbol(list.first().copied())?;
         let first_logic = can_set_logic;
+        if !matches!(
+            name,
+            "set-option" | "set-logic" | "set-info" | "get-option" | "get-info" | "echo" | "reset"
+        ) {
+            initialized = true;
+        }
         if !matches!(
             name,
             "set-option" | "set-info" | "echo" | "get-option" | "get-info"
@@ -853,10 +920,14 @@ pub(super) fn parse_solver_script(
         match name {
             "set-logic" if list.len() == 2 && first_logic => {
                 let logic = parser.expect_symbol(list.get(1).copied())?;
-                raw_logic = validate_logic
+                raw_logic = (mode == ParserMode::ValidateLogic)
                     .then(|| super::script_subset::Logic::of(logic))
                     .filter(super::script_subset::Logic::restricts_terms);
                 logic_name = logic;
+                parser.labels = match (mode, logic) {
+                    (ParserMode::Tlapm, "QF_LRA") => Labels::Nnf,
+                    _ => Labels::for_logic(logic),
+                };
                 parser.arith_enabled = super::script_subset::has_arithmetic_names(logic);
                 parser.ints_enabled = super::script_subset::has_int_name(logic);
                 parser.numeral_as_real = super::script_subset::numeral_as_real(logic);
@@ -889,7 +960,7 @@ pub(super) fn parse_solver_script(
                     return Err(SmtError::Parse("ill-sorted function definition".into()));
                 }
                 m.inc_ref(body);
-                parser.declare_function(m, name, Function::Definition { domain, body })?;
+                parser.declare_function(m, name, Function::definition(domain, range, body))?;
             }
             "declare-fun" | "declare-const" => {
                 if list.len() > if name == "declare-fun" { 4 } else { 3 } {
@@ -937,6 +1008,9 @@ pub(super) fn parse_solver_script(
                     continue;
                 }
                 level = if name == "push" {
+                    if logic_name == "QF_FD" && !assertions.is_empty() {
+                        first_flush.get_or_insert(assertions.len());
+                    }
                     level
                         .checked_add(count)
                         .ok_or_else(|| SmtError::Parse("scope overflow".into()))?
@@ -945,13 +1019,27 @@ pub(super) fn parse_solver_script(
                         .checked_sub(count)
                         .ok_or_else(|| SmtError::Parse("scope underflow".into()))?;
                     while parser.commands.last().unwrap().level > level {
-                        let removed = parser.commands.pop().unwrap();
-                        parser.retired_macros.extend(removed.macro_names);
+                        let mut removed = parser.commands.pop().unwrap();
+                        for name in removed.macro_names {
+                            for mut function in removed.funcs.remove(name).unwrap_or_default() {
+                                if let Function::Definition { body, .. } = &mut function {
+                                    m.dec_ref(body.take().unwrap())?;
+                                    parser
+                                        .retired_macros
+                                        .entry(name)
+                                        .or_default()
+                                        .push(function);
+                                }
+                            }
+                        }
                     }
                     while assertion_levels.last().is_some_and(|l| *l > level) {
                         assertion_levels.pop();
                         m.dec_ref(assertions.pop().unwrap())?;
                     }
+                    first_flush = first_flush
+                        .map(|n| n.min(assertions.len()))
+                        .filter(|n| *n > 0);
                     level
                 };
                 if parser.commands.last().unwrap().level < level {
@@ -966,16 +1054,20 @@ pub(super) fn parse_solver_script(
                     m.dec_ref(expr)?;
                 }
                 assertion_levels.clear();
+                first_flush = None;
                 if name == "reset" {
                     raw_logic = None;
                     parser.commands.clear();
                     parser.commands.push(CommandScope::default());
                     level = 0;
                     logic_name = "UFNIA";
-                    parser.has_real_sort = false;
+                    initialized = false;
                     parser.numeral_as_real = false;
                     parser.ints_enabled = true;
                     parser.arith_enabled = true;
+                    parser.unmetered_annotations = false;
+                    parser.labels = Labels::Unsupported;
+                    parser.label_decls.clear();
                     parser.retired_macros.clear();
                 }
             }
@@ -993,10 +1085,18 @@ pub(super) fn parse_solver_script(
                 }
                 for term in terms {
                     let assertion = parser.parse_term(m, Some(*term))?;
-                    if let Some(logic) = &raw_logic {
-                        logic.validate_expr(m, assertion)?;
-                    }
                     expect_bool(m, assertion)?;
+                    if let Some(logic) = &raw_logic
+                        && !logic.allows_expr(m, assertion)?
+                    {
+                        if name != "assert" {
+                            return Err(SmtError::Unsupported(
+                                "an assumption outside the selected logic".into(),
+                            ));
+                        }
+                        rejected_assertions.push(command_index);
+                        continue;
+                    }
                     m.inc_ref(assertion);
                     assertions.push(assertion);
                     assertion_levels.push(level);
@@ -1015,16 +1115,22 @@ pub(super) fn parse_solver_script(
             }
             "exit" if list.len() == 1 => break,
             "set-info" | "get-info" | "get-option" | "echo" => {}
+            "set-option" if parser.get_symbol(list.get(1).copied()) == Some(":produce-proofs") => {
+                if !initialized {
+                    match parser.get_symbol(list.get(2).copied()) {
+                        Some("true") => proofs = true,
+                        Some("false") => proofs = false,
+                        _ => return Err(SmtError::Parse("invalid :produce-proofs option".into())),
+                    }
+                }
+            }
+            "set-option" if parser.get_symbol(list.get(1).copied()) == Some(":rlimit") => {
+                parser.has_rlimit = parser.get_symbol(list.get(2).copied()) != Some("0");
+            }
             "set-option"
                 if matches!(
                     parser.get_symbol(list.get(1).copied()),
-                    Some(
-                        ":rlimit"
-                            | ":print-success"
-                            | ":produce-models"
-                            | ":produce-unsat-cores"
-                            | ":produce-proofs"
-                    )
+                    Some(":print-success" | ":produce-models" | ":produce-unsat-cores")
                 ) => {}
             _ => {
                 return Err(SmtError::Unsupported(format!(
@@ -1039,10 +1145,16 @@ pub(super) fn parse_solver_script(
         }
     }
     Ok(SmtProblem {
+        has_rlimit: parser.has_rlimit,
+        unmetered_annotations: parser.unmetered_annotations,
+        fd_scope_boundary: first_flush.is_some_and(|n| n < assertions.len()),
         assertions,
-        tactic: super::script_subset::Tactic::for_real_sorts(logic_name)
-            .filter(|_| parser.has_real_sort)
-            .unwrap_or_else(|| super::script_subset::Tactic::of(logic_name)),
+        rejected_assertions,
+        tactic: if proofs && logic_name == "QF_FD" {
+            super::script_subset::Tactic::Default
+        } else {
+            super::script_subset::Tactic::of(logic_name)
+        },
         has_check_sat,
     })
 }

@@ -368,6 +368,7 @@ fn replay_random(expected: &[&str]) -> Vec<String> {
                         sorts: list(fields[2]),
                         names,
                         body: number(fields[4]),
+                        no_patterns: Vec::new(),
                         patterns: list(fields[5]),
                         weight: number(fields[6]),
                         qid: if fields[7] == "-" {

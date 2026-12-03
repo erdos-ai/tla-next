@@ -96,6 +96,7 @@ impl DefinedNames {
                         .map(|index| SmtSymbol::Number((count - 1 - index) as u64))
                         .collect(),
                     body: conjunct,
+                    no_patterns: Vec::new(),
                     patterns: vec![pattern],
                     weight: 1,
                     qid: String::new(),

@@ -154,6 +154,7 @@ fn the_manager_builds_and_recycles_as_the_typescript_does() {
                         .map(|name| symbol(name).unwrap())
                         .collect(),
                     body: number(fields[4]),
+                    no_patterns: Vec::new(),
                     patterns: list(fields[5]),
                     weight: number(fields[6]),
                     qid: fields[7].into(),

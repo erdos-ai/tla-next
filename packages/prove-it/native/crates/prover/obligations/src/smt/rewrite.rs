@@ -76,11 +76,10 @@ pub enum Binding {
         operator: Box<Binding>,
         sort: ValueSort,
     },
-    UnexpandedDefinition,
 }
 
 impl Binding {
-    fn operator_sort(&self) -> (&Self, ValueSort) {
+    pub(super) fn operator_sort(&self) -> (&Self, ValueSort) {
         match self {
             Self::TypedOperator { operator, sort } => (operator, *sort),
             _ => (self, ValueSort::Idv),
@@ -97,6 +96,15 @@ pub enum ValueSort {
 }
 
 impl ValueSort {
+    pub(super) fn smt_name(self) -> &'static str {
+        match self {
+            Self::Idv => "Idv",
+            Self::Bool => "Bool",
+            Self::Int => "Int",
+            Self::Real => "Real",
+        }
+    }
+
     fn term(self, text: String) -> Term {
         Term { sort: self, text }
     }
@@ -107,6 +115,7 @@ pub struct Env {
     pub binding: Binding,
     pub rest: EnvRef,
     inserted_tuple: bool,
+    prime_of: Option<String>,
 }
 
 pub type EnvRef = Option<Rc<Env>>;
@@ -168,7 +177,8 @@ pub struct Encoder<'session> {
     pub declared: HashMap<String, Identifier>,
     pub flatten_error: Option<&'static str>,
     pub print_error: Option<&'static str>,
-    pub has_real_builtin: bool,
+    pub standardize_error: Option<ObligationError>,
+    pub has_sequential_let: bool,
 }
 
 pub fn create_encoder(session: &mut EncodingSession) -> Encoder<'_> {
@@ -181,7 +191,8 @@ pub fn create_encoder(session: &mut EncodingSession) -> Encoder<'_> {
         declared: HashMap::new(),
         flatten_error: None,
         print_error: None,
-        has_real_builtin: false,
+        standardize_error: None,
+        has_sequential_let: false,
     }
 }
 
@@ -214,7 +225,10 @@ fn idv_term(text: String) -> Term {
 }
 
 fn get_bindings(env: &EnvRef, index: isize, primed: bool) -> Result<(&Binding, Binding)> {
-    let mut remaining = index.max(1);
+    if index < 1 {
+        return Err(ObligationError::prover("Deque.nth: internal error"));
+    }
+    let mut remaining = index;
     let mut current = env.as_deref();
     let mut inserted = 0;
     let mut printed = Vec::new();
@@ -261,13 +275,18 @@ fn get_bindings(env: &EnvRef, index: isize, primed: bool) -> Result<(&Binding, B
         };
         return Ok((binding, printed));
     }
-    Err(ObligationError::unsupported(
-        "a reference outside the obligation",
-    ))
+    Err(ObligationError::prover(UNEXPECTED_ERROR))
 }
 
 fn push(env: &EnvRef, binding: Binding) -> EnvRef {
+    push_named(env, binding, None)
+}
+
+pub(super) fn push_named(env: &EnvRef, binding: Binding, name: Option<&str>) -> EnvRef {
     Some(Rc::new(Env {
+        prime_of: name
+            .and_then(|name| name.strip_suffix("_prime"))
+            .map(str::to_owned),
         binding,
         rest: env.clone(),
         inserted_tuple: false,
@@ -337,14 +356,18 @@ fn bind_variables(names: &[String], env: &EnvRef, mode: &Mode) -> BoundVariables
         .enumerate()
         .map(|(index, name)| get_variable(name, mode.depth + index))
         .collect();
-    let inner = variables.iter().fold(env.clone(), |current, symbol| {
-        push(
-            &current,
-            Binding::Constant {
-                symbol: symbol.clone(),
-            },
-        )
-    });
+    let inner = names
+        .iter()
+        .zip(&variables)
+        .fold(env.clone(), |current, (name, symbol)| {
+            push_named(
+                &current,
+                Binding::Constant {
+                    symbol: symbol.clone(),
+                },
+                Some(name),
+            )
+        });
     BoundVariables {
         variables,
         env: inner,
@@ -365,109 +388,50 @@ fn get_primed(env: &EnvRef, name: &str) -> Result<Binding> {
         if matches!(&node.binding, Binding::Variable { name: variable, .. } if variable == name) {
             return get_bindings(env, index, true).map(|(_, printed)| printed);
         }
+        if node.prime_of.as_deref() == Some(name) {
+            return get_bindings(env, index, false).map(|(_, printed)| printed);
+        }
         current = node.rest.as_deref();
     }
-    Err(ObligationError::unsupported(
-        "a primed declaration that isn't a variable",
+    Err(ObligationError::prover(UNEXPECTED_ERROR))
+}
+
+pub(super) fn real_builtin_error(builtin: Builtin) -> ObligationError {
+    ObligationError::prover(format!(
+        "Encode.Standardize: Unexpected builtin '{}'",
+        builtin.name()
     ))
 }
 
-fn to_decimal(digits: &str, radix: u32) -> Option<String> {
-    let mut limbs: Vec<u64> = vec![0];
-    for character in digits.chars() {
-        let mut carry = u64::from(character.to_digit(radix)?);
-        for limb in &mut limbs {
-            let value = *limb * u64::from(radix) + carry;
-            *limb = value % 1_000_000_000;
-            carry = value / 1_000_000_000;
-        }
-        while carry > 0 {
-            limbs.push(carry % 1_000_000_000);
-            carry /= 1_000_000_000;
-        }
-    }
-    let mut decimal = limbs.last().map_or(String::new(), u64::to_string);
-    for limb in limbs.iter().rev().skip(1) {
-        decimal.push_str(&format!("{limb:09}"));
-    }
-    Some(decimal)
-}
-
-/// `String(BigInt(text))`: StringToBigInt, which trims white space, reads an empty string as 0, and
-/// takes a sign only on decimal digits.
-fn get_big_int(text: &str) -> Result<String> {
-    let failure = || ObligationError::bug("SyntaxError: Failed to parse String to BigInt");
-    let trimmed = text.trim_matches(is_js_space);
-    let prefixed = [
-        ("0x", 16),
-        ("0X", 16),
-        ("0o", 8),
-        ("0O", 8),
-        ("0b", 2),
-        ("0B", 2),
-    ]
-    .iter()
-    .find_map(|(prefix, radix)| trimmed.strip_prefix(prefix).map(|rest| (rest, *radix)));
-    if let Some((digits, radix)) = prefixed {
-        if digits.is_empty() {
-            return Err(failure());
-        }
-        return to_decimal(digits, radix).ok_or_else(failure);
-    }
-    if trimmed.is_empty() {
-        return Ok("0".to_string());
-    }
-    let (is_negative, digits) = match trimmed.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+pub(super) fn smt_integer(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let radix = match digits.as_bytes() {
+        [b'0', b'x' | b'X', ..] => Some(16),
+        [b'0', b'o' | b'O', ..] => Some(8),
+        [b'0', b'b' | b'B', ..] => Some(2),
+        [b'0', b'u' | b'U', ..] => Some(10),
+        _ => None,
     };
-    if digits.is_empty() {
-        return Err(failure());
-    }
-    let decimal = to_decimal(digits, 10).ok_or_else(failure)?;
-    Ok(if is_negative && decimal != "0" {
-        format!("-{decimal}")
+    let digits = if radix.is_some() {
+        &digits[2..]
     } else {
-        decimal
-    })
-}
-
-fn get_kind(core: &ExprCore) -> &'static str {
-    match core {
-        ExprCore::Ix { .. } => "Ix",
-        ExprCore::Opaque { .. } => "Opaque",
-        ExprCore::Internal { .. } => "Internal",
-        ExprCore::Lambda { .. } => "Lambda",
-        ExprCore::Sequent { .. } => "Sequent",
-        ExprCore::Bang { .. } => "Bang",
-        ExprCore::Apply { .. } => "Apply",
-        ExprCore::With { .. } => "With",
-        ExprCore::If { .. } => "If",
-        ExprCore::List { .. } => "List",
-        ExprCore::Let { .. } => "Let",
-        ExprCore::Quant { .. } => "Quant",
-        ExprCore::Tquant { .. } => "Tquant",
-        ExprCore::Choose { .. } => "Choose",
-        ExprCore::SetSt { .. } => "SetSt",
-        ExprCore::SetOf { .. } => "SetOf",
-        ExprCore::SetEnum { .. } => "SetEnum",
-        ExprCore::Product { .. } => "Product",
-        ExprCore::Tuple { .. } => "Tuple",
-        ExprCore::Fcn { .. } => "Fcn",
-        ExprCore::FcnApp { .. } => "FcnApp",
-        ExprCore::Arrow { .. } => "Arrow",
-        ExprCore::Rect { .. } => "Rect",
-        ExprCore::Record { .. } => "Record",
-        ExprCore::Except { .. } => "Except",
-        ExprCore::Dot { .. } => "Dot",
-        ExprCore::Sub { .. } => "Sub",
-        ExprCore::Tsub { .. } => "Tsub",
-        ExprCore::Fair { .. } => "Fair",
-        ExprCore::Case { .. } => "Case",
-        ExprCore::String { .. } => "String",
-        ExprCore::Num { .. } => "Num",
-        ExprCore::At { .. } => "At",
-        ExprCore::Parens { .. } => "Parens",
+        digits
+    };
+    let base = radix.unwrap_or(10);
+    let mut chars = digits.chars();
+    let mut value = i64::from(chars.next()?.to_digit(base)?);
+    for digit in chars.filter(|digit| *digit != '_') {
+        value = value
+            .checked_mul(i64::from(base))?
+            .checked_add(i64::from(digit.to_digit(base)?))?;
+    }
+    if text.starts_with('-') {
+        value = -value;
+    }
+    if radix.is_some() {
+        Some((value << 1) >> 1)
+    } else {
+        (-(1 << 62)..(1 << 62)).contains(&value).then_some(value)
     }
 }
 
@@ -540,38 +504,24 @@ impl Encoder<'_> {
         bounds: &[Bound],
         env: &EnvRef,
         mode: &Mode,
+        required_by: Option<&str>,
     ) -> Result<Vec<Option<String>>> {
-        let mut domains: Vec<Option<Expr>> = Vec::with_capacity(bounds.len());
-        for bound in bounds {
-            let domain = match &bound.domain {
-                BoundDomain::Ditto => domains.last().cloned().flatten(),
-                BoundDomain::NoDomain => None,
-                BoundDomain::Domain(expression) => Some(expression.clone()),
-            };
-            domains.push(domain);
-        }
-        domains
+        let mut domain = None;
+        bounds
             .iter()
-            .map(|domain| match domain {
-                None => Ok(None),
-                Some(domain) => self.encode_idv(domain, env, mode).map(Some),
-            })
-            .collect()
-    }
-
-    fn get_domains(
-        &mut self,
-        bounds: &[Bound],
-        env: &EnvRef,
-        mode: &Mode,
-        construct: &str,
-    ) -> Result<Vec<String>> {
-        self.encode_domains(bounds, env, mode)?
-            .into_iter()
-            .map(|domain| {
-                domain.ok_or_else(|| {
-                    ObligationError::unsupported(format!("{construct} without a domain"))
-                })
+            .map(|bound| {
+                match &bound.domain {
+                    BoundDomain::Domain(value) => domain = Some(value),
+                    BoundDomain::NoDomain => domain = None,
+                    BoundDomain::Ditto => {}
+                }
+                match (domain, required_by) {
+                    (Some(value), _) => self.encode_idv(value, env, mode).map(Some),
+                    (None, Some(construct)) => Err(ObligationError::prover(format!(
+                        "Type.Synthesize: Missing domain (constructor {construct})"
+                    ))),
+                    (None, None) => Ok(None),
+                }
             })
             .collect()
     }
@@ -584,7 +534,7 @@ impl Encoder<'_> {
         env: &EnvRef,
         mode: &Mode,
     ) -> Result<String> {
-        let domains = self.encode_domains(bounds, env, mode)?;
+        let domains = self.encode_domains(bounds, env, mode, None)?;
         let names: Vec<String> = bounds.iter().map(|bound| bound.name.clone()).collect();
         let bound = bind_variables(&names, env, mode);
         let body = self.encode_bool(body, &bound.env, &bound.mode)?;
@@ -647,12 +597,19 @@ impl Encoder<'_> {
         env: &EnvRef,
         mode: &Mode,
     ) -> Result<Term> {
-        let domains = self.get_domains(bounds, env, mode, "a set of values")?;
+        let domains = self
+            .encode_domains(bounds, env, mode, Some("SetOf"))?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
         let names: Vec<String> = bounds.iter().map(|bound| bound.name.clone()).collect();
         let bound = bind_variables(&names, env, &neither(mode));
         let element = self.encode_idv(element, &bound.env, &bound.mode)?;
         let free = get_free(&element, mode.depth);
         let count = domains.len();
+        if count != 1 && !mode.is_omitted {
+            self.flatten_error.get_or_insert(UNEXPECTED_ERROR);
+        }
         let axioms_free = free.clone();
         let axioms_element = element.clone();
         let variables = bound.variables;
@@ -678,7 +635,11 @@ impl Encoder<'_> {
         env: &EnvRef,
         mode: &Mode,
     ) -> Result<Term> {
-        let domains = self.get_domains(bounds, env, mode, "a function")?;
+        let domains = self
+            .encode_domains(bounds, env, mode, Some("Fcn"))?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
         let (domain, name) = match &domains[..] {
             [domain] => (domain.clone(), bounds[0].name.as_str()),
             _ => (
@@ -697,6 +658,7 @@ impl Encoder<'_> {
             },
             rest: env.clone(),
             inserted_tuple: bounds.len() > 1,
+            prime_of: name.strip_suffix("_prime").map(str::to_owned),
         }));
         let body = if bounds.len() > 1 {
             // Rewrite.elim_multiarg inserts a tuple binder and sequential LET definitions
@@ -707,13 +669,17 @@ impl Encoder<'_> {
                 .collect::<Vec<_>>();
             let args = bind_variables(&names, &tuple, &inner);
             let body = self.encode_idv(body, &args.env, &args.mode)?;
+            self.has_sequential_let |= !mode.is_omitted;
             let bindings = args
                 .variables
                 .iter()
                 .enumerate()
                 .map(|(index, argument)| {
                     let key = tla(&format!("IntLit_{}", index + 1));
-                    format!("({argument} ({FUN_APP} {variable} {key}))")
+                    let tuple = index
+                        .checked_sub(1)
+                        .map_or(&variable, |i| &args.variables[i]);
+                    format!("({argument} ({FUN_APP} {tuple} {key}))")
                 })
                 .collect::<Vec<_>>();
             format!("(let ({}) {body})", bindings.join(" "))
@@ -884,15 +850,30 @@ impl Encoder<'_> {
                 operands.extend(free);
                 idv_term(call(&symbol, &operands))
             }
-            Builtin::Ratio => {
+            Builtin::BSeq if args.len() != 1 => {
                 return Err(ObligationError::prover(
                     "Type.Synthesize: Unexpected left operand",
                 ));
             }
-            Builtin::Actplus => {
-                return Err(ObligationError::prover(
-                    "Type.Synthesize: Unsupported builtin Actplus",
-                ));
+            Builtin::Prime
+            | Builtin::StrongPrime
+            | Builtin::Leadsto
+            | Builtin::ENABLED
+            | Builtin::UNCHANGED
+            | Builtin::Cdot
+            | Builtin::Actplus
+            | Builtin::BoxTrue
+            | Builtin::BoxFalse
+            | Builtin::Diamond
+            | Builtin::Divides
+            | Builtin::Irregular => {
+                let name = match builtin {
+                    Builtin::BoxTrue | Builtin::BoxFalse => "Box",
+                    _ => builtin.name(),
+                };
+                return Err(ObligationError::prover(format!(
+                    "Type.Synthesize: Unsupported builtin {name}"
+                )));
             }
             Builtin::Unprimable => {
                 let term = self.encode(get_arg(args, 0)?, env, &neither(mode))?;
@@ -907,7 +888,7 @@ impl Encoder<'_> {
                     .find(|entry| entry.0 == builtin)
                     .map(|entry| entry.1)
                     .ok_or_else(|| {
-                        ObligationError::unsupported(format!("the operator {}", builtin.name()))
+                        ObligationError::prover("Type.Synthesize: Unexpected left operand")
                     })?;
                 idv_term(call(symbol, &self.encode_idvs(args, env, mode)?))
             }
@@ -921,6 +902,7 @@ impl Encoder<'_> {
         env: &EnvRef,
         mode: &Mode,
     ) -> Result<Term> {
+        let (binding, sort) = binding.operator_sort();
         match binding {
             Binding::Fact { .. } => {
                 let order = if args.is_empty() { 0 } else { 2 };
@@ -939,7 +921,7 @@ impl Encoder<'_> {
                 Ok(idv_term(call("?fact", &self.encode_idvs(args, env, mode)?)))
             }
             Binding::Reindexed { symbol } => {
-                Ok(idv_term(call(symbol, &self.encode_idvs(args, env, mode)?)))
+                Ok(sort.term(call(symbol, &self.encode_idvs(args, env, mode)?)))
             }
             Binding::Constant { symbol } | Binding::Variable { symbol, .. } => {
                 if !args.is_empty() {
@@ -949,17 +931,13 @@ impl Encoder<'_> {
             }
             Binding::Operator { symbol, arity } => {
                 if args.len() != *arity {
-                    return Err(ObligationError::unsupported(
-                        "an operator applied to the wrong number of arguments",
-                    ));
+                    return Err(ObligationError::prover(UNEXPECTED_ERROR));
                 }
-                Ok(idv_term(call(symbol, &self.encode_idvs(args, env, mode)?)))
+                Ok(sort.term(call(symbol, &self.encode_idvs(args, env, mode)?)))
             }
             Binding::SecondOrder { name, shapes } => {
                 if args.len() != shapes.len() {
-                    return Err(ObligationError::unsupported(
-                        "an operator applied to the wrong number of arguments",
-                    ));
+                    return Err(ObligationError::prover(UNEXPECTED_ERROR));
                 }
                 let mut first_order = Vec::new();
                 let mut higher_order = Vec::new();
@@ -993,17 +971,14 @@ impl Encoder<'_> {
                     get_site(mode),
                     Rc::new(|_, _| Vec::new()),
                     first_order.len() + free.len(),
-                    Some(name),
+                    Some((name, sort.smt_name())),
                 );
                 let mut operands = first_order;
                 operands.extend(free);
-                Ok(idv_term(call(&symbol, &operands)))
+                Ok(sort.term(call(&symbol, &operands)))
             }
             Binding::TypedOperator { operator, sort } => {
                 Ok(sort.term(self.encode_reference(operator, args, env, mode)?.text))
-            }
-            Binding::UnexpandedDefinition => {
-                Err(ObligationError::unsupported("an expanded definition"))
             }
         }
     }
@@ -1206,6 +1181,109 @@ impl Encoder<'_> {
         Ok(sort.term(text))
     }
 
+    pub(super) fn encode_definition_body(
+        &mut self,
+        params: &[Param],
+        body: &Expr,
+        env: &EnvRef,
+        mode: &Mode,
+    ) -> Result<(ValueSort, String)> {
+        let mut env = env.clone();
+        let mut mode = mode.clone();
+        for param in params {
+            let symbol = get_variable(&param.name, mode.depth);
+            env = push_named(
+                &env,
+                Binding::Operator {
+                    symbol,
+                    arity: param.shape,
+                },
+                Some(&param.name),
+            );
+            mode.depth += 1;
+        }
+        let term = self.encode(body, &env, &mode)?;
+        Ok((term.sort, term.text))
+    }
+
+    fn encode_let(
+        &mut self,
+        definitions: &[Defn],
+        body: &Expr,
+        env: &EnvRef,
+        mode: &Mode,
+    ) -> Result<Term> {
+        let mut env = env.clone();
+        let mut mode = mode.clone();
+        self.has_sequential_let |= definitions.len() > 1 && !mode.is_omitted;
+        let mut bindings = Vec::with_capacity(definitions.len());
+        for definition in definitions {
+            let name = definition.name();
+            let symbol = get_variable(name, mode.depth);
+            let binding = match &definition.core {
+                DefnCore::Operator { body, .. } => {
+                    let (params, value) = match &body.core {
+                        ExprCore::Lambda { params, body } => {
+                            if !mode.is_omitted {
+                                self.print_error
+                                    .get_or_insert("Backend.Smtlib: Higher-order LET expression");
+                            }
+                            (params.as_slice(), body)
+                        }
+                        _ => (&[][..], body),
+                    };
+                    let (sort, value) = self.encode_definition_body(params, value, &env, &mode)?;
+                    bindings.push(format!("({symbol} {value})"));
+                    let operator = if params.iter().any(|p| p.shape > 0) {
+                        Binding::SecondOrder {
+                            name: symbol,
+                            shapes: params.iter().map(|p| p.shape).collect(),
+                        }
+                    } else {
+                        Binding::Operator {
+                            symbol,
+                            arity: params.len(),
+                        }
+                    };
+                    Binding::TypedOperator {
+                        operator: Box::new(operator),
+                        sort,
+                    }
+                }
+                DefnCore::Recursive { shape, .. } => {
+                    if !mode.is_omitted {
+                        self.print_error
+                            .get_or_insert("Backend.Smtlib: Unsupported LET expression");
+                    }
+                    Binding::Operator {
+                        symbol,
+                        arity: *shape,
+                    }
+                }
+                DefnCore::Instance { .. } => {
+                    return Err(ObligationError::prover(
+                        "Type.Synthesize: Unsupported constructor Instance",
+                    ));
+                }
+                DefnCore::Bpragma { .. } => {
+                    return Err(ObligationError::prover(
+                        "Type.Synthesize: Unsupported constructor Bpragma",
+                    ));
+                }
+            };
+            env = push_named(&env, binding, Some(name));
+            mode.depth += 1;
+        }
+        let body = self.encode(body, &env, &mode)?;
+        if bindings.is_empty() {
+            Ok(body)
+        } else {
+            Ok(body
+                .sort
+                .term(format!("(let ({}) {})", bindings.join(" "), body.text)))
+        }
+    }
+
     fn nested_definition(
         &mut self,
         definition: &Defn,
@@ -1255,28 +1333,16 @@ impl Encoder<'_> {
                 if visibility == Visibility::Hidden {
                     return Ok(binding);
                 }
-                let mut env = state.env.clone();
-                let mut mode = neither(&state.mode);
-                for param in params {
-                    let symbol = get_variable(&param.name, mode.depth);
-                    env = push(
-                        &env,
-                        Binding::Operator {
-                            symbol,
-                            arity: param.shape,
-                        },
-                    );
-                    mode.depth += 1;
-                }
-                let term = self.encode(body, &env, &mode)?;
+                let (sort, value) =
+                    self.encode_definition_body(params, body, &state.env, &neither(&state.mode))?;
                 // Axiomatize visits a visible definition even when its enclosing fact is omitted.
                 state.wrappers.push(Wrapper::Definition {
                     variable: symbol,
-                    value: term.text,
+                    value,
                 });
                 Ok(Binding::TypedOperator {
                     operator: Box::new(binding),
-                    sort: term.sort,
+                    sort,
                 })
             }
         }
@@ -1314,12 +1380,13 @@ impl Encoder<'_> {
                             guard: None,
                         });
                         NestedContext {
-                            env: push(
+                            env: push_named(
                                 &state.env,
                                 Binding::Operator {
                                     symbol: variable,
                                     arity: *shape,
                                 },
+                                Some(name),
                             ),
                             mode: Mode {
                                 depth: state.mode.depth + 1,
@@ -1386,13 +1453,14 @@ impl Encoder<'_> {
                         guard: None,
                     });
                     NestedContext {
-                        env: push(
+                        env: push_named(
                             &state.env,
                             Binding::Variable {
                                 name: name.clone(),
                                 symbol: variable,
                                 primed,
                             },
+                            Some(name),
                         ),
                         mode: Mode {
                             depth: state.mode.depth + 2,
@@ -1407,7 +1475,7 @@ impl Encoder<'_> {
                     ..
                 } => {
                     let binding = self.nested_definition(definition, *visibility, &mut state)?;
-                    state.env = push(&state.env, binding);
+                    state.env = push_named(&state.env, binding, Some(definition.name()));
                     state.mode.depth += 1;
                     state
                 }
@@ -1435,17 +1503,16 @@ impl Encoder<'_> {
                 Builtin::Nat => Ok(idv_term(NAT_SET.to_string())),
                 Builtin::Int => Ok(idv_term(INT_SET.to_string())),
                 Builtin::Real | Builtin::Infinity => {
-                    self.has_real_builtin = true;
+                    self.standardize_error = Some(real_builtin_error(*builtin));
                     Ok(idv_term(builtin.name().to_string()))
                 }
-                Builtin::Ratio => Err(ObligationError::prover(
+                _ => Err(ObligationError::prover(
                     "Type.Synthesize: Unexpected builtin",
                 )),
-                _ => Err(ObligationError::unsupported(format!(
-                    "the operator {}",
-                    builtin.name()
-                ))),
             },
+            ExprCore::Apply { operator, args } if args.is_empty() => {
+                self.encode(operator, env, mode)
+            }
             ExprCore::Apply { operator, args } => match &operator.core {
                 ExprCore::Internal { builtin } => self.encode_builtin(*builtin, args, env, mode),
                 ExprCore::Ix { index } => {
@@ -1457,10 +1524,9 @@ impl Encoder<'_> {
                     let normalized = expr(normalize_apply(operator, args.clone())?);
                     self.encode(&normalized, env, mode)
                 }
-                other => Err(ObligationError::unsupported(format!(
-                    "an application of {}",
-                    get_kind(other)
-                ))),
+                _ => Err(ObligationError::prover(
+                    "Type.Synthesize: Unexpected left operand",
+                )),
             },
             ExprCore::Sequent { sequent } => {
                 Ok(bool_term(self.encode_sequent(sequent, env, mode)?))
@@ -1584,20 +1650,17 @@ impl Encoder<'_> {
             ExprCore::String { value } => Ok(idv_term(tla(&format!("StrLit_{value}")))),
             ExprCore::Num { integer, fraction } => {
                 if fraction.is_empty() {
-                    Ok(ValueSort::Int.term(get_big_int(integer)?))
+                    let value = smt_integer(integer).unwrap_or_else(|| {
+                        self.standardize_error = Some(ObligationError::prover("int_of_string"));
+                        0
+                    });
+                    Ok(ValueSort::Int.term(value.to_string()))
                 } else {
-                    if !integer
-                        .bytes()
-                        .chain(fraction.bytes())
-                        .all(|digit| digit.is_ascii_digit())
-                    {
-                        return Err(ObligationError::unsupported("a malformed decimal literal"));
-                    }
                     if !mode.is_omitted {
                         self.print_error
                             .get_or_insert("Backend.Smtlib: Unsupported expression");
                     }
-                    Ok(ValueSort::Real.term(format!("{integer}.{fraction}")))
+                    Ok(ValueSort::Real.term("?decimal".to_owned()))
                 }
             }
             ExprCore::At { is_except } => match &mode.at {
@@ -1611,7 +1674,10 @@ impl Encoder<'_> {
                 let body = self.encode_bool(body, &bound.env, &bound.mode)?;
                 Ok(self.get_unprintable(mode, &[body]))
             }
-            ExprCore::Tsub {
+            ExprCore::Sub {
+                action, subscript, ..
+            }
+            | ExprCore::Tsub {
                 action, subscript, ..
             } => {
                 let action = self.encode_bool(action, env, &neither(mode))?;
@@ -1625,10 +1691,13 @@ impl Encoder<'_> {
                 let action = self.encode(action, env, &neither(mode))?;
                 Ok(self.get_unprintable(mode, &[subscript, action.text]))
             }
-            other => Err(ObligationError::unsupported(format!(
-                "the expression {}",
-                get_kind(other)
-            ))),
+            ExprCore::Lambda { .. } => Err(ObligationError::prover(
+                "Type.Synthesize: Unexpected Lambda constructor",
+            )),
+            ExprCore::Bang { .. } => Err(ObligationError::prover(
+                "Type.Synthesize: Unexpected Bang constructor",
+            )),
+            ExprCore::Let { definitions, body } => self.encode_let(definitions, body, env, mode),
         }
     }
 
@@ -1713,7 +1782,7 @@ mod tests {
         entries
             .iter()
             .map(|entry| match entry {
-                Entry::Text(text) => text.clone(),
+                Entry::Text(text) | Entry::DefinitionBody(text) => text.clone(),
                 Entry::Flattened(flat) => format!("{} {} {}", flat.symbol, flat.kind, flat.visit),
                 Entry::Omitted(fact) => fact.omitted.clone(),
                 Entry::AnonymousSlot { .. } => unreachable!(),
@@ -1900,13 +1969,13 @@ mod tests {
         );
         assert_eq!(
             encoder.encode_idv(&ix(3), &env, &neither_mode()),
-            Err(ObligationError::unsupported(
-                "a reference outside the obligation"
-            ))
+            Err(ObligationError::prover(UNEXPECTED_ERROR))
         );
         assert_eq!(
             encoder.encode_bool(&apply(Builtin::Neg, Vec::new()), &env, &neither_mode()),
-            Err(ObligationError::assert_failure())
+            Err(ObligationError::prover(
+                "Type.Synthesize: Unexpected builtin"
+            ))
         );
     }
 
@@ -2063,36 +2132,27 @@ mod tests {
     }
 
     #[test]
-    fn reads_integers_as_big_int_does() {
-        let cases = [
-            ("0b1010", Some("10")),
-            ("", Some("0")),
-            ("+12", Some("12")),
-            ("007", Some("7")),
-            (" 12 ", Some("12")),
-            ("0x1F", Some("31")),
-            ("-0", Some("0")),
-            (
-                "123456789012345678901234567890",
-                Some("123456789012345678901234567890"),
-            ),
-            ("-0x1", None),
+    fn interprets_integer_literals_as_ocaml_ints() {
+        for (text, expected) in [
+            ("0b1010", Some(10)),
+            ("", None),
+            ("+12", Some(12)),
+            ("007", Some(7)),
+            (" 12 ", None),
+            ("0x1F", Some(31)),
+            ("-0", Some(0)),
+            ("4611686018427387903", Some((1 << 62) - 1)),
+            ("4611686018427387904", None),
+            ("-4611686018427387904", Some(-(1 << 62))),
+            ("-4611686018427387905", None),
+            ("123456789012345678901234567890", None),
+            ("0x7fff_ffff_ffff_ffff", Some(-1)),
+            ("-0x1", Some(-1)),
             ("\\h1F", None),
-            ("1_0", None),
+            ("1_0", Some(10)),
             ("\u{ff11}", None),
-        ];
-        for (text, expected) in cases {
-            assert_eq!(
-                get_big_int(text).ok(),
-                expected.map(str::to_string),
-                "{text}"
-            );
+        ] {
+            assert_eq!(smt_integer(text), expected, "{text}");
         }
-        assert_eq!(
-            get_big_int("\\h1F"),
-            Err(ObligationError::bug(
-                "SyntaxError: Failed to parse String to BigInt"
-            ))
-        );
     }
 }
