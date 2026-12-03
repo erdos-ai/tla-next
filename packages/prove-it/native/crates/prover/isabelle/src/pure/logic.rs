@@ -190,7 +190,7 @@ pub(crate) fn incr_tvar(increment: i32, ty: &Typ) -> Typ {
     )
 }
 
-fn incr_indexes_fixed(
+pub(crate) fn incr_indexes_fixed(
     fixed: &[Name],
     types: &[Typ],
     increment: i32,

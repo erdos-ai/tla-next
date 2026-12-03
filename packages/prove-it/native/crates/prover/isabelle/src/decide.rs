@@ -93,22 +93,14 @@ fn is_proved(text: &str) -> Res<bool> {
     let mut scope = Rc::new(theory_scope(&load_logic(), &theory.name, &[])?);
     let context = load_proof_context()?;
     let mut previous = Rc::new(HashMap::new());
-    let qualify = |name: &str, previous: &HashMap<String, Vec<Thm>>| -> Res<String> {
-        let qualified = format!("{}.{}", theory.name, name);
-        if previous.contains_key(&qualified) {
-            return Err(error_exn(format!("Duplicate fact: {qualified}")));
-        }
-        Ok(qualified)
-    };
     for (i, command) in theory.commands.iter().enumerate() {
         let context = with_previous(&context, previous.clone());
-        let (name, qualified, facts) = match command {
+        let mut facts_to_note = Vec::new();
+        match command {
             TheoryCommand::Consts(consts) => {
                 declare_constants(Rc::make_mut(&mut scope), &theory.name, consts)?;
-                continue;
             }
             TheoryCommand::Lemmas { name, facts } => {
-                let qualified = qualify(name, &previous)?;
                 let binds = BindContext::new(scope.clone(), Rc::default());
                 let context = ProofContext {
                     bind_context: Rc::new(binds),
@@ -120,16 +112,20 @@ fn is_proved(text: &str) -> Res<bool> {
                         resolved.push(generalize_fact(thm)?);
                     }
                 }
-                (name, qualified, resolved)
+                facts_to_note.push((name, resolved));
             }
             TheoryCommand::Lemma(lemma) => {
-                let qualified = qualify(&lemma.name, &previous)?;
                 let (statement, binds, named) = read_checking_statement(scope.clone(), lemma)?;
                 let last = i + 1 == theory.commands.len();
                 if last
                     && lemma.using.is_empty()
+                    && lemma.groups.iter().all(|(name, _)| name.is_none())
                     && let Some((using, initial, terminal)) = lemma.direct_show()?
                 {
+                    let qualified = format!("{}.{}", theory.name, lemma.name);
+                    if previous.contains_key(&qualified) {
+                        return Err(error_exn(format!("Duplicate fact: {qualified}")));
+                    }
                     let result = execution::terminal_goal(
                         &context,
                         &binds,
@@ -142,27 +138,42 @@ fn is_proved(text: &str) -> Res<bool> {
                         concluded(&thm, &protect(statement.conclusion.clone()), &statement)
                     }));
                 }
-                let theorem = execution::prove(
-                    &context,
-                    &binds,
-                    &named,
-                    &statement.conclusion,
-                    &lemma.using,
-                    &lemma.proof,
-                )?;
+                let theorem =
+                    execution::prove(&context, &binds, &named, &statement.conclusion, lemma)?;
                 if !concluded(&theorem, &statement.conclusion, &statement) {
                     return Ok(false);
                 }
-                if last || lemma.name.is_empty() {
-                    continue;
+                let facts = if lemma.shows.len() == 1 {
+                    vec![theorem]
+                } else {
+                    crate::isar::conjunction::results(theorem, &lemma.groups)?
+                };
+                let facts = facts
+                    .into_iter()
+                    .map(|thm| export(&statement, thm))
+                    .collect::<Res<Vec<_>>>()?;
+                let mut rest = facts.as_slice();
+                for (name, count) in &lemma.groups {
+                    let (group, next) = rest.split_at(*count);
+                    if let Some(name) = name {
+                        facts_to_note.push((name, group.to_vec()));
+                    }
+                    rest = next;
                 }
-                (&lemma.name, qualified, vec![export(&statement, theorem)?])
+                if !lemma.name.is_empty() {
+                    facts_to_note.push((&lemma.name, facts));
+                }
             }
-        };
+        }
         drop(context);
         let previous = Rc::make_mut(&mut previous);
-        previous.insert(qualified, facts.clone());
-        previous.insert(name.clone(), facts);
+        for (name, facts) in facts_to_note {
+            let qualified = format!("{}.{name}", theory.name);
+            if previous.insert(qualified.clone(), facts.clone()).is_some() {
+                return Err(error_exn(format!("Duplicate fact: {qualified}")));
+            }
+            previous.insert(name.clone(), facts);
+        }
     }
     Ok(true)
 }
@@ -438,6 +449,51 @@ mod tests {
             decide_text(theory.replace("P & Q", "R")).verdict,
             Verdict::Unknown
         );
+    }
+
+    #[test]
+    fn checks_and_exports_each_stated_conclusion() {
+        let theory = r#"theory Results imports Constant Zenon begin
+            lemma triple: shows one: "TRUE" and two: "FALSE = FALSE" "0 = 0" by auto
+            lemma same: "FALSE = FALSE" and zero: "0 = 0" proof -
+              show "FALSE = FALSE" by (rule two(1))
+              show "0 = 0" by (rule Results.triple(3))
+            qed
+            lemma "TRUE" by (rule Results.one)
+            lemma "0 = 0" by (rule zero)
+            end"#;
+        assert_eq!(decide_text(theory.into()).verdict, Verdict::Unsat);
+        for (from, to) in [
+            ("two(1)", "two(3)"),
+            ("two(1)", "one"),
+            ("0 = 0\" by auto", "0 = 1\" by auto"),
+            ("one:", "triple:"),
+            ("two:", "one:"),
+            ("show \"FALSE = FALSE\"", "show ?thesis"),
+        ] {
+            assert_eq!(
+                decide_text(theory.replacen(from, to, 1)).verdict,
+                Verdict::Unknown,
+                "{to}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_quoted_fixes_in_zenon_auxiliary_proofs() {
+        let theory = r#"theory QuotedFix imports Constant Zenon begin
+            lemma "!! x::c. x = x" proof - fix "x" show "x = x" by simp qed
+            lemma fixes "y" :: c shows "y = y" by simp end"#;
+        assert_eq!(decide_text(theory.into()).verdict, Verdict::Unsat);
+        for (from, to) in [
+            (r#"fix "x""#, r#"fix "x" "x""#),
+            (r#"fixes "y""#, r#"fixes "y z""#),
+        ] {
+            assert_eq!(
+                decide_text(theory.replace(from, to)).verdict,
+                Verdict::Unknown
+            );
+        }
     }
 
     #[test]

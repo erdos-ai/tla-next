@@ -57,7 +57,7 @@ enum Token {
 /// ASCII notation of PredicateLogic, SetTheory, Tuples and Zenon (`notation (ASCII)` and `syntax
 /// (ASCII)`), the integers' notation of Integers, IntegerArithmetic and IntegerDivision, and
 /// Pure's (`==>` and `==`), which Zenon's Isar proofs are written in, is input syntax as much as the symbols.
-const DELIMITERS: [&str; 47] = [
+const DELIMITERS: [&str; 49] = [
     "==>",
     "==",
     "\\subseteq",
@@ -100,15 +100,18 @@ const DELIMITERS: [&str; 47] = [
     ".",
     "%",
     "=",
+    "&&&",
     "&",
     "|",
     "~",
+    "!!",
     "!",
     "0",
 ];
 
-const KEYWORDS: [&str; 11] = [
-    "EXCEPT", "DOMAIN", "SUBSET", "UNION", "PROP", "CHOOSE", "CASE", "OTHER", "in", "div", "dvd",
+const KEYWORDS: [&str; 14] = [
+    "IF", "THEN", "ELSE", "EXCEPT", "DOMAIN", "SUBSET", "UNION", "PROP", "CHOOSE", "CASE", "OTHER",
+    "in", "div", "dvd",
 ];
 
 /// Integers.thy's numerals: `1` abbreviates succ[0], and `2` to `15` are constants of their own.
@@ -633,8 +636,13 @@ impl Parser {
                 return Ok(left);
             };
             let text = text.clone();
-            if text == "\\<Longrightarrow>" || text == "==>" {
-                if minimum > 1 || (left.is_prop && left.priority < 2) {
+            let connective = match text.as_str() {
+                "\\<Longrightarrow>" | "==>" => Some(("Pure.imp", 1)),
+                "&&&" => Some(("Pure.conjunction", 2)),
+                _ => None,
+            };
+            if let Some((name, priority)) = connective {
+                if minimum > priority || (left.is_prop && left.priority <= priority) {
                     return Ok(left);
                 }
                 self.position += 1;
@@ -644,8 +652,8 @@ impl Parser {
                     apply(constant("PredicateLogic.Trueprop"), vec![left.ast])
                 };
                 left = Parsed {
-                    ast: apply(constant("Pure.imp"), vec![premise, self.prop(1)?]),
-                    priority: 1,
+                    ast: apply(constant(name), vec![premise, self.prop(priority)?]),
+                    priority,
                     is_prop: true,
                 };
                 continue;
@@ -805,6 +813,17 @@ impl Parser {
                 return Ok(term(self.quantifier(text == "\\A", "\\in")?, 10));
             }
             "CHOOSE" => return Ok(term(self.choose()?, 10)),
+            "IF" if minimum <= 10 => {
+                let condition = self.logic(3)?;
+                self.expect("THEN")?;
+                let yes = self.logic(3)?;
+                self.expect("ELSE")?;
+                let no = self.logic(3)?;
+                return Ok(term(
+                    apply(constant("PredicateLogic.cond"), vec![condition, yes, no]),
+                    10,
+                ));
+            }
             "CASE" if minimum <= 10 => return Ok(term(self.case_expression()?, 10)),
             "%" | "\\<lambda>" => {
                 if minimum > 3 {
@@ -824,7 +843,7 @@ impl Parser {
                     3,
                 ));
             }
-            "\\<And>" => {
+            "\\<And>" | "!!" => {
                 if minimum > 0 {
                     return Err(self.syntax_error());
                 }

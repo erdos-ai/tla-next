@@ -372,7 +372,12 @@ impl BindContext {
     }
 
     /// Auto_Bind.abs_params over the judgment's body, or (for ?dddot) its final argument.
-    fn bind_statement_part(&mut self, name: &str, prop: &Term, last_arg: bool) -> Res<()> {
+    pub(super) fn bind_statement_part(
+        &mut self,
+        name: &str,
+        prop: &Term,
+        last_arg: bool,
+    ) -> Res<()> {
         let key = (Name::from(name), 0);
         let concl = strip_assums_concl(prop);
         let body = concl

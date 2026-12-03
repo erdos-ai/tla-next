@@ -11,7 +11,7 @@ use crate::pure::interrupt::without_limits;
 use crate::pure::logic::{strip_assums_concl, strip_assums_hyp};
 use crate::pure::net::delete_term_safe;
 use crate::pure::object_logic::{atomize_prems_conv, atomize_prems_tac};
-use crate::pure::search::best_first;
+use crate::pure::search::{best_first, deepen};
 use crate::pure::seq::{list_of_seq, seq_head};
 use crate::pure::tactic::{
     NetPair, TaggedRule, assume_tac, bimatch_from_nets_tac, biresolution_from_nets_tac,
@@ -19,11 +19,11 @@ use crate::pure::tactic::{
     order_tagged, subgoals_of_brl,
 };
 use crate::pure::tactical::{
-    GoalTactic, Tactic, all_goals, all_tac, append_goal, cond_tac, depth_solve, first_goal,
-    first_goal_tac, has_fewer_prems, no_tac, or_else, or_else_goal, repeat_determ, repeat_determ1,
-    subgoal, then_goal, then_tac,
+    GoalTactic, Tactic, all_goals, all_tac, append_goal, append_tac, cond_tac, depth_solve, determ,
+    first_goal, first_goal_tac, has_fewer_prems, no_tac, or_else, or_else_goal, repeat_determ,
+    repeat_determ1, subgoal, then_else, then_goal, then_tac, try_tac,
 };
-use crate::pure::term::{Name, Term, TermNode, aconv, size_of_term};
+use crate::pure::term::{Name, Term, TermNode, aconv, exists_subterm, size_of_term};
 use crate::pure::thm::{
     BiresRule, Thm, assumption, biresolution, concl_of, major_prem_of, nprems, prems_of, rs, rsn,
 };
@@ -587,24 +587,100 @@ pub fn unsafe_step_tac(context: &ClassicalContext) -> GoalTactic {
     biresolve_from_nets_tac(context.claset.r#unsafe.clone())
 }
 
-fn step_tac(context: &ClassicalContext) -> GoalTactic {
+fn step_tac(context: &ClassicalContext, slow: bool) -> GoalTactic {
+    let combine = if slow { append_goal } else { or_else_goal };
     let context = context.clone();
     Rc::new(move |index| {
         or_else(
             safe_tac(&context),
             app_wrappers(
                 &context,
-                or_else_goal(inst_step_tac(&context), unsafe_step_tac(&context)),
+                combine(inst_step_tac(&context), unsafe_step_tac(&context)),
             )(index),
         )
     })
 }
 
-/// fast_tac: depth-first search with step_tac on the first goal, after atomizing the premises.
-pub fn fast_tac(context: &ClassicalContext, atomize_rules: &[Thm]) -> Res<GoalTactic> {
+pub(super) fn depth_tac(context: &ClassicalContext, limit: i32, duplicate: bool) -> GoalTactic {
+    let context = context.clone();
+    Rc::new(move |index| {
+        let context = context.clone();
+        Rc::new(move |state| {
+            let unsafe_steps = if limit == 0 {
+                no_tac()
+            } else {
+                let unsafe_rules = if duplicate {
+                    biresolve_from_nets_tac(context.claset.dup.clone())
+                } else {
+                    unsafe_step_tac(&context)
+                };
+                then_tac(
+                    app_wrappers(
+                        &context,
+                        append_goal(instp_step_tac(&context), unsafe_rules),
+                    )(1),
+                    depth_solve(depth_tac(&context, limit - 1, duplicate)(1)),
+                )
+            };
+            select_goal(then_else(
+                safe_steps_tac(&context)(1),
+                depth_solve(depth_tac(&context, limit, duplicate)(1)),
+                append_tac(inst0_step_tac(&context)(1), unsafe_steps),
+            ))(index)(state)
+        })
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Search {
+    SafeStep,
+    InstStep,
+    Step,
+    SlowStep,
+    ClarifyStep,
+    Fast,
+    Slow,
+    Best,
+    Deepen(i32),
+}
+
+pub fn search_tac(
+    method: Search,
+    context: &ClassicalContext,
+    atomize_rules: &[Thm],
+) -> Res<GoalTactic> {
+    let search = match method {
+        Search::SafeStep => return Ok(safe_step_tac(context)),
+        Search::InstStep => return Ok(inst_step_tac(context)),
+        Search::ClarifyStep => return Ok(clarify_step_tac(context)),
+        Search::Step | Search::SlowStep => {
+            return Ok(step_tac(context, method == Search::SlowStep));
+        }
+        Search::Fast | Search::Slow => depth_solve(step_tac(context, method == Search::Slow)(1)),
+        Search::Best => best_first(has_fewer_prems(1), size_of_thm, step_tac(context, false)(1)),
+        Search::Deepen(start) => {
+            let context = context.clone();
+            let safe_depth = Rc::new(move |limit| {
+                let context = context.clone();
+                subgoal(move |goal, index| {
+                    let depth = depth_tac(&context, limit, true)(1);
+                    let depth = if exists_subterm(&mut |t| t.is_var(), goal) {
+                        determ(depth)
+                    } else {
+                        depth
+                    };
+                    Ok(select_goal(then_tac(
+                        try_tac(safe_tac(&context)),
+                        depth_solve(depth),
+                    ))(index))
+                })
+            });
+            return Ok(deepen(2, 10, safe_depth, start));
+        }
+    };
     Ok(then_goal(
         atomize_prems_tac(atomize_rules)?,
-        select_goal(depth_solve(step_tac(context)(1))),
+        select_goal(search),
     ))
 }
 
@@ -623,7 +699,7 @@ pub fn first_best_tac(context: &ClassicalContext, atomize_rules: &[Thm]) -> Res<
         select_goal(best_first(
             has_fewer_prems(1),
             size_of_thm,
-            first_goal_tac(step_tac(context)),
+            first_goal_tac(step_tac(context, false)),
         )),
     ))
 }

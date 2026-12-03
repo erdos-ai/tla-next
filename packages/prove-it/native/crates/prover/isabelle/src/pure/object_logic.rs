@@ -14,11 +14,7 @@ use super::seq::{empty_seq, single_seq};
 use super::tactical::GoalTactic;
 use super::thm::{Thm, reflexive};
 
-/// Object_Logic.atomize_prems: the conversion that rewrites the premises of a term with the
-/// atomize rules, newest first as Object_Logic keeps them, which turns meta-level premises into
-/// object-level formulas. Raises where add_simps does, when the conversion is built (never with
-/// meta-equalities as rules).
-pub fn atomize_prems_conv(rules: &[Thm]) -> Res<Conversion> {
+fn atomize_conv(rules: &[Thm]) -> Res<Conversion> {
     let empty = SimpContext {
         simpset: empty_simpset(),
         bounds: 0,
@@ -27,7 +23,7 @@ pub fn atomize_prems_conv(rules: &[Thm]) -> Res<Conversion> {
         simpset: add_simps(&empty, rules)?,
         ..empty
     };
-    let atomize = params_conv(prems_conv(rewrite_conv(
+    Ok(rewrite_conv(
         RewriteMode {
             simprem: true,
             useprem: false,
@@ -35,7 +31,15 @@ pub fn atomize_prems_conv(rules: &[Thm]) -> Res<Conversion> {
         },
         Rc::new(simple_prover),
         context,
-    )));
+    ))
+}
+
+/// Object_Logic.atomize_prems: the conversion that rewrites the premises of a term with the
+/// atomize rules, newest first as Object_Logic keeps them, which turns meta-level premises into
+/// object-level formulas. Raises where add_simps does, when the conversion is built (never with
+/// meta-equalities as rules).
+pub fn atomize_prems_conv(rules: &[Thm]) -> Res<Conversion> {
+    let atomize = params_conv(prems_conv(atomize_conv(rules)?));
     Ok(Rc::new(move |term| {
         if has_meta_prems(term) {
             atomize(term)
@@ -47,8 +51,15 @@ pub fn atomize_prems_conv(rules: &[Thm]) -> Res<Conversion> {
 
 /// Object_Logic.atomize_prems_tac: CONVERSION of atomize_prems on a goal.
 pub fn atomize_prems_tac(rules: &[Thm]) -> Res<GoalTactic> {
-    let convert = atomize_prems_conv(rules)?;
-    Ok(Rc::new(move |index| {
+    Ok(conversion_tac(atomize_prems_conv(rules)?))
+}
+
+pub fn full_atomize_tac(rules: &[Thm]) -> Res<GoalTactic> {
+    Ok(conversion_tac(atomize_conv(rules)?))
+}
+
+fn conversion_tac(convert: Conversion) -> GoalTactic {
+    Rc::new(move |index| {
         let convert = convert.clone();
         Rc::new(
             move |state: Thm| match gconv_rule(&convert, index, &state) {
@@ -64,5 +75,5 @@ pub fn atomize_prems_tac(rules: &[Thm]) -> Res<GoalTactic> {
                 Err(error) => Err(error),
             },
         )
-    }))
+    })
 }

@@ -723,10 +723,87 @@ fn declines_an_error_tlapm_ends_with() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn declines_a_writable_recheck_log_when_isabelle_timings_are_unavailable() {
+    let dir = copy_fixtures("obligations");
+    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args(["tlapm", "-C", "--threads", "1", "Proofs.tla"])
+        .env("PATH", &dir)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        format!("{NOT_NATIVE}the tlapm option -C\n")
+    );
+    assert!(!dir.join(".tlacache").exists());
+}
+
+#[test]
+fn rechecks_completed_theories_and_preserves_the_strict_status() {
+    let trace = "(* Isabelle parsing \".tlacache/Check.tlaps/Check.thy\" ... done *)\n(* Obligation checking trace follows. *)\n(* *)\n";
+    let feedback = "Checking the proofs with Isabelle. This may take a long time.\nProof checking done. No errors found.\n";
+    for (theorem, strict, status, reached) in [
+        ("THEOREM TRUE OBVIOUS", false, 0, true),
+        ("THEOREM FALSE BY SMT", true, 10, true),
+        ("THEOREM FALSE BY SMT", false, 3, false),
+        ("THEOREM TRUE OMITTED", true, 11, true),
+    ] {
+        let source = format!("---- MODULE Check ----\nEXTENDS TLAPS\n{theorem}\n====\n");
+        let mut args = vec!["--threads", "1", "Check"];
+        if strict {
+            args.push("--strict");
+        }
+        let plain = write_files(&[("Check.tla", &source)]);
+        let expected = run_in(&plain, &args);
+        let dir = write_files(&[("Check.tla", &source)]);
+        fs::create_dir_all(dir.join(".tlacache/Check.tlaps/isabelle.log")).unwrap();
+        args.push("-C");
+        let output = run_in(&dir, &args);
+        assert_eq!(output.status.code(), Some(status), "{}", stderr(&output));
+        assert_eq!(
+            stdout(&output),
+            stdout(&expected) + if reached { trace } else { "" }
+        );
+        assert_eq!(
+            stderr(&output),
+            stderr(&expected) + if reached { feedback } else { "" }
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rechecks_the_missing_theory_under_no_proving() {
+    let dir = write_files(&[("NoProof.tla", "---- MODULE NoProof ----\n====\n")]);
+    let output = run_in(&dir, &["-N", "-C", "NoProof"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout(&output),
+        "(* Isabelle parsing \".tlacache/NoProof.tlaps/NoProof.thy\" ...*)\n"
+    );
+    assert_eq!(
+        stderr(&output),
+        "Checking the proofs with Isabelle. This may take a long time.\nProof checking done. No errors found.\nWarning: Isabelle/TLA+ returned non-zero exit code\n"
+    );
+    let log = fs::read_to_string(dir.join(".tlacache/NoProof.tlaps/isabelle.log")).unwrap();
+    let (command, contents) = log.split_once('\n').unwrap();
+    assert!(command.starts_with("% file='.tlacache/NoProof.tlaps/NoProof'; file_ml='\".tlacache/NoProof.tlaps/NoProof\"'; PATH="));
+    assert_eq!(
+        contents,
+        format!(
+            "Poly/ML 5.9.1 Release\n\nval it = (): unit\n\n*** No such file: \"{}/.tlacache/NoProof.tlaps/NoProof.thy\"\n\n*** The error(s) above occurred for theory \"Draft.NoProof\"\n\nException- TOPLEVEL_ERROR raised\n\n",
+            dir.canonicalize().unwrap().display()
+        )
+    );
+}
+
 #[test]
 fn declines_what_it_cant_do_as_tlapm_does() {
     let cases: &[(&[&str], &str)] = &[
-        (&["-C", "Proofs.tla"], "the tlapm option -C"),
         // tlapm's parser reads a pragma before OBVIOUS as tokens, so `sup(* c *)press` isn't
         // `suppress`: tlapm b91fb6c fails to parse the module (`Unexpected identifier press` at
         // the pragma, `Could not parse "./SplitPragma.tla" successfully.`, its backtrace, exit
@@ -850,6 +927,54 @@ fn reports_argument_errors_with_the_upstream_usage_and_exit_code() {
             "Exactly 1 module has to be specified if TLAPM is invoked withthe --stdin option.\n{TLAPM_OPTIONS}"
         )
     );
+}
+
+#[test]
+fn requires_one_module_for_the_sany_parser_before_opening_files() {
+    let dir = copy_fixtures("obligations");
+    let output = run_in(&dir, &["--parser=sAnY", "NotHere", "NorHere"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        concat!(
+            " tlapm ending abnormally with Failure(\"When using SANY parser backend, exactly one input file must be provided.\")\n",
+            "Raised at Stdlib.failwith in file \"stdlib.ml\", line 29, characters 17-33\n",
+            "Called from Tlapm_lib.init in file \"src/tlapm_lib.ml\", line 659, characters 8-59\n\n"
+        )
+    );
+    assert!(!dir.join(".tlacache").exists());
+}
+
+#[test]
+fn skips_solver_debug_flags_when_the_backends_are_disabled() {
+    let dir = copy_fixtures("obligations");
+    let flags = "oldsmt,tempfiles,abstract1,abstract2,disable_arithmetic,no_smt_set_extensionality,rw,rw+,rwsetext,smarter_types,types0,types1,types2,verbose0,verbose1,verbose2,verbose3,verbose4";
+    for option in ["-N", "--summary"] {
+        let expected = run_in(&dir, &[option, "Proofs.tla"]);
+        let output = run_in(&dir, &["--debug", flags, option, "Proofs.tla"]);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(stdout(&output), stdout(&expected));
+        assert_eq!(stderr(&output), stderr(&expected));
+    }
+    let legacy = "abstract1,abstract2,notypes,types0,types1,types2,verbose0,verbose1,verbose2,verbose3,verbose4";
+    let plain = run("obligations", &["--threads", "1", "Proofs.tla"]);
+    let output = run(
+        "obligations",
+        &["--threads", "1", "--debug", legacy, "Proofs.tla"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), stdout(&plain));
+    assert_eq!(stderr(&output), stderr(&plain));
+    for option in ["-C", "--timing"] {
+        let output = run_in(&dir, &[option, "Missing.tla"]);
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(stdout(&output), "");
+        assert_eq!(
+            stderr(&output),
+            read_recording("obligation-errors", "Missing.stderr")
+        );
+    }
 }
 
 #[test]
@@ -986,28 +1111,158 @@ fn declines_a_custom_solver_only_when_it_would_be_launched() {
 }
 
 #[test]
-fn declines_nonormal_when_toolbox_prints_an_obligation() {
+fn prints_normalized_toolbox_obligations_with_nonormal() {
     let source = "---- MODULE M ----\nCONSTANT x\nTHEOREM x = 0 OBVIOUS\n====\n";
-    let directory = write_files(&[("M.tla", source)]);
-    let output = run_in(
-        &directory,
-        &[
+    let run = |extra: &[&str]| {
+        let directory = write_files(&[("M.tla", source)]);
+        let mut args = vec![
             "--threads=1",
             "--toolbox",
             "0",
             "0",
-            "--method=smt",
-            "--nonormal",
-            "M.tla",
-        ],
+            "--method=fail",
+            "--printallobs",
+        ];
+        args.extend_from_slice(extra);
+        args.push("M.tla");
+        let output = run_in(&directory, &args);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            stdout(&output),
+            header(&args.join(" "))
+                + "(* created new \".tlacache/M.tlaps/M.thy\" *)\n(* fingerprints written in \".tlacache/M.tlaps/fingerprints\" *)\n"
+        );
+        assert!(directory.join(".tlacache/M.tlaps/fingerprints").is_file());
+        stderr(&output)
+    };
+    let messages = run(&["--nonormal"]);
+    assert_eq!(messages, run(&[]));
+    assert!(messages.contains("@!!status:normalized\n@!!meth:time-limit: inf\n@!!obl:ASSUME NEW CONSTANT x\nPROVE  x = 0\n\n@!!END"));
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_the_installation_and_available_backends_for_config() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = write_files(&[
+        ("decoy/tlapm", ""),
+        ("lib/tlapm/stdlib/TLAPS.tla", ""),
+        (
+            "lib/tlapm/backends/bin/zenon",
+            "#!/bin/sh\necho 'zenon version 0.8.4 [a268] 2017-11-14'\n",
+        ),
+    ])
+    .canonicalize()
+    .unwrap();
+    let bin = dir.join("bin");
+    install_script(&bin.join("tlapm"), "#!/bin/sh\n");
+    let path = std::env::join_paths([dir.join("decoy"), bin.clone()]).unwrap();
+    let backend = dir.join("lib/tlapm/backends");
+    fs::set_permissions(backend.join("bin/zenon"), fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .arg("tlapm")
+            .args(["--threads", "7", "--solver=custom", "-I", "one"])
+            .args(args)
+            .env("PATH", &path)
+            .env("TLAPM_NORMALIZE", "no")
+            .env_remove("TLAPM_FLATTEN")
+            .output()
+            .unwrap()
+    };
+    let config = run(&["--config"]);
+    let search = format!("{}/bin:{}", backend.display(), path.to_string_lossy());
+    let missing = |name: &str| format!("Executable \"{name}\" not found in this PATH:\n{search}\n");
+    let poly = format!(
+        "Executable \"{}/Isabelle-install/poly/poly\" not found.",
+        backend.display()
     );
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(stdout(&output), "");
-    assert_eq!(
-        stderr(&output),
-        format!("{NOT_NATIVE}printing obligations under --nonormal\n")
-    );
-    assert!(!directory.join(".tlacache").exists());
+    let other = [
+        "cvc4",
+        "yices",
+        "z3",
+        "veriT",
+        "SPASS",
+        "zipperposition",
+        "ls4",
+    ]
+    .map(missing);
+    assert_eq!(config.status.code(), Some(0));
+    assert_eq!(stderr(&config), format!("{poly}{}", other.concat()));
+    let library = dir.join("lib/tlapm/stdlib");
+    let expected = [
+        "-------------------- tlapm configuration --------------------".to_owned(),
+        "version == \"9ed0376\"".into(),
+        "built_with == \"OCaml 5.5.2\"".into(),
+        format!("tlapm_executable == \"{}/tlapm\"", bin.display()),
+        "max_threads == 7".into(),
+        format!("library_path == \"{}\"", library.display()),
+        format!(
+            "search_path == << \"one\"\n                , \"{}\" >>",
+            library.display()
+        ),
+        poly,
+        format!(r#"zenon == "PATH='{search}'; zenon -p0 -x tla -oisar -max-time 1d \"$file\"""#),
+        "zenon version == \"zenon version 0.8.4 [a268] 2017-11-14\"".into(),
+        other[..4].join("\n"),
+        "SMT == \"custom\"".into(),
+        other[4..].join("\n"),
+        "flatten_obligations == TRUE".into(),
+        "normalize == FALSE".into(),
+        "=============================================================\n".into(),
+    ]
+    .join("\n");
+    assert_eq!(stdout(&config), expected);
+    for (args, status) in [
+        (&[][..], 2),
+        (&["--stdin", "one.tla", "two.tla"][..], 2),
+        (&["Absent.tla"][..], 3),
+    ] {
+        let mut verbose = vec!["-v"];
+        verbose.extend_from_slice(args);
+        let output = run(&verbose);
+        assert_eq!(output.status.code(), Some(status));
+        assert_eq!(stdout(&output), expected);
+        assert_eq!(stderr(&output), stderr(&config) + &stderr(&run(args)));
+    }
+    let decoy = dir.join("decoy/tlapm");
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o601)).unwrap();
+    let executable = Command::new("/bin/sh")
+        .args(["-c", "test -x \"$1\"", "sh"])
+        .arg(decoy)
+        .status()
+        .unwrap();
+    if !executable.success() {
+        let output = run(&["--config"]);
+        assert_eq!(output.stdout, config.stdout);
+        assert_eq!(output.stderr, config.stderr);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn prints_the_scheduler_exception_with_its_toolbox_configuration() {
+    let source = "---- MODULE M ----\nCONSTANT x\nTHEOREM x = 0 OBVIOUS\n====\n";
+    for (threads, line) in [("0", 114), ("100", 115)] {
+        let dir = write_files(&[("M.tla", source)]);
+        let args = ["--threads", threads, "--toolbox", "0", "0", "M.tla"];
+        let result = run_in(&dir, &args);
+        assert_eq!(result.status.code(), Some(3));
+        assert_eq!(stdout(&result), header(&args.join(" ")));
+        let err = stderr(&result);
+        let (announcements, report) = err.split_once(" tlapm ending abnormally with ").unwrap();
+        assert_eq!(
+            announcements,
+            "@!!BEGIN\n@!!type:obligation\n@!!id:1\n@!!loc:3:15:3:22\n@!!status:to be proved\n@!!END\n\n@!!BEGIN\n@!!type:obligationsnumber\n@!!count:1\n@!!END\n\n"
+        );
+        let (trace, toolbox) = report.split_once("\n@!!BEGIN\n@!!type:error\n").unwrap();
+        assert!(trace.starts_with(&format!(
+            "File \"src/backend/schedule.ml\", line {line}, characters 2-8: Assertion failed\n"
+        )));
+        assert!(toolbox.contains(&format!("\n\n\n {trace}\nversion == \"9ed0376\"\n")));
+        assert!(toolbox.contains(&format!("\nmax_threads == {threads}\n")));
+        assert!(dir.join(".tlacache/M.tlaps/fingerprints").is_file());
+    }
 }
 
 #[cfg(unix)]
@@ -1016,6 +1271,7 @@ fn prints_where_and_uses_the_preceding_options_in_a_toolbox_argument_failure() {
     let directory = write_files(&[("bin/tlapm", ""), ("lib/tlapm/stdlib/TLAPS.tla", "")]);
     let base = directory.canonicalize().unwrap();
     let bin = base.join("bin");
+    install_script(&bin.join("tlapm"), "#!/bin/sh\n");
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_prove-it"))
             .arg("tlapm")
@@ -1713,6 +1969,66 @@ fn prints_and_erases_fingerprints_like_tlapm() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn safely_erases_after_filtering_the_installed_prover_versions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = copy_fixtures("tlapm-cli");
+    let bin = dir.join("bin");
+    let backends = dir.join("lib/tlapm/backends");
+    fs::create_dir(&bin).unwrap();
+    for path in ["bin", "Isabelle-install/poly", "Isabelle-install/etc"] {
+        fs::create_dir_all(backends.join(path)).unwrap();
+    }
+    install_script(&bin.join("tlapm"), "#!/bin/sh\n");
+    let zenon = backends.join("bin/zenon");
+    let poly = backends.join("Isabelle-install/poly/poly");
+    fs::write(&poly, "").unwrap();
+    fs::set_permissions(&poly, fs::Permissions::from_mode(0o755)).unwrap();
+    let original = fs::read(dir.join("Failures.fingerprints")).unwrap();
+    let original_dump = read_recording("tlapm-cli", "Failures.printfp");
+    for (build, isa) in [(268, "Isabelle2025"), (123, "Isabelle2024")] {
+        fs::write(
+            &zenon,
+            format!("#!/bin/sh\necho 'zenon version 0.8.4 [a{build}] 2017-11-14'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&zenon, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            backends.join("Isabelle-install/etc/ISABELLE_IDENTIFIER"),
+            format!("{isa}: release\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("fp"), &original).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .args(["tlapm", "--safefp", "--erasefp", "fp", "cooper"])
+            .env("PATH", &bin)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "(* fingerprints written in \"fp\" *)\n");
+        assert_eq!(stderr(&output), "");
+        if build == 268 {
+            assert_eq!(fs::read(dir.join("fp")).unwrap(), original);
+        } else {
+            let mut lines = original_dump.lines();
+            let mut expected = String::new();
+            while let Some(line) = lines.next() {
+                if matches!(line, "    Zenon:" | "    Isabelle:") {
+                    for _ in 0..5 {
+                        lines.next().unwrap();
+                    }
+                } else {
+                    expected.push_str(line);
+                    expected.push('\n');
+                }
+            }
+            assert_eq!(stdout(&run_in(&dir, &["--printfp", "fp"])), expected);
+        }
+    }
+}
+
 #[test]
 fn reads_incremental_fingerprint_lines_and_rejects_unreadable_erases() {
     use prove_obligations::marshal::write_marshaled;
@@ -1738,6 +2054,108 @@ fn reads_incremental_fingerprint_lines_and_rejects_unreadable_erases() {
     assert!(stderr(&output).starts_with(NOT_NATIVE));
     assert_eq!(read_tree(&dir), before);
     assert_eq!(fs::read(dir.join("fp")).unwrap(), bytes);
+}
+
+#[test]
+fn prints_the_fingerprint_table_before_an_incomplete_incremental_record() {
+    let dir = copy_fixtures("tlapm-cli");
+    let mut bytes = fs::read(dir.join("Failures.fingerprints")).unwrap();
+    bytes.push(0x84);
+    fs::write(dir.join("fp"), &bytes).unwrap();
+    let output = run_in(&dir, &["--printfp", "fp"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        stdout(&output),
+        read_recording("tlapm-cli", "Failures.printfp")
+    );
+    assert_eq!(
+        stderr(&output),
+        r#" tlapm ending abnormally with Failure("input_value: truncated object")
+Raised by primitive operation at Tlapm_lib__Fpfile.iter_file in file "src/backend/fpfile.ml", line 846, characters 21-44
+Called from Tlapm_lib__Fpfile.print in file "src/backend/fpfile.ml", line 875, characters 7-37
+Called from Tlapm_lib__Tlapm_args.print_fp in file "src/tlapm_args.ml", line 87, characters 2-26
+Called from Stdlib__Arg.parse_and_expand_argv_dynamic_aux.treat_action in file "arg.ml", line 194, characters 12-17
+Called from Stdlib__Arg.parse_and_expand_argv_dynamic_aux in file "arg.ml", line 266, characters 8-27
+Called from Tlapm_lib__Tlapm_args.parse_args in file "src/tlapm_args.ml", lines 64-65, characters 4-68
+Called from Tlapm_lib__Tlapm_args.init in file "src/tlapm_args.ml", line 267, characters 2-67
+Called from Tlapm_lib.init in file "src/tlapm_lib.ml", line 659, characters 13-59
+
+"#
+    );
+    assert_eq!(fs::read(dir.join("fp")).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_permission_errors_when_printing_or_erasing_fingerprints() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = copy_fixtures("tlapm-cli");
+    let fp = dir.join("fp");
+    fs::write(&fp, b"saved fingerprints").unwrap();
+    fs::set_permissions(&fp, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&fp).is_ok() {
+        return;
+    }
+    let missing = run_in(&dir, &["--printfp", "absent"]);
+    let expected =
+        stderr(&missing).replace("absent: No such file or directory", "fp: Permission denied");
+    let output = run_in(&dir, &["--printfp", "fp"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(stderr(&output), expected);
+    let output = run_in(&dir, &["--erasefp", "fp", "isabelle"]);
+    let expected = expected
+        .replace("Fpfile.print in file \"src/backend/fpfile.ml\", line 853", "Fpfile.load_fingerprints_aux in file \"src/backend/fpfile.ml\", line 563")
+        .replace("Tlapm_lib__Tlapm_args.print_fp in file \"src/tlapm_args.ml\", line 87, characters 2-26", "Tlapm_lib__Fpfile.erase_results in file \"src/backend/fpfile.ml\", line 890, characters 2-28\nCalled from Tlapm_lib__Tlapm_args.erase_fp in file \"src/tlapm_args.ml\", line 110, characters 5-39")
+        .replace("Called from Stdlib__Arg.parse_and_expand_argv_dynamic_aux in", "Called from Stdlib__List.iter in file \"list.ml\", line 114, characters 12-15\nCalled from Stdlib__Arg.parse_and_expand_argv_dynamic_aux in");
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(stderr(&output), expected);
+    assert!(!dir.join("fp.history").exists());
+}
+
+#[test]
+fn reports_a_newer_fingerprint_format_when_erasing_or_loading() {
+    use prove_obligations::marshal::write_marshaled;
+    let dir = copy_fixtures("tlapm-cli");
+    let mut bytes = write_marshaled(&MarshalValue::Int(20210223));
+    bytes.extend(write_marshaled(&block(1, vec![MarshalValue::Int(0)])));
+    fs::write(dir.join("fp"), &bytes).unwrap();
+    let message = "fingerprint file is from a newer version of tlapm\nAborting.";
+    let end = "tlapm: Exiting because of the above error.\n";
+    for (prefix, expected) in [
+        (vec![], format!("{message}\n{end}")),
+        (
+            vec!["--toolbox-vsn", "2"],
+            format!("@!!BEGIN\n@!!type:warning\n@!!msg:{message}\n@!!END\n\n{end}"),
+        ),
+    ] {
+        let args = [prefix.as_slice(), &["--erasefp", "fp", "cooper"]].concat();
+        let output = run_in(&dir, &args);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(stdout(&output), "");
+        assert_eq!(stderr(&output), expected);
+        assert_eq!(fs::read(dir.join("fp")).unwrap(), bytes);
+        assert!(!dir.join("fp.history").exists());
+    }
+    let output = run_in(&dir, &["-N", "--usefp", "fp", "Failures.tla"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(stdout(&output), "(* loading fingerprints in \"fp\" *)\n");
+    assert!(stderr(&output).starts_with(&format!("{message}\n tlapm ending abnormally with File \"src/backend/fpfile.ml\", line 652, characters 15-21: Assertion failed\n")));
+    assert_eq!(fs::read(dir.join("fp")).unwrap(), bytes);
+    fs::create_dir_all(dir.join("bad.history/run")).unwrap();
+    fs::write(dir.join("bad.history/run/fingerprints"), &bytes).unwrap();
+    fs::write(dir.join("bad"), b"x").unwrap();
+    let output = run_in(&dir, &["-N", "--usefp", "bad", "Failures.tla"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "(* loading fingerprints in \"bad\" *)\n");
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "{message}\nCannot load fingerprints file: Failure(\"input_value: truncated object\"), so moved fingerprints file by appending `.corrupted` (bad -> bad.corrupted)\nCannot load older fingerprints file: Tlapm_lib__Errors.Fatal\n\n"
+        )
+    );
+    assert_eq!(fs::read(dir.join("bad.corrupted")).unwrap(), b"x");
 }
 
 #[test]
@@ -1992,6 +2410,79 @@ fn reads_standard_input_and_keeps_module_search_relative_to_the_named_file() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn declines_the_startup_diagnostic_if_installed_tlapm_lacks_zenon() {
+    let directory = copy_fixtures("obligations");
+    let bin = directory.join("bin");
+    install_script(&bin.join("tlapm"), "#!/bin/sh\n");
+    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args([
+            "tlapm",
+            "--threads",
+            "1",
+            "--stdin",
+            "--toolbox-vsn",
+            "2",
+            "Empty",
+        ])
+        .current_dir(&directory)
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        stderr(&output),
+        format!("{NOT_NATIVE}the startup failure of a tlapm installation without Zenon\n")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_empty_standard_input_in_toolbox_mode() {
+    let dir = copy_fixtures("obligations");
+    let args = ["--threads", "1", "--stdin", "--toolbox-vsn", "2", "Empty"];
+    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .arg("tlapm")
+        .args(args)
+        .current_dir(&dir)
+        .env("PROVE_IT_TEST_NOW", NOW)
+        .env("TZ", "UTC")
+        .env("PATH", ".")
+        .env_remove("TLAPM_NORMALIZE")
+        .env_remove("TLAPM_FLATTEN")
+        .output()
+        .unwrap();
+    let trace = read_recording("obligation-errors", "Empty.stderr");
+    let error = trace
+        .strip_prefix(" tlapm ending abnormally with ")
+        .unwrap()
+        .trim_end_matches('\n');
+    let config = concat!(
+        "version == \"9ed0376\"\nbuilt_with == \"OCaml 5.5.2\"\ntlapm_executable == \"tlapm\"\n",
+        "max_threads == 1\nlibrary_path == N/A\nsearch_path == << >>\n",
+        "zenon == \"PATH='./lib/tlapm/backends/bin:.'; zenon -p0 -x tla -oisar -max-time 1d \\\"$file\\\"\"\n",
+        "zenon version == \"zenon version 0.8.4 [a268] 2017-11-14\"\nflatten_obligations == TRUE\nnormalize == TRUE"
+    );
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(stdout(&output), header(&args.join(" ")));
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "{trace}@!!BEGIN\n\
+             @!!type:error\n\
+             @!!url:http://tla.msr-inria.inria.fr/bugs\n\
+             @!!msg:Oops, this seems to be a bug in TLAPM.\n\
+             Please give feedback to developers.\n\n\n\
+             \x20{error}\n\n\
+             {config}\n\
+             @!!END\n\n"
+        )
+    );
+    assert!(!dir.join(".tlacache").exists());
+}
+
 #[test]
 fn prefers_the_builtin_module_only_when_requested() {
     let directory = write_files(&[
@@ -2007,6 +2498,90 @@ fn prefers_the_builtin_module_only_when_requested() {
     let output = run_in(&directory, &["-N", "--prefer-stdlib", "Main"]);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn reports_malformed_archive_paths_in_loader_order() {
+    let dir = write_files(&[("Good.tla", "---- MODULE Good ----\n====\n")]);
+    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+        .args([
+            "tlapm",
+            "-N",
+            "-I",
+            "zip:inner!bad!path",
+            "-I",
+            "zip:also!!malformed",
+            "Good",
+        ])
+        .env("PATH", &dir)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        r#" tlapm ending abnormally with Failure("unexpected path format: inner!bad!path")
+Raised at Stdlib.failwith in file "stdlib.ml", line 29, characters 17-33
+Called from Tlapm_lib__Loader.make.partition in file "src/loader.ml", line 44, characters 17-76
+Called from Stdlib__List.fold_right in file "list.ml", line 130, characters 16-37
+Called from Stdlib__List.fold_right in file "list.ml", line 130, characters 16-37
+Called from Tlapm_lib__Loader.make in file "src/loader.ml", line 51, characters 19-59
+Called from Tlapm_lib__Loader.Global.setup in file "src/loader.ml", line 119, characters 19-31
+Called from Tlapm_lib.main in file "src/tlapm_lib.ml", line 618, characters 2-41
+Called from Tlapm_lib.init in file "src/tlapm_lib.ml", line 659, characters 8-59
+
+"#
+    );
+    assert!(!dir.join(".tlacache").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_unreadable_archives_at_the_lookup_that_forces_them() {
+    let dir = write_files(&[
+        ("Good.tla", "---- MODULE Good ----\n====\n"),
+        ("NoSource.xtla", ""),
+        ("broken", "not a zip"),
+    ]);
+    let recording = read_recording("obligation-errors", "Missing.stderr");
+    let trace = &recording[recording
+        .find("Called from Tlapm_lib__M_save.clocking")
+        .unwrap()..];
+    let lookup = r#" CamlinternalLazy.do_force_block in file "camlinternalLazy.ml", line 56, characters 4-11
+Called from CamlinternalLazy.force_lazy_block in file "camlinternalLazy.ml" (inlined), line 78, characters 27-67
+Called from Tlapm_lib__Loader.load_from_zips.check in file "src/loader.ml", line 74, characters 19-42
+Called from Stdlib__List.find_map in file "list.ml", line 250, characters 17-20
+Called from Tlapm_lib__M_save.file_search'' in file "src/module/m_save.ml", line 54, characters 14-40
+Called from Tlapm_lib__M_save.parse_file.(fun) in file "src/module/m_save.ml", line 191, characters 18-57
+"#;
+    for (path, error) in [
+        (
+            "broken",
+            r#" tlapm ending abnormally with Zip.Error("broken", "", "end of central directory not found, not a ZIP file")
+Raised at"#,
+        ),
+        (
+            "absent.zip",
+            r#" tlapm ending abnormally with Sys_error("absent.zip: No such file or directory")
+Raised by primitive operation at Stdlib.open_in_gen in file "stdlib.ml", line 405, characters 28-54
+Called from Stdlib.open_in_bin in file "stdlib.ml", line 413, characters 2-47
+Called from CamlinternalLazy.do_force_block in file "camlinternalLazy.ml", line 49, characters 17-27
+Re-raised at"#,
+        ),
+    ] {
+        for (module, site) in [
+            ("Good", "191, characters 18-57"),
+            ("NoSource", "192, characters 17-55"),
+        ] {
+            let output = run_in(&dir, &["-N", "-I", &format!("zip:{path}"), module]);
+            let lookup = lookup.replace("191, characters 18-57", site);
+            assert_eq!(output.status.code(), Some(3));
+            assert_eq!(stdout(&output), "");
+            assert_eq!(stderr(&output), format!("{error}{lookup}{trace}"));
+        }
+    }
+    assert!(!dir.join(".tlacache").exists());
 }
 
 #[test]
@@ -2484,27 +3059,99 @@ fn fails_spass_as_tlapm_does() {
     );
 }
 
-// Where SPASS isn't on the PATH, tlapm's report of that names the PATH.
-#[test]
-fn declines_spass_where_it_isnt_installed() {
-    let directory = copy_fixtures("tlapm-methods");
-    let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
-        .args(["tlapm", "--threads", "1", "Spass.tla"])
-        .current_dir(&directory)
-        .env("PATH", &directory)
+#[cfg(unix)]
+fn spass_command(directory: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_prove-it"));
+    command
+        .args([
+            "tlapm",
+            "--threads",
+            "1",
+            "--toolbox",
+            "0",
+            "0",
+            "Spass.tla",
+        ])
+        .current_dir(directory)
+        .env("PATH", directory.join("bin"))
         .env("TZ", "UTC")
-        .env_remove("TLAPM_CACHE_DIR")
-        .output()
-        .expect("the binary runs");
-    let reason = if cfg!(unix) {
-        "SPASS, which isn't on the PATH, where tlapm's report names its PATH"
-    } else {
-        "SPASS, which tlapm runs only on Unix"
-    };
+        .env_remove("TLAPM_CACHE_DIR");
+    command
+}
+
+#[cfg(unix)]
+fn install_script(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_the_missing_spass_path_and_caches_the_failure() {
+    let source = "---- MODULE Spass ----\nEXTENDS Reals, TLAPS\nTHEOREM 0.25 + 0.25 < 1.0\n  BY Spass\n====\n";
+    let directory = write_files(&[("Spass.tla", source)])
+        .canonicalize()
+        .unwrap();
+    install_script(&directory.join("bin/tlapm"), "#!/bin/sh\n");
+    let reason = format!(
+        "Executable \"SPASS\" not found in this PATH:\n{}:{}\n",
+        directory.join("lib/tlapm/backends/bin").display(),
+        directory.join("bin").display(),
+    );
+    let output = spass_command(&directory).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let failed = format!(
+        "{reason}@!!BEGIN\n@!!type:obligation\n@!!id:1\n@!!loc:4:3:4:5\n@!!status:failed\n@!!prover:spass\n@!!meth:time-limit: 5\n@!!reason:{reason}\n@!!already:false\n@!!obl:\nASSUME TRUE \nPROVE  0.25 + 0.25 < 1.0\n\n@!!END\n"
+    );
+    assert!(stderr(&output).contains(&failed), "{}", stderr(&output));
+    let reused = spass_command(&directory).output().unwrap();
+    assert_eq!(reused.status.code(), Some(0));
+    assert!(stderr(&reused).contains(&format!("@!!reason:{reason}\n@!!already:true\n")));
+    assert_eq!(stderr(&reused).matches(&reason).count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn quotes_spass_status_output_verbatim_and_copies_stderr() {
+    for status in ["sat", "unknown detail\nsecond line\n"] {
+        let directory = copy_fixtures("tlapm-methods").canonicalize().unwrap();
+        install_script(&directory.join("bin/tlapm"), "#!/bin/sh\n");
+        install_script(
+            &directory.join("lib/tlapm/backends/bin/SPASS"),
+            "#!/bin/sh\nprintf '%s' \"$SPASS_RESULT\"\nprintf 'solver PATH %s\\n' \"$PATH\" >&2\n",
+        );
+        let output = spass_command(&directory)
+            .env("SPASS_RESULT", status)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let search = format!(
+            "{}:{}",
+            directory.join("lib/tlapm/backends/bin").display(),
+            directory.join("bin").display()
+        );
+        assert!(stdout(&output).contains(&format!("solver PATH {search}\n(* created new")));
+        let expectation = format!(
+            "@!!reason:false\n@!!already:false\n@!!obl:\n(* SMT failed with status = {status} *)\nASSUME TRUE \nPROVE  \\A x : x = x\n\n@!!END\n"
+        );
+        assert!(
+            stderr(&output).contains(&expectation),
+            "{}",
+            stderr(&output)
+        );
+    }
+}
+
+#[cfg(not(unix))]
+#[test]
+fn declines_external_spass_on_non_unix_hosts() {
+    let output = run("tlapm-methods", &["--threads", "1", "Spass.tla"]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         stderr(&output),
-        format!("{NOT_NATIVE}spass declined: {reason}\n")
+        format!("{NOT_NATIVE}spass declined: SPASS, which tlapm runs only on Unix\n")
     );
 }
 
@@ -2608,5 +3255,115 @@ fn refuses_out_of_range_worker_counts_when_the_scheduler_starts() {
         );
         let dry = run_in(&directory, &["-N", "--threads", count, "Proofs.tla"]);
         assert_eq!(dry.status.code(), Some(0));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_a_missing_bundled_poly_when_rechecking_with_isabelle_on_path() {
+    let directory = write_files(&[
+        ("Probe.tla", "---- MODULE Probe ----\nCONSTANT a\n====\n"),
+        (
+            "lib/tlapm/stdlib/TLAPS.tla",
+            "---- MODULE TLAPS ----\n====\n",
+        ),
+    ])
+    .canonicalize()
+    .unwrap();
+    let bin = directory.join("bin");
+    install_script(&bin.join("tlapm"), "#!/bin/sh\n");
+    install_script(&bin.join("isabelle"), "#!/bin/sh\nexit 73\n");
+    install_script(
+        &directory.join("lib/tlapm/backends/bin/zenon"),
+        "#!/bin/sh\necho 'zenon version 0.8.4 [a268] 2017-11-14'\n",
+    );
+    let poly = directory.join("lib/tlapm/backends/Isabelle-install/poly/poly");
+    let poly = poly.display();
+    let trace = format!(
+        r#"Failure("Executable \"{poly}\" not found.")
+Raised at Stdlib.failwith in file "stdlib.ml", line 29, characters 17-33
+Called from Tlapm_lib__Params.solve_cmd in file "src/params.ml", line 509, characters 25-60
+Called from Tlapm_lib__Isabelle.recheck in file "src/backend/isabelle.ml", line 750, characters 15-55
+Called from Tlapm_lib__Ext.Std.finally in file "src/util/ext.ml", line 129, characters 16-20
+Re-raised at Tlapm_lib__Ext.Std.finally in file "src/util/ext.ml", line 134, characters 8-16
+Called from Tlapm_lib.process_module in file "src/tlapm_lib.ml", line 526, characters 16-79
+Called from Tlapm_lib.main.f in file "src/tlapm_lib.ml", line 640, characters 23-43
+Called from Stdlib__List.fold_left in file "list.ml", line 125, characters 24-34
+Called from Tlapm_lib.main in file "src/tlapm_lib.ml", line 643, characters 13-40
+Called from Tlapm_lib.init in file "src/tlapm_lib.ml", line 659, characters 8-59
+"#
+    );
+    let fatal = format!("Executable \"{poly}\" not found. tlapm ending abnormally with {trace}\n");
+    let warning = "Checking the proofs with Isabelle. This may take a long time.";
+    for toolbox in [false, true] {
+        let mut args = vec!["--threads", "1", "--strict", "-N", "-C"];
+        if toolbox {
+            args.extend(["--toolbox", "0", "0"]);
+        }
+        args.push("Probe.tla");
+        let output = Command::new(env!("CARGO_BIN_EXE_prove-it"))
+            .arg("tlapm")
+            .args(&args)
+            .current_dir(&directory)
+            .env("PATH", &bin)
+            .env("PROVE_IT_TEST_NOW", NOW)
+            .env("TZ", "UTC")
+            .env_remove("TLAPM_CACHE_DIR")
+            .output()
+            .unwrap();
+        let expected = if toolbox {
+            let directory = directory.display();
+            format!(
+                r#"@!!BEGIN
+@!!type:obligationsnumber
+@!!count:0
+@!!END
+
+@!!BEGIN
+@!!type:warning
+@!!msg:{warning}
+@!!END
+
+{fatal}@!!BEGIN
+@!!type:error
+@!!url:http://tla.msr-inria.inria.fr/bugs
+@!!msg:Oops, this seems to be a bug in TLAPM.
+Please give feedback to developers.
+
+
+ {trace}
+version == "9ed0376"
+built_with == "OCaml 5.5.2"
+tlapm_executable == "{directory}/bin/tlapm"
+max_threads == 1
+library_path == "{directory}/lib/tlapm/stdlib"
+search_path == << "{directory}/lib/tlapm/stdlib" >>
+Executable "{directory}/lib/tlapm/backends/Isabelle-install/poly/poly" not found.
+zenon == "PATH='{directory}/lib/tlapm/backends/bin:{directory}/bin'; zenon -p0 -x tla -oisar -max-time 1d \"$file\""
+zenon version == "zenon version 0.8.4 [a268] 2017-11-14"
+flatten_obligations == TRUE
+normalize == TRUE
+@!!END
+
+"#
+            )
+        } else {
+            format!("{warning}\n{fatal}")
+        };
+        assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+        assert_eq!(stderr(&output), expected);
+        assert_eq!(
+            stdout(&output),
+            if toolbox {
+                header(&args.join(" "))
+            } else {
+                String::new()
+            }
+        );
+        assert!(
+            !directory
+                .join(".tlacache/Probe.tlaps/isabelle.log")
+                .exists()
+        );
     }
 }

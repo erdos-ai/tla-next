@@ -186,13 +186,13 @@ fn print_entry(out: &mut String, entry: &MarshalValue) -> Option<()> {
     Some(())
 }
 
-fn print_file(bytes: &[u8]) -> Option<String> {
+fn print_file(bytes: &[u8]) -> Option<(String, Option<&'static str>)> {
     let (magic, offset) = read_marshaled(bytes, 0).ok()?;
     let magic = integer(&magic)?;
     let mut out = format!("Magic number = {magic}\n");
     if magic != MAGIC {
         out.push_str("Fingerprintf file has wrong magic number. Stopping.\n");
-        return Some(out);
+        return Some((out, None));
     }
     let (value, mut offset) = read_marshaled(bytes, offset).ok()?;
     let MarshalValue::Block(version) = value else {
@@ -200,7 +200,7 @@ fn print_file(bytes: &[u8]) -> Option<String> {
     };
     if version.tag > 0 {
         out.push_str("Fingerprint file is from a newer version of tlapm. Stopping.\n");
-        return Some(out);
+        return Some((out, None));
     }
     let [table] = version.fields.as_slice() else {
         return None;
@@ -229,6 +229,9 @@ fn print_file(bytes: &[u8]) -> Option<String> {
     }
     out.push_str("=========== Incremental lines\n");
     while offset < bytes.len() {
+        if let Some(exception) = input_error(&bytes[offset..]) {
+            return Some((out, Some(exception)));
+        }
         let (line, next) = read_marshaled(bytes, offset).ok()?;
         offset = next;
         let [key, mut_list] = fields(&line)? else {
@@ -244,7 +247,7 @@ fn print_file(bytes: &[u8]) -> Option<String> {
             list = next;
         }
     }
-    (offset == bytes.len()).then_some(out)
+    (offset == bytes.len()).then_some((out, None))
 }
 
 fn read_bytes(io: &Io<'_>, path: &str) -> Run<Vec<u8>> {
@@ -265,11 +268,14 @@ pub(super) fn print_fingerprints(
         "Called from Tlapm_lib__Fpfile.print in file \"src/backend/fpfile.ml\", line 853, characters 13-29\n",
         "Called from Tlapm_lib__Tlapm_args.print_fp in file \"src/tlapm_args.ml\", line 87, characters 2-26\n"
     );
-    if kind == FileKind::Absent {
+    let file = PathBuf::from(path);
+    let bytes = io.call(move |s| s.read(&file));
+    if bytes.is_none() && kind != FileKind::Directory {
         let name = PathBuf::from(path);
         let reason = io
             .call(move |s| s.host().open_failure(&name, false))
-            .unwrap_or_else(|| "No such file or directory".to_owned());
+            .or_else(|| (kind == FileKind::Absent).then(|| "No such file or directory".to_owned()))
+            .ok_or_else(|| Decline(format!("a fingerprints file tlapm can't read: {path}")))?;
         return argument_failure(
             io,
             before,
@@ -294,7 +300,7 @@ pub(super) fn print_fingerprints(
     if kind == FileKind::Directory {
         return fail("Sys_error(\"Is a directory\")", 858);
     }
-    let bytes = read_bytes(io, path)?;
+    let bytes = bytes.expect("read above");
     if let Some(exception) = input_error(&bytes) {
         return fail(exception, 858);
     }
@@ -307,9 +313,15 @@ pub(super) fn print_fingerprints(
         );
         return argument_failure(io, before, &error);
     }
-    let output = print_file(&bytes)
+    let (output, error) = print_file(&bytes)
         .ok_or_else(|| Decline(format!("a fingerprints file tlapm cannot print: {path}")))?;
     io.out(output);
+    if let Some(exception) = error {
+        let error = format!(
+            "{exception}\nRaised by primitive operation at Tlapm_lib__Fpfile.iter_file in file \"src/backend/fpfile.ml\", line 846, characters 21-44\nCalled from Tlapm_lib__Fpfile.print in file \"src/backend/fpfile.ml\", line 875, characters 7-37\n{frame}"
+        );
+        return argument_failure(io, before, &error);
+    }
     Ok(0)
 }
 
@@ -320,18 +332,39 @@ pub(super) fn erase_fingerprints(
     before: &[(String, Vec<String>)],
 ) -> Run<i32> {
     let is_directory = io.get_kind(path) == FileKind::Directory;
-    let bytes = if is_directory {
-        Vec::new()
+    let file = PathBuf::from(path);
+    let read = io.call(move |s| s.read(&file));
+    let open_error = if read.is_none() && !is_directory {
+        let file = PathBuf::from(path);
+        let reason = io
+            .call(move |s| s.host().open_failure(&file, false))
+            .ok_or_else(|| Decline(format!("a fingerprints file tlapm can't read: {path}")))?;
+        Some(format!(
+            "Sys_error({})\nRaised by primitive operation at Stdlib.open_in_gen in file \"stdlib.ml\", line 405, characters 28-54\nCalled from Stdlib.open_in_bin in file \"stdlib.ml\" (inlined), line 413, characters 2-47",
+            quote_ocaml(&format!("{path}: {reason}"))
+        ))
     } else {
-        read_bytes(io, path)?
+        None
     };
-    let exception = if is_directory {
+    let bytes = read.unwrap_or_default();
+    if is_newer_format(&bytes) {
+        let toolbox = before
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "--toolbox" | "--line" | "--toolbox-vsn"));
+        report_newer_format(io, toolbox);
+        io.err("tlapm: Exiting because of the above error.\n".into());
+        return Ok(0);
+    }
+    let exception = if open_error.is_some() {
+        open_error.as_deref()
+    } else if is_directory {
         Some("Sys_error(\"Is a directory\")")
     } else {
         load_error(&bytes).map(|(error, _)| error)
     };
     if let Some(exception) = exception {
         let (origin, line) = match exception {
+            _ if open_error.is_some() => ("Called from", "563, characters 13-29"),
             "fingerprint file with an older magic number" => ("Raised at", "566, characters 8-37"),
             "corrupted fingerprint file" => ("Raised at", "567, characters 34-56"),
             _ if input_error(&bytes).is_some() => {
@@ -349,17 +382,24 @@ pub(super) fn erase_fingerprints(
         );
         return argument_failure(io, before, &frames);
     }
-    if before.iter().any(|(name, _)| name == "--safefp") {
-        return super::decline(
-            "the installed prover versions tlapm checks before erasing fingerprints",
-        );
+    let versions = before
+        .iter()
+        .any(|(name, _)| name == "--safefp")
+        .then(|| super::config::fingerprint_versions(io))
+        .transpose()?;
+    let cleaned = match versions.as_ref() {
+        None => prove_it_prover::tlapm_cache::erase_results(&bytes, backend),
+        Some((zenon, isabelle)) => prove_it_prover::tlapm_cache::erase_filtered_results(
+            &bytes,
+            backend,
+            Some((zenon, isabelle)),
+        ),
     }
-    let cleaned =
-        prove_it_prover::tlapm_cache::erase_results(&bytes, backend).ok_or_else(|| {
-            Decline(format!(
-                "the fingerprints tlapm rewrites when erasing {backend} from {path}"
-            ))
-        })?;
+    .ok_or_else(|| {
+        Decline(format!(
+            "the fingerprints tlapm rewrites when erasing {backend} from {path}"
+        ))
+    })?;
     let now = io.call(|s| get_local_time(s.host()));
     save_history(io, path, &[], now);
     let tmp = format!("{path}.tmp");
@@ -379,6 +419,20 @@ pub(super) fn rename(io: &Io<'_>, from: &str, to: &str) -> Run<()> {
     } else {
         Err(get_abnormal_ending(to))
     }
+}
+
+fn is_newer_format(bytes: &[u8]) -> bool {
+    matches!(read_marshaled(bytes, 0), Ok((MarshalValue::Int(MAGIC), offset)) if
+        matches!(read_marshaled(bytes, offset), Ok((MarshalValue::Block(version), _)) if version.tag > 0))
+}
+
+fn report_newer_format(io: &Io<'_>, toolbox: bool) {
+    let message = "fingerprint file is from a newer version of tlapm\nAborting.";
+    io.err(if toolbox {
+        format_toolbox_message(&["type:warning".into(), format!("msg:{message}")])
+    } else {
+        format!("{message}\n")
+    });
 }
 
 fn load_error(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
@@ -416,6 +470,11 @@ fn previous_file(io: &Io<'_>, path: &str) -> Option<String> {
     })
 }
 
+pub(super) enum LoadedCache {
+    Table(Option<MarshalValue>),
+    Fatal,
+}
+
 pub(super) fn load_cache(
     io: &Io<'_>,
     table: &mut FingerprintTable,
@@ -423,10 +482,14 @@ pub(super) fn load_cache(
     safe: bool,
     version: &str,
     toolbox: bool,
-) -> Run<Option<MarshalValue>> {
+) -> Run<LoadedCache> {
     let bytes = read_bytes(io, path)?;
+    if is_newer_format(&bytes) {
+        report_newer_format(io, toolbox);
+        return Ok(LoadedCache::Fatal);
+    }
     if let Ok(contents) = load_fingerprints(table, &bytes, safe, version) {
-        return Ok((!safe).then_some(contents));
+        return Ok(LoadedCache::Table((!safe).then_some(contents)));
     }
     let unknown = || Decline(format!("a fingerprints file tlapm moves aside: {path}"));
     let (exception, suffix) = load_error(&bytes).ok_or_else(unknown)?;
@@ -440,6 +503,9 @@ pub(super) fn load_cache(
             format!(
                 "previous fingerprints file ({previous}) loaded (i.e., one with current magic number)"
             )
+        } else if is_newer_format(&bytes) {
+            report_newer_format(io, toolbox);
+            "Cannot load older fingerprints file: Tlapm_lib__Errors.Fatal".to_owned()
         } else {
             let (exception, _) = load_error(&bytes).ok_or_else(unknown)?;
             format!("Cannot load older fingerprints file: {exception}")
@@ -475,7 +541,7 @@ pub(super) fn load_cache(
     } else {
         format!("{message}\n")
     });
-    Ok(recovered)
+    Ok(LoadedCache::Table(recovered))
 }
 
 const PROCESS_TRACE: &str = concat!(
@@ -485,10 +551,10 @@ const PROCESS_TRACE: &str = concat!(
     "Called from Tlapm_lib.init in file \"src/tlapm_lib.ml\", line 659, characters 8-59\n",
 );
 
-pub(super) fn directory_read_failure(io: &Io<'_>, parsed: &Parsed) -> Run<i32> {
-    argument_failure(
+pub(super) fn load_failure(io: &Io<'_>, parsed: &Parsed) -> Run<i32> {
+    super::args::runtime_failure(
         io,
-        &parsed.options,
+        parsed,
         &format!(
             "File \"src/backend/fpfile.ml\", line 652, characters 15-21: Assertion failed\nRaised at Tlapm_lib__Fpfile.load_fingerprints in file \"src/backend/fpfile.ml\", line 652, characters 15-27\nCalled from Tlapm_lib.process_module in file \"src/tlapm_lib.ml\", line 391, characters 16-55\n{PROCESS_TRACE}"
         ),

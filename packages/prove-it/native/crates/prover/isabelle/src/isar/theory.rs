@@ -351,6 +351,9 @@ pub fn parse_theory(text: &str) -> Res<TheoryText> {
         [fact] if *fact == super::structured::FactRef::from("assms") => true,
         _ => return Err(error),
     };
+    let [shows] = lemma.shows.as_slice() else {
+        return Err(flat_goal_required());
+    };
     let mut method = initial.to_vec();
     if let Some(terminal) = terminal {
         method.extend_from_slice(terminal);
@@ -359,7 +362,7 @@ pub fn parse_theory(text: &str) -> Res<TheoryText> {
         name: theory.name,
         consts,
         elements: lemma.elements,
-        shows: lemma.shows.prop,
+        shows: shows.prop.clone(),
         is_using_assms,
         method,
     })

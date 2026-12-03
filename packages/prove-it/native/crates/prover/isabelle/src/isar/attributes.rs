@@ -23,7 +23,7 @@ use crate::pure::seq::chop_seq;
 use crate::pure::simplifier::simp_thm;
 use crate::pure::term::{
     Name, Term, Typ, TypNode, add_vars, betapplys, binder_types, empty_sort, eq_typ, exists_type,
-    fastype_of, fold_atyps, fun_ts, mk_free, mk_tvar, mk_var, prop_t,
+    fastype_of, fold_atyps, fun_ts, mk_abs, mk_free, mk_tvar, mk_var, prop_t,
 };
 use crate::pure::thm::{
     Instantiation, Thm, adjust_maxidx, concl_of, generalize_types_and_terms, instantiate,
@@ -51,7 +51,12 @@ fn is_symbol(token: Option<&OuterToken>, symbol: &str) -> bool {
 pub(super) fn read_fact_ref(tokens: &[OuterToken], position: &mut usize) -> Res<FactRef> {
     let token = tokens
         .get(*position)
-        .filter(|token| matches!(token.kind, OuterTokenKind::Word | OuterTokenKind::Cartouche))
+        .filter(|token| {
+            matches!(
+                token.kind,
+                OuterTokenKind::Word | OuterTokenKind::String | OuterTokenKind::Cartouche
+            )
+        })
         .ok_or_else(|| syntax_error(tokens.get(*position)))?;
     let literal = token.kind == OuterTokenKind::Cartouche;
     let name = token.text.clone();
@@ -125,6 +130,18 @@ impl Args<'_> {
         let n = token.text.parse().ok()?;
         self.position += 1;
         Some(n)
+    }
+
+    fn optional_int(&mut self, default: i32) -> Res<i32> {
+        if self.at_end() {
+            return Ok(default);
+        }
+        let negative = self.take_symbol("-");
+        let n = self
+            .natural()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| syntax_error(self.peek()))?;
+        Ok(if negative { -n } else { n })
     }
 
     fn selection(&mut self) -> Res<Vec<(usize, Option<usize>)>> {
@@ -307,6 +324,19 @@ impl Args<'_> {
             "unfolded" => {
                 |args, context| Ok(Attribute::Rewrite(Direction::Unfold, args.facts(context)?))
             }
+            "elim_format" => |_, _| Ok(Attribute::ElimFormat),
+            "rotated" => |args, _| Ok(Attribute::Rotated(args.optional_int(1)?)),
+            "consumes" => |args, _| Ok(Attribute::Consumes(args.optional_int(1)?)),
+            "swapped" => |_, _| Ok(Attribute::Swapped),
+            "rename_abs" => |args, _| {
+                let mut names = Vec::new();
+                while !args.at_end() {
+                    let skip = args.word("_");
+                    let name = args.embedded()?;
+                    names.push((!skip).then(|| name.into()));
+                }
+                Ok(Attribute::RenameAbs(names))
+            },
             "symmetric" => |_, _| Ok(Attribute::Symmetric),
             "simplified" => |args, context| {
                 let (simprem, useprem) = match args.mode()?.as_deref() {
@@ -378,6 +408,11 @@ enum Attribute {
     Then(i32, Thm),
     Of(Vec<Thm>),
     Symmetric,
+    ElimFormat,
+    Rotated(i32),
+    Consumes(i32),
+    Swapped,
+    RenameAbs(Vec<Option<Name>>),
     Rewrite(Direction, Vec<Thm>),
     RuleFormat(bool),
     Simplified(RewriteMode, Vec<Thm>),
@@ -392,13 +427,52 @@ fn unique_resolution(name: &str, facts: &[Thm], rules: &[Thm]) -> Res<Thm> {
     }
 }
 
+fn rename_abs(names: &mut std::slice::Iter<'_, Option<Name>>, term: &Term) -> Term {
+    use crate::pure::term::{TermNode, mk_app};
+    if names.len() == 0 {
+        return term.clone();
+    }
+    match &**term {
+        TermNode::App { fun, arg, .. } => mk_app(rename_abs(names, fun), rename_abs(names, arg)),
+        TermNode::Abs { name, ty, body, .. } => {
+            let name = names.next().unwrap().as_ref().unwrap_or(name).clone();
+            mk_abs(name, ty.clone(), rename_abs(names, body))
+        }
+        _ => term.clone(),
+    }
+}
+
 impl Attribute {
     fn apply(&self, context: &ProofContext, rule: &Thm) -> Res<Thm> {
         match self {
             Self::Then(index, target) => rsn(rule, *index, target),
             Self::Of(facts) => unique_resolution("OF", facts, std::slice::from_ref(rule)),
-            Self::Instantiate(insts, fixes) => apply_insts(context, rule, insts, fixes),
+            Self::Instantiate(insts, fixes) => apply_insts(context, rule, insts, fixes, None)
+                .map(|instantiated| instantiated.with_consumes(rule.consumes)),
             Self::Rewrite(dir, definitions) => dir.rewrite_rule(definitions, rule),
+            Self::Consumes(n) => {
+                let count = if *n < 0 {
+                    crate::pure::thm::nprems(rule)
+                        .checked_sub(n.unsigned_abs() as usize)
+                        .ok_or_else(|| {
+                            Error::Unsupported("Isabelle's malformed consumes tag".into())
+                        })?
+                } else {
+                    *n as usize
+                };
+                Ok(rule.with_consumes(count))
+            }
+            Self::Swapped => rsn(rule, 2, &context.classical.data.swap),
+            Self::RenameAbs(names) => {
+                let mut names = names.iter();
+                let prop = rename_abs(&mut names, &rule.prop);
+                if names.next().is_some() {
+                    return Err(error_exn("More names than abstractions in theorem"));
+                }
+                crate::pure::thm::renamed_prop(prop, rule)
+            }
+            Self::ElimFormat => crate::pure::drule::make_elim(rule),
+            Self::Rotated(n) => crate::pure::thm::permute_prems(0, *n, rule),
             Self::Symmetric => {
                 let logic = load_logic();
                 let rules = [
@@ -446,11 +520,76 @@ impl Attribute {
     }
 }
 
+pub(in crate::isar) fn fixes_end(tokens: &[OuterToken], position: usize) -> Res<usize> {
+    let mut args = Args { tokens, position };
+    args.fixes()?;
+    Ok(args.position)
+}
+
+pub(in crate::isar) fn named_insts_end(tokens: &[OuterToken], position: usize) -> Res<usize> {
+    let end = tokens[position..]
+        .iter()
+        .position(|t| t.kind == OuterTokenKind::Word && t.text == "in")
+        .map_or(tokens.len(), |n| n + position);
+    let mut args = Args {
+        tokens: &tokens[..end],
+        position,
+    };
+    args.named()?;
+    Ok(args.position)
+}
+
+struct Focus<'a> {
+    goal: &'a Term,
+    maxidx: i32,
+    params: Vec<Term>,
+}
+
+pub(in crate::isar) fn instantiate_goal_rule(
+    context: &ProofContext,
+    rule: &Thm,
+    tokens: &[OuterToken],
+    goal: &Term,
+    maxidx: i32,
+) -> Res<Thm> {
+    let mut args = Args {
+        tokens,
+        position: 0,
+    };
+    let Attribute::Instantiate(insts, fixes) = args.named()? else {
+        unreachable!()
+    };
+    let mut context = context.clone();
+    let binds = Rc::make_mut(&mut context.bind_context);
+    let names: Vec<_> = crate::pure::term::strip_all_vars(goal)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    let used = crate::pure::term::add_free_names(goal, Vec::new());
+    let names = crate::pure::name::variant_list(&used, &names);
+    let params: Vec<_> = names
+        .into_iter()
+        .zip(crate::pure::term::strip_all_vars(goal))
+        .map(|(name, (_, ty))| {
+            Rc::make_mut(&mut binds.fixed).insert(name.clone());
+            Rc::make_mut(&mut binds.fixed_types).insert(name.clone(), ty.clone());
+            mk_free(name, ty)
+        })
+        .collect();
+    let focus = Focus {
+        goal,
+        maxidx,
+        params,
+    };
+    apply_insts(&context, rule, &insts, &fixes, Some(&focus))
+}
+
 fn apply_insts(
     context: &ProofContext,
     rule: &Thm,
     insts: &[(Selector, Option<String>)],
     fixes: &[Fix],
+    focus: Option<&Focus<'_>>,
 ) -> Res<Thm> {
     let mut tyenv = empty_ty_env();
     let mut type_parameters = Vec::new();
@@ -524,7 +663,7 @@ fn apply_insts(
         let fixed = context.bind_context.fixed_tfrees();
         type_parameters.retain(|name| !fixed.contains(name));
     }
-    instantiate_rule(context, &rule, terms, fixes, &type_parameters)
+    instantiate_rule(context, &rule, terms, fixes, &type_parameters, focus)
 }
 
 pub(super) fn instantiate_terms(
@@ -532,7 +671,7 @@ pub(super) fn instantiate_terms(
     rule: &Thm,
     insts: Vec<(Term, String)>,
 ) -> Res<Thm> {
-    instantiate_rule(context, rule, insts, &[], &[])
+    instantiate_rule(context, rule, insts, &[], &[], None)
 }
 
 fn instantiate_rule(
@@ -541,6 +680,7 @@ fn instantiate_rule(
     insts: Vec<(Term, String)>,
     fixes: &[Fix],
     type_parameters: &[Name],
+    focus: Option<&Focus<'_>>,
 ) -> Res<Thm> {
     let binds = &context.bind_context;
     let fix_types = fixes
@@ -612,10 +752,43 @@ fn instantiate_rule(
             term,
         });
     }
-    let normalized = adjust_maxidx(&comp_incr(
-        &instantiate(&instances, &instantiate_types(&tyenv, rule))?,
-        &asm_rl(),
-    )?);
+    let rule = instantiate_types(&tyenv, rule);
+    let rule = if let Some(focus) = focus {
+        let inc = focus.maxidx + 1;
+        let types: Vec<_> = focus
+            .params
+            .iter()
+            .map(|p| p.ty().unwrap().clone())
+            .collect();
+        let fixed: Vec<_> = fixed_dummies
+            .iter()
+            .cloned()
+            .chain(parameters.iter().map(|p| p.name().unwrap().clone()))
+            .collect();
+        for inst in &mut instances {
+            let var = &inst.variable;
+            inst.variable = mk_var(
+                var.name().unwrap().clone(),
+                var.index().unwrap() + inc,
+                fun_ts(
+                    &types,
+                    crate::pure::logic::incr_tvar(inc, var.ty().unwrap()),
+                ),
+            );
+            let term = crate::pure::logic::incr_indexes_fixed(&fixed, &types, inc, 0, &inst.term);
+            inst.term = focus.params.iter().rev().fold(term, |term, param| {
+                mk_abs(
+                    param.name().unwrap().clone(),
+                    param.ty().unwrap().clone(),
+                    crate::pure::term::abstract_over(param, &term),
+                )
+            });
+        }
+        crate::pure::thm::lift_rule(focus.goal, focus.maxidx, &rule)
+    } else {
+        rule
+    };
+    let normalized = adjust_maxidx(&comp_incr(&instantiate(&instances, &rule)?, &asm_rl())?);
     let export_index = normalized.maxidx + 1;
     fixed_dummies.extend(
         parameters

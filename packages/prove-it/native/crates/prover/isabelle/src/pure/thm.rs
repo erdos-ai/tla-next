@@ -21,17 +21,20 @@ use super::seq::{
     Seq, Step, chop_seq, cons_seq, defer_seq, empty_seq, flat_seq, it_right_seq, make_seq, map_seq,
     mapp_seq, of_cell,
 };
+use super::table::{table_entries, update_table};
 use super::term::{
     Name, Term, TermNode, Typ, TypNode, Var, abstract_over, aconv, betapply, could_unify, eq_typ,
     exists_subterm, exists_type, fastype_of, fold_atyps, map_atyps, map_types, maxidx_of_term,
     mk_abs, mk_app, mk_const, mk_free, mk_var, prop_t, strip_all_body, strip_all_vars, subst_bound,
     update_abs, update_app,
 };
-use super::types::{TyEnv, subst_type};
+use super::types::{TyEnv, empty_ty_env, norm_type, subst_type};
 use super::unify::{Tpair, Unifier, smash_unifiers, unifiers};
 
 /// The parts of a theorem, which its handle dereferences to.
+#[derive(Clone)]
 pub struct ThmNode {
+    pub consumes: usize,
     pub maxidx: i32,
     pub hyps: Rc<[Term]>,
     pub tpairs: Rc<[Tpair]>,
@@ -51,6 +54,15 @@ impl Deref for Thm {
 }
 
 impl Thm {
+    pub fn with_consumes(&self, count: usize) -> Thm {
+        if self.consumes == count {
+            return self.clone();
+        }
+        let mut thm = self.clone();
+        Rc::make_mut(&mut thm.0).consumes = count;
+        thm
+    }
+
     pub fn ptr_eq(left: &Thm, right: &Thm) -> bool {
         Rc::ptr_eq(&left.0, &right.0)
     }
@@ -58,6 +70,7 @@ impl Thm {
 
 fn make_thm(maxidx: i32, hyps: Rc<[Term]>, tpairs: Rc<[Tpair]>, prop: Term) -> Thm {
     Thm(Rc::new(ThmNode {
+        consumes: 0,
         maxidx,
         hyps,
         tpairs,
@@ -574,6 +587,22 @@ pub fn instantiate(insts: &[Instantiation], thm: &Thm) -> Res<Thm> {
     ))
 }
 
+pub(crate) fn instantiate_envir(env: &Envir, rule: &Thm) -> Res<Thm> {
+    let types = table_entries(&env.tyenv)
+        .into_iter()
+        .fold(empty_ty_env(), |table, (key, ty)| {
+            update_table(&table, key, norm_type(&env.tyenv, &ty))
+        });
+    let mut terms = Vec::new();
+    for (key, binding) in table_entries(&env.tenv) {
+        terms.push(Instantiation {
+            variable: mk_var(key.name, key.index, norm_type(&types, &binding.ty)),
+            term: norm_term(env, &binding.term)?,
+        });
+    }
+    instantiate(&terms, &instantiate_types(&types, rule))
+}
+
 fn instantiate_types_term(tyenv: &TyEnv, term: &Term) -> Term {
     if maxidx_of_term(term, -1) < 0 {
         return term.clone();
@@ -620,12 +649,10 @@ pub fn renamed_prop(prop: Term, thm: &Thm) -> Res<Thm> {
     if !aconv(&prop, &thm.prop) {
         return Err(term_exn("renamed_prop: props disagree"));
     }
-    Ok(make_thm(
-        thm.maxidx,
-        thm.hyps.clone(),
-        thm.tpairs.clone(),
-        prop,
-    ))
+    Ok(
+        make_thm(thm.maxidx, thm.hyps.clone(), thm.tpairs.clone(), prop)
+            .with_consumes(thm.consumes),
+    )
 }
 
 pub fn trivial(prop: &Term) -> Res<Thm> {

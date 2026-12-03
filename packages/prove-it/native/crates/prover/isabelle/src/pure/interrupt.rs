@@ -45,6 +45,37 @@ pub fn check_interrupt() -> Res<()> {
     Ok(())
 }
 
+pub fn sleep(delay: std::time::Duration) -> Res<()> {
+    if delay.is_zero() {
+        return Ok(());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
+    #[cfg(target_arch = "wasm32")]
+    let timer = Limits::new(delay.as_secs_f64() * 1000.0, None, None);
+    loop {
+        if LIMITS.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|limits| limits.is_past_deadline() || limits.is_canceled())
+        }) {
+            return Err(isabelle_error(Exception::Interrupt, "Interrupt"));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let remaining = delay.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if timer.is_past_deadline() {
+            return Ok(());
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub const MAXIMUM_DEPTH: usize = 20_000;
 #[cfg(target_arch = "wasm32")]

@@ -281,7 +281,7 @@ impl Reader<'_> {
     }
 }
 
-fn decode(bytes: &[u8]) -> LogicData {
+pub(super) fn decode(bytes: &[u8]) -> LogicData {
     let mut reader = Reader {
         bytes,
         position: 0,

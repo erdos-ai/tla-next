@@ -1,12 +1,21 @@
 //! SPASS as tlapm runs it (`Params.spass_tptp`): `SPASS -Auto -TPTP -PGiven=0 -PProblem=0
 //! -PStatistic=0 "$file"` on the PATH, with its stdout in a file Prep.gen_smt_solve reads for the
-//! verdict and its stderr on tlapm's stdout. Prove It has no port of SPASS: it runs the one
-//! installed, and declines where there is none, since tlapm's report of that names its PATH.
+//! verdict and its stderr on tlapm's stdout.
 
-use prove_decide::{DecideError, Decision, Limits};
+mod tptp;
+
+use prove_decide::{DecideError, Decision, Limits, Statistic, Verdict};
 
 /// The statistic that holds what SPASS writes on stderr, which tlapm copies to its stdout.
 pub const STDERR: &str = "stderr";
+
+#[derive(Clone)]
+pub struct Executable {
+    #[cfg(unix)]
+    program: std::path::PathBuf,
+    #[cfg(unix)]
+    search_path: std::ffi::OsString,
+}
 
 /// Prep.spass_unsat_re, Prep.eprover_unsat_re and Prep.generic_unsat_re: what gen_smt_solve reads
 /// as a proof in any back end's stdout.
@@ -19,10 +28,22 @@ fn is_unsat(stdout: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn find_on_path(name: &str) -> Option<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+pub fn can_execute(path: &std::path::Path) -> bool {
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn access(path: *const c_char, mode: c_int) -> c_int;
+    }
+    const X_OK: c_int = 1;
+    CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
+        // SAFETY: path is NUL-terminated and access reads it only during this call.
+        unsafe { access(path.as_ptr(), X_OK) == 0 }
+    })
+}
+
+#[cfg(unix)]
+fn find_on_path(path: &std::ffi::OsStr, name: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path)
         .map(|directory| {
             if directory.as_os_str().is_empty() {
                 std::path::PathBuf::from(".").join(name)
@@ -30,41 +51,76 @@ fn find_on_path(name: &str) -> Option<std::path::PathBuf> {
                 directory.join(name)
             }
         })
-        .find(|candidate| {
-            std::fs::metadata(candidate)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
+        .find(|candidate| candidate.is_file() && can_execute(candidate))
 }
 
-/// SPASS's verdict on the file tlapm writes it. A canceled decision kills SPASS and declines.
 #[cfg(unix)]
+pub fn locate() -> Result<Executable, DecideError> {
+    let path =
+        std::env::var_os("PATH").ok_or_else(|| DecideError::Declined("an unset PATH".into()))?;
+    let exe = find_on_path(&path, "tlapm")
+        .and_then(|exe| exe.canonicalize().ok())
+        .or_else(|| std::env::current_exe().ok())
+        .ok_or_else(|| DecideError::Declined("the tlapm executable's directory".into()))?;
+    let prefix = exe
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or_else(|| DecideError::Declined("the tlapm installation prefix".into()))?;
+    let mut search = prefix.join("lib/tlapm/backends/bin").into_os_string();
+    search.push(":");
+    search.push(path);
+    if let Some(program) = find_on_path(&search, "SPASS") {
+        return Ok(Executable {
+            program,
+            search_path: search,
+        });
+    }
+    let path = search
+        .to_str()
+        .ok_or_else(|| DecideError::Declined("a PATH that isn't UTF-8".into()))?;
+    Err(DecideError::Prover(format!(
+        "Executable \"SPASS\" not found in this PATH:\n{path}\n"
+    )))
+}
+
 pub fn decide(text: &str, limits: &Limits) -> Result<Decision, DecideError> {
-    use prove_decide::{Statistic, Verdict};
-    let Some(spass) = find_on_path("SPASS") else {
-        return Err(DecideError::Declined(
-            "SPASS, which isn't on the PATH, where tlapm's report names its PATH".into(),
-        ));
-    };
+    match locate() {
+        Ok(path) => decide_with(&path, text, limits),
+        Err(_) if tptp::proves(text, limits) => Ok(Decision {
+            verdict: Verdict::Unsat,
+            statistics: vec![(STDERR, Statistic::Text(String::new()))],
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+pub fn decide_with(
+    spass: &Executable,
+    text: &str,
+    limits: &Limits,
+) -> Result<Decision, DecideError> {
     let file = write_new_file(text)?;
-    let output = run(&spass, &file, limits);
+    let output = run(spass, &file, limits);
     let _ = std::fs::remove_file(&file);
     let (stdout, stderr) = output?;
-    let stdout = String::from_utf8_lossy(&stdout);
-    // Where SPASS's stdout starts with `sat` or `unknown`, tlapm's toolbox message holds it.
-    if !is_unsat(&stdout) && (stdout.starts_with("sat") || stdout.starts_with("unknown")) {
-        return Err(DecideError::Declined(
-            "SPASS's status, which tlapm prints where it starts with sat or unknown".into(),
-        ));
-    }
     let stderr = String::from_utf8(stderr)
         .map_err(|_| DecideError::Declined("what SPASS writes that isn't UTF-8".into()))?;
+    let mut statistics = vec![(STDERR, Statistic::Text(stderr))];
+    let verdict = if is_unsat(&String::from_utf8_lossy(&stdout)) {
+        Verdict::Unsat
+    } else if stdout.starts_with(b"sat") || stdout.starts_with(b"unknown") {
+        let output = String::from_utf8(stdout)
+            .map_err(|_| DecideError::Declined("a SPASS status that isn't UTF-8".into()))?;
+        let sat = output.split_whitespace().next() == Some("sat");
+        statistics.push(("output", Statistic::Text(output)));
+        if sat { Verdict::Sat } else { Verdict::Unknown }
+    } else {
+        Verdict::Unknown
+    };
     Ok(Decision {
-        verdict: if is_unsat(&stdout) {
-            Verdict::Unsat
-        } else {
-            Verdict::Unknown
-        },
-        statistics: vec![(STDERR, Statistic::Text(stderr))],
+        verdict,
+        statistics,
     })
 }
 
@@ -105,7 +161,7 @@ fn write_new_file(text: &str) -> Result<std::path::PathBuf, DecideError> {
 // SPASS exits or the decision is canceled.
 #[cfg(unix)]
 fn run(
-    spass: &std::path::Path,
+    spass: &Executable,
     file: &std::path::Path,
     limits: &Limits,
 ) -> Result<(Vec<u8>, Vec<u8>), DecideError> {
@@ -113,7 +169,8 @@ fn run(
     use std::process::{Command, Stdio};
     use std::thread::JoinHandle;
     let declined = |error: std::io::Error| DecideError::Declined(format!("SPASS: {error}"));
-    let mut child = Command::new(spass)
+    let mut child = Command::new(&spass.program)
+        .env("PATH", &spass.search_path)
         .args([
             "-Auto",
             "-TPTP",
@@ -155,7 +212,18 @@ fn run(
 }
 
 #[cfg(not(unix))]
-pub fn decide(_text: &str, _limits: &Limits) -> Result<Decision, DecideError> {
+pub fn locate() -> Result<Executable, DecideError> {
+    Err(DecideError::Declined(
+        "SPASS, which tlapm runs only on Unix".into(),
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn decide_with(
+    _spass: &Executable,
+    _text: &str,
+    _limits: &Limits,
+) -> Result<Decision, DecideError> {
     Err(DecideError::Declined(
         "SPASS, which tlapm runs only on Unix".into(),
     ))

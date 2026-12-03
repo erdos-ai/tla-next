@@ -7,7 +7,6 @@ const METHOD_HELP: &str = include_str!("methods.txt");
 
 pub(super) struct Parsed {
     pub(super) flatten_obligations: bool,
-    pub(super) normalize: bool,
     pub(super) default_methods: Option<Vec<Method>>,
     pub(super) options: Vec<(String, Vec<String>)>,
     pub(super) positionals: Vec<String>,
@@ -93,7 +92,6 @@ impl Parsed {
     pub(super) fn parse(args: &[String]) -> Parsed {
         let mut parsed = Parsed {
             flatten_obligations: true,
-            normalize: true,
             default_methods: None,
             options: Vec::new(),
             positionals: Vec::new(),
@@ -187,9 +185,11 @@ impl Parsed {
         if let Some(error) = &self.error {
             return Ok(Some(bad(io, error)));
         }
-        for name in ["--config", "--verbose", "-v"] {
-            if self.has(name) {
-                return decline(format!("the tlapm option {name}"));
+        if self.has("--config") || self.has("--verbose") || self.has("-v") {
+            let text = config::configuration(io, &self.options, config::Backends::All)?;
+            io.out(format!("-------------------- tlapm configuration --------------------\n{text}\n=============================================================\n"));
+            if self.has("--config") {
+                return Ok(Some(0));
             }
         }
         if self.positionals.is_empty() {
@@ -201,7 +201,6 @@ impl Parsed {
         }
         self.flatten_obligations =
             setting_enabled(io, &self.options, "--noflatten", "TLAPM_FLATTEN");
-        self.normalize = setting_enabled(io, &self.options, "--nonormal", "TLAPM_NORMALIZE");
         Ok(None)
     }
 
@@ -211,9 +210,7 @@ impl Parsed {
             .is_some_and(|v| v[0].eq_ignore_ascii_case("sany"));
         for (name, _) in &self.options {
             let unsupported = match name.as_str() {
-                "--timing" => true,
                 "--debug" => self.active_debug_flag(),
-                "-C" => !self.has("--summary"),
                 "--parser" => sany,
                 _ => false,
             };
@@ -227,8 +224,6 @@ impl Parsed {
     fn active_debug_flag(&self) -> bool {
         const FLAGS: &[&str] = &[
             "abs",
-            "abstract1",
-            "abstract2",
             "alldefs",
             "disable_arithmetic",
             "garish",
@@ -240,7 +235,6 @@ impl Parsed {
             "no_smt_set_extensionality",
             "noby",
             "noprinting",
-            "notypes",
             "oldsmt",
             "oneline",
             "proof",
@@ -254,15 +248,7 @@ impl Parsed {
             "tempfiles",
             "temporal",
             "trivial",
-            "types0",
-            "types1",
-            "types2",
             "verbose",
-            "verbose0",
-            "verbose1",
-            "verbose2",
-            "verbose3",
-            "verbose4",
         ];
         let mut flags = Vec::new();
         for (_, values) in self.options.iter().filter(|(name, _)| name == "--debug") {
@@ -275,6 +261,21 @@ impl Parsed {
                     flags.push(flag);
                 }
             }
+        }
+        if self.has("-N") || self.has("--summary") {
+            flags.retain(|flag| {
+                !matches!(
+                    *flag,
+                    "disable_arithmetic"
+                        | "no_smt_set_extensionality"
+                        | "rw"
+                        | "rw+"
+                        | "rwsetext"
+                        | "smarter_types"
+                        | "tempfiles"
+                        | "oldsmt"
+                )
+            });
         }
         !flags.is_empty()
     }
@@ -349,7 +350,7 @@ fn scan_timeout(value: &str) -> Result<f64, MethodError> {
     parse_ocaml_float(&value[..value.len() - rest.len()]).ok_or_else(bad)
 }
 
-fn setting_enabled(
+pub(super) fn setting_enabled(
     io: &Io<'_>,
     options: &[(String, Vec<String>)],
     disable: &str,
@@ -366,40 +367,29 @@ pub(super) fn argument_failure(
     options: &[(String, Vec<String>)],
     error: &str,
 ) -> Run<i32> {
+    failure(io, options, error, config::Backends::Unchecked)
+}
+
+pub(super) fn runtime_failure(io: &Io<'_>, parsed: &Parsed, error: &str) -> Run<i32> {
+    failure(io, &parsed.options, error, config::Backends::Zenon)
+}
+
+pub(super) fn failure(
+    io: &Io<'_>,
+    options: &[(String, Vec<String>)],
+    error: &str,
+    backends: config::Backends,
+) -> Run<i32> {
     io.err(format!(" tlapm ending abnormally with {error}\n"));
     if options
         .iter()
         .any(|(name, _)| matches!(name.as_str(), "--toolbox" | "--line" | "--toolbox-vsn"))
     {
-        let (executable, library) =
-            tlapm_installation(io)?.unwrap_or_else(|| ("tlapm".into(), None));
-        let threads = options
-            .iter()
-            .rev()
-            .find(|(name, _)| name == "--threads")
-            .and_then(|(_, values)| parse_int(&values[0]))
-            .unwrap_or_else(|| io.call(|session| session.host().online_processors()) as i64);
-        let mut directories = include_directories(options, library.as_deref());
-        directories.extend(library.iter().cloned());
-        let library = library
-            .as_deref()
-            .map(quote_ocaml)
-            .unwrap_or_else(|| "N/A".into());
-        let search = if directories.is_empty() {
-            String::from("<< >>")
-        } else {
-            format!("<< \"{}\" >>", directories.join("\"\n                , \""))
-        };
-        let flatten = setting_enabled(io, options, "--noflatten", "TLAPM_FLATTEN");
-        let normalize = setting_enabled(io, options, "--nonormal", "TLAPM_NORMALIZE");
-        let boolean = |value| if value { "TRUE" } else { "FALSE" };
+        let config = config::configuration(io, options, backends)?;
         io.err(format!(
             "@!!BEGIN\n@!!type:error\n@!!url:http://tla.msr-inria.inria.fr/bugs\n\
              @!!msg:Oops, this seems to be a bug in TLAPM.\nPlease give feedback to developers.\n\n\n \
-             {error}\nversion == \"{TLAPM_VERSION}\"\nbuilt_with == \"OCaml 5.5.2\"\n\
-             tlapm_executable == \"{executable}\"\nmax_threads == {threads}\nlibrary_path == {library}\n\
-             search_path == {search}\nflatten_obligations == {}\nnormalize == {}\n@!!END\n\n",
-             boolean(flatten), boolean(normalize)
+             {error}\n{config}\n@!!END\n\n"
         ));
     }
     Ok(FAILURE_STATUS)

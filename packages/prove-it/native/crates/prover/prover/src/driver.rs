@@ -64,6 +64,7 @@ pub struct Attempt {
     pub verdict: Option<Verdict>,
     /// tlapm quotes a failed SMT verdict only if it begins the solver output.
     pub starts_with_verdict: bool,
+    pub solver_output: Option<String>,
     pub time_used_ms: Option<f64>,
     /// Whether Prove It couldn't try the method where tlapm does: it has no backend for it, or
     /// can't encode the obligation for it.
@@ -360,6 +361,7 @@ impl Run<'_> {
             reason: Some(message.clone()),
             verdict: None,
             starts_with_verdict: false,
+            solver_output: None,
             time_used_ms: None,
             is_skipped: false,
         };
@@ -517,7 +519,7 @@ impl Run<'_> {
         &mut self,
         task: &mut Task,
         round_wait: Option<Wait>,
-        dispatch: &mut dyn FnMut(usize, &Method),
+        dispatch: &mut dyn FnMut(usize, &Method) -> Option<String>,
     ) -> Result<Step<Wait>> {
         let position = task.position;
         if let ObligationKind::Error(message) = &self.obligations[position].kind {
@@ -597,7 +599,7 @@ impl Run<'_> {
                 task.next += 1;
                 continue;
             }
-            dispatch(task.attempts.len(), method);
+            let unavailable = dispatch(task.attempts.len(), method);
             if !self.settings.is_proving {
                 task.next += 1;
                 continue;
@@ -637,6 +639,7 @@ impl Run<'_> {
                     reason: None,
                     verdict: None,
                     starts_with_verdict: false,
+                    solver_output: None,
                     time_used_ms: None,
                     is_skipped: false,
                 };
@@ -667,29 +670,34 @@ impl Run<'_> {
                 return Ok(Step::Blocked(wait));
             }
             let start = if is_numbered { self.case_errors } else { 0 };
-            let (encoded, session) = match self.cache.texts.get(&(position, index, start)) {
-                Some(encoded) => encoded.clone(),
-                None => {
-                    let mut session = EncodingSession {
-                        case_errors: start,
-                        ..EncodingSession::default()
-                    };
-                    let encoded = encode_normalized(
-                        &method.prover,
-                        self.obligations[position].id,
-                        &sequent,
-                        method,
-                        &self.settings.smt_logic,
-                        &mut session,
-                        self.settings.flatten_obligations,
-                    );
-                    let entry = (encoded, session);
-                    self.cache
-                        .texts
-                        .insert((position, index, start), entry.clone());
-                    entry
-                }
-            };
+            let (encoded, session) =
+                match (unavailable, self.cache.texts.get(&(position, index, start))) {
+                    (Some(message), _) => (
+                        Err(ObligationError::Prover(message)),
+                        EncodingSession::default(),
+                    ),
+                    (_, Some(encoded)) => encoded.clone(),
+                    (_, None) => {
+                        let mut session = EncodingSession {
+                            case_errors: start,
+                            ..EncodingSession::default()
+                        };
+                        let encoded = encode_normalized(
+                            &method.prover,
+                            self.obligations[position].id,
+                            &sequent,
+                            method,
+                            &self.settings.smt_logic,
+                            &mut session,
+                            self.settings.flatten_obligations,
+                        );
+                        let entry = (encoded, session);
+                        self.cache
+                            .texts
+                            .insert((position, index, start), entry.clone());
+                        entry
+                    }
+                };
             if is_numbered {
                 self.case_errors = session.case_errors;
             }
@@ -709,7 +717,7 @@ impl Run<'_> {
                 Err(ObligationError::Prover(message)) => {
                     task.pending = Some(index);
                     task.next += 1;
-                    if let Some(report) = self.answer(task, Answer::Failed(message))? {
+                    if let Some(report) = self.answer(task, Answer::Failed(message), None)? {
                         return Ok(Step::Settled(report));
                     }
                 }
@@ -743,7 +751,12 @@ impl Run<'_> {
         )))
     }
 
-    fn answer(&mut self, task: &mut Task, answer: Answer) -> Result<Option<Report>> {
+    fn answer(
+        &mut self,
+        task: &mut Task,
+        answer: Answer,
+        solver_output: Option<String>,
+    ) -> Result<Option<Report>> {
         let index = task
             .pending
             .take()
@@ -778,6 +791,7 @@ impl Run<'_> {
                     }),
                     verdict: Some(verdict),
                     starts_with_verdict,
+                    solver_output,
                     time_used_ms: Some(time_used_ms),
                     is_skipped: false,
                 }
@@ -804,6 +818,7 @@ impl Run<'_> {
                     reason: Some(message),
                     verdict: None,
                     starts_with_verdict: false,
+                    solver_output: None,
                     time_used_ms: None,
                     is_skipped: false,
                 }
@@ -863,12 +878,12 @@ impl Run<'_> {
         }
         let mut task = Task::new(position);
         loop {
-            match self.step(&mut task, Some(()), &mut |_, _| {})? {
+            match self.step(&mut task, Some(()), &mut |_, _| None)? {
                 Step::Settled(report) => return Ok(Proving::Settled(report)),
                 Step::Blocked(()) => return Ok(Proving::Waiting),
                 Step::Decide(request) => match (self.answers)(&request.key) {
                     Some(answer) => {
-                        if let Some(report) = self.answer(&mut task, answer)? {
+                        if let Some(report) = self.answer(&mut task, answer, None)? {
                             return Ok(Proving::Settled(report));
                         }
                     }
@@ -902,6 +917,7 @@ fn skip(task: &mut Task, method: &Method, reason: String) {
         reason: Some(reason.clone()),
         verdict: None,
         starts_with_verdict: false,
+        solver_output: None,
         time_used_ms: None,
         is_skipped: true,
     });
@@ -960,6 +976,18 @@ impl<'a> Prover<'a> {
         task: &mut Task,
         dispatch: &mut dyn FnMut(usize, &Method),
     ) -> Result<Step> {
+        self.step_with_probe(task, &mut |count, method| {
+            dispatch(count, method);
+            None
+        })
+    }
+
+    /// A failure to locate the selected backend precedes encoding its input in Prep.gen_smt_solve.
+    pub fn step_with_probe(
+        &mut self,
+        task: &mut Task,
+        dispatch: &mut dyn FnMut(usize, &Method) -> Option<String>,
+    ) -> Result<Step> {
         match self.run.step(task, None, dispatch) {
             Err(error) => self.settle_error(task, error).map(Step::Settled),
             step => step,
@@ -968,7 +996,16 @@ impl<'a> Prover<'a> {
 
     /// The answer to the decision the task's last step asked for; its report where it settles it.
     pub fn answer(&mut self, task: &mut Task, answer: Answer) -> Result<Option<Report>> {
-        match self.run.answer(task, answer) {
+        self.answer_with_output(task, answer, None)
+    }
+
+    pub fn answer_with_output(
+        &mut self,
+        task: &mut Task,
+        answer: Answer,
+        solver_output: Option<String>,
+    ) -> Result<Option<Report>> {
+        match self.run.answer(task, answer, solver_output) {
             Err(error) => self.settle_error(task, error).map(Some),
             answered => answered,
         }

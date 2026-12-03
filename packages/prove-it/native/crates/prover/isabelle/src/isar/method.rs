@@ -4,21 +4,28 @@
 //! iprover (Tools/intuitionistic.ML) and intro. Copyright (c) 1986-2025 University of Cambridge,
 //! Technische Universitaet Muenchen, and contributors, see LICENSE.
 
+mod context_tactic;
+mod goal_args;
+mod induction;
+mod ml_tactic;
+pub(super) use context_tactic::initial_with_cases;
+mod modifiers;
+
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::error::{Error, Res, error_exn};
 use crate::provers::clasimp::{
-    BlastDepthTac, ClasimpContext, clarsimp_tac, force_tac, mk_auto_tac,
+    BlastDepthTac, ClasimpContext, addss, clarsimp_tac, force_tac, mk_auto_tac,
 };
 use crate::provers::classical::{
-    ClassicalContext, add_safe_rule, add_unsafe_dest, add_unsafe_elim, add_unsafe_intro,
-    clarify_tac, delete_rule, fast_tac, safe_tac, with_claset,
+    ClassicalContext, Search, add_safe_rule, add_unsafe_dest, add_unsafe_elim, add_unsafe_intro,
+    clarify_tac, delete_rule, safe_tac, search_tac, with_claset,
 };
+use crate::provers::splitter;
 use crate::pure::drule::{
     asm_rl, is_norm_hhf, lift_all, make_elim, multi_resolves, norm_hhf_eq, reflexive_thm, term_i,
 };
-use crate::pure::goal::restrict_goals;
 use crate::pure::logic::{is_equals, strip_assums_concl, strip_imp_prems};
 use crate::pure::name::variant_list;
 use crate::pure::net::{empty_net, insert_term_net, unify_term_net};
@@ -34,7 +41,7 @@ use crate::pure::tactic::{
 };
 use crate::pure::tactical::{
     GoalTactic, Tactic, all_goals, all_tac, append_goal, changed_prop, no_tac, or_else,
-    repeat_all_new, repeat1, subgoal, then_all_new, then_goal, then_tac,
+    repeat_all_new, subgoal, then_all_new, then_goal, then_tac,
 };
 use crate::pure::term::{
     Name, Term, add_free_names, could_unify, maxidx_of_term, mk_var, strip_all_body,
@@ -60,6 +67,11 @@ pub enum ModifierKind {
     SimpOnly,
     SimpDel,
     SimpFlip,
+    Cong,
+    CongDel,
+    Split(splitter::Declaration),
+    Iff,
+    IffDel,
     SafeIntro,
     SafeDest,
     Elim,
@@ -73,44 +85,6 @@ enum Sections {
     Clasimp,
     Simp,
 }
-
-/// The methods Isabelle/Pure and the provers of Isabelle/TLA+'s session define that the port has
-/// no tactic for: a theory that names one declines, where any other name is Isabelle's error.
-const KNOWN_METHODS: &[&str] = &[
-    "atomize",
-    "best",
-    "bestsimp",
-    "coinduct",
-    "contradiction",
-    "cut_tac",
-    "deepen",
-    "drule_tac",
-    "erule_tac",
-    "fastforce",
-    "frule_tac",
-    "goal_cases",
-    "hypsubst_thin",
-    "induction",
-    "inst_step",
-    "intro_classes",
-    "intro_locales",
-    "rename_tac",
-    "rotate_tac",
-    "rule_tac",
-    "safe_step",
-    "simplesubst",
-    "sleep",
-    "slow",
-    "slow_step",
-    "slowsimp",
-    "split",
-    "step",
-    "subgoal_tac",
-    "tactic",
-    "raw_tactic",
-    "thin_tac",
-    "unfold_locales",
-];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Modifier {
@@ -128,6 +102,7 @@ pub enum RuleMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MethodText {
+    Split(Vec<FactRef>),
     Auto {
         depths: (i32, i32),
         modifiers: Vec<Modifier>,
@@ -142,7 +117,9 @@ pub enum MethodText {
     Clarsimp {
         modifiers: Vec<Modifier>,
     },
-    Fast {
+    Search {
+        method: Search,
+        simp: bool,
         modifiers: Vec<Modifier>,
     },
     Simp {
@@ -157,6 +134,16 @@ pub enum MethodText {
         modifiers: Vec<Modifier>,
     },
     Hypsubst,
+    HypsubstThin,
+    SimpleSubst(FactRef),
+    Atomize {
+        full: bool,
+    },
+    Contradiction,
+    GoalMethod {
+        spec: goal_args::GoalSpec,
+        action: goal_args::GoalAction,
+    },
     Assumption,
     This,
     Insert {
@@ -165,6 +152,14 @@ pub enum MethodText {
     InsertChained,
     Fail,
     Succeed,
+    Sleep(std::time::Duration),
+    GoalCases(Vec<String>),
+    MlTactic {
+        raw: bool,
+        tactic: ml_tactic::Primitive,
+    },
+    IntroClasses,
+    IntroLocales,
     Elim {
         facts: Vec<FactRef>,
     },
@@ -192,15 +187,7 @@ pub enum MethodText {
     Unfold {
         facts: Vec<FactRef>,
     },
-    Induct {
-        kind: super::induct::Kind,
-        term: Option<String>,
-    },
-    InductRule {
-        kind: super::induct::Kind,
-        term: Option<String>,
-        rule: FactRef,
-    },
+    Induct(super::induct::Arguments),
     Subst {
         asm: bool,
         occurrences: Vec<usize>,
@@ -336,9 +323,9 @@ impl MethodParser<'_> {
     fn facts(&mut self, sections: Option<Sections>) -> Res<Vec<FactRef>> {
         let mut names = Vec::new();
         while (self.is_word()
-            || self
-                .peek()
-                .is_some_and(|t| t.kind == OuterTokenKind::Cartouche))
+            || self.peek().is_some_and(|t| {
+                matches!(t.kind, OuterTokenKind::Cartouche | OuterTokenKind::String)
+            }))
             && sections.is_none_or(|sections| self.header_length(self.position, sections) == 0)
         {
             names.push(read_fact_ref(self.tokens, &mut self.position)?);
@@ -374,6 +361,30 @@ impl MethodParser<'_> {
         }
         self.position += 1;
         Ok(value)
+    }
+
+    fn duration(&mut self) -> Res<std::time::Duration> {
+        let negative = self.is_symbol("-", 0);
+        self.position += usize::from(negative);
+        let token = self.peek().ok_or_else(|| syntax_error(None))?;
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        let number = &token.text;
+        if token.kind != OuterTokenKind::Word
+            || !(digits(number)
+                || !negative
+                    && number
+                        .split_once('.')
+                        .is_some_and(|(a, b)| digits(a) && digits(b)))
+        {
+            return Err(syntax_error(Some(token)));
+        }
+        let seconds = number
+            .parse::<f64>()
+            .map_err(|_| syntax_error(Some(token)))?;
+        let duration = std::time::Duration::try_from_secs_f64(if negative { 0.0 } else { seconds })
+            .map_err(|_| error_exn("Time"))?;
+        self.position += 1;
+        Ok(duration)
     }
 
     fn method(&mut self, name: &str, has_args: bool) -> Res<MethodText> {
@@ -412,9 +423,33 @@ impl MethodParser<'_> {
                 },
                 modifiers: modifiers(self, Sections::Classical)?,
             },
-            "fast" => MethodText::Fast {
-                modifiers: modifiers(self, Sections::Classical)?,
-            },
+            "safe_step" | "inst_step" | "step" | "slow_step" | "clarify_step" | "fast" | "slow"
+            | "best" | "deepen" | "fastforce" | "slowsimp" | "bestsimp" => {
+                let (method, simp) = match name {
+                    "safe_step" => (Search::SafeStep, false),
+                    "inst_step" => (Search::InstStep, false),
+                    "step" => (Search::Step, false),
+                    "slow_step" => (Search::SlowStep, false),
+                    "clarify_step" => (Search::ClarifyStep, false),
+                    "fast" | "fastforce" => (Search::Fast, name == "fastforce"),
+                    "slow" | "slowsimp" => (Search::Slow, name == "slowsimp"),
+                    "best" | "bestsimp" => (Search::Best, name == "bestsimp"),
+                    _ => (
+                        Search::Deepen(if has_number { self.natural()? } else { 4 }),
+                        false,
+                    ),
+                };
+                let sections = if simp {
+                    Sections::Clasimp
+                } else {
+                    Sections::Classical
+                };
+                MethodText::Search {
+                    method,
+                    simp,
+                    modifiers: modifiers(self, sections)?,
+                }
+            }
             "force" => MethodText::Force {
                 modifiers: modifiers(self, Sections::Clasimp)?,
             },
@@ -427,6 +462,25 @@ impl MethodParser<'_> {
             "safe" => MethodText::Safe {
                 modifiers: modifiers(self, Sections::Classical)?,
             },
+            "rotate_tac" | "rename_tac" | "rule_tac" | "erule_tac" | "drule_tac" | "frule_tac"
+            | "cut_tac" | "thin_tac" | "subgoal_tac" => self.goal_method(name, has_args)?,
+            "contradiction" => MethodText::Contradiction,
+            "atomize" => {
+                let full = has_args && self.is_symbol("(", 0);
+                if full {
+                    self.position += 1;
+                    if self.word()? != "full" {
+                        return Err(syntax_error(self.peek()));
+                    }
+                    self.expect_symbol(")")?;
+                }
+                MethodText::Atomize { full }
+            }
+            "simplesubst" if has_args => {
+                MethodText::SimpleSubst(read_fact_ref(self.tokens, &mut self.position)?)
+            }
+            "simplesubst" => return Err(syntax_error(None)),
+            "hypsubst_thin" => MethodText::HypsubstThin,
             "hypsubst" => MethodText::Hypsubst,
             "simp" | "simp_all" => {
                 let (simprem, useprem, mutsimp) = if has_args && self.is_symbol("(", 0) {
@@ -466,6 +520,46 @@ impl MethodParser<'_> {
             },
             "fail" => MethodText::Fail,
             "succeed" => MethodText::Succeed,
+            "sleep" if has_args => MethodText::Sleep(self.duration()?),
+            "sleep" => return Err(syntax_error(None)),
+            "tactic" | "raw_tactic" => {
+                let source = self
+                    .peek()
+                    .filter(|t| {
+                        has_args
+                            && matches!(
+                                t.kind,
+                                OuterTokenKind::Word
+                                    | OuterTokenKind::Var
+                                    | OuterTokenKind::String
+                                    | OuterTokenKind::Cartouche
+                            )
+                    })
+                    .ok_or_else(|| error_exn(format!("Bad arguments for method {name}")))?;
+                let tactic = ml_tactic::Primitive::read(&source.text)?;
+                self.position += 1;
+                MethodText::MlTactic {
+                    raw: name == "raw_tactic",
+                    tactic,
+                }
+            }
+            "goal_cases" => {
+                let mut names = Vec::new();
+                while has_args
+                    && self.peek().is_some_and(|t| {
+                        matches!(
+                            t.kind,
+                            OuterTokenKind::Word | OuterTokenKind::String | OuterTokenKind::Var
+                        )
+                    })
+                {
+                    names.push(self.tokens[self.position].text.clone());
+                    self.position += 1;
+                }
+                MethodText::GoalCases(names)
+            }
+            "intro_classes" => MethodText::IntroClasses,
+            "intro_locales" | "unfold_locales" => MethodText::IntroLocales,
             "elim" => MethodText::Elim {
                 facts: facts(self)?,
             },
@@ -509,6 +603,7 @@ impl MethodParser<'_> {
             "rule" => MethodText::Rule {
                 facts: facts(self)?,
             },
+            "split" => MethodText::Split(self.facts(None)?),
             "subst" => {
                 let asm = has_args
                     && self.is_symbol("(", 0)
@@ -536,53 +631,7 @@ impl MethodParser<'_> {
                     facts: facts(self)?,
                 }
             }
-            "cases" | "induct" => {
-                let kind = if name == "cases" {
-                    super::induct::Kind::Cases
-                } else {
-                    super::induct::Kind::Induct
-                };
-                let term = if has_args
-                    && !self.is_symbol(":", 1)
-                    && self
-                        .peek()
-                        .is_some_and(|t| t.kind != OuterTokenKind::Symbol)
-                {
-                    let term = self.tokens[self.position].text.clone();
-                    self.position += 1;
-                    Some(term)
-                } else {
-                    None
-                };
-                let rule = if has_args
-                    && self
-                        .peek()
-                        .is_some_and(|t| t.kind == OuterTokenKind::Word && t.text == "rule")
-                    && self.is_symbol(":", 1)
-                {
-                    self.position += 2;
-                    Some(read_fact_ref(self.tokens, &mut self.position)?)
-                } else {
-                    None
-                };
-                if has_args
-                    && self.peek().is_some_and(|t| {
-                        t.kind != OuterTokenKind::Symbol
-                            || !matches!(t.text.as_str(), "," | ";" | "|" | ")" | "[" | "?" | "+")
-                    })
-                {
-                    return Err(Error::Unsupported(format!(
-                        "Isabelle's {name} instantiation or rule arguments"
-                    )));
-                }
-                match rule {
-                    Some(rule) => MethodText::InductRule { kind, term, rule },
-                    None => MethodText::Induct { kind, term },
-                }
-            }
-            _ if KNOWN_METHODS.contains(&name) => {
-                return Err(Error::Unsupported(format!("Isabelle's {name} method")));
-            }
+            "cases" | "induct" | "coinduct" => self.induction(name, has_args)?,
             _ => return Err(error_exn(format!("Undefined method: {name}"))),
         })
     }
@@ -705,7 +754,7 @@ fn section_headers(sections: Sections) -> &'static [&'static str] {
         "cong add",
         "cong del",
         "split",
-        "split add",
+        "split !",
         "split del",
         "intro",
         "intro !",
@@ -716,11 +765,20 @@ fn section_headers(sections: Sections) -> &'static [&'static str] {
         "del",
         "iff",
         "iff add",
-        "iff !",
-        "iff add !",
         "iff del",
     ];
-    const SIMP: &[&str] = &["add", "del", "flip", "only", "cong", "cong add", "cong del"];
+    const SIMP: &[&str] = &[
+        "split",
+        "split !",
+        "split del",
+        "add",
+        "del",
+        "flip",
+        "only",
+        "cong",
+        "cong add",
+        "cong del",
+    ];
     match sections {
         Sections::Classical => CLA,
         Sections::Clasimp => CLASIMP,
@@ -730,6 +788,10 @@ fn section_headers(sections: Sections) -> &'static [&'static str] {
 
 fn section_kind(sections: Sections, header: &str) -> Res<ModifierKind> {
     match (sections, header) {
+        (Sections::Simp | Sections::Clasimp, "cong" | "cong add") => Ok(ModifierKind::Cong),
+        (Sections::Simp | Sections::Clasimp, "cong del") => Ok(ModifierKind::CongDel),
+        (Sections::Clasimp, "iff" | "iff add") => Ok(ModifierKind::Iff),
+        (Sections::Clasimp, "iff del") => Ok(ModifierKind::IffDel),
         (Sections::Classical | Sections::Clasimp, "intro !") => Ok(ModifierKind::SafeIntro),
         (Sections::Classical | Sections::Clasimp, "dest !") => Ok(ModifierKind::SafeDest),
         (Sections::Classical | Sections::Clasimp, "elim !") => Ok(ModifierKind::SafeElim),
@@ -741,6 +803,15 @@ fn section_kind(sections: Sections, header: &str) -> Res<ModifierKind> {
         (Sections::Classical | Sections::Clasimp, "dest") => Ok(ModifierKind::Dest),
         (Sections::Clasimp, "simp" | "simp add") | (Sections::Simp, "add") => {
             Ok(ModifierKind::Simp)
+        }
+        (Sections::Simp | Sections::Clasimp, "split") => {
+            Ok(ModifierKind::Split(splitter::Declaration::Add))
+        }
+        (Sections::Simp | Sections::Clasimp, "split !") => {
+            Ok(ModifierKind::Split(splitter::Declaration::Safe))
+        }
+        (Sections::Simp | Sections::Clasimp, "split del") => {
+            Ok(ModifierKind::Split(splitter::Declaration::Delete))
         }
         (Sections::Simp, "only") | (Sections::Clasimp, "simp only") => Ok(ModifierKind::SimpOnly),
         _ => Err(Error::Unsupported(format!(
@@ -856,6 +927,7 @@ pub(super) fn get_facts(context: &ProofContext, names: &[FactRef]) -> Res<Vec<Th
 
 fn get_clasimp(context: &ProofContext, modifiers: &[Modifier]) -> Res<ClasimpContext> {
     let mut context = context.clone();
+    let split_classical = Rc::new(std::cell::RefCell::new(context.classical.clone()));
     let mut simp = SimpContext {
         simpset: context.simpset.clone(),
         bounds: 0,
@@ -870,9 +942,32 @@ fn get_clasimp(context: &ProofContext, modifiers: &[Modifier]) -> Res<ClasimpCon
                 let rules = std::slice::from_ref(&fact);
                 let classical = &context.classical;
                 let claset = match modifier.kind {
+                    ModifierKind::Split(declaration) => {
+                        splitter::modify(
+                            &mut simp.simpset,
+                            split_classical.clone(),
+                            &fact,
+                            declaration,
+                        )?;
+                        context.simpset = simp.simpset.clone();
+                        continue;
+                    }
                     ModifierKind::Intro => add_unsafe_intro(classical, &fact)?,
                     ModifierKind::Dest => add_unsafe_dest(classical, &fact)?,
                     ModifierKind::Elim => add_unsafe_elim(classical, &fact)?,
+                    ModifierKind::Cong | ModifierKind::CongDel => {
+                        modifiers::congruence(
+                            &mut simp.simpset,
+                            &fact,
+                            modifier.kind == ModifierKind::CongDel,
+                        )?;
+                        context.simpset = simp.simpset.clone();
+                        continue;
+                    }
+                    ModifierKind::Iff | ModifierKind::IffDel => {
+                        modifiers::iff(&mut context, &mut simp, modifier.kind, &fact)?;
+                        continue;
+                    }
                     ModifierKind::SafeIntro => add_safe_rule(classical, &fact, false)?,
                     ModifierKind::SafeElim => add_safe_rule(classical, &fact, true)?,
                     ModifierKind::SafeDest => {
@@ -897,6 +992,7 @@ fn get_clasimp(context: &ProofContext, modifiers: &[Modifier]) -> Res<ClasimpCon
                     }
                 };
                 context.classical = with_claset(classical, claset);
+                *split_classical.borrow_mut() = context.classical.clone();
             }
         }
     }
@@ -984,23 +1080,21 @@ fn simple_method_head(facts: &[Thm], tactic: GoalTactic) -> Res<Tactic> {
 
 type Method = Rc<dyn Fn(&[Thm]) -> Res<Tactic>>;
 
-fn combined_method(
-    context: &Rc<ProofContext>,
-    texts: &[MethodText],
-    combine: fn(Vec<Tactic>) -> Tactic,
-) -> Method {
-    let methods: Vec<_> = texts.iter().map(|text| evaluate(context, text)).collect();
+fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
+    let context = context.clone();
+    let text = text.clone();
     Rc::new(move |facts| {
-        Ok(combine(
-            methods
-                .iter()
-                .map(|method| method(facts))
-                .collect::<Res<_>>()?,
-        ))
+        let tactic = context_tactic::method(&context, &text, facts)?;
+        Ok(Rc::new(move |state| {
+            Ok(crate::pure::seq::map_seq(
+                |(state, _)| Ok(state),
+                tactic((state, Vec::new()))?,
+            ))
+        }))
     })
 }
 
-fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
+fn evaluate_primitive(context: &Rc<ProofContext>, text: &MethodText) -> Method {
     let context = context.clone();
     match text.clone() {
         MethodText::Auto { depths, modifiers } => Rc::new(move |facts| {
@@ -1045,6 +1139,48 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
                 changed_prop(safe_tac(&get_clasimp(&context, &modifiers)?.classical)),
             ))
         }),
+        MethodText::GoalMethod { spec, action } => {
+            Rc::new(move |facts| goal_args::tactic(&context, &spec, &action, facts))
+        }
+        MethodText::Contradiction => Rc::new(move |facts| {
+            let not_elim = &context.classical.data.not_elim;
+            let rules = vec![
+                not_elim.clone(),
+                crate::pure::thm::permute_prems(0, 1, not_elim)?,
+            ];
+            Ok(rule_tac(RuleMode::Resolve, rules, facts.to_vec())?(1))
+        }),
+        MethodText::Atomize { full } => Rc::new(move |facts| {
+            if full {
+                Ok(changed_prop(crate::pure::object_logic::full_atomize_tac(
+                    &context.atomize_rules,
+                )?(1)))
+            } else {
+                Ok(then_tac(
+                    insert_tac(facts, 1)?,
+                    changed_prop(atomize_prems_tac(&context.atomize_rules)?(1)),
+                ))
+            }
+        }),
+        MethodText::SimpleSubst(reference) => Rc::new(move |facts| {
+            let [rule] = &*resolve_fact(&context, &reference)? else {
+                return Err(error_exn("Expected a single theorem"));
+            };
+            let data =
+                crate::tla::classical_setup::get_hypsubst_data(&crate::tla::logic::load_logic())?;
+            simple_method_head(
+                facts,
+                crate::provers::hypsubst::simple_subst_tac(&data, rule)?,
+            )
+        }),
+        MethodText::HypsubstThin => Rc::new(move |facts| {
+            let data =
+                crate::tla::classical_setup::get_hypsubst_data(&crate::tla::logic::load_logic())?;
+            Ok(then_tac(
+                insert_tac(facts, 1)?,
+                changed_prop(crate::provers::hypsubst::hyp_subst_tac_thin(&data, true)(1)),
+            ))
+        }),
         MethodText::Hypsubst => Rc::new(move |facts| {
             Ok(then_tac(
                 insert_tac(facts, 1)?,
@@ -1074,6 +1210,14 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
         }
         MethodText::Fail => Rc::new(|_| Ok(no_tac())),
         MethodText::Succeed => Rc::new(|_| Ok(all_tac())),
+        MethodText::Sleep(delay) => Rc::new(move |_| {
+            Ok(Rc::new(move |state| {
+                crate::pure::interrupt::sleep(delay)?;
+                Ok(single_seq(state))
+            }))
+        }),
+        MethodText::IntroClasses => Rc::new(|_| Ok(all_goals(Rc::new(|_| no_tac())))),
+        MethodText::IntroLocales => Rc::new(|_| Ok(crate::pure::tactic::distinct_subgoals_tac())),
         MethodText::Elim { facts: names } => Rc::new(move |facts| {
             let tac = repeat_all_new(ematch_tac(&get_facts(&context, &names)?));
             Ok(then_tac(insert_tac(facts, 1)?, changed_prop(tac(1))))
@@ -1102,12 +1246,21 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
             let tactic = force_tac(&get_clasimp(&context, &modifiers)?, &context.atomize_rules)?;
             simple_method_head(facts, tactic)
         }),
-        MethodText::Fast { modifiers } => Rc::new(move |facts| {
-            let tactic = fast_tac(
-                &get_clasimp(&context, &modifiers)?.classical,
-                &context.atomize_rules,
-            )?;
-            simple_method_head(facts, tactic)
+        MethodText::Search {
+            method,
+            simp,
+            modifiers,
+        } => Rc::new(move |facts| {
+            let context_with_rules = get_clasimp(&context, &modifiers)?;
+            let classical = if simp {
+                addss(&context_with_rules)
+            } else {
+                context_with_rules.classical
+            };
+            simple_method_head(
+                facts,
+                search_tac(method, &classical, &context.atomize_rules)?,
+            )
         }),
         MethodText::Rule { facts: names } => Rc::new(move |facts| {
             let rules = get_facts(&context, &names)?;
@@ -1143,6 +1296,10 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
             let unfold = super::local_defs::Direction::Unfold.tactic(&definitions)?;
             Ok(then_tac(insert_all_tac(facts), changed_prop(unfold)))
         }),
+        MethodText::Split(names) => Rc::new(move |facts| {
+            let split = splitter::method(&get_facts(&context, &names)?)?;
+            Ok(then_tac(insert_tac(facts, 1)?, changed_prop(split(1))))
+        }),
         MethodText::Subst {
             asm,
             occurrences,
@@ -1154,15 +1311,8 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
                 super::subst::tactic(&context, &rules, asm, &occurrences)?,
             ))
         }),
-        MethodText::InductRule { kind, term, rule } => Rc::new(move |facts| {
-            super::induct::explicit_method(&context, kind, term.as_deref(), &rule, facts)
-        }),
-        MethodText::Induct { kind, term } => {
-            Rc::new(move |facts| super::induct::method(&context, kind, term.as_deref(), facts))
-        }
-        MethodText::Repeat1 { method } => {
-            let method = evaluate(&context, &method);
-            Rc::new(move |facts| Ok(repeat1(method(facts)?)))
+        MethodText::Induct(args) => {
+            Rc::new(move |facts| super::induct::method(&context, &args, facts))
         }
         MethodText::Fold { facts: names } => Rc::new(move |facts| {
             let fold = super::local_defs::Direction::Fold.tactic(&get_facts(&context, &names)?)?;
@@ -1198,42 +1348,14 @@ fn evaluate(context: &Rc<ProofContext>, text: &MethodText) -> Method {
                 Rc::new(move |index| changed_prop(repeat_all_new(match_tac(&rules))(index))),
             )
         }),
-        MethodText::Then { methods } => combined_method(&context, &methods, |tactics| {
-            Rc::new(move |state| {
-                let mut results = single_seq(state);
-                for tactic in &tactics {
-                    let tactic = tactic.clone();
-                    results = maps_seq(move |state| tactic(state), results);
-                }
-                Ok(results)
-            })
-        }),
-        MethodText::OrElse { methods } => {
-            combined_method(&context, &methods, crate::pure::tactical::first)
-        }
-        MethodText::ThenAllNew { methods } => combined_method(&context, &methods, |tactics| {
-            let chain = tactics
-                .into_iter()
-                .map(|tactic| -> GoalTactic {
-                    Rc::new(move |index| restrict_goals(tactic.clone(), index, 1))
-                })
-                .reduce(then_all_new)
-                .map_or_else(all_tac, |tactic| tactic(1));
-            then_tac(super::conjunction::preparation(), chain)
-        }),
-        MethodText::SelectGoals { method, count } => {
-            let method = evaluate(&context, &method);
-            Rc::new(move |facts| {
-                Ok(then_tac(
-                    super::conjunction::preparation(),
-                    restrict_goals(method(facts)?, 1, count),
-                ))
-            })
-        }
-        MethodText::Try { method } => {
-            let method = evaluate(&context, &method);
-            Rc::new(move |facts| Ok(or_else(method(facts)?, all_tac())))
-        }
+        MethodText::MlTactic { tactic, .. } => Rc::new(move |facts| tactic.apply(&context, facts)),
+        MethodText::GoalCases(_)
+        | MethodText::Repeat1 { .. }
+        | MethodText::Then { .. }
+        | MethodText::OrElse { .. }
+        | MethodText::ThenAllNew { .. }
+        | MethodText::SelectGoals { .. }
+        | MethodText::Try { .. } => unreachable!("context method"),
     }
 }
 
@@ -1503,7 +1625,9 @@ mod tests {
         );
         assert_eq!(
             parse("(fast intro: conjI)").unwrap(),
-            MethodText::Fast {
+            MethodText::Search {
+                method: Search::Fast,
+                simp: false,
                 modifiers: vec![modifier(ModifierKind::Intro, &["conjI"])]
             }
         );
@@ -1573,17 +1697,15 @@ mod tests {
 
     #[test]
     fn declines_what_isabelle_takes_and_the_port_does_not() {
-        for text in [
-            "(auto split: x)",
-            "(auto iff: x)",
-            "(simp cong: x)",
-            "raw_tactic",
-        ] {
-            assert!(
-                matches!(parse(text), Err(Error::Unsupported(_))),
-                "{text}: {:?}",
-                parse(text)
-            );
+        assert!(matches!(
+            parse(r#"(raw_tactic "fn state => Seq.single state")"#),
+            Err(Error::Unsupported(_))
+        ));
+        for text in ["raw_tactic", "tactic"] {
+            assert!(matches!(
+                parse(text),
+                Err(Error::Isabelle(Exception::Error, _))
+            ));
         }
     }
 

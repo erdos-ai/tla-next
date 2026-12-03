@@ -1,10 +1,6 @@
 //! The simplifier as Isabelle/TLA+ sets it up in simplifier_setup.ML and PredicateLogic.thy (BSD
 //! licensed, see LICENSE-tlapm): how theorems become rewrite rules, the solvers, the neq simproc,
 //! and the simpset of the reference heap.
-//!
-//! The heap's only looper, "split PredicateLogic.cond", is left out: its rule splitCond has the
-//! premise isBool(Q(x)), so Splitter.split_tac never composes it with a goal and the looper always
-//! fails.
 
 use std::rc::Rc;
 
@@ -121,10 +117,10 @@ impl Rewriting {
     }
 }
 
-fn get_rewriting(logic: &TlaLogic) -> Res<MkRews> {
+fn rewriting_rules(logic: &TlaLogic) -> Res<Rc<Rewriting>> {
     let fact = |name: &str| get_fact(logic, &format!("PredicateLogic.{name}"));
     let eq_reflection = fact("eq_reflection")?;
-    let rewriting = Rc::new(Rewriting {
+    Ok(Rc::new(Rewriting {
         neq_to_eq_false: rs(&fact("neq_conv_eq_False")?, &eq_reflection)?,
         eq_true_i: fact("eqTrueI")?,
         pairs: vec![
@@ -150,7 +146,15 @@ fn get_rewriting(logic: &TlaLogic) -> Res<MkRews> {
             ),
         ],
         eq_reflection,
-    });
+    }))
+}
+
+pub(crate) fn split_equation(thm: &Thm) -> Res<Thm> {
+    rewriting_rules(&super::logic::load_logic())?.mk_eq(thm)
+}
+
+fn get_rewriting(logic: &TlaLogic) -> Res<MkRews> {
+    let rewriting = rewriting_rules(logic)?;
     let eq_true = rewriting.clone();
     Ok(MkRews {
         mk: Rc::new(move |thm, context| {
@@ -337,7 +341,10 @@ pub fn get_simpset(logic: &TlaLogic) -> Res<Simpset> {
         simprocs,
         mk_rews: get_rewriting(logic)?,
         subgoal_tac: Rc::new(asm_simp_tac),
-        loop_tacs: Rc::from([]),
+        loop_tacs: Rc::from([crate::provers::splitter::default_loop(&get_fact(
+            logic,
+            "PredicateLogic.splitCond",
+        )?)?]),
         unsafe_solvers: Rc::from([unsafe_solver]),
         safe_solvers: Rc::from([safe_solver]),
     })

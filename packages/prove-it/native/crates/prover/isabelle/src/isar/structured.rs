@@ -133,7 +133,8 @@ pub enum Step {
 pub struct CheckingLemma {
     pub name: String,
     pub elements: Vec<StatementElement>,
-    pub shows: StatedProp,
+    pub groups: FactGroups,
+    pub shows: Vec<StatedProp>,
     pub using: Vec<FactRef>,
     pub proof: Proof,
 }
@@ -150,7 +151,7 @@ impl CheckingLemma {
         else {
             return Ok(None);
         };
-        let [case] = cases.as_slice() else {
+        let ([case], [shows]) = (cases.as_slice(), self.shows.as_slice()) else {
             return Ok(None);
         };
         let mut method = None;
@@ -165,7 +166,7 @@ impl CheckingLemma {
                     ..
                 } if method.is_none()
                     && matches!(props.as_slice(), [p] if p.patterns.is_empty()
-                        && super::theory::is_whole_goal(&self.shows.patterns, &p.prop)) =>
+                        && super::theory::is_whole_goal(&shows.patterns, &p.prop)) =>
                 {
                     method = Some((using.as_slice(), initial.as_slice(), terminal.as_deref()));
                 }
@@ -269,8 +270,20 @@ fn fact_name(parser: &mut OuterParser) -> Res<String> {
     Ok(parser.tokens[parser.position - 1].text.clone())
 }
 
+fn is_binding(parser: &OuterParser) -> bool {
+    is_fact_name(parser) || parser.is_kind(OuterTokenKind::String)
+}
+
+fn fact_binding(parser: &mut OuterParser) -> Res<String> {
+    if parser.is_kind(OuterTokenKind::String) {
+        parser.string()
+    } else {
+        fact_name(parser)
+    }
+}
+
 fn is_fact_ref(parser: &OuterParser) -> bool {
-    is_fact_name(parser) || parser.is_kind(OuterTokenKind::Cartouche)
+    is_binding(parser) || parser.is_kind(OuterTokenKind::Cartouche)
 }
 
 fn fact_ref(parser: &mut OuterParser) -> Res<FactRef> {
@@ -383,7 +396,7 @@ fn stated_props(parser: &mut OuterParser) -> Res<Vec<StatedProp>> {
 }
 
 fn binding(parser: &mut OuterParser) -> Res<Option<String>> {
-    let is_named = is_fact_name(parser)
+    let is_named = is_binding(parser)
         && parser
             .tokens
             .get(parser.position + 1)
@@ -391,12 +404,12 @@ fn binding(parser: &mut OuterParser) -> Res<Option<String>> {
     if !is_named {
         return Ok(None);
     }
-    let name = checked_binding(fact_name(parser)?)?;
+    let name = checked_binding(fact_binding(parser)?)?;
     parser.expect_symbol(":")?;
     Ok(Some(name))
 }
 
-type FactGroups = Vec<(Option<String>, usize)>;
+pub type FactGroups = Vec<(Option<String>, usize)>;
 
 fn statement_groups(parser: &mut OuterParser) -> Res<(FactGroups, Vec<StatedProp>)> {
     let mut groups = Vec::new();
@@ -485,12 +498,29 @@ pub(crate) fn proof_block(parser: &mut OuterParser) -> Res<ProofBlock> {
     }
 }
 
+fn fix_name(parser: &mut OuterParser) -> Res<String> {
+    let name = if parser.is_kind(OuterTokenKind::String) {
+        parser.string()?
+    } else {
+        fact_name(parser)?
+    };
+    if !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        || name.ends_with('_')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\''))
+    {
+        return Err(crate::error::error_exn(format!("Bad name: {name}")));
+    }
+    Ok(name)
+}
+
 pub(super) fn fixes(parser: &mut OuterParser) -> Res<Fixes> {
     let mut fixes = Vec::new();
     loop {
-        let mut names = vec![checked_binding(fact_name(parser)?)?];
-        while is_fact_name(parser) {
-            names.push(checked_binding(fact_name(parser)?)?);
+        let mut names = vec![fix_name(parser)?];
+        while is_fact_name(parser) || parser.is_kind(OuterTokenKind::String) {
+            names.push(fix_name(parser)?);
         }
         let ty = if is_symbol(parser, ":") {
             parser.expect_symbol(":")?;
@@ -590,11 +620,15 @@ fn step(parser: &mut OuterParser) -> Res<Step> {
             if parenthesized {
                 parser.position += 1;
             }
-            let name = fact_name(parser)?;
+            let name = fact_binding(parser)?;
             let mut parameters = Vec::new();
             if parenthesized {
-                while is_fact_name(parser) {
-                    parameters.push(checked_binding(fact_name(parser)?)?);
+                while is_binding(parser) {
+                    parameters.push(if parser.is_word("_") {
+                        fact_name(parser)?
+                    } else {
+                        fix_name(parser)?
+                    });
                 }
                 parser.expect_symbol(")")?;
             }
@@ -773,7 +807,8 @@ fn is_thm_keyword(word: &str) -> bool {
 
 fn lemma(parser: &mut OuterParser) -> Res<CheckingLemma> {
     parser.position += 1;
-    let name = binding(parser)?.unwrap_or_default();
+    let start = parser.position;
+    let mut name = binding(parser)?.unwrap_or_default();
     let mut elements = Vec::new();
     let long = parser.is_word("fixes") || parser.is_word("assumes") || parser.is_word("shows");
     while parser.is_word("fixes") || parser.is_word("assumes") {
@@ -807,8 +842,11 @@ fn lemma(parser: &mut OuterParser) -> Res<CheckingLemma> {
     }
     if long {
         parser.expect_word("shows")?;
+    } else {
+        parser.position = start;
+        name.clear();
     }
-    let shows = stated_prop(parser)?;
+    let (groups, shows) = statement_groups(parser)?;
     let using = if parser.is_word("using") {
         parser.position += 1;
         fact_refs(parser)?
@@ -818,6 +856,7 @@ fn lemma(parser: &mut OuterParser) -> Res<CheckingLemma> {
     Ok(CheckingLemma {
         name,
         elements,
+        groups,
         shows,
         using,
         proof: proof(parser)?,
@@ -1046,7 +1085,7 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(lemma.shows.patterns, ["PROP ?ob'1"]);
+        assert_eq!(lemma.shows[0].patterns, ["PROP ?ob'1"]);
         let Proof::Block(ProofBlock {
             initial: None,
             terminal: None,

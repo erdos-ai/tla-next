@@ -12,15 +12,14 @@ use crate::pure::raw_simplifier::{SimpContext, add_simps, empty_simpset};
 use crate::pure::rewriter::{RewriteMode, rewrite_cterm, simple_prover};
 use crate::pure::simplifier::{asm_full_simp_tac, safe_asm_full_simp_tac};
 use crate::pure::tactical::{
-    GoalTactic, Tactic, all_goals, all_tac, append_tac, changed, depth_solve, determ, every,
-    first_goal_tac, no_tac, or_else_goal, primitive, repeat_determ, then_all_new, then_else,
-    then_tac, try_tac,
+    GoalTactic, Tactic, all_goals, all_tac, changed, determ, every, first_goal_tac, or_else_goal,
+    primitive, repeat_determ, then_all_new, try_tac,
 };
 use crate::pure::thm::{Thm, nprems};
 
 use super::classical::{
-    ClassicalContext, add_safter, addbefore, app_wrappers, clarify_tac, first_best_tac,
-    inst0_step_tac, instp_step_tac, safe_steps_tac, safe_tac, unsafe_step_tac, with_claset,
+    ClassicalContext, add_safter, addbefore, clarify_tac, depth_tac, first_best_tac, safe_tac,
+    with_claset,
 };
 
 /// Blast.depth_tac, the Blast argument of the Clasimp functor.
@@ -33,7 +32,7 @@ pub struct ClasimpContext {
     pub blast_depth_tac: BlastDepthTac,
 }
 
-fn addss(context: &ClasimpContext) -> ClassicalContext {
+pub fn addss(context: &ClasimpContext) -> ClassicalContext {
     let simp = context.simp.clone();
     with_claset(
         &context.classical,
@@ -62,34 +61,6 @@ pub fn clarsimp_tac(context: &ClasimpContext) -> GoalTactic {
         safe_asm_full_simp_tac(&context.simp),
         clarify_tac(&add_sss(context)),
     )
-}
-
-fn nodup_depth_tac(context: &ClassicalContext, limit: i32) -> GoalTactic {
-    let context = context.clone();
-    Rc::new(move |index| {
-        let context = context.clone();
-        Rc::new(move |state| {
-            let unsafe_steps = if limit == 0 {
-                no_tac()
-            } else {
-                let inner = context.clone();
-                then_tac(
-                    app_wrappers(
-                        &context,
-                        Rc::new(move |goal| {
-                            append_tac(instp_step_tac(&inner)(goal), unsafe_step_tac(&inner)(goal))
-                        }),
-                    )(1),
-                    depth_solve(nodup_depth_tac(&context, limit - 1)(1)),
-                )
-            };
-            select_goal(then_else(
-                safe_steps_tac(&context)(1),
-                depth_solve(nodup_depth_tac(&context, limit)(1)),
-                append_tac(inst0_step_tac(&context)(1), unsafe_steps),
-            ))(index)(state)
-        })
-    })
 }
 
 fn prune_params_tac(simp: &SimpContext) -> Res<Tactic> {
@@ -124,7 +95,7 @@ pub fn mk_auto_tac(context: &ClasimpContext, depth: i32, nodup_depth: i32) -> Re
     let nodup_context = context.clone();
     let main_tac = or_else_goal(
         (context.blast_depth_tac)(&context.classical, depth)?,
-        Rc::new(move |index| changed(nodup_depth_tac(&addss(&nodup_context), nodup_depth)(index))),
+        Rc::new(move |index| changed(depth_tac(&addss(&nodup_context), nodup_depth, false)(index))),
     );
     Ok(every(vec![
         // PARALLEL_ALLGOALS simplifies each goal on its own only when no goal has schematic

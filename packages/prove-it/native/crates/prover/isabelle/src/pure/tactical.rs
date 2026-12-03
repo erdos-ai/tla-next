@@ -14,26 +14,26 @@ use super::seq::{
 use super::term::{Term, aconv};
 use super::thm::{Thm, nprems, prem_of};
 
-pub type Tactic = Rc<dyn Fn(Thm) -> Res<Seq<Thm>>>;
-pub type GoalTactic = Rc<dyn Fn(i32) -> Tactic>;
+pub type Tactic<S = Thm> = Rc<dyn Fn(S) -> Res<Seq<S>>>;
+pub type GoalTactic<S = Thm> = Rc<dyn Fn(i32) -> Tactic<S>>;
 
-pub fn all_tac() -> Tactic {
+pub fn all_tac<S: Clone + 'static>() -> Tactic<S> {
     Rc::new(|state| Ok(single_seq(state)))
 }
 
-pub fn no_tac() -> Tactic {
+pub fn no_tac<S: Clone + 'static>() -> Tactic<S> {
     Rc::new(|_| Ok(empty_seq()))
 }
 
-pub fn then_tac(first: Tactic, second: Tactic) -> Tactic {
+pub fn then_tac<S: Clone + 'static>(first: Tactic<S>, second: Tactic<S>) -> Tactic<S> {
     Rc::new(move |state| {
         let second = second.clone();
         Ok(maps_seq(move |result| second(result), first(state)?))
     })
 }
 
-pub fn or_else(first: Tactic, second: Tactic) -> Tactic {
-    Rc::new(move |state: Thm| {
+pub fn or_else<S: Clone + 'static>(first: Tactic<S>, second: Tactic<S>) -> Tactic<S> {
+    Rc::new(move |state: S| {
         let cell = first(state.clone())?.pull()?;
         match cell {
             None => second(state),
@@ -193,7 +193,7 @@ pub fn every(tactics: Vec<Tactic>) -> Tactic {
     Rc::new(move |state| evy(tactics.clone(), None, 0, state))
 }
 
-pub fn first(tactics: Vec<Tactic>) -> Tactic {
+pub fn first<S: Clone + 'static>(tactics: Vec<Tactic<S>>) -> Tactic<S> {
     tactics
         .into_iter()
         .rev()
@@ -205,8 +205,8 @@ pub fn first_goal(tactics: Vec<GoalTactic>) -> GoalTactic {
 }
 
 /// Seq.REPEAT1: search each maximal run of the tactic, retaining its alternatives.
-pub fn repeat1(tactic: Tactic) -> Tactic {
-    fn results(tactic: Tactic, trail: List<Seq<Thm>>) -> Seq<Thm> {
+pub fn repeat1<S: Clone + 'static>(tactic: Tactic<S>) -> Tactic<S> {
+    fn results<S: Clone + 'static>(tactic: Tactic<S>, trail: List<Seq<S>>) -> Seq<S> {
         make_seq(move || {
             let mut pending = trail.clone();
             while let Some(top) = pending {
@@ -313,7 +313,11 @@ pub fn subgoal(build: impl Fn(&Term, i32) -> Res<Tactic> + 'static) -> GoalTacti
     })
 }
 
-fn interval(tactic: &GoalTactic, first_index: i32, last_index: i32) -> Tactic {
+fn interval<S: Clone + 'static>(
+    tactic: &GoalTactic<S>,
+    first_index: i32,
+    last_index: i32,
+) -> Tactic<S> {
     if last_index < first_index {
         all_tac()
     } else {
@@ -324,21 +328,29 @@ fn interval(tactic: &GoalTactic, first_index: i32, last_index: i32) -> Tactic {
     }
 }
 
-pub fn then_all_new(first: GoalTactic, second: GoalTactic) -> GoalTactic {
+pub(crate) fn then_all_new_by<S: Clone + 'static>(
+    first: GoalTactic<S>,
+    second: GoalTactic<S>,
+    nprems: fn(&S) -> usize,
+) -> GoalTactic<S> {
     Rc::new(move |index| {
         let first = first.clone();
         let second = second.clone();
-        Rc::new(move |state: Thm| {
+        Rc::new(move |state: S| {
             let second = second.clone();
             let count = nprems(&state) as i32;
             then_tac(
                 first(index),
-                Rc::new(move |result: Thm| {
+                Rc::new(move |result: S| {
                     interval(&second, index, index + nprems(&result) as i32 - count)(result)
                 }),
             )(state)
         })
     })
+}
+
+pub fn then_all_new(first: GoalTactic, second: GoalTactic) -> GoalTactic {
+    then_all_new_by(first, second, nprems)
 }
 
 pub fn repeat_all_new(tactic: GoalTactic) -> GoalTactic {

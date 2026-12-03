@@ -9,7 +9,7 @@ use super::binds::BindContext;
 use super::structured::StatedProp;
 use crate::error::{Exception, Res, error_exn};
 use crate::pure::conv::{Conversion, fconv_rule, prems_conv};
-use crate::pure::logic::{dest_equals, occs};
+use crate::pure::logic::{dest_equals, mk_equals, occs};
 use crate::pure::raw_simplifier::{CongName, SimpContext, add_simps, cong_key, empty_simpset};
 use crate::pure::rewriter::{RewriteMode, rewrite_conv, simple_prover};
 use crate::pure::seq::single_seq;
@@ -49,6 +49,12 @@ impl Definition {
         }
         binds.declare_term(&prop);
         let fact = equal_elim(&symmetric(&conversion)?, &assume(equality.clone())?)?;
+        Ok((Self { lhs, rhs, equality }, fact))
+    }
+
+    pub(super) fn fixed(lhs: Term, rhs: Term) -> Res<(Self, Thm)> {
+        let equality = mk_equals(lhs.clone(), rhs.clone())?;
+        let fact = assume(equality.clone())?;
         Ok((Self { lhs, rhs, equality }, fact))
     }
 
@@ -127,7 +133,7 @@ fn abs_def(rule: &Thm) -> Res<Thm> {
     contract_lhs(&rule)
 }
 
-fn rewrite_goals(rules: &[Thm]) -> Res<Conversion> {
+pub(super) fn rewrite_goals(rules: &[Thm]) -> Res<Conversion> {
     Ok(prems_conv(rewrite_conv(
         RewriteMode {
             simprem: true,

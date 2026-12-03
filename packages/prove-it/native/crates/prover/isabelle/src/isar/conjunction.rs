@@ -9,7 +9,7 @@ use crate::pure::thm::{Instantiation, Thm, implies_elim, instantiate, prems_of};
 use crate::tla::classical_setup::get_fact;
 use crate::tla::logic::load_logic;
 
-fn balanced(props: &[Term]) -> Term {
+pub(super) fn balanced(props: &[Term]) -> Term {
     if let [prop] = props {
         return prop.clone();
     }
@@ -41,11 +41,20 @@ pub(super) fn statement(groups: &[(Option<String>, usize)], props: &[Term]) -> R
     Ok(balanced(&group_props))
 }
 
-fn parts(term: &Term) -> Option<(&Term, &Term)> {
+pub(super) fn parts(term: &Term) -> Option<(&Term, &Term)> {
     let (applied, right) = term.dest_app()?;
     let (head, left) = applied.dest_app()?;
     head.is_const_named("Pure.conjunction")
         .then_some((left, right))
+}
+
+pub(super) fn dest_conjunctions(term: Term, result: &mut Vec<Term>) {
+    if let Some((left, right)) = parts(&term) {
+        dest_conjunctions(left.clone(), result);
+        dest_conjunctions(right.clone(), result);
+    } else {
+        result.push(term);
+    }
 }
 
 fn split(goal: Thm, prop: &Term, index: i32) -> Res<Thm> {
@@ -59,10 +68,6 @@ fn split(goal: Thm, prop: &Term, index: i32) -> Res<Thm> {
     split(split(next, right, index + 1)?, left, index)
 }
 
-pub(super) fn prepare(goal: Thm, prop: &Term) -> Res<Thm> {
-    split(goal, prop, 1)
-}
-
 pub(super) fn preparation() -> Tactic {
     std::rc::Rc::new(|mut goal| {
         for (i, prop) in prems_of(&goal).iter().enumerate().rev() {
@@ -72,7 +77,7 @@ pub(super) fn preparation() -> Tactic {
     })
 }
 
-pub(super) fn results(thm: Thm, groups: &[(Option<String>, usize)]) -> Res<Vec<Thm>> {
+pub(crate) fn results(thm: Thm, groups: &[(Option<String>, usize)]) -> Res<Vec<Thm>> {
     fn project(thm: Thm, count: usize, rules: &[Thm], facts: &mut Vec<Thm>) -> Res<()> {
         if count == 1 {
             facts.push(thm);

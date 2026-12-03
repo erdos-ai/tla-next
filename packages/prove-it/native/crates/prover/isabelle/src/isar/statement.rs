@@ -70,15 +70,21 @@ pub fn read_elements(
     elements: &[StatementElement],
     shows: &str,
 ) -> Res<(Statement, Rc<HashSet<Name>>)> {
-    let (statement, fixed, _) = prepare_elements(scope, elements, shows)?;
-    Ok((statement, fixed))
+    let (assumptions, mut conclusions, fixed, _) = prepare_elements(scope, elements, [shows])?;
+    Ok((
+        Statement {
+            assumptions,
+            conclusion: conclusions.remove(0),
+        },
+        fixed,
+    ))
 }
 
-fn prepare_elements(
+fn prepare_elements<'a>(
     scope: &NameScope,
     elements: &[StatementElement],
-    shows: &str,
-) -> Res<(Statement, Rc<HashSet<Name>>, HashMap<Name, Typ>)> {
+    shows: impl IntoIterator<Item = &'a str>,
+) -> Res<(Vec<Term>, Vec<Term>, Rc<HashSet<Name>>, HashMap<Name, Typ>)> {
     let mut fixed = Rc::new(HashSet::new());
     let mut fixed_types = HashMap::new();
     let mut props = Vec::new();
@@ -106,10 +112,13 @@ fn prepare_elements(
             }
         }
     }
-    props.push(PropToCheck {
-        ast: parse_prop(shows)?,
-        fixed: fixed.clone(),
-    });
+    let num_assumptions = props.len();
+    for prop in shows {
+        props.push(PropToCheck {
+            ast: parse_prop(prop)?,
+            fixed: fixed.clone(),
+        });
+    }
     let mut checked = check_terms(
         scope,
         &props,
@@ -120,15 +129,8 @@ fn prepare_elements(
             fixed_types: &fixed_types,
         },
     )?;
-    let conclusion = checked.pop().expect("the shows is checked");
-    Ok((
-        Statement {
-            assumptions: checked,
-            conclusion,
-        },
-        fixed,
-        fixed_types,
-    ))
+    let conclusions = checked.split_off(num_assumptions);
+    Ok((checked, conclusions, fixed, fixed_types))
 }
 
 pub fn read_statement(logic: &TlaLogic, theory: &TheoryText) -> Res<Statement> {
@@ -140,8 +142,15 @@ pub fn read_checking_statement(
     scope: Rc<NameScope>,
     lemma: &CheckingLemma,
 ) -> Res<(Statement, BindContext, HashMap<String, Vec<Thm>>)> {
-    let (statement, fixed, fixed_types) =
-        prepare_elements(&scope, &lemma.elements, &lemma.shows.prop)?;
+    let (assumptions, conclusions, fixed, fixed_types) = prepare_elements(
+        &scope,
+        &lemma.elements,
+        lemma.shows.iter().map(|p| p.prop.as_str()),
+    )?;
+    let statement = Statement {
+        assumptions,
+        conclusion: super::conjunction::statement(&lemma.groups, &conclusions)?,
+    };
     let mut binds = BindContext::new(scope, fixed).with_fixed_types(fixed_types);
     let mut type_names = binds.fixed_tfrees();
     for prop in statement.assumptions.iter().chain([&statement.conclusion]) {
@@ -197,10 +206,7 @@ pub fn read_checking_statement(
     if let Some(last) = statement.assumptions.last() {
         binds.bind_fact(last, &[])?;
     }
-    binds.bind_prop_patterns(
-        std::slice::from_ref(&statement.conclusion),
-        std::slice::from_ref(&lemma.shows),
-    )?;
+    binds.bind_prop_patterns(&conclusions, &lemma.shows)?;
     Ok((statement, binds, named))
 }
 

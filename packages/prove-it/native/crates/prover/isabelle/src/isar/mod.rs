@@ -1,7 +1,7 @@
 mod attributes;
 pub mod binds;
 mod calculation;
-mod conjunction;
+pub(crate) mod conjunction;
 pub(crate) mod execution;
 pub mod induct;
 pub mod inner_syntax;

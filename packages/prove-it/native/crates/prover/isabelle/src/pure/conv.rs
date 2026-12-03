@@ -38,10 +38,32 @@ pub fn prems_conv(convert: Conversion) -> Conversion {
     })
 }
 
+/// Conv.concl_conv: start a conversion after a prefix of premises.
+pub fn concl_conv(count: usize, convert: Conversion) -> Conversion {
+    Rc::new(move |term| {
+        if count == 0 || !is_implies(term) {
+            convert(term)
+        } else {
+            let (prem, rest) = dest_implies(term)?;
+            imp_cong_rule(
+                &reflexive(&prem)?,
+                &concl_conv(count - 1, convert.clone())(&rest)?,
+            )
+        }
+    })
+}
+
 /// Conv.params_conv ~1: converts the body under every outer parameter, fixed as a fresh free
 /// variable.
 pub fn params_conv(convert: Conversion) -> Conversion {
-    fn under(convert: &Conversion, names: NameContext, term: &Term) -> Res<Thm> {
+    params_conv_n(usize::MAX, convert)
+}
+
+pub(crate) fn params_conv_n(count: usize, convert: Conversion) -> Conversion {
+    fn under(count: usize, convert: &Conversion, names: NameContext, term: &Term) -> Res<Thm> {
+        if count == 0 {
+            return convert(term);
+        }
         let Some((fun, arg)) = term.dest_app() else {
             return convert(term);
         };
@@ -54,6 +76,7 @@ pub fn params_conv(convert: Conversion) -> Conversion {
         let (fresh, next_names) = variant_name(name, &names);
         let free = mk_free(fresh.clone(), ty.clone());
         let eq = under(
+            count - 1,
             convert,
             declare_name(&fresh, &next_names),
             &subst_bound(&free, body),
@@ -66,6 +89,7 @@ pub fn params_conv(convert: Conversion) -> Conversion {
     }
     Rc::new(move |term| {
         under(
+            count,
             &convert,
             make_name_context(&add_free_names(term, Vec::new())),
             term,

@@ -11,12 +11,13 @@ use std::rc::Rc;
 
 use super::binds::BindContext;
 use super::method::{
-    ProofContext, ProofText, finish_proof, get_facts, initial_proof, local_context, norm_hhf_tac,
-    parse_by, parse_proof_text, terminal_proof,
+    ProofContext, ProofText, finish_proof, get_facts, initial_with_cases, local_context,
+    norm_hhf_tac, parse_by, parse_proof_text, terminal_proof,
 };
 use super::proof::{init_prop, insert_tac};
 use super::structured::{
-    Calculation, ChainKind, ClaimKind, FactRef, Proof, ProofBlock, Step, check_ml_command,
+    Calculation, ChainKind, CheckingLemma, ClaimKind, FactRef, Proof, ProofBlock, Step,
+    check_ml_command,
 };
 use crate::error::{Res, error_exn};
 use crate::pure::drule::{protect_d, protect_i, zero_var_indexes};
@@ -245,20 +246,7 @@ impl Context {
         let context = local_context(&self.base, &self.binds, &self.named, &self.local_facts);
         let mut facts = chained.to_vec();
         facts.extend(get_facts(&context, using)?);
-        let goal = init_prop(prop)?;
-        Ok((
-            context,
-            facts,
-            if joint {
-                super::conjunction::prepare(goal, prop)?
-            } else {
-                goal
-            },
-        ))
-    }
-
-    fn claim(&self, prop: &Term, proof: &Proof, chained: &[Thm], using: &[FactRef]) -> Res<Thm> {
-        self.claim_with_insert(prop, proof, chained, using, &[], false)
+        Ok((context, facts, init_prop(prop)?))
     }
 
     fn claim_with_insert(
@@ -297,7 +285,10 @@ impl Context {
                         .collect(),
                 );
                 result(
-                    &maps_seq(finish_proof, this(goal)?),
+                    &maps_seq(
+                        finish_proof,
+                        then_tac(super::conjunction::preparation(), this)(goal)?,
+                    ),
                     "Failed to finish proof",
                 )?
             }
@@ -319,19 +310,22 @@ impl Context {
         goal: Thm,
     ) -> Res<Thm> {
         let initial = block.initial.as_deref().map(parse_proof_text).transpose()?;
-        let states = match &initial {
-            Some(text) => initial_proof(context, &text.initial, facts, goal)?,
-            None => {
-                let insert = (1..=nprems(&goal) as i32)
-                    .rev()
-                    .map(|i| insert_tac(facts, i))
-                    .collect::<Res<Vec<_>>>()?;
-                every(insert)(goal)?
-            }
+        let (mut state, mut cases) = match &initial {
+            Some(text) => seq_head(&initial_with_cases(context, &text.initial, facts, goal)?)?
+                .ok_or_else(|| error_exn("Failed to apply initial proof method"))?,
+            None => seq_head(&initial_with_cases(
+                context,
+                &super::method::MethodText::InsertChained,
+                facts,
+                goal,
+            )?)?
+            .ok_or_else(|| error_exn("Failed to apply initial proof method"))?,
         };
-        let mut state = result(&states, "Failed to apply initial proof method")?;
-        let cases =
-            self.method_cases(context, initial.as_ref().map(|text| &text.initial), facts)?;
+        cases.extend(self.method_cases(
+            context,
+            initial.as_ref().map(|text| &text.initial),
+            facts,
+        )?);
         for case in &block.cases {
             let mut inner = self.clone();
             inner.cases.extend_from_slice(&cases);
@@ -567,10 +561,16 @@ pub fn prove(
     binds: &BindContext,
     named: &HashMap<String, Vec<Thm>>,
     prop: &Term,
-    using: &[FactRef],
-    proof: &Proof,
+    lemma: &CheckingLemma,
 ) -> Res<Thm> {
-    Context::new(context, binds, named).claim(prop, proof, &[], using)
+    Context::new(context, binds, named).claim_with_insert(
+        prop,
+        &lemma.proof,
+        &[],
+        &lemma.using,
+        &[],
+        lemma.shows.len() > 1,
+    )
 }
 
 pub(crate) fn terminal_goal(
@@ -662,8 +662,7 @@ mod tests {
             &binds,
             &named,
             &statement.conclusion,
-            &lemma.using,
-            &lemma.proof,
+            lemma,
         )?;
         assert!(aconv(&result.prop, &statement.conclusion));
         assert!(result.tpairs.is_empty());
@@ -812,14 +811,7 @@ mod tests {
                 panic!("one lemma");
             };
             let (statement, binds, named) = read_checking_statement(scope.clone(), lemma).unwrap();
-            let result = prove(
-                &context,
-                &binds,
-                &named,
-                &statement.conclusion,
-                &lemma.using,
-                &lemma.proof,
-            );
+            let result = prove(&context, &binds, &named, &statement.conclusion, lemma);
             match result {
                 Ok(thm) => {
                     assert!(succeeds, "{body}");

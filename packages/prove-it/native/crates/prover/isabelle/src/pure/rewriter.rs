@@ -350,7 +350,7 @@ fn transitive1(first: Option<Thm>, second: Option<Thm>) -> Res<Option<Thm>> {
     })
 }
 
-fn instantiate_abc(rule: &Thm, term_a: &Term, term_b: &Term, term_c: &Term) -> Res<Thm> {
+pub(crate) fn instantiate_abc(rule: &Thm, term_a: &Term, term_b: &Term, term_c: &Term) -> Res<Thm> {
     instantiate(
         &[
             Instantiation {

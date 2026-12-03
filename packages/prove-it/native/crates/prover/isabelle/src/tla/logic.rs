@@ -67,6 +67,7 @@ pub struct TlaLogic {
     pub fact_names: HashMap<Name, Name>,
     /// The simpset's rewrite rules, in the order of Net.entries.
     pub simps: Vec<Thm>,
+    pub induct_simps: Vec<Thm>,
     pub congs: Vec<LogicCong>,
     pub weak_congs: Vec<CongName>,
     pub simprocs: Vec<LogicSimproc>,
@@ -212,7 +213,25 @@ fn parse_logic() -> TlaLogic {
         facts: data
             .facts
             .iter()
-            .map(|fact| (Name::from(&*fact.name), fact.thms.iter().map(thm).collect()))
+            .map(|fact| {
+                let consumes = match fact.name.as_str() {
+                    "Integers.natCases"
+                    | "Integers.intCases"
+                    | "Tuples.seqCases"
+                    | "Integers.natInductE"
+                    | "Integers.intInductE"
+                    | "Tuples.seqInduct" => 1,
+                    "Tuples.inProdI'" => 2,
+                    "IntegerDivision.div_mod_decomposition" => 3,
+                    _ => 0,
+                };
+                let rules = fact
+                    .thms
+                    .iter()
+                    .map(|id| thm(id).with_consumes(consumes))
+                    .collect();
+                (Name::from(&*fact.name), rules)
+            })
             .collect(),
         fact_names: data
             .fact_names
@@ -220,6 +239,16 @@ fn parse_logic() -> TlaLogic {
             .map(|(name, fact)| (Name::from(&**name), Name::from(&**fact)))
             .collect(),
         simps: data.simps.iter().map(thm).collect(),
+        induct_simps: {
+            // Raw_Simplifier.dest_simps from Induct.map_simpset in the TLA+ heap.
+            let induction = logic_data::decode(include_bytes!("../../data/induct.bin"));
+            let mut decoder = Decoder::new(&induction);
+            induction
+                .thms
+                .iter()
+                .map(|id| axiom_thm(decoder.get_term(*id)))
+                .collect()
+        },
         congs: data
             .congs
             .iter()

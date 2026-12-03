@@ -16,6 +16,47 @@ use super::thm::{
     eq_assumption, flexflex_rule, major_prem_of, nprems, rotate_rule,
 };
 
+pub fn distinct_subgoals_tac() -> Tactic {
+    use super::logic::list_implies;
+    use super::term::{Term, aconv, mk_free, prop_t};
+    use super::thm::{assume, forall_elim, forall_intr, implies_elim, implies_intr, prems_of};
+
+    primitive(|state| {
+        let mut distinct = Vec::<Term>::new();
+        let placeholder = |i: usize| mk_free(super::name::bound_name(i as i32), prop_t());
+        let mut premises = Vec::new();
+        for premise in prems_of(&state) {
+            let index = distinct
+                .iter()
+                .position(|prev| aconv(prev, &premise))
+                .unwrap_or_else(|| {
+                    distinct.push(premise);
+                    distinct.len() - 1
+                });
+            premises.push(placeholder(index));
+        }
+        if premises.len() == distinct.len() {
+            return Ok(state);
+        }
+        let template = list_implies(&premises, placeholder(distinct.len()));
+        let mut rule = assume(template.clone())?;
+        for premise in premises {
+            rule = implies_elim(&rule, &assume(premise)?)?;
+        }
+        for index in (0..distinct.len()).rev() {
+            rule = implies_intr(&placeholder(index), &rule)?;
+        }
+        rule = implies_intr(&template, &rule)?;
+        for index in (0..=distinct.len()).rev() {
+            rule = forall_intr(&placeholder(index), &rule)?;
+        }
+        for term in distinct.iter().chain(std::iter::once(concl_of(&state))) {
+            rule = forall_elim(term, &rule)?;
+        }
+        implies_elim(&rule, &state)
+    })
+}
+
 pub fn assume_tac() -> GoalTactic {
     Rc::new(|index| {
         prim_seq(move |state| {

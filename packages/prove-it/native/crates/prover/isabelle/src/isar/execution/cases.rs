@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::isar::induct::{CaseRule, Kind, default_case_rule, select_case_rule};
-use crate::isar::method::{MethodText, resolve_fact};
+use crate::isar::method::MethodText;
 use crate::pure::logic::{strip_assums_hyp, strip_params};
 use crate::pure::term::{add_vars, maxidx_of_typ, mk_free, subst_bounds};
 use crate::pure::thm::prems_of;
@@ -14,25 +14,22 @@ impl Context {
         initial: Option<&MethodText>,
         facts: &[Thm],
     ) -> Res<Vec<(String, Term)>> {
+        let Some(MethodText::Induct(args)) = initial else {
+            return Ok(Vec::new());
+        };
+        if args.kind != Kind::Cases {
+            return Ok(Vec::new());
+        }
         let explicit;
-        let (term, rule) = match initial {
-            Some(MethodText::Induct {
-                kind: Kind::Cases,
-                term,
-            }) => match select_case_rule(facts)? {
-                CaseRule::Custom(rule) => (term, Some(rule)),
+        let rule = if args.rule.is_some() {
+            explicit = args.explicit_rule(context)?;
+            explicit.as_ref().map(|(rule, _)| rule)
+        } else {
+            match select_case_rule(facts)? {
+                CaseRule::Custom(rule) => Some(rule),
                 CaseRule::Registered => return Ok(Vec::new()),
-                CaseRule::Default => (term, None),
-            },
-            Some(MethodText::InductRule {
-                kind: Kind::Cases,
-                term,
-                rule,
-            }) => {
-                explicit = resolve_fact(context, rule)?;
-                (term, explicit.first())
+                CaseRule::Default => None,
             }
-            _ => return Ok(Vec::new()),
         };
         let (rule, names) = if let Some(rule) = rule
             && let Some((_, names)) = self
@@ -40,7 +37,7 @@ impl Context {
                 .iter()
                 .rev()
                 .find(|(r, _)| Thm::ptr_eq(r, rule))
-            && term.is_none()
+            && args.insts.is_empty()
         {
             (rule.clone(), names.clone())
         } else {
@@ -52,7 +49,7 @@ impl Context {
                 return Ok(Vec::new());
             }
             (
-                default_case_rule(context, term.as_deref())?,
+                default_case_rule(context, args)?,
                 vec!["True".into(), "False".into()],
             )
         };
@@ -96,7 +93,11 @@ impl Context {
         }
         arguments.reverse();
         let mut facts = Vec::new();
+        let mut hypotheses = Vec::new();
         for hyp in strip_assums_hyp(premise) {
+            crate::isar::conjunction::dest_conjunctions(hyp, &mut hypotheses);
+        }
+        for hyp in hypotheses {
             if !add_vars(&hyp, Vec::new()).is_empty() {
                 return Err(error_exn(format!(
                     "Illegal schematic variable in case {name}"
@@ -108,9 +109,12 @@ impl Context {
             assumptions.push(prop.clone());
             exports.push(Export::Assume(prop));
         }
-        // The conclusion of case_split and consider is schematic, so check_case drops its binding.
         for variable in ["case", "this", "dddot"] {
             self.binds.binds.remove(&(variable.into(), 0));
+        }
+        let conclusion = subst_bounds(&arguments, strip_assums_concl(premise));
+        if add_vars(&conclusion, Vec::new()).is_empty() {
+            self.binds.bind_statement_part("case", &conclusion, false)?;
         }
         self.note(&Some(binding.unwrap_or(name).into()), facts);
         Ok(())
@@ -120,6 +124,80 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use prove_decide::{Limits, Verdict};
+
+    #[test]
+    fn goal_cases_uses_the_selected_subgoals_and_method_branch() {
+        for (proof, expected) in [
+            (r#"(goal_cases "") case "" thus ?case ."#, Verdict::Unknown),
+            (
+                r#"(goal_cases "a.b") case "a.b" thus ?case ."#,
+                Verdict::Unknown,
+            ),
+            ("goal_cases case 1 then show ?case by this", Verdict::Unsat),
+            (
+                "(goal_cases named) case named then show ?case by this",
+                Verdict::Unsat,
+            ),
+            (
+                "(fail | (goal_cases named)?) case named thus ?case .",
+                Verdict::Unsat,
+            ),
+            (
+                "(goal_cases named, succeed) case named thus ?case .",
+                Verdict::Unsat,
+            ),
+            (
+                "(succeed; goal_cases named) case named thus ?case .",
+                Verdict::Unsat,
+            ),
+            (
+                "((goal_cases named)[1]) case named thus ?case .",
+                Verdict::Unsat,
+            ),
+            (
+                "(succeed | goal_cases named) case named thus ?case .",
+                Verdict::Unknown,
+            ),
+            (
+                "(goal_cases a b | goal_cases named) case named thus ?case .",
+                Verdict::Unknown,
+            ),
+        ] {
+            let theory = format!(
+                "theory Branch imports Constant Zenon begin lemma fixes p shows \"p ==> p\" proof {proof} qed end"
+            );
+            let decision = crate::decide(&theory, &Limits::new(f64::INFINITY, None, None)).unwrap();
+            assert_eq!(decision.verdict, expected, "{proof}");
+        }
+        for lemma in [
+            r#"lemma fixes p q shows "(p &&& q) ==> TRUE" proof (goal_cases b)
+                case b have q using b(2) . next show TRUE by auto qed"#,
+            r#"lemma "lemma": "TRUE" by simp lemma "TRUE" by (rule "lemma")
+               lemma fixes p shows "p ==> p" proof (goal_cases "if") case "if"
+               show ?case using "if" by this qed"#,
+            r#"lemma "!!x::c. x = x" proof (goal_cases b) case (b y) show ?case by (rule refl) qed"#,
+            r#"lemma fixes p shows "p ==> p & p" proof (rule conjI, goal_cases left right)
+                case left thus ?case . next case right thus ?case . qed"#,
+        ] {
+            let theory = format!("theory Branch imports Constant Zenon begin {lemma} end");
+            let decision = crate::decide(&theory, &Limits::new(f64::INFINITY, None, None)).unwrap();
+            assert_eq!(decision.verdict, Verdict::Unsat, "{lemma}");
+        }
+
+        for (param, verdict) in [
+            ("2", Verdict::Unknown),
+            ("_", Verdict::Unsat),
+            (r#""_""#, Verdict::Unknown),
+            (r#""y""#, Verdict::Unsat),
+        ] {
+            let theory = format!(
+                r#"theory Params imports Constant Zenon begin lemma "!!x::c. x = x"
+                proof (goal_cases b) case (b {param}) show ?case by (rule refl) qed end"#
+            );
+            let result = crate::decide(&theory, &Limits::new(f64::INFINITY, None, None)).unwrap();
+            assert_eq!(result.verdict, verdict, "{param}");
+        }
+    }
 
     #[test]
     fn enters_only_declared_cases_and_exports_their_assumptions() {

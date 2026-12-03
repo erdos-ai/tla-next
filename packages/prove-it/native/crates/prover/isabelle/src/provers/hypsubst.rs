@@ -23,8 +23,8 @@ use crate::pure::term::{
     mk_var, subst_bounds,
 };
 use crate::pure::thm::{
-    Instantiation, Thm, assumption, instantiate, instantiate_types, lift_rule, prem_of, prems_of,
-    rs, rsn, symmetric,
+    Instantiation, Thm, assumption, instantiate, instantiate_types, lift_rule, nprems, prem_of,
+    prems_of, rs, rsn, symmetric,
 };
 use crate::pure::types::{empty_ty_env, match_types, subst_type};
 
@@ -392,14 +392,58 @@ fn rev_dup_elim(thm: &Thm) -> Res<Thm> {
 /// hyp_subst_tac with hypsubst_thin off, its default: substitutes for free or bound variables and
 /// drops equalities on bound variables.
 pub fn hyp_subst_tac(data: &Rc<HypsubstData>) -> GoalTactic {
-    let data = data.clone();
-    Rc::new(move |index| {
-        repeat_determ1(first_goal(vec![
-            ematch_tac(std::slice::from_ref(&data.thin_refl)),
-            gen_hyp_subst_tac(&data, false),
-            vars_gen_hyp_subst_tac(&data, false),
-        ])(index))
-    })
+    hyp_subst_tac_thin(data, false)
+}
+
+pub fn hyp_subst_tac_thin(data: &Rc<HypsubstData>, thin: bool) -> GoalTactic {
+    let mut tactics = vec![
+        ematch_tac(std::slice::from_ref(&data.thin_refl)),
+        gen_hyp_subst_tac(data, false),
+        vars_gen_hyp_subst_tac(data, false),
+    ];
+    if thin {
+        let data = data.clone();
+        tactics.push(with_eq_var(move |goal, index| {
+            let (k, _) = eq_var(&data, false, false, false, goal)?;
+            match eq_var(&data, false, false, true, goal) {
+                Ok((n, _)) if n <= k => return Ok(no_tac()),
+                Err(e) if e != Error::EqVar => return Err(e),
+                _ => {}
+            }
+            let k = k as i32;
+            Ok(every(vec![
+                rotate_tac(k)(index),
+                eresolve_tac(&[thin_rl()])(index),
+                rotate_tac(-k)(index),
+            ]))
+        }));
+    }
+    let step = first_goal(tactics);
+    Rc::new(move |index| repeat_determ1(step(index)))
+}
+
+pub fn simple_subst_tac(data: &HypsubstData, rule: &Thm) -> Res<GoalTactic> {
+    let eq = match rs(rule, &data.rev_eq_reflection) {
+        Ok(eq) => eq,
+        Err(e) if e.is(Exception::Thm) => rule.clone(),
+        Err(e) => return Err(e),
+    };
+    let resolve = resolve_tac(&[rs(&eq, &get_ssubst(data)?)?]);
+    Ok(subgoal(move |goal, index| {
+        let goal = goal.clone();
+        let resolve = resolve.clone();
+        Ok(Rc::new(move |state| {
+            let distance = nprems(&state) as i32 - index;
+            let goal = goal.clone();
+            Ok(crate::pure::seq::filter_seq(
+                move |result: &Thm| {
+                    let i = nprems(result) as i32 - distance;
+                    Ok(i <= 0 || !aeconv(&goal, &prem_of(result, i)?))
+                },
+                resolve(index)(state)?,
+            ))
+        }))
+    }))
 }
 
 fn reverse_n_tac(data: &HypsubstData, count: usize, index: i32) -> Tactic {

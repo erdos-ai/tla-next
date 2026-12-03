@@ -19,14 +19,14 @@ pub(crate) fn conclude(thm: &Thm) -> Res<Thm> {
     comp_no_flatten(thm, nprems(thm), 1, &protect_d())
 }
 
-fn restrict(index: i32, count: i32, state: &Thm) -> Res<Thm> {
+pub(crate) fn restrict(index: i32, count: i32, state: &Thm) -> Res<Thm> {
     if index < 1 || count < 1 || (index - 1) as usize + count as usize > nprems(state) {
         return Err(thm_exn("Goal.restrict"));
     }
     protect(count as usize, &permute_prems(0, index - 1, state)?)
 }
 
-fn unrestrict(index: i32, state: &Thm) -> Res<Thm> {
+pub(crate) fn unrestrict(index: i32, state: &Thm) -> Res<Thm> {
     permute_prems(0, 1 - index, &conclude(state)?)
 }
 

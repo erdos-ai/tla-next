@@ -211,11 +211,34 @@ fn record_fields(value: &MarshalValue) -> Option<&[MarshalValue]> {
 
 /// Fpfile.erase_results rebuilds a fresh hash table in OCaml iteration order.
 pub fn erase_results(bytes: &[u8], backend: &str) -> Option<Vec<u8>> {
+    erase_filtered_results(bytes, backend, None)
+}
+
+pub fn erase_filtered_results(
+    bytes: &[u8],
+    backend: &str,
+    versions: Option<(&str, &str)>,
+) -> Option<Vec<u8>> {
+    let mut contents = read_table(bytes)?;
+    if let Some((zenon, isabelle)) = versions {
+        contents = filter_table(&contents, Filter::Versions { zenon, isabelle })?;
+    }
     let erased = get_prover(backend)?.0;
-    let contents = read_table(bytes)?;
+    let cleaned = filter_table(&contents, Filter::Backend(erased))?;
+    let mut bytes = write_marshaled(&MarshalValue::Int(MAGIC_NUMBER));
+    bytes.extend(write_shared_marshaled(&cleaned));
+    Some(bytes)
+}
+
+enum Filter<'a> {
+    Backend(usize),
+    Versions { zenon: &'a str, isabelle: &'a str },
+}
+
+fn filter_table(contents: &MarshalValue, filter: Filter<'_>) -> Option<MarshalValue> {
     let mut entries = Vec::new();
     let empty = block(0, vec![MarshalValue::Int(0); RECORD_SIZE]);
-    for (key, fields) in table_entries(&contents, false)? {
+    for (key, fields) in table_entries(contents, false)? {
         let mut cleaned = vec![MarshalValue::Int(0); RECORD_SIZE];
         // Fpfile.record_to_list ends at LS4 and list_to_record allocates new Some cells.
         for (index, result) in fields.iter().enumerate() {
@@ -225,7 +248,7 @@ pub fn erase_results(bytes: &[u8], backend: &str) -> Option<Vec<u8>> {
             let [sti] = record_fields(result)? else {
                 return None;
             };
-            let [status, _, _, _, _] = record_fields(sti)? else {
+            let [status, _, _, stored_zenon, stored_isabelle] = record_fields(sti)? else {
                 return None;
             };
             if index >= 18 {
@@ -263,7 +286,7 @@ pub fn erase_results(bytes: &[u8], backend: &str) -> Option<Vec<u8>> {
                 if field != index {
                     return None;
                 }
-                if field == erased {
+                if matches!(filter, Filter::Backend(erased) if field == erased) {
                     // Pisabelle includes the tactic; --erasefp isabelle asks for "".
                     keep = if field == 2 {
                         let tactic = get_field(get_field(Some(method), 0), 1)?;
@@ -273,6 +296,14 @@ pub fn erase_results(bytes: &[u8], backend: &str) -> Option<Vec<u8>> {
                         !tactic.is_empty()
                     } else {
                         false
+                    };
+                } else if let Filter::Versions { zenon, isabelle } = filter {
+                    keep = match field {
+                        1 => matches!(stored_zenon, MarshalValue::Text(id) if id.as_ref() == zenon),
+                        2 => {
+                            matches!(stored_isabelle, MarshalValue::Text(id) if id.as_ref() == isabelle)
+                        }
+                        _ => true,
                     };
                 }
             } else if index != 0 {
@@ -289,9 +320,7 @@ pub fn erase_results(bytes: &[u8], backend: &str) -> Option<Vec<u8>> {
         };
         entries.push((key.clone(), record));
     }
-    let mut bytes = write_marshaled(&MarshalValue::Int(MAGIC_NUMBER));
-    bytes.extend(write_shared_marshaled(&encode_buckets(entries)));
-    Some(bytes)
+    Some(encode_buckets(entries))
 }
 
 fn decode_result(prover: &str, result: Option<&MarshalValue>) -> Option<Attempt> {
@@ -335,6 +364,7 @@ fn decode_result(prover: &str, result: Option<&MarshalValue>) -> Option<Attempt>
         reason: reason.flatten(),
         verdict: None,
         starts_with_verdict: false,
+        solver_output: None,
         time_used_ms: None,
         is_skipped: false,
     })
