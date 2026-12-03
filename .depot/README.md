@@ -4,10 +4,10 @@ Linux verification, parity, benchmarking, corpus recording, and releases run on 
 
 - `workflows/verification.yml` builds, typechecks, lints, tests and scans the
   history for credentials on every pull request and push to `main`. It holds no
-  credential. Its Gate job reports Verification / Gate, the check a `main`
+  credential. Its Gate job reports `Verification / Gate`, the check a `main`
   ruleset should require. Depot CI doesn't run pull requests from forks yet.
 - `workflows/parity.yml` compares TLA Next against recorded TLC output across
-  the conformance corpora (`workflow_dispatch`).
+  the conformance corpora (`workflow_dispatch` and pushes to `main`).
 - `workflows/compare.yml` benchmarks a branch against `main` on one machine
   (`workflow_dispatch`).
 - `workflows/benchmark.yml` times TLA Next against other TLA+ model checkers,
@@ -30,11 +30,10 @@ pinned to full SHAs.
 ## Releasing
 
 Bump `version` in `js/package.json` in a pull request and
-merge it. The first version, already in `package.json`, is released by running
-the workflow by hand:
+merge it. The first version is released by running the workflow by hand:
 
 ```bash
-depot ci run --forge github --repo williamwmarx/prove-it --workflow .depot/workflows/release.yml --follow
+depot ci dispatch --repo erdos-ai/tla-next --workflow release.yml --ref main
 ```
 
 npm versions are permanent: one that is published can't be reused, and can
@@ -46,7 +45,7 @@ One credential: the npm token that publishes.
 
 | Where | Name | Holds |
 | --- | --- | --- |
-| 1Password Environment `prove-it-release` | `NPM_TOKEN` | npm granular access token, read and write; on all packages until the first publish, then `tla-next` only |
+| 1Password Environment `prove-it-release` | `NPM_TOKEN` | npm granular access token, read and write; on all packages until the first publish, then `tla-next` and its platform packages only |
 | 1Password service account `prove-it-release` | | Read access to that Environment alone |
 | Depot CI secret | `ONEPASSWORD_PROVE_IT_RELEASE_TOKEN` | That service account's token, scoped to this repository, `main`, `release.yml` and the `npm` environment |
 
@@ -60,14 +59,14 @@ The tests and build run earlier in the same job, so install runs with
 npm limits a write token to 90 days. To rotate it:
 
 1. On npmjs.com, generate a new granular token with the same scope.
-2. Replace `NPM_TOKEN` in the `prove-it-release` Environment.
+2. Replace `NPM_TOKEN` in the 1Password release Environment.
 3. Revoke the old token.
 
 To rotate the service account token, rotate it in 1Password under Developer,
 Service accounts, then set it again:
 
 ```bash
-op read --no-newline "op://…" | depot ci secrets set ONEPASSWORD_PROVE_IT_RELEASE_TOKEN --from-stdin --repo williamwmarx/prove-it --branch main --workflow release.yml --env npm
+op read --no-newline "op://…" | depot ci secrets set ONEPASSWORD_PROVE_IT_RELEASE_TOKEN --from-stdin --repo erdos-ai/tla-next --branch main --workflow release.yml --env npm
 ```
 
 npm's trusted publishing and provenance work only from CI providers npm
@@ -79,7 +78,7 @@ releases use a token instead.
 `workflows/benchmark.yml` runs `js/scripts/bench-suite.ts` on
 one `depot-ubuntu-24.04-4` machine (4 CPUs, 16 GB): the three specs in
 `benchmarks/` and fifteen models from the pinned corpora, 1
-thousand to 724 thousand distinct states, listed in `bench-suite.json`. The
+thousand to 724 thousand distinct states, listed in `js/scripts/bench-suite.json`. The
 checkers:
 
 | Checker | What runs | Pinned by |
@@ -87,10 +86,11 @@ checkers:
 | `tlc`, `tlc-auto` | TLC 1.8.0 on Temurin JDK 21, one worker and one per core | `TLC_COMMIT` in the workflow; Ant and the JDK in `bootstrap.sh` |
 | `tla-ts` | tla-ts 0.0.10 under Node | `scripts/ci/tla-ts/package-lock.json` |
 | `tla-rs` | tla-rs 0.24.11 (crate `tla-checker`), built with Rust 1.99.1 | the workflow's `cargo install --locked`; Rust in `bootstrap.sh` |
-| `tla-next` | TLA Next's compiled binary, from the commit the run checks out | |
+| `native`, `native-auto` | TLA Next's native Rust binary (`target/release/tla-next`), one worker and one per core | |
+| `tla-next` | TLA Next's standalone Bun executable (`js/dist/tla-next`), embedding the native engine | |
 | `tla-next-aot` | TLA Next compiled ahead of time by Bun (`build-binary.ts --aot`), embedding the native engine | the Bun canary in `bootstrap.sh` (`bun-canary`) |
-| `tla-next-node` | `dist/cli.js` under Node, as an npm user runs it | |
-| `tla-next-bun` | `dist/cli.js` under Bun, off by default | |
+| `tla-next-node` | `js/dist/cli.js` under Node, as an npm user runs it | |
+| `tla-next-bun` | `js/dist/cli.js` under Bun, off by default | |
 
 TLC 1.8.0 is a pre-release whose jar is rebuilt nightly, so it can't be pinned
 by checksum. The workflow builds it with Ant from the `tlaplus/tlaplus` commit
@@ -109,16 +109,12 @@ TLC fails on a model with no recorded TLC result (`expected.json`) to check
 against.
 
 Run it by hand from the Depot dashboard or with
-`depot ci dispatch --repo williamwmarx/prove-it --workflow benchmark.yml --ref main`
-and its inputs as repeated `--input key=value`: `runs`, `filter`, `checkers`
-and `timeout`. The run's summary has the
+`depot ci dispatch --repo erdos-ai/tla-next --workflow benchmark.yml --ref main`
+and its inputs as repeated `--input key=value`: `runs`, `filter`, `checkers`,
+`suite`, `runner`, and `timeout`. The run's summary has the
 table, and its artifact the JSON with every run. A full run takes about half
 an hour.
 
 To bump a checker, change its pin (`TLC_COMMIT`, the lockfile, the crate
 version, or a URL and sha256 in `bootstrap.sh`) and run the benchmark once by
-hand. Other
-TLA+ tools were left out: Apalache and Quint check symbolically or a different
-language, PlusPy and Spectacle explore behaviors without a command-line model
-checker that reports TLC's counts, and the remaining Rust, Go and C checkers on
-GitHub have a handful of stars.
+hand.

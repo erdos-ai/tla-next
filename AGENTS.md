@@ -1,6 +1,6 @@
 # TLA Next
 
-TLA Next is a dependency-free, blazingly fast replacement for the entire TLA+ toolkit. The goal is to make formal verification fast, portable, and frictionless enough for agents and engineers iterating rapidly.
+TLA Next (`tla-next`) is a dependency-free, blazingly fast replacement for the entire TLA+ toolkit. The goal is to make formal verification fast, portable, and frictionless enough for agents and engineers iterating rapidly.
 
 ## North Star
 
@@ -22,7 +22,7 @@ People and agents trust a verifier's verdict without re-deriving it, so a wrong 
 ## Principles
 
 - **Build for the long run.** Judge a change by whether it improves the architecture, not by how small its diff is.
-- **Rust owns the product.** Do not add new logic to TypeScript beyond the thin JS/WASM wrapper.
+- **Rust owns the product.** Do not add new logic to TypeScript beyond the thin JS/WASM wrapper in `js/`.
 - **No timeouts.** A check runs until it finishes or the user stops it.
 - **Minimal comments.** Only comment on a constraint the code cannot express.
 - **Minimal docs.** Do not write session diaries, handoff notes, or docs that duplicate what the codebase already shows. Git history holds the record.
