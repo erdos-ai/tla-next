@@ -167,39 +167,112 @@ impl<'a> Marks<'a> {
                     .map(|edge| graph.edges[edge]),
             ),
         }
-        marked.sort_unstable();
+        if marked.len() > SMALL_MARKED {
+            marked.sort_unstable();
+        }
     }
 
-    fn taken(&self, graph: &LiveGraph<'_>, edge: usize, marked: &[u32]) -> Option<bool> {
+    /// Whether the step was taken, from the successors marked from its state where another step
+    /// from it reaches the same state, else from its own mark.
+    fn taken(
+        &self,
+        graph: &LiveGraph<'_>,
+        edge: usize,
+        marked: &[u32],
+        is_repeated: bool,
+    ) -> Option<bool> {
         match self {
             Marks::Unknown => None,
             Marks::All => Some(true),
-            _ => Some(marked.binary_search(&graph.edges[edge]).is_ok()),
+            _ if is_repeated => Some(is_marked(marked, graph.edges[edge])),
+            _ => Some(self.is_edge_marked(edge)),
+        }
+    }
+
+    fn is_edge_marked(&self, edge: usize) -> bool {
+        match *self {
+            Marks::Unknown => false,
+            Marks::All => true,
+            Marks::Labels { actions, labels } => {
+                actions.get(labels[edge] as usize).copied().unwrap_or(false)
+            }
+            Marks::Pieces {
+                pieces,
+                width,
+                byte,
+                mask,
+            } => pieces[edge * width + byte] & mask != 0,
         }
     }
 }
 
+/// Whether two of the steps from an expanded state reach the same state.
+fn is_target_repeated(graph: &LiveGraph<'_>, index: usize, sorted: &mut Vec<u32>) -> bool {
+    let start = graph.edge_offsets[index] as usize;
+    let targets = &graph.edges[start..graph.edge_offsets[index + 1] as usize];
+    if targets.len() <= 32 {
+        return (1..targets.len()).any(|at| targets[..at].contains(&targets[at]));
+    }
+    sorted.clear();
+    sorted.extend_from_slice(targets);
+    sorted.sort_unstable();
+    sorted.windows(2).any(|pair| pair[0] == pair[1])
+}
+
+fn repeated_targets(graph: &LiveGraph<'_>) -> Vec<bool> {
+    let mut sorted = Vec::new();
+    (0..graph.expanded)
+        .map(|index| is_target_repeated(graph, index, &mut sorted))
+        .collect()
+}
+
+// The successors marked from a state, as `Marks::successors` leaves them: sorted where there are
+// more than a few.
+const SMALL_MARKED: usize = 16;
+
+fn is_marked(marked: &[u32], target: u32) -> bool {
+    if marked.len() > SMALL_MARKED {
+        marked.binary_search(&target).is_ok()
+    } else {
+        marked.contains(&target)
+    }
+}
+
 impl Taken {
-    fn of(
+    fn of<'r>(
         graph: &LiveGraph<'_>,
         is_next: bool,
         split: Option<&Split>,
         piece: Option<u32>,
         threads: usize,
+        repeated: impl FnOnce() -> &'r [bool],
     ) -> Option<Taken> {
         match Marks::of(graph, is_next, split, piece) {
             Marks::Unknown => None,
             Marks::All => Some(Taken::All),
-            marks => Some(Self::of_steps(graph, marks, threads)),
+            marks => Some(Self::of_steps(graph, marks, threads, repeated())),
         }
     }
 
-    fn of_steps(graph: &LiveGraph<'_>, marks: Marks<'_>, threads: usize) -> Taken {
+    fn of_steps(
+        graph: &LiveGraph<'_>,
+        marks: Marks<'_>,
+        threads: usize,
+        repeated: &[bool],
+    ) -> Taken {
         let mut answers = vec![false; graph.edges.len()];
         let of_states = |states: std::ops::Range<usize>, answers: &mut [bool]| {
             let first = graph.edge_offsets[states.start] as usize;
             let mut marked = Vec::new();
             for index in states {
+                if !repeated[index] {
+                    let steps =
+                        graph.edge_offsets[index] as usize..graph.edge_offsets[index + 1] as usize;
+                    for edge in steps {
+                        answers[edge - first] = marks.is_edge_marked(edge);
+                    }
+                    continue;
+                }
                 marks.successors(graph, index, &mut marked);
                 if marked.is_empty() {
                     continue;
@@ -207,7 +280,7 @@ impl Taken {
                 let steps =
                     graph.edge_offsets[index] as usize..graph.edge_offsets[index + 1] as usize;
                 for edge in steps {
-                    answers[edge - first] = marked.binary_search(&graph.edges[edge]).is_ok();
+                    answers[edge - first] = is_marked(&marked, graph.edges[edge]);
                 }
             }
         };
@@ -677,6 +750,112 @@ fn on_helpers<T: Default + Send>(
     parts
 }
 
+/// Each member's answers from the helpers' parts, the pieces `pieces` gives of each in turn
+/// across the parts: joined on up to `threads` threads, a share of the members each.
+fn join_parts<T: Sync>(
+    parts: &[Vec<T>],
+    members: usize,
+    threads: usize,
+    pieces: impl Fn(&T) -> [&[u8]; 2] + Sync,
+) -> Vec<Vec<u8>> {
+    let join = |member: usize| {
+        let length = parts
+            .iter()
+            .filter_map(|part| part.get(member))
+            .map(|part| pieces(part).iter().map(|piece| piece.len()).sum::<usize>())
+            .sum();
+        let mut answers = Vec::with_capacity(length);
+        for piece in 0..2 {
+            for part in parts.iter().filter_map(|part| part.get(member)) {
+                answers.extend_from_slice(pieces(part)[piece]);
+            }
+        }
+        answers
+    };
+    if threads < 2 || members < 2 {
+        return (0..members).map(join).collect();
+    }
+    let share = members.div_ceil(threads);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..members)
+            .step_by(share)
+            .map(|first| {
+                let join = &join;
+                scope.spawn(move || {
+                    (first..(first + share).min(members))
+                        .map(join)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+/// The actions of TLC's that an ENABLED's steps are of, as a mask of their labels.
+fn actions_mask(steps: &EnabledSteps, words: usize) -> Vec<u64> {
+    match &steps.actions {
+        Some(actions) => (0..words)
+            .map(|word| {
+                (0..64)
+                    .filter(|bit| actions.get(word * 64 + bit) == Some(&true))
+                    .fold(0, |mask, bit| mask | 1 << bit)
+            })
+            .collect(),
+        None => vec![u64::MAX; words],
+    }
+}
+
+/// ENABLED of each mask's actions from the steps: whether a step from a state changes one of
+/// them, unknown where the state's steps are not all taken or failed to compare. On up to
+/// `threads` threads where there are enough states to share.
+fn changed_answers(
+    graph: &LiveGraph<'_>,
+    changed: &Changes,
+    words: usize,
+    masks: &[Vec<u64>],
+    threads: usize,
+) -> Vec<Vec<u8>> {
+    const SHARED_STATES: usize = 1 << 16;
+    let (actions, failed) = (&changed.actions, &changed.failed);
+    let fill = |first: usize, parts: Vec<&mut [u8]>| {
+        for (mask, answers) in masks.iter().zip(parts) {
+            for (at, answer) in answers.iter_mut().enumerate() {
+                let index = first + at;
+                if index < graph.expanded && graph.partial != Some(index) && !failed[index] {
+                    let row = &actions[index * words..(index + 1) * words];
+                    *answer = u8::from(row.iter().zip(mask).any(|(row, mask)| row & mask != 0));
+                }
+            }
+        }
+    };
+    let mut all: Vec<Vec<u8>> = masks.iter().map(|_| vec![UNKNOWN; graph.count]).collect();
+    if threads < 2 || graph.count < SHARED_STATES {
+        fill(0, all.iter_mut().map(|answers| &mut answers[..]).collect());
+        return all;
+    }
+    let share = graph.count.div_ceil(threads);
+    let mut chunks: Vec<_> = all
+        .iter_mut()
+        .map(|answers| answers.chunks_mut(share))
+        .collect();
+    std::thread::scope(|scope| {
+        for part in 0..graph.count.div_ceil(share) {
+            let parts: Vec<&mut [u8]> = chunks.iter_mut().filter_map(Iterator::next).collect();
+            let fill = &fill;
+            scope.spawn(move || fill(part * share, parts));
+        }
+    });
+    all
+}
+
 struct Changes {
     values: Vec<Id>,
     actions: Vec<u64>,
@@ -723,7 +902,10 @@ pub fn answer_atoms(
         differs: false,
     };
     let mut tables = Vec::with_capacity(atoms.len());
+    let repeated_once = std::cell::OnceCell::new();
+    let repeated = || repeated_once.get_or_init(|| repeated_targets(graph));
     let mut changes: HashMap<SubscriptKey, Changes> = HashMap::new();
+    let mut from_steps: HashMap<usize, Vec<u8>> = HashMap::new();
     let mut pending: HashMap<usize, Table> = HashMap::new();
     let words = graph
         .labels
@@ -868,6 +1050,83 @@ pub fn answer_atoms(
                     unknown: Some(reason.clone()),
                     prints,
                 },
+                // Consecutive state predicates the helpers answer are answered together, each helper
+                // evaluating them all on its states.
+                Atom::State(_) if is_shared => {
+                    let group: Vec<usize> = (position..atoms.len())
+                        .take_while(|&at| {
+                            at == position
+                                || matches!(atoms[at], Atom::State(_))
+                                    && graph.asked.is_none_or(|asked| asked.get(at) == Some(&true))
+                                    && diameter_atoms.get(at) != Some(&true)
+                        })
+                        .collect();
+                    let evals: Vec<&Eval> = group
+                        .iter()
+                        .map(|&at| match &atoms[at] {
+                            Atom::State(eval) => eval,
+                            _ => unreachable!("a state atom of the group"),
+                        })
+                        .collect();
+                    let froms: Vec<usize> = group
+                        .iter()
+                        .map(|&at| {
+                            known
+                                .get(at)
+                                .and_then(Option::as_ref)
+                                .map_or(0, |known| known.len().min(graph.count))
+                        })
+                        .collect();
+                    let (evals, froms) = (&evals, &froms);
+                    let parts: Vec<Vec<Vec<u8>>> = if froms.iter().any(|&from| from < graph.count) {
+                        on_helpers(
+                            evaluator.machine,
+                            helpers,
+                            graph,
+                            graph.count,
+                            |index| froms.iter().filter(|&&from| index >= from).count(),
+                            |run, index, answers: &mut Vec<Vec<u8>>| {
+                                if answers.is_empty() {
+                                    answers.resize_with(evals.len(), Vec::new);
+                                }
+                                for ((&eval, &from), answers) in
+                                    evals.iter().zip(froms).zip(answers.iter_mut())
+                                {
+                                    if index >= from {
+                                        answers.push(run.state(index, eval));
+                                    }
+                                }
+                            },
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let mut own = None;
+                    for (member, &at) in group.iter().enumerate() {
+                        let mut answers = Vec::with_capacity(graph.count);
+                        if let Some(Some(known)) = known.get(at) {
+                            answers.extend_from_slice(&known[..froms[member]]);
+                        }
+                        for part in parts.iter().filter_map(|part| part.get(member)) {
+                            answers.extend_from_slice(part);
+                        }
+                        if let Some(Some(known)) = known.get_mut(at) {
+                            known.clone_from(&answers);
+                        }
+                        let table = Table {
+                            answers,
+                            is_from_steps: false,
+                            unknown: None,
+                            prints: Vec::new(),
+                        };
+                        if at == position {
+                            own = Some(table);
+                        } else {
+                            pending.insert(at, table);
+                        }
+                    }
+                    own.expect("the atom's own table")
+                }
                 Atom::State(eval) => {
                     let known = known.get_mut(position).and_then(Option::as_mut);
                     let from = known
@@ -971,6 +1230,8 @@ pub fn answer_atoms(
                             if answers.is_empty() {
                                 answers.resize_with(members.len(), Default::default);
                             }
+                            let is_repeated = index < graph.expanded
+                                && is_target_repeated(graph, index, &mut run.marked);
                             for (member, (steps, stutters)) in
                                 members.iter().zip(answers.iter_mut())
                             {
@@ -984,13 +1245,14 @@ pub fn answer_atoms(
                                 if index < graph.expanded {
                                     let start = graph.edge_offsets[index] as usize;
                                     let end = graph.edge_offsets[index + 1] as usize;
-                                    if is_asked {
+                                    if is_asked && is_repeated {
                                         marks.successors(graph, index, &mut run.marked);
                                     }
                                     for edge in start..end {
                                         steps.push(if is_asked {
                                             let next = graph.edges[edge] as usize;
-                                            let taken = marks.taken(graph, edge, &run.marked);
+                                            let taken =
+                                                marks.taken(graph, edge, &run.marked, is_repeated);
                                             run.action(action, subscript, index, next, taken)
                                         } else {
                                             UNKNOWN
@@ -1005,15 +1267,11 @@ pub fn answer_atoms(
                             }
                         },
                     );
+                    let joined = join_parts(&parts, group.len(), helpers.len(), |part| {
+                        [&part.0[..], &part.1[..]]
+                    });
                     let mut own = None;
-                    for (member, &at) in group.iter().enumerate() {
-                        let mut answers = Vec::with_capacity(graph.edges.len() + graph.count);
-                        for part in parts.iter().filter_map(|part| part.get(member)) {
-                            answers.extend_from_slice(&part.0);
-                        }
-                        for part in parts.iter().filter_map(|part| part.get(member)) {
-                            answers.extend_from_slice(&part.1);
-                        }
+                    for (&at, answers) in group.iter().zip(joined) {
                         let table = Table {
                             answers,
                             is_from_steps: false,
@@ -1042,7 +1300,16 @@ pub fn answer_atoms(
                         .as_ref()
                         .map(|eval| (Subscript::of(graph, eval, slots.as_deref()), eval));
                     let taken = (!is_collecting)
-                        .then(|| Taken::of(graph, *is_next, split.as_ref(), *piece, helpers.len()))
+                        .then(|| {
+                            Taken::of(
+                                graph,
+                                *is_next,
+                                split.as_ref(),
+                                *piece,
+                                helpers.len(),
+                                || &repeated()[..],
+                            )
+                        })
                         .flatten();
                     // The checker asks about no step from a state where the ENABLED of the action's
                     // fairness is false, and the interpreter answers any it does; where the atom
@@ -1055,11 +1322,27 @@ pub fn answer_atoms(
                     let is_asked =
                         |index: usize| disabled.is_none_or(|answers| answers[index] != 0);
                     let mut answers = Vec::with_capacity(graph.edges.len() + graph.count);
+                    // Where the steps the search took answer the action and its subscript is the
+                    // whole state, a step is unchanged just where it stays, evaluating nothing.
+                    let is_state_subscript = matches!(subscript, Some((Subscript::State, _)));
+                    let from_steps = taken.as_ref().filter(|_| {
+                        !is_live_checked
+                            && (subscript.is_none() || is_state_subscript)
+                            && evaluator.machine.output.is_empty()
+                    });
                     for index in 0..graph.expanded {
                         let start = graph.edge_offsets[index] as usize;
                         let end = graph.edge_offsets[index + 1] as usize;
                         if !is_asked(index) {
                             answers.resize(answers.len() + end - start, UNKNOWN);
+                            continue;
+                        }
+                        if let Some(taken) = from_steps {
+                            answers.extend((start..end).map(|edge| {
+                                let is_unchanged =
+                                    is_state_subscript && graph.edges[edge] as usize == index;
+                                u8::from(!is_unchanged && taken.at(edge))
+                            }));
                             continue;
                         }
                         for edge in start..end {
@@ -1090,7 +1373,13 @@ pub fn answer_atoms(
                             keep_printed(evaluator.machine, &mut prints, edge);
                         }
                     }
-                    for index in 0..graph.count {
+                    let is_stutter_unchanged = from_steps.is_some() && is_state_subscript;
+                    if is_stutter_unchanged {
+                        answers.extend(
+                            (0..graph.count).map(|index| if is_asked(index) { 0 } else { UNKNOWN }),
+                        );
+                    }
+                    for index in (0..graph.count).filter(|_| !is_stutter_unchanged) {
                         answers.push(if is_asked(index) {
                             evaluator.action(&mut values, action, subscript, index, index, None)
                         } else {
@@ -1157,33 +1446,62 @@ pub fn answer_atoms(
                             }
                         })
                     });
-                    let mask: Vec<u64> = match steps.and_then(|steps| steps.actions.as_ref()) {
-                        Some(actions) => (0..words)
-                            .map(|word| {
-                                (0..64)
-                                    .filter(|bit| actions.get(word * 64 + bit) == Some(&true))
-                                    .fold(0, |mask, bit| mask | 1 << bit)
-                            })
-                            .collect(),
-                        None => vec![u64::MAX; words],
-                    };
-                    let mut answers: Vec<u8> = (0..graph.count)
-                        .map(|index| match (steps, &mut changed) {
-                            (Some(steps), Some(changed))
-                                if index < graph.expanded && graph.partial != Some(index) =>
+                    let mut answers;
+                    if let (Some(steps), Some(changed)) = (steps, &mut changed) {
+                        answers = match from_steps.remove(&position) {
+                            Some(answers) => answers,
+                            None => {
+                                // The later ENABLED of the same subscript's steps are answered
+                                // from them at once, but for the states whose steps failed to
+                                // compare, which each evaluates in its turn.
+                                let group: Vec<(usize, &EnabledSteps)> = (position..atoms.len())
+                                    .filter_map(|at| match &atoms[at] {
+                                        _ if at == position => Some((at, steps)),
+                                        Atom::Enabled {
+                                            steps: Some(other), ..
+                                        } if !is_diameter_read
+                                            && other.key == steps.key
+                                            && (other.actions.is_none()
+                                                || graph.labels.is_some())
+                                            && graph.asked.is_none_or(|asked| {
+                                                asked.get(at) == Some(&true)
+                                            })
+                                            && diameter_atoms.get(at) != Some(&true) =>
+                                        {
+                                            Some((at, other))
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect();
+                                let masks: Vec<Vec<u64>> = group
+                                    .iter()
+                                    .map(|&(_, steps)| actions_mask(steps, words))
+                                    .collect();
+                                let mut all =
+                                    changed_answers(graph, changed, words, &masks, helpers.len())
+                                        .into_iter();
+                                let own = all.next().expect("the atom's own answers");
+                                for (&(at, _), answers) in group.iter().skip(1).zip(all) {
+                                    from_steps.insert(at, answers);
+                                }
+                                own
+                            }
+                        };
+                        if changed.failed.contains(&true) {
+                            for (index, answer) in answers[..graph.expanded].iter_mut().enumerate()
                             {
-                                if changed.failed[index] {
-                                    evaluator.enabled_from_steps(&mut changed.values, steps, index)
-                                } else {
-                                    let row = &changed.actions[index * words..(index + 1) * words];
-                                    u8::from(
-                                        row.iter().zip(&mask).any(|(row, mask)| row & mask != 0),
-                                    )
+                                if graph.partial != Some(index) && changed.failed[index] {
+                                    *answer = evaluator.enabled_from_steps(
+                                        &mut changed.values,
+                                        steps,
+                                        index,
+                                    );
                                 }
                             }
-                            _ => UNKNOWN,
-                        })
-                        .collect();
+                        }
+                    } else {
+                        answers = vec![UNKNOWN; graph.count];
+                    }
                     match run {
                         Ok(eval) if is_shared && answers.contains(&UNKNOWN) => {
                             let asked = &answers;

@@ -724,7 +724,12 @@ pub fn check_with_spill(
             graph,
             answers: &answers,
         };
-        let verdict = if !is_effectful && graph.diameters.is_none() && threads > 1 {
+        let whole = (!is_effectful)
+            .then(|| checker::check_whole(&mut checker, &source, &properties, threads))
+            .flatten();
+        let verdict = if let Some(verdict) = whole {
+            verdict
+        } else if !is_effectful && graph.diameters.is_none() && threads > 1 {
             checker::check_shared(
                 &mut checker,
                 &|| build().map(|built| built.0),

@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
+mod fast;
+mod parallel;
 pub(crate) mod trace;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,6 +21,7 @@ const SUCCESSOR_CAPACITY: usize = 16;
 const SCC_MARKER: i64 = -42;
 const UNVISITED: i64 = -1;
 const MAXIMUM_LINK: i64 = 0x7fff_ffff;
+const UNWRITTEN_LINK: i64 = i32::MIN as i64;
 const UNKNOWN_RESULT: u8 = 0;
 const KNOWN_FALSE: u8 = 1;
 const KNOWN_TRUE: u8 = 2;
@@ -111,29 +114,46 @@ impl StepResults {
         }
     }
 
+    pub(super) fn words_len(count: usize, stride: usize) -> Option<usize> {
+        if stride >= 64 {
+            count.checked_mul(stride / 64)
+        } else {
+            Some(count.div_ceil(64 / stride))
+        }
+    }
+
+    pub(super) fn bit_position(stride: usize, row: usize, id: usize) -> (usize, usize) {
+        if stride >= 64 {
+            (row * (stride / 64) + id / 64, id % 64)
+        } else {
+            let per_word = 64 / stride;
+            (row / per_word, (row % per_word) * stride + id)
+        }
+    }
+
     fn add(&mut self, count: usize) -> usize {
         let first = self.count;
-        self.count += count;
-        let length = (self.count * self.stride).div_ceil(64);
+        self.count = self.count.checked_add(count).expect("step result count");
+        let length = Self::words_len(self.count, self.stride).expect("step result words");
         self.checked.resize(length, 0);
         self.values.resize(length, 0);
         first
     }
 
     fn is_checked(&self, row: usize, id: usize) -> bool {
-        let bit = row * self.stride + id;
-        self.checked[bit / 64] >> (bit % 64) & 1 == 1
+        let (word, shift) = Self::bit_position(self.stride, row, id);
+        self.checked[word] >> shift & 1 == 1
     }
 
     fn set(&mut self, row: usize, id: usize, value: bool) {
-        let bit = row * self.stride + id;
-        self.checked[bit / 64] |= 1 << (bit % 64);
-        self.values[bit / 64] |= u64::from(value) << (bit % 64);
+        let (word, shift) = Self::bit_position(self.stride, row, id);
+        self.checked[word] |= 1 << shift;
+        self.values[word] |= u64::from(value) << shift;
     }
 
     fn value(&self, row: usize, id: usize) -> bool {
-        let bit = row * self.stride + id;
-        self.values[bit / 64] >> (bit % 64) & 1 == 1
+        let (word, shift) = Self::bit_position(self.stride, row, id);
+        self.values[word] >> shift & 1 == 1
     }
 
     fn word(&self, row: usize, word: usize) -> u64 {
@@ -147,38 +167,44 @@ impl StepResults {
     }
 
     fn word_of(bits: &[u64], stride: usize, row: usize, word: usize) -> u64 {
-        let bit = row * stride;
         if stride >= 64 {
-            bits[bit / 64 + word]
+            bits[row * (stride / 64) + word]
         } else {
-            bits[bit / 64] >> (bit % 64) & ((1 << stride) - 1)
+            let (at, shift) = Self::bit_position(stride, row, 0);
+            bits[at] >> shift & ((1 << stride) - 1)
         }
     }
 
     fn copy_row(&mut self, row: usize, from: &StepResults, from_row: usize) {
-        let (bit, from_bit) = (row * self.stride, from_row * from.stride);
         if self.stride >= 64 {
             let words = self.stride / 64;
+            let (dst, src) = (row * words, from_row * words);
             for word in 0..words {
-                self.checked[bit / 64 + word] = from.checked[from_bit / 64 + word];
-                self.values[bit / 64 + word] = from.values[from_bit / 64 + word];
+                self.checked[dst + word] = from.checked[src + word];
+                self.values[dst + word] = from.values[src + word];
             }
             return;
         }
+        let (dst_word, dst_shift) = Self::bit_position(self.stride, row, 0);
+        let (src_word, src_shift) = Self::bit_position(from.stride, from_row, 0);
         let mask = (1 << self.stride) - 1;
-        let read = |words: &[u64]| words[from_bit / 64] >> (from_bit % 64) & mask;
-        self.checked[bit / 64] |= read(&from.checked) << (bit % 64);
-        self.values[bit / 64] |= read(&from.values) << (bit % 64);
+        let read = |words: &[u64]| words[src_word] >> src_shift & mask;
+        self.checked[dst_word] |= read(&from.checked) << dst_shift;
+        self.values[dst_word] |= read(&from.values) << dst_shift;
     }
 
     fn copy_rows(&mut self, row: usize, from: &StepResults) {
-        let (start, length) = (row * self.stride, from.count * from.stride);
-        let (first, shift) = (start / 64, start % 64);
-        let words = length.div_ceil(64);
+        let (first, shift) = Self::bit_position(self.stride, row, 0);
+        let words = Self::words_len(from.count, from.stride).expect("step result words");
+        let tail_bits = if from.stride >= 64 {
+            0
+        } else {
+            (from.count % (64 / from.stride)) * from.stride
+        };
         let copy = |into: &mut [u64], bits: &[u64]| {
             for (at, &word) in bits[..words].iter().enumerate() {
-                let word = if at + 1 == words && length % 64 != 0 {
-                    word & ((1 << (length % 64)) - 1)
+                let word = if at + 1 == words && tail_bits != 0 {
+                    word & ((1 << tail_bits) - 1)
                 } else {
                     word
                 };
@@ -198,6 +224,34 @@ impl StepResults {
             mask[id / 64] |= 1 << (id % 64);
         }
         mask
+    }
+}
+
+/// The step results a search for a cycle reads: those shared by the checkers of a search, then a
+/// checker's own.
+#[derive(Clone, Copy)]
+struct Steps<'s> {
+    shared: Option<&'s StepResults>,
+    own: &'s StepResults,
+}
+
+impl Steps<'_> {
+    fn shared_rows(&self) -> usize {
+        self.shared.map_or(0, |shared| shared.count)
+    }
+
+    fn value(&self, row: usize, id: usize) -> bool {
+        match self.shared {
+            Some(shared) if row < shared.count => shared.value(row, id),
+            _ => self.own.value(row - self.shared_rows(), id),
+        }
+    }
+
+    fn word(&self, row: usize, word: usize) -> u64 {
+        match self.shared {
+            Some(shared) if row < shared.count => shared.word(row, word),
+            _ => self.own.word(row - self.shared_rows(), word),
+        }
     }
 }
 
@@ -690,7 +744,12 @@ impl Checker {
     }
 
     fn add_steps(&mut self, count: usize) -> usize {
-        self.shared_rows() + self.steps.add(count)
+        let own = self.steps.add(count);
+        let shared = self.shared_rows();
+        let _ = shared
+            .checked_add(self.steps.count)
+            .expect("step row count overflow");
+        shared + own
     }
 
     fn is_step_complete(&self, row: usize, mask: &[u64]) -> bool {
@@ -700,17 +759,10 @@ impl Checker {
         }
     }
 
-    fn step_value(&self, row: usize, id: usize) -> bool {
-        match &self.shared {
-            Some(shared) if row < shared.steps.count => shared.steps.value(row, id),
-            _ => self.steps.value(row - self.shared_rows(), id),
-        }
-    }
-
-    fn step_word(&self, row: usize, word: usize) -> u64 {
-        match &self.shared {
-            Some(shared) if row < shared.steps.count => shared.steps.word(row, word),
-            _ => self.steps.word(row - self.shared_rows(), word),
+    fn steps_view(&self) -> Steps<'_> {
+        Steps {
+            shared: self.shared.as_ref().map(|shared| &shared.steps),
+            own: &self.steps,
         }
     }
 
@@ -727,18 +779,24 @@ impl Checker {
             .filter(|shared| shared.count > 0)
         else {
             let first = steps.add(set.len());
-            rows.extend((first..first + set.len()).map(|row| row as u32));
+            rows.extend(
+                (first..first + set.len())
+                    .map(|row| u32::try_from(row).expect("step row index fits in u32")),
+            );
             return;
         };
         for step in set {
             let position = graph.position(step.slot);
             if shared.is_complete(position, needed) {
-                rows.push(position as u32);
+                rows.push(u32::try_from(position).expect("step row index fits in u32"));
                 continue;
             }
             let row = steps.add(1);
             steps.copy_row(row, shared, position);
-            rows.push((shared.count + row) as u32);
+            rows.push(
+                u32::try_from(shared.count.checked_add(row).expect("step row index"))
+                    .expect("step row index fits in u32"),
+            );
         }
     }
 
@@ -843,7 +901,7 @@ impl Checker {
     ) -> Result<u32, Declined> {
         let row = self.add_steps(1);
         self.check_step(source, behavior, state, step, row)?;
-        Ok(row as u32)
+        Ok(u32::try_from(row).expect("step row index fits in u32"))
     }
 
     fn check_state(
@@ -1161,7 +1219,10 @@ impl Checker {
             if is_effectful {
                 rows.clear();
                 let first = self.add_steps(set.len());
-                rows.extend((first..first + set.len()).map(|row| row as u32));
+                rows.extend(
+                    (first..first + set.len())
+                        .map(|row| u32::try_from(row).expect("step row index fits in u32")),
+                );
             }
             if is_effectful || !self.behaviors[behavior].is_covered {
                 self.check_steps(source, behavior, state, &set, &rows)?;
@@ -1403,48 +1464,12 @@ impl Checker {
         Ok(())
     }
 
-    /// The shortest path from an initial node to the node, last node first, as TLC's getPath
-    /// finds it.
     fn path(&self, behavior: usize, target: u32) -> Result<Vec<u32>, Declined> {
-        let graph = &self.behaviors[behavior];
-        if graph.initial.contains(&target) {
-            return Ok(vec![target]);
-        }
-        let is_tableau = self.tableau(behavior).is_some();
-        let mut parents: IntegerMap<u32, u32> = IntegerMap::default();
-        let mut queue = Vec::new();
-        for &node in &graph.initial {
-            if !graph.is_written(node) {
-                continue;
-            }
-            queue.push(node);
-            parents.insert(node, NO_NODE);
-        }
-        let mut position = 0;
-        while position < queue.len() {
-            let current = queue[position];
-            position += 1;
-            for &[next, _] in graph.successors(current)?.iter() {
-                if next == current && is_tableau {
-                    continue;
-                }
-                if next == target {
-                    let mut path = vec![target];
-                    let mut node = current;
-                    while node != NO_NODE {
-                        path.push(node);
-                        node = parents.get(&node).copied().unwrap_or(NO_NODE);
-                    }
-                    return Ok(path);
-                }
-                if !graph.is_written(next) || parents.contains_key(&next) {
-                    continue;
-                }
-                parents.insert(next, current);
-                queue.push(next);
-            }
-        }
-        Err(Declined::from("a liveness trace TLC couldn't re-create"))
+        path(
+            &self.behaviors[behavior],
+            self.tableau(behavior).is_some(),
+            target,
+        )
     }
 
     pub fn branches(&self) -> usize {
@@ -1575,28 +1600,43 @@ impl Checker {
         self.first_violation().1
     }
 
-    fn first_violation(&self) -> (usize, Result<Option<Violation>, Declined>) {
-        for behavior in 0..self.behaviors.len() {
-            let solution = &self.solutions[self.behaviors[behavior].solution];
-            for model in &solution.models {
-                let found = match Search::new(self, behavior, model).find_lasso() {
-                    Ok(None) => continue,
-                    Ok(Some((prefix, cycle))) => {
-                        let loop_start = prefix.len();
-                        let mut path = prefix;
-                        path.extend(cycle);
-                        Ok(Some((
-                            path,
-                            loop_start,
-                            self.is_cycle_constrained[self.behaviors[behavior].solution],
-                        )))
-                    }
-                    Err(declined) => Err(declined),
-                };
-                return (self.global[behavior], found);
-            }
+    fn view(&self) -> View<'_> {
+        View {
+            terms: &self.terms,
+            solutions: &self.solutions,
+            behaviors: &self.behaviors,
+            steps: self.steps_view(),
+            is_cycle_constrained: &self.is_cycle_constrained,
         }
-        (self.behaviors.len(), Ok(None))
+    }
+
+    fn first_violation(&self) -> (usize, Result<Option<Violation>, Declined>) {
+        self.first_violation_on(1)
+    }
+
+    /// The first cycle of a behavior and model in their order, each searched on one of up to
+    /// `threads` threads, those past one found left unsearched.
+    fn first_violation_on(&self, threads: usize) -> (usize, Result<Option<Violation>, Declined>) {
+        let view = self.view();
+        let jobs: Vec<(usize, usize)> = (0..self.behaviors.len())
+            .flat_map(|behavior| {
+                let models = self.solutions[self.behaviors[behavior].solution]
+                    .models
+                    .len();
+                (0..models).map(move |model| (behavior, model))
+            })
+            .collect();
+        let found = parallel::first(jobs.len(), threads, |job| {
+            let (behavior, model) = jobs[job];
+            match view.violation(behavior, model) {
+                Ok(None) => None,
+                found => Some(found),
+            }
+        });
+        match found {
+            Some((job, found)) => (self.global[jobs[job].0], found),
+            None => (self.behaviors.len(), Ok(None)),
+        }
     }
 
     fn keep(&mut self, positions: Vec<usize>) {
@@ -1629,6 +1669,77 @@ impl Checker {
             behavior.read_consistency = reads.consistency;
             behavior.is_read = reads.is_read;
         }
+    }
+}
+
+/// The shortest path from an initial node to the node, last node first, as TLC's getPath finds
+/// it.
+fn path(graph: &Behavior, is_tableau: bool, target: u32) -> Result<Vec<u32>, Declined> {
+    if graph.initial.contains(&target) {
+        return Ok(vec![target]);
+    }
+    let mut parents: IntegerMap<u32, u32> = IntegerMap::default();
+    let mut queue = Vec::new();
+    for &node in &graph.initial {
+        if !graph.is_written(node) {
+            continue;
+        }
+        queue.push(node);
+        parents.insert(node, NO_NODE);
+    }
+    let mut position = 0;
+    while position < queue.len() {
+        let current = queue[position];
+        position += 1;
+        for &[next, _] in graph.successors(current)?.iter() {
+            if next == current && is_tableau {
+                continue;
+            }
+            if next == target {
+                let mut path = vec![target];
+                let mut node = current;
+                while node != NO_NODE {
+                    path.push(node);
+                    node = parents.get(&node).copied().unwrap_or(NO_NODE);
+                }
+                return Ok(path);
+            }
+            if !graph.is_written(next) || parents.contains_key(&next) {
+                continue;
+            }
+            parents.insert(next, current);
+            queue.push(next);
+        }
+    }
+    Err(Declined::from("a liveness trace TLC couldn't re-create"))
+}
+
+/// What a search for a cycle reads of a checker, which its threads share.
+#[derive(Clone, Copy)]
+struct View<'s> {
+    terms: &'s Terms,
+    solutions: &'s [Solution],
+    behaviors: &'s [Behavior],
+    steps: Steps<'s>,
+    is_cycle_constrained: &'s [bool],
+}
+
+impl View<'_> {
+    /// The lasso a behavior and a model find, if any: none as `Ok(None)`.
+    fn violation(&self, behavior: usize, model: usize) -> Result<Option<Violation>, Declined> {
+        let solution = self.behaviors[behavior].solution;
+        let model = &self.solutions[solution].models[model];
+        let found = if self.behaviors[behavior].nodes.len() < MAXIMUM_LINK as usize {
+            Search::<i32>::new(*self, behavior, model).find_lasso()?
+        } else {
+            Search::<i64>::new(*self, behavior, model).find_lasso()?
+        };
+        Ok(found.map(|(prefix, cycle)| {
+            let loop_start = prefix.len();
+            let mut path = prefix;
+            path.extend(cycle);
+            (path, loop_start, self.is_cycle_constrained[solution])
+        }))
     }
 }
 
@@ -2071,15 +2182,41 @@ fn edge_step(graph: &Graph<'_>, state: u32, edge: usize) -> Step {
     }
 }
 
-struct Search<'s> {
-    checker: &'s Checker,
-    index: usize,
+/// A node's link in the search for a cycle, as narrow as the number of nodes allows.
+trait Link: Copy {
+    fn of(link: i64) -> Self;
+    fn get(self) -> i64;
+}
+
+impl Link for i64 {
+    fn of(link: i64) -> Self {
+        link
+    }
+
+    fn get(self) -> i64 {
+        self
+    }
+}
+
+impl Link for i32 {
+    fn of(link: i64) -> Self {
+        link as i32
+    }
+
+    fn get(self) -> i64 {
+        i64::from(self)
+    }
+}
+
+struct Search<'s, L> {
+    steps: Steps<'s>,
     behavior: &'s Behavior,
+    edges: Option<&'s [[u32; 2]]>,
+    allowed_words: Vec<(usize, u64)>,
     solution: &'s Solution,
     model: &'s Model,
-    allowed: Vec<u64>,
     required: Vec<u64>,
-    links: Vec<i64>,
+    links: Vec<L>,
     components: Vec<u32>,
     members: Vec<u32>,
     member_marks: Vec<u32>,
@@ -2087,10 +2224,10 @@ struct Search<'s> {
     fulfilling: Vec<bool>,
 }
 
-impl<'s> Search<'s> {
-    fn new(checker: &'s Checker, behavior: usize, model: &'s Model) -> Self {
-        let graph = &checker.behaviors[behavior];
-        let solution = &checker.solutions[graph.solution];
+impl<'s, L: Link> Search<'s, L> {
+    fn new(view: View<'s>, behavior: usize, model: &'s Model) -> Self {
+        let graph = &view.behaviors[behavior];
+        let solution = &view.solutions[graph.solution];
         let node_count = graph.nodes.len();
         let fulfilling = solution
             .tableau
@@ -2100,28 +2237,42 @@ impl<'s> Search<'s> {
                 solution
                     .promises
                     .iter()
-                    .map(|&promise| checker.terms.is_fulfilling(&node.particle, promise))
+                    .map(|&promise| view.terms.is_fulfilling(&node.particle, promise))
             })
             .collect();
+        let allowed = view.steps.own.mask(
+            model
+                .eventually_always
+                .iter()
+                .map(|&position| graph.action_ids[position]),
+        );
         Self {
-            checker,
-            index: behavior,
+            steps: view.steps,
             behavior: graph,
+            edges: graph.edges.as_slice(),
+            allowed_words: allowed
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, mask)| mask != 0)
+                .collect(),
             solution,
             model,
-            allowed: checker.steps.mask(
-                model
-                    .eventually_always
-                    .iter()
-                    .map(|&position| graph.action_ids[position]),
-            ),
-            required: checker.steps.mask(
+            required: view.steps.own.mask(
                 model
                     .infinitely_often_actions
                     .iter()
                     .map(|&position| graph.action_ids[position]),
             ),
-            links: vec![UNVISITED; node_count],
+            links: (0..node_count as u32)
+                .map(|node| {
+                    L::of(if graph.is_written(node) {
+                        UNVISITED
+                    } else {
+                        UNWRITTEN_LINK
+                    })
+                })
+                .collect(),
             components: Vec::new(),
             members: Vec::new(),
             member_marks: vec![0; node_count],
@@ -2131,14 +2282,23 @@ impl<'s> Search<'s> {
     }
 
     fn is_action(&self, row: u32, position: usize) -> bool {
-        self.checker
-            .step_value(row as usize, self.behavior.action_ids[position])
+        self.steps
+            .value(row as usize, self.behavior.action_ids[position])
     }
 
     fn is_allowed(&self, row: u32) -> bool {
-        self.allowed.iter().enumerate().all(|(word, &mask)| {
-            mask == 0 || self.checker.step_word(row as usize, word) & mask == mask
-        })
+        self.allowed_words
+            .iter()
+            .all(|&(word, mask)| self.steps.word(row as usize, word) & mask == mask)
+    }
+
+    fn successors(&self, node: u32) -> Result<Cow<'s, [[u32; 2]]>, Declined> {
+        let Some(edges) = self.edges else {
+            return self.behavior.successors(node);
+        };
+        let start = self.behavior.edge_starts[node as usize];
+        let count = self.behavior.edge_counts[node as usize] as usize;
+        Ok(Cow::Borrowed(&edges[start..start + count]))
     }
 
     fn is_member(&self, node: u32) -> bool {
@@ -2170,22 +2330,29 @@ impl<'s> Search<'s> {
     }
 
     fn is_action_satisfied(&self) -> Result<bool, Declined> {
-        let mut satisfied = vec![0u64; self.required.len()];
+        let mut buffer = [0u64; 4];
+        let mut owned = Vec::new();
+        let satisfied: &mut [u64] = if self.required.len() <= buffer.len() {
+            &mut buffer[..self.required.len()]
+        } else {
+            owned.resize(self.required.len(), 0);
+            &mut owned
+        };
         let is_done = |satisfied: &[u64]| satisfied == self.required.as_slice();
-        if is_done(&satisfied) {
+        if is_done(satisfied) {
             return Ok(true);
         }
         for &node in &self.members {
-            for &[next, row] in self.behavior.successors(node)?.iter() {
+            for &[next, row] in self.successors(node)?.iter() {
                 if !self.is_member(next) || !self.is_allowed(row) {
                     continue;
                 }
                 for (word, (satisfied, mask)) in
                     satisfied.iter_mut().zip(&self.required).enumerate()
                 {
-                    *satisfied |= self.checker.step_word(row as usize, word) & mask;
+                    *satisfied |= self.steps.word(row as usize, word) & mask;
                 }
-                if is_done(&satisfied) {
+                if is_done(satisfied) {
                     return Ok(true);
                 }
             }
@@ -2196,7 +2363,7 @@ impl<'s> Search<'s> {
     fn check_component(&mut self, root: u32) -> Result<Option<Lasso>, Declined> {
         let top = self.components.pop().unwrap_or(root);
         if top == root && !self.is_stuttering(top)? {
-            self.links[top as usize] = MAXIMUM_LINK;
+            self.links[top as usize] = L::of(MAXIMUM_LINK);
             return Ok(None);
         }
         self.members.clear();
@@ -2205,7 +2372,7 @@ impl<'s> Search<'s> {
         loop {
             self.members.push(member);
             self.member_marks[member as usize] = self.mark;
-            self.links[member as usize] = MAXIMUM_LINK;
+            self.links[member as usize] = L::of(MAXIMUM_LINK);
             if member == root {
                 break;
             }
@@ -2256,7 +2423,8 @@ impl<'s> Search<'s> {
         let failed = || Declined::from("a liveness counterexample TLC failed to build");
         let behavior = self.behavior;
         let model = self.model;
-        let prefix = behavior.states_of(self.checker.path(self.index, root)?.into_iter().rev())?;
+        let is_tableau = self.solution.tableau.is_some();
+        let prefix = behavior.states_of(path(behavior, is_tableau, root)?.into_iter().rev())?;
         let mut cycle_stack: Vec<u32> = Vec::new();
         let mut seen: HashSet<u32> = HashSet::from([root]);
         let mut state_done = vec![false; model.infinitely_often_states.len()];
@@ -2286,7 +2454,7 @@ impl<'s> Search<'s> {
                 let mut unvisited = None;
                 let count_before_actions = remaining;
                 let mut taken = None;
-                for &[next, row] in behavior.successors(current)?.iter() {
+                for &[next, row] in self.successors(current)?.iter() {
                     if members_by_state.contains_key(&behavior.state(next)?) {
                         if !self.is_member(next) || !self.is_allowed(row) {
                             continue;
@@ -2369,7 +2537,7 @@ impl<'s> Search<'s> {
         let mut position = 0;
         loop {
             for &node in members_by_state.get(&state).map_or(&[][..], Vec::as_slice) {
-                for &[next, row] in behavior.successors(node)?.iter() {
+                for &[next, row] in self.successors(node)?.iter() {
                     if next == node || !self.is_allowed(row) {
                         continue;
                     }
@@ -2419,7 +2587,7 @@ impl<'s> Search<'s> {
                 let location = stack.pop().unwrap_or(0);
                 let node = stack.pop().unwrap_or(0) as u32;
                 if location == SCC_MARKER {
-                    if self.links[node as usize] == low_link
+                    if self.links[node as usize].get() == low_link
                         && let Some(lasso) = self.check_component(node)?
                     {
                         return Ok(Some(lasso));
@@ -2428,29 +2596,30 @@ impl<'s> Search<'s> {
                     stack.push(below.min(low_link));
                     continue;
                 }
-                if self.links[node as usize] != UNVISITED {
-                    stack.push(low_link.min(self.links[node as usize]));
+                if self.links[node as usize].get() != UNVISITED {
+                    stack.push(low_link.min(self.links[node as usize].get()));
                     continue;
                 }
-                self.links[node as usize] = counter;
+                self.links[node as usize] = L::of(counter);
                 stack.extend([low_link, i64::from(node), SCC_MARKER]);
                 self.components.push(node);
                 let mut next_low_link = counter;
                 counter += 1;
-                for &[next, row] in behavior.successors(node)?.iter() {
-                    if !behavior.is_written(next) {
+                for &[next, row] in self.successors(node)?.iter() {
+                    let link = self.links[next as usize].get();
+                    if link == UNWRITTEN_LINK {
                         continue;
                     }
                     if !self.is_allowed(row) {
-                        if self.links[next as usize] == UNVISITED {
+                        if link == UNVISITED {
                             queue.push(next);
                         }
                         continue;
                     }
-                    if self.links[next as usize] == UNVISITED {
+                    if link == UNVISITED {
                         stack.extend([i64::from(next), UNVISITED]);
                     } else {
-                        next_low_link = next_low_link.min(self.links[next as usize]);
+                        next_low_link = next_low_link.min(link);
                     }
                 }
                 stack.push(next_low_link);
@@ -2522,6 +2691,17 @@ pub fn accepted(
         state,
         path,
     })
+}
+
+/// The check of a complete search at once, on up to `threads` threads, where every answer it
+/// reads is in the engine's tables: none where it isn't, or the graphs don't suit it.
+pub fn check_whole(
+    checker: &mut Checker,
+    source: &Source<'_>,
+    properties: &[TermId],
+    threads: usize,
+) -> Option<Result<Verdict, Declined>> {
+    fast::check(checker, source, properties, threads)
 }
 
 pub fn check(

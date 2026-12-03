@@ -32,6 +32,19 @@ impl Default for Records {
 }
 
 impl Records {
+    pub(crate) fn from_vec(records: Vec<Record>) -> Self {
+        Self(Storage::Memory(records))
+    }
+
+    /// The records, where they are in memory.
+    pub(crate) fn as_slice(&self) -> Option<&[Record]> {
+        match &self.0 {
+            Storage::Memory(records) => Some(records),
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(_) => None,
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         match &self.0 {
             Storage::Memory(records) => records.len(),
@@ -89,12 +102,12 @@ impl Records {
 #[cfg(not(target_arch = "wasm32"))]
 mod disk {
     use super::{Cow, Declined, PathBuf, Range, Record};
-    use std::cell::RefCell;
     use std::collections::hash_map::RandomState;
     use std::fs::{File, OpenOptions};
     use std::hash::{BuildHasher, Hasher};
     use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
     use std::path::Path;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     pub(super) const PAGE: usize = 4096;
     const WIDTH: usize = size_of::<Record>();
@@ -102,7 +115,7 @@ mod disk {
     pub(super) struct Pages {
         written: usize,
         tail: Vec<Record>,
-        file: RefCell<PageFile>,
+        file: Mutex<PageFile>,
         path: Removed,
     }
 
@@ -198,7 +211,7 @@ mod disk {
             let mut pages = Self {
                 written: records.len(),
                 tail: Vec::new(),
-                file: RefCell::new(PageFile {
+                file: Mutex::new(PageFile {
                     file,
                     page: None,
                     bytes: Vec::new(),
@@ -208,6 +221,7 @@ mod disk {
             pages
                 .file
                 .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
                 .write(0, records)
                 .map_err(|error| failure(&pages.path.0, error))?;
             Ok(pages)
@@ -215,6 +229,10 @@ mod disk {
 
         pub(super) fn len(&self) -> usize {
             self.written + self.tail.len()
+        }
+
+        fn file(&self) -> MutexGuard<'_, PageFile> {
+            self.file.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
         pub(super) fn extend(
@@ -226,7 +244,7 @@ mod disk {
                 let room = PAGE - self.len() % PAGE;
                 self.tail.extend(records.by_ref().take(room));
                 if self.len().is_multiple_of(PAGE) {
-                    let file = self.file.get_mut();
+                    let file = self.file.get_mut().unwrap_or_else(PoisonError::into_inner);
                     if let Err(error) = file.write(self.written, &self.tail) {
                         self.tail.truncate(before.saturating_sub(self.written));
                         self.written = self.written.min(before);
@@ -243,7 +261,7 @@ mod disk {
             if index >= self.written {
                 return Ok(self.tail[index - self.written]);
             }
-            let mut file = self.file.borrow_mut();
+            let mut file = self.file();
             let records = file
                 .load(index, self.written)
                 .map_err(|error| failure(&self.path.0, error))?;
@@ -259,7 +277,7 @@ mod disk {
             let mut values = Vec::with_capacity(range.len());
             let mut index = range.start;
             let end = range.end.min(self.written);
-            let mut file = self.file.borrow_mut();
+            let mut file = self.file();
             while index < end {
                 let records = file
                     .load(index, self.written)
