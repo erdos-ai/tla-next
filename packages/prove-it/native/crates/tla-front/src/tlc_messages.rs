@@ -23,6 +23,7 @@ const LIVE_FORMULA_TAUTOLOGY: u32 = 2253;
 const LIVE_CANNOT_HANDLE_FORMULA: u32 = 2213;
 const LIVE_WRONG_FORMULA_FORMAT: u32 = 2214;
 const EXPECTED_VALUE: u32 = 2215;
+const ERROR_REPLACING_MODULES: u32 = 2173;
 const FEATURE_UNSUPPORTED: u32 = 2156;
 const SPEC_TEMPORAL_QUANTIFIER: u32 = 2301;
 
@@ -46,6 +47,7 @@ const CODED_MESSAGES: &[(u32, &str, bool)] = &[
     (2157, "Attempted to apply TransitiveClosure to a set containing\nthe following value:\n%1%", true),
     (2165, "Choose can only deal with numbers up to %1%", false),
     (2169, "The %1% argument of %2% should be a %3%, but instead it is:\n%4%", true),
+    (2173, "Found a Java class for module %1%, but unable to read\nit as a Java class object. %2%", false),
     (2176, "Applying %1% to the following value,\nwhich is not %2%:\n%3%", true),
     (2177, "Attempted to apply BagUnion to the following set, whose\nelement is not a bag:\n%1%", true),
     (2178, "Overflow when computing %1%", false),
@@ -335,6 +337,7 @@ impl FrontError {
                 INVARIANT_VIOLATED_LEVEL => SAFETY_EVALUATION_FAILURE,
                 LIVE_FORMULA_TAUTOLOGY => LIVENESS_EVALUATION_FAILURE,
                 EXPECTED_VALUE
+                | ERROR_REPLACING_MODULES
                 | LIVE_CANNOT_HANDLE_FORMULA
                 | LIVE_WRONG_FORMULA_FORMAT
                 | SPEC_TEMPORAL_QUANTIFIER => GENERAL_ERROR,

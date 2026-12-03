@@ -1,0 +1,6 @@
+exit 255
+Semantic processing of module Naturals
+Semantic processing of module P
+Linting of module P
+Error: Found a Java class for module tlc2.overrides.TLCOverrides, but unable to read
+it as a Java class object. tlc2/overrides/TLCOverrides (wrong name: P)

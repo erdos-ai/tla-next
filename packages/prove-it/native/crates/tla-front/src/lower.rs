@@ -197,6 +197,19 @@ fn get_plain_builtin<'a>(expression: &Expression, environment: &'a Environment) 
     builtin.intrinsic.is_none().then_some(&*builtin.name)
 }
 
+pub(crate) fn is_startup_duration_query(
+    expression: &Expression,
+    environment: &Environment,
+) -> bool {
+    let ExpressionKind::Apply { args, .. } = &expression.kind else {
+        return false;
+    };
+    !expression.is_locally_resolved()
+        && get_plain_builtin(expression, environment) == Some("TLCGet")
+        && matches!(args.as_slice(), [key] if matches!(&key.kind,
+            ExpressionKind::String { value, .. } if value.as_ref() == "duration"))
+}
+
 fn is_filled_set(operand: &Expression, is_duration: &impl Fn(&Expression) -> bool) -> bool {
     let is_number = |operand: &Expression| matches!(&operand.kind, ExpressionKind::Number { value, .. } if *value >= 0.0);
     let is_literal = |operand: &Expression| {
@@ -3349,6 +3362,7 @@ pub struct Lowering<'a> {
     pub alias_decline: Option<String>,
     normalized: FastSet<usize>,
     substitute_copies: FastMap<usize, Rc<Definition>>,
+    printing_redefinitions: FastMap<Name, Rc<Definition>>,
     facts: DefinitionFacts,
     ranked: RankedTexts<'a>,
     extra_texts: Vec<Name>,
@@ -3406,6 +3420,73 @@ fn get_overridden_stub(name: &str, environment: &Environment) -> Option<Rc<Defin
         .cloned()
 }
 
+fn get_printing_redefinitions(
+    environment: &Environment,
+    facts: &DefinitionFacts,
+) -> FastMap<Name, Rc<Definition>> {
+    let occurs_once = |definition: &Rc<Definition>| {
+        matches!(&definition.kind, DefinitionKind::Operator { params, is_fact: false, .. } if params.is_empty())
+            && environment
+                .startup_definitions
+                .iter()
+                .filter(|other| Rc::ptr_eq(other, definition))
+                .count()
+                == 1
+            && !environment
+                .startup_repeats
+                .iter()
+                .any(|(_, other)| Rc::ptr_eq(other, definition))
+    };
+    environment
+        .substitutions
+        .iter()
+        .filter_map(|(name, target)| {
+            let source = environment.definitions.get(name)?;
+            let definition = environment.definitions.get(target)?;
+            let ExpressionKind::Apply { args, .. } = &definition.body.kind else {
+                return None;
+            };
+            let builtin = get_plain_builtin(&definition.body, environment)?;
+            let method = environment.builtins.get(builtin)?;
+            if method.flags != 0 || method.table.is_some() {
+                return None;
+            }
+            let prints_literals = match (builtin, args.as_slice()) {
+                ("PrintT", [value]) => matches!(
+                    value.kind,
+                    ExpressionKind::String { .. } | ExpressionKind::Number { .. }
+                ),
+                ("AssertEq", [left, right]) => matches!(
+                    (&left.kind, &right.kind),
+                    (ExpressionKind::Number { .. }, ExpressionKind::Number { .. })
+                        | (ExpressionKind::String { .. }, ExpressionKind::String { .. })
+                ),
+                _ => false,
+            };
+            if !(prints_literals
+                && occurs_once(source)
+                && occurs_once(definition)
+                && is_startup_definition(definition, environment, facts))
+            {
+                return None;
+            }
+            // Dependency analysis treats a read through the substituted name as a cached read
+            // of its target. Such a reader could have prints absent from the startup list.
+            let names = [name.as_ref()];
+            let reader = Reach::builtins(environment, &names, None);
+            let has_startup_reader = environment.startup_definitions.iter().any(|other| {
+                !environment.substitutions.contains_key(&other.name)
+                    && reader.definition(other)
+                    && match &other.kind {
+                        DefinitionKind::Operator { params, .. } if !params.is_empty() => false,
+                        _ => crate::startup::get_definition_level_bound(environment, other) == 0,
+                    }
+            });
+            (!has_startup_reader).then(|| (name.clone(), definition.clone()))
+        })
+        .collect()
+}
+
 impl<'a> Lowering<'a> {
     /// `getHumanReadableImage` of a set SYMMETRY permutes, where the module's text shows it is
     /// the image `get_expression_image` gives: the AST keeps neither parentheses nor the token an
@@ -3442,6 +3523,7 @@ impl<'a> Lowering<'a> {
     pub fn new(environment: &'a Environment, ranked: RankedTexts<'a>) -> Lowering<'a> {
         let facts = create_definition_facts(environment);
         Lowering {
+            printing_redefinitions: get_printing_redefinitions(environment, &facts),
             debug: false,
             branches: None,
             random_seed: 0,
@@ -3847,20 +3929,21 @@ impl<'a> Lowering<'a> {
             .unwrap_or_else(|| name.clone());
         if let Some(definition) = self.environment.definitions.get(&target).cloned() {
             let address = Rc::as_ptr(&definition) as usize;
-            let definition = if target != *name
-                && self.normalized.contains(&address)
-                && !self
-                    .facts
-                    .is_impure_definition(&definition, self.environment)
-                && !self
-                    .facts
-                    .may_warn_definition(&definition, self.environment)
-                && !reaches_in(
-                    &definition.body,
-                    self.environment,
-                    &["TLCEval", "TLCGet", "TLCSet", "TLCCache", "TLCGetOrDefault"],
-                    None,
-                ) {
+            let definition = if self.printing_redefinitions.contains_key(name)
+                || target != *name
+                    && self.normalized.contains(&address)
+                    && !self
+                        .facts
+                        .is_impure_definition(&definition, self.environment)
+                    && !self
+                        .facts
+                        .may_warn_definition(&definition, self.environment)
+                    && !reaches_in(
+                        &definition.body,
+                        self.environment,
+                        &["TLCEval", "TLCGet", "TLCSet", "TLCCache", "TLCGetOrDefault"],
+                        None,
+                    ) {
                 self.substitute_copies
                     .entry(address)
                     .or_insert_with(|| Rc::new((*definition).clone()))
@@ -3973,6 +4056,44 @@ impl<'a> Lowering<'a> {
         id
     }
 
+    fn bind_junction_substitute(&self, definition: &Rc<Definition>) -> Option<Expr> {
+        if !self.environment.is_substituted(definition)
+            || !self.normalized.contains(&(Rc::as_ptr(definition) as usize))
+            || self.environment.is_nested_substitution(definition)
+        {
+            return None;
+        }
+        let body = &definition.body;
+        let mut kind = body.kind.clone();
+        let ExpressionKind::Junction { operands, .. } = &mut kind else {
+            return None;
+        };
+        let (_, substitute) = self.environment.tables.substitute_use(operands.first()?)?;
+        if operands.len() < 2
+            || !reaches_in(&substitute, self.environment, &["Print", "PrintT"], None)
+        {
+            return None;
+        }
+        // A SubstInNode binds its expression once, to the same LazyValue as a nullary LET.
+        let name: Name = Rc::from("\0INSTANCE substitute");
+        for operand in operands {
+            let (location, other) = self.environment.tables.substitute_use(operand)?;
+            if !Rc::ptr_eq(&other, &substitute) {
+                return None;
+            }
+            *operand = crate::instances::local_identifier(name.clone(), &location);
+        }
+        let inner = crate::instances::rebuild(body, kind);
+        let source = substitute.location.clone();
+        let bound =
+            crate::instances::operator_definition(name, Vec::new(), substitute, true, &source);
+        Some(crate::instances::let_expression(
+            vec![Rc::new(bound)],
+            inner,
+            &body.location,
+        ))
+    }
+
     fn write_definition(&mut self, definition: &Rc<Definition>) -> Result<NodeId> {
         let is_repeated = self
             .facts
@@ -4046,7 +4167,8 @@ impl<'a> Lowering<'a> {
                 DefinitionForm::Function(self.write_bounds(bounds)?)
             }
         };
-        let body = self.write_node(&definition.body)?;
+        let body = self.bind_junction_substitute(definition);
+        let body = self.write_node(body.as_ref().unwrap_or(&definition.body))?;
         self.arena[id as usize].kind = NodeKind::Definition(IrDefinition {
             name,
             flags,
@@ -4087,6 +4209,42 @@ impl<'a> Lowering<'a> {
             .map(|index| self.get_text(&format!("\0configuration-argument:{index}")))
             .collect();
         Ok(Some(NodeKind::Lambda { params, body }))
+    }
+
+    // The bundled TLCExt body gives a failed state comparison its TLCExt frames.
+    fn state_assert_eq(&self, args: &[Expr]) -> Option<Rc<Definition>> {
+        let environment = self.environment;
+        let is_variable = |arg: &Expr| {
+            !arg.is_locally_resolved()
+                && matches!(arg.kind, ExpressionKind::Identifier { .. })
+                && arg
+                    .reference()
+                    .is_some_and(|name| environment.variable_index.contains_key(&name))
+        };
+        if self.is_tlcext_declined
+            || !environment.pinned_standard_sources
+            || environment.module_texts.contains_key("TLCExt")
+            || !args.iter().any(is_variable)
+            || !args
+                .iter()
+                .all(|arg| is_variable(arg) || is_plain_literal(arg, environment))
+            || ["PrintT", "#", "="].into_iter().any(|op| {
+                environment.substitutions.contains_key(op)
+                    || environment.definitions.contains_key(op)
+                    || environment.builtins.get(op).is_none_or(|builtin| {
+                        builtin.name.as_ref() != op || builtin.flags != 0 || builtin.table.is_some()
+                    })
+            })
+        {
+            return None;
+        }
+        thread_local! {
+            static ASSERT_EQ: Option<Rc<Definition>> = crate::environment::link_bundled_module(
+                "TLCExt",
+                &|_| crate::model::ClassOrigin::Absent,
+            ).ok().and_then(|module| module.definitions.get("AssertEq").cloned());
+        }
+        ASSERT_EQ.with(Clone::clone)
     }
 
     pub fn write_node(&mut self, expression: &Expr) -> Result<NodeId> {
@@ -4170,7 +4328,15 @@ impl<'a> Lowering<'a> {
             }
             ExpressionKind::Apply { args, .. } => {
                 let reference = expression.reference().unwrap_or_default();
-                let name = self.write_bound_name(&reference, true, is_local)?;
+                let mut name = self.write_bound_name(&reference, true, is_local)?;
+                if !name.is_local
+                    && get_plain_builtin(expression, self.environment) == Some("AssertEq")
+                    && matches!(name.resolution, Resolution::Builtin(index) if self.builtins[index as usize].flags == 0)
+                    && let Some(definition) = self.state_assert_eq(args)
+                {
+                    name.resolution =
+                        Resolution::Definition(self.get_definition_index(&definition));
+                }
                 let target = self
                     .environment
                     .substitutions
@@ -5163,7 +5329,9 @@ impl<'a> Lowering<'a> {
                 }
                 pending.extend(expression.children());
             }
-            is_written && !reaches_in(&definition.body, environment, &variables, None)
+            is_written
+                && !is_computed_at_startup(definition)
+                && !reaches_in(&definition.body, environment, &variables, None)
         });
         self.is_tlcext_declined |= is_register_constant;
         // TLCSet's Java method has no minimum level, so `processConstantDefns` computes a
@@ -5242,6 +5410,17 @@ impl<'a> Lowering<'a> {
                     }
                 }
         };
+        let is_unread_pruned = |definition: &Rc<Definition>| {
+            reaches_any_tlc_set.definition(definition)
+                && !reaches_tlc_set.definition(definition)
+                && !is_read_anywhere(&definition.name)
+                && !environment
+                    .substitutions
+                    .values()
+                    .any(|name| *name == definition.name)
+                && !reaches_in(&definition.body, environment, &UNPROBED_EFFECTS, None)
+                && crate::startup::get_definition_level_bound(environment, definition) == 0
+        };
         let mut seen = FastSet::default();
         // A TLCSet that sets nothing anywhere leaves the value the same, but TLC still computes
         // the definition once, which shows its other effects once.
@@ -5258,6 +5437,7 @@ impl<'a> Lowering<'a> {
                             .substitutions
                             .values()
                             .any(|target| *target == definition.name))
+                && !is_unread_pruned(definition)
                 && reaches_value_effects.definition(definition)
                 && !sets_nothing_at_startup(&definition.body, environment, self.evaluator)
                 && !fails_without_effect(definition)
@@ -5320,8 +5500,9 @@ impl<'a> Lowering<'a> {
                             || reaches_tlc_set.definition(other))
                 })
         };
+        let mut pruned_startup = FastSet::default();
         let mut seen = FastSet::default();
-        if environment.startup_definitions.iter().any(|definition| {
+        let pruned = environment.startup_definitions.iter().filter(|definition| {
             seen.insert(Rc::as_ptr(definition) as usize)
                 && matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
                 && !environment.constants.contains_key(&definition.name)
@@ -5332,7 +5513,12 @@ impl<'a> Lowering<'a> {
                 && !reaches_non_constant.definition(definition)
                 && reaches_taken_effects.definition(definition)
                 && !is_assumed_once(definition)
-        }) {
+        });
+        for definition in pruned {
+            if is_unread_pruned(definition) {
+                pruned_startup.insert(Rc::as_ptr(definition) as usize);
+                continue;
+            }
             return Err(FrontError::NotYet(
                 "a constant definition TLC computes as it starts with effects and TLCSet only in a branch it doesn't take"
                     .into(),
@@ -5487,11 +5673,21 @@ impl<'a> Lowering<'a> {
                     .into(),
             ));
         }
-        if environment
-            .assumptions
-            .iter()
-            .any(|assumption| passes_effect(&assumption.expression, environment, &["AssertEq"]))
-        {
+        let checks_computed_arguments = Reach::new(environment, None, |expression| {
+            if !expression.is_locally_resolved()
+                && expression.reference().as_deref() == Some("AssertEq")
+                && !(get_plain_builtin(expression, environment) == Some("AssertEq")
+                    && matches!(&expression.kind, ExpressionKind::Apply { args, .. }
+                        if args.iter().all(|arg| is_plain_literal(arg, environment))))
+            {
+                return Visit::Found;
+            }
+            Visit::Follow(expression.children())
+        });
+        if environment.assumptions.iter().any(|assumption| {
+            passes_effect(&assumption.expression, environment, &["AssertEq"])
+                && checks_computed_arguments.expression(&assumption.expression)
+        }) {
             return Err(FrontError::NotYet(
                 "an assumption that passes an operator an argument with AssertEq".into(),
             ));
@@ -5537,15 +5733,29 @@ impl<'a> Lowering<'a> {
                 .alias
                 .as_deref()
                 .filter(|alias| !is_read(alias, &others, environment, None));
+            let replays_prints = self.printing_redefinitions.contains_key(name)
+                && !is_read_by_config(config, &|selected| selected == name.as_ref());
             let is_printed = |is_alias_read: bool| {
                 !is_constant
+                    && !replays_prints
                     && self.facts.is_constant_level(definition, environment)
                     && is_read_but(name, config, environment, self.evaluator, &|read| {
                         !is_alias_read && alias.is_some_and(|alias| *read.name == *alias)
                     })
                     && reaches_effect(definition, environment, None, &["Print", "PrintT"], false)
             };
-            if ((is_constant && reaches_shown_effect(definition, environment, None))
+            let is_unread_query = || {
+                is_startup_duration_query(&definition.body, environment)
+                    && !is_read_anywhere(target)
+                    && !is_read_anywhere("TLCEvalDefinition")
+                    && environment
+                        .substitutions
+                        .iter()
+                        .all(|(alias, to)| to != target || !is_read_anywhere(alias))
+            };
+            if ((is_constant
+                && reaches_shown_effect(definition, environment, None)
+                && !is_unread_query())
                 || is_printed(false))
                 && !is_cached()
             {
@@ -5588,8 +5798,8 @@ impl<'a> Lowering<'a> {
                     )
                 });
             }
-            self.is_tlcext_declined |=
-                reaches_effect(definition, environment, None, &NEW_BUILTINS, false);
+            self.is_tlcext_declined |= !replays_prints
+                && reaches_effect(definition, environment, None, &NEW_BUILTINS, false);
             let is_checked = is_constant
                 && matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
                 && !self.facts.is_constant_level(definition, environment);
@@ -5648,12 +5858,35 @@ impl<'a> Lowering<'a> {
                 ));
             }
         }
+        let startup_order = (!self.printing_redefinitions.is_empty()).then(|| {
+            let mut held = FastSet::default();
+            environment
+                .startup_definitions
+                .iter()
+                .map(|written| {
+                    if let Some(target) = self.printing_redefinitions.get(&written.name) {
+                        // TLC's lookup of a substituted name returns its OpDefNode even after
+                        // holding its value, so later startup reads evaluate a fresh copy.
+                        return if held.insert(Rc::as_ptr(target) as usize) {
+                            target.clone()
+                        } else {
+                            Rc::new((**target).clone())
+                        };
+                    }
+                    held.insert(Rc::as_ptr(written) as usize);
+                    written.clone()
+                })
+                .collect::<Vec<_>>()
+        });
+        let startup_order = startup_order
+            .as_deref()
+            .unwrap_or(&environment.startup_definitions);
         let mut seen = FastSet::default();
-        let startup_definitions: Vec<Rc<Definition>> = environment
-            .startup_definitions
+        let startup_definitions: Vec<Rc<Definition>> = startup_order
             .iter()
             .filter(|definition| {
                 (is_startup_definition(definition, environment, &self.facts)
+                    || pruned_startup.contains(&(Rc::as_ptr(definition) as usize))
                     || startup_posts.contains(&(Rc::as_ptr(definition) as usize)))
                     && (self.debug
                         || self.facts.is_impure_definition(definition, environment)
@@ -5704,7 +5937,7 @@ impl<'a> Lowering<'a> {
         let mut seen_dependents = FastSet::default();
         let mut computed = FastSet::default();
         let mut repeats = environment.startup_repeats.iter().peekable();
-        for (at, other) in environment.startup_definitions.iter().enumerate() {
+        for (at, other) in startup_order.iter().enumerate() {
             while let Some((_, repeated)) = repeats.next_if(|(position, _)| *position <= at) {
                 if computed.contains(&(Rc::as_ptr(repeated) as usize)) {
                     dependents.push((computed_before, Rc::clone(repeated)));
@@ -5819,7 +6052,7 @@ impl<'a> Lowering<'a> {
         }
         let symmetry = match &config.symmetry {
             None => None,
-            Some(name) => Some(self.write_symmetry(config, name)?),
+            Some(name) => Some(self.write_symmetry(config, name, is_warning_enabled)?),
         };
         let mut assumptions = Vec::new();
         for assumption in &environment.assumptions {
@@ -5862,6 +6095,7 @@ impl<'a> Lowering<'a> {
         &mut self,
         config: &crate::config::ModelConfig,
         name: &str,
+        is_warning_enabled: bool,
     ) -> Result<Symmetry> {
         let name = get_symmetry_name(config, name);
         let Some(definition) = self.environment.definitions.get(name).cloned() else {
@@ -5898,6 +6132,13 @@ impl<'a> Lowering<'a> {
         // being apart from the arguments.
         let permuted = match &definition.body.kind {
             ExpressionKind::Apply { args, .. } => args.clone(),
+            ExpressionKind::If {
+                condition,
+                consequent,
+                alternative,
+            } if !is_warning_enabled => {
+                vec![condition.clone(), consequent.clone(), alternative.clone()]
+            }
             ExpressionKind::Identifier { .. }
             | ExpressionKind::Number { .. }
             | ExpressionKind::String { .. } => Vec::new(),
@@ -6392,7 +6633,7 @@ pub fn expand_dfid_track(
     }) else {
         return Ok(None);
     };
-    let environment = crate::environment::link_track_cost_model(class_origin)?;
+    let environment = crate::environment::link_bundled_module("_Possible", class_origin)?;
     let track = environment
         .definitions
         .get("_Track")

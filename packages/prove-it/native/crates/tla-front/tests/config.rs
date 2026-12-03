@@ -66,6 +66,16 @@ fn reports_errors_as_tlc_does() {
         error("INIT\n  \u{1F600}", TlcVersion::Master),
         "TLC found an error in the configuration file:\nLexical error at line 2, column 3.  Encountered: \"\\ud83d\" (55357), after : \"\""
     );
+    assert_eq!(
+        error("\\* ignored\r\tCONSTANT K = \"😀\\b\"", TlcVersion::Master),
+        r#"TLC found an error in the configuration file:
+Lexical error at line 2, column 26.  Encountered: "b" (98), after : "\"\ud83d\ude00\\""#
+    );
+    let legacy = parse_config(r#"CONSTANT K = "\b""#, TlcVersion::V1_7_4).unwrap_err();
+    assert_eq!(
+        legacy.unworded,
+        Some("a backslash in a configuration's string before no escape sequence")
+    );
 }
 
 #[test]
@@ -82,6 +92,13 @@ fn preserves_the_npm_configuration_dialect() {
     assert_eq!(
         model.constants[1].value,
         ConfigValue::String(r#"a\"b"#.into())
+    );
+    assert_eq!(
+        parse_library_config(r#"CONSTANT K = "\b""#)
+            .unwrap()
+            .constants[0]
+            .value,
+        ConfigValue::String(r#"\b"#.into())
     );
     assert!(parse_library_config("(* outer (* inner *) *) INIT Init").is_err());
     assert!(parse_config("(* outer (* inner *) *) INIT Init", TlcVersion::Master).is_ok());

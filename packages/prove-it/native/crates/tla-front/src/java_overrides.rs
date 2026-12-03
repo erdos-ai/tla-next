@@ -65,26 +65,29 @@ const MAXIMUM_MAJOR_VERSION: u16 = 69;
 const UNPLAIN_CLASS: u16 = 0x0200 | 0x0400 | 0x2000 | 0x4000 | 0x8000;
 /// The Java names TLC maps to an operator's (`TLARegistry.mapName`), which its standard modules'
 /// classes register: an override of one of these names overrides that operator.
-const REGISTERED_NAMES: [&str; 18] = [
-    "BagCup",
-    "BagDiff",
-    "CombineFcn",
-    "Concat",
-    "Divide",
-    "DotDot",
-    "Expt",
-    "GEQ",
-    "GT",
-    "LE",
-    "LT",
-    "MakeFcn",
-    "Minus",
-    "Mod",
-    "Neg",
-    "Plus",
-    "SqSubseteq",
-    "Times",
-];
+fn registered_name(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "BagCup" => ("Bags", "\\oplus"),
+        "BagDiff" => ("Bags", "\\ominus"),
+        "CombineFcn" => ("TLC", "@@"),
+        "Concat" => ("Sequences", "\\o"),
+        "Divide" => ("Naturals", "\\div"),
+        "DotDot" => ("Naturals", ".."),
+        "Expt" => ("Naturals", "^"),
+        "GEQ" => ("Naturals", "\\geq"),
+        "GT" => ("Naturals", ">"),
+        "LE" => ("Naturals", "\\leq"),
+        "LT" => ("Naturals", "<"),
+        "MakeFcn" => ("TLC", ":>"),
+        "Minus" => ("Naturals", "-"),
+        "Mod" => ("Naturals", "%"),
+        "Neg" => ("Integers", "-."),
+        "Plus" => ("Naturals", "+"),
+        "SqSubseteq" => ("Bags", "\\sqsubseteq"),
+        "Times" => ("Naturals", "*"),
+        _ => return None,
+    })
+}
 
 // The modifiers Method#toString prints, in the order of Modifier#toString.
 const METHOD_MODIFIERS: [(u16, &str); 9] = [
@@ -266,6 +269,7 @@ fn read_class_file(
     bytes: &[u8],
     has_index: bool,
     standard: Option<&str>,
+    registry_loaded: &dyn Fn(&str) -> bool,
 ) -> Result<(Vec<PoolEntry>, Vec<JavaMethod>)> {
     let mut reader = Reader { bytes, offset: 0 };
     if reader.u32()? != CLASS_MAGIC {
@@ -322,10 +326,11 @@ fn read_class_file(
             if attribute == "RuntimeVisibleAnnotations" {
                 for _ in 0..body.u16()? {
                     let annotation = get_entry(&pool, read_annotation(&mut body)?)?;
-                    is_skipped |= SKIPPING_ANNOTATIONS.contains(&annotation.text.as_str());
+                    let descriptor = annotation.text.as_str();
+                    is_skipped |= SKIPPING_ANNOTATIONS.contains(&descriptor);
+                    is_annotated |= descriptor != "Ljava/lang/Deprecated;";
                 }
-            }
-            if attribute.contains("Annotation") {
+            } else if attribute.contains("Annotation") {
                 is_annotated = true;
             } else if attribute == "Code" {
                 if standard.is_some() {
@@ -422,19 +427,23 @@ fn read_class_file(
     }
     // TLC loads every public static method of a name, the one it loads last overriding the
     // others, in the order the JVM lists them, and maps a registered name to an operator's.
+    for method in &mut methods {
+        if let Some((module, operator)) = registered_name(&method.name) {
+            if registry_loaded(module) {
+                method.name = operator.to_owned();
+            } else if !(standard == Some("Integers") && method.name == "Neg") {
+                return Err(not_yet(
+                    "a Java override of a name TLC maps to an operator's",
+                ));
+            }
+        }
+    }
     for (position, method) in methods.iter().enumerate() {
         if methods[..position]
             .iter()
             .any(|other| other.name == method.name)
         {
             return Err(not_yet("a Java override class with methods of one name"));
-        }
-        if REGISTERED_NAMES.contains(&method.name.as_str())
-            && !(standard == Some("Integers") && method.name == "Neg")
-        {
-            return Err(not_yet(
-                "a Java override of a name TLC maps to an operator's",
-            ));
         }
     }
     Ok((pool, methods))
@@ -474,12 +483,12 @@ fn get_boolean_field(pool: &[PoolEntry], index: u16) -> Result<Option<bool>> {
 }
 
 fn get_returned_literal(
-    method: &JavaMethod,
+    code: Option<&[u8]>,
     pool: &[PoolEntry],
     location: &Location,
 ) -> Result<Expr> {
     let unsupported = || not_yet("a Java override that computes its value");
-    let code = method.code.as_ref().ok_or_else(unsupported)?;
+    let code = code.ok_or_else(unsupported)?;
     let mut stack: Vec<Item> = Vec::new();
     let constant = |index: u16| -> Result<Item> {
         let entry = get_entry(pool, index)?;
@@ -644,6 +653,7 @@ pub struct IndexTarget {
     /// makes as it starts, whose value or exception it then drops, shows nothing.
     pub is_quiet: bool,
     pub(crate) returned_boolean: Option<bool>,
+    pub(crate) returned_integer: Option<i32>,
 }
 
 const INDEX_CALLS: [(&str, &str); 7] = [
@@ -725,6 +735,20 @@ fn read_index_header<'a>(bytes: &'a [u8]) -> Result<(Reader<'a>, Vec<PoolEntry>)
     }
     let pool = read_pool(&mut reader)?;
     Ok((reader, pool))
+}
+
+pub(crate) fn wrong_index_name(bytes: &[u8]) -> Option<String> {
+    if !jdk21_class(bytes) {
+        return None;
+    }
+    let (mut reader, pool) = read_index_header(bytes).ok()?;
+    reader.u16().ok()?;
+    let name = get_class_name(&pool, reader.u16().ok()?).ok()?;
+    if name == "tlc2/overrides/TLCOverrides" {
+        return None;
+    }
+    read_class_file(bytes, false, None, &|_| false).ok()?;
+    Some(name)
 }
 
 fn skip_fields(reader: &mut Reader) -> Result<u16> {
@@ -944,6 +968,7 @@ fn read_index_targets(
         let first = targets.len();
         let mut is_quiet = false;
         let mut returned = None;
+        let mut integer = None;
         let mut constant_operator = false;
         for _ in 0..reader.u16()? {
             let attribute = get_entry(&pool, reader.u16()?)?.text.clone();
@@ -962,10 +987,22 @@ fn read_index_targets(
                         offset: 4,
                     };
                     let len = code.u32()? as usize;
-                    if let [0xb2, hi, lo, 0xb0] = code.bytes(len)?
-                        && code.u16()? == 0
-                    {
-                        returned = get_boolean_field(&pool, u16::from_be_bytes([*hi, *lo]))?;
+                    let instructions = code.bytes(len)?;
+                    if code.u16()? == 0 {
+                        if let [0xb2, hi, lo, 0xb0] = instructions {
+                            returned = get_boolean_field(&pool, u16::from_be_bytes([*hi, *lo]))?;
+                        } else if let Ok(literal) = get_returned_literal(
+                            Some(instructions),
+                            &pool,
+                            &Location {
+                                line: 0,
+                                column: 0,
+                                range: None,
+                            },
+                        ) && let ExpressionKind::Number { value, .. } = literal.kind
+                        {
+                            integer = Some(value as i32);
+                        }
                     }
                 }
                 is_quiet = is_quiet_code(&mut body, &pool).unwrap_or(false);
@@ -1024,17 +1061,20 @@ fn read_index_targets(
                         && (arity > 0 || method_access & ACCESS_FINAL == 0),
                     is_quiet: false,
                     returned_boolean: None,
+                    returned_integer: None,
                 });
             }
         }
         for target in &mut targets[first..] {
             target.is_quiet = is_quiet;
             target.returned_boolean = returned.filter(|_| constant_operator);
+            target.returned_integer = integer.filter(|_| constant_operator);
         }
     }
     if !direct || targets.len() != 1 {
         for target in &mut targets {
             target.returned_boolean = None;
+            target.returned_integer = None;
         }
     }
     Ok(targets)
@@ -1145,7 +1185,7 @@ pub(crate) fn unused_standard_override(
     if !jdk21_class(bytes) {
         return None;
     }
-    let (_, methods) = read_class_file(bytes, false, Some(module)).ok()?;
+    let (_, methods) = read_class_file(bytes, false, Some(module), &|_| false).ok()?;
     let [method] = methods.as_slice() else {
         return None;
     };
@@ -1225,27 +1265,11 @@ fn scan_standard_reports(
         if warnings {
             return Ok(true);
         }
-        let mapped = match name.as_str() {
-            "BagCup" => Some("\\oplus"),
-            "BagDiff" => Some("\\ominus"),
-            "CombineFcn" => Some("@@"),
-            "Concat" => Some("\\o"),
-            "Divide" => Some("\\div"),
-            "DotDot" => Some(".."),
-            "Expt" => Some("^"),
-            "GEQ" => Some(">="),
-            "GT" => Some(">"),
-            "LE" => Some("<="),
-            "LT" => Some("<"),
-            "MakeFcn" => Some(":>"),
-            "Minus" => Some("-"),
-            "Mod" => Some("%"),
-            "Neg" => Some("-."),
-            "Plus" => Some("+"),
-            "SqSubseteq" => Some("\\sqsubseteq"),
-            "Times" => Some("*"),
-            _ => None,
-        };
+        let mapped = registered_name(&name).map(|(_, operator)| match operator {
+            "\\leq" => "<=",
+            "\\geq" => ">=",
+            _ => operator,
+        });
         let end = descriptor
             .find(')')
             .ok_or_else(|| not_yet("a Java method descriptor without parameters"))?;
@@ -1276,7 +1300,17 @@ pub fn override_definitions(
     is_root: bool,
     load_class: &ClassLoader,
 ) -> Result<(Rc<Module>, Vec<JavaOverride>)> {
-    let (pool, methods) = read_class_file(bytes, has_index(load_class), None)?;
+    override_definitions_in(module, bytes, is_root, has_index(load_class), &|_| false)
+}
+
+pub(crate) fn override_definitions_in(
+    module: &Rc<Module>,
+    bytes: &[u8],
+    is_root: bool,
+    has_index: bool,
+    registry_loaded: &dyn Fn(&str) -> bool,
+) -> Result<(Rc<Module>, Vec<JavaOverride>)> {
+    let (pool, methods) = read_class_file(bytes, has_index, None, registry_loaded)?;
     let get_arity = |name: &str| {
         module
             .definitions
@@ -1307,7 +1341,7 @@ pub fn override_definitions(
         }
         definitions.push(match method {
             Some(method) => Rc::new(Definition {
-                body: get_returned_literal(method, &pool, &definition.location)?,
+                body: get_returned_literal(method.code.as_deref(), &pool, &definition.location)?,
                 ..(**definition).clone()
             }),
             None => definition.clone(),

@@ -239,6 +239,25 @@ fn assigns_and_substitutes_the_constants_of_the_configuration() {
 }
 
 #[test]
+fn early_filter_does_not_replace_its_configured_value() {
+    let source = r"---- MODULE M ----
+EXTENDS Integers, TLC
+A == 1 + 1
+Before == {v \in {1, 2} : A = 9}
+K == 0
+ASSUME PrintT(<<Before, A>>)
+====";
+    let config = "CONSTANT K <- A\nA = [M] 9\nBefore = 11";
+    assert_eq!(
+        link_model(source, &[], Some(config)).err(),
+        Some(FrontError::NotYet(
+            "a substitution whose target has a module-scoped value the spec reads otherwise"
+                .to_owned()
+        ))
+    );
+}
+
+#[test]
 fn rejects_a_substitute_that_fails_at_startup() {
     // TLC's etest7 and TLCGetNamedUndefined: TLC evaluates a non-constant substitute at startup.
     let variable = "---- MODULE Main ----\nCONSTANT C\nVARIABLE x\nFoo == x\n====";

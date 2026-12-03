@@ -99,7 +99,7 @@ const MAXIMUM_PLAIN_TEXT: usize = 60;
 
 fn format_scalar(value: &ConfigValue) -> Option<String> {
     match value {
-        ConfigValue::Number(number) if *number >= 0.0 => Some(format!("{number}")),
+        ConfigValue::Number(number) => Some(format!("{number}")),
         ConfigValue::String(text)
             if text
                 .chars()
@@ -362,6 +362,24 @@ impl Evaluator<'_> {
         }
     }
 
+    fn equality_text(&self, value: &ConfigValue, expression: &Expr) -> Option<String> {
+        let text = match (value, &expression.kind) {
+            (ConfigValue::Set(elements), ExpressionKind::SetEnumeration(_)) => {
+                let elements = elements
+                    .iter()
+                    .map(format_scalar)
+                    .collect::<Option<Vec<_>>>()?;
+                format!("{{{}}}", elements.join(", "))
+            }
+            (ConfigValue::Set(_), ExpressionKind::Apply { .. })
+            | (ConfigValue::Record(_), ExpressionKind::Record { .. }) => {
+                crate::spec::format_config_value(value, Some(expression), Some(self)).ok()?
+            }
+            _ => format_scalar(value)?,
+        };
+        (text.len() <= MAXIMUM_PLAIN_TEXT).then_some(text)
+    }
+
     /// `=` of two operands, `Value#equals` of the left one's value: an integer, a string or a
     /// boolean fails for a value of another kind but a model value, with both values' texts.
     fn equals_operands(&self, args: &[Expr], scope: Option<&Rc<Scope>>) -> Result<bool> {
@@ -407,22 +425,23 @@ impl Evaluator<'_> {
             (ConfigValue::Number(_), _) => Some(("check equality of integer", "non-integer")),
             (ConfigValue::String(_), _) => Some(("check equality of string", "non-string")),
             (ConfigValue::Boolean(_), _) => Some(("compare equality of boolean", "non-boolean")),
+            (
+                ConfigValue::Set(_),
+                ConfigValue::Number(_) | ConfigValue::String(_) | ConfigValue::Boolean(_),
+            ) if matches!(args[0].kind, ExpressionKind::SetEnumeration(_)) => {
+                Some(("check equality of the set", "the value"))
+            }
             _ => None,
         };
         let Some((check, other)) = failure else {
             return self.equals(&left, &right);
         };
-        let left_text = format_scalar(&left).ok_or_else(|| not_yet("values TLC can't compare"))?;
-        let right_text = match (&right, &args[1].kind) {
-            (ConfigValue::Set(elements), ExpressionKind::SetEnumeration(_)) => elements
-                .iter()
-                .map(format_scalar)
-                .collect::<Option<Vec<_>>>()
-                .map(|elements| format!("{{{}}}", elements.join(", "))),
-            _ => format_scalar(&right),
-        }
-        .filter(|text| text.len() <= MAXIMUM_PLAIN_TEXT)
-        .ok_or_else(|| not_yet("values TLC can't compare"))?;
+        let left_text = format_scalar(&left)
+            .or_else(|| self.equality_text(&left, &args[0]))
+            .ok_or_else(|| not_yet("values TLC can't compare"))?;
+        let right_text = self
+            .equality_text(&right, &args[1])
+            .ok_or_else(|| not_yet("values TLC can't compare"))?;
         Err(FrontError::Evaluation(format!(
             "Attempted to {check} {left_text} with {other}:\n{right_text}"
         )))
@@ -569,7 +588,7 @@ impl Evaluator<'_> {
         }
     }
 
-    fn evaluate_definition(&self, definition: &Rc<Definition>) -> Result<ConfigValue> {
+    pub(crate) fn evaluate_definition(&self, definition: &Rc<Definition>) -> Result<ConfigValue> {
         let key = Rc::as_ptr(definition) as usize;
         self.evaluate_kept(&self.definitions, key, definition, || {
             self.evaluate(&definition.body, None)
@@ -992,7 +1011,9 @@ impl Evaluator<'_> {
             ("%", 2) => {
                 let (left, right) = integers()?;
                 if right <= 0 {
-                    return Err(not_yet("a modulus that isn't positive"));
+                    return Err(FrontError::Evaluation(format!(
+                        "The second argument of % should be a positive number, but instead it is:\n{right}"
+                    )));
                 }
                 to_integer(left.rem_euclid(right))?
             }

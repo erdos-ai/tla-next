@@ -1807,21 +1807,18 @@ fn lower_ranked(
             None => Ok(messages),
         });
         let load_overrides = |debugger| {
-            get_override_messages(&environment, sources.load_class, debugger)
-                .map(|messages| {
-                    // -nowarning drops a method that matches no operator.
-                    messages
-                        .into_iter()
-                        .filter(|message| options.is_warning_enabled || !message.is_warning)
-                        .collect::<Vec<_>>()
-                })
-                .and_then(|messages| {
-                    // TLC lists the methods in an order that depends on the JVM.
-                    if messages.len() > 1 {
-                        return Err("the Java overrides TLC lists in the JVM's order".to_owned());
-                    }
-                    Ok(messages)
-                })
+            get_override_messages(
+                &environment,
+                sources.load_class,
+                debugger,
+                options.is_warning_enabled,
+            )
+            .and_then(|messages| {
+                if messages.len() > 1 {
+                    return Err("the Java overrides TLC lists in the JVM's order".to_owned());
+                }
+                Ok(messages)
+            })
         };
         // TLCDebuggerExpression reloads the Java classes for each new debugger module
         // after the configuration warnings, before the liveness checker is constructed.
@@ -1975,11 +1972,22 @@ fn get_override_messages(
     environment: &crate::environment::Environment,
     load_class: &ClassLoader<'_>,
     debugger: bool,
+    warnings: bool,
 ) -> Result<Vec<StartupMessage>, String> {
     environment
         .java_overrides
         .iter()
-        .map(|java_override| {
+        .filter_map(|java_override| {
+            let hidden = debugger
+                && environment
+                    .root_symbols
+                    .get(java_override.operator.as_str())
+                    .and_then(|symbol| environment.pre_override_headers.get(&symbol.key))
+                    .is_some_and(|def| def.is_hidden());
+            let matched = java_override.is_matched && !hidden;
+            (warnings || matched).then_some((java_override, matched))
+        })
+        .map(|(java_override, matched)| {
             let class = load_class(&java_override.module).map_or_else(
                 || PathBuf::from(format!("{}.class", java_override.module)),
                 |(path, _)| path,
@@ -2017,13 +2025,6 @@ fn get_override_messages(
             if !is_plain {
                 return Err("the URL of a Java class whose path a URL escapes".to_owned());
             }
-            let hidden = debugger
-                && environment
-                    .root_symbols
-                    .get(java_override.operator.as_str())
-                    .and_then(|symbol| environment.pre_override_headers.get(&symbol.key))
-                    .is_some_and(|def| def.is_hidden());
-            let matched = java_override.is_matched && !hidden;
             Ok(StartupMessage {
                 progress: Some(StartupProgress::JavaOverride(
                     crate::java_overrides::JavaOverride {

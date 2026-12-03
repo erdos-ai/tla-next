@@ -215,14 +215,9 @@ pub fn format_lexical_error(line: u32, column: u32, character: Option<u16>, afte
     )
 }
 
-fn utf16_length(text: &str) -> u32 {
-    text.chars()
-        .map(|character| crate::utf16::width(character) as u32)
-        .sum()
-}
-
 struct Tokenizer<'a> {
     dialect: Dialect,
+    uses_sany_lexer: bool,
     source: &'a str,
     index: usize,
     line: u32,
@@ -233,9 +228,12 @@ struct Tokenizer<'a> {
 impl Tokenizer<'_> {
     fn skip(&mut self, length: usize) {
         let text = &self.source[self.index..self.index + length];
-        if let Some(last) = text.rfind('\n') {
-            self.line += text.matches('\n').count() as u32;
-            self.line_start = self.index + last + 1;
+        for (offset, newline) in text.match_indices(['\r', '\n']) {
+            let end = self.index + offset + 1;
+            if newline == "\n" || (self.uses_sany_lexer && !self.source[end..].starts_with('\n')) {
+                self.line += 1;
+                self.line_start = end;
+            }
         }
         self.index += length;
     }
@@ -245,8 +243,18 @@ impl Tokenizer<'_> {
     }
 
     fn lexical_error(&mut self, after: &str) {
-        let column = utf16_length(&self.source[self.line_start..self.index]) + 1;
+        let prefix = &self.source[self.line_start..self.index];
         let character = crate::utf16::first_unit(&self.source[self.index..]);
+        let column = crate::utf16::to_units(prefix)
+            .into_iter()
+            .chain(character)
+            .fold(0, |column, unit| {
+                if self.uses_sany_lexer && unit == u16::from(b'\t') {
+                    column + 8 - column % 8
+                } else {
+                    column + 1
+                }
+            });
         let text = format_lexical_error(self.line, column, character, after);
         self.push(Kind::Error, text, self.line);
     }
@@ -258,32 +266,45 @@ impl Tokenizer<'_> {
         self.push(Kind::Error, text, self.line);
     }
 
-    fn match_string(rest: &str) -> (usize, bool) {
-        let bytes = rest.as_bytes();
-        let mut index = 1;
-        loop {
-            match bytes.get(index) {
-                Some(b'"') => return (index + 1, true),
-                Some(b'\\') if bytes.get(index + 1).is_some_and(|next| *next != b'\n') => {
-                    let next = rest[index + 1..].chars().next().map_or(1, char::len_utf8);
-                    index += 1 + next;
-                }
-                None | Some(b'\\' | b'\n') => return (index, false),
-                Some(_) => index += rest[index..].chars().next().map_or(1, char::len_utf8),
+    fn match_string(&self, rest: &str) -> (usize, bool) {
+        let mut chars = rest.char_indices().skip(1);
+        while let Some((index, character)) = chars.next() {
+            match character {
+                '"' => return (index + 1, true),
+                '\n' => return (index, false),
+                '\r' if self.uses_sany_lexer => return (index, false),
+                '\\' => match chars.next() {
+                    Some((_, 'n' | 't' | 'r' | 'f' | '\\' | '"')) => {}
+                    Some((at, _)) if self.uses_sany_lexer => return (at, false),
+                    None if self.uses_sany_lexer => return (rest.len(), false),
+                    None | Some((_, '\n')) => return (index, false),
+                    Some(_) => {}
+                },
+                _ => {}
             }
         }
+        (rest.len(), false)
     }
 
     fn run(mut self) -> Vec<ConfigToken> {
         while self.index < self.source.len() {
             let rest = &self.source[self.index..];
-            let whitespace = rest.len() - rest.trim_start_matches(is_js_whitespace).len();
-            if whitespace > 0 {
-                self.skip(whitespace);
+            let trimmed = if self.uses_sany_lexer {
+                rest.trim_start_matches([' ', '\t', '\n', '\r'])
+            } else {
+                rest.trim_start_matches(is_js_whitespace)
+            };
+            if trimmed.len() < rest.len() {
+                self.skip(rest.len() - trimmed.len());
                 continue;
             }
             if rest.starts_with("\\*") {
-                self.skip(rest.find('\n').unwrap_or(rest.len()));
+                let end = if self.uses_sany_lexer {
+                    rest.find(['\n', '\r'])
+                } else {
+                    rest.find('\n')
+                };
+                self.skip(end.unwrap_or(rest.len()));
                 continue;
             }
             if rest.starts_with("(*") {
@@ -352,7 +373,7 @@ impl Tokenizer<'_> {
                 continue;
             }
             if rest.starts_with('"') {
-                let (length, is_closed) = Self::match_string(rest);
+                let (length, is_closed) = self.match_string(rest);
                 let text = &rest[..length];
                 if !is_closed {
                     self.skip(length);
@@ -754,6 +775,7 @@ pub fn parse_library_config(source: &str) -> Result<ModelConfig, ConfigError> {
 fn parse(source: &str, version: TlcVersion, dialect: Dialect) -> Result<ModelConfig, ConfigError> {
     let tokens = Tokenizer {
         dialect,
+        uses_sany_lexer: dialect == Dialect::Tlc && version == TlcVersion::Master,
         source,
         index: 0,
         line: 1,
@@ -764,9 +786,10 @@ fn parse(source: &str, version: TlcVersion, dialect: Dialect) -> Result<ModelCon
     let mut parser = Parser {
         dialect,
         tokens,
-        has_lone_return: source
-            .char_indices()
-            .any(|(index, character)| character == '\r' && !source[index + 1..].starts_with('\n')),
+        has_lone_return: version == TlcVersion::V1_7_4
+            && source.char_indices().any(|(index, character)| {
+                character == '\r' && !source[index + 1..].starts_with('\n')
+            }),
         index: 0,
         version,
         config: ModelConfig {

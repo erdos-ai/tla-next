@@ -1870,6 +1870,10 @@ impl Compiler<'_> {
         let may_hold_kept = operands.iter().any(|operand| {
             operand.is_param || !self.is_built_afresh(operand.node, &operand.context)
         });
+        let fresh_functions: Vec<bool> = operands
+            .iter()
+            .map(|operand| !operand.is_param && self.is_fresh_record_function(operand.node))
+            .collect();
         let constructions = self.is_native.then(|| {
             operands
                 .iter()
@@ -1943,12 +1947,47 @@ impl Compiler<'_> {
                     )?;
                     check_written(machine, is_written)?;
                     let result = if is_print { values[1] } else { TRUE };
-                    push_prints(machine, values, constructions.as_deref(), may_hold_kept)?;
+                    push_prints(
+                        machine,
+                        values,
+                        constructions.as_deref(),
+                        may_hold_kept,
+                        &fresh_functions,
+                    )?;
                     Ok(result)
                 }),
                 footprint,
             )
         })
+    }
+
+    fn is_fresh_record_function(&self, node: NodeId) -> bool {
+        let NodeKind::FunctionConstruction {
+            is_recursive: false,
+            bounds,
+            body,
+        } = self.node(node).1
+        else {
+            return false;
+        };
+        let [
+            Bound {
+                pattern: Pattern::Name(bound),
+                set,
+            },
+        ] = bounds.as_slice()
+        else {
+            return false;
+        };
+        let NodeKind::Record(fields) = self.node(*body).1 else {
+            return false;
+        };
+        matches!(self.node(*set).1, NodeKind::Apply {name, ..} if self.is_plain_builtin(name, ".."))
+            && fields.iter().all(|(_, value)| match self.node(*value).1 {
+                NodeKind::Number(_) | NodeKind::String(_) => true,
+                NodeKind::Identifier(name) => name.is_local && name.text == *bound,
+                _ => false,
+            })
     }
 
     // Whether a printed expression names an operator's argument, or a LET definition a use may
@@ -2112,8 +2151,8 @@ impl Compiler<'_> {
 
     // AssertEq(a, b), which TLCExt defines in TLA+ as `IF a # b THEN PrintT("Assertion failed")
     // /\ PrintT(a) /\ PrintT(b) /\ a = b ELSE a = b`: where a and b differ, it prints the string
-    // and each value as PrintT does, and is FALSE. TLC evaluates each argument once, which an
-    // argument without effects shows nowhere, so an argument that prints declines.
+    // and each value as PrintT does, and is FALSE. An argument's LazyValue retains its result
+    // across the comparison and the prints in the same evaluation context.
     fn compile_assert_eq(
         &mut self,
         operands: &[Operand],
@@ -2124,6 +2163,64 @@ impl Compiler<'_> {
         }
         if operands.len() != 2 {
             return unsupported("an operator applied to the wrong number of arguments");
+        }
+        let message = self
+            .store
+            .str(&"Assertion failed".encode_utf16().collect::<Vec<u16>>());
+        if !context.is_walked
+            && self.enabled_depth == 0
+            && self.terse_printer.is_none()
+            && operands.iter().any(|operand| {
+                self.may_have_effect_in(operand.node, &operand.context, &mut HashSet::new())
+            })
+            && operands.iter().all(|operand| {
+                !operand.is_param
+                    && operand.slot.is_none()
+                    && !self.may_be_lazy(operand.node, &mut HashSet::new())
+                    && !self.may_keep_effect_lazy(
+                        operand.node,
+                        &operand.context,
+                        &mut HashSet::new(),
+                    )
+            })
+        {
+            let left = self.operand(&operands[0])?;
+            let right = self.operand(&operands[1])?;
+            let footprint = left
+                .footprint
+                .merge(&right.footprint)
+                .merge(&Footprint::slot(super::PRINT_SLOT));
+            let constructions = [
+                Construction::Held,
+                self.printed_construction_of(&operands[0]),
+                self.printed_construction_of(&operands[1]),
+            ];
+            let (left, right) = (left.eval, right.eval);
+            return Ok(Compiled {
+                is_boolean: true,
+                ..leaf(
+                    eval(move |machine| {
+                        let left = left(machine)?;
+                        let right = right(machine)?;
+                        if machine.store.equals(left, right)? {
+                            return Ok(TRUE);
+                        }
+                        for (value, construction) in
+                            [message, left, right].into_iter().zip(&constructions)
+                        {
+                            push_prints(
+                                machine,
+                                vec![value],
+                                Some(std::slice::from_ref(construction)),
+                                true,
+                                &[false],
+                            )?;
+                        }
+                        Ok(FALSE)
+                    }),
+                    footprint,
+                )
+            });
         }
         let operands: Vec<Operand> = operands
             .iter()
@@ -2143,9 +2240,6 @@ impl Compiler<'_> {
             .footprint
             .merge(&printed[0].footprint)
             .merge(&printed[1].footprint);
-        let message = self
-            .store
-            .str(&"Assertion failed".encode_utf16().collect::<Vec<u16>>());
         let (differs, printed) = (differs.eval, printed.map(|print| print.eval));
         Ok(Compiled {
             is_boolean: true,
@@ -2154,7 +2248,13 @@ impl Compiler<'_> {
                     if differs(machine)? != TRUE {
                         return Ok(TRUE);
                     }
-                    push_prints(machine, vec![message], Some(&[Construction::Held]), true)?;
+                    push_prints(
+                        machine,
+                        vec![message],
+                        Some(&[Construction::Held]),
+                        true,
+                        &[false],
+                    )?;
                     for print in &printed {
                         print(machine)?;
                     }
@@ -3455,10 +3555,8 @@ impl Compiler<'_> {
                 let default = default(machine)?;
                 // As TLC processes the spec, before it has made its checker, TLCExt's
                 // `tlcGetOrDefault` finds no register for any key, and gives the default.
-                if machine.is_processing_constants && operator.is_none() {
-                    return Ok(default);
-                }
                 let old = match get_register_key(&machine.store, key) {
+                    _ if machine.is_processing_constants => default,
                     Some(_) => get_register(machine, key).unwrap_or(default),
                     None if machine.store.kind_of(key) == KIND_INT => {
                         return Err(Bail("TLCGetOrDefault of a negative number"));
@@ -3468,7 +3566,9 @@ impl Compiler<'_> {
                 let Some((slots, body, value)) = &operator else {
                     return Ok(old);
                 };
-                if get_register_key(&machine.store, key).is_none() {
+                if !machine.is_processing_constants
+                    && get_register_key(&machine.store, key).is_none()
+                {
                     return Err(Bail(
                         "unsupported: TLCGetAndSet of a key that stops or configures TLC",
                     ));
@@ -3481,7 +3581,16 @@ impl Compiler<'_> {
                 for (&slot, saved) in slots.iter().zip(saved) {
                     machine.locals[slot as usize] = saved;
                 }
-                set_register(machine, key, new?)?;
+                let new = new?;
+                if machine.is_processing_constants {
+                    let probed = probe_register(&machine.store, key);
+                    if probed != PROBED_REGISTER_UNSET {
+                        return Err(Bail(probed));
+                    }
+                    machine.has_probed_unset_register |= machine.is_probing_registers;
+                } else {
+                    set_register(machine, key, new)?;
+                }
                 Ok(old)
             }),
             footprint,
@@ -6268,15 +6377,24 @@ fn push_prints(
     values: Vec<Id>,
     constructions: Option<&[Construction]>,
     may_hold_kept: bool,
+    fresh_functions: &[bool],
 ) -> Outcome<()> {
+    let kept_record =
+        |value| machine.keeping_lazy_function_value && machine.store.holds_inner_record(value);
     let texts = match constructions {
         Some(constructions) => values
             .iter()
             .zip(constructions)
             .map(|(&value, construction)| {
                 let mut text = Vec::new();
-                write_constructed(&machine.store, value, construction, true, &mut text)
-                    .then_some(text)
+                write_constructed(
+                    &machine.store,
+                    value,
+                    construction,
+                    !kept_record(value),
+                    &mut text,
+                )
+                .then_some(text)
             })
             .collect(),
         None => {
@@ -6298,14 +6416,12 @@ fn push_prints(
             "unsupported: printing TLC's install, where its jar is",
         ));
     }
-    // A print evaluated as the function of an application is evaluated with KeepLazy (`Tool`'s
-    // OPCODE_fa), so a function constructor in what it prints stays a `FcnLambdaValue`, whose
-    // values `deepNormalize` doesn't reach: a record among them prints its fields as written,
-    // where the store holds them in the order TLC sorts them.
+    // Print's deep copy of a fresh FcnLambdaValue has no cached function record to normalize.
     if machine.keeping_lazy_function_value
-        && values
-            .iter()
-            .any(|&value| machine.store.holds_inner_record(value))
+        && values.iter().enumerate().any(|(i, &value)| {
+            kept_record(value)
+                && (!fresh_functions[i] || texts.is_none() || tla_values::written::is_terse())
+        })
     {
         return Err(Bail(PRINTED_KEPT_LAZY));
     }

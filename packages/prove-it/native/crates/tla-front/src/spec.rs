@@ -702,7 +702,7 @@ pub struct Expansion<'a> {
     /// Whether the formula is the specification's, of which TLC keeps a definition that is a
     /// state predicate whole, as one initial predicate (`SpecProcessor.processConfigSpec`).
     pub is_specification: bool,
-    /// What computes the sets a property's \A ranges over, without which it is `NotYet`.
+    /// Computes constant definitions of the specification and the domains of a property's \A.
     pub evaluator: Option<&'a Evaluator<'a>>,
     /// Whether it unrolled a property's \A, which it does with the substitutions of the INSTANCEs
     /// it went through bound, where TLC leaves them unbound and may take the \A whole.
@@ -727,6 +727,36 @@ impl Expansion<'_> {
 
     fn is_substituted(&self, definition: &Rc<Definition>) -> bool {
         self.environment.is_substituted(definition)
+    }
+
+    fn expands_definition(&self, name: &str, definition: &Rc<Definition>) -> bool {
+        if self
+            .facts
+            .get_definition_level(definition, self.environment)
+            > Level::Constant
+        {
+            return true;
+        }
+        if !self.is_specification {
+            return false;
+        }
+        if is_declared_substitute(name, self.environment) {
+            return true;
+        }
+        // When processConstantDefns swallows an evaluation error, processConfigSpec finds
+        // the OpDefNode.
+        self.version == TlcVersion::Master
+            && crate::startup::get_definition_level_bound(self.environment, definition) == 0
+            && !self
+                .facts
+                .is_impure_definition(definition, self.environment)
+            && !self.facts.may_warn_definition(definition, self.environment)
+            && self.evaluator.is_some_and(|evaluator| {
+                matches!(
+                    evaluator.evaluate_definition(definition),
+                    Err(FrontError::Evaluation(_))
+                )
+            })
     }
 
     fn unroll_domain_is_independent(
@@ -1294,8 +1324,7 @@ impl Expansion<'_> {
                 if let Some(definition) = definition.filter(|definition| {
                     binding.is_none()
                         && matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
-                        && self.facts.get_definition_level(definition, self.environment)
-                            > Level::Constant
+                        && self.expands_definition(&reference, definition)
                 }) {
                     if expanding.contains(&Rc::as_ptr(definition)) {
                         return Err(FrontError::StackOverflow);
@@ -1807,6 +1836,21 @@ fn check_unsubstituted(name: &str, value: &ConfigValue, environment: &Environmen
     Ok(())
 }
 
+fn is_declared_substitute(name: &str, environment: &Environment) -> bool {
+    environment.substitutions.contains_key(name)
+        && environment
+            .root_constants
+            .iter()
+            .any(|constant| &*constant.name == name)
+        && matches!(
+            environment.operator_objects.defns.get(name),
+            Some(crate::operator_tables::Object::OpDef {
+                semantic_arity: 0,
+                ..
+            })
+        )
+}
+
 /// Whether `defns` keeps the OpDefNode of a 0-ary definition K the configuration substitutes
 /// for a declared constant (`CONSTANT J <- K`). `processConstantDefns` takes the modules in the
 /// order SANY finishes them, each one's constants (its own and those it extends) before its
@@ -1823,8 +1867,9 @@ fn is_computed_as_substitute(
     definition: &Rc<Definition>,
     environment: &Environment,
 ) -> Result<bool> {
-    // A name that is itself a declared constant J is J's entry in `defns`, K's OpDefNode, which
-    // TLC evaluates as an operator wherever the configuration names J.
+    if is_declared_substitute(name, environment) {
+        return Ok(true);
+    }
     if !matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
         || environment.constants.contains_key(name)
         || environment
@@ -1937,7 +1982,7 @@ fn get_constant_value(
     }
 }
 
-fn format_config_value(
+pub(crate) fn format_config_value(
     value: &ConfigValue,
     expression: Option<&Expr>,
     evaluator: Option<&Evaluator>,
@@ -2236,6 +2281,14 @@ fn get_config_definition(
                 && facts.is_impure_definition(definition, environment)
         });
         if is_impure {
+            if !assigned
+                && is_deferrable
+                && matches!(kind, "initial predicate" | "next state action")
+                && let Some(evaluator) = evaluator
+            {
+                evaluator.defer();
+                return Ok(());
+            }
             return Err(not_yet(
                 "a constant INIT or NEXT after a definition TLC computes with its effects",
             ));
@@ -2638,7 +2691,7 @@ pub fn read_specification(
         version,
         is_property: false,
         is_specification: true,
-        evaluator: None,
+        evaluator,
         is_unrolled: std::cell::Cell::new(false),
         unroll_is_independent: std::cell::Cell::new(!environment.has_java_override_index),
         has_action_substitutions: std::cell::Cell::new(false),
@@ -2916,7 +2969,14 @@ pub fn read_specification(
                 spelling: None,
                 selector_ranges: None,
             },
-            expression.location.clone(),
+            if index < init_conjuncts.len() {
+                Location {
+                    range: None,
+                    ..expression.location.clone()
+                }
+            } else {
+                expression.location.clone()
+            },
         );
         reference.resolved.is_local.set(true);
         Rc::new(reference)

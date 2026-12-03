@@ -138,6 +138,7 @@ enum ReaderOutcomes {
 struct TargetFacts {
     failed: FastSet<Name>,
     reread: FastSet<Name>,
+    kept: Vec<(Name, ConfigValue)>,
 }
 
 impl TargetFacts {
@@ -436,6 +437,45 @@ pub struct EnvironmentOptions<'a> {
     pub linked_extendees: &'a [&'a str],
 }
 
+fn override_definitions(
+    module: &Rc<Module>,
+    bytes: &[u8],
+    is_root: bool,
+    options: &EnvironmentOptions,
+    load: &ClassLoader,
+) -> Result<(Rc<Module>, Vec<crate::java_overrides::JavaOverride>)> {
+    use crate::model::{ClassOrigin, ParentRuntime};
+
+    let Some(origin) = options.origin.filter(|origin| {
+        origin
+            .parent_runtime
+            .in_profile(options.version, origin.java_profile)
+            == ParentRuntime::ModeledTlcMasterJdk21
+            && origin.single_class_directory
+    }) else {
+        return crate::java_overrides::override_definitions(module, bytes, is_root, load);
+    };
+    // The index pass resolves packaged classes; a dotted filename alone cannot load one.
+    let has_index = crate::java_overrides::has_index(load)
+        && (origin.class_origin)("tlc2/overrides/TLCOverrides") != ClassOrigin::Absent
+        && !load("tlc2/overrides/TLCOverrides")
+            .is_some_and(|bytes| crate::java_overrides::wrong_index_name(&bytes).is_some());
+    let registry_loaded = |registrar: &str| {
+        module.extends.iter().any(|name| &**name == registrar)
+            && origin.is_closed_except([registrar, &module.name], &[&module.name])
+            && origin
+                .module_source_reads
+                .is_some_and(|reads| reads.canonical_or_absent([registrar], options.version))
+    };
+    crate::java_overrides::override_definitions_in(
+        module,
+        bytes,
+        is_root,
+        has_index,
+        &registry_loaded,
+    )
+}
+
 struct LinkedModule {
     module: Rc<Module>,
     constants: Vec<Rc<Declaration>>,
@@ -624,6 +664,8 @@ pub(crate) fn reject_module_literals(module: &Module) -> Result<()> {
 
 struct Linker<'a> {
     allow_native_aliases: bool,
+    index_targets: std::cell::OnceCell<Result<Vec<crate::java_overrides::IndexTarget>>>,
+    indexed_instance: Cell<bool>,
     options: &'a EnvironmentOptions<'a>,
     root: Rc<Module>,
     texts: RefCell<FastMap<String, Rc<Module>>>,
@@ -1112,7 +1154,7 @@ impl Linker<'_> {
             return Ok(module);
         };
         let (module, overrides) =
-            crate::java_overrides::override_definitions(&module, &bytes, is_root, load)?;
+            override_definitions(&module, &bytes, is_root, self.options, load)?;
         let mut java_overrides = self.java_overrides.borrow_mut();
         // TLC reports the overrides in the order it links the modules, which matters only for
         // two of them.
@@ -2115,6 +2157,102 @@ impl Linker<'_> {
         )
     }
 
+    fn loaded_index_targets(
+        &self,
+        load: &ClassLoader,
+    ) -> Result<&[crate::java_overrides::IndexTarget]> {
+        self.index_targets
+            .get_or_init(|| crate::java_overrides::get_index_targets(load))
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    fn allows_index_literal(&self) -> bool {
+        self.options.origin.is_some_and(|origin| {
+            origin
+                .parent_runtime
+                .in_profile(self.options.version, origin.java_profile)
+                == crate::model::ParentRuntime::ModeledTlcMasterJdk21
+                && origin.single_class_directory
+                && (origin.class_origin)("tlc2/overrides/TLCOverrides")
+                    == crate::model::ClassOrigin::Present
+                && origin.is_closed_except(
+                    self.linked_modules
+                        .borrow()
+                        .keys()
+                        .map(|name| &**name)
+                        .chain([&*self.root.name]),
+                    &["tlc2/overrides/TLCOverrides"],
+                )
+        })
+    }
+
+    fn bind_indexed_instance(
+        &self,
+        instance: &Instance,
+        symbols: &mut Symbols,
+        imported: &Symbols,
+    ) {
+        if !instance.is_local
+            || instance.name.is_some()
+            || &*instance.module != "TLC"
+            || self.options.config.constants.is_empty()
+            || !self.allows_index_literal()
+        {
+            return;
+        }
+        let Some(load) = self.options.load_class else {
+            return;
+        };
+        let Ok([target]) = self.loaded_index_targets(load) else {
+            return;
+        };
+        let Some(integer) = target
+            .returned_integer
+            .filter(|_| target.is_lazy && target.arity == Some(0))
+        else {
+            return;
+        };
+        if target.module != instance.module.as_ref()
+            || imported.contains_key(target.identifier.as_str())
+            || !self.options.config.constants.iter().any(|assignment| {
+                assignment.module.is_none()
+                    && assignment.args.is_none()
+                    && assignment.name == target.identifier
+            })
+        {
+            return;
+        }
+        let Some(symbol) = symbols.get_mut(target.identifier.as_str()) else {
+            return;
+        };
+        if !self.builtins.borrow().contains_key(&symbol.key) || symbol.arity != 0 {
+            return;
+        }
+        // A LOCAL INSTANCE copies the OpDefNode. Its body still holds the method even when
+        // the root node itself holds a value assigned by the configuration.
+        let key = self.create_name(&symbol.key);
+        let expr = Expression::new(
+            ExpressionKind::Number {
+                value: f64::from(integer),
+                text: Rc::from(integer.to_string()),
+            },
+            instance.location.clone(),
+        );
+        let definition = operator_definition(
+            key.clone(),
+            Vec::new(),
+            Rc::new(expr),
+            true,
+            &instance.location,
+        );
+        self.definitions
+            .borrow_mut()
+            .insert(key.clone(), Rc::new(definition));
+        symbol.key = key;
+        self.indexed_instance.set(true);
+    }
+
     fn instantiate(
         &self,
         instance: &Rc<Instance>,
@@ -2134,7 +2272,9 @@ impl Linker<'_> {
                     "an INSTANCE of a standard module with parameters".to_owned(),
                 ));
             }
-            return Ok(get_standard_instance_symbols(instance, &standard_symbols));
+            let mut symbols = get_standard_instance_symbols(instance, &standard_symbols);
+            self.bind_indexed_instance(instance, &mut symbols, &context.imported);
+            return Ok(symbols);
         }
         if nested.is_some() {
             self.unordered_instancees
@@ -2848,6 +2988,8 @@ fn create_linker<'a>(
 ) -> Linker<'a> {
     Linker {
         allow_native_aliases,
+        index_targets: Default::default(),
+        indexed_instance: Default::default(),
         options,
         root: root.clone(),
         texts: RefCell::new(
@@ -3039,12 +3181,15 @@ fn create_checked_environment(
 ) -> Result<Environment> {
     let environment =
         link_environment_with_aliases(options, allow_native_aliases, &TargetFacts::default())?;
-    let failed = check_constant_substitutes(&environment, options.version)?;
+    let failed = check_constant_substitutes(&environment, options)?;
     if failed.is_empty() {
         return Ok(environment);
     }
-    let environment = link_environment_with_aliases(options, allow_native_aliases, &failed)?;
-    if !check_constant_substitutes(&environment, options.version)?.is_empty() {
+    let mut environment = link_environment_with_aliases(options, allow_native_aliases, &failed)?;
+    for (key, value) in failed.kept {
+        environment.constants.insert(key, value);
+    }
+    if !check_constant_substitutes(&environment, options)?.is_empty() {
         return Err(FrontError::NotYet(
             "a substitution whose target has a module-scoped value the spec reads otherwise"
                 .to_owned(),
@@ -3191,15 +3336,15 @@ fn decline_index_overrides(
     root_visible: &Symbols,
 ) -> Result<IndexReplaced> {
     let mut replaced_index = IndexReplaced::default();
-    let allows_literal = || {
-        linker.options.origin.is_some_and(|origin| {
+    if let Some(wrong) = load_class("tlc2/overrides/TLCOverrides")
+        .and_then(|bytes| crate::java_overrides::wrong_index_name(&bytes))
+    {
+        let closed = linker.options.origin.is_some_and(|origin| {
             origin
                 .parent_runtime
                 .in_profile(linker.options.version, origin.java_profile)
                 == crate::model::ParentRuntime::ModeledTlcMasterJdk21
                 && origin.single_class_directory
-                && (origin.class_origin)("tlc2/overrides/TLCOverrides")
-                    == crate::model::ClassOrigin::Present
                 && origin.is_closed_except(
                     linker
                         .linked_modules
@@ -3207,11 +3352,25 @@ fn decline_index_overrides(
                         .keys()
                         .map(|name| &**name)
                         .chain([&*root.name]),
-                    &["tlc2/overrides/TLCOverrides"],
+                    &[&root.name, "tlc2/overrides/TLCOverrides"],
                 )
-        })
-    };
-    for target in crate::java_overrides::get_index_targets(load_class)? {
+        });
+        if closed
+            && linker.java_overrides.borrow().is_empty()
+            && !root_visible
+                .values()
+                .any(|symbol| symbol.kind == SymbolKind::Constant)
+            && config.constants.is_empty()
+        {
+            return Err(FrontError::Evaluation(format!(
+                "Found a Java class for module tlc2.overrides.TLCOverrides, but unable to read\nit as a Java class object. tlc2/overrides/TLCOverrides (wrong name: {wrong})"
+            )));
+        }
+        return Err(FrontError::NotYet(
+            "a TLCOverrides index with a different binary name".into(),
+        ));
+    }
+    for target in linker.loaded_index_targets(load_class)? {
         let is_arity = |arity: usize| target.arity.is_none_or(|target| target == arity);
         let label = format!("{}!{}", target.module, target.identifier);
         let synonyms: Vec<&str> = match crate::tlc_data::SANY_OPERATOR_SYNONYMS
@@ -3391,6 +3550,11 @@ fn decline_index_overrides(
                         .iter()
                         .any(|substitution| substitution.name == *name))
             });
+        if linker.indexed_instance.get() && !(is_replaced && linker.allows_index_literal()) {
+            return Err(FrontError::NotYet(format!(
+                "an operator a TLCOverrides index's Java class replaces: {label}"
+            )));
+        }
         for key in builtins {
             if is_replaced {
                 replaced_index
@@ -3402,7 +3566,9 @@ fn decline_index_overrides(
                 .builtins
                 .insert(key, (label.clone(), target.is_quiet));
         }
-        let returned = target.returned_boolean.filter(|_| allows_literal());
+        let returned = target
+            .returned_boolean
+            .filter(|_| linker.allows_index_literal());
         for (key, arity) in replaced {
             definitions.remove(&key);
             replaced_index
@@ -4158,12 +4324,13 @@ pub fn link_environment(options: &EnvironmentOptions) -> Result<Environment> {
     link_environment_with_aliases(options, true, &TargetFacts::default())
 }
 
-pub(crate) fn link_track_cost_model(
+pub(crate) fn link_bundled_module(
+    module: &str,
     class_origin: &dyn Fn(&str) -> crate::model::ClassOrigin,
 ) -> Result<Environment> {
     let version = TlcVersion::Master;
-    let source = crate::get_standard_module("_Possible", version)
-        .ok_or_else(|| FrontError::NotYet("the bundled _Possible module is missing".into()))?;
+    let source = crate::get_standard_module(module, version)
+        .ok_or_else(|| FrontError::NotYet(format!("the bundled {module} module is missing")))?;
     let options = EnvironmentOptions {
         source,
         load_module: &|_| None,
@@ -4186,7 +4353,7 @@ pub(crate) fn link_track_cost_model(
         true,
     )?
     .break_value()
-    .ok_or_else(|| FrontError::NotYet("a configuration for the bundled _Possible module".into()))
+    .ok_or_else(|| FrontError::NotYet(format!("a configuration for the bundled {module} module")))
 }
 
 fn link_environment_with_aliases(
@@ -4227,9 +4394,7 @@ fn link_environment_once(
         .load_class
         .and_then(|load| Some((load, load(&parsed.name)?)))
     {
-        Some((load, bytes)) => {
-            crate::java_overrides::override_definitions(&parsed, &bytes, true, load)?
-        }
+        Some((load, bytes)) => override_definitions(&parsed, &bytes, true, options, load)?,
         None => (parsed, Vec::new()),
     };
     let mut linker = create_linker(options, &root, allow_native_aliases);
@@ -6863,12 +7028,13 @@ fn config_key_order(names: &[&str]) -> Vec<usize> {
 
 fn check_constant_substitutes(
     environment: &Environment,
-    version: TlcVersion,
+    options: &EnvironmentOptions,
 ) -> Result<TargetFacts> {
     // TLC evaluates a substitute for a constant at startup and rejects it only when that fails and
     // the level bound it computes is above constant. The bound counts the operators that TLC's
     // Java code overrides with a minimum level as state-level, so the analyzer takes them for
     // variables.
+    let version = options.version;
     let analyzer = environment.create_level_analyzer(&["TLCGet", "Trace", "CounterExample"]);
     let ranks = FastMap::default();
     let evaluator = Evaluator::new(environment, ValueOrder { ranks: &ranks }, version, false);
@@ -6882,6 +7048,8 @@ fn check_constant_substitutes(
             .iter()
             .any(|constant| constant.name == *name)
             || !is_parameterless
+            || (version == TlcVersion::Master
+                && crate::lower::is_startup_duration_query(&definition.body, environment))
             || analyzer
                 .analyze_definition(definition, &Scope::default())?
                 .data
@@ -6922,6 +7090,20 @@ fn check_constant_substitutes(
             .data
             .level
             == 0)
+    };
+    let config = options.config;
+    let configured = |key: &Name| {
+        get_configured_names(config).any(|name| name == key.as_ref())
+            || config
+                .constants
+                .iter()
+                .any(|entry| entry.name == key.as_ref())
+            || config
+                .substitutions
+                .iter()
+                .any(|entry| entry.name == key.as_ref())
+            || environment.constants.contains_key(key)
+            || environment.substitutions.contains_key(key)
     };
     let mut facts = TargetFacts::default();
     for check in &environment.scoped_target_checks {
@@ -6967,12 +7149,33 @@ fn check_constant_substitutes(
             continue;
         };
         let mut failures = 0;
+        let mut kept = Vec::new();
         let may_reread = matches!(outcomes, ReaderOutcomes::Reread | ReaderOutcomes::Either);
         for cached in readers {
             if !is_constant(cached)? || matches!(cached.kind, DefinitionKind::Function { .. }) {
                 return not_yet();
             }
             match evaluator.evaluate(&cached.body, None) {
+                Ok(ConfigValue::Set(elements))
+                    if matches!(outcomes, ReaderOutcomes::Reread)
+                        && environment.scoped_target_checks.len() == 1
+                        && is_eager_filter(&cached.body)
+                        && elements
+                            .iter()
+                            .all(|value| matches!(value, ConfigValue::Number(_)))
+                        && !configured(&cached.name) =>
+                {
+                    let keys: Vec<_> = environment
+                        .definitions
+                        .iter()
+                        .filter(|(_, definition)| Rc::ptr_eq(definition, cached))
+                        .map(|(key, _)| key)
+                        .collect();
+                    if keys.iter().all(|key| !configured(key)) {
+                        let value = ConfigValue::Set(elements);
+                        kept.extend(keys.into_iter().map(|key| (key.clone(), value.clone())));
+                    }
+                }
                 Ok(_) => {}
                 Err(FrontError::Evaluation(_)) if may_reread => failures += 1,
                 Err(_)
@@ -6992,6 +7195,16 @@ fn check_constant_substitutes(
         match outcomes {
             ReaderOutcomes::Cached | ReaderOutcomes::Either if failures == 0 => {}
             ReaderOutcomes::Reread | ReaderOutcomes::Either if failures == readers.len() => {
+                facts.reread.insert(check.key.clone());
+            }
+            ReaderOutcomes::Reread
+                if failures == 0
+                    && readers
+                        .iter()
+                        .all(|reader| kept.iter().any(|(key, _)| key == &reader.name))
+                    && evaluator.evaluate(&check.definition.body, None).is_ok() =>
+            {
+                facts.kept.extend(kept);
                 facts.reread.insert(check.key.clone());
             }
             _ => return not_yet(),
@@ -7337,6 +7550,16 @@ fn strip_labels(expression: &Expr) -> &Expr {
         expression = body;
     }
     expression
+}
+
+fn is_eager_filter(expression: &Expr) -> bool {
+    let mut set = expression;
+    let mut filtered = false;
+    while let ExpressionKind::SetFilter { bound, .. } = &set.kind {
+        filtered = true;
+        set = &bound.set;
+    }
+    filtered && matches!(set.kind, ExpressionKind::SetEnumeration(_))
 }
 
 fn is_filter(body: &Expr) -> bool {

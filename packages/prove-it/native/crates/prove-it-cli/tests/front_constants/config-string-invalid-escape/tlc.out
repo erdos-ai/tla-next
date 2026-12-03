@@ -1,0 +1,3 @@
+exit 151
+Error: TLC found an error in the configuration file:
+Lexical error at line 3, column 17.  Encountered: "b" (98), after : "\"a\\"
