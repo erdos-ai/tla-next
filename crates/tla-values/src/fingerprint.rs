@@ -3,12 +3,20 @@
 //!
 //! TLC fingerprints a state by extending FP64 over the bytes of its values. Extending is linear
 //! over GF(2), so extending a fingerprint by the bytes of a value v is `shift(fp, |v|) ^ F(v)`,
-//! where F(v) extends zero by v and `shift` extends by |v| zero bytes. F and |v| are computed once
-//! per id, and a state's fingerprint takes one shift and one xor per variable, or, from its
-//! parent's, one per variable that changed.
+//! where F(v) extends zero by v and `shift` extends by |v| zero bytes, which multiplies by
+//! x^(8|v|) modulo the polynomial. F and |v| are computed once per id, and a state's fingerprint
+//! takes one shift and one xor per variable, or, from its parent's, a few per variable that
+//! changed. Where the CPU multiplies carry-less, a shift is a product by x^(8|v|), computed once
+//! per length; elsewhere it looks up a table of the length.
+
+mod carryless;
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+
+use carryless::{CarryLess, Factor};
 
 use crate::store::{
     Bail, EMPTY_SLOT, Id, KIND_ANY, KIND_BOOL, KIND_FUNCTION, KIND_INFINITE_SET, KIND_INT,
@@ -167,12 +175,20 @@ pub const POLYNOMIALS: [u64; 131] = [
     0x91f5a5fa9c5515a5,
 ];
 
-/// An irreducible polynomial of FP64.Polys, with the table FP64.Init builds of it.
+/// x^0 as a fingerprint holds it: multiplying by it extends by no bytes.
+const ONE: u64 = 1 << 63;
+
+/// An irreducible polynomial of FP64.Polys, with the table FP64.Init builds of it and what
+/// multiplying modulo it takes.
 pub struct Polynomial {
     value: u64,
     // FP64's ByteModTable: entry b is the fingerprint from zero of byte b, the sum of x^(71 - k)
     // mod the polynomial for each bit k of b, with x^0 in a fingerprint's top bit.
     byte_mod: [u64; 256],
+    // Entry k is x^(8 2^k) mod the polynomial: extending by 2^k zero bytes multiplies by it.
+    squares: [u64; 64],
+    carryless: Option<CarryLess>,
+    tables: Tables,
 }
 
 impl Polynomial {
@@ -198,12 +214,43 @@ impl Polynomial {
                 }
             }
         }
-        Polynomial { value, byte_mod }
+        let mut polynomial = Polynomial {
+            value,
+            byte_mod,
+            squares: [0; 64],
+            carryless: CarryLess::detect(value, get_quotient(value)),
+            tables: Tables {
+                powers: [const { OnceLock::new() }; 64],
+                lengths: Mutex::default(),
+            },
+        };
+        for exponent in 0..64 {
+            polynomial.squares[exponent] = match exponent {
+                0 => ONE >> 8,
+                _ => {
+                    let half = polynomial.squares[exponent - 1];
+                    polynomial.multiply(half, half)
+                }
+            };
+        }
+        polynomial
     }
 
     /// The polynomial, which a fingerprint starts as (`FP64.New`).
     pub fn value(&self) -> u64 {
         self.value
+    }
+
+    /// a b modulo the polynomial, bit by bit.
+    pub fn multiply(&self, a: u64, b: u64) -> u64 {
+        let (mut product, mut a) = (0, a);
+        for bit in (0..64).rev() {
+            if b >> bit & 1 == 1 {
+                product ^= a;
+            }
+            a = (a >> 1) ^ if a & 1 != 0 { self.value } else { 0 };
+        }
+        product
     }
 
     #[inline(always)]
@@ -250,6 +297,66 @@ impl Polynomial {
             5,
         )
     }
+
+    fn get_power(&'static self, exponent: usize) -> &'static ShiftTable {
+        self.tables.powers[exponent].get_or_init(|| match exponent {
+            0 => ShiftTable::build(|fingerprint| self.extend_byte(fingerprint, 0)),
+            _ => {
+                let half = self.get_power(exponent - 1);
+                ShiftTable::build(|fingerprint| half.shift(half.shift(fingerprint)))
+            }
+        })
+    }
+
+    fn shift_by_powers(&'static self, mut fingerprint: u64, length: u64) -> u64 {
+        for exponent in 0..u64::BITS - length.leading_zeros() {
+            if length >> exponent & 1 == 1 {
+                fingerprint = self.get_power(exponent as usize).shift(fingerprint);
+            }
+        }
+        fingerprint
+    }
+
+    /// The table that shifts by `length`, which every cache that holds it shares.
+    #[cold]
+    fn get_length_table(&'static self, length: u64) -> Arc<SharedTable> {
+        if let Some(table) = self
+            .tables
+            .lock_lengths()
+            .tables
+            .get(&length)
+            .and_then(Weak::upgrade)
+        {
+            return table;
+        }
+        let built = Arc::new(SharedTable(ShiftTable::build(|fingerprint| {
+            self.shift_by_powers(fingerprint, length)
+        })));
+        let mut lengths = self.tables.lock_lengths();
+        if let Some(table) = lengths.tables.get(&length).and_then(Weak::upgrade) {
+            return table;
+        }
+        if lengths.tables.len() >= lengths.sweep_at {
+            lengths.tables.retain(|_, table| table.strong_count() > 0);
+            lengths.sweep_at = (2 * lengths.tables.len()).max(MAXIMUM_LENGTH_TABLES);
+        }
+        lengths.tables.insert(length, Arc::downgrade(&built));
+        built
+    }
+}
+
+/// x^128 div P less its x^64, as a fingerprint holds it, by long division with x^0 in bit 0.
+fn get_quotient(value: u64) -> u64 {
+    let low = u128::from(value.reverse_bits());
+    let divisor = 1 << 64 | low;
+    let (mut remainder, mut quotient) = (low << 64, 0u64);
+    for bit in (0..64).rev() {
+        if remainder >> (64 + bit) & 1 == 1 {
+            remainder ^= divisor << bit;
+            quotient |= 1 << bit;
+        }
+    }
+    quotient.reverse_bits()
 }
 
 struct ShiftTable([[u64; 256]; 8]);
@@ -282,18 +389,83 @@ impl ShiftTable {
     }
 }
 
+/// The tables that shift where the CPU doesn't multiply carry-less, which the caches of the
+/// polynomial share: by 2^k bytes, and by each length a cache holds a table for, while one does.
+struct Tables {
+    powers: [OnceLock<Box<ShiftTable>>; 64],
+    lengths: Mutex<Lengths>,
+}
+
+impl Tables {
+    fn lock_lengths(&self) -> MutexGuard<'_, Lengths> {
+        self.lengths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+// Keeps the 16 KiB table out of Arc's control block so Weak entries drop its payload immediately.
+struct SharedTable(Box<ShiftTable>);
+
+impl SharedTable {
+    #[inline(always)]
+    fn shift(&self, fingerprint: u64) -> u64 {
+        self.0.shift(fingerprint)
+    }
+}
+
+#[derive(Default)]
+struct Lengths {
+    tables: HashMap<u64, Weak<SharedTable>>,
+    // How many tables, alive or not, it takes to forget those no cache holds.
+    sweep_at: usize,
+}
+
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
 const MAXIMUM_LENGTH_TABLES: usize = 1024;
-const UNKNOWN_TABLE: i32 = 0;
-const NO_TABLE: i32 = -1;
-const IDENTITY_SHIFT: i32 = -2;
+const UNKNOWN_TABLE: u16 = 0;
+const NO_TABLE: u16 = u16::MAX;
+const IDENTITY_SHIFT: u16 = u16::MAX - 1;
+const TABLE_BITS: u32 = 16;
+const OVERFLOW_LENGTH: u64 = (1 << (u64::BITS - TABLE_BITS)) - 1;
+
+/// Why a value has no fingerprint here: its byte length overflows `u64`.
+pub const LONG_FINGERPRINT: Bail =
+    Bail("unsupported: fingerprinting a value of 2^64 bytes or more");
 
 /// A value's F and length, with the number of the table that shifts by its length, in a cache.
+/// Its length, which is never zero, is above the number; [`OVERFLOW_LENGTH`] marks an entry whose
+/// full 64-bit length lives in the cache's overflow map.
 #[derive(Clone, Copy, Default)]
 pub struct ValueFingerprint {
     fingerprint: u64,
-    length: u64,
-    table: i32,
-    is_computed: bool,
+    length_and_table: u64,
+}
+
+impl ValueFingerprint {
+    #[inline(always)]
+    fn is_computed(self) -> bool {
+        self.length_and_table != 0
+    }
+
+    #[inline(always)]
+    fn raw_length(self) -> u64 {
+        self.length_and_table >> TABLE_BITS
+    }
+
+    #[inline(always)]
+    fn table(self) -> u16 {
+        self.length_and_table as u16
+    }
+
+    #[inline(always)]
+    fn with_table(self, table: u16) -> ValueFingerprint {
+        ValueFingerprint {
+            length_and_table: self.length_and_table & !u64::from(u16::MAX) | u64::from(table),
+            ..self
+        }
+    }
 }
 
 /// What fingerprinting a state's successors from it needs: its fingerprint, and, by position in
@@ -302,9 +474,11 @@ pub struct ValueFingerprint {
 /// first asks.
 #[derive(Default)]
 pub struct Parent {
+    cache_id: u64,
     fingerprint: u64,
+    overflows: bool,
     positions: Vec<usize>,
-    tails: Vec<(u64, i32)>,
+    tails: Vec<(u64, u16)>,
     prefixes: Vec<u64>,
 }
 
@@ -318,10 +492,20 @@ pub trait Entries: Default {
     fn computed(&self, id: Id) -> Option<ValueFingerprint> {
         self.is_computed(id).then(|| self.entry(id))
     }
-    fn set(&mut self, id: Id, entry: ValueFingerprint);
+    #[inline(always)]
+    fn length(&self, id: Id, entry: ValueFingerprint) -> u64 {
+        let length = entry.raw_length();
+        if length == OVERFLOW_LENGTH {
+            self.long_length(id)
+        } else {
+            length
+        }
+    }
+    fn long_length(&self, id: Id) -> u64;
+    fn set(&mut self, id: Id, entry: ValueFingerprint, length: u64);
     /// Keeps the number of the table a computed value's length takes, where the entry is the
     /// cache's own.
-    fn set_table(&mut self, id: Id, table: i32);
+    fn set_table(&mut self, id: Id, table: u16);
     fn clear(&mut self);
     /// Forgets the entries of the values from this id on.
     fn truncate(&mut self, id: Id);
@@ -329,47 +513,66 @@ pub trait Entries: Default {
 
 /// The entries of a search's cache, by id.
 #[derive(Default)]
-pub struct Dense(Vec<ValueFingerprint>);
+pub struct Dense {
+    values: Vec<ValueFingerprint>,
+    long_lengths: HashMap<Id, u64>,
+}
 
 impl Entries for Dense {
     #[inline(always)]
     fn is_computed(&self, id: Id) -> bool {
-        self.0
+        self.values
             .get(id as usize)
-            .is_some_and(|entry| entry.is_computed)
+            .is_some_and(|entry| entry.is_computed())
     }
 
     #[inline(always)]
     fn entry(&self, id: Id) -> ValueFingerprint {
-        self.0[id as usize]
+        self.values[id as usize]
     }
 
-    fn set(&mut self, id: Id, entry: ValueFingerprint) {
+    #[cold]
+    fn long_length(&self, id: Id) -> u64 {
+        self.long_lengths[&id]
+    }
+
+    fn set(&mut self, id: Id, entry: ValueFingerprint, length: u64) {
         let index = id as usize;
-        if index >= self.0.len() {
-            self.0
+        if index >= self.values.len() {
+            self.values
                 .resize((2 * (index + 1)).max(1024), ValueFingerprint::default());
         }
-        self.0[index] = entry;
+        self.values[index] = entry;
+        if length >= OVERFLOW_LENGTH {
+            self.long_lengths.insert(id, length);
+        }
     }
 
     #[inline(always)]
-    fn set_table(&mut self, id: Id, table: i32) {
-        self.0[id as usize].table = table;
+    fn set_table(&mut self, id: Id, table: u16) {
+        let entry = &mut self.values[id as usize];
+        *entry = entry.with_table(table);
     }
 
     fn clear(&mut self) {
-        self.0.clear();
+        self.values.clear();
+        self.long_lengths.clear();
     }
 
     fn truncate(&mut self, id: Id) {
-        self.0.truncate(id as usize);
+        self.values.truncate(id as usize);
+        if !self.long_lengths.is_empty() {
+            self.long_lengths.retain(|&stored, _| stored < id);
+        }
     }
 }
 
 /// The fingerprints a search computed of its store's values, which the caches of a parallel
 /// level's threads read in place while the store doesn't change.
-pub struct SharedFingerprints(Arc<Vec<ValueFingerprint>>);
+pub struct SharedFingerprints {
+    values: Arc<Vec<ValueFingerprint>>,
+    long_lengths: Arc<HashMap<Id, u64>>,
+}
 
 /// The entries of a parallel level's thread's cache: those of the store's values below `bound`
 /// in the search's, else in `misses` where the thread computed them, and of the thread's own
@@ -379,19 +582,21 @@ pub struct Overlaid {
     values: Vec<ValueFingerprint>,
     bound: Id,
     base: Option<Arc<Vec<ValueFingerprint>>>,
+    base_long_lengths: Option<Arc<HashMap<Id, u64>>>,
     misses: HashMap<Id, ValueFingerprint>,
+    long_lengths: HashMap<Id, u64>,
 }
 
 impl Entries for Overlaid {
     #[inline(always)]
     fn computed(&self, id: Id) -> Option<ValueFingerprint> {
         let entry = self.entry(id);
-        entry.is_computed.then_some(entry)
+        entry.is_computed().then_some(entry)
     }
 
     #[inline(always)]
     fn is_computed(&self, id: Id) -> bool {
-        self.entry(id).is_computed
+        self.entry(id).is_computed()
     }
 
     #[inline(always)]
@@ -400,11 +605,8 @@ impl Entries for Overlaid {
             Some(&entry) => entry,
             None if id < self.bound => {
                 let base = self.base.as_ref().and_then(|base| base.get(id as usize));
-                match base.filter(|entry| entry.is_computed) {
-                    Some(entry) => ValueFingerprint {
-                        table: UNKNOWN_TABLE,
-                        ..*entry
-                    },
+                match base.filter(|entry| entry.is_computed()) {
+                    Some(entry) => entry.with_table(UNKNOWN_TABLE),
                     None => self.misses.get(&id).copied().unwrap_or_default(),
                 }
             }
@@ -412,7 +614,18 @@ impl Entries for Overlaid {
         }
     }
 
-    fn set(&mut self, id: Id, entry: ValueFingerprint) {
+    #[cold]
+    fn long_length(&self, id: Id) -> u64 {
+        if let Some(&length) = self.long_lengths.get(&id) {
+            return length;
+        }
+        self.base_long_lengths.as_ref().expect("base long lengths")[&id]
+    }
+
+    fn set(&mut self, id: Id, entry: ValueFingerprint, length: u64) {
+        if length >= OVERFLOW_LENGTH {
+            self.long_lengths.insert(id, length);
+        }
         let Some(own) = id.checked_sub(self.bound) else {
             self.misses.insert(id, entry);
             return;
@@ -425,22 +638,29 @@ impl Entries for Overlaid {
         self.values[index] = entry;
     }
 
-    fn set_table(&mut self, id: Id, table: i32) {
+    fn set_table(&mut self, id: Id, table: u16) {
         if let Some(entry) = id
             .checked_sub(self.bound)
             .and_then(|own| self.values.get_mut(own as usize))
         {
-            entry.table = table;
+            *entry = entry.with_table(table);
         }
     }
 
     fn clear(&mut self) {
         self.values.clear();
         self.misses.clear();
+        self.long_lengths.clear();
     }
 
     fn truncate(&mut self, id: Id) {
         self.values.truncate(id.saturating_sub(self.bound) as usize);
+        if id < self.bound && !self.misses.is_empty() {
+            self.misses.retain(|&stored, _| stored < id);
+        }
+        if !self.long_lengths.is_empty() {
+            self.long_lengths.retain(|&stored, _| stored < id);
+        }
     }
 }
 
@@ -449,20 +669,101 @@ enum FingerprintStep {
     ComputeValue,
 }
 
-/// F(v) and |v| of the store's values, computed as they are first asked for, and the tables that
-/// shift by their lengths.
-pub struct Fingerprints<E = Dense> {
-    polynomial: &'static Polynomial,
-    generation: Option<u32>,
-    values: E,
-    powers: Vec<Box<ShiftTable>>,
-    lengths: Vec<Box<ShiftTable>>,
-    short_numbers: Vec<i32>,
-    length_numbers: HashMap<u64, i32>,
-    pending: Vec<(Id, FingerprintStep)>,
+const SHORT_LENGTHS: usize = 1 << 12;
+
+/// x^(8 length) mod the polynomial by length, as far as a cache that multiplies carry-less asked
+/// for them.
+#[derive(Default)]
+struct Factors {
+    short: Vec<Factor>,
+    long: HashMap<u64, Factor, BuildLengthHasher>,
 }
 
-const SHORT_LENGTHS: usize = 1 << 12;
+impl Factors {
+    #[inline(always)]
+    fn get(&mut self, carryless: CarryLess, polynomial: &Polynomial, length: u64) -> Factor {
+        if length < SHORT_LENGTHS as u64
+            && let Some(&factor) = self.short.get(length as usize)
+            && factor.value != 0
+        {
+            return factor;
+        }
+        self.get_new(carryless, polynomial, length)
+    }
+
+    #[cold]
+    fn get_new(&mut self, carryless: CarryLess, polynomial: &Polynomial, length: u64) -> Factor {
+        let factor = || {
+            let value = (0..u64::BITS - length.leading_zeros())
+                .filter(|&bit| length >> bit & 1 == 1)
+                .fold(ONE, |factor, bit| {
+                    carryless.multiply(factor, polynomial.squares[bit as usize])
+                });
+            carryless.factor(value)
+        };
+        if length >= SHORT_LENGTHS as u64 {
+            return *self.long.entry(length).or_insert_with(factor);
+        }
+        self.short.resize(SHORT_LENGTHS, Factor::default());
+        self.short[length as usize] = factor();
+        self.short[length as usize]
+    }
+
+    /// The factor of a length [`Factors::get`] was asked for.
+    #[inline(always)]
+    fn known(&self, length: u64) -> &Factor {
+        if length < SHORT_LENGTHS as u64 {
+            &self.short[length as usize]
+        } else {
+            &self.long[&length]
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BuildLengthHasher;
+
+impl BuildHasher for BuildLengthHasher {
+    type Hasher = LengthHasher;
+
+    fn build_hasher(&self) -> LengthHasher {
+        LengthHasher(0)
+    }
+}
+
+struct LengthHasher(u64);
+
+impl Hasher for LengthHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(self.0 << 8 | u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, length: u64) {
+        self.0 = length.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+}
+
+/// F(v) and |v| of the store's values, computed as they are first asked for, and what shifts by
+/// their lengths: where the CPU multiplies carry-less, x^(8|v|) mod the polynomial, else the
+/// tables that shift by them.
+pub struct Fingerprints<E = Dense> {
+    cache_id: u64,
+    polynomial: &'static Polynomial,
+    carryless: Option<CarryLess>,
+    generation: Option<u32>,
+    values: E,
+    factors: Factors,
+    lengths: Vec<Arc<SharedTable>>,
+    short_numbers: Vec<u16>,
+    length_numbers: HashMap<u64, u16>,
+    pending: Vec<(Id, FingerprintStep)>,
+}
 
 impl Fingerprints {
     pub fn new(polynomial: &'static Polynomial) -> Fingerprints {
@@ -472,12 +773,18 @@ impl Fingerprints {
     /// Lends the fingerprints computed so far to the caches of a parallel level's threads, until
     /// [`Fingerprints::take_back`].
     pub fn share(&mut self) -> SharedFingerprints {
-        SharedFingerprints(Arc::new(std::mem::take(&mut self.values.0)))
+        SharedFingerprints {
+            values: Arc::new(std::mem::take(&mut self.values.values)),
+            long_lengths: Arc::new(std::mem::take(&mut self.values.long_lengths)),
+        }
     }
 
     /// Takes back what [`Fingerprints::share`] lent, once the threads' caches let go of it.
     pub fn take_back(&mut self, shared: SharedFingerprints) {
-        self.values.0 = Arc::into_inner(shared.0).expect("the fingerprints, once threads let go");
+        self.values.values =
+            Arc::into_inner(shared.values).expect("the fingerprints, once threads let go");
+        self.values.long_lengths = Arc::into_inner(shared.long_lengths)
+            .expect("the overflow lengths, once threads let go");
     }
 
     /// Adds what a thread's cache computed: the fingerprints of the store's values it computed,
@@ -488,20 +795,17 @@ impl Fingerprints {
         let own = imported
             .iter()
             .copied()
+            .enumerate()
             .zip(&entries.values)
-            .filter(|&(id, _)| id != EMPTY_SLOT);
-        let misses = entries.misses.iter().map(|(&id, entry)| (id, entry));
-        for (id, entry) in own.chain(misses) {
-            if !entry.is_computed || self.values.is_computed(id) {
-                continue;
+            .filter(|&((_, id), _)| id != EMPTY_SLOT)
+            .map(|((offset, id), entry)| (entries.bound + offset as Id, id, entry));
+        let misses = entries.misses.iter().map(|(&id, entry)| (id, id, entry));
+        for (source_id, target_id, entry) in own.chain(misses) {
+            if entry.is_computed() && !self.values.is_computed(target_id) {
+                let length = entries.length(source_id, *entry);
+                self.values
+                    .set(target_id, entry.with_table(UNKNOWN_TABLE), length);
             }
-            self.values.set(
-                id,
-                ValueFingerprint {
-                    table: UNKNOWN_TABLE,
-                    ..*entry
-                },
-            );
         }
     }
 }
@@ -512,26 +816,39 @@ impl Fingerprints<Overlaid> {
     pub fn attach(&mut self, shared: &SharedFingerprints, bound: Id) {
         self.values.clear();
         self.values.bound = bound;
-        self.values.base = Some(Arc::clone(&shared.0));
+        self.values.base = Some(Arc::clone(&shared.values));
+        self.values.base_long_lengths = Some(Arc::clone(&shared.long_lengths));
     }
 
     /// Lets go of what [`Fingerprints::attach`] lent, keeping what this cache computed.
     pub fn detach(&mut self) {
         self.values.base = None;
+        self.values.base_long_lengths = None;
     }
 }
 
 impl<E: Entries> Fingerprints<E> {
     pub fn with_entries(polynomial: &'static Polynomial) -> Fingerprints<E> {
         Fingerprints {
+            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             polynomial,
+            carryless: polynomial.carryless,
             generation: None,
             values: E::default(),
-            powers: Vec::new(),
+            factors: Factors::default(),
             lengths: Vec::new(),
             short_numbers: Vec::new(),
             length_numbers: HashMap::new(),
             pending: Vec::new(),
+        }
+    }
+
+    /// A cache that shifts by tables even where the CPU multiplies carry-less, as one does on
+    /// wasm32 and on CPUs without it.
+    pub fn with_tables(polynomial: &'static Polynomial) -> Fingerprints<E> {
+        Fingerprints {
+            carryless: None,
+            ..Fingerprints::with_entries(polynomial)
         }
     }
 
@@ -550,39 +867,23 @@ impl<E: Entries> Fingerprints<E> {
         self.values.truncate(id);
     }
 
-    fn get_power(&mut self, exponent: usize) -> &ShiftTable {
-        while self.powers.len() <= exponent {
-            let table = match self.powers.last() {
-                None => {
-                    let polynomial = self.polynomial;
-                    ShiftTable::build(|fingerprint| polynomial.extend_byte(fingerprint, 0))
-                }
-                Some(half) => ShiftTable::build(|fingerprint| half.shift(half.shift(fingerprint))),
-            };
-            self.powers.push(table);
-        }
-        &self.powers[exponent]
+    #[inline(always)]
+    fn get_factor(&mut self, carryless: CarryLess, length: u64) -> Factor {
+        self.factors.get(carryless, self.polynomial, length)
     }
 
-    fn shift_by_powers(&mut self, mut fingerprint: u64, mut length: u64) -> u64 {
-        let mut exponent = 0;
-        while length > 0 {
-            if length % 2 == 1 {
-                fingerprint = self.get_power(exponent).shift(fingerprint);
-            }
-            exponent += 1;
-            length /= 2;
-        }
-        fingerprint
-    }
-
-    fn get_length_table(&mut self, length: u64) -> i32 {
+    fn get_length_table(&mut self, length: u64) -> u16 {
         self.get_table_under(length, MAXIMUM_LENGTH_TABLES)
     }
 
-    fn get_table_under(&mut self, length: u64, cap: usize) -> i32 {
+    /// The number of the table that shifts by `length`, where the cache shifts by tables and has
+    /// fewer than `cap`.
+    fn get_table_under(&mut self, length: u64, cap: usize) -> u16 {
         if length == 0 {
             return IDENTITY_SHIFT;
+        }
+        if self.carryless.is_some() {
+            return UNKNOWN_TABLE;
         }
         let is_short = length < SHORT_LENGTHS as u64;
         let known = if is_short {
@@ -596,21 +897,8 @@ impl<E: Entries> Fingerprints<E> {
         if self.lengths.len() >= cap {
             return NO_TABLE;
         }
-        let exponents = u64::BITS - length.leading_zeros();
-        if exponents > 0 {
-            self.get_power(exponents as usize - 1);
-        }
-        let powers = &self.powers;
-        let table = ShiftTable::build(|mut fingerprint| {
-            for (exponent, power) in powers.iter().enumerate() {
-                if length >> exponent & 1 == 1 {
-                    fingerprint = power.shift(fingerprint);
-                }
-            }
-            fingerprint
-        });
-        self.lengths.push(table);
-        let number = self.lengths.len() as i32;
+        self.lengths.push(self.polynomial.get_length_table(length));
+        let number = self.lengths.len() as u16;
         if is_short {
             self.short_numbers.resize(SHORT_LENGTHS, UNKNOWN_TABLE);
             self.short_numbers[length as usize] = number;
@@ -620,13 +908,17 @@ impl<E: Entries> Fingerprints<E> {
         number
     }
 
-    fn shift_by_table(&mut self, number: i32, fingerprint: u64, length: u64) -> u64 {
-        if number > 0 {
-            self.lengths[number as usize - 1].shift(fingerprint)
+    /// Shifts by `length`, which, where the cache shifts by tables, table `number` shifts by.
+    #[inline(always)]
+    fn shift_by_table(&mut self, number: u16, fingerprint: u64, length: u64) -> u64 {
+        if let Some(carryless) = self.carryless {
+            carryless.multiply_by(fingerprint, &self.get_factor(carryless, length))
         } else if number == IDENTITY_SHIFT {
             fingerprint
+        } else if number == NO_TABLE {
+            self.polynomial.shift_by_powers(fingerprint, length)
         } else {
-            self.shift_by_powers(fingerprint, length)
+            self.lengths[number as usize - 1].shift(fingerprint)
         }
     }
 
@@ -642,15 +934,17 @@ impl<E: Entries> Fingerprints<E> {
         }
     }
 
+    #[inline(always)]
     fn extend_known(&mut self, fingerprint: u64, id: Id, entry: ValueFingerprint) -> u64 {
-        let number = if entry.table == UNKNOWN_TABLE {
-            let number = self.get_length_table(entry.length);
+        let length = self.values.length(id, entry);
+        let number = if self.carryless.is_none() && entry.table() == UNKNOWN_TABLE {
+            let number = self.get_length_table(length);
             self.values.set_table(id, number);
             number
         } else {
-            entry.table
+            entry.table()
         };
-        self.shift_by_table(number, fingerprint, entry.length) ^ entry.fingerprint
+        self.shift_by_table(number, fingerprint, length) ^ entry.fingerprint
     }
 
     fn for_each_part(store: &Store, id: Id, mut visit: impl FnMut(Option<Id>, u32)) {
@@ -668,10 +962,11 @@ impl<E: Entries> Fingerprints<E> {
         }
     }
 
+    /// F(v) and the encoded byte length |v| of `id`.
     pub fn get_value(&mut self, store: &Store, id: Id) -> Outcome<(u64, u64)> {
         self.check_generation(store);
         let entry = self.compute(store, id)?;
-        Ok((entry.fingerprint, entry.length))
+        Ok((entry.fingerprint, self.values.length(id, entry)))
     }
 
     #[inline(always)]
@@ -712,15 +1007,15 @@ impl<E: Entries> Fingerprints<E> {
                     });
                 }
                 FingerprintStep::ComputeValue => {
-                    let computed = self.compute_one(store, id)?;
-                    self.values.set(id, computed);
+                    let (computed, length) = self.compute_one(store, id)?;
+                    self.values.set(id, computed, length);
                 }
             }
         }
         Ok(())
     }
 
-    fn compute_one(&mut self, store: &Store, id: Id) -> Outcome<ValueFingerprint> {
+    fn compute_one(&mut self, store: &Store, id: Id) -> Outcome<(ValueFingerprint, u64)> {
         let (fingerprint, length) = match store.kind_of(id) {
             KIND_BOOL => self.polynomial.of_bool(id == TRUE),
             KIND_INT => self.polynomial.of_int(store.int_of(id)),
@@ -738,28 +1033,88 @@ impl<E: Entries> Fingerprints<E> {
                 let polynomial = self.polynomial;
                 let mut fingerprint =
                     polynomial.extend_int(polynomial.extend_byte(0, tag), store.size_of(id) as i32);
-                let mut length = 5;
-                Self::for_each_part(store, id, |part, index| match part {
-                    Some(part) => {
-                        let entry = self.values.entry(part);
-                        fingerprint = self.extend_known(fingerprint, part, entry);
-                        length += entry.length;
+                let mut length: u64 = 5;
+                let mut overflowed = false;
+                if let Some(carryless) = self.carryless {
+                    let (values, factors) = (&self.values, &mut self.factors);
+                    Self::for_each_part(store, id, |part, _| {
+                        let part_length = part.map_or(5, |part| {
+                            let entry = values.entry(part);
+                            values.length(part, entry)
+                        });
+                        factors.get(carryless, polynomial, part_length);
+                        match length.checked_add(part_length) {
+                            Some(sum) => length = sum,
+                            None => overflowed = true,
+                        }
+                    });
+                    if overflowed {
+                        return Err(LONG_FINGERPRINT);
                     }
-                    None => {
-                        fingerprint =
-                            self.shift(fingerprint, 5) ^ polynomial.get_int(index as i32 + 1);
-                        length += 5;
+                    let parts = Self::map_parts(store, id, |part, index| {
+                        let (length, value) = match part {
+                            Some(part) => {
+                                let entry = values.entry(part);
+                                (values.length(part, entry), entry.fingerprint)
+                            }
+                            None => (5, polynomial.get_int(index as i32 + 1)),
+                        };
+                        (factors.known(length), value)
+                    });
+                    fingerprint = carryless.extend(fingerprint, parts, |_| {});
+                } else {
+                    Self::for_each_part(store, id, |part, index| match part {
+                        Some(part) => {
+                            let entry = self.values.entry(part);
+                            let part_length = self.values.length(part, entry);
+                            fingerprint = self.extend_known(fingerprint, part, entry);
+                            match length.checked_add(part_length) {
+                                Some(sum) => length = sum,
+                                None => overflowed = true,
+                            }
+                        }
+                        None => {
+                            fingerprint =
+                                self.shift(fingerprint, 5) ^ polynomial.get_int(index as i32 + 1);
+                            match length.checked_add(5) {
+                                Some(sum) => length = sum,
+                                None => overflowed = true,
+                            }
+                        }
+                    });
+                    if overflowed {
+                        return Err(LONG_FINGERPRINT);
                     }
-                });
+                }
                 (fingerprint, length)
             }
             _ => return Err(UNFINGERPRINTABLE),
         };
-        Ok(ValueFingerprint {
-            fingerprint,
+        let packed_length = length.min(OVERFLOW_LENGTH);
+        Ok((
+            ValueFingerprint {
+                fingerprint,
+                length_and_table: packed_length << TABLE_BITS | u64::from(UNKNOWN_TABLE),
+            },
             length,
-            table: UNKNOWN_TABLE,
-            is_computed: true,
+        ))
+    }
+
+    /// What `visit` makes of each part of a set, function or tuple, as [`Self::for_each_part`]
+    /// visits them.
+    fn map_parts<'s, T>(
+        store: &'s Store,
+        id: Id,
+        mut visit: impl FnMut(Option<Id>, u32) -> T + 's,
+    ) -> impl Iterator<Item = T> + 's {
+        let stride = if store.kind_of(id) == KIND_SET { 1 } else { 2 };
+        (0..store.size_of(id) * stride).map(move |part| {
+            let index = part / stride;
+            match (stride, part % 2) {
+                (1, _) => visit(Some(store.element_at(id, index)), index),
+                (_, 0) => visit(store.peek_key(id, index), index),
+                _ => visit(Some(store.get_range_value(id, index)), index),
+            }
         })
     }
 
@@ -799,6 +1154,21 @@ impl<E: Entries> Fingerprints<E> {
     /// TLC's fingerprint of one state, its values read in `order`.
     pub fn get_state(&mut self, store: &Store, state: &[Id], order: &[usize]) -> Outcome<u64> {
         self.check_generation(store);
+        if let Some(carryless) = self.carryless {
+            for &index in order {
+                let id = state[index];
+                let entry = self.compute(store, id)?;
+                let length = self.values.length(id, entry);
+                self.get_factor(carryless, length);
+            }
+            return Ok(self.extend_known_values(
+                carryless,
+                self.polynomial.value,
+                state,
+                order,
+                |_| {},
+            ));
+        }
         order
             .iter()
             .try_fold(self.polynomial.value, |fingerprint, &index| {
@@ -806,6 +1176,25 @@ impl<E: Entries> Fingerprints<E> {
                 let entry = self.compute(store, id)?;
                 Ok(self.extend_known(fingerprint, id, entry))
             })
+    }
+
+    /// Extends `start` by the values of `state` at `order`, whose factors are known, calling
+    /// `each` with the fingerprint after each.
+    fn extend_known_values(
+        &self,
+        carryless: CarryLess,
+        start: u64,
+        state: &[Id],
+        order: &[usize],
+        each: impl FnMut(u64),
+    ) -> u64 {
+        let (values, factors) = (&self.values, &self.factors);
+        let parts = order.iter().map(|&index| {
+            let id = state[index];
+            let entry = values.entry(id);
+            (factors.known(values.length(id, entry)), entry.fingerprint)
+        });
+        carryless.extend(start, parts, each)
     }
 
     /// The TLC fingerprints of states stored one after another, each `width` ids, read in
@@ -867,16 +1256,17 @@ impl<E: Entries> Fingerprints<E> {
         earlier_row: &[Id],
         earlier_fingerprint: u64,
         order: &[usize],
-        tails: &mut [(u64, i32)],
+        tails: &mut [(u64, u16)],
     ) -> Outcome<Option<u64>> {
         let mut fingerprint = earlier_fingerprint;
-        let mut tail = 0;
+        let mut tail: u64 = 0;
         for (position, &index) in order.iter().enumerate().rev() {
             let (id, earlier_id) = (row[index], earlier_row[index]);
             let value = self.compute(store, id)?;
+            let value_length = self.values.length(id, value);
             if id != earlier_id {
                 let earlier_value = self.compute(store, earlier_id)?;
-                if value.length != earlier_value.length {
+                if value_length != self.values.length(earlier_id, earlier_value) {
                     return Ok(None);
                 }
                 if tails[position].0 != tail {
@@ -885,7 +1275,10 @@ impl<E: Entries> Fingerprints<E> {
                 let changed = value.fingerprint ^ earlier_value.fingerprint;
                 fingerprint ^= self.shift_by_table(tails[position].1, changed, tail);
             }
-            tail += value.length;
+            let Some(next_tail) = tail.checked_add(value_length) else {
+                return Ok(None);
+            };
+            tail = next_tail;
         }
         Ok(Some(fingerprint))
     }
@@ -902,28 +1295,51 @@ impl<E: Entries> Fingerprints<E> {
         parent: &mut Parent,
     ) -> Outcome<()> {
         self.check_generation(store);
+        if parent.cache_id != self.cache_id {
+            parent.cache_id = self.cache_id;
+            parent.tails.clear();
+        }
         parent.fingerprint = fingerprint;
+        parent.overflows = false;
         parent.positions.resize(state.len(), 0);
         parent.tails.resize(order.len(), (u64::MAX, NO_TABLE));
         parent.prefixes.clear();
         parent.prefixes.push(self.polynomial.value);
-        let mut tail = 0;
+        let mut tail: u64 = 0;
         for (position, &index) in order.iter().enumerate().rev() {
             parent.positions[index] = position;
-            if parent.tails[position].0 != tail {
-                let table = self.get_table_under(tail, MAXIMUM_LENGTH_TABLES / 2);
-                parent.tails[position] = (tail, table);
+            let id = state[index];
+            let entry = self.compute(store, id)?;
+            let length = self.values.length(id, entry);
+            if !parent.overflows {
+                if parent.tails[position].0 != tail {
+                    let table = self.get_table_under(tail, MAXIMUM_LENGTH_TABLES / 2);
+                    parent.tails[position] = (tail, table);
+                }
+                match tail.checked_add(length) {
+                    Some(next) => tail = next,
+                    None => parent.overflows = true,
+                }
+            } else {
+                parent.tails[position] = (u64::MAX, NO_TABLE);
             }
-            tail += self.compute(store, state[index])?.length;
         }
         Ok(())
     }
 
     /// The fingerprint of a successor of the parent [`Fingerprints::set_parent`] last set, from
-    /// the parent's: for each value that changed, one shift by the length of the values after it
-    /// where every changed value keeps its length and that length has a table (as
-    /// [`Fingerprints::get_states`] computes it), and otherwise the parent's fingerprint before the first value that changed, extended by
-    /// the successor's values from there.
+    /// the parent's.
+    ///
+    /// Where the cache multiplies carry-less, that takes a product or two for each value that
+    /// changed: the fingerprint is P M_1 ... M_n + the sum of F_j M_(j+1) ... M_n, for each
+    /// value's F_j and factor M_j in `order`, so replacing the last value that changed, at j, adds
+    /// (S_j (M_j + M'_j) + F_j + F'_j) T_j, where S_j is the parent's fingerprint before the value
+    /// and T_j the factor of the length of the values after it. Each value that changed before it
+    /// then adds the same in turn, with T_j that of the successor's length after it. Where the
+    /// cache shifts by tables, it takes one shift for each value that changed where every value
+    /// that changed keeps its length and that length has a table (as [`Fingerprints::get_states`]
+    /// computes it), and otherwise the successor's values from the first that changed, extended
+    /// from the parent's fingerprint before it.
     pub fn get_child(
         &mut self,
         store: &Store,
@@ -933,9 +1349,16 @@ impl<E: Entries> Fingerprints<E> {
         order: &[usize],
     ) -> Outcome<u64> {
         self.check_generation(store);
+        if parent.cache_id != self.cache_id {
+            let fingerprint = self.get_state(store, parent_state, order)?;
+            self.set_parent(store, parent_state, order, fingerprint, parent)?;
+        }
+        if let Some(carryless) = self.carryless {
+            return self.get_child_carryless(carryless, store, parent, parent_state, state, order);
+        }
         let mut fingerprint = parent.fingerprint;
         let mut first = order.len();
-        let mut is_in_place = true;
+        let mut is_in_place = !parent.overflows;
         for (index, (&id, &parent_id)) in state.iter().zip(parent_state).enumerate() {
             if id == parent_id {
                 continue;
@@ -945,7 +1368,9 @@ impl<E: Entries> Fingerprints<E> {
             let value = self.compute(store, id)?;
             let parent_value = self.compute(store, parent_id)?;
             let (tail, table) = parent.tails[position];
-            is_in_place &= value.length == parent_value.length && table != NO_TABLE;
+            is_in_place &= self.values.length(id, value)
+                == self.values.length(parent_id, parent_value)
+                && table != NO_TABLE;
             if is_in_place {
                 let changed = value.fingerprint ^ parent_value.fingerprint;
                 fingerprint ^= self.shift_by_table(table, changed, tail);
@@ -954,21 +1379,157 @@ impl<E: Entries> Fingerprints<E> {
         if is_in_place {
             return Ok(fingerprint);
         }
-        while parent.prefixes.len() <= first {
-            let position = parent.prefixes.len() - 1;
-            let id = parent_state[order[position]];
-            let prefix = self.extend_known(parent.prefixes[position], id, self.values.entry(id));
-            parent.prefixes.push(prefix);
-        }
-        Ok(order[first..]
-            .iter()
-            .fold(parent.prefixes[first], |fingerprint, &index| {
-                let id = state[index];
-                self.extend_known(fingerprint, id, self.values.entry(id))
-            }))
+        let prefix = self.get_prefix(parent, parent_state, order, first);
+        Ok(order[first..].iter().fold(prefix, |fingerprint, &index| {
+            let id = state[index];
+            self.extend_known(fingerprint, id, self.values.entry(id))
+        }))
     }
 
-    /// The fingerprints extended over every value of every state, which
+    fn get_child_carryless(
+        &mut self,
+        carryless: CarryLess,
+        store: &Store,
+        parent: &mut Parent,
+        parent_state: &[Id],
+        state: &[Id],
+        order: &[usize],
+    ) -> Outcome<u64> {
+        if parent.overflows {
+            return self.get_child_forward_carryless(
+                carryless,
+                store,
+                parent,
+                parent_state,
+                state,
+                order,
+            );
+        }
+        let mut fingerprint = parent.fingerprint;
+        // How much longer the successor's values after the position are than the parent's.
+        let mut growth: i128 = 0;
+        for (position, &index) in order.iter().enumerate().rev() {
+            let (id, parent_id) = (state[index], parent_state[index]);
+            if id == parent_id {
+                continue;
+            }
+            let value = match self.compute(store, id) {
+                Ok(value) => value,
+                Err(bail) => return self.get_first_error(store, parent_state, state, bail),
+            };
+            let parent_value = self.values.entry(parent_id);
+            let value_length = self.values.length(id, value);
+            let parent_length = self.values.length(parent_id, parent_value);
+            let Ok(tail) = u64::try_from(i128::from(parent.tails[position].0) + growth) else {
+                return self.get_child_forward_carryless(
+                    carryless,
+                    store,
+                    parent,
+                    parent_state,
+                    state,
+                    order,
+                );
+            };
+            let tail = self.get_factor(carryless, tail);
+            let mut change = value.fingerprint ^ parent_value.fingerprint;
+            if value_length != parent_length {
+                let prefix = self.get_prefix(parent, parent_state, order, position);
+                let (factor, parent_factor) = (
+                    self.get_factor(carryless, value_length),
+                    self.get_factor(carryless, parent_length),
+                );
+                change ^= carryless.multiply_by(prefix, &factor)
+                    ^ carryless.multiply_by(prefix, &parent_factor);
+                growth += i128::from(value_length) - i128::from(parent_length);
+            }
+            fingerprint ^= carryless.multiply_by(change, &tail);
+        }
+        Ok(fingerprint)
+    }
+
+    #[cold]
+    fn get_child_forward_carryless(
+        &mut self,
+        carryless: CarryLess,
+        store: &Store,
+        parent: &mut Parent,
+        parent_state: &[Id],
+        state: &[Id],
+        order: &[usize],
+    ) -> Outcome<u64> {
+        let mut first = order.len();
+        for (index, (&id, &parent_id)) in state.iter().zip(parent_state).enumerate() {
+            if id != parent_id {
+                first = first.min(parent.positions[index]);
+                self.compute(store, id)?;
+            }
+        }
+        if first == order.len() {
+            return Ok(parent.fingerprint);
+        }
+        let prefix = self.get_prefix(parent, parent_state, order, first);
+        for &index in &order[first..] {
+            let id = state[index];
+            let entry = self.values.entry(id);
+            let length = self.values.length(id, entry);
+            self.get_factor(carryless, length);
+        }
+        Ok(self.extend_known_values(carryless, prefix, state, &order[first..], |_| {}))
+    }
+
+    /// What fingerprinting the values of a successor that changed meets first, in their order in
+    /// the state, as with tables, where it met `bail`.
+    #[cold]
+    fn get_first_error(
+        &mut self,
+        store: &Store,
+        parent_state: &[Id],
+        state: &[Id],
+        bail: Bail,
+    ) -> Outcome<u64> {
+        for (&id, &parent_id) in state.iter().zip(parent_state) {
+            if id != parent_id {
+                self.compute(store, id)?;
+            }
+        }
+        Err(bail)
+    }
+
+    /// The parent's fingerprint before the value at `position`.
+    fn get_prefix(
+        &mut self,
+        parent: &mut Parent,
+        parent_state: &[Id],
+        order: &[usize],
+        position: usize,
+    ) -> u64 {
+        let known = parent.prefixes.len() - 1;
+        if let Some(carryless) = self.carryless
+            && known < position
+        {
+            let order = &order[known..position];
+            for &index in order {
+                let id = parent_state[index];
+                let entry = self.values.entry(id);
+                let length = self.values.length(id, entry);
+                self.get_factor(carryless, length);
+            }
+            let start = parent.prefixes[known];
+            let prefixes = &mut parent.prefixes;
+            self.extend_known_values(carryless, start, parent_state, order, |prefix| {
+                prefixes.push(prefix)
+            });
+        }
+        while parent.prefixes.len() <= position {
+            let known = parent.prefixes.len() - 1;
+            let id = parent_state[order[known]];
+            let prefix = self.extend_known(parent.prefixes[known], id, self.values.entry(id));
+            parent.prefixes.push(prefix);
+        }
+        parent.prefixes[position]
+    }
+
+    /// The fingerprints extended over every value of every state, multiplying bit by bit, which
     /// `TLA_NEXT_FINGERPRINT=reference` takes.
     pub fn get_states_reference(
         &mut self,
@@ -988,7 +1549,11 @@ impl<E: Entries> Fingerprints<E> {
                     .iter()
                     .try_fold(self.polynomial.value, |fingerprint, &index| {
                         let (value, length) = self.get_value(store, row[index])?;
-                        Ok(self.shift_by_powers(fingerprint, length) ^ value)
+                        let factor = match self.carryless {
+                            Some(carryless) => self.get_factor(carryless, length).value,
+                            None => self.polynomial.shift_by_powers(ONE, length),
+                        };
+                        Ok(self.polynomial.multiply(fingerprint, factor) ^ value)
                     })
             })
             .collect()

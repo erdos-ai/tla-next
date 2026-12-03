@@ -10,3 +10,7 @@ publish.workspace = true
 [[bench]]
 name = "workload"
 harness = false
+
+[[bench]]
+name = "fingerprint"
+harness = false
