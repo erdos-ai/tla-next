@@ -96,7 +96,7 @@ jobs:
   windows:
     name: Windows x64
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -116,7 +116,8 @@ jobs:
           # check specs in temporary directories, use the runner's own.
           TEMP="$(cygpath -w "$RUNNER_TEMP")"
           export TEMP TMP="$TEMP"
-          CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --locked --no-fail-fast
+          CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_INCREMENTAL=false CARGO_PROFILE_TEST_OPT_LEVEL=1 \
+            cargo test --locked --no-fail-fast
           cd ..
           bun install --frozen-lockfile --ignore-scripts
           bun scripts/platform-packages.ts build
