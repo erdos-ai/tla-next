@@ -1,12 +1,12 @@
 # Records Java TLC's full output on the corpus models, in the default output and with -tool, for
-# packages/prove-it/scripts/differential.ts to compare Prove It's with: TLC is built from
-# TLC_COMMIT in packages/prove-it/scripts/tlc-recordings.ts, as the Benchmark workflow builds it, and
+# js/scripts/differential.ts to compare Prove It's with: TLC is built from
+# TLC_COMMIT in js/scripts/tlc-recordings.ts, as the Benchmark workflow builds it, and
 # record-tlc.ts --stdout records each model expected.json lists under max_tlc_ms that has no
 # recording yet, then adds TLC's fingerprint estimates to expected.json. With outcomes, it instead
 # records TLC's outcome on every corpus model in expected.json, keeping the entries of the models
 # the first recorder stopped TLC on at 300 s (record-tlc.ts --keep-unfinished). It runs by hand only and
 # holds no credential. The recordings and expected.json are its artifact, to commit to
-# packages/prove-it/tests/conformance.
+# tests/conformance.
 name: Record TLC
 "on":
   workflow_dispatch:
@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh bun java ant):$PATH"
-          tlc_commit="$(cd packages/prove-it && bun -e 'import { TLC_COMMIT } from "./scripts/tlc-recordings"; console.log(TLC_COMMIT)')"
+          tlc_commit="$(cd js && bun -e 'import { TLC_COMMIT } from "./scripts/tlc-recordings"; console.log(TLC_COMMIT)')"
           echo "TLC_COMMIT=$tlc_commit" >> "$GITHUB_ENV"
           # As the Benchmark workflow: TLC's build reads its git history only to stamp the jar.
           tlaplus="$RUNNER_TEMP/tlaplus"
@@ -64,7 +64,7 @@ jobs:
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh bun):$PATH"
           bun install --frozen-lockfile --ignore-scripts
-          cd packages/prove-it
+          cd js
           bun scripts/fetch-corpora.ts
       - name: Record TLC's output
         env:
@@ -75,7 +75,7 @@ jobs:
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh bun java):$PATH"
           export TLA2TOOLS_JAR="$RUNNER_TEMP/tlaplus/tlatools/org.lamport.tlatools/dist/tla2tools.jar"
-          cd packages/prove-it
+          cd js
           # Each TLC runs one worker with a 768 MB heap, so 12 leave room for the collectors. The
           # outcomes keep the entries of models the first recorder stopped TLC on at 300 s.
           if [ "$OUTCOMES" = true ]; then
@@ -92,7 +92,7 @@ jobs:
         with:
           name: tlc-stdout-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            packages/prove-it/tests/conformance/tlc-stdout/
-            packages/prove-it/tests/conformance/expected.json
+            tests/conformance/tlc-stdout/
+            tests/conformance/expected.json
           if-no-files-found: warn
           retention-days: 90

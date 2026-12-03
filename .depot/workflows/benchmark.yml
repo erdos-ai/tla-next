@@ -1,5 +1,5 @@
 # Times Prove It against Java TLC, tla-ts and tla-rs on the models in
-# packages/prove-it/scripts/bench-suite.json, every checker pinned: TLC built from TLC_COMMIT, tla-ts
+# js/scripts/bench-suite.json, every checker pinned: TLC built from TLC_COMMIT, tla-ts
 # by scripts/ci/tla-ts/package-lock.json, tla-rs by the cargo install below, and the toolchains by
 # scripts/ci/bootstrap.sh. It runs by hand and weekly,
 # never on a pull request, on one machine size so runs compare. It holds no credential. The table
@@ -83,15 +83,15 @@ jobs:
           PATH="$(scripts/ci/bootstrap.sh bun node rust):$PATH"
           bun run build
           # The binaries embed the native engine, which they search with.
-          (cd packages/prove-it && bun scripts/platform-packages.ts build && bun scripts/build-binary.ts)
+          (cd js && bun scripts/platform-packages.ts build && bun scripts/build-binary.ts)
           # The ahead-of-time binary needs the compiler in Bun's canary.
           canary="$(scripts/ci/bootstrap.sh bun-canary)"
-          (cd packages/prove-it && "$canary/bun" scripts/build-binary.ts --aot)
+          (cd js && "$canary/bun" scripts/build-binary.ts --aot)
       - name: Fetch the corpus models and library modules
         run: |
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh bun):$PATH"
-          cd packages/prove-it
+          cd js
           bun scripts/fetch-corpora.ts --only examples,tlc,ccf,summerset,mongodb,tlapm,community
       - name: Run the benchmark
         env:
@@ -107,9 +107,9 @@ jobs:
           export TLA_TS_CLI="$PWD/scripts/ci/tla-ts/node_modules/tla-ts/dist/cli.js"
           export TLA_RS_BIN="$RUNNER_TEMP/tla-rs/bin/tla"
           mkdir -p "$RUNNER_TEMP/benchmark"
-          cd packages/prove-it
+          cd js
           # The checkers that run dist/cli.js, under Node and Bun, check with the addon built above.
-          export PROVE_IT_ENGINE_ADDON="$PWD/native/npm/linux-x64-gnu/prove-it-engine.node"
+          export PROVE_IT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/prove-it-engine.node"
           status=0
           bun scripts/bench-suite.ts --runs "$RUNS" --checkers "$CHECKERS" --timeout "$TIMEOUT" \
             --suite "$SUITE" \

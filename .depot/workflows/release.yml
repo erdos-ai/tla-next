@@ -1,4 +1,4 @@
-# Publishes packages/prove-it to npm when a commit on main changes its version, then tags the
+# Publishes js to npm when a commit on main changes its version, then tags the
 # commit v<version>. A push that changes package.json but not the version publishes nothing. Run
 # it by hand for a first release or to retry one that failed. The native engine's platform packages
 # for Linux x64 and arm64 with glibc and with musl, macOS arm64 and x64 and Windows x64 go first,
@@ -17,7 +17,7 @@ name: Release
     branches:
       - main
     paths:
-      - packages/prove-it/package.json
+      - js/package.json
   workflow_dispatch: null
 permissions:
   contents: read
@@ -47,12 +47,12 @@ jobs:
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh bun node rust):$PATH"
           bun install --frozen-lockfile --ignore-scripts
-          cd packages/prove-it
           # Optimized lightly, the tests, most of which check models, run in a third of the time.
-          (cd native && CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --locked)
+          CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --locked
+          cd js
           bun scripts/platform-packages.ts build
           bun run build
-          PROVE_IT_ENGINE_ADDON="$PWD/native/npm/linux-arm64-gnu/prove-it-engine.node" \
+          PROVE_IT_ENGINE_ADDON="$PWD/npm/linux-arm64-gnu/prove-it-engine.node" \
             bun test tests/unit
           platform=$(bun scripts/platform-packages.ts pack "$RUNNER_TEMP/platform-packages")
           echo "Packed $(basename "$platform"), sha256 $(sha256sum "$platform" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -128,11 +128,11 @@ jobs:
         run: |
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh node):$PATH"
-          version=$(node -p 'require("./packages/prove-it/package.json").version')
-          name=$(node -p 'require("./packages/prove-it/package.json").name')
+          version=$(node -p 'require("./js/package.json").version')
+          name=$(node -p 'require("./js/package.json").name')
           [[ "$name" == "$PACKAGE" ]] || { echo "package.json names $name, not $PACKAGE" >&2; exit 1; }
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            previous=$(git show HEAD^:packages/prove-it/package.json | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')
+            previous=$((git show HEAD^:js/package.json 2>/dev/null || git show HEAD^:packages/prove-it/package.json 2>/dev/null || echo '{}') | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version ?? ""')
             if [[ "$previous" == "$version" ]]; then
               echo "The version is still $version, so this push releases nothing" | tee -a "$GITHUB_STEP_SUMMARY"
               echo "publish=false" >> "$GITHUB_OUTPUT"
@@ -217,7 +217,7 @@ jobs:
         run: |
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh bun node rust rust-wasm32):$PATH"
-          cd packages/prove-it
+          cd js
           bun scripts/platform-packages.ts build
           bun scripts/platform-packages.ts build --target wasm32-unknown-unknown
           bun scripts/platform-packages.ts pack "$RUNNER_TEMP/platform-packages" > "$RUNNER_TEMP/packed"

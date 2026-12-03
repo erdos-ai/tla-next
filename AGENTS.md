@@ -31,7 +31,7 @@ People and agents trust a verifier's verdict without re-deriving it, so a wrong 
 
 Before handing work back:
 
-- Run the JS/TS checks (`bun run typecheck`, `bun run lint`, `bun run format:check`, `bun run test`) and Rust checks (`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` in `packages/prove-it/native`).
+- Run the JS/TS checks (`bun run typecheck`, `bun run lint`, `bun run format:check`, `bun run test`) and Rust checks (`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`).
 - Changes to the front end, engine, or traces also need a clean Depot Parity run (`.depot/workflows/parity.yml`).
 - Changes affecting OS behavior, CLI/packaging, or bindings should also be verified with `.github/workflows/platforms.yml` (macOS and Windows).
 

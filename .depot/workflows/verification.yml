@@ -70,20 +70,20 @@ jobs:
           - task: Cargo Build
             # The native tests load the addon in Bun from the sources and in Node from dist.
             command: |
-              cd packages/prove-it
+              cd js
               bun scripts/platform-packages.ts build
               bun run build
-              PROVE_IT_ENGINE_ADDON="$PWD/native/npm/linux-x64-gnu/prove-it-engine.node" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts
+              PROVE_IT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/prove-it-engine.node" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts
           # The engine as WebAssembly: its code for wasm32 linted, then the native tests with it
           # standing in for the addon, as where there is no process.dlopen (DESIGN.md 7.4).
           - task: WebAssembly
             command: |
-              cd packages/prove-it
-              (cd native && cargo clippy --locked --target wasm32-unknown-unknown -p prove-it-wasm -- -D warnings)
+              cargo clippy --locked --target wasm32-unknown-unknown -p prove-it-wasm -- -D warnings
+              cd js
               bun scripts/platform-packages.ts build
               bun run build
               bun scripts/platform-packages.ts build --target wasm32-unknown-unknown
-              PROVE_IT_ENGINE_ADDON="$PWD/native/npm/linux-x64-gnu/prove-it-engine.node" PROVE_IT_ENGINE_WASM="$PWD/dist/prove-it-engine.wasm" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts tests/unit/cli-rust-resolution.test.ts tests/unit/prove-driver.test.ts
+              PROVE_IT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/prove-it-engine.node" PROVE_IT_ENGINE_WASM="$PWD/dist/prove-it-engine.wasm" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts tests/unit/cli-rust-resolution.test.ts tests/unit/prove-driver.test.ts
               bun test tests/unit/prove-workers.test.ts -t "without process.dlopen"
           # Every unit test, with the native engine that bun run test builds searching
           # (tests/setup.ts).
@@ -94,16 +94,16 @@ jobs:
           # set.
           - task: Front End
             command: |
-              cd packages/prove-it
+              cargo build --release --locked -p prove-it-cli --bin prove-it
+              cd js
               bun scripts/fetch-corpora.ts
-              cd native && cargo build --release --locked -p prove-it-cli --bin prove-it && cd ..
-              bun scripts/sany-corpus.ts --recorded tests/conformance/sany-stdout/corpus.json
-              bun scripts/sany-corpus.ts --specs native/crates/tla-front/tests/recursive-shapes --recorded tests/conformance/sany-stdout/grid.json
-              xml=tests/conformance/sany-stdout/xml
+              bun scripts/sany-corpus.ts --recorded ../tests/conformance/sany-stdout/corpus.json
+              bun scripts/sany-corpus.ts --specs ../crates/tla-front/tests/recursive-shapes --recorded ../tests/conformance/sany-stdout/grid.json
+              xml=../tests/conformance/sany-stdout/xml
               for flags in "-o" "-o -t" "-o -r" "-o -u" "-o -t -r -u"; do
                 bun scripts/sany-corpus.ts --recorded "$xml$(echo "$flags" | tr -d ' ').json" --main tla2sany.xml.XMLExporter --arguments "$flags"
               done
-              fixtures="--specs tests/fixtures/xml-export --main tla2sany.xml.XMLExporter"
+              fixtures="--specs ../tests/fixtures/xml-export --main tla2sany.xml.XMLExporter"
               names=Commented,Counted,DefineStep,FormFeed,LevelError,Nesting,Numbered,Renamed,Twice
               bun scripts/sany-corpus.ts $fixtures --recorded "$xml-fixtures-o.json" --arguments "-o" --names "$names"
               bun scripts/sany-corpus.ts $fixtures --recorded "$xml-fixtures-o-t-r-u.json" --arguments "-o -t -r -u" --names "$names"
@@ -112,16 +112,16 @@ jobs:
           # models that need what it embeds.
           - task: Binary
             command: |
-              cd packages/prove-it
+              cd js
               bun scripts/platform-packages.ts build
               bun run build:binary
           # Optimized lightly, the tests, most of which check models, run in a third of the time.
           - task: Cargo Test
-            command: cd packages/prove-it/native && CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --locked
+            command: CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --locked
           - task: Cargo Clippy
-            command: cd packages/prove-it/native && cargo clippy --locked --all-targets -- -D warnings
+            command: cargo clippy --locked --all-targets -- -D warnings
           - task: Cargo Fmt
-            command: cd packages/prove-it/native && cargo fmt --check
+            command: cargo fmt --check
           # Packs the main package and the platform package as release.yml does, then installs them
           # without scripts: the main package without its WebAssembly engine or a platform package
           # exits 255 for want of an engine, naming PROVE_IT_ENGINE=0, which checks with the
@@ -129,7 +129,7 @@ jobs:
           # and with its platform package it loads the addon.
           - task: Packages
             command: |
-              cd packages/prove-it
+              cd js
               bun scripts/platform-packages.ts build
               bun run build
               packs="$RUNNER_TEMP/packs"
@@ -140,7 +140,7 @@ jobs:
               bun scripts/platform-packages.ts pack "$packs"
               install="$RUNNER_TEMP/install"
               mkdir -p "$install"
-              cp tests/fixtures/commit/Commit.* "$install"
+              cp ../tests/fixtures/commit/Commit.* "$install"
               cd "$install"
               npm init -y > /dev/null
               npm install --ignore-scripts --no-audit --no-fund "$packs/bare/$bare"

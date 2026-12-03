@@ -34,23 +34,23 @@ curl --fail --silent --show-error --location --retry 5 --output "$tools/rustup-i
   "https://static.rust-lang.org/rustup/archive/1.28.2/$rustup_target/rustup-init"
 echo "$rustup_sha256  $tools/rustup-init" | sha256sum -c -
 chmod +x "$tools/rustup-init"
-# The toolchain comes from native/rust-toolchain.toml, which rustup reads in that directory.
+# The toolchain comes from rust-toolchain.toml at the repository root.
 "$tools/rustup-init" -y --quiet --profile minimal --default-toolchain none
 
 git config --global --add safe.directory /repo
 cd /repo
 bun install --frozen-lockfile --ignore-scripts
-cd packages/prove-it
-(cd native && rustup toolchain install)
+rustup toolchain install
 # The crates' tests run when CRATE_TESTS is true: in every release, and in Verification on arm64
 # on pushes to main (Verification's Cargo Test runs them on x64). Optimized lightly, they run in a
 # third of the time.
 if [ "${CRATE_TESTS:-}" = true ]; then
-  (cd native && CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --locked)
+  CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --locked
 fi
+cd js
 bun scripts/platform-packages.ts build
 bun run build
-addon="$PWD/native/npm/linux-$(node -p process.arch)-musl/prove-it-engine.node"
+addon="$PWD/npm/linux-$(node -p process.arch)-musl/prove-it-engine.node"
 PROVE_IT_ENGINE_ADDON="$addon" bun test tests/unit/native.test.ts tests/unit/native-search.test.ts \
   tests/unit/engine-store.test.ts tests/unit/engine-fingerprints.test.ts
 bun scripts/platform-packages.ts install-test

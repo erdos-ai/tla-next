@@ -16,7 +16,7 @@ Linux verification, parity, benchmarking, corpus recording, and releases run on 
   outputs from pinned TLC and `tlapm` builds (`workflow_dispatch`).
 - `workflows/release.yml` publishes `@atemp/prove-it` and its platform packages
   to npm (pulling macOS and Windows packages from `platforms.yml`) when a commit
-  on `main` changes the version in `packages/prove-it/package.json`, then tags
+  on `main` changes the version in `js/package.json`, then tags
   the commit `v<version>`. A version npm already has publishes nothing, so
   running it by hand retries a failed release.
 - `.github/workflows/platforms.yml` builds, tests, and packs the macOS (arm64
@@ -29,7 +29,7 @@ pinned to full SHAs.
 
 ## Releasing
 
-Bump `version` in `packages/prove-it/package.json` in a pull request and
+Bump `version` in `js/package.json` in a pull request and
 merge it. The first version, already in `package.json`, is released by running
 the workflow by hand:
 
@@ -76,9 +76,9 @@ releases use a token instead.
 
 ## Benchmark
 
-`workflows/benchmark.yml` runs `packages/prove-it/scripts/bench-suite.ts` on
+`workflows/benchmark.yml` runs `js/scripts/bench-suite.ts` on
 one `depot-ubuntu-24.04-4` machine (4 CPUs, 16 GB): the three specs in
-`packages/prove-it/benchmarks/` and fifteen models from the pinned corpora, 1
+`benchmarks/` and fifteen models from the pinned corpora, 1
 thousand to 724 thousand distinct states, listed in `bench-suite.json`. The
 checkers:
 

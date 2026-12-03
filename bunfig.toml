@@ -17,18 +17,18 @@ ignorePatterns = [
   "**/*.md",
   # Inputs and recordings from TLC, SANY, tlapm and the provers, which the tests compare
   # byte for byte. The conformance recordings keep one line per module, which keeps them small.
-  "packages/prove-it/tests/fixtures/",
-  "packages/prove-it/tests/conformance/",
+  "tests/fixtures/",
+  "tests/conformance/",
   # The counterexamples TLC dumps, which tla-trace's tests compare byte for byte.
-  "packages/prove-it/native/crates/tla-trace/tests/dump/",
+  "crates/tla-trace/tests/dump/",
   # What TLC prints and writes with -dumpTrace, which the binary's tests compare byte for byte.
-  "packages/prove-it/native/crates/prove-it-cli/tests/dump-trace/",
+  "crates/prove-it-cli/tests/dump-trace/",
   # The traces -loadTrace reads, one of them as TLC's -dumpTrace json wrote it.
-  "packages/prove-it/native/crates/prove-it-cli/tests/load-trace/",
+  "crates/prove-it-cli/tests/load-trace/",
   # Exact JSON inputs recorded with the ToJson startup fixtures.
-  "packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/tojson-read-*/empty.json",
+  "crates/prove-it-cli/tests/startup_checks/tojson-read-*/empty.json",
   # Generated parent metadata is reproduced byte for byte by its generator.
-  "packages/prove-it/native/crates/tla-front/src/java_parent/provenance.json",
+  "crates/tla-front/src/java_parent/provenance.json",
 ]
 
 # `bun lint`: every rule the repository runs is named here, as an error, so a Bun upgrade that
@@ -45,7 +45,7 @@ ignorePatterns = [
   "**/node_modules/",
   "**/dist/",
   "**/.scripts/",
-  "packages/prove-it/tests/conformance/.corpora/",
+  "tests/conformance/.corpora/",
 ]
 
 [lint.rules]

@@ -1,0 +1,88 @@
+{
+  "name": "@atemp/prove-it",
+  "version": "0.4.0",
+  "description": "A dependency-free, fast TLA+ toolkit (TLC, SANY, tlapm, PlusCal, TLATeX) in Rust and WebAssembly",
+  "keywords": [
+    "formal verification",
+    "model checker",
+    "tla",
+    "tla+",
+    "tlaplus",
+    "tlaps",
+    "tlc"
+  ],
+  "homepage": "https://github.com/williamwmarx/prove-it#readme",
+  "bugs": {
+    "url": "https://github.com/williamwmarx/prove-it/issues"
+  },
+  "license": "MIT AND LGPL-2.1-only WITH OCaml-LGPL-linking-exception",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/williamwmarx/prove-it.git",
+    "directory": "js"
+  },
+  "bin": {
+    "prove-it": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "src",
+    "package.json",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "type": "module",
+  "sideEffects": [
+    "./dist/index.js",
+    "./src/index.ts"
+  ],
+  "main": "./dist/api.js",
+  "module": "./dist/index.js",
+  "types": "./dist/types/index.d.ts",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "node": "./dist/api.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "bun scripts/build.ts && tsc -p tsconfig.build.json",
+    "build:binary": "bun scripts/build-binary.ts",
+    "prepack": "cp ../README.md ../LICENSE ../THIRD_PARTY_NOTICES.md .",
+    "prepublishOnly": "bun run build",
+    "test": "bun run build && bun scripts/platform-packages.ts build && bun test --parallel",
+    "typecheck": "bun check",
+    "bench": "bun run build && bun scripts/run.ts benchmark",
+    "bench:corpus": "bun run build && bun scripts/run.ts benchmark-corpus",
+    "bench:suite": "bun run build && bun scripts/bench-suite.ts",
+    "bench:prove": "bun run build && bun scripts/run.ts prove-benchmark",
+    "conformance": "bun scripts/run.ts conformance",
+    "conformance:differential": "bun run build && bun scripts/run.ts differential",
+    "conformance:fetch": "bun scripts/run.ts fetch-corpora",
+    "conformance:fingerprint": "bun scripts/run.ts fingerprint-conformance",
+    "conformance:isabelle": "bun scripts/run.ts isabelle-conformance",
+    "conformance:isabelle-encode": "bun scripts/run.ts isabelle-encode-conformance",
+    "conformance:ptl": "bun scripts/run.ts ptl-conformance",
+    "conformance:smt": "bun scripts/run.ts smt-conformance",
+    "conformance:record": "bun scripts/run.ts record-tlc",
+    "conformance:record-sany": "bun scripts/run.ts record-sany",
+    "conformance:record-statechart": "bun scripts/run.ts record-statechart",
+    "conformance:record-proofs": "bun scripts/run.ts record-proofs",
+    "conformance:record-tlapm": "bun scripts/run.ts record-tlapm",
+    "conformance:smt-encode": "bun scripts/run.ts smt-encode-conformance",
+    "conformance:prove": "bun run build && bun scripts/run.ts prove-conformance",
+    "conformance:tlapm": "bun scripts/run.ts tlapm-conformance",
+    "conformance:zenon": "bun scripts/run.ts zenon-conformance"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "bun-types": "1.4.4",
+    "typescript": "7.0.2"
+  }
+}

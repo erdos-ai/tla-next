@@ -2,7 +2,7 @@
   "name": "prove-it-monorepo",
   "private": true,
   "workspaces": [
-    "packages/*"
+    "js"
   ],
   "type": "module",
   "scripts": {

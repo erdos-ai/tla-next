@@ -2,32 +2,32 @@
 # output against fixtures byte for byte, and the binary embeds the standard modules' sources.
 * text=auto eol=lf
 # SANY diagnostics retain the spaces TLC prints at the ends of message lines.
-packages/prove-it/native/crates/tla-front/tests/recursive-parameters/*.txt whitespace=-blank-at-eol
-packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-duplicate-variable/tlc.out whitespace=-blank-at-eol
-packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-monolith-carriage-returns/tlc.out whitespace=-blank-at-eol
-packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-monolith-missing-end/tlc.out whitespace=-blank-at-eol
-packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-tab-module-opener/tlc.out whitespace=-blank-at-eol
-packages/prove-it/native/crates/prove-it-cli/tests/startup_checks/sany-monolith-carriage-returns/M.tla -text
+crates/tla-front/tests/recursive-parameters/*.txt whitespace=-blank-at-eol
+crates/prove-it-cli/tests/startup_checks/sany-duplicate-variable/tlc.out whitespace=-blank-at-eol
+crates/prove-it-cli/tests/startup_checks/sany-monolith-carriage-returns/tlc.out whitespace=-blank-at-eol
+crates/prove-it-cli/tests/startup_checks/sany-monolith-missing-end/tlc.out whitespace=-blank-at-eol
+crates/prove-it-cli/tests/startup_checks/sany-tab-module-opener/tlc.out whitespace=-blank-at-eol
+crates/prove-it-cli/tests/startup_checks/sany-monolith-carriage-returns/M.tla -text
 # TLC's DFID state headers end with a space in tool mode.
-packages/prove-it/native/crates/prove-it-cli/tests/dfid/track-violation.out whitespace=-blank-at-eol
+crates/prove-it-cli/tests/dfid/track-violation.out whitespace=-blank-at-eol
 # The PlusCal translator ends lines of its output with spaces.
-packages/prove-it/native/fixtures/pluscal/*/expected/* whitespace=-blank-at-eol
+tests/fixtures/pluscal/*/expected/* whitespace=-blank-at-eol
 # TLATeX keeps trailing spaces in its help, verbatim TeX, and reconstructed TLA+ source.
-packages/prove-it/native/crates/prove-it-check/src/tla2tex_*.txt whitespace=-blank-at-eol,-blank-at-eof
-packages/prove-it/native/crates/tla-tex/tests/golden/*.tex whitespace=-blank-at-eol
-packages/prove-it/native/crates/tla-tex/tests/golden/*.ascii.tla whitespace=-blank-at-eol
+crates/prove-it-check/src/tla2tex_*.txt whitespace=-blank-at-eol,-blank-at-eof
+crates/tla-tex/tests/golden/*.tex whitespace=-blank-at-eol
+crates/tla-tex/tests/golden/*.ascii.tla whitespace=-blank-at-eol
 # tlapm preserves trailing spaces when printing obligations.
-packages/prove-it/tests/fixtures/tlapm-cli/*.toolbox whitespace=-blank-at-eol
-packages/prove-it/tests/fixtures/tlapm-cli/*.strict whitespace=-blank-at-eol
-packages/prove-it/tests/fixtures/tlapm-cli/*.reused whitespace=-blank-at-eol
+tests/fixtures/tlapm-cli/*.toolbox whitespace=-blank-at-eol
+tests/fixtures/tlapm-cli/*.strict whitespace=-blank-at-eol
+tests/fixtures/tlapm-cli/*.reused whitespace=-blank-at-eol
 # MP's -debug messages end the printMessage exit line with a space.
-packages/prove-it/native/crates/prove-it-cli/tests/debug-output/*.txt whitespace=-blank-at-eol
+crates/prove-it-cli/tests/debug-output/*.txt whitespace=-blank-at-eol
 # Zenon prints a trailing space after each omitted temporal assumption.
-packages/prove-it/tests/fixtures/zenon-encoder/ZenonCases-11.znn whitespace=-blank-at-eol
-packages/prove-it/native/crates/prove-it-check/src/tlapm/options.txt whitespace=-blank-at-eol
-packages/prove-it/tests/fixtures/tlapm-cli/zero-threads.stderr whitespace=-blank-at-eof
-packages/prove-it/tests/fixtures/tlapm-cli/zero-threads.thy whitespace=-blank-at-eof
-packages/prove-it/tests/fixtures/obligation-errors/Empty.stderr whitespace=-blank-at-eof
-packages/prove-it/tests/fixtures/obligation-errors/UnknownModule.toolbox whitespace=-blank-at-eof
-packages/prove-it/tests/fixtures/obligation-errors/Missing.stderr whitespace=-blank-at-eof
-packages/prove-it/tests/fixtures/tlapm-cli/missing-cache-dir.stderr whitespace=-blank-at-eol,-blank-at-eof
+tests/fixtures/zenon-encoder/ZenonCases-11.znn whitespace=-blank-at-eol
+crates/prove-it-check/src/tlapm/options.txt whitespace=-blank-at-eol
+tests/fixtures/tlapm-cli/zero-threads.stderr whitespace=-blank-at-eof
+tests/fixtures/tlapm-cli/zero-threads.thy whitespace=-blank-at-eof
+tests/fixtures/obligation-errors/Empty.stderr whitespace=-blank-at-eof
+tests/fixtures/obligation-errors/UnknownModule.toolbox whitespace=-blank-at-eof
+tests/fixtures/obligation-errors/Missing.stderr whitespace=-blank-at-eof
+tests/fixtures/tlapm-cli/missing-cache-dir.stderr whitespace=-blank-at-eol,-blank-at-eof

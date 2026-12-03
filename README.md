@@ -87,7 +87,7 @@ Each violation or error TLC reports carries its message's code and text, and the
 
 ## Development
 
-The repository is a Bun workspace. The Rust workspace in `packages/prove-it/native` is the product, and `packages/prove-it/src` is the npm package around it. Install [Bun](https://bun.com) 1.4.4, Node 22 and the Rust toolchain that `packages/prove-it/native/rust-toolchain.toml` pins, then:
+The repository is a Rust workspace at the root (`crates/`, `tools/`) with the npm package in `js/`. Install [Bun](https://bun.com) 1.4.4, Node 22 and the Rust toolchain that `rust-toolchain.toml` pins, then:
 
 ```shell
 bun install

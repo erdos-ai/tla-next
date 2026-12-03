@@ -1,29 +1,29 @@
 # The specs the Record tlapm workflow records tlapm's output on: each line a spec's path from the
 # repository root, then |, then tlapm's options. The tlapm CLI fixtures under
-# packages/prove-it/tests/fixtures are the expected outputs these recordings give.
-packages/prove-it/tests/fixtures/obligations/Proofs.tla | -N --toolbox 0 0 --printallobs
-packages/prove-it/tests/fixtures/obligations/Suppressed.tla | -N --toolbox 0 0 --printallobs
-packages/prove-it/tests/fixtures/obligations/Suppressed.tla | --summary
-packages/prove-it/tests/fixtures/obligations/SuppressedComments.tla | -N --toolbox 0 0 --printallobs
-packages/prove-it/tests/fixtures/obligations/SuppressedComments.tla | --summary
-packages/prove-it/tests/fixtures/obligations/SplitPragma.tla | -N --toolbox 0 0 --printallobs
-packages/prove-it/tests/fixtures/obligations/SplitPragma.tla | --summary
-packages/prove-it/tests/fixtures/obligations/OwnedPragma.tla | -N --toolbox 0 0 --printallobs
-packages/prove-it/tests/fixtures/obligations/OwnedPragma.tla | --summary
-packages/prove-it/tests/fixtures/obligations/InstanceFairness.tla | -N --toolbox 0 0 --printallobs
-packages/prove-it/tests/fixtures/obligations/Take.tla | -N --toolbox 0 0 --printallobs
-packages/prove-it/tests/fixtures/obligations/Primes.tla | -N --toolbox 0 0 --printallobs
-packages/prove-it/tests/fixtures/tlapm-cli/FactTimes.tla | --toolbox 0 0 --threads 1
-packages/prove-it/tests/fixtures/tlapm-cli/CaseSplit.tla | --toolbox 0 0 --threads 1
-packages/prove-it/tests/fixtures/tlapm-cli/FreshOperator.tla | --toolbox 0 0 --threads 1
-packages/prove-it/tests/fixtures/tlapm-cli/IntPowers.tla | --toolbox 0 0 --threads 1
-packages/prove-it/tests/fixtures/tlapm-cli/IsabelleMethods.tla | --toolbox 0 0 --threads 1
-packages/prove-it/tests/fixtures/tlapm-cli/IsaReuse.tla | --toolbox 0 0 --threads 1
-packages/prove-it/tests/fixtures/tlapm-cli/EnabledLevel.tla | --toolbox 0 0 --threads 1
-packages/prove-it/tests/fixtures/tlapm-cli/ZenonUnsupported.tla | --toolbox 0 0 --threads 1
-packages/prove-it/tests/fixtures/tlapm-cli/ZenonUnsupported.tla | --toolbox 0 0 --threads 4
-packages/prove-it/tests/fixtures/tlapm-cli/IsaRules.tla | --toolbox 0 0 --threads 1
-packages/prove-it/tests/fixtures/tlapm-cli/everythingisafcn_test.tla | --toolbox 0 0 --threads 1
-packages/prove-it/tests/fixtures/tlapm-cli/function_except_tuple_soundness_gh201_test.tla | --toolbox 0 0 --threads 1
-packages/prove-it/tests/fixtures/tlapm-cli/ZeroSeconds.tla | --toolbox 0 0 --threads 1
-packages/prove-it/tests/fixtures/tlapm-cli/TrivialMethod.tla | --toolbox 0 0 --threads 1
+# tests/fixtures are the expected outputs these recordings give.
+tests/fixtures/obligations/Proofs.tla | -N --toolbox 0 0 --printallobs
+tests/fixtures/obligations/Suppressed.tla | -N --toolbox 0 0 --printallobs
+tests/fixtures/obligations/Suppressed.tla | --summary
+tests/fixtures/obligations/SuppressedComments.tla | -N --toolbox 0 0 --printallobs
+tests/fixtures/obligations/SuppressedComments.tla | --summary
+tests/fixtures/obligations/SplitPragma.tla | -N --toolbox 0 0 --printallobs
+tests/fixtures/obligations/SplitPragma.tla | --summary
+tests/fixtures/obligations/OwnedPragma.tla | -N --toolbox 0 0 --printallobs
+tests/fixtures/obligations/OwnedPragma.tla | --summary
+tests/fixtures/obligations/InstanceFairness.tla | -N --toolbox 0 0 --printallobs
+tests/fixtures/obligations/Take.tla | -N --toolbox 0 0 --printallobs
+tests/fixtures/obligations/Primes.tla | -N --toolbox 0 0 --printallobs
+tests/fixtures/tlapm-cli/FactTimes.tla | --toolbox 0 0 --threads 1
+tests/fixtures/tlapm-cli/CaseSplit.tla | --toolbox 0 0 --threads 1
+tests/fixtures/tlapm-cli/FreshOperator.tla | --toolbox 0 0 --threads 1
+tests/fixtures/tlapm-cli/IntPowers.tla | --toolbox 0 0 --threads 1
+tests/fixtures/tlapm-cli/IsabelleMethods.tla | --toolbox 0 0 --threads 1
+tests/fixtures/tlapm-cli/IsaReuse.tla | --toolbox 0 0 --threads 1
+tests/fixtures/tlapm-cli/EnabledLevel.tla | --toolbox 0 0 --threads 1
+tests/fixtures/tlapm-cli/ZenonUnsupported.tla | --toolbox 0 0 --threads 1
+tests/fixtures/tlapm-cli/ZenonUnsupported.tla | --toolbox 0 0 --threads 4
+tests/fixtures/tlapm-cli/IsaRules.tla | --toolbox 0 0 --threads 1
+tests/fixtures/tlapm-cli/everythingisafcn_test.tla | --toolbox 0 0 --threads 1
+tests/fixtures/tlapm-cli/function_except_tuple_soundness_gh201_test.tla | --toolbox 0 0 --threads 1
+tests/fixtures/tlapm-cli/ZeroSeconds.tla | --toolbox 0 0 --threads 1
+tests/fixtures/tlapm-cli/TrivialMethod.tla | --toolbox 0 0 --threads 1
