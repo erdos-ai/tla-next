@@ -7229,13 +7229,19 @@ impl<'a> Compiler<'a> {
             }
         };
         // `Tool.evalAppl` binds each argument as a `LazyValue`, which TLC evaluates only where the
-        // body reads the parameter: one the body never names is never evaluated, failing or
-        // printing as it may, so the call leaves its slot unbound.
+        // body reads the parameter: one the body never names, or only passes on in its own place
+        // to a call of the operator, which binds a `LazyValue` of the name, is never evaluated,
+        // failing or printing as it may, so the call leaves its slot unbound.
+        let own = match &target {
+            RecursiveTarget::Global(node) => Some(*node),
+            RecursiveTarget::Local(..) => None,
+        };
         let compiled_args = args
             .iter()
             .zip(&params)
-            .map(|(&argument, param)| {
-                if param.arity == 0 && self.may_name(body, param.name) {
+            .enumerate()
+            .map(|(position, (&argument, param))| {
+                if param.arity == 0 && self.may_force(body, param.name, own.zip(Some(position))) {
                     self.compile(argument, context)
                 } else {
                     Ok(constant(FALSE))
@@ -7909,6 +7915,12 @@ impl Compiler<'_> {
     }
 
     fn may_name(&self, root: NodeId, text: TextId) -> bool {
+        self.may_force(root, text, None)
+    }
+
+    // Whether the parameter may be read, where its name as the argument in its own position of a
+    // call of the definition it is a parameter of reads nothing.
+    fn may_force(&self, root: NodeId, text: TextId, own: Option<(NodeId, usize)>) -> bool {
         let mut seen = HashSet::new();
         let mut pending = vec![root];
         while let Some(node) = pending.pop() {
@@ -7926,6 +7938,19 @@ impl Compiler<'_> {
                 NodeKind::Subexpression(_) => return true,
                 NodeKind::Reference(target) => pending.push(*target),
                 NodeKind::SetFilter { bound, .. } => pending.push(bound.set),
+                NodeKind::Apply { name, args }
+                    if let Some((definition, position)) = own
+                        && let Resolution::Definition(index) = name.resolution
+                        && self.ir.definitions[index as usize] == definition =>
+                {
+                    pending.extend(args.iter().enumerate().filter_map(|(at, &arg)| {
+                        let is_passed = at == position
+                            && matches!(&self.ir.nodes.arena[arg as usize].kind,
+                                NodeKind::Identifier(passed) if passed.text == text);
+                        (!is_passed).then_some(arg)
+                    }));
+                    continue;
+                }
                 _ => {}
             }
             pending.extend(self.ir.nodes.arena[node as usize].kind.children());

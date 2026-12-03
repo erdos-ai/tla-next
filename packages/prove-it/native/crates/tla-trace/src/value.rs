@@ -1218,9 +1218,10 @@ pub fn elements(value: &Value) -> Evaluated<Rc<Vec<Value>>> {
             {
                 return Ok(elements);
             }
-            // TLC finds a set its parts empty to be empty before it enumerates any of them.
-            // The set's own `elements` enumerates it, where TLC's exception passes.
-            if crate::sets::is_empty_by_argument(value) {
+            // TLC finds a set its parts empty to be empty before it enumerates any of them, and
+            // enumerates nothing of a set whose Enumerator ends at once. The set's own
+            // `elements` enumerates it, where TLC's exception passes.
+            if crate::sets::is_empty_by_argument(value) || crate::sets::has_null_parts(lazy)? {
                 Ok(Rc::new(Vec::new()))
             } else {
                 comparing(value, || crate::sets::enumerate(lazy).map(Rc::new))

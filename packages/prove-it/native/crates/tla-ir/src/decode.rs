@@ -999,6 +999,7 @@ impl Decoder<'_> {
             specification,
             startup: Startup {
                 split_effects,
+                has_overlapping_actions: false,
                 drawn_action_argument,
                 substitutes,
                 recursive_substitutes,

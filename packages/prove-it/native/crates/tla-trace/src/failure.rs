@@ -146,6 +146,18 @@ pub enum FailureState {
     View(String),
 }
 
+/// Whether an exception is one `DoInitFunctor.addElement` keeps as a `Throwable`, neither an
+/// EvalException nor a TLCRuntimeException.
+fn is_kept_throwable(error: &EvalError) -> bool {
+    error.message.is_some()
+        && matches!(
+            error.runtime_exception,
+            RuntimeException::ClassCast
+                | RuntimeException::NullPointer
+                | RuntimeException::IndexOutOfBounds
+        )
+}
+
 /// TLC's report of an error: the code of the message, its text and its text in -tool output, and
 /// the nested expressions it was evaluating, which TLC prints as message 2103 where there are any.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1631,10 +1643,11 @@ impl<'ir> Rebuilder<'ir> {
                     evaluator.call_stack = call_stack;
                     traced_constraint_holds(evaluator, *failed)
                 };
-                // `DoInitFunctor.addElement` catches a FingerprintException of a check as a
-                // `Throwable` and keeps it, and the replay of the initial predicate goes on, on
-                // the call stack the exception froze, which keeps every frame it pushes after,
-                // counting the states left without checking them; then `doInit` throws it.
+                // `DoInitFunctor.addElement` catches a FingerprintException of a check, or any
+                // other exception but an EvalException or a TLCRuntimeException, as a
+                // `Throwable` and keeps it, and the replay of the initial predicate goes on,
+                // counting the states left without checking them; then `doInit` throws it. The
+                // call stack a FingerprintException froze keeps every frame pushed after.
                 let mut failure = None;
                 let mut printed = 0;
                 let walked = context.and_then(|context| {
@@ -1645,15 +1658,18 @@ impl<'ir> Rebuilder<'ir> {
                         }
                         let checked_at = checked.is_some();
                         let result = check_initial(evaluator, &mut checked, &mut unfollowed);
+                        let is_frozen = evaluator
+                            .call_stack
+                            .as_ref()
+                            .is_some_and(|stack| stack.is_fingerprinted && stack.is_frozen);
                         match result {
                             Err(error)
                                 if !checked_at
                                     && checked.is_some()
-                                    && evaluator.call_stack.as_ref().is_some_and(|stack| {
-                                        stack.is_fingerprinted && stack.is_frozen
-                                    }) =>
+                                    && (is_frozen || is_kept_throwable(&error)) =>
                             {
-                                failure = Some(error);
+                                let kept = (!is_frozen).then(|| evaluator.call_stack.clone());
+                                failure = Some((error, kept));
                                 printed = evaluator.printed.len();
                                 Ok(true)
                             }
@@ -1662,13 +1678,25 @@ impl<'ir> Rebuilder<'ir> {
                     })
                 });
                 match failure {
-                    Some(error) => {
+                    Some((error, kept)) => {
                         if (walked.is_err() || evaluator.printed.len() != printed)
                             && let Some(stack) = &mut evaluator.call_stack
                         {
                             stack.unfollowed.get_or_insert(
-                                "initial states that fail or print after a check TLC fails as a FingerprintException",
+                                "initial states that fail or print after a check TLC keeps",
                             );
+                        }
+                        if let Some(kept) = kept {
+                            let unfollowed = evaluator
+                                .call_stack
+                                .as_ref()
+                                .and_then(|stack| stack.unfollowed);
+                            evaluator.call_stack = kept;
+                            if let (Some(reason), Some(stack)) =
+                                (unfollowed, &mut evaluator.call_stack)
+                            {
+                                stack.unfollowed.get_or_insert(reason);
+                            }
                         }
                         is_initial_check_continued = true;
                         Err(error)
@@ -2502,7 +2530,10 @@ impl<'ir> Rebuilder<'ir> {
                 printed,
                 fingerprint: None,
                 state,
-                replay: Replay::default(),
+                replay: Replay {
+                    initial_states: is_initial_check_continued.then_some(initial_states),
+                    ..Replay::default()
+                },
             });
         }
         // TLC reports an invariant or an action property that fails to evaluate with a headline

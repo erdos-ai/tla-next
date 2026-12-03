@@ -273,7 +273,9 @@ fn next_split_failure(compiler: &Compiler<'_>, ir: &Ir) -> Outcome<Option<String
             "java.lang.ClassCastException\n: class tla2sany.semantic.{class} cannot be cast to class tla2sany.semantic.OpDefNode (tla2sany.semantic.{class} and tla2sany.semantic.OpDefNode are in unnamed module of loader 'app')"
         )));
     }
-    if reaches_application_cast(ir) {
+    // TLC's actions, where the split followed what `getActionsAppl` caught, are the steps the
+    // engine takes.
+    if ir.model.actions.is_empty() && reaches_application_cast(ir) {
         return Err(Bail(NEXT_APPLICATION_CAST));
     }
     Ok(get_next_literal(ir).map(|image| format!(
@@ -1815,8 +1817,9 @@ impl EngineContext {
             }
             _ => vec![None; model.atoms.len()],
         };
-        let use_split =
-            model.startup.split_effects.is_some() && matches!(startup.next_failure, Ok(None));
+        let use_split = (model.startup.split_effects.is_some()
+            || model.startup.has_overlapping_actions)
+            && matches!(startup.next_failure, Ok(None));
         let mut next = model
             .next
             .filter(|_| !use_split && !matches!(startup.next_failure, Ok(Some(_))))

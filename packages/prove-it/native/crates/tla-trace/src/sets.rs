@@ -97,16 +97,13 @@ pub(crate) fn enumerate_printed_product(lazy: &Lazy) -> Evaluated<Vec<Value>> {
     )
 }
 
-fn enumerate_lazy(
-    lazy: &Lazy,
-    finish_product: fn(Vec<Value>) -> Evaluated<Vec<Value>>,
-) -> Evaluated<Vec<Value>> {
-    // The Enumerators of `SetOfFcnsValue`, `SetOfRcdsValue` and `SetOfTuplesValue` take each
-    // range's or component's first element, and a null one, an INSTANCE's THEOREM or ASSUME
-    // literal TLC did not initialize, ends the enumeration: TLC enumerates nothing where the
-    // evaluator would build the elements. `[{} -> T]` is `{<<>>}` whatever T is: its Enumerator
-    // reads no range where the domain is empty.
-    let null_parts = match lazy {
+/// Whether the Enumerator of a set of functions, records or tuples (`SetOfFcnsValue`,
+/// `SetOfRcdsValue`, `SetOfTuplesValue`) ends at once: it takes each range's or component's first
+/// element, and a null one, an INSTANCE's THEOREM or ASSUME literal TLC did not initialize, ends
+/// the enumeration. `[{} -> T]` is `{<<>>}` whatever T is: its Enumerator reads no range where
+/// the domain is empty.
+pub(crate) fn has_null_parts(lazy: &Lazy) -> Evaluated<bool> {
+    Ok(match lazy {
         Lazy::FunctionSet(domain, range) => {
             crate::value::contains_uninitialized(range) && !crate::eval::is_empty(domain)?
         }
@@ -115,8 +112,16 @@ fn enumerate_lazy(
             .any(|(_, set)| crate::value::contains_uninitialized(set)),
         Lazy::Product(factors) => factors.iter().any(crate::value::contains_uninitialized),
         _ => false,
-    };
-    if null_parts {
+    })
+}
+
+fn enumerate_lazy(
+    lazy: &Lazy,
+    finish_product: fn(Vec<Value>) -> Evaluated<Vec<Value>>,
+) -> Evaluated<Vec<Value>> {
+    // TLC enumerates nothing of a set whose Enumerator ends at once, where the evaluator would
+    // build the elements.
+    if has_null_parts(lazy)? {
         return fail(
             "enumerated a set of functions, records or tuples over a set holding an INSTANCE fact literal TLC did not initialize",
         );

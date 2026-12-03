@@ -1094,6 +1094,7 @@ const TLC_FAILURES: &[&str] = &[
     crate::compile::builtins::ASSERT_ERROR_MESSAGE,
     crate::compile::builtins::TO_TRACE_OF_NON_COUNTER_EXAMPLE,
     crate::compile::builtins::DEFINITION_NOT_EVALUATED,
+    crate::compile::builtins::OPDEF_LITERAL_CAST,
     "TLCGet of a key that isn't a natural number",
     "TLCGet of a register TLC hasn't set",
     crate::compile::builtins::TLC_GET_UNKNOWN_KEY,

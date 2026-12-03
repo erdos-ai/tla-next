@@ -57,8 +57,33 @@ struct Splitter<'e, 'ir> {
     effects: Option<tla_ir::SplitEffects<String>>,
     has_effects: bool,
     drew_argument: bool,
+    /// Whether an application took whole where its split threw holds an action split of it
+    /// before, which steps of both take.
+    is_overlapping: bool,
     scopes: Vec<(Option<Index>, TextId, Added)>,
     nodes: Vec<Node>,
+}
+
+/// Where the split stops: at what it doesn't follow, or at what `Tool.getActions` throws inside
+/// an operator's application or an \E, which catches it, with the actions it split there before.
+enum Stop {
+    Unsupported(Unsupported),
+    Thrown(Vec<SplitAction>),
+}
+
+impl From<Unsupported> for Stop {
+    fn from(error: Unsupported) -> Stop {
+        Stop::Unsupported(error)
+    }
+}
+
+impl Stop {
+    fn into_unsupported(self) -> Unsupported {
+        match self {
+            Stop::Unsupported(error) => error,
+            Stop::Thrown(_) => Unsupported("an exception outside what catches it".into()),
+        }
+    }
 }
 
 enum Added {
@@ -87,7 +112,7 @@ pub fn add_actions(ir: &Ir) -> Result<Ir, Unsupported> {
     if !ir.model.actions.is_empty() || ir.model.is_labelled || ir.variables.is_empty() {
         return Ok(ir);
     }
-    let (actions, enabled, scopes, nodes, effects) = {
+    let (actions, enabled, scopes, nodes, effects, is_overlapping) = {
         let mut evaluator = Evaluator::new(&ir);
         if let Err(error) = evaluator.compute_startup_drawing() {
             return Err(Unsupported(format!(
@@ -109,6 +134,7 @@ pub fn add_actions(ir: &Ir) -> Result<Ir, Unsupported> {
             evaluator: &mut evaluator,
             has_effects: false,
             drew_argument: false,
+            is_overlapping: false,
             scopes: Vec::new(),
             nodes: Vec::new(),
         };
@@ -120,6 +146,7 @@ pub fn add_actions(ir: &Ir) -> Result<Ir, Unsupported> {
         }
         let effects = splitter.effects.take().filter(|_| splitter.has_effects);
         let actions = actions.map_err(|error| split_error(error, effects.is_some()))?;
+        let is_overlapping = splitter.is_overlapping;
         let enabled: Vec<EnabledActions> = ir
             .model
             .atoms
@@ -148,7 +175,14 @@ pub fn add_actions(ir: &Ir) -> Result<Ir, Unsupported> {
                 }
             })
             .collect();
-        (actions, enabled, splitter.scopes, splitter.nodes, effects)
+        (
+            actions,
+            enabled,
+            splitter.scopes,
+            splitter.nodes,
+            effects,
+            is_overlapping,
+        )
     };
     let mut writer = Writer::new(&mut ir);
     let scopes: Vec<Scope> = scopes
@@ -191,6 +225,7 @@ pub fn add_actions(ir: &Ir) -> Result<Ir, Unsupported> {
     ir.scopes.extend(scopes);
     ir.model.actions = actions;
     ir.model.startup.split_effects = effects;
+    ir.model.startup.has_overlapping_actions = is_overlapping;
     for (atom, actions) in ir.model.atoms.iter_mut().zip(enabled) {
         if let AtomKind::Enabled { .. } = atom.kind {
             ir.model.is_labelled |= matches!(actions, EnabledActions::Some(_));
@@ -238,6 +273,7 @@ pub fn add_spec(ir: &Ir, description: &SpecDescription) -> Result<Ir, Unsupporte
             evaluator: &mut evaluator,
             has_effects: false,
             drew_argument: false,
+            is_overlapping: false,
             scopes: Vec::new(),
             nodes: Vec::new(),
         };
@@ -390,16 +426,22 @@ impl Splitter<'_, '_> {
                 definition: None,
                 parameters: Vec::new(),
             }]),
-            None => self.split(next, &place, None),
+            None => self
+                .split(next, &place, None, false)
+                .map_err(Stop::into_unsupported),
         }
     }
 
+    // `is_caught`: whether an application or an \E being split catches what TLC throws, where
+    // it casts the declaration of a name it doesn't look up to a definition, or fails on a
+    // literal; outside any, TLC fails as it starts, which the engine follows otherwise.
     fn split(
         &mut self,
         expression: NodeId,
         place: &Place,
         closure: Option<&Closure>,
-    ) -> Result<Vec<SplitAction>, Unsupported> {
+        is_caught: bool,
+    ) -> Result<Vec<SplitAction>, Stop> {
         let whole = || SplitAction {
             expression,
             place: place.clone(),
@@ -410,18 +452,27 @@ impl Splitter<'_, '_> {
         };
         let ir = self.evaluator.ir;
         match &ir.nodes.arena[expression as usize].kind {
-            NodeKind::Reference(target) => return self.split(*target, place, closure),
+            NodeKind::Reference(target) => {
+                return self.split(*target, place, closure, is_caught);
+            }
             NodeKind::Let {
                 definitions, body, ..
             } => {
                 let bound = self.bind_let(definitions, place)?;
-                return self.split(*body, &bound, closure);
+                return self.split(*body, &bound, closure, is_caught);
             }
-            NodeKind::Label { body, .. } => return self.split(*body, place, closure),
+            NodeKind::Label { body, .. } => return self.split(*body, place, closure, is_caught),
             NodeKind::Or(operands) => {
                 let mut actions = Vec::new();
                 for &operand in operands {
-                    actions.extend(self.split(operand, place, closure)?);
+                    match self.split(operand, place, closure, is_caught) {
+                        Ok(split) => actions.extend(split),
+                        Err(Stop::Thrown(before)) => {
+                            actions.extend(before);
+                            return Err(Stop::Thrown(actions));
+                        }
+                        Err(stop) => return Err(stop),
+                    }
                 }
                 return Ok(actions);
             }
@@ -439,10 +490,14 @@ impl Splitter<'_, '_> {
             | NodeKind::WideNumber(_)
             | NodeKind::Decimal(_)
             | NodeKind::String(_) => {
+                if is_caught {
+                    return Err(Stop::Thrown(Vec::new()));
+                }
                 return Err(Unsupported(
                     "a next-state relation TLC fails on as it starts, an action of which is a literal"
                         .into(),
-                ));
+                )
+                .into());
             }
             _ => return Ok(vec![whole()]),
         };
@@ -456,15 +511,27 @@ impl Splitter<'_, '_> {
             return Ok(vec![whole()]);
         }
         if name.is_local {
+            // A parameter or a bound name, whose FormalParamNode `getActionsAppl` casts.
+            if is_caught && self.is_bound_value(place.scope, name.text) {
+                return Err(Stop::Thrown(Vec::new()));
+            }
             // An operator a LET defines without parameters, such as one an INSTANCE in the LET
             // copies, splits into its body, named as the LET names it.
             let Some(body) = self
                 .get_let_operator(place.scope, name.text)
                 .filter(|_| args.is_empty())
             else {
-                return Err(Unsupported(
-                    "TLC's actions through an operator bound locally".into(),
-                ));
+                return Err(
+                    Unsupported("TLC's actions through an operator bound locally".into()).into(),
+                );
+            };
+            let applied = SplitAction {
+                expression,
+                place: place.clone(),
+                name: Some(name.text),
+                location: Located::Node(expression),
+                definition: None,
+                parameters: Vec::new(),
             };
             let closure = Closure {
                 name: name.text,
@@ -501,13 +568,24 @@ impl Splitter<'_, '_> {
                             context: Context::default(),
                             scope: None,
                         };
-                        return self.split(definition.body, &global, Some(&closure));
+                        let split = self.split(definition.body, &global, Some(&closure), true);
+                        return self.catch(split, applied);
                     }
                 }
             }
-            return self.split(body, place, Some(&closure));
+            let split = self.split(body, place, Some(&closure), true);
+            return self.catch(split, applied);
         }
         let Resolution::Definition(index) = name.resolution else {
+            // A variable's or a constant's declaration, which `getActionsAppl` casts.
+            if is_caught
+                && matches!(
+                    name.resolution,
+                    Resolution::Variable(_) | Resolution::Constant(_)
+                )
+            {
+                return Err(Stop::Thrown(Vec::new()));
+            }
             return Ok(vec![whole()]);
         };
         let node = ir.definitions[index as usize];
@@ -521,7 +599,7 @@ impl Splitter<'_, '_> {
             .iter()
             .find(|instance| instance.definition == index)
         {
-            return self.split_instance(expression, args, place, instance);
+            return Ok(self.split_instance(expression, args, place, instance)?);
         }
         if params.len() != args.len() {
             return Ok(vec![whole()]);
@@ -567,7 +645,25 @@ impl Splitter<'_, '_> {
             parameters: values,
         };
         let body = definition.body;
-        self.split(body, &bound, Some(&closure))
+        let split = self.split(body, &bound, Some(&closure), true);
+        self.catch(split, call)
+    }
+
+    // `getActionsAppl`'s catch of what the split of an application's body throws: it keeps the
+    // actions split before and takes the application whole after them.
+    fn catch(
+        &mut self,
+        split: Result<Vec<SplitAction>, Stop>,
+        applied: SplitAction,
+    ) -> Result<Vec<SplitAction>, Stop> {
+        match split {
+            Err(Stop::Thrown(mut before)) => {
+                self.is_overlapping |= !before.is_empty();
+                before.push(applied);
+                Ok(before)
+            }
+            split => split,
+        }
     }
 
     // `getInstanceActions`: an operator an INSTANCE with substitutions copies is one action, named
@@ -659,7 +755,11 @@ impl Splitter<'_, '_> {
                     }
                 }
             }
-            actions.extend(self.split(body, &inner, closure)?);
+            match self.split(body, &inner, closure, true) {
+                Ok(split) => actions.extend(split),
+                Err(Stop::Thrown(_)) => return Ok(None),
+                Err(Stop::Unsupported(error)) => return Err(error),
+            }
             let mut level = 0;
             while level < positions.len() {
                 positions[level] += 1;
@@ -715,7 +815,7 @@ impl Splitter<'_, '_> {
             scope: atom.scope,
         };
         let Some(splits) = self
-            .split(*action, &place, None)
+            .split(*action, &place, None, false)
             .ok()
             .filter(|splits| !splits.is_empty())
         else {
@@ -822,6 +922,19 @@ impl Splitter<'_, '_> {
             scope = Some(index);
         }
         Ok(Place { context, scope })
+    }
+
+    fn is_bound_value(&self, scope: Option<Index>, name: TextId) -> bool {
+        let own = self.evaluator.ir.scopes.len();
+        let mut scope = scope;
+        while let Some(index) = scope.and_then(|index| (index as usize).checked_sub(own)) {
+            let (parent, bound, added) = &self.scopes[index];
+            if *bound == name {
+                return matches!(added, Added::Value(_));
+            }
+            scope = *parent;
+        }
+        false
     }
 
     fn get_let_operator(&self, scope: Option<Index>, name: TextId) -> Option<NodeId> {

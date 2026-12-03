@@ -51,7 +51,7 @@ fn get_overridden_bodies(environment: &Environment) -> FastMap<usize, u8> {
 
 /// The level of the Java method of a builtin, an operator of a standard module the front end
 /// implements, which no definition of the spec can be.
-fn get_builtin_override_level(name: &str) -> Option<u8> {
+pub(crate) fn get_builtin_override_level(name: &str) -> Option<u8> {
     get_overrides()
         .find(|&(_, operator, _)| operator == name)
         .map(|(_, _, level)| level)

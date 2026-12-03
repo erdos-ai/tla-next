@@ -197,17 +197,38 @@ fn get_plain_builtin<'a>(expression: &Expression, environment: &'a Environment) 
     builtin.intrinsic.is_none().then_some(&*builtin.name)
 }
 
+fn get_query_key<'a>(expression: &'a Expression, environment: &Environment) -> Option<&'a str> {
+    let ExpressionKind::Apply { args, .. } = &expression.kind else {
+        return None;
+    };
+    if expression.is_locally_resolved()
+        || get_plain_builtin(expression, environment) != Some("TLCGet")
+    {
+        return None;
+    }
+    match args.as_slice() {
+        [key] => match &key.kind {
+            ExpressionKind::String { value, .. } => Some(value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn is_startup_duration_query(
     expression: &Expression,
     environment: &Environment,
 ) -> bool {
-    let ExpressionKind::Apply { args, .. } = &expression.kind else {
-        return false;
-    };
-    !expression.is_locally_resolved()
-        && get_plain_builtin(expression, environment) == Some("TLCGet")
-        && matches!(args.as_slice(), [key] if matches!(&key.kind,
-            ExpressionKind::String { value, .. } if value.as_ref() == "duration"))
+    get_query_key(expression, environment) == Some("duration")
+}
+
+// A `TLCGet` TLC computes as it starts without failing: the time it ran, or the level, which it
+// takes of `TLCState.Empty`.
+fn is_unfailing_startup_query(expression: &Expression, environment: &Environment) -> bool {
+    matches!(
+        get_query_key(expression, environment),
+        Some("duration" | "level")
+    )
 }
 
 fn is_filled_set(operand: &Expression, is_duration: &impl Fn(&Expression) -> bool) -> bool {
@@ -5013,6 +5034,30 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// A POSTCONDITION, which `Spec.getPostConditionSpecs` looks up in `defns`. There the
+    /// configuration's `C <- D` put what `processSpec` found D to be, an OpDefNode, which TLC
+    /// never replaces with the value it computed for D as it started: it evaluates D's body
+    /// again, as it does at each read of C.
+    fn postcondition_name(&mut self, name: &str) -> ConfigName {
+        let key: Name = Rc::from(name);
+        let definition = (self.environment.substitutions.get(&key))
+            .filter(|target| !self.environment.constants.contains_key(*target))
+            .and_then(|target| self.environment.definitions.get(target))
+            .cloned();
+        let Some(definition) = definition else {
+            return self.config_name(name).root;
+        };
+        let copy = self
+            .substitute_copies
+            .entry(Rc::as_ptr(&definition) as usize)
+            .or_insert_with(|| Rc::new((*definition).clone()))
+            .clone();
+        ConfigName {
+            name: self.get_text(name),
+            definition: Some(self.get_definition_index(&copy)),
+        }
+    }
+
     /// Writes the definitions the model reaches, each reaching more in the order first met, and
     /// returns the IR with the model.
     /// The model section, as `lowerToIr` writes it in its order, for a model whose next-state
@@ -5219,7 +5264,7 @@ impl<'a> Lowering<'a> {
         let postconditions = config
             .postconditions
             .iter()
-            .map(|name| self.config_name(name).root)
+            .map(|name| self.postcondition_name(name))
             .collect();
         let version = version.map(|version| self.get_text(version));
         self.branches = liveness.as_ref().map(|liveness| liveness.branches);
@@ -5817,8 +5862,16 @@ impl<'a> Lowering<'a> {
                 .alias
                 .as_deref()
                 .filter(|alias| !is_read(alias, &others, environment, None));
+            // A POSTCONDITION reads the substitute's body again, as the definition's own reads do
+            // (`postcondition_name`).
+            let others_than_postconditions = crate::config::ModelConfig {
+                postconditions: Vec::new(),
+                ..config.clone()
+            };
             let replays_prints = self.printing_redefinitions.contains_key(name)
-                && !is_read_by_config(config, &|selected| selected == name.as_ref());
+                && !is_read_by_config(&others_than_postconditions, &|selected| {
+                    selected == name.as_ref()
+                });
             let is_printed = |is_alias_read: bool| {
                 !is_constant
                     && !replays_prints
@@ -5829,7 +5882,7 @@ impl<'a> Lowering<'a> {
                     && reaches_effect(definition, environment, None, &["Print", "PrintT"], false)
             };
             let is_unread_query = || {
-                is_startup_duration_query(&definition.body, environment)
+                is_unfailing_startup_query(&definition.body, environment)
                     && !is_read_anywhere(target)
                     && !is_read_anywhere("TLCEvalDefinition")
                     && environment
@@ -6178,6 +6231,7 @@ impl<'a> Lowering<'a> {
             && symmetry.is_none();
         Ok(Startup {
             split_effects: None,
+            has_overlapping_actions: false,
             drawn_action_argument: None,
             substitutes,
             recursive_substitutes,

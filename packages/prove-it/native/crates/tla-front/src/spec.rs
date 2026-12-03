@@ -4270,12 +4270,7 @@ impl SubscriptCollector<'_, '_> {
                 if params.len() != args.len() {
                     return Err(unfollowed);
                 }
-                let bound = bind_operator_arguments(params, args, None, scope, environment)
-                    .map_err(|_| {
-                        SubscriptError::Unfollowed(
-                            "an operator's arguments the front end doesn't bind",
-                        )
-                    })?;
+                let bound = bind_collected_arguments(params, args, None, scope, environment)?;
                 return self.enter(&definition.body, bound.as_ref(), found);
             }
         }
@@ -4344,12 +4339,51 @@ impl SubscriptCollector<'_, '_> {
         if params.len() != args.len() {
             return Ok(true);
         }
-        let bound = bind_operator_arguments(&params, args, closure_scope, scope, environment)
-            .map_err(|_| {
-                SubscriptError::Unfollowed("an operator's arguments the front end doesn't bind")
-            })?;
+        let bound = bind_collected_arguments(&params, args, closure_scope, scope, environment)?;
         self.enter(&body, bound.as_ref(), found)
     }
+}
+
+// `getOpContext` binds an operator argument to what `lookup` gives of it, which for a builtin TLC
+// implements with a Java method is the MethodValue: the collector ignores its application as it
+// ignores a value's.
+fn bind_collected_arguments(
+    params: &[OperatorParam],
+    args: &[Expr],
+    closure_scope: Option<Rc<Scope>>,
+    scope: Option<&Rc<Scope>>,
+    environment: &Environment,
+) -> std::result::Result<Option<Rc<Scope>>, SubscriptError> {
+    let mut bound = closure_scope;
+    for (param, argument) in params.iter().zip(args) {
+        let is_method = param.arity > 0
+            && !argument.is_locally_resolved()
+            && argument
+                .reference()
+                .and_then(|name| environment.builtins.get(&name))
+                .is_some_and(|builtin| {
+                    crate::startup::get_builtin_override_level(&builtin.name).is_some()
+                });
+        bound = if is_method {
+            Some(Rc::new(Scope {
+                name: param.name.clone(),
+                binding: Binding::Value(ConfigValue::Boolean(true)),
+                parent: bound,
+            }))
+        } else {
+            bind_operator_arguments(
+                std::slice::from_ref(param),
+                std::slice::from_ref(argument),
+                bound,
+                scope,
+                environment,
+            )
+            .map_err(|_| {
+                SubscriptError::Unfollowed("an operator's arguments the front end doesn't bind")
+            })?
+        };
+    }
+    Ok(bound)
 }
 
 /// A conjunct of a property, with the name TLC gives it and the scope it reads.
@@ -4556,6 +4590,18 @@ pub fn get_properties(
         };
         if is_state_level {
             properties.state_level.push(name.clone());
+        }
+        let key = environment
+            .root_symbols
+            .get(&*name)
+            .map_or_else(|| name.clone(), |symbol| symbol.key.clone());
+        if environment.cast_selections.contains(&key) {
+            properties.initial_predicates.push(Property {
+                name,
+                expression: create_identifier(tla_ir::Builtin::OPDEF_LITERAL),
+                scope: None,
+            });
+            continue;
         }
         let expanded = expansion
             .expand(&definition.body, None, &[], false, None)

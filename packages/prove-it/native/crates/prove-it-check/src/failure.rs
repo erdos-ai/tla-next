@@ -239,6 +239,20 @@ pub fn print_failure(
             printer.replayed(ir, line)?;
         }
     }
+    // `DoInitFunctor` goes on generating the initial states past a check whose exception it
+    // keeps, and reports its progress there before `doInit` throws the exception.
+    let kept_initial_states = failure
+        .replay
+        .initial_states
+        .filter(|_| failure.fingerprint.is_none());
+    if let Some(total) = kept_initial_states {
+        for count in std::iter::successors(Some(2u64), |count| count.checked_mul(2))
+            .take_while(|&count| count < total)
+            .filter(|&count| count >= stop.statistics.generated)
+        {
+            printer.print_initial_progress(count);
+        }
+    }
     // TLC names the initial state it failed to fingerprint in the message.
     printer.outcome.status = Some("error");
     match &failure.state {
@@ -357,8 +371,9 @@ pub fn print_failure(
             | Site::InitialInvariant(_)
             | Site::InitialPredicate(_)
     );
+    let replayed_initial_states = kept_initial_states.unwrap_or(stop.statistics.generated);
     let progress = std::iter::successors(Some(2u64), |count| count.checked_mul(2))
-        .take_while(|&count| is_progress_replayed && count < stop.statistics.generated);
+        .take_while(|&count| is_progress_replayed && count < replayed_initial_states);
     if stop
         .statistics
         .generated
@@ -455,7 +470,15 @@ pub fn print_failure(
                 .unwrap_or(stop.statistics.generated),
             ..stop.statistics
         },
-        (None, _) if !is_unfingerprinted => stop.statistics,
+        // `DoInitFunctor` counts each initial state it generates past a check whose exception
+        // it keeps.
+        (None, _) if !is_unfingerprinted => Statistics {
+            generated: failure
+                .replay
+                .initial_states
+                .unwrap_or(stop.statistics.generated),
+            ..stop.statistics
+        },
         (_, site) => Statistics {
             generated: failure
                 .replay

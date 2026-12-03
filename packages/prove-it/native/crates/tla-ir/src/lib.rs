@@ -244,36 +244,6 @@ impl Ir {
         }
     }
 
-    pub fn names_failed_startup(&self, mut index: Index, failed: &[bool]) -> bool {
-        for _ in 0..=self.definitions.len() {
-            if self
-                .model
-                .startup
-                .definitions
-                .iter()
-                .zip(failed)
-                .any(|(&position, &failed)| position == index && failed)
-            {
-                return true;
-            }
-            let NodeKind::Definition(definition) = self.resolve(self.definitions[index as usize]).1
-            else {
-                return false;
-            };
-            let NodeKind::Identifier(name) = self.resolve(definition.body).1 else {
-                return false;
-            };
-            let Resolution::Definition(next) = name.resolution else {
-                return false;
-            };
-            if name.is_local {
-                return false;
-            }
-            index = next;
-        }
-        false
-    }
-
     /// How many of the ranked texts TLC numbers as the IR ranks them, which the fingerprint of a
     /// model value of that name shows (`UniqueString.tok`): those TLC interns first, the texts of
     /// the configuration's values (`ModelConfig`), and then those it interns as it starts, up to
@@ -763,6 +733,10 @@ pub enum EvaluatedDefinition {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Startup {
     pub split_effects: Option<SplitEffects>,
+    /// Whether TLC's actions overlap, as where `getActionsAppl` takes an application whole after
+    /// the actions it split of it before what it caught: each step of both is one TLC takes. The
+    /// split sets it as it adds the actions.
+    pub has_overlapping_actions: bool,
     /// A draw Tool.getActionsAppl must evaluate before assumptions.
     pub drawn_action_argument: Option<SourceRange>,
     /// The substitutes for declared constants that TLC evaluates and rejects if they fail: the

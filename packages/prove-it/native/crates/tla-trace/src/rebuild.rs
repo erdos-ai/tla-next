@@ -103,7 +103,11 @@ impl<'ir> Rebuilder<'ir> {
         let ir = self.evaluator.ir;
         let node = ir.definitions[definition as usize];
         let is_listed = ir.model.startup.definitions.contains(&definition);
-        if !is_listed && !self.is_precomputed(definition) {
+        // A read through a configuration's substitute finds the substitute's OpDefNode, never
+        // the value TLC computed for it.
+        let is_substitute =
+            self.evaluator.definition(node).flags & Definition::CONFIGURED_SUBSTITUTE != 0;
+        if !is_listed && (is_substitute || !self.is_precomputed(definition)) {
             return Ok(false);
         }
         let evaluator = &mut self.evaluator;

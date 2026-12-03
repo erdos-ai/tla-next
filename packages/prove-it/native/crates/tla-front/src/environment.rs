@@ -239,6 +239,11 @@ pub struct Environment {
     /// The definitions a selector of the configuration names whose module-scoped value the
     /// environment leaves out (`check_selected_scoped_values`), by key, with that value.
     pub scoped_selected_values: FastMap<Name, ConfigValue>,
+    /// The definitions only a PROPERTY names whose literal body holds, as a module-scoped
+    /// substitution set it, another definition's OpDefNode, by key: `processConfigProps` takes
+    /// the literal as a predicate of the initial states, whose evaluation casts the node to a
+    /// value (`Tool.evalImpl`'s `NumeralKind`).
+    pub cast_selections: FastSet<Name>,
     /// Whether the environment keeps those values, as something else may read them
     /// (`check_selected_scoped_values`).
     pub is_scoped_selection_kept: bool,
@@ -4039,6 +4044,29 @@ fn check_body_evaluated_keys(
             .or_default() += 1;
     }
     let mut selected: Vec<(&str, Name)> = Vec::new();
+    let is_cast_selection = |environment: &Environment, name: &str, key: &Name| {
+        get_configured_names(config)
+            .filter(|named| *named == name)
+            .count()
+            == 1
+            && config.properties.iter().any(|named| named == name)
+            && environment.definitions.get(key).is_some_and(|definition| {
+                let is_nullary = matches!(
+                    &definition.kind,
+                    DefinitionKind::Operator { params, .. } if params.is_empty()
+                );
+                is_nullary
+                    && matches!(
+                        definition.body.kind,
+                        ExpressionKind::Number { .. }
+                            | ExpressionKind::Decimal { .. }
+                            | ExpressionKind::String { .. }
+                    )
+            })
+            && body_evaluated
+                .get(key)
+                .is_some_and(|(_, target)| environment.definitions.contains_key(target))
+    };
     for name in get_configured_names(config) {
         if let Some(count) = shadowed_targets.get_mut(name)
             && *count > 0
@@ -4049,6 +4077,20 @@ fn check_body_evaluated_keys(
         let key = root_key(environment, name);
         match body_evaluated.get(&key) {
             None => {}
+            Some((false, _)) if is_cast_selection(environment, name, &key) => {
+                let cast_body: Name = Rc::from(tla_ir::Builtin::OPDEF_LITERAL);
+                environment.builtins.insert(
+                    cast_body.clone(),
+                    Builtin {
+                        name: cast_body,
+                        intrinsic: None,
+                        flags: 0,
+                        table: None,
+                        arity: 0,
+                    },
+                );
+                environment.cast_selections.insert(key);
+            }
             Some((false, _)) => return decline(name),
             Some((true, _)) => selected.push((name, key)),
         }
@@ -7073,6 +7115,7 @@ fn link_environment_once(
         uninitialized_literals,
         missing_operator_bodies: linker.missing_operator_bodies.take(),
         scoped_selected_values,
+        cast_selections: FastSet::default(),
         is_scoped_selection_kept: false,
         is_scoped_selection_let_instanced: false,
         level_bounds: Default::default(),

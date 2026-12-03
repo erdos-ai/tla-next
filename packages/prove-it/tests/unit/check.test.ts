@@ -1170,10 +1170,9 @@ ASSUME TLCFP(a) = -887695703
     );
     expect((await checkModule("CONSTANT C\nFoo == 1", "CONSTANT C <- Foo")).status).toBe("success");
     // TLC rejects a state-level substitute only when evaluating it at startup fails.
-    await expectDeclined(
-      getModuleOptions('CONSTANT C\nFoo == TLCGet("level")', "CONSTANT C <- Foo"),
-      "a configuration substitute with effects, which TLC evaluates at every use: C <- Foo",
-    );
+    expect(
+      (await checkModule('CONSTANT C\nFoo == TLCGet("level")', "CONSTANT C <- Foo")).status,
+    ).toBe("success");
     await expect(
       checkModule('CONSTANT C\nFoo == TLCGet("diameter")', "CONSTANT C <- Foo"),
     ).rejects.toThrow(TlaConfigError);

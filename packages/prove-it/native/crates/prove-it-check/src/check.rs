@@ -760,9 +760,6 @@ pub(crate) struct Relay<'ir> {
     pub(crate) undelegated: Option<&'static str>,
     assumed_texts: Option<Option<Vec<String>>>,
     startup_texts: Option<Option<Vec<String>>>,
-    /// Whether the configuration substitutes for a name in one module (`<-[M]`), where the frames
-    /// of a predicate TLC fails to compute at startup, and checks in the search, aren't followed.
-    pub(crate) is_scoped_substituted: bool,
     checkpoint_pause: Option<std::time::Duration>,
 }
 
@@ -811,7 +808,6 @@ impl<'ir> Relay<'ir> {
             assumed_texts: None,
             startup_texts: None,
             undelegated: None,
-            is_scoped_substituted: false,
             checkpoint_pause: None,
         }
     }
@@ -1205,33 +1201,6 @@ impl Reporter for Relay<'_> {
     // would follow.
     fn startup_predicates(&mut self, holding: &[bool]) {
         let ir = self.ir;
-        // TLC reports an invariant it failed to compute as it starts in the search, with the
-        // frames of the substitute.
-        let is_invariant_failed = self.is_scoped_substituted
-            && holding.iter().enumerate().any(|(position, holds)| {
-                !holds
-                    && ir
-                        .model
-                        .startup
-                        .predicates
-                        .get(position)
-                        .is_some_and(|predicate| {
-                            &*ir.texts[predicate.kind as usize] == "invariant"
-                                && !ir.names_failed_startup(
-                                    predicate.definition,
-                                    &self.failed_startup,
-                                )
-                        })
-            });
-        if is_invariant_failed {
-            self.is_declined = true;
-            let _ = self.sender.send(Event::Declined(
-                "a predicate that fails at startup in a model the configuration substitutes for \
-                 in a module"
-                    .to_owned(),
-            ));
-            return;
-        }
         let rejected = ir.model.startup.predicates.get(holding.len());
         let processed_properties = match rejected {
             None => Some(self.properties),
@@ -3629,10 +3598,6 @@ fn check_spec(
     let mut is_coverage_reached = false;
     let mut declined = None;
     let is_periodic = config.periodic.is_some();
-    let is_scoped_substituted = config
-        .substitutions
-        .iter()
-        .any(|substitution| substitution.module.is_some());
     let ir_ref: &tla_ir::Ir = &ir;
     let properties = &config.properties;
     let report_interval = match report {
@@ -3667,7 +3632,6 @@ fn check_spec(
             relay.is_dumped = is_dumped && dot.is_none();
             relay.dump_line_end = dump_line_end;
             relay.dot = dot;
-            relay.is_scoped_substituted = is_scoped_substituted;
             relay.dfid = settings.dfid;
             relay.coverage_countdown = coverage::get_countdown(args);
             relay.dfid_expansions =

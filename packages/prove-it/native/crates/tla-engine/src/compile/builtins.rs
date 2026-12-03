@@ -175,6 +175,10 @@ fn binary(
     }
 }
 
+/// A literal whose tool object a module-scoped substitution set to an OpDefNode, which TLC fails
+/// to cast to a value where it evaluates the literal (`Tool.evalImpl`'s `NumeralKind`).
+pub(crate) const OPDEF_LITERAL_CAST: &str = "a literal whose tool object is an operator definition";
+
 /// What TLCEvalDefinition stops with where TLC finds no definition without parameters to
 /// evaluate, or is given a name that isn't a string (`TLCExt.tlcDefByName`).
 pub(crate) const DEFINITION_NOT_EVALUATED: &str =
@@ -426,11 +430,7 @@ impl Compiler<'_> {
         }
         Ok(match name {
             Builtin::OPDEF_LITERAL => leaf(
-                eval(|_| {
-                    Err(Bail(
-                        "a literal whose tool object is an operator definition",
-                    ))
-                }),
+                eval(|_| Err(Bail(OPDEF_LITERAL_CAST))),
                 Footprint::default(),
             ),
             "TRUE" => super::constant(TRUE),

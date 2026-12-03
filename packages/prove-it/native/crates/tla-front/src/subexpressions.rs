@@ -329,11 +329,44 @@ impl Selector<'_> {
             ));
         };
         self.origins.borrow_mut().push(definition.clone());
+        let forwarded = self.get_forwarded(&definition, params.len(), local);
+        let (params, body) = match forwarded.as_deref().map(|entered| (&entered.kind, entered)) {
+            Some((DefinitionKind::Operator { params, .. }, entered)) => (params, &entered.body),
+            _ => (params, &definition.body),
+        };
         self.selection.params.extend(params.iter().cloned());
         self.selection.args.extend(args);
-        self.current = Some(definition.body.clone());
+        self.current = Some(body.clone());
         self.index += 1;
         Ok(None)
+    }
+
+    // The name a LET's INSTANCE exports forwards to the copy of the definition it makes, or to
+    // the definition, with the name's parameters in order. SANY's node of the name holds the
+    // body of that definition, the part a selection goes into.
+    fn get_forwarded(
+        &self,
+        definition: &Definition,
+        arity: usize,
+        local: Option<&[Rc<Definition>]>,
+    ) -> Option<Rc<Definition>> {
+        let (name, count) = match &definition.body.kind {
+            ExpressionKind::Identifier { name, .. } => (name, 0),
+            ExpressionKind::Apply { operator, args, .. } => (operator, args.len()),
+            _ => return None,
+        };
+        if !crate::resolve::is_key(name) || count != arity {
+            return None;
+        }
+        let forwarded = local
+            .and_then(|local| {
+                local
+                    .iter()
+                    .find(|candidate| candidate.name == *name)
+                    .cloned()
+            })
+            .or_else(|| (self.lookup)(name))?;
+        (get_arity(&forwarded) == arity).then_some(forwarded)
     }
 
     fn follow_labels(&mut self) -> Result<()> {
