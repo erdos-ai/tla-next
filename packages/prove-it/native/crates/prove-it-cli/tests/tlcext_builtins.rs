@@ -17,6 +17,8 @@ fn get_untimed_lines(text: &str) -> String {
                 "Parsing file",
                 "Progress(",
                 "Finished computing initial states",
+                "Checking temporal properties",
+                "Finished checking temporal properties",
             ]
             .iter()
             .any(|timed| line.starts_with(timed))

@@ -1076,6 +1076,7 @@ const TLC_FAILURES: &[&str] = &[
     "Head of an empty sequence",
     "IsFiniteSet of a non-set",
     "PickSuccessor of a successor TLC fingerprints incomplete",
+    "a PickSuccessor condition that isn't a boolean",
     "RandomElement of the empty set",
     "RandomElement of a value that isn't a finite set",
     "RandomSetOfSubsets of an average that isn't a natural number",
@@ -6794,6 +6795,9 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         machine.is_print_raced = settings.workers > 1 && count > 1;
         machine.is_worker_evaluating = settings.workers > 1;
         let helpers = atom_threads.min(count);
+        // TLC evaluates the atoms on a state's steps once it added every successor of the state
+        // to its fingerprints (`Worker.doNextCheckLiveness`).
+        machine.is_successor_seen = Some(true);
         let answered = answer_atoms(
             machine,
             &live,
@@ -6806,9 +6810,14 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             },
             &mut (0..helpers)
                 .filter(|_| helpers > 1 && !settings.is_live_checked && !context.is_live_printing)
-                .map(|_| Machine::new(&program, Store::placeholder()))
+                .map(|_| {
+                    let mut helper = Machine::new(&program, Store::placeholder());
+                    helper.is_successor_seen = Some(true);
+                    helper
+                })
                 .collect::<Vec<_>>(),
         );
+        machine.is_successor_seen = None;
         (machine.is_print_raced, machine.is_worker_evaluating) = outer;
         answered
     };

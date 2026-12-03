@@ -1118,13 +1118,18 @@ impl<'ir> Rebuilder<'ir> {
         }
         let mut is_successor_generated = false;
         let reads = self.evaluator().register_reads;
+        let registers = self.evaluator().registers.clone();
         let conversions = crate::eval::filter_conversions();
         let fingerprints = self.fingerprints.clone();
-        let mut failure =
-            self.evaluate_failure_at(store, states, actions, site, &mut is_successor_generated)?;
+        self.failure_writes = None;
+        let evaluated =
+            self.evaluate_failure_at(store, states, actions, site, &mut is_successor_generated);
         // The search sets the registers in the order it explores the states, which the path
         // TLC's report replays doesn't follow. A model that sets none (no TLCSet, TLCGetAndSet
-        // or Java class of the user's) reads each register unset wherever TLC reads it.
+        // or Java class of the user's) reads each register unset wherever TLC reads it, and so
+        // does one whose search set none before it stopped, where the failure's evaluation, from
+        // registers it found unset, sets none either: TLC's replay with its `CallStackTool` then
+        // reads them as its first evaluation did.
         let ir = self.evaluator().ir;
         let may_set_register = ir.builtins.iter().any(|builtin| {
             builtin.flags & tla_ir::Builtin::EXTERNAL_CLASS != 0
@@ -1133,11 +1138,43 @@ impl<'ir> Rebuilder<'ir> {
                     "TLCSet" | "TLCGetAndSet" | "_Track"
                 )
         });
-        if self.evaluator().register_reads != reads && may_set_register {
-            return Err(Unsupported(
-                "evaluating the failure again: a failure that reads a register".into(),
-            ));
-        }
+        let is_counted = !ir.builtins.iter().any(|builtin| {
+            builtin.flags & tla_ir::Builtin::EXTERNAL_CLASS != 0
+                || &*ir.texts[builtin.name as usize] == "_Track"
+        });
+        let writes = self.evaluator().register_writes;
+        let is_never_set = is_counted
+            && self.failure_writes == Some((writes, true))
+            && matches!(&self.search_registers, Some((searched, 0)) if searched.is_empty());
+        let is_read = self.evaluator().register_reads != reads;
+        let mut failure = match evaluated {
+            Ok(failure) if !is_read || !may_set_register || is_never_set => failure,
+            evaluated if is_counted && may_set_register => {
+                self.evaluator().registers = registers;
+                let replayed = self.evaluate_failure_replayed(
+                    store,
+                    states,
+                    actions,
+                    site,
+                    &mut is_successor_generated,
+                );
+                match (replayed, evaluated) {
+                    (Some(replayed), _) => replayed?,
+                    (None, Err(error)) => return Err(error),
+                    (None, Ok(_)) => {
+                        return Err(Unsupported(
+                            "evaluating the failure again: a failure that reads a register".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(_) => {
+                return Err(Unsupported(
+                    "evaluating the failure again: a failure that reads a register".into(),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
         // TLC words the error as its `Tool` met it, which shares the filter a definition holds
         // wherever it is read, so that one read's `convertAndCache` serves the next. Its replay
         // with the `CallStackTool` reads a copy of it each time (`CallStackTool.eval`), which
@@ -1190,6 +1227,63 @@ impl<'ir> Rebuilder<'ir> {
         }
         failure.replay.is_successor_generated = is_successor_generated;
         Ok(failure)
+    }
+
+    // TLC words the error as its first evaluation met it, with its plain `Tool`, which gives no
+    // value a source, and prints the call stack of its replay with its `CallStackTool`, which
+    // reads the registers as the first evaluation left them. Followed where the first evaluation
+    // found every register unset and set them as often as the search did, to what the search
+    // holds, and the trace TLC prints in between is the initial state alone, which it rebuilds
+    // without a step. `None` where the evaluation isn't followed so.
+    fn evaluate_failure_replayed(
+        &mut self,
+        store: &Store,
+        states: &[&[Id]],
+        actions: &[Option<u32>],
+        site: Site,
+        is_successor_generated: &mut bool,
+    ) -> Option<Result<Failure, Unsupported>> {
+        let (searched, writes) = self.search_registers.clone()?;
+        let evaluator = self.evaluator();
+        if writes == 0
+            || states.len() != 1
+            || !evaluator.registers.is_empty()
+            || evaluator.random.is_some()
+        {
+            return None;
+        }
+        self.is_unsourced = true;
+        let first = self.evaluate_failure_at(store, states, actions, site, is_successor_generated);
+        self.is_unsourced = false;
+        let first = first.ok()?;
+        let Some((start, true)) = self.failure_writes else {
+            return None;
+        };
+        let evaluator = self.evaluator();
+        if (evaluator.register_writes - start) as u64 != writes
+            || !evaluator.registers.is_alike(&searched)
+        {
+            return None;
+        }
+        let mut is_generated = false;
+        let replayed = self.evaluate_failure_at(store, states, actions, site, &mut is_generated);
+        Some(match replayed {
+            Ok(replayed)
+                if replayed.fingerprint.is_none()
+                    && replayed.printed.is_empty()
+                    && is_generated == *is_successor_generated =>
+            {
+                Ok(Failure {
+                    call_stack: replayed.call_stack,
+                    fingerprint: None,
+                    ..first
+                })
+            }
+            Ok(_) => Err(Unsupported(
+                "evaluating the failure again: a replay that reads the registers otherwise".into(),
+            )),
+            Err(error) => Err(error),
+        })
     }
 
     // TLC's worker reports the failure of the next-state relation, then adds the state to the
@@ -1325,13 +1419,18 @@ impl<'ir> Rebuilder<'ir> {
                     .states,
             ),
         };
-        let known = self.fingerprints.take();
+        let known = self.fingerprints.clone();
         let is_keyed_by_state = self.is_keyed_by_state();
+        let evaluator = self.evaluator();
+        let writes = (evaluator.register_writes, evaluator.registers.is_empty());
+        self.failure_writes = Some(writes);
+        let mut call_stack = CallStack::default();
+        call_stack.is_unsourced = self.is_unsourced;
         let evaluator = self.evaluator();
         let ir = evaluator.ir;
         evaluator.printed.clear();
         clear_unnormalized();
-        evaluator.call_stack = Some(CallStack::default());
+        evaluator.call_stack = Some(call_stack);
         let width = ir.variables.len();
         let level = states.len() as i32;
         let path: Vec<Vec<Value>> = last
@@ -1746,11 +1845,13 @@ impl<'ir> Rebuilder<'ir> {
             }
             Site::ActionConstraint(position) => {
                 *is_successor_generated = true;
-                replay_successor_check(evaluator, &path, SuccessorCheck::Action(position))?
+                let check = SuccessorCheck::Action(position);
+                replay_successor_check(evaluator, &path, check, known.as_deref())?
             }
             Site::Constraint(position) => {
                 *is_successor_generated = true;
-                replay_successor_check(evaluator, &path, SuccessorCheck::State(position))?
+                let check = SuccessorCheck::State(position);
+                replay_successor_check(evaluator, &path, check, known.as_deref())?
             }
             Site::Invariant(position) => {
                 evaluator.current = current;
@@ -2965,6 +3066,7 @@ fn replay_successor_check(
     evaluator: &mut Evaluator<'_>,
     path: &[Vec<Value>],
     check: SuccessorCheck,
+    known: Option<&crate::rebuild::FingerprintLookup<'_>>,
 ) -> Result<Evaluated<bool>, Unsupported> {
     let ir = evaluator.ir;
     let unsupported = |reason: &str| Err(Unsupported(format!("replaying the expansion: {reason}")));
@@ -3053,11 +3155,20 @@ fn replay_successor_check(
                 evaluator.current = predecessor.clone();
                 evaluator.next = state(&successor);
                 evaluator.level = level;
+                // TLC never added the successor whose check failed to its fingerprints.
+                let is_successor_seen = is_target
+                    .then(|| crate::rebuild::is_state_seen(ir, known, &successor))
+                    .flatten();
                 for (index, &constraint) in action_constraints.iter().enumerate() {
+                    evaluator.is_successor_seen = is_successor_seen;
                     if is_target && check == SuccessorCheck::Action(index as u32) {
-                        return Ok(traced_constraint_holds(evaluator, constraint));
+                        let held = traced_constraint_holds(evaluator, constraint);
+                        evaluator.is_successor_seen = None;
+                        return Ok(held);
                     }
-                    if !run(constraint_holds(evaluator, constraint))? {
+                    let held = constraint_holds(evaluator, constraint);
+                    evaluator.is_successor_seen = None;
+                    if !run(held)? {
                         is_in_model = false;
                         break;
                     }

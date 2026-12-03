@@ -3741,13 +3741,6 @@ impl Compiler<'_> {
                 let Some((slots, body, value)) = &operator else {
                     return Ok(old);
                 };
-                if !machine.is_processing_constants
-                    && get_register_key(&machine.store, key).is_none()
-                {
-                    return Err(Bail(
-                        "unsupported: TLCGetAndSet of a key that stops or configures TLC",
-                    ));
-                }
                 let value = value(machine)?;
                 let saved = [slots[0], slots[1]].map(|slot| machine.locals[slot as usize]);
                 machine.locals[slots[0] as usize] = old;
@@ -3914,7 +3907,8 @@ impl Compiler<'_> {
     // successor TLC has seen, then exp where it holds; where it doesn't, TLC asks its user to pick.
     // TLC fingerprints the successor first, which fails where it isn't complete, as in an
     // invariant, so that stops the search, for the trace evaluator to word. The search tells
-    // whether TLC has seen the successor only as it checks the action constraints.
+    // whether TLC has seen the successor as it checks the action constraints, and as it answers
+    // the atoms of the temporal properties, whose every step's successor TLC had seen.
     fn compile_pick_successor(&mut self, operands: &[Operand]) -> Compiling<Compiled> {
         // TLC's workers share what PickSuccessor has seen, which the counts of its search on
         // several workers follow in an order the engine's don't.
@@ -3950,6 +3944,9 @@ impl Compiler<'_> {
             is_boolean: true,
             ..leaf(
                 eval(move |machine| match machine.is_successor_seen {
+                    Some(_) if machine.next.contains(&crate::machine::UNASSIGNED) => Err(Bail(
+                        "PickSuccessor of a successor TLC fingerprints incomplete",
+                    )),
                     None if machine.assigned as usize == machine.next.len()
                         && !machine.next.contains(&crate::machine::UNASSIGNED)
                         && let Some(order) = &fingerprint_order =>

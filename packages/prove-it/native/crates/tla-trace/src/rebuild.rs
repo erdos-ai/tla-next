@@ -21,6 +21,24 @@ use crate::{Ending, Trace, TraceState, Unsupported};
 
 pub(crate) type FingerprintLookup<'ir> = dyn Fn(u64) -> tla_values::store::Outcome<bool> + 'ir;
 
+/// Whether TLC's set of fingerprints holds a state, its fingerprint the state's own, where the
+/// lookup is known and the evaluator can tell the fingerprint.
+pub(crate) fn is_state_seen(
+    ir: &Ir,
+    known: Option<&FingerprintLookup<'_>>,
+    state: &[Value],
+) -> Option<bool> {
+    let known = known?;
+    let ordered: Vec<&Value> = ir
+        .tlc_order
+        .iter()
+        .map(|&position| state.get(position as usize))
+        .collect::<Option<_>>()?;
+    let mut fingerprints = Fingerprints::new(Polynomial::get(ir.model.fingerprint_index));
+    let fingerprint = crate::fingerprint::state_fingerprint(&mut fingerprints, &ordered)?;
+    known(fingerprint).ok()
+}
+
 /// Rebuilds traces of one model.
 pub struct Rebuilder<'ir> {
     evaluator: Evaluator<'ir>,
@@ -31,6 +49,15 @@ pub struct Rebuilder<'ir> {
     pub(crate) fingerprints: Option<Rc<FingerprintLookup<'ir>>>,
     pub is_continued: bool,
     is_lost_successor_kept: bool,
+    /// TLC's registers as its search left them where it stopped at a failure, with how many
+    /// times it set one.
+    pub(crate) search_registers: Option<(Registers, u64)>,
+    /// Whether the evaluation of a failure is TLC's first, with its plain `Tool`, which gives no
+    /// value a source.
+    pub(crate) is_unsourced: bool,
+    /// How many times the evaluator had set a register as it started evaluating a failure, past
+    /// rebuilding the path to it, and whether every register was unset then.
+    pub(crate) failure_writes: Option<(usize, bool)>,
 }
 
 enum Key {
@@ -161,6 +188,9 @@ impl<'ir> Rebuilder<'ir> {
             fingerprints: None,
             is_continued: false,
             is_lost_successor_kept: false,
+            search_registers: None,
+            is_unsourced: false,
+            failure_writes: None,
         })
     }
 
@@ -230,6 +260,12 @@ impl<'ir> Rebuilder<'ir> {
     /// definitions failed there, which TLC evaluates again at each use.
     pub fn set_failed_startup(&mut self, values: &[Id]) {
         self.evaluator.set_failed_startup(values);
+    }
+
+    /// Takes TLC's registers as the search left them where it stopped at a failure, and how many
+    /// times it set one.
+    pub fn set_search_registers(&mut self, registers: Registers, writes: u64) {
+        self.search_registers = Some((registers, writes));
     }
 
     /// Makes the evaluation of a failure decline where TLC's enumerator of a set fails in a
@@ -724,13 +760,22 @@ impl<'ir> Rebuilder<'ir> {
             // TLC's rebuild evaluates neither the constraints nor the invariants
             // (`Tool.getState`): what these checks set of its registers is undone.
             let registers = evaluator.registers.clone();
+            // TLC checked the step to a state of the trace as it first found that state, but a
+            // successor whose checks failed, which it never added to its fingerprints.
+            let is_successor_seen = match ending {
+                Ending::Failed if matches!(self.key, Key::State) => {
+                    is_state_seen(ir, self.fingerprints.as_deref(), last)
+                }
+                Ending::Kept | Ending::Violation => Some(false),
+                Ending::Failed | Ending::Lasso | Ending::Accepted => None,
+            };
             if matches!(ending, Ending::Failed) {
                 // TLC's checks of the successor stop at the one that fails to evaluate, having
                 // sorted what those before it reached, and it fingerprints nothing of it.
-                if run_in_model(evaluator, &rebuilt)?.is_ok() {
+                if run_in_model(evaluator, &rebuilt, is_successor_seen)?.is_ok() {
                     return unsupported("a successor whose checks no longer fail");
                 }
-            } else if is_in_model(evaluator, &rebuilt)? {
+            } else if run(run_in_model(evaluator, &rebuilt, is_successor_seen)?)? {
                 // TLCTrace finds the final successor by equality. Only the receiver
                 // caches a SetPredValue's enumeration, not the candidate it prints.
                 let _candidate = (is_held && rebuilt.len() > 1 && tla_values::written::is_terse())
@@ -1108,15 +1153,16 @@ pub(crate) fn is_in_model(
     evaluator: &mut Evaluator<'_>,
     rebuilt: &[Vec<Value>],
 ) -> Result<bool, Unsupported> {
-    run(run_in_model(evaluator, rebuilt)?)
+    run(run_in_model(evaluator, rebuilt, None)?)
 }
 
 // TLC's checks of whether the last state of a rebuilt path is in the model, as `Worker.addElement`
 // makes them: the constraints of the state, then the action constraints of the step to it, each
-// until one fails.
+// until one fails, where PickSuccessor reads whether TLC had seen the state.
 fn run_in_model(
     evaluator: &mut Evaluator<'_>,
     rebuilt: &[Vec<Value>],
+    is_successor_seen: Option<bool>,
 ) -> Result<Evaluated<bool>, Unsupported> {
     let ir = evaluator.ir;
     let state = |values: &[Value]| values.iter().cloned().map(Some).collect();
@@ -1141,7 +1187,10 @@ fn run_in_model(
             evaluator.level = last as i32 + 1;
         }
         let body = evaluator.definition(ir.definitions[index as usize]).body;
-        match evaluator.check_holds(body, &Context::default()) {
+        evaluator.is_successor_seen = is_successor_seen.filter(|_| is_action);
+        let held = evaluator.check_holds(body, &Context::default());
+        evaluator.is_successor_seen = None;
+        match held {
             Ok(true) => {}
             held => return Ok(held),
         }

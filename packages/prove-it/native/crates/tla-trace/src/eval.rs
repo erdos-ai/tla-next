@@ -1086,6 +1086,9 @@ pub struct Evaluator<'ir> {
     /// evaluates with no `CallStackTool`, so that no value it builds has a source, and reports
     /// with the failure's message alone, with no stack of the values it failed in.
     pub(crate) is_assumption: bool,
+    /// Whether TLC had seen the successor whose action constraints the evaluator checks, as
+    /// `TLCExt.pickSuccessor` asks its set of fingerprints, where the caller knows.
+    pub(crate) is_successor_seen: Option<bool>,
     /// Whether the evaluator evaluates an assumption the search found holding, or failing with a
     /// message AssertError compares, which TLC evaluates with `Tool`, so that no value it builds
     /// has a source: a startup definition that failed there is followed within a call stack of
@@ -1224,6 +1227,41 @@ fn has_plain_text(value: &Value) -> bool {
 }
 
 impl Registers {
+    pub fn is_empty(&self) -> bool {
+        self.numbered.iter().all(Option::is_none)
+            && self.named.is_empty()
+            && self.properties.is_empty()
+    }
+
+    /// Whether two sets of registers hold equal values for the same keys, in the same order.
+    pub(crate) fn is_alike(&self, other: &Registers) -> bool {
+        let is_equal = |left: &Value, right: &Value| equals(left, right).unwrap_or(false);
+        let is_set = |value: &Option<Value>| value.is_some();
+        self.numbered.iter().filter(|value| is_set(value)).count()
+            == other.numbered.iter().filter(|value| is_set(value)).count()
+            && self.numbered.iter().enumerate().all(|(index, value)| {
+                match (value, other.numbered.get(index).cloned().flatten()) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => is_equal(left, &right),
+                    _ => false,
+                }
+            })
+            && self.named.len() == other.named.len()
+            && self
+                .named
+                .iter()
+                .zip(&other.named)
+                .all(|((name, value), (other, held))| {
+                    is_equal(name, other) && is_equal(value, held)
+                })
+            && self.properties.len() == other.properties.len()
+            && self
+                .properties
+                .iter()
+                .zip(&other.properties)
+                .all(|((name, value), (other, held))| name == other && is_equal(value, held))
+    }
+
     /// The registers whose values are ids of `store`: by number, and by name.
     pub fn from_store(
         store: &Store,
@@ -2752,6 +2790,7 @@ impl<'ir> Evaluator<'ir> {
             register_reads: 0,
             is_tool: None,
             is_assumption: false,
+            is_successor_seen: None,
             is_checking_assumption: false,
             is_in_assumptions: false,
             copies_filters: false,
@@ -4322,6 +4361,33 @@ impl<'ir> Evaluator<'ir> {
         as_java_runtime_failure(signature, result)
     }
 
+    // `TLCExt.pickSuccessor` of a successor TLC hasn't seen, an `EvaluatingValue` that reports
+    // any failure as its own: the condition, which TLC words as `ExprNode.toString` where it isn't
+    // a boolean.
+    fn pick_successor(&mut self, condition: &Operand) -> Evaluated<Value> {
+        let guard = self.operand(condition);
+        let guard = self.evaluating_failure(PICK_SUCCESSOR, guard)?;
+        match guard {
+            Value::Bool(true) => Ok(guard),
+            Value::Bool(false) => fail("PickSuccessor, which asks TLC's user"),
+            _ => {
+                let (Operand::Node(node, _), Some(kind)) = (condition, kind_string(&guard)) else {
+                    return fail("a PickSuccessor condition the evaluator doesn't word");
+                };
+                let range = self.describe_range(*node);
+                self.evaluating_failure(
+                    PICK_SUCCESSOR,
+                    fail_runtime(
+                        "a PickSuccessor condition that isn't a boolean",
+                        format!(
+                            "In evaluating TLCExt!PickSuccessor, a non-boolean expression ({kind}) was used as the condition of an IF.\n{range}"
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+
     // `TLCExt.tlcEval2`, an `EvaluatingValue`, of an expression of constant level: the value it
     // cached for the key, which is the expression's where the expression reads nothing that varies
     // and has no effect, and a failure, which TLC never caches, of either, reported as the Java
@@ -4395,6 +4461,9 @@ impl<'ir> Evaluator<'ir> {
         let mut fingerprints = Fingerprints::new(Polynomial::get(self.ir.model.fingerprint_index));
         if crate::fingerprint::state_fingerprint(&mut fingerprints, &[key]).is_some() {
             return Ok(None);
+        }
+        if let Some(failure) = user_value_fingerprint_failure(key) {
+            return Ok(Some(failure));
         }
         if let Value::Unsorted(elements) = key
             && let Some(failure) = crate::value::normalize_unsorted_failure(elements)
@@ -14942,8 +15011,16 @@ impl<'ir> Evaluator<'ir> {
                 if !is_enumerable(&set) {
                     // TLC words the failure with the value's text, which sorts each set
                     // enumeration it holds and fails, as the method's failure, where it can't sort
-                    // one: the evaluator doesn't follow which fails first.
+                    // one: a function prints its values in the order of its domain, which it sorts
+                    // first (`FcnRcdValue.snapshot`).
                     if holds_unsortable(&set) {
+                        if let Value::Function(function) = &set
+                            && !function.domain.iter().any(holds_unsortable)
+                            && is_unsortable_followed(&set)
+                            && let Err(error) = check_unchecked(&set)
+                        {
+                            return as_java_runtime_failure(CARDINALITY, Err(error));
+                        }
                         return fail("Cardinality of a non-set holding a set TLC can't sort");
                     }
                     return fail_coded(
@@ -16667,15 +16744,38 @@ impl<'ir> Evaluator<'ir> {
             // `TLCExt.pickSuccessor`, which fingerprints the successor first: where the state isn't
             // complete, as in an invariant, TLCStateMut.fingerPrint dereferences a variable's
             // missing value. Where it is, TLC asks whether it has seen the state, which the
-            // evaluator doesn't know. Under a VIEW or symmetry TLC fingerprints otherwise.
+            // evaluator knows where the caller says, and is TRUE if so; else it evaluates the
+            // condition, which must be a boolean, and asks its user where it is FALSE. Under a VIEW
+            // or symmetry TLC fingerprints otherwise.
             "PickSuccessor" => {
                 arity(1)?;
                 let model = &self.ir.model;
-                if self.next.iter().all(Option::is_some)
-                    || model.view.is_some()
-                    || model.startup.symmetry.is_some()
-                {
+                if model.view.is_some() || model.startup.symmetry.is_some() {
                     return fail("PickSuccessor of a successor TLC fingerprints");
+                }
+                if self.next.iter().all(Option::is_some) {
+                    return match self.is_successor_seen {
+                        Some(true) => Ok(Value::Bool(true)),
+                        Some(false) => self.pick_successor(&operands[0]),
+                        // A condition that holds without effect is TRUE whether or not TLC had
+                        // seen the successor.
+                        None => {
+                            let effects = |evaluator: &Self| {
+                                (
+                                    evaluator.reads,
+                                    evaluator.printed.len(),
+                                    evaluator.register_writes,
+                                    evaluator.random.as_ref().map(|random| random.state()),
+                                )
+                            };
+                            let before = effects(self);
+                            let guard = self.operand(&operands[0]);
+                            if effects(self) == before && matches!(guard, Ok(Value::Bool(true))) {
+                                return guard;
+                            }
+                            fail("PickSuccessor of a successor TLC fingerprints")
+                        }
+                    };
                 }
                 return as_java_failure(
                     PICK_SUCCESSOR,
@@ -16729,8 +16829,12 @@ impl<'ir> Evaluator<'ir> {
                 }
                 .unwrap_or(default);
                 // Whether TLC's call stack gives the value a source, which words a failure that
-                // compares it, isn't followed.
-                if self.call_stack.is_some() && address(&old).is_some() {
+                // compares it, isn't followed: one built in this evaluation may have one, but not
+                // one TLC's plain `Tool` built before, as a register's.
+                if self.call_stack.as_ref().is_some_and(|stack| {
+                    !stack.is_unsourced
+                        && (stack.source(&old).is_some() || stack.is_resourced(&old))
+                }) {
                     return fail("a value of TLCGetOrDefault a failure may name the source of");
                 }
                 if is_set {
@@ -16755,26 +16859,8 @@ impl<'ir> Evaluator<'ir> {
             "TLCFP" => {
                 arity(1)?;
                 let value = self.operand(&operands[0])?;
-                // Nat, Int, Real and STRING are `UserValue`s, which inherit `Value.fingerPrint`:
-                // it fails naming the value, which has no source here.
-                if let Value::Lazy(lazy) = &value
-                    && let Some(name) = match &***lazy {
-                        Lazy::Nat => Some("Nat"),
-                        Lazy::Int => Some("Int"),
-                        Lazy::Real => Some("Real"),
-                        Lazy::Strings => Some("STRING"),
-                        _ => None,
-                    }
-                {
-                    return as_java_failure(
-                        FINGERPRINT,
-                        fail_runtime(
-                            "TLCFP of a value TLC doesn't fingerprint",
-                            format!(
-                                "TLC has found a state in which the value of a variable contains {name}"
-                            ),
-                        ),
-                    );
+                if let Some(failure) = user_value_fingerprint_failure(&value) {
+                    return as_java_failure(FINGERPRINT, Err(failure));
                 }
                 let mut fingerprints =
                     Fingerprints::new(Polynomial::get(self.ir.model.fingerprint_index));
@@ -16795,8 +16881,11 @@ impl<'ir> Evaluator<'ir> {
                 arity(2)?;
                 // TLC computes a constant definition as it starts, swallows its failure, and
                 // computes it again where it is used (`processConstantDefns`): what printed before
-                // a TLCCache that fails then shows twice, where the evaluator shows it once.
-                let has_printed = !self.printed.is_empty();
+                // a TLCCache that fails then shows twice, where the evaluator shows it once. An
+                // assumption TLC evaluates once, so what it printed shows once where no startup
+                // definition failed.
+                let has_printed = !self.printed.is_empty()
+                    && !(self.is_assumption && self.failed_startup.is_empty());
                 let cached = self.tlc_cache(operands);
                 if has_printed
                     && matches!(
@@ -17923,6 +18012,26 @@ fn is_bag(entries: &[(Value, Value)]) -> bool {
         .all(|(_, count)| matches!(count, Value::Int(count) if *count > 0))
 }
 
+// Nat, Int, Real and STRING are `UserValue`s, which inherit `Value.fingerPrint`: it fails naming
+// the value, which has no source.
+fn user_value_fingerprint_failure(value: &Value) -> Option<EvalError> {
+    let Value::Lazy(lazy) = value else {
+        return None;
+    };
+    let name = match &***lazy {
+        Lazy::Nat => "Nat",
+        Lazy::Int => "Int",
+        Lazy::Real => "Real",
+        Lazy::Strings => "STRING",
+        _ => return None,
+    };
+    fail_runtime::<()>(
+        "a fingerprint of a value TLC doesn't fingerprint",
+        format!("TLC has found a state in which the value of a variable contains {name}"),
+    )
+    .err()
+}
+
 // Whether a value holds a set enumeration TLC fails to sort (`SetEnumValue.normalize`).
 fn holds_unsortable(value: &Value) -> bool {
     match value {
@@ -17956,6 +18065,23 @@ fn holds_unsortable(value: &Value) -> bool {
             Lazy::Nat | Lazy::Int | Lazy::Real | Lazy::Strings | Lazy::Any => false,
         },
         _ => false,
+    }
+}
+
+// Whether the sets TLC fails to sort a value holds are in set enumerations and functions alone,
+// whose text `check_to_string` follows.
+fn is_unsortable_followed(value: &Value) -> bool {
+    match value {
+        Value::Unsorted(elements) if crate::value::normalize_failure(elements).is_some() => true,
+        Value::Unsorted(elements) | Value::Set(elements) => {
+            elements.iter().all(is_unsortable_followed)
+        }
+        Value::Function(function) => function
+            .domain
+            .iter()
+            .chain(&function.range)
+            .all(is_unsortable_followed),
+        _ => !holds_unsortable(value),
     }
 }
 

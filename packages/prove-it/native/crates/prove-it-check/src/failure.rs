@@ -43,6 +43,8 @@ pub struct ErrorStop<'a> {
     pub added: Option<Vec<String>>,
     pub workers: usize,
     pub dumped: Option<usize>,
+    /// TLC's registers as the search left them, ids of `store`, with how many times it set one.
+    pub registers: &'a tla_engine::machine::Registers,
 }
 
 struct Report {
@@ -917,6 +919,15 @@ fn evaluate(ir: &Ir, stop: &ErrorStop<'_>, printer: &Printer) -> Result<Report, 
         }
         rebuilder.set_fingerprints(|fp| stop.fingerprints.contains(fp));
         rebuilder.set_failed_startup(stop.startup);
+        let registers = &stop.registers;
+        if let Ok(searched) = Registers::from_store(
+            stop.store,
+            &registers.numbered,
+            &registers.named,
+            &registers.properties,
+        ) {
+            rebuilder.set_search_registers(searched, registers.writes);
+        }
         rebuilder.set_workers(stop.workers);
         rebuilder.place_enumerators();
         if tla_engine::search::is_replayed_limit(stop.reason) {

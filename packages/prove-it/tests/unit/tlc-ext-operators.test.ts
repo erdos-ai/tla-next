@@ -103,15 +103,19 @@ describe("TLCExt operators match TLC", () => {
     expect(checks.map((result) => result.status)).toEqual(["success", "assumption-violation"]);
   });
 
-  it("declines TLCGetAndSet of the exit key", async () => {
-    await expectDeclined(
-      {
-        source: getSource(
-          'Init == x = 0\nNext == x < 5 /\\ x\' = x + 1 /\\ (x = 2 => TLCGetAndSet("exit", LAMBDA old, new : new, TRUE, FALSE) = FALSE)',
-        ),
-        config: "INIT Init\nNEXT Next",
-      },
-      "the engine stopped: unsupported: TLCGetAndSet of a key that stops or configures TLC",
+  // TLC's output at d8fb231: TLCSet("exit", TRUE) stops the search once the state it expands is
+  // done, leaving the successor it found on the queue.
+  it("stops the search at TLCGetAndSet of the exit key", async () => {
+    const result = await checkModule(
+      'Init == x = 0\nNext == x < 5 /\\ x\' = x + 1 /\\ (x = 2 => TLCGetAndSet("exit", LAMBDA old, new : new, TRUE, FALSE) = FALSE)',
+      "INIT Init\nNEXT Next",
     );
+    expect([
+      result.status,
+      result.generatedStates,
+      result.distinctStates,
+      result.queuedStates,
+      result.depth,
+    ]).toEqual<unknown[]>(["success", 4, 4, 1, 4]);
   });
 });

@@ -4776,6 +4776,7 @@ fn check_spec(
                             _ => None,
                         },
                         reason: &reason,
+                        registers: &violation.registers,
                         startup: &violation.startup,
                         store: &violation.store,
                         states: violation.states.iter().map(Vec::as_slice).collect(),

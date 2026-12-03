@@ -12,11 +12,11 @@ describe("check", () => {
       expectDeclined(
         {
           source: getSource(
-            'Init == x = 0\nNext == x < 5 /\\ x\' = x + 1 /\\ (x = 2 => TLCGetAndSet("exit", LAMBDA old, new : new, TRUE, FALSE) = FALSE)',
+            "Init == x = 0\nNext == x' = (x + 1) % 3\nAsk == PickSuccessor(x' # 1)",
           ),
-          config: "INIT Init\nNEXT Next",
+          config: "INIT Init\nNEXT Next\nACTION_CONSTRAINT Ask",
         },
-        "the engine stopped: unsupported: TLCGetAndSet of a key that stops or configures TLC",
+        "the engine stopped: unsupported: PickSuccessor, which asks TLC's user",
       ),
       checkOnEngine({
         source: getSource("Init == x = 0\nNext == x < 3 /\\ x' = x + 1"),
