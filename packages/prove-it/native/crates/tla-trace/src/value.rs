@@ -1090,7 +1090,7 @@ fn print_normalize_inner(
             if !all(&mut set.iter(), seen)? {
                 return Ok(false);
             }
-            Err(unsorted_failure(set))
+            Err(deep_unsorted_failure(set))
         }
         Value::Function(function) => {
             if !seen.insert(Rc::as_ptr(function) as usize) {
@@ -2715,6 +2715,14 @@ pub fn unsorted_failure(elements: &Set) -> EvalError {
         reason: "normalized a set enumeration that sorts".into(),
         message: None,
     })
+}
+
+/// Where TLC fails to normalize a set enumeration it deep-normalizes (`deepNormalize`), which it
+/// does to each element first, in place, as the set shares its elements (`deepCopy`): the
+/// functions and records it holds are sorted by then.
+pub(crate) fn deep_unsorted_failure(elements: &Set) -> EvalError {
+    elements.iter().for_each(settle_deep);
+    unsorted_failure(elements)
 }
 
 /// Where TLC fails to normalize a set enumeration: the first comparison that fails as

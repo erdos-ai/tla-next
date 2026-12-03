@@ -6660,6 +6660,12 @@ impl<'a> Lowering<'a> {
             .iter()
             .map(|variable| self.get_text(variable))
             .collect();
+        let variable_ranges = (0..self.environment.variable_locations.len())
+            .map(|index| {
+                let range = self.environment.variable_locations[index].range.as_ref();
+                self.write_range(range)
+            })
+            .collect();
         let texts = self
             .ranked
             .texts
@@ -6758,6 +6764,7 @@ impl<'a> Lowering<'a> {
                 .collect(),
             variables,
             tlc_order: self.tlc_order,
+            variable_ranges,
             builtins: self.builtins,
             constants: self.constants,
             scopes: self.scopes,

@@ -48,55 +48,69 @@ fn write_string(text: &[u16], out: &mut Vec<u16>) {
 /// its values; another function is an object, a key that isn't a string named by its text. TLC
 /// fails on a function it keeps lazy and on Nat, Int or STRING, which the engine doesn't model.
 pub fn write_json(store: &Store, id: Id, out: &mut Vec<u16>) -> Outcome<()> {
-    if store.is_empty_tuple_ambiguous() && store.kind_of(id) == KIND_TUPLE && store.size_of(id) == 0
-    {
-        return Err(crate::print::AMBIGUOUS_EMPTY);
-    }
-    let size = store.size_of(id);
-    let join = |out: &mut Vec<u16>,
-                open: u8,
-                close: u8,
-                part: &mut dyn FnMut(&mut Vec<u16>, u32) -> Outcome<()>| {
-        out.push(u16::from(open));
-        for index in 0..size {
-            if index > 0 {
-                out.push(u16::from(b','));
+    // The composite values open around the one being written, each with the position of its
+    // next part.
+    let mut open: Vec<(Id, u32)> = Vec::new();
+    let mut next = Some(id);
+    loop {
+        if let Some(id) = next.take() {
+            if store.is_empty_tuple_ambiguous()
+                && store.kind_of(id) == KIND_TUPLE
+                && store.size_of(id) == 0
+            {
+                return Err(crate::print::AMBIGUOUS_EMPTY);
             }
-            part(out, index)?;
-        }
-        out.push(u16::from(close));
-        Ok(())
-    };
-    match store.kind_of(id) {
-        KIND_BOOL => out.extend(if id == TRUE { "true" } else { "false" }.encode_utf16()),
-        KIND_INT => out.extend(store.int_of(id).to_string().encode_utf16()),
-        KIND_STRING | KIND_MODEL => write_string(store.text_of(id), out),
-        KIND_SET => join(out, b'[', b']', &mut |out, index| {
-            write_json(store, store.element_at(id, index), out)
-        })?,
-        KIND_TUPLE => join(out, b'[', b']', &mut |out, index| {
-            write_json(store, store.get_range_value(id, index), out)
-        })?,
-        KIND_FUNCTION => join(out, b'{', b'}', &mut |out, index| {
-            let key = store
-                .peek_key(id, index)
-                .ok_or(Bail("a function key the store didn't intern"))?;
-            if store.kind_of(key) == KIND_STRING {
-                write_string(store.text_of(key), out);
-            } else {
-                if !is_printable(store, key) {
-                    return Err(Bail("a JSON key whose text depends on how TLC built it"));
+            match store.kind_of(id) {
+                KIND_BOOL => out.extend(if id == TRUE { "true" } else { "false" }.encode_utf16()),
+                KIND_INT => out.extend(store.int_of(id).to_string().encode_utf16()),
+                KIND_STRING | KIND_MODEL => write_string(store.text_of(id), out),
+                KIND_SET | KIND_TUPLE => {
+                    out.push(u16::from(b'['));
+                    open.push((id, 0));
                 }
-                let mut text = Vec::new();
-                write_value(store, key, &mut text)?;
-                write_string(&text, out);
+                KIND_FUNCTION => {
+                    out.push(u16::from(b'{'));
+                    open.push((id, 0));
+                }
+                _ => return Err(JSON_OF_UNBUILT),
             }
-            out.push(u16::from(b':'));
-            write_json(store, store.get_range_value(id, index), out)
-        })?,
-        _ => return Err(JSON_OF_UNBUILT),
+        }
+        let Some((id, index)) = open.last_mut() else {
+            return Ok(());
+        };
+        let (id, position) = (*id, *index);
+        let kind = store.kind_of(id);
+        if position == store.size_of(id) {
+            out.push(u16::from(if kind == KIND_FUNCTION { b'}' } else { b']' }));
+            open.pop();
+            continue;
+        }
+        *index += 1;
+        if position > 0 {
+            out.push(u16::from(b','));
+        }
+        next = Some(match kind {
+            KIND_SET => store.element_at(id, position),
+            KIND_TUPLE => store.get_range_value(id, position),
+            _ => {
+                let key = store
+                    .peek_key(id, position)
+                    .ok_or(Bail("a function key the store didn't intern"))?;
+                if store.kind_of(key) == KIND_STRING {
+                    write_string(store.text_of(key), out);
+                } else {
+                    if !is_printable(store, key) {
+                        return Err(Bail("a JSON key whose text depends on how TLC built it"));
+                    }
+                    let mut text = Vec::new();
+                    write_value(store, key, &mut text)?;
+                    write_string(&text, out);
+                }
+                out.push(u16::from(b':'));
+                store.get_range_value(id, position)
+            }
+        });
     }
-    Ok(())
 }
 
 /// [`write_json`] of a function of one key, written as `key`: TLC's text of the key as it built
@@ -114,8 +128,13 @@ pub fn check_json_string_value(store: &Store, root: Id) -> Outcome<()> {
     check_json_subvalue(store, root, 0)
 }
 
+/// How deep a value `ToJson` writes may nest. `Json.getNode` and Gson's writer recurse at each
+/// level, so TLC's stack overflows at a depth that depends on the JVM: interpreted (`-Xint`), they
+/// wrote 3,000 levels of records, sets and tuples nested in turn, and overflowed at 6,000.
+const JSON_DEPTH_LIMIT: usize = 1_000;
+
 pub fn check_json_depth(depth: usize) -> Outcome<()> {
-    if depth > 256 {
+    if depth > JSON_DEPTH_LIMIT {
         return Err(Bail(
             "ToJson of a value nested too deeply for the JSON writer",
         ));

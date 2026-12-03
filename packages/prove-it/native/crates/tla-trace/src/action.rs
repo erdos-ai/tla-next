@@ -12,7 +12,8 @@ use tla_values::random::JavaRandom;
 use tla_ir::{Bound, Definition, DefinitionForm, Name, NodeId, NodeKind, PathStep, Resolution};
 
 use crate::eval::{
-    Context, Demand, Evaluator, PRIMED_UNASSIGNED, StackFrame, bound_expression, kind_string,
+    Context, Demand, EXPECTED_EXPRESSION_IN_COMPUTING, Evaluator, PRIMED_UNASSIGNED, StackFrame,
+    bound_expression, kind_string,
 };
 
 const ENABLED_WRONG_FORMULA: u32 = 2260;
@@ -779,7 +780,7 @@ impl<'ir> Evaluator<'ir> {
                 self.guard(node, context, is_init, then)
             }
             // `getInitStatesAppl` looks a variable the state doesn't assign up as its OpDeclNode,
-            // which isn't a boolean: TLC prints the declaration's range, which the IR doesn't keep.
+            // which isn't a boolean, and prints it as the range of its declaration.
             NodeKind::Identifier(name)
                 if is_init
                     && !name.is_local
@@ -789,7 +790,28 @@ impl<'ir> Evaluator<'ir> {
                         .get(index as usize)
                         .is_some_and(Option::is_none) =>
             {
-                fail("an unassigned variable walked as a conjunct of the initial predicate")
+                let reason = "an unassigned variable walked as a conjunct of the initial predicate";
+                let declared = self
+                    .ir
+                    .variable_ranges
+                    .get(index as usize)
+                    .copied()
+                    .flatten();
+                let (Some(declared), Some(written)) = (declared, self.describe_node(node)) else {
+                    return fail(reason);
+                };
+                fail_with(
+                    reason,
+                    TlcMessage {
+                        text: format!(
+                            "In computing initial states, TLC expected a boolean expression,\nbut instead found {}.\n{written}",
+                            self.describe_source_range(declared)
+                        ),
+                        code: Some(EXPECTED_EXPRESSION_IN_COMPUTING),
+                        is_eval_exception: false,
+                        inner: None,
+                    },
+                )
             }
             NodeKind::Identifier(name) => match self.resolve_action(node, context)? {
                 Some((body, inner)) => self.walk(body, &inner, is_init, then),

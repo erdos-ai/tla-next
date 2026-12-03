@@ -421,7 +421,15 @@ fn write_function(function: &Function, is_strict: bool, is_normalized: bool, out
         out.unknown_key = true;
         false
     });
-    let order = print_order(function, is_normalized || !is_record);
+    // `FcnRcdValue.toString` prints the keys in the order TLC holds them, but those of a function
+    // of integers, which it sorts (`isTuple`).
+    let is_sorted = is_normalized
+        || (!is_record
+            && function
+                .domain
+                .iter()
+                .all(|key| matches!(key, Value::Int(_))));
+    let order = print_order(function, is_sorted);
     let (open, arrow, separator, close) = if is_record {
         ("[", " |-> ", ", ", "]")
     } else {

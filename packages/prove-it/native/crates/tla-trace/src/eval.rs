@@ -1073,7 +1073,6 @@ pub struct Evaluator<'ir> {
     /// name over a set enumeration or an interval TLC builds as it meets it (`construct_function`).
     unfollowed_constructions: usize,
     lazy_body_effects: usize,
-    printing_values: usize,
     /// How many prints the evaluator wrote without following how TLC deep-normalizes the value
     /// first (`deepNormalize`), which may fail there.
     pub(crate) unfollowed_print_normalizations: usize,
@@ -1377,7 +1376,7 @@ const APPLY_EMPTY_SEQ: u32 = 2184;
 const ARGUMENT_MISMATCH: u32 = 2170;
 const TUPLE_MISMATCH: &str = "a tuple pattern that doesn't match";
 /// `EC.TLC_EXPECTED_EXPRESSION_IN_COMPUTING`, its `2` and `EC.TLC_EXPECTED_VALUE`.
-const EXPECTED_EXPRESSION_IN_COMPUTING: u32 = 2247;
+pub(crate) const EXPECTED_EXPRESSION_IN_COMPUTING: u32 = 2247;
 const EXPECTED_EXPRESSION_IN_COMPUTING2: u32 = 2248;
 const EXPECTED_VALUE: u32 = 2215;
 
@@ -1749,7 +1748,7 @@ fn deep_normalize_print(value: &Value) -> Evaluated<()> {
                 for element in set.iter() {
                     visit(element, found, seen)?;
                 }
-                Err(Stop::Failed(unsorted_failure(set)))
+                Err(Stop::Failed(crate::value::deep_unsorted_failure(set)))
             }
             // A `FcnLambdaValue` TLC hasn't fingerprinted normalizes its domain set, which the
             // function the evaluator built doesn't hold, but not its values, which TLC computes
@@ -1988,7 +1987,7 @@ pub(crate) fn deep_normalize(values: &[Value]) -> Evaluated<bool> {
                 .try_for_each(walk),
             Value::Unsorted(elements) => {
                 elements.iter().try_for_each(walk)?;
-                Err(Walk::Failed(unsorted_failure(elements)))
+                Err(Walk::Failed(crate::value::deep_unsorted_failure(elements)))
             }
             Value::Function(function) => {
                 let class = function.class.get();
@@ -2784,7 +2783,6 @@ impl<'ir> Evaluator<'ir> {
             lazy_domains: 0,
             unfollowed_constructions: 0,
             lazy_body_effects: 0,
-            printing_values: 0,
             unfollowed_print_normalizations: 0,
             normalized_print_failure: None,
             register_reads: 0,
@@ -5246,16 +5244,20 @@ impl<'ir> Evaluator<'ir> {
     pub fn describe_range(&self, node: NodeId) -> String {
         let node = &self.ir.nodes.arena[self.resolved(node) as usize];
         match node.range {
-            Some(range) => format!(
-                "line {}, col {} to line {}, col {} of module {}",
-                range.start_line,
-                range.start_column,
-                range.end_line,
-                range.end_column,
-                self.ir.texts[range.module as usize]
-            ),
+            Some(range) => self.describe_source_range(range),
             None => format!("line {}, column {}", node.line, node.column),
         }
+    }
+
+    pub(crate) fn describe_source_range(&self, range: tla_ir::SourceRange) -> String {
+        format!(
+            "line {}, col {} to line {}, col {} of module {}",
+            range.start_line,
+            range.start_column,
+            range.end_line,
+            range.end_column,
+            self.ir.texts[range.module as usize]
+        )
     }
 
     // Whether TLC loads Integers' methods over Naturals', as the flags of an arithmetic builtin
@@ -13076,7 +13078,7 @@ impl<'ir> Evaluator<'ir> {
             return Ok(Value::Int(value));
         }
         // Effects from a constructor TLC keeps lazy may have moved ahead of this new error.
-        if self.lazy_body_effects != 0 || self.printing_values != 0 {
+        if self.lazy_body_effects != 0 {
             return fail("integer overflow");
         }
         fail_coded(
@@ -15446,11 +15448,17 @@ impl<'ir> Evaluator<'ir> {
                 if keys.iter().all(|key| matches!(key, Value::Str(_))) {
                     written_function(keys, values, Class::Plain)?
                 } else {
-                    // `CombineFcn` builds an unnormalized FcnRcdValue, which `select` searches key
-                    // by key in the order it holds them (`selectLinearSearch`): where that order
-                    // is the sorted one, as the search of one TLC sorted below 32 keys.
+                    // `CombineFcn` builds an unnormalized FcnRcdValue, the first function's keys
+                    // first, which the function keeps where the evaluator knows the order of
+                    // both, and which `select` searches key by key in the order it holds them
+                    // (`selectLinearSearch`): where that order is the sorted one, as the search of
+                    // one TLC sorted below 32 keys.
                     let held = keys.clone();
-                    let function = sorted_function(keys, values, Class::Plain)?;
+                    let function = if is_order_known {
+                        written_function(keys, values, Class::Plain)?
+                    } else {
+                        sorted_function(keys, values, Class::Plain)?
+                    };
                     if let Value::Function(inner) = &function {
                         let is_held_sorted = inner.domain.len() == held.len()
                             && inner
@@ -15702,13 +15710,11 @@ impl<'ir> Evaluator<'ir> {
                         fresh.0 || fresh.1
                     };
                     let _settlement_diagnostics = suppress_new_function_diagnostic(!placed);
-                    self.printing_values += 1;
                     let settled = if tla_values::written::is_terse() {
                         Ok(value.clone())
                     } else {
                         self.settle(value)
                     };
-                    self.printing_values -= 1;
                     if settled.is_err() && unclaimed_failure.is_some() {
                         return fail("a printed value whose deep normalization may fail elsewhere");
                     }
@@ -17816,17 +17822,8 @@ fn to_trace_argument_error<T>(value: &Value) -> Evaluated<T> {
 
 pub(crate) fn check_merge_argument_format(value: &Value) -> Evaluated<()> {
     match value {
-        Value::Unsorted(elements) => {
-            let error = unsorted_failure(elements);
-            if !error.is_named_normalization
-                && elements
-                    .iter()
-                    .any(|element| check_merge_argument_format(element).is_err())
-            {
-                return fail("normalizing an @@ argument whose elements may fail to print");
-            }
-            Err(error)
-        }
+        // `SetEnumValue.toString` normalizes the set before it prints any element.
+        Value::Unsorted(elements) => Err(unsorted_failure(elements)),
         Value::Set(elements) => elements.iter().try_for_each(check_merge_argument_format),
         Value::Function(function) => {
             let integer_keys = function

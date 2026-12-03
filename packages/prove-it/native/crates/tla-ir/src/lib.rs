@@ -343,6 +343,9 @@ pub struct Ir {
     pub variables: Vec<TextId>,
     /// TLC's order of the variables, as positions in [`Ir::variables`].
     pub tlc_order: Vec<i32>,
+    /// Where each of [`Ir::variables`] is declared, which TLC prints of its `OpDeclNode`, or no
+    /// ranges where the IR doesn't keep them.
+    pub variable_ranges: Vec<Option<SourceRange>>,
     pub builtins: Vec<Builtin>,
     pub constants: Vec<Constant>,
     pub scopes: Vec<Scope>,

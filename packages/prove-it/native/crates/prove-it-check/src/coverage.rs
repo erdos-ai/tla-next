@@ -63,11 +63,8 @@ pub(crate) fn compute(
             violation.kind,
             ViolationKind::Invariant(_)
                 | ViolationKind::InitialInvariant(_)
-                | ViolationKind::Deadlock {
-                    accepted: None,
-                    atom: None
-                }
-        ) =>
+                | ViolationKind::Deadlock { atom: None }
+        ) && violation.accepted.is_none() =>
         {
             (violation.counts.generated, violation.counts.distinct)
         }

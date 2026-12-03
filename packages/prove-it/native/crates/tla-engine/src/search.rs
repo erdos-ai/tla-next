@@ -869,6 +869,10 @@ pub struct Violation {
     /// trace and before any replay of the expansion (`Worker.run`): each print's values, ids of
     /// `store`. `None` where nothing prints.
     pub added: Option<Vec<Prints>>,
+    /// The behavior to the tableau node that accepts every behavior TLC reaches as it adds the
+    /// state it stopped at to the behavior graphs, once it has reported the stop, which it
+    /// reports next (`LiveCheck#printErrorTrace`), as on its Github710d.
+    pub accepted: Option<Box<AcceptedTrace>>,
 }
 
 /// A path to a tableau node that accepts every behavior: its states, as a `Violation`'s, whose
@@ -899,11 +903,9 @@ pub enum ViolationKind {
     /// action properties.
     ActionProperty(usize),
     /// The last state of the trace has no successors. TLC adds it to the behavior graphs after it
-    /// reports the deadlock, where it may reach a tableau node that accepts every behavior, which
-    /// it reports next, as on its Github710d, or fail evaluating an atom, whose call stack it
-    /// prints after the trace.
+    /// reports the deadlock, where it may fail evaluating an atom, whose call stack it prints
+    /// after the trace.
     Deadlock {
-        accepted: Option<Box<AcceptedTrace>>,
         atom: Option<DeadlockAtom>,
     },
     /// A simulated behavior violates the temporal properties (`LiveCheck1.printErrorTrace`): the
@@ -1230,6 +1232,8 @@ struct Found {
 
 const LAZY_FUNCTION_HELD: Bail = Bail("unsupported: a state holding a function TLC keeps lazy");
 const ONLINE_DECLINED: &str = "the liveness checker declined as the search went";
+const STOPPED_STATE_ACCEPTED: &str =
+    "a temporal property TLC finds violated as it adds the state it stopped at";
 const EXIT_RACED: &str =
     "unsupported: TLCSet(\"exit\", TRUE) outside an invariant with several workers";
 const EXIT_AT_STARTUP: &str =
@@ -3504,10 +3508,7 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
         if self.successors == 0 && check_deadlock {
             let count = self.states.count() as u64;
             self.violation = Some(Found {
-                kind: ViolationKind::Deadlock {
-                    accepted: None,
-                    atom: None,
-                },
+                kind: ViolationKind::Deadlock { atom: None },
                 parent: Some(self.expanding),
                 last: None,
                 fingerprint: None,
@@ -8757,6 +8758,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             let is_traced = settings.is_violation_reported;
             let found = search.violation.take().filter(|_| is_traced);
             let mut stop_added = None;
+            let mut stop_accepted = None;
             let mut found = found;
             if let Some(stop) = &mut found
                 && let Some(parent) = stop.parent
@@ -8822,7 +8824,8 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             // with the successors `isSeenState` put in its `SetOfStates` before the checks, the
             // violating one among them. Where that addition reaches a tableau node that accepts
             // every behavior, TLC reports the temporal properties violated as well
-            // (`LiveCheck#printErrorTrace`), which the engine doesn't follow.
+            // (`LiveCheck#printErrorTrace`), which the engine follows where no atom prints and the
+            // stored states are the ones TLC prints.
             if let Some(stop) = &found
                 && matches!(
                     stop.kind,
@@ -8849,23 +8852,51 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 let is_stored = graph.edges[graph.edge_offsets[expanding] as usize..]
                     .iter()
                     .all(|&target| (target as usize) < added);
-                let accepted = if is_stored {
-                    graph_tables(
-                        &mut machine,
-                        &search,
-                        expanding + 1,
-                        added,
-                        None,
-                        None,
-                        None,
-                    )
-                    .ok()
+                let tables = is_stored
+                    .then(|| {
+                        graph_tables(
+                            &mut machine,
+                            &search,
+                            expanding + 1,
+                            added,
+                            None,
+                            None,
+                            None,
+                        )
+                        .ok()
+                    })
+                    .flatten();
+                let is_followed = stop_added.is_none()
+                    && search.states.key_width.is_none()
+                    && !is_symmetric
+                    && !context.diameter_atoms.contains(&true)
+                    && tables
+                        .as_ref()
+                        .is_some_and(|tables| tables.iter().all(|table| table.prints.is_empty()))
+                    && search
+                        .held
+                        .as_ref()
+                        .is_none_or(|held| held.iter().all(|printed| printed.is_empty()));
+                let accepted = tables
                     .and_then(|tables| {
                         accepted_at(model, &context, &search, &tables, expanding + 1, added)
                     })
-                    .flatten()
-                } else {
-                    None
+                    .flatten();
+                let accepted = match accepted {
+                    Some(Verdict::Accepted {
+                        state,
+                        path,
+                        violated,
+                    }) if state as usize == expanding => Some(is_followed.then(|| {
+                        Box::new(AcceptedTrace {
+                            states: path
+                                .iter()
+                                .map(|&index| search.states.state(index).into_owned())
+                                .collect(),
+                            violated,
+                        })
+                    })),
+                    _ => None,
                 };
                 machine.output = output;
                 search.states.truncate(count);
@@ -8873,13 +8904,13 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 graph.edge_offsets.truncate(offsets);
                 graph.partial = partial;
                 graph.stopped = stopped;
-                if matches!(accepted, Some(Verdict::Accepted { state, .. }) if state as usize == expanding)
-                {
-                    online_declined = Some(
-                        "a temporal property TLC finds violated as it adds the state it stopped at"
-                            .into(),
-                    );
-                    found = None;
+                match accepted {
+                    Some(Some(accepted)) => stop_accepted = Some(accepted),
+                    Some(None) => {
+                        online_declined = Some(STOPPED_STATE_ACCEPTED.into());
+                        found = None;
+                    }
+                    None => {}
                 }
             }
             // TLC adds each state it expands to the behavior graphs, even under -lncheck final, the
@@ -8887,7 +8918,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             // tableau node accepts every behavior (`LiveCheck#addNextState`): the search reports
             // its violation where TLC wouldn't, and a deadlock with the path to the node the
             // deadlocked state reaches, as on TLC's Github710d.
-            let found = match found {
+            let mut found = match found {
                 // TLC adds a state whose next states failed to the behavior graphs, with what its
                 // atoms set, which the engine doesn't follow, and, in a model with temporal
                 // properties, an incomplete successor is reported otherwise (`Worker#addElement`),
@@ -9011,7 +9042,6 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             if is_deadlock && is_stopped && !unanswered.is_initial {
                                 let extra = atom_extra(&context, &search, unanswered)?;
                                 found.kind = ViolationKind::Deadlock {
-                                    accepted: None,
                                     atom: Some(DeadlockAtom {
                                         atom: unanswered.atom,
                                         is_extra: extra.is_some(),
@@ -9056,16 +9086,13 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             path,
                             violated,
                         })) if is_deadlock && state as usize == search.expanding => {
-                            found.kind = ViolationKind::Deadlock {
-                                accepted: Some(Box::new(AcceptedTrace {
-                                    states: path
-                                        .iter()
-                                        .map(|&index| search.states.state(index).into_owned())
-                                        .collect(),
-                                    violated,
-                                })),
-                                atom: None,
-                            };
+                            stop_accepted = Some(Box::new(AcceptedTrace {
+                                states: path
+                                    .iter()
+                                    .map(|&index| search.states.state(index).into_owned())
+                                    .collect(),
+                                violated,
+                            }));
                             Some(found)
                         }
                         _ => None,
@@ -9073,6 +9100,21 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 }
                 found => found,
             };
+            // An atom that fails as TLC adds the states before the one it stopped at, which the
+            // engine reports in place of the stop, isn't followed past an accepting node there.
+            if stop_accepted.is_some()
+                && !found.as_ref().is_some_and(|found| {
+                    matches!(
+                        found.kind,
+                        ViolationKind::Invariant(_)
+                            | ViolationKind::ActionProperty(_)
+                            | ViolationKind::Deadlock { atom: None }
+                    )
+                })
+            {
+                online_declined = Some(STOPPED_STATE_ACCEPTED.into());
+                found = None;
+            }
             // What the search printed comes before the violation, as TLC prints as it checks each
             // successor once it has it (`Worker.addElement`): that of the expansion it stopped in
             // too, and what it held back for the liveness checker's atoms to print between, unless
@@ -9104,6 +9146,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             });
             if let Some(violation) = &mut violation {
                 violation.added = stop_added;
+                violation.accepted = stop_accepted;
             }
             if is_traced
                 && bail.0 == GRAPH_TOO_LARGE
@@ -9503,6 +9546,7 @@ fn to_violation(
             possible: search.possible.clone(),
             fingerprints,
             added: None,
+            accepted: None,
         })
     })
 }
@@ -9879,6 +9923,7 @@ fn to_accepted(
         possible: search.possible.clone(),
         fingerprints: ReplayFingerprints::default(),
         added: None,
+        accepted: None,
     }))
 }
 
@@ -9942,6 +9987,7 @@ fn to_lasso(
             possible: search.possible.clone(),
             fingerprints: ReplayFingerprints::default(),
             added: None,
+            accepted: None,
         })
     })
 }
@@ -10178,10 +10224,7 @@ fn get_stop_completeness(
         );
     }
     let is_complete = match found.kind {
-        ViolationKind::Deadlock {
-            accepted: None,
-            atom: None,
-        } => true,
+        ViolationKind::Deadlock { atom: None } => true,
         ViolationKind::Invariant(_)
         | ViolationKind::ActionProperty(_)
         | ViolationKind::Error {

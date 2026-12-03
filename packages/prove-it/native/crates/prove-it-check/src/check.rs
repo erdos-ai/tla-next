@@ -4077,12 +4077,8 @@ fn check_spec(
                 ..
             } if matches!(
                 violation.kind,
-                ViolationKind::InitialPredicate(_)
-                    | ViolationKind::Deadlock {
-                        accepted: None,
-                        atom: None
-                    }
-            ) => {}
+                ViolationKind::InitialPredicate(_) | ViolationKind::Deadlock { atom: None }
+            ) && violation.accepted.is_none() => {}
             SearchOutcome::Stopped { reason, .. }
                 if reason == tla_engine::machine::WEBASSEMBLY_TOO_DEEP => {}
             _ => return report_not_native(printer, "a DFID stop under -continue"),
@@ -4547,10 +4543,10 @@ fn check_spec(
             // adds the deadlocked state to the behavior graphs (`Worker.run`): no atom fails and
             // no node accepts there, and nothing prints.
             if rejected_postcondition.is_some()
-                && let ViolationKind::Deadlock { accepted, atom } = &mut violation.kind
+                && let ViolationKind::Deadlock { atom } = &mut violation.kind
             {
-                *accepted = None;
                 *atom = None;
+                violation.accepted = None;
                 violation.added = None;
             }
             let printed = match violation.kind {
@@ -5830,15 +5826,12 @@ pub(crate) fn print_violation(
         .filter(|file| file.is_printed)
         .map(|file| crate::trace::PrintedOutput::Print(file.get_line()))
         .collect();
-    // TLC adds a deadlocked state to the behavior graphs after it reports the deadlock, and
+    // TLC adds the state it stopped at to the behavior graphs after it reports the stop, and
     // reports the tableau node that accepts every behavior it reaches next.
-    let accepted = match &violation.kind {
-        ViolationKind::Deadlock {
-            accepted: Some(accepted),
-            ..
-        } => {
+    let accepted = match &violation.accepted {
+        Some(accepted) => {
             if checked.is_some() || !checks.dumps.is_empty() {
-                return Err("a postcondition after a deadlock that violates a temporal property");
+                return Err("a postcondition after a stop that violates a temporal property");
             }
             match rebuild_accepted(
                 ir,
@@ -5851,7 +5844,7 @@ pub(crate) fn print_violation(
                 Err(reason) => return Ok(report_not_native(printer, &reason)),
             }
         }
-        _ => None,
+        None => None,
     };
     // TLC adds a deadlocked state to the behavior graphs once it has reported the deadlock and
     // checked the postconditions, and prints the call stack of an atom that fails there.

@@ -308,6 +308,16 @@ impl Decoder<'_> {
                     .map(|index| index as i32)
             })
             .collect::<Decoded<_>>()?;
+        let mut variable_ranges = Vec::new();
+        if self.words.get(self.at).is_some_and(|&word| word < -1) {
+            let marker = self.next()?;
+            if -2 - i64::from(marker) != variables.len() as i64 {
+                return self.error("variable ranges other than the variables");
+            }
+            for _ in 0..variables.len() {
+                variable_ranges.push(self.range()?);
+            }
+        }
 
         let mut value_refs = Vec::new();
         let builtin_count = self.count()?;
@@ -575,6 +585,7 @@ impl Decoder<'_> {
             wide_texts,
             variables,
             tlc_order,
+            variable_ranges,
             builtins,
             constants,
             scopes,

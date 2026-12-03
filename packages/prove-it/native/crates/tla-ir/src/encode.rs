@@ -48,6 +48,12 @@ fn encode_here(ir: &Ir) -> Vec<u8> {
     words.extend(ir.variables.iter().map(|&variable| variable as i32));
     words.push(ir.tlc_order.len() as i32);
     words.extend(&ir.tlc_order);
+    if !ir.variable_ranges.is_empty() {
+        words.push(-2 - ir.variable_ranges.len() as i32);
+        for &range in &ir.variable_ranges {
+            words.extend(range_words(range));
+        }
+    }
     words.push(ir.builtins.len() as i32);
     for builtin in &ir.builtins {
         words.extend([builtin.name as i32, builtin.arity, builtin.flags]);

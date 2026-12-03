@@ -356,6 +356,7 @@ pub fn simulate_with_files(
                 possible: Vec::new(),
                 fingerprints: Default::default(),
                 added: None,
+                accepted: None,
             }))
         }
         None => None,
@@ -1187,10 +1188,7 @@ impl Run<'_, '_> {
                     self.walk(generators, tried, None);
                 }
                 if self.check_deadlock {
-                    let kind = ViolationKind::Deadlock {
-                        accepted: None,
-                        atom: None,
-                    };
+                    let kind = ViolationKind::Deadlock { atom: None };
                     self.stop(machine, &path, kind).map_err(decline_failure)?;
                     return Ok(true);
                 }

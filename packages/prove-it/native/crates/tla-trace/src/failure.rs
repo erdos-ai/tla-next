@@ -284,9 +284,12 @@ const ERROR_CONFIG_PARSE: i32 = 151;
 const UNDEFINED_IDENTIFIER: u32 = 2280;
 
 fn unexpected_exception(exception: RuntimeException) -> String {
+    unexpected_class(exception.class_name())
+}
+
+fn unexpected_class(class_name: &str) -> String {
     format!(
-        "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a {}\n: ",
-        exception.class_name()
+        "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a {class_name}\n: "
     )
 }
 
@@ -1902,7 +1905,12 @@ impl<'ir> Rebuilder<'ir> {
                         ));
                     }
                 }
-                evaluator.call_stack = call_stack;
+                // TLC's search evaluates an invariant without the `CallStackTool`, whose values
+                // have no source (`doNextCheckInvariants`).
+                evaluator.call_stack = call_stack.map(|mut call_stack| {
+                    call_stack.is_unsourced = true;
+                    call_stack
+                });
                 evaluator
                     .scope_context(scope)
                     .and_then(|context| evaluator.boolean_as(failed, &context, Demand::Invariant))
@@ -2430,11 +2438,7 @@ impl<'ir> Rebuilder<'ir> {
                 replay: Replay::default(),
             });
         }
-        // TLC's search evaluates an invariant without the `CallStackTool`, whose values have no
-        // source, so the failure is the one the evaluator gives where it follows it.
-        if call_stack.is_fingerprinted
-            && !(matches!(site, Site::Invariant(_)) && call_stack.is_member_followed)
-        {
+        if call_stack.is_fingerprinted && !call_stack.is_unsourced {
             return Err(Unsupported(
                 "evaluating the failure again: a failure TLC reports as a FingerprintException"
                     .into(),
@@ -3339,6 +3343,10 @@ pub struct Incomplete {
     pub action: Option<u32>,
     pub missing: Vec<usize>,
     pub partial: Vec<Option<Value>>,
+    /// What fails as TLC evaluates the action in full to find the successor again, which
+    /// `printTraceAndStop` reports as a general error in place of it: its text, and in -tool
+    /// output.
+    pub failure: Option<(String, String)>,
 }
 
 impl Rebuilder<'_> {
@@ -3382,13 +3390,29 @@ impl Rebuilder<'_> {
                 }
                 Ok(true)
             });
-            if walked.is_err() && found.is_some() {
-                return Err(Unsupported(
-                    "an incomplete successor whose action fails as TLC evaluates it in full to print the trace"
-                        .into(),
-                ));
-            }
-            run(walked)?;
+            let failure = match walked {
+                Err(error) if found.is_some() => {
+                    let Some(message) = error.message else {
+                        return Err(Unsupported(format!(
+                            "an incomplete successor whose action fails as TLC evaluates it in full to print the trace: {}",
+                            error.reason
+                        )));
+                    };
+                    let head = unexpected_class(if message.is_eval_exception {
+                        "tlc2.tool.EvalException"
+                    } else {
+                        error.runtime_exception.class_name()
+                    });
+                    Some((
+                        format!("{head}{}", message.text),
+                        format!("{head}{}", nested(&message)),
+                    ))
+                }
+                walked => {
+                    run(walked)?;
+                    None
+                }
+            };
             // What the spec prints as TLC finds the successor comes before the report.
             if !evaluator.printed.is_empty() {
                 evaluator.printed.clear();
@@ -3404,6 +3428,7 @@ impl Rebuilder<'_> {
                     action,
                     missing,
                     partial,
+                    failure,
                 });
             }
         }

@@ -1188,10 +1188,11 @@ fn print_incomplete(
                 incomplete.missing,
                 get_partial_variables(ir, &partial, is_plain),
                 state_values(ir, &partial),
+                incomplete.failure,
             ),
         ))
     })?;
-    let (view, action, missing, partial, partial_values) = incomplete;
+    let (view, action, missing, partial, partial_values, failure) = incomplete;
     let Some(action) = action.and_then(|action| actions.get(action as usize)) else {
         return Err("an incomplete successor of an action the IR lacks".into());
     };
@@ -1228,8 +1229,9 @@ fn print_incomplete(
         Level::Error,
         "The behavior up to this point is:",
     );
-    // TLC prints the successor whole, which the binary never diffs.
-    let successor = PrintedStep {
+    // TLC prints the successor whole, which the binary never diffs, unless the action fails as
+    // `printTrace` evaluates it in full to find the successor again.
+    let successor = failure.is_none().then(|| PrintedStep {
         view,
         alias_output: Vec::new(),
         label: label.to_string(),
@@ -1238,10 +1240,16 @@ fn print_incomplete(
         output: Vec::new(),
         comparable: Vec::new(),
         is_alias_record: false,
-    };
-    let steps: Vec<PrintedStep> = states.into_iter().chain([successor]).collect();
+    });
+    let steps: Vec<PrintedStep> = states.into_iter().chain(successor).collect();
     for position in 0..steps.len() {
         print_step(printer, &steps, position, steps.len())?;
+    }
+    if let Some((text, tool_text)) = failure {
+        printer.report(
+            code::GENERAL,
+            if printer.is_tool { &tool_text } else { &text },
+        );
     }
     // TLC counts the incomplete successor as generated, which the search stopped before counting.
     let statistics = Statistics {

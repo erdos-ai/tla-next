@@ -102,6 +102,31 @@ fn lowers_the_definitions_a_configuration_names() {
 }
 
 #[test]
+fn keeps_where_each_variable_is_declared() {
+    let ir = lower(
+        "---- MODULE M ----\nVARIABLES x,\n  yy\nInv == x = yy\n====",
+        "Inv",
+    );
+    let declared: Vec<_> = ir
+        .variable_ranges
+        .iter()
+        .map(|range| {
+            let range = range.expect("a declaration's range");
+            (
+                &*ir.texts[range.module as usize],
+                range.start_line,
+                range.start_column,
+                range.end_line,
+                range.end_column,
+            )
+        })
+        .collect();
+    assert_eq!(declared, [("M", 2, 11, 2, 11), ("M", 3, 3, 3, 4)]);
+    let decoded = tla_ir::decode(&tla_ir::encode(&ir)).expect("an IR that decodes");
+    assert_eq!(decoded.variable_ranges, ir.variable_ranges);
+}
+
+#[test]
 fn records_how_each_junction_is_written() {
     let ir = lower(
         "---- MODULE M ----\nVARIABLE x\nInv ==\n  /\\ x\n  /\\ x \\/ x \\/ x\n====",
