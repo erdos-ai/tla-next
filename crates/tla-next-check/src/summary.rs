@@ -113,74 +113,187 @@ pub fn actual_probability(distance: i64) -> f64 {
 }
 
 /// TLC splits its fingerprints into two sets by their top bit and reports the smallest distance
-/// between two fingerprints in the same set, when the optimistic estimate is high enough. The
-/// fingerprints are sorted on threads, each taking those whose top bits, in the order of the signed
-/// fingerprints, are its own, so that their runs follow one another in the order.
+/// between two fingerprints in the same set, when the optimistic estimate is high enough.
+/// Partitioning by top bits keeps per-thread working memory bounded to a small reused buffer
+/// sorted in place, avoiding full copies and double-buffered radix scratch.
 pub fn minimum_fingerprint_distance(fingerprints: &[u64], threads: usize) -> i64 {
+    if fingerprints.len() < 2 {
+        return i64::MAX;
+    }
     let ranges = threads.next_power_of_two();
-    let shift = u64::BITS - ranges.trailing_zeros();
-    let sorted = map_on_threads(0..ranges, |range| {
-        let mut keys: Vec<u64> = fingerprints
-            .iter()
-            .map(|&fingerprint| fingerprint ^ 1 << 63)
-            .filter(|&key| key.checked_shr(shift).unwrap_or(0) as usize == range)
-            .collect();
-        sort_keys(&mut keys);
-        keys
+    let desired = fingerprints
+        .len()
+        .div_ceil(PARTITION_TARGET)
+        .next_power_of_two()
+        .clamp(2, MAX_PARTITIONS);
+    let partitions = desired.max(ranges);
+    let per_thread = partitions / ranges;
+    let shift = u64::BITS - partitions.trailing_zeros();
+    let estimate = fingerprints.len() / partitions;
+    let reserve = estimate + estimate / 16 + 256;
+    let summaries = map_on_threads(0..ranges, |range| {
+        let mut buf = Vec::with_capacity(reserve.min(fingerprints.len()));
+        let mut best = i64::MAX;
+        let mut first: Option<u64> = None;
+        let mut prev_max: Option<u64> = None;
+        let start = range * per_thread;
+        let end = start + per_thread;
+        for part in start..end {
+            if best == 0 {
+                break;
+            }
+            buf.clear();
+            for &fp in fingerprints {
+                if (fp >> shift) as usize == part {
+                    buf.push(fp);
+                }
+            }
+            if buf.is_empty() {
+                continue;
+            }
+            sort_keys_from(&mut buf, shift);
+            let cur_min = buf[0];
+            let cur_max = buf[buf.len() - 1];
+            first.get_or_insert(cur_min);
+            if let Some(prev) = prev_max
+                && (prev ^ cur_min) >> 63 == 0
+            {
+                best = best.min((cur_min - prev) as i64);
+            }
+            for pair in buf.windows(2) {
+                best = best.min((pair[1] - pair[0]) as i64);
+            }
+            prev_max = Some(cur_max);
+        }
+        first.map(|min_fp| (best, min_fp, prev_max.unwrap()))
     });
-    let sorted = sorted.iter().flatten().map(|&key| (key ^ 1 << 63) as i64);
-    sorted
-        .clone()
-        .zip(sorted.skip(1))
-        .filter(|(low, high)| (*low < 0) == (*high < 0))
-        .map(|(low, high)| high - low)
-        .fold(i64::MAX, i64::min)
+    let mut best = i64::MAX;
+    let mut prev_max: Option<u64> = None;
+    for (local_best, cur_min, cur_max) in summaries.into_iter().flatten() {
+        best = best.min(local_best);
+        if let Some(prev) = prev_max
+            && (prev ^ cur_min) >> 63 == 0
+        {
+            best = best.min((cur_min - prev) as i64);
+        }
+        prev_max = Some(cur_max);
+    }
+    best
 }
 
 pub fn sharded_fingerprint_distance(fingerprints: &[u64], shards: usize) -> i64 {
+    if fingerprints.len() < 2 || shards == 0 {
+        return i64::MAX;
+    }
+    if shards <= 32 {
+        let estimate = fingerprints.len() / shards;
+        let mut buf = Vec::with_capacity((estimate + estimate / 16 + 256).min(fingerprints.len()));
+        let mut best = i64::MAX;
+        for shard in 0..shards {
+            if best == 0 {
+                break;
+            }
+            buf.clear();
+            for &fp in fingerprints {
+                if tla_engine::distributed::tlc_shard_index(fp, shards) == shard {
+                    buf.push(fp);
+                }
+            }
+            sort_keys(&mut buf);
+            for pair in buf.windows(2) {
+                if (pair[0] ^ pair[1]) >> 63 == 0 {
+                    best = best.min((pair[1] - pair[0]) as i64);
+                }
+            }
+        }
+        return best;
+    }
     let mut groups = vec![Vec::new(); shards];
     for &fp in fingerprints {
         groups[tla_engine::distributed::tlc_shard_index(fp, shards)].push(fp);
     }
-    for group in &mut groups {
-        sort_keys(group);
+    let mut best = i64::MAX;
+    for mut group in groups {
+        sort_keys(&mut group);
+        for pair in group.windows(2) {
+            if (pair[0] ^ pair[1]) >> 63 == 0 {
+                best = best.min((pair[1] - pair[0]) as i64);
+            }
+        }
     }
-    groups
-        .iter()
-        .flat_map(|group| group.windows(2))
-        .filter(|pair| (pair[0] ^ pair[1]) >> 63 == 0)
-        .map(|pair| (pair[1] - pair[0]) as i64)
-        .min()
-        .unwrap_or(i64::MAX)
+    best
 }
 
-const RADIX_BITS: u32 = 16;
-const RADIX_MINIMUM: usize = 1 << 12;
+const PARTITION_TARGET: usize = 1 << 21;
+const MAX_PARTITIONS: usize = 64;
+const RADIX_MINIMUM: usize = 256;
 
-fn sort_keys(keys: &mut Vec<u64>) {
-    if keys.len() < RADIX_MINIMUM {
-        keys.sort_unstable();
+fn sort_keys(keys: &mut [u64]) {
+    sort_keys_from(keys, u64::BITS);
+}
+
+fn sort_keys_from(keys: &mut [u64], known_top_shift: u32) {
+    if keys.len() < RADIX_MINIMUM || known_top_shift == 0 {
+        if known_top_shift != 0 {
+            keys.sort_unstable();
+        }
         return;
     }
-    let mut other = vec![0; keys.len()];
-    let mut starts = vec![0usize; 1 << RADIX_BITS];
-    let mask = (1u64 << RADIX_BITS) - 1;
-    for pass in 0..u64::BITS / RADIX_BITS {
-        let shift = pass * RADIX_BITS;
-        starts.fill(0);
-        for &key in keys.iter() {
-            starts[(key >> shift & mask) as usize] += 1;
+    msd_radix_sort(keys, known_top_shift.saturating_sub(8));
+}
+
+fn msd_radix_sort(slice: &mut [u64], shift: u32) {
+    if slice.len() < RADIX_MINIMUM {
+        slice.sort_unstable();
+        return;
+    }
+    let mut counts = [0usize; 256];
+    for &key in slice.iter() {
+        counts[((key >> shift) & 0xff) as usize] += 1;
+    }
+    let mut starts = [0usize; 256];
+    let mut ends = [0usize; 256];
+    let mut offset = 0;
+    let mut non_empty = 0usize;
+    for i in 0..256 {
+        starts[i] = offset;
+        offset += counts[i];
+        ends[i] = offset;
+        non_empty += usize::from(counts[i] > 0);
+    }
+    if non_empty > 1 {
+        let mut cur = starts;
+        for bucket in 0..256 {
+            while cur[bucket] < ends[bucket] {
+                let mut value = slice[cur[bucket]];
+                let mut target = ((value >> shift) & 0xff) as usize;
+                if target == bucket {
+                    cur[bucket] += 1;
+                    continue;
+                }
+                loop {
+                    let dest = cur[target];
+                    cur[target] += 1;
+                    std::mem::swap(&mut value, &mut slice[dest]);
+                    target = ((value >> shift) & 0xff) as usize;
+                    if target == bucket {
+                        break;
+                    }
+                }
+                slice[cur[bucket]] = value;
+                cur[bucket] += 1;
+            }
         }
-        let mut start = 0;
-        for slot in &mut starts {
-            (*slot, start) = (start, start + *slot);
+    }
+    if shift == 0 {
+        return;
+    }
+    let next_shift = shift.saturating_sub(8);
+    for i in 0..256 {
+        let len = ends[i] - starts[i];
+        if len > 1 {
+            msd_radix_sort(&mut slice[starts[i]..ends[i]], next_shift);
         }
-        for &key in keys.iter() {
-            let slot = &mut starts[(key >> shift & mask) as usize];
-            other[*slot] = key;
-            *slot += 1;
-        }
-        std::mem::swap(keys, &mut other);
     }
 }
 
@@ -405,7 +518,7 @@ mod tests {
     #[test]
     fn sorts_many_keys_as_a_comparison_sort() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut keys: Vec<u64> = (0..3 * RADIX_MINIMUM)
+        let mut keys: Vec<u64> = (0..12_288)
             .map(|index| {
                 state = state
                     .wrapping_mul(6_364_136_223_846_793_005)
@@ -418,6 +531,83 @@ mod tests {
         expected.sort_unstable();
         sort_keys(&mut keys);
         assert_eq!(keys, expected);
+
+        let mut all_same = vec![42u64; 1024];
+        sort_keys(&mut all_same);
+        assert!(all_same.iter().all(|&x| x == 42));
+    }
+
+    #[test]
+    fn distance_matches_naive_on_edges_and_large_random_inputs() {
+        fn naive_distance(fingerprints: &[u64]) -> i64 {
+            let mut sorted: Vec<u64> = fingerprints.to_vec();
+            sorted.sort_unstable();
+            sorted
+                .windows(2)
+                .filter(|pair| (pair[0] ^ pair[1]) >> 63 == 0)
+                .map(|pair| (pair[1] - pair[0]) as i64)
+                .min()
+                .unwrap_or(i64::MAX)
+        }
+
+        let edge_cases: [&[u64]; 8] = [
+            &[],
+            &[0],
+            &[u64::MAX],
+            &[0, u64::MAX],
+            &[(1 << 63) - 1, 1 << 63],
+            &[0, (1 << 63) - 1],
+            &[1 << 63, u64::MAX],
+            &[7, 100, 7, u64::MAX],
+        ];
+        for case in edge_cases {
+            let expected = naive_distance(case);
+            for threads in [1, 2, 3, 4, 8] {
+                assert_eq!(
+                    minimum_fingerprint_distance(case, threads),
+                    expected,
+                    "case {case:x?}, threads {threads}"
+                );
+            }
+        }
+
+        // Large random input spanning multiple partitions and threads.
+        let mut state = 0xd1b5_4a32_d192_ed03u64;
+        let large: Vec<u64> = (0..100_000)
+            .map(|_| {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+            })
+            .collect();
+        let expected = naive_distance(&large);
+        for threads in [1, 2, 4, 8] {
+            assert_eq!(minimum_fingerprint_distance(&large, threads), expected);
+        }
+        // Sharded distance check against naive grouping.
+        for shards in [1, 4, 7] {
+            let mut groups = vec![Vec::new(); shards];
+            for &fp in &large {
+                groups[tla_engine::distributed::tlc_shard_index(fp, shards)].push(fp);
+            }
+            let expected_sharded = groups
+                .iter_mut()
+                .map(|g| {
+                    g.sort_unstable();
+                    g.windows(2)
+                        .filter(|p| (p[0] ^ p[1]) >> 63 == 0)
+                        .map(|p| (p[1] - p[0]) as i64)
+                        .min()
+                        .unwrap_or(i64::MAX)
+                })
+                .min()
+                .unwrap_or(i64::MAX);
+            assert_eq!(
+                sharded_fingerprint_distance(&large, shards),
+                expected_sharded
+            );
+        }
     }
 
     #[test]

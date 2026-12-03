@@ -41,3 +41,37 @@ codegen-units = 1
 strip = true
 # The binding catches a panic at the boundary and throws it in JavaScript.
 panic = "unwind"
+
+# Optimize cold prover/formatter/debugger crates for binary size; keep all model-checking crates at opt-level 3.
+[profile.release.package.prove-decide]
+opt-level = "s"
+
+[profile.release.package.prove-isabelle]
+opt-level = "s"
+
+[profile.release.package.prove-num]
+opt-level = "s"
+
+[profile.release.package.prove-obligations]
+opt-level = "s"
+
+[profile.release.package.prove-ptl]
+opt-level = "s"
+
+[profile.release.package.prove-smt]
+opt-level = "s"
+
+[profile.release.package.prove-solver]
+opt-level = "s"
+
+[profile.release.package.prove-zenon]
+opt-level = "s"
+
+[profile.release.package.tla-next-prover]
+opt-level = "s"
+
+[profile.release.package.tla-tex]
+opt-level = "s"
+
+[profile.release.package.tla-dap]
+opt-level = "s"
