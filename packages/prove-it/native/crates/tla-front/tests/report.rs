@@ -36,6 +36,16 @@ fn get_report_with(
     files: &[(&str, &str)],
     version: TlcVersion,
 ) -> Result<SanyText, FrontError> {
+    get_report_called(name, source, files, version, None)
+}
+
+fn get_report_called(
+    name: &str,
+    source: &str,
+    files: &[(&str, &str)],
+    version: TlcVersion,
+    sany_callers: Option<&[&str]>,
+) -> Result<SanyText, FrontError> {
     let directory =
         std::env::temp_dir().join(format!("tla-front-report-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&directory).expect("a directory");
@@ -57,6 +67,7 @@ fn get_report_with(
             is_xml_export: false,
             lint_codes: Default::default(),
             phases: Default::default(),
+            sany_callers,
         },
     );
     std::fs::remove_dir_all(&directory).expect("a removed directory");
@@ -101,6 +112,7 @@ fn reports_every_recursive_shape_as_sany_does() {
                 is_xml_export: false,
                 lint_codes: Default::default(),
                 phases: Default::default(),
+                sany_callers: None,
             },
         )
         .unwrap_or_else(|error| panic!("{name}: {error:?}"));
@@ -232,6 +244,7 @@ fn check_recorded_cases_here(cases: &str, recordings: &BTreeMap<String, String>)
                 is_xml_export: false,
                 lint_codes: Default::default(),
                 phases: Default::default(),
+                sany_callers: None,
             },
         );
         let expected = get_recorded_report(&recordings[&format!("{cases}/{name}")]);
@@ -768,4 +781,90 @@ fn checks_a_sections_recursive_operators_in_their_declared_order() {
         get_report_in("declared-reversed-174", &reversed, TlcVersion::V1_7_4),
         Err(FrontError::NotYet(_))
     ));
+}
+
+/// SANY's report with the Java frames of tlc2.TLC below `SANY.parse`, which its stack traces end
+/// with.
+fn get_tlc_report(name: &str, source: &str) -> Result<SanyText, FrontError> {
+    get_report_called(name, source, &[], TlcVersion::Master, Some(TLC_CALLERS))
+}
+
+const TLC_CALLERS: &[&str] = &[
+    "tlc2.tool.impl.SpecProcessor.processSpec(SpecProcessor.java:431)",
+    "tlc2.tool.impl.SpecProcessor.<init>(SpecProcessor.java:201)",
+    "tlc2.tool.impl.Spec.<init>(Spec.java:111)",
+    "tlc2.tool.impl.Tool.<init>(Tool.java:212)",
+    "tlc2.tool.impl.Tool.<init>(Tool.java:202)",
+    "tlc2.tool.impl.Tool.<init>(Tool.java:187)",
+    "tlc2.tool.impl.FastTool.<init>(FastTool.java:62)",
+    "tlc2.TLC.process(TLC.java:1400)",
+    "tlc2.TLC.main(TLC.java:364)",
+];
+
+fn get_tlc_frames() -> String {
+    TLC_CALLERS
+        .iter()
+        .map(|frame| format!("\tat {frame}\n"))
+        .collect()
+}
+
+// TLC at d8fb231 prints these: genIdToSelector reads the IdPrefix of a DEF clause entry with
+// arguments after it as one IdPrefixElement, and throws where it has other than two or three.
+#[test]
+fn prints_the_stack_trace_of_an_abort_on_a_def_entry_with_arguments_after_a_prefix() {
+    let cases = [
+        (
+            "abort-steps",
+            "---- MODULE Main ----\n---- MODULE Inner ----\nB(x) == 2\n====\nI(y) == INSTANCE Inner\nTHEOREM TRUE BY DEF B(1), Z\nTHEOREM TRUE\n<1>1. TRUE\n  <2>1. TRUE BY DEF I(1)!B(1)\n  <2> QED OBVIOUS\n<1> QED OBVIOUS\n====\n",
+            "Parsing file Main File\nSemantic processing of module Main\nFatal errors in semantic processing of TLA spec Main\nnull\nStack trace for exception:\n\nline 9, col 21 to line 9, col 25 of module Main\n\nInternal error: IdPrefixElement has other than 2 or 3 heirs.\n\tat tla2sany.semantic.Errors.addMessage(Errors.java:166)\n\tat tla2sany.semantic.Generator.genIdToSelector(Generator.java:557)\n\tat tla2sany.semantic.Generator.generateUseOrHide(Generator.java:6680)\n\tat tla2sany.semantic.Generator.generateLeafProof(Generator.java:6509)\n\tat tla2sany.semantic.Generator.generateProof(Generator.java:5787)\n\tat tla2sany.semantic.Generator.generateProof(Generator.java:6399)\n\tat tla2sany.semantic.Generator.generateProof(Generator.java:6399)\n\tat tla2sany.semantic.Generator.processTheorem(Generator.java:5719)\n\tat tla2sany.semantic.Generator.generateModule(Generator.java:2277)\n\tat tla2sany.semantic.Generator.generate(Generator.java:2166)\n\tat tla2sany.drivers.SANY.frontEndSemanticAnalysis(SANY.java:452)\n\tat tla2sany.drivers.SANY.parse(SANY.java:196)\n{TLC_FRAMES}Semantic errors detected before the unexpected exception:\n\n*** Errors: 7\n\nline 6, col 21 to line 6, col 24 of module Main\n\nWas expecting a GeneralId.\n\n\nline 6, col 22 to line 6, col 24 of module Main\n\nSelector `!(...)' should not have argument(s).\n\n\nline 6, col 21 to line 6, col 24 of module Main\n\nDEF clause entry should describe a defined operator.\n\n\nline 6, col 27 to line 6, col 27 of module Main\n\nUnknown operator: `Z'.\n\n\nline 6, col 27 to line 6, col 27 of module Main\n\nDEF clause entry should describe a defined operator.\n\n\nline 6, col 14 to line 6, col 27 of module Main\n\nEmpty BY\n\n\nline 9, col 21 to line 9, col 25 of module Main\n\nInternal error: IdPrefixElement has other than 2 or 3 heirs.\n\n\n\n",
+        ),
+        (
+            "abort-inner",
+            "---- MODULE Main ----\n---- MODULE Outer ----\n---- MODULE Inner ----\nB(x) == 2\n====\nI == INSTANCE Inner\nTHEOREM TRUE\n<1> USE DEF I!B!C!D!E(1)\n<1> QED OBVIOUS\n====\n====\n",
+            "Parsing file Main File\nSemantic processing of module Main\nFatal errors in semantic processing of TLA spec Main\nnull\nStack trace for exception:\n\nline 8, col 13 to line 8, col 20 of module Main\n\nInternal error: IdPrefixElement has other than 2 or 3 heirs.\n\tat tla2sany.semantic.Errors.addMessage(Errors.java:166)\n\tat tla2sany.semantic.Generator.genIdToSelector(Generator.java:557)\n\tat tla2sany.semantic.Generator.generateUseOrHide(Generator.java:6680)\n\tat tla2sany.semantic.Generator.generateProof(Generator.java:6014)\n\tat tla2sany.semantic.Generator.processTheorem(Generator.java:5719)\n\tat tla2sany.semantic.Generator.generateModule(Generator.java:2277)\n\tat tla2sany.semantic.Generator.generateModule(Generator.java:2246)\n\tat tla2sany.semantic.Generator.generate(Generator.java:2166)\n\tat tla2sany.drivers.SANY.frontEndSemanticAnalysis(SANY.java:452)\n\tat tla2sany.drivers.SANY.parse(SANY.java:196)\n{TLC_FRAMES}Semantic errors detected before the unexpected exception:\n\n*** Errors: 1\n\nline 8, col 13 to line 8, col 20 of module Main\n\nInternal error: IdPrefixElement has other than 2 or 3 heirs.\n\n\n\n",
+        ),
+        (
+            "abort-hide",
+            "---- MODULE Main ----\nA == lab :: 1\nHIDE DEF A!lab(1)\n====\n",
+            "Parsing file Main File\nSemantic processing of module Main\nFatal errors in semantic processing of TLA spec Main\nnull\nStack trace for exception:\n\nline 3, col 10 to line 3, col 11 of module Main\n\nInternal error: IdPrefixElement has other than 2 or 3 heirs.\n\tat tla2sany.semantic.Errors.addMessage(Errors.java:166)\n\tat tla2sany.semantic.Generator.genIdToSelector(Generator.java:557)\n\tat tla2sany.semantic.Generator.generateUseOrHide(Generator.java:6680)\n\tat tla2sany.semantic.Generator.generateModule(Generator.java:2287)\n\tat tla2sany.semantic.Generator.generate(Generator.java:2166)\n\tat tla2sany.drivers.SANY.frontEndSemanticAnalysis(SANY.java:452)\n\tat tla2sany.drivers.SANY.parse(SANY.java:196)\n{TLC_FRAMES}Semantic errors detected before the unexpected exception:\n\n*** Errors: 1\n\nline 3, col 10 to line 3, col 11 of module Main\n\nInternal error: IdPrefixElement has other than 2 or 3 heirs.\n\n\n\n",
+        ),
+    ];
+    for (name, source, expected) in cases {
+        let report = get_tlc_report(name, source).expect("a text");
+        assert_eq!(
+            report.text,
+            expected.replace("{TLC_FRAMES}", &get_tlc_frames()),
+            "{name}"
+        );
+        assert!(report.is_failed && report.is_aborted, "{name}");
+        assert!(
+            report.exception.is_none() && report.report.is_none(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn declines_an_abort_for_a_program_whose_java_frames_are_unknown() {
+    let source = "---- MODULE Main ----\nA == lab :: 1\nHIDE DEF A!lab(1)\n====\n";
+    assert!(matches!(
+        get_report("unknown-frames", source),
+        Err(FrontError::NotYet(reason)) if reason.contains("Java frames")
+    ));
+}
+
+// Two or three IdPrefixElements genIdToSelector reads as selectors, the second as the first's
+// arguments; an IdPrefixElement with arguments before a name without them is a GeneralId.
+#[test]
+fn reports_a_def_entry_with_arguments_after_two_or_three_prefix_elements() {
+    let report = get_tlc_report(
+        "prefix-elements",
+        "---- MODULE Main ----\n---- MODULE Inner ----\nB(x) == 2\n====\nI(y) == INSTANCE Inner\nTHEOREM TRUE BY DEF I(1)!B!C(1), I!B!C!D(1), I(1)!B\n====\n",
+    )
+    .expect("a text");
+    assert_eq!(
+        report.text,
+        "Parsing file Main File\nSemantic processing of module Main\nSemantic errors:\n\n*** Errors: 11\n\nline 6, col 21 to line 6, col 31 of module Main\n\nWas expecting a GeneralId.\n\n\nline 6, col 21 to line 6, col 25 of module Main\n\nUnexpected token found.\n\n\nline 6, col 21 to line 6, col 25 of module Main\n\nNeed name or step number here, not `N_IdPrefixElement'.\n\n\nline 6, col 21 to line 6, col 31 of module Main\n\nDEF clause entry should describe a defined operator.\n\n\nline 6, col 34 to line 6, col 43 of module Main\n\nWas expecting a GeneralId.\n\n\nline 6, col 34 to line 6, col 35 of module Main\n\nUnexpected token found.\n\n\nline 6, col 34 to line 6, col 35 of module Main\n\nSelector `N_IdPrefixElement' should not have argument(s).\n\n\nline 6, col 34 to line 6, col 43 of module Main\n\nDEF clause entry should describe a defined operator.\n\n\nline 6, col 46 to line 6, col 46 of module Main\n\nSelector `I' should not have argument(s).\n\n\nline 6, col 46 to line 6, col 51 of module Main\n\nDEF clause entry should describe a defined operator.\n\n\nline 6, col 14 to line 6, col 51 of module Main\n\nEmpty BY\n\n\n"
+    );
+    assert!(report.is_failed && !report.is_aborted);
 }

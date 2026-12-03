@@ -14,6 +14,7 @@ use crate::ast::{
     ExpressionKind, Fact, Location, Module, ModuleUnit, Position, Proof, ProofKind, Statement,
     StepBody, SymbolLevel,
 };
+use crate::errors::FrontError;
 use crate::hash::{FastMap, FastSet};
 use crate::levels::TEMPORAL_LEVEL;
 use crate::ordered_map::OrderedMap;
@@ -33,7 +34,7 @@ use crate::sany::source::{
     get_pre_comments, get_range_span, get_span_location, get_token_index, get_token_location,
     is_token, read_sany_text,
 };
-use crate::sany::{Result, SanySpecification, not_yet};
+use crate::sany::{ABORT, Result, SanySpecification, not_yet};
 use crate::sany_parse_error::get_sany_parse_error;
 use crate::tlc_data::SANY_OPERATOR_SYNONYMS;
 
@@ -757,12 +758,13 @@ fn is_operator_argument(argument: &Expr) -> bool {
 
 /// `DefEntryParts`: the parts of a DEF clause entry that isn't a name, as Generator.genIdToSelector
 /// reads them. `last_kind` is the kind of SANY's syntax node for the last part, or for a token its
-/// text.
+/// text, which `has_args` says genIdToSelector gives arguments.
 #[derive(Clone, Debug)]
 struct DefEntryParts {
     has_childless_first_child: Option<bool>,
     last: TokenSpan,
     last_kind: Option<String>,
+    has_args: bool,
 }
 
 fn get_syntax_kind_of(expression: &Expression) -> Option<&'static str> {
@@ -1081,6 +1083,10 @@ struct SpecGenerator {
     builtins: Vec<NodeId>,
     builtins_by_name: FastMap<Name, NodeId>,
     external_modules: FastMap<Name, NodeId>,
+    /// The Java frames of `Generator` the generation is in, outermost first.
+    frames: Vec<&'static str>,
+    /// The stack trace of the AbortException the generator threw, innermost frame first.
+    abort: Option<Vec<&'static str>>,
 }
 
 impl SpecGenerator {
@@ -1112,6 +1118,8 @@ impl SpecGenerator {
             builtins,
             builtins_by_name,
             external_modules: FastMap::default(),
+            frames: Vec::new(),
+            abort: None,
         }
     }
 
@@ -1135,12 +1143,45 @@ impl SpecGenerator {
 
 /// `generateSanySpecification`: builds the semantic graph SANY builds for a specification and its
 /// modules, in the order SANY analyzes them: a module after the modules it extends and
-/// instantiates. SANY always generates the standard modules here.
+/// instantiates. SANY always generates the standard modules here. `NotYet` where the generator
+/// throws an AbortException.
 pub fn generate_sany_specification(
     root_source: &str,
     load_module: &dyn Fn(&str) -> Option<String>,
     options: &GenerationOptions,
 ) -> Result<SanySpecification> {
+    match generate_or_abort(root_source, load_module, options)? {
+        Generation::Specification(specification) => Ok(specification),
+        Generation::Abort(abort) => not_yet(format!(
+            "{ABORT}{}",
+            abort.messages.last().map_or("", |message| &message.text)
+        )),
+    }
+}
+
+pub enum Generation {
+    Specification(SanySpecification),
+    Abort(SanyAbort),
+}
+
+/// An AbortException of SANY's generator, which `SANY.frontEndSemanticAnalysis` prints with its
+/// Java stack trace and the messages so far.
+#[derive(Clone, Debug)]
+pub struct SanyAbort {
+    /// The module the generator throws on, and how many modules it generated before it.
+    pub module: Name,
+    pub generated: usize,
+    /// Every message so far, the exception's last.
+    pub messages: Vec<SanyMessage>,
+    /// The frames from `Errors.addMessage` to `Generator.generate`, innermost first.
+    pub frames: Vec<&'static str>,
+}
+
+pub fn generate_or_abort(
+    root_source: &str,
+    load_module: &dyn Fn(&str) -> Option<String>,
+    options: &GenerationOptions,
+) -> Result<Generation> {
     let mut spec = SpecGenerator::new();
     let mut loader = Loader {
         options,
@@ -1172,7 +1213,9 @@ pub fn generate_sany_specification(
         for &builtin in spec.builtins.iter().rev() {
             add_to_context(&spec.graph, &mut context, builtin);
         }
-        let (module, _) = generate_module(
+        spec.frames
+            .push("tla2sany.semantic.Generator.generate(Generator.java:2166)");
+        let generated = generate_module(
             &mut spec,
             &entry.module,
             &entry.file,
@@ -1180,20 +1223,33 @@ pub fn generate_sany_specification(
             Vec::new(),
             context,
             RecursionState::default(),
-        )?;
+        );
+        spec.frames.pop();
+        let (module, _) = match (generated, spec.abort.take()) {
+            (Err(FrontError::NotYet(reason)), Some(frames)) if reason.starts_with(ABORT) => {
+                return Ok(Generation::Abort(SanyAbort {
+                    module: name,
+                    generated: modules.len(),
+                    messages: spec.messages,
+                    frames,
+                }));
+            }
+            (_, Some(_)) => return not_yet("SANY's generator going on past its AbortException"),
+            (generated, None) => generated?,
+        };
         spec.external_modules.insert(name, module);
         if let Some(on_module) = options.on_module {
             on_module(&mut spec.graph, module, &mut spec.messages);
         }
         modules.push(module);
     }
-    Ok(SanySpecification {
+    Ok(Generation::Specification(SanySpecification {
         root: *modules.last().expect("the root module"),
         graph: spec.graph,
         modules,
         messages: spec.messages,
         builtins: spec.builtins,
-    })
+    }))
 }
 
 #[derive(Clone, Debug)]
@@ -1313,7 +1369,10 @@ impl<'a> ModuleGenerator<'a> {
         let file = self.file.clone();
         let contexts = self.symbol_table.contexts.clone();
         let state = std::mem::take(&mut self.state);
-        let (module, state) = generate_module(
+        self.spec
+            .frames
+            .push("tla2sany.semantic.Generator.generateModule(Generator.java:2246)");
+        let generated = generate_module(
             self.spec,
             ast,
             &file,
@@ -1321,9 +1380,37 @@ impl<'a> ModuleGenerator<'a> {
             contexts,
             Context::default(),
             state,
-        )?;
+        );
+        self.spec.frames.pop();
+        let (module, state) = generated?;
         self.state = state;
         Ok(module)
+    }
+
+    /// Runs `generate` as `Generator` runs it from the Java frame `frame`, the caller's method and
+    /// the line of its call.
+    fn in_frame<T>(
+        &mut self,
+        frame: &'static str,
+        generate: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.spec.frames.push(frame);
+        let generated = generate(self);
+        self.spec.frames.pop();
+        generated
+    }
+
+    /// `throw errors.addMessage(...)` in the Java frame `frame`: the error, and the AbortException
+    /// that ends SANY's generator.
+    fn abort<T>(&mut self, frame: &'static str, location: &SanyLocation, text: &str) -> Result<T> {
+        self.add_error(location, text);
+        let mut frames = vec![
+            "tla2sany.semantic.Errors.addMessage(Errors.java:166)",
+            frame,
+        ];
+        frames.extend(self.spec.frames.iter().rev());
+        self.spec.abort = Some(frames);
+        not_yet(format!("{ABORT}{text}"))
     }
 
     fn add_error(&mut self, location: &SanyLocation, text: impl Into<String>) {

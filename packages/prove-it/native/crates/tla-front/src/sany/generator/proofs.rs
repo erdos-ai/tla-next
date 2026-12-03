@@ -156,6 +156,7 @@ impl ModuleGenerator<'_> {
             has_childless_first_child,
             last: span,
             last_kind: self.get_syntax_kind(operand, span),
+            has_args: false,
         }
     }
 
@@ -172,6 +173,7 @@ impl ModuleGenerator<'_> {
                     end: index,
                 },
                 last_kind: Some(last_kind),
+                has_args: false,
             };
         let after_first = TokenSpan {
             start: span.start + 1,
@@ -232,11 +234,27 @@ impl ModuleGenerator<'_> {
             }
             ExpressionKind::Apply { operator, args, .. } => {
                 let kind = self.get_application_kind(expression, span);
-                if kind == "N_OpApplication" {
-                    return (!operator.contains('!')).then(|| DefEntryParts {
+                if kind == "N_OpApplication" && !operator.contains('!') {
+                    return Some(DefEntryParts {
                         has_childless_first_child: Some(true),
                         last: after_first,
                         last_kind: Some("N_OpArgs".to_owned()),
+                        has_args: true,
+                    });
+                }
+                // genIdToSelector reads the IdPrefix of `A!B!C(1)` as the GeneralId's first
+                // part, and its first IdPrefixElement as a selector, with the second as the
+                // selector's arguments where there's a third.
+                if kind == "N_OpApplication" {
+                    let ends = self.get_id_prefix_ends(expression).ok().flatten()?;
+                    return matches!(ends.len(), 2 | 3).then(|| DefEntryParts {
+                        has_childless_first_child: Some(true),
+                        last: TokenSpan {
+                            start: span.start,
+                            end: ends[0],
+                        },
+                        last_kind: Some("N_IdPrefixElement".to_owned()),
+                        has_args: ends.len() == 3,
                     });
                 }
                 if kind == "N_PrefixExpr" {
@@ -258,6 +276,40 @@ impl ModuleGenerator<'_> {
         }
     }
 
+    /// The `!` ending each IdPrefixElement of a DEF clause entry SANY parses as an OpApplication of
+    /// a GeneralId with an IdPrefix, as `A!B(1)`, or `None` for another entry.
+    pub(super) fn get_id_prefix_ends(&self, expression: &Expr) -> Result<Option<Vec<usize>>> {
+        let span = self.get_operand_span(expression);
+        let ExpressionKind::Apply { operator, .. } = &expression.kind else {
+            return Ok(None);
+        };
+        if !operator.contains('!')
+            || self.get_application_kind(expression, span) != "N_OpApplication"
+        {
+            return Ok(None);
+        }
+        let Some(items) = get_selector_items(expression) else {
+            return Ok(None);
+        };
+        if items.last().is_none_or(|item| item.args.is_none()) {
+            return Ok(None);
+        }
+        let mut depth = 0usize;
+        let mut ends = Vec::new();
+        for index in span.start..=span.end {
+            match &*self.file.tokens[index].text {
+                "(" | "[" | "{" | "<<" => depth += 1,
+                ")" | "]" | "}" | ">>" | ">>_" | "]_" => depth = depth.saturating_sub(1),
+                "!" if depth == 0 => ends.push(index),
+                _ => {}
+            }
+        }
+        if ends.is_empty() || ends.len() + 1 != items.len() {
+            return not_yet_unlinkable("a DEF clause entry whose IdPrefix the port doesn't place");
+        }
+        Ok(Some(ends))
+    }
+
     pub(super) fn report_def_entry(&mut self, expression: &Expr) -> bool {
         let span = self.get_operand_span(expression);
         let is_name = matches!(
@@ -273,6 +325,7 @@ impl ModuleGenerator<'_> {
             has_childless_first_child: Some(has_childless_first_child),
             last,
             last_kind: Some(last_kind),
+            has_args,
         }) = self.get_def_entry_parts(expression, span)
         else {
             return false;
@@ -282,13 +335,20 @@ impl ModuleGenerator<'_> {
         if has_childless_first_child {
             self.add_error(&location, "Was expecting a GeneralId.");
         }
-        if last_kind == "N_OpArgs" {
+        if last_kind != "N_OpArgs" {
+            self.add_error(&last_location, "Unexpected token found.");
+        }
+        if has_args {
+            let selector = if last_kind == "N_OpArgs" {
+                "!(...)"
+            } else {
+                &last_kind
+            };
             self.add_error(
                 &last_location,
-                "Selector `!(...)' should not have argument(s).",
+                format!("Selector `{selector}' should not have argument(s)."),
             );
         } else {
-            self.add_error(&last_location, "Unexpected token found.");
             self.add_error(
                 &last_location,
                 format!("Need name or step number here, not `{last_kind}'."),
@@ -311,19 +371,25 @@ impl ModuleGenerator<'_> {
                 }
                 Fact::Expression(expression) => expression,
             };
-            // `genIdToSelector` takes an entry with arguments after an identifier prefix, as
-            // `A!B(1)`, for a GeneralId whose prefix node it reads as an IdPrefixElement: with
-            // one prefix element it throws an AbortException (`Internal error: IdPrefixElement
-            // has other than 2 or 3 heirs.`), which SANY prints with its Java stack trace, and
-            // with more it reads the elements as selectors they aren't.
-            if let ExpressionKind::Apply { operator, args, .. } = &expression.kind
-                && operator.contains('!')
-                && !args.is_empty()
-                && self.get_application_kind(expression, self.get_operand_span(expression))
-                    == "N_OpApplication"
+            // genIdToSelector reads the IdPrefix of an entry with arguments after it, as
+            // `A!B(1)`, as one IdPrefixElement, and throws where it has other than two or three.
+            if let Some(ends) = self.get_id_prefix_ends(expression)?
+                && !matches!(ends.len(), 2 | 3)
             {
-                return not_yet_unlinkable(
-                    "a DEF clause entry with arguments after an identifier prefix, which SANY ends on with an internal error",
+                let span = TokenSpan {
+                    start: self.get_operand_span(expression).start,
+                    end: ends[ends.len() - 1],
+                };
+                let location = get_span_location(&self.file, span);
+                return self.in_frame(
+                    "tla2sany.semantic.Generator.generateUseOrHide(Generator.java:6680)",
+                    |generator| {
+                        generator.abort(
+                            "tla2sany.semantic.Generator.genIdToSelector(Generator.java:557)",
+                            &location,
+                            "Internal error: IdPrefixElement has other than 2 or 3 heirs.",
+                        )
+                    },
                 );
             }
             if self.report_def_entry(expression) {
@@ -651,8 +717,15 @@ impl ModuleGenerator<'_> {
                 ..
             } => {
                 self.check_keyword_only(*is_only, facts, defs, &location);
-                let facts = self.generate_facts(facts)?;
-                let defs = self.generate_defs(defs)?;
+                let (facts, defs) = self.in_frame(
+                    "tla2sany.semantic.Generator.generateLeafProof(Generator.java:6509)",
+                    |generator| {
+                        Ok((
+                            generator.generate_facts(facts)?,
+                            generator.generate_defs(defs)?,
+                        ))
+                    },
+                )?;
                 // SANY reads a BY proof's facts and definitions from the UseOrHideNode it makes of
                 // them.
                 self.spec.get_uid();
@@ -781,7 +854,10 @@ impl ModuleGenerator<'_> {
 
     pub(super) fn generate_proof(&mut self, proof: &Proof) -> Result<NodeId> {
         let ProofKind::Steps { level, steps } = &proof.kind else {
-            return self.generate_leaf_proof(proof);
+            return self.in_frame(
+                "tla2sany.semantic.Generator.generateProof(Generator.java:5787)",
+                |generator| generator.generate_leaf_proof(proof),
+            );
         };
         let file = self.file.clone();
         self.symbol_table
@@ -908,7 +984,12 @@ impl ModuleGenerator<'_> {
             let step_proof = step
                 .proof
                 .as_ref()
-                .map(|proof| self.generate_proof(proof))
+                .map(|proof| {
+                    self.in_frame(
+                        "tla2sany.semantic.Generator.generateProof(Generator.java:6399)",
+                        |generator| generator.generate_proof(proof),
+                    )
+                })
                 .transpose()?;
             if is_scoped {
                 self.pop_local_context()?;
@@ -1013,7 +1094,10 @@ impl ModuleGenerator<'_> {
                 )))
             }
             StepBody::UseOrHide(use_or_hide) => {
-                let node = self.generate_use_or_hide(use_or_hide)?;
+                let node = self.in_frame(
+                    "tla2sany.semantic.Generator.generateProof(Generator.java:6014)",
+                    |generator| generator.generate_use_or_hide(use_or_hide),
+                )?;
                 if let NodeKind::UseOrHide(use_or_hide) = &mut self.spec.graph.node_mut(node).kind {
                     use_or_hide.location = get_span_location(&self.file, step_span);
                 }
@@ -1178,7 +1262,12 @@ impl ModuleGenerator<'_> {
         let proof = theorem
             .proof
             .as_ref()
-            .map(|proof| self.generate_proof(proof))
+            .map(|proof| {
+                self.in_frame(
+                    "tla2sany.semantic.Generator.processTheorem(Generator.java:5719)",
+                    |generator| generator.generate_proof(proof),
+                )
+            })
             .transpose()?;
         if assume_prove.is_some() {
             self.pop_local_context()?;

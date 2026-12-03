@@ -9,7 +9,7 @@ use crate::ast::Name;
 use crate::environment::ModuleMessages;
 use crate::errors::FrontError;
 use crate::errors::SanyError;
-use crate::sany::generator::{GenerationOptions, generate_sany_specification};
+use crate::sany::generator::{Generation, GenerationOptions, SanyAbort, generate_or_abort};
 use crate::sany::levels::{LevelCheck, check_module_levels};
 use crate::sany::linter::lint_sany_module;
 use crate::sany::nodes::{Graph, NodeId, SanyMessage, format_sany_location};
@@ -29,6 +29,19 @@ pub enum Generated {
     Declined(String),
     /// How many modules the generator saw before the one it throws on, and the exception's text.
     Exception(usize, String),
+    Abort(GeneratorAbort),
+}
+
+/// An AbortException of SANY's generator, after no message of the modules before the one it
+/// throws on.
+pub struct GeneratorAbort {
+    /// The index in the order of the module the generator throws on.
+    pub index: usize,
+    /// The messages so far, the last of the errors the exception's.
+    pub errors: Vec<SanyError>,
+    pub warnings: Vec<SanyError>,
+    /// The frames from `Errors.addMessage` to `Generator.generate`, innermost first.
+    pub frames: Vec<&'static str>,
 }
 
 const PROVEN_MESSAGES: &[&str] = &[
@@ -416,7 +429,7 @@ pub fn get_generator_messages(
         }
         ends.borrow_mut().push(messages.len());
     };
-    let generated = generate_sany_specification(
+    let generated = generate_or_abort(
         source,
         load_module,
         &GenerationOptions {
@@ -432,6 +445,8 @@ pub fn get_generator_messages(
         },
     );
     let specification = match generated {
+        Ok(Generation::Specification(specification)) => specification,
+        Ok(Generation::Abort(abort)) => return get_abort(abort, &ends.into_inner(), order),
         Err(FrontError::NotYet(reason)) if reason.starts_with(EXCEPTION) => {
             return Ok(Generated::Exception(
                 ends.into_inner().len(),
@@ -441,7 +456,7 @@ pub fn get_generator_messages(
         Err(FrontError::NotYet(reason)) if reason.starts_with(UNLINKABLE) => {
             return Ok(Generated::Declined(reason[UNLINKABLE.len()..].to_owned()));
         }
-        generated => generated?,
+        Err(error) => return Err(error),
     };
     let names: Vec<&Name> = specification
         .modules
@@ -501,6 +516,47 @@ pub fn get_generator_messages(
         Some(message) => Generated::Unproven(messages, lints, message),
         None => Generated::Messages(messages, lints),
     })
+}
+
+fn get_abort(abort: SanyAbort, ends: &[usize], order: &[Name]) -> Result<Generated> {
+    if ends.len() != abort.generated || order.get(abort.generated) != Some(&abort.module) {
+        return not_yet("SANY's generator aborting on a module out of SANY's order");
+    }
+    if ends.last().is_some_and(|&end| end > 0) {
+        return Ok(Generated::Declined(
+            "SANY's messages of a module before the one its generator aborts on".to_owned(),
+        ));
+    }
+    let (thrown, before) = abort
+        .messages
+        .split_last()
+        .expect("the exception's message");
+    if let Some(message) = before
+        .iter()
+        .find(|message| !PROVEN_MESSAGES.contains(&get_message_shape(&message.text).as_str()))
+    {
+        return Ok(Generated::Declined(format!(
+            "SANY's messages before its generator's abort, one of whose messages no recording shows: {}",
+            message.text.lines().next().unwrap_or_default()
+        )));
+    }
+    if thrown.is_warning {
+        return not_yet("an AbortException of SANY's generator for a warning");
+    }
+    let get_messages = |is_warning: bool| {
+        abort
+            .messages
+            .iter()
+            .filter(|message| message.is_warning == is_warning)
+            .map(get_sany_error)
+            .collect()
+    };
+    Ok(Generated::Abort(GeneratorAbort {
+        index: abort.generated,
+        errors: get_messages(false),
+        warnings: get_messages(true),
+        frames: abort.frames,
+    }))
 }
 
 #[cfg(test)]

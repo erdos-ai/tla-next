@@ -373,6 +373,7 @@ pub fn resolve_files(args: &[String], given: &str, request: &str, host: &dyn Hos
         appended: "",
         runtime: Default::default(),
         lint_codes: Default::default(),
+        sany_callers: None,
     };
     match FileDescriber::new(&files, host).describe(name, origin) {
         Ok(text) => Resolved::Text(text),
@@ -541,6 +542,7 @@ mod tests {
             appended: "",
             runtime: Default::default(),
             lint_codes: Default::default(),
+            sany_callers: None,
         };
         FileDescriber::new(&files, host).describe(name, origin)
     }

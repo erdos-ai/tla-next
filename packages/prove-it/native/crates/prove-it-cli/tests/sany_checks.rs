@@ -4,7 +4,7 @@
 //! `ModuleNode.levelCheck` checks again with the applications' levels of the second pass; a
 //! theorem with a labeled goal, whose LabelNode keeps the level field TheoremNode.levelCheck reads
 //! at constant; and a DEF entry with arguments after an identifier prefix, which `genIdToSelector`
-//! ends on with an internal error and its Java stack trace, which the binary declines.
+//! ends on with an internal error and its Java stack trace.
 //! Full outputs were recorded with TLC d8fb231 and JDK 21.0.13+9.
 
 mod common;

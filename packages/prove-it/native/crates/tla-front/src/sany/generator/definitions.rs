@@ -1157,11 +1157,17 @@ impl ModuleGenerator<'_> {
                 }
                 ModuleUnit::Theorem(theorem) => {
                     self.check_recursive_section(&theorem.location, "A THEOREM");
-                    self.process_theorem(theorem)?;
+                    self.in_frame(
+                        "tla2sany.semantic.Generator.generateModule(Generator.java:2277)",
+                        |generator| generator.process_theorem(theorem),
+                    )?;
                 }
                 ModuleUnit::Use(use_or_hide) => {
                     self.check_recursive_section(&use_or_hide.location, "A USE or HIDE");
-                    let node = self.generate_use_or_hide(use_or_hide)?;
+                    let node = self.in_frame(
+                        "tla2sany.semantic.Generator.generateModule(Generator.java:2287)",
+                        |generator| generator.generate_use_or_hide(use_or_hide),
+                    )?;
                     self.spec
                         .graph
                         .module_mut(self.module)

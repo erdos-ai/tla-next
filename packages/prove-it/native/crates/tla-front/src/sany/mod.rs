@@ -27,6 +27,11 @@ pub const GENERATOR_EXCEPTION: &str = "util.WrongInvocationException: Defined mo
 /// `SANY.parse` prints as its text: the rest of the reason.
 pub const EXCEPTION: &str = "SANY's generator throws: ";
 
+/// What starts the reason of a `NotYet` for an AbortException of SANY's generator, which
+/// `SANY.frontEndSemanticAnalysis` prints with its Java stack trace: the rest of the reason is
+/// the exception's message.
+pub const ABORT: &str = "SANY's generator aborts: ";
+
 /// The exception SANY's generator throws, printed as `SANY.parse` prints it where the generator
 /// throws on the root module.
 pub fn generator_exception<T>(text: impl std::fmt::Display) -> Result<T> {

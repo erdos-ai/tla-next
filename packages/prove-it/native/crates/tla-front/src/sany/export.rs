@@ -39,6 +39,12 @@ pub fn export_xml(
             is_xml_export: true,
             lint_codes: Default::default(),
             phases: Default::default(),
+            sany_callers: Some(&[
+                "tla2sany.xml.XMLExporter.parseSpec(XMLExporter.java:250)",
+                "tla2sany.xml.XMLExporter.moduleToXML(XMLExporter.java:219)",
+                "tla2sany.xml.XMLExporter.run(XMLExporter.java:130)",
+                "tla2sany.xml.XMLExporter.main(XMLExporter.java:116)",
+            ]),
         },
     )?;
     // XMLExporter then prints the exception's Java stack trace, which isn't written.

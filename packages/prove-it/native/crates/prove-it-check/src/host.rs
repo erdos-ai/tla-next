@@ -47,6 +47,9 @@ pub struct Files<'a> {
     pub runtime: tla_front::model::RuntimeOptions<'a>,
     /// What -suppressMessages and -messagesAsErrors make of SANY's linter's warnings.
     pub lint_codes: tla_front::report::LintCodes,
+    /// The Java frames below `SANY.parse` of the program that runs SANY
+    /// (`ReportOptions::sany_callers`).
+    pub sany_callers: Option<&'a [&'a str]>,
 }
 
 /// The path TLC prints for the file it parses a module from, by the module's name and origin.

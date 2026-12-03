@@ -66,6 +66,7 @@ pub(super) fn validate(
                 is_xml_export: true,
                 lint_codes: Default::default(),
                 phases: Default::default(),
+                sany_callers: None,
             },
         )
         .is_ok_and(|report| report.is_failed && !report.is_parse_failed)

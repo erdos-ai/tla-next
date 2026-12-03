@@ -95,6 +95,7 @@ fn write_sany_text(arguments: &[HostValue]) -> HookResult {
         is_xml_export: false,
         lint_codes: Default::default(),
         phases: Default::default(),
+        sany_callers: None,
     };
     let name = file_name.as_deref().unwrap_or(&root);
     let standard = source

@@ -2573,6 +2573,7 @@ mod configuration_table_unlinked_footprint_tests {
                 is_xml_export: false,
                 lint_codes: Default::default(),
                 phases: Default::default(),
+                sany_callers: None,
             },
         )
         .unwrap();
@@ -2680,6 +2681,7 @@ mod pinned_standard_source_prefix_tests {
                 is_xml_export: false,
                 lint_codes: Default::default(),
                 phases: Default::default(),
+                sany_callers: None,
             },
         )
         .unwrap();

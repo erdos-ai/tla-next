@@ -1906,6 +1906,41 @@ fn tlc_metadir_error(printer: &mut Printer<'_>, message: &str) -> i32 {
     1
 }
 
+/// The Java frames of tlc2.TLC below its call of `SANY.parse`, which SANY prints in the stack
+/// trace of its generator's AbortException: `TLC.process` creates the FastTool on another line
+/// for -simulate. TLCServer's are unknown.
+fn get_sany_callers(args: &Parsed) -> Option<&'static [&'static str]> {
+    const MODEL_CHECKING: &[&str] = &[
+        "tlc2.tool.impl.SpecProcessor.processSpec(SpecProcessor.java:431)",
+        "tlc2.tool.impl.SpecProcessor.<init>(SpecProcessor.java:201)",
+        "tlc2.tool.impl.Spec.<init>(Spec.java:111)",
+        "tlc2.tool.impl.Tool.<init>(Tool.java:212)",
+        "tlc2.tool.impl.Tool.<init>(Tool.java:202)",
+        "tlc2.tool.impl.Tool.<init>(Tool.java:187)",
+        "tlc2.tool.impl.FastTool.<init>(FastTool.java:62)",
+        "tlc2.TLC.process(TLC.java:1400)",
+        "tlc2.TLC.main(TLC.java:364)",
+    ];
+    const SIMULATION: &[&str] = &[
+        "tlc2.tool.impl.SpecProcessor.processSpec(SpecProcessor.java:431)",
+        "tlc2.tool.impl.SpecProcessor.<init>(SpecProcessor.java:201)",
+        "tlc2.tool.impl.Spec.<init>(Spec.java:111)",
+        "tlc2.tool.impl.Tool.<init>(Tool.java:212)",
+        "tlc2.tool.impl.Tool.<init>(Tool.java:202)",
+        "tlc2.tool.impl.Tool.<init>(Tool.java:187)",
+        "tlc2.tool.impl.FastTool.<init>(FastTool.java:62)",
+        "tlc2.TLC.process(TLC.java:1375)",
+        "tlc2.TLC.main(TLC.java:364)",
+    ];
+    if args.distributed {
+        None
+    } else if args.has("-simulate") {
+        Some(SIMULATION)
+    } else {
+        Some(MODEL_CHECKING)
+    }
+}
+
 fn check_spec(
     spec_path: &str,
     main_file: &str,
@@ -2689,6 +2724,7 @@ fn check_spec(
                         .get_sany_codes("-messagesAsErrors")
                         .contains(&tla_front::report::RECORD_FIELD_NAME_CLASH),
                 },
+                sany_callers: get_sany_callers(args),
             },
             printer.host,
             printer.is_tool,

@@ -22,6 +22,13 @@ const SEMANTIC_FAILURE: i32 = 4;
 
 const VERSION: &str = "Version 2.2 created 08 July 2020";
 
+/// The Java frames of SANY's command line below its call of `SANY.parse`.
+const SANY_CALLERS: &[&str] = &[
+    "tla2sany.drivers.SANY.SANYmain0(SANY.java:746)",
+    "tla2sany.drivers.SANY.SANYmain(SANY.java:600)",
+    "tla2sany.SANY.main(SANY.java:12)",
+];
+
 /// The switches SANYmain0 reads before the first file name. Each of -s, -l, -g and -d toggles its
 /// phase, so that naming one twice turns it back.
 #[derive(Default)]
@@ -301,6 +308,7 @@ fn check_file(
         appended: "",
         runtime: Default::default(),
         lint_codes,
+        sany_callers: None,
     };
     let describe = host.get_file_describer(&files);
     let module_directories: Vec<&Path> = std::iter::once(Path::new("."))
@@ -329,6 +337,7 @@ fn check_file(
         is_xml_export: false,
         lint_codes,
         phases,
+        sany_callers: Some(SANY_CALLERS),
     };
     let sany = match &source {
         Some(source) => get_sany_text_of(
@@ -351,9 +360,10 @@ fn check_file(
     if sany.exception.is_some() {
         return Err("the stack trace SANY prints of its generator's exception".to_owned());
     }
-    // SANY.parse ends a failed parse with SanyExitCode.ERROR, and the errors of its semantic
-    // analysis or its linter with OK unless -error-codes asks for the level of the error.
-    let status = if sany.is_parse_failed {
+    // SANY.parse ends a failed parse or its generator's AbortException with SanyExitCode.ERROR,
+    // and the errors of its semantic analysis or its linter with OK unless -error-codes asks for
+    // the level of the error.
+    let status = if sany.is_parse_failed || sany.is_aborted {
         ERROR
     } else if sany.is_failed && switches.has_error_codes {
         SEMANTIC_FAILURE

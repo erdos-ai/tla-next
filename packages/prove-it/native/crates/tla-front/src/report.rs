@@ -21,7 +21,7 @@ use crate::sany::generator::{
     DependencyScope, ModuleDependencies, get_dependencies, get_proof_instances,
     has_let_in_function_bound,
 };
-use crate::sany::messages::{Generated, get_generator_messages};
+use crate::sany::messages::{Generated, GeneratorAbort, get_generator_messages};
 use crate::sany::source::get_unboxed_source;
 use crate::sany_parse_error::{get_sany_174_lexical_error, get_sany_parse_error};
 
@@ -76,6 +76,9 @@ pub struct SanyText {
     /// Whether SANY's parsing phase fails, where `SANY.frontEndParse` throws its ParseException,
     /// rather than its semantic analysis or its linter.
     pub is_parse_failed: bool,
+    /// Whether SANY's generator throws its AbortException, on which `SANY.parse` returns
+    /// `SanyExitCode.ERROR`.
+    pub is_aborted: bool,
 }
 
 /// How the run reads and names the spec's modules.
@@ -100,6 +103,10 @@ pub struct ReportOptions<'a> {
     pub lint_codes: LintCodes,
     /// The phases SANY runs after parsing, which its own command line's -s, -l and -g turn off.
     pub phases: SanyPhases,
+    /// The Java frames below `SANY.parse` of the program that runs SANY, innermost first, which
+    /// SANY prints in the stack trace of its generator's AbortException; `None` where they
+    /// aren't known, which declines a spec SANY's generator aborts on.
+    pub sany_callers: Option<&'a [&'a str]>,
 }
 
 /// `SanySettings`' `doSemanticAnalysis`, `doLevelChecking` and `doLinting`: SANY levels and lints
@@ -200,6 +207,7 @@ struct Loader<'a> {
     is_parse_reported: bool,
     is_failed: bool,
     exception: Option<String>,
+    is_aborted: bool,
     is_binding: bool,
     report: Option<SanyReport>,
     is_warned: bool,
@@ -943,6 +951,7 @@ fn get_root_text(
             report: loader.report,
             is_warned: loader.is_warned,
             is_parse_failed: false,
+            is_aborted: loader.is_aborted,
         }),
         Err(Stop::Front(error)) => Err(error),
         Err(Stop::Rejected) => Ok(SanyText {
@@ -952,6 +961,7 @@ fn get_root_text(
             report: None,
             is_warned: false,
             is_parse_failed: true,
+            is_aborted: false,
         }),
         // SANY.frontEndParse turns a Java exception of its validation of PlusCal into a fatal
         // error, printing the exception and its messages so far, which are warnings here.
@@ -968,6 +978,7 @@ fn get_root_text(
             report: None,
             is_warned: false,
             is_parse_failed: true,
+            is_aborted: false,
         }),
         Err(Stop::Fatal { .. })
             if options.version == TlcVersion::V1_7_4 && !loader.parse_messages.is_empty() =>
@@ -1060,6 +1071,7 @@ fn get_root_text(
                 report,
                 is_warned: false,
                 is_parse_failed: true,
+                is_aborted: false,
             })
         }
     }
@@ -1084,6 +1096,7 @@ fn load_spec<'a>(
         is_parse_reported: false,
         is_failed: false,
         exception: None,
+        is_aborted: false,
         report: None,
         is_warned: false,
         is_binding,
@@ -1107,6 +1120,7 @@ pub fn get_missing_root_text(name: &str, root: &str) -> SanyText {
         report: None,
         is_warned: false,
         is_parse_failed: true,
+        is_aborted: false,
     }
 }
 
@@ -1133,6 +1147,55 @@ fn push_generator_exception(
     loader.lines.push(format!("{exception}\n"));
     loader.is_failed = true;
     loader.exception = Some(exception.to_owned());
+    Ok(())
+}
+
+/// What `SANY.frontEndSemanticAnalysis` prints where its generator throws an AbortException: the
+/// exception with its Java stack trace, and every message so far.
+fn push_generator_abort(
+    loader: &mut Loader,
+    order: &[Rc<str>],
+    root: &Rc<str>,
+    abort: GeneratorAbort,
+) -> Result<()> {
+    let Some(callers) = loader.options.sany_callers else {
+        return Err(not_yet(
+            "the stack trace of SANY's generator abort, for a program whose Java frames aren't known",
+        ));
+    };
+    for name in &order[..=abort.index] {
+        loader.push_progress(format!("Semantic processing of module {name}\n"));
+    }
+    let format_message =
+        |message: &SanyError| format!("{}\n\n{}", message.location, message.message);
+    let thrown = abort.errors.last().expect("the exception's error");
+    let mut text = format!(
+        "Fatal errors in semantic processing of TLA spec {}\nnull\nStack trace for exception:\n\n{}\n",
+        loader.options.file_name.unwrap_or(root),
+        format_message(thrown)
+    );
+    let sany_frames = [
+        "tla2sany.drivers.SANY.frontEndSemanticAnalysis(SANY.java:452)",
+        "tla2sany.drivers.SANY.parse(SANY.java:196)",
+    ];
+    for frame in abort.frames.iter().chain(&sany_frames).chain(callers) {
+        text.push_str(&format!("\tat {frame}\n"));
+    }
+    // Errors.toString lists the errors before the warnings.
+    text.push_str("Semantic errors detected before the unexpected exception:\n\n");
+    for (heading, messages) in [("Errors", &abort.errors), ("Warnings", &abort.warnings)] {
+        if messages.is_empty() {
+            continue;
+        }
+        text.push_str(&format!("*** {heading}: {}\n\n", messages.len()));
+        for message in messages {
+            text.push_str(&format!("{}\n\n\n", format_message(message)));
+        }
+    }
+    text.push('\n');
+    loader.lines.push(text);
+    loader.is_failed = true;
+    loader.is_aborted = true;
     Ok(())
 }
 
@@ -1457,6 +1520,7 @@ fn write_sany_text(loader: &mut Loader, root: &Rc<str>) -> Result<()> {
         Generated::Exception(..) => {
             return Err(not_yet("SANY's generator exception before the root module"));
         }
+        Generated::Abort(abort) => return push_generator_abort(loader, &order, &root, abort),
     };
     let is_linked = messages.iter().all(|module| module.errors.is_empty())
         || link_messages(loader, &order, undecided_link, is_user_module_added)

@@ -7006,6 +7006,7 @@ mod configuration_table_phase_producer_tests {
                 is_xml_export: false,
                 lint_codes: Default::default(),
                 phases: Default::default(),
+                sany_callers: None,
             },
         )
         .unwrap();

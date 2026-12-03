@@ -246,11 +246,9 @@ pub fn read_front(
         let sany = native_sany(
             host.platform(),
             spec_path,
-            files.main_file,
+            files,
             sources.as_ref(),
             &*describe,
-            files.root_extendees,
-            files.lint_codes,
         )
         .map_err(|error| match error {
             FrontError::NotYet(reason) => format!("SANY's report of {reason}"),
@@ -696,12 +694,11 @@ pub(crate) fn view_layout(
 fn native_sany(
     platform: Platform,
     spec_path: &str,
-    main_file: &str,
+    files: &Files,
     sources: Option<&ModelSources>,
     describe_file: &dyn Fn(&str, ModuleOrigin) -> Result<String, String>,
-    root_extendees: &[&str],
-    lint_codes: tla_front::report::LintCodes,
 ) -> Result<SanyText, FrontError> {
+    let main_file = files.main_file;
     let root = get_stem(platform.file_name(spec_path));
     // TLC gives SANY the spec as the command line names it, without .tla, unless it's absolute.
     let file_name = if platform.is_absolute(main_file) {
@@ -715,10 +712,11 @@ fn native_sany(
         file_name,
         load_module: sources.load_module,
         describe_file,
-        root_extendees,
+        root_extendees: files.root_extendees,
         is_xml_export: false,
-        lint_codes,
+        lint_codes: files.lint_codes,
         phases: Default::default(),
+        sany_callers: files.sany_callers,
     };
     get_sany_text_of(root, sources.source, &options)
 }
@@ -810,6 +808,7 @@ mod class_read_order_tests {
             appended: "",
             runtime: Default::default(),
             lint_codes: Default::default(),
+            sany_callers: None,
         };
         let result = read_front(
             "M.tla",
