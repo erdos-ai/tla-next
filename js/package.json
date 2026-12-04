@@ -1,6 +1,6 @@
 {
   "name": "tla-next",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "A dependency-free, fast TLA+ toolkit (TLC, SANY, tlapm, PlusCal, TLATeX) in Rust and WebAssembly",
   "keywords": [
     "formal verification",
