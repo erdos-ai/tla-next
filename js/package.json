@@ -1,15 +1,20 @@
 {
   "name": "tla-next",
   "version": "0.5.0",
-  "description": "A dependency-free, fast TLA+ toolkit (TLC, SANY, tlapm, PlusCal, TLATeX) in Rust and WebAssembly",
+  "description": "A fast, drop-in replacement for TLC and the TLA+ tools, written in Rust. No JVM.",
   "keywords": [
-    "formal verification",
-    "model checker",
+    "distributed-systems",
+    "formal-verification",
+    "model-checking",
+    "pluscal",
+    "rust",
+    "theorem-proving",
     "tla",
     "tla+",
     "tlaplus",
     "tlaps",
-    "tlc"
+    "tlc",
+    "webassembly"
   ],
   "homepage": "https://github.com/erdos-ai/tla-next#readme",
   "bugs": {

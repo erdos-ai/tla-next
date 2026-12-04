@@ -1,6 +1,6 @@
-# Contributing to TLA Next
+# Contributing to `tla-next`
 
-Thank you for contributing to **TLA Next**! Before opening a pull request, read [AGENTS.md](AGENTS.md) for the project's oracle rules, architecture principles, and commit hygiene.
+Thank you for contributing to **`tla-next`**! Before opening a pull request, read [AGENTS.md](AGENTS.md) for the project's oracle rules, architecture principles, and commit hygiene.
 
 ---
 
@@ -52,7 +52,7 @@ CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --locked -p tla-next-cli --test sany
 2. **Upstream TLC & `tlapm` are the oracle.** Never guess TLA+ semantics from memory. Read upstream source and verify against the pinned TLC commit (`TLC_COMMIT` in [`.depot/workflows/benchmark.yml`](.depot/workflows/benchmark.yml)) or pinned `tlapm` commit.
 3. **Byte-for-byte parity or clean decline.** Output must match the reference tool byte for byte or exit cleanly with `tla-next: not native yet: <reason>`. Never weaken a test, recorded output, or `known-differences.json`.
 4. **Rust owns the product.** Keep new model-checking, parsing, tracing, and proving logic in Rust crates; `js/src/` is a thin wrapper over N-API and WebAssembly.
-5. **Measure performance on Depot CI.** Use [`.depot/workflows/compare.yml`](.depot/workflows/compare.yml) or [`benchmark.yml`](.depot/workflows/benchmark.yml) for performance claims.
+5. **Measure performance reproducibly.** Run `js/scripts/bench-suite.ts` (or [`.depot/workflows/compare.yml`](.depot/workflows/compare.yml) / [`benchmark.yml`](.depot/workflows/benchmark.yml) when Depot CI is available) for performance claims.
 
 ---
 
@@ -61,6 +61,6 @@ CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --locked -p tla-next-cli --test sany
 - Conventional commits (`type(scope): summary`), one concern per commit and PR.
 - Short hyphenated branch names (at most three words, no prefix).
 - All local Rust and Bun verification commands pass.
-- Depot `Verification` (16/16 checks) passes on the PR.
-- Front-end, engine, or trace changes also pass Depot `Parity` (`.depot/workflows/parity.yml`).
+- Verification CI checks pass on the PR.
+- Front-end, engine, or trace changes also pass a parity run (`.depot/workflows/parity.yml` or local `bun run conformance`).
 - OS, CLI, packaging, or binding changes also pass GitHub Actions `Platforms` (`.github/workflows/platforms.yml`).

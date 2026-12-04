@@ -1,59 +1,103 @@
-# TLA Next
+# tla-next
 
-A zero-dependency, JVM-free TLA+ toolkit in Rust and WebAssembly by [Erdos](https://github.com/erdos-ai). Drop-in replacement for TLC, SANY, `tlapm`, PlusCal (`pcal.trans`), TLATeX, TLC's REPL, the DAP debugger, and distributed checking — same options, same output byte for byte, **14–16× faster** than Java TLC.
+A fast, drop-in replacement for TLC and the rest of the TLA+ tools, written in Rust. No JVM.
 
-## Install & Usage
+[CLI](https://github.com/erdos-ai/tla-next/blob/main/docs/cli.md) | [JS / WASM](https://github.com/erdos-ai/tla-next/blob/main/docs/library.md) | [Prover](https://github.com/erdos-ai/tla-next/blob/main/docs/prover.md) | [Benchmarks](https://github.com/erdos-ai/tla-next/blob/main/docs/benchmarks.md) | [Architecture](https://github.com/erdos-ai/tla-next/blob/main/docs/architecture.md) | [Releases](https://github.com/erdos-ai/tla-next/releases)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/erdos-ai/tla-next/main/docs/assets/bench-hero-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/erdos-ai/tla-next/main/docs/assets/bench-hero-light.svg" />
+  <img alt="tla-next versus Java TLC: time to model check six specifications on 16 cores, with peak memory" src="https://raw.githubusercontent.com/erdos-ai/tla-next/main/docs/assets/bench-hero-dark.svg" width="100%" />
+</picture>
+
+Across 15 large models, `tla-next` is **20.0×** faster than Java TLC on one core and **16.0×** faster on 16 (geometric mean). One core of `tla-next` is **3.3×** faster than TLC on 16.
+
+## Highlights
+
+- **One binary for the whole toolchain.** TLC, TLAPS (`tlapm`), SANY, PlusCal, TLATeX, the REPL, the debugger, and distributed checking. Same flags, same exit codes, same output.
+- **Checked against TLC.** 777 of 777 conformance specs and 1,466 of 1,470 differential runs match pinned TLC (`d8fb231`) byte for byte. The other 4 depend on the JVM, and `tla-next` says so instead of guessing.
+- **Provers built in.** Zenon, Isabelle/TLA+, SMT, and LS4 are compiled into the binary. Nothing else to install.
+- **A fraction of the memory.** Uses 93 MB–1.5 GB where Java TLC takes 5.5–6.5 GB on the same models.
+- **Zero dependencies.** Rust `std` only, no third-party crates, no runtime npm dependencies.
+- **Runs everywhere.** Native binaries for Linux, macOS, and Windows, a Node and Bun addon, and WebAssembly for the browser.
+
+## Install
 
 ```shell
-bun add -g tla-next
+# Run it without installing
+npx tla-next Spec.tla        # or: bunx tla-next Spec.tla
 
-tla-next Spec.tla                 # TLC model checking (-workers auto, -deadlock, ...)
-tla-next tlapm Module.tla         # Native proof checking (Zenon, Isabelle, SMT, LS4 built in)
-tla-next tla2sany.SANY Mod.tla    # SANY parser & level checker
-tla-next pcal.trans Algo.tla      # PlusCal translator
+# Install the CLI
+npm install -g tla-next      # or: bun add -g tla-next
+
+# Or grab the standalone binary (no Node, Bun, or JVM)
+curl -fsSL https://github.com/erdos-ai/tla-next/releases/latest/download/tla-next-v0.5.0-linux-x64-gnu.tar.gz | tar -xz tla-next
 ```
 
-As a library (Node, Bun, and browser WebAssembly — zero runtime dependencies):
+Prebuilt binaries for Linux, macOS, and Windows are on the [releases page](https://github.com/erdos-ai/tla-next/releases/latest).
+
+## Usage
+
+```shell
+tla-next Spec.tla                 # model check
+tla-next tlapm Proofs.tla         # check TLAPS proofs
+tla-next pcal.trans Algo.tla      # translate PlusCal
+tla-next tla2sany.SANY Spec.tla   # parse and level-check
+```
+
+Scripts that call `java -cp tla2tools.jar ...` keep working: replace that prefix with `tla-next`.
+
+### From JavaScript
+
+The same checker and prover run in-process in Node, Bun, and the browser.
 
 ```ts
-import { check } from "tla-next";
+import { check, prove } from "tla-next";
 
-const result = await check({
+const res = await check({
   source: `---- MODULE Counter ----
 EXTENDS Naturals
 VARIABLE x
 Init == x = 0
 Next == x' = x + 1
-Small == x < 3
+Bounded == x < 3
 ====`,
-  config: "INIT Init\nNEXT Next\nINVARIANT Small",
+  config: "INIT Init\nNEXT Next\nINVARIANT Bounded",
+  workers: 4,
 });
 
-result.status; // "invariant-violation"
-result.violations[0].states.map((s) => s.variables.x.text); // ["0", "1", "2", "3"]
+res.status; // "invariant-violation"
+res.violations[0].states.map((s) => s.variables.x.text); // ["0", "1", "2", "3"]
+
+const proof = await prove({
+  source: "---- MODULE Id ----\nTHEOREM \\A x : x = x\nOBVIOUS\n====",
+});
+proof.obligations[0].status; // "proved"
 ```
 
-## Speed
+## Scaling
 
-Wall-clock median of 5 runs (startup included) on a 4-core AMD EPYC 9R45. Every cell matches TLC's verdict, distinct states, depth, and generated states.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/erdos-ai/tla-next/main/docs/assets/bench-scaling-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/erdos-ai/tla-next/main/docs/assets/bench-scaling-light.svg" />
+  <img alt="Wall time versus core count for tla-next and Java TLC on MongoDB initial sync from 1 to 64 cores" src="https://raw.githubusercontent.com/erdos-ai/tla-next/main/docs/assets/bench-scaling-dark.svg" width="100%" />
+</picture>
 
-| Model | Distinct states | TLC (1w) | TLC (4w) | `tla-next` (1w) | `tla-next` (4w) | vs TLC (4w) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `btree/MCbtree` | 374,727 | 21.32 s | 7.13 s | 0.75 s | **0.28 s** | **25.5×** |
-| `Commit` | 282,251 | 4.26 s | 2.06 s | 0.30 s | **0.12 s** | **17.2×** |
-| `SimpleRegular` | 277,726 | 3.17 s | 1.96 s | 0.47 s | **0.18 s** | **10.9×** |
-| `MCBakery` | 655,200 | 5.93 s | 4.23 s | 0.70 s | **0.45 s** | **9.4×** |
-| `Paxos_MC` | 17,153 | 6.27 s | 2.59 s | 0.59 s | **0.29 s** | **8.9×** |
-| `MCLamportMutex` | 724,274 | 9.13 s | 4.62 s | 1.59 s | **0.73 s** | **6.3×** |
-| `ReadersWriters` (liveness) | 21,527 | 1.73 s | 1.40 s | 0.06 s | **0.06 s** | **23.3×** |
-| `TokenRing` (liveness) | 46,656 | 1.33 s | 1.05 s | 0.09 s | **0.05 s** | **21.0×** |
+Every run starts a fresh process, so startup is included, and each result is checked against TLC: same verdict, same distinct and generated state counts, same depth. On 64 cores, `tla-next` checks MongoDB initial sync (9.6M states) in **1.59 s** — and a single core (**12.3 s**) beats Java TLC on all 64 cores (**16.4 s**). Full tables across 4, 16, and 64 cores and the commands to reproduce them are in [`docs/benchmarks.md`](https://github.com/erdos-ai/tla-next/blob/main/docs/benchmarks.md).
 
-Across the full 18-model suite, `tla-next` is **14.0× faster** than TLC on 1 core and **~16.0× faster** on 4 cores. On 16 cores, `mongodb/MCExactInitialSync` (9.6M distinct states) runs in **3.33 s** using 907 MB RSS vs TLC's 17.71 s and 1,748 MB. Verified against pinned TLC (`d8fb231`): **777/777** conformance models and **1,466/1,470** differential runs match byte for byte (4 known JVM-runtime differences).
+## Compatibility
 
-## Docs
+| Tool | Command | Covers |
+| --- | --- | --- |
+| **TLC** (`tlc2.TLC`) | `tla-next Spec.tla` | BFS, `-simulate`, `-dfid`, liveness, symmetry, `-dumpTrace` |
+| **TLAPS** (`tlapm`) | `tla-next tlapm Module.tla` | Zenon, Isabelle/TLA+, SMT and LS4 in-process, `.tlacache` |
+| **SANY** (`tla2sany.SANY`) | `tla-next tla2sany.SANY Mod.tla` | Parser, level checker, `XMLExporter` |
+| **PlusCal** (`pcal.trans`) | `tla-next pcal.trans Algo.tla` | C-syntax and P-syntax |
+| **REPL and debugger** | `tla-next tlc2.REPL` / `-debugger` | Expression REPL, VS Code debugger (DAP) |
+| **TLATeX and distributed** | `tla-next tla2tex.TLA` / `TLCServer` | LaTeX typesetter, distributed coordinator and workers |
 
-- [CLI Reference](docs/cli.md) · [JS / WASM API](docs/library.md) · [Native Prover](docs/prover.md) · [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [Contributing](CONTRIBUTING.md)
+## Credits and license
 
-## Credits & License
+Forked from [tla-ts](https://github.com/aidenybai/tla-ts) by Aiden Bai. Semantics follow upstream [TLC and SANY](https://github.com/tlaplus/tlaplus) and [`tlapm`](https://github.com/tlaplus/tlapm); the provers are Rust ports of Zenon, Isabelle/TLA+, Z3, and LS4.
 
-Originally forked from [tla-ts](https://github.com/aidenybai/tla-ts) by Aiden Bai; semantics follow TLC, SANY, and `tlapm`, with built-in Rust ports of Zenon, Isabelle/TLA+, Z3, and LS4. MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+MIT. Four files ported from OCaml are LGPL-2.1 with the OCaml linking exception. See [LICENSE](https://github.com/erdos-ai/tla-next/blob/main/LICENSE) and [THIRD_PARTY_NOTICES.md](https://github.com/erdos-ai/tla-next/blob/main/THIRD_PARTY_NOTICES.md).
