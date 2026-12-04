@@ -1,12 +1,12 @@
 # Third-party notices
 
-Prove It is distributed under the MIT license in `LICENSE`, except seven files ported from OCaml, which keep OCaml's license (see OCaml below). It is derived from [tla-ts](https://github.com/aidenybai/tla-ts) by Aiden Bai, whose copyright notice `LICENSE` carries, and `native/crates/prove-it-cli/tests/upstream-tlapm/` holds cases of its tlapm conformance suite as they are (`packages/conformance/test/tlapm` at 0341dbe5). It includes or is ported from the projects below. Each project's notice and license follow.
+TLA Next is distributed under the MIT license in `LICENSE`, except four files ported from OCaml, which keep OCaml's license (see OCaml below). It is derived from [tla-ts](https://github.com/aidenybai/tla-ts) by Aiden Bai, whose copyright notice `LICENSE` carries, and `crates/tla-next-cli/tests/upstream-tlapm/` holds cases of its tlapm conformance suite as they are (`packages/conformance/test/tlapm` at 0341dbe5). It includes or is ported from the projects below. Each project's notice and license follow.
 
 ## TLA+ tools (TLC, SANY, the PlusCal translator and TLATeX)
 
 <https://github.com/tlaplus/tlaplus>
 
-Prove It reproduces the behavior and messages of TLC, SANY and the PlusCal translator, ports parts of them, includes TLC's Reals.tla, RealTime.tla and Toolbox.tla verbatim (`src/bundled-modules.ts`), includes data copied from `tla2tools.jar` (`src/tlc/jar-data.ts`), and includes TLATeX's style file and word list (`native/crates/tla-tex/src/tlatex.sty` and `words.all`) and its CLI help and information text (`native/crates/prove-it-check/src/tla2tex_*.txt`).
+TLA Next reproduces the behavior and messages of TLC, SANY and the PlusCal translator, ports parts of them, includes TLC's standard modules (`crates/tla-front/modules/`), includes metadata derived from `tla2tools.jar` (`crates/tla-front/src/java_parent/`), and includes TLATeX's style file and word list (`crates/tla-tex/src/tlatex.sty` and `words.all`) and its CLI help and information text (`crates/tla-next-check/src/tla2tex_*.txt`).
 
 ```
 MIT License
@@ -38,7 +38,7 @@ SOFTWARE.
 
 <https://github.com/tlaplus/tlapm>
 
-The proof obligations, Prep, the backends' encoders, the prover driver and tlapm's fingerprints file and command line are ported from tlapm, first to TypeScript and then to Rust: `native/crates/prover/` and `native/crates/prove-it-check/src/tlapm.rs`. `native/crates/prover/obligations/src/tlaps_module.rs` includes tlapm's `library/TLAPS.tla` verbatim.
+The proof obligations, Prep, the backends' encoders, the prover driver and tlapm's fingerprints file and command line are ported from tlapm, first to TypeScript and then to Rust: `crates/prover/` and `crates/tla-next-check/src/tlapm.rs`. `crates/prover/obligations/src/tlaps_module.rs` includes tlapm's `library/TLAPS.tla` verbatim.
 
 ```
 Copyright (c) 2008 INRIA and Microsoft Corporation
@@ -73,7 +73,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 <https://github.com/zenon-prover/zenon>
 
-`native/crates/prover/zenon/` is ported from Zenon, as shipped in tlapm, including its TLA+ extension, and keeps this licence in its `LICENSE`.
+`crates/prover/zenon/` is ported from Zenon, as shipped in tlapm, including its TLA+ extension, and keeps this licence in its `LICENSE`.
 
 ```
 Copyright (c) 1997-2006, Institut National de Recherche en
@@ -116,10 +116,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Four files are ported from the OCaml Core System and remain under its license, the GNU Lesser General Public License version 2.1 with OCaml's linking exception, rather than MIT:
 
-- `native/crates/prover/obligations/src/marshal.rs`, ported from `runtime/intern.c` and `runtime/extern.c` through the TypeScript port that preceded it
-- `native/crates/prover/zenon/src/ocaml.rs`, ported from `Hashtbl.hash` (`runtime/hash.c`) and `List.sort` and `List.stable_sort` (`stdlib/list.ml`)
-- `native/crates/prover/obligations/src/format.rs`, ported from the `Format` module (`stdlib/format.ml`) through the TypeScript port that preceded it
-- `native/crates/prover/obligations/src/action.rs`, whose `get_hash`, between the markers that say so, is ported from `runtime/hash.c` through the TypeScript port that preceded it
+- `crates/prover/obligations/src/marshal.rs`, ported from `runtime/intern.c` and `runtime/extern.c` through the TypeScript port that preceded it
+- `crates/prover/zenon/src/ocaml.rs`, ported from `Hashtbl.hash` (`runtime/hash.c`) and `List.sort` and `List.stable_sort` (`stdlib/list.ml`)
+- `crates/prover/obligations/src/format.rs`, ported from the `Format` module (`stdlib/format.ml`) through the TypeScript port that preceded it
+- `crates/prover/obligations/src/action.rs`, whose `get_hash`, between the markers that say so, is ported from `runtime/hash.c` through the TypeScript port that preceded it
 
 Their source is in this repository. Copyright Institut National de Recherche en Informatique et en Automatique (INRIA).
 
@@ -333,7 +333,7 @@ That's all there is to it!
 
 <https://github.com/Z3Prover/z3>
 
-The SMT solver in `native/crates/prover/smt/`, including its linear arithmetic (`src/lp/`) and nonlinear (`src/nlsat/`) components, is ported from Z3, and keeps this licence in its `z3-license.txt`. The integers and rationals of `native/crates/prover/num/` follow Z3's.
+The SMT solver in `crates/prover/smt/`, including its linear arithmetic (`src/lp/`) and nonlinear (`src/nlsat/`) components, is ported from Z3, and keeps this licence in its `z3-license.txt`. The integers and rationals of `crates/prover/num/` follow Z3's.
 
 ```
 Z3
@@ -352,7 +352,7 @@ THE SOFTWARE IS PROVIDED *AS IS*, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 <https://isabelle.in.tum.de>
 
-`native/crates/prover/isabelle/` ports the parts of Isabelle that TLAPS proofs use: Pure, Isar, the blast prover and Isabelle/TLA+, and keeps this licence in its `LICENSE`, and tlapm's, for the Isabelle/TLA+ theories its logic data comes from, in its `LICENSE-tlapm`.
+`crates/prover/isabelle/` ports the parts of Isabelle that TLAPS proofs use: Pure, Isar, the blast prover and Isabelle/TLA+, and keeps this licence in its `LICENSE`, and tlapm's, for the Isabelle/TLA+ theories its logic data comes from, in its `LICENSE-tlapm`.
 
 ```
 ISABELLE COPYRIGHT NOTICE, LICENCE AND DISCLAIMER.
