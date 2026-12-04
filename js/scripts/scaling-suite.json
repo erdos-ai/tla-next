@@ -1,0 +1,34 @@
+[
+  {
+    "id": "mongodb/src/mongo/tla_plus/Streams/ExactInitialSync/MCExactInitialSync.cfg",
+    "directory": "tests/conformance/.corpora/mongodb/src/mongo/tla_plus/Streams/ExactInitialSync",
+    "spec": "MCExactInitialSync.tla",
+    "config": "MCExactInitialSync.cfg",
+    "style": "safety, 9.6M states: multi-core scaling",
+    "isUsingLibrary": true
+  },
+  {
+    "id": "examples/specifications/cf1s-folklore/cf1s_folklore.cfg",
+    "directory": "tests/conformance/.corpora/examples/specifications/cf1s-folklore",
+    "spec": "cf1s_folklore.tla",
+    "config": "cf1s_folklore.cfg",
+    "style": "liveness, 2.1M states: multi-core scaling",
+    "isUsingLibrary": true
+  },
+  {
+    "id": "ccf/tla/consistency/MCMultiNode.cfg",
+    "directory": "tests/conformance/.corpora/ccf/tla/consistency",
+    "spec": "MCMultiNode.tla",
+    "config": "MCMultiNode.cfg",
+    "style": "safety, 1.5M states: multi-core scaling",
+    "isUsingLibrary": true
+  },
+  {
+    "id": "examples/specifications/transaction_commit/PaxosCommit.cfg",
+    "directory": "tests/conformance/.corpora/examples/specifications/transaction_commit",
+    "spec": "PaxosCommit.tla",
+    "config": "PaxosCommit.cfg",
+    "style": "safety, 1.3M states: multi-core scaling",
+    "isUsingLibrary": true
+  }
+]

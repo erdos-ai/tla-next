@@ -79,6 +79,7 @@ const timeoutSeconds = timeoutOption === undefined ? undefined : Number(timeoutO
 const outPath = getOption("--out") ?? join(PACKAGE_DIRECTORY, ".bench-suite.json");
 const markdownPath = getOption("--markdown");
 const jarPath = process.env.TLA2TOOLS_JAR ?? "";
+const tlcXmx = process.env.TLA_TLC_XMX ?? "4g";
 const tlaTsPath = process.env.TLA_TS_CLI ?? "";
 const tlaRsPath = process.env.TLA_RS_BIN ?? "";
 const baseBinaryPath = process.env.TLA_NEXT_BASE_BINARY ?? "";
@@ -214,7 +215,7 @@ const getTlcCommand = (workers: string) => (model: SuiteModel, metadataDirectory
   "java",
   ...(model.isUsingLibrary ? [LIBRARY_OPTION] : []),
   "-XX:+UseParallelGC",
-  "-Xmx4g",
+  `-Xmx${tlcXmx}`,
   "-cp",
   jarPath,
   "tlc2.TLC",
@@ -359,26 +360,49 @@ const ALL_CHECKERS: (Checker & { isAvailable: boolean })[] = [
     isAvailable: true,
   },
 ];
+const resolveChecker = (name: string): (Checker & { isAvailable: boolean }) | undefined => {
+  const existing = ALL_CHECKERS.find((checker) => checker.name === name);
+  if (existing !== undefined) return existing;
+  const scaled = /^(tlc|native):([1-9]\d*)$/.exec(name);
+  if (scaled === null) return undefined;
+  const [, kind, workers] = scaled;
+  return kind === "tlc"
+    ? {
+        name,
+        getCommand: getTlcCommand(workers),
+        ...TLC_STYLE,
+        isDepthExact: workers === "1",
+        isAvailable: existsSync(jarPath),
+      }
+    : {
+        name,
+        getCommand: getNativeCommand(NATIVE_PATH, workers),
+        ...TLC_STYLE,
+        isDepthExact: workers === "1",
+        isAvailable: existsSync(NATIVE_PATH),
+      };
+};
+
 const requested = getOption("--checkers")?.split(",");
-const unknown = requested?.filter((name) => !ALL_CHECKERS.some((checker) => checker.name === name));
+const resolved = requested?.map((name) => [name, resolveChecker(name)] as const);
+const unknown = resolved?.filter(([, checker]) => checker === undefined).map(([name]) => name);
 if (unknown !== undefined && unknown.length > 0) {
   console.error(`Unknown checkers: ${unknown.join(", ")}`);
   process.exit(1);
 }
-const missing = ALL_CHECKERS.filter(
-  (checker) =>
-    !checker.isAvailable && (requested === undefined || requested.includes(checker.name)),
-);
+const candidates =
+  resolved === undefined
+    ? ALL_CHECKERS
+    : resolved.map(([, checker]) => checker as Checker & { isAvailable: boolean });
+const missing = candidates.filter((checker) => !checker.isAvailable);
 missing.forEach((checker) =>
   console.warn(
     `Leaving out ${checker.name}: set TLA2TOOLS_JAR, TLA_TS_CLI, TLA_RS_BIN, TLA_NEXT_BASE_BINARY, TLA_NEXT_BASE_AOT_BINARY and TLA_NEXT_BASE_NATIVE, and build dist/tla-next and dist/tla-next-aot, and the native binary`,
   ),
 );
 if (requested !== undefined && missing.length > 0) process.exit(1);
-const checkers = ALL_CHECKERS.filter(
-  (checker) => checker.isAvailable && (requested === undefined || requested.includes(checker.name)),
-);
-const baseline = ["native", "tla-next", "tla-next-bun", "tla-next-node"].find((name) =>
+const checkers = candidates.filter((checker) => checker.isAvailable);
+const baseline = ["native", "native:1", "tla-next", "tla-next-bun", "tla-next-node"].find((name) =>
   checkers.some((checker) => checker.name === name),
 );
 const isTlaNext = (name: string) => name.startsWith("tla-next") || name.startsWith("native");
@@ -503,6 +527,7 @@ const machine = {
     /TLC2 Version [^\n]*/
       .exec(run(["java", "-cp", jarPath, "tlc2.TLC"], tmpdir()).output)?.[0]
       .replace(/\$\{git\.shortRevision\}/, process.env.TLC_COMMIT?.slice(0, 7) ?? "?"),
+  tlcXmx: jarPath ? tlcXmx : undefined,
   tlaTs: tlaTsPath ? getPackageVersion(tlaTsPath) : undefined,
   tlaRs: tlaRsPath ? getVersion([tlaRsPath, "--version"]) : undefined,
   tlaNext: getCommit(PACKAGE_DIRECTORY),
@@ -572,7 +597,8 @@ const RECORDED_VERDICTS: Record<string, string> = {
   "assumption-violation": "assumption",
 };
 
-const isTlcRequested = checkers.some((checker) => checker.name === "tlc");
+const isSingleWorkerTlc = (name: string) => name === "tlc" || name === "tlc:1";
+const isTlcRequested = checkers.some((checker) => isSingleWorkerTlc(checker.name));
 
 const results = models.map((model, index) => {
   const expected = model.expected ?? expectedById.get(model.id);
@@ -596,13 +622,13 @@ const results = models.map((model, index) => {
       .forEach((checker) => {
         const measurement = measure(checker, model);
         measurementsByChecker.get(checker.name)?.push(measurement);
-        if (checker.name === "tlc" && round === 0 && measurement.verdict !== "error") {
+        if (isSingleWorkerTlc(checker.name) && round === 0 && measurement.verdict !== "error") {
           reference = measurement.verdict === "timeout" ? reference : measurement;
         }
         if (
           measurement.verdict === "error" ||
           measurement.verdict === "timeout" ||
-          (checker.name !== "tlc" &&
+          (!isSingleWorkerTlc(checker.name) &&
             reference !== undefined &&
             !isMatching(measurement, reference, checker))
         ) {
@@ -612,7 +638,7 @@ const results = models.map((model, index) => {
   }
   const prober = checkers.find((checker) => checker.name === baseline);
   const engineLine =
-    baseline === "native"
+    baseline === "native" || baseline?.startsWith("native:")
       ? undefined
       : run(
           prober?.getCommand(model, tmpdir()) ?? getBunCommand(model, tmpdir()),

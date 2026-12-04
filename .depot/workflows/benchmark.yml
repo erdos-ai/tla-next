@@ -26,12 +26,15 @@ name: Benchmark
       runner:
         description: The machine, such as depot-ubuntu-24.04-16 for the scaled liveness models
         default: depot-ubuntu-24.04-4
+      tlc_xmx:
+        description: Java heap size (-Xmx) for TLC, e.g. 4g or 16g
+        default: "4g"
   schedule:
     - cron: "37 6 * * 1"
 permissions:
   contents: read
 concurrency:
-  group: benchmark
+  group: benchmark-${{ inputs.runner || 'depot-ubuntu-24.04-4' }}-${{ inputs.suite || 'bench-suite.json' }}
   cancel-in-progress: false
 env:
   # TLC 1.8.0 is a pre-release whose jar is rebuilt nightly, so it's built here from a commit of
@@ -98,6 +101,7 @@ jobs:
           CHECKERS: ${{ inputs.checkers || 'tlc,tlc-auto,tla-ts,tla-rs,tla-next,tla-next-aot,tla-next-node' }}
           TIMEOUT: ${{ inputs.timeout || '300' }}
           SUITE: ${{ inputs.suite || 'bench-suite.json' }}
+          TLA_TLC_XMX: ${{ inputs.tlc_xmx || '4g' }}
         run: |
           set -euo pipefail
           PATH="$(scripts/ci/bootstrap.sh bun node java):$PATH"
