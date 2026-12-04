@@ -1,8 +1,9 @@
-# Builds, tests and packs the macOS and Windows packages for release.yml. Separate Apple silicon
-# runners test arm64 natively and x64 under Rosetta. Windows tests x64 natively.
+# Builds, tests and packs the macOS and Windows packages on pushes to main and by hand. Separate
+# Apple silicon runners test arm64 natively and x64 under Rosetta. Windows tests x64 natively.
 #
-# It runs on pushes to main and by hand. Verification covers the same code on Linux for pull
-# requests. Dispatch Platforms on a branch that changes packaging, the command line or the bindings.
+# Verification covers the same code on Linux for pull requests. Dispatch Platforms on a branch that
+# changes packaging, the command line or the bindings. Releases are built and published by
+# `.github/workflows/release.yml`.
 name: Platforms
 "on":
   push:
@@ -11,8 +12,6 @@ name: Platforms
   workflow_dispatch: null
 permissions:
   contents: read
-# A run is never cancelled: release.yml takes the macOS and Windows packages from the run of the
-# commit it releases.
 concurrency:
   group: platforms-${{ github.sha }}
   cancel-in-progress: false

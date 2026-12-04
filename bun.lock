@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "prove-it-monorepo",
+      "name": "tla-next-workspace",
     },
     "js": {
       "name": "tla-next",

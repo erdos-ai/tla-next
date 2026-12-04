@@ -264,7 +264,7 @@ const getPackages = () =>
     : process.platform === "win32"
       ? ["-msvc"]
       : [""]
-  ).map((suffix) => `tla-next-${process.platform}-${process.arch}${suffix}`);
+  ).map((suffix) => `@erdos-ai/tla-next-${process.platform}-${process.arch}${suffix}`);
 
 const resolveAddon = (name: string) => {
   try {

@@ -177,16 +177,20 @@ const build = (requested: string | undefined) => {
   copyFileSync(join(release, basename(binary)), join(directory, binary));
   chmodSync(join(directory, binary), 0o755);
   copyFileSync(join(NATIVE_DIRECTORY, "LICENSE"), join(directory, "LICENSE"));
+  copyFileSync(
+    join(NATIVE_DIRECTORY, "THIRD_PARTY_NOTICES.md"),
+    join(directory, "THIRD_PARTY_NOTICES.md"),
+  );
   const manifest = {
-    name: `${main.name}-${platform.name}`,
+    name: `@erdos-ai/${main.name}-${platform.name}`,
     version: main.version,
     description: `The native engine and tla-next binary of ${main.name} for ${platform.description}`,
-    license: "MIT",
+    license: main.license,
     repository: main.repository,
     os: [platform.os],
     cpu: [platform.cpu],
     ...(platform.libc && { libc: [platform.libc] }),
-    files: [ADDON_FILE, binary],
+    files: [ADDON_FILE, binary, "LICENSE", "THIRD_PARTY_NOTICES.md"],
     publishConfig: main.publishConfig,
   };
   writeFileSync(join(directory, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
@@ -263,7 +267,7 @@ const installTest = () => {
   });
   const binary = join(
     project,
-    `node_modules/tla-next-${built[0].name}/bin/tla-next${process.platform === "win32" ? ".exe" : ""}`,
+    `node_modules/@erdos-ai/tla-next-${built[0].name}/bin/tla-next${process.platform === "win32" ? ".exe" : ""}`,
   );
   const native = spawnSync(binary, ["Commit.tla"], {
     cwd: join(NATIVE_DIRECTORY, "tests/fixtures/commit"),

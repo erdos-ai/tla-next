@@ -1,0 +1,430 @@
+# Publishes `tla-next`, its seven `@erdos-ai/tla-next-*` platform packages (with WebAssembly
+# fallback), and standalone native `tla-next` binaries to npm and GitHub Releases.
+#
+# Runs on version tags (`v*`) or via manual `workflow_dispatch` (with an optional `dry_run` mode
+# to verify all seven builds and packages without publishing).
+#
+# Uses npm Trusted Publishing (OIDC) with automatic SLSA provenance from GitHub-hosted runners —
+# no long-lived `NPM_TOKEN` secret is required once each package is bound to this workflow on
+# npmjs.com. For the very first bootstrap publish (before packages exist on npm), an optional
+# one-time `NPM_TOKEN` secret on the `npm` GitHub Environment may be set and then deleted.
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, test, and pack all artifacts without publishing to npm or GitHub Releases"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PACKAGE: "tla-next"
+  PLATFORM_SCOPE: "@erdos-ai"
+
+jobs:
+  linux-gnu:
+    name: Build Linux ${{ matrix.arch }} (glibc)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build, test, and pack
+        run: |
+          set -euo pipefail
+          PATH="$(scripts/ci/bootstrap.sh bun node rust):$PATH"
+          version=$(node -p 'require("./js/package.json").version')
+          bun install --frozen-lockfile --ignore-scripts
+          cd js
+          bun scripts/platform-packages.ts build
+          bun run build
+          TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-${{ matrix.arch }}-gnu/tla-next-engine.node" \
+            bun test tests/unit
+          bun scripts/platform-packages.ts install-test
+          platform=$(bun scripts/platform-packages.ts pack "$RUNNER_TEMP/npm-packages")
+          echo "Packed $(basename "$platform"), sha256 $(sha256sum "$platform" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          mkdir -p "$RUNNER_TEMP/binaries" "$RUNNER_TEMP/stage"
+          cp "npm/linux-${{ matrix.arch }}-gnu/bin/tla-next" ../LICENSE ../THIRD_PARTY_NOTICES.md "$RUNNER_TEMP/stage/"
+          archive="$RUNNER_TEMP/binaries/tla-next-v${version}-linux-${{ matrix.arch }}-gnu.tar.gz"
+          tar -czf "$archive" -C "$RUNNER_TEMP/stage" tla-next LICENSE THIRD_PARTY_NOTICES.md
+          echo "Archived $(basename "$archive"), sha256 $(sha256sum "$archive" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload npm platform package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: npm-linux-${{ matrix.arch }}-gnu
+          path: ${{ runner.temp }}/npm-packages/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload standalone native binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: bin-linux-${{ matrix.arch }}-gnu
+          path: ${{ runner.temp }}/binaries/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-musl:
+    name: Build Linux ${{ matrix.arch }} (musl)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build, test, and pack on Alpine
+        run: |
+          set -euo pipefail
+          PATH="$(scripts/ci/bootstrap.sh node):$PATH"
+          version=$(node -p 'require("./js/package.json").version')
+          docker run --rm --volume "$PWD:/repo" \
+            alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f \
+            /repo/scripts/ci/alpine-package.sh
+          platform=$(ls platform-packages/*-linux-${{ matrix.arch }}-musl-*.tgz)
+          echo "Packed $(basename "$platform"), sha256 $(sha256sum "$platform" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          mkdir -p "$RUNNER_TEMP/binaries" "$RUNNER_TEMP/stage"
+          cp "js/npm/linux-${{ matrix.arch }}-musl/bin/tla-next" LICENSE THIRD_PARTY_NOTICES.md "$RUNNER_TEMP/stage/"
+          archive="$RUNNER_TEMP/binaries/tla-next-v${version}-linux-${{ matrix.arch }}-musl.tar.gz"
+          tar -czf "$archive" -C "$RUNNER_TEMP/stage" tla-next LICENSE THIRD_PARTY_NOTICES.md
+          echo "Archived $(basename "$archive"), sha256 $(sha256sum "$archive" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload npm platform package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: npm-linux-${{ matrix.arch }}-musl
+          path: platform-packages/*-linux-${{ matrix.arch }}-musl-*.tgz
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload standalone native binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: bin-linux-${{ matrix.arch }}-musl
+          path: ${{ runner.temp }}/binaries/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: Build macOS ${{ matrix.arch }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Rosetta
+        if: matrix.arch == 'x64'
+        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
+      - name: Build platform package and JS bindings
+        working-directory: js
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+          npm install --global --no-audit --no-fund bun@1.4.4
+          bun install --frozen-lockfile --ignore-scripts
+          bun scripts/platform-packages.ts build --target ${{ matrix.target }}
+          bun run build
+      - name: Test arm64 bindings
+        if: matrix.arch == 'arm64'
+        working-directory: js
+        run: |
+          set -euo pipefail
+          TLA_NEXT_ENGINE_ADDON="$PWD/npm/darwin-arm64/tla-next-engine.node" bun test tests/unit
+          bun scripts/platform-packages.ts install-test
+      - name: Test x64 bindings under Rosetta
+        if: matrix.arch == 'x64'
+        working-directory: js
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/x64"
+          mkdir -p "$tools"
+          (cd "$tools" && npm pack --silent @oven/bun-darwin-x64@1.4.4 && tar -xzf oven-bun-darwin-x64-1.4.4.tgz)
+          curl --fail --silent --show-error --location --retry 5 --output "$tools/node.tar.gz" \
+            https://nodejs.org/dist/v24.16.0/node-v24.16.0-darwin-x64.tar.gz
+          echo "298b4c7b3cb80765c8703e42b90324a4ece3b6634947b89e769c3c980ab55185  $tools/node.tar.gz" | shasum -a 256 --check --quiet -
+          tar -xzf "$tools/node.tar.gz" -C "$tools"
+          export PATH="$tools/package/bin:$tools/node-v24.16.0-darwin-x64/bin:$PATH"
+          arch -x86_64 bun --print 'process.arch' | grep -qx x64
+          arch -x86_64 node --print 'process.arch' | grep -qx x64
+          TLA_NEXT_ENGINE_ADDON="$PWD/npm/darwin-x64/tla-next-engine.node" arch -x86_64 bun test \
+            tests/unit/native.test.ts tests/unit/native-check.test.ts
+      - name: Pack npm package and standalone binary
+        working-directory: js
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          platform=$(bun scripts/platform-packages.ts pack "$RUNNER_TEMP/npm-packages")
+          echo "Packed $(basename "$platform"), sha256 $(shasum -a 256 "$platform" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          mkdir -p "$RUNNER_TEMP/binaries" "$RUNNER_TEMP/stage"
+          cp "npm/darwin-${{ matrix.arch }}/bin/tla-next" ../LICENSE ../THIRD_PARTY_NOTICES.md "$RUNNER_TEMP/stage/"
+          archive="$RUNNER_TEMP/binaries/tla-next-v${version}-darwin-${{ matrix.arch }}.tar.gz"
+          tar -czf "$archive" -C "$RUNNER_TEMP/stage" tla-next LICENSE THIRD_PARTY_NOTICES.md
+          echo "Archived $(basename "$archive"), sha256 $(shasum -a 256 "$archive" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload npm platform package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: npm-darwin-${{ matrix.arch }}
+          path: ${{ runner.temp }}/npm-packages/*-darwin-${{ matrix.arch }}-*.tgz
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload standalone native binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: bin-darwin-${{ matrix.arch }}
+          path: ${{ runner.temp }}/binaries/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: Build Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Exclude Cargo target directory from Windows Defender
+        shell: pwsh
+        run: |
+          $target = Join-Path $env:GITHUB_WORKSPACE 'target'
+          try {
+            Add-MpPreference -ExclusionPath $target -ErrorAction Stop
+          } catch {
+            Write-Host "Skipping Defender exclusion for ${target}: $($_.Exception.Message)"
+          }
+      - name: Build, test, and pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global --no-audit --no-fund bun@1.4.4
+          rustup toolchain install
+          TEMP="$(cygpath -w "$RUNNER_TEMP")"
+          export TEMP TMP="$TEMP"
+          cd js
+          version=$(node -p 'require("./package.json").version')
+          bun install --frozen-lockfile --ignore-scripts
+          bun scripts/platform-packages.ts build
+          bun run build
+          addon="$PWD/npm/win32-x64-msvc/tla-next-engine.node"
+          TLA_NEXT_ENGINE_ADDON="$addon" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts
+          spaced="$(cygpath -w "$RUNNER_TEMP")\\install test"
+          mkdir -p "$spaced"
+          TEMP="$spaced" TMP="$spaced" bun scripts/platform-packages.ts install-test
+          platform=$(bun scripts/platform-packages.ts pack "$RUNNER_TEMP/npm-packages")
+          echo "Packed $(basename "$platform"), sha256 $(sha256sum "$platform" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          mkdir -p "$RUNNER_TEMP/binaries" "$RUNNER_TEMP/stage"
+          cp npm/win32-x64-msvc/bin/tla-next.exe ../LICENSE ../THIRD_PARTY_NOTICES.md "$RUNNER_TEMP/stage/"
+          archive="$RUNNER_TEMP/binaries/tla-next-v${version}-win32-x64.zip"
+          pwsh -NoProfile -Command "Compress-Archive -Path '$(cygpath -w "$RUNNER_TEMP/stage")/*' -DestinationPath '$(cygpath -w "$archive")' -Force"
+          echo "Archived $(basename "$archive"), sha256 $(sha256sum "$archive" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload npm platform package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: npm-win32-x64-msvc
+          path: ${{ runner.temp }}/npm-packages/*-win32-x64-msvc-*.tgz
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload standalone native binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: bin-win32-x64-msvc
+          path: ${{ runner.temp }}/binaries/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to npm and GitHub Releases
+    needs:
+      - linux-gnu
+      - linux-musl
+      - macos
+      - windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: npm
+    permissions:
+      # Required for npm Trusted Publishing (OIDC) and GitHub build provenance attestations.
+      id-token: write
+      # Required to create/update the GitHub Release and upload release assets.
+      contents: write
+      # Required by actions/attest-build-provenance.
+      attestations: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate release version
+        id: plan
+        run: |
+          set -euo pipefail
+          PATH="$(scripts/ci/bootstrap.sh node):$PATH"
+          version=$(node -p 'require("./js/package.json").version')
+          name=$(node -p 'require("./js/package.json").name')
+          [[ "$name" == "$PACKAGE" ]] || { echo "js/package.json names $name, not $PACKAGE" >&2; exit 1; }
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            expected="v$version"
+            if [[ "$GITHUB_REF_NAME" != "$expected" ]]; then
+              echo "Tag $GITHUB_REF_NAME does not match js/package.json version $version (expected $expected)" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${{ inputs.dry_run == true }}" >> "$GITHUB_OUTPUT"
+          echo "Release $PACKAGE@$version (dry_run=${{ inputs.dry_run == true }}, npm $(npm --version))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Download platform npm packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: npm-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/npm-packages
+      - name: Download standalone native binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/binaries
+      - name: Build WebAssembly fallback and pack main package
+        id: pack
+        run: |
+          set -euo pipefail
+          PATH="$(scripts/ci/bootstrap.sh bun node rust rust-wasm32):$PATH"
+          bun install --frozen-lockfile --ignore-scripts
+          cd js
+          bun run build
+          bun scripts/platform-packages.ts build --target wasm32-unknown-unknown
+          for name in linux-x64-gnu linux-arm64-gnu linux-x64-musl linux-arm64-musl darwin-arm64 darwin-x64 win32-x64-msvc; do
+            fetched=$(ls "$RUNNER_TEMP"/npm-packages/*-"$name"-*.tgz)
+            echo "Fetched $(basename "$fetched"), sha256 $(sha256sum "$fetched" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          node -e '
+            const fs = require("fs");
+            const scope = process.env.PLATFORM_SCOPE;
+            const main = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            main.optionalDependencies = Object.fromEntries(
+              [
+                "linux-x64-gnu",
+                "linux-arm64-gnu",
+                "linux-x64-musl",
+                "linux-arm64-musl",
+                "darwin-arm64",
+                "darwin-x64",
+                "win32-x64-msvc",
+              ].map((name) => [
+                `${scope}/${main.name}-${name}`,
+                main.version,
+              ]),
+            );
+            fs.writeFileSync("package.json", `${JSON.stringify(main, null, 2)}\n`);
+          '
+          tarball=$(npm pack --silent --pack-destination "$RUNNER_TEMP/main-package")
+          tar -tzf "$RUNNER_TEMP/main-package/$tarball" | grep -qx 'package/dist/tla-next-engine.wasm'
+          git checkout -- package.json
+          echo "tarball=$RUNNER_TEMP/main-package/$tarball" >> "$GITHUB_OUTPUT"
+          echo "Packed $tarball, sha256 $(sha256sum "$RUNNER_TEMP/main-package/$tarball" | cut -d' ' -f1)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          (cd "$RUNNER_TEMP/binaries" && sha256sum tla-next-* > SHA256SUMS.txt)
+          cat "$RUNNER_TEMP/binaries/SHA256SUMS.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish to npm via Trusted Publishing (OIDC)
+        if: steps.plan.outputs.dry_run != 'true'
+        env:
+          # Optional one-time bootstrap secret for the initial publish before Trusted Publishers
+          # can be registered on npmjs.com. Once configured, delete NPM_TOKEN from the environment
+          # so npm publishes purely via short-lived OIDC tokens.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          PATH="$(scripts/ci/bootstrap.sh node):$PATH"
+          publish_args=(--provenance --access public --ignore-scripts)
+          npmrc=""
+          if [[ -n "${NODE_AUTH_TOKEN:-}" ]]; then
+            npmrc="$RUNNER_TEMP/npmrc"
+            # shellcheck disable=SC2016 # npm expands ${NODE_AUTH_TOKEN} itself.
+            printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$npmrc"
+            echo "Using bootstrap NODE_AUTH_TOKEN with provenance" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Using npm Trusted Publishing (OIDC) with automatic provenance" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          for tarball in "$RUNNER_TEMP"/npm-packages/*.tgz "$TARBALL"; do
+            spec=$(tar -xOzf "$tarball" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")); `${p.name}@${p.version}`')
+            if [[ "$(npm view "$spec" version 2>/dev/null || true)" != "" ]]; then
+              echo "$spec is already on npm (skipped)" | tee -a "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            if [[ -n "$npmrc" ]]; then
+              NPM_CONFIG_USERCONFIG="$npmrc" npm publish "$tarball" "${publish_args[@]}"
+            else
+              npm publish "$tarball" "${publish_args[@]}"
+            fi
+            echo "Published $spec" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          rm -f "$npmrc"
+      - name: Attest standalone binary provenance
+        if: steps.plan.outputs.dry_run != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            ${{ runner.temp }}/binaries/tla-next-*
+            ${{ runner.temp }}/binaries/SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        if: steps.plan.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RUNNER_TEMP"/binaries/tla-next-* "$RUNNER_TEMP/binaries/SHA256SUMS.txt" --clobber
+          else
+            gh release create "$TAG" \
+              "$RUNNER_TEMP"/binaries/tla-next-* \
+              "$RUNNER_TEMP/binaries/SHA256SUMS.txt" \
+              --target "$GITHUB_SHA" \
+              --title "TLA Next $TAG" \
+              --generate-notes
+          fi

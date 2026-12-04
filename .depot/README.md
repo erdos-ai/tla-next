@@ -1,6 +1,6 @@
 # CI Workflows
 
-Linux verification, parity, benchmarking, corpus recording, and releases run on Depot CI (`.depot/workflows/`). macOS (arm64 and x64 under Rosetta) and Windows x64 builds and tests run on GitHub Actions (`.github/workflows/platforms.yml`).
+Linux verification, parity, benchmarking, and corpus recording run on Depot CI (`.depot/workflows/`). macOS (arm64 and x64 under Rosetta) and Windows x64 verification run on GitHub Actions (`.github/workflows/platforms.yml`), and releases run on GitHub Actions (`.github/workflows/release.yml`) using npm Trusted Publishing (OIDC) and GitHub Releases.
 
 - `workflows/verification.yml` builds, typechecks, lints, tests and scans the
   history for credentials on every pull request and push to `main`. It holds no
@@ -14,64 +14,64 @@ Linux verification, parity, benchmarking, corpus recording, and releases run on 
   by hand or weekly, never on a pull request ("Benchmark" below).
 - `workflows/record-tlc.yml` and `workflows/record-tlapm.yml` record reference
   outputs from pinned TLC and `tlapm` builds (`workflow_dispatch`).
-- `workflows/release.yml` publishes `tla-next` and its platform packages
-  to npm (pulling macOS and Windows packages from `platforms.yml`) when a commit
-  on `main` changes the version in `js/package.json`, then tags
-  the commit `v<version>`. A version npm already has publishes nothing, so
-  running it by hand retries a failed release.
 - `.github/workflows/platforms.yml` builds, tests, and packs the macOS (arm64
   and x64) and Windows x64 platform packages on pushes to `main` and on
   `workflow_dispatch`.
+- `.github/workflows/release.yml` builds and tests all seven targets (Linux
+  x64/arm64 glibc and musl, macOS arm64/x64, Windows x64) plus the WebAssembly
+  fallback on GitHub-hosted runners, publishes `tla-next` and its seven
+  `@erdos-ai/tla-next-*` platform packages to npm via OIDC Trusted Publishing
+  with automatic SLSA provenance, and attaches standalone native `tla-next`
+  binaries + `SHA256SUMS.txt` + build provenance attestations to a GitHub
+  Release.
 
 Tools come from `scripts/ci/bootstrap.sh`, pinned by URL and sha256, not from
-setup actions. Only `actions/checkout` and `actions/upload-artifact` are used,
+setup actions. Only `actions/checkout`, `actions/upload-artifact`,
+`actions/download-artifact`, and `actions/attest-build-provenance` are used,
 pinned to full SHAs.
 
 ## Releasing
 
-Bump `version` in `js/package.json` in a pull request and
-merge it. The first version is released by running the workflow by hand:
+1. Bump `version` in `js/package.json` in a pull request and merge it to `main`.
+2. Push a matching tag `v<version>` (or trigger `.github/workflows/release.yml`
+   via `workflow_dispatch`; pass `dry_run=true` to test all seven builds without
+   publishing):
 
 ```bash
-depot ci dispatch --repo erdos-ai/tla-next --workflow release.yml --ref main
+git tag v0.4.0 && git push origin v0.4.0
 ```
 
 npm versions are permanent: one that is published can't be reused, and can
 be unpublished only within 72 hours.
 
-## Credentials
+## Credentials (npm Trusted Publishing / OIDC)
 
-One credential: the npm token that publishes.
+Steady-state releases require **zero stored npm tokens or secrets**.
 
-| Where | Name | Holds |
-| --- | --- | --- |
-| 1Password Environment `prove-it-release` | `NPM_TOKEN` | npm granular access token, read and write; on all packages until the first publish, then `tla-next` and its platform packages only |
-| 1Password service account `prove-it-release` | | Read access to that Environment alone |
-| Depot CI secret | `ONEPASSWORD_PROVE_IT_RELEASE_TOKEN` | That service account's token, scoped to this repository, `main`, `release.yml` and the `npm` environment |
+The `publish` job in `.github/workflows/release.yml` runs on a standard
+GitHub-hosted runner in the `npm` GitHub Environment with `id-token: write`.
+npm CLI (bundled with Node 24) automatically exchanges GitHub's short-lived
+OIDC token and attaches a SLSA build provenance attestation.
 
-The Environment's ID is `ONEPASSWORD_ENVIRONMENT_ID` in `release.yml`.
+### One-time bootstrap for the first publish
 
-Only the publish step holds the service account token, and it runs no package
-code: it publishes the tarball an earlier step packed, with `--ignore-scripts`.
-The tests and build run earlier in the same job, so install runs with
-`--ignore-scripts` too, and every dependency change should be reviewed.
+npmjs.com only allows binding a Trusted Publisher after a package exists:
 
-npm limits a write token to 90 days. To rotate it:
-
-1. On npmjs.com, generate a new granular token with the same scope.
-2. Replace `NPM_TOKEN` in the 1Password release Environment.
-3. Revoke the old token.
-
-To rotate the service account token, rotate it in 1Password under Developer,
-Service accounts, then set it again:
-
-```bash
-op read --no-newline "op://…" | depot ci secrets set ONEPASSWORD_PROVE_IT_RELEASE_TOKEN --from-stdin --repo erdos-ai/tla-next --branch main --workflow release.yml --env npm
-```
-
-npm's trusted publishing and provenance work only from CI providers npm
-supports (GitHub Actions, GitLab CI/CD, CircleCI). Depot CI isn't one, so
-releases use a token instead.
+1. Create a GitHub Environment named `npm` on `erdos-ai/tla-next` (restricting
+   deployments to `main` and `v*` tags).
+2. Temporarily add a short-lived granular `NPM_TOKEN` secret to the `npm`
+   environment (with read/write access to `tla-next` and `@erdos-ai/*`), then
+   run `.github/workflows/release.yml` for the initial release.
+3. On npmjs.com, open **Settings → Trusted Publisher** for `tla-next` and each
+   of the seven `@erdos-ai/tla-next-*` packages and bind:
+   - **Provider:** GitHub Actions
+   - **Owner:** `erdos-ai`
+   - **Repository:** `tla-next`
+   - **Workflow filename:** `release.yml`
+   - **Environment:** `npm`
+4. Delete the `NPM_TOKEN` secret from GitHub, revoke the bootstrap token on
+   npmjs.com, and set each package's publishing access to **"Require two-factor
+   authentication and disallow tokens"**.
 
 ## Benchmark
 

@@ -187,6 +187,6 @@ All structured errors inherit from `TlaError`:
 
 ## Native vs WebAssembly Loading
 
-1. On Node.js and Bun, `tla-next` automatically installs the matching optional platform package (`tla-next-linux-x64-gnu`, `tla-next-linux-arm64-gnu`, `tla-next-linux-x64-musl`, `tla-next-linux-arm64-musl`, `tla-next-darwin-arm64`, `tla-next-darwin-x64`, or `tla-next-win32-x64-msvc`) and loads `tla-next-engine.node` via N-API.
+1. On Node.js and Bun, `tla-next` automatically installs the matching optional platform package (`@erdos-ai/tla-next-linux-x64-gnu`, `@erdos-ai/tla-next-linux-arm64-gnu`, `@erdos-ai/tla-next-linux-x64-musl`, `@erdos-ai/tla-next-linux-arm64-musl`, `@erdos-ai/tla-next-darwin-arm64`, `@erdos-ai/tla-next-darwin-x64`, or `@erdos-ai/tla-next-win32-x64-msvc`) and loads `tla-next-engine.node` via N-API.
 2. In browsers or hosts without `process.dlopen`, `tla-next` automatically falls back to the bundled `dist/tla-next-engine.wasm`.
 3. For custom builds or testing, set `TLA_NEXT_ENGINE_ADDON=/path/to/tla-next-engine.node` or `TLA_NEXT_ENGINE_WASM=/path/to/tla-next-engine.wasm`.
