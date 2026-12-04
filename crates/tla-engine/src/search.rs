@@ -1,3 +1,4 @@
+mod init;
 mod remote;
 mod table;
 mod visited;
@@ -1682,6 +1683,9 @@ struct Search<'r, T, E = Dense> {
     // (`MP.printWarning`), and the first warning of a run once more, since its first message
     // carries the hint to -nowarning: after two reports a warning never prints again.
     warned: HashMap<crate::RuntimeWarning, u32>,
+    // Whether a thread marked a value as built as a function, which the others couldn't see: the
+    // search shares no level after.
+    is_class_raced: bool,
 }
 
 impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
@@ -1756,6 +1760,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
             held: None,
             is_exit_followed: false,
             warned: HashMap::new(),
+            is_class_raced: false,
         }
     }
 
@@ -3284,6 +3289,51 @@ impl Worker<'_> {
     }
 }
 
+/// Takes what the threads' machines computed that the search's machine keeps: the shapes of the
+/// values they assigned, and the constants they computed first.
+#[inline(never)]
+fn adopt_effects(machine: &mut Machine<'_>, workers: &mut [Worker<'_>]) {
+    if let Some(joins) = &mut machine.assigned_shapes {
+        for worker in workers.iter_mut() {
+            let overlay = &worker.machine.store;
+            for (join, found) in joins
+                .iter_mut()
+                .zip(worker.machine.assigned_shapes.iter_mut().flatten())
+            {
+                for &id in found.widening() {
+                    let id = machine.store.import(overlay, id, &mut worker.imported);
+                    machine.store.join_shape(join, id);
+                }
+                *found = ShapeJoin::default();
+            }
+        }
+    }
+    for worker in workers.iter_mut() {
+        let overlay = &worker.machine.store;
+        for (own, &computed) in machine.onces.iter_mut().zip(&worker.machine.onces) {
+            if *own == EMPTY && computed != EMPTY && computed != crate::machine::RETRIED_ONCE {
+                *own = machine
+                    .store
+                    .import(overlay, computed, &mut worker.imported);
+            }
+        }
+        for (own, &(computed, height)) in machine
+            .deep_onces
+            .iter_mut()
+            .zip(&worker.machine.deep_onces)
+        {
+            if own.0 == EMPTY && computed != EMPTY {
+                *own = (
+                    machine
+                        .store
+                        .import(overlay, computed, &mut worker.imported),
+                    height,
+                );
+            }
+        }
+    }
+}
+
 struct Claimed {
     part: usize,
     start: usize,
@@ -3305,6 +3355,7 @@ struct Expanded {
     collisions: u64,
     is_past_walk: bool,
     is_membership_unsafe: bool,
+    is_class_marked: bool,
 }
 
 struct FilledRun {
@@ -3400,6 +3451,9 @@ struct Level {
     stop_at: Option<usize>,
     test_progress_at: Option<usize>,
     progress_interval: Duration,
+    // Whether a tuple pattern reads the class marks of values, which a thread sees only of the
+    // values the level began with and of those it built.
+    is_class_read: bool,
 }
 
 impl Level {
@@ -3652,6 +3706,7 @@ fn expand_claimed(
         collisions: found.collisions,
         is_past_walk: worker.machine.is_past_walk,
         is_membership_unsafe: worker.machine.is_membership_unsafe,
+        is_class_marked: level.is_class_read && worker.machine.store.has_new_marks(),
     }
 }
 
@@ -3688,7 +3743,8 @@ impl Search<'_, States> {
             && !self.states.is_verified
             && !context.invariants.is_empty())
         .then(|| Claims::reuse(self.spare_claims.take(), level.end - level.start));
-        let reports_progress = progress_at.is_some() || level.test_progress_at.is_some();
+        let reports_progress =
+            !level.is_class_read && (progress_at.is_some() || level.test_progress_at.is_some());
         let shared = Shared {
             reports_progress,
             context,
@@ -3795,10 +3851,23 @@ impl Search<'_, States> {
             worker.fingerprints.detach();
         }
         machine.store = Arc::into_inner(store).expect("the store, once the threads let go of it");
+        self.fingerprints.take_back(fingerprints);
+        if expanded.iter().any(|found| found.is_class_marked) {
+            for (worker, found) in workers.iter_mut().zip(expanded) {
+                for join in worker.machine.assigned_shapes.iter_mut().flatten() {
+                    *join = ShapeJoin::default();
+                }
+                worker.spare.keep(found);
+            }
+            if claims.is_some() {
+                self.spare_claims = claims;
+            }
+            self.is_class_raced = true;
+            return Ok(());
+        }
         for worker in workers.iter() {
             machine.store.take_marks(&worker.machine.store);
         }
-        self.fingerprints.take_back(fingerprints);
         let mut stop = level.stop.load(Ordering::Relaxed);
         let suspects: HashSet<u64> = expanded
             .iter()
@@ -4125,45 +4194,7 @@ impl Search<'_, States> {
             machine.is_past_walk |= found.is_past_walk;
             machine.is_membership_unsafe |= found.is_membership_unsafe;
         }
-        if let Some(joins) = &mut machine.assigned_shapes {
-            for worker in workers.iter_mut() {
-                let overlay = &worker.machine.store;
-                for (join, found) in joins
-                    .iter_mut()
-                    .zip(worker.machine.assigned_shapes.iter_mut().flatten())
-                {
-                    for &id in found.widening() {
-                        let id = machine.store.import(overlay, id, &mut worker.imported);
-                        machine.store.join_shape(join, id);
-                    }
-                    *found = ShapeJoin::default();
-                }
-            }
-        }
-        for worker in workers.iter_mut() {
-            let overlay = &worker.machine.store;
-            for (own, &computed) in machine.onces.iter_mut().zip(&worker.machine.onces) {
-                if *own == EMPTY && computed != EMPTY && computed != crate::machine::RETRIED_ONCE {
-                    *own = machine
-                        .store
-                        .import(overlay, computed, &mut worker.imported);
-                }
-            }
-            for (own, &(computed, height)) in machine
-                .deep_onces
-                .iter_mut()
-                .zip(&worker.machine.deep_onces)
-            {
-                if own.0 == EMPTY && computed != EMPTY {
-                    *own = (
-                        machine
-                            .store
-                            .import(overlay, computed, &mut worker.imported),
-                        height,
-                    );
-                }
-            }
-        }
+        adopt_effects(machine, workers);
         self.expanding = stop;
         if claims.is_some() {
             self.spare_claims = claims;
@@ -6132,13 +6163,26 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         .filter(|server| server.shard_count() > 0);
     let reads_tuple_class = program.reads_tuple_class || tla_values::written::is_terse();
     let is_shared = shareable
-        && !reads_tuple_class
+        && !tla_values::written::is_terse()
+        && !(program.reads_tuple_class
+            && (settings.test_evaluations.is_some() || settings.test_progress_at.is_some()))
         && !(settings.is_live_checked
             && (settings.is_fingerprint_verified || settings.test_evaluations.is_some()))
         && thread_count > 1
         && shards.is_none();
+    // The threads share the initial states where they compute them as one thread does.
+    let is_init_shared = is_shared
+        && settings.dfid.is_none()
+        && settings.distributed.is_none()
+        && settings.recover.is_none()
+        && settings.spill.is_none()
+        && settings.test_evaluations.is_none()
+        && !is_count_read
+        && !program.reads_initial_phase
+        && !ir.may_access_registers();
     let distributed = settings.distributed.as_deref().filter(|_| {
         shareable
+            && !reads_tuple_class
             && !coordinator_registers
             && !settings.is_live_checked
             && portable_startup
@@ -6520,10 +6564,25 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             walk?;
             machine.is_before_initial_state = false;
         } else {
-            (context.init)(&mut machine, &mut |machine: &mut Machine<'_>| {
-                machine.is_before_initial_state = false;
-                search.visit_initial(machine, &context)
-            })?;
+            if !search.walk_initial(&mut machine, &context, is_init_shared)? {
+                if workers.is_empty() {
+                    pool = Some(Pool::new(thread_count, NESTING_STACK_BYTES));
+                    machine.limit_memo(memo_entries / thread_count);
+                    workers = init::new_workers(
+                        &program,
+                        &machine,
+                        search.canonicalizer.as_ref(),
+                        (thread_count, memo_entries),
+                    );
+                }
+                let pool = pool.as_ref().expect("the threads of the initial states");
+                if search.share_initial(&mut machine, &mut workers, pool, &context)? {
+                    threads_used = threads_used.max(thread_count);
+                } else {
+                    workers.clear();
+                    search.walk_initial(&mut machine, &context, false)?;
+                }
+            }
             machine.is_before_initial_state = false;
         }
         search.flush(&mut machine);
@@ -7177,6 +7236,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     Vec::new()
                 };
                 let threads = requested.min(states.saturating_mul(partitions.len().max(1)));
+                let is_shared = is_shared && !search.is_class_raced;
                 sample_at = (remote.is_none()
                     && is_shared
                     && per_state.is_none()
@@ -7194,29 +7254,14 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     debug_assert!(online.is_none() && search.held.is_none());
                     threads_used = threads_used.max(threads);
                     if remote.is_none() && workers.is_empty() {
-                        pool = Some(Pool::new(thread_count, NESTING_STACK_BYTES));
+                        pool.get_or_insert_with(|| Pool::new(thread_count, NESTING_STACK_BYTES));
                         machine.limit_memo(memo_entries / thread_count);
-                        workers = (0..thread_count)
-                            .map(|_| Worker {
-                                machine: {
-                                    let mut worker = Machine::new(&program, Store::placeholder());
-                                    worker.limit_memo(memo_entries / thread_count);
-                                    worker.assigned_shapes =
-                                        machine.assigned_shapes.as_ref().map(|joins| {
-                                            joins.iter().map(|_| ShapeJoin::default()).collect()
-                                        });
-                                    worker
-                                },
-                                fingerprints: Fingerprints::with_entries(program.polynomial()),
-                                canonicalizer: search
-                                    .canonicalizer
-                                    .as_ref()
-                                    .map(Canonicalizer::fresh),
-                                bound: machine.store.value_count() as Id,
-                                imported: Vec::new(),
-                                spare: Spare::default(),
-                            })
-                            .collect();
+                        workers = init::new_workers(
+                            &program,
+                            &machine,
+                            search.canonicalizer.as_ref(),
+                            (thread_count, memo_entries),
+                        );
                     }
                     if search.level_first + 1 != level_end {
                         search.contested = None;
@@ -7251,6 +7296,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         stop_at: settings.stop_at,
                         test_progress_at: settings.test_progress_at,
                         progress_interval: settings.progress_interval.unwrap_or(PROGRESS_INTERVAL),
+                        is_class_read: program.reads_tuple_class,
                     };
                     let expanded = search.expand_level(
                         &mut machine,

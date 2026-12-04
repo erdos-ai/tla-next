@@ -1888,6 +1888,7 @@ impl<'a> Compiler<'a> {
                 .normalized_definitions()
                 .values()
                 .any(|&is_assigned| is_assigned);
+        self.program.reads_initial_phase |= is_built_initially;
         let uncached = ordered.eval.clone();
         let cached = self.cached(ordered).eval;
         Ok(Ordered {
@@ -2514,7 +2515,7 @@ impl<'a> Compiler<'a> {
         } else {
             None
         };
-        let walk = exists_step(levels, body, reject);
+        let walk = exists_step(levels, body, reject, walk.options.is_init);
         if let Some((bound, branches)) = partition {
             self.program.next_partition = Some(WalkPartition {
                 whole: Arc::clone(&walk),
@@ -2542,6 +2543,8 @@ impl<'a> Compiler<'a> {
             .map(|&operand| self.walk(operand, walk, known, &mut then))
             .collect::<Compiling<Vec<Rest>>>()?;
         let switch = self.switch(&branches);
+        let is_init = walk.options.is_init;
+        let (switch_is_none, shared_branches) = (switch.is_none(), branches.clone());
         let partition = (self.collecting_partition && switch.is_none() && branches.len() > 1)
             .then(|| Arc::from(branches.clone()));
         let walk = step(move |machine, on_complete| {
@@ -2561,6 +2564,19 @@ impl<'a> Compiler<'a> {
             }
             Ok(())
         });
+        let walk = if is_init && switch_is_none {
+            let (whole, branches) = (walk, shared_branches);
+            step(move |machine, on_complete| {
+                if machine.generate.is_some() || !machine.is_split() {
+                    return whole(machine, on_complete);
+                }
+                crate::split::split_loop(machine, branches.len() as u32, &mut |machine, at| {
+                    run_rest(&branches[at as usize], machine, on_complete)
+                })
+            })
+        } else {
+            walk
+        };
         if let Some(branches) = partition {
             self.program.next_partition = Some(WalkPartition {
                 whole: Arc::clone(&walk),
@@ -3120,7 +3136,9 @@ impl<'a> Compiler<'a> {
             Some(_) => shared.call(self, known)?,
             None => None,
         };
-        Ok(Some(step(move |machine, on_complete| {
+        let shared = is_init.then(|| (set.clone(), unsorted.clone(), assigned.clone()));
+        let has_guard = guard.is_some();
+        let whole = step(move |machine, on_complete| {
             if let Some(guard) = &guard
                 && target(machine, is_init)[index] != UNASSIGNED
             {
@@ -3204,6 +3222,49 @@ impl<'a> Compiler<'a> {
             target(machine, is_init)[index] = UNASSIGNED;
             machine.assigned -= 1;
             Ok(())
+        });
+        let Some((set, unsorted, assigned)) = shared else {
+            return Ok(Some(whole));
+        };
+        // The initial predicate's walk shared among threads takes its share of the elements.
+        Ok(Some(step(move |machine, on_complete| {
+            if !machine.is_split()
+                || machine.generate.is_some()
+                || has_guard && machine.current()[index] != UNASSIGNED
+            {
+                return whole(machine, on_complete);
+            }
+            let id = (set.eval)(machine)?;
+            let size = set.size(machine, id)?;
+            let held = match &unsorted {
+                Some(((first, reference), is_streamed)) if is_streamed.load(Ordering::Relaxed) => {
+                    let lazy = match reference {
+                        Some(reference) => Some(reference(machine)?),
+                        None => None,
+                    };
+                    lazy.as_ref()
+                        .is_none_or(Lazy::may_stream_duplicates)
+                        .then_some((first(machine)?, lazy))
+                }
+                _ => None,
+            };
+            machine.assigned += 1;
+            let result = crate::split::split_loop(machine, size, &mut |machine, position| {
+                let element = machine.store.element_at(id, position);
+                machine.cur[index] = element;
+                machine.note_assigned(index, element, true);
+                if let Some((first, lazy)) = &held {
+                    let is_first = element == *first || machine.store.equals(element, *first)?;
+                    machine.held[index] = is_first.then(|| (element, lazy.clone()));
+                }
+                run_rest(&assigned, machine, on_complete)
+            });
+            if held.is_some() {
+                machine.held[index] = None;
+            }
+            machine.cur[index] = UNASSIGNED;
+            machine.assigned -= 1;
+            result
         })))
     }
 
@@ -3297,8 +3358,13 @@ impl<'a> Compiler<'a> {
 
 type Level = (Ordered, Vec<u32>, bool);
 
-fn exists_step(levels: Vec<Level>, body: Rest, reject: Option<Reject>) -> Step {
-    let enumerated = enumerated_exists_step(levels.clone(), body.clone(), reject);
+fn exists_step(levels: Vec<Level>, body: Rest, reject: Option<Reject>, is_init: bool) -> Step {
+    let enumerated = enumerated_exists_step(levels.clone(), body.clone(), reject.clone());
+    let enumerated = if is_init {
+        split_exists_step(levels.clone(), body.clone(), reject, enumerated)
+    } else {
+        enumerated
+    };
     step(move |machine, on_complete| {
         if machine.generate.is_some() {
             generated_exists(&levels, &body, machine, on_complete)
@@ -3433,6 +3499,47 @@ fn generated_exists(
 }
 
 const GENERATED_LAZY: &str = "unsupported: generating from a set TLC keeps lazy";
+
+/// An existential quantifier of the initial predicate, which a shared walk takes its elements of
+/// (`crate::split`), first bound fastest as `enumerated_exists_step` takes them.
+fn split_exists_step(
+    levels: Vec<Level>,
+    body: Rest,
+    reject: Option<Reject>,
+    enumerated: Step,
+) -> Step {
+    step(move |machine, on_complete| {
+        if !machine.is_split() {
+            return enumerated(machine, on_complete);
+        }
+        let mut sets = Vec::with_capacity(levels.len());
+        let mut sizes = Vec::with_capacity(levels.len());
+        for (set, ..) in &levels {
+            let id = (set.eval)(machine)?;
+            sizes.push(set.size(machine, id)?);
+            sets.push(id);
+        }
+        let Some(total) = sizes
+            .iter()
+            .try_fold(1u32, |total, &size| total.checked_mul(size))
+        else {
+            return enumerated(machine, on_complete);
+        };
+        crate::split::split_loop(machine, total, &mut |machine, mut at| {
+            for (level, (_, slots, tuple)) in levels.iter().enumerate() {
+                let element = machine.store.element_at(sets[level], at % sizes[level]);
+                at /= sizes[level];
+                if let Some(reject) = &reject
+                    && reject.rejects(machine, element)
+                {
+                    return Ok(());
+                }
+                assign_bound(machine, slots, *tuple, element)?;
+            }
+            run_rest(&body, machine, on_complete)
+        })
+    })
+}
 
 fn enumerated_exists_step(levels: Vec<Level>, body: Rest, reject: Option<Reject>) -> Step {
     if let [(set, slots, tuple)] = &levels[..] {
@@ -3889,5 +3996,65 @@ Next == \E i \in {2, 0, 1} :
             assert_eq!(successors(&steps), scalar);
         }
         assert!(program.next_partitions(&context.init, 2).is_none());
+    }
+
+    #[test]
+    fn shared_initial_walks_reproduce_the_order_of_one_walk() {
+        let ir = lower(
+            r"---- MODULE Shared ----
+EXTENDS Naturals
+VARIABLE x, y
+Init == \/ x = 0 /\ y = 0
+        \/ /\ x \in 1..7
+           /\ \E i \in 1..3, j \in {4, 5} : y \in {i * j, x + i} \ {6}
+        \/ \E k \in 1..4 : x = k /\ (y = k \/ y = 2 * k)
+Next == UNCHANGED <<x, y>>
+====
+",
+        );
+        let mut store = Store::new();
+        let mut compiler = Compiler::new(&ir, &mut store, Default::default());
+        let context = crate::context::EngineContext::build(&mut compiler, &ir).unwrap();
+        let program = compiler.finish();
+        let mut machine = Machine::new(&program, store);
+        let walk = |machine: &mut Machine<'_>| {
+            let mut found: Vec<(Option<Vec<crate::split::Step>>, Vec<Id>)> = Vec::new();
+            machine.set_current(&[UNASSIGNED, UNASSIGNED], 0);
+            let walked = (context.init)(machine, &mut |machine| {
+                let run = match machine.split.as_deref_mut() {
+                    Some(split) => match split.complete() {
+                        Some(run) => run,
+                        None => return Ok(()),
+                    },
+                    None => None,
+                };
+                found.push((run, machine.current().to_vec()));
+                Ok(())
+            });
+            (walked, found)
+        };
+        let (walked, scalar) = walk(&mut machine);
+        walked.unwrap();
+        let scalar: Vec<Vec<Id>> = scalar.into_iter().map(|(_, state)| state).collect();
+        assert!(scalar.len() > 40);
+        machine.split = Some(Box::new(crate::split::Split::probe(2)));
+        assert_eq!(walk(&mut machine).0, Err(crate::split::DIVERTED));
+        for (count, shares) in [(2, 1), (3, 2), (4, 1), (5, 16), (16, 1), (64, 4)] {
+            let mut runs: Vec<(Vec<crate::split::Step>, Vec<Vec<Id>>)> = Vec::new();
+            for part in 0..count {
+                machine.split = Some(Box::new(crate::split::Split::share(part, count, shares)));
+                let (walked, found) = walk(&mut machine);
+                walked.unwrap();
+                for (run, state) in found {
+                    match run {
+                        Some(path) => runs.push((path, vec![state])),
+                        None => runs.last_mut().unwrap().1.push(state),
+                    }
+                }
+            }
+            runs.sort_by(|a, b| a.0.cmp(&b.0));
+            let shared: Vec<Vec<Id>> = runs.into_iter().flat_map(|(_, states)| states).collect();
+            assert_eq!(shared, scalar, "{count} threads, {shares} shares");
+        }
     }
 }

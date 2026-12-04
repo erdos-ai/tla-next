@@ -937,6 +937,114 @@ fn declines_a_checkpoint_of_another_model() {
     std::fs::remove_dir_all(&directory).ok();
 }
 
+#[test]
+fn diverted_initial_probe_rolls_back_tuple_class_marks() {
+    use tla_front::model::{ModelOptions, lower_model};
+
+    let directory = tempdir("diverted-init-marks");
+    let spec = directory.join("DivertedMarks.tla");
+    std::fs::write(
+        &spec,
+        r"---- MODULE DivertedMarks ----
+EXTENDS Naturals
+VARIABLE y
+F == [i \in 1..2 |-> 1]
+Init ==
+    /\ \E <<a, b>> \in {<<1, 1>>} :
+        /\ F = <<a, b>>
+        /\ [i \in 1..2 |-> 1] = <<a, b>>
+    /\ y \in 1..1024
+Next == UNCHANGED y
+====",
+    )
+    .expect("spec");
+    let bytes = lower_model(
+        &spec,
+        "INIT Init\nNEXT Next\n",
+        &ModelOptions {
+            libraries: &[],
+            version: None,
+            is_warning_enabled: false,
+            is_spec_described: false,
+            random_seed: 0,
+            root_extendees: &[],
+        },
+    )
+    .expect("lower");
+    let ir = tla_ir::decode(&bytes).expect("decode");
+    let counts = [1, 4].map(|threads| {
+        let settings = Settings {
+            threads,
+            ..Settings::default()
+        };
+        let outcome = tla_engine::on_nesting_stack(|| search(&ir, &settings, &mut Quiet));
+        match outcome {
+            SearchOutcome::Complete { counts, .. } => {
+                (counts.generated, counts.distinct, counts.depth)
+            }
+            other => panic!(
+                "unexpected outcome on {threads} threads: {}",
+                describe(&other)
+            ),
+        }
+    });
+    assert_eq!(counts[0], (2048, 1024, 1));
+    assert_eq!(counts[1], counts[0]);
+    std::fs::remove_dir_all(&directory).ok();
+}
+
+#[test]
+fn shared_initial_verified_unkeyed_duplicates_report_zero_collisions() {
+    use tla_front::model::{ModelOptions, lower_model};
+
+    let directory = tempdir("shared-init-verified");
+    let spec = directory.join("VerifiedInit.tla");
+    std::fs::write(
+        &spec,
+        r"---- MODULE VerifiedInit ----
+EXTENDS Naturals
+VARIABLE x
+Init == \E i \in 1..1024 : x = i % 2
+Next == UNCHANGED x
+====",
+    )
+    .expect("spec");
+    let bytes = lower_model(
+        &spec,
+        "INIT Init\nNEXT Next\n",
+        &ModelOptions {
+            libraries: &[],
+            version: None,
+            is_warning_enabled: false,
+            is_spec_described: false,
+            random_seed: 0,
+            root_extendees: &[],
+        },
+    )
+    .expect("lower");
+    let ir = tla_ir::decode(&bytes).expect("decode");
+    let results = [1, 4].map(|threads| {
+        let settings = Settings {
+            threads,
+            is_fingerprint_verified: true,
+            ..Settings::default()
+        };
+        let outcome = tla_engine::on_nesting_stack(|| search(&ir, &settings, &mut Quiet));
+        match outcome {
+            SearchOutcome::Complete {
+                counts, collisions, ..
+            } => (counts.generated, counts.distinct, collisions),
+            other => panic!(
+                "unexpected outcome on {threads} threads: {}",
+                describe(&other)
+            ),
+        }
+    });
+    assert_eq!(results[0], (1026, 2, 0));
+    assert_eq!(results[1], results[0]);
+    std::fs::remove_dir_all(&directory).ok();
+}
+
 fn tempdir(name: &str) -> std::path::PathBuf {
     let directory =
         std::env::temp_dir().join(format!("tla-next-checkpoint-{}-{name}", std::process::id()));

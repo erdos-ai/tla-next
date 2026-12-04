@@ -345,6 +345,7 @@ enum Target {
     Slot(u32),
 }
 
+#[derive(Clone)]
 pub(crate) struct Reject {
     key: Id,
     target: Target,

@@ -1437,8 +1437,14 @@ impl<'a> Compiler<'a> {
     }
 
     pub fn finish(self) -> Program {
+        let reads_initial_phase = self.program.reads_initial_phase
+            || self
+                .normalized_definitions
+                .get()
+                .is_some_and(|definitions| definitions.values().any(|&is_assigned| is_assigned));
         Program {
             workers: self.workers,
+            reads_initial_phase,
             ..self.program
         }
     }

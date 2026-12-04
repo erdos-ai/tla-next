@@ -432,6 +432,11 @@ impl Store {
                 self.meta[id as usize].shape = 0;
             }
             self.own_record_keys.clear();
+            for &id in &self.marked {
+                if (id as usize) < self.id_base as usize {
+                    self.meta[id as usize].flags &= !BUILT_AS_FUNCTION;
+                }
+            }
             (self.id_base as usize, self.heap_base, self.text_base)
         } else {
             self.own_record_keys.clear();
@@ -556,11 +561,36 @@ impl Store {
         self.meta(id).flags & BUILT_AS_FUNCTION != 0
     }
 
+    /// Whether an overlay marked a value as built as a function since it was laid on its store.
+    pub fn has_new_marks(&self) -> bool {
+        !self.marked.is_empty()
+            || self.meta[(self.id_base as usize).min(self.meta.len())..]
+                .iter()
+                .any(|meta| meta.flags & BUILT_AS_FUNCTION != 0)
+    }
+
     /// Takes the marks an overlay laid on this store made of this store's values.
     pub fn take_marks(&mut self, overlay: &Store) {
         for &id in &overlay.marked {
             self.mark_built_as_function(id);
         }
+    }
+
+    /// How many values are marked as built as a function, for [`Store::rollback_marks`].
+    pub fn mark_count(&self) -> usize {
+        self.marked.len()
+    }
+
+    /// Clears the `BUILT_AS_FUNCTION` marks added since `count`.
+    pub fn rollback_marks(&mut self, count: usize) {
+        assert!(self.base.is_none(), "rolling back marks on an overlay");
+        if count >= self.marked.len() {
+            return;
+        }
+        for id in self.marked.drain(count..) {
+            self.meta[id as usize].flags &= !BUILT_AS_FUNCTION;
+        }
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Whether a value is an overlay's own, which the overlay lets go of where it is laid again
@@ -3322,6 +3352,33 @@ mod tests {
         second.attach(Arc::new(base));
         assert!(second.is_built_as_function(held));
         assert!(second.is_built_as_function(built));
+    }
+
+    #[test]
+    fn reattaching_overlay_drops_unadopted_marks_and_rollback_clears_base_marks() {
+        let mut base = Store::new();
+        let (one, two) = (base.int(1).unwrap(), base.int(2).unwrap());
+        let first = base.tuple_of(&[one, one]);
+        let second = base.tuple_of(&[one, two]);
+        let marks = base.mark_count();
+        base.mark_built_as_function(first);
+        assert!(base.is_built_as_function(first));
+        base.rollback_marks(marks);
+        assert!(!base.is_built_as_function(first));
+        assert_eq!(base.mark_count(), marks);
+
+        let base = Arc::new(base);
+        let mut overlay = Store::overlay(base.clone());
+        overlay.mark_built_as_function(first);
+        assert!(overlay.is_built_as_function(first));
+        assert!(overlay.has_new_marks());
+        overlay.detach();
+        let mut base = Arc::into_inner(base).expect("the store");
+        base.mark_built_as_function(second);
+        overlay.attach(Arc::new(base));
+        assert!(!overlay.is_built_as_function(first));
+        assert!(overlay.is_built_as_function(second));
+        assert!(!overlay.has_new_marks());
     }
 
     #[test]

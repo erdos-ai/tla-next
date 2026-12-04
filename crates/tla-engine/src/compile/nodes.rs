@@ -1849,6 +1849,7 @@ impl Compiler<'_> {
             let (runtime, slot) = (recursive.runtime, recursive.slot);
             let converted = recursive.converted;
             let can_print = context.can_print;
+            self.program.reads_initial_phase |= converted.is_some() && can_print;
             let evaluators: Vec<Eval> = args.into_iter().map(|argument| argument.eval).collect();
             return Ok(leaf(
                 eval(move |machine| {

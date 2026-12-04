@@ -7315,6 +7315,104 @@ IsSimpleCycle(S, r) ==
 
     const RING_EVALUATIONS: u64 = 2 * 9_710;
 
+    const WIDE_INIT: &str = "VARIABLES x, y\nInit == /\\ x \\in 1..40\n        /\\ y \\in SUBSET (1..6)\n        /\\ (x + Cardinality(y)) % 3 # 0\nNext == x' = (x % 40) + 1 /\\ UNCHANGED y\nSpec == Init /\\ [][Next]_<<x, y>>\n";
+
+    fn shared_settings(threads: usize) -> Settings {
+        Settings {
+            threads,
+            is_violation_reported: true,
+            minimum_shared_level: 1,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn shares_the_initial_states_as_one_thread_finds_them() {
+        let ir = lower(
+            "WideInit",
+            &format!(
+                "---- MODULE WideInit ----\nEXTENDS Integers, FiniteSets\n{WIDE_INIT}Small == x < 39\n====\n"
+            ),
+            "SPECIFICATION Spec\nCONSTRAINT Small\n",
+        );
+        let (one, _) = get_found(&ir, &shared_settings(1));
+        for threads in [2, 4, 7] {
+            let (found, used) = get_found(&ir, &shared_settings(threads));
+            assert_eq!(found, one, "{threads} threads");
+            assert!(used > 1);
+        }
+    }
+
+    fn get_violated(ir: &tla_ir::Ir, settings: &Settings) -> String {
+        let outcome = tla_engine::on_nesting_stack(|| search(ir, settings, &mut Quiet));
+        let SearchOutcome::Stopped {
+            violation: Some(violation),
+            ..
+        } = outcome
+        else {
+            panic!("a search that found no violation");
+        };
+        let ViolationKind::InitialInvariant(position) = violation.kind else {
+            panic!("a violation of another kind");
+        };
+        let states: Vec<String> = violation
+            .states
+            .iter()
+            .flatten()
+            .map(|&id| tla_values::print::format_value(&violation.store, id).expect("a value"))
+            .collect();
+        let counts = violation.counts;
+        format!(
+            "{position} {states:?} {} {} {}",
+            counts.generated, counts.distinct, counts.queued
+        )
+    }
+
+    #[test]
+    fn finds_the_initial_violation_one_thread_finds() {
+        let ir = lower(
+            "WideInitViolated",
+            &format!(
+                "---- MODULE WideInitViolated ----\nEXTENDS Integers, FiniteSets\n{WIDE_INIT}Safe == ~(x = 33 /\\ y = {{2, 5}})\n====\n"
+            ),
+            "SPECIFICATION Spec\nINVARIANT Safe\n",
+        );
+        let one = get_violated(&ir, &shared_settings(1));
+        assert!(one.contains("33"), "{one}");
+        for threads in [2, 4] {
+            assert_eq!(get_violated(&ir, &shared_settings(threads)), one);
+        }
+    }
+
+    #[test]
+    fn shares_tuple_patterns_as_one_thread_binds_them() {
+        let unmarked = lower(
+            "Pairs",
+            "---- MODULE Pairs ----\nEXTENDS Integers\nVARIABLES x, n\nInit == x \\in 1..30 /\\ n = 0\nNext == /\\ n < 20\n        /\\ \\E <<a, b>> \\in {<<x, n>>, <<n, x>>} : x' = (a + b) % 30 /\\ n' = n + 1\nSpec == Init /\\ [][Next]_<<x, n>>\n====\n",
+            "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n",
+        );
+        let (one, _) = get_found(&unmarked, &shared_settings(1));
+        let (four, threads) = get_found(&unmarked, &shared_settings(4));
+        assert_eq!(four, one);
+        assert!(threads > 1);
+        let marked = lower(
+            "MarkedPairs",
+            "---- MODULE MarkedPairs ----\nEXTENDS Integers\nVARIABLES x, n\nInit == x \\in 1..30 /\\ n = 0\nNext == /\\ n < 20\n        /\\ \\E <<a, b>> \\in {<<(x + 1) % 30, n>>} : x' = (a + b) % 30 /\\ n' = n + 1\n        /\\ [i \\in 1..2 |-> IF i = 1 THEN x ELSE n] # <<x', n'>>\nSpec == Init /\\ [][Next]_<<x, n>>\n====\n",
+            "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n",
+        );
+        let outcome = |threads| match tla_engine::on_nesting_stack(|| {
+            search(&marked, &shared_settings(threads), &mut Quiet)
+        }) {
+            SearchOutcome::Complete { counts, .. } => format!("{counts:?}"),
+            SearchOutcome::Declined(reason) | SearchOutcome::Stopped { reason, .. } => reason,
+            _ => panic!("a search that didn't complete"),
+        };
+        let one = outcome(1);
+        for threads in [2, 4] {
+            assert_eq!(outcome(threads), one, "{threads} threads");
+        }
+    }
+
     #[test]
     fn computes_a_constant_the_threads_read_first_at_most_once_on_each() {
         let ir = lower(

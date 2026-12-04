@@ -17,6 +17,7 @@ pub mod pool;
 pub mod search;
 pub mod simulate;
 pub mod spill;
+mod split;
 pub mod symmetry;
 
 pub const MAX_COVERAGE_STEPS: usize = 1 << 24;

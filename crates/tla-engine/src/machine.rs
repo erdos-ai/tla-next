@@ -220,6 +220,8 @@ pub(crate) struct TraceRecord {
 pub struct Program {
     pub(crate) next_partition: Option<crate::compile::WalkPartition>,
     pub(crate) reads_tuple_class: bool,
+    // Whether evaluation differs before and after the initial predicate completes its first state.
+    pub(crate) reads_initial_phase: bool,
     pub(crate) debugger: Option<Arc<dyn crate::debug::Observer>>,
     pub(crate) debug_constants: Vec<(String, Id)>,
     pub(crate) debug_startup_names: Vec<String>,
@@ -408,6 +410,7 @@ pub struct Machine<'p> {
     /// Where the simulation generates (`-generate`), the walk of an action: the worker's
     /// generator, and whether the walk kept a successor, past which TLC's walk stops.
     pub(crate) generate: Option<Generate>,
+    pub(crate) split: Option<Box<crate::split::Split>>,
     passed: Vec<Id>,
     // Where each field read last found its key, which each machine keeps for its own thread.
     field_hints: Box<[Cell<u32>]>,
@@ -607,6 +610,7 @@ impl<'p> Machine<'p> {
             trace_epoch: None,
             trace_tuple: (UNASSIGNED, UNASSIGNED),
             generate: None,
+            split: None,
             is_processing_constants: false,
             dfid_waiting_for_worker: false,
             is_probing_registers: false,
@@ -921,6 +925,21 @@ impl<'p> Machine<'p> {
                     }
                 }
             }
+        }
+    }
+
+    /// Clears caches populated during a diverted initial-state probe before replaying it.
+    pub(crate) fn clear_caches(&mut self) {
+        for table in &mut self.tables {
+            table.forget_from(0);
+        }
+        for cache in &mut self.epochs {
+            *cache = EpochCache::default();
+        }
+        self.bindings.fill(BoundValue::default());
+        self.passed.fill(EMPTY);
+        for entry in &mut self.set_index {
+            entry.set = NO_SET;
         }
     }
 
