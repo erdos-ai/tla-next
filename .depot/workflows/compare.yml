@@ -21,7 +21,6 @@ permissions:
 env:
   NPM_TOKEN: ""
   NODE_AUTH_TOKEN: ""
-  NPM_TOKEN: ""
 jobs:
   compare:
     name: Compare

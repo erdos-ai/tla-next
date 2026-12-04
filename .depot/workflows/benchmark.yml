@@ -39,7 +39,6 @@ env:
   TLC_COMMIT: d8fb231de4e4b5d02c1b2ed1ac759c086f694021
   NPM_TOKEN: ""
   NODE_AUTH_TOKEN: ""
-  NPM_TOKEN: ""
 jobs:
   benchmark:
     name: Benchmark

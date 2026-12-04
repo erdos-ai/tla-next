@@ -33,7 +33,6 @@ concurrency:
 env:
   NPM_TOKEN: ""
   NODE_AUTH_TOKEN: ""
-  NPM_TOKEN: ""
 jobs:
   conformance:
     name: Conformance

@@ -28,7 +28,6 @@ env:
   CARGO_PROFILE_TEST_OPT_LEVEL: "1"
   NPM_TOKEN: ""
   NODE_AUTH_TOKEN: ""
-  NPM_TOKEN: ""
 jobs:
   checks:
     name: ${{ matrix.task }}

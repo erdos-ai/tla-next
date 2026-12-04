@@ -21,7 +21,6 @@ concurrency:
 env:
   NPM_TOKEN: ""
   NODE_AUTH_TOKEN: ""
-  NPM_TOKEN: ""
 jobs:
   record:
     name: Record tlapm's output
