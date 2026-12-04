@@ -360,6 +360,7 @@ jobs:
             );
             fs.writeFileSync("package.json", `${JSON.stringify(main, null, 2)}\n`);
           '
+          mkdir -p "$RUNNER_TEMP/main-package"
           tarball=$(npm pack --silent --pack-destination "$RUNNER_TEMP/main-package")
           tar -tzf "$RUNNER_TEMP/main-package/$tarball" | grep -qx 'package/dist/tla-next-engine.wasm'
           git checkout -- package.json
