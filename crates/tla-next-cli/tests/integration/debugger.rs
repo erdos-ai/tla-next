@@ -17,7 +17,7 @@ impl Check {
     fn start(module: &str, config: &str, args: &[&str]) -> (Self, Client) {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/debugger");
         let thread = std::thread::current();
-        let test = thread.name().unwrap_or(config);
+        let test = thread.name().unwrap_or(config).replace("::", "-");
         let directory =
             std::env::temp_dir().join(format!("tla-next-dap-{}-{test}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
