@@ -7810,8 +7810,10 @@ impl<'a> Compiler<'a> {
                             }
                         }
                     }
-                    let values = machine.stack.split_off(at);
-                    let function = machine.store.function_over_set(domain, &values);
+                    let function = machine
+                        .store
+                        .function_over_set(domain, &machine.stack[at..]);
+                    machine.stack.truncate(at);
                     Ok(machine.store.mark_built_as_function(function))
                 }),
                 recursive.footprint(),

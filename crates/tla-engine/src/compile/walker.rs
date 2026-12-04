@@ -3440,6 +3440,22 @@ fn enumerated_exists_step(levels: Vec<Level>, body: Rest, reject: Option<Reject>
         return step(move |machine, on_complete| {
             let id = (set.eval)(machine)?;
             let size = set.size(machine, id)?;
+            if let Some(reject) = &reject
+                && let Some(at) = reject.push_bucket(machine, id)
+            {
+                let end = machine.stack.len();
+                for index in at..end {
+                    let element = machine.stack[index];
+                    let ran = assign_bound(machine, &slots, tuple, element)
+                        .and_then(|()| run_rest(&body, machine, on_complete));
+                    if let Err(bail) = ran {
+                        machine.stack.truncate(at);
+                        return Err(bail);
+                    }
+                }
+                machine.stack.truncate(at);
+                return Ok(());
+            }
             for position in 0..size {
                 let element = machine.store.element_at(id, position);
                 if let Some(reject) = &reject

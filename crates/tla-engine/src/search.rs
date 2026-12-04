@@ -3882,12 +3882,14 @@ impl Worker<'_> {
         self.machine.adopt_onces(onces, deep_onces);
         self.fingerprints
             .attach(fingerprints, store.value_count() as Id);
+        let next_bound = store.value_count() as Id;
         if let Some(canonicalizer) = &mut self.canonicalizer {
             canonicalizer.forget_from(self.bound);
+            canonicalizer.set_bound(next_bound);
         }
         self.machine.store.attach(store.clone());
         self.machine.output.clear();
-        self.bound = store.value_count() as Id;
+        self.bound = next_bound;
         self.imported.clear();
     }
 }

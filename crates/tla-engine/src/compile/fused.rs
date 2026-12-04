@@ -261,10 +261,69 @@ pub(crate) fn member_const(element: &Compiled, set: &Compiled, is_in: bool) -> O
 
 pub(crate) fn cardinality_filter(filter: Arc<Filter>) -> Eval {
     eval(move |machine| {
+        if filter.stream.is_none() {
+            let set = super::nodes::evaluate_set(machine, &filter.set, "filtered a non-set")?;
+            if let Some(reject) = &filter.reject {
+                if reject.is_exact()
+                    && let Some(count) = reject.bucket_len(machine, set)
+                {
+                    if count > 0 {
+                        check_set_insertion(count - 1)?;
+                    }
+                    return machine.store.int(count as i64);
+                }
+                if let Some(at) = reject.push_bucket(machine, set) {
+                    let end = machine.stack.len();
+                    let mut count = 0usize;
+                    for index in at..end {
+                        let element = machine.stack[index];
+                        let matched = assign_bound(machine, &filter.slots, filter.tuple, element)
+                            .and_then(|()| (filter.predicate)(machine));
+                        match matched {
+                            Ok(true) => {
+                                if let Err(bail) = check_set_insertion(count) {
+                                    machine.stack.truncate(at);
+                                    return Err(bail);
+                                }
+                                count += 1;
+                            }
+                            Ok(false) => {}
+                            Err(bail) => {
+                                machine.stack.truncate(at);
+                                return Err(bail);
+                            }
+                        }
+                    }
+                    machine.stack.truncate(at);
+                    return machine.store.int(count as i64);
+                }
+            }
+            let size = machine.store.size_of(set);
+            let mut count = 0usize;
+            for index in 0..size {
+                let element = machine.store.element_at(set, index);
+                if let Some(reject) = &filter.reject
+                    && reject.rejects(machine, element)
+                {
+                    continue;
+                }
+                assign_bound(machine, &filter.slots, filter.tuple, element)?;
+                if (filter.predicate)(machine)? {
+                    check_set_insertion(count)?;
+                    count += 1;
+                }
+            }
+            return machine.store.int(count as i64);
+        }
         let (input, elements) = filter.elements(machine)?;
         let mut kept = input.is_none().then(Vec::new);
         let mut count = 0usize;
         for element in elements {
+            if let Some(reject) = &filter.reject
+                && reject.rejects(machine, element)
+            {
+                continue;
+            }
             assign_bound(machine, &filter.slots, filter.tuple, element)?;
             if (filter.predicate)(machine)? {
                 check_set_insertion(count)?;

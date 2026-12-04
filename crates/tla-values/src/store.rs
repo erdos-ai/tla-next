@@ -136,14 +136,27 @@ const BASE_WORDS: u8 = 16;
 const HOLDS_ANY: u8 = 32;
 const HOLDS_TABLE: u8 = 64;
 
+const KEY_STRIDE: usize = 64;
+const MISSING_FIELD: u8 = u8::MAX;
+const MAX_SHAPED_FIELDS: usize = u8::MAX as usize - 1;
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Meta {
     kind: u8,
     flags: u8,
+    shape: u16,
     size: u32,
     payload: i32,
     hash: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Meta>() == 16);
+
+#[derive(Clone)]
+struct RecordLayout {
+    keys: Box<[Id]>,
+    prefix: u32,
 }
 
 #[derive(Clone)]
@@ -159,6 +172,10 @@ struct Text {
 pub struct RecordShape {
     pub keys: Vec<Id>,
     prefix: u32,
+    shape_id: u16,
+    serial: u64,
+    generation: u32,
+    epoch: u64,
 }
 
 /// TLC's order of strings and model value names, which it ranks by when it first interns them:
@@ -216,7 +233,10 @@ pub struct Store {
     id_base: u32,
     heap_base: usize,
     text_base: usize,
+    shape_base: u16,
     serial: u64,
+    owner_serial: u64,
+    attach_epoch: u64,
     copied: Option<(u64, u32)>,
     meta: Vec<Meta>,
     heap: Vec<u32>,
@@ -235,6 +255,13 @@ pub struct Store {
     patch_indexes: Vec<u32>,
     patch_values: Vec<u32>,
     shapes: shapes::Shapes,
+    record_shapes: Vec<RecordLayout>,
+    record_shape_ids: HashMap<Box<[Id]>, u16>,
+    shape_fields: Vec<u8>,
+    record_key_count: u16,
+    record_keys: Vec<Id>,
+    record_keys_copied: usize,
+    own_record_keys: Vec<Id>,
     marked: Vec<Id>,
     marks_copied: usize,
     // Whether the empty sequence the store holds may be TLC's empty record, which TLC prints and
@@ -260,12 +287,16 @@ impl Store {
     }
 
     fn empty() -> Store {
+        let serial = STORES.fetch_add(1, Ordering::Relaxed);
         Store {
             base: None,
             id_base: 0,
             heap_base: 0,
             text_base: 0,
-            serial: STORES.fetch_add(1, Ordering::Relaxed),
+            shape_base: 0,
+            serial,
+            owner_serial: serial,
+            attach_epoch: 0,
             copied: None,
             meta: Vec::with_capacity(INITIAL_CAPACITY),
             heap: Vec::with_capacity(1 << 16),
@@ -284,6 +315,13 @@ impl Store {
             patch_indexes: vec![0; 16],
             patch_values: vec![0; 16],
             shapes: shapes::Shapes::default(),
+            record_shapes: Vec::new(),
+            record_shape_ids: HashMap::new(),
+            shape_fields: Vec::new(),
+            record_key_count: 0,
+            record_keys: Vec::new(),
+            record_keys_copied: 0,
+            own_record_keys: Vec::new(),
             marked: Vec::new(),
             marks_copied: 0,
             is_empty_tuple_ambiguous: false,
@@ -299,7 +337,10 @@ impl Store {
             id_base: 0,
             heap_base: 0,
             text_base: 0,
+            shape_base: 0,
             serial: u64::MAX,
+            owner_serial: u64::MAX,
+            attach_epoch: 0,
             copied: None,
             meta: Vec::new(),
             heap: Vec::new(),
@@ -318,6 +359,13 @@ impl Store {
             patch_indexes: Vec::new(),
             patch_values: Vec::new(),
             shapes: shapes::Shapes::default(),
+            record_shapes: Vec::new(),
+            record_shape_ids: HashMap::new(),
+            shape_fields: Vec::new(),
+            record_key_count: 0,
+            record_keys: Vec::new(),
+            record_keys_copied: 0,
+            own_record_keys: Vec::new(),
             marked: Vec::new(),
             marks_copied: 0,
             is_empty_tuple_ambiguous: false,
@@ -333,6 +381,7 @@ impl Store {
             id_base: self.id_base,
             heap_base: self.heap_base,
             text_base: self.text_base,
+            shape_base: self.shape_base,
             meta: self.meta.clone(),
             heap: self.heap.clone(),
             table: self.table.clone(),
@@ -344,6 +393,13 @@ impl Store {
             unordered_rank: self.unordered_rank,
             small_ints: self.small_ints.clone(),
             generation: self.generation,
+            record_shapes: self.record_shapes.clone(),
+            record_shape_ids: self.record_shape_ids.clone(),
+            shape_fields: self.shape_fields.clone(),
+            record_key_count: self.record_key_count,
+            record_keys: self.record_keys.clone(),
+            record_keys_copied: self.record_keys_copied,
+            own_record_keys: self.own_record_keys.clone(),
             is_empty_tuple_ambiguous: self.is_empty_tuple_ambiguous,
             is_function_order_ambiguous: self.is_function_order_ambiguous,
             ..Store::empty()
@@ -372,8 +428,13 @@ impl Store {
             self.clear_own_slots();
         }
         let (values, words, texts) = if self.copied == Some((base.serial, base.generation)) {
+            for &id in &self.own_record_keys {
+                self.meta[id as usize].shape = 0;
+            }
+            self.own_record_keys.clear();
             (self.id_base as usize, self.heap_base, self.text_base)
         } else {
+            self.own_record_keys.clear();
             self.small_ints.clone_from(&base.small_ints);
             (0, 0, 0)
         };
@@ -386,6 +447,31 @@ impl Store {
         }
         self.marks_copied = base.marked.len();
         self.marked.clear();
+        let keys_copied = if values == 0 {
+            0
+        } else {
+            self.record_keys_copied
+        };
+        for (offset, &id) in base.record_keys[keys_copied..].iter().enumerate() {
+            self.meta[id as usize].shape = (keys_copied + offset + 1) as u16;
+        }
+        self.record_keys_copied = base.record_keys.len();
+        self.record_key_count = base.record_key_count;
+        self.record_keys.clear();
+        let keep_shapes = if values == 0 {
+            0
+        } else {
+            self.shape_base as usize
+        };
+        self.record_shapes.truncate(keep_shapes);
+        self.shape_fields.truncate(keep_shapes * KEY_STRIDE);
+        if keep_shapes < base.record_shapes.len() {
+            self.record_shapes
+                .extend_from_slice(&base.record_shapes[keep_shapes..]);
+            self.shape_fields
+                .extend_from_slice(&base.shape_fields[keep_shapes * KEY_STRIDE..]);
+        }
+        self.record_shape_ids.clear();
         self.heap.truncate(words);
         self.heap.extend_from_slice(&base.heap[words..]);
         self.texts.truncate(texts);
@@ -398,6 +484,9 @@ impl Store {
         self.id_base = base.meta.len() as Id;
         self.heap_base = base.heap.len();
         self.text_base = base.texts.len();
+        self.shape_base = base.record_shapes.len() as u16;
+        self.owner_serial = base.serial;
+        self.attach_epoch = self.attach_epoch.wrapping_add(1).max(1);
         self.generation = base.generation;
         self.copied = Some((base.serial, base.generation));
         self.unordered_rank = base.unordered_rank;
@@ -517,7 +606,15 @@ impl Store {
                     }
                 }
                 if unchanged {
-                    self.intern_imported(meta, source, meta.hash)
+                    let shape = if meta.flags & IS_RECORD != 0
+                        && meta.shape != 0
+                        && meta.shape <= overlay.shape_base
+                    {
+                        meta.shape
+                    } else {
+                        0
+                    };
+                    self.intern_imported(meta, source, meta.hash, shape)
                 } else {
                     let mut scratch = self.take_scratch(source.len());
                     let words = &mut scratch[..source.len()];
@@ -530,7 +627,15 @@ impl Store {
                         };
                         hash = fold(hash, *word);
                     }
-                    let value = self.intern_imported(meta, words, mix(hash));
+                    let shape = if meta.flags & IS_RECORD != 0
+                        && meta.shape != 0
+                        && meta.shape <= overlay.shape_base
+                    {
+                        meta.shape
+                    } else {
+                        0
+                    };
+                    let value = self.intern_imported(meta, words, mix(hash), shape);
                     self.scratch = scratch;
                     value
                 }
@@ -550,10 +655,21 @@ impl Store {
         value
     }
 
-    fn intern_imported(&mut self, meta: Meta, words: &[Id], hash: u32) -> Id {
+    fn intern_imported(&mut self, meta: Meta, words: &[Id], hash: u32, known_shape: u16) -> Id {
         match self.find_block(meta.kind, words, meta.size, hash) {
             Ok(id) => id,
             Err(slot) => {
+                let shape = if known_shape != 0
+                    && (known_shape as usize) <= self.record_shapes.len()
+                    && *self.record_shapes[known_shape as usize - 1].keys
+                        == words[..meta.size as usize]
+                {
+                    known_shape
+                } else if meta.kind == KIND_FUNCTION && meta.flags & IS_RECORD != 0 {
+                    self.intern_record_shape(&words[..meta.size as usize])
+                } else {
+                    0
+                };
                 let offset = self.heap.len() as i32;
                 self.heap.extend_from_slice(words);
                 self.allocate_flagged(
@@ -561,6 +677,7 @@ impl Store {
                     offset,
                     meta.size,
                     meta.flags & !(BASE_WORDS | BUILT_AS_FUNCTION),
+                    shape,
                     hash,
                     slot,
                 )
@@ -587,10 +704,19 @@ impl Store {
         self.id_base = 0;
         self.heap_base = 0;
         self.text_base = 0;
+        self.shape_base = 0;
+        self.owner_serial = self.serial;
         self.copied = None;
         self.order.ranks.clear();
         self.unordered_rank = i32::MAX;
         self.shapes.forget();
+        self.record_shapes.clear();
+        self.record_shape_ids.clear();
+        self.shape_fields.clear();
+        self.record_key_count = 0;
+        self.record_keys.clear();
+        self.record_keys_copied = 0;
+        self.own_record_keys.clear();
         for text in order {
             self.order.rank(text);
         }
@@ -817,15 +943,26 @@ impl Store {
         } else {
             0
         };
-        self.allocate_flagged(kind, payload, size, flags, hash, slot)
+        let shape = if kind == KIND_FUNCTION
+            && flags & IS_RECORD != 0
+            && size > 0
+            && size as usize <= MAX_SHAPED_FIELDS
+        {
+            self.intern_record_shape_from_heap(payload as usize, size as usize)
+        } else {
+            0
+        };
+        self.allocate_flagged(kind, payload, size, flags, shape, hash, slot)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn allocate_flagged(
         &mut self,
         kind: u8,
         payload: i32,
         size: u32,
         flags: u8,
+        shape: u16,
         hash: u32,
         slot: usize,
     ) -> Id {
@@ -833,6 +970,7 @@ impl Store {
         self.meta.push(Meta {
             kind,
             flags,
+            shape,
             size,
             payload,
             hash,
@@ -842,6 +980,123 @@ impl Store {
             self.grow_table();
         }
         id
+    }
+
+    fn record_flags(&self, offset: usize, size: usize, keys_in_base: bool) -> u8 {
+        let mut flags = IS_RECORD;
+        let mut largest = 0;
+        if !keys_in_base && self.id_base != 0 {
+            for &key in self.words(offset, size) {
+                largest = largest.max(key);
+            }
+        }
+        for &word in self.words(offset + size, size) {
+            let part = self.meta(word);
+            largest = largest.max(word);
+            flags |= part.flags & (HOLDS_LAZY | HOLDS_ANY | HOLDS_TABLE);
+            flags |= match part.kind {
+                KIND_LAZY_FUNCTION => HOLDS_LAZY,
+                KIND_ANY => HOLDS_ANY,
+                KIND_TABLE => HOLDS_TABLE,
+                _ => 0,
+            };
+        }
+        flags
+            | if largest < self.id_base {
+                BASE_WORDS
+            } else {
+                0
+            }
+    }
+
+    fn intern_record_shape_from_heap(&mut self, offset: usize, size: usize) -> u16 {
+        let keys = &self.heap[offset..offset + size];
+        if let Some(&shape) = self
+            .base
+            .as_ref()
+            .and_then(|base| base.record_shape_ids.get(keys))
+            .or_else(|| self.record_shape_ids.get(keys))
+        {
+            return shape;
+        }
+        let keys: Box<[Id]> = keys.into();
+        self.insert_record_shape(keys)
+    }
+
+    fn intern_record_shape(&mut self, keys: &[Id]) -> u16 {
+        if keys.is_empty()
+            || keys.len() > MAX_SHAPED_FIELDS
+            || !keys.iter().all(|&key| self.meta(key).kind == KIND_STRING)
+        {
+            return 0;
+        }
+        if let Some(&shape) = self
+            .base
+            .as_ref()
+            .and_then(|base| base.record_shape_ids.get(keys))
+            .or_else(|| self.record_shape_ids.get(keys))
+        {
+            return shape;
+        }
+        self.insert_record_shape(keys.into())
+    }
+
+    fn insert_record_shape(&mut self, keys: Box<[Id]>) -> u16 {
+        if self.record_shapes.len() >= u16::MAX as usize {
+            return 0;
+        }
+        let shape = self.record_shapes.len() as u16 + 1;
+        let prefix = keys
+            .iter()
+            .fold(seed(KIND_FUNCTION, keys.len() as u32), |hash, &key| {
+                fold(hash, key)
+            });
+        let row_start = self.shape_fields.len();
+        self.shape_fields
+            .resize(row_start + KEY_STRIDE, MISSING_FIELD);
+        for (position, &key) in keys.iter().enumerate() {
+            let slot = self.record_key_slot(key);
+            if slot != 0 {
+                self.shape_fields[row_start + slot as usize - 1] = position as u8;
+            }
+        }
+        self.record_shapes.push(RecordLayout {
+            keys: keys.clone(),
+            prefix,
+        });
+        self.record_shape_ids.insert(keys, shape);
+        shape
+    }
+
+    fn record_key_slot(&mut self, key: Id) -> u16 {
+        debug_assert_eq!(self.meta[key as usize].kind, KIND_STRING);
+        let existing = self.meta[key as usize].shape;
+        if existing != 0 {
+            return existing;
+        }
+        if self.record_key_count as usize >= KEY_STRIDE {
+            return 0;
+        }
+        self.record_key_count += 1;
+        let slot = self.record_key_count;
+        self.meta[key as usize].shape = slot;
+        if self.base.is_none() && self.copied.is_none() {
+            self.record_keys.push(key);
+        } else if key < self.id_base {
+            self.own_record_keys.push(key);
+        }
+        slot
+    }
+
+    /// The interned record shape id of a record, or 0 if not an interned record.
+    #[inline(always)]
+    pub fn record_shape_id(&self, id: Id) -> u16 {
+        let meta = self.meta(id);
+        if meta.kind == KIND_FUNCTION {
+            meta.shape
+        } else {
+            0
+        }
     }
 
     /// Whether a value is a function TLC keeps lazy or holds one, which equality builds.
@@ -1976,15 +2231,30 @@ impl Store {
         self.intern_block(KIND_TUPLE, elements, elements.len() as u32)
     }
 
-    pub fn create_record_shape(&self, keys: &[Id]) -> RecordShape {
+    pub fn create_record_shape(&mut self, keys: &[Id]) -> RecordShape {
         let prefix = keys
             .iter()
             .fold(seed(KIND_FUNCTION, keys.len() as u32), |hash, &key| {
                 fold(hash, key)
             });
+        let shape_id = self.intern_record_shape(keys);
+        let is_overlay = self.base.is_some() || self.copied.is_some();
+        let is_overlay_local = is_overlay && shape_id > self.shape_base;
         RecordShape {
             keys: keys.to_vec(),
             prefix,
+            shape_id,
+            serial: if is_overlay_local {
+                self.serial
+            } else {
+                self.owner_serial
+            },
+            generation: self.generation,
+            epoch: if is_overlay_local {
+                self.attach_epoch
+            } else {
+                0
+            },
         }
     }
 
@@ -1997,21 +2267,93 @@ impl Store {
             .iter()
             .fold(shape.prefix, |hash, &value| fold(hash, value));
         let hash = mix(unmixed);
+        let is_overlay = self.base.is_some() || self.copied.is_some();
+        let shape_id = if shape.shape_id != 0
+            && shape.generation == self.generation
+            && ((shape.epoch == 0
+                && shape.serial == self.owner_serial
+                && (!is_overlay || shape.shape_id <= self.shape_base))
+                || (shape.epoch != 0
+                    && shape.serial == self.serial
+                    && shape.epoch == self.attach_epoch))
+        {
+            shape.shape_id
+        } else {
+            0
+        };
+        let found = if shape_id != 0 {
+            self.find(hash, |id| {
+                let meta = self.meta(id);
+                meta.shape == shape_id
+                    && meta.kind == KIND_FUNCTION
+                    && is_same(self.words(meta.payload as usize + size, size), values)
+            })
+        } else {
+            self.find(hash, |id| {
+                let meta = self.meta(id);
+                let other = meta.payload as usize;
+                meta.kind == KIND_FUNCTION
+                    && meta.size == size as u32
+                    && is_same(self.words(other + size, size), values)
+                    && is_same(self.words(other, size), &shape.keys)
+            })
+        };
+        match found {
+            Ok(id) => id,
+            Err(slot) => {
+                let start = self.heap.len();
+                self.heap.extend_from_slice(&shape.keys);
+                self.heap.extend_from_slice(values);
+                if shape_id != 0 {
+                    let flags = self.record_flags(start, size, shape_id <= self.shape_base);
+                    self.allocate_flagged(
+                        KIND_FUNCTION,
+                        start as i32,
+                        size as u32,
+                        flags,
+                        shape_id,
+                        hash,
+                        slot,
+                    )
+                } else {
+                    self.allocate(KIND_FUNCTION, start as i32, size as u32, hash, slot)
+                }
+            }
+        }
+    }
+
+    /// A record with the same shape and keys as `record`, replacing its range with `values`.
+    pub fn record_with_values(&mut self, record: Id, values: &[Id]) -> Id {
+        let meta = *self.meta(record);
+        let size = meta.size as usize;
+        let shape_id = meta.shape;
+        debug_assert!(meta.kind == KIND_FUNCTION && shape_id != 0 && values.len() == size);
+        let prefix = self.record_shapes[shape_id as usize - 1].prefix;
+        let unmixed = values.iter().fold(prefix, |hash, &value| fold(hash, value));
+        let hash = mix(unmixed);
         let found = self.find(hash, |id| {
-            let meta = self.meta(id);
-            let other = meta.payload as usize;
-            meta.kind == KIND_FUNCTION
-                && meta.size == size as u32
-                && is_same(self.words(other + size, size), values)
-                && is_same(self.words(other, size), &shape.keys)
+            let other = self.meta(id);
+            other.shape == shape_id
+                && other.kind == KIND_FUNCTION
+                && is_same(self.words(other.payload as usize + size, size), values)
         });
         match found {
             Ok(id) => id,
             Err(slot) => {
-                let start = self.heap.len() as i32;
-                self.heap.extend_from_slice(&shape.keys);
+                let start = self.heap.len();
+                let key_offset = meta.payload as usize;
+                self.heap.extend_from_within(key_offset..key_offset + size);
                 self.heap.extend_from_slice(values);
-                self.allocate(KIND_FUNCTION, start, size as u32, hash, slot)
+                let flags = self.record_flags(start, size, shape_id <= self.shape_base);
+                self.allocate_flagged(
+                    KIND_FUNCTION,
+                    start as i32,
+                    meta.size,
+                    flags,
+                    shape_id,
+                    hash,
+                    slot,
+                )
             }
         }
     }
@@ -2195,6 +2537,21 @@ impl Store {
                 return Err(ANY_COMPARISON);
             }
         }
+        if meta.kind == KIND_FUNCTION
+            && meta.shape != 0
+            && key_meta.kind == KIND_STRING
+            && key_meta.shape != 0
+            && (size <= LINEAR_SIZE || !self.has_unordered_strings())
+        {
+            let pos = self.shape_fields
+                [(meta.shape as usize - 1) * KEY_STRIDE + (key_meta.shape as usize - 1)];
+            if pos != MISSING_FIELD {
+                return Ok(i32::from(pos));
+            }
+            if size <= LINEAR_SIZE {
+                return Ok(-1);
+            }
+        }
         if meta.flags & IS_INT_RUN != 0 && key_meta.kind == KIND_INT {
             let low = self.meta(self.word(offset)).payload;
             let position = i64::from(key_meta.payload) - i64::from(low);
@@ -2254,6 +2611,19 @@ impl Store {
     #[inline(never)]
     fn apply_other(&mut self, function: Id, key: Id) -> Outcome<Id> {
         let meta = *self.meta(function);
+        if meta.kind == KIND_FUNCTION
+            && meta.shape != 0
+            && (meta.size as usize <= LINEAR_SIZE || !self.has_unordered_strings())
+        {
+            let key_meta = *self.meta(key);
+            if key_meta.kind == KIND_STRING && key_meta.shape != 0 {
+                let pos = self.shape_fields
+                    [(meta.shape as usize - 1) * KEY_STRIDE + (key_meta.shape as usize - 1)];
+                if pos != MISSING_FIELD {
+                    return Ok(self.word(meta.payload as usize + meta.size as usize + pos as usize));
+                }
+            }
+        }
         if !is_function_kind(meta.kind) {
             return Err(Bail("applied a non-function"));
         }
@@ -2272,8 +2642,19 @@ impl Store {
         } else {
             2 * meta.size
         } as usize;
-        let mut unmixed = seed(meta.kind, meta.size);
-        let mut from = 0;
+        let shape = if meta.kind == KIND_FUNCTION {
+            meta.shape
+        } else {
+            0
+        };
+        let (mut unmixed, mut from) = if shape != 0 {
+            (
+                self.record_shapes[shape as usize - 1].prefix,
+                meta.size as usize,
+            )
+        } else {
+            (seed(meta.kind, meta.size), 0)
+        };
         for patch in 0..count {
             let to = self.patch_indexes[patch] as usize;
             for index in from..to {
@@ -2286,12 +2667,28 @@ impl Store {
             unmixed = fold(unmixed, self.word(offset + index));
         }
         let hash = mix(unmixed);
-        let found = self.find(hash, |id| {
-            let other = self.meta(id);
-            other.kind == meta.kind
-                && other.size == meta.size
-                && self.is_patched(other.payload as usize, offset, length, count)
-        });
+        let found = if shape != 0 {
+            let value_start = meta.size as usize;
+            self.find(hash, |id| {
+                let other = self.meta(id);
+                other.shape == shape
+                    && other.kind == KIND_FUNCTION
+                    && self.is_patched_from(
+                        other.payload as usize,
+                        offset,
+                        value_start,
+                        length,
+                        count,
+                    )
+            })
+        } else {
+            self.find(hash, |id| {
+                let other = self.meta(id);
+                other.kind == meta.kind
+                    && other.size == meta.size
+                    && self.is_patched_from(other.payload as usize, offset, 0, length, count)
+            })
+        };
         let id = match found {
             Ok(id) => id,
             Err(slot) => {
@@ -2301,7 +2698,21 @@ impl Store {
                     self.heap[start + self.patch_indexes[patch] as usize] =
                         self.patch_values[patch];
                 }
-                self.allocate(meta.kind, start as i32, meta.size, hash, slot)
+                if shape != 0 {
+                    let flags =
+                        self.record_flags(start, meta.size as usize, shape <= self.shape_base);
+                    self.allocate_flagged(
+                        KIND_FUNCTION,
+                        start as i32,
+                        meta.size,
+                        flags,
+                        shape,
+                        hash,
+                        slot,
+                    )
+                } else {
+                    self.allocate(meta.kind, start as i32, meta.size, hash, slot)
+                }
             }
         };
         // TLC's EXCEPT keeps the function's class.
@@ -2311,9 +2722,16 @@ impl Store {
         id
     }
 
-    fn is_patched(&self, other: usize, offset: usize, length: usize, count: usize) -> bool {
+    fn is_patched_from(
+        &self,
+        other: usize,
+        offset: usize,
+        start: usize,
+        length: usize,
+        count: usize,
+    ) -> bool {
         let (other, source) = (self.words(other, length), self.words(offset, length));
-        let mut from = 0;
+        let mut from = start;
         for patch in 0..count {
             let to = self.patch_indexes[patch] as usize;
             if other[to] != self.patch_values[patch]
@@ -2414,10 +2832,27 @@ impl Store {
     }
 
     /// `r.field` for a record, given where the field was in the last record read: records of one
-    /// type keep their fields at the same position, so the hint usually saves the search.
+    /// shape map each field key directly to its offset in O(1), falling back to the hint.
+    #[inline(always)]
     pub fn apply_field(&mut self, function: Id, key: Id, hint: &mut u32) -> Outcome<Id> {
         let meta = *self.meta(function);
         if meta.kind == KIND_FUNCTION {
+            let shape = meta.shape;
+            if shape != 0 && (meta.size as usize <= LINEAR_SIZE || !self.has_unordered_strings()) {
+                let key_meta = *self.meta(key);
+                if key_meta.kind == KIND_STRING && key_meta.shape != 0 {
+                    let pos = self.shape_fields
+                        [(shape as usize - 1) * KEY_STRIDE + (key_meta.shape as usize - 1)];
+                    if pos != MISSING_FIELD {
+                        return Ok(
+                            self.word(meta.payload as usize + meta.size as usize + pos as usize)
+                        );
+                    }
+                    if meta.size as usize <= LINEAR_SIZE {
+                        return Err(Bail("applied a function outside its domain"));
+                    }
+                }
+            }
             let (size, offset) = (meta.size, meta.payload as usize);
             if *hint < size && self.word(offset + *hint as usize) == key {
                 return Ok(self.word(offset + (size + *hint) as usize));
@@ -2439,6 +2874,23 @@ impl Store {
         let meta = self.meta(function);
         if meta.kind != KIND_FUNCTION {
             return None;
+        }
+        if meta.size as usize > LINEAR_SIZE && self.has_unordered_strings() {
+            return None;
+        }
+        let shape = meta.shape;
+        if shape != 0 {
+            let key_meta = self.meta(key);
+            if key_meta.kind == KIND_STRING && key_meta.shape != 0 {
+                let pos = self.shape_fields
+                    [(shape as usize - 1) * KEY_STRIDE + (key_meta.shape as usize - 1)];
+                if pos != MISSING_FIELD {
+                    return Some(
+                        self.word(meta.payload as usize + meta.size as usize + pos as usize),
+                    );
+                }
+                return None;
+            }
         }
         let (size, offset) = (meta.size, meta.payload as usize);
         if *hint >= size || self.word(offset + *hint as usize) != key {
@@ -2472,6 +2924,15 @@ impl Store {
             || self.comparison_can_fail(key)
         {
             return None;
+        }
+        if meta.shape != 0
+            && size <= LINEAR_SIZE
+            && key_meta.kind == KIND_STRING
+            && key_meta.shape != 0
+        {
+            let pos = self.shape_fields
+                [(meta.shape as usize - 1) * KEY_STRIDE + (key_meta.shape as usize - 1)];
+            return Some(pos != MISSING_FIELD);
         }
         let keys = self.words(meta.payload as usize, size);
         if meta.flags & IS_INT_RUN != 0 && key_meta.kind == KIND_INT {
@@ -2902,5 +3363,126 @@ mod tests {
         let mut overlay = Store::overlay(base);
         overlay.detach();
         let _nested = Store::overlay(Arc::new(overlay));
+    }
+
+    #[test]
+    fn record_shape_lookup_except_and_overlay_attach() {
+        let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let mut base = Store::new();
+        let [a, b, c, extra] = ["a", "b", "c", "extra"].map(|name| base.str(&utf16(name)));
+        let [one, two, three] = [1, 2, 3].map(|n| base.int(n).unwrap());
+        let shape_ab = base.create_record_shape(&[a, b]);
+        let shape_bc = base.create_record_shape(&[b, c]);
+        let r_ab = base.record_of(&shape_ab, &[one, two]);
+        let r_bc = base.record_of(&shape_bc, &[two, three]);
+        assert_ne!(base.record_shape_id(r_ab), 0);
+        assert_ne!(base.record_shape_id(r_bc), 0);
+        assert_ne!(base.record_shape_id(r_ab), base.record_shape_id(r_bc));
+
+        let mut hint = 0;
+        assert_eq!(base.apply_field(r_ab, b, &mut hint), Ok(two));
+        assert_eq!(base.apply_field(r_bc, b, &mut hint), Ok(two));
+        assert_eq!(base.field_by_id(r_ab, c, &mut hint), None);
+        assert_eq!(base.find_in_domain(r_ab, b), Some(true));
+        assert_eq!(base.find_in_domain(r_ab, c), Some(false));
+
+        let patched = base.except(r_ab, b, three).unwrap();
+        assert_eq!(base.record_shape_id(patched), base.record_shape_id(r_ab));
+        assert_eq!(base.record_with_values(r_ab, &[one, three]), patched);
+
+        let base_arc = Arc::new(base);
+        let mut overlay = Store::overlay(base_arc.clone());
+        let shape_extra = overlay.create_record_shape(&[a, extra]);
+        let r_extra = overlay.record_of(&shape_extra, &[one, two]);
+        assert_eq!(overlay.apply_field(r_extra, extra, &mut hint), Ok(two));
+        overlay.attach(base_arc);
+        assert_eq!(overlay.find_in_domain(r_ab, extra), Some(false));
+        assert_eq!(overlay.apply_field(r_ab, a, &mut hint), Ok(one));
+    }
+
+    #[test]
+    fn reattach_replaces_conflicting_overlay_shapes_and_invalidates_overlay_handles() {
+        let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let mut base = Store::new();
+        let [a, b, c] = ["a", "b", "c"].map(|name| base.str(&utf16(name)));
+        let [one, two, three] = [1, 2, 3].map(|n| base.int(n).unwrap());
+        let shape_abc = base.create_record_shape(&[a, b, c]);
+        let _r_abc = base.record_of(&shape_abc, &[one, two, three]);
+        let base_arc = Arc::new(base);
+        let mut overlay = Store::overlay(base_arc.clone());
+        // Overlay creates [a, b] before detach and [a, c] after detach; retain both across reattach.
+        let retained_ab = overlay.create_record_shape(&[a, b]);
+        let _r_ab = overlay.record_of(&retained_ab, &[one, two]);
+        overlay.detach();
+        let retained_ac_detached = overlay.create_record_shape(&[a, c]);
+
+        // Base independently creates [b, c] (shape #2) and [c, d] (shape #3), colliding with
+        // both the attached (#2) and detached (#3) overlay-local handles.
+        let mut base = Arc::into_inner(base_arc).expect("unique base");
+        let d = base.str(&utf16("d"));
+        let shape_bc = base.create_record_shape(&[b, c]);
+        let r_bc = base.record_of(&shape_bc, &[two, three]);
+        let shape_cd = base.create_record_shape(&[c, d]);
+        let _r_cd = base.record_of(&shape_cd, &[three, one]);
+        let base_arc = Arc::new(base);
+
+        // Reattach must truncate overlay shapes and copy base shape #2 ([b, c]).
+        overlay.attach(base_arc);
+        let mut hint = 0;
+        assert_eq!(overlay.apply_field(r_bc, b, &mut hint), Ok(two));
+        assert_eq!(overlay.apply_field(r_bc, c, &mut hint), Ok(three));
+
+        // Building records with retained overlay-local handles (attached or detached) must not
+        // misread fields or panic on EXCEPT.
+        let rebuilt = overlay.record_of(&retained_ab, &[one, two]);
+        let updated = overlay.except(rebuilt, b, three).unwrap();
+        assert_eq!(overlay.apply_field(updated, b, &mut hint), Ok(three));
+        let rebuilt_ac = overlay.record_of(&retained_ac_detached, &[one, three]);
+        assert_eq!(overlay.apply_field(rebuilt_ac, a, &mut hint), Ok(one));
+        assert_eq!(overlay.apply_field(rebuilt_ac, c, &mut hint), Ok(three));
+    }
+
+    #[test]
+    fn reattach_clears_key_slots_assigned_while_detached() {
+        let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let mut base = Store::new();
+        let [a, c, d] = ["a", "c", "d"].map(|name| base.str(&utf16(name)));
+        let one = base.int(1).unwrap();
+        let shape_a = base.create_record_shape(&[a]);
+        let _r_a = base.record_of(&shape_a, &[one]);
+        let base_arc = Arc::new(base);
+        let mut overlay = Store::overlay(base_arc.clone());
+        overlay.detach();
+        let _shape_c = overlay.create_record_shape(&[c]);
+
+        let mut base = Arc::into_inner(base_arc).expect("unique base");
+        let shape_d = base.create_record_shape(&[d]);
+        let r_d = base.record_of(&shape_d, &[one]);
+        let base_arc = Arc::new(base);
+
+        overlay.attach(base_arc);
+        let mut hint = 0;
+        assert!(overlay.apply_field(r_d, c, &mut hint).is_err());
+        assert_eq!(overlay.apply_field(r_d, d, &mut hint), Ok(one));
+    }
+
+    #[test]
+    fn large_record_shape_lookup_preserves_unordered_string_bail() {
+        let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let mut store = Store::new();
+        let mut keys = Vec::new();
+        for i in 0..16 {
+            keys.push(store.str(&utf16(&format!("k{i:02}"))));
+        }
+        store.freeze_string_order();
+        let late = store.str(&utf16("z_late"));
+        keys.push(late);
+        store.rank_text(&utf16("z_late"));
+        let vals: Vec<Id> = (0..17).map(|i| store.int(i).unwrap()).collect();
+        let shape = store.create_record_shape(&keys);
+        let rec = store.record_of(&shape, &vals);
+        let mut hint = 0;
+        assert!(store.apply_field(rec, late, &mut hint).is_err());
+        assert_eq!(store.field_by_id(rec, late, &mut hint), None);
     }
 }

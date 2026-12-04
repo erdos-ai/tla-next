@@ -38,8 +38,31 @@ impl Hasher for IntegerHasher {
     }
 }
 
-const UNSAFE: u32 = u32::MAX - 1;
-const UNKNOWN: u32 = u32::MAX;
+const SHAPE_MASK: u32 = 0x00ff_ffff;
+const UNSAFE: u32 = 0x00ff_fffe;
+const UNKNOWN: u32 = 0x00ff_ffff;
+const ORBIT_OVERFLOW: u8 = 0x80;
+
+const SHAPE_ANY: u32 = 0;
+const SHAPE_BOOL: u32 = 1;
+const SHAPE_INT: u32 = 2;
+const SHAPE_STR: u32 = 3;
+const SHAPE_EMPTY_FUNCTION: u32 = 4;
+
+#[inline(always)]
+fn pack_info(shape: u32, orbits: u8) -> u32 {
+    (u32::from(orbits) << 24) | (shape & SHAPE_MASK)
+}
+
+#[inline(always)]
+fn info_shape(info: u32) -> u32 {
+    info & SHAPE_MASK
+}
+
+#[inline(always)]
+fn info_orbits(info: u32) -> u8 {
+    (info >> 24) as u8
+}
 
 /// What comparing a value with another of its shape meets, from TLC's `compareTo`, as the store
 /// follows it: two values of shapes that join compare without failing. A comparison pairs a set's
@@ -79,32 +102,51 @@ pub struct Canonicalizer {
     // TLC sorts each image, which fails where it mixes model values of different types; the images
     // of a group that can mix them are built, so that the engine fails there too.
     is_type_preserving: bool,
+    model_orbits: Vec<u8>,
+    perm_orbits: Vec<u8>,
+    orbit_actions: Vec<Vec<u32>>,
+    orbit_reps: Vec<Vec<usize>>,
+    action_state: Vec<u8>,
     images: Table,
     larger_than: Table,
     order: Vec<usize>,
     parts: Vec<Id>,
+    perm_scratch: Vec<Id>,
     marks: Vec<u32>,
     positions: Vec<u32>,
     stamp: u32,
+    marked_smallest: Id,
+    marked_smallest_stamp: u32,
     smallest: Vec<Id>,
     survivors: Vec<Vec<u32>>,
     survivor_indices: HashMap<Vec<u32>, u32>,
     steps: HashMap<u64, (Id, u32), BuildHasherDefault<IntegerHasher>>,
+    bound: Id,
+    dirty_steps: Vec<u64>,
     kept: Vec<u32>,
     value_shapes: Vec<u32>,
     shapes: Vec<Shape>,
     shape_indices: HashMap<Shape, u32>,
+    shape_joins: HashMap<u64, u32, BuildHasherDefault<IntegerHasher>>,
 }
 
 fn step_key(id: Id, survivors: u32) -> u64 {
     u64::from(survivors) << 32 | u64::from(id)
 }
 
+fn join_key(left: u32, right: u32) -> u64 {
+    let (low, high) = (left.min(right), left.max(right));
+    u64::from(low) | u64::from(high) << 32
+}
+
 struct Table {
     width: usize,
     rows: Vec<u32>,
     cells: Vec<Id>,
-    spare: Vec<Id>,
+    free_rows: Vec<u32>,
+    bound: Id,
+    own_rows: Vec<Id>,
+    dirty_base_cells: Vec<usize>,
 }
 
 impl Table {
@@ -113,10 +155,18 @@ impl Table {
             width,
             rows: Vec::new(),
             cells: Vec::new(),
-            spare: Vec::new(),
+            free_rows: Vec::new(),
+            bound: 0,
+            own_rows: Vec::new(),
+            dirty_base_cells: Vec::new(),
         }
     }
 
+    fn set_bound(&mut self, bound: Id) {
+        self.bound = bound;
+    }
+
+    #[inline(always)]
     fn get(&self, id: Id, index: usize) -> Id {
         match self.rows.get(id as usize) {
             Some(&row) if row != NONE => self.cells[row as usize * self.width + index],
@@ -130,31 +180,75 @@ impl Table {
                 .resize((count * 2).max(1024).max(id as usize + 1), NONE);
         }
         if self.rows[id as usize] == NONE {
-            self.rows[id as usize] = (self.cells.len() / self.width) as u32;
-            self.cells.resize(self.cells.len() + self.width, fill);
+            let row = if let Some(reused) = self.free_rows.pop() {
+                if fill != NONE {
+                    let start = reused as usize * self.width;
+                    self.cells[start..start + self.width].fill(fill);
+                }
+                reused
+            } else {
+                let row = (self.cells.len() / self.width) as u32;
+                self.cells.resize(self.cells.len() + self.width, fill);
+                row
+            };
+            self.rows[id as usize] = row;
+            if self.bound != 0 && id >= self.bound {
+                self.own_rows.push(id);
+            }
         }
         self.rows[id as usize] as usize
     }
 
     fn put(&mut self, id: Id, index: usize, value: Id, count: usize) {
         let row = self.row(id, NONE, count);
-        self.cells[row * self.width + index] = value;
+        let cell = row * self.width + index;
+        let existing = self.cells[cell];
+        if self.bound != 0
+            && id < self.bound
+            && value >= self.bound
+            && (existing == NONE || existing < self.bound)
+        {
+            self.dirty_base_cells.push(cell);
+        }
+        self.cells[cell] = value;
     }
 
     fn forget_from(&mut self, bound: Id) {
-        self.rows.truncate(bound as usize);
-        let mut cells = std::mem::take(&mut self.spare);
-        cells.clear();
-        for row in self.rows.iter_mut().filter(|row| **row != NONE) {
-            let start = *row as usize * self.width;
-            *row = (cells.len() / self.width) as u32;
-            cells.extend(
-                self.cells[start..start + self.width]
-                    .iter()
-                    .map(|&cell| if cell >= bound { NONE } else { cell }),
-            );
+        if self.bound != 0 && bound == self.bound {
+            for cell in self.dirty_base_cells.drain(..) {
+                self.cells[cell] = NONE;
+            }
+            for id in self.own_rows.drain(..) {
+                if let Some(&row) = self.rows.get(id as usize)
+                    && row != NONE
+                {
+                    let start = row as usize * self.width;
+                    self.cells[start..start + self.width].fill(NONE);
+                    self.free_rows.push(row);
+                }
+            }
+            self.rows.truncate(bound as usize);
+            return;
         }
-        self.spare = std::mem::replace(&mut self.cells, cells);
+        self.dirty_base_cells.clear();
+        self.own_rows.clear();
+        let kept = (bound as usize).min(self.rows.len());
+        for &row in &self.rows[kept..] {
+            if row != NONE {
+                let start = row as usize * self.width;
+                self.cells[start..start + self.width].fill(NONE);
+                self.free_rows.push(row);
+            }
+        }
+        self.rows.truncate(bound as usize);
+        for &row in self.rows.iter().filter(|row| **row != NONE) {
+            let start = row as usize * self.width;
+            for cell in &mut self.cells[start..start + self.width] {
+                if *cell >= bound {
+                    *cell = NONE;
+                }
+            }
+        }
     }
 }
 
@@ -270,30 +364,145 @@ impl Canonicalizer {
     fn with(permutations: Group, is_type_preserving: bool, order: Vec<usize>) -> Self {
         let group: Vec<u32> = (IDENTITY..=permutations.len() as u32).collect();
         let mut images = Table::new(permutations.len());
+        let mut moved_set = HashSet::new();
         for (index, permutation) in permutations.iter().enumerate() {
             for (&id, &image) in permutation {
                 let row = images.row(id, id, id as usize + 1);
                 images.cells[row * images.width + index] = image;
+                if id != image {
+                    moved_set.insert(id);
+                    moved_set.insert(image);
+                }
             }
         }
+        let mut moved: Vec<Id> = moved_set.into_iter().collect();
+        moved.sort_unstable();
+        let max_moved = moved.last().copied().map_or(0, |id| id as usize + 1);
+        let mut model_orbits = vec![0u8; max_moved];
+        let mut orbit_actions = Vec::new();
+        let mut orbit_reps = Vec::new();
+        if !moved.is_empty() {
+            let mut parent: Vec<usize> = (0..moved.len()).collect();
+            let find = |parent: &mut [usize], mut x: usize| {
+                while parent[x] != x {
+                    parent[x] = parent[parent[x]];
+                    x = parent[x];
+                }
+                x
+            };
+            for permutation in &permutations {
+                for (&id, &image) in permutation {
+                    if id != image
+                        && let (Ok(left), Ok(right)) =
+                            (moved.binary_search(&id), moved.binary_search(&image))
+                    {
+                        let left_root = find(&mut parent, left);
+                        let right_root = find(&mut parent, right);
+                        if left_root != right_root {
+                            parent[right_root] = left_root;
+                        }
+                    }
+                }
+            }
+            let mut grouped: HashMap<usize, Vec<Id>> = HashMap::new();
+            for (index, &id) in moved.iter().enumerate() {
+                let root = find(&mut parent, index);
+                grouped.entry(root).or_default().push(id);
+            }
+            let mut orbits: Vec<Vec<Id>> = grouped.into_values().collect();
+            orbits.sort_unstable_by_key(|orbit| orbit[0]);
+            for (orbit_index, orbit) in orbits.iter().enumerate() {
+                let bit = if orbit_index < 7 {
+                    1u8 << orbit_index
+                } else {
+                    ORBIT_OVERFLOW
+                };
+                for &id in orbit {
+                    model_orbits[id as usize] = bit;
+                }
+            }
+            if orbits.len() > 1 {
+                for orbit in orbits.iter().take(7) {
+                    let mut action_ids: HashMap<Vec<Id>, u32> = HashMap::new();
+                    action_ids.insert(orbit.clone(), 0);
+                    let mut reps = vec![usize::MAX];
+                    let mut actions = Vec::with_capacity(permutations.len() + 1);
+                    actions.push(0);
+                    for (perm_index, permutation) in permutations.iter().enumerate() {
+                        let image: Vec<Id> = orbit
+                            .iter()
+                            .map(|&id| permutation.get(&id).copied().unwrap_or(id))
+                            .collect();
+                        let action = match action_ids.get(&image) {
+                            Some(&existing) => existing,
+                            None => {
+                                let next = u32::try_from(reps.len())
+                                    .expect("orbit action count fits in u32");
+                                reps.push(perm_index);
+                                action_ids.insert(image, next);
+                                next
+                            }
+                        };
+                        actions.push(action);
+                    }
+                    orbit_actions.push(actions);
+                    orbit_reps.push(reps);
+                }
+            }
+        }
+        let perm_orbits: Vec<u8> = permutations
+            .iter()
+            .map(|permutation| {
+                permutation
+                    .iter()
+                    .filter(|&(&id, &image)| id != image)
+                    .fold(ORBIT_OVERFLOW, |mask, (&id, _)| {
+                        mask | model_orbits[id as usize]
+                    })
+            })
+            .collect();
+        let base_shapes = vec![
+            Shape::Any,
+            Shape::Bool,
+            Shape::Int,
+            Shape::Str,
+            Shape::EmptyFunction,
+        ];
+        let shape_indices: HashMap<Shape, u32> = base_shapes
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, shape)| (shape, index as u32))
+            .collect();
         Canonicalizer {
             images,
             larger_than: Table::new(permutations.len()),
             permutations,
             is_type_preserving,
+            model_orbits,
+            perm_orbits,
+            orbit_actions,
+            orbit_reps,
+            action_state: Vec::new(),
             parts: Vec::new(),
+            perm_scratch: Vec::new(),
             marks: Vec::new(),
             positions: Vec::new(),
             stamp: 0,
+            marked_smallest: NONE,
+            marked_smallest_stamp: 0,
             smallest: vec![NONE; order.len()],
             order,
             survivor_indices: HashMap::from([(group.clone(), 0)]),
             survivors: vec![group],
             steps: HashMap::default(),
+            bound: 0,
+            dirty_steps: Vec::new(),
             kept: Vec::new(),
             value_shapes: Vec::new(),
-            shapes: Vec::new(),
-            shape_indices: HashMap::new(),
+            shapes: base_shapes,
+            shape_indices,
+            shape_joins: HashMap::default(),
         }
     }
 
@@ -311,14 +520,62 @@ impl Canonicalizer {
         )
     }
 
+    /// Sets the overlay base watermark so `forget_from` clears only overlay writes in O(batch).
+    pub fn set_bound(&mut self, bound: Id) {
+        self.bound = bound;
+        self.images.set_bound(bound);
+        self.larger_than.set_bound(bound);
+    }
+
     /// Forgets the images of ids from `bound` on, and the images that are such ids, which the
     /// store has let go of. The shapes of the ids below it stay, as they would on one thread.
     pub fn forget_from(&mut self, bound: Id) {
         self.images.forget_from(bound);
         self.larger_than.forget_from(bound);
-        self.steps
-            .retain(|&key, &mut (image, _)| (key as Id) < bound && image < bound);
+        if self.bound != 0 && bound == self.bound {
+            for key in self.dirty_steps.drain(..) {
+                self.steps.remove(&key);
+            }
+        } else {
+            self.dirty_steps.clear();
+            self.steps
+                .retain(|&key, &mut (image, _)| (key as Id) < bound && image < bound);
+        }
         self.value_shapes.truncate(bound as usize);
+        self.marked_smallest = NONE;
+    }
+
+    #[inline(always)]
+    fn orbits_of(&mut self, store: &mut Store, id: Id) -> u8 {
+        let kind = store.kind_of(id);
+        if kind < KIND_MODEL {
+            return 0;
+        }
+        if kind == KIND_MODEL {
+            return self.model_orbits.get(id as usize).copied().unwrap_or(0);
+        }
+        if let Some(&known) = self.value_shapes.get(id as usize)
+            && info_shape(known) != UNKNOWN
+        {
+            return info_orbits(known);
+        }
+        info_orbits(self.compute_info(store, id, kind))
+    }
+
+    #[inline(always)]
+    fn canonical_perm(&self, orbits: u8, index: usize) -> Option<usize> {
+        if orbits & self.perm_orbits[index] == 0 {
+            return None;
+        }
+        if !self.orbit_actions.is_empty() && orbits < ORBIT_OVERFLOW && orbits.is_power_of_two() {
+            let orbit = orbits.trailing_zeros() as usize;
+            let action = self.orbit_actions[orbit][index + 1];
+            if action == 0 {
+                return None;
+            }
+            return Some(self.orbit_reps[orbit][action as usize]);
+        }
+        Some(index)
     }
 
     fn remember(&mut self, store: &Store, id: Id, index: usize, image: Id) {
@@ -327,6 +584,9 @@ impl Canonicalizer {
 
     fn permute(&mut self, store: &mut Store, id: Id, index: usize) -> Outcome<Id> {
         let kind = store.kind_of(id);
+        if kind < KIND_MODEL {
+            return Ok(id);
+        }
         if kind == KIND_MODEL {
             let image = self.images.get(id, index);
             return Ok(if image == NONE { id } else { image });
@@ -334,6 +594,10 @@ impl Canonicalizer {
         if kind != KIND_SET && kind != KIND_FUNCTION && kind != KIND_TUPLE {
             return Ok(id);
         }
+        let orbits = self.orbits_of(store, id);
+        let Some(index) = self.canonical_perm(orbits, index) else {
+            return Ok(id);
+        };
         let known = self.images.get(id, index);
         if known != NONE {
             return Ok(known);
@@ -341,42 +605,103 @@ impl Canonicalizer {
         let size = store.size_of(id);
         let mut is_moved = false;
         let result = if kind == KIND_SET || kind == KIND_TUPLE {
-            let mut images = Vec::with_capacity(size as usize);
+            let at = self.perm_scratch.len();
+            self.perm_scratch.reserve(size as usize);
             for position in 0..size {
                 let element = if kind == KIND_SET {
                     store.element_at(id, position)
                 } else {
                     store.get_range_value(id, position)
                 };
-                let image = self.permute(store, element, index)?;
+                let image = match self.permute(store, element, index) {
+                    Ok(image) => image,
+                    Err(bail) => {
+                        self.perm_scratch.truncate(at);
+                        return Err(bail);
+                    }
+                };
                 is_moved |= image != element;
-                images.push(image);
+                self.perm_scratch.push(image);
             }
-            match (is_moved, kind) {
-                (false, _) => id,
-                (true, KIND_SET) => store.set_of_range(&images)?,
+            let built = match (is_moved, kind) {
+                (false, _) => Ok(id),
+                (true, KIND_SET) => store.set_of_range(&self.perm_scratch[at..]),
                 // TLC's permutation keeps the function's class.
                 (true, _) if store.is_built_as_function(id) => {
-                    let image = store.tuple_of(&images);
-                    store.mark_built_as_function(image)
+                    let image = store.tuple_of(&self.perm_scratch[at..]);
+                    Ok(store.mark_built_as_function(image))
                 }
-                (true, _) => store.tuple_of(&images),
+                (true, _) => Ok(store.tuple_of(&self.perm_scratch[at..])),
+            };
+            self.perm_scratch.truncate(at);
+            built?
+        } else if store.record_shape_id(id) != 0 && !store.has_unordered_strings() {
+            let at = self.perm_scratch.len();
+            self.perm_scratch.reserve(size as usize);
+            for position in 0..size {
+                let value = store.get_range_value(id, position);
+                let image = match self.permute(store, value, index) {
+                    Ok(image) => image,
+                    Err(bail) => {
+                        self.perm_scratch.truncate(at);
+                        return Err(bail);
+                    }
+                };
+                is_moved |= image != value;
+                self.perm_scratch.push(image);
             }
+            let built = if is_moved {
+                store.record_with_values(id, &self.perm_scratch[at..])
+            } else {
+                id
+            };
+            self.perm_scratch.truncate(at);
+            built
         } else {
-            let mut keys = Vec::with_capacity(size as usize);
-            let mut values = Vec::with_capacity(size as usize);
+            let at = self.perm_scratch.len();
+            let count = size as usize;
+            self.perm_scratch.resize(at + 2 * count, 0);
+            let mut keys_moved = false;
             for position in 0..size {
                 let key = store.get_key(id, position);
                 let value = store.get_range_value(id, position);
-                keys.push(self.permute(store, key, index)?);
-                values.push(self.permute(store, value, index)?);
-                is_moved |= keys[position as usize] != key || values[position as usize] != value;
+                let key_image = match self.permute(store, key, index) {
+                    Ok(image) => image,
+                    Err(bail) => {
+                        self.perm_scratch.truncate(at);
+                        return Err(bail);
+                    }
+                };
+                let value_image = match self.permute(store, value, index) {
+                    Ok(image) => image,
+                    Err(bail) => {
+                        self.perm_scratch.truncate(at);
+                        return Err(bail);
+                    }
+                };
+                self.perm_scratch[at + position as usize] = key_image;
+                self.perm_scratch[at + count + position as usize] = value_image;
+                keys_moved |= key_image != key;
+                is_moved |= key_image != key || value_image != value;
             }
-            if is_moved {
-                store.function_of(&keys, &values)?
+            let built = if !is_moved {
+                Ok(id)
+            } else if !keys_moved
+                && !store.has_unordered_strings()
+                && !store.comparison_can_fail(id)
+            {
+                Ok(store.function_of_sorted(
+                    &self.perm_scratch[at..at + count],
+                    &self.perm_scratch[at + count..at + 2 * count],
+                ))
             } else {
-                id
-            }
+                store.function_of(
+                    &self.perm_scratch[at..at + count],
+                    &self.perm_scratch[at + count..at + 2 * count],
+                )
+            };
+            self.perm_scratch.truncate(at);
+            built?
         };
         self.remember(store, id, index, result);
         Ok(result)
@@ -446,6 +771,45 @@ impl Canonicalizer {
         store.compare(least, other)
     }
 
+    fn compare_unbuilt_small_set(
+        &mut self,
+        store: &mut Store,
+        id: Id,
+        index: usize,
+        smallest: Id,
+        size: u32,
+    ) -> Outcome<i32> {
+        if size == 0 {
+            return Ok(0);
+        }
+        if self.marked_smallest != smallest || self.marked_smallest_stamp != self.stamp {
+            self.next_stamp();
+            for position in 0..size {
+                let element = store.element_at(smallest, position);
+                self.mark(store, element);
+                self.positions[element as usize] = position;
+            }
+            self.marked_smallest = smallest;
+            self.marked_smallest_stamp = self.stamp;
+        }
+        let mut hit_mask: u64 = 0;
+        let mut least_unmarked = NONE;
+        for position in 0..size {
+            let image = self.permute(store, store.element_at(id, position), index)?;
+            if self.is_marked(image) {
+                hit_mask |= 1u64 << self.positions[image as usize];
+            } else if least_unmarked == NONE || store.compare(image, least_unmarked)? < 0 {
+                least_unmarked = image;
+            }
+        }
+        if least_unmarked == NONE {
+            return Ok(0);
+        }
+        let first_missing = (!hit_mask).trailing_zeros();
+        let other = store.element_at(smallest, first_missing);
+        store.compare(least_unmarked, other)
+    }
+
     fn compare_unbuilt(
         &mut self,
         store: &mut Store,
@@ -455,6 +819,9 @@ impl Canonicalizer {
     ) -> Outcome<i32> {
         let kind = store.kind_of(id);
         let size = store.size_of(id);
+        if kind == KIND_SET && size <= 64 {
+            return self.compare_unbuilt_small_set(store, id, index, smallest, size);
+        }
         if kind == KIND_TUPLE {
             for position in 0..size {
                 let image = self.permute(store, store.get_range_value(id, position), index)?;
@@ -465,6 +832,21 @@ impl Canonicalizer {
             }
             return Ok(0);
         }
+        if kind == KIND_FUNCTION && !store.has_unordered_strings() {
+            let shape = store.record_shape_id(id);
+            if shape != 0 && shape == store.record_shape_id(smallest) {
+                for position in 0..size {
+                    let image = self.permute(store, store.get_range_value(id, position), index)?;
+                    let comparison =
+                        store.compare(image, store.get_range_value(smallest, position))?;
+                    if comparison != 0 {
+                        return Ok(comparison);
+                    }
+                }
+                return Ok(0);
+            }
+        }
+        self.marked_smallest = NONE;
         self.parts.clear();
         for position in 0..size {
             let part = Self::part(store, kind, id, position);
@@ -499,10 +881,18 @@ impl Canonicalizer {
         smallest: Id,
     ) -> Outcome<i32> {
         let kind = store.kind_of(id);
-        if !self.is_type_preserving
-            || (kind != KIND_SET && kind != KIND_FUNCTION && kind != KIND_TUPLE)
-            || self.images.get(id, index) != NONE
-        {
+        if kind < KIND_MODEL {
+            return store.compare(id, smallest);
+        }
+        if kind != KIND_SET && kind != KIND_FUNCTION && kind != KIND_TUPLE {
+            let image = self.permute(store, id, index)?;
+            return store.compare(image, smallest);
+        }
+        let orbits = self.orbits_of(store, id);
+        let Some(index) = self.canonical_perm(orbits, index) else {
+            return store.compare(id, smallest);
+        };
+        if !self.is_type_preserving || self.images.get(id, index) != NONE {
             let image = self.permute(store, id, index)?;
             return store.compare(image, smallest);
         }
@@ -529,7 +919,12 @@ impl Canonicalizer {
         if let Some(&index) = self.shape_indices.get(&shape) {
             return index;
         }
-        let index = self.shapes.len() as u32;
+        let Ok(index) = u32::try_from(self.shapes.len()) else {
+            return UNSAFE;
+        };
+        if index >= UNSAFE {
+            return UNSAFE;
+        }
         self.shapes.push(shape.clone());
         self.shape_indices.insert(shape, index);
         index
@@ -551,6 +946,22 @@ impl Canonicalizer {
         if left == right || left == UNSAFE || right == UNSAFE {
             return if left == UNSAFE { left } else { right };
         }
+        if left == SHAPE_ANY {
+            return right;
+        }
+        if right == SHAPE_ANY {
+            return left;
+        }
+        let key = join_key(left, right);
+        if let Some(&cached) = self.shape_joins.get(&key) {
+            return cached;
+        }
+        let result = self.join_uncached(left, right);
+        self.shape_joins.insert(key, result);
+        result
+    }
+
+    fn join_uncached(&mut self, left: u32, right: u32) -> u32 {
         let joined = match (&self.shapes[left as usize], &self.shapes[right as usize]) {
             (Shape::Any, _) => return right,
             (_, Shape::Any) => return left,
@@ -611,90 +1022,142 @@ impl Canonicalizer {
         }
     }
 
-    fn shape_of(&mut self, store: &mut Store, id: Id) -> u32 {
+    #[inline(always)]
+    fn info_of(&mut self, store: &mut Store, id: Id) -> u32 {
+        let kind = store.kind_of(id);
+        if kind == KIND_BOOL {
+            return pack_info(SHAPE_BOOL, 0);
+        }
+        if kind == KIND_INT {
+            return pack_info(SHAPE_INT, 0);
+        }
         if let Some(&known) = self.value_shapes.get(id as usize)
-            && known != UNKNOWN
+            && info_shape(known) != UNKNOWN
         {
             return known;
         }
-        let kind = store.kind_of(id);
+        self.compute_info(store, id, kind)
+    }
+
+    #[cfg(test)]
+    fn shape_of(&mut self, store: &mut Store, id: Id) -> u32 {
+        info_shape(self.info_of(store, id))
+    }
+
+    #[inline(never)]
+    fn compute_info(&mut self, store: &mut Store, id: Id, kind: u8) -> u32 {
         let size = store.size_of(id);
-        let shape = match kind {
-            KIND_BOOL => self.intern_shape(Shape::Bool),
-            KIND_INT => self.intern_shape(Shape::Int),
-            KIND_STRING | KIND_MODEL if !store.is_text_ordered(id) => UNSAFE,
-            KIND_STRING => self.intern_shape(Shape::Str),
-            KIND_MODEL => match store.get_model_type(id) {
-                0 => {
-                    let any = self.intern_shape(Shape::Any);
-                    self.intern_shape(Shape::Untyped(any))
-                }
-                model_type => self.intern_shape(Shape::Model(model_type)),
-            },
+        let (shape, orbits) = match kind {
+            KIND_BOOL => (SHAPE_BOOL, 0),
+            KIND_INT => (SHAPE_INT, 0),
+            KIND_STRING | KIND_MODEL if !store.is_text_ordered(id) => (UNSAFE, ORBIT_OVERFLOW),
+            KIND_STRING => (SHAPE_STR, 0),
+            KIND_MODEL => {
+                let orbits = self.model_orbits.get(id as usize).copied().unwrap_or(0);
+                let shape = match store.get_model_type(id) {
+                    0 => self.intern_shape(Shape::Untyped(SHAPE_ANY)),
+                    model_type => self.intern_shape(Shape::Model(model_type)),
+                };
+                (shape, orbits)
+            }
             KIND_SET => {
-                let mut element = self.intern_shape(Shape::Any);
+                let mut element = SHAPE_ANY;
+                let mut orbits = 0u8;
                 for position in 0..size {
-                    let part = self.shape_of(store, store.element_at(id, position));
-                    element = self.join(element, part);
+                    let info = self.info_of(store, store.element_at(id, position));
+                    orbits |= info_orbits(info);
+                    element = self.join(element, info_shape(info));
+                    if element == UNSAFE {
+                        break;
+                    }
                 }
                 if element == UNSAFE {
-                    UNSAFE
+                    (UNSAFE, ORBIT_OVERFLOW)
                 } else {
-                    self.intern_shape(Shape::Set(element))
+                    (self.intern_shape(Shape::Set(element)), orbits)
                 }
             }
-            KIND_FUNCTION | KIND_TUPLE if size == 0 => self.intern_shape(Shape::EmptyFunction),
+            KIND_FUNCTION | KIND_TUPLE if size == 0 => (SHAPE_EMPTY_FUNCTION, 0),
             KIND_TUPLE => {
-                let positions: Vec<u32> = (0..size)
-                    .map(|position| self.shape_of(store, store.get_range_value(id, position)))
-                    .collect();
-                if positions.contains(&UNSAFE) {
-                    UNSAFE
+                let mut positions = Vec::with_capacity(size as usize);
+                let mut is_unsafe = false;
+                let mut orbits = 0u8;
+                for position in 0..size {
+                    let info = self.info_of(store, store.get_range_value(id, position));
+                    orbits |= info_orbits(info);
+                    let part = info_shape(info);
+                    if part == UNSAFE {
+                        is_unsafe = true;
+                        break;
+                    }
+                    positions.push(part);
+                }
+                if is_unsafe {
+                    (UNSAFE, ORBIT_OVERFLOW)
                 } else {
-                    self.intern_shape(Shape::Tuple(positions))
+                    (self.intern_shape(Shape::Tuple(positions)), orbits)
                 }
             }
             KIND_FUNCTION if store.is_record(id) => {
                 // Records of different keys compare by their keys, which must be ordered.
-                let mut fields: Vec<(Id, u32)> = (0..size)
-                    .map(|position| {
-                        let key = store.get_key(id, position);
-                        let value = store.get_range_value(id, position);
-                        let shape = match self.shape_of(store, key) {
-                            UNSAFE => UNSAFE,
-                            _ => self.shape_of(store, value),
-                        };
-                        (key, shape)
-                    })
-                    .collect();
-                fields.sort_unstable_by_key(|&(key, _)| key);
-                if fields.iter().any(|&(_, shape)| shape == UNSAFE) {
-                    UNSAFE
+                let mut fields = Vec::with_capacity(size as usize);
+                let mut is_unsafe = false;
+                let mut orbits = 0u8;
+                for position in 0..size {
+                    let key = store.get_key(id, position);
+                    let value = store.get_range_value(id, position);
+                    let shape = if info_shape(self.info_of(store, key)) == UNSAFE {
+                        UNSAFE
+                    } else {
+                        let value_info = self.info_of(store, value);
+                        orbits |= info_orbits(value_info);
+                        info_shape(value_info)
+                    };
+                    if shape == UNSAFE {
+                        is_unsafe = true;
+                        break;
+                    }
+                    fields.push((key, shape));
+                }
+                if is_unsafe {
+                    (UNSAFE, ORBIT_OVERFLOW)
                 } else {
-                    self.intern_shape(Shape::Record(fields))
+                    fields.sort_unstable_by_key(|&(key, _)| key);
+                    (self.intern_shape(Shape::Record(fields)), orbits)
                 }
             }
             KIND_FUNCTION => {
-                let (mut key, mut value) =
-                    (self.intern_shape(Shape::Any), self.intern_shape(Shape::Any));
+                let (mut key, mut value) = (SHAPE_ANY, SHAPE_ANY);
+                let mut orbits = 0u8;
                 for position in 0..size {
                     let key_id = store.get_key(id, position);
-                    let key_shape = self.shape_of(store, key_id);
-                    key = self.join(key, key_shape);
-                    let value_shape = self.shape_of(store, store.get_range_value(id, position));
-                    value = self.join(value, value_shape);
+                    let key_info = self.info_of(store, key_id);
+                    orbits |= info_orbits(key_info);
+                    key = self.join(key, info_shape(key_info));
+                    let value_info = self.info_of(store, store.get_range_value(id, position));
+                    orbits |= info_orbits(value_info);
+                    value = self.join(value, info_shape(value_info));
+                    if key == UNSAFE || value == UNSAFE {
+                        break;
+                    }
                 }
-                self.function_shape(key, value)
+                let shape = self.function_shape(key, value);
+                if shape == UNSAFE {
+                    (UNSAFE, ORBIT_OVERFLOW)
+                } else {
+                    (shape, orbits)
+                }
             }
-            _ => UNSAFE,
+            _ => (UNSAFE, ORBIT_OVERFLOW),
         };
+        let packed = pack_info(shape, orbits);
         if id as usize >= self.value_shapes.len() {
             let count = store.value_count();
             self.value_shapes
                 .resize((count * 2).max(1024).max(id as usize + 1), UNKNOWN);
         }
-        self.value_shapes[id as usize] = shape;
-        shape
+        self.value_shapes[id as usize] = packed;
+        packed
     }
 
     /// Replaces the state with its representative.
@@ -702,7 +1165,7 @@ impl Canonicalizer {
         if !self.is_type_preserving
             || state
                 .iter()
-                .any(|&value| self.shape_of(store, value) == UNSAFE)
+                .any(|&value| info_shape(self.info_of(store, value)) == UNSAFE)
         {
             return self.canonicalize_in_order(store, state);
         }
@@ -715,18 +1178,29 @@ impl Canonicalizer {
             }
             if members.len() == 1 {
                 let index = members[0] as usize - 1;
+                let perm_mask = self.perm_orbits[index];
                 for rest in at..self.order.len() {
                     let variable = self.order[rest];
-                    state[variable] = self.permute(store, state[variable], index)?;
+                    let value = state[variable];
+                    if self.orbits_of(store, value) & perm_mask != 0 {
+                        state[variable] = self.permute(store, value, index)?;
+                    }
                 }
                 return Ok(());
             }
-            let key = step_key(state[variable], survivors);
+            let value = state[variable];
+            if self.orbits_of(store, value) == 0 {
+                continue;
+            }
+            let key = step_key(value, survivors);
             let (image, left) = match self.steps.get(&key) {
                 Some(&step) => step,
                 None => {
-                    let step = self.step(store, state[variable], survivors)?;
+                    let step = self.step(store, value, survivors)?;
                     self.steps.insert(key, step);
+                    if self.bound != 0 && (value >= self.bound || step.0 >= self.bound) {
+                        self.dirty_steps.push(key);
+                    }
                     step
                 }
             };
@@ -755,7 +1229,73 @@ impl Canonicalizer {
 
     fn least_image(&mut self, store: &mut Store, id: Id, members: &[u32]) -> Outcome<Id> {
         self.kept.clear();
+        let orbits = self.orbits_of(store, id);
+        if orbits == 0 {
+            self.kept.extend_from_slice(members);
+            return Ok(id);
+        }
         let mut least = NONE;
+        if !self.orbit_actions.is_empty() && orbits < ORBIT_OVERFLOW && orbits.is_power_of_two() {
+            let orbit = orbits.trailing_zeros() as usize;
+            let action_count = self.orbit_reps[orbit].len();
+            self.action_state.clear();
+            self.action_state.resize(action_count, 0);
+            let mut has_winner = false;
+            for &member in members {
+                let action = self.orbit_actions[orbit][member as usize];
+                let state = self.action_state[action as usize];
+                if state == 1 {
+                    continue;
+                }
+                if state == 2 {
+                    self.kept.push(member);
+                    continue;
+                }
+                let comparison = if action == 0 {
+                    if least == NONE {
+                        least = id;
+                        -1
+                    } else {
+                        let cmp = store.compare(id, least)?;
+                        if cmp < 0 {
+                            least = id;
+                        }
+                        cmp
+                    }
+                } else {
+                    let rep_index = self.orbit_reps[orbit][action as usize];
+                    if least == NONE {
+                        least = self.permute(store, id, rep_index)?;
+                        -1
+                    } else {
+                        let cmp = self.compare_image(store, id, rep_index, least)?;
+                        if cmp < 0 {
+                            least = self.permute(store, id, rep_index)?;
+                        }
+                        cmp
+                    }
+                };
+                if comparison < 0 {
+                    if has_winner {
+                        for slot in &mut self.action_state {
+                            if *slot == 2 {
+                                *slot = 1;
+                            }
+                        }
+                    }
+                    self.action_state[action as usize] = 2;
+                    has_winner = true;
+                    self.kept.clear();
+                    self.kept.push(member);
+                } else if comparison == 0 {
+                    self.action_state[action as usize] = 2;
+                    self.kept.push(member);
+                } else {
+                    self.action_state[action as usize] = 1;
+                }
+            }
+            return Ok(least);
+        }
         for &member in members {
             if member == IDENTITY {
                 least = id;
@@ -1146,5 +1686,69 @@ mod tests {
         ] {
             assert!(get_permutations(&mut store, value).is_err());
         }
+    }
+
+    #[test]
+    fn forget_from_with_bound_preserves_multi_orbit_canonicalization() {
+        use std::sync::Arc;
+
+        let mut base = Store::new();
+        let replicas = ["r1", "r2", "r3"].map(|name| model(&mut base, name));
+        let values = ["v1", "v2"].map(|name| model(&mut base, name));
+        let generators = [
+            function(&mut base, &[("r1", "r2"), ("r2", "r1"), ("r3", "r3")]),
+            function(&mut base, &[("r1", "r1"), ("r2", "r3"), ("r3", "r2")]),
+            function(&mut base, &[("v1", "v2"), ("v2", "v1")]),
+        ];
+        let set = base.set_of(&generators).expect("a set");
+        let group = close_group(get_permutations(&mut base, set).expect("permutations"));
+        let mut canonicalizer = Canonicalizer::new(&base, group, vec![0, 1, 2]);
+        let base_arc = Arc::new(base);
+        let mut overlay = Store::overlay(base_arc.clone());
+        let bound = base_arc.value_count() as Id;
+        canonicalizer.set_bound(bound);
+
+        let one = overlay.int(1).unwrap();
+        let two = overlay.int(2).unwrap();
+        for values_r in [[two, one, one], [one, two, two], [one, one, two]] {
+            let fn_r = overlay.function_of(&replicas, &values_r).expect("fn");
+            let pair = overlay.tuple_of(&[replicas[2], values[1]]);
+            let msgs = overlay.set_of(&[pair]).expect("set");
+            let state = [values[1], fn_r, msgs];
+            let mut expected = state;
+            canonicalizer
+                .canonicalize_in_order(&mut overlay, &mut expected)
+                .expect("in_order");
+            let mut actual = state;
+            canonicalizer
+                .canonicalize(&mut overlay, &mut actual)
+                .expect("canonicalize");
+            assert_eq!(actual, expected);
+
+            canonicalizer.forget_from(bound);
+            canonicalizer.set_bound(bound);
+            overlay.attach(base_arc.clone());
+        }
+    }
+
+    #[test]
+    fn symmetry_record_permutation_preserves_unordered_string_bail() {
+        let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let mut store = Store::new();
+        let m1 = model(&mut store, "m1");
+        let m2 = model(&mut store, "m2");
+        let generator = function(&mut store, &[("m1", "m2"), ("m2", "m1")]);
+        let set = store.set_of(&[generator]).expect("set");
+        let group = close_group(get_permutations(&mut store, set).expect("perms"));
+        let mut canonicalizer = Canonicalizer::new(&store, group, vec![0]);
+
+        let a = store.str(&utf16("a"));
+        store.freeze_string_order();
+        let b = store.str(&utf16("b"));
+        store.rank_text(&utf16("b"));
+        let shape = store.create_record_shape(&[a, b]);
+        let rec = store.record_of(&shape, &[m2, m1]);
+        let mut state = [rec];
+        assert!(canonicalizer.canonicalize(&mut store, &mut state).is_err());
     }
 }

@@ -5797,13 +5797,16 @@ impl Compiler<'_> {
                                 }
                             }
                             machine.locals[slot as usize] = saved;
-                            let kept = machine.stack.split_off(at);
-                            result?;
-                            Ok(if kept.len() == size as usize {
-                                tuple
-                            } else {
-                                machine.store.tuple_of(&kept)
-                            })
+                            let kept = result.map(|()| {
+                                let kept = &machine.stack[at..];
+                                if kept.len() == size as usize {
+                                    tuple
+                                } else {
+                                    machine.store.tuple_of(kept)
+                                }
+                            });
+                            machine.stack.truncate(at);
+                            kept
                         }),
                         footprint,
                     )

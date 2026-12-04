@@ -7,7 +7,7 @@ use tla_ir::NodeId;
 pub use tla_ir::RuntimeWarning;
 use tla_values::fingerprint::{Fingerprints, Polynomial};
 use tla_values::print::Construction;
-use tla_values::store::{Outcome, ShapeJoin};
+use tla_values::store::{EMPTY_SET, KIND_MODEL, Outcome, ShapeJoin};
 use tla_values::{Bail, Id, Store};
 
 use crate::compile::Lambda;
@@ -411,6 +411,44 @@ pub struct Machine<'p> {
     passed: Vec<Id>,
     // Where each field read last found its key, which each machine keeps for its own thread.
     field_hints: Box<[Cell<u32>]>,
+    set_index: Vec<SetIndexEntry>,
+    set_index_tags: Vec<u8>,
+}
+
+const SET_INDEX_SLOTS: usize = 32;
+const SET_INDEX_MIN_SIZE: usize = 8;
+const SET_INDEX_PROMOTE_HITS: u8 = 3;
+const SET_INDEX_MAX_BUCKETS: usize = 32;
+const UNINDEXED_KIND: u8 = u8::MAX;
+const PENDING_KIND: u8 = u8::MAX - 1;
+const NO_SET: Id = u32::MAX;
+
+struct SetIndexEntry {
+    set: Id,
+    key: Id,
+    generation: u32,
+    value_kind: u8,
+    hits: u8,
+    has_large_record: bool,
+    model_type: u16,
+    buckets: Vec<(Id, u32, u32, Id)>,
+    elements: Vec<Id>,
+}
+
+impl Default for SetIndexEntry {
+    fn default() -> Self {
+        Self {
+            set: NO_SET,
+            key: NO_SET,
+            generation: 0,
+            value_kind: UNINDEXED_KIND,
+            hits: 0,
+            has_large_record: false,
+            model_type: 0,
+            buckets: Vec::new(),
+            elements: Vec::new(),
+        }
+    }
 }
 
 pub(crate) struct Generate {
@@ -577,7 +615,207 @@ impl<'p> Machine<'p> {
             is_starting: false,
             passed: vec![EMPTY; program.pass_count],
             field_hints: (0..program.hint_count).map(|_| Cell::new(0)).collect(),
+            set_index: Vec::new(),
+            set_index_tags: Vec::new(),
         }
+    }
+
+    fn ensure_set_index(&mut self, set: Id, key: Id, target: Id, hint: u32) -> Option<usize> {
+        let size = self.store.size_of(set) as usize;
+        if size < SET_INDEX_MIN_SIZE {
+            return None;
+        }
+        let target_kind = self.store.kind_of(target);
+        if target_kind > KIND_MODEL {
+            return None;
+        }
+        if self.set_index.is_empty() {
+            self.set_index
+                .resize_with(SET_INDEX_SLOTS, Default::default);
+        }
+        let slot = ((set.wrapping_mul(0x9e37_79b1) ^ key.wrapping_mul(0x85eb_ca6b)) as usize)
+            & (SET_INDEX_SLOTS - 1);
+        let generation = self.store.generation();
+        let entry = &mut self.set_index[slot];
+        if entry.set != set || entry.key != key || entry.generation != generation {
+            entry.set = set;
+            entry.key = key;
+            entry.generation = generation;
+            entry.value_kind = PENDING_KIND;
+            entry.hits = 1;
+            entry.has_large_record = false;
+            entry.model_type = 0;
+            entry.buckets.clear();
+            entry.elements.clear();
+            return None;
+        }
+        if entry.value_kind == PENDING_KIND {
+            entry.hits = entry.hits.saturating_add(1);
+            if entry.hits < SET_INDEX_PROMOTE_HITS {
+                return None;
+            }
+            entry.value_kind = UNINDEXED_KIND;
+
+            let elements = self.store.set_elements(set);
+            self.set_index_tags.clear();
+            self.set_index_tags.reserve(elements.len());
+            let mut position = self.field_hints.get(hint as usize).map_or(0, Cell::get);
+            let mut uniform_kind = UNINDEXED_KIND;
+            let mut uniform_model_type: u16 = 0;
+            let mut has_large_record = false;
+            let mut valid = true;
+            for &element in elements {
+                let is_large = self.store.size_of(element) > 16;
+                if !self.store.is_record(element)
+                    || (is_large && self.store.has_unordered_strings())
+                {
+                    valid = false;
+                    break;
+                }
+                has_large_record |= is_large;
+                let Some(val) = self.store.field_by_id(element, key, &mut position) else {
+                    valid = false;
+                    break;
+                };
+                let kind = self.store.kind_of(val);
+                if kind > KIND_MODEL {
+                    valid = false;
+                    break;
+                }
+                if uniform_kind == UNINDEXED_KIND {
+                    uniform_kind = kind;
+                    if kind == KIND_MODEL {
+                        uniform_model_type = self.store.get_model_type(val);
+                    }
+                } else if kind != uniform_kind {
+                    valid = false;
+                    break;
+                } else if kind == KIND_MODEL {
+                    let mt = self.store.get_model_type(val);
+                    if mt != 0 {
+                        if uniform_model_type == 0 {
+                            uniform_model_type = mt;
+                        } else if uniform_model_type != mt {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                let tag = if let Some((index, bucket)) = entry
+                    .buckets
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, bucket)| bucket.0 == val)
+                {
+                    bucket.1 += 1;
+                    index as u8
+                } else {
+                    if entry.buckets.len() >= SET_INDEX_MAX_BUCKETS {
+                        valid = false;
+                        break;
+                    }
+                    let index = entry.buckets.len() as u8;
+                    entry.buckets.push((val, 1, 0, NO_SET));
+                    index
+                };
+                self.set_index_tags.push(tag);
+            }
+            if !valid {
+                entry.buckets.clear();
+                return None;
+            }
+            let mut total = 0u32;
+            for bucket in &mut entry.buckets {
+                let count = bucket.1;
+                bucket.1 = total;
+                bucket.2 = 0;
+                total += count;
+            }
+            entry.elements.resize(total as usize, 0);
+            for (&element, &tag) in elements.iter().zip(self.set_index_tags.iter()) {
+                let bucket = &mut entry.buckets[tag as usize];
+                entry.elements[(bucket.1 + bucket.2) as usize] = element;
+                bucket.2 += 1;
+            }
+            entry.value_kind = uniform_kind;
+            entry.model_type = uniform_model_type;
+            entry.has_large_record = has_large_record;
+        }
+        let entry = &self.set_index[slot];
+        if entry.value_kind == UNINDEXED_KIND
+            || entry.value_kind != target_kind
+            || (entry.has_large_record && self.store.has_unordered_strings())
+        {
+            return None;
+        }
+        if target_kind == KIND_MODEL {
+            let target_mt = self.store.get_model_type(target);
+            if target_mt != 0 && entry.model_type != 0 && target_mt != entry.model_type {
+                return None;
+            }
+        }
+        Some(slot)
+    }
+
+    pub(crate) fn push_discriminant_bucket(
+        &mut self,
+        set: Id,
+        key: Id,
+        target: Id,
+        hint: u32,
+    ) -> Option<usize> {
+        let slot = self.ensure_set_index(set, key, target, hint)?;
+        let at = self.stack.len();
+        let entry = &self.set_index[slot];
+        if let Some(&(_, start, len, _)) = entry.buckets.iter().find(|bucket| bucket.0 == target) {
+            let start = start as usize;
+            self.stack
+                .extend_from_slice(&entry.elements[start..start + len as usize]);
+        }
+        Some(at)
+    }
+
+    pub(crate) fn discriminant_bucket_len(
+        &mut self,
+        set: Id,
+        key: Id,
+        target: Id,
+        hint: u32,
+    ) -> Option<usize> {
+        let slot = self.ensure_set_index(set, key, target, hint)?;
+        let entry = &self.set_index[slot];
+        let len = entry
+            .buckets
+            .iter()
+            .find(|bucket| bucket.0 == target)
+            .map_or(0, |bucket| bucket.2 as usize);
+        Some(len)
+    }
+
+    pub(crate) fn discriminant_filtered_set(
+        &mut self,
+        set: Id,
+        key: Id,
+        target: Id,
+        hint: u32,
+    ) -> Option<Id> {
+        let slot = self.ensure_set_index(set, key, target, hint)?;
+        let entry = &mut self.set_index[slot];
+        let Some(bucket) = entry.buckets.iter_mut().find(|bucket| bucket.0 == target) else {
+            return Some(EMPTY_SET);
+        };
+        if bucket.3 != NO_SET {
+            return Some(bucket.3);
+        }
+        let filtered = if bucket.2 == self.store.size_of(set) {
+            set
+        } else {
+            let start = bucket.1 as usize;
+            let end = start + bucket.2 as usize;
+            self.store.set_of_sorted(&entry.elements[start..end])
+        };
+        bucket.3 = filtered;
+        Some(filtered)
     }
 
     #[inline(always)]
@@ -670,6 +908,20 @@ impl<'p> Machine<'p> {
             *passed = EMPTY;
         }
         self.spare_states.clear();
+        for entry in &mut self.set_index {
+            if entry.set == NO_SET {
+                continue;
+            }
+            if entry.set >= bound || entry.key >= bound {
+                entry.set = NO_SET;
+            } else {
+                for bucket in &mut entry.buckets {
+                    if bucket.3 >= bound {
+                        bucket.3 = NO_SET;
+                    }
+                }
+            }
+        }
     }
 
     /// A number no current state has had, for the caches of expressions that read many

@@ -339,30 +339,74 @@ fn is_other_scalar(machine: &Machine<'_>, value: Id, constant: Id) -> bool {
     value != constant && kind <= KIND_STRING && machine.store.kind_of(value) == kind
 }
 
+#[derive(Clone, Copy)]
+enum Target {
+    Constant(Id),
+    Slot(u32),
+}
+
 pub(crate) struct Reject {
     key: Id,
-    constant: Id,
+    target: Target,
     hint: u32,
+    is_exact: bool,
 }
 
 impl Reject {
-    pub(crate) fn of(predicate: &Predicate, bound: u32) -> Option<Reject> {
-        let first = match predicate {
-            Predicate::And(operands) => operands.first()?,
-            predicate => predicate,
+    fn from_equality(predicate: &Predicate, bound: u32, is_exact: bool) -> Option<Reject> {
+        let Predicate::Equal {
+            left,
+            right,
+            is_equal: true,
+        } = predicate
+        else {
+            return None;
         };
-        match first {
-            Predicate::Equal {
-                left: Leaf::Field { slot, key, hint },
-                right: Leaf::Constant(constant),
-                is_equal: true,
-            } if *slot == bound => Some(Reject {
-                key: *key,
-                constant: *constant,
-                hint: *hint,
-            }),
+        let (field, other) = match (left, right) {
+            (Leaf::Field { slot, key, hint }, other) if *slot == bound => ((*key, *hint), other),
+            (other, Leaf::Field { slot, key, hint }) if *slot == bound => ((*key, *hint), other),
+            _ => return None,
+        };
+        let target = match other {
+            Leaf::Constant(constant) => Target::Constant(*constant),
+            Leaf::Slot(slot) | Leaf::IntSlot(slot) if *slot != bound => Target::Slot(*slot),
+            _ => return None,
+        };
+        Some(Reject {
+            key: field.0,
+            target,
+            hint: field.1,
+            is_exact,
+        })
+    }
+
+    pub(crate) fn of(predicate: &Predicate, bound: u32) -> Option<Reject> {
+        match predicate {
+            Predicate::And(operands) => {
+                Self::from_equality(operands.first()?, bound, operands.len() == 1)
+            }
+            predicate => Self::from_equality(predicate, bound, true),
+        }
+    }
+
+    pub(crate) fn of_forall(predicate: &Predicate, bound: u32) -> Option<Reject> {
+        match predicate {
+            Predicate::Implies(left, _) => Self::from_equality(left, bound, false),
             _ => None,
         }
+    }
+
+    #[inline(always)]
+    fn target(&self, machine: &Machine<'_>) -> Id {
+        match self.target {
+            Target::Constant(constant) => constant,
+            Target::Slot(slot) => machine.locals[slot as usize],
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_exact(&self) -> bool {
+        self.is_exact
     }
 
     #[inline(always)]
@@ -375,7 +419,25 @@ impl Reject {
         if position != hinted {
             machine.set_field_hint(self.hint, position);
         }
-        is_other_scalar(machine, value, self.constant)
+        is_other_scalar(machine, value, self.target(machine))
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_bucket(&self, machine: &mut Machine<'_>, set: Id) -> Option<usize> {
+        let target = self.target(machine);
+        machine.push_discriminant_bucket(set, self.key, target, self.hint)
+    }
+
+    #[inline(always)]
+    pub(crate) fn bucket_len(&self, machine: &mut Machine<'_>, set: Id) -> Option<usize> {
+        let target = self.target(machine);
+        machine.discriminant_bucket_len(set, self.key, target, self.hint)
+    }
+
+    #[inline(always)]
+    pub(crate) fn filtered_set(&self, machine: &mut Machine<'_>, set: Id) -> Option<Id> {
+        let target = self.target(machine);
+        machine.discriminant_filtered_set(set, self.key, target, self.hint)
     }
 }
 
@@ -448,5 +510,73 @@ mod tests {
         for (element, is_rejected) in elements {
             assert_eq!(reject.rejects(&machine, element), is_rejected, "{element}");
         }
+    }
+
+    #[test]
+    fn discriminant_index_partitions_mixed_record_shapes() {
+        let mut store = Store::new();
+        let names = ["a", "b", "type", "t1", "t2", "t3"].map(units);
+        store.reset(names.iter().map(Vec::as_slice));
+        let [k_a, k_b, k_type] = ["a", "b", "type"].map(|name| store.str(&units(name)));
+        let [t1, t2, t3] = ["t1", "t2", "t3"].map(|name| store.str(&units(name)));
+        let shape1 = store.create_record_shape(&[k_type]);
+        let shape2 = store.create_record_shape(&[k_a, k_b, k_type]);
+        let mut msgs = Vec::new();
+        for i in 0..4 {
+            let v = store.int(i).unwrap();
+            msgs.push(store.record_of(&shape2, &[v, v, t1]));
+            msgs.push(store.record_of(&shape2, &[v, v, t2]));
+        }
+        msgs.push(store.record_of(&shape1, &[t1]));
+        let set = store.set_of(&msgs).unwrap();
+
+        let exact = Predicate::Equal {
+            left: Leaf::Field {
+                slot: 0,
+                key: k_type,
+                hint: 0,
+            },
+            right: Leaf::Constant(t1),
+            is_equal: true,
+        };
+        let reject_t1 = Reject::of(&exact, 0).expect("exact reject");
+        assert!(reject_t1.is_exact());
+        let reject_t3 = Reject::of(
+            &Predicate::Equal {
+                left: Leaf::Constant(t3),
+                right: Leaf::Field {
+                    slot: 0,
+                    key: k_type,
+                    hint: 0,
+                },
+                is_equal: true,
+            },
+            0,
+        )
+        .expect("symmetric reject");
+
+        let program = Program {
+            hint_count: 1,
+            slot_count: 2,
+            ..Program::default()
+        };
+        let mut machine = crate::machine::Machine::new(&program, store);
+        // Promotes on the 3rd scan of the same (set, key) pair.
+        assert_eq!(reject_t1.bucket_len(&mut machine, set), None);
+        assert_eq!(reject_t1.bucket_len(&mut machine, set), None);
+        assert_eq!(reject_t1.bucket_len(&mut machine, set), Some(5));
+        assert_eq!(reject_t3.bucket_len(&mut machine, set), Some(0));
+        let filtered = reject_t1.filtered_set(&mut machine, set).expect("indexed");
+        assert_eq!(machine.store.size_of(filtered), 5);
+        assert_eq!(
+            reject_t3.filtered_set(&mut machine, set),
+            Some(tla_values::store::EMPTY_SET)
+        );
+
+        let mixed = {
+            let one = machine.store.int(1).unwrap();
+            machine.store.with_element(set, one)
+        };
+        assert!(mixed.is_err() || reject_t1.bucket_len(&mut machine, mixed.unwrap()).is_none());
     }
 }

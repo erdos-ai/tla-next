@@ -495,8 +495,9 @@ impl Compiler<'_> {
                                     }
                                 }
                             }
-                            let values = machine.stack.split_off(at);
-                            Ok(machine.store.record_of(&shape, &values))
+                            let record = machine.store.record_of(&shape, &machine.stack[at..]);
+                            machine.stack.truncate(at);
+                            Ok(record)
                         }),
                         Footprint::merge_all(compiled.iter().map(|field| &field.1.footprint)),
                     )
@@ -950,10 +951,24 @@ impl Compiler<'_> {
                 [level] if !level.tuple => Reject::of(&predicate, level.slots[0]),
                 _ => None,
             };
+            let forall_reject = match &levels[..] {
+                [level] if is_forall && !level.tuple => {
+                    Reject::of_forall(&predicate, level.slots[0])
+                }
+                _ => None,
+            };
             let levels = Arc::new(levels);
             let body = predicate.build();
             eval(move |machine| {
-                quantify(machine, &levels, &body, reject.as_ref(), is_forall).map(bool_id)
+                quantify(
+                    machine,
+                    &levels,
+                    &body,
+                    reject.as_ref(),
+                    forall_reject.as_ref(),
+                    is_forall,
+                )
+                .map(bool_id)
             })
         };
         Ok(Compiled {
@@ -1096,6 +1111,92 @@ impl Compiler<'_> {
             filter: Some(filter),
             ..leaf(
                 eval(move |machine| {
+                    let assign = if is_reduced {
+                        assign_reduced
+                    } else {
+                        assign_bound
+                    };
+                    if parts.stream.is_none() {
+                        let set = evaluate_set(machine, &parts.set, "filtered a non-set")?;
+                        let size = machine.store.size_of(set) as usize;
+                        if let Some(reject) = &parts.reject {
+                            if reject.is_exact()
+                                && let Some(filtered) = reject.filtered_set(machine, set)
+                            {
+                                let count = machine.store.size_of(filtered) as usize;
+                                if count > 0 {
+                                    check_set_insertion(count - 1)?;
+                                }
+                                return Ok(filtered);
+                            }
+                            if let Some(at) = reject.push_bucket(machine, set) {
+                                let end = machine.stack.len();
+                                for index in at..end {
+                                    let element = machine.stack[index];
+                                    let kept = assign(machine, &parts.slots, parts.tuple, element)
+                                        .and_then(|()| (parts.predicate)(machine));
+                                    match kept {
+                                        Ok(true) => {
+                                            if let Err(bail) =
+                                                check_set_insertion(machine.stack.len() - end)
+                                            {
+                                                machine.stack.truncate(at);
+                                                return Err(bail);
+                                            }
+                                            machine.stack.push(element);
+                                        }
+                                        Ok(false) => {}
+                                        Err(bail) => {
+                                            machine.stack.truncate(at);
+                                            return Err(bail);
+                                        }
+                                    }
+                                }
+                                let kept = &machine.stack[end..];
+                                let result = if kept.len() == size {
+                                    set
+                                } else {
+                                    machine.store.set_of_sorted(kept)
+                                };
+                                machine.stack.truncate(at);
+                                return Ok(result);
+                            }
+                        }
+                        let at = machine.stack.len();
+                        for index in 0..size as u32 {
+                            let element = machine.store.element_at(set, index);
+                            if let Some(reject) = &parts.reject
+                                && reject.rejects(machine, element)
+                            {
+                                continue;
+                            }
+                            let kept = assign(machine, &parts.slots, parts.tuple, element)
+                                .and_then(|()| (parts.predicate)(machine));
+                            match kept {
+                                Ok(true) => {
+                                    if let Err(bail) = check_set_insertion(machine.stack.len() - at)
+                                    {
+                                        machine.stack.truncate(at);
+                                        return Err(bail);
+                                    }
+                                    machine.stack.push(element);
+                                }
+                                Ok(false) => {}
+                                Err(bail) => {
+                                    machine.stack.truncate(at);
+                                    return Err(bail);
+                                }
+                            }
+                        }
+                        let kept = &machine.stack[at..];
+                        let result = if kept.len() == size {
+                            set
+                        } else {
+                            machine.store.set_of_sorted(kept)
+                        };
+                        machine.stack.truncate(at);
+                        return Ok(result);
+                    }
                     let (input, elements) = parts.elements(machine)?;
                     let size = elements.len();
                     let at = machine.stack.len();
@@ -1105,11 +1206,6 @@ impl Compiler<'_> {
                         {
                             continue;
                         }
-                        let assign = if is_reduced {
-                            assign_reduced
-                        } else {
-                            assign_bound
-                        };
                         let kept = assign(machine, &parts.slots, parts.tuple, element)
                             .and_then(|()| (parts.predicate)(machine));
                         match kept {
@@ -1127,12 +1223,13 @@ impl Compiler<'_> {
                             }
                         }
                     }
-                    let kept = machine.stack.split_off(at);
-                    match input {
-                        Some(set) if kept.len() == size => Ok(set),
-                        Some(_) => Ok(machine.store.set_of_sorted(&kept)),
-                        None => machine.store.set_of(&kept),
-                    }
+                    let result = match input {
+                        Some(set) if machine.stack.len() - at == size => Ok(set),
+                        Some(_) => Ok(machine.store.set_of_sorted(&machine.stack[at..])),
+                        None => machine.store.set_of(&machine.stack[at..]),
+                    };
+                    machine.stack.truncate(at);
+                    result
                 }),
                 footprint,
             )
@@ -1168,9 +1265,10 @@ impl Compiler<'_> {
                 eval(move |machine| {
                     let at = machine.stack.len();
                     let result = map_images(machine, &levels, &body);
-                    let images = machine.stack.split_off(at);
-                    result?;
-                    machine.store.set_of_range(&images)
+                    let set =
+                        result.and_then(|()| machine.store.set_of_range(&machine.stack[at..]));
+                    machine.stack.truncate(at);
+                    set
                 }),
                 footprint,
             )
@@ -1228,8 +1326,8 @@ impl Compiler<'_> {
                         }
                     }
                 }
-                let values = machine.stack.split_off(at);
-                let function = machine.store.function_over_set(set, &values);
+                let function = machine.store.function_over_set(set, &machine.stack[at..]);
+                machine.stack.truncate(at);
                 Ok(machine.store.mark_built_as_function(function))
             })
         } else {
@@ -2038,14 +2136,18 @@ impl Compiler<'_> {
         let held = evaluators.clone();
         let reference = Arc::new(move |machine: &mut Machine<'_>| {
             let at = push_all(machine, &held)?;
-            let values = machine.stack.split_off(at);
-            if values.iter().any(|value| machine.store.holds_any(*value)) {
+            let result = if machine.stack[at..]
+                .iter()
+                .any(|value| machine.store.holds_any(*value))
+            {
                 Ok(Lazy::Enumeration(
-                    values.into_iter().map(Lazy::Set).collect(),
+                    machine.stack[at..].iter().copied().map(Lazy::Set).collect(),
                 ))
             } else {
-                Ok(Lazy::Set(machine.store.set_of(&values)?))
-            }
+                machine.store.set_of(&machine.stack[at..]).map(Lazy::Set)
+            };
+            machine.stack.truncate(at);
+            result
         });
         let are_elements_in_order = elements.iter().all(|element| element.is_in_order);
         let element_references = (!are_elements_in_order
@@ -2085,14 +2187,18 @@ impl Compiler<'_> {
             ..leaf(
                 eval(move |machine| {
                     let at = push_all(machine, &evaluators)?;
-                    let values = machine.stack.split_off(at);
-                    machine.store.set_of(&values).map_err(|error| {
-                        if values.iter().any(|value| machine.store.holds_any(*value)) {
+                    let result = machine.store.set_of(&machine.stack[at..]).map_err(|error| {
+                        if machine.stack[at..]
+                            .iter()
+                            .any(|value| machine.store.holds_any(*value))
+                        {
                             Bail("unsupported: eagerly normalizing a set containing ANY")
                         } else {
                             error
                         }
-                    })
+                    });
+                    machine.stack.truncate(at);
+                    result
                 }),
                 Footprint::merge_all(elements.iter().map(|element| &element.footprint)),
             )
@@ -2232,10 +2338,65 @@ fn quantify(
     levels: &[Level],
     body: &Test,
     reject: Option<&Reject>,
+    forall_reject: Option<&Reject>,
     is_forall: bool,
 ) -> Outcome<bool> {
     if let [level] = levels {
         let (set, is_domain) = bound_elements(machine, &level.set)?;
+        if !is_domain {
+            if !is_forall && let Some(reject) = reject {
+                if reject.is_exact()
+                    && let Some(count) = reject.bucket_len(machine, set)
+                {
+                    return Ok(count > 0);
+                }
+                if let Some(at) = reject.push_bucket(machine, set) {
+                    let end = machine.stack.len();
+                    for index in at..end {
+                        let element = machine.stack[index];
+                        let matched = assign_bound(machine, &level.slots, level.tuple, element)
+                            .and_then(|()| body(machine));
+                        match matched {
+                            Ok(true) => {
+                                machine.stack.truncate(at);
+                                return Ok(true);
+                            }
+                            Ok(false) => {}
+                            Err(bail) => {
+                                machine.stack.truncate(at);
+                                return Err(bail);
+                            }
+                        }
+                    }
+                    machine.stack.truncate(at);
+                    return Ok(false);
+                }
+            }
+            if is_forall
+                && let Some(reject) = forall_reject
+                && let Some(at) = reject.push_bucket(machine, set)
+            {
+                let end = machine.stack.len();
+                for index in at..end {
+                    let element = machine.stack[index];
+                    let matched = assign_bound(machine, &level.slots, level.tuple, element)
+                        .and_then(|()| body(machine));
+                    match matched {
+                        Ok(false) => {
+                            machine.stack.truncate(at);
+                            return Ok(false);
+                        }
+                        Ok(true) => {}
+                        Err(bail) => {
+                            machine.stack.truncate(at);
+                            return Err(bail);
+                        }
+                    }
+                }
+                machine.stack.truncate(at);
+                return Ok(true);
+            }
+        }
         let size = machine.store.size_of(set);
         for index in 0..size {
             let element = if is_domain {
@@ -2473,19 +2634,43 @@ fn except_nested(
             for (key, step) in keys.iter_mut().zip(steps) {
                 *key = step(machine)?;
             }
+            let mut inline_positions = [u32::MAX; INLINE_PATH];
+            let mut spilled_positions = Vec::new();
+            let positions = if depth <= INLINE_PATH {
+                &mut inline_positions[..depth]
+            } else {
+                spilled_positions.resize(depth, u32::MAX);
+                &mut spilled_positions[..]
+            };
             let mut current = result;
-            for (function, &key) in functions.iter_mut().zip(keys.iter()) {
+            for ((function, &key), pos) in functions
+                .iter_mut()
+                .zip(keys.iter())
+                .zip(positions.iter_mut())
+            {
                 *function = current;
                 let Some(selected) = select_except(machine, current, key)? else {
                     except_warning(machine, warning)?;
                     continue 'updates;
                 };
+                if let ExceptSelection::Position(position) = selected {
+                    *pos = position;
+                }
                 current = selected.value(&machine.store, current);
             }
             machine.locals[*at_slot as usize] = current;
             let mut value = value(machine)?;
-            for (function, key) in functions.iter().zip(keys.iter()).rev() {
-                value = lazy_function::except(machine, *function, *key, value)?;
+            for ((&function, &key), &pos) in functions
+                .iter()
+                .zip(keys.iter())
+                .zip(positions.iter())
+                .rev()
+            {
+                value = if pos != u32::MAX {
+                    machine.store.except_selected(function, key, pos, value)?
+                } else {
+                    lazy_function::except(machine, function, key, value)?
+                };
             }
             result = value;
         }
