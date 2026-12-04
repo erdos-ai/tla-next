@@ -1,9 +1,10 @@
+use super::table::Slot;
 use super::{Advice, FingerprintSet, Pool, SpillTo};
 use tla_values::Bail;
 use tla_values::store::Outcome;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::{FILL_NEW, FILL_SEEN};
+use super::table::{FILL_NEW, FILL_SEEN};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::fpset::Runs;
 
@@ -15,6 +16,10 @@ pub(super) struct Visited {
     directory: Option<std::path::PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
     limit: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    byte_budget: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    initial_capacity: usize,
     #[cfg(not(target_arch = "wasm32"))]
     runs: Runs,
 }
@@ -35,11 +40,14 @@ impl Visited {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let byte_budget = spill
+                .filter(|to| to.states.is_none())
+                .map_or(usize::MAX, |_| bytes.unwrap_or(crate::spill::SPILL_BYTES));
             let limit = spill.map_or(usize::MAX, |to| {
                 to.states
                     .unwrap_or_else(|| {
                         let width = size_of::<u64>() + if indexed { size_of::<u32>() } else { 0 };
-                        let slots = bytes.unwrap_or(crate::spill::SPILL_BYTES) / width;
+                        let slots = byte_budget / width;
                         (1usize << slots.max(2).ilog2()) / 2
                     })
                     .max(1)
@@ -50,6 +58,8 @@ impl Visited {
                 memory: FingerprintSet::with_capacity(indexed, advice, capacity),
                 directory: spill.map(|to| to.directory.clone()),
                 limit,
+                byte_budget,
+                initial_capacity: capacity,
                 runs: Runs::default(),
             }
         }
@@ -67,7 +77,7 @@ impl Visited {
     }
 
     pub(super) fn indexed(&self) -> bool {
-        self.memory.indices.is_some()
+        self.memory.is_indexed()
     }
 
     pub(super) fn forget_indices(&mut self) {
@@ -78,7 +88,7 @@ impl Visited {
         self.memory.touch(fingerprint);
     }
 
-    pub(super) fn find(&self, fingerprint: u64) -> Outcome<Result<u32, usize>> {
+    pub(super) fn find(&self, fingerprint: u64) -> Outcome<Result<u32, Slot>> {
         Ok(match self.memory.find(fingerprint) {
             Ok(slot) => Ok(self.memory.known_index(slot)),
             Err(slot) => {
@@ -99,14 +109,7 @@ impl Visited {
 
     fn sorted_entries(&self) -> Vec<(u64, u32)> {
         let mut entries = Vec::with_capacity(self.resident_count());
-        if let Some(index) = self.memory.zero {
-            entries.push((0, index));
-        }
-        for (slot, &fp) in self.memory.fingerprints.iter().enumerate() {
-            if fp != 0 {
-                entries.push((fp, self.memory.known_index(slot)));
-            }
-        }
+        entries.extend(self.memory.entries());
         entries.sort_unstable_by_key(|&(fp, _)| fp);
         entries
     }
@@ -118,15 +121,23 @@ impl Visited {
         self.runs
             .flush(directory, entries)
             .map_err(|_| DISK_FAILURE)?;
-        self.memory.fingerprints.fill(0);
-        self.memory.len = 0;
-        self.memory.zero = None;
+        if self.byte_budget != usize::MAX
+            && (self.memory.shard_count() > 1 || self.memory.allocated_bytes() > self.byte_budget)
+        {
+            self.memory.reset(self.initial_capacity);
+        } else {
+            self.memory.clear();
+        }
         Ok(())
     }
 
-    pub(super) fn insert(&mut self, slot: usize, fingerprint: u64, index: u32) -> Outcome<()> {
+    pub(super) fn insert(&mut self, slot: Slot, fingerprint: u64, index: u32) -> Outcome<()> {
         #[cfg(not(target_arch = "wasm32"))]
-        let slot = if self.resident_count() >= self.limit {
+        let slot = if self.resident_count() >= self.limit
+            || (self.byte_budget != usize::MAX
+                && self.memory.would_grow(slot)
+                && self.memory.growth_bytes(slot, fingerprint) > self.byte_budget)
+        {
             self.flush()?;
             self.memory.find(fingerprint).unwrap_err()
         } else {
@@ -146,7 +157,10 @@ impl Visited {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let count: usize = runs.iter().map(|run| run.len()).sum();
-            if self.is_spilled() || count > self.limit - self.resident_count() {
+            if self.is_spilled()
+                || self.byte_budget != usize::MAX
+                || count > self.limit - self.resident_count()
+            {
                 let mut statuses = Vec::with_capacity(count);
                 let resolve = resolve && self.indexed();
                 let mut indices = Vec::with_capacity(if resolve { count } else { 0 });
@@ -364,5 +378,62 @@ mod tests {
         assert!(set.disk_distance().is_err());
         drop(set);
         fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn shard_growth_respects_byte_budget_before_spill() {
+        let dir = directory("budget-growth");
+        let spill = SpillTo {
+            directory: dir.clone(),
+            states: None,
+        };
+        let budget = 4 << 20;
+        let mut set = Visited::new(false, None, Some(&spill), Some(budget));
+        // Insert 230,000 entries (past shard 0's 2 MiB limit of 229,376, before entry limit
+        // 262,144): Visited must flush and reset before splitting past the 4 MiB byte budget.
+        let mut inserted = Vec::with_capacity(230_000);
+        for candidate in 1..=230_000u64 {
+            let slot = set.find(candidate).unwrap().unwrap_err();
+            set.insert(slot, candidate, inserted.len() as u32).unwrap();
+            assert!(
+                set.memory.allocated_bytes() <= budget,
+                "allocated {} > budget {budget} at entry {}",
+                set.memory.allocated_bytes(),
+                inserted.len()
+            );
+            inserted.push(candidate);
+        }
+        assert!(set.is_spilled());
+        assert_eq!(set.memory.shard_count(), 1);
+        for &fp in inserted.iter().step_by(997) {
+            assert!(set.find(fp).unwrap().is_ok());
+        }
+        drop(set);
+
+        // Also verify a 1-element `fill` right at the 2 MiB shard limit spills before splitting.
+        let dir_fill = directory("budget-growth-fill");
+        let spill_fill = SpillTo {
+            directory: dir_fill.clone(),
+            states: None,
+        };
+        let mut set_fill = Visited::new(false, None, Some(&spill_fill), Some(budget));
+        for candidate in 1..=229_376u64 {
+            let slot = set_fill.find(candidate).unwrap().unwrap_err();
+            set_fill.insert(slot, candidate, candidate as u32).unwrap();
+        }
+        assert!(!set_fill.is_spilled());
+        let pool = Pool::new(2, 1 << 20);
+        let (statuses, _) = set_fill.fill(&[&[229_377]], &pool, 229_377, false).unwrap();
+        assert_eq!(statuses, [FILL_NEW]);
+        assert!(set_fill.is_spilled());
+        assert!(
+            set_fill.memory.allocated_bytes() <= budget,
+            "fill allocated {} > budget {budget}",
+            set_fill.memory.allocated_bytes()
+        );
+        assert!(set_fill.find(229_377).unwrap().is_ok());
+        drop(set_fill);
+        fs::remove_dir(dir_fill).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

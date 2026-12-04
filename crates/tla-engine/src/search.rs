@@ -1,6 +1,8 @@
 mod remote;
+mod table;
 mod visited;
 pub use remote::RemoteWorker;
+use table::{FILL_NEW, FILL_SEEN, FingerprintSet, Slot};
 use visited::Visited;
 
 use std::borrow::Cow;
@@ -1281,612 +1283,7 @@ impl Graph {
     }
 }
 
-struct FingerprintSet {
-    fingerprints: Vec<u64>,
-    indices: Option<Vec<u32>>,
-    shift: u32,
-    mask: usize,
-    len: usize,
-    zero: Option<u32>,
-    advice: Option<Advice>,
-}
-
-const ZERO_SLOT: usize = usize::MAX;
-
-impl FingerprintSet {
-    const INITIAL_CAPACITY: usize = 1 << 12;
-
-    #[cfg(any(test, target_arch = "wasm32"))]
-    fn new(is_indexed: bool, advice: Option<Advice>) -> FingerprintSet {
-        Self::with_capacity(is_indexed, advice, Self::INITIAL_CAPACITY)
-    }
-
-    fn with_capacity(is_indexed: bool, advice: Option<Advice>, capacity: usize) -> Self {
-        FingerprintSet {
-            fingerprints: vec![0; capacity],
-            indices: is_indexed.then(|| vec![0; capacity]),
-            shift: u64::BITS - capacity.trailing_zeros(),
-            mask: capacity - 1,
-            len: 0,
-            zero: None,
-            advice,
-        }
-    }
-
-    #[inline(always)]
-    fn touch(&self, fingerprint: u64) {
-        prefetch(&self.fingerprints[self.home(fingerprint)]);
-    }
-
-    #[inline(always)]
-    fn home(&self, fingerprint: u64) -> usize {
-        home_slot(fingerprint, self.shift)
-    }
-
-    #[inline(always)]
-    fn find(&self, fingerprint: u64) -> Result<usize, usize> {
-        if fingerprint == 0 {
-            return self.zero.map_or(Err(ZERO_SLOT), |_| Ok(ZERO_SLOT));
-        }
-        let mut slot = self.home(fingerprint);
-        loop {
-            match self.fingerprints[slot] {
-                0 => return Err(slot),
-                stored if stored == fingerprint => return Ok(slot),
-                _ => slot = (slot + 1) & self.mask,
-            }
-        }
-    }
-
-    fn known_index(&self, slot: usize) -> u32 {
-        if self.indices.is_some() {
-            self.index(slot)
-        } else {
-            0
-        }
-    }
-
-    fn index(&self, slot: usize) -> u32 {
-        match (self.zero, &self.indices) {
-            (Some(index), _) if slot == ZERO_SLOT => index,
-            (_, Some(indices)) => indices[slot],
-            (_, None) => unreachable!("a search that reads its states' indices keeps them"),
-        }
-    }
-
-    fn forget_indices(&mut self) {
-        self.indices = None;
-    }
-
-    fn clear(&mut self) {
-        self.fingerprints.fill(0);
-        self.len = 0;
-        self.zero = None;
-    }
-
-    fn insert(&mut self, slot: usize, fingerprint: u64, index: u32) {
-        if slot == ZERO_SLOT {
-            self.zero = Some(index);
-            return;
-        }
-        self.fingerprints[slot] = fingerprint;
-        if let Some(indices) = &mut self.indices {
-            indices[slot] = index;
-        }
-        self.len += 1;
-        if self.len * 2 > self.fingerprints.len() {
-            self.grow();
-        }
-    }
-
-    fn reserve(&mut self, additional: usize, pool: Option<&Pool>) {
-        let mut capacity = self.fingerprints.len();
-        while (self.len + additional) * 2 > capacity {
-            capacity *= 2;
-        }
-        if capacity > self.fingerprints.len() {
-            let is_large = self.fingerprints.len() >= THREADED_GROWTH_SLOTS;
-            self.grow_to(capacity, if is_large { pool } else { None });
-        }
-    }
-
-    fn grow(&mut self) {
-        self.grow_to(self.fingerprints.len() * 2, None);
-    }
-
-    fn grow_to(&mut self, capacity: usize, pool: Option<&Pool>) {
-        let old = std::mem::replace(&mut self.fingerprints, vec![0; capacity]);
-        let old_indices = self
-            .indices
-            .as_mut()
-            .map(|indices| std::mem::replace(indices, vec![0; capacity]));
-        if let Some(advice) = self.advice {
-            if capacity * size_of::<u64>() >= LARGE_TABLE_BYTES {
-                advice(
-                    self.fingerprints.as_ptr().cast(),
-                    capacity * size_of::<u64>(),
-                );
-            }
-            if let Some(indices) = &self.indices
-                && capacity * size_of::<u32>() >= LARGE_TABLE_BYTES
-            {
-                advice(indices.as_ptr().cast(), capacity * size_of::<u32>());
-            }
-        }
-        self.shift = u64::BITS - capacity.trailing_zeros();
-        self.mask = capacity - 1;
-        let shift = self.shift;
-        let shards = pool
-            .map_or(1, Pool::threads)
-            .next_power_of_two()
-            .min(old.len());
-        let Some(pool) = pool.filter(|_| shards > 1) else {
-            commit(&mut self.fingerprints);
-            if let Some(indices) = &mut self.indices {
-                commit(indices);
-            }
-            for (slot, &stored) in old.iter().enumerate() {
-                if stored != 0 {
-                    let index = old_indices.as_ref().map_or(0, |indices| indices[slot]);
-                    self.place(stored, index);
-                }
-            }
-            return;
-        };
-        let (old_span, span) = (old.len() / shards, capacity / shards);
-        let (old_mask, span_bits) = (old.len() - 1, span.trailing_zeros());
-        let (old, old_indices) = (&old[..], old_indices.as_deref());
-        let mut indices = self
-            .indices
-            .as_mut()
-            .map(|indices| indices.chunks_mut(span));
-        let left: Vec<Vec<(u64, u32)>> = pool.run(
-            self.fingerprints
-                .chunks_mut(span)
-                .enumerate()
-                .map(|(shard, table)| {
-                    let mut indices = indices.as_mut().and_then(Iterator::next);
-                    move || {
-                        let start = shard * span;
-                        let end = (shard + 1) * old_span;
-                        let mut left = Vec::new();
-                        commit(table);
-                        if let Some(indices) = &mut indices {
-                            commit(indices);
-                        }
-                        for slot in shard * old_span.. {
-                            let stored = old[slot & old_mask];
-                            if stored == 0 {
-                                if slot >= end {
-                                    break;
-                                }
-                                continue;
-                            }
-                            let home = home_slot(stored, shift);
-                            if home >> span_bits != shard {
-                                continue;
-                            }
-                            let index = old_indices.map_or(0, |indices| indices[slot & old_mask]);
-                            let mut at = home - start;
-                            while table.get(at).is_some_and(|&taken| taken != 0) {
-                                at += 1;
-                            }
-                            if at == table.len() {
-                                left.push((stored, index));
-                                continue;
-                            }
-                            table[at] = stored;
-                            if let Some(indices) = &mut indices {
-                                indices[at] = index;
-                            }
-                        }
-                        left
-                    }
-                }),
-        );
-        for (stored, index) in left.into_iter().flatten() {
-            self.place(stored, index);
-        }
-    }
-
-    fn place(&mut self, fingerprint: u64, index: u32) {
-        let mut slot = self.home(fingerprint);
-        while self.fingerprints[slot] != 0 {
-            slot = (slot + 1) & self.mask;
-        }
-        self.fingerprints[slot] = fingerprint;
-        if let Some(indices) = &mut self.indices {
-            indices[slot] = index;
-        }
-    }
-
-    fn fill(
-        &mut self,
-        runs: &[&[u64]],
-        pool: &Pool,
-        first_index: u32,
-        is_resolved: bool,
-    ) -> (Vec<u8>, Vec<u32>) {
-        let count: usize = runs.iter().map(|run| run.len()).sum();
-        if count == 0 {
-            return (Vec::new(), Vec::new());
-        }
-        self.reserve(count, Some(pool));
-        let threads = pool.threads().min(count.div_ceil(FILL_PART)).max(1);
-        let is_indexed = self.indices.is_some();
-        let is_resolved = is_resolved && is_indexed;
-        if threads == 1 {
-            let mut statuses = Vec::with_capacity(count);
-            let mut indices = Vec::with_capacity(if is_resolved { count } else { 0 });
-            let mut next = first_index;
-            for &run in runs {
-                for (position, &fingerprint) in run.iter().enumerate() {
-                    if let Some(&ahead) = run.get(position + FILL_PREFETCH) {
-                        self.touch(ahead);
-                    }
-                    match self.find(fingerprint) {
-                        Ok(slot) => {
-                            statuses.push(FILL_SEEN);
-                            if is_resolved {
-                                indices.push(self.index(slot));
-                            }
-                        }
-                        Err(slot) => {
-                            self.insert(slot, fingerprint, next);
-                            statuses.push(FILL_NEW);
-                            if is_resolved {
-                                indices.push(next);
-                            }
-                            next += 1;
-                        }
-                    }
-                }
-            }
-            return (statuses, indices);
-        }
-        let shards = threads
-            .next_power_of_two()
-            .min(self.fingerprints.len())
-            .min(MAXIMUM_SHARDS);
-        let span = self.fingerprints.len() / shards;
-        let span_bits = span.trailing_zeros();
-        let shift = self.shift;
-        let part_length = count.div_ceil(threads);
-        let parts = split_runs(runs, part_length);
-
-        let sorted: Vec<SortedPart> = pool.run(parts.iter().map(|part| {
-            move || {
-                let length: usize = part.iter().map(|run| run.len()).sum();
-                let room = length / shards + length / shards / 4 + 8;
-                let mut sorted = SortedPart {
-                    buckets: (0..shards).map(|_| Vec::with_capacity(room)).collect(),
-                    shards: Vec::with_capacity(length),
-                    zeros: 0,
-                };
-                for &fingerprint in part.iter().flat_map(|run| run.iter()) {
-                    if fingerprint == 0 {
-                        sorted.shards.push(NO_SHARD);
-                        sorted.zeros += 1;
-                        continue;
-                    }
-                    let shard = home_slot(fingerprint, shift) >> span_bits;
-                    sorted.buckets[shard].push(fingerprint);
-                    sorted.shards.push(shard as u16);
-                }
-                sorted
-            }
-        }));
-
-        let sorted = &sorted;
-        let mut decided: Vec<DecidedShard> = pool.run(
-            self.fingerprints
-                .chunks_mut(span)
-                .enumerate()
-                .map(|(shard, table)| {
-                    move || {
-                        let start = shard * span;
-                        let mut decided = DecidedShard::default();
-                        for (part, sorted) in sorted.iter().enumerate() {
-                            let bucket = &sorted.buckets[shard];
-                            let mut statuses = Vec::with_capacity(bucket.len());
-                            let mut slots =
-                                Vec::with_capacity(if is_indexed { bucket.len() } else { 0 });
-                            for (position, &fingerprint) in bucket.iter().enumerate() {
-                                if let Some(&ahead) = bucket.get(position + FILL_PREFETCH) {
-                                    prefetch(&table[home_slot(ahead, shift) - start]);
-                                }
-                                let mut slot = home_slot(fingerprint, shift) - start;
-                                let status = loop {
-                                    match table.get(slot) {
-                                        None => {
-                                            decided.left.push((part as u32, position as u32));
-                                            break FILL_LEFT;
-                                        }
-                                        Some(&stored) if stored == fingerprint => break FILL_SEEN,
-                                        Some(0) => {
-                                            table[slot] = fingerprint;
-                                            decided.added += 1;
-                                            break FILL_NEW;
-                                        }
-                                        Some(_) => slot += 1,
-                                    }
-                                };
-                                statuses.push(status);
-                                if is_indexed {
-                                    slots.push(slot as u32);
-                                }
-                            }
-                            decided.statuses.push(statuses);
-                            decided.slots.push(slots);
-                        }
-                        decided
-                    }
-                }),
-        );
-        self.len += decided.iter().map(|decided| decided.added).sum::<usize>();
-
-        let mut left_slots: Vec<Vec<usize>> = Vec::with_capacity(shards);
-        for (shard, decided) in decided.iter_mut().enumerate() {
-            let mut slots = Vec::with_capacity(decided.left.len());
-            for &(part, position) in &decided.left {
-                let fingerprint = sorted[part as usize].buckets[shard][position as usize];
-                let (status, slot) = match self.find(fingerprint) {
-                    Ok(slot) => (FILL_SEEN, slot),
-                    Err(slot) => {
-                        self.insert(slot, fingerprint, 0);
-                        (FILL_NEW, slot)
-                    }
-                };
-                decided.statuses[part as usize][position as usize] = status;
-                slots.push(slot);
-            }
-            left_slots.push(slots);
-        }
-        let zeros: Vec<Vec<u8>> = sorted
-            .iter()
-            .map(|sorted| {
-                (0..sorted.zeros)
-                    .map(|_| match self.find(0) {
-                        Ok(_) => FILL_SEEN,
-                        Err(slot) => {
-                            self.insert(slot, 0, 0);
-                            FILL_NEW
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-
-        let mut statuses = vec![FILL_SEEN; count];
-        let (decided, zeros) = (&decided, &zeros);
-        let gathered: Vec<GatheredPart> = pool.run(
-            statuses
-                .chunks_mut(part_length)
-                .zip(sorted)
-                .enumerate()
-                .map(|(part, (statuses, sorted))| {
-                    move || {
-                        let mut cursors = vec![0; shards];
-                        let mut zero = 0;
-                        let mut gathered = GatheredPart::default();
-                        if is_indexed {
-                            gathered.ranks = sorted
-                                .buckets
-                                .iter()
-                                .map(|bucket| Vec::with_capacity(bucket.len()))
-                                .collect();
-                        }
-                        for (status, &shard) in statuses.iter_mut().zip(&sorted.shards) {
-                            if shard == NO_SHARD {
-                                *status = zeros[part][zero];
-                                zero += 1;
-                                gathered.zero_ranks.push(gathered.new);
-                            } else {
-                                let shard = shard as usize;
-                                *status = decided[shard].statuses[part][cursors[shard]];
-                                cursors[shard] += 1;
-                                if is_indexed {
-                                    gathered.ranks[shard].push(gathered.new);
-                                }
-                            }
-                            if *status == FILL_NEW {
-                                gathered.new += 1;
-                            }
-                        }
-                        gathered
-                    }
-                }),
-        );
-        let Some(indices) = &mut self.indices else {
-            return (statuses, Vec::new());
-        };
-
-        let mut next = first_index;
-        let firsts: Vec<u32> = gathered
-            .iter()
-            .map(|gathered| {
-                let first = next;
-                next += gathered.new;
-                first
-            })
-            .collect();
-        let (gathered, firsts) = (&gathered, &firsts);
-        let mut found: Vec<Vec<Vec<u32>>> =
-            pool.run(indices.chunks_mut(span).zip(decided).enumerate().map(
-                |(shard, (table, decided))| {
-                    move || {
-                        let mut found = Vec::new();
-                        let mut left = decided.left.iter().peekable();
-                        for (part, (statuses, slots)) in
-                            decided.statuses.iter().zip(&decided.slots).enumerate()
-                        {
-                            let ranks = &gathered[part].ranks[shard];
-                            let mut indices =
-                                Vec::with_capacity(if is_resolved { slots.len() } else { 0 });
-                            for (position, (&status, &slot)) in
-                                statuses.iter().zip(slots).enumerate()
-                            {
-                                if let Some(ahead) = slots
-                                    .get(position + FILL_PREFETCH)
-                                    .and_then(|&ahead| table.get(ahead as usize))
-                                {
-                                    prefetch(ahead);
-                                }
-                                if left.peek() == Some(&&(part as u32, position as u32)) {
-                                    left.next();
-                                    if is_resolved {
-                                        indices.push(0);
-                                    }
-                                    continue;
-                                }
-                                let index = &mut table[slot as usize];
-                                if status == FILL_NEW {
-                                    *index = firsts[part] + ranks[position];
-                                }
-                                if is_resolved {
-                                    indices.push(*index);
-                                }
-                            }
-                            found.push(indices);
-                        }
-                        found
-                    }
-                },
-            ));
-        for (shard, (decided, slots)) in decided.iter().zip(&left_slots).enumerate() {
-            for (&(part, position), &slot) in decided.left.iter().zip(slots) {
-                let (part, position) = (part as usize, position as usize);
-                if decided.statuses[part][position] == FILL_NEW {
-                    indices[slot] = firsts[part] + gathered[part].ranks[shard][position];
-                }
-                if is_resolved {
-                    found[shard][part][position] = indices[slot];
-                }
-            }
-        }
-        let mut zero_indices: Vec<Vec<u32>> = Vec::with_capacity(firsts.len());
-        for (part, statuses) in zeros.iter().enumerate() {
-            let mut indices = Vec::with_capacity(statuses.len());
-            for (&status, &rank) in statuses.iter().zip(&gathered[part].zero_ranks) {
-                if status == FILL_NEW {
-                    self.zero = Some(firsts[part] + rank);
-                }
-                indices.push(
-                    self.zero
-                        .expect("the index of the state whose fingerprint is 0"),
-                );
-            }
-            zero_indices.push(indices);
-        }
-        if !is_resolved {
-            return (statuses, Vec::new());
-        }
-
-        let mut resolved = vec![0; count];
-        let (found, zero_indices) = (&found, &zero_indices);
-        pool.run(
-            resolved
-                .chunks_mut(part_length)
-                .zip(sorted)
-                .enumerate()
-                .map(|(part, (resolved, sorted))| {
-                    move || {
-                        let mut cursors = vec![0; shards];
-                        let mut zero = 0;
-                        for (index, &shard) in resolved.iter_mut().zip(&sorted.shards) {
-                            if shard == NO_SHARD {
-                                *index = zero_indices[part][zero];
-                                zero += 1;
-                            } else {
-                                let shard = shard as usize;
-                                *index = found[shard][part][cursors[shard]];
-                                cursors[shard] += 1;
-                            }
-                        }
-                    }
-                }),
-        );
-        (statuses, resolved)
-    }
-}
-
-struct SortedPart {
-    buckets: Vec<Vec<u64>>,
-    shards: Vec<u16>,
-    zeros: usize,
-}
-
-const NO_SHARD: u16 = u16::MAX;
-const MAXIMUM_SHARDS: usize = 1 << 15;
-
-#[derive(Default)]
-struct DecidedShard {
-    statuses: Vec<Vec<u8>>,
-    slots: Vec<Vec<u32>>,
-    left: Vec<(u32, u32)>,
-    added: usize,
-}
-
-#[derive(Default)]
-struct GatheredPart {
-    new: u32,
-    ranks: Vec<Vec<u32>>,
-    zero_ranks: Vec<u32>,
-}
-
-fn split_runs<'r>(runs: &[&'r [u64]], length: usize) -> Vec<Vec<&'r [u64]>> {
-    let mut parts = vec![Vec::new()];
-    let mut room = length;
-    for &run in runs {
-        let mut run = run;
-        while !run.is_empty() {
-            if room == 0 {
-                parts.push(Vec::new());
-                room = length;
-            }
-            let (head, tail) = run.split_at(run.len().min(room));
-            parts.last_mut().expect("a part").push(head);
-            room -= head.len();
-            run = tail;
-        }
-    }
-    parts
-}
-
-// Writes a 0 in each page of a table the allocator gave as zeros, which the kernel backs with no
-// memory until it is touched. A page first read is the kernel's one page of zeros, and the write
-// that follows must replace it under every thread's eyes: a second fault, and a flush of the
-// page's mapping on every core the process runs on. Linux before 6.13 also never backs with a
-// huge page a region it was advised to once a read has touched it. A page first written is the
-// table's own from the start, and a huge one where advised.
-fn commit<T: From<u8>>(table: &mut [T]) {
-    const PAGE_BYTES: usize = 4096;
-    for slot in table.iter_mut().step_by(PAGE_BYTES / size_of::<T>()) {
-        *slot = std::hint::black_box(T::from(0));
-    }
-}
-
-#[inline(always)]
-fn prefetch<T>(value: &T) {
-    let address: *const T = value;
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: a prefetch is a hint to the cache. It reads nothing the program sees and never
-    // faults, and the address is that of a live value.
-    unsafe {
-        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(address.cast());
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = address;
-}
-
-const FILL_PART: usize = 2048;
-
-const FILL_PREFETCH: usize = 8;
-
-const THREADED_GROWTH_SLOTS: usize = 1 << 16;
-
-const FILL_SEEN: u8 = 0;
-const FILL_NEW: u8 = 1;
+// What the merge of a level takes a candidate for before the fill says: unknown yet.
 const FILL_LEFT: u8 = 2;
 
 #[inline(always)]
@@ -1899,8 +1296,6 @@ fn parent_index(parent: i32) -> Option<usize> {
 }
 
 const TOO_MANY_STATES: Bail = Bail("unsupported: more states than fit in a 32-bit trace index");
-
-const LARGE_TABLE_BYTES: usize = 32 << 20;
 
 struct States {
     width: usize,
@@ -2000,7 +1395,7 @@ impl States {
         }
     }
 
-    fn find(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, usize>> {
+    fn find(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>> {
         let found = self.set.find(fingerprint)?;
         if self.is_verified
             && let Ok(index) = found
@@ -2011,14 +1406,9 @@ impl States {
         Ok(found)
     }
 
-    fn admission(
-        &mut self,
-        key: &[Id],
-        fingerprint: u64,
-        new: bool,
-    ) -> Outcome<Result<u32, usize>> {
+    fn admission(&mut self, key: &[Id], fingerprint: u64, new: bool) -> Outcome<Result<u32, Slot>> {
         if !self.set.indexed() {
-            return Ok(if new { Err(0) } else { Ok(0) });
+            return Ok(if new { Err(Slot::EMPTY) } else { Ok(0) });
         }
         let found = self.find(key, fingerprint)?;
         if found.is_err() != new {
@@ -2032,7 +1422,7 @@ impl States {
         state: &[Id],
         key: &[Id],
         fingerprint: u64,
-        slot: usize,
+        slot: Slot,
         parent: i32,
     ) -> Outcome<()> {
         let index = self.count() as u32;
@@ -2115,11 +1505,11 @@ trait Reached {
     fn order(&self) -> &[usize];
     fn count(&self) -> usize;
     fn touch(&self, fingerprint: u64);
-    fn find(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, usize>>;
-    fn put_initial(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, usize>> {
+    fn find(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>>;
+    fn put_initial(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>> {
         self.find(key, fingerprint)
     }
-    fn probe_successor(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, usize>> {
+    fn probe_successor(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>> {
         self.find(key, fingerprint)
     }
     fn add(
@@ -2127,7 +1517,7 @@ trait Reached {
         state: &[Id],
         key: &[Id],
         fingerprint: u64,
-        slot: usize,
+        slot: Slot,
         parent: i32,
     ) -> Outcome<()>;
     fn path(&self, index: usize) -> Vec<Vec<Id>>;
@@ -2172,11 +1562,11 @@ impl Reached for States {
     }
 
     #[inline(always)]
-    fn find(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, usize>> {
+    fn find(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>> {
         States::find(self, key, fingerprint)
     }
 
-    fn put_initial(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, usize>> {
+    fn put_initial(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>> {
         let Some(shards) = &self.shards else {
             return self.find(key, fingerprint);
         };
@@ -2186,7 +1576,7 @@ impl Reached for States {
         self.admission(key, fingerprint, bits[0])
     }
 
-    fn probe_successor(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, usize>> {
+    fn probe_successor(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>> {
         let Some(shards) = &self.shards else {
             return self.find(key, fingerprint);
         };
@@ -2203,7 +1593,7 @@ impl Reached for States {
         state: &[Id],
         key: &[Id],
         fingerprint: u64,
-        slot: usize,
+        slot: Slot,
         parent: i32,
     ) -> Outcome<()> {
         if parent != -1 && self.shards.is_some() {
@@ -3321,13 +2711,13 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
     }
 
     #[inline(always)]
-    fn record_step(&mut self, machine: &Machine<'_>, found: Option<Result<u32, usize>>) {
+    fn record_step(&mut self, machine: &Machine<'_>, found: Option<Result<u32, Slot>>) {
         if self.graph.is_some() {
             self.record_step_in_graph(machine, found);
         }
     }
 
-    fn record_step_in_graph(&mut self, machine: &Machine<'_>, found: Option<Result<u32, usize>>) {
+    fn record_step_in_graph(&mut self, machine: &Machine<'_>, found: Option<Result<u32, Slot>>) {
         let Some(graph) = &mut self.graph else {
             return;
         };
@@ -3708,7 +3098,7 @@ impl<'b> Candidates<'b> {
     ) -> Self {
         let is_indexed = before.set.indexed();
         let seen = match spare.seen.take() {
-            Some(mut seen) if seen.indices.is_some() == is_indexed => {
+            Some(mut seen) if seen.is_indexed() == is_indexed => {
                 seen.clear();
                 seen
             }
@@ -3764,7 +3154,7 @@ impl Reached for Candidates<'_> {
         self.before.set.touch(fingerprint);
     }
 
-    fn find(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, usize>> {
+    fn find(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>> {
         let before = self.before;
         if let Ok(index) = before.set.find(fingerprint)? {
             if before.is_verified && *before.key_of(index as usize) != *key {
@@ -3787,7 +3177,7 @@ impl Reached for Candidates<'_> {
         state: &[Id],
         key: &[Id],
         fingerprint: u64,
-        slot: usize,
+        slot: Slot,
         parent: i32,
     ) -> Outcome<()> {
         if self.parents.len() >= self.budget {
@@ -11289,27 +10679,6 @@ Next == \E i \in {1, 2, 3, 4} :
     }
 
     #[test]
-    fn advises_a_table_that_grows_large() {
-        static ADVISED: AtomicUsize = AtomicUsize::new(0);
-        fn count(_: *const u8, length: usize) {
-            assert!(length >= LARGE_TABLE_BYTES);
-            ADVISED.fetch_add(1, Ordering::Relaxed);
-        }
-        let slots = LARGE_TABLE_BYTES / size_of::<u64>();
-        let mut set = FingerprintSet::new(false, Some(count));
-        set.reserve(slots / 4, None);
-        assert_eq!(ADVISED.load(Ordering::Relaxed), 0);
-        set.reserve(slots / 2, None);
-        assert_eq!(ADVISED.load(Ordering::Relaxed), 1);
-        for fingerprint in 1..=(slots / 2 + 1) as u64 {
-            if let Err(slot) = set.find(fingerprint) {
-                set.insert(slot, fingerprint, 0);
-            }
-        }
-        assert_eq!(ADVISED.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
     fn claims_each_fingerprint_for_one_thread() {
         let claims = Claims::new(64);
         let fingerprints: Vec<u64> = (1..=400u64)
@@ -11354,228 +10723,5 @@ Next == \E i \in {1, 2, 3, 4} :
                 .count() as u64
                 <= capacity
         );
-    }
-
-    #[test]
-    fn fills_a_single_partition_in_run_order() {
-        let pool = Pool::new(4, 1 << 20);
-        let runs: &[&[u64]] = &[&[], &[91, 0, 7], &[0, 91, 12], &[]];
-        for indexed in [false, true] {
-            for resolve in [false, true] {
-                let mut set = FingerprintSet::new(indexed, None);
-                let slot = set.find(7).unwrap_err();
-                set.insert(slot, 7, 6);
-                let (statuses, indices) = set.fill(runs, &pool, 7, resolve);
-                assert_eq!(
-                    statuses,
-                    [
-                        FILL_NEW, FILL_NEW, FILL_SEEN, FILL_SEEN, FILL_SEEN, FILL_NEW
-                    ]
-                );
-                if indexed && resolve {
-                    assert_eq!(indices, [7, 8, 6, 8, 7, 9]);
-                } else {
-                    assert!(indices.is_empty());
-                }
-                if indexed {
-                    for (fingerprint, index) in [(7, 6), (91, 7), (0, 8), (12, 9)] {
-                        assert_eq!(set.index(set.find(fingerprint).unwrap()), index);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn fills_on_threads_what_inserting_one_by_one_adds() {
-        let mut random = 0x2545_f491_4f6c_dd1d_u64;
-        let mut next = || {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            random % 3000
-        };
-        let scattered: Vec<u64> = (0..5000).map(|_| next()).collect();
-        let mut set = FingerprintSet::new(false, None);
-        set.reserve(scattered.len() + 3, None);
-        let last = set.fingerprints.len() / 4 - 1;
-        let crowded: Vec<u64> = (1..)
-            .filter(|&fingerprint| set.home(fingerprint) == last)
-            .take(3)
-            .collect();
-        let pool = Pool::new(4, 1 << 20);
-        let (statuses, indices) = set.fill(&[&scattered, &crowded], &pool, 0, true);
-        assert!(indices.is_empty());
-        let mut expected = FingerprintSet::new(false, None);
-        for (&status, &fingerprint) in statuses.iter().zip(scattered.iter().chain(&crowded)) {
-            let is_new = match expected.find(fingerprint) {
-                Ok(_) => false,
-                Err(slot) => {
-                    expected.insert(slot, fingerprint, 0);
-                    true
-                }
-            };
-            assert_eq!(
-                status,
-                if is_new { FILL_NEW } else { FILL_SEEN },
-                "{fingerprint}"
-            );
-            assert!(set.find(fingerprint).is_ok());
-        }
-        assert_eq!(set.len, expected.len);
-        assert_eq!(set.zero.is_some(), expected.zero.is_some());
-    }
-
-    #[test]
-    fn grows_on_threads_what_it_held() {
-        let mut set = FingerprintSet::new(true, None);
-        let slots = set.fingerprints.len();
-        let ends = [slots / 4 - 1, slots / 2 - 2, slots - 1];
-        let crowded = (1..)
-            .filter(|&fingerprint| ends.contains(&set.home(fingerprint)))
-            .take(120);
-        let scattered = (1u64..).map(|seed| seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1 << 40);
-        let fingerprints: Vec<u64> = crowded.chain(scattered.take(1500)).collect();
-        for (index, &fingerprint) in fingerprints.iter().enumerate() {
-            let Err(slot) = set.find(fingerprint) else {
-                panic!("a fingerprint found twice");
-            };
-            set.insert(slot, fingerprint, index as u32);
-        }
-        assert_eq!(set.fingerprints.len(), slots);
-        assert!(set.fingerprints[0] != 0 && set.fingerprints[slots / 4] != 0);
-        for capacity in [slots * 2, slots * 16] {
-            set.grow_to(capacity, Some(&Pool::new(4, 1 << 20)));
-            assert_eq!(set.fingerprints.len(), capacity);
-            let taken = set.fingerprints.iter().filter(|&&stored| stored != 0);
-            assert_eq!(taken.count(), fingerprints.len());
-            for (index, &fingerprint) in fingerprints.iter().enumerate() {
-                let slot = set.find(fingerprint).expect("a fingerprint the table held");
-                assert_eq!(set.index(slot), index as u32, "{fingerprint}");
-            }
-        }
-    }
-
-    #[test]
-    fn fills_the_same_on_any_number_of_threads() {
-        let mut random = 0x1234_5678_9abc_def1_u64;
-        let mut next = || {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            ((random % 40_000).wrapping_mul(0x9e37_79b9_7f4a_7c15) & !0xff) | (random % 3)
-        };
-        let fingerprints: Vec<u64> = (0..90_000).map(|_| next() * (next() % 50).min(1)).collect();
-        assert!(fingerprints.contains(&0));
-        let mut expected = FingerprintSet::new(true, None);
-        let wanted: Vec<(u8, u32)> = fingerprints
-            .iter()
-            .map(|&fingerprint| match expected.find(fingerprint) {
-                Ok(slot) => (FILL_SEEN, expected.index(slot)),
-                Err(slot) => {
-                    let index = expected.len as u32 + u32::from(expected.zero.is_some());
-                    expected.insert(slot, fingerprint, index);
-                    (FILL_NEW, index)
-                }
-            })
-            .collect();
-        for threads in [1, 2, 3, 5, 16, 33] {
-            let pool = Pool::new(threads, 1 << 20);
-            let mut set = FingerprintSet::new(true, None);
-            let (first, rest) = fingerprints.split_at(70_001);
-            let (second, third) = rest.split_at(1);
-            let mut filled = Vec::new();
-            for runs in [
-                &[&first[..30_000]][..],
-                &[&first[30_000..], second, &[], third],
-            ] {
-                let before = set.len as u32 + u32::from(set.zero.is_some());
-                let (statuses, indices) = set.fill(runs, &pool, before, true);
-                filled.extend(statuses.into_iter().zip(indices));
-            }
-            assert!(set.fingerprints.len() > THREADED_GROWTH_SLOTS);
-            assert_eq!(filled, wanted, "{threads} threads");
-            assert_eq!((set.len, set.zero), (expected.len, expected.zero));
-            for &fingerprint in &fingerprints {
-                let slot = set.find(fingerprint).expect("a fingerprint filled");
-                let wanted = expected.find(fingerprint).expect("a fingerprint inserted");
-                assert_eq!(set.index(slot), expected.index(wanted), "{fingerprint}");
-            }
-        }
-    }
-
-    #[test]
-    fn fills_indices_as_inserting_one_by_one_would() {
-        let mut random = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = || {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            random % 2000
-        };
-        let mut set = FingerprintSet::new(true, None);
-        let mut expected = FingerprintSet::new(true, None);
-        for (index, fingerprint) in (1..=300).enumerate() {
-            for set in [&mut set, &mut expected] {
-                let Err(slot) = set.find(fingerprint) else {
-                    panic!("a fingerprint found twice");
-                };
-                set.insert(slot, fingerprint, index as u32);
-            }
-        }
-        let scattered: Vec<u64> = (0..5000).map(|_| next()).collect();
-        set.reserve(scattered.len() + 3, None);
-        let last = set.fingerprints.len() / 4 - 1;
-        let crowded: Vec<u64> = (1..)
-            .filter(|&fingerprint| set.home(fingerprint) == last)
-            .take(3)
-            .collect();
-        let mut unresolved = FingerprintSet::new(true, None);
-        for (index, fingerprint) in (1..=300).enumerate() {
-            let Err(slot) = unresolved.find(fingerprint) else {
-                panic!("a fingerprint found twice");
-            };
-            unresolved.insert(slot, fingerprint, index as u32);
-        }
-        let pool = Pool::new(4, 1 << 20);
-        let (statuses, indices) = set.fill(&[&scattered, &crowded], &pool, 300, true);
-        let halves = scattered.split_at(2500);
-        let (same, none) = unresolved.fill(&[halves.0, halves.1, &crowded], &pool, 300, false);
-        assert_eq!(same, statuses);
-        assert!(none.is_empty());
-        for fingerprint in scattered.iter().chain(&crowded) {
-            let found = unresolved.find(*fingerprint).expect("a fingerprint filled");
-            let wanted = set.find(*fingerprint).expect("a fingerprint filled");
-            assert_eq!(unresolved.index(found), set.index(wanted), "{fingerprint}");
-        }
-        expected.reserve(scattered.len() + 3, None);
-        let mut next_index = 300;
-        for ((&status, &index), &fingerprint) in statuses
-            .iter()
-            .zip(&indices)
-            .zip(scattered.iter().chain(&crowded))
-        {
-            let expected_index = match expected.find(fingerprint) {
-                Ok(slot) => {
-                    assert_eq!(status, FILL_SEEN, "{fingerprint}");
-                    expected.index(slot)
-                }
-                Err(slot) => {
-                    assert_eq!(status, FILL_NEW, "{fingerprint}");
-                    expected.insert(slot, fingerprint, next_index);
-                    next_index += 1;
-                    next_index - 1
-                }
-            };
-            assert_eq!(index, expected_index, "{fingerprint}");
-        }
-        for fingerprint in scattered.iter().chain(&crowded) {
-            let (found, wanted) = (set.find(*fingerprint), expected.find(*fingerprint));
-            assert_eq!(found.is_ok(), wanted.is_ok());
-            if let (Ok(found), Ok(wanted)) = (found, wanted) {
-                assert_eq!(set.index(found), expected.index(wanted), "{fingerprint}");
-            }
-        }
-        assert_eq!(set.len, expected.len);
     }
 }
