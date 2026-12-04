@@ -120,7 +120,7 @@ pub struct Canonicalizer {
     smallest: Vec<Id>,
     survivors: Vec<Vec<u32>>,
     survivor_indices: HashMap<Vec<u32>, u32>,
-    steps: HashMap<u64, (Id, u32), BuildHasherDefault<IntegerHasher>>,
+    steps: Steps,
     bound: Id,
     dirty_steps: Vec<u64>,
     kept: Vec<u32>,
@@ -137,6 +137,107 @@ fn step_key(id: Id, survivors: u32) -> u64 {
 fn join_key(left: u32, right: u32) -> u64 {
     let (low, high) = (left.min(right), left.max(right));
     u64::from(low) | u64::from(high) << 32
+}
+
+/// The steps of the search for a representative, each by its key (`step_key`): a table of keys
+/// and steps side by side, probed linearly, so a lookup reads one place.
+struct Steps {
+    slots: Vec<(u64, Id, u32)>,
+    mask: usize,
+    len: usize,
+}
+
+const NO_STEP: u64 = u64::MAX;
+
+impl Default for Steps {
+    fn default() -> Self {
+        Steps {
+            slots: vec![(NO_STEP, 0, 0); 64],
+            mask: 63,
+            len: 0,
+        }
+    }
+}
+
+impl Steps {
+    #[inline(always)]
+    fn home(&self, key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & self.mask
+    }
+
+    #[inline(always)]
+    fn get(&self, key: u64) -> Option<(Id, u32)> {
+        let mut slot = self.home(key);
+        loop {
+            let (stored, image, left) = self.slots[slot];
+            if stored == key {
+                return Some((image, left));
+            }
+            if stored == NO_STEP {
+                return None;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    fn insert(&mut self, key: u64, (image, left): (Id, u32)) {
+        if 2 * (self.len + 1) > self.slots.len() {
+            let capacity = 2 * self.slots.len();
+            let slots = std::mem::replace(&mut self.slots, vec![(NO_STEP, 0, 0); capacity]);
+            self.mask = self.slots.len() - 1;
+            self.len = 0;
+            for (stored, image, left) in slots {
+                if stored != NO_STEP {
+                    self.insert(stored, (image, left));
+                }
+            }
+        }
+        let mut slot = self.home(key);
+        while self.slots[slot].0 != NO_STEP && self.slots[slot].0 != key {
+            slot = (slot + 1) & self.mask;
+        }
+        if self.slots[slot].0 == NO_STEP {
+            self.len += 1;
+        }
+        self.slots[slot] = (key, image, left);
+    }
+
+    fn remove(&mut self, key: u64) {
+        let mut slot = self.home(key);
+        loop {
+            match self.slots[slot].0 {
+                NO_STEP => return,
+                stored if stored == key => break,
+                _ => slot = (slot + 1) & self.mask,
+            }
+        }
+        self.len -= 1;
+        let mut hole = slot;
+        let mut next = (slot + 1) & self.mask;
+        while self.slots[next].0 != NO_STEP {
+            let home = self.home(self.slots[next].0);
+            if (next.wrapping_sub(home) & self.mask) >= (next.wrapping_sub(hole) & self.mask) {
+                self.slots[hole] = self.slots[next];
+                hole = next;
+            }
+            next = (next + 1) & self.mask;
+        }
+        self.slots[hole].0 = NO_STEP;
+    }
+
+    fn retain(&mut self, keep: impl Fn(u64, Id) -> bool) {
+        let kept: Vec<(u64, Id, u32)> = self
+            .slots
+            .iter()
+            .copied()
+            .filter(|&(stored, image, _)| stored != NO_STEP && keep(stored, image))
+            .collect();
+        self.slots.fill((NO_STEP, 0, 0));
+        self.len = 0;
+        for (stored, image, left) in kept {
+            self.insert(stored, (image, left));
+        }
+    }
 }
 
 struct Table {
@@ -495,7 +596,7 @@ impl Canonicalizer {
             order,
             survivor_indices: HashMap::from([(group.clone(), 0)]),
             survivors: vec![group],
-            steps: HashMap::default(),
+            steps: Steps::default(),
             bound: 0,
             dirty_steps: Vec::new(),
             kept: Vec::new(),
@@ -534,12 +635,12 @@ impl Canonicalizer {
         self.larger_than.forget_from(bound);
         if self.bound != 0 && bound == self.bound {
             for key in self.dirty_steps.drain(..) {
-                self.steps.remove(&key);
+                self.steps.remove(key);
             }
         } else {
             self.dirty_steps.clear();
             self.steps
-                .retain(|&key, &mut (image, _)| (key as Id) < bound && image < bound);
+                .retain(|key, image| (key as Id) < bound && image < bound);
         }
         self.value_shapes.truncate(bound as usize);
         self.marked_smallest = NONE;
@@ -1193,8 +1294,8 @@ impl Canonicalizer {
                 continue;
             }
             let key = step_key(value, survivors);
-            let (image, left) = match self.steps.get(&key) {
-                Some(&step) => step,
+            let (image, left) = match self.steps.get(key) {
+                Some(step) => step,
                 None => {
                     let step = self.step(store, value, survivors)?;
                     self.steps.insert(key, step);
@@ -1750,5 +1851,43 @@ mod tests {
         let rec = store.record_of(&shape, &[m2, m1]);
         let mut state = [rec];
         assert!(canonicalizer.canonicalize(&mut store, &mut state).is_err());
+    }
+
+    #[test]
+    fn keeps_the_steps_a_map_keeps_through_inserts_removals_and_retains() {
+        let mut steps = Steps::default();
+        let mut expected: HashMap<u64, (Id, u32)> = HashMap::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..20_000u32 {
+            let key = step_key((random() % 3_000) as Id, (random() % 4) as u32);
+            match random() % 4 {
+                0 => {
+                    steps.remove(key);
+                    expected.remove(&key);
+                }
+                _ => {
+                    steps.insert(key, (round, round / 2));
+                    expected.insert(key, (round, round / 2));
+                }
+            }
+            if round % 5_000 == 4_999 {
+                let bound = (random() % 3_000) as Id;
+                steps.retain(|key, image| (key as Id) < bound && image < 15_000);
+                expected.retain(|&key, &mut (image, _)| (key as Id) < bound && image < 15_000);
+            }
+        }
+        assert_eq!(steps.len, expected.len());
+        for id in 0..3_000 {
+            for survivors in 0..4 {
+                let key = step_key(id, survivors);
+                assert_eq!(steps.get(key), expected.get(&key).copied());
+            }
+        }
     }
 }

@@ -170,12 +170,18 @@ struct Text {
 /// them, so building a record hashes only its values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordShape {
-    pub keys: Vec<Id>,
+    keys: Vec<Id>,
     prefix: u32,
     shape_id: u16,
     serial: u64,
     generation: u32,
     epoch: u64,
+}
+
+impl RecordShape {
+    pub fn keys(&self) -> &[Id] {
+        &self.keys
+    }
 }
 
 /// TLC's order of strings and model value names, which it ranks by when it first interns them:
@@ -1489,16 +1495,18 @@ impl Store {
         if size != right_meta.size {
             return Ok(size as i32 - right_meta.size as i32);
         }
-        self.check_interval_keys(&left_meta, &right_meta)?;
-        for index in 0..size {
-            let left_key = self.key_of(&left_meta, index);
-            let right_key = self.key_of(&right_meta, index);
-            if left_key == right_key && !self.comparison_can_fail(left_key) {
-                continue;
-            }
-            let comparison = self.compare(left_key, right_key)?;
-            if comparison != 0 {
-                return Ok(comparison);
+        if !are_keys_same(&left_meta, &right_meta) {
+            self.check_interval_keys(&left_meta, &right_meta)?;
+            for index in 0..size {
+                let left_key = self.key_of(&left_meta, index);
+                let right_key = self.key_of(&right_meta, index);
+                if left_key == right_key && !self.comparison_can_fail(left_key) {
+                    continue;
+                }
+                let comparison = self.compare(left_key, right_key)?;
+                if comparison != 0 {
+                    return Ok(comparison);
+                }
             }
         }
         for index in 0..size {
@@ -1728,12 +1736,14 @@ impl Store {
         if size != right_meta.size {
             return Ok(false);
         }
-        self.check_interval_keys(&left_meta, &right_meta)?;
-        for index in 0..size {
-            let left_key = self.key_of(&left_meta, index);
-            let right_key = self.key_of(&right_meta, index);
-            if left_key != right_key || self.comparison_can_fail(left_key) {
-                return self.equals(left_key, right_key);
+        if !are_keys_same(&left_meta, &right_meta) {
+            self.check_interval_keys(&left_meta, &right_meta)?;
+            for index in 0..size {
+                let left_key = self.key_of(&left_meta, index);
+                let right_key = self.key_of(&right_meta, index);
+                if left_key != right_key || self.comparison_can_fail(left_key) {
+                    return self.equals(left_key, right_key);
+                }
             }
         }
         for index in 0..size {
@@ -3205,6 +3215,17 @@ fn probe(
             return Ok(id);
         }
         slot = (slot + 1) & mask;
+    }
+}
+
+/// Whether two functions of one size hold the same keys in the same order: two tuples, whose
+/// keys are their positions, or two records of one shape. Keys of either never fail to compare.
+#[inline(always)]
+fn are_keys_same(left: &Meta, right: &Meta) -> bool {
+    match (left.kind, right.kind) {
+        (KIND_TUPLE, KIND_TUPLE) => left.size <= SMALL_INT_MAX as u32,
+        (KIND_FUNCTION, KIND_FUNCTION) => left.shape != 0 && left.shape == right.shape,
+        _ => false,
     }
 }
 
