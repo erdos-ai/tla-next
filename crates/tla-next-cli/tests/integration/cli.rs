@@ -3159,6 +3159,16 @@ fn prints_sets_of_sets_in_a_trace_as_tlc() {
 
 // Runs the binary on a spec of its own, without the trace exploration spec TLC would parse.
 fn run_front(test: &str, spec: &str, config: &str, args: &[&str]) -> (Output, PathBuf) {
+    run_front_with(test, spec, config, args, &[])
+}
+
+fn run_front_with(
+    test: &str,
+    spec: &str,
+    config: &str,
+    args: &[&str],
+    environment: &[(&str, &str)],
+) -> (Output, PathBuf) {
     let directory =
         std::env::temp_dir().join(format!("tla-next-cli-{test}-{}", std::process::id()));
     std::fs::create_dir_all(&directory).expect("a directory");
@@ -3172,6 +3182,7 @@ fn run_front(test: &str, spec: &str, config: &str, args: &[&str]) -> (Output, Pa
     let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
         .args(["-noTE"].iter().chain(args).chain([&name.as_str()]))
         .current_dir(&directory)
+        .envs(environment.iter().copied())
         .output()
         .expect("the binary runs");
     (output, directory)
@@ -3868,11 +3879,12 @@ fn declines_a_stop_several_workers_race_to() {
         let mut texts = Vec::new();
         for workers in ["1", "4"] {
             let test = format!("raced-{index}-{workers}");
-            let (output, run) = run_front(
+            let (output, run) = run_front_with(
                 &test,
                 &spec,
                 config,
                 &["-workers", workers, "-fp", "0", "-seed", "4"],
+                &[("TLA_NEXT_SHARED_LEVEL", "1")],
             );
             let error = String::from_utf8_lossy(&output.stderr).into_owned();
             if workers == "4" && *is_raced {

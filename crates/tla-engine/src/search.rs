@@ -1716,7 +1716,12 @@ trait Reached {
     fn put_initial(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>> {
         self.find(key, fingerprint)
     }
-    fn probe_successor(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>> {
+    fn probe_successor(
+        &mut self,
+        key: &[Id],
+        fingerprint: u64,
+        _parent: usize,
+    ) -> Outcome<Result<u32, Slot>> {
         self.find(key, fingerprint)
     }
     fn add(
@@ -1784,7 +1789,12 @@ impl Reached for States {
         self.admission(key, fingerprint, bits[0])
     }
 
-    fn probe_successor(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>> {
+    fn probe_successor(
+        &mut self,
+        key: &[Id],
+        fingerprint: u64,
+        _parent: usize,
+    ) -> Outcome<Result<u32, Slot>> {
         let Some(shards) = &self.shards else {
             return self.find(key, fingerprint);
         };
@@ -2683,7 +2693,10 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                     .states
                     .key_width()
                     .map_or(&self.successor, |_| &self.key);
-                Some(self.states.probe_successor(key, fingerprint)?)
+                Some(
+                    self.states
+                        .probe_successor(key, fingerprint, self.expanding)?,
+                )
             }
             _ => None,
         };
@@ -3256,7 +3269,10 @@ struct Candidates<'b> {
     claims: Option<&'b Claims>,
     cache: Option<&'b mut remote::Cache>,
     claimed: Vec<u64>,
+    contest_edges: Option<Vec<(usize, u64)>>,
 }
+
+const CONTEST_EDGE_LIMIT: usize = 4096;
 
 struct Claims {
     slots: Vec<AtomicU64>,
@@ -3357,6 +3373,7 @@ impl<'b> Candidates<'b> {
             claims,
             cache: None,
             claimed: Vec::new(),
+            contest_edges: None,
         }
     }
 
@@ -3406,6 +3423,22 @@ impl Reached for Candidates<'_> {
             self.collisions += 1;
         }
         Ok(found.map(|slot| self.before.count() as u32 + self.seen.known_index(slot)))
+    }
+
+    fn probe_successor(
+        &mut self,
+        key: &[Id],
+        fingerprint: u64,
+        parent: usize,
+    ) -> Outcome<Result<u32, Slot>> {
+        if let Some(edges) = &mut self.contest_edges {
+            if edges.len() < CONTEST_EDGE_LIMIT {
+                edges.push((parent, fingerprint));
+            } else {
+                self.contest_edges = None;
+            }
+        }
+        self.find(key, fingerprint)
     }
 
     fn add(
@@ -3597,6 +3630,7 @@ struct Expanded {
     steps_overflow: bool,
     deferred: Vec<(u32, u64)>,
     suspects: Vec<u64>,
+    contest_edges: Option<Vec<(usize, u64)>>,
     collisions: u64,
     is_past_walk: bool,
     is_membership_unsafe: bool,
@@ -3811,6 +3845,7 @@ struct Shared<'s> {
     reports_progress: bool,
     warned: &'s HashMap<crate::RuntimeWarning, u32>,
     claims: Option<&'s Claims>,
+    tracks_contests: bool,
 }
 
 fn expand_claimed(
@@ -3820,12 +3855,13 @@ fn expand_claimed(
     signal: &Signal,
 ) -> Expanded {
     let (before, level) = (shared.before, shared.level);
-    let candidates = Candidates::reuse(
+    let mut candidates = Candidates::reuse(
         before,
         shared.claims,
         level.candidate_budget,
         &mut worker.spare,
     );
+    candidates.contest_edges = shared.tracks_contests.then(Vec::new);
     let mut quiet = Quiet;
     let mut search = Search::new(
         candidates,
@@ -3958,6 +3994,7 @@ fn expand_claimed(
         steps_overflow: found.steps_overflow,
         deferred: found.deferred,
         suspects,
+        contest_edges: found.contest_edges,
         collisions: found.collisions,
         is_past_walk: worker.machine.is_past_walk,
         is_membership_unsafe: worker.machine.is_membership_unsafe,
@@ -4009,7 +4046,11 @@ impl Search<'_, States> {
             is_recording: self.graph.is_some(),
             warned: &self.warned,
             claims: claims.as_ref(),
+            tracks_contests: self.is_contest_tracked
+                && self.contested.is_some()
+                && self.level_first + 1 < level.end,
         };
+        let tracks_contests = shared.tracks_contests;
         let store = Arc::new(std::mem::replace(&mut machine.store, Store::placeholder()));
         let fingerprints = self.fingerprints.share();
         let onces = (&machine.onces[..], &machine.deep_onces[..]);
@@ -4465,6 +4506,9 @@ impl Search<'_, States> {
                 }
             }
         }
+        if tracks_contests {
+            self.record_shared_contests(&expanded, stop);
+        }
         new_counts.truncate(stop - level.start);
         if self.chain_expansions == level.start {
             self.chain_expansions += new_counts
@@ -4505,6 +4549,31 @@ impl Search<'_, States> {
             return Err(Bail("stopped where TLA_NEXT_STOP_AT asked"));
         }
         Ok(())
+    }
+
+    fn record_shared_contests(&mut self, expanded: &[Expanded], stop: usize) {
+        let Some(contested) = &mut self.contested else {
+            return;
+        };
+        for worker in expanded {
+            let Some(edges) = &worker.contest_edges else {
+                self.contested = None;
+                return;
+            };
+            for &(from, fingerprint) in edges.iter().take_while(|&&(from, _)| from < stop) {
+                let Ok(Ok(index)) = self.states.set.find(fingerprint) else {
+                    self.contested = None;
+                    return;
+                };
+                let index = index as usize;
+                if let Some(parent) = self.states.parent(index).and_then(parent_index)
+                    && parent != from
+                    && parent >= self.level_first
+                {
+                    contested.insert(index);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7648,7 +7717,13 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             (thread_count, memo_entries),
                         );
                     }
-                    if search.level_first + 1 != level_end {
+                    // Keep exact parents on narrow local levels even if the timing heuristic
+                    // shared them. A wide or remote level can leave a trace's parents unknown.
+                    if search.level_first + 1 != level_end
+                        && (search.contested.is_none()
+                            || remote.is_some()
+                            || level_end - search.level_first >= MINIMUM_SHARED_LEVEL)
+                    {
                         search.contested = None;
                         if !is_index_read {
                             search.states.set.forget_indices();
@@ -11095,10 +11170,10 @@ Next == \E i \in {1, 2, 3, 4} :
             Reached::add(&mut states, &[1], &[], 11, slot, -1, 0).unwrap();
             assert!(states.put_initial(&[1], 11).unwrap().is_ok());
 
-            let slot = states.probe_successor(&[2], 22).unwrap().unwrap_err();
+            let slot = states.probe_successor(&[2], 22, 0).unwrap().unwrap_err();
             Reached::add(&mut states, &[2], &[], 22, slot, 0, 0).unwrap();
-            assert!(states.probe_successor(&[2], 22).unwrap().is_ok());
-            assert!(states.probe_successor(&[3], 33).unwrap().is_err());
+            assert!(states.probe_successor(&[2], 22, 0).unwrap().is_ok());
+            assert!(states.probe_successor(&[3], 33, 0).unwrap().is_err());
             assert!(!server.contains_fingerprint(&[11], 22).unwrap());
             assert!(!server.contains_fingerprint(&[11], 33).unwrap());
             states.commit_parent(&server).unwrap();
