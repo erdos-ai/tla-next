@@ -103,8 +103,21 @@ impl Visited {
         })
     }
 
-    fn resident_count(&self) -> usize {
+    pub(super) fn resident_count(&self) -> usize {
         self.memory.len + usize::from(self.memory.zero.is_some())
+    }
+
+    pub(super) fn for_each_in_memory(&self, visit: impl FnMut(u64)) {
+        self.memory.for_each_fingerprint(visit);
+    }
+
+    pub(super) fn drain_partitioned(
+        &mut self,
+        partitions: usize,
+        shift: u32,
+        threads: usize,
+    ) -> Vec<Vec<Vec<u64>>> {
+        self.memory.drain_partitioned(partitions, shift, threads)
     }
 
     fn sorted_entries(&self) -> Vec<(u64, u32)> {

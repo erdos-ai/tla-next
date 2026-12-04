@@ -274,7 +274,8 @@ impl RemoteWorker {
         let context = EngineContext::build(&mut compiler, ir)
             .map_err(|error| io::Error::other(describe(error)))?;
         let portable = !compiler.is_printing && compiler.adopted.is_empty();
-        let inputs = States::new(ir, &context, settings, false, None);
+        let mut inputs = States::new(ir, &context, settings, false, None, false, false);
+        inputs.stores_keys = inputs.key_width.is_some();
         Ok(Self {
             program: compiler.finish(),
             context,
@@ -307,6 +308,7 @@ impl RemoteWorker {
             .map_err(|_| io::Error::other("coordinator-only startup"))?;
             if group.is_some() && self.context.view.is_none() {
                 self.inputs.key_width = Some(self.context.width);
+                self.inputs.stores_keys = true;
             }
             let canonicalizer = group.map(|group| {
                 Canonicalizer::new(&machine.store, group, self.variable_order.clone())
@@ -346,7 +348,7 @@ impl RemoteWorker {
         if !input.is_empty() {
             return Err(invalid());
         }
-        before.parents.memory_mut().resize(count, -1);
+        before.parents.resize_rows(count, -1);
         let mut quiet = Quiet;
         let mut search = Search::<_, Dense>::new(
             Candidates::new(before, None, usize::MAX),
@@ -380,7 +382,7 @@ impl RemoteWorker {
                 search.expand(
                     machine,
                     &self.context,
-                    before.fingerprints.get(parent),
+                    Some(before.fingerprints.get(parent)),
                     actions,
                     false,
                     self.check_deadlock,
@@ -504,14 +506,14 @@ impl Search<'_, States> {
             let mut bytes = (length as u64).to_le_bytes().to_vec();
             bytes
                 .push(u8::from(level.is_pipelined) | (u8::from(self.accounts_sharded_blocks) << 1));
-            for fingerprint in &self.states.fingerprints.memory()[run.clone()] {
+            for &fingerprint in self.states.fingerprints.range(run.clone()).iter() {
                 bytes.extend_from_slice(&fingerprint.to_le_bytes());
             }
             let width = self.states.width;
             if let Err(reason) = write_states(
                 &mut bytes,
                 &machine.store,
-                &self.states.ids.memory()[start * width..run.end * width],
+                &self.states.ids.range(run.clone()),
                 width,
                 length,
             ) {
@@ -670,7 +672,7 @@ impl Search<'_, States> {
                 .collect();
             Some(
                 shards
-                    .put_fingerprints(self.states.fingerprints.memory(), &batch)
+                    .put_fingerprints(&self.states.fingerprints.all(self.states.count()), &batch)
                     .map_err(|_| BAD_SHARD)?,
             )
         } else {
@@ -731,6 +733,7 @@ impl Search<'_, States> {
                             fingerprint,
                             slot,
                             (run.start + parent) as i32,
+                            0,
                         )?;
                         self.depth = self.depth.max(self.level + 1);
                     }
@@ -773,7 +776,13 @@ impl Search<'_, States> {
             && completed > 0
         {
             shards.count_block(queries, Some(generated));
-            shards.received(worker, &self.states.fingerprints.memory()[previous..]);
+            shards.received(
+                worker,
+                &self
+                    .states
+                    .fingerprints
+                    .range(previous..self.states.count()),
+            );
         }
         self.states.replayed_block = failed_queries.map(|queries| (worker, queries));
         Ok(())

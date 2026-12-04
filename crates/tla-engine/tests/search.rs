@@ -1045,6 +1045,108 @@ Next == UNCHANGED x
     std::fs::remove_dir_all(&directory).ok();
 }
 
+#[test]
+fn frontier_release_handles_chunk_aligned_level_and_deferred_violation() {
+    use tla_front::model::{ModelOptions, lower_model};
+
+    let options = ModelOptions {
+        libraries: &[],
+        version: None,
+        is_warning_enabled: false,
+        is_spec_described: false,
+        random_seed: 0,
+        root_extendees: &[],
+    };
+    let directory = tempdir("frontier-boundary-deferred");
+    let boundary_spec = directory.join("Boundary.tla");
+    std::fs::write(
+        &boundary_spec,
+        r"---- MODULE Boundary ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x \in 1..131072 /\ y = 0
+Next == x' = x /\ y' = 1
+====",
+    )
+    .expect("boundary spec");
+    let boundary_bytes =
+        lower_model(&boundary_spec, "INIT Init\nNEXT Next\n", &options).expect("lower boundary");
+    let boundary_ir = tla_ir::decode(&boundary_bytes).expect("decode boundary");
+    let boundary_counts = [1, 2].map(|threads| {
+        let settings = Settings {
+            threads,
+            handoff_on_stop: false,
+            keeps_fingerprint_order: false,
+            ..Settings::default()
+        };
+        let outcome = tla_engine::on_nesting_stack(|| search(&boundary_ir, &settings, &mut Quiet));
+        match outcome {
+            SearchOutcome::Complete { counts, .. } => {
+                (counts.generated, counts.distinct, counts.depth)
+            }
+            other => panic!(
+                "unexpected boundary outcome on {threads} threads: {}",
+                describe(&other)
+            ),
+        }
+    });
+    assert_eq!(boundary_counts[0].1, 262_144);
+    assert_eq!(boundary_counts[1], boundary_counts[0]);
+
+    let deferred_spec = directory.join("Deferred.tla");
+    std::fs::write(
+        &deferred_spec,
+        r"---- MODULE Deferred ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x \in 1..131073 /\ y = 0
+Next == x' = x /\ y' = 1
+View == <<x, y>>
+Inv == y = 0 \/ x # 4
+====",
+    )
+    .expect("deferred spec");
+    let deferred_bytes = lower_model(
+        &deferred_spec,
+        "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\n",
+        &options,
+    )
+    .expect("lower deferred");
+    let deferred_ir = tla_ir::decode(&deferred_bytes).expect("decode deferred");
+    let deferred_outcomes = [1, 2].map(|threads| {
+        let settings = Settings {
+            threads,
+            handoff_on_stop: false,
+            keeps_fingerprint_order: false,
+            is_violation_reported: true,
+            ..Settings::default()
+        };
+        let outcome = tla_engine::on_nesting_stack(|| search(&deferred_ir, &settings, &mut Quiet));
+        match outcome {
+            SearchOutcome::Stopped {
+                reason,
+                violation: Some(violation),
+                ..
+            } => {
+                assert_eq!(reason, "an invariant violated");
+                let trace: Vec<Vec<i32>> = violation
+                    .states
+                    .iter()
+                    .map(|state| state.iter().map(|&id| violation.store.int_of(id)).collect())
+                    .collect();
+                trace
+            }
+            other => panic!(
+                "expected invariant violation on {threads} threads, got {}",
+                describe(&other)
+            ),
+        }
+    });
+    assert_eq!(deferred_outcomes[0], vec![vec![4, 0], vec![4, 1]]);
+    assert_eq!(deferred_outcomes[1], deferred_outcomes[0]);
+    std::fs::remove_dir_all(&directory).ok();
+}
+
 fn tempdir(name: &str) -> std::path::PathBuf {
     let directory =
         std::env::temp_dir().join(format!("tla-next-checkpoint-{}-{name}", std::process::id()));

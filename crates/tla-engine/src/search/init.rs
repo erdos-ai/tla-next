@@ -103,6 +103,7 @@ struct Walk<'s> {
     context: &'s EngineContext,
     order: &'s [usize],
     key_width: Option<usize>,
+    stores_keys: bool,
     is_verified: bool,
     is_lambda: bool,
     is_class_read: bool,
@@ -114,6 +115,7 @@ fn walk_share(worker: &mut Worker<'_>, walk: &Walk<'_>, part: usize, count: usiz
         context,
         order,
         key_width,
+        stores_keys,
         is_verified,
         is_lambda,
         is_class_read,
@@ -195,7 +197,7 @@ fn walk_share(worker: &mut Worker<'_>, walk: &Walk<'_>, part: usize, count: usiz
             found.fingerprints.push(fingerprint);
             if status == NEW {
                 found.ids.extend_from_slice(machine.current());
-                if key_width.is_some() {
+                if stores_keys {
                     found.keys.extend_from_slice(&key);
                 }
             }
@@ -293,6 +295,7 @@ impl Search<'_, States> {
             context,
             order: self.states.order(),
             key_width: self.states.key_width,
+            stores_keys: self.states.stores_keys,
             is_verified: self.states.is_verified,
             is_lambda: self.is_lambda_built,
             is_class_read: machine.program.reads_tuple_class,
@@ -342,8 +345,8 @@ impl Search<'_, States> {
             })
             .collect();
         runs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        let (width, key_width) = (self.states.width, self.states.key_width);
-        let key_width = key_width.unwrap_or(0);
+        let (width, stored_key_width) = (self.states.width, self.states.stored_key_width());
+        let key_width = stored_key_width.unwrap_or(0);
         // A thread found its states in the order of their runs, so its new ones come in order.
         let mut new_before = vec![0; found.len()];
         let is_verified = self.states.is_verified;
@@ -418,14 +421,17 @@ impl Search<'_, States> {
                             Err(slot) => slot,
                         }
                     };
-                    self.states.add(&state, &key, fingerprint, slot, -1)?;
+                    self.states
+                        .add(&state, &key, fingerprint, slot, -1, generated)?;
                 } else {
                     if filled.next() != Some(&FILL_NEW) {
                         continue;
                     }
                     import(ids, &mut state);
-                    import(keys, &mut key);
-                    self.states.push(&state, &key, fingerprint, -1);
+                    if stored_key_width.is_some() {
+                        import(keys, &mut key);
+                    }
+                    self.states.push(&state, &key, fingerprint, -1, generated);
                 }
                 if let Some(graph) = &mut self.graph {
                     graph.initial_counts.push(self.initial_generated);

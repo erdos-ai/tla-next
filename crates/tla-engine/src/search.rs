@@ -46,7 +46,7 @@ use crate::machine::{
 };
 use crate::memo::{EMPTY, MAXIMUM_ENTRIES};
 use crate::pool::Pool;
-use crate::spill::{SpillTo, Values};
+use crate::spill::{RowWriter, SpillTo, Values};
 use crate::symmetry::{
     Canonicalizer, Group, NOT_MODEL_VALUES, NamedGroup, close_group, get_permutations, name_group,
 };
@@ -170,6 +170,9 @@ pub struct Settings {
     pub spill: Option<SpillTo>,
     /// Maximum bytes for the in-memory fingerprint table when spilling is enabled.
     pub fingerprint_bytes: Option<usize>,
+    /// Whether `SearchFingerprints` must retain fingerprints in discovery order. When false and
+    /// nothing inside the search needs ordered fingerprints, the duplicate list is omitted.
+    pub keeps_fingerprint_order: bool,
 }
 
 /// See [`Settings::large_region_advice`].
@@ -295,6 +298,7 @@ impl Default for Settings {
             recover: None,
             spill: None,
             fingerprint_bytes: None,
+            keeps_fingerprint_order: true,
         }
     }
 }
@@ -654,8 +658,9 @@ pub struct GraphCheckpoint {
 }
 
 pub struct SearchFingerprints {
-    ordered: Values<u64>,
-    spilled: Option<Visited>,
+    count: usize,
+    ordered: Option<Values<u64>>,
+    visited: Option<Visited>,
 }
 
 impl std::fmt::Debug for SearchFingerprints {
@@ -665,15 +670,133 @@ impl std::fmt::Debug for SearchFingerprints {
 }
 
 impl SearchFingerprints {
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn for_each_in_memory(&self, mut visit: impl FnMut(u64)) {
+        match &self.ordered {
+            Some(ordered) => {
+                let _ = ordered.for_chunks(ordered.len(), |chunk| {
+                    for &fp in chunk {
+                        visit(fp);
+                    }
+                    Ok(())
+                });
+            }
+            None => {
+                if let Some(visited) = &self.visited {
+                    visited.for_each_in_memory(visit);
+                }
+            }
+        }
+    }
+
+    /// Drains all fingerprints into `partitions` buckets indexed by `fp >> shift`, freeing each
+    /// in-memory visited shard slab as it is read.
+    pub fn drain_partitioned(
+        &mut self,
+        partitions: usize,
+        shift: u32,
+        threads: usize,
+    ) -> std::io::Result<Vec<Vec<Vec<u64>>>> {
+        let wrap = |buckets: Vec<Vec<u64>>| -> Vec<Vec<Vec<u64>>> {
+            buckets
+                .into_iter()
+                .map(|bucket| {
+                    if bucket.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![bucket]
+                    }
+                })
+                .collect()
+        };
+        if let Some(visited) = &self.visited {
+            if !visited.is_spilled() {
+                let mut visited = self.visited.take().expect("visited set");
+                self.ordered = None;
+                self.count = 0;
+                return Ok(visited.drain_partitioned(partitions, shift, threads));
+            }
+            let reserve = (self.count / partitions)
+                .saturating_add(self.count / partitions / 16)
+                .saturating_add(16);
+            let mut buckets: Vec<Vec<u64>> = (0..partitions)
+                .map(|_| Vec::with_capacity(reserve))
+                .collect();
+            visited.visit_sorted(|fp| {
+                buckets[(fp >> shift) as usize].push(fp);
+                Ok(())
+            })?;
+            self.visited = None;
+            self.ordered = None;
+            self.count = 0;
+            return Ok(wrap(buckets));
+        }
+        let Some(ordered) = &self.ordered else {
+            return Ok((0..partitions).map(|_| Vec::new()).collect());
+        };
+        let len = ordered.len();
+        let reserve = (len / partitions)
+            .saturating_add(len / partitions / 16)
+            .saturating_add(16);
+        let mut buckets: Vec<Vec<u64>> = (0..partitions)
+            .map(|_| Vec::with_capacity(reserve))
+            .collect();
+        ordered.for_chunks(len, |chunk| {
+            for &fp in chunk {
+                buckets[(fp >> shift) as usize].push(fp);
+            }
+            Ok(())
+        })?;
+        self.ordered = None;
+        self.count = 0;
+        Ok(wrap(buckets))
+    }
+
+    pub fn try_discovery_order(&self) -> std::io::Result<Cow<'_, [u64]>> {
+        match &self.ordered {
+            Some(ordered) if ordered.is_spilled() => {
+                let mut all = Vec::with_capacity(ordered.len());
+                ordered.for_chunks(ordered.len(), |chunk| {
+                    all.extend_from_slice(chunk);
+                    Ok(())
+                })?;
+                Ok(Cow::Owned(all))
+            }
+            Some(ordered) => Ok(ordered.all(ordered.len())),
+            None => {
+                let mut all = Vec::with_capacity(self.count);
+                if let Some(visited) = &self.visited {
+                    if visited.is_spilled() {
+                        visited.visit_sorted(|fp| {
+                            all.push(fp);
+                            Ok(())
+                        })?;
+                    } else {
+                        visited.for_each_in_memory(|fp| all.push(fp));
+                    }
+                }
+                Ok(Cow::Owned(all))
+            }
+        }
+    }
+
     pub fn discovery_order(&self) -> Cow<'_, [u64]> {
-        self.ordered.all(self.ordered.len())
+        self.try_discovery_order()
+            .expect("reading spilled fingerprints")
     }
 
     pub fn visit_sorted(
         &self,
         mut visit: impl FnMut(u64) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        if let Some(set) = &self.spilled {
+        if let Some(set) = &self.visited {
             return set.visit_sorted(visit);
         }
         let mut ordered = self.discovery_order().into_owned();
@@ -682,7 +805,7 @@ impl SearchFingerprints {
     }
 
     pub fn disk_distance(&self) -> std::io::Result<Option<u64>> {
-        match &self.spilled {
+        match &self.visited {
             Some(set) => set.disk_distance(),
             None => Ok(None),
         }
@@ -1298,12 +1421,31 @@ fn parent_index(parent: i32) -> Option<usize> {
 
 const TOO_MANY_STATES: Bail = Bail("unsupported: more states than fit in a 32-bit trace index");
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ID_CHUNK_ROWS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn new_id_values(width: usize, spill: Option<&SpillTo>) -> Values {
+    #[cfg(test)]
+    if let Some(rows) = TEST_ID_CHUNK_ROWS.with(Cell::get) {
+        return Values::with_chunk_rows(width, rows, spill);
+    }
+    Values::new(width, spill)
+}
+
 struct States {
     width: usize,
     key_width: Option<usize>,
+    stores_keys: bool,
+    keeps_full_fingerprints: bool,
+    stores_fingerprints: bool,
+    releases_fingerprints: bool,
+    releases_ids: bool,
     ids: Values,
     keys: Values,
     parents: Values<i32>,
+    steps: Values<u32>,
     fingerprints: Values<u64>,
     set: Visited,
     shards: Option<Arc<crate::distributed::Coordinator>>,
@@ -1318,10 +1460,16 @@ struct States {
 
 impl States {
     fn into_fingerprints(self) -> Box<SearchFingerprints> {
+        let count = self.count();
         Box::new(SearchFingerprints {
-            ordered: self.fingerprints,
-            spilled: self.set.is_spilled().then_some(self.set),
+            count,
+            ordered: self.keeps_full_fingerprints.then_some(self.fingerprints),
+            visited: (!self.keeps_full_fingerprints || self.set.is_spilled()).then_some(self.set),
         })
+    }
+
+    fn stored_key_width(&self) -> Option<usize> {
+        self.stores_keys.then_some(self.key_width).flatten()
     }
 
     fn new(
@@ -1330,6 +1478,8 @@ impl States {
         settings: &Settings,
         is_symmetric: bool,
         spill: Option<&SpillTo>,
+        uses_random: bool,
+        releases_ids: bool,
     ) -> Self {
         let order: Vec<usize> = if context.view.is_some() {
             vec![0]
@@ -1341,13 +1491,50 @@ impl States {
         } else {
             is_symmetric.then_some(context.width)
         };
+        let stores_keys = key_width.is_some()
+            && (settings.is_fingerprint_verified
+                || settings.checkpoint.is_some()
+                || settings.recover.is_some()
+                || settings.stop_at.is_some()
+                || settings.handoff_on_stop
+                || settings.state_log.is_some()
+                || settings.distributed.is_some());
+        let keeps_full_fingerprints = settings.keeps_fingerprint_order
+            || settings.is_fingerprint_verified
+            || ir.model.is_recording_graph
+            || settings.is_dumped
+            || settings.is_dot_dumped
+            || settings.checkpoint.is_some()
+            || settings.stop_at.is_some()
+            || settings.state_log.is_some()
+            || settings.dfid.is_some()
+            || settings.distributed.is_some()
+            || settings.recover.is_some();
+        // Unkeyed states use the parent's fingerprint in `set_parent` for incremental child
+        // fingerprinting, and random specs seed their PRNG from it: keep frontier-only chunks
+        // and release expanded levels instead of recomputing per parent.
+        let stores_fingerprints = keeps_full_fingerprints || key_width.is_none() || uses_random;
+        let releases_fingerprints = !keeps_full_fingerprints && stores_fingerprints;
         Self {
             width: context.width,
             key_width,
-            ids: Values::new(context.width, spill),
-            keys: Values::new(key_width.unwrap_or(0), spill),
+            stores_keys,
+            keeps_full_fingerprints,
+            stores_fingerprints,
+            releases_fingerprints,
+            releases_ids,
+            ids: new_id_values(context.width, spill),
+            keys: Values::new(
+                if stores_keys {
+                    key_width.unwrap_or(0)
+                } else {
+                    0
+                },
+                spill,
+            ),
             parents: Values::new(1, spill),
-            fingerprints: Values::new(1, spill),
+            steps: Values::new(usize::from(releases_ids), spill),
+            fingerprints: Values::new(usize::from(stores_fingerprints), spill),
             set: Visited::new(
                 settings.is_fingerprint_verified
                     || ir.model.is_recording_graph
@@ -1368,6 +1555,7 @@ impl States {
         }
     }
 
+    #[inline(always)]
     fn count(&self) -> usize {
         self.parents.len()
     }
@@ -1390,6 +1578,7 @@ impl States {
     }
 
     fn key_of(&self, index: usize) -> Cow<'_, [Id]> {
+        debug_assert!(self.key_width.is_none() || self.stores_keys);
         match self.key_width {
             Some(_) => self.keys.read(index),
             None => self.ids.read(index),
@@ -1425,23 +1614,23 @@ impl States {
         fingerprint: u64,
         slot: Slot,
         parent: i32,
+        step: u64,
     ) -> Outcome<()> {
         let index = self.count() as u32;
         if self.shards.is_none() || self.set.indexed() {
             self.set.insert(slot, fingerprint, index)?;
         }
-        self.push(state, key, fingerprint, parent);
+        self.push(state, key, fingerprint, parent, step);
         Ok(())
     }
 
     fn commit_parent(&mut self, shards: &crate::distributed::Coordinator) -> Outcome<()> {
         if !self.pending_puts.is_empty() {
-            let (admitted, batch) = self
-                .fingerprints
-                .memory()
-                .split_at(self.count() - self.pending_puts.len());
+            let committed = self.count() - self.pending_puts.len();
+            let admitted = self.fingerprints.range(0..committed);
+            let batch = self.fingerprints.range(committed..self.count());
             let bits = shards
-                .put_fingerprints(admitted, batch)
+                .put_fingerprints(&admitted, &batch)
                 .map_err(|_| remote::BAD_SHARD)?;
             if !bits.into_iter().all(|new| new) {
                 return Err(remote::BAD_SHARD);
@@ -1453,9 +1642,16 @@ impl States {
 
     fn truncate(&mut self, count: usize) {
         self.ids.truncate(count);
-        self.keys.truncate(count);
+        if self.stores_keys {
+            self.keys.truncate(count);
+        }
         self.parents.truncate(count);
-        self.fingerprints.truncate(count);
+        if self.releases_ids {
+            self.steps.truncate(count);
+        }
+        if self.stores_fingerprints {
+            self.fingerprints.truncate(count);
+        }
         let answers = self.atom_answers.get_mut();
         for answers in answers
             .unwrap_or_else(PoisonError::into_inner)
@@ -1466,13 +1662,23 @@ impl States {
         }
     }
 
-    fn push(&mut self, state: &[Id], key: &[Id], fingerprint: u64, parent: i32) {
+    fn push(&mut self, state: &[Id], key: &[Id], fingerprint: u64, parent: i32, step: u64) {
         self.ids.push(state);
-        if self.key_width.is_some() {
+        if self.stores_keys {
             self.keys.push(key);
         }
-        self.parents.push(&[parent]);
-        self.fingerprints.push(&[fingerprint]);
+        self.parents.push_one(parent);
+        if self.releases_ids {
+            if let Ok(step) = u32::try_from(step) {
+                self.steps.push_one(step);
+            } else {
+                self.releases_ids = false;
+                self.steps.push_one(0);
+            }
+        }
+        if self.stores_fingerprints {
+            self.fingerprints.push_one(fingerprint);
+        }
     }
 
     fn encode(&self, store: &Store, ids: &[Id], width: usize, count: usize) -> EncodedStates {
@@ -1520,6 +1726,7 @@ trait Reached {
         fingerprint: u64,
         slot: Slot,
         parent: i32,
+        step: u64,
     ) -> Outcome<()>;
     fn path(&self, index: usize) -> Vec<Vec<Id>>;
     fn parent(&self, _index: usize) -> Option<i32> {
@@ -1572,7 +1779,7 @@ impl Reached for States {
             return self.find(key, fingerprint);
         };
         let bits = shards
-            .put_fingerprints(self.fingerprints.memory(), &[fingerprint])
+            .put_fingerprints(&self.fingerprints.all(self.count()), &[fingerprint])
             .map_err(|_| remote::BAD_SHARD)?;
         self.admission(key, fingerprint, bits[0])
     }
@@ -1584,7 +1791,7 @@ impl Reached for States {
         let committed = self.count() - self.pending_puts.len();
         let seen = self.pending_puts.contains(&fingerprint)
             || shards
-                .contains_fingerprint(&self.fingerprints.memory()[..committed], fingerprint)
+                .contains_fingerprint(&self.fingerprints.range(0..committed), fingerprint)
                 .map_err(|_| remote::BAD_SHARD)?;
         self.admission(key, fingerprint, !seen)
     }
@@ -1596,11 +1803,12 @@ impl Reached for States {
         fingerprint: u64,
         slot: Slot,
         parent: i32,
+        step: u64,
     ) -> Outcome<()> {
         if parent != -1 && self.shards.is_some() {
             self.pending_puts.insert(fingerprint);
         }
-        States::add(self, state, key, fingerprint, slot, parent)
+        States::add(self, state, key, fingerprint, slot, parent, step)
     }
 
     fn path(&self, index: usize) -> Vec<Vec<Id>> {
@@ -2017,9 +2225,15 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                 if bail == crate::dfid::NO_WORKER
                     && let Some((fingerprint, Err(slot))) = found
                 {
-                    search
-                        .states
-                        .add(machine.current(), &search.key, fingerprint, slot, -1)?;
+                    let step = search.initial_generated - 1;
+                    search.states.add(
+                        machine.current(),
+                        &search.key,
+                        fingerprint,
+                        slot,
+                        -1,
+                        step,
+                    )?;
                 }
                 Err(search.note_initial_error(machine, site, distinct, bail))
             };
@@ -2102,8 +2316,9 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                 }
             }
             if let Some((fingerprint, Err(slot))) = found {
+                let step = self.initial_generated - 1;
                 self.states
-                    .add(machine.current(), &self.key, fingerprint, slot, -1)?;
+                    .add(machine.current(), &self.key, fingerprint, slot, -1, step)?;
                 if let Some(graph) = &mut self.graph {
                     graph.initial_counts.push(self.initial_generated);
                 }
@@ -2555,6 +2770,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                                 fingerprint,
                                 slot,
                                 self.expanding as i32,
+                                self.successors - 1,
                             )?;
                             self.new_states += 1;
                             self.depth = self.level + 1;
@@ -2700,6 +2916,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
                 fingerprint,
                 slot,
                 self.expanding as i32,
+                self.successors - 1,
             )?;
             self.new_states += 1;
             self.depth = self.level + 1;
@@ -2751,7 +2968,7 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
         &mut self,
         machine: &mut Machine<'_>,
         context: &EngineContext,
-        fingerprint: u64,
+        fingerprint: Option<u64>,
         actions: Option<&[Step]>,
         is_live_checked: bool,
         check_deadlock: bool,
@@ -2765,7 +2982,7 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
         self.dfid_all_done = true;
         self.dfid_all_nonleaf = true;
         self.expansion_epoch = machine.next_epoch();
-        self.expanding_fingerprint = fingerprint;
+        self.expanding_fingerprint = fingerprint.unwrap_or(0);
         if let Some(debugger) = machine.debugger() {
             self.debug_generated.clear();
             self.debug_trace = self.states.path(self.expanding);
@@ -2788,9 +3005,19 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
         let generation = machine.begin_generation(false);
         let count = self.states.count();
         self.set_counts(machine, count, count.saturating_sub(self.expanding + 1), 1)?;
-        machine.seed_random(fingerprint);
+        if let Some(fingerprint) = fingerprint {
+            machine.seed_random(fingerprint);
+        }
         machine.set_slot(NEXT_LEVEL_SLOT, self.next_level_id);
         if self.states.key_width().is_none() {
+            let fingerprint = match fingerprint {
+                Some(fingerprint) => fingerprint,
+                None => self.fingerprints.get_state(
+                    &machine.store,
+                    &self.current,
+                    self.states.order(),
+                )?,
+            };
             self.fingerprints.set_parent(
                 &machine.store,
                 &self.current,
@@ -2932,7 +3159,7 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
             });
             return Err(Bail("deadlock"));
         }
-        if let Some(statuses) = &mut self.dfid_statuses
+        if let (Some(statuses), Some(fingerprint)) = (&mut self.dfid_statuses, fingerprint)
             && (self.dfid_all_done || (self.dfid_leaf && self.dfid_all_nonleaf))
         {
             statuses.done(fingerprint);
@@ -3022,6 +3249,8 @@ struct Candidates<'b> {
     keys: Vec<Id>,
     fingerprints: Vec<u64>,
     parents: Vec<u32>,
+    steps: Vec<u32>,
+    steps_overflow: bool,
     deferred: Vec<(u32, u64)>,
     collisions: u64,
     claims: Option<&'b Claims>,
@@ -3121,6 +3350,8 @@ impl<'b> Candidates<'b> {
             keys: cleared(&mut spare.keys),
             fingerprints: cleared(&mut spare.fingerprints),
             parents: cleared(&mut spare.parents),
+            steps: cleared(&mut spare.steps),
+            steps_overflow: false,
             deferred: cleared(&mut spare.deferred),
             collisions: 0,
             claims,
@@ -3184,17 +3415,27 @@ impl Reached for Candidates<'_> {
         fingerprint: u64,
         slot: Slot,
         parent: i32,
+        step: u64,
     ) -> Outcome<()> {
         if self.parents.len() >= self.budget {
             return Err(Bail("worker candidate budget reached"));
         }
         let index = self.parents.len() as u32;
         self.ids.extend_from_slice(state);
-        if self.before.key_width.is_some() {
+        if self.before.stores_keys {
             self.keys.extend_from_slice(key);
         }
         self.fingerprints.push(fingerprint);
         self.parents.push(parent as u32);
+        if self.before.releases_ids {
+            match u32::try_from(step) {
+                Ok(step) => self.steps.push(step),
+                Err(_) => {
+                    self.steps_overflow = true;
+                    self.steps.push(0);
+                }
+            }
+        }
         self.seen.insert(slot, fingerprint, index);
         Ok(())
     }
@@ -3249,9 +3490,10 @@ struct Spare {
     keys: Vec<Id>,
     fingerprints: Vec<u64>,
     parents: Vec<u32>,
+    steps: Vec<u32>,
     deferred: Vec<(u32, u64)>,
     claimed: Vec<Claimed>,
-    successors: Vec<u32>,
+    successors: Vec<u64>,
 }
 
 impl Spare {
@@ -3260,6 +3502,7 @@ impl Spare {
         self.keys = found.keys;
         self.fingerprints = found.fingerprints;
         self.parents = found.parents;
+        self.steps = found.steps;
         self.deferred = found.deferred;
         self.claimed = found.claimed;
         self.successors = found.successors;
@@ -3344,12 +3587,14 @@ struct Claimed {
 
 struct Expanded {
     claimed: Vec<Claimed>,
-    successors: Vec<u32>,
+    successors: Vec<u64>,
     graph: Option<Graph>,
     ids: Vec<Id>,
     keys: Vec<Id>,
     fingerprints: Vec<u64>,
     parents: Vec<u32>,
+    steps: Vec<u32>,
+    steps_overflow: bool,
     deferred: Vec<(u32, u64)>,
     suspects: Vec<u64>,
     collisions: u64,
@@ -3383,10 +3628,11 @@ struct Share {
 }
 
 struct Places<'s> {
-    ids: &'s mut [Id],
-    keys: &'s mut [Id],
-    parents: &'s mut [i32],
-    fingerprints: &'s mut [u64],
+    ids: RowWriter<'s, Id>,
+    keys: Option<RowWriter<'s, Id>>,
+    parents: RowWriter<'s, i32>,
+    steps: Option<RowWriter<'s, u32>>,
+    fingerprints: Option<RowWriter<'s, u64>>,
     counts: &'s mut [u32],
 }
 
@@ -3401,7 +3647,7 @@ fn copy_new(
     bounds: &[Id],
     (width, key_width): (usize, Option<usize>),
     first_parent: usize,
-    places: Places<'_>,
+    mut places: Places<'_>,
 ) -> Vec<(usize, usize)> {
     let mut own = Vec::new();
     let mut place = 0;
@@ -3414,16 +3660,21 @@ fn copy_new(
                 continue;
             }
             let state = &found.ids[index * width..][..width];
-            places.ids[place * width..][..width].copy_from_slice(state);
+            places.ids.write_row(state);
             let mut is_own = state.iter().any(|&id| id >= bound);
-            if let Some(key_width) = key_width {
+            if let (Some(key_width), Some(keys_out)) = (key_width, &mut places.keys) {
                 let key = &found.keys[index * key_width..][..key_width];
-                places.keys[place * key_width..][..key_width].copy_from_slice(key);
+                keys_out.write_row(key);
                 is_own |= key.iter().any(|&id| id >= bound);
             }
             let parent = found.parents[index];
-            places.parents[place] = parent as i32;
-            places.fingerprints[place] = found.fingerprints[index];
+            places.parents.write_one(parent as i32);
+            if let Some(steps_out) = &mut places.steps {
+                steps_out.write_one(found.steps[index]);
+            }
+            if let Some(fingerprints_out) = &mut places.fingerprints {
+                fingerprints_out.write_one(found.fingerprints[index]);
+            }
             places.counts[parent as usize - first_parent] += 1;
             if is_own {
                 own.push((place, run.thread));
@@ -3613,7 +3864,9 @@ fn expand_claimed(
             candidates: search.states.parents.len(),
         });
         let rows = before.ids.range(run.clone());
-        let fingerprints = before.fingerprints.range(run.clone());
+        let fingerprints = before
+            .stores_fingerprints
+            .then(|| before.fingerprints.range(run.clone()));
         for (offset, expanding) in run.enumerate() {
             if expanding >= level.stop.load(Ordering::Relaxed) {
                 break 'claiming;
@@ -3624,7 +3877,7 @@ fn expand_claimed(
             search
                 .current
                 .extend_from_slice(&rows[offset * width..(offset + 1) * width]);
-            let fingerprint = fingerprints[offset];
+            let fingerprint = fingerprints.as_ref().map(|fps| fps[offset]);
             let machine = &mut worker.machine;
             let context = shared.context;
             match search.expand(
@@ -3658,7 +3911,7 @@ fn expand_claimed(
                 }
                 Ok(()) => {
                     machine.output.clear();
-                    successors.push(search.successors as u32);
+                    successors.push(search.successors);
                     if let Some(graph) = &mut search.graph {
                         graph.edge_offsets.push(graph.edges.len() as u32);
                     }
@@ -3701,6 +3954,8 @@ fn expand_claimed(
         keys: found.keys,
         fingerprints: found.fingerprints,
         parents: found.parents,
+        steps: found.steps,
+        steps_overflow: found.steps_overflow,
         deferred: found.deferred,
         suspects,
         collisions: found.collisions,
@@ -3911,8 +4166,7 @@ impl Search<'_, States> {
                 if run.start >= stop {
                     break;
                 }
-                partition_successors[run.start - level.start] +=
-                    u64::from(found.successors[run.successors]);
+                partition_successors[run.start - level.start] += found.successors[run.successors];
             }
             if level.check_deadlock
                 && let Some(deadlock) = partition_successors.iter().position(|&n| n == 0)
@@ -3921,8 +4175,11 @@ impl Search<'_, States> {
             }
         }
         let width = self.states.width;
-        let key_width = self.states.key_width;
+        let stored_key_width = self.states.stored_key_width();
         let is_verified = self.states.is_verified;
+        if expanded.iter().any(|found| found.steps_overflow) {
+            self.states.releases_ids = false;
+        }
         let before_count = self.states.count();
         let candidates: usize = expanded.iter().map(|found| found.parents.len()).sum();
         let states = before_count.saturating_add(candidates);
@@ -3985,6 +4242,7 @@ impl Search<'_, States> {
         let fits = self.states.ids.fits(states)
             && self.states.keys.fits(states)
             && self.states.parents.fits(states)
+            && self.states.steps.fits(states)
             && self.states.fingerprints.fits(states);
         let (statuses, merged) = match filled {
             Some((runs, statuses, indices))
@@ -3994,6 +4252,12 @@ impl Search<'_, States> {
                         .as_ref()
                         .is_none_or(|graph| graph.reals.is_none()) =>
             {
+                if self.states.releases_ids {
+                    self.states.ids.release_before(stop);
+                }
+                if self.states.releases_fingerprints {
+                    self.states.fingerprints.release_before(stop);
+                }
                 self.add_filled(
                     machine,
                     workers,
@@ -4023,6 +4287,8 @@ impl Search<'_, States> {
             })
             .collect();
         let unmerged = if merged { &[][..] } else { &owners[..] };
+        let mut partition_parent: Option<usize> = None;
+        let mut partition_base = 0u64;
         'states: for &(thread, run) in unmerged {
             let found = &expanded[thread];
             let claimed = &found.claimed[run];
@@ -4064,7 +4330,12 @@ impl Search<'_, States> {
                     stop = parent;
                     break 'states;
                 }
-                self.generated += u64::from(found.successors[claimed.successors + offset]);
+                if !level.partitions.is_empty() && partition_parent != Some(parent) {
+                    partition_parent = Some(parent);
+                    partition_base = 0;
+                }
+                let parent_generated = found.successors[claimed.successors + offset];
+                self.generated += parent_generated;
                 let candidates =
                     candidate..next.map_or(found.parents.len(), |next| next.candidates);
                 for index in candidates {
@@ -4085,7 +4356,7 @@ impl Search<'_, States> {
                     position += 1;
                     let fingerprint = found.fingerprints[index];
                     let ids = &found.ids[index * width..(index + 1) * width];
-                    let keys = key_width
+                    let keys = stored_key_width
                         .map(|key_width| &found.keys[index * key_width..(index + 1) * key_width]);
                     let slot = if status == FILL_NEW {
                         None
@@ -4124,15 +4395,31 @@ impl Search<'_, States> {
                     if let Some(keys) = keys {
                         import(keys, &mut key);
                     }
+                    let step = if self.states.releases_ids {
+                        partition_base + u64::from(found.steps[index])
+                    } else {
+                        0
+                    };
                     match slot {
                         Some(slot) => {
-                            self.states
-                                .add(&state, &key, fingerprint, slot, parent as i32)?;
+                            self.states.add(
+                                &state,
+                                &key,
+                                fingerprint,
+                                slot,
+                                parent as i32,
+                                step,
+                            )?;
                         }
-                        None => self.states.push(&state, &key, fingerprint, parent as i32),
+                        None => self
+                            .states
+                            .push(&state, &key, fingerprint, parent as i32, step),
                     }
                     new_counts[parent - level.start] += 1;
                     self.depth = self.depth.max(level.number + 1);
+                }
+                if !level.partitions.is_empty() {
+                    partition_base = partition_base.saturating_add(parent_generated);
                 }
                 if let Some(graph) = &mut self.graph {
                     let steps_of = found.graph.as_ref().expect("a thread's steps");
@@ -4171,7 +4458,7 @@ impl Search<'_, States> {
                         );
                         reals.extend_from_slice(&state);
                     }
-                    graph.successor_counts.push(found.successors[at]);
+                    graph.successor_counts.push(found.successors[at] as u32);
                     graph.new_counts.push(new_counts[parent - level.start]);
                     graph.edge_offsets.push(graph.edges.len() as u32);
                     graph.diameters.push(self.depth.max(1) as u32);
@@ -4195,6 +4482,14 @@ impl Search<'_, States> {
             machine.is_membership_unsafe |= found.is_membership_unsafe;
         }
         adopt_effects(machine, workers);
+        if !merged {
+            if self.states.releases_ids {
+                self.states.ids.release_before(stop);
+            }
+            if self.states.releases_fingerprints {
+                self.states.fingerprints.release_before(stop);
+            }
+        }
         self.expanding = stop;
         if claims.is_some() {
             self.spare_claims = claims;
@@ -4229,7 +4524,9 @@ impl Search<'_, States> {
             statuses,
             stop,
         } = filled;
-        let (width, key_width) = (self.states.width, self.states.key_width);
+        let (width, stored_key_width) = (self.states.width, self.states.stored_key_width());
+        let stores_fingerprints = self.states.stores_fingerprints;
+        let stores_steps = self.states.releases_ids;
         let is_graph = self.graph.is_some();
         let parents_of = |run: &FilledRun| run.end.min(stop) - run.start;
         let steps_of = |run: &FilledRun| match &expanded[run.thread].graph {
@@ -4241,7 +4538,7 @@ impl Search<'_, States> {
         };
         for run in runs {
             let counts = &expanded[run.thread].successors[run.successors..][..parents_of(run)];
-            self.generated += counts.iter().map(|&count| u64::from(count)).sum::<u64>();
+            self.generated += counts.iter().copied().sum::<u64>();
         }
         if statuses.is_empty() && !is_graph {
             return;
@@ -4300,20 +4597,25 @@ impl Search<'_, States> {
             before_count: before,
             depths,
         };
+        let added = count - before;
         let states = &mut self.states;
-        states.ids.memory_mut().resize(count * width, 0);
-        states.parents.memory_mut().resize(count, 0);
-        states.fingerprints.memory_mut().resize(count, 0);
-        let mut ids = &mut states.ids.memory_mut()[before * width..];
-        let mut keys = match key_width {
-            Some(key_width) => {
-                states.keys.memory_mut().resize(count * key_width, 0);
-                &mut states.keys.memory_mut()[before * key_width..]
-            }
-            None => &mut [][..],
-        };
-        let mut parents = &mut states.parents.memory_mut()[before..];
-        let mut fingerprints = &mut states.fingerprints.memory_mut()[before..];
+        states.ids.resize_rows(count, 0);
+        states.parents.resize_rows(count, 0);
+        if stored_key_width.is_some() {
+            states.keys.resize_rows(count, 0);
+        }
+        if stores_steps {
+            states.steps.resize_rows(count, 0);
+        }
+        if stores_fingerprints {
+            states.fingerprints.resize_rows(count, 0);
+        }
+        let mut ids = states.ids.take_row_slices(before, added);
+        let mut keys = stored_key_width.map(|_| states.keys.take_row_slices(before, added));
+        let mut parents = states.parents.take_row_slices(before, added);
+        let mut steps_slices = stores_steps.then(|| states.steps.take_row_slices(before, added));
+        let mut fingerprints =
+            stores_fingerprints.then(|| states.fingerprints.take_row_slices(before, added));
         let mut counts = new_counts;
         let mut graph = self.graph.as_mut().map(|graph| {
             graph.extend_for(
@@ -4329,10 +4631,15 @@ impl Search<'_, States> {
             let share_runs = &runs[share.runs.clone()];
             let first_parent = share_runs[0].start;
             let places = Places {
-                ids: take_front(&mut ids, share.new * width),
-                keys: take_front(&mut keys, share.new * key_width.unwrap_or(0)),
-                parents: take_front(&mut parents, share.new),
-                fingerprints: take_front(&mut fingerprints, share.new),
+                ids: ids.take_front(share.new),
+                keys: keys.as_mut().map(|keys| keys.take_front(share.new)),
+                parents: parents.take_front(share.new),
+                steps: steps_slices
+                    .as_mut()
+                    .map(|steps| steps.take_front(share.new)),
+                fingerprints: fingerprints
+                    .as_mut()
+                    .map(|fingerprints| fingerprints.take_front(share.new)),
                 counts: take_front(&mut counts, share.parents),
             };
             let steps = graph
@@ -4345,6 +4652,7 @@ impl Search<'_, States> {
                     ids,
                     keys,
                     parents,
+                    steps: step_writer,
                     fingerprints,
                     counts,
                 } = places;
@@ -4353,12 +4661,13 @@ impl Search<'_, States> {
                     share_runs,
                     statuses,
                     bounds,
-                    (width, key_width),
+                    (width, stored_key_width),
                     first_parent,
                     Places {
                         ids,
                         keys,
                         parents,
+                        steps: step_writer,
                         fingerprints,
                         counts: &mut *counts,
                     },
@@ -4374,31 +4683,40 @@ impl Search<'_, States> {
         } else {
             pool.run(copies)
         };
-        let key_width = key_width.unwrap_or(0);
-        let ids = states.ids.memory_mut();
-        let keys = states.keys.memory_mut();
         let mut place = before;
         for (share, own) in shares.iter().zip(own) {
             for (position, &(offset, thread)) in own.iter().enumerate() {
                 if let Some(&(offset, thread)) = own.get(position + IMPORT_PREFETCH) {
                     let at = place + offset;
                     let overlay = &workers[thread].machine.store;
-                    let ids = &ids[at * width..][..width];
-                    let keys = &keys[at * key_width..][..key_width];
-                    for &id in ids.iter().chain(keys) {
+                    for &id in states.ids.row_slice(at) {
                         machine.store.prefetch_import(overlay, id);
+                    }
+                    if stored_key_width.is_some() {
+                        for &id in states.keys.row_slice(at) {
+                            machine.store.prefetch_import(overlay, id);
+                        }
                     }
                 }
                 let worker = &mut workers[thread];
                 let at = place + offset;
-                let ids = &mut ids[at * width..][..width];
-                let keys = &mut keys[at * key_width..][..key_width];
-                for id in ids.iter_mut().chain(keys) {
+                for id in states.ids.row_slice_mut(at) {
                     if *id >= worker.bound {
                         *id =
                             machine
                                 .store
                                 .import(&worker.machine.store, *id, &mut worker.imported);
+                    }
+                }
+                if stored_key_width.is_some() {
+                    for id in states.keys.row_slice_mut(at) {
+                        if *id >= worker.bound {
+                            *id = machine.store.import(
+                                &worker.machine.store,
+                                *id,
+                                &mut worker.imported,
+                            );
+                        }
                     }
                 }
             }
@@ -4521,9 +4839,13 @@ fn copy_steps(
             let width = run_places.piece_width;
             pieces.copy_from_slice(&pieces_of[steps.start * width..steps.end * width]);
         }
-        run_places
+        for (dst, &count) in run_places
             .successor_counts
-            .copy_from_slice(&found.successors[run.successors..][..parents]);
+            .iter_mut()
+            .zip(&found.successors[run.successors..][..parents])
+        {
+            *dst = count as u32;
+        }
         let (run_counts, rest) = counts.split_at(parents);
         counts = rest;
         run_places.new_counts.copy_from_slice(run_counts);
@@ -6217,18 +6539,75 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         Canonicalizer::new(&machine.store, group, order)
     });
     let width = context.width;
+    let uses_random = ir.builtins.iter().any(|builtin| {
+        matches!(
+            &*ir.texts[builtin.name as usize],
+            "RandomElement"
+                | "RandomSubset"
+                | "RandomSetOfSubsets"
+                | "RandomSubsetSet"
+                | "TestRandomSetOfSubsets"
+        )
+    });
+    let uses_io = ir.builtins.iter().any(|builtin| {
+        let name = &*ir.texts[builtin.name as usize];
+        name.starts_with("Json") || name.starts_with("ndJson")
+    });
     let spill = settings
         .spill
         .as_ref()
         .filter(|_| distributed.is_none() && shards.is_none());
-    let mut states = States::new(ir, &context, settings, is_symmetric, spill);
+    let releases_ids = !settings.is_fingerprint_verified
+        && !model.is_recording_graph
+        && !settings.is_dumped
+        && !settings.is_dot_dumped
+        && !is_debugged
+        && !settings.is_debugged
+        && !settings.is_continued
+        && !settings.is_live_checked
+        && !settings.handoff_on_stop
+        && !is_picking
+        && !is_printing_on
+        && !is_warning
+        && !is_ranking
+        && !is_lambda_built
+        && !is_tlc_cache_used
+        && !is_compiled_cached
+        && !is_count_read
+        && !is_distinct_read
+        && !is_trace_read
+        && !reads_tuple_class
+        && !program.reads_initial_phase
+        && !ir.may_access_registers()
+        && !uses_random
+        && !uses_io
+        && context.possible.is_empty()
+        && context.next.is_some()
+        && settings.checkpoint.is_none()
+        && settings.stop_at.is_none()
+        && settings.state_log.is_none()
+        && settings.dfid.is_none()
+        && settings.distributed.is_none()
+        && settings.recover.is_none()
+        && spill.is_none_or(|to| to.states.is_none())
+        && settings.test_evaluations.is_none();
+    let mut states = States::new(
+        ir,
+        &context,
+        settings,
+        is_symmetric,
+        spill,
+        uses_random,
+        releases_ids,
+    );
     let window = spill.map_or(usize::MAX, |to| {
         to.states
             .unwrap_or_else(|| {
-                crate::spill::SPILL_BYTES
-                    / ((width + states.key_width.unwrap_or(0)) * size_of::<Id>()
-                        + size_of::<u64>()
-                        + size_of::<i32>())
+                let row_bytes = (width + states.stored_key_width().unwrap_or(0)) * size_of::<Id>()
+                    + usize::from(states.stores_fingerprints) * size_of::<u64>()
+                    + size_of::<i32>()
+                    + usize::from(states.releases_ids) * size_of::<u32>();
+                crate::spill::SPILL_BYTES / row_bytes.max(1)
             })
             .max(1)
             .min(states.set.entry_budget())
@@ -6837,7 +7216,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         let expanded = search.expand(
                             &mut machine,
                             &context,
-                            fingerprint,
+                            Some(fingerprint),
                             context.actions.as_deref(),
                             false,
                             model.check_deadlock,
@@ -7192,6 +7571,12 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 search.level += 1;
                 search.level_first = expanding;
                 level_end = search.states.count();
+                if search.states.releases_ids {
+                    search.states.ids.release_before(expanding);
+                }
+                if search.states.releases_fingerprints {
+                    search.states.fingerprints.release_before(expanding);
+                }
             }
             if starts_level || sample_at == Some(expanding) {
                 let states = level_end - expanding;
@@ -7357,7 +7742,10 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 return Err(Bail(GRAPH_TOO_LARGE));
             }
             search.states.ids.expand(expanding, &mut search.current);
-            let fingerprint = search.states.fingerprints.get(expanding);
+            let fingerprint = search
+                .states
+                .stores_fingerprints
+                .then(|| search.states.fingerprints.get(expanding));
             search.probes_block_first = search.accounts_sharded_blocks
                 && search.graph.is_none()
                 && search.states.replayed_block.is_none()
@@ -7412,19 +7800,22 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 }
                 let cache = search.states.local_cache.as_ref().unwrap();
                 let added = if expanded.is_ok() {
-                    &search.states.fingerprints.memory()[checkpoint_count..]
+                    search
+                        .states
+                        .fingerprints
+                        .range(checkpoint_count..search.states.count())
                 } else {
-                    &[]
+                    Cow::Borrowed(&[][..])
                 };
                 let queries = if let Some((worker, queries)) = search.states.replayed_block.take() {
-                    shards.received(worker, added);
+                    shards.received(worker, &added);
                     queries
                 } else {
                     let (hits, misses) = cache.counts();
                     shards.local_worker_statistics(
                         hits - before_hits,
                         misses - before_misses,
-                        added,
+                        &added,
                     );
                     cache.queries()
                 };
@@ -7511,6 +7902,14 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 );
             }
             search.expanding += 1;
+            if search.states.releases_ids && search.states.ids.is_chunk_start(search.expanding) {
+                search.states.ids.release_before(search.expanding);
+            }
+            if search.states.releases_fingerprints
+                && search.states.fingerprints.is_chunk_start(search.expanding)
+            {
+                search.states.fingerprints.release_before(search.expanding);
+            }
             // TLC's worker finishes the state, then finds the queue finished (`stop`).
             if search.is_exit_followed {
                 if search.graph.is_some() || online.is_some() {
@@ -8477,7 +8876,9 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     graph.edge_offsets.push(graph.edges.len() as u32);
                     graph.partial = Some(expanding);
                     if let (Some(fingerprint), Some(last)) = (graph.stopped.take(), &stop.last) {
-                        search.states.push(last, &[], fingerprint, expanding as i32);
+                        search
+                            .states
+                            .push(last, &[], fingerprint, expanding as i32, 0);
                     }
                 }
                 let added = search.states.count();
@@ -9069,6 +9470,112 @@ fn write_state_log(
     let _ = writer.flush();
 }
 
+const REPLAY_FOUND: Bail = Bail("replayed target state");
+
+// Rebuilds any prefix states whose id chunks were released after their BFS level finished,
+// replaying Init / Next deterministically to each recorded 0-based raw generated ordinal.
+fn reconstruct_path(
+    machine: &mut Machine<'_>,
+    context: &EngineContext,
+    search: &Search<'_, States>,
+    path: &[u32],
+) -> Outcome<Vec<Vec<Id>>> {
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    let states = &search.states;
+    if !states.ids.is_released(path[0] as usize) {
+        return Ok(path
+            .iter()
+            .map(|&index| states.state(index).into_owned())
+            .collect());
+    }
+    let output_at = machine.output.len();
+    let unassigned = vec![UNASSIGNED; context.width];
+    let replay_initial = |machine: &mut Machine<'_>, target: u32| -> Outcome<Vec<Id>> {
+        machine.set_current(&unassigned, 0);
+        machine.set_next(&unassigned);
+        machine.reset_assigned();
+        let zero = machine.store.int(0)?;
+        machine.set_slot(LEVEL_SLOT, zero);
+        machine.is_before_initial_state = true;
+        let mut seen = 0u32;
+        let mut found = None;
+        let walked = (context.init)(machine, &mut |machine: &mut Machine<'_>| {
+            machine.is_before_initial_state = false;
+            if seen == target {
+                found = Some(machine.current().to_vec());
+                return Err(REPLAY_FOUND);
+            }
+            seen += 1;
+            Ok(())
+        });
+        machine.is_before_initial_state = false;
+        match walked {
+            Err(bail) if bail == REPLAY_FOUND => Ok(found.expect("the replayed initial state")),
+            Err(bail) => Err(bail),
+            Ok(()) => Err(Bail("replayed initial state not found")),
+        }
+    };
+    let replay_step =
+        |machine: &mut Machine<'_>, from: &[Id], depth: i64, target: u32| -> Outcome<Vec<Id>> {
+            let next = context.next.as_ref().expect("a next-state relation");
+            let epoch = machine.next_epoch();
+            let level = machine.store.int(depth)?;
+            let next_level = machine.store.int(depth + 1)?;
+            machine.set_current(from, epoch);
+            machine.set_next(&unassigned);
+            machine.reset_assigned();
+            machine.set_slot(LEVEL_SLOT, level);
+            machine.set_slot(NEXT_LEVEL_SLOT, next_level);
+            let mut seen = 0u32;
+            let mut found = None;
+            let walked = next(machine, &mut |machine: &mut Machine<'_>| {
+                if seen == target {
+                    found = Some(machine.next().to_vec());
+                    return Err(REPLAY_FOUND);
+                }
+                seen += 1;
+                Ok(())
+            });
+            match walked {
+                Err(bail) if bail == REPLAY_FOUND => Ok(found.expect("the replayed successor")),
+                Err(bail) => Err(bail),
+                Ok(()) => Err(Bail("replayed successor state not found")),
+            }
+        };
+    let mut rebuilt: Vec<Vec<Id>> = Vec::with_capacity(path.len());
+    let mut verified_boundary = false;
+    let result = (|| -> Outcome<()> {
+        for (position, &index) in path.iter().enumerate() {
+            let index = index as usize;
+            if !states.ids.is_released(index) {
+                let resident = states.state(index as u32).into_owned();
+                if cfg!(debug_assertions) && !verified_boundary && position > 0 {
+                    verified_boundary = true;
+                    let target = states.steps.get(index);
+                    let check =
+                        replay_step(machine, &rebuilt[position - 1], position as i64, target)?;
+                    debug_assert_eq!(check, resident, "replayed frontier boundary state");
+                }
+                rebuilt.push(resident);
+            } else {
+                let target = states.steps.get(index);
+                let state = if position == 0 {
+                    replay_initial(machine, target)?
+                } else {
+                    replay_step(machine, &rebuilt[position - 1], position as i64, target)?
+                };
+                rebuilt.push(state);
+            }
+        }
+        Ok(())
+    })();
+    machine.output.truncate(output_at);
+    result?;
+    Ok(rebuilt)
+}
+
 // The action of each step of a path of the search's states, then of the step from its last state
 // to `last` when given, as TLC's `Tool#getState` finds it: for the step from one state to the
 // next, the first of TLC's actions with a step from the one to the other, or `None` for the first
@@ -9078,6 +9585,7 @@ fn label_path(
     context: &EngineContext,
     search: &mut Search<'_, States>,
     path: &[u32],
+    reconstructed: Option<&[Vec<Id>]>,
     last: Option<&[Id]>,
     is_rebuilt: bool,
 ) -> Outcome<Vec<Option<u32>>> {
@@ -9090,19 +9598,28 @@ fn label_path(
         .graph
         .as_ref()
         .map(|_| get_depths(&states.parents.all(states.count())));
-    let fingerprints: Vec<u64> = path
-        .iter()
-        .map(|&state| states.fingerprints.get(state as usize))
-        .collect();
-    let mut targets: Vec<Vec<Id>> = path
-        .iter()
-        .skip(1)
-        .map(|&state| states.state(state).into_owned())
-        .collect();
+    let fingerprints: Vec<u64> = if is_rebuilt {
+        path.iter()
+            .map(|&state| states.fingerprints.get(state as usize))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut targets: Vec<Vec<Id>> = match reconstructed {
+        Some(rows) => rows[1..].to_vec(),
+        None => path
+            .iter()
+            .skip(1)
+            .map(|&state| states.state(state).into_owned())
+            .collect(),
+    };
     targets.extend(last.map(<[Id]>::to_vec));
     // Under SYMMETRY or a VIEW, TLC rebuilds the trace as `Tool#getState` does: each state is the
     // first successor of the one before with the fingerprint of the next state of the path.
-    let mut from = states.state(path[0]).into_owned();
+    let mut from = match reconstructed {
+        Some(rows) => rows[0].clone(),
+        None => states.state(path[0]).into_owned(),
+    };
     let mut labels = vec![None];
     for (position, target) in targets.iter().enumerate() {
         let depth = depths.as_ref().map_or(position as i64 + 1, |depths| {
@@ -9158,10 +9675,8 @@ fn to_violation(
     let path = found
         .parent
         .map_or_else(Vec::new, |parent| search.states.path_to(parent));
-    let mut states: Vec<Vec<Id>> = path
-        .iter()
-        .map(|&index| search.states.state(index).into_owned())
-        .collect();
+    let path_states = reconstruct_path(machine, context, search, &path).ok()?;
+    let mut states = path_states.clone();
     states.extend(found.last.iter().cloned());
     states.extend(found.replayed.iter().cloned());
     let is_reduced = search.states.key_width.is_some() || search.canonicalizer.is_some();
@@ -9174,6 +9689,7 @@ fn to_violation(
             context,
             search,
             &path,
+            Some(&path_states),
             found.last.as_deref(),
             false,
         )
@@ -9207,7 +9723,7 @@ fn to_violation(
                     .map(|index| search.states.fingerprints.get(index))
             });
             let set = if search.states.shards.is_some() && !search.states.set.indexed() {
-                let mut ordered = std::mem::take(search.states.fingerprints.memory_mut());
+                let mut ordered = search.states.fingerprints.all(count).into_owned();
                 ordered.sort_unstable();
                 ReplaySet::Sharded(ordered)
             } else {
@@ -9571,7 +10087,7 @@ fn to_accepted(
         return None;
     }
     let labels = match &context.actions {
-        Some(_) => label_path(machine, context, search, path, None, false)
+        Some(_) => label_path(machine, context, search, path, None, None, false)
             .ok()?
             .into_iter()
             .skip(1)
@@ -9700,7 +10216,7 @@ fn label_lasso(
         closed.push(path[loop_start]);
     }
     let is_rebuilt = search.states.key_width.is_some();
-    let mut labels = label_path(machine, context, search, &closed, None, is_rebuilt)?;
+    let mut labels = label_path(machine, context, search, &closed, None, None, is_rebuilt)?;
     if labels.is_empty() {
         return Ok(labels);
     }
@@ -9802,7 +10318,9 @@ fn place_held_prints(
         graph.partial = Some(expanding);
     }
     if let (Some(fingerprint), Some(last)) = (graph.stopped.take(), &found.last) {
-        search.states.push(last, &[], fingerprint, expanding as i32);
+        search
+            .states
+            .push(last, &[], fingerprint, expanding as i32, 0);
     }
     let count = search.states.count();
     let tables = graph_tables(machine, search, expanding + 1, count)
@@ -10537,9 +11055,15 @@ Next == \E i \in {1, 2, 3, 4} :
         States {
             width: 1,
             key_width: None,
+            stores_keys: false,
+            keeps_full_fingerprints: true,
+            stores_fingerprints: true,
+            releases_fingerprints: false,
+            releases_ids: false,
             ids: Values::new(1, None),
             keys: Values::new(0, None),
             parents: Values::new(1, None),
+            steps: Values::new(0, None),
             fingerprints: Values::new(1, None),
             set: Visited::new(true, None, None, None),
             shards: None,
@@ -10568,11 +11092,11 @@ Next == \E i \in {1, 2, 3, 4} :
             let mut states = verified_states();
             states.shards = Some(server.clone());
             let slot = states.put_initial(&[1], 11).unwrap().unwrap_err();
-            Reached::add(&mut states, &[1], &[], 11, slot, -1).unwrap();
+            Reached::add(&mut states, &[1], &[], 11, slot, -1, 0).unwrap();
             assert!(states.put_initial(&[1], 11).unwrap().is_ok());
 
             let slot = states.probe_successor(&[2], 22).unwrap().unwrap_err();
-            Reached::add(&mut states, &[2], &[], 22, slot, 0).unwrap();
+            Reached::add(&mut states, &[2], &[], 22, slot, 0, 0).unwrap();
             assert!(states.probe_successor(&[2], 22).unwrap().is_ok());
             assert!(states.probe_successor(&[3], 33).unwrap().is_err());
             assert!(!server.contains_fingerprint(&[11], 22).unwrap());
@@ -10589,7 +11113,7 @@ Next == \E i \in {1, 2, 3, 4} :
         let Err(slot) = states.find(&[7], 42).unwrap() else {
             panic!("an empty set found a state");
         };
-        states.add(&[7], &[], 42, slot, -1).unwrap();
+        states.add(&[7], &[], 42, slot, -1, 0).unwrap();
         let found = states.find(&[7], 42).unwrap().expect("a state found");
         assert_eq!(found, 0);
         assert_eq!(states.collisions, 0);
@@ -10612,11 +11136,12 @@ Next == \E i \in {1, 2, 3, 4} :
         let mut states = verified_states();
         states.set = Visited::new(true, None, Some(&spill), None);
         states.key_width = Some(1);
+        states.stores_keys = true;
         states.keys = Values::new(1, Some(&spill));
         for id in 0..6 {
             let fp = u64::from(id);
             let slot = states.find(&[id], fp).unwrap().unwrap_err();
-            states.add(&[id + 10], &[id], fp, slot, -1).unwrap();
+            states.add(&[id + 10], &[id], fp, slot, -1, 0).unwrap();
         }
         assert_eq!(states.find(&[2], 2).unwrap(), Ok(2));
         assert_eq!(states.collisions, 0);
@@ -10635,7 +11160,7 @@ Next == \E i \in {1, 2, 3, 4} :
                 panic!("a fingerprint found before it was added");
             };
             states
-                .add(&[index], &[], fingerprint_of(index), slot, -1)
+                .add(&[index], &[], fingerprint_of(index), slot, -1, 0)
                 .unwrap();
         }
         for index in 0..10_000u32 {
@@ -10646,7 +11171,7 @@ Next == \E i \in {1, 2, 3, 4} :
             assert_eq!(slot, index);
         }
         assert_eq!(states.collisions, 0);
-        assert_eq!(states.ids.memory().len(), 10_000);
+        assert_eq!(states.ids.row_count(), 10_000);
     }
 
     #[test]
@@ -10655,11 +11180,11 @@ Next == \E i \in {1, 2, 3, 4} :
         let Err(slot) = states.find(&[5], 0).unwrap() else {
             panic!("an empty set found a state");
         };
-        states.add(&[5], &[], 0, slot, -1).unwrap();
+        states.add(&[5], &[], 0, slot, -1, 0).unwrap();
         let Err(slot) = states.find(&[6], 1).unwrap() else {
             panic!("a fingerprint found before it was added");
         };
-        states.add(&[6], &[], 1, slot, -1).unwrap();
+        states.add(&[6], &[], 1, slot, -1, 0).unwrap();
         let found = states
             .find(&[5], 0)
             .unwrap()
@@ -10676,7 +11201,7 @@ Next == \E i \in {1, 2, 3, 4} :
             let Err(slot) = before.find(&[state], fingerprint).unwrap() else {
                 panic!("a fingerprint found before it was added");
             };
-            before.add(&[state], &[], fingerprint, slot, -1).unwrap();
+            before.add(&[state], &[], fingerprint, slot, -1, 0).unwrap();
         }
         let mut thread = Candidates::new(&before, None, usize::MAX);
         for (state, fingerprint, index) in [(5, 0, 0), (6, 1, 1)] {
@@ -10691,7 +11216,7 @@ Next == \E i \in {1, 2, 3, 4} :
             let Err(slot) = Reached::find(&mut thread, &[state], fingerprint).unwrap() else {
                 panic!("a thread found a state before it reached it");
             };
-            Reached::add(&mut thread, &[state], &[state], fingerprint, slot, 0).unwrap();
+            Reached::add(&mut thread, &[state], &[state], fingerprint, slot, 0, 0).unwrap();
         }
         for (state, fingerprint, index) in [(7, 2, 0), (8, 0, 1)] {
             let slot = Reached::find(&mut thread, &[state], fingerprint)
@@ -10706,20 +11231,18 @@ Next == \E i \in {1, 2, 3, 4} :
     fn compares_the_key_when_it_isnt_the_state() {
         let mut states = verified_states();
         states.key_width = Some(1);
+        states.stores_keys = true;
         states.keys = Values::new(1, None);
         let Err(slot) = states.find(&[70], 42).unwrap() else {
             panic!("an empty set found a state");
         };
-        states.add(&[7], &[70], 42, slot, -1).unwrap();
+        states.add(&[7], &[70], 42, slot, -1, 0).unwrap();
         assert!(states.find(&[70], 42).unwrap().is_ok());
         assert_eq!(states.collisions, 0);
         assert!(states.find(&[80], 42).unwrap().is_ok());
         assert_eq!(states.collisions, 1);
         assert_eq!(
-            (
-                states.ids.memory().as_slice(),
-                states.keys.memory().as_slice()
-            ),
+            (states.ids.all(1).as_ref(), states.keys.all(1).as_ref()),
             (&[7][..], &[70][..])
         );
     }
@@ -10769,5 +11292,337 @@ Next == \E i \in {1, 2, 3, 4} :
                 .count() as u64
                 <= capacity
         );
+    }
+
+    fn lower_inline(source: &str, config: &str) -> Ir {
+        use tla_front::model::{ModelOptions, ModelSources, lower_front_ranking_of};
+        let model = lower_front_ranking_of(
+            &ModelSources {
+                source,
+                load_module: &|_| None,
+                load_class: &|_| None,
+            },
+            config,
+            &ModelOptions {
+                libraries: &[],
+                version: None,
+                is_warning_enabled: false,
+                is_spec_described: false,
+                random_seed: 0,
+                root_extendees: &[],
+            },
+            &|_, _, _| Vec::new(),
+        )
+        .expect("a valid model");
+        tla_ir::decode(&model.ir).expect("an IR that decodes")
+    }
+
+    fn format_trace(violation: &Violation) -> Vec<Vec<String>> {
+        violation
+            .states
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|&id| tla_values::print::format_value(&violation.store, id).unwrap())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn with_small_id_chunks<R>(rows: usize, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<usize>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_ID_CHUNK_ROWS.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_ID_CHUNK_ROWS.with(|c| c.replace(Some(rows)));
+        let _guard = Reset(prev);
+        f()
+    }
+
+    #[test]
+    fn frontier_only_ids_reconstruct_exact_violation_and_deadlock_traces() {
+        // Multi-step invariant violation with branching and constraints.
+        let inv_ir = lower_inline(
+            r"---- MODULE FrontierInv ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x \in 0..5 /\ y = 0
+Constraint == x <= 7 /\ y <= 7
+Next ==
+    \/ x < 7 /\ x' = x + 1 /\ y' = y
+    \/ y < 7 /\ y' = y + 1 /\ x' = x
+Inv == ~(x = 6 /\ y = 4)
+====",
+            "INIT Init\nNEXT Next\nCONSTRAINT Constraint\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        // Multi-step deadlock with partitioned Next (\E).
+        let dl_ir = lower_inline(
+            r"---- MODULE FrontierDeadlock ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x \in 0..3 /\ y = 0
+Next == \E d \in {1, 2, 3, 4} :
+    \/ d = 1 /\ x < 5 /\ x' = x + 1 /\ y' = y
+    \/ d = 2 /\ y < 5 /\ y' = y + 1 /\ x' = x
+    \/ d = 3 /\ x < 4 /\ y < 4 /\ x' = x + 1 /\ y' = y + 1
+    \/ d = 4 /\ x < 5 /\ x' = x /\ y' = y
+====",
+            "INIT Init\nNEXT Next\n",
+        );
+        // Parallel Init (>= 1024 raw initial states) followed by multi-step violation.
+        let par_init_ir = lower_inline(
+            r"---- MODULE FrontierParInit ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x \in 0..1024 /\ y = 0
+Constraint == x <= 40
+Next == y < 6 /\ y' = y + 1 /\ x' = x
+Inv == ~(x = 37 /\ y = 5)
+====",
+            "INIT Init\nNEXT Next\nCONSTRAINT Constraint\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        // SYMMETRY model violation with released prefix chunks.
+        let sym_ir = lower_inline(
+            r"---- MODULE FrontierSym ----
+EXTENDS Naturals, TLC
+CONSTANT Nodes
+VARIABLES a, step
+Sym == Permutations(Nodes)
+Init == a \in Nodes /\ step = 0
+Next ==
+    \/ step < 6 /\ step' = step + 1 /\ a' \in Nodes
+    \/ step < 6 /\ step' = step /\ a' \in Nodes
+Inv == step < 5
+====",
+            "CONSTANT Nodes = {n1, n2, n3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        // VIEW model violation with released prefix chunks.
+        let view_ir = lower_inline(
+            r"---- MODULE FrontierView ----
+EXTENDS Naturals
+VARIABLES x, y, z
+View == <<x, y>>
+Init == x \in 0..3 /\ y = 0 /\ z \in 0..2
+Next ==
+    \/ x < 8 /\ x' = x + 1 /\ y' = y /\ z' = (z + 1) % 3
+    \/ y < 8 /\ y' = y + 1 /\ x' = x /\ z' = (z + 2) % 3
+Inv == ~(x = 5 /\ y = 4)
+====",
+            "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+
+        for (name, ir) in [
+            ("invariant", &inv_ir),
+            ("deadlock-partitioned", &dl_ir),
+            ("parallel-init", &par_init_ir),
+            ("symmetry", &sym_ir),
+            ("view", &view_ir),
+        ] {
+            for threads in [1, 4] {
+                let reference = crate::on_nesting_stack(|| {
+                    search(
+                        ir,
+                        &Settings {
+                            threads,
+                            minimum_shared_level: 1,
+                            is_violation_reported: true,
+                            handoff_on_stop: true,
+                            keeps_fingerprint_order: true,
+                            ..Settings::default()
+                        },
+                        &mut Quiet,
+                    )
+                });
+                let released = with_small_id_chunks(4, || {
+                    crate::on_nesting_stack(|| {
+                        search(
+                            ir,
+                            &Settings {
+                                threads,
+                                minimum_shared_level: 1,
+                                is_violation_reported: true,
+                                handoff_on_stop: false,
+                                keeps_fingerprint_order: false,
+                                ..Settings::default()
+                            },
+                            &mut Quiet,
+                        )
+                    })
+                });
+                let (
+                    SearchOutcome::Stopped {
+                        reason: ref_reason,
+                        violation: Some(ref_v),
+                        ..
+                    },
+                    SearchOutcome::Stopped {
+                        reason: rel_reason,
+                        violation: Some(rel_v),
+                        ..
+                    },
+                ) = (reference, released)
+                else {
+                    panic!("{name} ({threads}w): expected violation");
+                };
+                assert_eq!(rel_reason, ref_reason, "{name} ({threads}w)");
+                assert_eq!(
+                    format_trace(&rel_v),
+                    format_trace(&ref_v),
+                    "{name} ({threads}w) trace"
+                );
+                assert_eq!(rel_v.labels, ref_v.labels, "{name} ({threads}w) labels");
+                assert_eq!(
+                    (
+                        rel_v.counts.generated,
+                        rel_v.counts.distinct,
+                        rel_v.counts.queued,
+                        rel_v.counts.depth
+                    ),
+                    (
+                        ref_v.counts.generated,
+                        ref_v.counts.distinct,
+                        ref_v.counts.queued,
+                        ref_v.counts.depth
+                    ),
+                    "{name} ({threads}w) counts"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drops_unused_keys_on_symmetry_and_view_models_and_matches_fingerprints() {
+        let sym_ir = lower_inline(
+            r"---- MODULE DropKeysSym ----
+EXTENDS Naturals, TLC
+CONSTANT Nodes
+VARIABLES a, b
+Sym == Permutations(Nodes)
+Init == a \in Nodes /\ b = 0
+Next == b < 3 /\ b' = b + 1 /\ a' \in Nodes
+====",
+            "CONSTANT Nodes = {n1, n2, n3}\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        let view_ir = lower_inline(
+            r"---- MODULE DropKeysView ----
+EXTENDS Naturals
+VARIABLES x, y
+View == x
+Init == x \in 0..5 /\ y \in 0..5
+Next == x < 6 /\ x' = x + 1 /\ y' = (y + 1) % 6
+====",
+            "INIT Init\nNEXT Next\nVIEW View\nCHECK_DEADLOCK FALSE\n",
+        );
+        for (name, ir) in [("symmetry", &sym_ir), ("view", &view_ir)] {
+            // Confirm States skips key storage when unverified and handoff_on_stop is false.
+            let mut store = ranked_store(ir);
+            let mut compiler = search_compiler(ir, &mut store, &Settings::default());
+            let context = EngineContext::build(&mut compiler, ir).unwrap();
+            let lean = Settings {
+                handoff_on_stop: false,
+                keeps_fingerprint_order: false,
+                ..Settings::default()
+            };
+            let is_sym = name == "symmetry";
+            let mut states = States::new(ir, &context, &lean, is_sym, None, false, true);
+            assert!(states.key_width.is_some());
+            assert!(!states.stores_keys);
+            assert!(!states.stores_fingerprints);
+            states.push(&[0, 1], &[0, 1], 123, -1, 0);
+            assert_eq!(states.keys.row_count(), 0);
+            assert_eq!(states.keys.resident_chunks(), 0);
+            assert_eq!(states.fingerprints.row_count(), 0);
+            assert_eq!(states.fingerprints.resident_chunks(), 0);
+
+            // Compare complete search results (1w and 4w) with ordered vs unordered fingerprints.
+            for threads in [1, 4] {
+                let ordered = crate::on_nesting_stack(|| {
+                    search(
+                        ir,
+                        &Settings {
+                            threads,
+                            minimum_shared_level: 1,
+                            handoff_on_stop: true,
+                            keeps_fingerprint_order: true,
+                            ..Settings::default()
+                        },
+                        &mut Quiet,
+                    )
+                });
+                let unordered = with_small_id_chunks(4, || {
+                    crate::on_nesting_stack(|| {
+                        search(
+                            ir,
+                            &Settings {
+                                threads,
+                                minimum_shared_level: 1,
+                                handoff_on_stop: false,
+                                keeps_fingerprint_order: false,
+                                ..Settings::default()
+                            },
+                            &mut Quiet,
+                        )
+                    })
+                });
+                let (
+                    SearchOutcome::Complete {
+                        counts: oc,
+                        fingerprints: of,
+                        ..
+                    },
+                    SearchOutcome::Complete {
+                        counts: uc,
+                        fingerprints: uf,
+                        ..
+                    },
+                ) = (ordered, unordered)
+                else {
+                    panic!("{name} ({threads}w): expected complete search");
+                };
+                assert_eq!(uc, oc, "{name} ({threads}w) counts");
+                assert_eq!(uf.len(), of.len(), "{name} ({threads}w) fp len");
+                let mut o_sorted = Vec::new();
+                of.visit_sorted(|fp| {
+                    o_sorted.push(fp);
+                    Ok(())
+                })
+                .unwrap();
+                let mut u_sorted = Vec::new();
+                uf.visit_sorted(|fp| {
+                    u_sorted.push(fp);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(u_sorted, o_sorted, "{name} ({threads}w) sorted fps");
+            }
+        }
+
+        // Unkeyed models keep frontier-only fingerprints (released after expansion) when
+        // keeps_fingerprint_order is false so incremental set_parent stays fast without retaining
+        // all fingerprints.
+        let unkeyed_ir = lower_inline(
+            r"---- MODULE FrontierFp ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 10 /\ x' = x + 1
+====",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        let mut store = ranked_store(&unkeyed_ir);
+        let mut compiler = search_compiler(&unkeyed_ir, &mut store, &Settings::default());
+        let context = EngineContext::build(&mut compiler, &unkeyed_ir).unwrap();
+        let lean = Settings {
+            handoff_on_stop: false,
+            keeps_fingerprint_order: false,
+            ..Settings::default()
+        };
+        let states = States::new(&unkeyed_ir, &context, &lean, false, None, false, true);
+        assert!(states.key_width.is_none());
+        assert!(!states.keeps_full_fingerprints);
+        assert!(states.stores_fingerprints);
+        assert!(states.releases_fingerprints);
     }
 }

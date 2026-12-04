@@ -555,6 +555,100 @@ impl FingerprintSet {
             .chain(self.shards.iter().flat_map(Shard::entries))
     }
 
+    pub(super) fn for_each_fingerprint(&self, mut visit: impl FnMut(u64)) {
+        if self.zero.is_some() {
+            visit(0);
+        }
+        for shard in &self.shards {
+            for bucket in shard.buckets.iter() {
+                for &stored in &bucket.0 {
+                    if stored != 0 {
+                        visit(stored);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drains every fingerprint into `partitions` buckets indexed by `fp >> shift`, dropping each
+    /// shard slab as soon as it is read. Returns `by_partition[part] = Vec<Vec<u64>>` (one chunk
+    /// per worker thread) so the caller can sort each partition in parallel without copying on 1w.
+    pub(super) fn drain_partitioned(
+        &mut self,
+        partitions: usize,
+        shift: u32,
+        threads: usize,
+    ) -> Vec<Vec<Vec<u64>>> {
+        let len = self.len + usize::from(self.zero.is_some());
+        let has_zero = self.zero.take().is_some();
+        self.len = 0;
+        let shards = std::mem::take(&mut self.shards);
+        let drain_slice = |slice: Vec<Shard>, include_zero: bool, reserve: usize| {
+            let mut buckets: Vec<Vec<u64>> = (0..partitions)
+                .map(|_| Vec::with_capacity(reserve))
+                .collect();
+            if include_zero {
+                buckets[0].push(0);
+            }
+            for shard in slice {
+                for bucket in shard.buckets.iter() {
+                    for &fp in &bucket.0 {
+                        if fp != 0 {
+                            buckets[(fp >> shift) as usize].push(fp);
+                        }
+                    }
+                }
+            }
+            buckets
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if threads > 1 && shards.len() > 1 {
+            let workers = threads.min(shards.len());
+            let mut groups: Vec<Vec<Shard>> = (0..workers).map(|_| Vec::new()).collect();
+            for (index, shard) in shards.into_iter().enumerate() {
+                groups[index % workers].push(shard);
+            }
+            let reserve = (len / partitions / workers).saturating_add(16);
+            let local: Vec<Vec<Vec<u64>>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for (worker, group) in groups.into_iter().enumerate() {
+                    let include_zero = has_zero && worker == 0;
+                    handles.push(scope.spawn(move || drain_slice(group, include_zero, reserve)));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("partition drain thread"))
+                    .collect()
+            });
+            let mut by_part: Vec<Vec<Vec<u64>>> = (0..partitions)
+                .map(|_| Vec::with_capacity(workers))
+                .collect();
+            for worker_buckets in local {
+                for (part, bucket) in worker_buckets.into_iter().enumerate() {
+                    if !bucket.is_empty() {
+                        by_part[part].push(bucket);
+                    }
+                }
+            }
+            return by_part;
+        }
+        let _ = threads;
+        let reserve = (len / partitions)
+            .saturating_add(len / partitions / 16)
+            .saturating_add(16);
+        let buckets = drain_slice(shards, has_zero, reserve);
+        buckets
+            .into_iter()
+            .map(|bucket| {
+                if bucket.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![bucket]
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn insert(&mut self, slot: Slot, fingerprint: u64, index: u32) {
         if slot == ZERO_SLOT {
             self.zero = Some(index);

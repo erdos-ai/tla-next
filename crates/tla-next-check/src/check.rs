@@ -3491,6 +3491,13 @@ fn check_spec(
         JsonFiles::Host(Arc::new(HostFiles::new(printer.host.spec_files_read())))
     };
     let report = args.distributed.then(|| crate::distributed::report(java));
+    let state_log = printer
+        .host
+        .is_file_system()
+        .then(|| printer.host.get_variable("TLA_NEXT_STATE_LOG"))
+        .flatten();
+    let keeps_fingerprint_order =
+        args.distributed || dfid.is_some() || is_dumped || dot.is_some() || state_log.is_some();
     let mut settings = Settings {
         dfid,
         progress_interval: match report {
@@ -3498,11 +3505,8 @@ fn check_spec(
             Some(_) => Some(NEVER),
             None => None,
         },
-        state_log: printer
-            .host
-            .is_file_system()
-            .then(|| printer.host.get_variable("TLA_NEXT_STATE_LOG"))
-            .flatten(),
+        state_log,
+        keeps_fingerprint_order,
         is_violation_reported: true,
         handoff_on_stop: false,
         is_fingerprint_verified: printer.host.get_variable("TLA_NEXT_FP_VERIFY").as_deref()
@@ -4227,7 +4231,7 @@ fn check_spec(
             );
         }
     }
-    let (counts, fingerprints) = match outcome {
+    let (counts, mut fingerprints) = match outcome {
         SearchOutcome::Complete {
             counts,
             fingerprints,
@@ -5124,12 +5128,8 @@ fn check_spec(
         }
         Some(distance)
     } else if optimistic >= ACTUAL_PROBABILITY_THRESHOLD {
-        match fingerprints.disk_distance() {
-            Ok(Some(distance)) => Some(distance as i64),
-            Ok(None) => Some(crate::summary::minimum_fingerprint_distance(
-                &fingerprints.discovery_order(),
-                threads,
-            )),
+        match crate::summary::minimum_search_fingerprint_distance(&mut fingerprints, threads) {
+            Ok(distance) => Some(distance),
             Err(_) => return report_not_native(printer, "reading spilled fingerprints"),
         }
     } else {

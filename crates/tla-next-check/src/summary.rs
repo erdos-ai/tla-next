@@ -167,6 +167,75 @@ pub fn minimum_fingerprint_distance(fingerprints: &[u64], threads: usize) -> i64
         }
         first.map(|min_fp| (best, min_fp, prev_max.unwrap()))
     });
+    combine_partition_summaries(summaries)
+}
+
+pub fn minimum_search_fingerprint_distance(
+    fingerprints: &mut tla_engine::search::SearchFingerprints,
+    threads: usize,
+) -> std::io::Result<i64> {
+    if let Some(distance) = fingerprints.disk_distance()? {
+        return Ok(distance as i64);
+    }
+    let len = fingerprints.len();
+    if len < 2 {
+        return Ok(i64::MAX);
+    }
+    let ranges = threads.next_power_of_two();
+    let desired = len
+        .div_ceil(PARTITION_TARGET)
+        .next_power_of_two()
+        .clamp(2, MAX_PARTITIONS);
+    let partitions = desired.max(ranges);
+    let per_thread = partitions / ranges;
+    let shift = u64::BITS - partitions.trailing_zeros();
+    let mut by_part = fingerprints.drain_partitioned(partitions, shift, ranges)?;
+    let mut groups: Vec<Vec<Vec<Vec<u64>>>> = Vec::with_capacity(ranges);
+    for _ in 0..ranges {
+        let rest = by_part.split_off(per_thread.min(by_part.len()));
+        groups.push(std::mem::replace(&mut by_part, rest));
+    }
+    let summaries = map_on_threads(groups.into_iter(), |parts| {
+        let mut best = i64::MAX;
+        let mut first: Option<u64> = None;
+        let mut prev_max: Option<u64> = None;
+        for mut pieces in parts {
+            if best == 0 || pieces.is_empty() {
+                continue;
+            }
+            let mut buf = if pieces.len() == 1 {
+                pieces.pop().unwrap()
+            } else {
+                let total: usize = pieces.iter().map(Vec::len).sum();
+                let mut combined = Vec::with_capacity(total);
+                for piece in pieces {
+                    combined.extend_from_slice(&piece);
+                }
+                combined
+            };
+            if buf.is_empty() {
+                continue;
+            }
+            sort_keys_from(&mut buf, shift);
+            let cur_min = buf[0];
+            let cur_max = buf[buf.len() - 1];
+            first.get_or_insert(cur_min);
+            if let Some(prev) = prev_max
+                && (prev ^ cur_min) >> 63 == 0
+            {
+                best = best.min((cur_min - prev) as i64);
+            }
+            for pair in buf.windows(2) {
+                best = best.min((pair[1] - pair[0]) as i64);
+            }
+            prev_max = Some(cur_max);
+        }
+        first.map(|min_fp| (best, min_fp, prev_max.unwrap()))
+    });
+    Ok(combine_partition_summaries(summaries))
+}
+
+fn combine_partition_summaries(summaries: Vec<Option<(i64, u64, u64)>>) -> i64 {
     let mut best = i64::MAX;
     let mut prev_max: Option<u64> = None;
     for (local_best, cur_min, cur_max) in summaries.into_iter().flatten() {
@@ -634,5 +703,158 @@ mod tests {
         assert_eq!(format_count(999), "999");
         assert_eq!(format_count(104_444), "104,444");
         assert_eq!(format_count(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn unordered_search_fingerprints_match_ordered_minimum_distance() {
+        use tla_engine::search::{Reporter, SearchOutcome, Settings, search};
+        use tla_front::model::{ModelOptions, ModelSources, lower_front_ranking_of};
+
+        struct Quiet;
+        impl Reporter for Quiet {
+            fn initial_states_started(&mut self) {}
+            fn initial_states_progress(&mut self, _count: u64) {}
+            fn initial_states(&mut self, _generated: u64, _distinct: u64) {}
+            fn progress(&mut self, _generated: u64, _distinct: u64, _queued: u64, _depth: u64) {}
+            fn print(&mut self, _store: &tla_values::Store, _prints: &tla_engine::Prints) {}
+        }
+
+        let model = lower_front_ranking_of(
+            &ModelSources {
+                source: r"---- MODULE DistParity ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next ==
+    \/ x < 20 /\ x' = x + 1 /\ y' = y
+    \/ y < 20 /\ y' = y + 1 /\ x' = x
+====
+",
+                load_module: &|_| None,
+                load_class: &|_| None,
+            },
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            &ModelOptions {
+                libraries: &[],
+                version: None,
+                is_warning_enabled: false,
+                is_spec_described: false,
+                random_seed: 0,
+                root_extendees: &[],
+            },
+            &|_, _, _| Vec::new(),
+        )
+        .unwrap();
+        let ir = tla_ir::decode(&model.ir).unwrap();
+        let run = |keeps_fingerprint_order| {
+            let outcome = tla_engine::on_nesting_stack(|| {
+                search(
+                    &ir,
+                    &Settings {
+                        threads: 4,
+                        minimum_shared_level: 1,
+                        handoff_on_stop: false,
+                        keeps_fingerprint_order,
+                        ..Settings::default()
+                    },
+                    &mut Quiet,
+                )
+            });
+            match outcome {
+                SearchOutcome::Complete { fingerprints, .. } => fingerprints,
+                _ => panic!("expected complete search"),
+            }
+        };
+        let ordered_ref = run(true);
+        let ordered_slice = ordered_ref.discovery_order().into_owned();
+        assert_eq!(ordered_slice.len(), 441);
+        for threads in [1, 2, 4, 8] {
+            let expected = minimum_fingerprint_distance(&ordered_slice, threads);
+            let mut unordered = run(false);
+            assert_eq!(unordered.len(), 441);
+            assert_eq!(
+                minimum_search_fingerprint_distance(&mut unordered, threads).unwrap(),
+                expected,
+                "threads = {threads}"
+            );
+            let mut ordered = run(true);
+            assert_eq!(
+                minimum_search_fingerprint_distance(&mut ordered, threads).unwrap(),
+                expected,
+                "ordered search fps, threads = {threads}"
+            );
+        }
+        let spill_dir = std::env::temp_dir().join(format!(
+            "tla-next-summary-spilled-fps-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let run_spilled = |keeps_fingerprint_order| {
+            let outcome = tla_engine::on_nesting_stack(|| {
+                search(
+                    &ir,
+                    &Settings {
+                        threads: 1,
+                        handoff_on_stop: false,
+                        keeps_fingerprint_order,
+                        spill: Some(tla_engine::spill::SpillTo {
+                            directory: spill_dir.clone(),
+                            states: Some(10),
+                        }),
+                        ..Settings::default()
+                    },
+                    &mut Quiet,
+                )
+            });
+            match outcome {
+                SearchOutcome::Complete { fingerprints, .. } => fingerprints,
+                _ => panic!("expected complete spilled search"),
+            }
+        };
+        let expected = minimum_fingerprint_distance(&ordered_slice, 4);
+        for keeps_fingerprint_order in [false, true] {
+            let mut spilled = run_spilled(keeps_fingerprint_order);
+            assert_eq!(spilled.len(), 441);
+            assert_eq!(spilled.discovery_order().len(), 441);
+            assert_eq!(
+                minimum_search_fingerprint_distance(&mut spilled, 4).unwrap(),
+                expected
+            );
+            // Corrupting the spill files must propagate read errors rather than dropping entries.
+            for entry in std::fs::read_dir(&spill_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    std::fs::write(&path, [0u8; 3]).unwrap();
+                }
+            }
+            assert!(spilled.try_discovery_order().is_err());
+            assert!(spilled.drain_partitioned(4, 62, 2).is_err());
+            assert!(minimum_search_fingerprint_distance(&mut spilled, 4).is_err());
+            drop(spilled);
+        }
+
+        // Draining an ordered, spilled result consumes both backing stores so a second drain is empty.
+        let mut ordered_spilled = run_spilled(true);
+        assert_eq!(ordered_spilled.len(), 441);
+        let first_count: usize = ordered_spilled
+            .drain_partitioned(4, 62, 2)
+            .unwrap()
+            .iter()
+            .flat_map(|parts| parts.iter())
+            .map(Vec::len)
+            .sum();
+        assert_eq!(first_count, 441);
+        assert!(ordered_spilled.is_empty());
+        assert!(ordered_spilled.discovery_order().is_empty());
+        let second_count: usize = ordered_spilled
+            .drain_partitioned(4, 62, 2)
+            .unwrap()
+            .iter()
+            .flat_map(|parts| parts.iter())
+            .map(Vec::len)
+            .sum();
+        assert_eq!(second_count, 0);
+        drop(ordered_spilled);
+        std::fs::remove_dir_all(&spill_dir).ok();
     }
 }

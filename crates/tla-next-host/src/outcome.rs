@@ -94,6 +94,7 @@ pub fn get_settings(words: &[i32], state_log: String) -> Result<Settings, String
         recover: None,
         spill: None,
         fingerprint_bytes: None,
+        keeps_fingerprint_order: true,
     })
 }
 
