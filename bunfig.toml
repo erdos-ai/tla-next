@@ -32,8 +32,7 @@ ignorePatterns = [
 ]
 
 # `bun lint`: every rule the repository runs is named here, as an error, so a Bun upgrade that
-# changes its defaults changes nothing here unnoticed. Stable Bun 1.4.4 has no `bun lint` yet, so
-# the root `lint` script runs it from a pinned canary, 1.4.4-canary.20261022.1.
+# changes its defaults changes nothing here unnoticed.
 [lint]
 # Ignore any ESLint or oxlint config in a directory above this one.
 flavor = "eslint"

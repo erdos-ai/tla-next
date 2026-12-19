@@ -159,7 +159,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install
           rustup target add ${{ matrix.target }}
-          npm install --global --no-audit --no-fund bun@1.4.4
+          npm install --global --no-audit --no-fund bun@1.5.0
           bun install --frozen-lockfile --ignore-scripts
           bun scripts/platform-packages.ts build --target ${{ matrix.target }}
           bun run build
@@ -177,7 +177,7 @@ jobs:
           set -euo pipefail
           tools="$RUNNER_TEMP/x64"
           mkdir -p "$tools"
-          (cd "$tools" && npm pack --silent @oven/bun-darwin-x64@1.4.4 && tar -xzf oven-bun-darwin-x64-1.4.4.tgz)
+          (cd "$tools" && npm pack --silent @oven/bun-darwin-x64@1.5.0 && tar -xzf oven-bun-darwin-x64-1.5.0.tgz)
           curl --fail --silent --show-error --location --retry 5 --output "$tools/node.tar.gz" \
             https://nodejs.org/dist/v24.16.0/node-v24.16.0-darwin-x64.tar.gz
           echo "298b4c7b3cb80765c8703e42b90324a4ece3b6634947b89e769c3c980ab55185  $tools/node.tar.gz" | shasum -a 256 --check --quiet -
@@ -237,7 +237,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npm install --global --no-audit --no-fund bun@1.4.4
+          npm install --global --no-audit --no-fund bun@1.5.0
           rustup toolchain install
           TEMP="$(cygpath -w "$RUNNER_TEMP")"
           export TEMP TMP="$TEMP"
