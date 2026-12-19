@@ -7,7 +7,7 @@ Thank you for contributing to **`tla-next`**! Before opening a pull request, rea
 ## Prerequisites
 
 - **Rust:** Toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml) (`rustup toolchain install`, plus `rustup target add wasm32-unknown-unknown` for WebAssembly builds)
-- **Bun:** `1.4.4` ([bun.com](https://bun.com))
+- **Bun:** `1.5.0` ([bun.com](https://bun.com))
 - **Node.js:** `22+` (used by packaging and N-API integration tests)
 
 ---

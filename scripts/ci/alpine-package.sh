@@ -31,7 +31,7 @@ esac
 apk add --no-cache bash build-base curl git nodejs npm
 
 tools=$(mktemp -d)
-(cd "$tools" && npm pack --silent "$bun_package@1.4.4" && tar -xzf ./*.tgz)
+(cd "$tools" && npm pack --silent "$bun_package@1.5.0" && tar -xzf ./*.tgz)
 export PATH="$tools/package/bin:$HOME/.cargo/bin:$PATH"
 
 curl --fail --silent --show-error --location --retry 5 --output "$tools/rustup-init" \

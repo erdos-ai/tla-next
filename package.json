@@ -9,10 +9,10 @@
     "build": "bun run --filter tla-next build",
     "test": "bun run --filter tla-next test",
     "typecheck": "bun run --filter tla-next typecheck",
-    "lint": "bunx bun@1.4.4-canary.20261022.1 lint --no-script",
-    "lint:fix": "bunx bun@1.4.4-canary.20261022.1 lint --no-script --fix",
+    "lint": "bun lint --no-script",
+    "lint:fix": "bun lint --no-script --fix",
     "format": "bun fmt --no-script",
     "format:check": "bun fmt --no-script --check"
   },
-  "packageManager": "bun@1.4.4"
+  "packageManager": "bun@1.5.0"
 }

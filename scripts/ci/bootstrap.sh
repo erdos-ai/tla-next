@@ -31,8 +31,8 @@ esac
 # name version url sha256 bin-directory-inside-the-archive
 pin() {
   case $1-$arch in
-    bun-x64) echo "bun 1.4.4 https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-1.4.4.tgz 93ca5a2abe45f3bcac6dd55baff8bb06c4ac824b70f89650b54e5c8b80dbef18 package/bin" ;;
-    bun-arm64) echo "bun 1.4.4 https://registry.npmjs.org/@oven/bun-linux-aarch64/-/bun-linux-aarch64-1.4.4.tgz ab95e7e692a53d25a1baa98ee395a17f5f264aedfb3cb15811432d54142f70eb package/bin" ;;
+    bun-x64) echo "bun 1.5.0 https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-1.5.0.tgz ad27ca7de655a39872dbc6827bb41cd1bdc321eeeacb6d84861d28908784f7b6 package/bin" ;;
+    bun-arm64) echo "bun 1.5.0 https://registry.npmjs.org/@oven/bun-linux-aarch64/-/bun-linux-aarch64-1.5.0.tgz ede5afe3192cab3d7cfcb808735136e214ee831e062695aeabec5c056aed9a28 package/bin" ;;
     bun-canary-x64) echo "bun-canary 1.4.4-canary.20261107.1 https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-1.4.4-canary.20261107.1.tgz 16bcf535822d4dadc6c536fa594ff461b3e6df09923ceb63587905d206de8d94 package/bin" ;;
     node-x64) echo "node 24.16.0 https://nodejs.org/dist/v24.16.0/node-v24.16.0-linux-x64.tar.gz 2faf6a387e9b62b888e21c54f01249fb27537ffecf1842f29f4c919d0a59a0ff node-v24.16.0-linux-x64/bin" ;;
     node-arm64) echo "node 24.16.0 https://nodejs.org/dist/v24.16.0/node-v24.16.0-linux-arm64.tar.gz 589f5b6dd4fcfee4dfda73013903c966abaa8abd93dbc9d436544e472b4f0e74 node-v24.16.0-linux-arm64/bin" ;;
