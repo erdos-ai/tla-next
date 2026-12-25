@@ -3358,6 +3358,17 @@ fn check_spec(
     {
         return report_not_native(printer, "coverage of a repeated constraint");
     }
+    // The search ends in this decline however it goes, but for a debugger's, which steps through
+    // it first.
+    if args.has("-coverage")
+        && dfid.is_none()
+        && simulation.is_none()
+        && !args.distributed
+        && !args.has("-debugger")
+        && let Err(why) = tla_trace::decline_coverage(&ir)
+    {
+        return report_not_native(printer, &format!("coverage: {}", why.0));
+    }
     let ir = Arc::new(ir);
     let (_debug_server, session) = match args.get("-debugger") {
         None => (None, None),
@@ -4265,6 +4276,13 @@ fn check_spec(
         );
     }
     if args.has("-coverage") {
+        let cut = printer
+            .host
+            .get_variable("TLA_NEXT_TEST_COVERAGE_CUT")
+            .and_then(|seconds| seconds.parse().ok())
+            .map_or(coverage::CUT, Duration::from_secs)
+            .min(coverage::get_first_report(args));
+        let is_late = || start.elapsed() > cut;
         let directories: Vec<&Path> = directories.iter().map(Path::new).collect();
         let report = if dfid.is_some() {
             coverage::compute_dfid(
@@ -4284,28 +4302,20 @@ fn check_spec(
                 &directories,
                 args.has("-fp").then_some(fingerprint_index),
                 invariants.len(),
+                &is_late,
             )
         };
         match report {
             Ok(messages) => printer.coverage = Some(messages),
             Err(why) => return report_not_native(printer, &why),
         }
-        let cut = printer
-            .host
-            .get_variable("TLA_NEXT_TEST_COVERAGE_CUT")
-            .and_then(|seconds| seconds.parse().ok())
-            .map_or(coverage::CUT, Duration::from_secs)
-            .min(coverage::get_first_report(args));
         if printer
             .coverage
             .as_ref()
             .is_some_and(|messages| !messages.is_empty())
-            && start.elapsed() > cut
+            && is_late()
         {
-            return report_not_native(
-                printer,
-                "coverage of a run TLC may report on part way or take more than 5 minutes over",
-            );
+            return report_not_native(printer, coverage::PAST_CUT);
         }
     }
     let (counts, mut fingerprints) = match outcome {
