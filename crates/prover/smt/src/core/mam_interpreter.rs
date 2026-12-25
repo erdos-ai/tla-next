@@ -1,7 +1,5 @@
 //! Ported from Z3 (src/smt/mam.cpp), MIT license, see z3-license.txt.
 
-use std::collections::HashSet;
-
 use crate::core::ast::{Decl, OP_ITE};
 use crate::core::context::Context;
 use crate::core::enode::EnodeId;
@@ -11,6 +9,7 @@ use crate::core::mam_compiler::{
     OP_INIT, OP_IS_CGR, OP_NOOP, OP_PFILTER, OP_YIELD, TreeId, set_at,
 };
 use crate::util::error::SmtError;
+use crate::util::stamp_set::StampSet;
 
 #[derive(Clone, Debug)]
 enum Candidates {
@@ -49,6 +48,7 @@ pub struct Interpreter {
     max_generation: u32,
     args: Vec<EnodeId>,
     bindings: Vec<EnodeId>,
+    seen_candidates: StampSet,
 }
 
 impl Interpreter {
@@ -523,9 +523,9 @@ impl Interpreter {
         tree: TreeId,
     ) -> Result<bool, SmtError> {
         let code_tree = code.tree(tree);
-        let mut seen = code_tree.is_filtering_candidates.then(HashSet::new);
+        self.seen_candidates.clear();
         for node in &code_tree.candidates {
-            if seen.as_ref().is_some_and(|seen| seen.contains(node))
+            if (code_tree.is_filtering_candidates && self.seen_candidates.contains(*node))
                 || !context.enode_arena.is_cgr(*node)
             {
                 continue;
@@ -533,8 +533,8 @@ impl Interpreter {
             if context.check_canceled() || !self.execute_core(context, code, tree, *node)? {
                 return Ok(false);
             }
-            if let Some(seen) = seen.as_mut() {
-                seen.insert(*node);
+            if code_tree.is_filtering_candidates {
+                self.seen_candidates.insert(*node);
             }
         }
         Ok(true)

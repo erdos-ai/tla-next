@@ -14,6 +14,7 @@ use crate::core::mam_interpreter::Interpreter;
 use crate::util::error::SmtError;
 use crate::util::hash::{hash_u, mk_mix};
 use crate::util::ordered_map::OrderedMap;
+use crate::util::stamp_set::StampSet;
 
 /// Which of the quantifier manager's two matchers: the eager one, or the lazy one that runs in
 /// the final check.
@@ -171,6 +172,7 @@ pub struct Mam {
     r2: Option<EnodeId>,
     visited_parents: Vec<EnodeId>,
     queued_roots: Vec<EnodeId>,
+    seen_candidates: StampSet,
     label_hashes: Vec<i32>,
     trail: Vec<MamTrail>,
     trail_scopes: Vec<usize>,
@@ -823,7 +825,8 @@ impl Context {
         if code.candidates.len() < code.candidate_gc_threshold {
             return;
         }
-        let mut seen = HashSet::new();
+        let seen = &mut matcher.seen_candidates;
+        seen.clear();
         code.candidates.retain(|candidate| seen.insert(*candidate));
         if 2 * code.candidates.len() > code.candidate_gc_threshold {
             code.candidate_gc_threshold *= 2;
