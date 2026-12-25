@@ -785,3 +785,29 @@ fn reverses_the_evaluation_of_an_invariant() {
     client.request("disconnect", Json::object([]));
     check.finish(0, "3 distinct states found");
 }
+
+// Building z' marks the value of y' as a function's after the frame of z' was entered with a
+// tuple.
+#[test]
+fn shows_a_frame_as_it_was_entered() {
+    for args in [
+        &[][..],
+        &["-simulate", "num=1", "-depth", "3", "-workers", "2"],
+    ] {
+        let (_check, mut client) = Check::start("Marks.tla", "Marks.cfg", args);
+        client.breakpoints("Marks.tla", vec![Json::object([("line", Json::int(5))])]);
+        client.resume("continue");
+        let frames = client.frames();
+        let entered = frames.iter().rfind(|frame| position(frame)[0] == 10);
+        let scopes = client.scopes(entered.expect("the frame of z'"));
+        let action = &client.variables(named(&scopes, "Action"))[0];
+        let variables = client.variables(action);
+        let y = named(&variables, "y'");
+        assert_value(y, "<<5000, 6000>>");
+        assert_eq!(
+            y.get("type").and_then(Json::as_str),
+            Some("TupleValue: a tuple"),
+            "{args:?}"
+        );
+    }
+}

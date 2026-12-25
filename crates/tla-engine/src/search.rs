@@ -1848,7 +1848,7 @@ struct Search<'r, T, E = Dense> {
     trace_lists: Vec<Id>,
     is_continued: bool,
     reports_debug_states: bool,
-    debug_trace: Vec<Vec<Id>>,
+    debug_trace: Arc<[Vec<Id>]>,
     debug_generated: Vec<Vec<Id>>,
     is_dfid: bool,
     startup: Option<Vec<Id>>,
@@ -1934,7 +1934,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
             trace_lists: Vec::new(),
             is_continued: false,
             reports_debug_states: false,
-            debug_trace: Vec::new(),
+            debug_trace: Arc::default(),
             debug_generated: Vec::new(),
             is_dfid: false,
             startup: None,
@@ -2155,7 +2155,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
         }
         if let Some(debugger) = machine.debugger() {
             self.debug_generated.push(machine.current().to_vec());
-            debugger.state(&machine.store, machine.current(), &[]);
+            debugger.state(&machine.live(), machine.current(), &[]);
         }
         let one = machine.store.int(1)?;
         machine.set_slot(LEVEL_SLOT, one);
@@ -2387,7 +2387,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
             && !machine.next().contains(&UNASSIGNED)
         {
             self.debug_generated.push(machine.next().to_vec());
-            debugger.state(&machine.store, machine.next(), &self.debug_trace);
+            debugger.state(&machine.live(), machine.next(), &self.debug_trace);
         }
         if !self.is_pipelined {
             return self.check_successor(machine, context, None);
@@ -2998,8 +2998,8 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
         self.expanding_fingerprint = fingerprint.unwrap_or(0);
         if let Some(debugger) = machine.debugger() {
             self.debug_generated.clear();
-            self.debug_trace = self.states.path(self.expanding);
-            debugger.trace(&machine.store, &self.debug_trace);
+            self.debug_trace = self.states.path(self.expanding).into();
+            debugger.trace(&machine.live(), Arc::clone(&self.debug_trace));
         }
         if self.is_trace_kept {
             self.keep_trace(machine);
@@ -3147,7 +3147,7 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
             }
         }
         if let Some(debugger) = machine.debugger() {
-            debugger.generated(&machine.store, Some(&self.current), &self.debug_generated);
+            debugger.generated(&machine.live(), Some(&self.current), &self.debug_generated);
             if debugger.is_terminated() {
                 return Ok(());
             }
@@ -7038,7 +7038,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         if let Some(debugger) = machine.debugger()
             && !search.debug_generated.is_empty()
         {
-            debugger.generated(&machine.store, None, &search.debug_generated);
+            debugger.generated(&machine.live(), None, &search.debug_generated);
         }
         drop(generation);
         // Where TLCSet("exit", TRUE) ran as TLC computed the initial states, it computes them all,

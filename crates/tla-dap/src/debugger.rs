@@ -2,6 +2,7 @@
 //! answers the front end's requests, and halts the checking thread where a breakpoint or a
 //! step says to, until the front end resumes it.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -113,9 +114,85 @@ struct Breakpoint {
 struct StackEntry {
     generation: bool,
     is_state: bool,
-    frame: Frame,
+    location: Arc<Location>,
     level: Option<usize>,
-    evaluator: Option<Evaluator>,
+    content: Content,
+}
+
+/// A frame, or what the checking thread keeps of it to render it from.
+pub enum Content {
+    Drafted(Draft, Option<Evaluator>),
+    Rendered(Frame, Option<Evaluator>),
+}
+
+pub type Draft = Box<dyn Any + Send>;
+
+/// Renders on the checking thread what it drafted, before the front end can see it: every frame
+/// is rendered when the thread halts, and few frames are on the stack of a halt.
+pub trait Renderer {
+    fn frame(&self, draft: &Draft) -> (Frame, Evaluator);
+    /// The frame's evaluator alone, for a breakpoint's condition.
+    fn evaluator(&self, draft: &Draft) -> Evaluator;
+    /// The completed states below the live evaluation ([`Debugger::draft_history`]).
+    fn history(&self, draft: &Draft) -> Vec<(Frame, Evaluator)>;
+}
+
+struct Undrafted;
+
+impl Renderer for Undrafted {
+    fn frame(&self, _draft: &Draft) -> (Frame, Evaluator) {
+        unreachable!("a drafted frame without its renderer")
+    }
+
+    fn evaluator(&self, _draft: &Draft) -> Evaluator {
+        unreachable!("a drafted frame without its renderer")
+    }
+
+    fn history(&self, _draft: &Draft) -> Vec<(Frame, Evaluator)> {
+        unreachable!("a drafted history without its renderer")
+    }
+}
+
+impl StackEntry {
+    fn rendered(frame: Frame, level: Option<usize>, evaluator: Option<Evaluator>) -> Self {
+        StackEntry {
+            generation: false,
+            is_state: false,
+            location: Arc::new(frame.location.clone()),
+            level,
+            content: Content::Rendered(frame, evaluator),
+        }
+    }
+
+    fn new(location: Arc<Location>, level: Option<usize>, content: Content) -> Self {
+        StackEntry {
+            generation: false,
+            is_state: false,
+            location,
+            level,
+            content,
+        }
+    }
+
+    fn render(&mut self, renderer: &dyn Renderer) {
+        if let Content::Drafted(draft, _) = &self.content {
+            let (frame, evaluator) = renderer.frame(draft);
+            self.content = Content::Rendered(frame, Some(evaluator));
+        }
+    }
+
+    fn frame(&self) -> &Frame {
+        match &self.content {
+            Content::Rendered(frame, _) => frame,
+            Content::Drafted(..) => unreachable!("a frame read before a halt rendered it"),
+        }
+    }
+
+    fn evaluator(&self) -> Option<&Evaluator> {
+        match &self.content {
+            Content::Rendered(_, evaluator) | Content::Drafted(_, evaluator) => evaluator.as_ref(),
+        }
+    }
 }
 
 /// Evaluates in the lexically scoped state of a frame without entering the debugger.
@@ -146,6 +223,7 @@ struct State {
     generation: u64,
     stack: Vec<StackEntry>,
     history: Vec<StackEntry>,
+    drafted_history: Option<Draft>,
     generation_step: Step,
     generation_choice: Option<Choice>,
     reverse: Option<bool>,
@@ -164,6 +242,15 @@ struct State {
 }
 
 impl State {
+    fn render(&mut self, renderer: &dyn Renderer) {
+        for entry in &mut self.stack {
+            entry.render(renderer);
+        }
+        if let Some(draft) = self.drafted_history.take() {
+            self.history = history(renderer.history(&draft));
+        }
+    }
+
     fn frames(&self) -> impl Iterator<Item = &StackEntry> {
         self.stack.iter().rev().chain(self.history.iter().rev())
     }
@@ -174,6 +261,13 @@ impl State {
             Filter::Unsatisfied => self.unsatisfied_condition.as_deref(),
         }
     }
+}
+
+fn history(frames: Vec<(Frame, Evaluator)>) -> Vec<StackEntry> {
+    frames
+        .into_iter()
+        .map(|(frame, evaluator)| StackEntry::rendered(frame, None, Some(evaluator)))
+        .collect()
 }
 
 /// The debugger, shared by the thread that checks and the thread that serves the front end.
@@ -211,6 +305,7 @@ impl Debugger {
             generation: 0,
             stack: Vec::new(),
             history: Vec::new(),
+            drafted_history: None,
             generation_step: Step::Continue,
             generation_choice: None,
             reverse: None,
@@ -283,7 +378,7 @@ impl Debugger {
     /// The checking thread enters `frame`, and halts there where a step or a breakpoint says to
     /// (`TLCDebugger.pushFrame`, `haltExecution`).
     pub fn push_frame(&self, frame: Frame) {
-        self.enter(frame, None, None, false);
+        self.enter(StackEntry::rendered(frame, None, None), &Undrafted);
     }
 
     pub fn anchor(&self, entering: bool) {
@@ -314,59 +409,67 @@ impl Debugger {
 
     /// A state-level breakpoint's hit condition denotes the state's one-based trace level.
     pub fn push_frame_with(&self, frame: Frame, level: Option<usize>, evaluator: Evaluator) {
-        self.enter(frame, level, Some(evaluator), false);
+        let entry = StackEntry::rendered(frame, level, Some(evaluator));
+        self.enter(entry, &Undrafted);
+    }
+
+    /// [`Debugger::push_frame_with`] of a frame that may be rendered only where the thread halts
+    /// before it leaves the frame.
+    pub fn enter_frame(
+        &self,
+        location: Arc<Location>,
+        level: Option<usize>,
+        content: Content,
+        renderer: &dyn Renderer,
+    ) {
+        self.enter(StackEntry::new(location, level, content), renderer);
     }
 
     /// TLC skips generated-state frames when reversing.
-    pub fn push_state(&self, frame: Frame, level: usize, evaluator: Evaluator) {
-        self.enter(frame, Some(level), Some(evaluator), true);
+    pub fn enter_state(
+        &self,
+        location: Arc<Location>,
+        level: usize,
+        content: Content,
+        renderer: &dyn Renderer,
+    ) {
+        let entry = StackEntry {
+            is_state: true,
+            ..StackEntry::new(location, Some(level), content)
+        };
+        self.enter(entry, renderer);
     }
 
-    fn enter(
-        &self,
-        frame: Frame,
-        level: Option<usize>,
-        evaluator: Option<Evaluator>,
-        is_state: bool,
-    ) {
+    fn enter(&self, entry: StackEntry, renderer: &dyn Renderer) {
         let mut state = self.lock();
         let stepped = state.step == Step::In
             || state
                 .source_depth
-                .is_some_and(|depth| state.stack[depth - 1].frame.location == frame.location);
-        state.stack.push(StackEntry {
-            generation: false,
-            is_state,
-            frame,
-            level,
-            evaluator,
-        });
-        if stepped || hits_breakpoint(&state) {
-            drop(self.halt(state));
+                .is_some_and(|depth| state.stack[depth - 1].location == entry.location);
+        state.stack.push(entry);
+        if stepped || hits_breakpoint(&mut state, renderer) {
+            drop(self.halt(state, renderer));
         }
     }
 
     /// Completed states are displayed below the live evaluation and never participate in stepping.
     pub fn set_history(&self, frames: Vec<(Frame, Evaluator)>) {
-        self.lock().history = frames
-            .into_iter()
-            .map(|(frame, evaluator)| StackEntry {
-                generation: false,
-                is_state: false,
-                frame,
-                level: None,
-                evaluator: Some(evaluator),
-            })
-            .collect();
+        let mut state = self.lock();
+        state.history = history(frames);
+        state.drafted_history = None;
     }
 
-    pub fn push_generation(&self, frame: Frame, evaluator: Evaluator) {
+    /// [`Debugger::set_history`] of frames rendered only where the thread halts.
+    pub fn draft_history(&self, draft: Draft) {
+        let mut state = self.lock();
+        state.history.clear();
+        state.drafted_history = Some(draft);
+    }
+
+    pub fn push_generation(&self, location: Arc<Location>, content: Content) {
         self.lock().stack.push(StackEntry {
             generation: true,
-            is_state: false,
-            frame,
-            level: None,
-            evaluator: Some(evaluator),
+            ..StackEntry::new(location, None, content)
         });
     }
 
@@ -380,17 +483,13 @@ impl Debugger {
     }
 
     /// An unsatisfied ASSUME is inspected as an ordinary constant-level frame.
-    pub fn inspect_assumption(&self, frame: Frame, evaluator: Evaluator) {
+    pub fn inspect_assumption(&self, frame: Frame, evaluator: Evaluator, renderer: &dyn Renderer) {
         let mut state = self.lock();
         if state.halt_violations {
-            state.stack.push(StackEntry {
-                generation: false,
-                is_state: false,
-                frame,
-                evaluator: Some(evaluator),
-                level: None,
-            });
-            state = self.halt(state);
+            state
+                .stack
+                .push(StackEntry::rendered(frame, None, Some(evaluator)));
+            state = self.halt(state, renderer);
             state.stack.pop();
             state.source_depth = None;
         }
@@ -403,9 +502,10 @@ impl Debugger {
     /// Stops in a rejected candidate or a completed generation if the selected condition holds.
     pub fn inspect_filtered(
         &self,
-        frame: Frame,
+        frame: impl FnOnce() -> Frame,
         filter: Filter,
         evaluator: Evaluator,
+        renderer: &dyn Renderer,
         matches: impl FnOnce(&str) -> bool,
     ) -> Choice {
         let mut state = self.lock();
@@ -423,10 +523,7 @@ impl Debugger {
         };
         state.stack.push(StackEntry {
             generation,
-            is_state: false,
-            frame,
-            level: None,
-            evaluator: Some(evaluator),
+            ..StackEntry::rendered(frame(), None, Some(evaluator))
         });
         if generation {
             state.inspecting_generation = true;
@@ -435,7 +532,7 @@ impl Debugger {
             step_back_capability(&mut state, false);
         }
         state.inspecting_unsatisfied = !generation;
-        state = self.halt(state);
+        state = self.halt(state, renderer);
         state.inspecting_unsatisfied = false;
         if generation {
             state.inspecting_generation = false;
@@ -449,22 +546,27 @@ impl Debugger {
                 .take()
                 .unwrap_or(Choice::Step(state.generation_step))
         } else {
-            self.pop(state);
+            self.pop(state, renderer);
             Choice::Step(Step::Continue)
         }
     }
 
     /// The checking thread leaves the frame it entered last.
     pub fn pop_frame(&self) {
-        self.pop(self.lock());
+        self.pop_drafted(&Undrafted);
     }
 
-    fn pop(&self, mut state: MutexGuard<'_, State>) {
+    /// [`Debugger::pop_frame`] where frames or the history may still be drafts.
+    pub fn pop_drafted(&self, renderer: &dyn Renderer) {
+        self.pop(self.lock(), renderer);
+    }
+
+    fn pop(&self, mut state: MutexGuard<'_, State>, renderer: &dyn Renderer) {
         if state.source_depth == Some(state.stack.len()) {
             state.source_depth = None;
             state.step = Step::In;
             state.exiting = true;
-            state = self.halt(state);
+            state = self.halt(state, renderer);
             state.exiting = false;
         }
         state.stack.pop();
@@ -474,26 +576,34 @@ impl Debugger {
     /// halts there where the front end asked it to (`pushExceptionFrame`,
     /// `markInvariantViolatedFrame`).
     pub fn push_violation(&self, frame: Frame, is_invariant: bool) {
-        self.violation(frame, is_invariant, None);
+        self.violation(frame, is_invariant, None, &Undrafted);
     }
 
-    pub fn push_violation_with(&self, frame: Frame, is_invariant: bool, evaluator: Evaluator) {
-        self.violation(frame, is_invariant, Some(evaluator));
+    pub fn push_violation_with(
+        &self,
+        frame: Frame,
+        is_invariant: bool,
+        evaluator: Evaluator,
+        renderer: &dyn Renderer,
+    ) {
+        self.violation(frame, is_invariant, Some(evaluator), renderer);
     }
 
-    fn violation(&self, frame: Frame, is_invariant: bool, evaluator: Option<Evaluator>) {
+    fn violation(
+        &self,
+        frame: Frame,
+        is_invariant: bool,
+        evaluator: Option<Evaluator>,
+        renderer: &dyn Renderer,
+    ) {
         let mut state = self.lock();
         let message = frame.exception.clone().unwrap_or_default();
         let location = frame.location.clone();
         let path = frame.path.clone();
         let level = state.stack.last().and_then(|entry| entry.level);
-        state.stack.push(StackEntry {
-            generation: false,
-            is_state: false,
-            frame,
-            level,
-            evaluator,
-        });
+        state
+            .stack
+            .push(StackEntry::rendered(frame, level, evaluator));
         if state.out.is_some() {
             send_event(
                 &mut state,
@@ -513,14 +623,19 @@ impl Debugger {
             state.halt_exceptions
         };
         if halt {
-            drop(self.halt(state));
+            drop(self.halt(state, renderer));
         }
     }
 
-    fn halt<'a>(&self, mut state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+    fn halt<'a>(
+        &self,
+        mut state: MutexGuard<'a, State>,
+        renderer: &dyn Renderer,
+    ) -> MutexGuard<'a, State> {
+        state.render(renderer);
         let top = state.stack.last();
         let mut body = Json::object([]);
-        match top.and_then(|entry| entry.frame.exception.as_deref()) {
+        match top.and_then(|entry| entry.frame().exception.as_deref()) {
             Some(text) => {
                 body.push("reason", Json::str("exception"));
                 body.push("threadId", Json::int(THREAD_ID));
@@ -957,34 +1072,35 @@ fn set_breakpoints(state: &mut State, arguments: &Json) -> Json {
 
 /// Whether the newest frame is at a breakpoint the front end set, where no frame below it is
 /// at that breakpoint already, so that a breakpoint halts once per expression it marks.
-fn hits_breakpoint(state: &State) -> bool {
-    let Some((entry, ancestors)) = state.stack.split_last() else {
+fn hits_breakpoint(state: &mut State, renderer: &dyn Renderer) -> bool {
+    let Some((entry, ancestors)) = state.stack.split_last_mut() else {
         return false;
     };
-    let module = &entry.frame.location.module;
-    let Some(set) = state.breakpoints.get(module) else {
+    let module = entry.location.module.clone();
+    let Some(set) = state.breakpoints.get(&module) else {
         return false;
     };
     set.iter().any(|bp| {
-        let matches = |entry: &StackEntry| {
-            let frame = &entry.frame;
-            let loc = &frame.location;
-            loc.module == *module
+        let matches = |entry: &mut StackEntry| {
+            let loc = &entry.location;
+            loc.module == module
                 && loc.begin_line == bp.line
                 && bp.column.is_none_or(|column| column <= loc.begin_column)
                 && entry.level.is_none_or(|level| level >= bp.hit_condition)
                 && bp.condition.as_deref().is_none_or(|condition| {
+                    if let Content::Drafted(draft, evaluator @ None) = &mut entry.content {
+                        *evaluator = Some(renderer.evaluator(draft));
+                    }
                     // TLC only suppresses the breakpoint for a successfully evaluated FALSE.
                     !entry
-                        .evaluator
-                        .as_ref()
+                        .evaluator()
                         .and_then(|eval| eval(condition))
                         .is_some_and(|v| v.type_name.starts_with("BoolValue") && v.value == "FALSE")
                 })
         };
         matches(entry)
             && !ancestors
-                .iter()
+                .iter_mut()
                 .any(|ancestor| !ancestor.generation && matches(ancestor))
     })
 }
@@ -1003,7 +1119,7 @@ fn number_halt(state: &mut State) {
         let mut scopes = Vec::new();
         let historical = index >= state.stack.len();
         let mut history_state = 0;
-        for scope in &entry.frame.scopes {
+        for scope in &entry.frame().scopes {
             let reference = number_variables(&scope.variables, &mut next, &mut state.references);
             scopes.push(reference);
             if historical {
@@ -1079,7 +1195,7 @@ fn stack_trace(state: &State, arguments: &Json) -> Json {
         .skip(from)
         .take(to - from)
         .map(|(entry, id)| {
-            let frame = &entry.frame;
+            let frame = entry.frame();
             let exiting = state.exiting && state.frame_ids.first() == Some(id);
             let name = if exiting {
                 format!("Exit: {}", frame.name)
@@ -1119,7 +1235,7 @@ fn constant_reference(state: &mut State) -> Option<i64> {
     }
     let mut all = state
         .frames()
-        .flat_map(|entry| &entry.frame.scopes)
+        .flat_map(|entry| &entry.frame().scopes)
         .filter(|scope| scope.name == "Constants")
         .max_by_key(|scope| scope.variables.len())
         .map_or_else(Vec::new, |scope| scope.variables.clone());
@@ -1146,7 +1262,7 @@ fn scopes(state: &mut State, arguments: &Json) -> Json {
         return Json::object([]);
     };
     let constants = constant_reference(state);
-    let frame = &state.frames().nth(index).unwrap().frame;
+    let frame = state.frames().nth(index).unwrap().frame();
     let mut scopes: Vec<_> = frame
         .scopes
         .iter()
@@ -1230,6 +1346,9 @@ fn evaluate(state: &mut State, arguments: &Json) -> Json {
     if !hover && !matches!(context, Some("watch" | "repl" | "clipboard")) {
         return body;
     }
+    if !state.halted {
+        return body;
+    }
     let id = arguments.get("frameId").and_then(Json::as_i64);
     let Some(index) = state.frame_ids.iter().position(|f| Some(*f) == id) else {
         return body;
@@ -1237,7 +1356,7 @@ fn evaluate(state: &mut State, arguments: &Json) -> Json {
     let result = state
         .frames()
         .nth(index)
-        .and_then(|entry| entry.evaluator.as_ref())
+        .and_then(StackEntry::evaluator)
         .and_then(|eval| eval(expression));
     if let Some(variable) = result {
         let reference = if variable.children.is_empty() {
@@ -1309,7 +1428,7 @@ fn irreversible(state: &State) -> Option<&'static str> {
     } else if state
         .stack
         .last()
-        .is_some_and(|entry| entry.frame.exception.is_some())
+        .is_some_and(|entry| entry.frame().exception.is_some())
     {
         Some("reversing from a violation or an evaluation error")
     } else {
@@ -1318,7 +1437,7 @@ fn irreversible(state: &State) -> Option<&'static str> {
 }
 
 fn generated_state(state: &State, reference: i64) -> Option<Choice> {
-    let frame = &state.stack.last()?.frame;
+    let frame = state.stack.last()?.frame();
     frame
         .scopes
         .iter()

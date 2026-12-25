@@ -1,5 +1,6 @@
 //! Evaluation events emitted by programs compiled for an attached debugger.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use tla_ir::NodeId;
@@ -21,6 +22,122 @@ pub struct Frame<'a> {
     pub level: Option<usize>,
 }
 
+/// What an evaluation sees as it enters an expression, by the ids of its values, to show as a
+/// [`Frame`] while it is still in the expression: a store only adds values, so the ids stay.
+pub struct Captured {
+    site: Option<Arc<Site>>,
+    pub is_init: bool,
+    is_action: bool,
+    pub level: Option<usize>,
+    current: Vec<Id>,
+    next: Vec<Id>,
+    slots: Vec<Id>,
+    marks: usize,
+    is_settled: bool,
+}
+
+impl Captured {
+    /// Whether [`Live::show`] shows the same whenever it is asked while the evaluation is still
+    /// in the expression. Otherwise it is to be shown at once.
+    pub fn is_settled(&self) -> bool {
+        self.is_settled
+    }
+
+    fn frame<'a>(
+        &'a self,
+        store: &'a Store,
+        locals: &'a [(String, Id)],
+        constants: &'a [(String, Id)],
+    ) -> Frame<'a> {
+        Frame {
+            store,
+            current: &self.current,
+            next: &self.next,
+            locals,
+            constants,
+            is_init: self.is_init,
+            is_action: self.is_action,
+            level: self.level,
+        }
+    }
+}
+
+/// The machine at a debugger event, on its own thread.
+pub struct Live<'a, 'p> {
+    machine: &'a Machine<'p>,
+    snapshot: Cell<Option<(usize, Store)>>,
+}
+
+impl Live<'_, '_> {
+    pub fn store(&self) -> &Store {
+        &self.machine.store
+    }
+
+    /// Whether the store tells what it marked of its values, for [`Live::with_marks`].
+    pub fn counts_marks(&self) -> bool {
+        !self.machine.store.is_overlay()
+    }
+
+    pub fn constants(&self) -> &[(String, Id)] {
+        &self.machine.debug_constants
+    }
+
+    /// Runs `show` with the store's values marked as they were at `marks` ([`Store::mark_count`]).
+    pub fn with_marks<T>(&self, marks: usize, show: impl FnOnce(&Store) -> T) -> T {
+        let store = &self.machine.store;
+        if store.mark_count() == marks {
+            return show(store);
+        }
+        let kept = self.snapshot.take().filter(|(count, _)| *count == marks);
+        let (_, snapshot) = kept.unwrap_or_else(|| (marks, store.snapshot_at(marks)));
+        let shown = show(&snapshot);
+        self.snapshot.set(Some((marks, snapshot)));
+        shown
+    }
+
+    pub fn show<T>(&self, captured: &Captured, show: impl FnOnce(&Frame<'_>) -> T) -> T {
+        let machine = self.machine;
+        let bindings = captured
+            .site
+            .as_ref()
+            .map_or(&[][..], |site| &site.bindings);
+        let mut scratch = None;
+        let mut locals = Vec::with_capacity(bindings.len());
+        for (name, binding) in bindings {
+            let value = match binding {
+                Binding::Slot(slot) => captured.slots.get(*slot as usize).copied(),
+                Binding::Current(slot) => captured.current.get(*slot as usize).copied(),
+                Binding::Next(slot) => captured.next.get(*slot as usize).copied(),
+                Binding::Value(id) => Some(*id),
+                Binding::Computed { eval, .. } => {
+                    let scratch = scratch.get_or_insert_with(|| {
+                        let store = machine.store.snapshot_at(captured.marks);
+                        let mut scratch = Machine::new(machine.program, store);
+                        scratch.disable_debugger();
+                        scratch.debug_constants.clone_from(&machine.debug_constants);
+                        scratch.cur.clone_from(&captured.current);
+                        scratch.next.clone_from(&captured.next);
+                        scratch.locals.clone_from(&captured.slots);
+                        scratch
+                    });
+                    eval(scratch).ok()
+                }
+            };
+            if let Some(value) = value.filter(|&id| id != UNASSIGNED) {
+                locals.push((name.clone(), value));
+            }
+        }
+        match &scratch {
+            Some(scratch) => {
+                show(&captured.frame(&scratch.store, &locals, &machine.debug_constants))
+            }
+            None => self.with_marks(captured.marks, |store| {
+                show(&captured.frame(store, &locals, &machine.debug_constants))
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GenerationStep {
     Continue,
@@ -33,23 +150,23 @@ pub enum GenerationStep {
 pub(crate) const RESET: &str = "the debugger reversed the evaluation";
 
 pub trait Observer: Send + Sync {
-    fn begin_generation(&self, frame: &Frame<'_>);
+    fn begin_generation(&self, live: &Live<'_, '_>, captured: Captured);
     fn end_generation(&self);
-    fn enter(&self, node: NodeId, frame: &Frame<'_>);
-    fn exit(&self);
-    fn exception(&self, node: NodeId, frame: &Frame<'_>, message: &str);
-    fn violation(&self, node: NodeId, frame: &Frame<'_>, message: &str);
+    fn enter(&self, node: NodeId, live: &Live<'_, '_>, captured: Captured);
+    fn exit(&self, live: &Live<'_, '_>);
+    fn exception(&self, node: NodeId, live: &Live<'_, '_>, captured: Captured, message: &str);
+    fn violation(&self, node: NodeId, live: &Live<'_, '_>, captured: Captured, message: &str);
     fn is_terminated(&self) -> bool;
-    fn assumption(&self, node: NodeId, frame: &Frame<'_>);
-    fn unsatisfied(&self, node: NodeId, frame: &Frame<'_>);
+    fn assumption(&self, node: NodeId, live: &Live<'_, '_>, captured: Captured);
+    fn unsatisfied(&self, node: NodeId, live: &Live<'_, '_>, captured: Captured);
     fn generated(
         &self,
-        store: &Store,
+        live: &Live<'_, '_>,
         predecessor: Option<&[Id]>,
         states: &[Vec<Id>],
     ) -> GenerationStep;
-    fn trace(&self, store: &Store, states: &[Vec<Id>]);
-    fn state(&self, store: &Store, state: &[Id], predecessors: &[Vec<Id>]);
+    fn trace(&self, live: &Live<'_, '_>, states: Arc<[Vec<Id>]>);
+    fn state(&self, live: &Live<'_, '_>, state: &[Id], predecessors: &[Vec<Id>]);
     fn anchor(&self, entering: bool);
     fn is_resetting(&self) -> bool;
     fn reset_reached(&self) -> bool;
@@ -61,7 +178,11 @@ pub(crate) enum Binding {
     Current(u32),
     Next(u32),
     Value(Id),
-    Computed(Eval),
+    Computed {
+        eval: Eval,
+        /// Whether it may make a string, which it does by what texts the store holds by then.
+        makes_text: bool,
+    },
 }
 
 pub(crate) struct Site {
@@ -125,7 +246,7 @@ impl Machine<'_> {
 
     pub(crate) fn begin_generation(&self, is_init: bool) -> Option<Generation> {
         let observer = self.active_observer()?;
-        observer.begin_generation(&self.debug_frame(is_init, !is_init, &[]));
+        observer.begin_generation(&self.live(), self.capture(is_init, !is_init, None));
         Some(Generation(Arc::clone(observer)))
     }
 
@@ -134,19 +255,17 @@ impl Machine<'_> {
         self.debug_disabled = true;
     }
 
-    fn debug_frame<'a>(
-        &'a self,
-        is_init: bool,
-        is_action: bool,
-        locals: &'a [(String, Id)],
-    ) -> Frame<'a> {
+    pub(crate) fn live(&self) -> Live<'_, '_> {
+        Live {
+            machine: self,
+            snapshot: Cell::new(None),
+        }
+    }
+
+    fn capture(&self, is_init: bool, is_action: bool, site: Option<&Arc<Site>>) -> Captured {
         let level = self.locals[LEVEL_SLOT as usize];
-        Frame {
-            store: &self.store,
-            current: &self.cur,
-            next: &self.next,
-            locals,
-            constants: &self.debug_constants,
+        Captured {
+            site: site.cloned(),
             is_init,
             is_action,
             level: if is_init {
@@ -157,42 +276,32 @@ impl Machine<'_> {
                     .flatten()
                     .map(|level| level + usize::from(is_action))
             },
+            current: self.cur.clone(),
+            next: self.next.clone(),
+            slots: self.locals.clone(),
+            marks: self.store.mark_count(),
+            is_settled: !self.store.is_overlay()
+                && !site.is_some_and(|site| {
+                    site.bindings.iter().any(|(_, binding)| {
+                        matches!(
+                            binding,
+                            Binding::Computed {
+                                makes_text: true,
+                                ..
+                            }
+                        )
+                    })
+                }),
         }
     }
 
-    fn inspect(&self, site: &Site, show: impl FnOnce(&Frame<'_>)) {
-        let mut scratch = None;
-        let mut locals = Vec::with_capacity(site.bindings.len());
-        for (name, binding) in &site.bindings {
-            let value = match binding {
-                Binding::Slot(slot) => self.locals.get(*slot as usize).copied(),
-                Binding::Current(slot) => self.cur.get(*slot as usize).copied(),
-                Binding::Next(slot) => self.next.get(*slot as usize).copied(),
-                Binding::Value(id) => Some(*id),
-                Binding::Computed(eval) => {
-                    let scratch = scratch.get_or_insert_with(|| {
-                        let mut machine = Machine::new(self.program, self.store.snapshot());
-                        machine.disable_debugger();
-                        machine.debug_constants.clone_from(&self.debug_constants);
-                        machine.cur.clone_from(&self.cur);
-                        machine.next.clone_from(&self.next);
-                        machine.locals.clone_from(&self.locals);
-                        machine
-                    });
-                    eval(scratch).ok()
-                }
-            };
-            if let Some(value) = value.filter(|&id| id != UNASSIGNED) {
-                locals.push((name.clone(), value));
-            }
-        }
-        let machine = scratch.as_ref().unwrap_or(self);
-        show(&machine.debug_frame(site.is_init, site.is_action, &locals));
+    fn capture_site(&self, site: &Arc<Site>) -> Captured {
+        self.capture(site.is_init, site.is_action, Some(site))
     }
 
-    pub(crate) fn debug_unsatisfied(&self, site: &Site) {
+    pub(crate) fn debug_unsatisfied(&self, site: &Arc<Site>) {
         if let Some(observer) = self.debugger() {
-            self.inspect(site, |frame| observer.unsatisfied(site.node, frame));
+            observer.unsatisfied(site.node, &self.live(), self.capture_site(site));
         }
     }
 
@@ -221,7 +330,7 @@ impl Machine<'_> {
 
     pub(crate) fn with_debug_frame<T>(
         &mut self,
-        site: &Site,
+        site: &Arc<Site>,
         mut run: impl FnMut(&mut Self) -> Outcome<T>,
     ) -> Outcome<T> {
         let Some(observer) = self
@@ -237,7 +346,7 @@ impl Machine<'_> {
         }
         let saved = Saved::of(self);
         loop {
-            self.inspect(site, |frame| observer.enter(site.node, frame));
+            observer.enter(site.node, &self.live(), self.capture_site(site));
             let outer = self.debug_node.replace(site.node);
             self.debug_exception = false;
             let result = if observer.is_resetting() {
@@ -249,10 +358,10 @@ impl Machine<'_> {
                 && !self.debug_exception
                 && crate::search::is_noted_failure(error.0)
             {
-                self.inspect(site, |frame| observer.exception(site.node, frame, error.0));
+                observer.exception(site.node, &self.live(), self.capture_site(site), error.0);
                 self.debug_exception = true;
             }
-            observer.exit();
+            observer.exit(&self.live());
             self.debug_node = outer;
             if !observer.is_resetting() {
                 return result;
@@ -274,7 +383,7 @@ impl Machine<'_> {
 
     pub(crate) fn debug_assumption(&self, node: NodeId) {
         if let Some(observer) = self.debugger() {
-            observer.assumption(node, &self.debug_frame(false, false, &[]));
+            observer.assumption(node, &self.live(), self.capture(false, false, None));
         }
     }
 
@@ -285,7 +394,8 @@ impl Machine<'_> {
 
     fn report_violation(&mut self, node: NodeId, is_init: bool, is_action: bool, message: &str) {
         if let Some(observer) = self.debugger() {
-            observer.violation(node, &self.debug_frame(is_init, is_action, &[]), message);
+            let captured = self.capture(is_init, is_action, None);
+            observer.violation(node, &self.live(), captured, message);
             self.debug_exception = true;
         }
     }
