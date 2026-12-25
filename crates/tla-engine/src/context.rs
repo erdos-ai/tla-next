@@ -49,6 +49,7 @@ pub(crate) struct DebugSites {
 pub struct EngineContext {
     pub(crate) debug_sites: Option<DebugSites>,
     pub width: usize,
+    pub live: tla_live::Formula,
     /// Whether the search reads TLC's diameter, which the native checker doesn't follow: it
     /// stops once TLC has started, as an assumption may stop TLC first.
     pub is_diameter_searched: bool,
@@ -1965,6 +1966,7 @@ impl EngineContext {
             initial_predicates,
             view,
             atoms,
+            live: tla_live::Formula::new(crate::search::to_terms(&model.live_formula)),
             is_live_printing,
             is_live_registered,
             diameter_atoms,
