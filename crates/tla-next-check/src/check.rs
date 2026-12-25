@@ -7590,6 +7590,22 @@ IsSimpleCycle(S, r) ==
     }
 
     #[test]
+    fn keys_an_expression_by_a_name_it_reads_behind_a_condition() {
+        // Evaluating V takes 90 calls no table keeps, in each of 1,515 states, and b has two
+        // values.
+        let ir = lower(
+            "Behind",
+            "---- MODULE Behind ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nSm(p, q) == Cardinality({k \\in 1..4 : k * k = p + q})\nV == LET b == Sm(x + y, z) % 2\n     IN Cardinality({k \\in 1..3 : k < 5 /\\ Long(30, k, b, k, k, k, k) > 2})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 3 /\\ z' = (z + 1) % 101\nInv == V < 8\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        let settings = Settings {
+            test_evaluations: Some(5_000),
+            ..Settings::default()
+        };
+        get_found(&ir, &settings);
+    }
+
+    #[test]
     fn computes_no_name_for_a_key_that_its_expression_may_leave_unread() {
         // Each evaluation of b takes 2,001 calls, in each of the states, and no state reads it.
         for first in ["Dep(x, y)", "(x * 3 + y) % 7"] {
