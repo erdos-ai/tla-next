@@ -4,10 +4,10 @@ use std::rc::Rc;
 
 use crate::errors::{ObligationError, Result};
 use crate::expression::{
-    Bound, BoundDomain, Builtin, DefnCore, ExceptPoint, Expr, ExprCore, Hyp, HypCore,
-    IdentityCache, Level, Scope, ScopeRef, adjoin, adjoin_all, get_bound_fresh, get_bounded_fresh,
-    get_fresh, get_local_defn, get_param_fresh, get_scope_at, hyp, is_builtin_apply,
-    map_accumulate,
+    Bound, BoundDomain, Builtin, ContextMap, DefnCore, ExceptPoint, Expr, ExprCore, Hyp, HypCore,
+    IdentityCache, Level, Scope, ScopeRef, Sequent, adjoin, adjoin_all, get_bound_fresh,
+    get_bounded_fresh, get_fresh, get_local_defn, get_param_fresh, get_scope_at, hyp,
+    is_builtin_apply, map_accumulate,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,12 +87,34 @@ fn combine_levels(infos: &[LevelInfo]) -> LevelInfo {
     }
 }
 
+type ContextStep = fn(&ScopeRef, &Hyp, &Hyp) -> Result<(ScopeRef, Option<Hyp>)>;
+
 thread_local! {
     static HYP_LEVELS: RefCell<IdentityCache<Scope, LevelInfo>> =
         RefCell::new(IdentityCache::new());
+
+    // One scope per prefix of the context, so that HYP_LEVELS holds for every obligation.
+    static CONTEXT_LEVELS: RefCell<ContextMap<ScopeRef, ContextStep>> =
+        RefCell::new(ContextMap::new(None, |scope, hyp, _| {
+            let next = adjoin(scope, hyp);
+            if let Some(next) = &next {
+                get_hyp_level(next)?;
+            }
+            Ok((next, None))
+        }));
+}
+
+/// Raises what `get_level_info` of the sequent does.
+pub fn check_sequent_levels(sequent: &Sequent) -> Result<()> {
+    let scope = CONTEXT_LEVELS
+        .with(|contexts| contexts.borrow_mut().map(&sequent.context, None))?
+        .state;
+    get_level_info(&scope, &sequent.active)?;
+    Ok(())
 }
 
 pub(crate) fn reset_caches() {
+    CONTEXT_LEVELS.with(|contexts| contexts.borrow_mut().clear());
     HYP_LEVELS.with(|cache| *cache.borrow_mut() = IdentityCache::new());
 }
 
@@ -411,8 +433,8 @@ fn get_binder_level(
 mod tests {
     use super::*;
     use crate::expression::{
-        Bound, CaseArm, Defn, ExceptSpec, Field, Hyp, Param, ParenForm, Quantifier, Sequent, Time,
-        Visibility, WhereDefined, expr,
+        Bound, CaseArm, Defn, ExceptSpec, Field, Hyp, Param, ParenForm, Quantifier, Time,
+        Visibility, WhereDefined, expr, exprify_sequent,
     };
     use crate::expression::{Bullet, Fairness, Modal};
     use crate::pragma::OldMethod;
@@ -959,5 +981,57 @@ mod tests {
         ]
         .map(level_number);
         assert_eq!(numbers, [0, 1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn checks_a_sequent_as_its_level_would() {
+        let unary = apply(lambda(&["p"], ix(1)), Vec::new());
+        let assertion = expr(ExprCore::At { is_except: true });
+        let hidden = |expression: &Expr| {
+            hyp(HypCore::Fact {
+                expression: expression.clone(),
+                visibility: Visibility::Hidden,
+                time: Time::Now,
+                use_location: None,
+            })
+        };
+        let shared = vec![get_fresh("x", Level::State, 0), hidden(&prime(ix(1)))];
+        let (arity, asserted) = (hidden(&unary), hidden(&assertion));
+        let extended = |hyps: &[&Hyp]| {
+            shared
+                .iter()
+                .chain(hyps.iter().copied())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let contexts = [
+            Vec::new(),
+            shared.clone(),
+            extended(&[&arity]),
+            extended(&[&asserted]),
+            extended(&[&arity, &asserted]),
+            extended(&[&asserted, &arity]),
+            shared.clone(),
+        ];
+        let mut raised = Vec::new();
+        for context in &contexts {
+            for active in [&internal(Builtin::TRUE), &unary, &assertion] {
+                let sequent = Sequent {
+                    context: context.clone(),
+                    active: active.clone(),
+                };
+                let expected = get_level_info(&None, &exprify_sequent(&sequent)).map(|_| ());
+                for _ in 0..2 {
+                    assert_eq!(
+                        format!("{:?}", check_sequent_levels(&sequent)),
+                        format!("{expected:?}")
+                    );
+                }
+                raised.extend(expected.err().map(|error| error.message().to_owned()));
+            }
+        }
+        raised.sort();
+        raised.dedup();
+        assert_eq!(raised.len(), 2, "{raised:?}");
     }
 }
