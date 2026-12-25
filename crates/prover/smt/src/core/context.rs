@@ -1,8 +1,9 @@
 //! Ported from Z3 (src/smt/smt_context.cpp), MIT license, see z3-license.txt.
 
-use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::rc::Rc;
+
+use prove_decide::{IntMap, IntSet};
 
 use crate::core::asserted_formulas::AssertedFormulas;
 use crate::core::ast::{
@@ -186,12 +187,12 @@ pub struct Context {
     pub(crate) eq_propagation_queue: Vec<NewEq>,
     /// The context's live nodes, in the order they were made.
     pub enodes: Vec<EnodeId>,
-    pub(crate) decl2enodes: HashMap<Decl, Vec<EnodeId>>,
+    pub(crate) decl2enodes: IntMap<Decl, Vec<EnodeId>>,
     pub true_enode: EnodeId,
     pub(crate) is_diseq_tmp: Expr,
     pub false_enode: EnodeId,
     pub(crate) generation: u32,
-    pub(crate) cached_generation: HashMap<Expr, u32>,
+    pub(crate) cached_generation: IntMap<Expr, u32>,
     pub(crate) random_seed: u32,
     pub is_searching: bool,
     pub theory: Option<TheoryLra>,
@@ -216,8 +217,8 @@ pub struct Context {
     is_phase_cache_on: bool,
     phase_counter: u32,
     final_check_index: u32,
-    r1_parent_generations: HashMap<EnodeId, u32>,
-    erased_generations: HashMap<EnodeId, u32>,
+    r1_parent_generations: IntMap<EnodeId, u32>,
+    erased_generations: IntMap<EnodeId, u32>,
     last_search_failure: SearchFailure,
     model_state: ModelState,
 }
@@ -358,12 +359,12 @@ impl Context {
             conflict: None,
             eq_propagation_queue: Vec::new(),
             enodes: Vec::new(),
-            decl2enodes: HashMap::new(),
+            decl2enodes: IntMap::default(),
             true_enode: 0,
             is_diseq_tmp: -1,
             false_enode: 0,
             generation: 0,
-            cached_generation: HashMap::new(),
+            cached_generation: IntMap::default(),
             random_seed: 0,
             is_searching: false,
             theory: None,
@@ -388,8 +389,8 @@ impl Context {
             is_phase_cache_on: true,
             phase_counter: 0,
             final_check_index: 0,
-            r1_parent_generations: HashMap::new(),
-            erased_generations: HashMap::new(),
+            r1_parent_generations: IntMap::default(),
+            erased_generations: IntMap::default(),
             last_search_failure: SearchFailure::Ok,
             model_state: ModelState::None,
         };
@@ -1274,7 +1275,7 @@ impl Context {
         &mut self,
         expr: Expr,
         new_level: u32,
-        visited: &mut HashSet<Expr>,
+        visited: &mut IntSet<Expr>,
     ) -> Result<(), SmtError> {
         let mut todo = vec![expr];
         while let Some(current) = todo.pop() {
@@ -1309,7 +1310,7 @@ impl Context {
         &mut self,
         literals: &[Literal],
         new_level: u32,
-        visited: &mut HashSet<Expr>,
+        visited: &mut IntSet<Expr>,
     ) -> Result<(), SmtError> {
         for literal in literals {
             let bool_var = get_var(*literal);
@@ -1327,7 +1328,7 @@ impl Context {
     fn cache_generation(
         &mut self,
         new_level: u32,
-        visited: &mut HashSet<Expr>,
+        visited: &mut IntSet<Expr>,
     ) -> Result<(), SmtError> {
         let limit = i64::from(self.scope_level).min(self.clauses_to_reinit.len() as i64 - 1);
         let mut level = i64::from(new_level);
@@ -1358,7 +1359,7 @@ impl Context {
     fn pop_scope_core(
         &mut self,
         num_scopes: u32,
-        visited: &mut HashSet<Expr>,
+        visited: &mut IntSet<Expr>,
     ) -> Result<u32, SmtError> {
         let new_level = self.scope_level - num_scopes;
         self.cache_generation(new_level, visited)?;
@@ -1403,7 +1404,7 @@ impl Context {
     }
 
     fn pop_scope(&mut self, num_scopes: u32) -> Result<(), SmtError> {
-        self.pop_scope_core(num_scopes, &mut HashSet::new())?;
+        self.pop_scope_core(num_scopes, &mut IntSet::default())?;
         self.cached_generation.clear();
         Ok(())
     }
@@ -1586,7 +1587,7 @@ impl Context {
         let new_level = self.conflict_resolution.new_scope_level;
         let mut literals = mem::take(&mut self.conflict_resolution.lemma);
         let atoms = self.conflict_resolution.lemma_atoms.items.clone();
-        let mut visited = HashSet::new();
+        let mut visited = IntSet::default();
         if self.conflict_resolution.lemma_iscope_level > new_level {
             self.cache_generation_of_literals(&literals, new_level, &mut visited)?;
         }

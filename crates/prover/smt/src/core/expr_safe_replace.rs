@@ -1,6 +1,8 @@
 //! Ported from Z3 (src/ast/rewriter/expr_safe_replace.cpp), MIT license.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+
+use prove_decide::IntMap;
 
 use crate::core::ast::{AstManager, Expr, KIND_APP, KIND_VAR, QuantifierData};
 use crate::core::ref_vector::RefVector;
@@ -13,7 +15,7 @@ pub struct ExprSafeReplace {
     pub sources: RefVector,
     pub targets: RefVector,
     refs: RefVector,
-    cache: HashMap<Expr, Expr>,
+    cache: IntMap<Expr, Expr>,
 }
 
 struct Scope {

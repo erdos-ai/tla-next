@@ -1,13 +1,13 @@
 //! Ported from Z3 4.8.9 (src/ast/rewriter/bool_rewriter.cpp), MIT license.
 
 use super::{
-    AstManager, Expr, HashSet, LastResult, OP_EQ, OP_ITE, OP_OR, SORT_BOOL, SmtError, ThRewriterCfg,
+    AstManager, Expr, IntSet, LastResult, OP_EQ, OP_ITE, OP_OR, SORT_BOOL, SmtError, ThRewriterCfg,
 };
 
 #[derive(Default)]
 struct Literals {
-    positive: HashSet<Expr>,
-    negative: HashSet<Expr>,
+    positive: IntSet<Expr>,
+    negative: IntSet<Expr>,
 }
 
 impl Literals {

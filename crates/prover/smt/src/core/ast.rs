@@ -2,9 +2,10 @@
 
 pub(crate) mod pinned_hash;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 
+use prove_decide::{IntMap, IntSet};
 use prove_num::{Int, Rational};
 
 use crate::core::flat_literals::FlatLiterals;
@@ -373,7 +374,7 @@ pub struct AstManager {
     pub has_quantifier_flags: Vec<u8>,
     pub depths: Vec<i32>,
     pub hashes: Vec<u32>,
-    pub quantifiers: HashMap<Expr, QuantifierData>,
+    pub quantifiers: IntMap<Expr, QuantifierData>,
     pub flat_literals: FlatLiterals,
     pub func_decls: Vec<FuncDecl>,
     rem_decl: Option<Decl>,
@@ -397,7 +398,7 @@ pub struct AstManager {
     signature_decls: HashMap<SignatureKey, SignatureDecl>,
     decl_ref_counts: Vec<Option<i32>>,
     pub macros: ObjMap<Expr>,
-    deleted_decls: HashSet<Decl>,
+    deleted_decls: IntSet<Decl>,
     fresh_id: u64,
     // Z3's id of each expression, which orders Z3's sorts. Like Z3, the manager counts references and
     // gives the id of a deleted expression to the next expression it creates, so its ids follow
@@ -445,7 +446,7 @@ impl AstManager {
             has_quantifier_flags: Vec::new(),
             depths: Vec::new(),
             hashes: Vec::new(),
-            quantifiers: HashMap::new(),
+            quantifiers: IntMap::default(),
             flat_literals: FlatLiterals::new(),
             func_decls: Vec::new(),
             rem_decl: None,
@@ -479,7 +480,7 @@ impl AstManager {
             signature_decls: HashMap::new(),
             decl_ref_counts: Vec::new(),
             macros: ObjMap::new(),
-            deleted_decls: HashSet::new(),
+            deleted_decls: IntSet::default(),
             fresh_id: 0,
             ids: Vec::new(),
             ref_counts: Vec::new(),
@@ -1729,7 +1730,7 @@ impl AstManager {
     }
 
     fn some_subterm(&self, expr: Expr, predicate: impl Fn(Expr) -> bool) -> bool {
-        let mut visited = HashSet::new();
+        let mut visited = IntSet::default();
         let mut todo = vec![expr];
         while let Some(current) = todo.pop() {
             if !visited.insert(current) {

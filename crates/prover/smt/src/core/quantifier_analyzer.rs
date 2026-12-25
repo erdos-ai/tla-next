@@ -1,7 +1,7 @@
 //! Ported from Z3 (src/smt/smt_model_finder.cpp, src/ast/macros/quantifier_macro_info.cpp), MIT
 //! license.
 
-use std::collections::HashSet;
+use prove_decide::IntSet;
 
 use prove_num::{Int, Rational};
 
@@ -396,8 +396,8 @@ struct VarAndGround {
 
 #[derive(Default)]
 pub struct QuantifierAnalyzer {
-    pos_cache: HashSet<Expr>,
-    neg_cache: HashSet<Expr>,
+    pos_cache: IntSet<Expr>,
+    neg_cache: IntSet<Expr>,
     ftodo: Vec<(Expr, Polarity)>,
     ttodo: Vec<Expr>,
 }

@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/ast/rewriter/var_subst.cpp), MIT license.
 
-use std::collections::{HashMap, HashSet};
+use prove_decide::{IntMap, IntSet};
 
 use crate::core::ast::{
     AstManager, Expr, KIND_APP, KIND_QUANTIFIER, KIND_VAR, QuantifierData, Sort,
@@ -125,13 +125,13 @@ pub(super) fn map_free_vars(
     change: FreeVarChange,
     mut replace: impl FnMut(&mut AstManager, Expr, i32, i32) -> Result<Expr, SmtError>,
 ) -> Result<Expr, SmtError> {
-    let mut cache: HashMap<(Expr, i32), Expr> = HashMap::new();
+    let mut cache: IntMap<(Expr, i32), Expr> = IntMap::default();
     let mut frames: Vec<ReplaceFrame> = Vec::new();
     let mut results: Vec<Expr> = Vec::new();
     let mut visit = |m: &mut AstManager,
                      frames: &mut Vec<ReplaceFrame>,
                      results: &mut Vec<Expr>,
-                     cache: &mut HashMap<(Expr, i32), Expr>,
+                     cache: &mut IntMap<(Expr, i32), Expr>,
                      current: Expr,
                      shift: i32|
      -> Result<(), SmtError> {
@@ -228,17 +228,21 @@ pub(super) fn map_free_vars(
 
 /// used_vars::process: the sort of each free variable of expr below count, indexed by de Bruijn
 /// index, None for a variable that does not occur. Like Z3, it walks the term without rebuilding
-/// it, and visits a shared term once for each number of binders above it.
+/// it, and visits a shared term once for each number of binders above it. It stops once it has every
+/// sort, as the first occurrence of a variable gives its sort.
 pub fn get_free_var_sorts(
     m: &AstManager,
     expr: Expr,
     count: usize,
 ) -> Result<Vec<Option<Sort>>, SmtError> {
     let mut sorts: Vec<Option<Sort>> = vec![None; count];
+    let mut num_missing = count;
     let mut exprs = vec![expr];
     let mut deltas = vec![0];
-    let mut visited: HashSet<(Expr, i32)> = HashSet::new();
-    while let Some(current) = exprs.pop() {
+    let mut visited: IntSet<(Expr, i32)> = IntSet::default();
+    while num_missing > 0
+        && let Some(current) = exprs.pop()
+    {
         let delta = deltas.pop().unwrap_or(0);
         if m.free_var_bounds[current as usize] <= delta {
             continue;
@@ -254,6 +258,7 @@ pub fn get_free_var_sorts(
                 && sorts[index].is_none()
             {
                 sorts[index] = Some(m.sorts[current as usize]);
+                num_missing -= 1;
             }
         } else if kind == KIND_APP {
             for index in 0..m.get_num_args(current) {

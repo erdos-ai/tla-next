@@ -2,7 +2,7 @@
 //! The two hoisters enumerate sets in bucket order.
 //! The recorded UFNIA port uses a later declaration hash that also mixes in the range.
 
-use std::collections::HashMap;
+use prove_decide::IntMap;
 
 use prove_num::Int;
 
@@ -16,7 +16,7 @@ use crate::util::error::SmtError;
 use crate::util::hash::{ast_array_hash, mk_mix, signed_bytes_hash, string_hash};
 
 #[derive(Default)]
-pub(crate) struct PinnedHashes(HashMap<Expr, u32>);
+pub(crate) struct PinnedHashes(IntMap<Expr, u32>);
 
 impl PinnedHashes {
     pub(crate) fn get(&mut self, m: &AstManager, root: Expr) -> Result<u32, SmtError> {
