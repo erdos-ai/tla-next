@@ -810,13 +810,17 @@ fn shows_a_frame_as_it_was_entered() {
             "{args:?}"
         );
     }
-    // TLCModelValue ranks the string of s, which no longer sorts among the texts of a.
-    let (_check, mut client) = Check::start("Ranked.tla", "Ranked.cfg", &[]);
-    client.breakpoints("Ranked.tla", vec![Json::object([("line", Json::int(6))])]);
-    client.resume("continue");
-    let frames = client.frames();
-    let body = frames.iter().rfind(|frame| position(frame)[0] == 5);
-    let scopes = client.scopes(body.expect("the frame of G's body"));
-    let context = client.variables(named(&scopes, "Context"));
-    assert_value(named(&context, "a"), r#"{"zz", "p1"}"#);
+    // TLCModelValue ranks the string of s, which no longer sorts among the texts of a, and
+    // ToString doesn't give a text the engine made for a.
+    for (spec, a) in [("Ranked", r#"{"zz", "p1"}"#), ("Made", r#"{"zz", "71"}"#)] {
+        let module = format!("{spec}.tla");
+        let (_check, mut client) = Check::start(&module, &format!("{spec}.cfg"), &[]);
+        client.breakpoints(&module, vec![Json::object([("line", Json::int(6))])]);
+        client.resume("continue");
+        let frames = client.frames();
+        let body = frames.iter().rfind(|frame| position(frame)[0] == 5);
+        let scopes = client.scopes(body.expect("the frame of G's body"));
+        let context = client.variables(named(&scopes, "Context"));
+        assert_value(named(&context, "a"), a);
+    }
 }

@@ -82,19 +82,25 @@ impl Live<'_, '_> {
         &self.machine.debug_constants
     }
 
+    /// A copy of the store marked as it was at `marks`, the one kept of this event if there is.
+    fn take_snapshot(&self, marks: usize) -> Store {
+        let store = &self.machine.store;
+        match self.snapshot.take() {
+            Some((kept, mut snapshot)) => {
+                store.move_marks(&mut snapshot, kept, marks);
+                snapshot
+            }
+            None => store.snapshot_at(marks),
+        }
+    }
+
     /// Runs `show` with the store's values marked as they were at `marks` ([`Store::mark_count`]).
     pub fn with_marks<T>(&self, marks: usize, show: impl FnOnce(&Store) -> T) -> T {
         let store = &self.machine.store;
         if store.mark_count() == marks {
             return show(store);
         }
-        let snapshot = match self.snapshot.take() {
-            Some((kept, mut snapshot)) => {
-                store.move_marks(&mut snapshot, kept, marks);
-                snapshot
-            }
-            None => store.snapshot_at(marks),
-        };
+        let snapshot = self.take_snapshot(marks);
         let shown = show(&snapshot);
         self.snapshot.set(Some((marks, snapshot)));
         shown
@@ -116,7 +122,7 @@ impl Live<'_, '_> {
                 Binding::Value(id) => Some(*id),
                 Binding::Computed { eval, .. } => {
                     let scratch = scratch.get_or_insert_with(|| {
-                        let store = machine.store.snapshot_at(captured.marks);
+                        let store = self.take_snapshot(captured.marks);
                         let mut scratch = Machine::new(machine.program, store);
                         scratch.disable_debugger();
                         scratch.debug_constants.clone_from(&machine.debug_constants);
@@ -132,9 +138,17 @@ impl Live<'_, '_> {
                 locals.push((name.clone(), value));
             }
         }
-        match &scratch {
-            Some(scratch) => {
-                show(&captured.frame(&scratch.store, &locals, &machine.debug_constants))
+        match scratch {
+            Some(mut scratch) => {
+                let store = &scratch.store;
+                let shown = show(&captured.frame(store, &locals, &machine.debug_constants));
+                if !store.is_overlay() {
+                    // The values the evaluation added are no other frame's, but its marks may be.
+                    let mut snapshot = std::mem::replace(&mut scratch.store, Store::placeholder());
+                    snapshot.rollback_marks(0);
+                    self.snapshot.set(Some((captured.marks, snapshot)));
+                }
+                shown
             }
             None => self.with_marks(captured.marks, |store| {
                 show(&captured.frame(store, &locals, &machine.debug_constants))
