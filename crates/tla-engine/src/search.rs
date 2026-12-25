@@ -6637,7 +6637,6 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         && !settings.handoff_on_stop
         && !is_picking
         && !is_printing_on
-        && !is_warning
         && !is_ranking
         && !is_lambda_built
         && !is_tlc_cache_used
@@ -11370,6 +11369,10 @@ Next == \E i \in {1, 2, 3, 4} :
     }
 
     fn lower_inline(source: &str, config: &str) -> Ir {
+        lower_inline_with(source, config, false)
+    }
+
+    fn lower_inline_with(source: &str, config: &str, is_warning_enabled: bool) -> Ir {
         use tla_front::model::{ModelOptions, ModelSources, lower_front_ranking_of};
         let model = lower_front_ranking_of(
             &ModelSources {
@@ -11381,7 +11384,7 @@ Next == \E i \in {1, 2, 3, 4} :
             &ModelOptions {
                 libraries: &[],
                 version: None,
-                is_warning_enabled: false,
+                is_warning_enabled,
                 is_spec_described: false,
                 random_seed: 0,
                 root_extendees: &[],
@@ -11564,6 +11567,80 @@ Inv == ~(x = 5 /\ y = 4)
                     "{name} ({threads}w) counts"
                 );
             }
+        }
+    }
+
+    #[derive(Default)]
+    struct Warnings(Vec<crate::RuntimeWarning>);
+
+    impl Reporter for Warnings {
+        fn initial_states_started(&mut self) {}
+        fn initial_states_progress(&mut self, _count: u64) {}
+        fn initial_states(&mut self, _generated: u64, _distinct: u64) {}
+        fn progress(&mut self, _generated: u64, _distinct: u64, _queued: u64, _depth: u64) {}
+        fn print(&mut self, _store: &Store, _prints: &Prints) {}
+        fn warning(&mut self, warning: &crate::RuntimeWarning) {
+            self.0.push(warning.clone());
+        }
+    }
+
+    // Each of the steps rebuilt for the trace warns again as it is replayed, which TLC's own
+    // search did once.
+    #[test]
+    fn released_states_that_warned_rebuild_the_trace_without_warning_again() {
+        let ir = lower_inline_with(
+            r"---- MODULE FrontierWarning ----
+EXTENDS Naturals
+VARIABLES x, y, f
+Init == x \in 0..3 /\ y = 0 /\ f = [i \in 1..2 |-> 0]
+Next ==
+    \/ x < 8 /\ x' = x + 1 /\ y' = y /\ f' = [f EXCEPT ![x + 1] = y]
+    \/ y < 8 /\ y' = y + 1 /\ x' = x /\ f' = [f EXCEPT ![(x % 2) + 1] = y]
+Inv == ~(x = 5 /\ y = 4)
+====",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            true,
+        );
+        for threads in [1, 4] {
+            let run = |is_kept: bool| {
+                let mut warnings = Warnings::default();
+                let outcome = with_small_id_chunks(4, || {
+                    crate::on_nesting_stack(|| {
+                        search(
+                            &ir,
+                            &Settings {
+                                threads,
+                                minimum_shared_level: 1,
+                                is_violation_reported: true,
+                                handoff_on_stop: is_kept,
+                                ..Settings::default()
+                            },
+                            &mut warnings,
+                        )
+                    })
+                });
+                let SearchOutcome::Stopped {
+                    violation: Some(violation),
+                    ..
+                } = outcome
+                else {
+                    panic!("{threads} threads: expected a violation");
+                };
+                let counts = &violation.counts;
+                (
+                    format_trace(&violation),
+                    [
+                        counts.generated,
+                        counts.distinct,
+                        counts.queued,
+                        counts.depth,
+                    ],
+                    warnings.0,
+                )
+            };
+            let kept = run(true);
+            assert!(!kept.2.is_empty());
+            assert_eq!(run(false), kept, "{threads} threads");
         }
     }
 
