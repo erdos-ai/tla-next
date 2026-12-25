@@ -84,6 +84,10 @@ fn declines_a_recursive_function_that_reads_a_register_kept_from_its_first_use()
             "RECURSIVE a(_), b(_) a(n) == IF n = 0 THEN b(n) ELSE a(n - 1) b(n) == IF n = 9 THEN a(n) ELSE TLCSet(1, 50)",
             "f = f /\\ a(1) /\\ f[1] < 50",
         ),
+        (
+            "",
+            "LET h[i \\in 0..2] == TLCGet(1) IN LET RECURSIVE q(_) q(n) == IF n = 0 THEN IF h = h THEN h[1] ELSE 0 ELSE q(n - 1) IN q(1) < 40 /\\ TLCSet(1, 50) /\\ q(1) < 50",
+        ),
     ] {
         let (output, directory) = check(others, invariant);
         assert_declined(

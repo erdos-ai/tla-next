@@ -979,6 +979,8 @@ struct LazyFunction {
     definition: NodeId,
     context: Context,
     primed: RefCell<Option<Compiled>>,
+    /// As `Argument::is_each_use_alike`.
+    is_each_use_alike: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1167,6 +1169,8 @@ pub struct Compiler<'a> {
     /// not initialize, where what reads the constructor reads none of them: each compiles to a
     /// value nothing reads (`with_null_substituted`).
     null_substituted: Vec<NodeId>,
+    /// How many recursive definitions' bodies hold what is compiled.
+    recursions: u32,
     variable_extent: usize,
     at: TextId,
     depth: u32,
@@ -1377,6 +1381,7 @@ impl<'a> Compiler<'a> {
             enabled_depth: 0,
             silent_enabled_depth: 0,
             null_substituted: Vec::new(),
+            recursions: 0,
             variable_extent: ir.variables.len(),
             at: ir
                 .texts
@@ -5285,6 +5290,12 @@ impl<'a> Compiler<'a> {
                 Ok(compiled)
             }
             Binding::Value { compiled, lazy } => {
+                if self.recursions > 0
+                    && compiled.uses_registers()
+                    && lazy.as_ref().is_some_and(|lazy| !lazy.is_each_use_alike)
+                {
+                    return unsupported(REGISTER_READ_AGAIN);
+                }
                 let Some(lazy) = lazy
                     .as_ref()
                     .filter(|lazy| context.is_primed && !lazy.context.is_primed)
@@ -6769,18 +6780,18 @@ impl<'a> Compiler<'a> {
             };
             match &definition.form {
                 DefinitionForm::Function(bounds) => {
+                    // TLC evaluates the function's body at each application, until a use of the
+                    // function as a value builds it, which its `LazyValue` keeps.
+                    let is_each_use_alike = !self.is_named_again(later, body, definition.name)
+                        || !definitions.iter().chain([&body]).any(|&root| {
+                            self.may_write_register(root, &scope, &mut HashSet::new())
+                        })
+                        || later.iter().chain([&body]).all(|&root| {
+                            self.is_only_function_applied(root, definition.name, &mut 0)
+                        });
                     if definition.flags & (Definition::RECURSIVE | Definition::SELF_REFERENTIAL)
                         != 0
                     {
-                        // TLC evaluates the function's body at each application, until a use of the
-                        // function as a value builds it, which its `LazyValue` keeps.
-                        let is_each_use_alike = !self.is_named_again(later, body, definition.name)
-                            || !definitions.iter().chain([&body]).any(|&root| {
-                                self.may_write_register(root, &scope, &mut HashSet::new())
-                            })
-                            || later.iter().chain([&body]).all(|&root| {
-                                self.is_only_function_applied(root, definition.name, &mut 0)
-                            });
                         scope = bind(
                             &scope,
                             definition.name,
@@ -6806,6 +6817,7 @@ impl<'a> Compiler<'a> {
                                 definition: node,
                                 context: definition_context,
                                 primed: RefCell::new(None),
+                                is_each_use_alike,
                             })),
                         },
                     );
@@ -7649,7 +7661,9 @@ impl<'a> Compiler<'a> {
             },
         };
         let mut read = Vec::new();
+        self.recursions += 1;
         let settled = self.settle_operator(&created, body, &body_context, &mut read);
+        self.recursions -= 1;
         let (compiled_body, slot_start, slot_end) = match settled {
             Ok(settled) => settled,
             Err(error) => {
@@ -7954,6 +7968,7 @@ impl<'a> Compiler<'a> {
             .1[index] = Some(Rc::clone(&record));
         let scope = bind_parameters(&base_scope, &params, slot);
         let body_context = outer.with_scope(scope);
+        self.recursions += 1;
         let settled = self
             .settle_function(&record, definition.body, &body_context, &mut read)
             .and_then(|settled| {
@@ -7985,6 +8000,7 @@ impl<'a> Compiler<'a> {
                 };
                 Ok((settled, element))
             });
+        self.recursions -= 1;
         let ((body, slot_start, slot_end), element) = match settled {
             Ok(settled) => settled,
             Err(error) => {
