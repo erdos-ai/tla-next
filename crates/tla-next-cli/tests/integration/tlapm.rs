@@ -1600,6 +1600,34 @@ fn declines_a_reuse_timing_decides() {
     );
 }
 
+// The SMT encoder numbers the CASEs without OTHER of a run in turn. Where a decision in flight may be
+// followed by a method that numbers one, the numbers depend on the order decisions come back in.
+#[test]
+fn declines_case_errors_numbered_by_a_race() {
+    let run = |theorems: &str| {
+        let module = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLAPS\nCONSTANTS p, x\n{theorems}\n====\n"
+        );
+        let directory = write_files(&[("M.tla", &module)]);
+        run_in(&directory, &["--threads", "2", "--nofp", "M.tla"])
+    };
+    let declined = format!(
+        "{NOT_NATIVE}CASE errors the SMT encoder numbers in the order decisions come back in\n"
+    );
+    for theorems in [
+        // Both in flight number.
+        "THEOREM (CASE p -> x) = 1 BY Zenon, SMT\nTHEOREM x = 2 BY Zenon, SMT",
+        // One in flight and one waiting, which sees the first theorem's hidden CASE.
+        "THEOREM (CASE p -> x) = 1 BY Zenon, SMT\nTHEOREM x = x BY Zenon\nTHEOREM x = 2 BY SMT",
+    ] {
+        assert_eq!(stderr(&run(theorems)), declined, "{theorems}");
+    }
+    // One waiting numbers, and nothing else may.
+    let output =
+        run("THEOREM x = x BY SMT\nTHEOREM x + 0 = x + 0 BY SMT\nTHEOREM (CASE p -> x) = 1 BY SMT");
+    assert!(!stderr(&output).contains(NOT_NATIVE), "{}", stderr(&output));
+}
+
 // A copy of the fixtures whose cache holds the fingerprints tlapm wrote.
 fn copy_with_cache() -> PathBuf {
     let directory = copy_fixtures("tlapm-cli");

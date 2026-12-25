@@ -2429,8 +2429,13 @@ impl Race {
                 }
             }
         }
-        let mut numbered = Vec::new();
-        for (position, next) in &pending {
+        let mut numbered = 0;
+        for (index, (position, next)) in pending.iter().enumerate() {
+            // Only a running obligation races, so the waiting ones, which are not normalized yet,
+            // matter only once a running one numbers.
+            if index == running.len() && numbered == 0 {
+                break;
+            }
             let provers = &self.heads[*position].1;
             if !provers[(*next).min(provers.len())..]
                 .iter()
@@ -2451,14 +2456,12 @@ impl Race {
                     is_numbering
                 }
             };
-            if is_numbering {
-                numbered.push(*position);
+            numbered += usize::from(is_numbering);
+            if numbered > 1 {
+                return decline(
+                    "CASE errors the SMT encoder numbers in the order decisions come back in",
+                );
             }
-        }
-        if numbered.len() > 1 && numbered.iter().any(|position| running.contains(position)) {
-            return decline(
-                "CASE errors the SMT encoder numbers in the order decisions come back in",
-            );
         }
         Ok(())
     }
