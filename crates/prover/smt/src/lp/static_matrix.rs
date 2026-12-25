@@ -12,6 +12,12 @@ fn get_term_cells(term: &LarTerm) -> Vec<(usize, Rational)> {
         .collect()
 }
 
+fn erase_from_index(index: &mut Vec<usize>, column: usize) {
+    if let Some(position) = index.iter().position(|entry| *entry == column) {
+        index.remove(position);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RowCell {
     pub column: usize,
@@ -273,67 +279,178 @@ impl StaticMatrix {
         }
     }
 
+    fn get_value_slot(
+        &mut self,
+        values: &mut Vec<Rational>,
+        touched: &mut Vec<usize>,
+        column: usize,
+    ) -> usize {
+        if self.row_offsets[column] == NO_OFFSET {
+            self.row_offsets[column] = values.len();
+            values.push(Rational::zero());
+            touched.push(column);
+        }
+        self.row_offsets[column]
+    }
+
     pub fn fill_last_row_with_pivoting(
         &mut self,
         term: &LarTerm,
         basic: usize,
         basis_heading: &[i64],
     ) {
-        let mut work: Vec<Rational> = Vec::new();
+        // The entries of the row: row_offsets gives a touched column's place in values.
+        let mut values: Vec<Rational> = Vec::new();
+        let mut touched: Vec<usize> = Vec::new();
         let mut index: Vec<usize> = Vec::new();
-        fn get_work(work: &[Rational], column: usize) -> Rational {
-            work.get(column).cloned().unwrap_or_else(Rational::zero)
-        }
-        fn set_work(work: &mut Vec<Rational>, column: usize, value: Rational) {
-            if work.len() <= column {
-                work.resize(column + 1, Rational::zero());
-            }
-            work[column] = value;
-        }
-        fn erase_from_index(index: &mut Vec<usize>, column: usize) {
-            if let Some(position) = index.iter().position(|entry| *entry == column) {
-                index.remove(position);
-            }
-        }
-        set_work(&mut work, basic, Rational::one());
+        let slot = self.get_value_slot(&mut values, &mut touched, basic);
+        values[slot] = Rational::one();
         index.push(basic);
         for entry in term.iter() {
-            set_work(&mut work, entry.0, entry.1.neg());
+            let slot = self.get_value_slot(&mut values, &mut touched, entry.0);
+            values[slot] = entry.1.neg();
             index.push(entry.0);
         }
-        let pivot_columns: Vec<usize> = std::iter::once(basic)
-            .chain(term.iter().map(|entry| entry.0))
-            .collect();
-        for column in pivot_columns {
+        for pivot in 0..touched.len() {
+            let column = touched[pivot];
             let row_index = basis_heading[column];
             if row_index < 0 {
                 continue;
             }
-            let alpha = get_work(&work, column);
+            let alpha = std::mem::replace(&mut values[pivot], Rational::zero());
             if alpha.is_zero() {
                 continue;
             }
-            for cell in &self.rows[row_index as usize] {
-                if cell.column == column {
+            for cell_index in 0..self.rows[row_index as usize].len() {
+                let cell_column = self.rows[row_index as usize][cell_index].column;
+                if cell_column == column {
                     continue;
                 }
-                let was_zero = get_work(&work, cell.column).is_zero();
-                let value = get_work(&work, cell.column).sub(&alpha.mul(&cell.coeff));
-                set_work(&mut work, cell.column, value);
+                let slot = self.get_value_slot(&mut values, &mut touched, cell_column);
+                let product = alpha.mul(&self.rows[row_index as usize][cell_index].coeff);
+                let was_zero = values[slot].is_zero();
+                values[slot] = values[slot].sub(&product);
                 if was_zero {
-                    index.push(cell.column);
-                } else if get_work(&work, cell.column).is_zero() {
-                    erase_from_index(&mut index, cell.column);
+                    index.push(cell_column);
+                } else if values[slot].is_zero() {
+                    erase_from_index(&mut index, cell_column);
                 }
             }
-            set_work(&mut work, column, Rational::zero());
             erase_from_index(&mut index, column);
         }
         let last_row = self.rows.len() - 1;
         for column in index {
-            self.set(last_row, column, get_work(&work, column));
+            let slot = self.row_offsets[column];
+            let value = std::mem::replace(&mut values[slot], Rational::zero());
+            self.set(last_row, column, value);
+        }
+        for column in touched {
+            self.row_offsets[column] = NO_OFFSET;
         }
         let last_column = self.columns.len() - 1;
         self.set(last_row, last_column, Rational::one());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::random_gen::RandomGen;
+
+    impl StaticMatrix {
+        /// fill_last_row_with_pivoting with a work vector as long as the row.
+        fn fill_last_row_densely(&mut self, term: &LarTerm, basic: usize, basis_heading: &[i64]) {
+            let mut work = vec![Rational::zero(); self.columns.len()];
+            work[basic] = Rational::one();
+            let mut index = vec![basic];
+            for entry in term.iter() {
+                work[entry.0] = entry.1.neg();
+                index.push(entry.0);
+            }
+            for column in index.clone() {
+                if basis_heading[column] < 0 || work[column].is_zero() {
+                    continue;
+                }
+                let alpha = work[column].clone();
+                for cell in &self.rows[basis_heading[column] as usize] {
+                    if cell.column == column {
+                        continue;
+                    }
+                    let was_zero = work[cell.column].is_zero();
+                    work[cell.column] = work[cell.column].sub(&alpha.mul(&cell.coeff));
+                    if was_zero {
+                        index.push(cell.column);
+                    } else if work[cell.column].is_zero() {
+                        erase_from_index(&mut index, cell.column);
+                    }
+                }
+                work[column] = Rational::zero();
+                erase_from_index(&mut index, column);
+            }
+            let last_row = self.rows.len() - 1;
+            for column in index {
+                self.set(last_row, column, work[column].clone());
+            }
+            self.set(last_row, self.columns.len() - 1, Rational::one());
+        }
+
+        fn get_cells(&self) -> String {
+            format!("{:?} {:?}", self.rows, self.columns)
+        }
+
+        fn pivot(&mut self, row: usize, cell_index: usize) {
+            let column = self.rows[row][cell_index].column;
+            let coeff = self.rows[row][cell_index].coeff.clone();
+            self.divide_row(row, &coeff);
+            while let Some(cell) = self.columns[column].iter().find(|cell| cell.row != row) {
+                self.pivot_row_to_row_given_cell(row, *cell, column);
+            }
+        }
+    }
+
+    #[test]
+    fn a_term_fills_its_row_as_with_a_dense_work_vector() {
+        for seed in 0..20 {
+            let mut random = RandomGen::new(seed);
+            let mut next = |limit: usize| random.next() as usize % limit;
+            let mut sparse = StaticMatrix::new();
+            let mut dense = StaticMatrix::new();
+            let mut heading: Vec<i64> = Vec::new();
+            let mut basis: Vec<usize> = Vec::new();
+            for _ in 0..12 {
+                sparse.add_column();
+                dense.add_column();
+                heading.push(-1);
+            }
+            for _ in 0..60 {
+                let basic = heading.len();
+                let mut term = LarTerm::new();
+                for _ in 0..=next(5) {
+                    let coeff = Rational::from_i64(next(7) as i64 - 3);
+                    term.add_monomial(&coeff, next(basic));
+                }
+                for matrix in [&mut sparse, &mut dense] {
+                    matrix.add_row();
+                    matrix.add_column();
+                }
+                heading.push(basis.len() as i64);
+                basis.push(basic);
+                sparse.fill_last_row_with_pivoting(&term, basic, &heading);
+                dense.fill_last_row_densely(&term, basic, &heading);
+                assert_eq!(sparse.get_cells(), dense.get_cells());
+                assert!(sparse.row_offsets.iter().all(|offset| *offset == NO_OFFSET));
+
+                let row = next(basis.len());
+                let cell_index = next(sparse.rows[row].len());
+                let entering = sparse.rows[row][cell_index].column;
+                if entering != basis[row] {
+                    sparse.pivot(row, cell_index);
+                    dense.pivot(row, cell_index);
+                    heading[basis[row]] = -1;
+                    heading[entering] = row as i64;
+                    basis[row] = entering;
+                }
+            }
+        }
     }
 }

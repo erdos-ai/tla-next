@@ -1,5 +1,5 @@
-import type { NativeAddon } from "../../engine/native";
-import { TlaUnsupportedError } from "../../errors";
+import type { NativeAddon } from "../../engine/native.js";
+import { TlaUnsupportedError } from "../../errors.js";
 
 // Loaded at runtime so browser bundles leave them out. prove loads this module only in Node and Bun.
 const childProcess = process.getBuiltinModule("node:child_process");

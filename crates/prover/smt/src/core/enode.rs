@@ -174,6 +174,14 @@ const IS_MARKED2: u32 = 32;
 const IS_INTERPRETED: u32 = 64;
 const NUM_ARGS_SHIFT: u32 = 7;
 
+/// A parent of a class, with its declaration beside it, so that a search for the parents of one
+/// declaration reads only this list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parent {
+    pub node: EnodeId,
+    pub decl: Decl,
+}
+
 #[derive(Clone, Debug)]
 pub struct Enode {
     pub owner: Expr,
@@ -182,7 +190,7 @@ pub struct Enode {
     pub next: EnodeId,
     pub cg: EnodeId,
     pub class_size: u32,
-    pub parents: Vec<EnodeId>,
+    pub parents: Vec<Parent>,
     /// m_trans: the next node on the transitivity branch toward the root of the proof tree, and why
     /// the two are equal.
     pub trans_target: Option<EnodeId>,
@@ -267,10 +275,6 @@ impl Enode {
     pub fn set_is_interpreted(&mut self, value: bool) {
         self.set_flag(IS_INTERPRETED, value);
     }
-
-    pub fn add_parent(&mut self, parent: EnodeId) {
-        self.parents.push(parent);
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -333,6 +337,13 @@ impl Enodes {
             more_args,
         });
         id
+    }
+
+    pub fn add_parent(&mut self, node: EnodeId, parent: EnodeId) {
+        let decl = self.get(parent).decl;
+        self.get_mut(node)
+            .parents
+            .push(Parent { node: parent, decl });
     }
 
     pub fn get(&self, id: EnodeId) -> &Enode {

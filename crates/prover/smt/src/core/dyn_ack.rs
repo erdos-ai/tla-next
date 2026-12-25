@@ -1,7 +1,8 @@
 //! Ported from Z3 (src/smt/dyn_ack.cpp), MIT license, see z3-license.txt.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+
+use prove_decide::{IntMap, IntSet};
 
 use crate::core::ast::{Expr, OP_EQ};
 use crate::core::clause::{CLS_TH_LEMMA, DelEh};
@@ -22,13 +23,13 @@ struct AppPair {
 
 #[derive(Clone, Debug, Default)]
 pub struct DynAckManager {
-    app_pair2num_occs: HashMap<AppPair, u32>,
+    app_pair2num_occs: IntMap<AppPair, u32>,
     app_pairs: Vec<AppPair>,
     to_instantiate: Vec<AppPair>,
     qhead: usize,
     num_instances: u32,
     num_propagations_since_last_gc: u32,
-    instantiated: HashSet<AppPair>,
+    instantiated: IntSet<AppPair>,
 }
 
 impl DynAckManager {

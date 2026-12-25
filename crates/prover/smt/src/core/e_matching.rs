@@ -1,12 +1,13 @@
 //! Ported from Z3 (src/smt/mam.cpp), MIT license, see z3-license.txt.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::mem;
 
-use crate::core::ast::{Decl, Expr, KIND_APP, KIND_VAR};
+use prove_decide::{IntMap, IntSet};
+
+use crate::core::ast::{Decl, Expr, KIND_APP, KIND_VAR, OP_EQ};
 use crate::core::context::{Context, TrailClosure};
-use crate::core::enode::EnodeId;
+use crate::core::enode::{EnodeId, Parent};
 use crate::core::mam_compiler::{
     CodeTrees, Compiler, InstrId, LabelHasher, TreeId, has_hash, set_at, set_hash,
 };
@@ -14,6 +15,7 @@ use crate::core::mam_interpreter::Interpreter;
 use crate::util::error::SmtError;
 use crate::util::hash::{hash_u, mk_mix};
 use crate::util::ordered_map::OrderedMap;
+use crate::util::stamp_set::StampSet;
 
 /// Which of the quantifier manager's two matchers: the eager one, or the lazy one that runs in
 /// the final check.
@@ -160,17 +162,18 @@ struct MultiPattern {
 #[derive(Clone, Debug, Default)]
 pub struct Mam {
     trees: OrderedMap<Decl, TreeId>,
-    shared_enodes: HashSet<EnodeId>,
+    shared_enodes: IntSet<EnodeId>,
     to_match: Vec<TreeId>,
     new_patterns: Vec<MultiPattern>,
-    pc: HashMap<u32, PathTreeId>,
-    pp: HashMap<u32, [Option<PathTreeId>; 2]>,
-    plbls: HashSet<Decl>,
-    clbls: HashSet<Decl>,
+    pc: IntMap<u32, PathTreeId>,
+    pp: IntMap<u32, [Option<PathTreeId>; 2]>,
+    plbls: IntSet<Decl>,
+    clbls: IntSet<Decl>,
     r1: Option<EnodeId>,
     r2: Option<EnodeId>,
     visited_parents: Vec<EnodeId>,
     queued_roots: Vec<EnodeId>,
+    seen_candidates: StampSet,
     label_hashes: Vec<i32>,
     trail: Vec<MamTrail>,
     trail_scopes: Vec<usize>,
@@ -823,7 +826,8 @@ impl Context {
         if code.candidates.len() < code.candidate_gc_threshold {
             return;
         }
-        let mut seen = HashSet::new();
+        let seen = &mut matcher.seen_candidates;
+        seen.clear();
         code.candidates.retain(|candidate| seen.insert(*candidate));
         if 2 * code.candidates.len() > code.candidate_gc_threshold {
             code.candidate_gc_threshold *= 2;
@@ -883,16 +887,22 @@ impl Context {
                     continue;
                 }
                 for parent_index in 0..self.node(child).parents.len() {
-                    let parent = self.node(child).parents[parent_index];
-                    if self.node(parent).is_eq() {
+                    let Parent {
+                        node: parent,
+                        decl: label,
+                    } = self.node(child).parents[parent_index];
+                    debug_assert_eq!(label, self.node(parent).decl);
+                    debug_assert_eq!(label == OP_EQ, self.node(parent).is_eq());
+                    if label == OP_EQ {
                         continue;
                     }
-                    let label = self.node(parent).decl;
+                    let label_hash = self.get_label_hash(mam, label) as i32;
+                    if !has_hash(filter, filter_high, label_hash) {
+                        continue;
+                    }
                     let parent_root = self.root(parent);
                     let parent_cg = self.node(parent).cg;
-                    let label_hash = self.get_label_hash(mam, label) as i32;
-                    if !has_hash(filter, filter_high, label_hash)
-                        || self.node(parent).is_marked()
+                    if self.node(parent).is_marked()
                         || (parent_cg != parent
                             && self.mam_is_eq_mod_merge(mam, parent_cg, parent_root))
                         || !self.is_relevant(self.node(parent).owner)

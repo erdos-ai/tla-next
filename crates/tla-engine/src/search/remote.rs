@@ -672,7 +672,7 @@ impl Search<'_, States> {
                 .collect();
             Some(
                 shards
-                    .put_fingerprints(&self.states.fingerprints.all(self.states.count()), &batch)
+                    .put_fingerprints(&(&self.states.fingerprints, self.states.count()), &batch)
                     .map_err(|_| BAD_SHARD)?,
             )
         } else {

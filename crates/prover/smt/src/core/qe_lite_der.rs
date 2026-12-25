@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/qe/lite/qe_lite_tactic.cpp, src/qe/mbp/mbp_solve_plugin.cpp), MIT license.
 
-use std::collections::HashMap;
+use prove_decide::IntMap;
 
 use prove_num::Int;
 
@@ -475,7 +475,7 @@ impl EqDer {
         }
         let mut tasks = vec![Task::Visit(atom)];
         let mut results = Vec::new();
-        let mut shared = HashMap::new();
+        let mut shared = IntMap::default();
         let mut pinned = RefVector::new();
         while let Some(task) = tasks.pop() {
             m.limit.check_time()?;

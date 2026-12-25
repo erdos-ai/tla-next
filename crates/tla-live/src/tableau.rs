@@ -31,7 +31,7 @@ struct Term {
     children: Vec<TermId>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Terms {
     terms: Vec<Term>,
     ids: HashMap<Term, TermId>,

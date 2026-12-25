@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/ast/rewriter/maximize_ac_sharing.cpp), MIT license.
 
-use std::collections::{HashMap, HashSet};
+use prove_decide::IntSet;
 
 use crate::core::ast::{AstManager, Decl, Expr, OP_ADD, OP_OR, Sort};
 use crate::core::rewriter_tpl::{LastResult, Reduced, RewriterConfig, RewriterTpl};
@@ -22,7 +22,7 @@ pub struct MaxBvSharingConfig {
     // shared.
     is_init: bool,
     entries: Vec<SharingEntry>,
-    pair_cache: HashMap<Decl, HashMap<Expr, HashSet<Expr>>>,
+    pair_cache: IntSet<(Decl, Expr, Expr)>,
     pair_scopes: Vec<usize>,
 }
 
@@ -94,20 +94,14 @@ impl MaxBvSharingConfig {
             second: if is_ordered { second } else { first },
         });
         self.pair_cache
-            .entry(decl)
-            .or_default()
-            .entry(first.min(second))
-            .or_default()
-            .insert(first.max(second));
+            .insert((decl, first.min(second), first.max(second)));
         m.inc_ref(first);
         m.inc_ref(second);
     }
 
     fn has_pair(&self, decl: Decl, first: Expr, second: Expr) -> bool {
         self.pair_cache
-            .get(&decl)
-            .and_then(|by_decl| by_decl.get(&first.min(second)))
-            .is_some_and(|highs| highs.contains(&first.max(second)))
+            .contains(&(decl, first.min(second), first.max(second)))
     }
 
     pub fn push_scope(&mut self) {
@@ -122,13 +116,11 @@ impl MaxBvSharingConfig {
         };
         for index in (size..self.entries.len()).rev() {
             let entry = self.entries[index];
-            if let Some(highs) = self
-                .pair_cache
-                .get_mut(&entry.decl)
-                .and_then(|by_decl| by_decl.get_mut(&entry.first.min(entry.second)))
-            {
-                highs.remove(&entry.first.max(entry.second));
-            }
+            self.pair_cache.remove(&(
+                entry.decl,
+                entry.first.min(entry.second),
+                entry.first.max(entry.second),
+            ));
             m.dec_ref(entry.first)?;
             m.dec_ref(entry.second)?;
         }

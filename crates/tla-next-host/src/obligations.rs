@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 
+use prove_obligations::errors::ObligationError;
 use prove_obligations::index::{
     ModuleObligations, ObligationSource, PrintedObligation, get_obligations,
 };
@@ -60,6 +61,10 @@ pub fn obligations(arguments: &[HostValue]) -> HookResult {
         let missing = count(|module| module.summary.absent.len());
         let omitted = count(|module| module.summary.omitted.len());
         let obligations = get_printed(modules);
+        let texts = match get_texts(&obligations) {
+            Ok(texts) => texts,
+            Err(error) => return Ok(get_error(&error)),
+        };
         let mut session = EncodingSession::default();
         let encodings = requests
             .iter()
@@ -80,7 +85,13 @@ pub fn obligations(arguments: &[HostValue]) -> HookResult {
             ("kind", HostValue::text("obligations")),
             (
                 "obligations",
-                HostValue::Array(obligations.iter().map(get_obligation).collect()),
+                HostValue::Array(
+                    obligations
+                        .iter()
+                        .zip(&texts)
+                        .map(|(obligation, text)| get_obligation(obligation, text))
+                        .collect(),
+                ),
             ),
             ("encodings", HostValue::Array(encodings)),
             ("missingProofCount", HostValue::Number(missing as f64)),
@@ -197,7 +208,11 @@ fn get_printed(modules: Vec<ModuleObligations>) -> Vec<PrintedObligation> {
         .collect()
 }
 
-fn get_obligation(obligation: &PrintedObligation) -> HostValue {
+pub(crate) fn get_texts(obligations: &[PrintedObligation]) -> Result<Vec<String>, ObligationError> {
+    obligations.iter().map(PrintedObligation::text).collect()
+}
+
+fn get_obligation(obligation: &PrintedObligation, text: &str) -> HostValue {
     let kind = match obligation.kind {
         ObligationKind::Main => "Main",
         ObligationKind::Support => "Support",
@@ -223,7 +238,7 @@ fn get_obligation(obligation: &PrintedObligation) -> HostValue {
         ("id", HostValue::Number(obligation.id as f64)),
         ("location", HostValue::text(&obligation.location)),
         ("kind", HostValue::text(kind)),
-        ("text", HostValue::text(&obligation.text)),
+        ("text", HostValue::text(text)),
         ("methods", methods),
     ])
 }

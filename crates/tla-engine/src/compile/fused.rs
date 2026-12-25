@@ -277,7 +277,7 @@ pub(crate) fn cardinality_filter(filter: Arc<Filter>) -> Eval {
                     let mut count = 0usize;
                     for index in at..end {
                         let element = machine.stack[index];
-                        let matched = assign_bound(machine, &filter.slots, filter.tuple, element)
+                        let matched = assign_bound(machine, &filter.slots, filter.binds, element)
                             .and_then(|()| (filter.predicate)(machine));
                         match matched {
                             Ok(true) => {
@@ -307,7 +307,7 @@ pub(crate) fn cardinality_filter(filter: Arc<Filter>) -> Eval {
                 {
                     continue;
                 }
-                assign_bound(machine, &filter.slots, filter.tuple, element)?;
+                assign_bound(machine, &filter.slots, filter.binds, element)?;
                 if (filter.predicate)(machine)? {
                     check_set_insertion(count)?;
                     count += 1;
@@ -324,7 +324,7 @@ pub(crate) fn cardinality_filter(filter: Arc<Filter>) -> Eval {
             {
                 continue;
             }
-            assign_bound(machine, &filter.slots, filter.tuple, element)?;
+            assign_bound(machine, &filter.slots, filter.binds, element)?;
             if (filter.predicate)(machine)? {
                 check_set_insertion(count)?;
                 count += 1;

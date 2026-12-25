@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/ast/rewriter/der.cpp), MIT license.
 
-use std::collections::HashSet;
+use prove_decide::IntSet;
 
 use crate::core::ast::{
     AstManager, Expr, KIND_QUANTIFIER, KIND_VAR, OP_EQ, QuantifierData, SORT_BOOL,
@@ -112,8 +112,8 @@ pub fn is_occurring(m: &AstManager, index: usize, expr: Expr) -> Result<bool, Sm
 struct EliminationOrder<'a> {
     definitions: &'a mut [Expr],
     order: Vec<usize>,
-    visiting: HashSet<Expr>,
-    done: HashSet<Expr>,
+    visiting: IntSet<Expr>,
+    done: IntSet<Expr>,
 }
 
 impl EliminationOrder<'_> {
@@ -180,8 +180,8 @@ pub(super) fn get_elimination_order(
     let mut state = EliminationOrder {
         definitions,
         order: Vec::new(),
-        visiting: HashSet::new(),
-        done: HashSet::new(),
+        visiting: IntSet::default(),
+        done: IntSet::default(),
     };
     for index in 0..state.definitions.len() {
         let definition = state.definitions[index];

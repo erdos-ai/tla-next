@@ -87,6 +87,8 @@ pub enum StartupProgress {
 /// startup's Print and PrintT print.
 pub struct LoweredModel {
     pub ir: Vec<u8>,
+    /// What `ir` decodes to, where lowering has decoded it.
+    pub decoded: Option<Box<tla_ir::Ir>>,
     /// The messages, or why the front end doesn't know them yet.
     pub startup_messages: Result<Vec<StartupMessage>, String>,
     /// What TLC prints of the Java overrides it loads, right after `Starting...`, before it
@@ -528,13 +530,14 @@ pub fn lower_front_with_runtime(
     origin: Option<&ModelOrigin<'_>>,
     runtime: RuntimeOptions<'_>,
 ) -> Result<LoweredModel, FrontError> {
-    let (lowered, startup, interned) =
+    let (mut lowered, startup, interned) =
         lower_ranked(sources, config_text, options, &[], origin, runtime)?;
     let Ok(ir) = tla_ir::decode(&lowered.ir) else {
         return Ok(lowered);
     };
     let startup_texts = get_startup_texts(&ir, &startup, interned);
     if startup_texts.is_empty() {
+        lowered.decoded = Some(Box::new(ir));
         return Ok(lowered);
     }
     lower_ranked(
@@ -2064,6 +2067,7 @@ fn lower_ranked(
                 standard_override_module,
                 override_messages,
                 ir: tla_ir::encode(&ir),
+                decoded: None,
                 startup_messages,
                 // TLC's `Defns`: what the root module defines and declares, which a named
                 // THEOREM or ASSUME isn't.

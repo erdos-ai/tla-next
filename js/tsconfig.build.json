@@ -1,6 +1,9 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    // The declarations keep these imports as written, and Node's resolution needs their extensions.
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
     "noEmit": false,
     "declaration": true,
     "emitDeclarationOnly": true,
