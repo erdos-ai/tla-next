@@ -2065,16 +2065,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
         // Where the key is a VIEW, the state itself isn't fingerprinted, which would refuse it;
         // every state the search keeps is one the transfer encoding can write. A function the
         // engine keeps lazy where TLC applies it may reach any state.
-        if machine
-            .current()
-            .iter()
-            .any(|&value| machine.store.is_kept_lazy(value))
-            || (self.is_lambda_built || context.view.is_some())
-                && machine
-                    .current()
-                    .iter()
-                    .any(|&value| machine.store.holds_lazy_function(value))
-        {
+        if init::holds_lazy(machine, context, self.is_lambda_built) {
             return Err(LAZY_FUNCTION_HELD);
         }
         if self.states.key_width().is_none() {
