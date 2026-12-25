@@ -278,6 +278,25 @@ pub struct Store {
     is_function_order_ambiguous: bool,
 }
 
+/// How much a store held at some moment ([`Store::extent`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Extent {
+    values: usize,
+    words: usize,
+    texts: usize,
+    record_shapes: usize,
+}
+
+impl Extent {
+    pub fn values(&self) -> usize {
+        self.values
+    }
+
+    pub fn words(&self) -> usize {
+        self.words
+    }
+}
+
 impl Default for Store {
     fn default() -> Self {
         Self::new()
@@ -604,6 +623,50 @@ impl Store {
     #[inline(always)]
     pub fn is_own(&self, id: Id) -> bool {
         self.base.is_some() && id >= self.id_base
+    }
+
+    /// How much the store holds now, for [`Store::truncate`].
+    pub fn extent(&self) -> Extent {
+        Extent {
+            values: self.meta.len(),
+            words: self.heap.len(),
+            texts: self.texts.len(),
+            record_shapes: self.record_shapes.len(),
+        }
+    }
+
+    /// Whether a record shape the store named since holds a key it also interned since: compiled
+    /// expressions know the shapes by their numbers, so the store lets go of none, nor of its keys.
+    pub fn has_new_record_keys(&self, extent: &Extent) -> bool {
+        self.record_shapes[extent.record_shapes..]
+            .iter()
+            .any(|shape| shape.keys.iter().any(|&key| key as usize >= extent.values))
+    }
+
+    /// Lets go of the values interned since, whose ids name other values from now on. The ranks of
+    /// texts stay, as TLC's string table keeps them, and so does what the store notes of the
+    /// values it may have held.
+    pub fn truncate(&mut self, extent: &Extent) {
+        assert!(
+            extent.values >= self.id_base as usize && !self.has_new_record_keys(extent),
+            "truncating values the store keeps"
+        );
+        let bound = extent.values as Id;
+        self.meta.truncate(extent.values);
+        self.heap.truncate(extent.words);
+        self.texts.truncate(extent.texts);
+        self.string_ids.retain(|_, id| *id < bound);
+        self.model_ids.retain(|_, id| *id < bound);
+        self.marked.retain(|&id| id < bound);
+        self.shapes.forget_from(bound);
+        self.table.fill([0, EMPTY_SLOT]);
+        for (index, meta) in self.meta[self.id_base as usize..].iter().enumerate() {
+            let mut slot = meta.hash as usize & self.mask;
+            while self.table[slot][1] != EMPTY_SLOT {
+                slot = (slot + 1) & self.mask;
+            }
+            self.table[slot] = [meta.hash, self.id_base + index as Id];
+        }
     }
 
     /// Lets go of the store under an overlay, keeping the overlay's own values to import.
