@@ -6945,9 +6945,14 @@ impl<'a> Compiler<'a> {
                 }
                 OperatorBody::Builtin(index) => is_writer(index),
             },
+            // The engine evaluates one TLC may have kept anew at each use (`compile_binding`), so
+            // what names it again declines beside a write.
             Binding::Value {
                 lazy: Some(lazy), ..
-            } => self.may_write_register(lazy.definition, &lazy.context.scope, seen),
+            } => {
+                !matches!(lazy.built, Built::Alike)
+                    || self.may_write_register(lazy.definition, &lazy.context.scope, seen)
+            }
             Binding::Recursive { definition, .. } => {
                 self.may_write_register(*definition, &found.parent, seen)
             }
