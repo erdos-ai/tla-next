@@ -652,11 +652,12 @@ impl Run<'_, '_> {
         // or not it assigns every variable; the simulator checks that only as it goes through
         // them below.
         let mut initial = Vec::new();
+        machine.begin_evaluation();
         let generation = machine.begin_generation(true);
         let walked = (context.init)(machine, &mut |machine: &mut Machine<'_>| {
             machine.deferred = None;
             if let Some(debugger) = machine.debugger() {
-                debugger.state(&machine.store, machine.current(), &[]);
+                debugger.state(&machine.live(), machine.current(), &[]);
             }
             initial.push(machine.current().to_vec());
             Ok(())
@@ -766,6 +767,7 @@ impl Run<'_, '_> {
         let simulation = self.simulation;
         let mut kept = machine.store.extent();
         let mut lazy_function_count = machine.lazy_functions.len();
+        let mut keeps_recurring = false;
         let (released_values, released_words) = self.release_limits;
         // The simulation stops at the first violation: TLC's worker goes on as its main thread
         // prints the trace, up to a trace of its own choosing, so only a violation in the last
@@ -803,14 +805,16 @@ impl Run<'_, '_> {
             {
                 break;
             }
-            // No trace reads the values of another. Where the machine keeps one of them, the values
-            // so far stay and only later ones go.
+            // No trace reads the values of another. The first to fill the room stay all the same:
+            // what every trace comes to again is among them, with what the caches hold of it, which
+            // may cost much to compute. Later ones go, but where the machine keeps one of them.
             let held = machine.store.extent();
             if (held.values() - kept.values() >= released_values
                 || held.words() - kept.words() >= released_words)
                 && machine.program.debugger.is_none()
-                && !machine.release_values(&kept, lazy_function_count)
+                && !(keeps_recurring && machine.release_values(&kept, lazy_function_count))
             {
+                keeps_recurring = true;
                 kept = held;
                 lazy_function_count = machine.lazy_functions.len();
             }
@@ -982,10 +986,11 @@ impl Run<'_, '_> {
             let zero = machine.store.int(0)?;
             machine.set_slot(LEVEL_SLOT, zero);
             if let Some(debugger) = machine.debugger() {
-                debugger.trace(&machine.store, &[]);
+                debugger.trace(&machine.live(), Arc::default());
             }
             let one = machine.store.int(1)?;
             {
+                machine.begin_evaluation();
                 let _generation = machine.begin_generation(true);
                 let context = self.context;
                 (context.init)(machine, &mut |machine: &mut Machine<'_>| {
@@ -1013,7 +1018,7 @@ impl Run<'_, '_> {
             if let Some(debugger) = machine.debugger()
                 && !self.exploration_initials.is_empty()
                 && let GenerationStep::Select(i) =
-                    debugger.generated(&machine.store, None, &self.exploration_initials)
+                    debugger.generated(&machine.live(), None, &self.exploration_initials)
                 && let Some(state) = self.exploration_initials.get(i).cloned()
             {
                 self.exploration_initials.clear();
@@ -1060,8 +1065,8 @@ impl Run<'_, '_> {
             self.deferred.clear();
             machine.deferred = None;
             let predecessors = machine.debugger().map(|debugger| {
-                let states: Vec<_> = (0..path.length).map(|i| path.state(i).to_vec()).collect();
-                debugger.trace(&machine.store, &states);
+                let states: Arc<[_]> = (0..path.length).map(|i| path.state(i).to_vec()).collect();
+                debugger.trace(&machine.live(), Arc::clone(&states));
                 states
             });
             let current = path.last().to_vec();
@@ -1084,6 +1089,7 @@ impl Run<'_, '_> {
                 machine.set_slot(LEVEL_SLOT, level_id);
                 machine.next.fill(UNASSIGNED);
             }
+            machine.begin_evaluation();
             let generation = machine.begin_generation(false);
             let generators = (is_walked && self.simulation.is_generated)
                 .then(|| (random.state(), machine.random.state()));
@@ -1113,7 +1119,7 @@ impl Run<'_, '_> {
                             && let Some(predecessors) = &predecessors
                             && !machine.next().contains(&UNASSIGNED)
                         {
-                            debugger.state(&machine.store, machine.next(), predecessors);
+                            debugger.state(&machine.live(), machine.next(), predecessors);
                         }
                         self.visit(machine, &current, epoch, (level_id, next_level_id))
                     })
@@ -1191,7 +1197,7 @@ impl Run<'_, '_> {
                 index = (index + stride) % count;
             }
             let choice = if let Some(debugger) = machine.debugger() {
-                let choice = debugger.generated(&machine.store, Some(&current), &self.next_states);
+                let choice = debugger.generated(&machine.live(), Some(&current), &self.next_states);
                 if debugger.is_terminated() {
                     return Ok(true);
                 }
@@ -1867,5 +1873,50 @@ Rare == ~(n > 60000 /\ Cardinality(sent) = 4 /\ Cardinality(seen) = 3)
         };
         let (kept, released) = (program_values(false), program_values(true));
         assert!(released * 2 < kept, "{released} of {kept} values");
+    }
+
+    // What every trace comes to again keeps its id past the first trace, and so what the memo
+    // tables hold of it, though each trace's other values go.
+    #[test]
+    fn keeps_the_values_that_recur_in_every_trace() {
+        let ir = lower(
+            "---- MODULE Recurring ----\nEXTENDS Integers, Sequences\nVARIABLES s, x\n\
+             Init == s = <<>> /\\ x \\in 1..50\n\
+             Next == s' = Append(s, Len(s) + 5000) /\\ \\E i \\in 1..(1 + (x % 9)) : x' = (x * 7919 + i) % 20011\n\
+             ====",
+            "INIT Init\nNEXT Next\n",
+        );
+        let kept = std::sync::Mutex::new(std::collections::HashMap::<(usize, usize), Id>::new());
+        let writer = |trace: FinishedTrace<'_>| {
+            let mut kept = kept.lock().unwrap();
+            for (step, (_, state)) in trace.states.iter().enumerate().skip(1) {
+                let s = (0..2)
+                    .find(|&at| trace.store.kind_of(state[at]) == tla_values::store::KIND_TUPLE)
+                    .expect("the sequence");
+                let first = *kept.entry((step, s)).or_insert(state[s]);
+                assert_eq!(state[s], first, "trace {}, step {step}", trace.number);
+            }
+            Ok(())
+        };
+        crate::on_nesting_stack(|| {
+            TEST_RELEASES_ALWAYS.with(|releases| releases.set(true));
+            let simulation = Simulation {
+                traces: Some(200),
+                depth: 20,
+                seed: 5,
+                aril: 0,
+                is_generated: false,
+                initial_action: None,
+                is_walked: false,
+            };
+            simulate_with_files(
+                &ir,
+                &Settings::default(),
+                &simulation,
+                &mut Quiet,
+                Some(&writer),
+            );
+        });
+        assert_eq!(kept.into_inner().unwrap().len(), 20);
     }
 }

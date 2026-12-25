@@ -162,12 +162,12 @@ const checkLoaded = (logged: CheckOptions, name: string, addon: NativeAddon): Ch
   const writeFiles = () => {
     const written = new Map<string, string>();
     const decoder = new TextDecoder();
-    result.writes.forEach((write) =>
-      written.set(
-        write.path,
-        (write.isAppended ? (written.get(write.path) ?? "") : "") + decoder.decode(write.bytes),
-      ),
-    );
+    for (const [operation] of result.files) {
+      if (operation[0] !== "write" && operation[0] !== "append") continue;
+      const [kind, path, bytes] = operation;
+      const before = kind === "append" ? (written.get(path) ?? "") : "";
+      written.set(path, before + decoder.decode(bytes));
+    }
     const dumpPath = logged.dump?.path;
     written.forEach((text, path) =>
       logged.writeFile?.(

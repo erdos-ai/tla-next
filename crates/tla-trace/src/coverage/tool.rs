@@ -2,11 +2,10 @@
 //! `getNextStates` and `processUnchanged`, each counting into the cost model where TLC does
 //! (`getAndIncrement`, `incInvocations`, `incSecondary`), over SANY's graph ([`super::sem`]).
 //! The values are the trace evaluator's; TLC's `Value.cm`, which a value keeps from the node
-//! that built it and counts its enumerations into, is a table beside them, by the value's
-//! allocation ([`Tags`]).
+//! that built it and counts its enumerations into, is the value's [`CostTag`].
 
 use std::cell::RefCell;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use tla_values::random::{JavaRandom, get_subset_indices, next_prime};
 
@@ -16,7 +15,7 @@ use super::sem::{Code, DefId, Op, SBound, SId, SKind, Sem, Sym};
 use crate::eval::{Context as OldContext, Evaluator, Operand};
 use crate::sets::is_member;
 use crate::value::{
-    Class, EvalError, Function, Lazy, Value, compare, elements, equals, find_key, set_of,
+    Class, CostTag, EvalError, Function, Lazy, Value, compare, elements, equals, find_key, set_of,
     sorted_function,
 };
 
@@ -155,75 +154,26 @@ impl Ctx {
     }
 }
 
-enum WeakValue {
-    Set(Weak<crate::value::Set>),
-    Function(Weak<Function>),
-    Lazy(Weak<crate::value::LazySet>),
-}
-
-#[derive(Default)]
-pub(crate) struct Tags {
-    table: FastMap<usize, (WeakValue, Cm)>,
-    swept_at: usize,
-}
-
-fn address(value: &Value) -> Option<usize> {
+/// The tag of a value TLC keeps a cost model in.
+fn cost_of(value: &Value) -> Option<&CostTag> {
     match value {
-        Value::Set(rc) => Some(Rc::as_ptr(rc) as usize),
-        Value::Function(rc) => Some(Rc::as_ptr(rc) as usize),
-        Value::Lazy(rc) => Some(Rc::as_ptr(rc) as *const u8 as usize),
+        Value::Set(set) => Some(&set.cost),
+        Value::Function(function) => Some(&function.cost),
+        Value::Lazy(lazy) => Some(&lazy.cost),
         _ => None,
     }
 }
 
-impl Tags {
-    pub fn tag(&mut self, value: &Value, cm: Cm) {
-        if cm == NO_CM {
-            return;
-        }
-        let (Some(key), weak) = (
-            address(value),
-            match value {
-                Value::Set(rc) => WeakValue::Set(Rc::downgrade(rc)),
-                Value::Function(rc) => WeakValue::Function(Rc::downgrade(rc)),
-                Value::Lazy(rc) => WeakValue::Lazy(Rc::downgrade(rc)),
-                _ => return,
-            },
-        ) else {
-            return;
-        };
-        self.table.insert(key, (weak, cm));
-        if self.table.len() > 2 * self.swept_at.max(1 << 16) {
-            self.table.retain(|_, (weak, _)| match weak {
-                WeakValue::Set(weak) => weak.strong_count() > 0,
-                WeakValue::Function(weak) => weak.strong_count() > 0,
-                WeakValue::Lazy(weak) => weak.strong_count() > 0,
-            });
-            self.swept_at = self.table.len();
-        }
+fn tag(value: &Value, cm: Cm) {
+    if cm != NO_CM
+        && let Some(cost) = cost_of(value)
+    {
+        cost.set(cm);
     }
+}
 
-    pub fn get(&self, value: &Value) -> Cm {
-        let Some(key) = address(value) else {
-            return NO_CM;
-        };
-        let Some((weak, cm)) = self.table.get(&key) else {
-            return NO_CM;
-        };
-        let is_same = match (weak, value) {
-            (WeakValue::Set(weak), Value::Set(rc)) => {
-                weak.upgrade().is_some_and(|held| Rc::ptr_eq(&held, rc))
-            }
-            (WeakValue::Function(weak), Value::Function(rc)) => {
-                weak.upgrade().is_some_and(|held| Rc::ptr_eq(&held, rc))
-            }
-            (WeakValue::Lazy(weak), Value::Lazy(rc)) => {
-                weak.upgrade().is_some_and(|held| Rc::ptr_eq(&held, rc))
-            }
-            _ => false,
-        };
-        if is_same { *cm } else { NO_CM }
-    }
+fn tag_of(value: &Value) -> Cm {
+    cost_of(value).map_or(NO_CM, CostTag::get)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -295,7 +245,6 @@ pub(crate) struct Tool<'a, 'ir> {
     pub sem: &'a Sem<'ir>,
     pub model: Model,
     pub old: Evaluator<'ir>,
-    pub tags: Tags,
     pub is_warning_enabled: bool,
     empty: Rc<St>,
     constants: FastMap<DefId, Option<Value>>,
@@ -310,6 +259,12 @@ fn primitive_equals(left: &Value, right: &Value) -> R<bool> {
 
 impl<'a, 'ir> Tool<'a, 'ir> {
     pub fn new(sem: &'a Sem<'ir>, old: Evaluator<'ir>, is_warning_enabled: bool) -> Self {
+        // The values a thread keeps for good hold the tags of an earlier pass's cost model.
+        for kept in [Value::lazy(Lazy::Any), Value::empty_tuple()] {
+            if let Some(cost) = cost_of(&kept) {
+                cost.set(NO_CM);
+            }
+        }
         let width = sem.ir.variables.len();
         Tool {
             generate: None,
@@ -317,7 +272,6 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             sem,
             model: Model::new(),
             old,
-            tags: Tags::default(),
             is_warning_enabled,
             empty: Rc::new(St::empty(width)),
             constants: FastMap::default(),
@@ -338,7 +292,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
     }
 
     fn tagged(&mut self, value: Value, cm: Cm) -> CVal {
-        self.tags.tag(&value, cm);
+        tag(&value, cm);
         CVal::V(value)
     }
 
@@ -555,9 +509,9 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 }
             }
             "Cardinality" | "IsFiniteSet" | "Permutations"
-                if values.iter().any(|value| {
-                    matches!(value, Value::Lazy(_)) && self.tags.get(value) != NO_CM
-                }) =>
+                if values
+                    .iter()
+                    .any(|value| matches!(value, Value::Lazy(_)) && tag_of(value) != NO_CM) =>
             {
                 return no(format!("{name} of a lazy set with a cost model"));
             }
@@ -572,7 +526,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         if let Value::Function(function) = value
             && matches!(function.class.get(), Class::Tuple | Class::Record)
         {
-            let cm = self.tags.get(value);
+            let cm = tag_of(value);
             self.model.add_secondary(cm, function.domain.len() as u64);
         }
     }
@@ -589,7 +543,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 .enumerate()
                 .all(|(index, key)| matches!(key, Value::Int(int) if *int as usize == index + 1))
         {
-            let cm = self.tags.get(value);
+            let cm = tag_of(value);
             self.model.add_secondary(cm, function.domain.len() as u64);
         }
     }
@@ -1069,7 +1023,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
 
     fn is_tagged_tuple(&self, value: &Value) -> bool {
         matches!(value, Value::Function(function) if function.class.get() != Class::Plain)
-            && self.tags.get(value) != NO_CM
+            && tag_of(value) != NO_CM
     }
 
     fn union(&mut self, sets: &Value) -> R<CVal> {
@@ -1098,10 +1052,10 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 }
             }
             let result = self.set_of(all)?;
-            let cm = self.tags.get(sets);
+            let cm = tag_of(sets);
             return Ok(self.tagged(result, cm));
         }
-        if self.tags.get(sets) != NO_CM {
+        if tag_of(sets) != NO_CM {
             return no("a UNION TLC keeps lazy (UnionValue)");
         }
         Ok(CVal::V(Value::lazy(Lazy::Union(sets.clone()))))
@@ -1164,7 +1118,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
         if code != Code::Setdiff && reducible(&right) {
             return self.reduce(code, &right, &left);
         }
-        if self.tags.get(&left) != NO_CM || self.tags.get(&right) != NO_CM {
+        if tag_of(&left) != NO_CM || tag_of(&right) != NO_CM {
             return no("a set operation TLC keeps lazy of a set with a cost model");
         }
         let value = Value::lazy(match code {
@@ -1173,13 +1127,13 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             _ => Lazy::Cup(left, right),
         });
         if code == Code::Cup {
-            self.tags.tag(&value, cm);
+            tag(&value, cm);
         }
         Ok(value)
     }
 
     fn reduce(&mut self, code: Code, set: &Value, other: &Value) -> R<Value> {
-        let own_cm = self.tags.get(set);
+        let own_cm = tag_of(set);
         let own = elements(set)?;
         match code {
             Code::Setdiff | Code::Cap => {
@@ -1191,7 +1145,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 }
                 let result = self.set_of(kept)?;
                 if matches!(set, Value::Set(_)) {
-                    self.tags.tag(&result, own_cm);
+                    tag(&result, own_cm);
                 }
                 Ok(result)
             }
@@ -1290,7 +1244,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             _ => sorted_function(keys, values, Class::Plain)?,
         };
         self.model.add_secondary(lambda.cm, size);
-        self.tags.tag(&function, lambda.cm);
+        tag(&function, lambda.cm);
         *lambda.fcn_rcd.borrow_mut() = Some(function.clone());
         Ok(function)
     }
@@ -1334,7 +1288,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
     }
 
     pub(crate) fn elements(&mut self, set: &Value, is_normalized: bool) -> R<Enumeration> {
-        let cm = self.tags.get(set);
+        let cm = tag_of(set);
         match set {
             Value::Set(elements) => Ok(Enumeration::SetEnum {
                 elements: Rc::clone(&elements.elements),
@@ -1408,7 +1362,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
             _ => Vec::new(),
         };
         parts.into_iter().any(|part| {
-            self.tags.get(part) != NO_CM
+            tag_of(part) != NO_CM
                 || matches!(part, Value::Lazy(inner) if self.has_tagged_parts(inner))
         })
     }
@@ -1585,7 +1539,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                     }
                     *k = 1;
                     let empty = Value::empty_set();
-                    self.tags.tag(&empty, *cm);
+                    tag(&empty, *cm);
                     return Ok(Some(empty));
                 }
                 if *k > n {
@@ -1595,7 +1549,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                     *k = 1;
                     *indices = (0..1).collect();
                     let empty = Value::empty_set();
-                    self.tags.tag(&empty, *cm);
+                    tag(&empty, *cm);
                     return Ok(Some(empty));
                 }
                 let size = *k;
@@ -1604,7 +1558,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                     .map(|&index| elements[index].clone())
                     .collect();
                 let result = Value::set(subset);
-                self.tags.tag(&result, *cm);
+                tag(&result, *cm);
                 let mut position = size;
                 while position > 0 && indices[position - 1] == n - size + position - 1 {
                     position -= 1;
@@ -1664,7 +1618,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                     Make::Tuple => Value::tuple(values),
                 };
                 self.model.add_secondary(*cm, count);
-                self.tags.tag(&made, *cm);
+                tag(&made, *cm);
                 Ok(Some(made))
             }
         }
@@ -1682,7 +1636,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 Some(crate::value::SetClass::Enumeration),
             )),
             Value::Lazy(lazy) => {
-                let cm = self.tags.get(set);
+                let cm = tag_of(set);
                 if cm == NO_CM && !self.has_tagged_parts(lazy) {
                     return Ok(Value::set_from_rc(
                         elements(set)?,
@@ -1697,7 +1651,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 let size = all.len() as u64;
                 self.model.add_secondary(cm, size);
                 let result = self.set_of(all)?;
-                self.tags.tag(&result, cm);
+                tag(&result, cm);
                 Ok(result)
             }
             _ => no("a set enumeration of a value that isn't a set"),
@@ -1707,7 +1661,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
     /// `toFcnRcd`, `toTuple` or `toRcd` of a function of another class, which counts into the
     /// cost model of the function converted.
     fn count_conversion(&mut self, value: &Value) -> R<()> {
-        let cm = self.tags.get(value);
+        let cm = tag_of(value);
         if let Value::Function(function) = value {
             self.model.add_secondary(cm, function.domain.len() as u64);
         }
@@ -1730,7 +1684,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                         (_, Class::Tuple) | (_, Class::Record) => self.count_conversion(right)?,
                         _ => {}
                     }
-                    if self.tags.get(left) != NO_CM || self.tags.get(right) != NO_CM {
+                    if tag_of(left) != NO_CM || tag_of(right) != NO_CM {
                         return no("an equality of functions of different classes");
                     }
                 }
@@ -1761,7 +1715,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 Ok(true)
             }
             (Value::Lazy(_), _) | (_, Value::Lazy(_))
-                if self.tags.get(left) != NO_CM || self.tags.get(right) != NO_CM =>
+                if tag_of(left) != NO_CM || tag_of(right) != NO_CM =>
             {
                 no("an equality of a lazy set with a cost model")
             }
@@ -1783,7 +1737,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
 
     pub(crate) fn member(&mut self, element: &Value, set: &Value) -> R<bool> {
         if let Value::Function(function) = element
-            && self.tags.get(element) != NO_CM
+            && tag_of(element) != NO_CM
             && let Value::Set(elements) = set
             && elements.iter().any(|held| {
                 matches!(held, Value::Function(other) if other.class.get() != function.class.get())
@@ -1879,7 +1833,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                             .iter()
                             .all(|key| matches!(key, Value::Str(_))) =>
                     {
-                        let cm = self.tags.get(element);
+                        let cm = tag_of(element);
                         self.model.add_secondary(cm, function.domain.len() as u64);
                     }
                     _ if function.domain.is_empty() => {}
@@ -1955,7 +1909,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
     fn check_converted(&mut self, element: &Value) -> R<()> {
         if let Value::Function(function) = element
             && function.class.get() == Class::Lambda
-            && self.tags.get(element) != NO_CM
+            && tag_of(element) != NO_CM
         {
             return no("a membership of a lazy function with a cost model");
         }
@@ -2856,7 +2810,7 @@ impl<'a, 'ir> Tool<'a, 'ir> {
                 let right = self.eval_value(arg(1), c, walk.current, Some(&next), CLEAR, cm)?;
                 let right = if code == Code::Subseteq {
                     let set = Value::lazy(Lazy::Subset(right));
-                    self.tags.tag(&set, cm);
+                    tag(&set, cm);
                     set
                 } else {
                     right
@@ -3201,6 +3155,7 @@ fn replace_path(value: &Value, path: &[Value], new: Value) -> R<Value> {
         interval: function.interval,
         is_domain_interval: std::cell::Cell::new(false),
         lambda: std::cell::RefCell::new(None),
+        cost: Default::default(),
     })))
 }
 

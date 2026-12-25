@@ -26,6 +26,10 @@ pub mod resolve;
 mod sany;
 mod simulation;
 mod stack;
+#[cfg(unix)]
+pub mod stream;
+#[cfg(not(unix))]
+pub use std::io as stream;
 mod summary;
 mod te_spec;
 mod time;
@@ -41,7 +45,8 @@ pub use check::run;
 pub use files::FileDescriber;
 pub use front::JVM_VARIABLES;
 pub use host::{
-    Entry, FileDescription, FileKind, Files, Host, Machine, SystemHost, is_directory_there,
+    Entry, FileDescription, FileKind, Files, Host, Machine, SystemHost, decode_text,
+    is_directory_there,
 };
 pub use messages::Output;
 pub use outcome::{Counts, Outcome, Progress, Reported, ReportedState, Thrown};
