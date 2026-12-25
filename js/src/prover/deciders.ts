@@ -1,5 +1,5 @@
-import type { NativeAddon, Verdict } from "../engine/native";
-import { TlaProverError } from "../errors";
+import type { NativeAddon, Verdict } from "../engine/native.js";
+import { TlaProverError } from "../errors.js";
 
 export interface Decision {
   verdict: Verdict;

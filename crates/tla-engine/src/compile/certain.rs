@@ -1,0 +1,213 @@
+//! The names an expression reads wherever TLC and the engine evaluate it, unless it fails first. A
+//! memo table may compute the value of such a name to key the expression by it: the expression
+//! would compute it too. Of any other name TLC may never compute the value (`LazyValue`).
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use tla_ir::{Definition, DefinitionForm, NodeId, NodeKind, Resolution, TextId};
+
+use super::{Binding, Compiler, Context, argument_context, lookup};
+
+/// The operators whose every operand TLC's Java methods and the engine evaluate.
+const STRICT_BUILTINS: [&str; 41] = [
+    "=",
+    "#",
+    "/=",
+    "<",
+    ">",
+    "<=",
+    ">=",
+    "=<",
+    "\\leq",
+    "\\geq",
+    "+",
+    "-",
+    "-.",
+    "*",
+    "\\div",
+    "%",
+    "^",
+    "..",
+    "~",
+    "\\lnot",
+    "\\neg",
+    "<=>",
+    "\\equiv",
+    "\\cup",
+    "\\union",
+    "\\cap",
+    "\\intersect",
+    "\\",
+    "\\subseteq",
+    "\\in",
+    "\\notin",
+    "UNION",
+    "SUBSET",
+    "DOMAIN",
+    "Cardinality",
+    "Len",
+    "Head",
+    "Tail",
+    "Append",
+    "\\o",
+    "SubSeq",
+];
+
+/// The operators that evaluate their second operand only after the first.
+const FIRST_BUILTINS: [&str; 3] = ["/\\", "\\/", "=>"];
+
+const DEEPEST: u32 = 64;
+
+impl Compiler<'_> {
+    /// The names bound once, by their numbers in `Program::bindings`, that a compiled expression
+    /// reads wherever it is evaluated.
+    pub(super) fn names_read_for_certain(
+        &mut self,
+        node: NodeId,
+        context: &Context,
+    ) -> HashSet<u32> {
+        let mut found = HashSet::new();
+        self.collect_certain(node, context, &mut found, 0);
+        found
+    }
+
+    fn collect_certain(
+        &mut self,
+        node: NodeId,
+        context: &Context,
+        found: &mut HashSet<u32>,
+        depth: u32,
+    ) {
+        if depth > DEEPEST {
+            return;
+        }
+        for &name in self.certain_locals(node, depth).iter() {
+            let Some(scope) = lookup(&context.scope, name) else {
+                continue;
+            };
+            let Binding::Argument(argument) = &scope.binding else {
+                continue;
+            };
+            let is_primed = context.is_primed || argument.context.is_primed;
+            let bound = argument.compiled.borrow()[usize::from(is_primed)]
+                .as_ref()
+                .filter(|compiled| argument.is_bound.get() && compiled.footprint.is_binding())
+                .and_then(|compiled| compiled.footprint.through.clone());
+            if let Some(through) = bound
+                && !found.insert(through.bindings[0].index)
+            {
+                continue;
+            }
+            let own = argument_context(argument).primed(is_primed);
+            self.collect_certain(argument.expression, &own, found, depth + 1);
+        }
+    }
+
+    // The local names, bound outside the expression, that it reads wherever it is evaluated.
+    fn certain_locals(&mut self, node: NodeId, depth: u32) -> Rc<HashSet<TextId>> {
+        let (id, kind) = self.node(node);
+        if let Some(known) = self.certain_locals.get(&id) {
+            return Rc::clone(known);
+        }
+        if depth > DEEPEST {
+            return Rc::default();
+        }
+        // What the expression holds of itself, as a recursive definition does, adds nothing.
+        self.certain_locals.insert(id, Rc::default());
+        let mut names = HashSet::new();
+        let mut read = Vec::new();
+        match kind {
+            NodeKind::Identifier(name) if name.is_local => {
+                names.insert(name.text);
+            }
+            NodeKind::Apply { name, args } if !name.is_local => match name.resolution {
+                Resolution::Builtin(index) => {
+                    let builtin = self.builtin_name(index);
+                    if STRICT_BUILTINS.contains(&builtin) {
+                        read.extend(args);
+                    } else if FIRST_BUILTINS.contains(&builtin) {
+                        read.extend(args.first());
+                    }
+                }
+                Resolution::Definition(index) => {
+                    let definition = self.definition(self.ir.definitions[index as usize]);
+                    if let DefinitionForm::Operator(params) = &definition.form
+                        && definition.flags & Definition::RECURSIVE == 0
+                    {
+                        let inside = self.certain_locals(definition.body, depth + 1);
+                        read.extend(
+                            params
+                                .iter()
+                                .zip(args)
+                                .filter(|(param, _)| {
+                                    param.arity == 0 && inside.contains(&param.name)
+                                })
+                                .map(|(_, argument)| argument),
+                        );
+                    }
+                }
+                _ => {}
+            },
+            NodeKind::And(operands) | NodeKind::Or(operands) => read.extend(operands.first()),
+            NodeKind::SetEnumeration(operands) | NodeKind::Tuple(operands) => read.extend(operands),
+            NodeKind::Record(fields) => read.extend(fields.iter().map(|(_, value)| value)),
+            NodeKind::If {
+                condition,
+                consequent,
+                alternative,
+            } => {
+                read.push(*condition);
+                let consequent = self.certain_locals(*consequent, depth + 1);
+                let alternative = self.certain_locals(*alternative, depth + 1);
+                names.extend(consequent.intersection(&alternative));
+            }
+            NodeKind::Case { arms, .. } => read.extend(arms.first().map(|(guard, _)| guard)),
+            NodeKind::Forall { bounds, .. }
+            | NodeKind::Exists { bounds, .. }
+            | NodeKind::SetMap { bounds, .. } => {
+                read.extend(bounds.iter().map(|bound| bound.set));
+            }
+            NodeKind::SetFilter { bound, .. } => read.push(bound.set),
+            NodeKind::Choose { set, .. } => read.extend(set),
+            NodeKind::Except { function, .. } => read.push(*function),
+            NodeKind::FunctionApplication { function, args } => {
+                read.extend(args);
+                // TLC applies a constructor written there without building it.
+                if !matches!(
+                    self.node(*function).1,
+                    NodeKind::FunctionConstruction { .. }
+                ) {
+                    read.push(*function);
+                }
+            }
+            NodeKind::FieldAccess { record, .. }
+                if !matches!(self.node(*record).1, NodeKind::Record(_)) =>
+            {
+                read.push(*record);
+            }
+            NodeKind::Label { body, .. } => read.push(*body),
+            NodeKind::Let {
+                definitions, body, ..
+            } => {
+                names.extend(self.certain_locals(*body, depth + 1).iter());
+                for &definition in definitions.iter().rev() {
+                    let definition = self.definition(definition);
+                    if names.remove(&definition.name)
+                        && definition.flags & Definition::RECURSIVE == 0
+                        && matches!(&definition.form, DefinitionForm::Operator(params) if params.is_empty())
+                    {
+                        names.extend(self.certain_locals(definition.body, depth + 1).iter());
+                    }
+                }
+            }
+            _ => {}
+        }
+        for node in read {
+            names.extend(self.certain_locals(node, depth + 1).iter());
+        }
+        let names = Rc::new(names);
+        self.certain_locals.insert(id, Rc::clone(&names));
+        names
+    }
+}

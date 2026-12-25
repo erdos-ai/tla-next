@@ -95,6 +95,9 @@ pub struct MemoTable {
     // expression again where it reads it, so its stack goes that much deeper there. A table of one
     // or two keys keeps the height beside the value.
     heights: HashMap<HeightKey, u32, BuildHasherDefault<IntegerHasher>>,
+    // Whether each entry of a table of three keys or more ends with that height instead, as where
+    // most have one.
+    has_row_heights: bool,
     stored: Option<Vec<u32>>,
     floor: Id,
 }
@@ -154,6 +157,7 @@ impl MemoTable {
             full_lookups: 0,
             full_hits: 0,
             heights: HashMap::default(),
+            has_row_heights: false,
             stored: None,
             floor: 0,
         }
@@ -165,6 +169,21 @@ impl MemoTable {
             is_kept: true,
             ..MemoTable::new(width)
         }
+    }
+
+    /// A table most of whose entries' evaluations made recursive calls.
+    pub(crate) fn deep(width: usize) -> MemoTable {
+        let mut table = MemoTable::new(width);
+        if width > 2 {
+            table.has_row_heights = true;
+            table.wide = vec![EMPTY; INITIAL_CAPACITY * table.stride()];
+        }
+        table
+    }
+
+    #[inline(always)]
+    fn stride(&self) -> usize {
+        self.width + 1 + usize::from(self.has_row_heights)
     }
 
     /// Takes no more than `maximum` entries from now on.
@@ -223,10 +242,10 @@ impl MemoTable {
             }
             return;
         }
-        let stride = self.width + 1;
+        let stride = self.stride();
         let old = std::mem::replace(&mut self.wide, vec![EMPTY; capacity * stride]);
         for row in old.chunks_exact(stride).filter(|row| row[0] != EMPTY) {
-            let slot = self.free_wide(&row[1..]);
+            let slot = self.free_wide(&row[1..=self.width]);
             self.wide[slot * stride..(slot + 1) * stride].copy_from_slice(row);
         }
     }
@@ -271,7 +290,7 @@ impl MemoTable {
     }
 
     fn free_wide(&self, keys: &[Id]) -> usize {
-        let stride = self.width + 1;
+        let stride = self.stride();
         let mut slot = self.wide_home(keys);
         while self.wide[slot * stride] != EMPTY {
             slot = (slot + 1) & self.mask;
@@ -431,11 +450,11 @@ impl MemoTable {
             }
             return;
         }
-        let stride = self.width + 1;
+        let stride = self.stride();
         let old = std::mem::replace(&mut self.wide, vec![EMPTY; capacity * stride]);
         for row in old.chunks_exact(stride) {
-            if row.iter().all(|&id| id < bound) {
-                let slot = self.free_wide(&row[1..]);
+            if row[..=self.width].iter().all(|&id| id < bound) {
+                let slot = self.free_wide(&row[1..=self.width]);
                 self.wide[slot * stride..(slot + 1) * stride].copy_from_slice(row);
                 self.size += 1;
             }
@@ -455,7 +474,7 @@ impl MemoTable {
             self.direct_heights.truncate(bound as usize);
             return;
         }
-        let stride = self.width + 1;
+        let stride = self.stride();
         let is_packed = self.width <= 2;
         for &slot in stored {
             let slot = slot as usize;
@@ -467,7 +486,7 @@ impl MemoTable {
                         || ((entry.key >> 32) as Id) >= bound)
             } else {
                 let row = &self.wide[slot * stride..(slot + 1) * stride];
-                row[0] < GONE && row.iter().any(|&id| id >= bound)
+                row[0] < GONE && row[..=self.width].iter().any(|&id| id >= bound)
             };
             if is_forgotten {
                 self.set_value(slot, GONE);
@@ -506,7 +525,7 @@ impl MemoTable {
                 self.packed[slot] = entry;
             }
             for row in wide.chunks_exact(stride) {
-                let slot = self.free_wide(&row[1..]);
+                let slot = self.free_wide(&row[1..=self.width]);
                 self.wide[slot * stride..(slot + 1) * stride].copy_from_slice(row);
             }
         }
@@ -517,7 +536,7 @@ impl MemoTable {
         if self.width <= 2 {
             self.packed[slot].value
         } else {
-            self.wide[slot * (self.width + 1)]
+            self.wide[slot * self.stride()]
         }
     }
 
@@ -526,7 +545,8 @@ impl MemoTable {
         if self.width <= 2 {
             self.packed[slot].value = value;
         } else {
-            self.wide[slot * (self.width + 1)] = value;
+            let stride = self.stride();
+            self.wide[slot * stride] = value;
         }
     }
 
@@ -566,17 +586,21 @@ impl MemoTable {
                 slot = (slot + 1) & self.mask;
             }
         } else {
-            let stride = self.width + 1;
+            let stride = self.stride();
             let mut slot = self.wide_home(keys);
-            let value = loop {
+            let (value, last) = loop {
                 let row = &self.wide[slot * stride..(slot + 1) * stride];
                 if row[0] == EMPTY || row[1..].iter().zip(keys).all(|(stored, key)| stored == key) {
-                    break row[0];
+                    break (row[0], row[stride - 1]);
                 }
                 self.probes += 1;
                 slot = (slot + 1) & self.mask;
             };
-            (value, self.wide_height(keys, value))
+            if self.has_row_heights {
+                (value, last)
+            } else {
+                (value, self.wide_height(keys, value))
+            }
         };
         if self.is_clustered {
             self.review();
@@ -599,7 +623,7 @@ impl MemoTable {
     /// Stores a value for the keys with how many recursive calls nested below its evaluation,
     /// unless the table is off or full.
     pub fn set_with_height(&mut self, keys: &[Id], value: Id, height: u32) {
-        if !self.store(keys, value, height) || self.width <= 2 {
+        if !self.store(keys, value, height) || self.width <= 2 || self.has_row_heights {
             return;
         }
         if height > 0 {
@@ -625,6 +649,20 @@ impl MemoTable {
                 let entry = self.packed[slot];
                 if entry.value == EMPTY || entry.key == key {
                     return entry.height;
+                }
+                slot = (slot + 1) & self.mask;
+            }
+        }
+        if self.has_row_heights {
+            let stride = self.stride();
+            let mut slot = self.wide_home(keys);
+            loop {
+                let row = &self.wide[slot * stride..(slot + 1) * stride];
+                if row[0] == EMPTY {
+                    return 0;
+                }
+                if row[1..].starts_with(keys) {
+                    return row[stride - 1];
                 }
                 slot = (slot + 1) & self.mask;
             }
@@ -686,11 +724,14 @@ impl MemoTable {
             self.note_stored(slot);
             return true;
         }
-        let stride = self.width + 1;
+        let stride = self.stride();
         let slot = self.free_wide(keys);
         let row = &mut self.wide[slot * stride..(slot + 1) * stride];
         row[0] = value;
-        row[1..].copy_from_slice(keys);
+        row[1..=self.width].copy_from_slice(keys);
+        if self.has_row_heights {
+            row[stride - 1] = height;
+        }
         self.note_stored(slot);
         true
     }
@@ -816,6 +857,49 @@ mod tests {
             assert_eq!(table.height(&low), 700);
             table.set_with_height(&low, 6, 0);
             assert_eq!(table.height(&low), 0);
+        }
+    }
+
+    #[test]
+    fn a_deep_table_holds_what_a_map_does_as_ids_are_let_go() {
+        for width in 2..=6 {
+            let mut random = tla_values::random::JavaRandom::seeded(width as u64);
+            let mut table = MemoTable::deep(width);
+            table.limit(3_000);
+            let mut known: HashMap<Vec<Id>, (Id, u32)> = HashMap::new();
+            let mut most = 0;
+            for step in 0..60_000 {
+                if step % 5_000 == 4_999 {
+                    let bound = 5_000 + random.next_int(3_000) as Id;
+                    table.forget_from(bound);
+                    known.retain(|keys, (value, _)| {
+                        *value < bound && keys.iter().all(|&key| key < bound)
+                    });
+                    assert_eq!(table.size(), known.len());
+                }
+                let mut keys: Vec<Id> = (1..width).map(|_| random.next_int(6) as Id).collect();
+                keys.insert(0, random.next_int(8_000) as Id);
+                let (value, height) = table.find(&keys);
+                match known.get(&keys) {
+                    Some(&held) => {
+                        assert_eq!((value, height), held);
+                        assert_eq!(table.height(&keys), held.1);
+                    }
+                    None => {
+                        assert_eq!(value, EMPTY);
+                        let entry = (random.next_int(8_000) as Id, random.next_int(4_000) as u32);
+                        table.set_with_height(&keys, entry.0, entry.1);
+                        if known.len() < 3_000 {
+                            known.insert(keys, entry);
+                        }
+                    }
+                }
+                most = most.max(known.len());
+                if !table.is_enabled() {
+                    break;
+                }
+            }
+            assert_eq!(most, 3_000, "width {width}");
         }
     }
 

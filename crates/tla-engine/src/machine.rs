@@ -172,7 +172,8 @@ pub(crate) struct BoundName {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThroughKey {
     Read(Key),
-    Binding(u32),
+    /// A name bound once, with whether the expression reads it wherever it is evaluated.
+    Binding(u32, bool),
 }
 
 const UNKEYED: Id = EMPTY - 1;
@@ -323,9 +324,9 @@ pub struct Machine<'p> {
     epoch_count: u64,
     pub(crate) program: &'p Program,
     pub(crate) tables: Vec<MemoTable>,
-    /// The table beside a table keyed by names bound once that `lookup_deep` made, by the
-    /// position of each in `tables`.
-    deep_tables: HashMap<usize, usize>,
+    /// The table beside each table keyed by names bound once that `lookup_deep` made, by the
+    /// position of the one in `tables`, or 0 where it made none.
+    deep_tables: Vec<usize>,
     pub(crate) epochs: Vec<EpochCache>,
     bindings: Vec<BoundValue>,
     pub(crate) onces: Vec<Id>,
@@ -580,7 +581,7 @@ impl<'p> Machine<'p> {
                     }
                 })
                 .collect(),
-            deep_tables: HashMap::new(),
+            deep_tables: Vec::new(),
             epochs: (0..program.epoch_count)
                 .map(|_| EpochCache::default())
                 .collect(),
@@ -1218,7 +1219,10 @@ impl<'p> Machine<'p> {
     }
 
     #[inline(always)]
-    fn binding_key(&mut self, index: u32) -> Option<(Id, u32)> {
+    // The value of a name bound once, to key an expression by. One the expression may leave unread
+    // is computed only where it is read, and keys nothing until then: it may cost more than the
+    // expression, or never end.
+    fn binding_key(&mut self, index: u32, is_certain: bool) -> Option<(Id, u32)> {
         let program = self.program;
         let bound = &program.bindings[index as usize];
         let known = &self.bindings[index as usize];
@@ -1230,7 +1234,7 @@ impl<'p> Machine<'p> {
             let (value, height) = (known.value, known.height);
             return (value != UNKEYED && !self.store.is_own(value)).then_some((value, height));
         }
-        self.bind_key(index)
+        is_certain.then(|| self.bind_key(index)).flatten()
     }
 
     #[inline(never)]
@@ -1287,7 +1291,8 @@ impl<'p> Machine<'p> {
         for (place, &key) in keys.iter().enumerate() {
             read[place] = match key {
                 ThroughKey::Read(key) => self.read_key(key),
-                ThroughKey::Binding(index) => match self.binding_key(index) {
+                ThroughKey::Binding(index, is_certain) => match self.binding_key(index, is_certain)
+                {
                     Some((value, height)) => {
                         heights[place] = height;
                         is_deep |= height != 0;
@@ -1310,6 +1315,25 @@ impl<'p> Machine<'p> {
         self.lookup_further(table, &read, known, height, inner)
     }
 
+    #[inline(always)]
+    fn deep_table(&mut self, table: usize, width: usize) -> usize {
+        match self.deep_tables.get(table) {
+            Some(&deep) if deep != 0 => deep,
+            _ => self.make_deep_table(table, width),
+        }
+    }
+
+    #[cold]
+    fn make_deep_table(&mut self, table: usize, width: usize) -> usize {
+        let deep = self.tables.len();
+        let mut made = MemoTable::deep(width + 1);
+        made.limit(self.tables[table].maximum());
+        self.tables.push(made);
+        self.deep_tables.resize(deep, 0);
+        self.deep_tables[table] = deep;
+        deep
+    }
+
     /// Looks up an expression keyed by names some of whose evaluations made recursive calls. How
     /// deep its own evaluation goes then follows from how deep theirs went too, so a table beside
     /// its own, made where one is first read, keys it by those heights as well.
@@ -1327,23 +1351,18 @@ impl<'p> Machine<'p> {
         if width == MAXIMUM_MEMO_WIDTH {
             return plain(self);
         }
+        let deep = self.deep_table(table, width);
+        if !self.tables[deep].is_enabled() {
+            return plain(self);
+        }
         let bound = keys
             .iter()
             .zip(heights)
-            .filter(|(key, _)| matches!(key, ThroughKey::Binding(_)))
+            .filter(|(key, _)| matches!(key, ThroughKey::Binding(..)))
             .map(|(_, &height)| height);
         let Some(packed) = pack_heights(bound) else {
             return plain(self);
         };
-        let maximum = self.tables[table].maximum();
-        let deep = *self.deep_tables.entry(table).or_insert_with(|| {
-            self.tables.push(MemoTable::new(width + 1));
-            self.tables.len() - 1
-        });
-        self.tables[deep].limit(maximum);
-        if !self.tables[deep].is_enabled() {
-            return plain(self);
-        }
         let mut whole = [EMPTY; MAXIMUM_MEMO_WIDTH];
         whole[..width].copy_from_slice(read);
         whole[width] = self.store.int(packed)?;
@@ -1861,7 +1880,7 @@ mod tests {
             store.reset(std::iter::empty::<&[u16]>());
             Machine::new(&program, store)
         });
-        let keys = [ThroughKey::Binding(0), ThroughKey::Binding(1)];
+        let keys = [ThroughKey::Binding(0, true), ThroughKey::Binding(1, true)];
         let mut random = JavaRandom::seeded(7);
         let mut below = |bound: i32| i64::from(random.next_int(bound));
         let mut failures = 0;

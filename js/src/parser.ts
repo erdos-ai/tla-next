@@ -1,7 +1,7 @@
-import type { Module } from "./ast";
-import { type NodeValue, readGraph } from "./engine/graph";
-import { getParserAddon } from "./engine/native";
-import { TlaSyntaxError } from "./errors";
+import type { Module } from "./ast.js";
+import { type NodeValue, readGraph } from "./engine/graph.js";
+import { getParserAddon } from "./engine/native.js";
+import { TlaSyntaxError } from "./errors.js";
 
 export type NativeParseModule =
   | NodeValue[]
