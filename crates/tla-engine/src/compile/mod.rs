@@ -15,6 +15,7 @@
 //! ([`CompileError::Decline`]).
 
 mod bridged;
+mod certain;
 mod debug;
 pub(crate) use bridged::IS_A_BAG_OF_LAZY_FUNCTION;
 pub(crate) mod builtins;
@@ -1163,6 +1164,8 @@ pub struct Compiler<'a> {
     /// not initialize, where what reads the constructor reads none of them: each compiles to a
     /// value nothing reads (`with_null_substituted`).
     null_substituted: Vec<NodeId>,
+    /// The local names each expression reads wherever it is evaluated (`certain_locals`).
+    certain_locals: HashMap<NodeId, Rc<HashSet<TextId>>>,
     variable_extent: usize,
     at: TextId,
     depth: u32,
@@ -1373,6 +1376,7 @@ impl<'a> Compiler<'a> {
             enabled_depth: 0,
             silent_enabled_depth: 0,
             null_substituted: Vec::new(),
+            certain_locals: HashMap::new(),
             variable_extent: ir.variables.len(),
             at: ir
                 .texts
@@ -2139,6 +2143,20 @@ impl<'a> Compiler<'a> {
     }
 
     fn cached(&mut self, compiled: Compiled) -> Compiled {
+        self.cached_reading(compiled, &HashSet::new())
+    }
+
+    /// Caches an expression compiled in a context, whose certain reads may then key it.
+    fn cached_at(&mut self, compiled: Compiled, node: NodeId, context: &Context) -> Compiled {
+        let certain = if compiled.footprint.through.is_some() {
+            self.names_read_for_certain(node, context)
+        } else {
+            HashSet::new()
+        };
+        self.cached_reading(compiled, &certain)
+    }
+
+    fn cached_reading(&mut self, compiled: Compiled, certain: &HashSet<u32>) -> Compiled {
         if matches!(compiled.shape, Shape::Constant(_)) {
             return compiled;
         }
@@ -2189,12 +2207,9 @@ impl<'a> Compiler<'a> {
                     .iter()
                     .map(|&slot| ThroughKey::Read(Key::Slot(slot))),
             )
-            .chain(
-                through
-                    .bindings
-                    .iter()
-                    .map(|binding| ThroughKey::Binding(binding.index)),
-            )
+            .chain(through.bindings.iter().map(|binding| {
+                ThroughKey::Binding(binding.index, certain.contains(&binding.index))
+            }))
             .collect();
         Compiled {
             is_costly: false,
@@ -2553,7 +2568,7 @@ impl<'a> Compiler<'a> {
                     return self.decline_print("Print where TLC evaluates it otherwise");
                 }
                 let compiled = if compiled.is_costly || compiled.footprint.width() == 0 {
-                    self.cached(compiled)
+                    self.cached_at(compiled, node, &inner)
                 } else {
                     compiled
                 };
@@ -7061,7 +7076,8 @@ impl<'a> Compiler<'a> {
                     !is_text_serialized,
                 )?;
                 let compiled = self.compile(definition.body, &callee)?;
-                let compiled = self.cached(Self::keep_once(&kept_once, compiled)?);
+                let compiled = Self::keep_once(&kept_once, compiled)?;
+                let compiled = self.cached_at(compiled, definition.body, &callee);
                 if is_text_serialized {
                     return self.compile_text_serialize(args, compiled, context);
                 }
@@ -7150,7 +7166,10 @@ impl<'a> Compiler<'a> {
                 self.wrap_compile(|compiler| compiler.compile_builtin(index, &operands, &callee))?
             }
         };
-        Ok(self.cached(compiled))
+        Ok(match operator.body {
+            OperatorBody::Node(body) => self.cached_at(compiled, body, &callee),
+            OperatorBody::Builtin(_) => self.cached(compiled),
+        })
     }
 
     // IOUtils's Serialize, which TLC but 1.7.4 overrides with `Json.textSerialize`, an

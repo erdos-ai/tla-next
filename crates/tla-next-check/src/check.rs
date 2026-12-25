@@ -7456,6 +7456,25 @@ IsSimpleCycle(S, r) ==
         assert!(threads > 1);
     }
 
+    #[test]
+    fn computes_no_name_for_a_key_that_its_expression_may_leave_unread() {
+        // Each evaluation of b takes 2,001 calls, in each of the states, and no state reads it.
+        for first in ["Dep(x, y)", "(x * 3 + y) % 7"] {
+            let ir = lower(
+                "Unread",
+                &format!(
+                    "---- MODULE Unread ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y\nRECURSIVE Dep(_, _)\nDep(n, v) == IF n = 0 THEN v ELSE Dep(n - 1, v)\nRECURSIVE Long(_, _, _)\nLong(n, p, q) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q)\nV == LET a == {first}\n         b == Long(2000, x, y)\n     IN Cardinality({{k \\in 1..3 : IF a > 100 THEN k < b \\/ k = b + 1 ELSE k < a}})\nInit == x = 0 /\\ y = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + x) % 7\nInv == V < 8\n====\n"
+                ),
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            );
+            let settings = Settings {
+                test_evaluations: Some(2_000),
+                ..Settings::default()
+            };
+            get_found(&ir, &settings);
+        }
+    }
+
     fn get_found_on_threads(name: &str, body: &str, config: &str) -> (String, String, usize) {
         let ir = lower(
             name,
