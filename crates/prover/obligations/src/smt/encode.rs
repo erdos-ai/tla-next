@@ -163,7 +163,7 @@ fn check_standardization(expression: &Expr, case_errors: &mut usize) -> Result<(
         }
         ExprCore::Case { other: None, .. } => {
             for child in get_children(expression) {
-                visit(&child)?;
+                visit(child)?;
             }
             *case_errors += 1;
         }
@@ -230,7 +230,7 @@ fn check_standardization(expression: &Expr, case_errors: &mut usize) -> Result<(
         }
         _ => {
             for child in get_children(expression) {
-                visit(&child)?;
+                visit(child)?;
             }
         }
     }

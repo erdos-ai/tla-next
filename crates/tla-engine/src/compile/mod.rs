@@ -335,7 +335,7 @@ pub(crate) struct Filter {
     pub set: Eval,
     pub stream: Option<lazy::Reference>,
     pub slots: Vec<u32>,
-    pub tuple: bool,
+    pub binds: nodes::Binds,
     pub predicate: predicate::Test,
     pub reject: Option<predicate::Reject>,
 }
@@ -378,6 +378,9 @@ pub struct Compiled {
     pub(crate) is_in_order: bool,
     pub(crate) are_elements_in_order: bool,
     pub(crate) are_elements_of_elements_in_order: bool,
+    /// For a set: whether TLC is known to hold each of its elements as a `TupleValue`, as a set
+    /// of tuples makes them (`SetOfTuplesValue.elements`), and not as a function equal to one.
+    pub(crate) are_elements_tuples: bool,
     pub(crate) is_boolean: bool,
     pub(crate) is_constant: bool,
     pub(crate) infinite: Option<&'static str>,
@@ -655,6 +658,7 @@ pub(crate) fn leaf(eval: Eval, footprint: Footprint) -> Compiled {
         is_in_order: false,
         are_elements_in_order: false,
         are_elements_of_elements_in_order: false,
+        are_elements_tuples: false,
         is_boolean: false,
         is_constant: false,
         infinite: None,
@@ -1166,6 +1170,8 @@ pub struct Compiler<'a> {
     null_substituted: Vec<NodeId>,
     /// The local names each expression reads wherever it is evaluated (`certain_locals`).
     certain_locals: HashMap<NodeId, Rc<HashSet<TextId>>>,
+    /// The names bound once that take a few steps to compute (`is_cheap`).
+    cheap_bindings: HashSet<u32>,
     variable_extent: usize,
     at: TextId,
     depth: u32,
@@ -1377,6 +1383,7 @@ impl<'a> Compiler<'a> {
             silent_enabled_depth: 0,
             null_substituted: Vec::new(),
             certain_locals: HashMap::new(),
+            cheap_bindings: HashSet::new(),
             variable_extent: ir.variables.len(),
             at: ir
                 .texts
@@ -2208,7 +2215,9 @@ impl<'a> Compiler<'a> {
                     .map(|&slot| ThroughKey::Read(Key::Slot(slot))),
             )
             .chain(through.bindings.iter().map(|binding| {
-                ThroughKey::Binding(binding.index, certain.contains(&binding.index))
+                let is_computed = certain.contains(&binding.index)
+                    || self.cheap_bindings.contains(&binding.index);
+                ThroughKey::Binding(binding.index, is_computed)
             }))
             .collect();
         Compiled {
@@ -2256,6 +2265,9 @@ impl<'a> Compiler<'a> {
         }
         argument.is_bound.set(true);
         let index = self.program.bindings.len();
+        if self.is_cheap(argument.expression, &argument_context(argument)) {
+            self.cheap_bindings.insert(index as u32);
+        }
         let keys = footprint_keys(&key_footprint);
         self.program.bindings.push(BoundName {
             keys: keys.clone().into(),

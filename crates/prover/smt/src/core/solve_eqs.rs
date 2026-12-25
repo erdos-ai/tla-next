@@ -4,7 +4,7 @@
 mod context;
 mod hoist;
 
-use std::collections::{HashMap, HashSet};
+use prove_decide::{IntMap, IntSet};
 
 use self::hoist::HoistRewriter;
 use crate::core::ast::{
@@ -32,7 +32,7 @@ fn push_children(m: &AstManager, expr: Expr, todo: &mut Vec<Expr>) -> Result<(),
 
 // Z3's occurs visits quantifier patterns as well as the body.
 fn occurs(m: &AstManager, var: Expr, term: Expr) -> Result<bool, SmtError> {
-    let mut visited = HashSet::new();
+    let mut visited = IntSet::default();
     let mut todo = vec![term];
     while let Some(expr) = todo.pop() {
         if expr == var {
@@ -46,7 +46,7 @@ fn occurs(m: &AstManager, var: Expr, term: Expr) -> Result<bool, SmtError> {
 }
 
 type Solution = (Expr, Expr);
-type Candidates = HashMap<Expr, Expr>;
+type Candidates = IntMap<Expr, Expr>;
 
 fn available(m: &AstManager, candidates: &Candidates, var: Expr) -> bool {
     m.is_uninterpreted_const(var) && !candidates.contains_key(&var)
@@ -211,8 +211,8 @@ fn sort_vars(
     candidates: &mut Candidates,
 ) -> Result<Vec<Expr>, SmtError> {
     let mut ordered = Vec::new();
-    let mut done = HashSet::new();
-    let mut visiting = HashSet::new();
+    let mut done = IntSet::default();
+    let mut visiting = IntSet::default();
     let mut todo = Vec::new();
     let mut children = Vec::new();
     for &var in vars {
@@ -312,7 +312,7 @@ pub(super) fn solve_eqs(m: &mut AstManager, goal: &mut Goal) -> Result<(), SmtEr
             break;
         }
         let ordered = sort_vars(m, &vars, &mut candidates)?;
-        let mut eliminated: HashSet<_> = vars
+        let mut eliminated: IntSet<_> = vars
             .iter()
             .zip(origins.items.iter().copied())
             .filter_map(|(var, form)| candidates.contains_key(var).then_some(form))

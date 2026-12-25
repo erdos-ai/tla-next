@@ -149,6 +149,24 @@ pub fn add_length(lengths: i64, length: i64, traces: u64) -> i64 {
     squares.wrapping_shl(32) | (i64::from(mean) & 0xFFFF_FFFF)
 }
 
+// How many values, or words of their parts, the store takes on before the simulation lets go of
+// those of the traces it finished.
+const RELEASED_VALUES: usize = 1 << 20;
+const RELEASED_WORDS: usize = 1 << 24;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RELEASES_ALWAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn release_limits() -> (usize, usize) {
+    #[cfg(test)]
+    if TEST_RELEASES_ALWAYS.with(std::cell::Cell::get) {
+        return (0, 0);
+    }
+    (RELEASED_VALUES, RELEASED_WORDS)
+}
+
 struct Path {
     width: usize,
     length: usize,
@@ -281,14 +299,11 @@ pub fn simulate_with_files(
         ..crate::machine::SimulationRun::default()
     };
     let live = (!model.live_formula.is_empty()).then(|| {
-        (
-            crate::search::to_terms(&model.live_formula),
-            model
-                .live_properties
-                .iter()
-                .map(|property| crate::search::to_terms(&property.formula))
-                .collect(),
-        )
+        model
+            .live_properties
+            .iter()
+            .map(|property| crate::search::to_terms(&property.formula))
+            .collect()
     });
     let mut run = Run::new(
         &context,
@@ -381,7 +396,7 @@ struct Traits {
     order: Vec<usize>,
     check_deadlock: bool,
     records: ActionRecords,
-    live: Option<(Vec<tla_live::Term>, Vec<Vec<tla_live::Term>>)>,
+    live: Option<Vec<Vec<tla_live::Term>>>,
 }
 
 struct Run<'r, 'c> {
@@ -389,6 +404,7 @@ struct Run<'r, 'c> {
     reporter: &'r mut dyn Reporter,
     simulation: &'c Simulation,
     trace_writer: Option<&'c TraceWriter<'c>>,
+    release_limits: (usize, usize),
     is_diameter_read: bool,
     order: Vec<usize>,
     check_deadlock: bool,
@@ -410,7 +426,7 @@ struct Run<'r, 'c> {
     records: ActionRecords,
     walking: u32,
     incomplete_initial: Option<Vec<Id>>,
-    live: Option<(Vec<tla_live::Term>, Vec<Vec<tla_live::Term>>)>,
+    live: Option<Vec<Vec<tla_live::Term>>>,
     workers: usize,
     tally: Option<(&'c Tally, usize)>,
     lengths_kept: Vec<u32>,
@@ -431,6 +447,7 @@ impl<'r, 'c> Run<'r, 'c> {
             reporter,
             simulation,
             trace_writer: None,
+            release_limits: release_limits(),
             is_diameter_read: traits.is_diameter_read,
             order: traits.order,
             check_deadlock: traits.check_deadlock,
@@ -747,6 +764,9 @@ impl Run<'_, '_> {
         random: &mut JavaRandom,
     ) -> Outcome<()> {
         let simulation = self.simulation;
+        let mut kept = machine.store.extent();
+        let mut lazy_function_count = machine.lazy_functions.len();
+        let (released_values, released_words) = self.release_limits;
         // The simulation stops at the first violation: TLC's worker goes on as its main thread
         // prints the trace, up to a trace of its own choosing, so only a violation in the last
         // trace leaves counts the caller can report.
@@ -783,6 +803,17 @@ impl Run<'_, '_> {
             {
                 break;
             }
+            // No trace reads the values of another. Where the machine keeps one of them, the values
+            // so far stay and only later ones go.
+            let held = machine.store.extent();
+            if (held.values() - kept.values() >= released_values
+                || held.words() - kept.words() >= released_words)
+                && machine.program.debugger.is_none()
+                && !machine.release_values(&kept, lazy_function_count)
+            {
+                kept = held;
+                lazy_function_count = machine.lazy_functions.len();
+            }
         }
         Ok(())
     }
@@ -818,7 +849,7 @@ impl Run<'_, '_> {
         let (context, simulation, traits) = (self.context, self.simulation, self.traits());
         let reporter = &mut *self.reporter;
         let initial = self.generated;
-        let writer = self.trace_writer;
+        let (writer, release_limits) = (self.trace_writer, self.release_limits);
         let finished = std::thread::scope(|scope| {
             let (sender, receiver) = mpsc::channel();
             let threads: Vec<_> = forks
@@ -843,6 +874,7 @@ impl Run<'_, '_> {
                             let mut run =
                                 Run::new(context, &mut quiet, simulation, traits, seeds.len());
                             run.trace_writer = writer;
+                            run.release_limits = release_limits;
                             run.tally = Some((tally, worker));
                             fork.seed_random(0);
                             let mut random = JavaRandom::seeded(seed as u64);
@@ -1432,7 +1464,7 @@ impl Run<'_, '_> {
             diameters: None,
             levels: None,
         };
-        let (formula, properties) = self.live.as_ref().expect("the temporal properties");
+        let properties = self.live.as_ref().expect("the temporal properties");
         let properties: Vec<&[tla_live::Term]> = properties.iter().map(Vec::as_slice).collect();
         let states = crate::spill::Values::from_ids(width, states);
         let found = {
@@ -1444,7 +1476,7 @@ impl Run<'_, '_> {
                 edges: &edges,
             };
             tla_live::check_trace(
-                formula,
+                &context.live,
                 &properties,
                 &tla_live::Source {
                     graph: &graph,
@@ -1640,7 +1672,7 @@ fn decline_failure(bail: Bail) -> Bail {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_length, merge_lengths};
+    use super::*;
 
     fn printed(lengths: i64, traces: u64) -> (i64, i64) {
         let mean = lengths & 0xFFFF_FFFF;
@@ -1668,5 +1700,172 @@ mod tests {
         assert_eq!(printed(merge_lengths(&lengths), 600), (13, 50));
         let lengths = vec![vec![20; 200]; 4];
         assert_eq!(printed(merge_lengths(&lengths), 800), (12, 64));
+    }
+
+    fn lower(source: &str, config: &str) -> tla_ir::Ir {
+        use tla_front::model::{ModelOptions, ModelSources, lower_front_ranking_of};
+        let model = lower_front_ranking_of(
+            &ModelSources {
+                source,
+                load_module: &|_| None,
+                load_class: &|_| None,
+            },
+            config,
+            &ModelOptions {
+                libraries: &[],
+                version: None,
+                is_warning_enabled: false,
+                is_spec_described: false,
+                random_seed: 0,
+                root_extendees: &[],
+            },
+            &|_, _, _| Vec::new(),
+        )
+        .expect("a valid model");
+        let ir = tla_ir::decode(&model.ir).expect("an IR that decodes");
+        tla_trace::add_actions(&ir).expect("TLC's actions")
+    }
+
+    struct Quiet;
+    impl Reporter for Quiet {
+        fn initial_states_started(&mut self) {}
+        fn initial_states_progress(&mut self, _count: u64) {}
+        fn initial_states(&mut self, _generated: u64, _distinct: u64) {}
+        fn progress(&mut self, _generated: u64, _distinct: u64, _queued: u64, _depth: u64) {}
+        fn print(&mut self, _store: &Store, _prints: &Prints) {}
+    }
+
+    /// What a simulation counts and prints of its violation, or why it declines.
+    fn run(ir: &tla_ir::Ir, workers: usize, traces: u64, releases_always: bool) -> String {
+        let settings = Settings {
+            workers,
+            is_violation_reported: true,
+            ..Settings::default()
+        };
+        let simulation = Simulation {
+            traces: Some(traces),
+            depth: 30,
+            seed: 11,
+            aril: 0,
+            is_generated: false,
+            initial_action: None,
+            is_walked: false,
+        };
+        let outcome = crate::on_nesting_stack(|| {
+            TEST_RELEASES_ALWAYS.with(|releases| releases.set(releases_always));
+            simulate(ir, &settings, &simulation, &mut Quiet)
+        });
+        match outcome {
+            SimulationOutcome::Simulated(run) => {
+                let states = run.violation.map(|violation| {
+                    violation
+                        .states
+                        .iter()
+                        .flatten()
+                        .map(|&id| tla_values::print::format_value(&violation.store, id).unwrap())
+                        .collect::<Vec<_>>()
+                });
+                format!(
+                    "{} {} {} {states:?}",
+                    run.generated, run.traces, run.lengths
+                )
+            }
+            SimulationOutcome::Declined(reason) => format!("declined: {reason}"),
+            _ => panic!("a simulation that doesn't start"),
+        }
+    }
+
+    // Letting go of each trace's values as it ends must leave what the later traces do as it is.
+    #[test]
+    fn simulates_alike_whether_or_not_it_keeps_the_values_of_finished_traces() {
+        let source = r#"---- MODULE Released ----
+EXTENDS Integers, Sequences, FiniteSets, TLC, Randomization
+CONSTANT Nodes
+VARIABLES n, log, seen, names, sent
+vars == <<n, log, seen, names, sent>>
+RECURSIVE Sum(_)
+Sum(s) == IF s = <<>> THEN 0 ELSE Head(s) + Sum(Tail(s))
+Late == {i * 5003 : i \in 1..40}
+Init == n = 1 /\ log = [p \in Nodes |-> <<>>] /\ seen = {} /\ names = "a" /\ sent = {}
+Append1(p) ==
+    /\ Len(log[p]) < 6
+    /\ log' = [log EXCEPT ![p] = Append(@, n * 1009 + Len(@))]
+    /\ sent' = sent \cup {[from |-> p, value |-> n * 7919, kind |-> "append"]}
+    /\ UNCHANGED <<n, seen, names>>
+Count == /\ n' = (n * 31 + 7) % 65521
+         /\ seen' = {x \in seen : x > n} \cup {n, <<n>>[1] + 5000}
+         /\ UNCHANGED <<log, names, sent>>
+Take == \E m \in sent : sent' = sent \ {m} /\ n' = m.value % 65521 /\ UNCHANGED <<log, seen, names>>
+Name == names' = ToString(n * 1000) /\ UNCHANGED <<n, log, seen, sent>>
+Jump == n % 5 = 0 /\ n' \in Late /\ UNCHANGED <<log, seen, names, sent>>
+Next == (\E p \in Nodes : Append1(p)) \/ Count \/ Take \/ Jump
+Naming == Next \/ Name
+Setting == Next /\ TLCSet(1, Sum(log[CHOOSE p \in Nodes : TRUE]) + n)
+Drawing == Next \/ (n' = RandomElement(1..60000) /\ UNCHANGED <<log, seen, names, sent>>)
+Shaping == Next \/ (seen' = {[x \in {ToString(n)} |-> n][ToString(n)]} /\ UNCHANGED <<n, log, names, sent>>)
+Bounded == \A p \in Nodes : Len(log[p]) < 7 /\ (n > 60000 => Sum(<<n, 1>>) = n + 1)
+Rare == ~(n > 60000 /\ Cardinality(sent) = 4 /\ Cardinality(seen) = 3)
+===="#;
+        for (next, invariant, workers) in [
+            ("Next", "Bounded", 1),
+            ("Next", "Rare", 1),
+            ("Next", "Bounded", 3),
+            ("Naming", "Bounded", 1),
+            ("Setting", "Bounded", 1),
+            ("Drawing", "Bounded", 1),
+            ("Shaping", "Bounded", 1),
+        ] {
+            let config = format!(
+                "CONSTANT Nodes = {{p1, p2}}\nINIT Init\nNEXT {next}\nINVARIANT {invariant}\n\
+                 CHECK_DEADLOCK FALSE\n"
+            );
+            let ir = lower(source, &config);
+            let kept = run(&ir, workers, 400, false);
+            assert!(!kept.starts_with("declined"), "{next}: {kept}");
+            assert_eq!(kept.contains("Some"), invariant == "Rare", "{next}: {kept}");
+            assert_eq!(
+                run(&ir, workers, 400, true),
+                kept,
+                "{next}, {workers} workers"
+            );
+        }
+    }
+
+    #[test]
+    fn lets_go_of_the_values_of_finished_traces() {
+        let program_values = |releases_always| {
+            let ir = lower(
+                "---- MODULE Counted ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in 1..50\n\
+                 Next == x' = (x * 7919 + 13) % 20011 \\/ x' = (x * 104729 + 7) % 20011\n====",
+                "INIT Init\nNEXT Next\n",
+            );
+            let counted = std::sync::atomic::AtomicUsize::new(0);
+            let writer = |trace: FinishedTrace<'_>| {
+                counted.fetch_max(trace.store.value_count(), Ordering::Relaxed);
+                Ok(())
+            };
+            crate::on_nesting_stack(|| {
+                TEST_RELEASES_ALWAYS.with(|releases| releases.set(releases_always));
+                let simulation = Simulation {
+                    traces: Some(500),
+                    depth: 30,
+                    seed: 3,
+                    aril: 0,
+                    is_generated: false,
+                    initial_action: None,
+                    is_walked: false,
+                };
+                simulate_with_files(
+                    &ir,
+                    &Settings::default(),
+                    &simulation,
+                    &mut Quiet,
+                    Some(&writer),
+                );
+            });
+            counted.into_inner()
+        };
+        let (kept, released) = (program_values(false), program_values(true));
+        assert!(released * 2 < kept, "{released} of {kept} values");
     }
 }

@@ -277,6 +277,9 @@ struct Parser {
     root_name: Name,
     end: Rc<str>,
     is_keyword_module_name: bool,
+    /// Whether the module holds a form this parser takes where SANY's looks ahead another way and
+    /// may reject it.
+    is_doubtful: bool,
     proof_levels: Vec<i64>,
     mode: Mode,
     version: TlcVersion,
@@ -706,6 +709,31 @@ impl Parser {
         false
     }
 
+    /// SANY's `matchFcnConst`: whether it may take what follows a `{` or `[` for the bound of a set or
+    /// function constructor. It pairs a `<<` with a `>>` but not with a `>>_`, so it can look past
+    /// the end of the tuple.
+    fn is_bound_ahead_in_sany(&self) -> bool {
+        if !self.is_at("<<", 0) {
+            return self.is_bound_ahead();
+        }
+        let mut depth = 0usize;
+        let mut operators = self.tokens[self.index..]
+            .iter()
+            .map(|token| (token.kind == TokenKind::Operator).then_some(&*token.text));
+        while let Some(operator) = operators.next() {
+            match operator {
+                Some("<<") => depth += 1,
+                Some(">>") => depth -= 1,
+                _ => continue,
+            }
+            if depth == 0 {
+                return operators.next().flatten() == Some("\\in");
+            }
+        }
+        // SANY goes on past the last token of the module, to tokens this parser doesn't have.
+        true
+    }
+
     fn is_label_ahead(&self) -> bool {
         if self.is_at("::", 0) {
             return true;
@@ -749,6 +777,11 @@ impl Parser {
     fn parse_bounds(&mut self) -> Parsed<Vec<Bound>> {
         let groups = self.separated(|parser| {
             let patterns = parser.separated(Self::parse_pattern)?;
+            // SANY takes a tuple of names alone, not in a list.
+            parser.is_doubtful |= patterns.len() > 1
+                && patterns
+                    .iter()
+                    .any(|pattern| matches!(pattern, BoundPattern::Tuple { .. }));
             parser.expect("\\in")?;
             let set = Rc::new(parser.parse_expression(0)?);
             Ok(patterns
@@ -1102,6 +1135,7 @@ impl Parser {
                 location,
             ));
         }
+        self.is_doubtful |= self.is_bound_ahead_in_sany();
         let expression = Rc::new(self.parse_expression(0)?);
         if self.accept("->") {
             let range = Rc::new(self.parse_expression(0)?);
@@ -1228,6 +1262,8 @@ impl Parser {
                 ));
             }
             self.index = checkpoint;
+        } else if self.is_bound_ahead_in_sany() {
+            self.is_doubtful = true;
         }
         let first = if self.peek_kind(0) == TokenKind::Identifier && self.is_at("\\in", 1) {
             self.parse_set_membership()?
@@ -1236,6 +1272,11 @@ impl Parser {
         };
         let first = Rc::new(first);
         if self.accept(":") {
+            // SANY forbids {a \in b : c \in d} where `a` isn't a name or a tuple of names.
+            if matches!(&first.kind, ExpressionKind::Apply { operator, .. } if &**operator == "\\in")
+            {
+                self.is_doubtful = true;
+            }
             let bounds = self.parse_bounds()?;
             self.expect("}")?;
             return Ok(located(
@@ -2053,6 +2094,8 @@ impl Parser {
             if &*token.text == "[" {
                 self.advance()?;
                 let args = self.with_bracket_layout(|parser| {
+                    // SANY looks for a function constructor here too.
+                    parser.is_doubtful |= parser.is_bound_ahead_in_sany();
                     parser.separated(|parser| parser.parse_expression(0).map(Rc::new))
                 })?;
                 self.with_bracket_layout(|parser| parser.expect("]"))?;
@@ -2064,6 +2107,8 @@ impl Parser {
                 left = self.with_range(located(application, location), start);
                 continue;
             }
+            // SANY takes no field name left of the junction list it is in.
+            self.is_doubtful |= &*token.text == "." && self.is_offside(self.raw(1));
             if &*token.text == "." && self.is_field_name(&self.peek(1)) {
                 self.advance()?;
                 let field = self.advance()?.text;
@@ -2334,7 +2379,12 @@ impl Parser {
         }
         let name = self.expect_identifier()?;
         if self.accept("[") {
+            let start = self.index;
             let bounds = self.with_bracket_layout(Self::parse_bounds)?;
+            // SANY finds where a definition starts by pairing brackets, and a `]_` ends none.
+            self.is_doubtful |= self.tokens[start..self.index]
+                .iter()
+                .any(|token| token.kind == TokenKind::Operator && &*token.text == "]_");
             self.expect("]")?;
             self.expect("==")?;
             let body = Rc::new(self.parse_expression(0)?);
@@ -3334,6 +3384,8 @@ impl Parser {
                 self.advance()?;
                 continue;
             }
+            // The names below are SANY's keywords, and not strings of the same text.
+            self.is_doubtful |= token.kind == TokenKind::String;
             match &*token.text {
                 "CONSTANT" | "CONSTANTS" => {
                     let token = self.advance()?;
@@ -3495,6 +3547,36 @@ fn parse(
     parse_collecting(source, mode, tokens, version, false, is_standard_text).map(|parsed| parsed.0)
 }
 
+/// Whether the tokens hold a form that this parser reads by its grammar and that SANY's lexer or
+/// `belchDEF`, which looks for the start of each definition, may read another way.
+fn has_doubtful_tokens(tokens: &[Token]) -> bool {
+    let is = |token: &Token, text: &str| token.kind != TokenKind::String && &*token.text == text;
+    tokens.windows(3).any(|next| {
+        let [first, second, third] = next else {
+            return false;
+        };
+        match first.kind {
+            // belchDEF looks past the end of a module for the next definition.
+            TokenKind::ModuleEnd => second.kind == TokenKind::ModuleEnd,
+            // `---- MODULE` is one token, on one line.
+            TokenKind::Separator => is(second, "MODULE") && first.line != second.line,
+            TokenKind::String => false,
+            // belchDEF scans keyword tokens even when they name a record field, which can stop
+            // it, and starts a definition at a prefix operator that ends what comes before it.
+            _ => {
+                matches!(&*first.text, "." | "[" | ",")
+                    && matches!(
+                        &*second.text,
+                        "THEOREM" | "PROPOSITION" | "LEMMA" | "COROLLARY" | "ASSUMPTION" | "AXIOM"
+                    )
+                    || second.kind == TokenKind::Identifier
+                        && is(third, "==")
+                        && is_definable_prefix(&first.text)
+            }
+        }
+    })
+}
+
 fn parse_collecting(
     source: &str,
     mode: Mode,
@@ -3507,20 +3589,7 @@ fn parse_collecting(
         Some(tokens) => tokens.to_vec(),
         None => tokenize(source)?.to_vec(),
     };
-    // belchDEF scans keyword tokens even when they name a record field. When a
-    // field can stop that scan, consult the SANY grammar for its definition markers.
-    let keyword_field = tokens.windows(2).any(|pair| {
-        matches!(&*pair[0].text, "." | "[" | ",")
-            && matches!(
-                &*pair[1].text,
-                "THEOREM" | "PROPOSITION" | "LEMMA" | "COROLLARY" | "ASSUMPTION" | "AXIOM"
-            )
-    });
-    // A leading tuple in braces is parsed speculatively as an IdentifierTuple by
-    // SANY, which can reject malformed binders before ordinary expression parsing.
-    let set_tuple = tokens
-        .windows(2)
-        .any(|pair| &*pair[0].text == "{" && &*pair[1].text == "<<");
+    let is_doubtful = has_doubtful_tokens(&tokens);
     let end: Rc<str> = Rc::from("");
     // SANY's lexer reads @ as an identifier, which stands for the value an EXCEPT changes only
     // alone, and tlapm's as itself.
@@ -3546,6 +3615,7 @@ fn parse_collecting(
         root_name: end.clone(),
         end,
         is_keyword_module_name: false,
+        is_doubtful,
         proof_levels: Vec::new(),
         mode,
         version,
@@ -3556,7 +3626,7 @@ fn parse_collecting(
     let module = parser.parse_module_body()?;
     if parser.is_keyword_module_name
         || (matches!(mode, Mode::Tlc | Mode::Sany)
-            && (keyword_field || set_tuple)
+            && parser.is_doubtful
             && !is_standard_text(source))
     {
         return match get_sany_parse_error(source, version) {

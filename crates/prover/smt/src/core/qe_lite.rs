@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/qe/lite/qe_lite_tactic.cpp, src/qe/mbp/mbp_solve_plugin.cpp), MIT license.
 
-use std::collections::HashSet;
+use prove_decide::IntSet;
 
 use prove_num::Int;
 
@@ -180,7 +180,7 @@ impl ElimCfg {
         equalities: &mut ObjHashtable,
     ) -> Result<bool, SmtError> {
         let mut todo = vec![(body, true)];
-        let mut visited = HashSet::new();
+        let mut visited = IntSet::default();
         while let Some((expr, positive)) = todo.pop() {
             if m.is_ground_app(expr) || !visited.insert((expr, positive)) {
                 continue;

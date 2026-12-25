@@ -1,7 +1,7 @@
 //! Ported from Z3 (src/tactic/core/ctx_simplify_tactic.cpp, src/ast/num_occurs.cpp,
 //! src/tactic/goal_num_occurs.cpp), MIT license.
 
-use std::collections::{HashMap, HashSet};
+use prove_decide::{IntMap, IntSet};
 
 use crate::core::ast::{AstManager, Decl, Expr, KIND_APP, OP_AND, OP_EQ, OP_ITE, OP_OR, Sort};
 use crate::core::goal::Goal;
@@ -19,12 +19,12 @@ struct CachedResult {
 }
 
 struct CtxSimplifier {
-    occs: HashMap<Expr, u64>,
+    occs: IntMap<Expr, u64>,
     pinned: RefVector,
-    assertions: HashMap<Expr, Expr>,
+    assertions: IntMap<Expr, Expr>,
     trail: RefVector,
     scopes: Vec<usize>,
-    cache: HashMap<Expr, Vec<CachedResult>>,
+    cache: IntMap<Expr, Vec<CachedResult>>,
     cache_undo: Vec<Vec<Expr>>,
     depth: u32,
     num_steps: u64,
@@ -34,12 +34,12 @@ struct CtxSimplifier {
 impl CtxSimplifier {
     fn new(m: &AstManager) -> CtxSimplifier {
         CtxSimplifier {
-            occs: HashMap::new(),
+            occs: IntMap::default(),
             pinned: RefVector::new(),
-            assertions: HashMap::new(),
+            assertions: IntMap::default(),
             trail: RefVector::new(),
             scopes: Vec::new(),
-            cache: HashMap::new(),
+            cache: IntMap::default(),
             cache_undo: Vec::new(),
             depth: 0,
             num_steps: 0,
@@ -86,7 +86,7 @@ impl CtxSimplifier {
     }
 
     fn count_occurrences(&mut self, m: &mut AstManager, goal: &Goal) {
-        let mut visited = HashSet::new();
+        let mut visited = IntSet::default();
         let mut stack: Vec<Expr> = Vec::new();
         let occs = &mut self.occs;
         let mut visit = |m: &AstManager, expr: Expr, stack: &mut Vec<Expr>| {

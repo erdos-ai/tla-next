@@ -84,6 +84,10 @@ pub fn mk_implies(premise: Term, conclusion: Term) -> Term {
     mk_app(mk_app(implies(), premise), conclusion)
 }
 
+pub fn split_implies(term: &Term) -> Option<(&Term, &Term)> {
+    dest_const_app2(term, "Pure.imp")
+}
+
 pub fn is_implies(term: &Term) -> bool {
     dest_const_app2(term, "Pure.imp").is_some()
 }
@@ -100,14 +104,17 @@ pub fn list_implies(premises: &[Term], conclusion: Term) -> Term {
     })
 }
 
-pub fn strip_imp_prems(term: &Term) -> Vec<Term> {
-    let mut premises = Vec::new();
+pub fn imp_prems(term: &Term) -> impl Iterator<Item = &Term> {
     let mut current = term;
-    while let Some((premise, conclusion)) = dest_const_app2(current, "Pure.imp") {
-        premises.push(premise.clone());
+    std::iter::from_fn(move || {
+        let (premise, conclusion) = dest_const_app2(current, "Pure.imp")?;
         current = conclusion;
-    }
-    premises
+        Some(premise)
+    })
+}
+
+pub fn strip_imp_prems(term: &Term) -> Vec<Term> {
+    imp_prems(term).cloned().collect()
 }
 
 pub fn strip_imp_concl(term: &Term) -> &Term {
@@ -134,7 +141,7 @@ pub fn strip_prems(count: usize, premises: &[Term], term: &Term) -> Res<(Vec<Ter
 }
 
 pub fn count_prems(term: &Term) -> usize {
-    strip_imp_prems(term).len()
+    imp_prems(term).count()
 }
 
 fn protect_const() -> Term {

@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 
 use tla_ir::NodeId;
 use tla_values::store::{
     EMPTY_TUPLE, FALSE, KIND_INT, KIND_LAZY_FUNCTION, KIND_MODEL, KIND_SET, KIND_STRING,
-    KIND_TUPLE, Outcome, TRUE, is_function_kind,
+    KIND_TUPLE, Outcome, ShapeJoin, TRUE, is_function_kind,
 };
-use tla_values::{Bail, Id};
+use tla_values::{Bail, Id, Store};
 
 use super::builtins::Applier;
 use super::lazy::Lazy;
@@ -14,6 +15,7 @@ use super::{
 };
 use crate::footprint::Footprint;
 use crate::machine::Machine;
+use crate::symmetry::IntegerHasher;
 
 const MAXIMUM_PERMUTED: usize = 10;
 const LAZY_FINITE: Bail = Bail("unsupported: IsFiniteSet of a set TLC keeps lazy");
@@ -582,6 +584,9 @@ fn add_counts(left: i64, right: i64) -> Outcome<i64> {
 }
 
 fn find_count(machine: &mut Machine<'_>, bag: Id, element: Id) -> Outcome<Option<Id>> {
+    if let Some(position) = machine.store.find_comparable_key(bag, element)? {
+        return Ok(position.map(|position| machine.store.get_range_value(bag, position)));
+    }
     for index in 0..machine.store.size_of(bag) {
         let key = machine.store.get_key(bag, index);
         if machine.store.equals(key, element)? {
@@ -625,25 +630,44 @@ fn expect_bag(machine: &mut Machine<'_>, id: Id) -> Outcome<Id> {
     }
 }
 
+fn add_copies(store: &mut Store, left: Id, right: Id) -> Outcome<Id> {
+    if store.kind_of(left) != KIND_INT || store.kind_of(right) != KIND_INT {
+        return Err(Bail("expected an integer"));
+    }
+    let (left, right) = (store.int_of(left), store.int_of(right));
+    store.int(add_counts(i64::from(left), i64::from(right))?)
+}
+
 fn merge_bags(machine: &mut Machine<'_>, bags: &[(Vec<Id>, Vec<Id>)]) -> Outcome<Id> {
+    let store = &mut machine.store;
+    let mut join = ShapeJoin::default();
+    for &key in bags.iter().flat_map(|(keys, _)| keys) {
+        store.join_shape(&mut join, key);
+    }
+    // Keys that compare without failing are equal only where their ids are.
+    let is_comparable = join.is_comparable();
+    let mut places: HashMap<Id, usize, BuildHasherDefault<IntegerHasher>> = HashMap::default();
     let mut keys: Vec<Id> = Vec::new();
     let mut counts: Vec<Id> = Vec::new();
     for (bag_keys, bag_counts) in bags {
         for (&key, &count) in bag_keys.iter().zip(bag_counts) {
             let mut found = None;
-            for (at, &existing) in keys.iter().enumerate() {
-                if machine.store.equals(existing, key)? {
-                    found = Some(at);
-                    break;
+            if is_comparable {
+                found = places.get(&key).copied();
+            } else {
+                for (at, &existing) in keys.iter().enumerate() {
+                    if store.equals(existing, key)? {
+                        found = Some(at);
+                        break;
+                    }
                 }
             }
             match found {
-                Some(at) => {
-                    let left = expect_int(machine, counts[at])?;
-                    let right = expect_int(machine, count)?;
-                    counts[at] = machine.store.int(add_counts(left, right)?)?;
-                }
+                Some(at) => counts[at] = add_copies(store, counts[at], count)?,
                 None => {
+                    if is_comparable {
+                        places.insert(key, keys.len());
+                    }
                     keys.push(key);
                     counts.push(count);
                 }
@@ -657,6 +681,9 @@ fn merge_bags(machine: &mut Machine<'_>, bags: &[(Vec<Id>, Vec<Id>)]) -> Outcome
 fn bag_sum(machine: &mut Machine<'_>, args: &[Id], _: &[Applier]) -> Outcome<Id> {
     let left = expect_bag(machine, args[0])?;
     let right = expect_bag(machine, args[1])?;
+    if let Some(bag) = machine.store.merge_functions(left, right, add_copies)? {
+        return Ok(machine.store.mark_built_as_function(bag));
+    }
     let bags = [pairs_of(machine, left), pairs_of(machine, right)];
     merge_bags(machine, &bags)
 }
