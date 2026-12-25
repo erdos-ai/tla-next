@@ -3,12 +3,12 @@
 //! would compute it too. Of any other name TLC may never compute the value (`LazyValue`), so a
 //! table computes one only where that takes no more than a few steps.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use tla_ir::{Definition, DefinitionForm, NodeId, NodeKind, Resolution, TextId};
 
-use super::{Binding, Compiler, Context, argument_context, lookup};
+use super::{Binding, Compiler, Context, OperatorBody, argument_context, lookup, operator_context};
 
 /// The operators whose every operand TLC's Java methods and the engine evaluate.
 const STRICT_BUILTINS: [&str; 41] = [
@@ -65,7 +65,7 @@ const CHEAP_BUILTINS: [&str; 22] = [
 ];
 
 /// The operators that go through sets and sequences the state holds, or build such ones.
-const MODEST_BUILTINS: [&str; 19] = [
+const MODEST_BUILTINS: [&str; 22] = [
     "\\in",
     "\\notin",
     "\\subseteq",
@@ -85,6 +85,9 @@ const MODEST_BUILTINS: [&str; 19] = [
     "SelectSeq",
     "<=>",
     "\\equiv",
+    "^",
+    ":>",
+    "@@",
 ];
 
 const CHEAP_NODES: u32 = 24;
@@ -92,6 +95,13 @@ const MODEST_NODES: u32 = 200;
 const MODEST_LOOPS: u32 = 3;
 const MODEST_INTERVAL: i32 = 64;
 const DEEPEST: u32 = 64;
+
+/// What `is_modest` may still look at, and the operators with parameters that the LETs it has
+/// entered define.
+struct Budget {
+    nodes: u32,
+    operators: HashMap<TextId, NodeId>,
+}
 
 impl Compiler<'_> {
     /// The names bound once, by their numbers in `Program::bindings`, that a compiled expression
@@ -146,16 +156,27 @@ impl Compiler<'_> {
 
     /// Whether evaluating an expression takes no more than going a few times through what the
     /// state and the constants hold, in loops no more than three deep: it calls no recursion, and
-    /// builds and searches no set of subsets, of sequences or of functions, and no long interval.
+    /// builds and searches no set of subsets, of sequences or of functions, and no interval
+    /// between numbers written there that are far apart.
     pub(super) fn is_modest(&self, node: NodeId, context: &Context) -> bool {
-        self.spend_modestly(node, context, MODEST_LOOPS, &mut { MODEST_NODES })
+        let mut budget = Budget {
+            nodes: MODEST_NODES,
+            operators: HashMap::new(),
+        };
+        self.spend_modestly(node, context, MODEST_LOOPS, &mut budget)
     }
 
-    fn spend_modestly(&self, node: NodeId, context: &Context, loops: u32, left: &mut u32) -> bool {
-        if *left == 0 {
+    fn spend_modestly(
+        &self,
+        node: NodeId,
+        context: &Context,
+        loops: u32,
+        left: &mut Budget,
+    ) -> bool {
+        if left.nodes == 0 {
             return false;
         }
-        *left -= 1;
+        left.nodes -= 1;
         let kind = self.node(node).1;
         let bounds: Vec<NodeId> = match kind {
             NodeKind::Number(_) | NodeKind::String(_) => return true,
@@ -165,6 +186,15 @@ impl Compiler<'_> {
                     None => true,
                     Some(scope) => match &scope.binding {
                         Binding::Slot(_) | Binding::Value { lazy: None, .. } => true,
+                        Binding::Value {
+                            lazy: Some(function),
+                            ..
+                        } => self.spend_on_function(
+                            self.definition(function.definition),
+                            &function.context,
+                            loops,
+                            left,
+                        ),
                         Binding::Argument(argument) => self.spend_modestly(
                             argument.expression,
                             &argument_context(argument),
@@ -182,21 +212,27 @@ impl Compiler<'_> {
                         self.spend_on_definition(index, &[], context, loops, left)
                     }
                     Resolution::Builtin(index) => {
-                        matches!(self.builtin_name(index), "TRUE" | "FALSE" | "BOOLEAN")
+                        matches!(
+                            self.builtin_name(index),
+                            "TRUE" | "FALSE" | "BOOLEAN" | "STRING" | "Nat" | "Int"
+                        )
                     }
                     _ => false,
                 };
             }
-            NodeKind::Apply { name, args } if !name.is_local => {
+            NodeKind::Apply { name, args } if name.is_local => {
+                return self.spend_on_local(name.text, args, context, loops, left);
+            }
+            NodeKind::Apply { name, args } => {
                 match name.resolution {
                     Resolution::Definition(index) => {
                         return self.spend_on_definition(index, args, context, loops, left);
                     }
                     Resolution::Builtin(index) => match self.builtin_name(index) {
                         ".." => {
-                            return args.iter().all(|&arg| {
-                                matches!(self.node(arg).1, NodeKind::Number(number)
-                                    if number.abs() <= MODEST_INTERVAL)
+                            return args.iter().all(|&arg| match self.node(arg).1 {
+                                NodeKind::Number(number) => number.abs() <= MODEST_INTERVAL,
+                                _ => self.spend_modestly(arg, context, loops, left),
                             });
                         }
                         builtin
@@ -207,6 +243,24 @@ impl Compiler<'_> {
                     _ => return false,
                 }
                 Vec::new()
+            }
+            NodeKind::Let {
+                definitions, body, ..
+            } => {
+                return definitions.iter().all(|&node| {
+                    let definition = self.definition(node);
+                    let DefinitionForm::Operator(params) = &definition.form else {
+                        return self.spend_on_function(definition, context, loops, left);
+                    };
+                    if definition.flags & Definition::RECURSIVE != 0 {
+                        return false;
+                    }
+                    if params.is_empty() {
+                        return self.spend_modestly(definition.body, context, loops, left);
+                    }
+                    left.operators.insert(definition.name, node);
+                    true
+                }) && self.spend_modestly(*body, context, loops, left);
             }
             NodeKind::And(_)
             | NodeKind::Or(_)
@@ -231,10 +285,17 @@ impl Compiler<'_> {
             NodeKind::SetFilter { bound, .. } => vec![bound.set],
             NodeKind::Choose { set: Some(set), .. } => vec![*set],
             // SelectSeq's, which it applies to each element.
-            NodeKind::Lambda { .. } => Vec::new(),
+            NodeKind::Lambda { .. } | NodeKind::Product(_) | NodeKind::RecordSet(_) => Vec::new(),
             _ => return false,
         };
-        let deeper = bounds.len() as u32 + u32::from(matches!(kind, NodeKind::Lambda { .. }));
+        let deeper = match kind {
+            NodeKind::Lambda { .. } => 1,
+            // One loop for each set, whether it is built or a quantifier goes through it.
+            NodeKind::Product(_) | NodeKind::RecordSet(_) => {
+                self.count_loops(node).saturating_sub(1)
+            }
+            _ => bounds.iter().map(|&set| self.count_loops(set)).sum(),
+        };
         let Some(inner) = loops.checked_sub(deeper) else {
             return false;
         };
@@ -248,17 +309,85 @@ impl Compiler<'_> {
                 .all(|child| self.spend_modestly(child, context, inner, left))
     }
 
+    fn count_loops(&self, set: NodeId) -> u32 {
+        match self.node(set).1 {
+            NodeKind::Product(sets) => sets.len() as u32,
+            NodeKind::RecordSet(fields) => fields.len() as u32,
+            _ => 1,
+        }
+    }
+
+    fn spend_on_function(
+        &self,
+        definition: &Definition,
+        context: &Context,
+        loops: u32,
+        left: &mut Budget,
+    ) -> bool {
+        let DefinitionForm::Function(bounds) = &definition.form else {
+            return false;
+        };
+        let deeper = bounds.iter().map(|bound| self.count_loops(bound.set)).sum();
+        definition.flags & Definition::RECURSIVE == 0
+            && loops.checked_sub(deeper).is_some_and(|inner| {
+                bounds
+                    .iter()
+                    .all(|bound| self.spend_modestly(bound.set, context, loops, left))
+                    && self.spend_modestly(definition.body, context, inner, left)
+            })
+    }
+
+    // On a call of an operator that a LET defines, within the expression or around it.
+    fn spend_on_local(
+        &self,
+        name: TextId,
+        args: &[NodeId],
+        context: &Context,
+        loops: u32,
+        left: &mut Budget,
+    ) -> bool {
+        let (body, own) = match lookup(&context.scope, name).as_deref() {
+            Some(scope) => match &scope.binding {
+                Binding::Operator(operator)
+                    if !operator.is_recursive
+                        && operator.params.iter().all(|param| param.arity == 0) =>
+                {
+                    let OperatorBody::Node(body) = operator.body else {
+                        return false;
+                    };
+                    (body, operator_context(operator))
+                }
+                _ => return false,
+            },
+            None => {
+                let Some(&node) = left.operators.get(&name) else {
+                    return false;
+                };
+                let definition = self.definition(node);
+                if !matches!(&definition.form, DefinitionForm::Operator(params)
+                    if params.iter().all(|param| param.arity == 0))
+                {
+                    return false;
+                }
+                (definition.body, context.clone())
+            }
+        };
+        args.iter()
+            .all(|&arg| self.spend_modestly(arg, context, loops, left))
+            && self.spend_modestly(body, &own, loops, left)
+    }
+
     fn spend_on_definition(
         &self,
         index: tla_ir::Index,
         args: &[NodeId],
         context: &Context,
         loops: u32,
-        left: &mut u32,
+        left: &mut Budget,
     ) -> bool {
         let definition = self.definition(self.ir.definitions[index as usize]);
         let DefinitionForm::Operator(params) = &definition.form else {
-            return false;
+            return self.spend_on_function(definition, &context.global(false), loops, left);
         };
         definition.flags & Definition::RECURSIVE == 0
             && params.len() == args.len()
