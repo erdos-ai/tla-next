@@ -893,6 +893,49 @@ fn applies_a_function_as_tlcs_search_of_its_domain_does() {
     );
 }
 
+// `f[k]` in a function of few keys, against the position the search of its keys gives, or fails to.
+#[test]
+fn applies_a_short_function_as_the_search_of_its_keys_does() {
+    let mut store = Store::new();
+    rank(&mut store, &["a", "b", "zz"]);
+    let mut random = Random(0x51ab);
+    let (any, lazy) = (store.any(), store.lazy_function(1));
+    let mut keys = vec![any, lazy, store.tuple_of(&[any]), store.tuple_of(&[lazy])];
+    keys.extend((0..60).map(|_| generate(&mut store, &mut random, 2)));
+    let (mut found, mut missing, mut failed) = (0, 0, 0);
+    for _ in 0..if cfg!(miri) { 30 } else { 3_000 } {
+        let mut domain: Vec<Id> = (0..1 + random.next(4))
+            .map(|_| keys[random.next(keys.len() as u64) as usize])
+            .collect();
+        domain.sort_unstable();
+        domain.dedup();
+        let Ok(function) = store.function_of(&domain, &keys[..domain.len()]) else {
+            continue;
+        };
+        for &key in keys.iter().take(8).chain(&domain) {
+            let expected = match store.find_key(function, key) {
+                Err(bail) => {
+                    failed += 1;
+                    Err(bail)
+                }
+                Ok(-1) => {
+                    missing += 1;
+                    Err(Bail("applied a function outside its domain"))
+                }
+                Ok(position) => {
+                    found += 1;
+                    Ok(store.get_range_value(function, position as u32))
+                }
+            };
+            assert_eq!(store.apply(function, key), expected, "{key} of {function}");
+        }
+    }
+    assert!(
+        cfg!(miri) || found > 20 && missing > 20 && failed > 20,
+        "{found} found, {missing} missing, {failed} failed"
+    );
+}
+
 // A string ranked after the order is frozen, as ToString ranks one in a search, compares only
 // with itself; a reset orders all strings again.
 #[test]
