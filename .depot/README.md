@@ -46,6 +46,9 @@ pinned to full SHAs.
 git tag v0.4.0 && git push origin v0.4.0
 ```
 
+A version that has a GitHub Release is never replaced: the workflow stops before
+it publishes anything. It also stops if the version's tag names another commit.
+
 npm versions are permanent: one that is published can't be reused, and can
 be unpublished only within 72 hours.
 
