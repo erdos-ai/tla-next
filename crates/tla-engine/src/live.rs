@@ -1326,7 +1326,14 @@ pub fn answer_atoms(
                     // fairness is false, and the interpreter answers any it does; where the atom
                     // prints, it evaluates the action on every step TLC does.
                     let disabled = enabled
-                        .filter(|_| !is_printing && (!is_watching || taken.is_some()))
+                        .filter(|_| {
+                            !is_printing
+                                && (!is_watching
+                                    || !matches!(
+                                        Marks::of(graph, *is_next, split.as_ref(), *piece),
+                                        Marks::Unknown
+                                    ))
+                        })
                         .and_then(|position| tables.get(position))
                         .filter(|table: &&Table| table.answers.len() == graph.count)
                         .map(|table| &table.answers);
