@@ -460,16 +460,6 @@ pub fn create_definition_facts(environment: &Environment) -> DefinitionFacts {
 }
 
 impl DefinitionFacts {
-    /// The rows of the definitions, in the order of their ids: the environment's order of
-    /// definitions, each once.
-    pub fn rows(&self) -> &[u32] {
-        &self.rows
-    }
-
-    pub fn words(&self) -> usize {
-        self.words
-    }
-
     fn get_row(&self, definition: &Rc<Definition>, environment: &Environment) -> Vec<u32> {
         match self.ids.get(&address(definition)) {
             Some(id) => self.rows[id * self.words..(id + 1) * self.words].to_vec(),

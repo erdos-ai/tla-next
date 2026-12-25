@@ -1,5 +1,4 @@
 //! The configuration parser on cases TLC's `ModelConfig.parse` decides in its own way.
-//! `scripts/front-differential.ts config` holds it to `src/config.ts` on every corpus `.cfg`.
 
 use tla_front::TlcVersion;
 use tla_front::config::{ConfigValue, parse_config};

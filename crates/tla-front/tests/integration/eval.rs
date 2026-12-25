@@ -1,5 +1,4 @@
-//! The constant evaluator on small specs. `scripts/front-differential.ts model-full` holds what it
-//! unrolls to the TypeScript evaluator's on every corpus model.
+//! The constant evaluator on small specs.
 
 use std::rc::Rc;
 

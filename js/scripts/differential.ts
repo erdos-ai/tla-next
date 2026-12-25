@@ -12,7 +12,7 @@ import {
   linkLibraryModules,
   writeResults,
 } from "./corpora";
-import { ENGINE_LABEL, getEngineEnvironment, getEngineLine } from "./engine-runs";
+import { ENGINE_LABEL, getEngineEnvironment } from "./engine-runs";
 import { getLineDiff } from "./line-diff";
 import { getTranscript } from "./normalize-output";
 import type { ExpectedResult } from "./record-tlc";
@@ -29,7 +29,6 @@ import {
 interface Output {
   transcript: string;
   isAborted: boolean;
-  engineLine: string | undefined;
   stdout: string;
   stderr: string;
 }
@@ -281,7 +280,6 @@ const runChecker = async (
   return {
     transcript: getTranscript(result.status, result.stdout, result.stderr, files),
     isAborted: result.isAborted,
-    engineLine: getEngineLine(result.stderr),
     stdout: result.stdout,
     stderr: result.stderr,
   };

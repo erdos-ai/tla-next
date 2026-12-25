@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { ModelOutcome } from "./check-model";
 import { compareOutcome } from "./compare-outcome";
 import { CONFORMANCE_DIRECTORY, type CorpusModel, EXPECTED_PATH, findModels } from "./corpora";
-import { classifyEngineLine, getEngineEnvironment, getEngineLine } from "./engine-runs";
+import { getEngineEnvironment } from "./engine-runs";
 import type { ExpectedResult } from "./record-tlc";
 
 type Verdict = "match" | "mismatch" | "unsupported" | "crash";
@@ -16,13 +16,6 @@ interface ConformanceResult {
   expected: ExpectedResult;
   actual: ModelOutcome | undefined;
   detail: string | undefined;
-  engine: string;
-  engineLine: string | undefined;
-}
-
-interface ModelRun {
-  outcome: ModelOutcome | undefined;
-  engineLine: string | undefined;
 }
 
 const PASSING_PATH = join(CONFORMANCE_DIRECTORY, "passing.json");
@@ -41,7 +34,7 @@ const concurrency = Number(getArgument("--concurrency") ?? 4);
 const isChecked = process.argv.includes("--check");
 
 const runModel = (specPath: string, configPath: string) =>
-  new Promise<ModelRun>((resolve) => {
+  new Promise<ModelOutcome | undefined>((resolve) => {
     const child = spawn(
       process.execPath,
       [
@@ -51,18 +44,13 @@ const runModel = (specPath: string, configPath: string) =>
         specPath,
         configPath,
       ],
-      { stdio: ["ignore", "pipe", "pipe"], env: getEngineEnvironment() },
+      { stdio: ["ignore", "pipe", "ignore"], env: getEngineEnvironment() },
     );
     const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
     child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
     child.on("close", () => {
       const output = Buffer.concat(stdout).toString("utf8");
-      resolve({
-        outcome: output.startsWith("{") ? JSON.parse(output) : undefined,
-        engineLine: getEngineLine(Buffer.concat(stderr).toString("utf8")),
-      });
+      resolve(output.startsWith("{") ? JSON.parse(output) : undefined);
     });
   });
 
@@ -86,8 +74,7 @@ const work = async (queue: CorpusModel[]) => {
   for (let model = queue.shift(); model; model = queue.shift()) {
     const expected = expectedById.get(model.id);
     if (!expected) continue;
-    const run = await runModel(model.specPath, model.configPath);
-    const actual = run.outcome;
+    const actual = await runModel(model.specPath, model.configPath);
     const detail = actual ? compareOutcome(expected, actual) : "the checker crashed";
     const verdict: Verdict = !actual
       ? "crash"
@@ -102,8 +89,6 @@ const work = async (queue: CorpusModel[]) => {
       expected,
       actual,
       detail: detail ?? actual?.error,
-      engine: classifyEngineLine(run.engineLine).engine,
-      engineLine: run.engineLine,
     });
     console.log(
       `[${results.length}/${models.length}] ${verdict.padEnd(11)} ${model.id}${verdict === "match" ? "" : `  ${detail ?? actual?.error ?? ""}`}`,

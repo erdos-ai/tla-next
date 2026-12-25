@@ -1,6 +1,4 @@
-//! The parser in tlapm's mode, on the cases `src/parser.ts` decides only in that mode, with the
-//! results `parseTlapmModule` gives. `scripts/front-differential.ts tlapm-ast` holds the two to
-//! the same AST and failures on every corpus module.
+//! The parser in tlapm's mode, on the cases it decides only in that mode.
 
 use tla_front::dump;
 use tla_front::parser::{parse_module, parse_tlapm_module};

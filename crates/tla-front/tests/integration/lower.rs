@@ -1,5 +1,4 @@
-//! The lowering to the engine IR on a small spec. `scripts/front-differential.ts ir` holds the
-//! Rust IR to the TypeScript one, byte for byte, on every corpus module.
+//! The lowering to the engine IR on a small spec.
 
 use tla_front::TlcVersion;
 use tla_front::config::parse_config;

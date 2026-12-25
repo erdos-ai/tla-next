@@ -1,6 +1,5 @@
 //! TLC's startup decision (`tla_front::startup`) on small specs: which 0-ary definitions TLC
 //! computes as it starts (`processConstantDefns`), by which rule, and what `defns` then holds.
-//! `front-dump startup` reports it against the front end's marks over a corpus.
 
 use tla_front::TlcVersion;
 use tla_front::config::parse_config;

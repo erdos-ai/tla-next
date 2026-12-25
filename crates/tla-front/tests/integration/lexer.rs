@@ -1,6 +1,5 @@
 //! The lexer's positions and errors on the cases where JavaScript's strings set them: tabs, UTF-16
-//! code units and synonyms. `scripts/front-differential.ts tokens` holds it to `src/lexer.ts` on
-//! every module of the corpora.
+//! code units and synonyms.
 
 use tla_front::lexer::{TokenKind, tokenize};
 
