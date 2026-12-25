@@ -1,0 +1,45 @@
+exit 75
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module M
+Linting of module M
+Computing initial states...
+Error: TLC threw an unexpected exception.
+This was probably caused by an error in the spec or model.
+See the User Output or TLC Console for clues to what happened.
+The exception was a java.lang.RuntimeException
+: Attempted to compute the value of an expression of form
+CHOOSE x \in S: P, but no element of S satisfied P.
+line 5, col 39 to line 5, col 107 of module M
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+x = 0
+
+State 2: <Next line 5, col 9 to line 5, col 108 of module M>
+x = 1
+
+State 3: <Next line 5, col 9 to line 5, col 108 of module M>
+x = 2
+
+State 4: <Next line 5, col 9 to line 5, col 108 of module M>
+x = 3
+
+State 5: <Next line 5, col 9 to line 5, col 108 of module M>
+x = 4
+
+State 6: <Next line 5, col 9 to line 5, col 108 of module M>
+x = 5
+
+Error: The error occurred when TLC was evaluating the nested
+expressions at the following positions:
+0. Line 5, column 9 to line 5, column 108 in M
+1. Line 5, column 9 to line 5, column 18 in M
+2. Line 5, column 23 to line 5, column 108 in M
+3. Line 5, column 27 to line 5, column 108 in M
+4. Line 5, column 39 to line 5, column 107 in M
+
+
+6 states generated, 6 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 6.

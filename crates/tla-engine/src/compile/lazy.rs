@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use tla_values::combinations::Combinations;
 use tla_values::store::{
     EMPTY_SET, KIND_BOOL, KIND_INFINITE_SET, KIND_INT, KIND_LAZY_FUNCTION, KIND_MODEL, KIND_SET,
     KIND_STRING, KIND_TUPLE, Outcome, is_function_kind,
@@ -317,16 +318,13 @@ impl Lazy {
                 if base.len() > MAXIMUM_SUBSET_BASE {
                     return Err(Bail("a power set too large to build"));
                 }
-                let mut subsets = Vec::new();
-                for size in 0..=base.len() {
-                    let mut indices: Vec<usize> = (0..size).collect();
-                    loop {
-                        let chosen: Vec<Id> = indices.iter().map(|&index| base[index]).collect();
-                        subsets.push(machine.store.set_of(&chosen)?);
-                        if !advance_combination(&mut indices, base.len()) {
-                            break;
-                        }
-                    }
+                let mut subsets = Vec::with_capacity(1 << base.len());
+                let mut chosen = Vec::with_capacity(base.len());
+                let mut combinations = Combinations::new(base.len());
+                while let Some(positions) = combinations.advance() {
+                    chosen.clear();
+                    chosen.extend(positions.iter().map(|&position| base[position]));
+                    subsets.push(machine.store.set_of(&chosen)?);
                 }
                 Ok(subsets)
             }
@@ -1138,20 +1136,6 @@ fn any(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
 fn is_unnormalized(machine: &mut Machine<'_>, elements: &[Id]) -> Outcome<bool> {
     let set = machine.store.set_of(elements)?;
     Ok(machine.store.set_elements(set) != elements)
-}
-
-pub(super) fn advance_combination(indices: &mut [usize], length: usize) -> bool {
-    let count = indices.len();
-    for position in (0..count).rev() {
-        if indices[position] < length - count + position {
-            indices[position] += 1;
-            for next in position + 1..count {
-                indices[next] = indices[next - 1] + 1;
-            }
-            return true;
-        }
-    }
-    false
 }
 
 fn cartesian(lists: &[Vec<Id>], mut build: impl FnMut(&[Id]) -> Outcome<Id>) -> Outcome<Vec<Id>> {
