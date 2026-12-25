@@ -142,8 +142,14 @@ impl Live<'_, '_> {
             Some(mut scratch) => {
                 let store = &scratch.store;
                 let shown = show(&captured.frame(store, &locals, &machine.debug_constants));
-                if !store.is_overlay() {
-                    // The values the evaluation added are no other frame's, but its marks may be.
+                // The values the evaluations added are no other frame's, and a deep stack's would
+                // pile up, so a copy they doubled is let go of for a fresh one.
+                let [kept, live] = [store, &machine.store].map(|store| {
+                    let extent = store.extent();
+                    extent.values() + extent.words()
+                });
+                if !store.is_overlay() && kept <= 2 * live {
+                    // The marks they added may be other frames'.
                     let mut snapshot = std::mem::replace(&mut scratch.store, Store::placeholder());
                     snapshot.rollback_marks(0);
                     self.snapshot.set(Some((captured.marks, snapshot)));

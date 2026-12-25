@@ -788,6 +788,23 @@ fn reverses_the_evaluation_of_an_invariant() {
 
 // Building z' marks the value of y' as a function's after the frame of z' was entered with a
 // tuple.
+/// Each of the 61 frames builds 16,384 sets for its argument, which don't pile up as they are shown.
+#[cfg(target_os = "linux")]
+#[test]
+fn shows_a_deep_stack_in_bounded_memory() {
+    let (check, mut client) = Check::start("Deep.tla", "Deep.cfg", &[]);
+    client.breakpoints("Deep.tla", vec![Json::object([("line", Json::int(7))])]);
+    client.resume("continue");
+    assert!(client.frames().len() > 61);
+    let status = fs::read_to_string(format!("/proc/{}/status", check.child.id())).unwrap();
+    let peak = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:")?.split_whitespace().next())
+        .and_then(|kilobytes| kilobytes.parse::<u64>().ok())
+        .expect("the peak memory");
+    assert!(peak < 100_000, "{peak} kB");
+}
+
 #[test]
 fn shows_a_frame_as_it_was_entered() {
     for args in [
@@ -810,6 +827,21 @@ fn shows_a_frame_as_it_was_entered() {
             "{args:?}"
         );
     }
+    // a, a function until it is normalized, is the tuple q holds, and marks it so in the copy of
+    // the store that the frames share.
+    let (_check, mut client) = Check::start("Built.tla", "Built.cfg", &[]);
+    client.breakpoints("Built.tla", vec![Json::object([("line", Json::int(5))])]);
+    client.resume("continue");
+    let frames = client.frames();
+    let scopes = client.scopes(&frames[0]);
+    let action = &client.variables(named(&scopes, "Action"))[0];
+    let variables = client.variables(action);
+    let q = named(&variables, "q ");
+    assert_value(q, "<<5, 6>>");
+    assert_eq!(
+        q.get("type").and_then(Json::as_str),
+        Some("TupleValue: a tuple")
+    );
     // TLCModelValue ranks the string of s, which no longer sorts among the texts of a, and
     // ToString doesn't give a text the engine made for a.
     for (spec, a) in [("Ranked", r#"{"zz", "p1"}"#), ("Made", r#"{"zz", "71"}"#)] {
