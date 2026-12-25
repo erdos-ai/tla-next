@@ -1,7 +1,7 @@
 //! Ported from Z3 (src/smt/theory_lra.cpp, src/math/lp/lp_api.h), MIT license, see
 //! z3-license.txt.
 
-use std::collections::HashSet;
+use prove_decide::IntSet;
 
 use prove_num::Rational;
 
@@ -330,7 +330,7 @@ impl Context {
                 let mut lo_sup = lo_inf;
                 let mut hi_inf = get_first(false);
                 let mut hi_sup = hi_inf;
-                let mut visited: HashSet<usize> = HashSet::new();
+                let mut visited: IntSet<usize> = IntSet::default();
                 let mut axioms: Vec<(usize, usize)> = Vec::new();
                 for &atom in &atoms {
                     let lo_inf1 = next_inf(atom, true, lo_inf);

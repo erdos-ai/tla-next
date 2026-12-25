@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -414,12 +414,60 @@ fn has_conflict(variable: &Expr, map: &[(Expr, Expr)]) -> bool {
     map.iter().any(|pair| pair.1.has_free_var(&variable.symbol))
 }
 
-type InternKey = (Kind, Rc<str>, Vec<u32>);
+/// A multiplicative hasher that takes a word at a time, for tables keyed by ids and symbols.
+#[derive(Clone, Copy, Default)]
+pub struct WordHasher(u64);
+
+impl WordHasher {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for WordHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks();
+        for word in words {
+            self.add(u64::from_le_bytes(*word));
+        }
+        let mut last = [0; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        self.add(u64::from_le_bytes(last) ^ (bytes.len() as u64) << 56);
+    }
+    fn write_u8(&mut self, value: u8) {
+        self.add(u64::from(value));
+    }
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+}
+
+pub type WordMap<K, V> = HashMap<K, V, BuildHasherDefault<WordHasher>>;
+
+fn hash_node(kind: Kind, symbol: &str, args: &[Expr]) -> u64 {
+    let mut hasher = WordHasher::default();
+    hasher.write_u8(kind as u8);
+    hasher.write(symbol.as_bytes());
+    for arg in args {
+        hasher.write_u32(arg.id);
+    }
+    hasher.finish()
+}
 
 pub struct Expressions {
-    binders: RefCell<HashMap<u32, Vec<Expr>>>,
-    interned: RefCell<HashMap<InternKey, Expr>>,
-    string_hashes: RefCell<HashMap<Rc<str>, u32>>,
+    binders: RefCell<WordMap<u32, Vec<Expr>>>,
+    interned: RefCell<WordMap<u64, Expr>>,
+    string_hashes: RefCell<WordMap<Rc<str>, u32>>,
+    empty: Rc<str>,
     next_id: Cell<u32>,
     created_count: Cell<u64>,
     /// Zenon's Ext_focal takes the first five fresh names when the program starts, for its
@@ -439,6 +487,7 @@ impl Expressions {
             binders: RefCell::default(),
             interned: RefCell::default(),
             string_hashes: RefCell::default(),
+            empty: "".into(),
             next_id: Cell::new(2),
             created_count: Cell::new(0),
             name_counter: RefCell::new(b"e".to_vec()),
@@ -447,6 +496,16 @@ impl Expressions {
 
     pub fn get_created_count(&self) -> u64 {
         self.created_count.get()
+    }
+
+    /// One allocation per symbol, however many expressions have it.
+    fn get_symbol(&self, symbol: &str) -> Rc<str> {
+        if let Some((known, _)) = self.string_hashes.borrow().get_key_value(symbol) {
+            return known.clone();
+        }
+        let symbol: Rc<str> = symbol.into();
+        self.hash_string(&symbol);
+        symbol
     }
 
     fn hash_string(&self, value: &Rc<str>) -> u32 {
@@ -507,15 +566,20 @@ impl Expressions {
         args: &[Expr],
         build: impl FnOnce(Rc<str>, Vec<Expr>) -> Expr,
     ) -> Expr {
-        let key = (
-            kind,
-            Rc::<str>::from(symbol),
-            args.iter().map(|arg| arg.id).collect::<Vec<_>>(),
-        );
-        if let Some(existing) = self.interned.borrow().get(&key) {
-            return existing.clone();
+        let mut key = hash_node(kind, symbol, args);
+        // Nothing is ever removed, so a clash moves on to the next key.
+        while let Some(existing) = self.interned.borrow().get(&key) {
+            if existing.kind == kind && existing.args == args && &*existing.symbol == symbol {
+                return existing.clone();
+            }
+            key = key.wrapping_add(1);
         }
-        let result = build(key.1.clone(), args.to_vec());
+        let symbol = match kind {
+            Kind::App => self.get_symbol(symbol),
+            Kind::Var => symbol.into(),
+            _ => self.empty.clone(),
+        };
+        let result = build(symbol, args.to_vec());
         self.interned.borrow_mut().insert(key, result.clone());
         self.created_count.set(self.created_count.get() + 1);
         result
@@ -633,7 +697,7 @@ impl Expressions {
     /// A binder of `kind` on `variable`, of type `type_name`.
     pub fn binder(&self, kind: Kind, variable: &Expr, type_name: &str, body: &Expr) -> Expr {
         debug_assert!(kind.is_binder() && variable.kind == Kind::Var);
-        let type_name: Rc<str> = type_name.into();
+        let type_name = self.get_symbol(type_name);
         let skeleton = combine(
             kind.skeleton(),
             combine(i64::from(self.hash_string(&type_name)), body.skeleton),
@@ -793,5 +857,100 @@ impl Expressions {
             &[(lambda.args[0].clone(), argument.clone())],
             &lambda.args[1],
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two symbols of 16 letters whose hashes are equal: the second half of the one makes up for
+    /// what the first halves differ by.
+    fn find_clash() -> (String, String) {
+        let known = "aaaaaaaabbbbbbbb".to_owned();
+        let hash_half = |half: &str| {
+            let mut hasher = WordHasher::default();
+            hasher.write_u8(Kind::App as u8);
+            hasher.add(u64::from_le_bytes(
+                half.as_bytes().try_into().expect("eight bytes"),
+            ));
+            hasher.0.rotate_left(5)
+        };
+        let known_half = hash_half(&known[..8]);
+        for number in 0..100_000 {
+            let half = format!("{number:08}");
+            let word = known_half ^ hash_half(&half) ^ u64::from_le_bytes(*b"bbbbbbbb");
+            if let Ok(rest) = std::str::from_utf8(&word.to_le_bytes()) {
+                return (known, half + rest);
+            }
+        }
+        panic!("no clash");
+    }
+
+    #[test]
+    fn expressions_with_one_hash_stay_apart() {
+        let (first, second) = find_clash();
+        assert_ne!(first, second);
+        assert_eq!(
+            hash_node(Kind::App, &first, &[]),
+            hash_node(Kind::App, &second, &[])
+        );
+        let exprs = Expressions::new();
+        let one = exprs.eapp(&first, &[]);
+        let other = exprs.eapp(&second, &[]);
+        assert!(one != other);
+        assert_eq!((&*one.symbol, &*other.symbol), (&*first, &*second));
+        assert!(exprs.eapp(&first, &[]) == one && exprs.eapp(&second, &[]) == other);
+        assert_eq!(exprs.get_created_count(), 2);
+    }
+
+    #[test]
+    fn an_expression_is_one_node_by_kind_symbol_and_arguments() {
+        let exprs = Expressions::new();
+        let mut known: HashMap<(Kind, String, Vec<u32>), Expr> = HashMap::new();
+        let mut nodes = vec![exprs.evar("x"), exprs.evar("y")];
+        let mut created = 2;
+        let mut state = 1_u64;
+        let mut pick = |count: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % count as u64).unwrap_or(0)
+        };
+        for _ in 0..5_000 {
+            // Few candidates, so that most lookups find a node.
+            let near = nodes.len().min(30);
+            let (left, right) = (nodes[pick(near)].clone(), nodes[pick(near)].clone());
+            let symbol = ["=", "", "P", "TLA.in", "$string"][pick(5)];
+            let (made, args) = match pick(6) {
+                0 => (exprs.enot(&left), vec![left.id]),
+                1 => (exprs.eand(&left, &right), vec![left.id, right.id]),
+                2 => (exprs.eor(&left, &right), vec![left.id, right.id]),
+                3 => (exprs.emeta(&left), vec![left.id]),
+                4 => (
+                    exprs.eapp(symbol, std::slice::from_ref(&left)),
+                    vec![left.id],
+                ),
+                _ => (
+                    exprs.eapp(symbol, &[left.clone(), right.clone()]),
+                    vec![left.id, right.id],
+                ),
+            };
+            let expected_symbol = if made.kind == Kind::App { symbol } else { "" };
+            assert_eq!(&*made.symbol, expected_symbol);
+            let key = (made.kind, expected_symbol.to_owned(), args);
+            assert_eq!(
+                made.args.iter().map(|arg| arg.id).collect::<Vec<_>>(),
+                key.2
+            );
+            let expected = known.entry(key).or_insert_with(|| {
+                created += 1;
+                nodes.push(made.clone());
+                made.clone()
+            });
+            assert!(*expected == made);
+            assert_eq!(exprs.get_created_count(), created);
+        }
+        assert!(created > 500);
     }
 }

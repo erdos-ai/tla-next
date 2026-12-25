@@ -8,7 +8,9 @@ use crate::util::hash::get_composite_hash;
 pub struct FingerprintSet {
     quantifiers: Vec<Expr>,
     hashes: Vec<u32>,
-    roots: Vec<Vec<EnodeId>>,
+    /// The roots of every fingerprint one after the other, and where those of each start.
+    roots: Vec<EnodeId>,
+    root_starts: Vec<usize>,
     slots: Vec<i32>,
     scopes: Vec<usize>,
     binding_hashes: Vec<u32>,
@@ -27,6 +29,7 @@ impl FingerprintSet {
             quantifiers: Vec::new(),
             hashes: Vec::new(),
             roots: Vec::new(),
+            root_starts: Vec::new(),
             slots: vec![-1; 1024],
             scopes: Vec::new(),
             binding_hashes: Vec::new(),
@@ -59,10 +62,10 @@ impl FingerprintSet {
         let slot = self.find(quantifier, hash, &binding_roots);
         self.binding_roots = binding_roots;
         let slot = slot?;
-        let roots = self.binding_roots.clone();
         self.quantifiers.push(quantifier);
         self.hashes.push(hash);
-        self.roots.push(roots.clone());
+        self.root_starts.push(self.roots.len());
+        self.roots.extend_from_slice(&self.binding_roots);
         if 2 * self.quantifiers.len() <= self.slots.len() {
             self.slots[slot] = (self.quantifiers.len() - 1) as i32;
         } else {
@@ -71,7 +74,7 @@ impl FingerprintSet {
                 self.place(index);
             }
         }
-        Some(roots)
+        Some(self.binding_roots.clone())
     }
 
     fn find(&self, quantifier: Expr, hash: u32, args: &[EnodeId]) -> Option<usize> {
@@ -80,12 +83,9 @@ impl FingerprintSet {
         while self.slots[slot] != -1 {
             let index = self.slots[slot] as usize;
             if self.hashes[index] == hash && self.quantifiers[index] == quantifier {
-                let existing = &self.roots[index];
-                let mut position = 0;
-                while position < args.len() && existing.get(position) == Some(&args[position]) {
-                    position += 1;
-                }
-                if position == args.len() {
+                let end = self.root_starts.get(index + 1).copied();
+                let end = end.unwrap_or(self.roots.len());
+                if self.roots[self.root_starts[index]..end].starts_with(args) {
                     return None;
                 }
             }
@@ -119,7 +119,10 @@ impl FingerprintSet {
         }
         self.quantifiers.truncate(limit);
         self.hashes.truncate(limit);
-        self.roots.truncate(limit);
+        if let Some(start) = self.root_starts.get(limit) {
+            self.roots.truncate(*start);
+            self.root_starts.truncate(limit);
+        }
         self.scopes
             .truncate(self.scopes.len() - num_scopes as usize);
     }
@@ -202,5 +205,10 @@ mod tests {
             set.insert(&m, &enodes, quantifier, &[nodes[500]]),
             Some(vec![nodes[500]])
         );
+        assert_eq!(
+            set.insert(&m, &enodes, quantifier, &[nodes[0], nodes[1]]),
+            None
+        );
+        assert_eq!(set.insert(&m, &enodes, quantifier, &[nodes[500]]), None);
     }
 }

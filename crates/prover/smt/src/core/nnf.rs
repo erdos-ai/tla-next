@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/ast/normal_forms/nnf.cpp, name_exprs.cpp, defined_names.cpp), MIT license.
 
-use std::collections::HashMap;
+use prove_decide::IntMap;
 
 use crate::core::act_cache::ActCache;
 use crate::core::ast::{
@@ -20,7 +20,7 @@ fn get_free_var_bound(m: &AstManager, expr: Expr) -> usize {
 /// defined_names: the name of each named expression. It holds the expressions and their names.
 #[derive(Clone, Debug, Default)]
 pub struct DefinedNames {
-    names: HashMap<Expr, Expr>,
+    names: IntMap<Expr, Expr>,
     exprs: RefVector,
     name_refs: RefVector,
     lims: Vec<usize>,

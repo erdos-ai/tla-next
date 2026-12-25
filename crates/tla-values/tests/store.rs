@@ -4,9 +4,10 @@
 mod common;
 
 use common::workload;
+use tla_values::combinations::Combinations;
 use tla_values::store::{
-    Bail, EMPTY_SET, EMPTY_TUPLE, FALSE, INTERVAL_KEYS, Id, KIND_INT, KIND_SET, RECORD_KEYS, Store,
-    TRUE,
+    Bail, EMPTY_SET, EMPTY_TUPLE, FALSE, INTERVAL_KEYS, Id, KIND_INT, KIND_SET, KIND_TUPLE,
+    MANY_SETS, RECORD_KEYS, ShapeJoin, Store, TRUE,
 };
 
 fn utf16(text: &str) -> Vec<u16> {
@@ -668,6 +669,120 @@ fn builds_one_set_from_any_order_of_its_elements() {
     }
 }
 
+// UNION of a set of sets, against the unions of its elements one after another, which it is wherever
+// none of their comparisons can fail, and it is told of nothing else.
+#[test]
+fn unites_many_sets_as_the_unions_of_them_in_turn() {
+    let mut store = Store::new();
+    let texts = [
+        "a", "b", "zz", "c", "é", "\u{3b1}", "m1", "m2", "A_x", "A_y", "B_z",
+    ]
+    .map(utf16);
+    store.reset(texts.iter().map(Vec::as_slice));
+    let mut random = Random(0x9e3779b9);
+    let mut united = 0;
+    for _ in 0..if cfg!(miri) { 30 } else { 4_000 } {
+        let depth = random.next(3) as u32;
+        let spread = 1 + random.next(60) as i64;
+        let is_generated = random.next(2) == 0;
+        let sets: Vec<Id> = (0..random.next(40))
+            .map(|_| {
+                let elements: Vec<Id> = (0..random.next(9))
+                    .map(|_| {
+                        if is_generated {
+                            return generate(&mut store, &mut random, depth);
+                        }
+                        let number = store.int(random.next(spread as u64) as i64).unwrap();
+                        store.tuple_of(&[number, TRUE])
+                    })
+                    .collect();
+                store.set_of(&elements).unwrap_or(EMPTY_SET)
+            })
+            .collect();
+        let Ok(outer) = store.set_of(&sets) else {
+            continue;
+        };
+        let elements = store.set_elements(outer).to_vec();
+        let folded = elements
+            .iter()
+            .try_fold(EMPTY_SET, |union, &set| store.union(union, set));
+        if let Some(union) = store.union_of(outer) {
+            assert_eq!(folded, Ok(union));
+            assert_eq!(store.union_comparable(&sets), union);
+            united += 1;
+        }
+    }
+    assert!(united > if cfg!(miri) { 5 } else { 1_000 }, "{united}");
+    // Sets of as many sizes sort without a comparison of their elements, which their union fails.
+    let mut sets: Vec<Id> = (1..=MANY_SETS as i64)
+        .map(|size| {
+            let numbers = ints(&mut store, &(0..size).collect::<Vec<_>>());
+            store.set_of(&numbers).unwrap()
+        })
+        .collect();
+    let outer = store.set_of(&sets).unwrap();
+    assert_eq!(store.union_of(outer), sets.last().copied());
+    let text = str(&mut store, "a");
+    sets[0] = store.set_of(&[text]).unwrap();
+    let outer = store.set_of(&sets).unwrap();
+    assert_eq!(store.union_of(outer), None);
+    assert!(store.union(sets[0], sets[1]).is_err());
+}
+
+#[test]
+fn gives_the_subsets_of_a_comparable_set_in_the_order_of_its_power_set() {
+    let mut store = Store::new();
+    let texts = [
+        "a", "b", "zz", "c", "é", "\u{3b1}", "m1", "m2", "A_x", "A_y", "B_z",
+    ]
+    .map(utf16);
+    store.reset(texts.iter().map(Vec::as_slice));
+    let mut random = Random(0x51ab5e7);
+    let mut compared = 0;
+    for _ in 0..if cfg!(miri) { 30 } else { 2_000 } {
+        let length = random.next(8) as usize;
+        let depth = random.next(3) as u32;
+        let kind = random.next(6);
+        let elements: Vec<Id> = (0..length)
+            .map(|_| {
+                let numbers = ints(&mut store, &[random.next(9) as i64, random.next(3) as i64]);
+                match kind {
+                    0 => numbers[0],
+                    1 => store.tuple_of(&numbers),
+                    2 => store.set_of(&numbers).unwrap(),
+                    _ => generate(&mut store, &mut random, depth),
+                }
+            })
+            .collect();
+        let Ok(set) = store.set_of(&elements) else {
+            continue;
+        };
+        if !store.is_set_comparable(set) {
+            continue;
+        }
+        let elements = store.set_elements(set).to_vec();
+        let masked: Vec<Id> = (0..1usize << elements.len())
+            .map(|mask| {
+                let subset: Vec<Id> = (0..elements.len())
+                    .filter(|bit| mask & 1 << bit != 0)
+                    .map(|bit| elements[bit])
+                    .collect();
+                store.set_of(&subset).unwrap()
+            })
+            .collect();
+        let mut combinations = Combinations::new(elements.len());
+        let mut ordered = Vec::new();
+        while let Some(positions) = combinations.advance() {
+            let subset: Vec<Id> = positions.iter().map(|&at| elements[at]).collect();
+            ordered.push(store.set_of_sorted(&subset));
+        }
+        let power_set = store.set_of(&masked).unwrap();
+        assert_eq!(store.set_elements(power_set), ordered);
+        compared += usize::from(elements.len() > 1);
+    }
+    assert!(compared > if cfg!(miri) { 3 } else { 300 }, "{compared}");
+}
+
 // TLC's SetEnumValue.member of a set it has normalized: ValueVec.search, a binary search with the
 // element's compareTo.
 fn search(store: &mut Store, element: Id, set: Id) -> Result<bool, Bail> {
@@ -893,6 +1008,243 @@ fn applies_a_function_as_tlcs_search_of_its_domain_does() {
     );
 }
 
+// `f[k]` in a function of few keys, against the position the search of its keys gives, or fails to.
+#[test]
+fn applies_a_short_function_as_the_search_of_its_keys_does() {
+    let mut store = Store::new();
+    rank(&mut store, &["a", "b", "zz"]);
+    let mut random = Random(0x51ab);
+    let (any, lazy) = (store.any(), store.lazy_function(1));
+    let mut keys = vec![any, lazy, store.tuple_of(&[any]), store.tuple_of(&[lazy])];
+    keys.extend((0..60).map(|_| generate(&mut store, &mut random, 2)));
+    let (mut found, mut missing, mut failed) = (0, 0, 0);
+    for _ in 0..if cfg!(miri) { 30 } else { 3_000 } {
+        let mut domain: Vec<Id> = (0..1 + random.next(4))
+            .map(|_| keys[random.next(keys.len() as u64) as usize])
+            .collect();
+        domain.sort_unstable();
+        domain.dedup();
+        let Ok(function) = store.function_of(&domain, &keys[..domain.len()]) else {
+            continue;
+        };
+        for &key in keys.iter().take(8).chain(&domain) {
+            let expected = match store.find_key(function, key) {
+                Err(bail) => {
+                    failed += 1;
+                    Err(bail)
+                }
+                Ok(-1) => {
+                    missing += 1;
+                    Err(Bail("applied a function outside its domain"))
+                }
+                Ok(position) => {
+                    found += 1;
+                    Ok(store.get_range_value(function, position as u32))
+                }
+            };
+            assert_eq!(store.apply(function, key), expected, "{key} of {function}");
+        }
+    }
+    assert!(
+        cfg!(miri) || found > 20 && missing > 20 && failed > 20,
+        "{found} found, {missing} missing, {failed} failed"
+    );
+}
+
+// A function over few keys, of integers, strings and model values in every mix, or a tuple, or a set
+// or a tuple of such.
+fn generate_function(store: &mut Store, random: &mut Random, depth: u32) -> Option<Id> {
+    let texts = ["a", "b"].map(|text| str(store, text));
+    let models = ["m1", "m2", "A_x", "B_z"].map(|name| store.model(&utf16(name)));
+    let numbers = ints(store, &[0, 1, 2, 3, 4]);
+    let inner = store.tuple_of(&numbers[1..2]);
+    let set = store.set_of(&numbers[1..2]).unwrap();
+    let value = |store: &mut Store, random: &mut Random| {
+        if depth > 0 && random.next(2) == 0 {
+            return generate_function(store, random, depth - 1);
+        }
+        Some([numbers[1], numbers[2], models[0], models[2], texts[0]][random.next(5) as usize])
+    };
+    let kind = random.next(8);
+    let length = 1 + random.next(3) as usize;
+    let mut keys = Vec::new();
+    let mut values = Vec::new();
+    for _ in 0..length {
+        let pool: &[Id] = match (kind, random.next(2)) {
+            (0 | 1, _) | (2 | 3, 0) => &numbers,
+            (3 | 4, _) | (5, 0) => &texts,
+            (6, 0) => &[inner, set],
+            _ => &models,
+        };
+        let key = pool[random.next(pool.len() as u64) as usize];
+        if !keys.contains(&key) {
+            keys.push(key);
+            values.push(value(store, random)?);
+        }
+    }
+    match random.next(6) {
+        0 => Some(store.tuple_of(&values)),
+        1 if depth > 0 => store.set_of(&values).ok(),
+        _ => store.function_of(&keys, &values).ok(),
+    }
+}
+
+// Values whose shapes join compare and are equal or not without failing, each with each.
+#[test]
+fn compares_values_whose_shapes_join() {
+    let mut store = Store::new();
+    rank(&mut store, &["a", "b", "m1", "m2", "A_x", "B_z"]);
+    let mut random = Random(0x2f6e2b1);
+    let (mut joined, mut mixed) = (0, 0);
+    for _ in 0..if cfg!(miri) { 300 } else { 200_000 } {
+        let mut join = ShapeJoin::default();
+        let mut values = Vec::new();
+        for _ in 0..2 + random.next(2) {
+            if let Some(value) = generate_function(&mut store, &mut random, 1) {
+                store.join_shape(&mut join, value);
+                values.push(value);
+            }
+        }
+        if !join.is_comparable() {
+            continue;
+        }
+        joined += 1;
+        let tuples = values
+            .iter()
+            .filter(|&&value| store.kind_of(value) == KIND_TUPLE)
+            .count();
+        mixed += usize::from(tuples > 0 && tuples < values.len());
+        for &left in &values {
+            for &right in &values {
+                let order = store.compare(left, right);
+                assert!(order.is_ok(), "{left} and {right}: {order:?}");
+                assert_eq!(store.equals(left, right), Ok(left == right));
+                assert_eq!(order == Ok(0), left == right);
+            }
+        }
+    }
+    assert!(
+        cfg!(miri) || joined > 1_000 && mixed > 200,
+        "{joined} joined, {mixed} mixed"
+    );
+}
+
+#[test]
+fn joins_the_shapes_of_a_tuple_and_a_function_over_integers() {
+    let mut store = Store::new();
+    rank(&mut store, &["a", "m"]);
+    let numbers = ints(&mut store, &[1, 2, 5]);
+    let (text, model) = (str(&mut store, "a"), store.model(&utf16("m")));
+    let pair = store.tuple_of(&numbers[..2]);
+    let by_int = store.function_of(&numbers[2..], &numbers[..1]).unwrap();
+    let mut by = |keys: &[Id]| store.function_of(keys, &numbers[..keys.len()]).unwrap();
+    let by_text_or_model = by(&[model, text]);
+    let by_int_or_model = by(&[model, numbers[1]]);
+    let (by_model, record) = (by(&[model]), by(&[text]));
+    let mut is_joined = |values: &[Id]| {
+        let mut join = ShapeJoin::default();
+        for &value in values {
+            store.join_shape(&mut join, value);
+        }
+        join.is_comparable()
+    };
+    assert!(is_joined(&[pair, by_int]));
+    assert!(is_joined(&[by_int, pair]));
+    assert!(is_joined(&[by_text_or_model, by_model]));
+    assert!(!is_joined(&[by_int_or_model]));
+    for other in [by_text_or_model, by_model, record] {
+        assert!(!is_joined(&[pair, other]));
+        assert!(!is_joined(&[by_int, pair, other]));
+    }
+    assert!(!is_joined(&[record, by_text_or_model]));
+}
+
+// Two functions merged, against looking each key of the second up in the first and sorting them all.
+#[test]
+fn merges_functions_as_a_search_and_a_sort_do() {
+    let mut store = Store::new();
+    rank(&mut store, &["a", "b", "c"]);
+    let mut random = Random(0x7c3);
+    let numbers = ints(&mut store, &(1..=60).collect::<Vec<_>>());
+    let texts = ["a", "b", "c", "late"].map(|text| str(&mut store, text));
+    let models = ["m1", "m2", "A_x", "B_z"].map(|name| store.model(&utf16(name)));
+    let pairs: Vec<Id> = (0..60)
+        .map(|index| store.tuple_of(&[numbers[index % 7], numbers[index]]))
+        .collect();
+    let odd = [store.any(), store.lazy_function(1)];
+    let pools: [&[Id]; 6] = [&numbers, &numbers[..5], &texts, &models, &pairs, &odd];
+    let (mut merged, mut declined, mut shared) = (0, 0, 0);
+    for _ in 0..if cfg!(miri) { 30 } else { 10_000 } {
+        let kind = random.next(8);
+        let mut generate = || {
+            let length = [1, 3, 60][random.next(3) as usize];
+            let mut keys = Vec::new();
+            for _ in 0..random.next(length + 1) {
+                let pool = pools[match kind {
+                    0..5 => kind,
+                    _ => random.next(6),
+                } as usize];
+                let key = pool[random.next(pool.len() as u64) as usize];
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            if random.next(4) == 0 {
+                keys = numbers[..keys.len()].to_vec();
+            }
+            let values: Vec<Id> = keys
+                .iter()
+                .map(|_| numbers[random.next(60) as usize])
+                .collect();
+            store.function_of(&keys, &values)
+        };
+        let (Ok(left), Ok(right)) = (generate(), generate()) else {
+            continue;
+        };
+        let mut asked = Vec::new();
+        let found = store.merge_functions(left, right, |store, left, right| {
+            asked.push((left, right));
+            store.int(i64::from(store.int_of(left)) - i64::from(store.int_of(right)))
+        });
+        let Some(found) = found.unwrap() else {
+            declined += 1;
+            assert!(asked.is_empty());
+            continue;
+        };
+        merged += 1;
+        let (mut keys, mut values) = (Vec::new(), Vec::new());
+        for index in 0..store.size_of(left) {
+            keys.push(store.get_key(left, index));
+            values.push(store.get_range_value(left, index));
+        }
+        let mut both = Vec::new();
+        for index in 0..store.size_of(right) {
+            let key = store.get_key(right, index);
+            let value = store.get_range_value(right, index);
+            let position = store.find_key(left, key).unwrap();
+            if let Some(searched) = store.find_comparable_key(left, key).unwrap() {
+                assert_eq!(searched, u32::try_from(position).ok());
+            }
+            if position == -1 {
+                keys.push(key);
+                values.push(value);
+                continue;
+            }
+            let held = &mut values[position as usize];
+            both.push((*held, value));
+            let difference = i64::from(store.int_of(*held)) - i64::from(store.int_of(value));
+            *held = store.int(difference).unwrap();
+        }
+        assert_eq!(asked, both);
+        shared += both.len();
+        assert_eq!(store.function_of(&keys, &values), Ok(found));
+    }
+    assert!(
+        cfg!(miri) || merged > 1_000 && declined > 100 && shared > 1_000,
+        "{merged} merged, {declined} declined, {shared} keys of both"
+    );
+}
+
 // A string ranked after the order is frozen, as ToString ranks one in a search, compares only
 // with itself; a reset orders all strings again.
 #[test]
@@ -1083,6 +1435,20 @@ fn tells_a_key_of_a_function_as_membership_in_its_domain_does() {
     let long: Vec<Id> = (1..=40).map(|key| store.int(key).unwrap()).collect();
     let sparse = ints(&mut store, &[1, 3, 7, 20]);
     let many: Vec<Id> = (0..20).map(|key| store.int(3 * key).unwrap()).collect();
+    let pairs: Vec<Id> = (0..40)
+        .map(|index| {
+            let key = [long[index / 8], long[index % 8]];
+            store.tuple_of(&key)
+        })
+        .collect();
+    let mixed: Vec<Id> = models.iter().chain(&many).copied().collect();
+    let unlike = store.tuple_of(&[texts[0], numbers[2]]);
+    let sets = [
+        store.set_of_sorted(&long[..2]),
+        store.set_of_sorted(&texts[..1]),
+    ];
+    keys.extend([pairs[0], pairs[17], pairs[39], unlike, many[7], many[19]]);
+    keys.extend(sets);
     let values = |count: usize| vec![TRUE; count];
     let mut functions = vec![
         EMPTY_TUPLE,
@@ -1100,13 +1466,19 @@ fn tells_a_key_of_a_function_as_membership_in_its_domain_does() {
         &[TRUE, FALSE][..],
         &[pair][..],
         &[numbers[2], texts[0]][..],
+        &pairs[..5],
+        &pairs[..],
+        &mixed[..],
     ] {
         if let Ok(function) = store.function_of(domain, &values(domain.len())) {
             functions.push(function);
         }
     }
     functions.push(store.function_of(&numbers[1..3], &[any, TRUE]).unwrap());
-    let mut told = 0;
+    let mut uneven = values(pairs.len());
+    uneven[3] = numbers[3];
+    functions.push(store.function_of(&pairs, &uneven).unwrap());
+    let (mut told, mut searched) = (0, 0);
     for &function in &functions {
         for &key in &keys {
             let domain = store.domain_of(function);
@@ -1115,9 +1487,19 @@ fn tells_a_key_of_a_function_as_membership_in_its_domain_does() {
                 assert_eq!(member.ok(), Some(found), "{function} {key}");
                 told += 1;
             }
+            if let Some(found) = store.search_domain(function, key) {
+                assert_eq!(member.ok(), Some(found), "{function} {key}");
+                searched += 1;
+            }
         }
     }
     assert!(told >= 60, "{told}");
+    assert!(searched >= told + 40, "{told} {searched}");
+    let table = store.function_of(&pairs, &values(pairs.len())).unwrap();
+    assert_eq!(store.find_in_domain(table, pairs[17]), None);
+    assert_eq!(store.search_domain(table, pairs[17]), Some(true));
+    assert_eq!(store.search_domain(table, pair), Some(true));
+    assert_eq!(store.search_domain(table, unlike), None);
     let record = store.function_of(&texts[..2], &values(2)).unwrap();
     assert_eq!(store.find_in_domain(record, texts[0]), Some(true));
     assert_eq!(store.find_in_domain(record, texts[2]), Some(false));

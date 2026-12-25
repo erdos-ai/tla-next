@@ -2,6 +2,7 @@ use super::{
     Coordinator, DECLINED, EXIT, HELLO, Notice, WELCOME, expected, hello, invalid, is_disconnect,
     receive, send,
 };
+use crate::spill::Values;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -305,10 +306,38 @@ fn range_of(fp: u64, count: usize) -> usize {
 
 fn partition(fps: &[u64], ranges: usize) -> Vec<Vec<u8>> {
     let mut blocks = vec![Vec::new(); ranges];
+    add_to_blocks(fps, &mut blocks);
+    blocks
+}
+
+fn add_to_blocks(fps: &[u64], blocks: &mut [Vec<u8>]) {
+    let ranges = blocks.len();
     for &fp in fps {
         blocks[range_of(fp, ranges)].extend_from_slice(&fp.to_le_bytes());
     }
-    blocks
+}
+
+/// The fingerprints the servers hold already, which are read only to load them into another
+/// server where one is lost, or to check what a server recovered.
+pub(crate) trait Admitted {
+    fn for_chunks(&self, visit: &mut dyn FnMut(&[u64])) -> io::Result<()>;
+
+    fn partition(&self, ranges: usize) -> io::Result<Vec<Vec<u8>>> {
+        let mut blocks = vec![Vec::new(); ranges];
+        self.for_chunks(&mut |fps| add_to_blocks(fps, &mut blocks))?;
+        Ok(blocks)
+    }
+}
+
+/// The first rows of a search's fingerprints.
+impl Admitted for (&Values<u64>, usize) {
+    fn for_chunks(&self, visit: &mut dyn FnMut(&[u64])) -> io::Result<()> {
+        let (fps, count) = *self;
+        fps.for_chunks(count, |fps| {
+            visit(fps);
+            Ok(())
+        })
+    }
 }
 
 enum Operation<'a> {
@@ -369,7 +398,7 @@ impl Shards {
     fn apply(
         &mut self,
         op: Operation,
-        admitted: &[u64],
+        admitted: &dyn Admitted,
         notice: &dyn Fn(Notice),
     ) -> io::Result<Vec<Vec<u8>>> {
         let count = self.owners.len();
@@ -386,7 +415,7 @@ impl Shards {
             })
             .collect();
         let mut results = vec![Vec::new(); count];
-        let mut saved = None;
+        let mut saved: Option<Vec<Vec<u8>>> = None;
         while stages.iter().any(|stage| *stage != Stage::Done) {
             // Keep one request in flight per socket, including when a survivor owns several ranges.
             let mut pending = vec![None; count];
@@ -399,7 +428,10 @@ impl Shards {
             for (owner, range) in pending.iter_mut().enumerate() {
                 let Some(index) = *range else { continue };
                 let (kind, data) = if stages[index] == Stage::Load {
-                    let blocks = saved.get_or_insert_with(|| partition(admitted, count));
+                    let blocks = match &saved {
+                        Some(blocks) => blocks,
+                        None => saved.insert(admitted.partition(count)?),
+                    };
                     (LOAD, blocks[index].as_slice())
                 } else {
                     op.request(index)
@@ -454,7 +486,10 @@ impl Shards {
                     }
                     Operation::Checkpoint(_) if kind == COMMITTED && body.is_empty() => {}
                     Operation::Recover(_) if kind == MISSING || kind == RESTORED => {
-                        let blocks = saved.get_or_insert_with(|| partition(admitted, count));
+                        let blocks = match &saved {
+                            Some(blocks) => blocks,
+                            None => saved.insert(admitted.partition(count)?),
+                        };
                         if kind == MISSING || !same_set(&blocks[range], &body)? {
                             stages[range] = Stage::Load;
                         }
@@ -492,18 +527,26 @@ impl Coordinator {
         Ok(())
     }
 
-    pub fn put_fingerprints(&self, admitted: &[u64], batch: &[u64]) -> io::Result<Vec<bool>> {
+    pub(crate) fn put_fingerprints(
+        &self,
+        admitted: &dyn Admitted,
+        batch: &[u64],
+    ) -> io::Result<Vec<bool>> {
         self.fingerprint_block(PUT, admitted, batch)
     }
 
-    pub fn contains_fingerprint(&self, admitted: &[u64], fp: u64) -> io::Result<bool> {
+    pub(crate) fn contains_fingerprint(
+        &self,
+        admitted: &dyn Admitted,
+        fp: u64,
+    ) -> io::Result<bool> {
         Ok(self.fingerprint_block(CONTAINS, admitted, &[fp])?[0])
     }
 
     fn fingerprint_block(
         &self,
         kind: u8,
-        admitted: &[u64],
+        admitted: &dyn Admitted,
         batch: &[u64],
     ) -> io::Result<Vec<bool>> {
         let count = self.shard_count();
@@ -527,7 +570,7 @@ impl Coordinator {
             .collect())
     }
 
-    pub fn checkpoint_shards(&self, name: &str, admitted: &[u64]) -> io::Result<()> {
+    pub(crate) fn checkpoint_shards(&self, name: &str, admitted: &dyn Admitted) -> io::Result<()> {
         {
             let mut state = self.state.lock().unwrap();
             while state
@@ -547,7 +590,7 @@ impl Coordinator {
         Ok(())
     }
 
-    pub fn recover_shards(&self, name: &str, admitted: &[u64]) -> io::Result<()> {
+    pub(crate) fn recover_shards(&self, name: &str, admitted: &dyn Admitted) -> io::Result<()> {
         self.shards
             .ready()?
             .apply(Operation::Recover(name.as_bytes()), admitted, &*self.notice)?;
@@ -558,7 +601,29 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl<const N: usize> Admitted for [u64; N] {
+        fn for_chunks(&self, visit: &mut dyn FnMut(&[u64])) -> io::Result<()> {
+            visit(self);
+            Ok(())
+        }
+    }
     use std::net::Shutdown;
+
+    #[test]
+    fn partitions_a_searchs_fingerprints_as_it_would_a_copy_of_them() {
+        let fps: Vec<u64> = (1..=1000u64)
+            .map(|fp| fp.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect();
+        let mut values = Values::with_chunk_rows(1, 64, None);
+        for &fp in &fps {
+            values.push_one(fp);
+        }
+        for count in [0, 1, 64, 65, 640, 1000] {
+            let blocks = (&values, count).partition(3).unwrap();
+            assert_eq!(blocks, partition(&fps[..count], 3));
+        }
+    }
 
     #[test]
     fn restores_stale_shard_files_after_a_run_rolls_back() {

@@ -125,7 +125,7 @@ fn based_numerals_ship_as_their_decimal_values() {
     }
     let limits = obligations(r"<<\h3fffffffffffffff, \h4000000000000000, \h7fffffffffffffff>>");
     assert!(
-        collapse_whitespace(&limits[0].text)
+        collapse_whitespace(&limits[0].text().unwrap())
             .contains("<<4611686018427387903, -4611686018427387904, -1>>")
     );
     let overflow = get_obligations(
@@ -295,7 +295,7 @@ fn get_ptl_input(theorem: &[&str]) -> Result<String, ObligationError> {
     let obligations = get_module_obligations("M", source, &mut |_| None);
     let cited = obligations
         .iter()
-        .find(|obligation| obligation.text.contains("PTL \nPROVE"))
+        .find(|obligation| obligation.text().unwrap().contains("PTL \nPROVE"))
         .expect("an obligation cites PTL");
     encode(cited, "ls4")
 }
@@ -596,9 +596,9 @@ fn an_instanced_fairness_is_lambdified_through_its_enabled() {
     });
     let cited = obligations
         .iter()
-        .find(|obligation| obligation.text.contains("PTL \nPROVE"))
+        .find(|obligation| obligation.text().unwrap().contains("PTL \nPROVE"))
         .expect("an obligation cites PTL");
-    let text = &cited.text;
+    let text = cited.text().unwrap();
     assert!(
         text.matches("?EnabledWrapper(LAMBDA").count() == 2 && !text.contains("WF_"),
         "{text}"
@@ -753,7 +753,7 @@ OBVIOUS
         panic!("expected one obligation")
     };
     assert_eq!(
-        obligation.text,
+        obligation.text().unwrap(),
         "ASSUME NEW CONSTANT P(_),\n       NEW CONSTANT Q(_),\n       rule::ASSUME NEW CONSTANT x,\n                    P(x) \n             PROVE  Q(x) ,\n       NEW CONSTANT y,\n       P(y) \nPROVE  Q(y)\n"
     );
 }

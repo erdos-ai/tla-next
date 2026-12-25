@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use crate::expression::Builtin;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +152,31 @@ pub fn lookup_operator(name: &str) -> Operator {
         )
 }
 
+static FIXITIES: LazyLock<HashMap<&str, Fixity>> = LazyLock::new(|| {
+    OPERATORS
+        .iter()
+        .flat_map(|row| row.4.iter().chain([&row.0]).map(|name| (*name, row.3)))
+        .collect()
+});
+
+/// The fixity `lookup_operator` gives.
+pub fn get_fixity(name: &str) -> Fixity {
+    // No operator's spelling starts as most names do.
+    if name.starts_with(|first: char| first.is_ascii_lowercase()) {
+        return Fixity::Nonfix;
+    }
+    FIXITIES.get(name).copied().unwrap_or(Fixity::Nonfix)
+}
+
+/// The fixity `get_standard_form` gives.
+pub fn get_standard_fixity(builtin: Builtin) -> Fixity {
+    match builtin {
+        Builtin::Divides => Fixity::InfixNon,
+        Builtin::Uminus => Fixity::Prefix,
+        _ => get_standard_name(builtin).map_or(Fixity::Nonfix, get_fixity),
+    }
+}
+
 fn get_standard_name(builtin: Builtin) -> Option<&'static str> {
     Some(match builtin {
         Builtin::Implies => "=>",
@@ -248,6 +276,13 @@ mod tests {
         for (name, expected) in cases {
             assert_eq!(show(&lookup_operator(name)), expected, "{name}");
         }
+        for name in OPERATORS
+            .iter()
+            .flat_map(|row| row.4.iter().chain([&row.0]))
+            .chain(&["foo", "Foo", "", "_"])
+        {
+            assert_eq!(get_fixity(name), lookup_operator(name).fixity, "{name}");
+        }
     }
 
     #[test]
@@ -273,6 +308,8 @@ mod tests {
         ];
         for (builtin, expected) in cases {
             assert_eq!(show(&get_standard_form(builtin)), expected, "{builtin:?}");
+            let fixity = get_standard_form(builtin).fixity;
+            assert_eq!(get_standard_fixity(builtin), fixity, "{builtin:?}");
         }
     }
 }

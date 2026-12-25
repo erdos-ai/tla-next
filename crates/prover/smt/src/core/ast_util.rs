@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/ast/ast_util.cpp), MIT license.
 
-use std::collections::{HashMap, HashSet};
+use prove_decide::{IntMap, IntSet};
 
 use crate::core::ast::{AstManager, Expr, OP_AND, OP_IMPLIES, OP_NOT, OP_OR};
 use crate::core::ref_vector::RefVector;
@@ -34,7 +34,7 @@ fn flatten_vector(
     is_and: bool,
 ) -> Result<(), SmtError> {
     let mut pin = RefVector::new();
-    let mut seen = HashSet::new();
+    let mut seen = IntSet::default();
     let junction = if is_and { OP_AND } else { OP_OR };
     let dual = if is_and { OP_OR } else { OP_AND };
     let unit = if is_and { m.true_expr } else { m.false_expr };
@@ -116,7 +116,7 @@ pub fn flatten_or_vector(m: &mut AstManager, result: &mut RefVector) -> Result<(
 /// push_not with Z3's references: the result comes with a reference, which the caller releases.
 pub fn push_not_owned(m: &mut AstManager, expr: Expr) -> Result<Expr, SmtError> {
     let mut frames = vec![(expr, 0, 0)];
-    let mut cache = HashMap::new();
+    let mut cache = IntMap::default();
     let mut args = RefVector::new();
     while let Some((current, next, start)) = frames.last_mut() {
         let op = m.get_op(*current);

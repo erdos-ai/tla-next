@@ -1,11 +1,11 @@
 // Ported from Zenon's index.ml, as shipped in tlapm. Copyright 2004 INRIA, see LICENSE.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::hash::Hash;
 use std::rc::Rc;
 
-use crate::expr::{Expr, Expressions, Kind};
+use crate::expr::{Expr, Expressions, Kind, WordMap};
 use crate::parse::Definition;
 use crate::proof::Proof;
 
@@ -21,11 +21,11 @@ struct Suspect {
 }
 
 /// A stack of values per key, as a Hashtbl with Hashtbl.add and Hashtbl.remove.
-fn push_value<K: Eq + Hash, V>(table: &mut HashMap<K, Vec<V>>, key: K, value: V) {
+fn push_value<K: Eq + Hash, V>(table: &mut WordMap<K, Vec<V>>, key: K, value: V) {
     table.entry(key).or_default().push(value);
 }
 
-fn pop_value<K: Eq + Hash, V>(table: &mut HashMap<K, Vec<V>>, key: &K) {
+fn pop_value<K: Eq + Hash, V>(table: &mut WordMap<K, Vec<V>>, key: &K) {
     let Some(values) = table.get_mut(key) else {
         return;
     };
@@ -35,7 +35,11 @@ fn pop_value<K: Eq + Hash, V>(table: &mut HashMap<K, Vec<V>>, key: &K) {
     }
 }
 
-fn get_latest_first<K: Eq + Hash, V: Clone>(table: &HashMap<K, Vec<V>>, key: &K) -> Vec<V> {
+fn get_latest_first<K, Q, V: Clone>(table: &WordMap<K, Vec<V>>, key: &Q) -> Vec<V>
+where
+    K: Eq + Hash + std::borrow::Borrow<Q>,
+    Q: Eq + Hash + ?Sized,
+{
     table
         .get(key)
         .map(|values| values.iter().rev().cloned().collect())
@@ -71,14 +75,14 @@ fn get_head_key(head: &Head) -> Rc<str> {
     }
 }
 
-fn add_element<K: Eq + Hash, V>(table: &mut HashMap<K, Vec<V>>, key: K, value: V) {
+fn add_element<K: Eq + Hash, V>(table: &mut WordMap<K, Vec<V>>, key: K, value: V) {
     push_value(table, key, value);
 }
 
 /// Zenon's remove_element. Removing from a one-element list drops the key whatever the element,
 /// as Zenon does. False stands for Zenon's Not_found.
 fn remove_element<K: Eq + Hash, V: PartialEq>(
-    table: &mut HashMap<K, Vec<V>>,
+    table: &mut WordMap<K, Vec<V>>,
     key: &K,
     value: &V,
 ) -> bool {
@@ -93,7 +97,7 @@ fn remove_element<K: Eq + Hash, V: PartialEq>(
     true
 }
 
-type HeadTable = HashMap<Rc<str>, Vec<Expr>>;
+type HeadTable = WordMap<Rc<str>, Vec<Expr>>;
 
 type RelationKey = (Rc<str>, Head);
 
@@ -132,24 +136,24 @@ fn is_equality(formula: &Expr) -> bool {
 
 #[derive(Default)]
 pub struct Index {
-    formulas: HashMap<Expr, Vec<i64>>,
+    formulas: WordMap<Expr, Vec<i64>>,
     positive: HeadTable,
     negative: HeadTable,
-    trans_left: HashMap<RelationKey, Vec<Expr>>,
-    trans_right: HashMap<RelationKey, Vec<Expr>>,
-    neg_trans_left: HashMap<RelationKey, Vec<Expr>>,
-    neg_trans_right: HashMap<RelationKey, Vec<Expr>>,
-    all_neg_trans_left: HashMap<Head, Vec<Expr>>,
-    all_neg_trans_right: HashMap<Head, Vec<Expr>>,
-    equal_left_right: HashMap<Expr, Vec<Expr>>,
-    equal_right_left: HashMap<Expr, Vec<Expr>>,
-    unequal_left_right: HashMap<Expr, Vec<Expr>>,
-    unequal_right_left: HashMap<Expr, Vec<Expr>>,
+    trans_left: WordMap<RelationKey, Vec<Expr>>,
+    trans_right: WordMap<RelationKey, Vec<Expr>>,
+    neg_trans_left: WordMap<RelationKey, Vec<Expr>>,
+    neg_trans_right: WordMap<RelationKey, Vec<Expr>>,
+    all_neg_trans_left: WordMap<Head, Vec<Expr>>,
+    all_neg_trans_right: WordMap<Head, Vec<Expr>>,
+    equal_left_right: WordMap<Expr, Vec<Expr>>,
+    equal_right_left: WordMap<Expr, Vec<Expr>>,
+    unequal_left_right: WordMap<Expr, Vec<Expr>>,
+    unequal_right_left: WordMap<Expr, Vec<Expr>>,
     /// Latest first.
     string_equalities: VecDeque<(Expr, Rc<str>)>,
     reversed_string_equalities: VecDeque<(Expr, Rc<str>)>,
-    definitions: HashMap<String, Rc<Definition>>,
-    lemmas: HashMap<Expr, Rc<RefCell<LemmaRecord>>>,
+    definitions: WordMap<String, Rc<Definition>>,
+    lemmas: WordMap<Expr, Rc<RefCell<LemmaRecord>>>,
     new_formulas: Vec<Expr>,
     suspects: VecDeque<VecDeque<Rc<RefCell<Suspect>>>>,
     formula_count: u64,
@@ -412,11 +416,11 @@ impl Index {
     }
 
     pub fn find_positive(&self, symbol: &str) -> Vec<(Expr, i64)> {
-        self.with_goalness(get_latest_first(&self.positive, &Rc::from(symbol)))
+        self.with_goalness(get_latest_first(&self.positive, symbol))
     }
 
     pub fn find_negative(&self, symbol: &str) -> Vec<(Expr, i64)> {
-        self.with_goalness(get_latest_first(&self.negative, &Rc::from(symbol)))
+        self.with_goalness(get_latest_first(&self.negative, symbol))
     }
 
     pub fn find_equal_right(&self, term: &Expr) -> Vec<Expr> {

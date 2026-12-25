@@ -170,3 +170,67 @@ fn prints_a_view_that_only_reads_assigned_variables_of_an_incomplete_initial_sta
         );
     }
 }
+
+// Under a VIEW TLC names the properties a lasso violates from the states it rebuilt, asking each
+// atom of a nested formula at every position it holds from (`Liveness.findViolatedProperties`).
+#[test]
+fn names_nested_properties_a_rebuilt_lasso_violates() {
+    let (output, directory) = common::run_spec(
+        "view-nested-properties",
+        r#"---- MODULE Stop ----
+EXTENDS Naturals, Sequences
+VARIABLES x, log
+Init == x = 0 /\ log = <<>>
+Step == /\ x' = IF x = 5 THEN 2 ELSE x + 1
+        /\ log' = IF Len(log) < 9 THEN Append(log, x) ELSE log
+Next == Step
+Spec == Init /\ [][Next]_<<x, log>> /\ WF_<<x, log>>(Next)
+View == x
+Visits(n) == []<>(x = n)
+Often == Visits(3) /\ Visits(4) /\ Visits(5)
+Leads == [](x = 0 => <>[](x > 1))
+Returns == \A n \in 1..5 : Visits(n)
+Grows == []<><<x' > x>>_x
+Stays == <>[](ENABLED Step /\ x > 2)
+====
+"#,
+        "SPECIFICATION Spec\nVIEW View\nPROPERTIES Often Leads Returns Grows Stays\n",
+    );
+    let printed = common::stdout(&output);
+    std::fs::remove_dir_all(&directory).expect("the directory removed");
+    assert!(
+        printed.contains("Error: Temporal properties Returns and Stays were violated.\n")
+            && printed.contains(
+                "Back to state 3: <Step line 5, col 9 to line 6, col 62 of module Stop>\n"
+            ),
+        "{printed}"
+    );
+}
+
+// A state's own values are formatted though the ALIAS's record is printed: expanding y sorts the
+// records x shares with the later states, which the VIEW leaves as written.
+#[test]
+fn sorts_what_a_state_behind_an_alias_shares_with_later_ones() {
+    let spec = r#"---- MODULE S ----
+EXTENDS Integers
+VARIABLES n, x, y
+Z == [a |-> 1, b |-> 1]
+Init == n = 0 /\ x = [i \in 1..2 |-> [b |-> i, a |-> 2]] /\ y = 0
+Next == n' = n + 1 /\ x' = x /\ y' = IF n = 1 THEN SUBSET {<<1, x>>, <<2, x>>, <<3, x>>} ELSE 0
+V == n
+A == [n |-> n, x |-> IF n < 3 THEN 0 ELSE x]
+Inv == n < 4
+====
+"#;
+    let config = "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\nALIAS A\n";
+    let args = ["tlc2.TLC", "-noTE", "S"];
+    let (output, dir) = common::run_named("view-shared", "S", (spec, config), &args);
+    std::fs::remove_dir_all(dir).unwrap();
+    let text = common::stdout(&output);
+    let printed: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("/\\ x = "))
+        .collect();
+    let sorted = "<<[a |-> 2, b |-> 1], [a |-> 2, b |-> 2]>>";
+    assert_eq!(printed, ["0", "0", "0", sorted, sorted], "{text}");
+}

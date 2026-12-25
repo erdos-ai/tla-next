@@ -1,7 +1,5 @@
 //! Ported from Z3 (src/smt/mam.cpp), MIT license, see z3-license.txt.
 
-use std::collections::HashSet;
-
 use crate::core::ast::{Decl, OP_ITE};
 use crate::core::context::Context;
 use crate::core::enode::EnodeId;
@@ -11,6 +9,7 @@ use crate::core::mam_compiler::{
     OP_INIT, OP_IS_CGR, OP_NOOP, OP_PFILTER, OP_YIELD, TreeId, set_at,
 };
 use crate::util::error::SmtError;
+use crate::util::stamp_set::StampSet;
 
 #[derive(Clone, Debug)]
 enum Candidates {
@@ -49,6 +48,7 @@ pub struct Interpreter {
     max_generation: u32,
     args: Vec<EnodeId>,
     bindings: Vec<EnodeId>,
+    seen_candidates: StampSet,
 }
 
 impl Interpreter {
@@ -108,12 +108,12 @@ impl Interpreter {
     }
 
     fn is_cgr(&mut self, context: &Context, instr: &Instruction) -> bool {
-        let mut args = Vec::with_capacity(instr.regs.len());
+        self.args.clear();
         for reg in &instr.regs {
             let Some(node) = self.get_register(*reg) else {
                 return false;
             };
-            args.push(context.root(node));
+            self.args.push(context.root(node));
         }
         let Some(first) = self.get_register(instr.reg) else {
             return false;
@@ -123,7 +123,7 @@ impl Interpreter {
             let enode = context.node(node);
             if enode.decl == instr.label
                 && enode.num_args() == instr.num_args
-                && args.iter().enumerate().all(|(index, arg)| {
+                && self.args.iter().enumerate().all(|(index, arg)| {
                     context.enode_arena.get_arg_root(node, index as u32) == *arg
                 })
             {
@@ -140,13 +140,11 @@ impl Interpreter {
     fn is_relevant_parent(
         context: &Context,
         parent: EnodeId,
-        decl: Decl,
         arg_index: u32,
         child: EnodeId,
     ) -> bool {
         let node = context.node(parent);
-        node.decl == decl
-            && arg_index < node.num_args()
+        arg_index < node.num_args()
             && context.is_relevant(node.owner)
             && context.enode_arena.is_cgr(parent)
             && context.enode_arena.get_arg_root(parent, arg_index) == child
@@ -162,13 +160,15 @@ impl Interpreter {
         let root = context.root(node);
         let mut result = Vec::new();
         for parent in &context.node(root).parents {
-            if !Interpreter::is_relevant_parent(context, *parent, decl, arg_index, root) {
+            if parent.decl != decl
+                || !Interpreter::is_relevant_parent(context, parent.node, arg_index, root)
+            {
                 continue;
             }
             if result.len() + 1 >= limit {
                 return None;
             }
-            result.push(*parent);
+            result.push(parent.node);
         }
         Some(result)
     }
@@ -188,24 +188,27 @@ impl Interpreter {
         }
         let mut result = Vec::new();
         for parent in &context.node(root).parents {
-            if !Interpreter::is_relevant_parent(context, *parent, joint.decl, joint.arg_pos, root) {
+            if parent.decl != joint.decl
+                || !Interpreter::is_relevant_parent(context, parent.node, joint.arg_pos, root)
+            {
                 continue;
             }
-            let parent_root = context.root(*parent);
+            let parent_root = context.root(parent.node);
             for grandparent in &context.node(parent_root).parents {
-                if !Interpreter::is_relevant_parent(
-                    context,
-                    *grandparent,
-                    decl,
-                    arg_index,
-                    parent_root,
-                ) {
+                if grandparent.decl != decl
+                    || !Interpreter::is_relevant_parent(
+                        context,
+                        grandparent.node,
+                        arg_index,
+                        parent_root,
+                    )
+                {
                     continue;
                 }
                 if result.len() + 1 >= limit {
                     return None;
                 }
-                result.push(*grandparent);
+                result.push(grandparent.node);
             }
         }
         Some(result)
@@ -523,9 +526,9 @@ impl Interpreter {
         tree: TreeId,
     ) -> Result<bool, SmtError> {
         let code_tree = code.tree(tree);
-        let mut seen = code_tree.is_filtering_candidates.then(HashSet::new);
+        self.seen_candidates.clear();
         for node in &code_tree.candidates {
-            if seen.as_ref().is_some_and(|seen| seen.contains(node))
+            if (code_tree.is_filtering_candidates && self.seen_candidates.contains(*node))
                 || !context.enode_arena.is_cgr(*node)
             {
                 continue;
@@ -533,8 +536,8 @@ impl Interpreter {
             if context.check_canceled() || !self.execute_core(context, code, tree, *node)? {
                 return Ok(false);
             }
-            if let Some(seen) = seen.as_mut() {
-                seen.insert(*node);
+            if code_tree.is_filtering_candidates {
+                self.seen_candidates.insert(*node);
             }
         }
         Ok(true)

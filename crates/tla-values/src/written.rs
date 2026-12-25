@@ -9,6 +9,7 @@
 //! decline ([`release`]).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,6 +25,65 @@ enum Before {
     Mark,
 }
 
+/// What the run kept, oldest first.
+#[derive(Default)]
+struct Entries {
+    befores: Vec<Before>,
+    /// The files among the first `indexed` entries that were kept since the last mark there.
+    files: HashSet<PathBuf>,
+    indexed: usize,
+}
+
+impl Entries {
+    fn len(&self) -> usize {
+        self.befores.len()
+    }
+
+    fn push(&mut self, before: Before) {
+        self.befores.push(before);
+    }
+
+    fn pop(&mut self) -> Option<Before> {
+        self.forget_files();
+        self.befores.pop()
+    }
+
+    fn take(&mut self) -> Vec<Before> {
+        self.forget_files();
+        std::mem::take(&mut self.befores)
+    }
+
+    fn remove_mark(&mut self, at: usize) {
+        if matches!(self.befores.get(at), Some(Before::Mark)) {
+            self.forget_files();
+            self.befores.remove(at);
+        }
+    }
+
+    fn forget_files(&mut self) {
+        self.files.clear();
+        self.indexed = 0;
+    }
+
+    /// Whether the file was kept since the last mark.
+    fn holds_file(&mut self, path: &Path) -> bool {
+        let added = &self.befores[self.indexed..];
+        let mark = added
+            .iter()
+            .rposition(|before| matches!(before, Before::Mark));
+        if mark.is_some() {
+            self.files.clear();
+        }
+        for before in &added[mark.map_or(0, |mark| mark + 1)..] {
+            if let Before::File(kept, _) | Before::LargeFile(kept, _) = before {
+                self.files.insert(kept.clone());
+            }
+        }
+        self.indexed = self.befores.len();
+        self.files.contains(path)
+    }
+}
+
 /// What one top-level check wrote, each file and directory as it was before, shared by the threads
 /// of that check, which also share through it the check's `-maxSetSize` past the default bound
 /// ([`crate::raise_set_bound`]).
@@ -35,7 +95,7 @@ pub struct Journal {
 
 #[derive(Default)]
 struct Kept {
-    befores: Mutex<Vec<Before>>,
+    entries: Mutex<Entries>,
     terse: AtomicBool,
     is_set_bound_raised: AtomicBool,
     set_bound_reached: AtomicUsize,
@@ -46,9 +106,9 @@ thread_local! {
 }
 
 impl Journal {
-    fn lock(&self) -> MutexGuard<'_, Vec<Before>> {
+    fn lock(&self) -> MutexGuard<'_, Entries> {
         self.kept
-            .befores
+            .entries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -145,13 +205,7 @@ fn keep(path: &Path, on_disk: bool) -> std::io::Result<()> {
     let Some(journal) = current() else {
         return Err(std::io::Error::other("a write outside a check's journal"));
     };
-    if journal
-        .lock()
-        .iter()
-        .rev()
-        .take_while(|before| !matches!(before, Before::Mark))
-        .any(|before| matches!(before, Before::File(kept, _) | Before::LargeFile(kept, _) if kept == path))
-    {
+    if journal.lock().holds_file(path) {
         return Ok(());
     }
     // Only a regular file has bytes to keep: a read of a pipe or a device may never end, and a
@@ -562,7 +616,7 @@ pub fn restore(mark: Mark) -> Vec<Unrestored> {
 pub fn release(mark: Mark) {
     let mut journal = mark.journal.lock();
     if mark.entered.is_some() {
-        for before in std::mem::take(&mut *journal) {
+        for before in journal.take() {
             if let Before::Replaced(_, aside) = before {
                 let _ =
                     std::fs::symlink_metadata(&aside).and_then(|meta| remove_entry(&aside, &meta));
@@ -576,8 +630,8 @@ pub fn release(mark: Mark) {
                 put_back_beside(&aside, &path);
             }
         }
-    } else if matches!(journal.get(mark.at), Some(Before::Mark)) {
-        journal.remove(mark.at);
+    } else {
+        journal.remove_mark(mark.at);
     }
 }
 
@@ -591,6 +645,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("a directory for the test");
         path
+    }
+
+    #[test]
+    fn holds_the_files_kept_since_the_last_mark() {
+        let is_held = |entries: &Entries, path: &Path| {
+            entries
+                .befores
+                .iter()
+                .rev()
+                .take_while(|before| !matches!(before, Before::Mark))
+                .any(|before| matches!(before, Before::File(kept, _) if kept == path))
+        };
+        let mut random = crate::random::JavaRandom::seeded(7);
+        let mut entries = Entries::default();
+        for _ in 0..20_000 {
+            let path = PathBuf::from(format!("out/t{}", random.next_index(30)));
+            match random.next_index(20) {
+                0 => entries.push(Before::Mark),
+                1 => {
+                    entries.pop();
+                }
+                2 => {
+                    let at = random.next_index(entries.len() + 1);
+                    entries.remove_mark(at);
+                }
+                3 => entries.push(Before::Directory(path)),
+                4 if random.next_index(20) == 0 => {
+                    entries.take();
+                }
+                _ => {
+                    let expected = is_held(&entries, &path);
+                    assert_eq!(entries.holds_file(&path), expected);
+                    if !expected {
+                        entries.push(Before::File(path.clone(), None));
+                        assert!(
+                            entries.holds_file(&Path::new("out/.").join(path.file_name().unwrap()))
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn held(journal: &Journal) -> usize {
