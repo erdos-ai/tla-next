@@ -868,3 +868,30 @@ fn reports_a_def_entry_with_arguments_after_two_or_three_prefix_elements() {
     );
     assert!(report.is_failed && !report.is_aborted);
 }
+
+#[test]
+fn lists_the_constants_the_root_module_declares_and_extends() {
+    let files = [
+        ("A", "---- MODULE A ----\nEXTENDS B\nCONSTANT a\n===="),
+        ("B", "---- MODULE B ----\nCONSTANT b(_)\n===="),
+        ("C", "---- MODULE C ----\nCONSTANT c\n===="),
+        (
+            "D",
+            "---- MODULE D ----\n---- MODULE Inner ----\nCONSTANT d\n====\n====",
+        ),
+    ];
+    let list = |body: &str| {
+        let source = format!("---- MODULE Main ----\n{body}\n====");
+        let report = get_report_with_files("declared-constants", &source, &files);
+        let mut names = report.expect("a text").declared_constants?;
+        names.sort();
+        Some(names.join(" "))
+    };
+    assert_eq!(
+        list("EXTENDS A\nCONSTANT m\nI == INSTANCE C WITH c <- 1").as_deref(),
+        Some("a b m")
+    );
+    assert_eq!(list("EXTENDS Naturals").as_deref(), Some(""));
+    assert_eq!(list("EXTENDS D"), None);
+    assert_eq!(list("x == 1 +"), None);
+}
