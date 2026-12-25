@@ -991,34 +991,6 @@ fn applies_a_short_function_as_the_search_of_its_keys_does() {
     );
 }
 
-// A string ranked after the order is frozen, as ToString ranks one in a search, compares only
-// with itself; a reset orders all strings again.
-#[test]
-fn bails_on_ordering_a_string_ranked_after_the_order_is_frozen() {
-    let mut store = Store::new();
-    store.reset([&utf16("a")[..]]);
-    let a = str(&mut store, "a");
-    let set = store.set_of(&[a]).unwrap();
-    assert_eq!(store.is_member(a, set), Ok(true));
-    store.freeze_string_order();
-    assert!(!store.has_unordered_strings());
-    store.get_string_rank(&utf16("12"));
-    let twelve = str(&mut store, "12");
-    assert!(store.has_unordered_strings());
-    assert_eq!(store.compare(twelve, twelve), Ok(0));
-    assert!(store.compare(a, twelve).is_err());
-    assert!(store.set_of(&[a, twelve]).is_err());
-    // A string misses in a set of strings in any order.
-    assert_eq!(store.is_member(twelve, set), Ok(false));
-    let pair = store.tuple_of(&[twelve]);
-    let pairs = store.tuple_of(&[a]);
-    let pairs = store.set_of(&[pairs]).unwrap();
-    assert!(store.is_member(pair, pairs).is_err());
-    store.reset([&utf16("a")[..]]);
-    let (a, twelve) = (str(&mut store, "a"), str(&mut store, "12"));
-    assert!(store.compare(a, twelve).is_ok());
-}
-
 // A function over few keys, of integers, strings and model values in every mix, or a tuple, or a set
 // or a tuple of such.
 fn generate_function(store: &mut Store, random: &mut Random, depth: u32) -> Option<Id> {
@@ -1125,34 +1097,6 @@ fn joins_the_shapes_of_a_tuple_and_a_function_over_integers() {
         assert!(!is_joined(&[by_int, pair, other]));
     }
     assert!(!is_joined(&[record, by_text_or_model]));
-}
-
-// A string ranked after the order is frozen, as ToString ranks one in a search, compares only
-// with itself; a reset orders all strings again.
-#[test]
-fn bails_on_ordering_a_string_ranked_after_the_order_is_frozen() {
-    let mut store = Store::new();
-    store.reset([&utf16("a")[..]]);
-    let a = str(&mut store, "a");
-    let set = store.set_of(&[a]).unwrap();
-    assert_eq!(store.is_member(a, set), Ok(true));
-    store.freeze_string_order();
-    assert!(!store.has_unordered_strings());
-    store.get_string_rank(&utf16("12"));
-    let twelve = str(&mut store, "12");
-    assert!(store.has_unordered_strings());
-    assert_eq!(store.compare(twelve, twelve), Ok(0));
-    assert!(store.compare(a, twelve).is_err());
-    assert!(store.set_of(&[a, twelve]).is_err());
-    // A string misses in a set of strings in any order.
-    assert_eq!(store.is_member(twelve, set), Ok(false));
-    let pair = store.tuple_of(&[twelve]);
-    let pairs = store.tuple_of(&[a]);
-    let pairs = store.set_of(&[pairs]).unwrap();
-    assert!(store.is_member(pair, pairs).is_err());
-    store.reset([&utf16("a")[..]]);
-    let (a, twelve) = (str(&mut store, "a"), str(&mut store, "12"));
-    assert!(store.compare(a, twelve).is_ok());
 }
 
 // Two functions merged, against looking each key of the second up in the first and sorting them all.

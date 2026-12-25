@@ -40,8 +40,8 @@ use crate::te_spec::{self, TraceSpec};
 use crate::time::format_duration;
 use crate::trace::{
     PostconditionRun, Postconditions, PrintedState, PrintedTrace, TraceChecks, Writing,
-    check_postconditions, format_texts, format_variables, get_diff_text, print_possible_counts,
-    rebuild_accepted, rebuild_continued, rebuild_trace,
+    check_postconditions, format_variables, get_diff_text, print_possible_counts, rebuild_accepted,
+    rebuild_continued, rebuild_trace,
 };
 use crate::xml_exporter::run_xml_exporter;
 use tla_front::TlcVersion;

@@ -6935,7 +6935,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         && settings.state_log.is_none()
         && settings.dfid.is_none()
         && distributed.is_none()
-        && tla_live::may_accept(&to_terms(&model.live_formula)))
+        && tla_live::may_accept(&context.live))
     .then_some(FIRST_ACCEPTANCE_CHECK);
     let mut periodic_lasso: Option<(Vec<Table>, Liveness, usize)> = None;
     let mut checkpoint_declined: Option<&'static str> = None;
@@ -8977,7 +8977,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 )
                 && online.is_none()
                 && search.graph.is_some()
-                && tla_live::may_accept(&to_terms(&model.live_formula))
+                && tla_live::may_accept(&context.live)
             {
                 let expanding = search.expanding;
                 let count = search.states.count();

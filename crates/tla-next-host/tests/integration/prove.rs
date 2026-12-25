@@ -110,6 +110,7 @@ fn asks_for_one_module_a_round() {
     assert_eq!(keys, ["module:First#1"]);
 }
 
+#[test]
 fn reports_each_obligation_with_its_text() {
     let source = "---- MODULE M ----\nEXTENDS Naturals, TLAPS\nTHEOREM 1 = 1 OBVIOUS\nTHEOREM 2 = 2 BY SMT\nTHEOREM 3 = 3 BY Zenon\n====\n";
     let (result, _) = prove_all(&units(source, 0), &[]);

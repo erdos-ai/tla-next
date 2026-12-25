@@ -425,13 +425,7 @@ pub fn initially_read(formula: &Formula) -> Option<Vec<u32>> {
 
 /// Whether some tableau node accepts every behavior, at which `find_accepted` may stop. False where
 /// the formula isn't one the checker reads.
-pub fn may_accept(formula: &[Term]) -> bool {
-    build_checker(formula, &[], None).is_ok_and(|(checker, _)| checker.may_accept())
-}
-
-/// Whether some tableau node accepts every behavior, at which `find_accepted` may stop. False where
-/// the formula isn't one the checker reads.
-pub fn may_accept(formula: &[Term]) -> bool {
+pub fn may_accept(formula: &Formula) -> bool {
     build_checker(formula, &[], None).is_ok_and(|(checker, _)| checker.may_accept())
 }
 
@@ -452,14 +446,14 @@ pub fn find_unanswered_with_spill(
     tables: &[Option<&[u8]>],
     spill: Option<&SpillTo>,
 ) -> Option<Unanswered> {
-    if is_answered(formula, graph, tables) {
+    if is_answered(&formula.terms, graph, tables) {
         return None;
     }
     replay_unanswered(formula, graph, tables, spill)
 }
 
 fn replay_unanswered(
-    formula: &[Term],
+    formula: &Formula,
     graph: &Graph<'_>,
     tables: &[Option<&[u8]>],
     spill: Option<&SpillTo>,
@@ -976,7 +970,7 @@ mod tests {
                 levels: levels[0].then_some(&levels[..]),
             };
             let formula = [&fairness[..], properties[random(properties.len())]].concat();
-            let replayed = replay_unanswered(&formula, &graph, &tables, None);
+            let replayed = replay_unanswered(&Formula::new(formula.clone()), &graph, &tables, None);
             unanswered += usize::from(replayed.is_some());
             if is_answered(&formula, &graph, &tables) {
                 assert_eq!(replayed, None, "{formula:?} {tables:?}");
