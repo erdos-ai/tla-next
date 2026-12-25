@@ -14,6 +14,10 @@ use crate::stack::on_search_stack;
 
 pub(crate) const CUT: Duration = Duration::from_secs(60);
 
+/// Why a run whose report comes past the cut declines.
+pub(crate) const PAST_CUT: &str =
+    "coverage of a run TLC may report on part way or take more than 5 minutes over";
+
 pub(crate) fn repeats_constraint(ir: &Ir) -> bool {
     let mut seen = HashSet::new();
     ir.model
@@ -53,6 +57,7 @@ pub(crate) fn compute(
     directories: &[&Path],
     polynomial: Option<usize>,
     internal_invariants: usize,
+    is_late: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<CoverageMessage>, String> {
     let counts = match outcome {
         SearchOutcome::Complete { counts, .. } => (counts.generated, counts.distinct),
@@ -77,10 +82,12 @@ pub(crate) fn compute(
                 &|name| sources.get(name).cloned(),
                 polynomial,
                 internal_invariants,
+                is_late,
             )
         })
     })
-    .map_err(|unsupported| format!("coverage: {}", unsupported.0))?;
+    .map_err(|unsupported| format!("coverage: {}", unsupported.0))?
+    .ok_or(PAST_CUT)?;
     if !report.messages.is_empty() && (report.generated, report.distinct) != counts {
         return Err(format!(
             "coverage: TLC's search counted {} states generated and {} distinct where the engine counted {} and {}",

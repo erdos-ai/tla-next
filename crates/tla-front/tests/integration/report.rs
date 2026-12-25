@@ -323,6 +323,46 @@ fn warns_of_a_field_named_like_a_declaration_unless_a_field_is_built_from_one() 
 }
 
 #[test]
+fn reads_each_module_once_where_one_is_missing_and_none_holds_an_inner_module() {
+    let count_reads = |extended: &str| {
+        let reads = std::cell::RefCell::new(Vec::new());
+        let text = tla_front::report::get_sany_text_of(
+            "Main",
+            "---- MODULE Main ----\nEXTENDS A, Missing\n====",
+            &ReportOptions {
+                version: TlcVersion::Master,
+                file_name: None,
+                load_module: &|name| {
+                    reads.borrow_mut().push(name.to_owned());
+                    (name == "A").then(|| extended.to_owned())
+                },
+                describe_file: &|name, origin| Ok(format!("{name} {origin:?}")),
+                root_extendees: &[],
+                is_xml_export: false,
+                lint_codes: Default::default(),
+                phases: Default::default(),
+                sany_callers: None,
+            },
+        )
+        .expect("a text")
+        .text;
+        assert!(
+            text.contains("Cannot find source file for module Missing imported in module Main.")
+        );
+        reads.into_inner()
+    };
+    assert_eq!(
+        count_reads("---- MODULE A ----\n====").len(),
+        2,
+        "nothing to bind"
+    );
+    assert!(
+        count_reads("---- MODULE A ----\n---- MODULE Inner ----\n====\n====").len() > 2,
+        "SANY may bind a name to the inner module"
+    );
+}
+
+#[test]
 fn names_each_module_sany_parses_analyzes_and_lints() {
     assert_eq!(
         get_text(
@@ -878,4 +918,31 @@ fn declines_a_prefix_operator_parameter() {
         "---- MODULE Main ----\nop(~ _) == 1\n====\n",
     );
     assert!(matches!(report, Err(FrontError::NotYet(_))));
+}
+
+#[test]
+fn lists_the_constants_the_root_module_declares_and_extends() {
+    let files = [
+        ("A", "---- MODULE A ----\nEXTENDS B\nCONSTANT a\n===="),
+        ("B", "---- MODULE B ----\nCONSTANT b(_)\n===="),
+        ("C", "---- MODULE C ----\nCONSTANT c\n===="),
+        (
+            "D",
+            "---- MODULE D ----\n---- MODULE Inner ----\nCONSTANT d\n====\n====",
+        ),
+    ];
+    let list = |body: &str| {
+        let source = format!("---- MODULE Main ----\n{body}\n====");
+        let report = get_report_with_files("declared-constants", &source, &files);
+        let mut names = report.expect("a text").declared_constants?;
+        names.sort();
+        Some(names.join(" "))
+    };
+    assert_eq!(
+        list("EXTENDS A\nCONSTANT m\nI == INSTANCE C WITH c <- 1").as_deref(),
+        Some("a b m")
+    );
+    assert_eq!(list("EXTENDS Naturals").as_deref(), Some(""));
+    assert_eq!(list("EXTENDS D"), None);
+    assert_eq!(list("x == 1 +"), None);
 }

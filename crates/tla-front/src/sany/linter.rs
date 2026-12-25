@@ -1,8 +1,10 @@
 //! A port of SANY's `tla2sany.linter.Linter`, which warns about a record field named like a
 //! definition or declaration of the module.
 
+use std::rc::Rc;
+
 use crate::errors::SanyError;
-use crate::hash::FastSet;
+use crate::hash::{FastMap, FastSet};
 use crate::sany::nodes::{Graph, MessageLocation, NodeId, NodeKind, format_sany_location};
 use crate::sany::{Result, not_yet};
 
@@ -163,21 +165,92 @@ fn get_string(graph: &Graph, node: Option<NodeId>) -> Option<&str> {
     }
 }
 
-fn is_same_domain(graph: &Graph, record: NodeId, other: NodeId) -> bool {
-    if record == other {
-        return true;
-    }
-    let pairs = get_field_pairs(graph, record);
-    let others = get_field_pairs(graph, other);
-    if pairs.len() != others.len() {
-        return false;
-    }
-    pairs.iter().all(|&pair| {
-        let name = get_string(graph, get_field_name(graph, pair));
-        others
+/// A record constructor's fields.
+struct Record<'a> {
+    node: NodeId,
+    pairs: Vec<NodeId>,
+    names: Vec<Option<&'a str>>,
+    /// Its names in order, where each is a string and none repeats: SANY compares domains by how
+    /// many fields they have and whether each of one's names is in the other, which only between
+    /// such records is an equivalence.
+    domain: Option<Rc<[&'a str]>>,
+}
+
+impl<'a> Record<'a> {
+    fn new(graph: &'a Graph, node: NodeId) -> Self {
+        let pairs = get_field_pairs(graph, node);
+        let names: Vec<Option<&str>> = pairs
             .iter()
-            .any(|&other| get_string(graph, get_field_name(graph, other)) == name)
-    })
+            .map(|&pair| get_string(graph, get_field_name(graph, pair)))
+            .collect();
+        let domain = names.iter().copied().collect::<Option<Vec<&str>>>();
+        let domain = domain.and_then(|mut names| {
+            names.sort_unstable();
+            let is_distinct = names.windows(2).all(|pair| pair[0] != pair[1]);
+            is_distinct.then(|| Rc::from(names))
+        });
+        Self {
+            node,
+            pairs,
+            names,
+            domain,
+        }
+    }
+
+    fn is_same_domain(&self, other: &Record) -> bool {
+        if let (Some(domain), Some(other)) = (&self.domain, &other.domain) {
+            return domain == other;
+        }
+        self.node == other.node
+            || self.names.len() == other.names.len()
+                && self.names.iter().all(|name| other.names.contains(name))
+    }
+}
+
+/// The records whose fields may exempt a record, and what is known of them.
+struct Exemptions<'a> {
+    graph: &'a Graph,
+    records: Vec<Record<'a>>,
+    values: FastMap<NodeId, bool>,
+    domains: FastMap<Rc<[&'a str]>, bool>,
+}
+
+impl Exemptions<'_> {
+    fn is_pair_exempt(&mut self, pair: NodeId) -> Result<bool> {
+        let Some(value) = get_pair_operands(self.graph, pair).1 else {
+            return Ok(false);
+        };
+        if let Some(&is_exempt) = self.values.get(&value) {
+            return Ok(is_exempt);
+        }
+        let is_exempt = is_built_from_declarations(self.graph, value)?;
+        self.values.insert(value, is_exempt);
+        Ok(is_exempt)
+    }
+
+    /// Whether a field of a record with the same domain as the one at `index` exempts it.
+    fn is_domain_exempt(&mut self, index: usize) -> Result<bool> {
+        let domain = self.records[index].domain.clone();
+        if let Some(&is_exempt) = domain.as_ref().and_then(|domain| self.domains.get(domain)) {
+            return Ok(is_exempt);
+        }
+        let mut is_exempt = false;
+        'records: for other in 0..self.records.len() {
+            if !self.records[other].is_same_domain(&self.records[index]) {
+                continue;
+            }
+            for position in 0..self.records[other].pairs.len() {
+                if self.is_pair_exempt(self.records[other].pairs[position])? {
+                    is_exempt = true;
+                    break 'records;
+                }
+            }
+        }
+        if let Some(domain) = domain {
+            self.domains.insert(domain, is_exempt);
+        }
+        Ok(is_exempt)
+    }
 }
 
 fn get_extended_modules(graph: &Graph, module: NodeId, found: &mut Vec<NodeId>) {
@@ -207,15 +280,21 @@ pub fn lint_sany_module(graph: &Graph, module: NodeId) -> Result<Vec<SanyError>>
     };
     let mut extended = Vec::new();
     get_extended_modules(graph, module, &mut extended);
-    let all_records: Vec<NodeId> = extended
-        .iter()
-        .flat_map(|&extended| get_records(graph, extended))
-        .chain(&node.records)
-        .copied()
-        .collect();
+    let mut exemptions = Exemptions {
+        graph,
+        records: extended
+            .iter()
+            .flat_map(|&extended| get_records(graph, extended))
+            .chain(&node.records)
+            .map(|&record| Record::new(graph, record))
+            .collect(),
+        values: FastMap::default(),
+        domains: FastMap::default(),
+    };
+    let first_own = exemptions.records.len() - node.records.len();
     let mut warnings = Vec::new();
-    for &record in &node.records {
-        let pairs = get_field_pairs(graph, record);
+    for index in first_own..exemptions.records.len() {
+        let pairs = exemptions.records[index].pairs.clone();
         for &pair in &pairs {
             let Some(name) = get_field_name(graph, pair) else {
                 continue;
@@ -230,33 +309,12 @@ pub fn lint_sany_module(graph: &Graph, module: NodeId) -> Result<Vec<SanyError>>
             // with the same domain, which includes the record itself.
             let mut is_exempt = false;
             for &other in [pair].iter().chain(&pairs) {
-                if let Some(value) = get_pair_operands(graph, other).1
-                    && is_built_from_declarations(graph, value)?
-                {
+                if exemptions.is_pair_exempt(other)? {
                     is_exempt = true;
                     break;
                 }
             }
-            for &other in &all_records {
-                if is_exempt {
-                    break;
-                }
-                if !is_same_domain(graph, other, record) {
-                    continue;
-                }
-                for other_pair in get_field_pairs(graph, other) {
-                    if let Some(value) = get_pair_operands(graph, other_pair).1
-                        && is_built_from_declarations(graph, value)?
-                    {
-                        is_exempt = true;
-                        break;
-                    }
-                }
-                if is_exempt {
-                    break;
-                }
-            }
-            if is_exempt {
+            if is_exempt || exemptions.is_domain_exempt(index)? {
                 continue;
             }
             let Some(located) = graph.node(symbol).location() else {
@@ -272,4 +330,130 @@ pub fn lint_sany_module(graph: &Graph, module: NodeId) -> Result<Vec<SanyError>>
         }
     }
     Ok(warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sany::generator::{GenerationOptions, generate_sany_specification};
+
+    fn is_same_domain(graph: &Graph, record: NodeId, other: NodeId) -> bool {
+        let names = |record| -> Vec<Option<&str>> {
+            get_field_pairs(graph, record)
+                .iter()
+                .map(|&pair| get_string(graph, get_field_name(graph, pair)))
+                .collect()
+        };
+        let (names, others) = (names(record), names(other));
+        record == other
+            || names.len() == others.len() && names.iter().all(|name| others.contains(name))
+    }
+
+    /// The fields to warn of, found as SANY finds them, field by field and record by record.
+    fn lint_as_sany(graph: &Graph, module: NodeId) -> Result<Vec<String>> {
+        let NodeKind::Module(node) = &graph.node(module).kind else {
+            unreachable!();
+        };
+        let mut extended = Vec::new();
+        get_extended_modules(graph, module, &mut extended);
+        extended.push(module);
+        let all_records: Vec<NodeId> = extended
+            .iter()
+            .flat_map(|&module| get_records(graph, module))
+            .copied()
+            .collect();
+        let mut fields = Vec::new();
+        for &record in &node.records {
+            let pairs = get_field_pairs(graph, record);
+            'fields: for &pair in &pairs {
+                let name = get_field_name(graph, pair);
+                let Some(name) = get_string(graph, name) else {
+                    continue;
+                };
+                if node.context.get_symbol(name).is_none() {
+                    continue;
+                }
+                let of_domain = all_records
+                    .iter()
+                    .filter(|&&other| is_same_domain(graph, other, record))
+                    .flat_map(|&other| get_field_pairs(graph, other));
+                for other in [pair].into_iter().chain(pairs.clone()).chain(of_domain) {
+                    if let Some(value) = get_pair_operands(graph, other).1
+                        && is_built_from_declarations(graph, value)?
+                    {
+                        continue 'fields;
+                    }
+                }
+                fields.push(name.to_owned());
+            }
+        }
+        Ok(fields)
+    }
+
+    #[test]
+    fn warns_of_the_fields_that_a_scan_of_every_record_for_each_field_warns_of() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut draw = |count: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 33).unwrap() % count
+        };
+        let names = ["x", "y", "D", "free", "other"];
+        let values = ["1", "1", "2", "\"s\"", "D", "x", "BOOLEAN", "R(1)", "P(2)"];
+        let (mut warned, mut failed) = (0, 0);
+        for _ in 0..1500 {
+            let value_count = [4, 5, 7, values.len()][draw(4)];
+            let mut write_records = |prefix: &str| -> String {
+                (0..draw(6))
+                    .map(|index| {
+                        let fields: Vec<String> = (0..1 + draw(3))
+                            .map(|_| {
+                                let (name, value) =
+                                    (names[draw(names.len())], values[draw(value_count)]);
+                                format!("{name} |-> {value}")
+                            })
+                            .collect();
+                        format!("{prefix}{index} == [{}]\n", fields.join(", "))
+                    })
+                    .collect()
+            };
+            let base = format!(
+                "---- MODULE Base ----\nVARIABLES x, y\nD == 3\nP(n) == n\nRECURSIVE R(_)\nR(n) == R(n)\n{}====\n",
+                write_records("b")
+            );
+            let source = format!(
+                "---- MODULE M ----\nEXTENDS Base\n{}====\n",
+                write_records("m")
+            );
+            let specification = generate_sany_specification(
+                &source,
+                &|name| (name == "Base").then(|| base.clone()),
+                &GenerationOptions {
+                    root_file_name: None,
+                    root_file_path: None,
+                    root_extendees: None,
+                    on_module: None,
+                },
+            )
+            .unwrap_or_else(|_| panic!("{base}{source}"));
+            let graph = &specification.graph;
+            for &module in &specification.modules {
+                let expected = lint_as_sany(graph, module);
+                let found = lint_sany_module(graph, module);
+                assert_eq!(found.is_err(), expected.is_err(), "{base}{source}");
+                failed += usize::from(expected.is_err());
+                let (Ok(found), Ok(expected)) = (found, expected) else {
+                    continue;
+                };
+                warned += expected.len();
+                assert_eq!(found.len(), expected.len(), "{base}{source}");
+                for (warning, name) in found.iter().zip(expected) {
+                    let start = format!("The field name \"{name}\"");
+                    assert!(warning.message.starts_with(&start), "{base}{source}");
+                }
+            }
+        }
+        assert!(warned > 500 && failed > 50, "{warned} {failed}");
+    }
 }

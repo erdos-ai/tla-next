@@ -6,9 +6,9 @@ export type {
   TraceStep,
   TraceVariable,
   Violation,
-} from "./check-result";
-export { parseConfig } from "./config";
-export type { ConfigValue, ConstantAssignment, ModelConfig, Substitution } from "./config";
+} from "./check-result.js";
+export { parseConfig } from "./config.js";
+export type { ConfigValue, ConstantAssignment, ModelConfig, Substitution } from "./config.js";
 export {
   EngineUnavailableError,
   TlaConfigError,
@@ -17,11 +17,11 @@ export {
   TlaSyntaxError,
   TlaUnsupportedError,
   WebAssemblyStackError,
-} from "./errors";
-export { check } from "./library-check";
-export type { CheckOptions } from "./library-check";
-export { parseModule } from "./parser";
-export { prove } from "./prover/prove";
+} from "./errors.js";
+export { check } from "./library-check.js";
+export type { CheckOptions } from "./library-check.js";
+export { parseModule } from "./parser.js";
+export { prove } from "./prover/prove.js";
 export type {
   ProofObligation,
   ProofStatus,
@@ -30,5 +30,5 @@ export type {
   ProvedObligation,
   TrivialObligation,
   UnprovedObligation,
-} from "./prover/prove";
-export type { Module } from "./ast";
+} from "./prover/prove.js";
+export type { Module } from "./ast.js";

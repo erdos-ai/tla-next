@@ -76,7 +76,7 @@ enum Shape {
     // Untyped model values, which compare with any value, with values of the inner shape. TLC
     // compares a function with keys of such a mix with one over an interval only where the keys
     // are integers (`FcnRcdValue.compareOtherInterval`), failing at a model value, so keys of
-    // untyped model values mixed with other than model values make no shape.
+    // untyped model values mixed with integers make no shape.
     Untyped(u32),
     Bool,
     Int,
@@ -85,6 +85,7 @@ enum Shape {
     Set(u32),
     Record(Vec<(Id, u32)>),
     Tuple(Vec<u32>),
+    // One with integer keys takes in tuples, as which the store holds functions over 1..n.
     Function(u32, u32),
     // An empty function or tuple, which compares with any other by its size.
     EmptyFunction,
@@ -406,48 +407,84 @@ pub fn get_permutations(store: &mut Store, value: Id) -> Outcome<Group> {
 /// `getSymmetryGroup` closes it: the generators, then each composition of a generator with a
 /// member found in the round before.
 pub fn close_group(permutations: Group) -> Group {
-    let key = |permutation: &HashMap<Id, Id>| {
-        let mut pairs: Vec<(Id, Id)> = permutation
-            .iter()
-            .map(|(&id, &image)| (id, image))
-            .collect();
-        pairs.sort_unstable();
-        pairs
-    };
-    let mut seen = HashSet::new();
-    let mut group: Group = permutations
-        .into_iter()
-        .filter(|permutation| !permutation.is_empty() && seen.insert(key(permutation)))
+    let mut moved: Vec<Id> = permutations
+        .iter()
+        .flat_map(|permutation| permutation.iter().flat_map(|(&id, &image)| [id, image]))
         .collect();
-    let generators = group.clone();
+    moved.sort_unstable();
+    moved.dedup();
+    let place = |id: Id| moved.binary_search(&id).expect("a moved model value");
+    let mut seen = HashSet::new();
+    let mut images: Vec<Vec<usize>> = Vec::new();
+    let mut group = Group::new();
+    for permutation in permutations {
+        let mut image: Vec<usize> = (0..moved.len()).collect();
+        for (&id, &to) in &permutation {
+            image[place(id)] = place(to);
+        }
+        if !permutation.is_empty() && seen.insert(image.clone()) {
+            images.push(image);
+            group.push(permutation);
+        }
+    }
+    let generators = images.clone();
+    let largest = largest_group(&generators, moved.len());
     let mut start = 0;
-    while start < group.len() {
-        let end = group.len();
+    'rounds: while start < images.len() {
+        let end = images.len();
         for generator in &generators {
             for index in start..end {
-                let composed = compose(generator, &group[index]);
-                if !composed.is_empty() && seen.insert(key(&composed)) {
-                    group.push(composed);
+                if Some(images.len() + 1) == largest {
+                    break 'rounds;
+                }
+                let member = &images[index];
+                let composed: Vec<usize> = generator.iter().map(|&at| member[at]).collect();
+                if !is_identity(&composed) && !seen.contains(&composed) {
+                    seen.insert(composed.clone());
+                    images.push(composed);
                 }
             }
         }
         start = end;
     }
+    group.extend(images[group.len()..].iter().map(|image| {
+        let pairs = image.iter().enumerate().filter(|&(at, &to)| at != to);
+        pairs.map(|(at, &to)| (moved[at], moved[to])).collect()
+    }));
     group
 }
 
-fn compose(first: &HashMap<Id, Id>, second: &HashMap<Id, Id>) -> HashMap<Id, Id> {
-    first
-        .keys()
-        .chain(second.keys())
-        .filter_map(|&id| {
-            let image = match first.get(&id) {
-                Some(image) => *second.get(image).unwrap_or(image),
-                None => *second.get(&id)?,
-            };
-            (image != id).then_some((id, image))
-        })
-        .collect()
+fn is_identity(image: &[usize]) -> bool {
+    image.iter().enumerate().all(|(at, &to)| at == to)
+}
+
+/// The size, with the identity, of the largest group whose members keep each value in its orbit
+/// under the generators, as every member of the group they generate does: one that reaches it is
+/// closed. `None` where a generator is no permutation, or past `usize`.
+fn largest_group(generators: &[Vec<usize>], count: usize) -> Option<usize> {
+    fn root(orbits: &[usize], mut at: usize) -> usize {
+        while orbits[at] != at {
+            at = orbits[at];
+        }
+        at
+    }
+    let mut orbits: Vec<usize> = (0..count).collect();
+    for generator in generators {
+        let mut is_image = vec![false; count];
+        for (at, &to) in generator.iter().enumerate() {
+            if std::mem::replace(&mut is_image[to], true) {
+                return None;
+            }
+            let (from, into) = (root(&orbits, at), root(&orbits, to));
+            orbits[from] = into;
+        }
+    }
+    let mut sizes = vec![0_usize; count];
+    (0..count).try_fold(1_usize, |product, at| {
+        let size = &mut sizes[root(&orbits, at)];
+        *size += 1;
+        product.checked_mul(*size)
+    })
 }
 
 impl Canonicalizer {
@@ -1035,9 +1072,7 @@ impl Canonicalizer {
         if key == UNSAFE || value == UNSAFE {
             return UNSAFE;
         }
-        if let Shape::Untyped(inner) = self.shapes[key as usize]
-            && !matches!(self.shapes[inner as usize], Shape::Any | Shape::Model(_))
-        {
+        if let Shape::Untyped(SHAPE_INT) = self.shapes[key as usize] {
             return UNSAFE;
         }
         self.intern_shape(Shape::Function(key, value))
@@ -1084,6 +1119,15 @@ impl Canonicalizer {
             (&Shape::Function(left_key, left_value), &Shape::Function(right_key, right_value)) => {
                 let key = self.join(left_key, right_key);
                 let value = self.join(left_value, right_value);
+                return self.function_shape(key, value);
+            }
+            (Shape::Tuple(positions), &Shape::Function(key, value))
+            | (&Shape::Function(key, value), Shape::Tuple(positions)) => {
+                let positions = positions.clone();
+                let key = self.join(key, SHAPE_INT);
+                let value = positions
+                    .iter()
+                    .fold(value, |value, &position| self.join(value, position));
                 return self.function_shape(key, value);
             }
             (Shape::Tuple(left), Shape::Tuple(right)) => {
@@ -1489,6 +1533,88 @@ mod tests {
     }
 
     #[test]
+    fn closes_a_group_as_composing_every_pair_does() {
+        fn compose(first: &HashMap<Id, Id>, second: &HashMap<Id, Id>) -> HashMap<Id, Id> {
+            let ids = first.keys().chain(second.keys());
+            ids.filter_map(|&id| {
+                let image = first.get(&id).copied().unwrap_or(id);
+                let image = second.get(&image).copied().unwrap_or(image);
+                (image != id).then_some((id, image))
+            })
+            .collect()
+        }
+        fn close_by_pairs(permutations: Group) -> Group {
+            let mut group = Group::new();
+            for permutation in permutations {
+                if !permutation.is_empty() && !group.contains(&permutation) {
+                    group.push(permutation);
+                }
+            }
+            let generators = group.clone();
+            let mut start = 0;
+            while start < group.len() {
+                let end = group.len();
+                for generator in &generators {
+                    for index in start..end {
+                        let composed = compose(generator, &group[index]);
+                        if !composed.is_empty() && !group.contains(&composed) {
+                            group.push(composed);
+                        }
+                    }
+                }
+                start = end;
+            }
+            group
+        }
+        // Every permutation of the ids, in the order a swap of each prefix gives.
+        fn permutations(ids: &[Id]) -> Group {
+            let mut images = vec![Vec::new()];
+            for &id in ids {
+                images = images
+                    .iter()
+                    .flat_map(|image: &Vec<Id>| {
+                        (0..=image.len()).map(move |at| {
+                            let mut image = image.clone();
+                            image.insert(at, id);
+                            image
+                        })
+                    })
+                    .collect();
+            }
+            let moves = |image: Vec<Id>| {
+                let pairs = ids.iter().copied().zip(image);
+                pairs.filter(|(id, to)| id != to).collect()
+            };
+            images.into_iter().map(moves).collect()
+        }
+
+        let whole = permutations(&[10, 11, 12, 13]);
+        assert_eq!(close_group(whole.clone()), close_by_pairs(whole.clone()));
+        assert_eq!(close_group(whole.clone()).len(), 23);
+        let mut union = whole.clone();
+        union.extend(permutations(&[20, 21, 22]));
+        assert_eq!(close_group(union.clone()), close_by_pairs(union.clone()));
+        assert_eq!(close_group(union.clone()).len(), 24 * 6 - 1);
+        assert!(close_group(vec![HashMap::new(); 2]).is_empty());
+
+        let mut seed = 5_u64;
+        let mut next = |bound: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % bound
+        };
+        for round in 0..300 {
+            let mut listed: Group = (0..1 + next(4))
+                .map(|_| union[next(union.len())].clone())
+                .collect();
+            if round % 5 == 0 {
+                // Functions that aren't permutations, which TLC composes too.
+                listed.push(HashMap::from([(10 + next(4) as Id, 20)]));
+            }
+            assert_eq!(close_group(listed.clone()), close_by_pairs(listed));
+        }
+    }
+
+    #[test]
     fn picks_the_representative_tlc_picks_permutation_by_permutation() {
         let mut store = Store::new();
         let replicas = ["r1", "r2", "r3"].map(|name| model(&mut store, name));
@@ -1671,6 +1797,8 @@ mod tests {
         // (`FcnRcdValue.compareOtherInterval`), failing at a model value, which the store's order
         // passes: functions whose keys could meet that way go to TLC's loop.
         let mut store = Store::new();
+        let text: Vec<u16> = "s".encode_utf16().collect();
+        store.rank_strings([text.as_slice()]);
         let [a, b, c] = ["a", "b", "c"].map(|name| model(&mut store, name));
         let typed = model(&mut store, "A_1");
         let swaps = vec![HashMap::from([(a, b), (b, a)])];
@@ -1681,11 +1809,32 @@ mod tests {
             .expect("a function");
         let by_model = store.function_of(&[a], &[one]).expect("a function");
         let by_int = store.function_of(&[two], &[one]).expect("a function");
+        let pair = store.tuple_of(&[one, two]);
         let ranging = store
             .function_of(&[a, b, c], &[by_model, by_int, a])
             .expect("a function");
-        for value in [mixed, ranging] {
+        let of_models_and_tuples = store
+            .function_of(&[a, b], &[by_model, pair])
+            .expect("a function");
+        for value in [mixed, ranging, of_models_and_tuples] {
             assert_eq!(canonicalizer.shape_of(&mut store, value), UNSAFE);
+        }
+        let text = store.str(&text);
+        let by_text = store
+            .function_of(&[a, text], &[one, one])
+            .expect("a function");
+        let of_text_and_tuples = store
+            .function_of(&[a, b], &[by_text, pair])
+            .expect("a function");
+        assert_eq!(
+            canonicalizer.shape_of(&mut store, of_text_and_tuples),
+            UNSAFE
+        );
+        let of_tuples = store
+            .function_of(&[a, b], &[by_int, pair])
+            .expect("a function");
+        for value in [by_text, of_tuples] {
+            assert_ne!(canonicalizer.shape_of(&mut store, value), UNSAFE);
         }
         let by_models = store.function_of(&[a, b], &[one, two]).expect("a function");
         let by_any_models = store
@@ -1701,10 +1850,11 @@ mod tests {
         store: &mut Store,
         next: &mut impl FnMut(usize) -> usize,
         depth: u32,
+        kinds: usize,
     ) -> Option<Id> {
         let models = ["a", "b", "c"].map(|name| model(store, name));
         let text = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
-        let kind = next(if depth == 0 { 4 } else { 8 });
+        let kind = next(if depth == 0 { 4 } else { kinds });
         let count = match kind {
             0 => return store.int(1 + next(2) as i64).ok(),
             1 => return Some(store.bool(next(2) == 0)),
@@ -1712,15 +1862,31 @@ mod tests {
             3 => return Some(models[next(3)]),
             4 => next(4),
             5 => next(3),
+            8..=10 => 1 + next(2),
             _ => 3,
         };
         let parts: Vec<Id> = (0..count)
-            .map(|_| mixed_value(store, next, depth - 1))
+            .map(|_| mixed_value(store, next, depth - 1, kinds))
             .collect::<Option<_>>()?;
         match kind {
             4 => store.set_of(&parts).ok(),
             5 => Some(store.tuple_of(&parts)),
             6 => store.function_of(&models, &parts).ok(),
+            8..=10 => {
+                let first = match kind {
+                    8 => store.int(1 + next(2) as i64).ok()?,
+                    _ => models[next(3)],
+                };
+                let second = match kind {
+                    10 => store.str(&text(["f", "s"][next(2)])),
+                    _ => store.int(3 - next(2) as i64).ok()?,
+                };
+                let keys = [first, second];
+                if first == second {
+                    return None;
+                }
+                store.function_of(&keys[..count], &parts).ok()
+            }
             _ => {
                 let keys = ["f", "g", "h"].map(|key| store.str(&text(key)));
                 store.function_of(&keys, &parts).ok()
@@ -1747,31 +1913,34 @@ mod tests {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             (seed >> 33) as usize % bound
         };
-        let (mut failures, mut successes) = (0, 0);
-        for _ in 0..5000 {
-            let (Some(first), Some(second)) = (
-                mixed_value(&mut store, &mut next, 2),
-                mixed_value(&mut store, &mut next, 2),
-            ) else {
-                continue;
-            };
-            let mut in_order = [first, second];
-            let expected = canonicalizer
-                .canonicalize_in_order(&mut store, &mut in_order)
-                .map(|()| in_order);
-            let mut state = [first, second];
-            let found = canonicalizer
-                .canonicalize(&mut store, &mut state)
-                .map(|()| state);
-            assert_eq!(found.is_ok(), expected.is_ok());
-            if let Ok(expected) = expected {
-                assert_eq!(found.ok(), Some(expected));
-                successes += 1;
-            } else {
-                failures += 1;
+        // Functions over integers, alone or beside a model value or a string, fail more often.
+        for (kinds, rounds, share) in [(8, 5000, 1), (11, 20_000, 4)] {
+            let (mut failures, mut successes) = (0, 0);
+            for _ in 0..rounds {
+                let (Some(first), Some(second)) = (
+                    mixed_value(&mut store, &mut next, 2, kinds),
+                    mixed_value(&mut store, &mut next, 2, kinds),
+                ) else {
+                    continue;
+                };
+                let mut in_order = [first, second];
+                let expected = canonicalizer
+                    .canonicalize_in_order(&mut store, &mut in_order)
+                    .map(|()| in_order);
+                let mut state = [first, second];
+                let found = canonicalizer
+                    .canonicalize(&mut store, &mut state)
+                    .map(|()| state);
+                assert_eq!(found.is_ok(), expected.is_ok());
+                if let Ok(expected) = expected {
+                    assert_eq!(found.ok(), Some(expected));
+                    successes += 1;
+                } else {
+                    failures += 1;
+                }
             }
+            assert!(failures > 0 && share * successes > failures);
         }
-        assert!(failures > 0 && successes > failures);
     }
 
     #[test]

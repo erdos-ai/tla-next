@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/smt/smt_model_finder.cpp), MIT license.
 
-use std::collections::HashMap;
+use prove_decide::{IntMap, IntSet};
 
 use prove_num::Int;
 
@@ -154,13 +154,13 @@ fn append_new<T: PartialEq + Copy>(target: &mut Vec<T>, source: &[T]) {
 
 pub struct AufSolver {
     nodes: Vec<Node>,
-    uvars: HashMap<(Expr, u32), NodeId>,
+    uvars: IntMap<(Expr, u32), NodeId>,
     a_f_is: ObjMap<Decl>,
-    afi_index: HashMap<(Decl, u32), NodeId>,
-    sort2k: HashMap<Sort, Expr>,
+    afi_index: IntMap<(Decl, u32), NodeId>,
+    sort2k: IntMap<Sort, Expr>,
     ks: RefVector,
     model: Option<ProtoModelRef>,
-    eval_cache: [HashMap<Expr, Expr>; 2],
+    eval_cache: [IntMap<Expr, Expr>; 2],
     eval_cache_range: RefVector,
     root_nodes: Vec<NodeId>,
     /// The constraints of the last model, which the model finder asserts at the next restart.
@@ -175,13 +175,13 @@ impl AufSolver {
         m.limit.inc();
         AufSolver {
             nodes: Vec::new(),
-            uvars: HashMap::new(),
+            uvars: IntMap::default(),
             a_f_is: ObjMap::new(),
-            afi_index: HashMap::new(),
-            sort2k: HashMap::new(),
+            afi_index: IntMap::default(),
+            sort2k: IntMap::default(),
             ks: RefVector::new(),
             model: None,
-            eval_cache: [HashMap::new(), HashMap::new()],
+            eval_cache: [IntMap::default(), IntMap::default()],
             eval_cache_range: RefVector::new(),
             root_nodes: Vec::new(),
             new_constraints: Vec::new(),
@@ -583,7 +583,7 @@ impl AufSolver {
         node: NodeId,
     ) -> Result<Vec<Expr>, SmtError> {
         let mut values: Vec<Expr> = Vec::new();
-        let mut found = std::collections::HashSet::new();
+        let mut found = IntSet::default();
         for (term, _) in self.get_instantiation_set(node)?.get_elems() {
             let value = self.eval(m, term, true)?;
             let is_found = !m.is_unique_value(value) && values.contains(&value);
@@ -686,7 +686,7 @@ impl AufSolver {
     }
 
     fn add_elem_to_empty_inst_sets(&mut self, m: &mut AstManager) -> Result<(), SmtError> {
-        let mut sort2elems: HashMap<Sort, Expr> = HashMap::new();
+        let mut sort2elems: IntMap<Sort, Expr> = IntMap::default();
         let mut need_fresh = Vec::new();
         for index in 0..self.root_nodes.len() {
             let node = self.root_nodes[index];

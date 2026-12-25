@@ -1,7 +1,7 @@
 //! Ported from Z3 4.8.9 (src/tactic/core/collect_occs.cpp and elim_uncnstr_tactic.cpp), MIT
 //! license.
 
-use std::collections::{HashMap, HashSet};
+use prove_decide::{IntMap, IntSet};
 
 use prove_num::Int;
 
@@ -15,9 +15,9 @@ use super::ref_vector::RefVector;
 use super::rewriter_tpl::{LastResult, Reduced, RewriterConfig, RewriterTpl};
 use crate::util::error::SmtError;
 
-pub(super) fn unconstrained_consts(m: &AstManager, goal: &Goal) -> Result<HashSet<Expr>, SmtError> {
-    let mut visited = HashSet::new();
-    let mut once = HashSet::new();
+pub(super) fn unconstrained_consts(m: &AstManager, goal: &Goal) -> Result<IntSet<Expr>, SmtError> {
+    let mut visited = IntSet::default();
+    let mut once = IntSet::default();
     let mut todo = goal.forms.items.clone();
     while let Some(expr) = todo.pop() {
         if !visited.insert(expr) {
@@ -35,8 +35,8 @@ pub(super) fn unconstrained_consts(m: &AstManager, goal: &Goal) -> Result<HashSe
 
 #[derive(Default)]
 struct ElimUnconstrained {
-    vars: HashSet<Expr>,
-    cache: HashMap<Expr, Expr>,
+    vars: IntSet<Expr>,
+    cache: IntMap<Expr, Expr>,
     cache_domain: RefVector,
     fresh_vars: RefVector,
 }

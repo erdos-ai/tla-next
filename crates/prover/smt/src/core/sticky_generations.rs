@@ -1,7 +1,8 @@
 //! Ported from Z3 (src/smt/smt_context.cpp), MIT license, see z3-license.txt.
 
+use prove_decide::IntMap;
+
 use crate::core::ast::Decl;
-use std::collections::HashMap;
 
 use super::enode::{EnodeId, Enodes};
 
@@ -9,13 +10,13 @@ use super::enode::{EnodeId, Enodes};
 pub struct Group {
     pub nodes: Vec<Option<EnodeId>>,
     pub generations: Vec<u32>,
-    indices: HashMap<EnodeId, usize>,
+    indices: IntMap<EnodeId, usize>,
     num_holes: usize,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct StickyGenerations {
-    groups: HashMap<Decl, Group>,
+    groups: IntMap<Decl, Group>,
 }
 
 impl StickyGenerations {
@@ -31,7 +32,7 @@ impl StickyGenerations {
                 Group {
                     nodes: vec![Some(node)],
                     generations: vec![generation],
-                    indices: HashMap::from([(node, 0)]),
+                    indices: IntMap::from_iter([(node, 0)]),
                     num_holes: 0,
                 },
             );

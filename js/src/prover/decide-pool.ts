@@ -1,6 +1,6 @@
-import { TlaProverError } from "../errors";
-import { spawnWorker, type WorkerHandle } from "../worker";
-import type { DecideOptions, Decision } from "./deciders";
+import { TlaProverError } from "../errors.js";
+import { spawnWorker, type WorkerHandle } from "../worker.js";
+import type { DecideOptions, Decision } from "./deciders.js";
 
 // cancel is the worker's cell, which the pool sets when it stops: a native backend can't be
 // stopped by terminating its worker, but reads the cell as it runs.
@@ -32,11 +32,14 @@ export interface DecidePool {
   terminate: (reason: unknown) => void;
 }
 
-export const createDecidePool = async (workerCount: number): Promise<DecidePool> => {
+// Starts a worker when a decision finds none idle or starting to take it, up to workerCount.
+export const createDecidePool = (workerCount: number): DecidePool => {
   const workers: WorkerHandle[] = [];
   const queue: PendingDecision[] = [];
   const running = new Map<number, PendingDecision>();
   const idle: number[] = [];
+  let startedCount = 0;
+  let startingCount = 0;
   const cells: (Int32Array | undefined)[] = [];
   const state: { failure: { reason: unknown } | undefined } = { failure: undefined };
   const dispatch = () => {
@@ -53,6 +56,7 @@ export const createDecidePool = async (workerCount: number): Promise<DecidePool>
   };
   const onResponse = (index: number, message: unknown) => {
     if (message === WORKER_READY) {
+      startingCount--;
       idle.push(index);
       return dispatch();
     }
@@ -72,24 +76,23 @@ export const createDecidePool = async (workerCount: number): Promise<DecidePool>
     cells.forEach((cell) => cell && Atomics.store(cell, 0, 1));
     workers.forEach((worker) => worker.terminate());
   };
-  try {
-    await Promise.all(
-      Array.from({ length: workerCount }, async (_, index) => {
-        const worker = await spawnWorker(
-          new URL("./prove-worker.js", import.meta.url),
-          (message) => onResponse(index, message),
-          terminate,
-        );
-        if (state.failure) return worker.terminate();
-        workers[index] = worker;
-        if (typeof SharedArrayBuffer !== "undefined")
-          cells[index] = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
-      }),
-    );
-  } catch (error) {
-    terminate(error);
-    throw error;
-  }
+  const start = async () => {
+    const index = startedCount++;
+    startingCount++;
+    try {
+      const worker = await spawnWorker(
+        new URL("./prove-worker.js", import.meta.url),
+        (message) => onResponse(index, message),
+        terminate,
+      );
+      if (state.failure) return worker.terminate();
+      workers[index] = worker;
+      if (typeof SharedArrayBuffer !== "undefined")
+        cells[index] = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    } catch (error) {
+      terminate(error);
+    }
+  };
   return {
     decide: (prover, text, options, priority) =>
       new Promise((resolve, reject) => {
@@ -101,6 +104,7 @@ export const createDecidePool = async (workerCount: number): Promise<DecidePool>
           reject,
         });
         dispatch();
+        if (startedCount < workerCount && startingCount < queue.length) void start();
       }),
     terminate,
   };

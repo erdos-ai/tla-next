@@ -7,6 +7,7 @@ use crate::error::{Exception, Res};
 
 use super::interrupt::check_stack;
 use super::list::{List, cons, list_iter};
+use super::logic::imp_prems;
 use super::seq::{
     Cell, Seq, Step, append_seq, defer_seq, empty_seq, filter_seq, make_seq, maps_seq, of_cell,
     single_seq,
@@ -305,10 +306,10 @@ pub fn subgoal(build: impl Fn(&Term, i32) -> Res<Tactic> + 'static) -> GoalTacti
     Rc::new(move |index| {
         let build = build.clone();
         Rc::new(move |state: Thm| {
-            if index < 1 || index > nprems(&state) as i32 {
+            let Ok(goal) = prem_of(&state, index) else {
                 return Ok(empty_seq());
-            }
-            build(&prem_of(&state, index)?, index)?(state)
+            };
+            build(&goal, index)?(state)
         })
     })
 }
@@ -430,7 +431,8 @@ fn depth_first(test: impl Fn(&Thm) -> bool + 'static, tactic: Tactic) -> Tactic 
 }
 
 pub fn has_fewer_prems(count: i32) -> impl Fn(&Thm) -> bool + Clone + 'static {
-    move |state| (nprems(state) as i32) < count
+    let count = usize::try_from(count).unwrap_or(0);
+    move |state| imp_prems(&state.prop).take(count).count() < count
 }
 
 /// Search.DEPTH_SOLVE: depth-first search until no goals remain.

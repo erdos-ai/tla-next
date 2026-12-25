@@ -1,8 +1,9 @@
 //! Ported from Z3 (src/ast/pattern/pattern_inference.cpp), MIT license.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+
+use prove_decide::{IntMap, IntSet};
 
 use crate::core::ast::{
     AstManager, Expr, FAMILY_ARITH, FAMILY_BASIC, KIND_APP, KIND_QUANTIFIER, KIND_VAR, OP_FALSE,
@@ -48,8 +49,8 @@ pub struct InferredPatterns {
 #[derive(Clone, Debug)]
 pub struct PatternInference {
     candidates: RefVector,
-    excluded: HashSet<Expr>,
-    candidate_infos: HashMap<Expr, Rc<CandidateInfo>>,
+    excluded: IntSet<Expr>,
+    candidate_infos: IntMap<Expr, Rc<CandidateInfo>>,
     num_bindings: usize,
     is_arith_forbidden: bool,
     is_nested_arith_only: bool,
@@ -66,8 +67,8 @@ impl PatternInference {
     pub fn new() -> PatternInference {
         PatternInference {
             candidates: RefVector::new(),
-            excluded: HashSet::new(),
-            candidate_infos: HashMap::new(),
+            excluded: IntSet::default(),
+            candidate_infos: IntMap::default(),
             num_bindings: 0,
             is_arith_forbidden: true,
             is_nested_arith_only: true,
@@ -90,7 +91,7 @@ impl PatternInference {
     }
 
     fn collect(&mut self, m: &mut AstManager, body: Expr) -> Result<(), SmtError> {
-        let mut cache = HashMap::new();
+        let mut cache = IntMap::default();
         let mut todo = vec![(body, 0, false)];
         while let Some((expr, delta, children_visited)) = todo.pop() {
             if cache.contains_key(&(expr, delta)) {
@@ -121,7 +122,7 @@ impl PatternInference {
     fn candidate_info(
         &mut self,
         m: &mut AstManager,
-        cache: &HashMap<(Expr, i32), Option<Rc<CandidateInfo>>>,
+        cache: &IntMap<(Expr, i32), Option<Rc<CandidateInfo>>>,
         expr: Expr,
         delta: i32,
     ) -> Result<Option<Rc<CandidateInfo>>, SmtError> {
@@ -289,7 +290,7 @@ impl PatternInference {
         let Some(info) = self.candidate_infos.get(&expr) else {
             return false;
         };
-        let mut visited = HashSet::from([expr]);
+        let mut visited = IntSet::from_iter([expr]);
         let mut todo = vec![expr];
         while let Some(current) = todo.pop() {
             if m.kinds[current as usize] != KIND_APP {
@@ -468,7 +469,7 @@ impl PatternInference {
                 )?;
             }
         }
-        self.candidate_infos = HashMap::new();
+        self.candidate_infos = IntMap::default();
         self.candidates.reset(m)?;
         Ok(result)
     }
