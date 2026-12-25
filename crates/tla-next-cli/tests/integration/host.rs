@@ -74,9 +74,16 @@ fn reads_files_that_are_not_utf_8() {
 #[cfg(unix)]
 #[test]
 fn dates_the_trace_exploration_spec_as_java_does() {
-    let mut zones = vec![("GMT", "Wed Nov 11 04:26:40 GMT 2026")];
+    let mut zones = vec![
+        ("GMT", "Wed Nov 11 04:26:40 GMT 2026"),
+        ("UTC -Duser.timezone=GMT", "Wed Nov 11 04:26:40 GMT 2026"),
+        ("GMT -Duser.timezone=", "Wed Nov 11 04:26:40 GMT 2026"),
+    ];
     if Path::new("/usr/share/zoneinfo/America/New_York").exists() {
-        zones.push(("America/New_York", "Tue Nov 10 23:26:40 EST 2026"));
+        let date = "Tue Nov 10 23:26:40 EST 2026";
+        zones.push(("America/New_York", date));
+        zones.push((":posix/America/New_York", date));
+        zones.push(("UTC -Duser.timezone=America/New_York", date));
     }
     if std::fs::canonicalize("/etc/localtime").is_ok_and(|link| link.ends_with("Etc/UTC")) {
         zones.push(("", "Wed Nov 11 04:26:40 UTC 2026"));
@@ -89,7 +96,11 @@ fn dates_the_trace_exploration_spec_as_java_does() {
                 ("M.cfg", b"INIT Init\nNEXT Next\nINVARIANT Inv\n"),
             ],
         );
-        let output = command(&directory, &["M"])
+        let (zone, args) = match zone.split_once(' ') {
+            Some((zone, option)) => (zone, vec![option, "tlc2.TLC", "M"]),
+            None => (zone, vec!["M"]),
+        };
+        let output = command(&directory, &args)
             .env("TZ", zone)
             .env("TLA_NEXT_TEST_NOW", "1794371200000")
             .output()
@@ -99,8 +110,11 @@ fn dates_the_trace_exploration_spec_as_java_does() {
             .expect("the trace exploration spec");
         assert!(
             spec.ends_with(&format!("\\* Generated on {date}")),
-            "TZ={zone}: {spec}"
+            "TZ={zone} {args:?}: {spec}"
         );
+        if date.contains("EST") {
+            assert!(text(&output.stdout).contains("(2026-11-10 23:26:4"));
+        }
         std::fs::remove_dir_all(directory).expect("a removed directory");
     }
 }
@@ -140,18 +154,56 @@ fn a_decline_puts_back_the_trace_files() {
     std::fs::remove_dir_all(directory).expect("a removed directory");
 }
 
-// Another process that shares the pipe, as a Node parent does, can stop it from blocking.
 #[cfg(unix)]
-#[test]
-fn prints_everything_to_a_pipe_that_does_not_block() {
-    use std::io::Read as _;
-    use std::os::fd::AsRawFd as _;
-
+fn stop_blocking(descriptor: &impl std::os::fd::AsRawFd) {
     unsafe extern "C" {
         fn fcntl(descriptor: i32, command: i32, ...) -> i32;
     }
     const F_SETFL: i32 = 4;
     const O_NONBLOCK: i32 = if cfg!(target_os = "macos") { 4 } else { 0o4000 };
+    // SAFETY: the descriptor is open, and F_SETFL takes an int.
+    assert_eq!(
+        unsafe { fcntl(descriptor.as_raw_fd(), F_SETFL, O_NONBLOCK) },
+        0
+    );
+}
+
+// An input that doesn't block has nothing yet, rather than nothing more.
+#[cfg(unix)]
+#[test]
+fn waits_for_an_input_that_does_not_block() {
+    use std::io::Write as _;
+
+    let directory = directory("input", &[]);
+    let (reader, mut writer) = std::io::pipe().expect("a pipe");
+    stop_blocking(&reader);
+    let child = command(&directory, &["-cp", "tla2tools.jar", "tlc2.REPL"])
+        .env("TERM", "dumb")
+        .stdin(Stdio::from(reader))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+    for line in ["1 + 1\n", "2 + 3\n"] {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        writer.write_all(line.as_bytes()).expect("a line");
+    }
+    drop(writer);
+    let output = child.wait_with_output().expect("an exit");
+    let printed = text(&output.stdout);
+    assert!(
+        printed.contains("2\n") && printed.contains("5\n"),
+        "{printed}{}",
+        text(&output.stderr)
+    );
+    std::fs::remove_dir_all(directory).expect("a removed directory");
+}
+
+// Another process that shares the pipe, as a Node parent does, can stop it from blocking.
+#[cfg(unix)]
+#[test]
+fn prints_everything_to_a_pipe_that_does_not_block() {
+    use std::io::Read as _;
 
     let directory = directory(
         "pipe",
@@ -164,8 +216,7 @@ fn prints_everything_to_a_pipe_that_does_not_block() {
         ],
     );
     let (mut reader, writer) = std::io::pipe().expect("a pipe");
-    // SAFETY: the descriptor is open, and F_SETFL takes an int.
-    assert_eq!(unsafe { fcntl(writer.as_raw_fd(), F_SETFL, O_NONBLOCK) }, 0);
+    stop_blocking(&writer);
     let mut child = command(&directory, &["-workers", "1", "M"])
         .stdout(Stdio::from(writer))
         .spawn()

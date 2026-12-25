@@ -172,6 +172,14 @@ pub fn decode_text(bytes: Vec<u8>) -> String {
     text
 }
 
+#[cfg(unix)]
+pub(crate) use crate::stream::wait_for_input;
+
+#[cfg(not(unix))]
+pub(crate) fn wait_for_input(_error: &std::io::Error) -> bool {
+    false
+}
+
 struct HostWriter<'a, H: ?Sized> {
     host: &'a H,
     path: PathBuf,
@@ -230,10 +238,10 @@ pub trait Host {
     fn get_variable(&self, name: &str) -> Option<String>;
     fn now(&self) -> SystemTime;
     fn zone(&self) -> &Zone;
-    /// The zone's id, as the JVM takes it from `TZ` or else `/etc/localtime`'s link, where the host
-    /// knows it.
+    /// The zone's id, as the JVM takes it from `TZ` or else `/etc/localtime`, where the host knows
+    /// it. One with only an offset knows none but UTC's.
     fn zone_id(&self) -> Option<String> {
-        None
+        self.zone().is_utc().then(|| "UTC".to_owned())
     }
     fn machine(&self) -> &Machine;
     fn online_processors(&self) -> usize {
@@ -439,8 +447,13 @@ impl Host for SystemHost {
     fn read_stdin(&self) -> Option<Vec<u8>> {
         use std::io::Read as _;
         let mut bytes = Vec::new();
-        std::io::stdin().lock().read_to_end(&mut bytes).ok()?;
-        Some(bytes)
+        loop {
+            match std::io::stdin().lock().read_to_end(&mut bytes) {
+                Ok(_) => return Some(bytes),
+                Err(error) if wait_for_input(&error) => {}
+                Err(_) => return None,
+            }
+        }
     }
 
     fn read_line(&self) -> Option<(Vec<u8>, bool)> {
@@ -450,6 +463,7 @@ impl Host for SystemHost {
             match byte {
                 Ok(b'\n' | b'\r') => return Some((line, true)),
                 Ok(byte) => line.push(byte),
+                Err(error) if wait_for_input(&error) => {}
                 Err(_) => break,
             }
         }
@@ -674,7 +688,9 @@ impl Host for SystemHost {
     }
 
     fn zone_id(&self) -> Option<String> {
-        crate::zone::get_id()
+        let link = std::fs::read_link(crate::zone::LOCAL).ok();
+        let link = link.as_ref().and_then(|link| link.to_str());
+        crate::zone::get_id(crate::zone::get_variable().as_deref(), link, &self.zone)
     }
 
     fn zone(&self) -> &Zone {

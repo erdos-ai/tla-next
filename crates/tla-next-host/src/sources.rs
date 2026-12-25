@@ -144,6 +144,11 @@ impl Sources {
         answered
     }
 
+    /// Whether JavaScript answered that there is nothing for the key, without asking for it.
+    pub fn is_answered_absent(&self, key: &str) -> bool {
+        matches!(self.known.get(key), Some(None))
+    }
+
     /// The text JavaScript answered for the key, without asking for it.
     pub fn get_answered(&self, key: &str) -> Option<&str> {
         match self.known.get(key) {

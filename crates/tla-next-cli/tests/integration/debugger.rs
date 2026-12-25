@@ -21,8 +21,9 @@ impl Check {
         let directory =
             std::env::temp_dir().join(format!("tla-next-dap-{}-{test}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
-        for file in [module, config] {
-            fs::copy(fixtures.join(file), directory.join(file)).unwrap();
+        for file in fs::read_dir(fixtures).unwrap() {
+            let file = file.unwrap();
+            fs::copy(file.path(), directory.join(file.file_name())).unwrap();
         }
         let mut child = Command::new(env!("CARGO_BIN_EXE_tla-next"))
             .args(args)
@@ -290,6 +291,29 @@ fn assert_value(value: &Json, expected: &str) {
 
 fn position(frame: &Json) -> [i64; 3] {
     ["line", "column", "endColumn"].map(|k| frame.get(k).unwrap().as_i64().unwrap())
+}
+
+#[test]
+fn evaluates_in_modules_that_are_not_utf_8() {
+    let (mut check, mut client) = Check::start("Latin1.tla", "Latin1.cfg", &[]);
+    let response = client.breakpoints("Latin1.tla", vec![Json::object([("line", Json::int(9))])]);
+    let breakpoint = &response.get("breakpoints").unwrap().as_array()[0];
+    assert_eq!(breakpoint.get("verified"), Some(&Json::Bool(true)));
+    client.request("configurationDone", Json::object([]));
+    client.resume("continue");
+    let frame = &client.frames()[0];
+    for (expression, value) in [("S", "{1, 2}"), ("Limit + Two", "7")] {
+        let result = client.evaluate(frame, "watch", expression);
+        assert_eq!(result.get("result").and_then(Json::as_str), Some(value));
+    }
+    let scopes = client.scopes(frame);
+    assert_value(
+        named(&client.variables(named(&scopes, "Constants")), "Limit"),
+        "5",
+    );
+    client.breakpoints("Latin1.tla", Vec::new());
+    client.request("disconnect", Json::object([]));
+    check.finish(0, "3 distinct states found");
 }
 
 #[test]

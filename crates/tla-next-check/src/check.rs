@@ -94,6 +94,7 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
     };
     // The JVM takes more options from these variables. A system property set there is one TLC
     // reads as it would from the command line, which the binary models only there.
+    let is_zone_given = launch.java.time_zone.is_some();
     for variable in crate::front::JVM_OPTION_VARIABLES {
         let Some(options) = output.host.get_variable(variable) else {
             continue;
@@ -116,6 +117,12 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
                     .get_or_insert_with(|| name.into());
             }
             launch.java.properties.push(name.into());
+            // The JVM reads _JAVA_OPTIONS after the command line, and the others before it.
+            if name == crate::args::TIME_ZONE_PROPERTY
+                && (variable == "_JAVA_OPTIONS" || !is_zone_given)
+            {
+                launch.java.time_zone = Some(crate::args::get_value(property).into());
+            }
         }
     }
     // Without -Dtla-ts.tlc, the jar on the class path picks the TLC to reproduce.
@@ -451,6 +458,7 @@ pub(crate) fn check_parsed(
         let check = |staged: &mut Output<'_>| {
             let _tokens = tla_front::lexer::SharedTokens::start();
             let mut printer = Printer::new(parsed.has("-tool"), !parsed.has("-nowarning"), staged);
+            printer.set_time_zone(java);
             printer.is_distributed_safety = parsed.distributed;
             printer.suppressed = parsed.get_codes("-suppressMessages");
             printer.as_errors = parsed.get_codes("-messagesAsErrors");
@@ -1141,7 +1149,9 @@ impl Reporter for Relay<'_> {
         // TLC waits for a byte of its standard input after the prompt TLCSet("pause", TRUE)
         // prints (`System.in.read`), and goes on at its end.
         if prints.is_pause_prompt {
-            let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1]);
+            while std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1])
+                .is_err_and(|error| crate::host::wait_for_input(&error))
+            {}
         }
     }
 
@@ -1922,7 +1932,7 @@ fn make_metadir(
             _ => "states".into(),
         },
     };
-    let name = crate::time::format_metadir_date(started, printer.host.zone());
+    let name = crate::time::format_metadir_date(started, printer.zone());
     let run = platform.join(&root, &name);
     let run = match platform {
         Platform::Unix => tla_values::java_file_path(&run),
@@ -2157,10 +2167,10 @@ fn check_spec(
             {
                 return print_unopenable_dump(printer, java, &path);
             }
-            const KEPT_DUMP_BYTES: u64 = 64 << 20;
             if printer.host.has_direct_file_access() {
-                let large = std::fs::metadata(file)
-                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() > KEPT_DUMP_BYTES);
+                let large = std::fs::metadata(file).is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.len() > tla_values::written::MOST_IN_MEMORY
+                });
                 let kept = !large && (printer.host.keep_file(file) || discards_writes(file));
                 if !kept {
                     if fails_to_open_for_writing(printer.host, file) {
