@@ -89,14 +89,13 @@ impl Shapes {
 
     // TLC compares a function over an interval with another by its keys only where they are
     // integers, failing at a model value, which the store's order passes: so no class mixes
-    // untyped model values with other keys than model values.
+    // untyped model values with integers among its keys.
     fn name_function(&mut self, keys: Shape, values: Shape) -> Shape {
         if keys == NONE || values == NONE {
             return NONE;
         }
         if let Some(&Term::WithUntyped(inner)) = self.term(keys)
-            && inner != BOTTOM
-            && !matches!(self.term(inner), Some(Term::Model(_)))
+            && inner == INT
         {
             return NONE;
         }
@@ -210,8 +209,23 @@ impl Shapes {
                 let values = self.join(left_values, right_values);
                 self.name_function(keys, values)
             }
+            // The store holds a function over 1..n as a tuple.
+            (Term::Sequence(inner), Term::Function(keys, values))
+            | (Term::Function(keys, values), Term::Sequence(inner)) => {
+                self.join_tuple(&[inner], keys, values)
+            }
+            (Term::Tuple(tuple), Term::Function(keys, values))
+            | (Term::Function(keys, values), Term::Tuple(tuple)) => {
+                self.join_tuple(&tuple, keys, values)
+            }
             _ => NONE,
         }
+    }
+
+    fn join_tuple(&mut self, tuple: &[Shape], keys: Shape, values: Shape) -> Shape {
+        let keys = self.join(keys, INT);
+        let values = self.join_all(values, tuple);
+        self.name_function(keys, values)
     }
 
     fn join_all(&mut self, start: Shape, shapes: &[Shape]) -> Shape {

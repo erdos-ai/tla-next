@@ -76,7 +76,7 @@ enum Shape {
     // Untyped model values, which compare with any value, with values of the inner shape. TLC
     // compares a function with keys of such a mix with one over an interval only where the keys
     // are integers (`FcnRcdValue.compareOtherInterval`), failing at a model value, so keys of
-    // untyped model values mixed with other than model values make no shape.
+    // untyped model values mixed with integers make no shape.
     Untyped(u32),
     Bool,
     Int,
@@ -85,6 +85,7 @@ enum Shape {
     Set(u32),
     Record(Vec<(Id, u32)>),
     Tuple(Vec<u32>),
+    // One with integer keys takes in tuples, as which the store holds functions over 1..n.
     Function(u32, u32),
     // An empty function or tuple, which compares with any other by its size.
     EmptyFunction,
@@ -1071,9 +1072,7 @@ impl Canonicalizer {
         if key == UNSAFE || value == UNSAFE {
             return UNSAFE;
         }
-        if let Shape::Untyped(inner) = self.shapes[key as usize]
-            && !matches!(self.shapes[inner as usize], Shape::Any | Shape::Model(_))
-        {
+        if let Shape::Untyped(SHAPE_INT) = self.shapes[key as usize] {
             return UNSAFE;
         }
         self.intern_shape(Shape::Function(key, value))
@@ -1120,6 +1119,15 @@ impl Canonicalizer {
             (&Shape::Function(left_key, left_value), &Shape::Function(right_key, right_value)) => {
                 let key = self.join(left_key, right_key);
                 let value = self.join(left_value, right_value);
+                return self.function_shape(key, value);
+            }
+            (Shape::Tuple(positions), &Shape::Function(key, value))
+            | (&Shape::Function(key, value), Shape::Tuple(positions)) => {
+                let positions = positions.clone();
+                let key = self.join(key, SHAPE_INT);
+                let value = positions
+                    .iter()
+                    .fold(value, |value, &position| self.join(value, position));
                 return self.function_shape(key, value);
             }
             (Shape::Tuple(left), Shape::Tuple(right)) => {
@@ -1789,6 +1797,8 @@ mod tests {
         // (`FcnRcdValue.compareOtherInterval`), failing at a model value, which the store's order
         // passes: functions whose keys could meet that way go to TLC's loop.
         let mut store = Store::new();
+        let text: Vec<u16> = "s".encode_utf16().collect();
+        store.rank_strings([text.as_slice()]);
         let [a, b, c] = ["a", "b", "c"].map(|name| model(&mut store, name));
         let typed = model(&mut store, "A_1");
         let swaps = vec![HashMap::from([(a, b), (b, a)])];
@@ -1799,11 +1809,32 @@ mod tests {
             .expect("a function");
         let by_model = store.function_of(&[a], &[one]).expect("a function");
         let by_int = store.function_of(&[two], &[one]).expect("a function");
+        let pair = store.tuple_of(&[one, two]);
         let ranging = store
             .function_of(&[a, b, c], &[by_model, by_int, a])
             .expect("a function");
-        for value in [mixed, ranging] {
+        let of_models_and_tuples = store
+            .function_of(&[a, b], &[by_model, pair])
+            .expect("a function");
+        for value in [mixed, ranging, of_models_and_tuples] {
             assert_eq!(canonicalizer.shape_of(&mut store, value), UNSAFE);
+        }
+        let text = store.str(&text);
+        let by_text = store
+            .function_of(&[a, text], &[one, one])
+            .expect("a function");
+        let of_text_and_tuples = store
+            .function_of(&[a, b], &[by_text, pair])
+            .expect("a function");
+        assert_eq!(
+            canonicalizer.shape_of(&mut store, of_text_and_tuples),
+            UNSAFE
+        );
+        let of_tuples = store
+            .function_of(&[a, b], &[by_int, pair])
+            .expect("a function");
+        for value in [by_text, of_tuples] {
+            assert_ne!(canonicalizer.shape_of(&mut store, value), UNSAFE);
         }
         let by_models = store.function_of(&[a, b], &[one, two]).expect("a function");
         let by_any_models = store
@@ -1819,10 +1850,11 @@ mod tests {
         store: &mut Store,
         next: &mut impl FnMut(usize) -> usize,
         depth: u32,
+        kinds: usize,
     ) -> Option<Id> {
         let models = ["a", "b", "c"].map(|name| model(store, name));
         let text = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
-        let kind = next(if depth == 0 { 4 } else { 8 });
+        let kind = next(if depth == 0 { 4 } else { kinds });
         let count = match kind {
             0 => return store.int(1 + next(2) as i64).ok(),
             1 => return Some(store.bool(next(2) == 0)),
@@ -1830,15 +1862,31 @@ mod tests {
             3 => return Some(models[next(3)]),
             4 => next(4),
             5 => next(3),
+            8..=10 => 1 + next(2),
             _ => 3,
         };
         let parts: Vec<Id> = (0..count)
-            .map(|_| mixed_value(store, next, depth - 1))
+            .map(|_| mixed_value(store, next, depth - 1, kinds))
             .collect::<Option<_>>()?;
         match kind {
             4 => store.set_of(&parts).ok(),
             5 => Some(store.tuple_of(&parts)),
             6 => store.function_of(&models, &parts).ok(),
+            8..=10 => {
+                let first = match kind {
+                    8 => store.int(1 + next(2) as i64).ok()?,
+                    _ => models[next(3)],
+                };
+                let second = match kind {
+                    10 => store.str(&text(["f", "s"][next(2)])),
+                    _ => store.int(3 - next(2) as i64).ok()?,
+                };
+                let keys = [first, second];
+                if first == second {
+                    return None;
+                }
+                store.function_of(&keys[..count], &parts).ok()
+            }
             _ => {
                 let keys = ["f", "g", "h"].map(|key| store.str(&text(key)));
                 store.function_of(&keys, &parts).ok()
@@ -1865,31 +1913,34 @@ mod tests {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             (seed >> 33) as usize % bound
         };
-        let (mut failures, mut successes) = (0, 0);
-        for _ in 0..5000 {
-            let (Some(first), Some(second)) = (
-                mixed_value(&mut store, &mut next, 2),
-                mixed_value(&mut store, &mut next, 2),
-            ) else {
-                continue;
-            };
-            let mut in_order = [first, second];
-            let expected = canonicalizer
-                .canonicalize_in_order(&mut store, &mut in_order)
-                .map(|()| in_order);
-            let mut state = [first, second];
-            let found = canonicalizer
-                .canonicalize(&mut store, &mut state)
-                .map(|()| state);
-            assert_eq!(found.is_ok(), expected.is_ok());
-            if let Ok(expected) = expected {
-                assert_eq!(found.ok(), Some(expected));
-                successes += 1;
-            } else {
-                failures += 1;
+        // Functions over integers, alone or beside a model value or a string, fail more often.
+        for (kinds, rounds, share) in [(8, 5000, 1), (11, 20_000, 4)] {
+            let (mut failures, mut successes) = (0, 0);
+            for _ in 0..rounds {
+                let (Some(first), Some(second)) = (
+                    mixed_value(&mut store, &mut next, 2, kinds),
+                    mixed_value(&mut store, &mut next, 2, kinds),
+                ) else {
+                    continue;
+                };
+                let mut in_order = [first, second];
+                let expected = canonicalizer
+                    .canonicalize_in_order(&mut store, &mut in_order)
+                    .map(|()| in_order);
+                let mut state = [first, second];
+                let found = canonicalizer
+                    .canonicalize(&mut store, &mut state)
+                    .map(|()| state);
+                assert_eq!(found.is_ok(), expected.is_ok());
+                if let Ok(expected) = expected {
+                    assert_eq!(found.ok(), Some(expected));
+                    successes += 1;
+                } else {
+                    failures += 1;
+                }
             }
+            assert!(failures > 0 && share * successes > failures);
         }
-        assert!(failures > 0 && successes > failures);
     }
 
     #[test]
