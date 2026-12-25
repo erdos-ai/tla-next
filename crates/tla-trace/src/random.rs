@@ -30,9 +30,10 @@ enum Factor {
 impl Factor {
     fn of(set: &Value) -> Evaluated<Factor> {
         if let Value::Interval(low, high, _) = set {
-            let size = (i64::from(*high) - i64::from(*low) + 1).max(0) as usize;
-            if size <= MAXIMUM_INTERVAL {
-                return Ok(Factor::Interval(*low, size));
+            let size = (i64::from(*high) - i64::from(*low) + 1).max(0);
+            // Compared before it narrows: a size may not fit wasm32's usize.
+            if size <= MAXIMUM_INTERVAL as i64 {
+                return Ok(Factor::Interval(*low, size as usize));
             }
         }
         Ok(Factor::Elements(normalized(set)?))
@@ -373,6 +374,7 @@ mod tests {
         };
         assert!(subset(Value::interval(1, MAXIMUM_INTERVAL as i32)).is_ok());
         assert!(subset(Value::interval(0, MAXIMUM_INTERVAL as i32)).is_err());
+        assert!(subset(Value::interval(i32::MIN, i32::MAX)).is_err());
         let printed = |subset: Evaluated<Value>| {
             crate::print::format_value(&subset.unwrap_or_else(|_| panic!("a subset")))
         };
