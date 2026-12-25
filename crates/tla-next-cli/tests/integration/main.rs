@@ -4,6 +4,7 @@ mod any;
 mod any_class;
 mod any_origin;
 mod arithmetic;
+mod atom_warnings;
 mod bags;
 mod boolean_diagnostics;
 mod bound_once;

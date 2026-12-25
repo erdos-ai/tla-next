@@ -6586,7 +6586,6 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     // it in the order it first evaluates each expression), or anything prints, draws or reads or
     // sets TLC's registers: a helper machine has none of the search's registers or generator.
     let atom_threads = if is_ranking
-        || is_warning
         || is_printing_on
         || is_lambda_built
         || is_tlc_cache_used
@@ -6853,9 +6852,14 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     is_enabled_exact,
                     is_next_taken,
                     partial: graph.partial,
-                    pieces: graph.pieces.as_ref().map(|pieces| {
-                        (&pieces[..edge_count * graph.piece_width], graph.piece_width)
-                    }),
+                    // The search may not reach a piece of an action from each state.
+                    pieces: graph
+                        .pieces
+                        .as_ref()
+                        .filter(|_| !machine.watching_atom_warnings)
+                        .map(|pieces| {
+                            (&pieces[..edge_count * graph.piece_width], graph.piece_width)
+                        }),
                     levels: levels.as_deref(),
                     known: (!machine.collecting_atom_warnings)
                         .then_some(&search.states.atom_answers),
@@ -6875,6 +6879,8 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         // TLC evaluates the atoms on a state's steps once it added every successor of the state
         // to its fingerprints (`Worker.doNextCheckLiveness`).
         machine.is_successor_seen = Some(true);
+        // What the search printed and hasn't reported yet is none of the atoms' own.
+        let printed = std::mem::take(&mut machine.output);
         let answered = answer_atoms(
             machine,
             &live,
@@ -6894,6 +6900,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 })
                 .collect::<Vec<_>>(),
         );
+        machine.output.splice(0..0, printed);
         machine.is_successor_seen = None;
         (machine.is_print_raced, machine.is_worker_evaluating) = outer;
         answered
@@ -8432,17 +8439,35 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         && !context.diameter_atoms.contains(&true)
                         && !context.level_atoms.contains(&true);
                     let (tables, liveness) = loop {
-                        machine.collecting_atom_warnings = collect_warnings;
-                        let tables = graph_tables(
-                            &mut machine,
-                            &search,
-                            count,
-                            count,
-                            reals.as_ref(),
-                            Some(search.depth.max(1) as u32),
-                            None,
-                        );
-                        machine.collecting_atom_warnings = false;
+                        let last_diameter = Some(search.depth.max(1) as u32);
+                        let answer = |machine: &mut Machine<'_>| {
+                            graph_tables(
+                                machine,
+                                &search,
+                                count,
+                                count,
+                                reals.as_ref(),
+                                last_diameter,
+                                None,
+                            )
+                        };
+                        machine.watching_atom_warnings = collect_warnings
+                            && search.warned.is_empty()
+                            && !machine.has_atom_warned
+                            && settings.recover.is_none()
+                            && settings.distributed.is_none()
+                            && settings.dfid.is_none();
+                        let watched = machine.watching_atom_warnings.then(|| answer(&mut machine));
+                        machine.watching_atom_warnings = false;
+                        let tables = match watched {
+                            Some(tables) if !machine.has_atom_warned => tables,
+                            _ => {
+                                machine.collecting_atom_warnings = collect_warnings;
+                                let tables = answer(&mut machine);
+                                machine.collecting_atom_warnings = false;
+                                tables
+                            }
+                        };
                         let tables = match tables {
                             Ok(tables) => tables,
                             Err(reason) => {

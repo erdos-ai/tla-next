@@ -425,9 +425,7 @@ impl<const IS_INIT: bool> Segment<IS_INIT> {
                 let previous = machine.cur[*variable as usize];
                 let equal = current == previous || machine.store.equals(current, previous)?;
                 if !equal {
-                    if machine.guarding_atom_warnings {
-                        return Err(Bail(super::ATOM_WARNING));
-                    }
+                    machine.guard_atom_warning()?;
                     machine
                         .output
                         .push(Printed::Warning(RuntimeWarning::Unchanged {
@@ -562,9 +560,7 @@ fn either_step(
             return run_rest(&rest, machine, on_complete);
         }
         if let Some(node) = warning {
-            if machine.guarding_atom_warnings {
-                return Err(Bail(super::ATOM_WARNING));
-            }
+            machine.guard_atom_warning()?;
             machine
                 .output
                 .push(Printed::Warning(RuntimeWarning::Unchanged {
