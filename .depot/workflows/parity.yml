@@ -6,8 +6,8 @@
 # recorded in tests/conformance/tlc-stdout, and fails on a difference
 # tests/conformance/known-differences.json doesn't list; it then runs the native binary alone, as
 # it ships, with tla-front as its front end, and fails on a difference with TLC that file doesn't
-# list. It runs by hand and on every push to main, never on a pull request, and holds no
-# credential. Each job's results are its artifact.
+# list. It runs by hand and on every push to main that changes more than prose, never on a pull
+# request, and holds no credential. Each job's results are its artifact.
 name: Parity
 "on":
   workflow_dispatch:
@@ -21,6 +21,10 @@ name: Parity
   push:
     branches:
       - main
+    paths-ignore:
+      - "**/*.md"
+      - docs/**
+      - LICENSE
 permissions:
   contents: read
 # Pushes to main take turns: a run in progress always finishes, and only the newest push waits

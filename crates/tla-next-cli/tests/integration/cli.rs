@@ -3382,6 +3382,18 @@ fn enumerates_functions_a_quantifier_fixes_as_tlc() {
     }
 }
 
+const SETTLED_ARGUMENTS: [&str; 9] = [
+    "-workers",
+    "1",
+    "-nowarning",
+    "-seed",
+    "4",
+    "-fp",
+    "0",
+    "-lncheck",
+    "final",
+];
+
 // tests/settled: a membership in a set of records whose parts call a recursive operator, which
 // the engine runs every time, as TLC does, rather than once: 100 calls deep, TLC's output beside
 // it at d8fb231; 1,800 deep, where TLC's stack overflows, which the engine declines: directly, in
@@ -3391,43 +3403,41 @@ fn enumerates_functions_a_quantifier_fixes_as_tlc() {
 fn reaches_as_deep_as_tlc_through_a_set_whose_parts_ran_once() {
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/settled");
     let read = |file: &str| std::fs::read_to_string(directory.join(file)).expect(file);
-    let args = [
-        "-workers",
-        "1",
-        "-nowarning",
-        "-seed",
-        "4",
-        "-fp",
-        "0",
-        "-lncheck",
-        "final",
-    ];
     let (output, run) = run_front(
         "settled-shallow",
         &read("SettledShallow.tla"),
         &read("SettledShallow.cfg"),
-        &args,
+        &SETTLED_ARGUMENTS,
     );
     assert_eq!(get_untimed(&stdout(&output)), read("SettledShallow.txt"));
     std::fs::remove_dir_all(run).expect("removed");
-    let deep = [
-        "SettledDepth",
-        "SettledShared",
-        "SettledLet",
-        "SettledSharedLet",
-    ];
-    run_grid_parallel(&deep, |&name| {
-        let tla = std::fs::read_to_string(directory.join(format!("{name}.tla"))).expect("tla");
-        let cfg = std::fs::read_to_string(directory.join(format!("{name}.cfg"))).expect("cfg");
-        let (output, run) = run_front(&format!("settled-{name}"), &tla, &cfg, &args);
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            error.contains("tla-next: not native yet: the engine stopped: recursion too deep"),
-            "{name}: {}{error}",
-            stdout(&output)
-        );
-        std::fs::remove_dir_all(run).expect("removed");
-    });
+    assert_settled_too_deep("SettledShared");
+}
+
+#[test]
+fn declines_a_set_whose_parts_call_a_recursion_too_deep() {
+    run_grid_parallel(
+        &["SettledDepth", "SettledLet", "SettledSharedLet"],
+        |&name| assert_settled_too_deep(name),
+    );
+}
+
+fn assert_settled_too_deep(name: &str) {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/settled");
+    let read = |file: String| std::fs::read_to_string(directory.join(&file)).expect(&file);
+    let (output, run) = run_front(
+        &format!("settled-{name}"),
+        &read(format!("{name}.tla")),
+        &read(format!("{name}.cfg")),
+        &SETTLED_ARGUMENTS,
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("tla-next: not native yet: the engine stopped: recursion too deep"),
+        "{name}: {}{error}",
+        stdout(&output)
+    );
+    std::fs::remove_dir_all(run).expect("removed");
 }
 
 // tests/trace: TLCExt's Trace, TLC's output beside each at d8fb231: in the invariant, a state

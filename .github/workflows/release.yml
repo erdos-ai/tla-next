@@ -33,6 +33,34 @@ env:
   PLATFORM_SCOPE: "@erdos-ai"
 
 jobs:
+  # A pull request leaves some of Verification to main, so what is published must have passed there.
+  # Depot reports a push's Gate as a check on its commit; one just merged takes about ten minutes.
+  verified:
+    name: Require Verification on main
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      checks: read
+      contents: read
+    steps:
+      - name: Wait for this commit's Gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          main=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+          [[ "$main" == identical || "$main" == behind ]] || { echo "$GITHUB_SHA isn't on main" >&2; exit 1; }
+          while true; do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=Verification%20%2F%20Gate&filter=latest" \
+              --jq '[.check_runs[] | select(.app.slug == "depot-checks")] | max_by(.started_at) | if . == null then "missing" elif .status != "completed" then .status else .conclusion end')
+            echo "Verification / Gate: $result"
+            case "$result" in
+              success) break ;;
+              missing | queued | in_progress | waiting | pending) sleep 30 ;;
+              *) echo "Verification didn't pass on $GITHUB_SHA" >&2; exit 1 ;;
+            esac
+          done
   linux-gnu:
     name: Build Linux ${{ matrix.arch }} (glibc)
     runs-on: ${{ matrix.runner }}
@@ -276,7 +304,10 @@ jobs:
 
   publish:
     name: Publish to npm and GitHub Releases
+    # A dry run publishes nothing, so it skips verified; every other job must have succeeded.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (needs.verified.result == 'success' || inputs.dry_run == true) }}
     needs:
+      - verified
       - linux-gnu
       - linux-musl
       - macos
