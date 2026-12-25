@@ -5,8 +5,8 @@ mod common;
 
 use common::workload;
 use tla_values::store::{
-    Bail, EMPTY_SET, EMPTY_TUPLE, FALSE, INTERVAL_KEYS, Id, KIND_INT, KIND_SET, RECORD_KEYS, Store,
-    TRUE,
+    Bail, EMPTY_SET, EMPTY_TUPLE, FALSE, INTERVAL_KEYS, Id, KIND_INT, KIND_SET, KIND_TUPLE,
+    RECORD_KEYS, ShapeJoin, Store, TRUE,
 };
 
 fn utf16(text: &str) -> Vec<u16> {
@@ -891,6 +891,114 @@ fn applies_a_function_as_tlcs_search_of_its_domain_does() {
         failed > 100 && found > 1_000,
         "{failed} failed, {found} found"
     );
+}
+
+// A function over few keys, of integers, strings and model values in every mix, or a tuple, or a set
+// or a tuple of such.
+fn generate_function(store: &mut Store, random: &mut Random, depth: u32) -> Option<Id> {
+    let texts = ["a", "b"].map(|text| str(store, text));
+    let models = ["m1", "m2", "A_x", "B_z"].map(|name| store.model(&utf16(name)));
+    let numbers = ints(store, &[0, 1, 2, 3, 4]);
+    let inner = store.tuple_of(&numbers[1..2]);
+    let set = store.set_of(&numbers[1..2]).unwrap();
+    let value = |store: &mut Store, random: &mut Random| {
+        if depth > 0 && random.next(2) == 0 {
+            return generate_function(store, random, depth - 1);
+        }
+        Some([numbers[1], numbers[2], models[0], models[2], texts[0]][random.next(5) as usize])
+    };
+    let kind = random.next(8);
+    let length = 1 + random.next(3) as usize;
+    let mut keys = Vec::new();
+    let mut values = Vec::new();
+    for _ in 0..length {
+        let pool: &[Id] = match (kind, random.next(2)) {
+            (0 | 1, _) | (2 | 3, 0) => &numbers,
+            (3 | 4, _) | (5, 0) => &texts,
+            (6, 0) => &[inner, set],
+            _ => &models,
+        };
+        let key = pool[random.next(pool.len() as u64) as usize];
+        if !keys.contains(&key) {
+            keys.push(key);
+            values.push(value(store, random)?);
+        }
+    }
+    match random.next(6) {
+        0 => Some(store.tuple_of(&values)),
+        1 if depth > 0 => store.set_of(&values).ok(),
+        _ => store.function_of(&keys, &values).ok(),
+    }
+}
+
+// Values whose shapes join compare and are equal or not without failing, each with each.
+#[test]
+fn compares_values_whose_shapes_join() {
+    let mut store = Store::new();
+    rank(&mut store, &["a", "b", "m1", "m2", "A_x", "B_z"]);
+    let mut random = Random(0x2f6e2b1);
+    let (mut joined, mut mixed) = (0, 0);
+    for _ in 0..if cfg!(miri) { 300 } else { 200_000 } {
+        let mut join = ShapeJoin::default();
+        let mut values = Vec::new();
+        for _ in 0..2 + random.next(2) {
+            if let Some(value) = generate_function(&mut store, &mut random, 1) {
+                store.join_shape(&mut join, value);
+                values.push(value);
+            }
+        }
+        if !join.is_comparable() {
+            continue;
+        }
+        joined += 1;
+        let tuples = values
+            .iter()
+            .filter(|&&value| store.kind_of(value) == KIND_TUPLE)
+            .count();
+        mixed += usize::from(tuples > 0 && tuples < values.len());
+        for &left in &values {
+            for &right in &values {
+                let order = store.compare(left, right);
+                assert!(order.is_ok(), "{left} and {right}: {order:?}");
+                assert_eq!(store.equals(left, right), Ok(left == right));
+                assert_eq!(order == Ok(0), left == right);
+            }
+        }
+    }
+    assert!(
+        cfg!(miri) || joined > 1_000 && mixed > 200,
+        "{joined} joined, {mixed} mixed"
+    );
+}
+
+#[test]
+fn joins_the_shapes_of_a_tuple_and_a_function_over_integers() {
+    let mut store = Store::new();
+    rank(&mut store, &["a", "m"]);
+    let numbers = ints(&mut store, &[1, 2, 5]);
+    let (text, model) = (str(&mut store, "a"), store.model(&utf16("m")));
+    let pair = store.tuple_of(&numbers[..2]);
+    let by_int = store.function_of(&numbers[2..], &numbers[..1]).unwrap();
+    let mut by = |keys: &[Id]| store.function_of(keys, &numbers[..keys.len()]).unwrap();
+    let by_text_or_model = by(&[model, text]);
+    let by_int_or_model = by(&[model, numbers[1]]);
+    let (by_model, record) = (by(&[model]), by(&[text]));
+    let mut is_joined = |values: &[Id]| {
+        let mut join = ShapeJoin::default();
+        for &value in values {
+            store.join_shape(&mut join, value);
+        }
+        join.is_comparable()
+    };
+    assert!(is_joined(&[pair, by_int]));
+    assert!(is_joined(&[by_int, pair]));
+    assert!(is_joined(&[by_text_or_model, by_model]));
+    assert!(!is_joined(&[by_int_or_model]));
+    for other in [by_text_or_model, by_model, record] {
+        assert!(!is_joined(&[pair, other]));
+        assert!(!is_joined(&[by_int, pair, other]));
+    }
+    assert!(!is_joined(&[record, by_text_or_model]));
 }
 
 // A string ranked after the order is frozen, as ToString ranks one in a search, compares only
