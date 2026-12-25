@@ -153,6 +153,13 @@ fn reports_coverage_of_a_violation_and_its_lazy_sets_as_tlc() {
 }
 
 #[test]
+fn reports_the_definitions_of_a_let_in_tlc_order() {
+    // LETs of 8, 9, 11, 13, 17, 18 and 19 definitions, around the 8th and the 17th, at which the
+    // Hashtable SANY holds them in grows.
+    assert_as_tlc("Lets");
+}
+
+#[test]
 fn reports_coverage_of_a_deadlock_as_tlc() {
     assert_as_tlc("Stuck");
 }
