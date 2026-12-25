@@ -2,11 +2,12 @@
 //! actions that steer parsing or set the `expecting` message, as `src/sany/parse-error.ts`
 //! writes them.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::OnceCell;
 use std::rc::Rc;
 
-use super::lexer::{Token, get_kind};
+use crate::hash::FastMap;
+
+use super::lexer::{Token, get_kind, get_kind_name};
 use super::{
     Action, Exit, Frame, Grammar, KindSet, Node, Predicate, Production, Repeat, StackElement,
     State, UNBOUNDED_AMOUNT, Unit, create_node, is_looser, reduce_postfix, reduce_stack,
@@ -65,10 +66,24 @@ fn predicate(semantic: impl Fn(&mut State) -> bool + 'static) -> Predicate {
 
 struct Builder {
     units: Vec<Unit>,
-    productions: HashMap<&'static str, Production>,
+    productions: Vec<Production>,
+    indexes: FastMap<&'static str, usize>,
 }
 
 impl Builder {
+    /// The index of a production, which may be called before it is defined.
+    fn get_index(&mut self, name: &'static str) -> usize {
+        *self.indexes.entry(name).or_insert_with(|| {
+            self.productions.push(Production {
+                name,
+                message: None,
+                body: None,
+                exit: None,
+            });
+            self.productions.len() - 1
+        })
+    }
+
     fn add(&mut self, unit: Unit) -> usize {
         self.units.push(unit);
         self.units.len() - 1
@@ -79,7 +94,10 @@ impl Builder {
             Part::Unit(unit) => unit,
             Part::Name(name) => match name.strip_prefix('<') {
                 Some(kind) => self.tokens([get_kind(kind.trim_end_matches('>'))]),
-                None => self.add(Unit::Call(name)),
+                None => {
+                    let production = self.get_index(name);
+                    self.add(Unit::Call(production))
+                }
             },
         }
     }
@@ -116,7 +134,7 @@ impl Builder {
 
     fn expect(&mut self, expecting: &'static str) -> usize {
         self.action(move |state| {
-            state.expecting = expecting.to_owned();
+            state.expecting = expecting;
             None
         })
     }
@@ -156,47 +174,42 @@ impl Builder {
         exit: Option<Exit>,
     ) {
         let body = self.sequence(parts);
-        self.productions.insert(
+        let index = self.get_index(name);
+        self.productions[index] = Production {
             name,
-            Production {
-                message,
-                body,
-                exit,
-            },
-        );
+            message,
+            body: Some(body),
+            exit,
+        };
     }
 }
 
-fn get_kind_range(first: &str, last: &str) -> std::ops::RangeInclusive<usize> {
-    get_kind(first)..=get_kind(last)
-}
-
 fn is_operator_kind(kind: usize) -> bool {
-    get_kind_range("op_57", "op_119").contains(&kind)
+    (kind!("op_57")..=kind!("op_119")).contains(&kind)
 }
 
 fn is_infix_kind(kind: usize) -> bool {
-    get_kind_range("op_1", "op_119").contains(&kind)
+    (kind!("op_1")..=kind!("op_119")).contains(&kind)
 }
 
 fn is_postfix_kind(kind: usize) -> bool {
-    get_kind_range("op_57", "op_70").contains(&kind)
+    (kind!("op_57")..=kind!("op_70")).contains(&kind)
 }
 
 fn is_field_name_kind(kind: usize) -> bool {
-    get_kind_range("ACTION", "EXCEPT").contains(&kind)
-        || kind == get_kind("EXTENDS")
-        || get_kind_range("IF", "SF").contains(&kind)
-        || kind == get_kind("STATE")
-        || get_kind_range("THEN", "WITH").contains(&kind)
-        || kind == get_kind("US")
-        || get_kind_range("op_112", "op_116").contains(&kind)
+    (kind!("ACTION")..=kind!("EXCEPT")).contains(&kind)
+        || kind == kind!("EXTENDS")
+        || (kind!("IF")..=kind!("SF")).contains(&kind)
+        || kind == kind!("STATE")
+        || (kind!("THEN")..=kind!("WITH")).contains(&kind)
+        || kind == kind!("US")
+        || (kind!("op_112")..=kind!("op_116")).contains(&kind)
 }
 
 fn set_field_name(state: &mut State) {
     let token = state.get_token(1);
     if is_field_name_kind(state.kind(token)) {
-        state.tokens[token].kind = get_kind("IDENTIFIER");
+        state.tokens[token].kind = kind!("IDENTIFIER");
     }
 }
 
@@ -204,9 +217,9 @@ fn set_field_name(state: &mut State) {
 /// definition. It reverses the links of the tokens it walks over, so that `next` leads back
 /// toward the definition's start, and restores them when done.
 fn belch_def(state: &mut State) {
-    let stops = ["EOF", "THEOREM", "PROPOSITION", "ASSUMPTION", "END_MODULE"].map(get_kind);
+    let stops = ["EOF", "THEOREM", "PROPOSITION", "ASSUMPTION", "END_MODULE"];
     let is_kind = |state: &State, token: usize, names: &[&str]| {
-        names.iter().any(|name| state.kind(token) == get_kind(name))
+        names.contains(&get_kind_name(state.kind(token)))
     };
     let next_of = |state: &State, token: usize| state.tokens[token].next;
     let mut previous: Option<usize> = Some(state.token);
@@ -214,9 +227,7 @@ fn belch_def(state: &mut State) {
     state.tokens[state.token].next = None;
     let mut next = state.get_next(current);
     state.tokens[current].next = previous;
-    while !stops.contains(&state.kind(next))
-        && !is_kind(state, current, &["THEOREM", "PROPOSITION"])
-    {
+    while !is_kind(state, next, &stops) && !is_kind(state, current, &["THEOREM", "PROPOSITION"]) {
         if is_kind(state, current, &["DEF"]) {
             let mut head = previous;
             if let Some(start) = head {
@@ -238,21 +249,20 @@ fn belch_def(state: &mut State) {
                     }
                     head = match next_of(state, at) {
                         None => None,
-                        Some(back) if state.kind(back) == get_kind("IDENTIFIER") => Some(back),
+                        Some(back) if state.kind(back) == kind!("IDENTIFIER") => Some(back),
                         Some(_) => Some(at),
                     };
-                } else if state.kind(start) == get_kind("IDENTIFIER") {
+                } else if state.kind(start) == kind!("IDENTIFIER") {
                     let operator = next_of(state, start);
                     if let Some(operator) = operator
                         && is_operator_kind(state.kind(operator))
                         && !is_postfix_kind(state.kind(operator))
                         && (!is_infix_kind(state.kind(operator))
                             || next_of(state, operator)
-                                .is_some_and(|back| state.kind(back) == get_kind("IDENTIFIER")))
+                                .is_some_and(|back| state.kind(back) == kind!("IDENTIFIER")))
                     {
                         let after = next_of(state, operator);
-                        head = if after
-                            .is_some_and(|back| state.kind(back) == get_kind("SUBSTITUTE"))
+                        head = if after.is_some_and(|back| state.kind(back) == kind!("SUBSTITUTE"))
                         {
                             previous
                         } else if is_infix_kind(state.kind(operator)) {
@@ -266,12 +276,12 @@ fn belch_def(state: &mut State) {
                 }
             }
             if let Some(head) = head
-                && next_of(state, head).is_none_or(|back| state.kind(back) != get_kind("DEFBREAK"))
+                && next_of(state, head).is_none_or(|back| state.kind(back) != kind!("DEFBREAK"))
             {
                 let token = &state.tokens[head];
                 let inserted = Token {
-                    kind: get_kind("DEFBREAK"),
-                    image: "Beginning of definition".to_owned(),
+                    kind: kind!("DEFBREAK"),
+                    image: "Beginning of definition".into(),
                     begin_line: token.begin_line,
                     begin_column: token.begin_column,
                     next: token.next,
@@ -298,35 +308,35 @@ fn belch_def(state: &mut State) {
 
 fn match_fcn_const(state: &mut State) -> bool {
     let mut token = state.get_token(1);
-    if state.kind(token) == get_kind("LAB") {
+    if state.kind(token) == kind!("LAB") {
         let mut depth = 1;
         while depth != 0 {
             token = state.get_next(token);
-            if state.kind(token) == get_kind("LAB") {
+            if state.kind(token) == kind!("LAB") {
                 depth += 1;
             }
-            if state.kind(token) == get_kind("RAB") {
+            if state.kind(token) == kind!("RAB") {
                 depth -= 1;
             }
-            if state.kind(token) == get_kind("EOF") {
+            if state.kind(token) == kind!("EOF") {
                 return false;
             }
         }
         let after = state.get_next(token);
-        return state.kind(after) == get_kind("IN");
+        return state.kind(after) == kind!("IN");
     }
-    if state.kind(token) != get_kind("IDENTIFIER") {
+    if state.kind(token) != kind!("IDENTIFIER") {
         return false;
     }
     token = state.get_next(token);
-    while state.kind(token) == get_kind("COMMA") {
+    while state.kind(token) == kind!("COMMA") {
         token = state.get_next(token);
-        if state.kind(token) != get_kind("IDENTIFIER") {
+        if state.kind(token) != kind!("IDENTIFIER") {
             return false;
         }
         token = state.get_next(token);
     }
-    state.kind(token) == get_kind("IN")
+    state.kind(token) == kind!("IN")
 }
 
 fn get_image_unit(state: &State, token: usize, index: usize) -> Option<u16> {
@@ -513,7 +523,7 @@ fn check_step_level(builder: &mut Builder, problem: &'static str) -> usize {
 
 fn set_field_name_expecting(builder: &mut Builder, expecting: &'static str) -> usize {
     builder.action(move |state| {
-        state.expecting = expecting.to_owned();
+        state.expecting = expecting;
         set_field_name(state);
         None
     })
@@ -540,16 +550,16 @@ fn prefix_operator(builder: &mut Builder) -> usize {
 
 fn nonexp_prefix_operator(builder: &mut Builder) -> usize {
     let mut all = kinds(PREFIX_OPERATOR_KINDS);
-    all.push(get_kind("op_76"));
+    all.push(kind!("op_76"));
     builder.tokens(all)
 }
 
 fn infix_operator(builder: &mut Builder) -> usize {
-    builder.tokens(get_kind_range("op_1", "op_119"))
+    builder.tokens(kind!("op_1")..=kind!("op_119"))
 }
 
 fn postfix_operator(builder: &mut Builder) -> usize {
-    builder.tokens(get_kind_range("op_57", "op_70"))
+    builder.tokens(kind!("op_57")..=kind!("op_70"))
 }
 
 fn step_start(builder: &mut Builder) -> usize {
@@ -597,8 +607,8 @@ fn get_assume_tla_nextem(b: &mut Builder) -> usize {
         state.is_next_kind(&["ASSUME", "BOXASSUME"]) || {
             let second = state.get_token(2);
             let third = state.get_token(3);
-            state.kind(second) == get_kind("COLONCOLON")
-                && [get_kind("ASSUME"), get_kind("BOXASSUME")].contains(&state.kind(third))
+            state.kind(second) == kind!("COLONCOLON")
+                && [kind!("ASSUME"), kind!("BOXASSUME")].contains(&state.kind(third))
         }
     });
     let assume_prove = seq!(b; lookahead, "AssumeProve");
@@ -616,7 +626,7 @@ fn definition(b: &mut Builder, expecting: &'static str, mut parts: Vec<Part>) ->
     let expect = b.expect("==");
     let belch = b.action(move |state| {
         belch_def(state);
-        state.expecting = expecting.to_owned();
+        state.expecting = expecting;
         None
     });
     parts.extend(parts![expect, "<DEF>", belch]);
@@ -638,7 +648,8 @@ fn exit(run: impl Fn(&mut Frame, &mut State) -> Option<String> + 'static) -> Opt
 pub(super) fn create_grammar() -> Grammar {
     let mut builder = Builder {
         units: Vec::new(),
-        productions: HashMap::new(),
+        productions: Vec::new(),
+        indexes: FastMap::default(),
     };
     let b = &mut builder;
 
@@ -680,9 +691,9 @@ pub(super) fn create_grammar() -> Grammar {
     let field = set_field_name_expecting(b, "Identifier");
     let name = b.action(|state| {
         if state.module_name.is_none() {
-            state.module_name = Some(state.tokens[state.token].image.clone());
+            state.module_name = Some(state.tokens[state.token].image.to_string());
         }
-        state.expecting = "----".to_owned();
+        state.expecting = "----";
         None
     });
     b.production(
@@ -718,7 +729,7 @@ pub(super) fn create_grammar() -> Grammar {
     let l6 = b.lookahead_semantic(|state| {
         (state.is_next_kind(&["USE"]) && {
             let second = state.get_token(2);
-            state.kind(second) != get_kind("ONLY")
+            state.kind(second) != kind!("ONLY")
         }) || state.is_next_kind(&["HIDE"])
     });
     let use_or_hide = seq!(b; l6, "UseOrHideOrBy");
@@ -1004,7 +1015,7 @@ pub(super) fn create_grammar() -> Grammar {
     let name = optional!(b; l1, defbreak, "Identifier", e2, "<DEF>");
     let belch_expecting = b.action(|state| {
         belch_def(state);
-        state.expecting = "Expression".to_owned();
+        state.expecting = "Expression";
         None
     });
     b.production(
@@ -1110,7 +1121,7 @@ pub(super) fn create_grammar() -> Grammar {
     let l1 = b.lookahead_semantic(|state| {
         state.is_next_kind(&["BY"]) || {
             let second = state.get_token(2);
-            state.kind(second) == get_kind("BY")
+            state.kind(second) == kind!("BY")
         }
     });
     let by = seq!(b; l1, "UseOrHideOrBy");
@@ -1122,7 +1133,7 @@ pub(super) fn create_grammar() -> Grammar {
     let proof_keyword = optional!(b; l3, "<PROOF>");
     let l4 = b.lookahead_semantic(|state| {
         let second = state.get_token(2);
-        state.kind(second) != get_kind("QED")
+        state.kind(second) != kind!("QED")
     });
     let e1 = b.expect("a proof step");
     let steps = zero_or_more!(b; l4, "Step", e1);
@@ -1158,8 +1169,7 @@ pub(super) fn create_grammar() -> Grammar {
             "comma, DEF, or [.]"
         } else {
             "comma, DEF, or proof step"
-        }
-        .to_owned();
+        };
         None
     });
     let rest = zero_or_more!(b; "<COMMA>", e2, item2, after);
@@ -1173,15 +1183,14 @@ pub(super) fn create_grammar() -> Grammar {
             "comma or [.]"
         } else {
             "comma or proof step"
-        }
-        .to_owned();
+        };
         None
     });
     let rest = zero_or_more!(b; "<COMMA>", e4, item4, after);
     let definitions = optional!(b; "<DF>", e3, item3, rest);
     let end = b.action(|state| {
         if state.is_terminal_proof {
-            state.expecting = "[.]".to_owned();
+            state.expecting = "[.]";
         }
         None
     });
@@ -1527,11 +1536,11 @@ pub(super) fn create_grammar() -> Grammar {
         let l1 = b.lookahead_semantic(|state| {
             let second = state.get_token(2);
             let first = state.get_token(1);
-            state.kind(second) == get_kind("MAPTO") && is_field_name_kind(state.kind(first))
+            state.kind(second) == kind!("MAPTO") && is_field_name_kind(state.kind(first))
         });
         let rename = b.action(|state| {
             let token = state.get_token(1);
-            state.tokens[token].kind = get_kind("IDENTIFIER");
+            state.tokens[token].kind = kind!("IDENTIFIER");
             None
         });
         let rest = zero_or_more!(b; "<COMMA>", "FieldVal");
@@ -1625,7 +1634,7 @@ pub(super) fn create_grammar() -> Grammar {
     let arguments = optional!(b; l1, "OpArgs");
     let bang = seq!(b; "<BANG>", "NoOpExtension");
     let hook = b.action(|state| {
-        state.is_fairness_hooked = state.kind(state.token) == get_kind("RBR");
+        state.is_fairness_hooked = state.kind(state.token) == kind!("RBR");
         None
     });
     let after = choice!(b; bang, hook);
@@ -1693,7 +1702,7 @@ pub(super) fn create_grammar() -> Grammar {
     let l1 = b.lookahead_semantic(|state| {
         state.is_case_separator() && {
             let second = state.get_token(2);
-            state.kind(second) != get_kind("OTHER")
+            state.kind(second) != kind!("OTHER")
         }
     });
     let arms = zero_or_more!(b; l1, "<CASESEP>", "CaseArm");
@@ -2062,9 +2071,12 @@ pub(super) fn create_grammar() -> Grammar {
     );
     b.production("OpenStart", None, parts![start], None);
 
+    let start = b.get_index("CompilationUnit");
     Grammar {
+        analyses: builder.units.iter().map(|_| OnceCell::new()).collect(),
+        checks: builder.units.iter().map(|_| OnceCell::new()).collect(),
         units: builder.units,
         productions: builder.productions,
-        analyses: RefCell::new(HashMap::new()),
+        start,
     }
 }

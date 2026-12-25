@@ -220,6 +220,9 @@ fn keep(path: &Path, on_disk: bool) -> std::io::Result<()> {
         if on_disk {
             return keep_large_file(path);
         }
+        if metadata.len() > MOST_IN_MEMORY && keep_large_file(path).is_ok() {
+            return Ok(());
+        }
     }
     let (path, before) = match std::fs::read(path) {
         Ok(bytes) => (path.to_path_buf(), Some((bytes, std::fs::metadata(path)?))),
@@ -233,6 +236,9 @@ fn keep(path: &Path, on_disk: bool) -> std::io::Result<()> {
     journal.lock().push(Before::File(path, before));
     Ok(())
 }
+
+/// The longest file whose bytes are kept in memory, where the disk has room for a longer one's.
+pub const MOST_IN_MEMORY: u64 = 64 << 20;
 
 struct Backup(PathBuf);
 
@@ -260,6 +266,7 @@ pub fn keep_large_file(path: &Path) -> std::io::Result<()> {
         };
         let backup = Backup(backup);
         std::io::copy(&mut source, &mut copy)?;
+        copy.set_modified(source.metadata()?.modified()?)?;
         journal
             .lock()
             .push(Before::LargeFile(path.to_owned(), backup));
@@ -582,7 +589,8 @@ pub fn restore(mark: Mark) -> Vec<Unrestored> {
             Some(Before::LargeFile(path, backup)) => {
                 let result = std::fs::File::open(&backup.0).and_then(|mut saved| {
                     let mut file = std::fs::File::create(&path)?;
-                    std::io::copy(&mut saved, &mut file).map(|_| ())
+                    std::io::copy(&mut saved, &mut file)?;
+                    file.set_modified(saved.metadata()?.modified()?)
                 });
                 (path, result)
             }
@@ -707,6 +715,28 @@ mod tests {
         }
         assert!(restore(mark).is_empty());
         assert_eq!(std::fs::read(&file).unwrap(), b"original");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn keeps_a_long_file_on_disk() {
+        let directory = directory("long");
+        let path = directory.join("dump");
+        let long = std::fs::File::create(&path).unwrap();
+        long.set_len(MOST_IN_MEMORY + 1).unwrap();
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        long.set_modified(modified).unwrap();
+        let mark = mark();
+        keep_file(&path).unwrap();
+        assert!(matches!(
+            mark.journal.lock().befores.last(),
+            Some(Before::LargeFile(..))
+        ));
+        std::fs::write(&path, "written").unwrap();
+        assert!(restore(mark).is_empty());
+        let restored = std::fs::metadata(&path).unwrap();
+        assert_eq!(restored.len(), MOST_IN_MEMORY + 1);
+        assert_eq!(restored.modified().unwrap(), modified);
         std::fs::remove_dir_all(directory).unwrap();
     }
 

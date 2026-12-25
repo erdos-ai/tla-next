@@ -7,7 +7,7 @@ use common::workload;
 use tla_values::combinations::Combinations;
 use tla_values::store::{
     Bail, EMPTY_SET, EMPTY_TUPLE, FALSE, INTERVAL_KEYS, Id, KIND_INT, KIND_SET, KIND_TUPLE,
-    MANY_SETS, RECORD_KEYS, ShapeJoin, Store, TRUE,
+    MANY_KEYS, MANY_SETS, RECORD_KEYS, ShapeJoin, Store, TRUE,
 };
 
 fn utf16(text: &str) -> Vec<u16> {
@@ -1212,6 +1212,7 @@ fn merges_functions_as_a_search_and_a_sort_do() {
             continue;
         };
         merged += 1;
+        assert!((store.size_of(left) + store.size_of(right)) as usize >= MANY_KEYS);
         let (mut keys, mut values) = (Vec::new(), Vec::new());
         for index in 0..store.size_of(left) {
             keys.push(store.get_key(left, index));

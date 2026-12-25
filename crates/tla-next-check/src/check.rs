@@ -94,11 +94,12 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
     };
     // The JVM takes more options from these variables. A system property set there is one TLC
     // reads as it would from the command line, which the binary models only there.
+    let is_zone_given = launch.java.time_zone.is_some();
     for variable in crate::front::JVM_OPTION_VARIABLES {
         let Some(options) = output.host.get_variable(variable) else {
             continue;
         };
-        for option in options.split_whitespace() {
+        for option in crate::args::split_java_options(&options) {
             let Some(property) = option.strip_prefix("-D") else {
                 continue;
             };
@@ -116,6 +117,12 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
                     .get_or_insert_with(|| name.into());
             }
             launch.java.properties.push(name.into());
+            // The JVM reads _JAVA_OPTIONS after the command line, and the others before it.
+            if name == crate::args::TIME_ZONE_PROPERTY
+                && (variable == "_JAVA_OPTIONS" || !is_zone_given)
+            {
+                launch.java.time_zone = Some(crate::args::get_value(property).into());
+            }
         }
     }
     // Without -Dtla-ts.tlc, the jar on the class path picks the TLC to reproduce.
@@ -451,6 +458,7 @@ pub(crate) fn check_parsed(
         let check = |staged: &mut Output<'_>| {
             let _tokens = tla_front::lexer::SharedTokens::start();
             let mut printer = Printer::new(parsed.has("-tool"), !parsed.has("-nowarning"), staged);
+            printer.set_time_zone(java);
             printer.is_distributed_safety = parsed.distributed;
             printer.suppressed = parsed.get_codes("-suppressMessages");
             printer.as_errors = parsed.get_codes("-messagesAsErrors");
@@ -1141,7 +1149,9 @@ impl Reporter for Relay<'_> {
         // TLC waits for a byte of its standard input after the prompt TLCSet("pause", TRUE)
         // prints (`System.in.read`), and goes on at its end.
         if prints.is_pause_prompt {
-            let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1]);
+            while std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1])
+                .is_err_and(|error| crate::host::wait_for_input(&error))
+            {}
         }
     }
 
@@ -1922,7 +1932,7 @@ fn make_metadir(
             _ => "states".into(),
         },
     };
-    let name = crate::time::format_metadir_date(started, printer.host.zone());
+    let name = crate::time::format_metadir_date(started, printer.zone());
     let run = platform.join(&root, &name);
     let run = match platform {
         Platform::Unix => tla_values::java_file_path(&run),
@@ -2157,10 +2167,10 @@ fn check_spec(
             {
                 return print_unopenable_dump(printer, java, &path);
             }
-            const KEPT_DUMP_BYTES: u64 = 64 << 20;
             if printer.host.has_direct_file_access() {
-                let large = std::fs::metadata(file)
-                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() > KEPT_DUMP_BYTES);
+                let large = std::fs::metadata(file).is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.len() > tla_values::written::MOST_IN_MEMORY
+                });
                 let kept = !large && (printer.host.keep_file(file) || discards_writes(file));
                 if !kept {
                     if fails_to_open_for_writing(printer.host, file) {
@@ -3401,8 +3411,11 @@ fn check_spec(
             crate::transaction::start_interactive_output();
             printer.flush();
             let debugger = debugging.session.debugger.clone();
-            let server =
-                tla_dap::server::serve(debugging.listener, debugger.clone(), std::io::stdout());
+            let server = tla_dap::server::serve(
+                debugging.listener,
+                debugger.clone(),
+                crate::stream::stdout(),
+            );
             printer.debugger = Some(debugger);
             (Some(server), Some(Arc::new(debugging.session)))
         }
@@ -4340,7 +4353,11 @@ fn check_spec(
                 depth: counts.depth,
             };
             let unwitnessed = possible.iter().position(|&count| count <= 0);
+            let accepted = violation
+                .as_ref()
+                .filter(|stop| matches!(stop.kind, ViolationKind::Accepted { .. }));
             if rejected_postcondition.is_none()
+                && accepted.is_none()
                 && unwitnessed.is_some()
                 && (liveness.is_some() || dfid.is_some() || is_continued)
             {
@@ -4356,15 +4373,30 @@ fn check_spec(
                     matches!(liveness.verdict, Verdict::Lasso { .. }) && !is_liveness_off;
                 let is_accepted = matches!(liveness.verdict, Verdict::Accepted { .. });
                 if let Some(violation) = violation.filter(|_| is_lasso || is_accepted) {
+                    if is_accepted && workers > 1 && violation.counts.is_raced {
+                        return report_not_native(printer, "a stop several workers race to");
+                    }
                     if rejected_postcondition.is_some() {
                         return report_not_native(
                             printer,
                             "a POSTCONDITION TLC rejects on a temporal counterexample",
                         );
                     }
+                    let (possible, statistics) = if is_accepted {
+                        let counts = &violation.counts;
+                        let statistics = Statistics {
+                            generated: counts.generated,
+                            distinct: counts.distinct,
+                            queued: counts.queued,
+                            depth: counts.depth,
+                        };
+                        (&violation.possible, statistics)
+                    } else {
+                        (&possible, statistics)
+                    };
                     let run = postcondition_run(
                         &ir,
-                        Some(&possible),
+                        Some(possible),
                         &statistics,
                         postcondition_initial(&counts),
                         start,
@@ -6388,10 +6420,7 @@ pub(crate) fn print_violation(
     let mut unwritten = None;
     for file in &trace.dumped {
         if !is_unplaced(file) {
-            if !printer
-                .host
-                .write_file(Path::new(&file.path), &file.bytes, false)
-            {
+            if !crate::host::replace_file(printer.host, Path::new(&file.path), &file.bytes) {
                 return Ok(report_not_native(
                     printer,
                     "-dumpTrace into a file it can't write",
@@ -6411,7 +6440,7 @@ pub(crate) fn print_violation(
             return Err("-teSpecOutDir into a directory that isn't there");
         }
         let path = Path::new(&file.path);
-        if printer.host.write_file(path, &file.bytes, false) {
+        if crate::host::replace_file(printer.host, path, &file.bytes) {
             continue;
         }
         let Some(reason) = printer.host.open_failure(path, true) else {
@@ -7587,6 +7616,21 @@ IsSimpleCycle(S, r) ==
         let (four, threads) = get_found(&ir, &settings(4));
         assert_eq!(four, one);
         assert!(threads > 1);
+    }
+
+    #[test]
+    fn memoizes_a_recursion_of_six_parameters_with_an_except() {
+        let ir = lower(
+            "Twice",
+            "---- MODULE Twice ----\nEXTENDS Integers\nVARIABLE x\nRECURSIVE Sum(_, _, _, _, _, _)\nSum(n, f, a, b, c, d) ==\n  IF n = 0 THEN f[1] + a + b + c + d\n  ELSE LET g == [f EXCEPT ![1] = (@ + n) % 7]\n       IN Sum(n - 1, g, a, b, c, d) + Sum(n - 1, g, a, b, c, d)\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == Sum(16, [i \\in 1..2 |-> x], 1, 2, 3, x) # -1\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        assert!(ir.model.is_warning_enabled);
+        let settings = Settings {
+            test_evaluations: Some(3 * 17),
+            ..Settings::default()
+        };
+        get_found(&ir, &settings);
     }
 
     fn get_found_on_threads(name: &str, body: &str, config: &str) -> (String, String, usize) {

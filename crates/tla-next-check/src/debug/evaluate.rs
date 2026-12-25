@@ -21,6 +21,7 @@ use tla_values::transfer::{EncodedStates, StateEncoder, decode_states};
 use tla_values::{Id, Store};
 
 use crate::front::insert_before_module_end;
+use crate::host::decode_text;
 use crate::stack::on_search_stack;
 
 use super::value::variable;
@@ -36,7 +37,7 @@ pub struct Sources {
 impl Sources {
     pub fn read(path: &str, directories: &[String], config: &str, appended: &str) -> Self {
         let path = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
-        let source = std::fs::read_to_string(&path).unwrap_or_default();
+        let source = std::fs::read(&path).map(decode_text).unwrap_or_default();
         let source = if appended.is_empty() {
             source
         } else {
@@ -84,7 +85,7 @@ impl Sources {
                             .find_map(|p| {
                                 Some((
                                     std::path::absolute(&p).ok()?,
-                                    std::fs::read_to_string(p).ok()?,
+                                    std::fs::read(p).ok().map(decode_text)?,
                                 ))
                             })
                         {

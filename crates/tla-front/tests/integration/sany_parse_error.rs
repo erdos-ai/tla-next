@@ -640,7 +640,7 @@ fn reports_nothing_for_a_module_whose_error_sany_finds_after_parsing() {
 }
 
 #[test]
-fn the_parser_rejects_the_bracketed_forms_that_sany_rejects() {
+fn the_parser_rejects_the_forms_that_sany_looks_ahead_in_another_way() {
     let rejected = [
         "{<<1, 2>> \\in S}",
         "{<<1, 2>> \\in S : TRUE}",
@@ -667,7 +667,24 @@ fn the_parser_rejects_the_bracketed_forms_that_sany_rejects() {
         "/\\ r.\n k = 1\n     /\\ a",
         "1\n\"LOCAL\" y == 42",
         "1\n----\n MODULE In ----\n====",
+        "1\n----MODULEy == 2",
         "1\n---- MODULE In ----\n====\n====\n` \"x",
+        "LET I == INSTANCE N WITH c <- LET f[a \\in LET g == 1 IN {g}] == 1 IN f[1] IN I!d",
+        "1\nh[a \\in LET g == 1 IN {g}] == 1",
+        "1\nTHEOREM ASSUME = PROVE TRUE",
+        "1\nTHEOREM T == ASSUME $, TRUE PROVE TRUE",
+        "1\nLEMMA ASSUME \\in PROVE TRUE",
+        "1\nTHEOREM ASSUME SUBSET PROVE TRUE",
+        "1\nTHEOREM ASSUME = ! a PROVE b",
+        "1\nTHEOREM ASSUME = . a PROVE b",
+        "[]PROVED",
+        "TRUE /\\ []ASSUMED",
+        "a -|- b",
+        "a!\"<<\"",
+        "a!\">>\"",
+        "a!\":\"",
+        "a!\"@\"",
+        "/\\ a\n     \"/\\\\\" b",
     ];
     for text in rejected {
         let source = format!("---- MODULE M ----\nx == {text}\n====\n");
@@ -677,9 +694,16 @@ fn the_parser_rejects_the_bracketed_forms_that_sany_rejects() {
             "the parser accepts {text}"
         );
     }
+    let source = "---- MODULEA ----\n---- MODULE M ----\nx == 1\n====\n";
+    assert!(parse_error(source).is_some());
+    assert!(parse_sany_module(source, None, TlcVersion::Master).is_err());
+    // SANY takes the first of these for the root module.
+    let source = "---- MODULEA ----\nx == 1\n====\n---- MODULE M ----\ny == 2\n====\n";
+    assert_eq!(parse_error(source), None);
+    assert!(parse_sany_module(source, None, TlcVersion::Master).is_err());
 
     let tokens: Vec<&str> = "<< << >> >> >>_v { { } } \\in \\in : , , a b S 1 [1] [b]_c f[ ] ' \
-        \\cup = /\\ \\o ( ) @ TRUE \"<<\" a.b \\A|c|\\in|S|: ~ |-> |"
+        \\cup = /\\ \\o ( ) @ TRUE \"<<\" a.b \\A|c|\\in|S|: ~ |-> | [] [] ! . -|- PROVED ASSUMED \"/\\\\\""
         .split_ascii_whitespace()
         .collect();
     let starts = [
@@ -707,6 +731,31 @@ fn the_parser_rejects_the_bracketed_forms_that_sany_rejects() {
         "]_a",
         "] == 1",
     ];
+    let around = [
+        (
+            "1\nI == INSTANCE N WITH c <- LET f [ a \\in LET g == 1 IN",
+            "] == 1 IN f[1]",
+        ),
+        (
+            "1\nI == INSTANCE N WITH c <- LET f [ a \\in",
+            "] == 1 IN f[1]",
+        ),
+        ("1\nTHEOREM ASSUME", "PROVE TRUE"),
+        ("1\nTHEOREM ASSUME =", "a PROVE TRUE"),
+        ("1\nTHEOREM T == ASSUME", ", TRUE PROVE TRUE"),
+        (
+            "1\nTHEOREM TRUE\n<1> SUFFICES ASSUME TRUE ,",
+            "PROVE TRUE\n<1> QED",
+        ),
+    ];
+    let preludes = [
+        "",
+        "",
+        "",
+        "---- MODULEA ----\n",
+        "---- a MODULE ----\n",
+        "x -----\n",
+    ];
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut draw = |count: usize| {
         state ^= state << 13;
@@ -716,7 +765,13 @@ fn the_parser_rejects_the_bracketed_forms_that_sany_rejects() {
     };
     let mut accepted = 0;
     for _ in 0..100_000 {
-        let mut words = vec!["---- MODULE M ----\nx ==", starts[draw(starts.len())]];
+        let (start, end) = if draw(3) == 0 {
+            around[draw(around.len())]
+        } else {
+            (starts[draw(starts.len())], ends[draw(ends.len())])
+        };
+        let prelude = preludes[draw(preludes.len())];
+        let mut words = vec![prelude, "---- MODULE M ----\nx ==", start];
         for _ in 0..draw(7) {
             words.push(match tokens[draw(tokens.len())] {
                 "\\A|c|\\in|S|:" => "\\A c \\in S :",
@@ -724,9 +779,9 @@ fn the_parser_rejects_the_bracketed_forms_that_sany_rejects() {
                 token => token,
             });
         }
-        words.push(ends[draw(ends.len())]);
+        words.push(end);
         words.push("\n====\n");
-        let source = words.join(" ");
+        let source = words.join(" ").trim_start().to_owned();
         if parse_sany_module(&source, None, TlcVersion::Master).is_ok() {
             accepted += 1;
             assert_eq!(parse_error(&source), None, "{source}");

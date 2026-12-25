@@ -1397,6 +1397,8 @@ struct Graph {
     initial_counts: Vec<u64>,
     reals: Option<Vec<Id>>,
     diameters: Vec<u32>,
+    // The counts of the _POSSIBLE predicates once each state was expanded, one after another.
+    possible: Vec<i64>,
     partial: Option<usize>,
     stopped: Option<u64>,
 }
@@ -1854,7 +1856,7 @@ struct Search<'r, T, E = Dense> {
     trace_lists: Vec<Id>,
     is_continued: bool,
     reports_debug_states: bool,
-    debug_trace: Vec<Vec<Id>>,
+    debug_trace: Arc<[Vec<Id>]>,
     debug_generated: Vec<Vec<Id>>,
     is_dfid: bool,
     startup: Option<Vec<Id>>,
@@ -1940,7 +1942,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
             trace_lists: Vec::new(),
             is_continued: false,
             reports_debug_states: false,
-            debug_trace: Vec::new(),
+            debug_trace: Arc::default(),
             debug_generated: Vec::new(),
             is_dfid: false,
             startup: None,
@@ -2152,7 +2154,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
         }
         if let Some(debugger) = machine.debugger() {
             self.debug_generated.push(machine.current().to_vec());
-            debugger.state(&machine.store, machine.current(), &[]);
+            debugger.state(&machine.live(), machine.current(), &[]);
         }
         let one = machine.store.int(1)?;
         machine.set_slot(LEVEL_SLOT, one);
@@ -2384,7 +2386,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
             && !machine.next().contains(&UNASSIGNED)
         {
             self.debug_generated.push(machine.next().to_vec());
-            debugger.state(&machine.store, machine.next(), &self.debug_trace);
+            debugger.state(&machine.live(), machine.next(), &self.debug_trace);
         }
         if !self.is_pipelined {
             return self.check_successor(machine, context, None);
@@ -2995,8 +2997,8 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
         self.expanding_fingerprint = fingerprint.unwrap_or(0);
         if let Some(debugger) = machine.debugger() {
             self.debug_generated.clear();
-            self.debug_trace = self.states.path(self.expanding);
-            debugger.trace(&machine.store, &self.debug_trace);
+            self.debug_trace = self.states.path(self.expanding).into();
+            debugger.trace(&machine.live(), Arc::clone(&self.debug_trace));
         }
         if self.is_trace_kept {
             self.keep_trace(machine);
@@ -3012,6 +3014,7 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
             self.is_print_race_tracked && self.states.count() > self.expanding + 1;
         machine.is_worker_evaluating = self.is_print_race_tracked;
         self.set_expanded_current(machine);
+        machine.begin_evaluation();
         let generation = machine.begin_generation(false);
         let count = self.states.count();
         self.set_counts(machine, count, count.saturating_sub(self.expanding + 1), 1)?;
@@ -3144,7 +3147,7 @@ impl<T: Reached, E: Entries> Search<'_, T, E> {
             }
         }
         if let Some(debugger) = machine.debugger() {
-            debugger.generated(&machine.store, Some(&self.current), &self.debug_generated);
+            debugger.generated(&machine.live(), Some(&self.current), &self.debug_generated);
             if debugger.is_terminated() {
                 return Ok(());
             }
@@ -6591,7 +6594,6 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     // it in the order it first evaluates each expression), or anything prints, draws or reads or
     // sets TLC's registers: a helper machine has none of the search's registers or generator.
     let atom_threads = if is_ranking
-        || is_warning
         || is_printing_on
         || is_lambda_built
         || is_tlc_cache_used
@@ -6857,9 +6859,14 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     is_enabled_exact,
                     is_next_taken,
                     partial: graph.partial,
-                    pieces: graph.pieces.as_ref().map(|pieces| {
-                        (&pieces[..edge_count * graph.piece_width], graph.piece_width)
-                    }),
+                    // The search may not reach a piece of an action from each state.
+                    pieces: graph
+                        .pieces
+                        .as_ref()
+                        .filter(|_| !machine.watching_atom_warnings)
+                        .map(|pieces| {
+                            (&pieces[..edge_count * graph.piece_width], graph.piece_width)
+                        }),
                     levels: levels.as_deref(),
                     known: (!machine.collecting_atom_warnings)
                         .then_some(&search.states.atom_answers),
@@ -6879,6 +6886,8 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         // TLC evaluates the atoms on a state's steps once it added every successor of the state
         // to its fingerprints (`Worker.doNextCheckLiveness`).
         machine.is_successor_seen = Some(true);
+        // What the search printed and hasn't reported yet is none of the atoms' own.
+        let printed = std::mem::take(&mut machine.output);
         let answered = answer_atoms(
             machine,
             &live,
@@ -6898,6 +6907,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 })
                 .collect::<Vec<_>>(),
         );
+        machine.output.splice(0..0, printed);
         machine.is_successor_seen = None;
         (machine.is_print_raced, machine.is_worker_evaluating) = outer;
         answered
@@ -6969,6 +6979,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         search.reporter.initial_states_started();
         machine.assigned_shapes = context.assigned_shapes();
         machine.is_before_initial_state = true;
+        machine.begin_evaluation();
         let generation = machine.begin_generation(true);
         if settings.dfid.is_some() {
             let result = search.dfid_init(&mut machine, &context, &mut dfid_initial_count);
@@ -7070,7 +7081,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         if let Some(debugger) = machine.debugger()
             && !search.debug_generated.is_empty()
         {
-            debugger.generated(&machine.store, None, &search.debug_generated);
+            debugger.generated(&machine.live(), None, &search.debug_generated);
         }
         drop(generation);
         // Where TLCSet("exit", TRUE) ran as TLC computed the initial states, it computes them all,
@@ -7525,6 +7536,21 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 periodic_lasso = Some((tables, liveness, expanded));
                 Err(Bail(PERIODIC_LASSO))
             };
+        let mut check_acceptance =
+            |machine: &mut Machine<'_>, search: &Search<'_, States>| -> Outcome<()> {
+                let expanded = search.expanding;
+                if accepts_at.is_none_or(|states| expanded < states) {
+                    return Ok(());
+                }
+                accepts_at = Some(expanded.saturating_mul(ACCEPTANCE_CHECK_GROWTH));
+                let count = search.states.count();
+                let tables = graph_tables(machine, search, expanded, count, None, None, None)
+                    .map_err(Bail)?;
+                match accepted_at(model, &context, search, &tables, expanded, count) {
+                    Some(Some(Verdict::Accepted { .. })) => Err(Bail(ACCEPTED_EARLY)),
+                    _ => Ok(()),
+                }
+            };
         search.expanding = 0;
         if is_exit_initial {
             if search.graph.is_some() || online.is_some() {
@@ -7814,6 +7840,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     if search.reporter.is_cancelled() {
                         return Err(Bail(CANCELLED));
                     }
+                    check_acceptance(&mut machine, &search)?;
                     if is_periodic {
                         check_periodically(&mut machine, &mut search)?;
                     }
@@ -7837,18 +7864,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             if Some(expanding) == settings.stop_at {
                 return Err(Bail("stopped where TLA_NEXT_STOP_AT asked"));
             }
-            if accepts_at.is_some_and(|states| expanding >= states) {
-                accepts_at = Some(expanding.saturating_mul(ACCEPTANCE_CHECK_GROWTH));
-                let count = search.states.count();
-                let tables =
-                    graph_tables(&mut machine, &search, expanding, count, None, None, None)
-                        .map_err(Bail)?;
-                if let Some(Some(Verdict::Accepted { .. })) =
-                    accepted_at(model, &context, &search, &tables, expanding, count)
-                {
-                    return Err(Bail(ACCEPTED_EARLY));
-                }
-            }
+            check_acceptance(&mut machine, &search)?;
             if is_graph_bounded.get() && search.states.count() > MAXIMUM_GRAPH_STATES {
                 return Err(Bail(GRAPH_TOO_LARGE));
             }
@@ -7972,6 +7988,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 graph.new_counts.push(search.new_states as u32);
                 graph.edge_offsets.push(graph.edges.len() as u32);
                 graph.diameters.push(search.depth.max(1) as u32);
+                graph.possible.extend_from_slice(&search.possible);
             }
             out_degrees[(search.new_states as usize).min(OUT_DEGREE_BUCKETS - 1)] += 1;
             if search.chain_expansions == expanding
@@ -8478,17 +8495,35 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         && !context.diameter_atoms.contains(&true)
                         && !context.level_atoms.contains(&true);
                     let (tables, liveness) = loop {
-                        machine.collecting_atom_warnings = collect_warnings;
-                        let tables = graph_tables(
-                            &mut machine,
-                            &search,
-                            count,
-                            count,
-                            reals.as_ref(),
-                            Some(search.depth.max(1) as u32),
-                            None,
-                        );
-                        machine.collecting_atom_warnings = false;
+                        let last_diameter = Some(search.depth.max(1) as u32);
+                        let answer = |machine: &mut Machine<'_>| {
+                            graph_tables(
+                                machine,
+                                &search,
+                                count,
+                                count,
+                                reals.as_ref(),
+                                last_diameter,
+                                None,
+                            )
+                        };
+                        machine.watching_atom_warnings = collect_warnings
+                            && search.warned.is_empty()
+                            && !machine.has_atom_warned
+                            && settings.recover.is_none()
+                            && settings.distributed.is_none()
+                            && settings.dfid.is_none();
+                        let watched = machine.watching_atom_warnings.then(|| answer(&mut machine));
+                        machine.watching_atom_warnings = false;
+                        let tables = match watched {
+                            Some(tables) if !machine.has_atom_warned => tables,
+                            _ => {
+                                machine.collecting_atom_warnings = collect_warnings;
+                                let tables = answer(&mut machine);
+                                machine.collecting_atom_warnings = false;
+                                tables
+                            }
+                        };
                         let tables = match tables {
                             Ok(tables) => tables,
                             Err(reason) => {
@@ -9235,8 +9270,14 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             || is_deadlock
                                 && !unanswered.is_initial
                                 && unanswered.state as usize == search.expanding;
+                        // TLC prints what the stopping expansion did before the atom that fails
+                        // there, and doesn't get so far where one fails at a state before.
+                        let output = std::mem::take(&mut machine.output);
                         let failure = atom_failure(&mut machine, &context, &search, unanswered);
                         machine.output.clear();
+                        if unanswered.state as usize == search.expanding {
+                            machine.output = output;
+                        }
                         match failure {
                             Some(Ok(_)) if !is_stopped => None,
                             Some(Err(bail)) if !is_engine_limit(bail.0) => Some(Some(unanswered)),
@@ -10231,13 +10272,25 @@ fn to_accepted(
             .sum::<u64>()
     };
     let distinct = initial_states.1 + sum(&graph.new_counts);
+    let queued = distinct - state as u64 - 1;
     let counts = StopCounts {
         generated: initial_states.0 + sum(&graph.successor_counts),
         distinct,
-        queued: distinct - state as u64 - 1,
+        queued,
         depth: u64::from(graph.diameters[state]),
+        // TLC's worker enqueues a state's successors before it adds the state to the behavior
+        // graphs (`Worker.run`), so its other workers go on with them as it stops. They enqueue the
+        // states of a level in any order as well, so the last one here may not be the last there:
+        // only the initial states, and levels of one state each, come in one order.
+        is_raced: machine.program.workers > 1
+            && (queued > 0
+                || state as u64 >= initial_states.1
+                    && !(initial_states.1 == 1
+                        && (1..=state).all(|at| search.states.parent(at) == Some(at as i32 - 1)))),
         ..StopCounts::default()
     };
+    let width = search.possible.len();
+    let possible = graph.possible[state * width..(state + 1) * width].to_vec();
     Some(Box::new(Violation {
         kind: ViolationKind::Accepted { violated },
         states: path
@@ -10254,7 +10307,7 @@ fn to_accepted(
         random: None,
         symmetry: None,
         registers: std::mem::take(&mut machine.registers),
-        possible: search.possible.clone(),
+        possible,
         fingerprints: ReplayFingerprints::default(),
         added: None,
         accepted: None,
@@ -10592,6 +10645,7 @@ fn run_next(
     machine.set_slot(LEVEL_SLOT, search.level_id);
     machine.set_slot(NEXT_LEVEL_SLOT, search.next_level_id);
     machine.set_next(&vec![UNASSIGNED; current.len()]);
+    machine.begin_evaluation();
     machine.reset_assigned();
     machine.seed_random(search.states.fingerprints.get(state));
     let mut successors: Vec<Vec<Id>> = Vec::new();
@@ -10617,9 +10671,8 @@ fn is_printed_past_initial(
     if is_printed || matches!(found.kind, ViolationKind::Deadlock { .. }) {
         return is_printed;
     }
-    let registers = std::mem::take(&mut machine.registers);
-    let _ = run_next(machine, context, search, search.expanding);
-    machine.registers = registers;
+    let _ =
+        machine.without_registers(|machine| run_next(machine, context, search, search.expanding));
     let is_late_printed = !machine.output.is_empty();
     machine.output.clear();
     is_late_printed
@@ -11827,6 +11880,42 @@ Inv == ~(x = 4 /\ y = 3)
         assert_eq!(small.0, None);
         assert_eq!(large, (Some(ACCEPTED_EARLY.to_string()), small.1.clone()));
         assert_eq!(endless, (Some(ACCEPTED_EARLY.to_string()), small.1));
+    }
+
+    #[test]
+    fn looks_for_an_accepting_node_between_shared_levels() {
+        let ir = lower_inline(
+            r"---- MODULE Wide ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 1 /\ y \in 0..99
+Next == x' = x + 1 /\ y' = y
+Spec == Init /\ [][Next]_<<x, y>>
+Stable == [](x > 1 => [](x > 2))
+====",
+            "SPECIFICATION Spec\nPROPERTY Stable\n",
+        );
+        let [one, four] = [1, 4].map(|threads| {
+            let settings = Settings {
+                threads,
+                minimum_shared_level: 1,
+                is_violation_reported: true,
+                handoff_on_stop: false,
+                ..Settings::default()
+            };
+            let outcome = crate::on_nesting_stack(|| search(&ir, &settings, &mut Quiet));
+            let SearchOutcome::Stopped {
+                reason,
+                violation: Some(violation),
+                ..
+            } = outcome
+            else {
+                panic!("{threads} threads: no violation");
+            };
+            assert_eq!(reason, ACCEPTED_EARLY);
+            (format_trace(&violation), violation.counts.distinct)
+        });
+        assert_eq!(four, one);
     }
 
     // An atom that reads the search answers a state otherwise once the search went on, so the

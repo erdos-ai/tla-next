@@ -2,12 +2,11 @@
 //! `checkSources(args, known, machine)` checks the spec the TLC command line `args` names as the
 //! binary does, reading its files from what JavaScript knows (`sources`), and returns one of:
 //!
-//! - `{ kind: "checked", exitCode, out, err, thrown, outcome, writes, files }`, what the binary
+//! - `{ kind: "checked", exitCode, out, err, thrown, outcome, files }`, what the binary
 //!   prints to stdout and stderr, its exit code, what the check found where it searched, as the
 //!   library reports it (`get_outcome`), or else, where it stopped before it searched, the error the
-//!   library throws (`get_thrown`), each file the library's check wrote, in order, as
-//!   `{ path, bytes, isAppended }`, and the operations on the files tlapm's command line held back
-//!   until its run ended, in the order JavaScript applies them (`files.rs`);
+//!   library throws (`get_thrown`), and what the check wrote, made, moved and removed, in the order
+//!   JavaScript applies it (`files.rs`);
 //! - `{ kind: "needed", keys }`, what the check reads that isn't known yet (`sources`). It asks for
 //!   everything before it searches or proves, so a round never does either; tlapm's command line
 //!   learns whether the history's new directory, named by the time, is there from the history's
@@ -27,7 +26,7 @@
 //! `machine` gives what TLC's banner and dates describe, and what the
 //! check may use of it:
 //! `[system, release, arch, cores, memoryMegabytes, pid, now, zone, variables, isLibrary]`, with
-//! `now` in milliseconds since the epoch, `zone` a POSIX TZ rule, `variables` the environment's
+//! `now` in milliseconds since the epoch, `zone` a POSIX TZ rule or empty for the system's zone, `variables` the environment's
 //! `[name, value]` pairs the check reads, and `isLibrary` whether the library's check runs it: the
 //! library answers for files itself, so the Json module's operators don't touch the machine's, and
 //! it reads each printed state's plain data, which the CLI doesn't, so only it has the check write
@@ -50,12 +49,14 @@ use tla_next_check::{
     Output, Thrown, is_directory_there,
 };
 
-use crate::files::{get_journal, parse_entries};
+use crate::files::{Change, get_changes, parse_entries};
 use crate::hooks::HookResult;
 use crate::sources::{Sources, get_strings, get_text};
 use crate::value::HostValue;
 
 const NOT_NATIVE: &str = "tla-next: not native yet: ";
+
+const ZONE_PATH: &str = "realpath:/etc/localtime";
 
 struct SourcesHost {
     sources: Sources,
@@ -65,8 +66,7 @@ struct SourcesHost {
     zone: Zone,
     variables: Vec<(String, String)>,
     is_library: bool,
-    writes: RefCell<Vec<(String, Vec<u8>, bool)>>,
-    files: RefCell<Vec<FileOperation>>,
+    files: RefCell<Vec<Change>>,
 }
 
 impl SourcesHost {
@@ -74,8 +74,36 @@ impl SourcesHost {
         self.get(format!("writable:{}", path.display())).is_some()
     }
 
+    /// Whether the check moves the file at the path away before it writes one there, so that whether
+    /// that file can be written no longer matters.
+    fn is_moved(&self, path: &Path) -> bool {
+        self.files.borrow().iter().any(|change| {
+            matches!(change, Change::Operation(FileOperation::Rename(from, _)) if from == path)
+        })
+    }
+
     fn get(&self, key: String) -> Option<String> {
         self.sources.get(key)
+    }
+
+    /// The zone's id from what JavaScript answered alone, as WebAssembly must take it. It can't
+    /// look for another zone's file than UTC's or GMT's.
+    fn get_answered_zone_id(&self) -> Option<String> {
+        let sources = &self.sources;
+        let variable = sources.get_answered("variable:TZ");
+        tla_next_check::zone::read_id(variable, sources.get_answered(ZONE_PATH)).or_else(|| {
+            if sources.is_answered_absent(ZONE_PATH) && self.zone.is_utc() {
+                return Some("GMT".to_owned());
+            }
+            let local = sources.get_answered_bytes("bytes:/etc/localtime")?;
+            ["UTC", "GMT"]
+                .into_iter()
+                .find(|id| {
+                    let key = format!("bytes:/usr/share/zoneinfo/{id}");
+                    sources.get_answered_bytes(&key) == Some(local)
+                })
+                .map(str::to_owned)
+        })
     }
 }
 
@@ -142,7 +170,7 @@ impl Host for SourcesHost {
         if self.is_library {
             return self.get(format!("text:{}", path.display()));
         }
-        Some(String::from_utf8_lossy(&self.read_bytes(path)?).into_owned())
+        self.read_bytes(path).map(tla_next_check::decode_text)
     }
 
     fn read_bytes(&self, path: &Path) -> Option<Vec<u8>> {
@@ -168,7 +196,8 @@ impl Host for SourcesHost {
     }
 
     fn apply(&self, operation: &FileOperation) -> bool {
-        self.files.borrow_mut().push(operation.clone());
+        let change = Change::Operation(operation.clone());
+        self.files.borrow_mut().push(change);
         true
     }
 
@@ -251,6 +280,18 @@ impl Host for SourcesHost {
         &self.zone
     }
 
+    fn zone_id(&self) -> Option<String> {
+        if self.is_library {
+            return self.zone.is_utc().then(|| "UTC".to_owned());
+        }
+        if !cfg!(unix) && self.platform() == Platform::Unix {
+            return self.get_answered_zone_id();
+        }
+        let variable = self.sources.get_answered("variable:TZ");
+        let link = self.sources.get_answered(ZONE_PATH);
+        tla_next_check::zone::get_id(variable, link, &self.zone)
+    }
+
     fn machine(&self) -> &Machine {
         &self.machine
     }
@@ -277,13 +318,13 @@ impl Host for SourcesHost {
     }
 
     fn write_file(&self, path: &Path, bytes: &[u8], is_appended: bool) -> bool {
-        let is_written = self.is_library || self.is_writable(path);
+        let is_written = self.is_library || self.is_moved(path) || self.is_writable(path);
         if is_written {
-            self.writes.borrow_mut().push((
-                path.display().to_string(),
-                bytes.to_vec(),
+            self.files.borrow_mut().push(Change::Write {
+                path: path.to_path_buf(),
+                bytes: bytes.to_vec(),
                 is_appended,
-            ));
+            });
         }
         is_written
     }
@@ -380,10 +421,12 @@ fn parse_check_input(arguments: &[HostValue]) -> Result<(Vec<String>, SourcesHos
         },
         now: UNIX_EPOCH + Duration::from_millis(get_number(now, "now")? as u64),
         started: Instant::now(),
-        zone: parse_rule(&get_text(zone, "the zone")?).map_or(Zone::UTC, Zone::from_rule),
+        zone: match &*get_text(zone, "the zone")? {
+            "" => Zone::local(),
+            rule => parse_rule(rule).map_or(Zone::UTC, Zone::from_rule),
+        },
         variables,
         is_library,
-        writes: RefCell::default(),
         files: RefCell::default(),
     };
     Ok((args, host))
@@ -428,23 +471,7 @@ fn check(args: Vec<String>, host: SourcesHost) -> HookResult {
         ("err", HostValue::text(&err)),
         ("thrown", get_thrown(&outcome)),
         ("outcome", get_outcome(outcome)),
-        (
-            "writes",
-            HostValue::Array(
-                host.writes
-                    .take()
-                    .into_iter()
-                    .map(|(path, bytes, is_appended)| {
-                        HostValue::Object(vec![
-                            ("path", HostValue::text(&path)),
-                            ("bytes", HostValue::Uint8s(bytes)),
-                            ("isAppended", HostValue::Bool(is_appended)),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ),
-        ("files", get_journal(&host.files.borrow())),
+        ("files", get_changes(host.files.take())),
     ]))
 }
 
@@ -599,13 +626,21 @@ mod tests {
             zone: Zone::UTC,
             variables: Vec::new(),
             is_library: false,
-            writes: RefCell::default(),
             files: RefCell::default(),
         };
         let first = host.now();
         std::thread::sleep(Duration::from_millis(5));
         assert!(host.now() > first && first >= UNIX_EPOCH);
     }
+    #[test]
+    fn writes_where_a_file_it_cannot_write_was_moved_away() {
+        let host = host(&[], Vec::new(), false);
+        let path = Path::new("P.tla");
+        assert!(host.apply(&FileOperation::Rename(path.into(), "P.old".into())));
+        assert!(host.write_file(path, b"x", false));
+        assert!(!host.write_file(Path::new("P.old"), b"x", false));
+    }
+
     #[test]
     fn parent_runtime_is_modeled_but_for_a_java_launch_on_the_cli() {
         use tla_front::model::ParentRuntime;
@@ -622,6 +657,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_cli_knows_the_zone_it_was_told_and_asks_for_none() {
+        let localtime = (
+            "realpath:/etc/localtime",
+            "/usr/share/zoneinfo/America/New_York",
+        );
+        for (known, is_library, id) in [
+            (&[localtime][..], false, Some("America/New_York")),
+            (&[localtime, ("variable:TZ", "GMT")], false, Some("GMT")),
+            (&[localtime], true, Some("UTC")),
+        ] {
+            let host = host(known, Vec::new(), is_library);
+            assert_eq!(host.zone_id().as_deref(), id);
+            assert!(!host.sources.has_needed());
+        }
+    }
+
+    #[test]
+    fn webassembly_knows_a_copy_of_utcs_file_from_what_it_was_told() {
+        let bytes = |key: &str, bytes: &[u8]| {
+            HostValue::Array(vec![
+                HostValue::text(key),
+                HostValue::Uint8s(bytes.to_vec()),
+            ])
+        };
+        for (local, id) in [(b"utc", Some("UTC")), (b"gmt", Some("GMT")), (b"wet", None)] {
+            let mut host = host(&[], Vec::new(), false);
+            host.sources = Sources::new(&HostValue::Array(vec![
+                HostValue::Array(vec![
+                    HostValue::text(ZONE_PATH),
+                    HostValue::text("/etc/localtime"),
+                ]),
+                bytes("bytes:/etc/localtime", local),
+                bytes("bytes:/usr/share/zoneinfo/UTC", b"utc"),
+                bytes("bytes:/usr/share/zoneinfo/GMT", b"gmt"),
+            ]))
+            .expect("the sources");
+            assert_eq!(host.get_answered_zone_id().as_deref(), id);
+        }
+        let mut host = host(&[], Vec::new(), false);
+        host.sources = Sources::new(&HostValue::Array(vec![HostValue::Array(vec![
+            HostValue::text(ZONE_PATH),
+            HostValue::Undefined,
+        ])]))
+        .expect("the sources");
+        assert_eq!(host.get_answered_zone_id().as_deref(), Some("GMT"));
     }
 
     #[test]
@@ -677,7 +760,6 @@ mod tests {
             zone: Zone::UTC,
             variables,
             is_library,
-            writes: RefCell::default(),
             files: RefCell::default(),
         }
     }

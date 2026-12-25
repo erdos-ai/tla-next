@@ -435,7 +435,7 @@ pub fn is_js_whitespace(character: char) -> bool {
 }
 
 /// The npm parser accepts tabs before MODULE.
-fn find_module_header(source: &str, allow_tabs: bool) -> Option<usize> {
+fn find_module_header(source: &str, allow_tabs: bool, is_prefix_taken: bool) -> Option<usize> {
     let bytes = source.as_bytes();
     let mut index = 0;
     while let Some(offset) = source[index..].find("----") {
@@ -444,16 +444,23 @@ fn find_module_header(source: &str, allow_tabs: bool) -> Option<usize> {
         let module = skip_bytes(bytes, dashes_end, |byte| {
             byte == b' ' || (allow_tabs && byte == b'\t')
         });
-        if source[module..].starts_with("MODULE")
-            && !bytes
+        if source[module..].starts_with("MODULE") {
+            let is_word_end = !bytes
                 .get(module + 6)
-                .is_some_and(|byte| is_identifier_byte(*byte))
-        {
-            return Some(start);
+                .is_some_and(|byte| is_identifier_byte(*byte));
+            if is_word_end || is_prefix_taken {
+                return Some(start);
+            }
         }
         index = dashes_end;
     }
     None
+}
+
+/// Whether SANY starts the module before this lexer does: its token for `---- MODULE` takes the
+/// start of a longer word, as in `---- MODULEA ----`.
+pub(crate) fn has_earlier_header(source: &str) -> bool {
+    find_module_header(source, false, true) != find_module_header(source, false, false)
 }
 
 fn get_width_after(width: u32, character: Option<char>) -> u32 {
@@ -793,11 +800,12 @@ pub fn tokenize_library(source: &str) -> Result<Vec<Token>, SyntaxError> {
 }
 
 fn tokenize_text(source: &str, allow_header_tabs: bool) -> Result<Vec<Token>, SyntaxError> {
-    let header = find_module_header(source, allow_header_tabs).ok_or_else(|| SyntaxError {
-        message: "Expected a module header such as ---- MODULE Name ----".to_string(),
-        failure: None,
-        sany: None,
-    })?;
+    let header =
+        find_module_header(source, allow_header_tabs, false).ok_or_else(|| SyntaxError {
+            message: "Expected a module header such as ---- MODULE Name ----".to_string(),
+            failure: None,
+            sany: None,
+        })?;
     let prefix = &source[..header];
     let line_start = prefix.rfind('\n').map_or(0, |newline| newline + 1);
     let mut lexer = Lexer {
