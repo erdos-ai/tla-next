@@ -32,9 +32,26 @@ fn grow(array: &mut Vec<i32>, index: usize) {
     array.resize(length, 0);
 }
 
+#[derive(Clone, Debug)]
+enum Step {
+    Check(Expr, bool),
+    Save(usize),
+    Args {
+        expr: Expr,
+        index: usize,
+        polarity: bool,
+        any: bool,
+    },
+    WhenTrue(Expr, bool),
+    IffElse(Expr, Expr, bool),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Checker {
     bindings: Vec<EnodeId>,
+    todo: Vec<Step>,
+    frames: Vec<(Expr, usize)>,
+    args: Vec<EnodeId>,
     stamp: i32,
     check_stamps: Vec<i32>,
     check_results: Vec<i32>,
@@ -76,19 +93,8 @@ impl Checker {
             self.enode_stamps.fill(0);
             self.stamp = 1;
         }
-        enum Step {
-            Check(Expr, bool),
-            Save(usize),
-            Args {
-                expr: Expr,
-                index: usize,
-                polarity: bool,
-                any: bool,
-            },
-            WhenTrue(Expr, bool),
-            IffElse(Expr, Expr, bool),
-        }
-        let mut todo = vec![Step::Check(body, is_true)];
+        let mut todo = mem::take(&mut self.todo);
+        todo.push(Step::Check(body, is_true));
         let mut result = false;
         while let Some(step) = todo.pop() {
             let (expr, polarity) = match step {
@@ -221,6 +227,7 @@ impl Checker {
                 }
             }
         }
+        self.todo = todo;
         Ok(result)
     }
 
@@ -235,12 +242,12 @@ impl Checker {
 
     fn get_enode_eq_to(&mut self, context: &Context, mut expr: Expr) -> Option<EnodeId> {
         let m = &context.m;
-        let mut frames = Vec::new();
-        let mut args = Vec::new();
+        self.frames.clear();
+        self.args.clear();
         loop {
             let mut result = if m.kinds[expr as usize] == KIND_VAR {
                 let index = m.values[expr as usize] as usize;
-                self.bindings.iter().rev().nth(index).copied()
+                self.bindings.iter().nth_back(index).copied()
             } else if let Some(existing) = context.get_enode(expr)
                 && context.is_relevant(expr)
             {
@@ -250,28 +257,28 @@ impl Checker {
             } else if self.enode_stamps.get(expr as usize) == Some(&self.stamp) {
                 self.enode_results[expr as usize]
             } else {
-                frames.push((expr, args.len()));
+                self.frames.push((expr, self.args.len()));
                 expr = m.get_arg(expr, 0);
                 continue;
             };
 
             loop {
-                let Some(&(parent, start)) = frames.last() else {
+                let Some(&(parent, start)) = self.frames.last() else {
                     return result;
                 };
                 if let Some(node) = result {
-                    args.push(node);
-                    let next = args.len() - start;
+                    self.args.push(node);
+                    let next = self.args.len() - start;
                     if next < m.get_num_args(parent) {
                         expr = m.get_arg(parent, next);
                         break;
                     }
                     result = context
-                        .find_congruent(m.decls[parent as usize], &args[start..])
+                        .find_congruent(m.decls[parent as usize], &self.args[start..])
                         .filter(|node| context.is_relevant(context.node(*node).owner));
                 }
-                frames.pop();
-                args.truncate(start);
+                self.frames.pop();
+                self.args.truncate(start);
                 set_at(&mut self.enode_stamps, parent as usize, self.stamp, 0);
                 set_at(&mut self.enode_results, parent as usize, result, None);
             }

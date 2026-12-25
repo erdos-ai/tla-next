@@ -247,7 +247,7 @@ impl ThRewriterCfg {
         body: Expr,
         new_patterns: &[Expr],
     ) -> Result<Expr, SmtError> {
-        let data = m.get_quantifier(expr)?.clone();
+        let data = m.get_quantifier(expr)?;
         let is_negated = m.is_not(body);
         let junction = if is_negated { m.get_arg(body, 0) } else { body };
         let junction_op = if data.is_forall != is_negated {
@@ -272,8 +272,13 @@ impl ThRewriterCfg {
                 m.true_expr
             });
         }
+        let data = data.clone();
         let nested = if m.kinds[body as usize] == KIND_QUANTIFIER {
-            Some(m.get_quantifier(body)?.clone())
+            let nested = m.get_quantifier(body)?;
+            let is_merged = nested.is_forall == data.is_forall
+                && data.annotations().is_empty()
+                && nested.annotations().is_empty();
+            is_merged.then(|| nested.clone())
         } else {
             None
         };
@@ -284,11 +289,7 @@ impl ThRewriterCfg {
             }
         }
         let merged = match nested {
-            Some(nested)
-                if nested.is_forall == data.is_forall
-                    && data.annotations().is_empty()
-                    && nested.annotations().is_empty() =>
-            {
+            Some(nested) => {
                 let mut sorts = data.sorts.clone();
                 sorts.extend_from_slice(&nested.sorts);
                 let mut names = data.names.clone();
@@ -302,7 +303,7 @@ impl ThRewriterCfg {
                     ..data
                 })?
             }
-            _ => {
+            None => {
                 let mut data = data.with_annotations(self.substitute_patterns(m, &patterns)?);
                 data.body = body;
                 m.mk_quantifier(data)?
@@ -703,10 +704,12 @@ impl ThRewriterCfg {
     /// stably sorted by id.
     pub fn mk_or(&mut self, m: &mut AstManager, args: &[Expr]) -> Result<Expr, SmtError> {
         let is_nested = args.iter().any(|arg| m.get_op(*arg) == OP_OR);
+        let nested_args;
         let flat_args = if is_nested {
-            self.flatten_args(m, args, OP_OR)
+            nested_args = self.flatten_args(m, args, OP_OR);
+            &nested_args
         } else {
-            args.to_vec()
+            args
         };
         m.flat_literals.clear();
         for arg in flat_args.iter().copied() {
@@ -720,25 +723,37 @@ impl ThRewriterCfg {
                 return Ok(m.true_expr);
             }
         }
-        let mut result = m.flat_literals.list.clone();
+        let is_changed = is_nested || m.flat_literals.list.len() != flat_args.len();
+        let mut disjuncts = std::mem::take(&mut m.flat_literals.list);
+        let result = self.mk_flat_or(m, &mut disjuncts, is_changed);
+        m.flat_literals.list = disjuncts;
+        result
+    }
+
+    fn mk_flat_or(
+        &mut self,
+        m: &mut AstManager,
+        disjuncts: &mut [Expr],
+        is_changed: bool,
+    ) -> Result<Expr, SmtError> {
         if self.options.is_local_ctx
-            && result.len() > 1
+            && disjuncts.len() > 1
             && self.local_ctx_cost <= 10_000_000
-            && let Some(simplified) = self.local_ctx_simp(m, &result)?
+            && let Some(simplified) = self.local_ctx_simp(m, disjuncts)?
         {
             return Ok(simplified);
         }
         let mut is_out_of_order = false;
-        for index in 1..result.len() {
-            if is_ast_less(m, result[index], result[index - 1])? {
+        for index in 1..disjuncts.len() {
+            if is_ast_less(m, disjuncts[index], disjuncts[index - 1])? {
                 is_out_of_order = true;
                 break;
             }
         }
-        if is_nested || result.len() != flat_args.len() || is_out_of_order {
-            result.sort_by_key(|arg| m.ids[*arg as usize]);
+        if is_changed || is_out_of_order {
+            disjuncts.sort_by_key(|arg| m.ids[*arg as usize]);
         }
-        m.mk_or(&result)
+        m.mk_or(disjuncts)
     }
 
     fn mk_and_core(
@@ -790,12 +805,14 @@ impl ThRewriterCfg {
                 return Ok(m.false_expr);
             }
         }
-        let result = m.flat_literals.list.clone();
-        match result.len() {
+        let conjuncts = std::mem::take(&mut m.flat_literals.list);
+        let result = match conjuncts.len() {
             0 => Ok(m.true_expr),
-            1 => Ok(result[0]),
-            _ => m.mk_and(&result),
-        }
+            1 => Ok(conjuncts[0]),
+            _ => m.mk_and(&conjuncts),
+        };
+        m.flat_literals.list = conjuncts;
+        result
     }
 
     fn mk_and_as_or(

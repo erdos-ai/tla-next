@@ -108,12 +108,12 @@ impl Interpreter {
     }
 
     fn is_cgr(&mut self, context: &Context, instr: &Instruction) -> bool {
-        let mut args = Vec::with_capacity(instr.regs.len());
+        self.args.clear();
         for reg in &instr.regs {
             let Some(node) = self.get_register(*reg) else {
                 return false;
             };
-            args.push(context.root(node));
+            self.args.push(context.root(node));
         }
         let Some(first) = self.get_register(instr.reg) else {
             return false;
@@ -123,7 +123,7 @@ impl Interpreter {
             let enode = context.node(node);
             if enode.decl == instr.label
                 && enode.num_args() == instr.num_args
-                && args.iter().enumerate().all(|(index, arg)| {
+                && self.args.iter().enumerate().all(|(index, arg)| {
                     context.enode_arena.get_arg_root(node, index as u32) == *arg
                 })
             {
