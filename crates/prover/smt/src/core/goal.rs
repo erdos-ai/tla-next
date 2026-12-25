@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/tactic/goal.cpp), MIT license.
 
-use std::collections::HashSet;
+use prove_decide::IntSet;
 
 use crate::core::ast::{AstManager, Expr, OP_AND, OP_NOT, OP_OR, SORT_BOOL};
 use crate::core::ref_vector::RefVector;
@@ -154,8 +154,8 @@ impl Goal {
         }
         let mut negatives = RefVector::new();
         let mut positives = RefVector::new();
-        let mut negative_set = HashSet::new();
-        let mut positive_set = HashSet::new();
+        let mut negative_set = IntSet::default();
+        let mut positive_set = IntSet::default();
         let mut kept = 0;
         for (index, form) in self.forms.items.clone().into_iter().enumerate() {
             m.limit.check_time()?;

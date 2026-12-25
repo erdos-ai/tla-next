@@ -76,7 +76,7 @@ fn strip_parens(expression: &Expr) -> Result<Expr> {
 fn has_negative_index(expression: &Expr) -> bool {
     match &expression.core {
         ExprCore::Ix { index } => *index <= 0,
-        _ => get_children(expression).iter().any(has_negative_index),
+        _ => get_children(expression).into_iter().any(has_negative_index),
     }
 }
 
@@ -192,7 +192,7 @@ fn find_label(expression: &Expr, label: &str, context: &[Hyp]) -> Option<LabelMa
             }
             find_label(&sequent.active, label, &inner)
         }
-        _ => get_children(expression).iter().find_map(search),
+        _ => get_children(expression).into_iter().find_map(search),
     }
 }
 
@@ -1152,7 +1152,7 @@ mod tests {
         let debug = format!("{:?}", expression.core);
         let kind = debug.split([' ', '{', '(']).next().unwrap_or_default();
         let extra = get_extra(expression);
-        let children: Vec<String> = get_children(expression).iter().map(show).collect();
+        let children: Vec<String> = get_children(expression).into_iter().map(show).collect();
         format!(
             "{kind}{}{}{}{}",
             if extra.is_empty() {

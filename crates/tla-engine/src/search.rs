@@ -1369,6 +1369,7 @@ const ONLINE_LATE: &str = "a late node where the atoms use TLC's registers";
 const ONLINE_ACCEPTED: &str = "an accepting node where the atoms use TLC's registers";
 const NO_NEXT_STATE: &str = "initial states and no next-state relation";
 const GRAPH_TOO_LARGE: &str = "a state graph too large to keep";
+const ACCEPTED_EARLY: &str = "a state whose tableau node accepts every behavior";
 
 const ATOM_FAILED: &str = "an atom of the temporal properties that may fail to evaluate";
 
@@ -1376,6 +1377,12 @@ const OTHER_STEPS: &str = "the actions took other steps than the next-state rela
 const CANCELLED: &str = "the caller cancelled the search";
 
 const MAXIMUM_GRAPH_STATES: usize = 4_000_000;
+
+// How many states the search expands before it first looks for one whose tableau node accepts every
+// behavior, and by how much the graph grows from one look to the next: what the looks before
+// the last cost together stays under a seventh of it.
+const FIRST_ACCEPTANCE_CHECK: usize = 1 << 12;
+const ACCEPTANCE_CHECK_GROWTH: usize = 8;
 
 #[derive(Default)]
 struct Graph {
@@ -1627,10 +1634,9 @@ impl States {
     fn commit_parent(&mut self, shards: &crate::distributed::Coordinator) -> Outcome<()> {
         if !self.pending_puts.is_empty() {
             let committed = self.count() - self.pending_puts.len();
-            let admitted = self.fingerprints.range(0..committed);
             let batch = self.fingerprints.range(committed..self.count());
             let bits = shards
-                .put_fingerprints(&admitted, &batch)
+                .put_fingerprints(&(&self.fingerprints, committed), &batch)
                 .map_err(|_| remote::BAD_SHARD)?;
             if !bits.into_iter().all(|new| new) {
                 return Err(remote::BAD_SHARD);
@@ -1784,7 +1790,7 @@ impl Reached for States {
             return self.find(key, fingerprint);
         };
         let bits = shards
-            .put_fingerprints(&self.fingerprints.all(self.count()), &[fingerprint])
+            .put_fingerprints(&(&self.fingerprints, self.count()), &[fingerprint])
             .map_err(|_| remote::BAD_SHARD)?;
         self.admission(key, fingerprint, bits[0])
     }
@@ -1801,7 +1807,7 @@ impl Reached for States {
         let committed = self.count() - self.pending_puts.len();
         let seen = self.pending_puts.contains(&fingerprint)
             || shards
-                .contains_fingerprint(&self.fingerprints.range(0..committed), fingerprint)
+                .contains_fingerprint(&(&self.fingerprints, committed), fingerprint)
                 .map_err(|_| remote::BAD_SHARD)?;
         self.admission(key, fingerprint, !seen)
     }
@@ -2065,16 +2071,7 @@ impl<'r, T: Reached, E: Entries> Search<'r, T, E> {
         // Where the key is a VIEW, the state itself isn't fingerprinted, which would refuse it;
         // every state the search keeps is one the transfer encoding can write. A function the
         // engine keeps lazy where TLC applies it may reach any state.
-        if machine
-            .current()
-            .iter()
-            .any(|&value| machine.store.is_kept_lazy(value))
-            || (self.is_lambda_built || context.view.is_some())
-                && machine
-                    .current()
-                    .iter()
-                    .any(|&value| machine.store.holds_lazy_function(value))
-        {
+        if init::holds_lazy(machine, context, self.is_lambda_built) {
             return Err(LAZY_FUNCTION_HELD);
         }
         if self.states.key_width().is_none() {
@@ -3312,6 +3309,11 @@ impl Claims {
         }
     }
 
+    #[inline(always)]
+    fn touch(&self, fingerprint: u64) {
+        table::prefetch(&self.slots[home_slot(fingerprint, self.shift)]);
+    }
+
     fn claim(&self, fingerprint: u64) -> bool {
         if fingerprint == 0 {
             return true;
@@ -3405,6 +3407,10 @@ impl Reached for Candidates<'_> {
     #[inline(always)]
     fn touch(&self, fingerprint: u64) {
         self.before.set.touch(fingerprint);
+        self.seen.touch(fingerprint);
+        if let Some(claims) = self.claims {
+            claims.touch(fingerprint);
+        }
     }
 
     fn find(&mut self, key: &[Id], fingerprint: u64) -> Outcome<Result<u32, Slot>> {
@@ -6274,7 +6280,7 @@ fn save_checkpoint(
         || {
             if let Some(server) = server {
                 let name = crate::checkpoint::shard_name(&to.directory, model)?;
-                server.checkpoint_shards(&name, &states.fingerprints.all(states.count()))?;
+                server.checkpoint_shards(&name, &(&states.fingerprints, states.count()))?;
             }
             Ok(())
         },
@@ -6379,8 +6385,7 @@ fn ranked_store(ir: &Ir) -> Store {
     let ranked: Vec<Vec<u16>> = (0..ir.ranked_count)
         .map(|text| ir.get_text_units(text))
         .collect();
-    let mut store = Store::new();
-    store.reset(ranked.iter().map(Vec::as_slice));
+    let mut store = Store::ranked(ranked.iter().map(Vec::as_slice));
     store.freeze_string_order();
     store
 }
@@ -6636,7 +6641,6 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
         && !settings.handoff_on_stop
         && !is_picking
         && !is_printing_on
-        && !is_warning
         && !is_ranking
         && !is_lambda_built
         && !is_tlc_cache_used
@@ -6743,7 +6747,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             .collect();
         let property_terms: Vec<&[Term]> = properties.iter().map(Vec::as_slice).collect();
         let checker = tla_live::Online::new_with_spill(
-            &to_terms(&model.live_formula),
+            &context.live,
             &property_terms,
             settings.spill.as_ref(),
         );
@@ -6795,7 +6799,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 .as_ref()
                 .is_some_and(|joins| joins.iter().all(ShapeJoin::is_comparable));
         let is_next_taken = is_enabled_exact
-            && graph.partial.is_none()
+            && (graph.partial.is_none() || !is_warning)
             && !machine.is_membership_unsafe
             && is_comparable;
         let levels: Option<Vec<u32>> = context.level_atoms.contains(&true).then(|| {
@@ -6921,6 +6925,34 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     let mut periodic_time = Duration::ZERO;
     let mut test_live_check_at = settings.test_live_check_at.filter(|_| is_periodic);
     let is_graph_bounded = Cell::new(model.is_recording_graph && !is_periodic);
+    // TLC stops at the first state whose tableau node accepts every behavior as it adds the states
+    // to the behavior graphs (`LiveCheck#addNextState`), even under -lncheck final. The search looks
+    // for one as its graph grows where looking has no effect the run would show, and else once it
+    // ends.
+    let mut accepts_at = (settings.is_violation_reported
+        && model.is_recording_graph
+        && online.is_none()
+        && search.held.is_none()
+        && search.states.key_width.is_none()
+        && !is_symmetric
+        && !is_printing
+        && !is_warning
+        && !is_ranking
+        && !is_debugged
+        && !is_tlc_cache_used
+        && !uses_random
+        && !context.is_live_printing
+        && !context.is_live_search_read
+        && !context.diameter_atoms.contains(&true)
+        && !settings.is_live_checked
+        && !settings.is_continued
+        && !settings.is_dumped
+        && !settings.is_dot_dumped
+        && settings.state_log.is_none()
+        && settings.dfid.is_none()
+        && distributed.is_none()
+        && tla_live::may_accept(&context.live))
+    .then_some(FIRST_ACCEPTANCE_CHECK);
     let mut periodic_lasso: Option<(Vec<Table>, Liveness, usize)> = None;
     let mut checkpoint_declined: Option<&'static str> = None;
     let result = (|| -> Outcome<()> {
@@ -7072,7 +7104,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             let count = search.states.count();
             // TLC adds an initial state by testing the state predicates of the tableaux' initial
             // nodes, so only their atoms are answered.
-            let asked = tla_live::initially_read(&to_terms(&model.live_formula)).map(|read| {
+            let asked = tla_live::initially_read(&context.live).map(|read| {
                 let mut asked = vec![false; context.atoms.len()];
                 for atom in read {
                     if let Some(is_asked) = asked.get_mut(atom as usize) {
@@ -7092,7 +7124,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             )
             .map_err(Bail)?;
             if let Some(unanswered) = unanswered_at(
-                model,
+                &context.live,
                 &search,
                 &tables,
                 context
@@ -7108,7 +7140,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         .take_while(|&count| count < initial_states.0)
                         .all(|count| count < failing);
                 let replayed = replayed_unanswered(
-                    model,
+                    &context.live,
                     &search,
                     &tables,
                     context
@@ -7531,10 +7563,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 let name = crate::checkpoint::shard_name(directory, model_id)
                     .map_err(|_| remote::BAD_SHARD)?;
                 shards
-                    .recover_shards(
-                        &name,
-                        &search.states.fingerprints.all(search.states.count()),
-                    )
+                    .recover_shards(&name, &(&search.states.fingerprints, search.states.count()))
                     .map_err(|_| remote::BAD_SHARD)?;
                 search.states.shards = Some(shards.clone());
                 if !search.states.set.indexed() {
@@ -7814,6 +7843,18 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             checkpoint_possible.clone_from(&search.possible);
             if Some(expanding) == settings.stop_at {
                 return Err(Bail("stopped where TLA_NEXT_STOP_AT asked"));
+            }
+            if accepts_at.is_some_and(|states| expanding >= states) {
+                accepts_at = Some(expanding.saturating_mul(ACCEPTANCE_CHECK_GROWTH));
+                let count = search.states.count();
+                let tables =
+                    graph_tables(&mut machine, &search, expanding, count, None, None, None)
+                        .map_err(Bail)?;
+                if let Some(Some(Verdict::Accepted { .. })) =
+                    accepted_at(model, &context, &search, &tables, expanding, count)
+                {
+                    return Err(Bail(ACCEPTED_EARLY));
+                }
             }
             if is_graph_bounded.get() && search.states.count() > MAXIMUM_GRAPH_STATES {
                 return Err(Bail(GRAPH_TOO_LARGE));
@@ -8123,6 +8164,8 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
     {
         return SearchOutcome::Declined(reason.0.into());
     }
+    // Whether the search ends with what checking its whole graph found.
+    let mut is_graph_reported = false;
     let outcome = match result {
         Err(_)
             if settings.dfid.is_some()
@@ -8310,15 +8353,18 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
-            let checkpoint = graph_checkpoint(
-                &mut machine,
-                &search,
-                expanded,
-                count,
-                0,
-                tables,
-                search.possible.clone(),
-            );
+            is_graph_reported = true;
+            let checkpoint = settings.handoff_on_stop.then(|| {
+                Box::new(graph_checkpoint(
+                    &mut machine,
+                    &search,
+                    expanded,
+                    count,
+                    0,
+                    tables,
+                    search.possible.clone(),
+                ))
+            });
             let counts = Counts {
                 generated: search.generated,
                 distinct: count as u64,
@@ -8344,7 +8390,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             };
             SearchOutcome::Complete {
                 counts: Box::new(counts),
-                checkpoint: Some(Box::new(checkpoint)),
+                checkpoint,
                 liveness: Some(liveness),
                 lasso_actions,
                 violation,
@@ -8616,33 +8662,33 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             Printed::InitialStates(_) | Printed::Warning(_) => None,
                         })
                         .collect();
-                    let checkpoint = (liveness.verdict != Verdict::Holds
-                        || settings.is_live_checked)
-                        .then(|| {
-                            Box::new(graph_checkpoint(
-                                &mut machine,
-                                &search,
-                                count,
-                                count,
-                                0,
-                                tables
-                                    .into_iter()
-                                    .zip(&context.diameter_atoms)
-                                    .map(|(table, &is_diameter_read)| {
-                                        if !is_diameter_read {
-                                            return table;
-                                        }
-                                        Table {
-                                            answers: Vec::new(),
-                                            is_from_steps: false,
-                                            unknown: Some("TLCGet(\"diameter\")".into()),
-                                            prints: Vec::new(),
-                                        }
-                                    })
-                                    .collect(),
-                                search.possible.clone(),
-                            ))
-                        });
+                    is_graph_reported =
+                        liveness.verdict != Verdict::Holds || settings.is_live_checked;
+                    let checkpoint = (is_graph_reported && settings.handoff_on_stop).then(|| {
+                        Box::new(graph_checkpoint(
+                            &mut machine,
+                            &search,
+                            count,
+                            count,
+                            0,
+                            tables
+                                .into_iter()
+                                .zip(&context.diameter_atoms)
+                                .map(|(table, &is_diameter_read)| {
+                                    if !is_diameter_read {
+                                        return table;
+                                    }
+                                    Table {
+                                        answers: Vec::new(),
+                                        is_from_steps: false,
+                                        unknown: Some("TLCGet(\"diameter\")".into()),
+                                        prints: Vec::new(),
+                                    }
+                                })
+                                .collect(),
+                            search.possible.clone(),
+                        ))
+                    });
                     let lasso_actions = match &liveness.verdict {
                         Verdict::Lasso {
                             path, loop_start, ..
@@ -8844,7 +8890,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             if let Some(dot) = &search.dot {
                 dump_dot(&machine, search.reporter, dot);
             }
-            let checkpoint = if search.graph.is_none() && !settings.handoff_on_stop {
+            let checkpoint = if !settings.handoff_on_stop {
                 None
             } else if search.graph.is_none() {
                 let states = &search.states;
@@ -8965,6 +9011,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 )
                 && online.is_none()
                 && search.graph.is_some()
+                && tla_live::may_accept(&context.live)
             {
                 let expanding = search.expanding;
                 let count = search.states.count();
@@ -9121,8 +9168,11 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             .as_ref()
                             .is_none_or(|held| held.iter().all(|printed| printed.is_empty()));
                     machine.collecting_atom_warnings = collects_warnings;
+                    // What the stopping expansion printed isn't an atom's.
+                    let output = std::mem::take(&mut machine.output);
                     let tables =
                         graph_tables(&mut machine, &search, expanded, count, None, None, None).ok();
+                    machine.output = output;
                     machine.collecting_atom_warnings = false;
                     let mut is_warned = false;
                     if collects_warnings
@@ -9136,7 +9186,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             .map(|table| table.unknown.is_none().then_some(&table.answers[..]))
                             .collect();
                         let events = tla_live::added_events_with_spill(
-                            &to_terms(&model.live_formula),
+                            &context.live,
                             &tla_live::Graph {
                                 parents: &search.states.parents.all(count),
                                 edge_offsets: &graph.edge_offsets[..=expanded],
@@ -9189,7 +9239,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                         .filter(|_| is_followed || is_deadlock)
                         .and_then(|tables| {
                             unanswered_at(
-                                model,
+                                &context.live,
                                 &search,
                                 tables,
                                 context
@@ -9345,7 +9395,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 violation.accepted = stop_accepted;
             }
             if is_traced
-                && bail.0 == GRAPH_TOO_LARGE
+                && matches!(bail.0, GRAPH_TOO_LARGE | ACCEPTED_EARLY)
                 && online.is_none()
                 && !is_printing
                 && search.states.key_width.is_none()
@@ -9396,16 +9446,14 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             collisions,
             violation: None,
         },
-        SearchOutcome::Complete {
-            checkpoint: Some(_),
-            collisions,
-            ..
-        } if is_unordered => SearchOutcome::Stopped {
-            reason: "a graph with strings the search ranked".into(),
-            checkpoint: None,
-            collisions,
-            violation: None,
-        },
+        SearchOutcome::Complete { collisions, .. } if is_unordered && is_graph_reported => {
+            SearchOutcome::Stopped {
+                reason: "a graph with strings the search ranked".into(),
+                checkpoint: None,
+                collisions,
+                violation: None,
+            }
+        }
         SearchOutcome::Complete {
             counts,
             checkpoint,
@@ -9898,7 +9946,7 @@ fn accepted_at(
         .collect();
     let property_terms: Vec<&[Term]> = properties.iter().map(Vec::as_slice).collect();
     tla_live::find_accepted_with_spill(
-        &to_terms(&model.live_formula),
+        &context.live,
         &property_terms,
         &tla_live::Graph {
             parents: &search.states.parents.all(count),
@@ -10034,7 +10082,7 @@ fn atom_failure(
 }
 
 fn unanswered_at(
-    model: &Model,
+    live: &tla_live::Formula,
     search: &Search<'_, States>,
     tables: &[Table],
     levels: Option<&[bool]>,
@@ -10047,7 +10095,7 @@ fn unanswered_at(
         .map(|table| table.unknown.is_none().then_some(&table.answers[..]))
         .collect();
     tla_live::find_unanswered_with_spill(
-        &to_terms(&model.live_formula),
+        live,
         &tla_live::Graph {
             parents: &search.states.parents.all(count),
             edge_offsets: &graph.edge_offsets[..=expanded],
@@ -10063,7 +10111,7 @@ fn unanswered_at(
 }
 
 fn replayed_unanswered(
-    model: &Model,
+    live: &tla_live::Formula,
     search: &Search<'_, States>,
     tables: &[Table],
     levels: Option<&[bool]>,
@@ -10084,7 +10132,7 @@ fn replayed_unanswered(
         .map(|(state, &parent)| if state < found { 0 } else { parent })
         .collect();
     tla_live::find_unanswered_with_spill(
-        &to_terms(&model.live_formula),
+        live,
         &tla_live::Graph {
             parents: &parents,
             edge_offsets: &graph.edge_offsets[..=0],
@@ -10432,7 +10480,7 @@ fn place_held_prints(
         .map(|table| table.unknown.is_none().then_some(&table.answers[..]))
         .collect();
     let events = tla_live::added_events_with_spill(
-        &to_terms(&model.live_formula),
+        &context.live,
         &tla_live::Graph {
             parents: &search.states.parents.all(count),
             edge_offsets: &graph.edge_offsets[..=expanding + 1],
@@ -10939,7 +10987,7 @@ fn check_liveness(
         .map(|table| table.unknown.is_none().then_some(&table.answers[..]))
         .collect();
     tla_live::check_with_spill(
-        &to_terms(&model.live_formula),
+        &context.live,
         &property_terms,
         &tla_live::Graph {
             parents: &search.states.parents.all(search.states.count()),
@@ -11395,6 +11443,10 @@ Next == \E i \in {1, 2, 3, 4} :
     }
 
     fn lower_inline(source: &str, config: &str) -> Ir {
+        lower_inline_with(source, config, false)
+    }
+
+    fn lower_inline_with(source: &str, config: &str, is_warning_enabled: bool) -> Ir {
         use tla_front::model::{ModelOptions, ModelSources, lower_front_ranking_of};
         let model = lower_front_ranking_of(
             &ModelSources {
@@ -11406,7 +11458,7 @@ Next == \E i \in {1, 2, 3, 4} :
             &ModelOptions {
                 libraries: &[],
                 version: None,
-                is_warning_enabled: false,
+                is_warning_enabled,
                 is_spec_described: false,
                 random_seed: 0,
                 root_extendees: &[],
@@ -11589,6 +11641,242 @@ Inv == ~(x = 5 /\ y = 4)
                     "{name} ({threads}w) counts"
                 );
             }
+        }
+    }
+
+    #[derive(Default)]
+    struct Warnings(Vec<crate::RuntimeWarning>);
+
+    impl Reporter for Warnings {
+        fn initial_states_started(&mut self) {}
+        fn initial_states_progress(&mut self, _count: u64) {}
+        fn initial_states(&mut self, _generated: u64, _distinct: u64) {}
+        fn progress(&mut self, _generated: u64, _distinct: u64, _queued: u64, _depth: u64) {}
+        fn print(&mut self, _store: &Store, _prints: &Prints) {}
+        fn warning(&mut self, warning: &crate::RuntimeWarning) {
+            self.0.push(warning.clone());
+        }
+    }
+
+    // Each of the steps rebuilt for the trace warns again as it is replayed, which TLC's own
+    // search did once.
+    #[test]
+    fn released_states_that_warned_rebuild_the_trace_without_warning_again() {
+        let ir = lower_inline_with(
+            r"---- MODULE FrontierWarning ----
+EXTENDS Naturals
+VARIABLES x, y, f
+Init == x \in 0..3 /\ y = 0 /\ f = [i \in 1..2 |-> 0]
+Next ==
+    \/ x < 8 /\ x' = x + 1 /\ y' = y /\ f' = [f EXCEPT ![x + 1] = y]
+    \/ y < 8 /\ y' = y + 1 /\ x' = x /\ f' = [f EXCEPT ![(x % 2) + 1] = y]
+Inv == ~(x = 5 /\ y = 4)
+====",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            true,
+        );
+        for threads in [1, 4] {
+            let run = |is_kept: bool| {
+                let mut warnings = Warnings::default();
+                let outcome = with_small_id_chunks(4, || {
+                    crate::on_nesting_stack(|| {
+                        search(
+                            &ir,
+                            &Settings {
+                                threads,
+                                minimum_shared_level: 1,
+                                is_violation_reported: true,
+                                handoff_on_stop: is_kept,
+                                ..Settings::default()
+                            },
+                            &mut warnings,
+                        )
+                    })
+                });
+                let SearchOutcome::Stopped {
+                    violation: Some(violation),
+                    ..
+                } = outcome
+                else {
+                    panic!("{threads} threads: expected a violation");
+                };
+                let counts = &violation.counts;
+                (
+                    format_trace(&violation),
+                    [
+                        counts.generated,
+                        counts.distinct,
+                        counts.queued,
+                        counts.depth,
+                    ],
+                    warnings.0,
+                )
+            };
+            let kept = run(true);
+            assert!(!kept.2.is_empty());
+            assert_eq!(run(false), kept, "{threads} threads");
+        }
+    }
+
+    // Without a checkpoint, a stopped model with temporal properties answers the liveness checker's
+    // atoms once, and off the steps the search took but for the state it stopped in: it must report
+    // what the search that hands one over does, which evaluates each atom first, and checks it.
+    #[test]
+    fn stops_with_temporal_properties_alike_with_and_without_a_checkpoint() {
+        let spec = r#"---- MODULE Handoff ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Up == x < 5 /\ x' = x + 1 /\ y' = y
+Side == y < 5 /\ y' = y + 1 /\ x' = x
+Down == x = 5 /\ y < 4 /\ x' = 0 /\ y' = y
+Bad == x = 4 /\ y = 3 /\ x' = {} + 1 /\ y' = y
+Next == Up \/ Side \/ Down
+Fails == Next \/ Bad
+Fair == WF_<<x, y>>(Up) /\ SF_<<x, y>>(Down)
+Spec == Init /\ [][Next]_<<x, y>> /\ Fair
+Failing == Init /\ [][Fails]_<<x, y>> /\ Fair /\ WF_<<x, y>>(Fails)
+Holds == <>(x = 5) /\ ([]<><<Side>>_<<x, y>> => <>(y = 5))
+Never == [](x = 3 => <>(y = 5 /\ x = 0))
+Inv == ~(x = 4 /\ y = 3)
+===="#;
+        for (name, config) in [
+            (
+                "invariant",
+                "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Holds\n",
+            ),
+            ("deadlock", "SPECIFICATION Spec\nPROPERTY Holds\n"),
+            ("failure", "SPECIFICATION Failing\nPROPERTY Holds\n"),
+            (
+                "lasso",
+                "SPECIFICATION Spec\nPROPERTY Never\nCHECK_DEADLOCK FALSE\n",
+            ),
+        ] {
+            let ir = lower_inline(spec, config);
+            for threads in [1, 4] {
+                let [handed, kept] = [true, false].map(|handoff_on_stop| {
+                    let settings = Settings {
+                        threads,
+                        minimum_shared_level: 1,
+                        is_violation_reported: true,
+                        is_live_checked: handoff_on_stop,
+                        handoff_on_stop,
+                        ..Settings::default()
+                    };
+                    let (reason, checkpoint, violation) =
+                        match crate::on_nesting_stack(|| search(&ir, &settings, &mut Quiet)) {
+                            SearchOutcome::Stopped {
+                                reason,
+                                checkpoint,
+                                violation: Some(violation),
+                                ..
+                            } => (reason, checkpoint, violation),
+                            SearchOutcome::Complete {
+                                checkpoint,
+                                violation: Some(violation),
+                                ..
+                            } => (String::new(), checkpoint, violation),
+                            _ => panic!("{name} ({threads}w): no violation"),
+                        };
+                    assert_eq!(checkpoint.is_some(), handoff_on_stop, "{name}");
+                    (
+                        reason,
+                        std::mem::discriminant(&violation.kind),
+                        format_trace(&violation),
+                        violation.labels.clone(),
+                        violation.counts.generated,
+                        violation.counts.distinct,
+                        violation.counts.queued,
+                    )
+                });
+                assert_eq!(kept, handed, "{name} ({threads}w)");
+            }
+        }
+    }
+
+    // The third state's tableau node accepts every behavior, where TLC's search stops: a search of
+    // more states than the first look waits for reports what one that ends before it does.
+    #[test]
+    fn stops_at_an_accepting_node_whatever_lies_past_it() {
+        let ir = |limit: &str| {
+            lower_inline(
+                &format!(
+                    "---- MODULE Accepting ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 1\n\
+                     Next == x' = {limit}\nSpec == Init /\\ [][Next]_x\n\
+                     Stable == [](x > 1 => [](x > 2))\n===="
+                ),
+                "SPECIFICATION Spec\nPROPERTY Stable\n",
+            )
+        };
+        let settings = Settings {
+            is_violation_reported: true,
+            handoff_on_stop: false,
+            ..Settings::default()
+        };
+        let [small, large, endless] = [
+            "IF x < 9 THEN x + 1 ELSE x",
+            "IF x < 9000 THEN x + 1 ELSE x",
+            "x + 1",
+        ]
+        .map(|limit| {
+            let ir = ir(limit);
+            let (reason, violation) =
+                match crate::on_nesting_stack(|| search(&ir, &settings, &mut Quiet)) {
+                    SearchOutcome::Stopped {
+                        reason,
+                        violation: Some(violation),
+                        ..
+                    } => (Some(reason), violation),
+                    SearchOutcome::Complete {
+                        violation: Some(violation),
+                        ..
+                    } => (None, violation),
+                    _ => panic!("{limit}: no violation"),
+                };
+            let counts = &violation.counts;
+            let ViolationKind::Accepted { violated } = &violation.kind else {
+                panic!("{limit}: another violation");
+            };
+            (
+                reason,
+                (
+                    violated.clone(),
+                    format_trace(&violation),
+                    counts.generated,
+                    counts.distinct,
+                    counts.queued,
+                    counts.depth,
+                ),
+            )
+        });
+        assert_eq!(small.0, None);
+        assert_eq!(large, (Some(ACCEPTED_EARLY.to_string()), small.1.clone()));
+        assert_eq!(endless, (Some(ACCEPTED_EARLY.to_string()), small.1));
+    }
+
+    // An atom that reads the search answers a state otherwise once the search went on, so the
+    // search doesn't look for an accepting node before it ends.
+    #[test]
+    fn looks_for_no_accepting_node_early_where_an_atom_reads_the_search() {
+        for read in ["generated", "level", "distinct"] {
+            let ir = lower_inline(
+                &format!(
+                    "---- MODULE Reading ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\n\
+                     Next == x' = x + 1\nSpec == Init /\\ [][Next]_x\n\
+                     Read == [](TLCGet(\"{read}\") > 3 => [](x > 50))\nInv == x < 6000\n===="
+                ),
+                "SPECIFICATION Spec\nPROPERTY Read\nINVARIANT Inv\n",
+            );
+            let settings = Settings {
+                is_violation_reported: true,
+                handoff_on_stop: false,
+                ..Settings::default()
+            };
+            let outcome = crate::on_nesting_stack(|| search(&ir, &settings, &mut Quiet));
+            let SearchOutcome::Stopped { reason, .. } = outcome else {
+                panic!("{read}: a search past the invariant");
+            };
+            assert_ne!(reason, ACCEPTED_EARLY, "{read}");
         }
     }
 

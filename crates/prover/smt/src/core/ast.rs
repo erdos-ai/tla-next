@@ -2,9 +2,10 @@
 
 pub(crate) mod pinned_hash;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 
+use prove_decide::{IntMap, IntSet};
 use prove_num::{Int, Rational};
 
 use crate::core::flat_literals::FlatLiterals;
@@ -300,8 +301,7 @@ fn get_info_hash(family: u32, kind: u32, parameter_hashes: &[u32]) -> u32 {
 }
 
 fn get_array_hash(items: &[i32], hashes: &[u32], init_value: u32) -> u32 {
-    let items: Vec<u32> = items.iter().map(|item| *item as u32).collect();
-    ast_array_hash(&items, |item| hashes[item as usize], init_value)
+    ast_array_hash(items, |item| hashes[item as usize], init_value)
 }
 
 const SIGNATURE_EQ: i64 = 0;
@@ -374,7 +374,7 @@ pub struct AstManager {
     pub has_quantifier_flags: Vec<u8>,
     pub depths: Vec<i32>,
     pub hashes: Vec<u32>,
-    pub quantifiers: HashMap<Expr, QuantifierData>,
+    pub quantifiers: IntMap<Expr, QuantifierData>,
     pub flat_literals: FlatLiterals,
     pub func_decls: Vec<FuncDecl>,
     rem_decl: Option<Decl>,
@@ -398,7 +398,7 @@ pub struct AstManager {
     signature_decls: HashMap<SignatureKey, SignatureDecl>,
     decl_ref_counts: Vec<Option<i32>>,
     pub macros: ObjMap<Expr>,
-    deleted_decls: HashSet<Decl>,
+    deleted_decls: IntSet<Decl>,
     fresh_id: u64,
     // Z3's id of each expression, which orders Z3's sorts. Like Z3, the manager counts references and
     // gives the id of a deleted expression to the next expression it creates, so its ids follow
@@ -410,6 +410,8 @@ pub struct AstManager {
     num_live: i64,
     temporaries: Vec<Expr>,
     temporaries_mark: isize,
+    register_stack: Vec<(Expr, usize)>,
+    release_worklist: Vec<Expr>,
     small_ints: [Option<Expr>; MAX_SMALL_NUM_TO_CACHE],
     small_reals: [Option<Expr>; MAX_SMALL_NUM_TO_CACHE],
     is_finite_set_plugin_initialized: bool,
@@ -417,6 +419,13 @@ pub struct AstManager {
     pub false_expr: Expr,
     pub limit: ResourceLimit,
     pub(super) use_pinned_model_values: bool,
+}
+
+fn release_child(ref_counts: &mut [i32], child: Expr, worklist: &mut Vec<Expr>) {
+    ref_counts[child as usize] -= 1;
+    if ref_counts[child as usize] == 0 {
+        worklist.push(child);
+    }
 }
 
 fn get_home_slot(hash: i32, mask: usize) -> usize {
@@ -444,7 +453,7 @@ impl AstManager {
             has_quantifier_flags: Vec::new(),
             depths: Vec::new(),
             hashes: Vec::new(),
-            quantifiers: HashMap::new(),
+            quantifiers: IntMap::default(),
             flat_literals: FlatLiterals::new(),
             func_decls: Vec::new(),
             rem_decl: None,
@@ -478,7 +487,7 @@ impl AstManager {
             signature_decls: HashMap::new(),
             decl_ref_counts: Vec::new(),
             macros: ObjMap::new(),
-            deleted_decls: HashSet::new(),
+            deleted_decls: IntSet::default(),
             fresh_id: 0,
             ids: Vec::new(),
             ref_counts: Vec::new(),
@@ -487,6 +496,8 @@ impl AstManager {
             num_live: 0,
             temporaries: Vec::new(),
             temporaries_mark: -1,
+            register_stack: Vec::new(),
+            release_worklist: Vec::new(),
             small_ints: [None; MAX_SMALL_NUM_TO_CACHE],
             small_reals: [None; MAX_SMALL_NUM_TO_CACHE],
             is_finite_set_plugin_initialized: false,
@@ -864,7 +875,8 @@ impl AstManager {
         if self.ref_counts[expr as usize] > 0 {
             return Ok(());
         }
-        let mut worklist = vec![expr];
+        let mut worklist = std::mem::take(&mut self.release_worklist);
+        worklist.push(expr);
         while let Some(node) = worklist.pop() {
             if node < 0 {
                 self.free_small_ids.push(-1 - node);
@@ -880,26 +892,21 @@ impl AstManager {
             }
             if self.kinds[node as usize] != KIND_QUANTIFIER {
                 let end = self.arg_starts[node as usize + 1] as usize;
-                for index in self.arg_starts[node as usize] as usize..end {
-                    self.release_child(self.arg_pool[index], &mut worklist);
+                for child in &self.arg_pool[self.arg_starts[node as usize] as usize..end] {
+                    release_child(&mut self.ref_counts, *child, &mut worklist);
                 }
                 continue;
             }
-            let data = self.get_quantifier(node)?;
-            let (body, patterns) = (data.body, data.annotations().to_vec());
-            self.release_child(body, &mut worklist);
-            for pattern in patterns {
-                self.release_child(pattern, &mut worklist);
+            let data = self
+                .quantifiers
+                .get(&node)
+                .ok_or_else(|| SmtError::Invariant("the expression is not a quantifier".into()))?;
+            for child in std::iter::once(&data.body).chain(data.annotations()) {
+                release_child(&mut self.ref_counts, *child, &mut worklist);
             }
         }
+        self.release_worklist = worklist;
         Ok(())
-    }
-
-    fn release_child(&mut self, child: Expr, worklist: &mut Vec<Expr>) {
-        self.ref_counts[child as usize] -= 1;
-        if self.ref_counts[child as usize] == 0 {
-            worklist.push(child);
-        }
     }
 
     fn delete_node(&mut self, expr: Expr) {
@@ -921,7 +928,8 @@ impl AstManager {
 
     fn register_node(&mut self, expr: Expr) {
         self.enter_node(expr);
-        let mut stack = vec![(expr, 0)];
+        let mut stack = std::mem::take(&mut self.register_stack);
+        stack.push((expr, 0));
         while let Some(frame) = stack.last_mut() {
             let (node, index) = *frame;
             if let Some(child) = self.get_child(node, index) {
@@ -946,6 +954,7 @@ impl AstManager {
                 self.inc_ref(node);
             }
         }
+        self.register_stack = stack;
     }
 
     fn enter_node(&mut self, expr: Expr) {
@@ -1723,7 +1732,7 @@ impl AstManager {
     }
 
     fn some_subterm(&self, expr: Expr, predicate: impl Fn(Expr) -> bool) -> bool {
-        let mut visited = HashSet::new();
+        let mut visited = IntSet::default();
         let mut todo = vec![expr];
         while let Some(current) = todo.pop() {
             if !visited.insert(current) {

@@ -21,7 +21,9 @@ mod value;
 mod view;
 
 pub use alias::{Alias, Aliases};
-pub use coverage::{CoverageMessage, CoverageReport, DfidEnd, DfidExpansion, Walk, WalkStep};
+pub use coverage::{
+    CoverageMessage, CoverageReport, DfidEnd, DfidExpansion, Walk, WalkStep, decline_coverage,
+};
 pub use dump::TraceDump;
 
 /// The texts TLC interns as it computes the model's constant definitions, `definitions` by index

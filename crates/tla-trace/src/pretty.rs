@@ -92,11 +92,11 @@ impl Parser<'_> {
         self.text.get(index).copied()
     }
 
+    /// Whether an ASCII prefix is at the index.
     fn starts_with(&self, index: usize, prefix: &str) -> bool {
-        let units: Vec<u16> = prefix.encode_utf16().collect();
         self.text
-            .get(index..index + units.len())
-            .is_some_and(|slice| slice == units.as_slice())
+            .get(index..index + prefix.len())
+            .is_some_and(|units| units.iter().copied().eq(prefix.bytes().map(u16::from)))
     }
 
     fn skip_while(&self, mut index: usize, predicate: fn(u16) -> bool) -> usize {
@@ -135,7 +135,7 @@ impl Parser<'_> {
             let after_item = self.skip_whitespace(item.last + 1)?;
             node.children.push(item);
             let after_separator = if self.starts_with(after_item, separator) {
-                after_item + separator.encode_utf16().count()
+                after_item + separator.len()
             } else {
                 after_item
             };
@@ -376,6 +376,15 @@ impl Formatter<'_> {
 
 /// TLC's pretty printing of a printed value, as `prettyPrint` in `src/pretty-print.ts`.
 pub fn pretty_print(text: &[u16]) -> String {
+    // A text that fits on a line comes back as it is, whether or not it parses. One that starts
+    // with whitespace loses it where it parses.
+    if text.len() <= WIDTH as usize && !text.first().copied().is_some_and(is_whitespace) {
+        return tla_values::print::java_text(text);
+    }
+    break_lines(text)
+}
+
+fn break_lines(text: &[u16]) -> String {
     let parser = Parser { text };
     let tree = if text.is_empty() {
         None
@@ -395,6 +404,62 @@ mod tests {
     use super::*;
 
     const CASES: &str = include_str!("../tests/pretty-print.txt");
+
+    #[test]
+    fn keeps_a_text_that_fits_as_the_parser_would() {
+        let pieces = [
+            "{",
+            "}",
+            "<<",
+            ">>",
+            "[",
+            "]",
+            "(",
+            ")",
+            "a",
+            "b1",
+            " |-> ",
+            " :> ",
+            " @@ ",
+            ", ",
+            "SUBSET ",
+            "1..3",
+            "-",
+            "-7",
+            "\"x y\"",
+            "\"",
+            " ",
+            "\n",
+            "?",
+            "\u{e9}",
+            "\u{1f600}",
+            "[a |-> 1, b |-> <<2, {}>>]",
+            "(1 :> 2 @@ 3 :> \"long text of a string\")",
+        ];
+        let mut random = tla_values::random::JavaRandom::seeded(11);
+        let check = |units: &[u16]| assert_eq!(pretty_print(units), break_lines(units));
+        for case in CASES.split("\n===\n") {
+            let (input, _) = case.split_once("\n---\n").expect("a case");
+            check(&input.encode_utf16().collect::<Vec<_>>());
+        }
+        for _ in 0..50_000 {
+            let text: String = (0..random.next_index(30))
+                .map(|_| pieces[random.next_index(pieces.len())])
+                .collect();
+            let mut units: Vec<u16> = text.encode_utf16().collect();
+            check(&units);
+            units.push(0xd800);
+            check(&units);
+        }
+        for length in 70..90 {
+            let items = "1, ".repeat(length / 3);
+            check(
+                &format!("<<{items}{}>>", "1".repeat(1 + length % 3))
+                    .encode_utf16()
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
 
     #[test]
     fn breaks_values_as_the_typescript_printer_does() {

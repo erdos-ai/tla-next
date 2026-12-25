@@ -1,7 +1,8 @@
 //! Ported from Z3 (src/smt/mam.cpp), MIT license, see z3-license.txt.
 
-use std::collections::HashMap;
 use std::mem;
+
+use prove_decide::IntMap;
 
 use crate::core::ast::{AstManager, Decl, Expr, KIND_VAR};
 use crate::core::context::{Context, TrailClosure};
@@ -250,7 +251,7 @@ pub struct Compiler {
     num_choices: u32,
     is_tmp_tree: bool,
     is_mp_already_processed: Vec<bool>,
-    matched_exprs: HashMap<Expr, u32>,
+    matched_exprs: IntMap<Expr, u32>,
     marks: Vec<u8>,
     to_reset: Vec<u32>,
     compatible: Vec<InstrId>,
@@ -271,7 +272,7 @@ impl Default for Compiler {
             num_choices: 0,
             is_tmp_tree: false,
             is_mp_already_processed: Vec::new(),
-            matched_exprs: HashMap::new(),
+            matched_exprs: IntMap::default(),
             marks: Vec::new(),
             to_reset: Vec::new(),
             compatible: Vec::new(),
@@ -1153,10 +1154,9 @@ impl Context {
 #[cfg(test)]
 mod tests {
 
-    use std::collections::HashMap;
     use std::fmt::Write;
 
-    use prove_decide::Limits;
+    use prove_decide::{IntMap, Limits};
 
     use super::{CodeTrees, InstrId, TreeId};
     use crate::core::ast::{AstManager, Expr, QuantifierData, SORT_BOOL, SmtSymbol, Sort};
@@ -1235,7 +1235,7 @@ tree regs=5 choices=1
 
     fn dump_tree(context: &Context, code: &CodeTrees, tree: TreeId, out: &mut String) {
         let tree = code.tree(tree);
-        let mut numbers: HashMap<InstrId, usize> = HashMap::new();
+        let mut numbers: IntMap<InstrId, usize> = IntMap::default();
         let mut order = Vec::new();
         let mut stack = vec![tree.root];
         while let Some(instr) = stack.pop() {
