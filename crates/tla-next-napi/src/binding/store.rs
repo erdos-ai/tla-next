@@ -146,7 +146,7 @@ pub(super) unsafe fn get_text(env: napi_env, value: napi_value) -> Result<Vec<u1
     Ok(units)
 }
 
-unsafe fn get_elements(
+pub(super) unsafe fn get_elements(
     env: napi_env,
     value: napi_value,
 ) -> Result<Option<Vec<napi_value>>, Thrown> {

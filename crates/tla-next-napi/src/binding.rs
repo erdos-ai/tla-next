@@ -366,6 +366,26 @@ unsafe extern "C" fn fingerprint(env: napi_env, info: napi_callback_info) -> nap
     }
 }
 
+#[cfg(unix)]
+unsafe extern "C" fn exec(env: napi_env, info: napi_callback_info) -> napi_value {
+    unsafe {
+        guard(env, || {
+            let [binary, args, environment] = store::get_arguments::<3>(env, info)?;
+            let text =
+                |value| Ok::<_, Thrown>(String::from_utf16_lossy(&store::get_text(env, value)?));
+            let texts = |value| {
+                store::get_elements(env, value)?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(text)
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            crate::exec::exec(&text(binary)?, texts(args)?, texts(environment)?);
+            Ok(null_mut())
+        })
+    }
+}
+
 /// Node and Bun call this when they load the addon.
 ///
 /// # Safety
@@ -397,6 +417,8 @@ pub unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_va
             export(env, exports, c"obligations", obligations)?;
             export(env, exports, c"fingerprint", fingerprint)?;
             export(env, exports, c"checkSources", check_sources)?;
+            #[cfg(unix)]
+            export(env, exports, c"exec", exec)?;
             store::export_hooks(env, exports)?;
             Ok(exports)
         })

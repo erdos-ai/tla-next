@@ -14,9 +14,11 @@ import { dirname, join } from "node:path";
 import {
   checkAllSources,
   getAddonPath,
+  type NativeAddon,
   type NativeFileOperation,
   withReadyEngine,
 } from "../engine/native";
+import { getEngineAddon } from "../engine/settings";
 import { EngineUnavailableError } from "../errors";
 import { fileReaders, getMachine } from "./shared";
 
@@ -85,19 +87,40 @@ const spawnNativeBinary = (binary: string, args: string[]) =>
     });
   });
 
+const getNativeBinary = () => {
+  const path = getAddonPath();
+  return (
+    path && join(dirname(path), "bin", process.platform === "win32" ? "tla-next.exe" : "tla-next")
+  );
+};
+
+// The binary prints as it checks and reads files without a round trip through JavaScript, and keeps
+// the PID, so a supervisor can stop it. The addon has loaded by now, so the binary beside it is for
+// this system.
+const execNativeBinary = (addon: NativeAddon, args: string[]) => {
+  const binary = addon.exec && getNativeBinary();
+  if (!binary) return;
+  // Node writes its compile cache as it exits, which this process doesn't.
+  process.getBuiltinModule?.("node:module").flushCompileCache?.();
+  const [, release, , cores, memoryMegabytes, , , zone] = getMachine();
+  const environment = Object.entries({
+    ...process.env,
+    TLA_NEXT_MACHINE: [release, cores, memoryMegabytes, zone, tmpdir()].join("\n"),
+  }).map(([name, value]) => `${name}=${value}`);
+  addon.exec?.(binary, args, environment);
+};
+
 const run = async (args: string[]) => {
   const seeded = args[0] === "tlapm" ? [] : getSeededKeys(args);
-  const result = await withReadyEngine((addon) =>
-    checkAllSources(addon, args, getMachine(), fileReaders, seeded),
-  );
+  const result = await withReadyEngine((addon) => {
+    if (getEngineAddon() === undefined) execNativeBinary(addon, args);
+    return checkAllSources(addon, args, getMachine(), fileReaders, seeded);
+  });
   if (
     result.kind === "declined" &&
     result.reason === "distributed checking requires the native binary"
   ) {
-    const path = getAddonPath();
-    const binary =
-      path &&
-      join(dirname(path), "bin", process.platform === "win32" ? "tla-next.exe" : "tla-next");
+    const binary = getNativeBinary();
     if (binary && existsSync(binary)) {
       // Keep the worker's PID so a supervisor can stop it while a request is outstanding.
       if (process.platform !== "win32" && process.execve) {

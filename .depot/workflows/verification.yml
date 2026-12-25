@@ -189,7 +189,7 @@ jobs:
           # without scripts: the main package without its WebAssembly engine or a platform package
           # exits 255 for want of an engine, naming TLA_NEXT_ENGINE=0, which checks with the
           # interpreter; with the engine as WebAssembly in its dist it searches the model with that,
-          # and with its platform package it loads the addon.
+          # and with its platform package it runs the native binary.
           - task: Packages
             command: |
               cd js
@@ -213,7 +213,7 @@ jobs:
               # The package with the engine as WebAssembly checks without the platform package.
               npm install --ignore-scripts --no-audit --no-fund "$packs/$main"
               npx --no tla-next Commit.cfg | grep -q '251 distinct states found'
-              # With the platform package, its addon checks.
+              # With the platform package, its native binary checks.
               npm install --ignore-scripts --no-audit --no-fund "$packs"/erdos-ai-tla-next-linux-x64-gnu-*.tgz
               npx --no tla-next Commit.cfg | grep -q '251 distinct states found'
               # The platform package's native binary runs with an empty environment, no node or bun.
