@@ -1627,10 +1627,9 @@ impl States {
     fn commit_parent(&mut self, shards: &crate::distributed::Coordinator) -> Outcome<()> {
         if !self.pending_puts.is_empty() {
             let committed = self.count() - self.pending_puts.len();
-            let admitted = self.fingerprints.range(0..committed);
             let batch = self.fingerprints.range(committed..self.count());
             let bits = shards
-                .put_fingerprints(&admitted, &batch)
+                .put_fingerprints(&(&self.fingerprints, committed), &batch)
                 .map_err(|_| remote::BAD_SHARD)?;
             if !bits.into_iter().all(|new| new) {
                 return Err(remote::BAD_SHARD);
@@ -1784,7 +1783,7 @@ impl Reached for States {
             return self.find(key, fingerprint);
         };
         let bits = shards
-            .put_fingerprints(&self.fingerprints.all(self.count()), &[fingerprint])
+            .put_fingerprints(&(&self.fingerprints, self.count()), &[fingerprint])
             .map_err(|_| remote::BAD_SHARD)?;
         self.admission(key, fingerprint, bits[0])
     }
@@ -1801,7 +1800,7 @@ impl Reached for States {
         let committed = self.count() - self.pending_puts.len();
         let seen = self.pending_puts.contains(&fingerprint)
             || shards
-                .contains_fingerprint(&self.fingerprints.range(0..committed), fingerprint)
+                .contains_fingerprint(&(&self.fingerprints, committed), fingerprint)
                 .map_err(|_| remote::BAD_SHARD)?;
         self.admission(key, fingerprint, !seen)
     }
@@ -6265,7 +6264,7 @@ fn save_checkpoint(
         || {
             if let Some(server) = server {
                 let name = crate::checkpoint::shard_name(&to.directory, model)?;
-                server.checkpoint_shards(&name, &states.fingerprints.all(states.count()))?;
+                server.checkpoint_shards(&name, &(&states.fingerprints, states.count()))?;
             }
             Ok(())
         },
@@ -7514,10 +7513,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 let name = crate::checkpoint::shard_name(directory, model_id)
                     .map_err(|_| remote::BAD_SHARD)?;
                 shards
-                    .recover_shards(
-                        &name,
-                        &search.states.fingerprints.all(search.states.count()),
-                    )
+                    .recover_shards(&name, &(&search.states.fingerprints, search.states.count()))
                     .map_err(|_| remote::BAD_SHARD)?;
                 search.states.shards = Some(shards.clone());
                 if !search.states.set.indexed() {
