@@ -173,7 +173,7 @@ impl Zone {
         let is_file_only = id.starts_with(['/', '.'])
             || id.starts_with("posix/")
             || id.starts_with("right/")
-            || ["localtime", "posixrules"].contains(&id);
+            || ["Factory", "ROC", "localtime", "posixrules"].contains(&id);
         (!is_file_only).then(|| Self::named(id)).flatten()
     }
 
@@ -542,6 +542,8 @@ mod tests {
             ("/usr/share/zoneinfo/UTC", None),
             ("right/UTC", None),
             ("localtime", None),
+            ("Factory", None),
+            ("ROC", None),
         ] {
             let zone = Zone::from_java_id(id);
             assert_eq!(zone.map(|zone| zone.offset(0)), seconds, "{id}");
