@@ -7634,16 +7634,31 @@ IsSimpleCycle(S, r) ==
     fn keys_an_expression_by_a_light_name_it_leaves_unread() {
         // Evaluating V takes 90 calls no table keeps, in each of 1,515 states. It never reads p,
         // which has five values, each found in a few steps.
-        let ir = lower(
-            "Light",
-            "---- MODULE Light ----\nEXTENDS Integers, FiniteSets\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nV == LET p == {j + 1 : j \\in {j \\in {1, 2, 3, 4} : j < (x + 5 * z) % 5}}\n     IN Cardinality({k \\in 1..3 : Long(30, k, k, k, k, k, k) > 2 \\/ (k > 5 /\\ k \\in p)})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 3 /\\ z' = (z + 1) % 101\nInv == V < 8\n====\n",
-            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-        );
-        let settings = Settings {
-            test_evaluations: Some(2_000),
-            ..Settings::default()
-        };
-        get_found(&ir, &settings);
+        for name in [
+            r"p == {j + 1 : j \in {j \in {1, 2, 3, 4} : j < (x + 5 * z) % 5}}",
+            r"p == {j + 1 : j \in 0..(x + 5 * z) % 5}",
+            r"p == LET less == {j \in {1, 2, 3, 4} : j < (x + 5 * z) % 5} IN {j + 1 : j \in less}",
+            r"p == LET Less(j) == j < (x + 5 * z) % 5 IN [j \in {1, 2, 3, 4} |-> Less(j)]",
+            r"Less(j) == j < (x + 5 * z) % 5 p == [j \in {1, 2, 3, 4} |-> Less(j)]",
+            r"p == LET less[j \in {1, 2, 3, 4}] == j < (x + 5 * z) % 5 IN [j \in {1, 2} |-> less[j]]",
+            r"less[j \in {1, 2, 3, 4}] == j < (x + 5 * z) % 5 p == [j \in {1, 2} |-> less[j]]",
+            r"p == {t[1] : t \in {1, 2, 3, 4} \X {(x + 5 * z) % 5}} \cup {(x + 5 * z) % 5}",
+            r"p == {r.a + r.b : r \in [a : {1, 2}, b : {(x + 5 * z) % 5}]}",
+            r"p == [j \in {1, 2} |-> j < (x + 5 * z) % 5] @@ (3 :> TRUE)",
+        ] {
+            let ir = lower(
+                "Light",
+                &format!(
+                    "---- MODULE Light ----\nEXTENDS Integers, FiniteSets, TLC\nVARIABLES x, y, z\nRECURSIVE Long(_, _, _, _, _, _, _)\nLong(n, p, q, r, s, t, u) == IF n = 0 THEN p + q ELSE Long(n - 1, p, q, r, s, t, u)\nV == LET {name}\n     IN Cardinality({{k \\in 1..3 : Long(30, k, k, k, k, k, k) > 2 \\/ (k > 5 /\\ (k = p \\/ k + 1 = p))}})\nInit == x = 0 /\\ y = 0 /\\ z = 0\nNext == x' = (x + 1) % 5 /\\ y' = (y + 1) % 3 /\\ z' = (z + 1) % 101\nInv == V < 8\n====\n"
+                ),
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            );
+            let settings = Settings {
+                test_evaluations: Some(2_000),
+                ..Settings::default()
+            };
+            get_found(&ir, &settings);
+        }
     }
 
     #[test]
