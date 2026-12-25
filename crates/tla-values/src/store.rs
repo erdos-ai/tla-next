@@ -135,6 +135,22 @@ const BASE_WORDS: u8 = 16;
 // Whether a composite holds ANY, whose equality fails even against the identical object.
 const HOLDS_ANY: u8 = 32;
 const HOLDS_TABLE: u8 = 64;
+// Whether a composite holds Nat, Int or STRING, which compare but can't be fingerprinted.
+const HOLDS_INFINITE: u8 = 128;
+const CANT_COMPARE: u8 = HOLDS_LAZY | HOLDS_ANY | HOLDS_TABLE;
+
+/// What a composite holds by one of its parts: what the part is, and what it holds.
+#[inline(always)]
+fn held_flags(part: &Meta) -> u8 {
+    let own = match part.kind {
+        KIND_LAZY_FUNCTION => HOLDS_LAZY,
+        KIND_ANY => HOLDS_ANY,
+        KIND_TABLE => HOLDS_TABLE,
+        KIND_INFINITE_SET => HOLDS_INFINITE,
+        _ => 0,
+    };
+    own | part.flags & (CANT_COMPARE | HOLDS_INFINITE)
+}
 
 const KEY_STRIDE: usize = 64;
 const MISSING_FIELD: u8 = u8::MAX;
@@ -1029,13 +1045,7 @@ impl Store {
         for &word in self.words(offset + size, size) {
             let part = self.meta(word);
             largest = largest.max(word);
-            flags |= part.flags & (HOLDS_LAZY | HOLDS_ANY | HOLDS_TABLE);
-            flags |= match part.kind {
-                KIND_LAZY_FUNCTION => HOLDS_LAZY,
-                KIND_ANY => HOLDS_ANY,
-                KIND_TABLE => HOLDS_TABLE,
-                _ => 0,
-            };
+            flags |= held_flags(part);
         }
         flags
             | if largest < self.id_base {
@@ -1179,13 +1189,7 @@ impl Store {
         for &word in self.words(offset, length) {
             let part = self.meta(word);
             largest = largest.max(word);
-            flags |= part.flags & (HOLDS_LAZY | HOLDS_ANY | HOLDS_TABLE);
-            flags |= match part.kind {
-                KIND_LAZY_FUNCTION => HOLDS_LAZY,
-                KIND_ANY => HOLDS_ANY,
-                KIND_TABLE => HOLDS_TABLE,
-                _ => 0,
-            };
+            flags |= held_flags(part);
         }
         flags
             | if is_record { IS_RECORD } else { 0 }
@@ -1618,7 +1622,7 @@ impl Store {
     pub fn equals_asked(&mut self, left: Id, right: Id) -> Outcome<bool> {
         let (left_meta, right_meta) = (self.meta(left), self.meta(right));
         if left == right {
-            if left_meta.flags & (HOLDS_LAZY | HOLDS_ANY | HOLDS_TABLE) == 0
+            if left_meta.flags & CANT_COMPARE == 0
                 && left_meta.kind != KIND_LAZY_FUNCTION
                 && left_meta.kind != KIND_ANY
                 && left_meta.kind != KIND_TABLE
@@ -3078,14 +3082,7 @@ impl Store {
     /// Whether a value holds a function TLC keeps lazy, or Nat, Int or STRING as a value, at any
     /// depth: what TLC can't fingerprint.
     pub fn holds_lazy_function(&self, id: Id) -> bool {
-        let meta = self.meta(id);
-        let length = match meta.kind {
-            KIND_LAZY_FUNCTION | KIND_INFINITE_SET | KIND_ANY | KIND_TABLE => return true,
-            KIND_SET | KIND_TUPLE => meta.size as usize,
-            KIND_FUNCTION => 2 * meta.size as usize,
-            _ => return false,
-        };
-        (0..length).any(|index| self.holds_lazy_function(self.word(meta.payload as usize + index)))
+        held_flags(self.meta(id)) != 0
     }
 
     /// Whether a value holds, below itself, a record of more than one field among its elements,
@@ -3429,6 +3426,83 @@ mod tests {
             crate::print::format_value(&store, both).unwrap(),
             "{{Nat}, {Int}}"
         );
+    }
+
+    #[test]
+    fn knows_what_a_value_holds_as_a_walk_of_it_finds() {
+        fn walk(store: &Store, id: Id, is_found: &dyn Fn(u8) -> bool) -> bool {
+            let parts = match store.kind_of(id) {
+                KIND_SET | KIND_TUPLE | KIND_FUNCTION => store.block(id),
+                _ => &[],
+            };
+            is_found(store.kind_of(id)) || parts.iter().any(|&part| walk(store, part, is_found))
+        }
+        fn check(store: &Store, id: Id) -> bool {
+            let can_fail = |kind| matches!(kind, KIND_LAZY_FUNCTION | KIND_ANY | KIND_TABLE);
+            let holds = walk(store, id, &|kind| {
+                can_fail(kind) || kind == KIND_INFINITE_SET
+            });
+            assert_eq!(store.holds_lazy_function(id), holds);
+            assert_eq!(store.comparison_can_fail(id), walk(store, id, &can_fail));
+            holds
+        }
+
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % bound
+        };
+        let mut base = Store::new();
+        let mut values: Vec<Id> = (1..=20).map(|value| base.int(value).unwrap()).collect();
+        let keys = ["a", "b", "c"].map(|name| base.str(&name.encode_utf16().collect::<Vec<_>>()));
+        values.extend(keys);
+        values.push(base.model(&"m".encode_utf16().collect::<Vec<_>>()));
+        let odd = [base.infinite_set(NAT), base.lazy_function(3), base.any()];
+        let shape = base.create_record_shape(&keys);
+        let mut grow = |store: &mut Store, values: &mut Vec<Id>| {
+            let mut held = [0; 2];
+            for _ in 0..3000 {
+                let mut parts: [Id; 3] = std::array::from_fn(|_| values[next(values.len())]);
+                if next(5) == 0 {
+                    parts[next(3)] = odd[next(3)];
+                }
+                let id = match next(6) {
+                    0 => Ok(store.tuple_of(&parts)),
+                    1 => store.set_of(&parts),
+                    2 => store.function_of(&parts[..1], &parts[1..2]),
+                    3 => Ok(store.record_of(&shape, &parts)),
+                    4 => {
+                        let record = store.record_of(&shape, &parts);
+                        store.except(record, keys[next(3)], parts[0])
+                    }
+                    _ => {
+                        let record = store.record_of(&shape, &parts);
+                        Ok(store.record_with_values(record, &[parts[2], parts[0], parts[1]]))
+                    }
+                };
+                let Ok(id) = id else { continue };
+                let holds = check(store, id);
+                held[usize::from(holds)] += 1;
+                // Few that hold one stay, or soon every value would.
+                if !holds || next(20) == 0 {
+                    values.push(id);
+                }
+            }
+            assert!(held.iter().all(|&count| count > 100), "{held:?}");
+        };
+        grow(&mut base, &mut values);
+        let base = Arc::new(base);
+        let mut overlay = Store::overlay(base.clone());
+        grow(&mut overlay, &mut values);
+        overlay.detach();
+        let mut store = base.snapshot();
+        let mut imported = Vec::new();
+        for value in values {
+            let id = store.import(&overlay, value, &mut imported);
+            check(&store, id);
+        }
     }
 
     #[test]
