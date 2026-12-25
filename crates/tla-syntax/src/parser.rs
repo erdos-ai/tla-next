@@ -5,7 +5,7 @@ use crate::ast::*;
 use crate::errors::{SanyError, SyntaxError, SyntaxFailure, format_range};
 use crate::hash::FastSet;
 use crate::json::write_js_string;
-use crate::lexer::{Token, TokenKind, tokenize};
+use crate::lexer::{Token, TokenKind, has_earlier_header, tokenize};
 use crate::sany_parse_error::get_sany_parse_error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2381,10 +2381,11 @@ impl Parser {
         if self.accept("[") {
             let start = self.index;
             let bounds = self.with_bracket_layout(Self::parse_bounds)?;
-            // SANY finds where a definition starts by pairing brackets, and a `]_` ends none.
-            self.is_doubtful |= self.tokens[start..self.index]
-                .iter()
-                .any(|token| token.kind == TokenKind::Operator && &*token.text == "]_");
+            // SANY finds where a definition starts from its `==` back, by pairing brackets. A `]_`
+            // ends none, and the first `==` here is that of a LET in the bounds.
+            self.is_doubtful |= self.tokens[start..self.index].iter().any(|token| {
+                token.kind != TokenKind::String && matches!(&*token.text, "]_" | "LET")
+            });
             self.expect("]")?;
             self.expect("==")?;
             let body = Rc::new(self.parse_expression(0)?);
@@ -3558,8 +3559,12 @@ fn has_doubtful_tokens(tokens: &[Token]) -> bool {
         match first.kind {
             // belchDEF looks past the end of a module for the next definition.
             TokenKind::ModuleEnd => second.kind == TokenKind::ModuleEnd,
-            // `---- MODULE` is one token, on one line.
-            TokenKind::Separator => is(second, "MODULE") && first.line != second.line,
+            // `---- MODULE` is one token, on one line, and may take the start of a longer word.
+            TokenKind::Separator => {
+                let is_keyword = is(second, "MODULE");
+                is_keyword && first.line != second.line
+                    || !is_keyword && second.text.starts_with("MODULE")
+            }
             TokenKind::String => false,
             // belchDEF scans keyword tokens even when they name a record field, which can stop
             // it, and starts a definition at a prefix operator that ends what comes before it.
@@ -3572,6 +3577,11 @@ fn has_doubtful_tokens(tokens: &[Token]) -> bool {
                     || second.kind == TokenKind::Identifier
                         && is(third, "==")
                         && is_definable_prefix(&first.text)
+                    // SANY takes no lone operator for the first assumption of an ASSUME-PROVE.
+                    || &*first.text == "ASSUME"
+                        && (second.kind == TokenKind::Operator
+                            || is_definable_prefix(&second.text))
+                        && (is(third, "PROVE") || is(third, ","))
             }
         }
     })
@@ -3589,7 +3599,7 @@ fn parse_collecting(
         Some(tokens) => tokens.to_vec(),
         None => tokenize(source)?.to_vec(),
     };
-    let is_doubtful = has_doubtful_tokens(&tokens);
+    let is_doubtful = has_earlier_header(source) || has_doubtful_tokens(&tokens);
     let end: Rc<str> = Rc::from("");
     // SANY's lexer reads @ as an identifier, which stands for the value an EXCEPT changes only
     // alone, and tlapm's as itself.
