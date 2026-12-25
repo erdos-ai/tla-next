@@ -11,6 +11,7 @@ use tla_values::store::{EMPTY_SET, Extent, KIND_MODEL, Outcome, ShapeJoin};
 use tla_values::{Bail, Id, Store};
 
 use crate::compile::Lambda;
+use crate::compile::MAXIMUM_MEMO_WIDTH;
 use crate::compile::lazy::Lazy;
 use crate::memo::{EMPTY, EPOCH_KEYS, EpochCache, MemoTable};
 use tla_values::random::JavaRandom;
@@ -177,11 +178,18 @@ pub(crate) enum ThroughKey {
 
 const UNKEYED: Id = EMPTY - 1;
 
-/// What stands in a key for a name left unread: any id every store holds, as the names left
-/// unread are kept beside it.
+/// What stands in a key for a name left unread: any id every store holds, as the key also holds
+/// which names are (`order_key`).
 const UNREAD: Id = EMPTY_SET;
 
-const PLACE_BITS: u32 = 3;
+/// The key of a table of the order an expression reads its names in: the values of those read, and
+/// which are left, as bits by their places. A name may have any value, `UNREAD` too.
+fn order_key(read: &[Id], unread: u32) -> [Id; MAXIMUM_MEMO_WIDTH + 1] {
+    let mut key = [UNREAD; MAXIMUM_MEMO_WIDTH + 1];
+    key[..read.len()].copy_from_slice(read);
+    key[read.len()] = unread;
+    key
+}
 
 #[derive(Clone)]
 pub(crate) struct BoundValue {
@@ -1375,7 +1383,7 @@ impl<'p> Machine<'p> {
     #[cold]
     fn make_order_table(&mut self, table: usize, width: usize) -> usize {
         let order = self.tables.len();
-        let mut made = MemoTable::new(width);
+        let mut made = MemoTable::new(width + 1);
         made.limit(self.tables[table].maximum());
         self.tables.push(made);
         self.order_tables.resize(order, 0);
@@ -1400,11 +1408,12 @@ impl<'p> Machine<'p> {
             if !self.tables[order].is_enabled() {
                 return None;
             }
-            let (next, _) = self.tables[order].find(read);
-            if next == EMPTY || next >> PLACE_BITS != unread {
+            let key = order_key(read, unread);
+            let (next, _) = self.tables[order].find(&key[..=read.len()]);
+            if next == EMPTY {
                 break;
             }
-            let place = (next & ((1 << PLACE_BITS) - 1)) as usize;
+            let place = next as usize;
             let ThroughKey::Binding(index, _) = keys[place] else {
                 unreachable!("only a name bound once is left unread");
             };
@@ -1449,7 +1458,12 @@ impl<'p> Machine<'p> {
             })
             .min()
         {
-            self.tables[order].set(read, unread << PLACE_BITS | place as u32);
+            let key = order_key(read, unread);
+            let key = &key[..=read.len()];
+            // The caller found none for the first.
+            if after == kept_before || self.tables[order].find(key).0 == EMPTY {
+                self.tables[order].set(key, place as u32);
+            }
             if value == UNKEYED {
                 break;
             }
