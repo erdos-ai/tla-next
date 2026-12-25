@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 enum Json {
     Number(String),
     Text(String),
@@ -73,6 +75,7 @@ impl Parser<'_> {
             b'{' => {
                 self.at += 1;
                 let mut fields = Vec::new();
+                let mut names = HashSet::new();
                 if self.eat(b'}').is_some() {
                     return Some(Json::Object(fields));
                 }
@@ -80,7 +83,7 @@ impl Parser<'_> {
                     self.skip_space();
                     let key = self.parse_text()?;
                     // TLC's reader keeps the last of a repeated key, which the lookups here don't.
-                    if fields.iter().any(|(name, _)| *name == key) {
+                    if !names.insert(key.clone()) {
                         return None;
                     }
                     self.eat(b':')?;
@@ -164,12 +167,7 @@ fn to_literal(value: &Json) -> Option<String> {
                 .join(", ")
         ),
         Json::Object(fields) => {
-            if fields.is_empty()
-                || fields.iter().any(|(name, _)| !is_identifier(name))
-                || fields.iter().enumerate().any(|(index, (name, _))| {
-                    fields[..index].iter().any(|(other, _)| other == name)
-                })
-            {
+            if fields.is_empty() || fields.iter().any(|(name, _)| !is_identifier(name)) {
                 return None;
             }
             format!(
@@ -349,6 +347,21 @@ mod tests {
     fn finds_the_lasso_target() {
         let lasso = r#"{"counterexample":{"action":[[[1,{"x":0}],{},[2,{"x":1}]],[[2,{"x":1}],{},[1,{"x":0}]]],"state":[[1,{"x":0}],[2,{"x":1}]]},"vars":["x"]}"#;
         assert_eq!(LoadedTrace::parse(lasso).unwrap().lasso_target, 1);
+    }
+
+    #[test]
+    fn refuses_a_repeated_key_of_a_wide_record() {
+        let dump = |last: &str| {
+            let fields: Vec<String> = (0..100)
+                .map(|index| format!("\"k{index}\":{index}"))
+                .collect();
+            format!(
+                r#"{{"counterexample":{{"action":[],"state":[[1,{{"x":{{{},"{last}":0}}}}]]}},"vars":["x"]}}"#,
+                fields.join(",")
+            )
+        };
+        assert!(LoadedTrace::parse(&dump("k100")).is_some());
+        assert!(LoadedTrace::parse(&dump("k7")).is_none());
     }
 
     #[test]

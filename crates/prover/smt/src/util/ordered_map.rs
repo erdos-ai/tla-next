@@ -1,20 +1,21 @@
 use std::borrow::Borrow;
-use std::collections::HashMap;
 use std::hash::Hash;
+
+use prove_decide::IntMap;
 
 const MIN_COMPACTED_HOLES: usize = 32;
 
 #[derive(Clone, Debug)]
 pub struct OrderedMap<K, V> {
     entries: Vec<Option<(K, V)>>,
-    positions: HashMap<K, usize>,
+    positions: IntMap<K, usize>,
 }
 
 impl<K, V> Default for OrderedMap<K, V> {
     fn default() -> Self {
         OrderedMap {
             entries: Vec::new(),
-            positions: HashMap::new(),
+            positions: IntMap::default(),
         }
     }
 }

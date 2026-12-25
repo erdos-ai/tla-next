@@ -196,4 +196,53 @@ State 3: <Next line 7, col 9 to line 7, col 46 of module M>
 
 3 states generated, 3 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 3.
+### failed comparison
+--- spec
+---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+B == [a |-> (SUBSET {1}) = (SUBSET {"a"})]
+Init == x = 0
+Next == x' = x /\ (x > 5 => B.a)
+Inv == x + TRUE = 1
+====
+--- config
+INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+INVARIANT Inv
+--- workers 1 exit 75
+Error: Attempted to apply the operator overridden by the Java method
+public static tlc2.value.impl.IntValue tlc2.module.Naturals.Plus(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue),
+but it produced the following error:
+Cannot cast tlc2.value.impl.BoolValue to tlc2.value.impl.IntValue
+While working on the initial state:
+x = 0
+
+Error: The error occurred when TLC was evaluating the nested
+expressions at the following positions:
+0. Line 5, column 9 to line 5, column 13 in M
+1. Line 7, column 8 to line 7, column 19 in M
+2. Line 7, column 8 to line 7, column 15 in M
+
+
+1 states generated, 1 distinct states found, 1 states left on queue.
+The depth of the complete state graph search is 1.
+--- workers 4 exit 75
+Error: Attempted to apply the operator overridden by the Java method
+public static tlc2.value.impl.IntValue tlc2.module.Naturals.Plus(tlc2.value.impl.IntValue,tlc2.value.impl.IntValue),
+but it produced the following error:
+Cannot cast tlc2.value.impl.BoolValue to tlc2.value.impl.IntValue
+While working on the initial state:
+x = 0
+
+Error: The error occurred when TLC was evaluating the nested
+expressions at the following positions:
+0. Line 5, column 9 to line 5, column 13 in M
+1. Line 7, column 8 to line 7, column 19 in M
+2. Line 7, column 8 to line 7, column 15 in M
+
+
+1 states generated, 1 distinct states found, 1 states left on queue.
+The depth of the complete state graph search is 1.
 ### end

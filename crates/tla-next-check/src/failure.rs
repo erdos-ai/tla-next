@@ -20,7 +20,7 @@ pub(crate) const FAILURE_SPEC_EVAL: i32 = 75;
 pub(crate) const ERROR: i32 = 255;
 use crate::plain::Variable;
 use crate::trace::{
-    PostconditionRun, Postconditions, check, format_texts, get_comparable, get_diff_text,
+    PostconditionRun, Postconditions, Writing, check, format_texts, get_diff_text,
     get_field_variables, get_partial_variables, get_state_variables, state_values,
 };
 
@@ -86,11 +86,11 @@ fn print_step(
             ),
         )
         .ok_or(crate::check::DIFF_UNKNOWN)?;
-        printer.state_text(position + 1, &step.label, &text, step.variables.clone());
+        printer.state_text(position + 1, &step.label, &text, &step.variables);
     } else if let Some(view) = &step.view {
-        printer.state_text(position + 1, &step.label, view, step.variables.clone());
+        printer.state_text(position + 1, &step.label, view, &step.variables);
     } else {
-        printer.state(position + 1, &step.label, step.variables.clone());
+        printer.state(position + 1, &step.label, &step.variables);
     }
     printer
         .recorded_trace
@@ -852,7 +852,7 @@ fn print_overflow(
         &stop.states[..]
     };
     let actions = &stop.actions[..states.len().saturating_sub(1).min(stop.actions.len())];
-    let is_plain = printer.host.is_plain();
+    let writing = Writing::new(printer);
     let steps = evaluate_on_search_stack(|| {
         let mut rebuilder = Rebuilder::new(ir)?;
         rebuilder.set_fingerprints(|fp| stop.fingerprints.contains(fp));
@@ -891,7 +891,7 @@ fn print_overflow(
             return Ok(Vec::new());
         }
         let trace = rebuilder.rebuild(stop.store, states, actions, Ending::Kept)?;
-        labelled(&mut rebuilder, ir, &trace, None, is_plain)
+        labelled(&mut rebuilder, ir, &trace, None, writing)
     })?;
     printer.outcome.status = Some("error");
     if is_initial {
@@ -928,7 +928,7 @@ fn print_overflow(
 
 fn evaluate(ir: &Ir, stop: &ErrorStop<'_>, printer: &Printer) -> Result<Report, String> {
     let is_tool = printer.is_tool;
-    let is_plain = printer.host.is_plain();
+    let writing = Writing::new(printer);
     let is_continued = printer.is_continued;
     let reads_files = printer
         .host
@@ -1072,7 +1072,7 @@ fn evaluate(ir: &Ir, stop: &ErrorStop<'_>, printer: &Printer) -> Result<Report, 
             .transpose()?;
         Ok(Report {
             failure,
-            states: labelled(&mut rebuilder, ir, &trace, aliases.as_ref(), is_plain)?,
+            states: labelled(&mut rebuilder, ir, &trace, aliases.as_ref(), writing)?,
             after,
             postconditions,
         })
@@ -1090,7 +1090,7 @@ fn labelled(
     ir: &Ir,
     trace: &Trace,
     aliases: Option<&tla_trace::Aliases>,
-    is_plain: bool,
+    writing: Writing,
 ) -> Result<Vec<PrintedStep>, Unsupported> {
     let mut states = Vec::with_capacity(trace.states.len());
     for (position, state) in trace.states.iter().enumerate() {
@@ -1115,7 +1115,7 @@ fn labelled(
                 aliases.map(|aliases| &aliases[position]),
             )?,
             label,
-            comparable: get_comparable(
+            comparable: writing.comparable(
                 ir,
                 aliases.map(|aliases| &aliases[position]),
                 &state.values,
@@ -1129,11 +1129,15 @@ fn labelled(
                     fields
                         .iter()
                         .map(|(name, value)| (name.as_str(), Some(value))),
-                    is_plain,
+                    writing.is_plain,
                 ),
-                _ => get_state_variables(ir, &state.values, is_plain),
+                _ => get_state_variables(ir, &state.values, writing.is_plain),
             },
-            values: state_values(ir, &state.values.iter().map(Some).collect::<Vec<_>>()),
+            values: writing.state_values(
+                ir,
+                aliases.map(|aliases| &aliases[position]),
+                &state.values,
+            ),
             output: state
                 .printed
                 .iter()
@@ -1171,7 +1175,7 @@ fn print_incomplete(
     if stop.replayed.is_some() {
         return Err("an incomplete successor with an ALIAS or a POSTCONDITION".into());
     }
-    let is_plain = printer.host.is_plain();
+    let writing = Writing::new(printer);
     let (states, incomplete) = evaluate_on_search_stack(|| {
         let mut rebuilder = Rebuilder::new(ir)?;
         let trace = rebuilder.rebuild(stop.store, &stop.states, &stop.actions, Ending::Kept)?;
@@ -1185,12 +1189,12 @@ fn print_incomplete(
         let incomplete = rebuilder.incomplete_successor(&trace)?;
         let partial: Vec<_> = incomplete.partial.iter().map(Option::as_ref).collect();
         Ok((
-            labelled(&mut rebuilder, ir, &trace, None, is_plain)?,
+            labelled(&mut rebuilder, ir, &trace, None, writing)?,
             (
                 rebuilder.printed_view(&incomplete.partial, trace.states.len() as i32 + 1)?,
                 incomplete.action,
                 incomplete.missing,
-                get_partial_variables(ir, &partial, is_plain),
+                get_partial_variables(ir, &partial, writing.is_plain),
                 state_values(ir, &partial),
                 incomplete.failure,
             ),

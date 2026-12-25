@@ -10,7 +10,7 @@ use crate::environment::{
 use crate::errors::{FrontError, SanyError, SanyReport};
 use crate::get_standard_module;
 use crate::hash::{FastMap, FastSet};
-use crate::lexer::{TokenKind, tokenize};
+use crate::lexer::{SharedTokens, TokenKind, tokenize};
 use crate::linter::Linter;
 use crate::parser::{extract_module, parse_sany_module};
 use crate::pcal::{PcalFatal, PcalSession, ValidationResult};
@@ -79,6 +79,9 @@ pub struct SanyText {
     /// Whether SANY's generator throws its AbortException, on which `SANY.parse` returns
     /// `SanyExitCode.ERROR`.
     pub is_aborted: bool,
+    /// The constants the root module declares and those of the modules it extends, or none where
+    /// SANY rejects the spec or a module holds an inner one, which an EXTENDS may name.
+    pub declared_constants: Option<Vec<Rc<str>>>,
 }
 
 /// How the run reads and names the spec's modules.
@@ -587,6 +590,29 @@ impl Loader<'_> {
             })
     }
 
+    fn get_declared_constants(&self, root: &Rc<str>) -> Option<Vec<Rc<str>>> {
+        let mut constants = Vec::new();
+        let mut names = vec![root];
+        let mut visited: FastSet<&Rc<str>> = FastSet::default();
+        while let Some(name) = names.pop() {
+            if !visited.insert(name) {
+                continue;
+            }
+            let module = &self.modules.get(name)?.module;
+            if !module.modules.is_empty() {
+                return None;
+            }
+            constants.extend(
+                module
+                    .constants
+                    .iter()
+                    .map(|constant| constant.name.clone()),
+            );
+            names.extend(&module.extends);
+        }
+        Some(constants)
+    }
+
     fn read_text(&self, name: &str) -> Option<String> {
         self.read(name)
             .0
@@ -921,6 +947,7 @@ fn get_root_text(
     root_origin: ModuleOrigin,
     options: &ReportOptions,
 ) -> std::result::Result<SanyText, FrontError> {
+    let _tokens = SharedTokens::start();
     let root: Rc<str> = Rc::from(root);
     let (mut loader, mut written) = load_spec(&root, source, root_origin, options, false);
     // SANY binds a name to an inner module of a file its module extends, where the loader reads a
@@ -934,7 +961,12 @@ fn get_root_text(
     let is_missing = is_nested
         || matches!(&written, Err(Stop::Fatal { message, .. })
             if message.starts_with("Cannot find source file for module "));
-    if is_missing {
+    // Without an inner module there is nothing to bind, and the second load ends as the first.
+    let has_inner_modules = loader
+        .modules
+        .values()
+        .any(|loaded| !loaded.module.modules.is_empty());
+    if is_missing && has_inner_modules {
         let (bound, bound_written) = load_spec(&root, source, root_origin, options, true);
         if !matches!(bound_written, Err(Stop::Front(_)))
             && (bound.is_unambiguous() || is_nested && bound.inner_bindings.is_empty())
@@ -945,6 +977,7 @@ fn get_root_text(
     let name = options.file_name.unwrap_or(&root);
     match written {
         Ok(()) => Ok(SanyText {
+            declared_constants: loader.get_declared_constants(&root),
             text: loader.lines.concat(),
             is_failed: loader.is_failed,
             exception: loader.exception,
@@ -962,6 +995,7 @@ fn get_root_text(
             is_warned: false,
             is_parse_failed: true,
             is_aborted: false,
+            declared_constants: None,
         }),
         // SANY.frontEndParse turns a Java exception of its validation of PlusCal into a fatal
         // error, printing the exception and its messages so far, which are warnings here.
@@ -979,6 +1013,7 @@ fn get_root_text(
             is_warned: false,
             is_parse_failed: true,
             is_aborted: false,
+            declared_constants: None,
         }),
         Err(Stop::Fatal { .. })
             if options.version == TlcVersion::V1_7_4 && !loader.parse_messages.is_empty() =>
@@ -1072,6 +1107,7 @@ fn get_root_text(
                 is_warned: false,
                 is_parse_failed: true,
                 is_aborted: false,
+                declared_constants: None,
             })
         }
     }
@@ -1121,6 +1157,7 @@ pub fn get_missing_root_text(name: &str, root: &str) -> SanyText {
         is_warned: false,
         is_parse_failed: true,
         is_aborted: false,
+        declared_constants: None,
     }
 }
 

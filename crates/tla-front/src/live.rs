@@ -835,7 +835,7 @@ fn order_atoms(formula: &Rc<Live>) -> Result<(Vec<Rc<Live>>, usize)> {
     let mut ids: HashMap<*const Live, u32> = HashMap::new();
     let mut terms = Vec::new();
     write_terms(formula, &mut atoms, &mut ids, &mut terms);
-    let order = tla_live::atom_order(&terms).map_err(|declined| match &*declined.0 {
+    let (order, branches) = tla_live::atom_order(&terms).map_err(|declined| match &*declined.0 {
         "a tautology" => FrontError::Evaluation(TAUTOLOGY.to_owned()),
         "a temporal formula too large in disjunctive normal form" => FrontError::Evaluation(
             "TLC cannot handle the temporal formula because it exceeds the maximum supported size in disjunctive normal form.".to_owned(),
@@ -845,8 +845,6 @@ fn order_atoms(formula: &Rc<Live>) -> Result<(Vec<Rc<Live>>, usize)> {
         ),
         _ => not_yet("a temporal formula the tableau declines"),
     })?;
-    let branches = tla_live::count_branches(&terms)
-        .map_err(|declined| not_yet(&format!("the liveness branches: {}", declined.0)))?;
     let atoms = order
         .into_iter()
         .map(|id| atoms[id as usize].clone())

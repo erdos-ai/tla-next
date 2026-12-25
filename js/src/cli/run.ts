@@ -16,9 +16,9 @@ import {
   getAddonPath,
   type NativeFileOperation,
   withReadyEngine,
-} from "../engine/native";
-import { EngineUnavailableError } from "../errors";
-import { fileReaders, getMachine } from "./shared";
+} from "../engine/native.js";
+import { EngineUnavailableError } from "../errors.js";
+import { fileReaders, getMachine } from "./shared.js";
 
 const applyFileOperation = (operation: NativeFileOperation) => {
   switch (operation[0]) {

@@ -401,3 +401,57 @@ fn the_other_smt_solvers_are_asked_to_decide() {
         assert!(!reports[0].attempts[0].is_skipped);
     }
 }
+
+// The SMT encoder numbers each CASE without OTHER from the count the obligations before it leave,
+// so one that numbers waits while an earlier one is undecided and may number more.
+#[test]
+fn an_incomplete_case_is_numbered_after_the_obligations_before_it() {
+    let get_module = |steps: &str| {
+        format!("---- MODULE M ----\nEXTENDS Integers, TLAPS\nCONSTANTS p, x\n{steps}\n====\n")
+    };
+    let first_round = |source: &str| {
+        let obligations = get_module_obligations(source);
+        prove_obligations(&obligations, &|_| None, &mut Cache::default())
+            .expect("the run proves")
+            .requests
+            .len()
+    };
+
+    // The CASE is in the goal of one, and in the hypothesis that two share.
+    let numbered = get_module(
+        "THEOREM (CASE p -> x) = 1 BY SMT, Z3\nTHEOREM ASSUME (CASE p -> x) = 2 PROVE x = 3\n<1>1. x = 4 BY SMT\n<1>2. x = 5 BY SMT\n<1> QED BY SMT",
+    );
+    assert_eq!(first_round(&numbered), 1);
+    let (_, requested) = prove(&get_module_obligations(&numbered), |_| {
+        decided(Verdict::Sat)
+    });
+    let numbers: Vec<(usize, &str, Vec<&str>)> = requested
+        .iter()
+        .map(|request| {
+            let mut numbers: Vec<&str> = request
+                .text
+                .lines()
+                .filter(|line| line.starts_with("(declare-fun "))
+                .filter_map(|line| line.split_once("incomplete__case__error__"))
+                .filter_map(|(_, rest)| rest.split(' ').next())
+                .collect();
+            numbers.sort();
+            (request.priority, request.prover.as_str(), numbers)
+        })
+        .collect();
+    assert_eq!(
+        numbers,
+        [
+            (0, "smt", vec!["1"]),
+            (0, "z3", vec!["2"]),
+            (3, "smt", vec!["3"]),
+            (5, "smt", vec!["4"]),
+            (7, "smt", vec!["5"])
+        ]
+    );
+
+    let plain = get_module(
+        "THEOREM (CASE p -> x [] OTHER -> 1) = 1 BY SMT, Z3\nTHEOREM x = 3 BY SMT\nTHEOREM x = 4 BY SMT",
+    );
+    assert_eq!(first_round(&plain), 3);
+}

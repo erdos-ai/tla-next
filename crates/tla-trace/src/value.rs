@@ -5,6 +5,7 @@ use std::marker::PhantomData;
 use std::rc::{Rc, Weak};
 
 use tla_values::Store;
+use tla_values::combinations::Combinations;
 
 use crate::Unsupported;
 use crate::print::format_pretty;
@@ -2961,6 +2962,12 @@ fn sorts_without_effects(elements: &[Value]) -> Option<Sorting> {
     Some(walk.sorting)
 }
 
+/// Whether a set's elements, in order, are integers, booleans or strings TLC has ranked, so that no
+/// comparison of two of them, or of two sets of them, fails or normalizes anything.
+pub(crate) fn are_plain_atoms(elements: &[Value]) -> bool {
+    elements.is_empty() || are_atoms(elements) == Some(true)
+}
+
 fn are_atoms(elements: &[Value]) -> Option<bool> {
     Some(match elements.first()? {
         Value::Int(_) => elements.iter().all(|value| matches!(value, Value::Int(_))),
@@ -3441,6 +3448,9 @@ pub fn matches(store: &Store, id: u32, value: &Value) -> bool {
             })
         }
         _ => {
+            if let Some(base) = crate::sets::plain_power_set_base(value) {
+                return matches_power_set(store, id, &base);
+            }
             let Ok(elements) = elements(value) else {
                 return false;
             };
@@ -3451,6 +3461,33 @@ pub fn matches(store: &Store, id: u32, value: &Value) -> bool {
                 })
         }
     }
+}
+
+// Whether an id is the power set of `base`, whose elements the store holds each by one id: its last
+// element is the whole base, and each other one the subset due in its place.
+fn matches_power_set(store: &Store, id: u32, base: &[Value]) -> bool {
+    let is_set_of =
+        |id: u32, size: usize| store.kind_of(id) == KIND_SET && store.size_of(id) as usize == size;
+    let count = 1usize << base.len();
+    if !is_set_of(id, count) {
+        return false;
+    }
+    let whole = store.element_at(id, count as u32 - 1);
+    if !is_set_of(whole, base.len())
+        || !std::iter::zip(store.set_elements(whole), base)
+            .all(|(&element, value)| matches(store, element, value))
+    {
+        return false;
+    }
+    let whole = store.set_elements(whole);
+    let mut combinations = Combinations::new(base.len());
+    store.set_elements(id).iter().all(|&subset| {
+        combinations.advance().is_some_and(|positions| {
+            is_set_of(subset, positions.len())
+                && std::iter::zip(store.set_elements(subset), positions)
+                    .all(|(&element, &position)| element == whole[position])
+        })
+    })
 }
 
 /// TLC's `deepNormalize` of a value it permutes or compares whole (`forgetDeepWrittenOrder`): it
