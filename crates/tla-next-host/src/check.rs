@@ -2,12 +2,11 @@
 //! `checkSources(args, known, machine)` checks the spec the TLC command line `args` names as the
 //! binary does, reading its files from what JavaScript knows (`sources`), and returns one of:
 //!
-//! - `{ kind: "checked", exitCode, out, err, thrown, outcome, writes, files }`, what the binary
+//! - `{ kind: "checked", exitCode, out, err, thrown, outcome, files }`, what the binary
 //!   prints to stdout and stderr, its exit code, what the check found where it searched, as the
 //!   library reports it (`get_outcome`), or else, where it stopped before it searched, the error the
-//!   library throws (`get_thrown`), each file the library's check wrote, in order, as
-//!   `{ path, bytes, isAppended }`, and the operations on the files tlapm's command line held back
-//!   until its run ended, in the order JavaScript applies them (`files.rs`);
+//!   library throws (`get_thrown`), and what the check wrote, made, moved and removed, in the order
+//!   JavaScript applies it (`files.rs`);
 //! - `{ kind: "needed", keys }`, what the check reads that isn't known yet (`sources`). It asks for
 //!   everything before it searches or proves, so a round never does either; tlapm's command line
 //!   learns whether the history's new directory, named by the time, is there from the history's
@@ -52,7 +51,7 @@ use tla_next_check::{
     Output, Thrown, is_directory_there,
 };
 
-use crate::files::{get_journal, parse_entries};
+use crate::files::{Change, get_changes, parse_entries};
 use crate::hooks::HookResult;
 use crate::sources::{Sources, get_strings, get_text};
 use crate::value::HostValue;
@@ -69,13 +68,20 @@ struct SourcesHost {
     zone: Zone,
     variables: Vec<(String, String)>,
     is_library: bool,
-    writes: RefCell<Vec<(String, Vec<u8>, bool)>>,
-    files: RefCell<Vec<FileOperation>>,
+    files: RefCell<Vec<Change>>,
 }
 
 impl SourcesHost {
     fn is_writable(&self, path: &Path) -> bool {
         self.get(format!("writable:{}", path.display())).is_some()
+    }
+
+    /// Whether the check moves the file at the path away before it writes one there, so that whether
+    /// that file can be written no longer matters.
+    fn is_moved(&self, path: &Path) -> bool {
+        self.files.borrow().iter().any(|change| {
+            matches!(change, Change::Operation(FileOperation::Rename(from, _)) if from == path)
+        })
     }
 
     fn get(&self, key: String) -> Option<String> {
@@ -192,7 +198,8 @@ impl Host for SourcesHost {
     }
 
     fn apply(&self, operation: &FileOperation) -> bool {
-        self.files.borrow_mut().push(operation.clone());
+        let change = Change::Operation(operation.clone());
+        self.files.borrow_mut().push(change);
         true
     }
 
@@ -313,13 +320,13 @@ impl Host for SourcesHost {
     }
 
     fn write_file(&self, path: &Path, bytes: &[u8], is_appended: bool) -> bool {
-        let is_written = self.is_library || self.is_writable(path);
+        let is_written = self.is_library || self.is_moved(path) || self.is_writable(path);
         if is_written {
-            self.writes.borrow_mut().push((
-                path.display().to_string(),
-                bytes.to_vec(),
+            self.files.borrow_mut().push(Change::Write {
+                path: path.to_path_buf(),
+                bytes: bytes.to_vec(),
                 is_appended,
-            ));
+            });
         }
         is_written
     }
@@ -422,7 +429,6 @@ fn parse_check_input(arguments: &[HostValue]) -> Result<(Vec<String>, SourcesHos
         },
         variables,
         is_library,
-        writes: RefCell::default(),
         files: RefCell::default(),
     };
     Ok((args, host))
@@ -467,23 +473,7 @@ fn check(args: Vec<String>, host: SourcesHost) -> HookResult {
         ("err", HostValue::text(&err)),
         ("thrown", get_thrown(&outcome)),
         ("outcome", get_outcome(outcome)),
-        (
-            "writes",
-            HostValue::Array(
-                host.writes
-                    .take()
-                    .into_iter()
-                    .map(|(path, bytes, is_appended)| {
-                        HostValue::Object(vec![
-                            ("path", HostValue::text(&path)),
-                            ("bytes", HostValue::Uint8s(bytes)),
-                            ("isAppended", HostValue::Bool(is_appended)),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ),
-        ("files", get_journal(&host.files.borrow())),
+        ("files", get_changes(host.files.take())),
     ]))
 }
 
@@ -648,7 +638,6 @@ pub fn resolve_files(arguments: &[HostValue]) -> HookResult {
         zone: Zone::UTC,
         variables: Vec::new(),
         is_library: false,
-        writes: RefCell::default(),
         files: RefCell::default(),
     };
     let resolved = resolve::resolve_files(
@@ -755,13 +744,21 @@ mod tests {
             zone: Zone::UTC,
             variables: Vec::new(),
             is_library: false,
-            writes: RefCell::default(),
             files: RefCell::default(),
         };
         let first = host.now();
         std::thread::sleep(Duration::from_millis(5));
         assert!(host.now() > first && first >= UNIX_EPOCH);
     }
+    #[test]
+    fn writes_where_a_file_it_cannot_write_was_moved_away() {
+        let host = host(&[], Vec::new(), false);
+        let path = Path::new("P.tla");
+        assert!(host.apply(&FileOperation::Rename(path.into(), "P.old".into())));
+        assert!(host.write_file(path, b"x", false));
+        assert!(!host.write_file(Path::new("P.old"), b"x", false));
+    }
+
     #[test]
     fn parent_runtime_is_modeled_but_for_a_java_launch_on_the_cli() {
         use tla_front::model::ParentRuntime;
@@ -881,7 +878,6 @@ mod tests {
             zone: Zone::UTC,
             variables,
             is_library,
-            writes: RefCell::default(),
             files: RefCell::default(),
         }
     }

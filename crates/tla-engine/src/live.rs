@@ -958,6 +958,11 @@ pub fn answer_atoms(
     // Where its atoms warn, TLC evaluates each on every step and state, as where they print.
     let is_collecting = machine.collecting_atom_warnings;
     let is_printing = is_printing || is_collecting;
+    // The search walked each action it answers from each state, without a warning, so evaluating
+    // one of those on a step, which reads no more than the engine's walk did, warns of nothing.
+    // That holds only while the walk computes at once what TLC keeps lazy, such as a function over
+    // SUBSET S. Any other atom is evaluated wherever TLC evaluates it, to find whether it warns.
+    let is_watching = machine.watching_atom_warnings;
     let mut evaluator = Evaluator {
         machine,
         graph,
@@ -983,6 +988,10 @@ pub fn answer_atoms(
         graph.edges[start..end].contains(&(index as u32))
     });
     for (position, atom) in atoms.iter().enumerate() {
+        evaluator.machine.has_atom_warned |= helpers.iter().any(|helper| helper.has_atom_warned);
+        if is_watching && evaluator.machine.has_atom_warned {
+            return Ok(tables);
+        }
         if let Some(table) = pending.remove(&position) {
             tables.push(table);
             continue;
@@ -1265,7 +1274,9 @@ pub fn answer_atoms(
                             else {
                                 unreachable!("an action atom of the group");
                             };
+                            let marks = Marks::of(graph, *is_next, split.as_ref(), *piece);
                             let disabled = enabled
+                                .filter(|_| !is_watching || !matches!(marks, Marks::Unknown))
                                 .and_then(|position| tables.get(position))
                                 .filter(|table: &&Table| table.answers.len() == graph.count)
                                 .map(|table| &table.answers[..]);
@@ -1274,7 +1285,7 @@ pub fn answer_atoms(
                                 subscript: subscript
                                     .as_ref()
                                     .map(|eval| Subscript::of(graph, eval, slots.as_deref())),
-                                marks: Marks::of(graph, *is_next, split.as_ref(), *piece),
+                                marks,
                                 disabled,
                             }
                         })
@@ -1379,7 +1390,9 @@ pub fn answer_atoms(
                     // fairness is false, and the interpreter answers any it does; where the atom
                     // prints, it evaluates the action on every step TLC does.
                     let disabled = enabled
-                        .filter(|_| !is_printing)
+                        .filter(|_| {
+                            !is_printing && (!is_watching || !matches!(marks, Marks::Unknown))
+                        })
                         .and_then(|position| tables.get(position))
                         .filter(|table: &&Table| table.answers.len() == graph.count)
                         .map(|table| &table.answers);
@@ -1653,6 +1666,7 @@ pub fn answer_atoms(
             return Err(SUBSCRIPT_DIFFERS);
         }
     }
+    evaluator.machine.has_atom_warned |= helpers.iter().any(|helper| helper.has_atom_warned);
     Ok(tables)
 }
 

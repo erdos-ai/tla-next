@@ -9,8 +9,11 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tla_dap::{Choice, Debugger, Filter, Frame, Location, Options, Scope, Variable};
-use tla_engine::debug::{Frame as Evaluation, GenerationStep, Observer};
+use tla_dap::{
+    Choice, Content, Debugger, Draft, Evaluator, Filter, Frame, Location, Options, Renderer, Scope,
+    Variable,
+};
+use tla_engine::debug::{Captured, Frame as Evaluation, GenerationStep, Live, Observer};
 use tla_engine::machine::UNASSIGNED;
 use tla_ir::{Ir, NodeId, NodeKind, SourceRange};
 use tla_values::fingerprint::{Fingerprints, Polynomial};
@@ -40,7 +43,7 @@ fn describe(at: &Location) -> String {
 
 struct Action {
     name: String,
-    at: Location,
+    at: Arc<Location>,
 }
 
 impl Action {
@@ -48,13 +51,13 @@ impl Action {
         if let Some((name, module, [l, c, el, ec])) = place {
             return Some(Self {
                 name: name.clone(),
-                at: Location {
+                at: Arc::new(Location {
                     module: module.clone(),
                     begin_line: *l as u32,
                     begin_column: *c as u32,
                     end_line: *el as u32,
                     end_column: *ec as u32,
-                },
+                }),
             });
         }
         let resolve = |mut id: NodeId| {
@@ -77,7 +80,7 @@ impl Action {
         };
         Some(Action {
             name,
-            at: location(ir, body.range?),
+            at: Arc::new(location(ir, body.range?)),
         })
     }
 
@@ -95,8 +98,63 @@ pub struct Session {
     order: Vec<usize>,
     paths: HashMap<String, PathBuf>,
     simulation: bool,
-    trace: Mutex<Vec<Variable>>,
+    trace: Mutex<Arc<History>>,
     constants: OnceLock<Scope>,
+    locations: Vec<OnceLock<Option<Arc<Location>>>>,
+}
+
+/// The completed states below an evaluation, by the ids of their values.
+#[derive(Default)]
+struct History {
+    states: Arc<[Vec<Id>]>,
+    marks: usize,
+    has_constants: bool,
+    /// Newest first.
+    rendered: OnceLock<Vec<Variable>>,
+}
+
+/// A frame as [`Session::render`] shows it, once the debugger halts in it.
+struct Drafted {
+    kind: Kind,
+    at: Arc<Location>,
+    history: Arc<History>,
+    /// Whether the session knew the constants as the evaluation entered the frame.
+    has_constants: bool,
+}
+
+enum Kind {
+    Expression(Captured),
+    Generation(Captured),
+    State {
+        state: Vec<Id>,
+        previous: Option<Vec<Id>>,
+        level: usize,
+        marks: usize,
+    },
+}
+
+struct Rendering<'a, 'm, 'p> {
+    session: &'a Session,
+    live: &'a Live<'m, 'p>,
+}
+
+impl Renderer for Rendering<'_, '_, '_> {
+    fn frame(&self, draft: &Draft) -> (Frame, Evaluator) {
+        self.session.render(self.live, drafted(draft))
+    }
+
+    fn evaluator(&self, draft: &Draft) -> Evaluator {
+        self.session.render_evaluator(self.live, drafted(draft))
+    }
+
+    fn history(&self, draft: &Draft) -> Vec<(Frame, Evaluator)> {
+        let history: &Arc<History> = draft.downcast_ref().expect("a history the session drafted");
+        self.session.render_history(self.live, history)
+    }
+}
+
+fn drafted(draft: &Draft) -> &Drafted {
+    draft.downcast_ref().expect("a frame the session drafted")
 }
 
 fn scope(name: &str, variables: Vec<Variable>) -> Scope {
@@ -105,6 +163,16 @@ fn scope(name: &str, variables: Vec<Variable>) -> Scope {
         presentation_hint: (name == "Constants").then(|| "registers".to_owned()),
         variables,
     }
+}
+
+fn bindings(label: &str, store: &Store, values: &[(String, Id)]) -> Scope {
+    let mut variables = values
+        .iter()
+        .map(|(name, id)| variable(store, *id, name.clone()))
+        .collect::<Vec<_>>();
+    variables.sort_by(|a, b| a.name.cmp(&b.name));
+    variables.dedup_by(|a, b| a.name == b.name);
+    scope(label, variables)
 }
 
 impl Session {
@@ -166,25 +234,63 @@ impl Session {
         }
     }
 
-    fn frame(&self, at: Location, evaluation: &Evaluation<'_>, history: Vec<Variable>) -> Frame {
-        let mut scopes = Vec::new();
-        let bindings = |label, values: &[(String, Id)]| {
-            let mut variables = values
-                .iter()
-                .map(|(name, id)| variable(evaluation.store, *id, name.clone()))
-                .collect::<Vec<_>>();
-            variables.sort_by(|a, b| a.name.cmp(&b.name));
-            variables.dedup_by(|a, b| a.name == b.name);
-            scope(label, variables)
-        };
-        if !evaluation.locals.is_empty() {
-            scopes.push(bindings("Context", evaluation.locals));
-        }
-        if !evaluation.constants.is_empty() {
+    /// Keeps the constants of the first evaluation that has some, and says whether any are kept.
+    fn keep_constants(&self, live: &Live<'_, '_>) -> bool {
+        if self.constants.get().is_none() && !live.constants().is_empty() {
             self.constants
-                .get_or_init(|| bindings("Constants", evaluation.constants));
+                .get_or_init(|| bindings("Constants", live.store(), live.constants()));
         }
-        scopes.extend(self.constants.get().cloned());
+        self.constants.get().is_some()
+    }
+
+    fn known_constants(&self, has_constants: bool) -> Option<Scope> {
+        self.constants.get().filter(|_| has_constants).cloned()
+    }
+
+    fn path(&self, at: &Location) -> String {
+        self.paths
+            .get(&at.module)
+            .unwrap_or(&self.sources.path)
+            .display()
+            .to_string()
+    }
+
+    fn at(&self, node: NodeId) -> Option<&Arc<Location>> {
+        self.locations[node as usize]
+            .get_or_init(|| {
+                let range = self.ir.nodes.arena[node as usize].range?;
+                Some(Arc::new(location(&self.ir, range)))
+            })
+            .as_ref()
+    }
+
+    fn history(&self) -> Arc<History> {
+        Arc::clone(&self.trace.lock().unwrap())
+    }
+
+    fn render_states<'h>(&self, live: &Live<'_, '_>, history: &'h History) -> &'h [Variable] {
+        history.rendered.get_or_init(|| {
+            live.with_marks(history.marks, |store| {
+                let states = history.states.iter().enumerate().rev();
+                states
+                    .map(|(i, state)| self.state_variable(store, state, None, i + 1))
+                    .collect()
+            })
+        })
+    }
+
+    fn frame(
+        &self,
+        at: &Location,
+        evaluation: &Evaluation<'_>,
+        history: Vec<Variable>,
+        has_constants: bool,
+    ) -> Frame {
+        let mut scopes = Vec::new();
+        if !evaluation.locals.is_empty() {
+            scopes.push(bindings("Context", evaluation.store, evaluation.locals));
+        }
+        scopes.extend(self.known_constants(has_constants));
         let level = evaluation.level.unwrap_or(1);
         let (name, state, previous) = if evaluation.is_action {
             ("Action", evaluation.next, Some(evaluation.current))
@@ -200,37 +306,172 @@ impl Session {
         scopes.push(scope(name, vec![state]));
         scopes.push(scope("Trace", history));
         Frame {
-            path: self
-                .paths
-                .get(&at.module)
-                .unwrap_or(&self.sources.path)
-                .display()
-                .to_string(),
-            name: describe(&at),
-            location: at,
+            path: self.path(at),
+            name: describe(at),
+            location: at.clone(),
             scopes,
             exception: None,
         }
     }
 
-    fn event(&self, node: NodeId, eval: &Evaluation<'_>, exception: Option<(&str, bool)>) {
-        let at = self.ir.nodes.arena[node as usize]
-            .range
-            .map(|range| location(&self.ir, range))
-            .unwrap_or_else(|| self.action(eval.level.unwrap_or(1)).at.clone());
-        let history = self.trace.lock().unwrap().clone();
-        let mut frame = self.frame(at, eval, history);
-        let evaluate = self.sources.evaluator(&self.ir, eval, &frame.location);
-        if let Some((message, invariant)) = exception {
-            let kind = if invariant { "Invariant" } else { "Exception" };
-            frame.name = format!("({kind}) {}", frame.name);
-            frame.exception = Some(message.to_owned());
-            self.debugger
-                .push_violation_with(frame, invariant, evaluate);
-            self.debugger.pop_frame();
-        } else {
-            self.debugger.push_frame_with(frame, eval.level, evaluate);
+    fn draft(&self, live: &Live<'_, '_>, at: &Arc<Location>, kind: Kind) -> Drafted {
+        Drafted {
+            kind,
+            at: Arc::clone(at),
+            history: self.history(),
+            has_constants: self.keep_constants(live),
         }
+    }
+
+    fn content(&self, live: &Live<'_, '_>, drafted: Drafted) -> Content {
+        let is_settled = match &drafted.kind {
+            Kind::Expression(captured) | Kind::Generation(captured) => captured.is_settled(),
+            Kind::State { .. } => live.counts_marks(),
+        };
+        if is_settled {
+            return Content::Drafted(Box::new(drafted), None);
+        }
+        let (frame, evaluate) = self.render(live, &drafted);
+        Content::Rendered(frame, Some(evaluate))
+    }
+
+    fn show<T>(
+        &self,
+        live: &Live<'_, '_>,
+        drafted: &Drafted,
+        show: impl FnOnce(&Evaluation<'_>) -> T,
+    ) -> T {
+        match &drafted.kind {
+            Kind::Expression(captured) | Kind::Generation(captured) => live.show(captured, show),
+            Kind::State {
+                state,
+                previous,
+                level,
+                marks,
+            } => live.with_marks(*marks, |store| {
+                show(&Evaluation {
+                    store,
+                    current: previous.as_ref().unwrap_or(state),
+                    next: state,
+                    is_init: previous.is_none(),
+                    is_action: previous.is_some(),
+                    level: Some(*level),
+                    locals: &[],
+                    constants: &[],
+                })
+            }),
+        }
+    }
+
+    fn render_evaluator(&self, live: &Live<'_, '_>, drafted: &Drafted) -> Evaluator {
+        self.show(live, drafted, |evaluation| {
+            self.sources.evaluator(&self.ir, evaluation, &drafted.at)
+        })
+    }
+
+    fn render(&self, live: &Live<'_, '_>, drafted: &Drafted) -> (Frame, Evaluator) {
+        let at = &*drafted.at;
+        let history = self.render_states(live, &drafted.history).to_vec();
+        self.show(live, drafted, |evaluation| {
+            let mut frame = self.frame(at, evaluation, history, drafted.has_constants);
+            match &drafted.kind {
+                Kind::Expression(_) => {}
+                Kind::Generation(_) => {
+                    frame.scopes.retain(|s| {
+                        s.name != "State"
+                            && s.name != "Action"
+                            && (!evaluation.is_init || s.name != "Trace")
+                    });
+                    if evaluation.is_init {
+                        frame.scopes.push(scope("Initials", Vec::new()));
+                    }
+                }
+                Kind::State { level, .. } => frame.name.clone_from(&self.action(*level).name),
+            }
+            (frame, self.sources.evaluator(&self.ir, evaluation, at))
+        })
+    }
+
+    fn render_history(&self, live: &Live<'_, '_>, history: &History) -> Vec<(Frame, Evaluator)> {
+        let states = &history.states;
+        let rendered = self.render_states(live, history);
+        let width = states.len().to_string().len();
+        live.with_marks(history.marks, |store| {
+            states
+                .iter()
+                .zip(rendered.iter().rev())
+                .enumerate()
+                .map(|(i, (current, state))| {
+                    let level = i + 1;
+                    let eval = Evaluation {
+                        store,
+                        current,
+                        next: states.get(i + 1).unwrap_or(current),
+                        is_action: true,
+                        is_init: level == 1,
+                        level: Some(level),
+                        locals: &[],
+                        constants: &[],
+                    };
+                    let action = self.action(level);
+                    let frame = Frame {
+                        name: format!(
+                            "{level:0width$}: <{} {}>",
+                            action.name,
+                            describe(&action.at)
+                        ),
+                        path: self.path(&action.at),
+                        location: (*action.at).clone(),
+                        scopes: self
+                            .known_constants(history.has_constants)
+                            .into_iter()
+                            .chain([
+                                scope("State", vec![state.clone()]),
+                                scope("Trace", Vec::new()),
+                            ])
+                            .collect(),
+                        exception: None,
+                    };
+                    let levels = Some((level, (level + 1).min(states.len())));
+                    let evaluate = self
+                        .sources
+                        .evaluator_at_levels(&self.ir, &eval, &action.at, levels);
+                    (frame, evaluate)
+                })
+                .collect()
+        })
+    }
+
+    fn failure(
+        &self,
+        node: NodeId,
+        live: &Live<'_, '_>,
+        captured: Captured,
+        message: &str,
+        is_invariant: bool,
+    ) {
+        let at = self.at_level(node, captured.level);
+        let draft = self.draft(live, at, Kind::Expression(captured));
+        let rendering = Rendering {
+            session: self,
+            live,
+        };
+        let (mut frame, evaluate) = self.render(live, &draft);
+        let kind = if is_invariant {
+            "Invariant"
+        } else {
+            "Exception"
+        };
+        frame.name = format!("({kind}) {}", frame.name);
+        frame.exception = Some(message.to_owned());
+        self.debugger
+            .push_violation(frame, is_invariant, evaluate, &rendering);
+        self.debugger.leave_frame(&rendering);
+    }
+
+    fn at_level(&self, node: NodeId, level: Option<usize>) -> &Arc<Location> {
+        self.at(node)
+            .unwrap_or_else(|| &self.action(level.unwrap_or(1)).at)
     }
 }
 
@@ -239,21 +480,15 @@ fn matches_condition(evaluate: &tla_dap::Evaluator, condition: &str) -> bool {
 }
 
 impl Observer for Session {
-    fn begin_generation(&self, eval: &Evaluation<'_>) {
-        let action = if eval.is_init {
+    fn begin_generation(&self, live: &Live<'_, '_>, captured: Captured) {
+        let action = if captured.is_init {
             &self.init
         } else {
             self.next.as_ref().unwrap_or(&self.init)
         };
-        let mut frame = self.frame(action.at.clone(), eval, self.trace.lock().unwrap().clone());
-        frame.scopes.retain(|s| {
-            s.name != "State" && s.name != "Action" && (!eval.is_init || s.name != "Trace")
-        });
-        if eval.is_init {
-            frame.scopes.push(scope("Initials", Vec::new()));
-        }
-        let evaluate = self.sources.evaluator(&self.ir, eval, &frame.location);
-        self.debugger.push_generation(frame, evaluate);
+        let draft = self.draft(live, &action.at, Kind::Generation(captured));
+        self.debugger
+            .push_generation(Arc::clone(&action.at), self.content(live, draft));
     }
     fn end_generation(&self) {
         self.debugger.pop_generation();
@@ -263,30 +498,31 @@ impl Observer for Session {
         self.debugger.is_terminated()
     }
 
-    fn unsatisfied(&self, node: NodeId, eval: &Evaluation<'_>) {
+    fn unsatisfied(&self, node: NodeId, live: &Live<'_, '_>, captured: Captured) {
         if !self.debugger.filter_enabled(Filter::Unsatisfied) {
             return;
         }
-        let Some(range) = self.ir.nodes.arena[node as usize].range else {
+        let Some(at) = self.at(node) else {
             return;
         };
-        let frame = self.frame(
-            location(&self.ir, range),
-            eval,
-            self.trace.lock().unwrap().clone(),
-        );
-        let evaluate = self.sources.evaluator(&self.ir, eval, &frame.location);
+        let rendering = Rendering {
+            session: self,
+            live,
+        };
+        let draft = self.draft(live, at, Kind::Expression(captured));
+        let evaluate = self.render_evaluator(live, &draft);
         self.debugger.inspect_filtered(
-            frame,
+            || self.render(live, &draft).0,
             Filter::Unsatisfied,
             Arc::clone(&evaluate),
+            &rendering,
             |condition| matches_condition(&evaluate, condition),
         );
     }
 
     fn generated(
         &self,
-        store: &Store,
+        live: &Live<'_, '_>,
         predecessor: Option<&[Id]>,
         states: &[Vec<Id>],
     ) -> GenerationStep {
@@ -295,11 +531,12 @@ impl Observer for Session {
         {
             return GenerationStep::Continue;
         }
-        let history = self.trace.lock().unwrap().clone();
+        let store = live.store();
+        let history = self.history();
         let level = if predecessor.is_none() {
             1
         } else {
-            history.len() + 1
+            history.states.len() + 1
         };
         let action = self.action(level);
         let evaluation = |state| Evaluation {
@@ -314,48 +551,64 @@ impl Observer for Session {
         };
         let empty = vec![UNASSIGNED; self.order.len()];
         let first = evaluation(states.first().unwrap_or(&empty));
-        let mut frame = self.frame(action.at.clone(), &first, history);
-        let mut variables = states
-            .iter()
-            .map(|state| self.state_variable(store, state, None, level))
-            .enumerate()
-            .collect::<Vec<_>>();
-        variables.sort_by(|(_, a), (_, b)| a.value.cmp(&b.value));
-        variables.dedup_by(|(_, a), (_, b)| a.value == b.value);
-        let (positions, mut variables): (Vec<_>, Vec<_>) = variables.into_iter().unzip();
-        let width = variables.len().to_string().len();
-        for (i, var) in variables.iter_mut().enumerate() {
-            var.name = format!(
-                "{level}.{:0width$}: <{} {}>",
-                i + 1,
-                action.name,
-                describe(&action.at)
+        let mut positions = Vec::new();
+        let render = || {
+            let states_before = self.render_states(live, &history).to_vec();
+            let has_constants = self.constants.get().is_some();
+            let mut frame = self.frame(&action.at, &first, states_before, has_constants);
+            let mut variables = states
+                .iter()
+                .map(|state| self.state_variable(store, state, None, level))
+                .enumerate()
+                .collect::<Vec<_>>();
+            variables.sort_by(|(_, a), (_, b)| a.value.cmp(&b.value));
+            variables.dedup_by(|(_, a), (_, b)| a.value == b.value);
+            let mut variables: Vec<_> = variables
+                .into_iter()
+                .map(|(position, variable)| {
+                    positions.push(position);
+                    variable
+                })
+                .collect();
+            let width = variables.len().to_string().len();
+            for (i, var) in variables.iter_mut().enumerate() {
+                var.name = format!(
+                    "{level}.{:0width$}: <{} {}>",
+                    i + 1,
+                    action.name,
+                    describe(&action.at)
+                );
+                var.type_name = "State".to_owned();
+            }
+            if predecessor.is_none() {
+                frame
+                    .scopes
+                    .retain(|scope| matches!(scope.name.as_str(), "Constants" | "Context"))
+            } else {
+                frame.scopes.retain(|s| s.name != "Action");
+            }
+            frame.scopes.insert(
+                0,
+                scope(
+                    if predecessor.is_some() {
+                        "Successors"
+                    } else {
+                        "Initials"
+                    },
+                    variables,
+                ),
             );
-            var.type_name = "State".to_owned();
-        }
-        if predecessor.is_none() {
             frame
-                .scopes
-                .retain(|scope| matches!(scope.name.as_str(), "Constants" | "Context"))
-        } else {
-            frame.scopes.retain(|s| s.name != "Action");
-        }
-        frame.scopes.insert(
-            0,
-            scope(
-                if predecessor.is_some() {
-                    "Successors"
-                } else {
-                    "Initials"
-                },
-                variables,
-            ),
-        );
+        };
         let evaluate = self.sources.evaluator(&self.ir, &first, &action.at);
         let choice = self.debugger.inspect_filtered(
-            frame,
+            render,
             Filter::Spec,
             Arc::clone(&evaluate),
+            &Rendering {
+                session: self,
+                live,
+            },
             |condition| {
                 if states.is_empty() {
                     return matches_condition(&evaluate, condition);
@@ -384,120 +637,109 @@ impl Observer for Session {
         }
     }
 
-    fn enter(&self, node: NodeId, frame: &Evaluation<'_>) {
-        self.event(node, frame, None);
+    fn enter(&self, node: NodeId, live: &Live<'_, '_>, captured: Captured) {
+        let level = captured.level;
+        let at = self.at_level(node, level);
+        let draft = self.draft(live, at, Kind::Expression(captured));
+        let rendering = Rendering {
+            session: self,
+            live,
+        };
+        self.debugger
+            .enter_frame(Arc::clone(at), level, self.content(live, draft), &rendering);
     }
-    fn exit(&self) {
-        self.debugger.pop_frame();
+    fn exit(&self, live: &Live<'_, '_>) {
+        self.debugger.leave_frame(&Rendering {
+            session: self,
+            live,
+        });
     }
-    fn exception(&self, node: NodeId, frame: &Evaluation<'_>, message: &str) {
-        let text = tla_trace::debug_exception(
-            &self.ir,
+    fn exception(&self, node: NodeId, live: &Live<'_, '_>, captured: Captured, message: &str) {
+        let text = live.show(&captured, |frame| {
+            tla_trace::debug_exception(
+                &self.ir,
+                node,
+                frame.store,
+                frame.current,
+                frame.next,
+                frame.locals,
+                message,
+            )
+        });
+        self.failure(
             node,
-            frame.store,
-            frame.current,
-            frame.next,
-            frame.locals,
-            message,
-        );
-        self.event(
-            node,
-            frame,
-            Some((text.as_deref().unwrap_or(message), false)),
+            live,
+            captured,
+            text.as_deref().unwrap_or(message),
+            false,
         );
     }
-    fn assumption(&self, node: NodeId, eval: &Evaluation<'_>) {
-        let Some(range) = self.ir.nodes.arena[node as usize].range else {
+    fn assumption(&self, node: NodeId, live: &Live<'_, '_>, captured: Captured) {
+        let Some(at) = self.at(node) else {
             return;
         };
-        let mut frame = self.frame(location(&self.ir, range), eval, Vec::new());
+        let has_constants = self.keep_constants(live);
+        let (mut frame, evaluate) = live.show(&captured, |eval| {
+            (
+                self.frame(at, eval, Vec::new(), has_constants),
+                self.sources.evaluator(&self.ir, eval, at),
+            )
+        });
         frame
             .scopes
             .retain(|s| matches!(s.name.as_str(), "Context" | "Constants"));
-        let evaluate = self.sources.evaluator(&self.ir, eval, &frame.location);
-        self.debugger.inspect_assumption(frame, evaluate);
+        self.debugger.inspect_assumption(
+            frame,
+            evaluate,
+            &Rendering {
+                session: self,
+                live,
+            },
+        );
     }
-    fn violation(&self, node: NodeId, frame: &Evaluation<'_>, message: &str) {
-        self.event(node, frame, Some((message, true)));
+    fn violation(&self, node: NodeId, live: &Live<'_, '_>, captured: Captured, message: &str) {
+        self.failure(node, live, captured, message, true);
     }
-    fn trace(&self, store: &Store, states: &[Vec<Id>]) {
-        let mut trace = Vec::with_capacity(states.len());
-        let mut frames = Vec::with_capacity(states.len());
-        for (i, current) in states.iter().enumerate() {
-            let level = i + 1;
-            let eval = Evaluation {
-                store,
-                current,
-                next: states.get(i + 1).unwrap_or(current),
-                is_action: true,
-                is_init: level == 1,
-                level: Some(level),
-                locals: &[],
-                constants: &[],
-            };
-            let action = self.action(level);
-            let state = self.state_variable(store, current, None, level);
-            let width = states.len().to_string().len();
-            let name = format!(
-                "{level:0width$}: <{} {}>",
-                action.name,
-                describe(&action.at)
-            );
-            let frame = Frame {
-                name,
-                path: self
-                    .paths
-                    .get(&action.at.module)
-                    .unwrap_or(&self.sources.path)
-                    .display()
-                    .to_string(),
-                location: action.at.clone(),
-                scopes: self
-                    .constants
-                    .get()
-                    .cloned()
-                    .into_iter()
-                    .chain([
-                        scope("State", vec![state.clone()]),
-                        scope("Trace", Vec::new()),
-                    ])
-                    .collect(),
-                exception: None,
-            };
-            let levels = Some((level, (level + 1).min(states.len())));
-            frames.push((
-                frame,
-                self.sources
-                    .evaluator_at_levels(&self.ir, &eval, &action.at, levels),
-            ));
-            trace.push(state);
+    fn trace(&self, live: &Live<'_, '_>, states: Arc<[Vec<Id>]>) {
+        let history = Arc::new(History {
+            states,
+            marks: live.store().mark_count(),
+            has_constants: self.constants.get().is_some(),
+            rendered: OnceLock::new(),
+        });
+        *self.trace.lock().unwrap() = Arc::clone(&history);
+        if live.counts_marks() {
+            self.debugger.draft_history(Box::new(history));
+        } else {
+            self.debugger
+                .set_history(self.render_history(live, &history));
         }
-        trace.reverse();
-        *self.trace.lock().unwrap() = trace;
-        self.debugger.set_history(frames);
     }
-    fn state(&self, store: &Store, state: &[Id], predecessors: &[Vec<Id>]) {
+    fn state(&self, live: &Live<'_, '_>, state: &[Id], predecessors: &[Vec<Id>]) {
         let level = predecessors.len() + 1;
         let previous = predecessors.last();
         if previous.is_none() {
-            self.trace(store, &[state.to_vec()]);
+            self.trace(live, [state.to_vec()].into());
         }
-        let eval = Evaluation {
-            store,
-            current: previous.map_or(state, Vec::as_slice),
-            next: state,
-            is_init: previous.is_none(),
-            is_action: previous.is_some(),
-            level: Some(level),
-            locals: &[],
-            constants: &[],
+        let at = &self.action(level).at;
+        let draft = Drafted {
+            kind: Kind::State {
+                state: state.to_vec(),
+                previous: previous.cloned(),
+                level,
+                marks: live.store().mark_count(),
+            },
+            at: Arc::clone(at),
+            history: self.history(),
+            has_constants: self.constants.get().is_some(),
         };
-        let action = self.action(level);
-        let mut frame = self.frame(action.at.clone(), &eval, self.trace.lock().unwrap().clone());
-        frame.name = action.name.clone();
-        let evaluate = self.sources.evaluator(&self.ir, &eval, &frame.location);
-        self.debugger.push_state(frame, level, evaluate);
-        self.debugger.pop_frame();
+        let rendering = Rendering {
+            session: self,
+            live,
+        };
+        self.debugger
+            .enter_state(Arc::clone(at), level, self.content(live, draft), &rendering);
+        self.debugger.leave_frame(&rendering);
     }
     fn anchor(&self, entering: bool) {
         self.debugger.anchor(entering);
@@ -567,7 +809,7 @@ pub fn prepare(
         modules,
     );
     if let Some(next) = &next {
-        debugger.set_next_location(next.at.clone());
+        debugger.set_next_location((*next.at).clone());
     }
     let sources = Arc::new(sources);
     let constant_sources = Arc::clone(&sources);
@@ -579,6 +821,7 @@ pub fn prepare(
     debugger.set_condition_validator(move |at, expr| {
         condition::validate(&condition_sources, &condition_ir, at, expr)
     });
+    let locations = ir.nodes.arena.iter().map(|_| OnceLock::new()).collect();
     let order = ir.tlc_order.iter().map(|&i| i as usize).collect();
     Ok(Debugging {
         session: Session {
@@ -591,6 +834,7 @@ pub fn prepare(
             simulation,
             order,
             trace: Mutex::default(),
+            locations,
             constants: OnceLock::new(),
         },
         listener,

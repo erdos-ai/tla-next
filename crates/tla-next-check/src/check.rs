@@ -4353,7 +4353,11 @@ fn check_spec(
                 depth: counts.depth,
             };
             let unwitnessed = possible.iter().position(|&count| count <= 0);
+            let accepted = violation
+                .as_ref()
+                .filter(|stop| matches!(stop.kind, ViolationKind::Accepted { .. }));
             if rejected_postcondition.is_none()
+                && accepted.is_none()
                 && unwitnessed.is_some()
                 && (liveness.is_some() || dfid.is_some() || is_continued)
             {
@@ -4369,15 +4373,30 @@ fn check_spec(
                     matches!(liveness.verdict, Verdict::Lasso { .. }) && !is_liveness_off;
                 let is_accepted = matches!(liveness.verdict, Verdict::Accepted { .. });
                 if let Some(violation) = violation.filter(|_| is_lasso || is_accepted) {
+                    if is_accepted && workers > 1 && violation.counts.is_raced {
+                        return report_not_native(printer, "a stop several workers race to");
+                    }
                     if rejected_postcondition.is_some() {
                         return report_not_native(
                             printer,
                             "a POSTCONDITION TLC rejects on a temporal counterexample",
                         );
                     }
+                    let (possible, statistics) = if is_accepted {
+                        let counts = &violation.counts;
+                        let statistics = Statistics {
+                            generated: counts.generated,
+                            distinct: counts.distinct,
+                            queued: counts.queued,
+                            depth: counts.depth,
+                        };
+                        (&violation.possible, statistics)
+                    } else {
+                        (&possible, statistics)
+                    };
                     let run = postcondition_run(
                         &ir,
-                        Some(&possible),
+                        Some(possible),
                         &statistics,
                         postcondition_initial(&counts),
                         start,
@@ -7597,6 +7616,21 @@ IsSimpleCycle(S, r) ==
         let (four, threads) = get_found(&ir, &settings(4));
         assert_eq!(four, one);
         assert!(threads > 1);
+    }
+
+    #[test]
+    fn memoizes_a_recursion_of_six_parameters_with_an_except() {
+        let ir = lower(
+            "Twice",
+            "---- MODULE Twice ----\nEXTENDS Integers\nVARIABLE x\nRECURSIVE Sum(_, _, _, _, _, _)\nSum(n, f, a, b, c, d) ==\n  IF n = 0 THEN f[1] + a + b + c + d\n  ELSE LET g == [f EXCEPT ![1] = (@ + n) % 7]\n       IN Sum(n - 1, g, a, b, c, d) + Sum(n - 1, g, a, b, c, d)\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == Sum(16, [i \\in 1..2 |-> x], 1, 2, 3, x) # -1\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        assert!(ir.model.is_warning_enabled);
+        let settings = Settings {
+            test_evaluations: Some(3 * 17),
+            ..Settings::default()
+        };
+        get_found(&ir, &settings);
     }
 
     fn get_found_on_threads(name: &str, body: &str, config: &str) -> (String, String, usize) {
