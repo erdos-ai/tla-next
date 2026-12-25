@@ -48,7 +48,7 @@ pub(crate) fn get_variable() -> Option<String> {
 pub fn read_id(variable: Option<&str>, link: Option<&str>) -> Option<String> {
     let id = match variable.filter(|name| !name.is_empty()) {
         Some(name) => name.strip_prefix(':').unwrap_or(name),
-        None => link?.rsplit_once("zoneinfo/")?.1,
+        None => link?.split_once("zoneinfo/")?.1,
     };
     Some(id.strip_prefix("posix/").unwrap_or(id).to_owned())
 }
@@ -64,7 +64,9 @@ pub const LOCAL: &str = "/etc/localtime";
 #[cfg(unix)]
 pub fn get_id(variable: Option<&str>, link: Option<&str>, _zone: &Zone) -> Option<String> {
     read_id(variable, link).or_else(|| {
-        if let Some(id) = read_target_id(Path::new(LOCAL)) {
+        let link = std::fs::read_link(LOCAL).ok();
+        let link = link.as_ref().and_then(|link| link.to_str());
+        if let Some(id) = read_id(None, link).or_else(|| read_target_id(Path::new(LOCAL))) {
             return Some(id);
         }
         let Ok(bytes) = std::fs::read(LOCAL) else {
@@ -136,10 +138,19 @@ impl Zone {
             Some(name) => read_id(Some(&name), None)
                 .and_then(|id| Self::named(&id))
                 .unwrap_or(Self::UTC),
-            None => std::fs::read(LOCAL)
-                .ok()
-                .and_then(|bytes| read_tzif(&bytes))
-                .unwrap_or(Self::UTC),
+            None => Self::read(LOCAL).unwrap_or(Self::UTC),
+        }
+    }
+
+    /// The zone of the file at the path, or, where the path is a link that leads nowhere, such as to
+    /// `zoneinfo/posix` on a system without one, of the zone the link names, as the JVM has it.
+    fn read(path: &str) -> Option<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => read_tzif(&bytes),
+            Err(_) => {
+                let link = std::fs::read_link(path).ok()?;
+                Self::named(&read_id(None, link.to_str())?)
+            }
         }
     }
 
@@ -469,6 +480,10 @@ mod tests {
             assert_eq!(read_id(variable, link).as_deref(), Some(id), "{variable:?}");
         }
         assert_eq!(read_id(None, Some("/etc/zone")), None);
+        assert_eq!(
+            read_id(None, Some("/zoneinfo/a/zoneinfo/UTC")).as_deref(),
+            Some("a/zoneinfo/UTC")
+        );
     }
 
     // As java.util.TimeZone.getDefault().getID() printed with JDK 21 for each file copied to
@@ -527,6 +542,19 @@ mod tests {
         );
         assert_eq!(read_target_id(&directory.join("absent")), None);
         std::fs::remove_dir_all(directory).expect("a removed directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_the_zone_a_dangling_link_names() {
+        if Zone::named("Asia/Tokyo").is_none() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("tla-next-dangling-{}", std::process::id()));
+        std::os::unix::fs::symlink("/nowhere/zoneinfo/posix/Asia/Tokyo", &path).expect("a link");
+        let zone = Zone::read(path.to_str().expect("a path"));
+        std::fs::remove_file(path).expect("a removed link");
+        assert_eq!(zone.map(|zone| zone.offset(1_794_371_200)), Some(32_400));
     }
 
     // As java.util.TimeZone.getDefault() gave for -Duser.timezone in UTC with JDK 21.
