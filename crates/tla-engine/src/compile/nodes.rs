@@ -2448,6 +2448,11 @@ fn quantify(
                 }
                 continue;
             }
+            if let Some(reject) = forall_reject
+                && reject.rejects(machine, element)
+            {
+                continue;
+            }
             assign_bound(machine, &level.slots, level.binds, element)?;
             if body(machine)? != is_forall {
                 return Ok(!is_forall);
