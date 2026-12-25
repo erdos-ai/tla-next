@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::errors::{ObligationError, Result};
 use crate::expression::{
-    Bound, BoundDomain, Builtin, ContextMap, DefnCore, ExceptPoint, Expr, ExprCore, Hyp, HypCore,
+    Bound, BoundDomain, Builtin, DefnCore, ExceptPoint, Expr, ExprCore, Hyp, HypCore,
     IdentityCache, Level, Scope, ScopeRef, Sequent, adjoin, adjoin_all, get_bound_fresh,
     get_bounded_fresh, get_fresh, get_local_defn, get_param_fresh, get_scope_at, hyp,
     is_builtin_apply, map_accumulate,
@@ -87,34 +87,47 @@ fn combine_levels(infos: &[LevelInfo]) -> LevelInfo {
     }
 }
 
-type ContextStep = fn(&ScopeRef, &Hyp, &Hyp) -> Result<(ScopeRef, Option<Hyp>)>;
-
 thread_local! {
     static HYP_LEVELS: RefCell<IdentityCache<Scope, LevelInfo>> =
         RefCell::new(IdentityCache::new());
 
-    // One scope per prefix of the context, so that HYP_LEVELS holds for every obligation.
-    static CONTEXT_LEVELS: RefCell<ContextMap<ScopeRef, ContextStep>> =
-        RefCell::new(ContextMap::new(None, |scope, hyp, _| {
-            let next = adjoin(scope, hyp);
-            if let Some(next) = &next {
-                get_hyp_level(next)?;
-            }
-            Ok((next, None))
-        }));
+    // The scope of each prefix of the context checked last, which the next mostly starts with, so
+    // that HYP_LEVELS holds from one method or obligation to the next.
+    static LAST_SCOPES: RefCell<Vec<Rc<Scope>>> = const { RefCell::new(Vec::new()) };
+}
+
+// A scope holds the next, so the innermost goes first.
+fn drop_scopes(scopes: &mut Vec<Rc<Scope>>, kept: usize) {
+    while scopes.len() > kept {
+        scopes.pop();
+    }
 }
 
 /// Raises what `get_level_info` of the sequent does.
 pub fn check_sequent_levels(sequent: &Sequent) -> Result<()> {
-    let scope = CONTEXT_LEVELS
-        .with(|contexts| contexts.borrow_mut().map(&sequent.context, None))?
-        .state;
-    get_level_info(&scope, &sequent.active)?;
-    Ok(())
+    let context = &sequent.context;
+    LAST_SCOPES.with_borrow_mut(|scopes| {
+        let shared = scopes
+            .iter()
+            .zip(context)
+            .take_while(|(scope, hyp)| Rc::ptr_eq(&scope.hyp, hyp))
+            .count();
+        drop_scopes(scopes, shared);
+        for hyp in &context[shared..] {
+            let scope = Rc::new(Scope {
+                hyp: hyp.clone(),
+                rest: scopes.last().cloned(),
+                size: scopes.len() + 1,
+            });
+            get_hyp_level(&scope)?;
+            scopes.push(scope);
+        }
+        get_level_info(&scopes.last().cloned(), &sequent.active).map(|_| ())
+    })
 }
 
 pub(crate) fn reset_caches() {
-    CONTEXT_LEVELS.with(|contexts| contexts.borrow_mut().clear());
+    LAST_SCOPES.with_borrow_mut(|scopes| drop_scopes(scopes, 0));
     HYP_LEVELS.with(|cache| *cache.borrow_mut() = IdentityCache::new());
 }
 
@@ -984,6 +997,27 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_scopes_of_the_last_context_only() -> Result<()> {
+        let check = |context: &[Hyp]| {
+            check_sequent_levels(&Sequent {
+                context: context.to_vec(),
+                active: ix(1),
+            })
+        };
+        let shared = get_fresh("x", Level::State, 0);
+        let first = get_fresh("y", Level::State, 0);
+        let dropped = Rc::downgrade(&first);
+        check(&[shared.clone(), first.clone()])?;
+        drop(first);
+        assert!(dropped.upgrade().is_some());
+        check(&[shared.clone(), get_fresh("z", Level::State, 0)])?;
+        assert!(dropped.upgrade().is_none());
+        reset_caches();
+        assert_eq!(Rc::strong_count(&shared), 1);
+        Ok(())
+    }
+
+    #[test]
     fn checks_a_sequent_as_its_level_would() {
         let unary = apply(lambda(&["p"], ix(1)), Vec::new());
         let assertion = expr(ExprCore::At { is_except: true });
@@ -1011,11 +1045,14 @@ mod tests {
             extended(&[&asserted]),
             extended(&[&arity, &asserted]),
             extended(&[&asserted, &arity]),
+            extended(&[&get_fresh("y", Level::State, 0)]),
             shared.clone(),
+            Vec::new(),
         ];
         let mut raised = Vec::new();
         for context in &contexts {
-            for active in [&internal(Builtin::TRUE), &unary, &assertion] {
+            // The index is bound in the longest context alone.
+            for active in [&internal(Builtin::TRUE), &unary, &assertion, &ix(3)] {
                 let sequent = Sequent {
                     context: context.clone(),
                     active: active.clone(),
