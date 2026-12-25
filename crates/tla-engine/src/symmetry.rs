@@ -406,48 +406,84 @@ pub fn get_permutations(store: &mut Store, value: Id) -> Outcome<Group> {
 /// `getSymmetryGroup` closes it: the generators, then each composition of a generator with a
 /// member found in the round before.
 pub fn close_group(permutations: Group) -> Group {
-    let key = |permutation: &HashMap<Id, Id>| {
-        let mut pairs: Vec<(Id, Id)> = permutation
-            .iter()
-            .map(|(&id, &image)| (id, image))
-            .collect();
-        pairs.sort_unstable();
-        pairs
-    };
-    let mut seen = HashSet::new();
-    let mut group: Group = permutations
-        .into_iter()
-        .filter(|permutation| !permutation.is_empty() && seen.insert(key(permutation)))
+    let mut moved: Vec<Id> = permutations
+        .iter()
+        .flat_map(|permutation| permutation.iter().flat_map(|(&id, &image)| [id, image]))
         .collect();
-    let generators = group.clone();
+    moved.sort_unstable();
+    moved.dedup();
+    let place = |id: Id| moved.binary_search(&id).expect("a moved model value");
+    let mut seen = HashSet::new();
+    let mut images: Vec<Vec<usize>> = Vec::new();
+    let mut group = Group::new();
+    for permutation in permutations {
+        let mut image: Vec<usize> = (0..moved.len()).collect();
+        for (&id, &to) in &permutation {
+            image[place(id)] = place(to);
+        }
+        if !permutation.is_empty() && seen.insert(image.clone()) {
+            images.push(image);
+            group.push(permutation);
+        }
+    }
+    let generators = images.clone();
+    let largest = largest_group(&generators, moved.len());
     let mut start = 0;
-    while start < group.len() {
-        let end = group.len();
+    'rounds: while start < images.len() {
+        let end = images.len();
         for generator in &generators {
             for index in start..end {
-                let composed = compose(generator, &group[index]);
-                if !composed.is_empty() && seen.insert(key(&composed)) {
-                    group.push(composed);
+                if Some(images.len() + 1) == largest {
+                    break 'rounds;
+                }
+                let member = &images[index];
+                let composed: Vec<usize> = generator.iter().map(|&at| member[at]).collect();
+                if !is_identity(&composed) && !seen.contains(&composed) {
+                    seen.insert(composed.clone());
+                    images.push(composed);
                 }
             }
         }
         start = end;
     }
+    group.extend(images[group.len()..].iter().map(|image| {
+        let pairs = image.iter().enumerate().filter(|&(at, &to)| at != to);
+        pairs.map(|(at, &to)| (moved[at], moved[to])).collect()
+    }));
     group
 }
 
-fn compose(first: &HashMap<Id, Id>, second: &HashMap<Id, Id>) -> HashMap<Id, Id> {
-    first
-        .keys()
-        .chain(second.keys())
-        .filter_map(|&id| {
-            let image = match first.get(&id) {
-                Some(image) => *second.get(image).unwrap_or(image),
-                None => *second.get(&id)?,
-            };
-            (image != id).then_some((id, image))
-        })
-        .collect()
+fn is_identity(image: &[usize]) -> bool {
+    image.iter().enumerate().all(|(at, &to)| at == to)
+}
+
+/// The size, with the identity, of the largest group whose members keep each value in its orbit
+/// under the generators, as every member of the group they generate does: one that reaches it is
+/// closed. `None` where a generator is no permutation, or past `usize`.
+fn largest_group(generators: &[Vec<usize>], count: usize) -> Option<usize> {
+    fn root(orbits: &[usize], mut at: usize) -> usize {
+        while orbits[at] != at {
+            at = orbits[at];
+        }
+        at
+    }
+    let mut orbits: Vec<usize> = (0..count).collect();
+    for generator in generators {
+        let mut is_image = vec![false; count];
+        for (at, &to) in generator.iter().enumerate() {
+            if std::mem::replace(&mut is_image[to], true) {
+                return None;
+            }
+            let (from, into) = (root(&orbits, at), root(&orbits, to));
+            orbits[from] = into;
+        }
+    }
+    let mut sizes = vec![0_usize; count];
+    (0..count).try_fold(1_usize, |product, at| {
+        let size = &mut sizes[root(&orbits, at)];
+        *size += 1;
+        product.checked_mul(*size)
+    })
 }
 
 impl Canonicalizer {
@@ -1486,6 +1522,88 @@ mod tests {
         let permutations = get_permutations(&mut store, set).expect("permutations");
         assert_eq!(permutations.len(), 3);
         assert_eq!(close_group(permutations).len(), 5);
+    }
+
+    #[test]
+    fn closes_a_group_as_composing_every_pair_does() {
+        fn compose(first: &HashMap<Id, Id>, second: &HashMap<Id, Id>) -> HashMap<Id, Id> {
+            let ids = first.keys().chain(second.keys());
+            ids.filter_map(|&id| {
+                let image = first.get(&id).copied().unwrap_or(id);
+                let image = second.get(&image).copied().unwrap_or(image);
+                (image != id).then_some((id, image))
+            })
+            .collect()
+        }
+        fn close_by_pairs(permutations: Group) -> Group {
+            let mut group = Group::new();
+            for permutation in permutations {
+                if !permutation.is_empty() && !group.contains(&permutation) {
+                    group.push(permutation);
+                }
+            }
+            let generators = group.clone();
+            let mut start = 0;
+            while start < group.len() {
+                let end = group.len();
+                for generator in &generators {
+                    for index in start..end {
+                        let composed = compose(generator, &group[index]);
+                        if !composed.is_empty() && !group.contains(&composed) {
+                            group.push(composed);
+                        }
+                    }
+                }
+                start = end;
+            }
+            group
+        }
+        // Every permutation of the ids, in the order a swap of each prefix gives.
+        fn permutations(ids: &[Id]) -> Group {
+            let mut images = vec![Vec::new()];
+            for &id in ids {
+                images = images
+                    .iter()
+                    .flat_map(|image: &Vec<Id>| {
+                        (0..=image.len()).map(move |at| {
+                            let mut image = image.clone();
+                            image.insert(at, id);
+                            image
+                        })
+                    })
+                    .collect();
+            }
+            let moves = |image: Vec<Id>| {
+                let pairs = ids.iter().copied().zip(image);
+                pairs.filter(|(id, to)| id != to).collect()
+            };
+            images.into_iter().map(moves).collect()
+        }
+
+        let whole = permutations(&[10, 11, 12, 13]);
+        assert_eq!(close_group(whole.clone()), close_by_pairs(whole.clone()));
+        assert_eq!(close_group(whole.clone()).len(), 23);
+        let mut union = whole.clone();
+        union.extend(permutations(&[20, 21, 22]));
+        assert_eq!(close_group(union.clone()), close_by_pairs(union.clone()));
+        assert_eq!(close_group(union.clone()).len(), 24 * 6 - 1);
+        assert!(close_group(vec![HashMap::new(); 2]).is_empty());
+
+        let mut seed = 5_u64;
+        let mut next = |bound: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % bound
+        };
+        for round in 0..300 {
+            let mut listed: Group = (0..1 + next(4))
+                .map(|_| union[next(union.len())].clone())
+                .collect();
+            if round % 5 == 0 {
+                // Functions that aren't permutations, which TLC composes too.
+                listed.push(HashMap::from([(10 + next(4) as Id, 20)]));
+            }
+            assert_eq!(close_group(listed.clone()), close_by_pairs(listed));
+        }
     }
 
     #[test]
