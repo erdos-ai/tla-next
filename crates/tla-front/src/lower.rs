@@ -6015,8 +6015,9 @@ impl<'a> Lowering<'a> {
             Visit::Follow(expression.children())
         });
         if environment.assumptions.iter().any(|assumption| {
-            passes_effect(&assumption.expression, environment, &["AssertEq"])
-                && checks_computed_arguments.expression(&assumption.expression)
+            // The first test remembers what it found of each definition, and the second doesn't.
+            checks_computed_arguments.expression(&assumption.expression)
+                && passes_effect(&assumption.expression, environment, &["AssertEq"])
         }) {
             return Err(FrontError::NotYet(
                 "an assumption that passes an operator an argument with AssertEq".into(),
