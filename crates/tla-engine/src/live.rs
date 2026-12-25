@@ -241,13 +241,11 @@ fn is_marked(marked: &[u32], target: u32) -> bool {
 impl Taken {
     fn of<'r>(
         graph: &LiveGraph<'_>,
-        is_next: bool,
-        split: Option<&Split>,
-        piece: Option<u32>,
+        marks: Marks<'_>,
         threads: usize,
         repeated: impl FnOnce() -> &'r [bool],
     ) -> Option<Taken> {
-        match Marks::of(graph, is_next, split, piece) {
+        match marks {
             Marks::Unknown => None,
             Marks::All => Some(Taken::All),
             marks => Some(Self::of_steps(graph, marks, threads, repeated())),
@@ -310,6 +308,72 @@ impl Taken {
             Taken::All => true,
             Taken::Steps(answers) => answers[edge],
         }
+    }
+}
+
+/// Whether each step is of an action the search's marks answer, by its state: unknown from a state
+/// whose fairness's ENABLED is false, and false of a step that stays where `is_staying_unchanged`.
+fn answers_from_marks<'r>(
+    graph: &LiveGraph<'_>,
+    marks: Marks<'_>,
+    disabled: Option<&[u8]>,
+    is_staying_unchanged: bool,
+    repeated: impl FnOnce() -> &'r [bool],
+) -> Vec<u8> {
+    let steps = StepAnswers {
+        graph,
+        marks,
+        disabled,
+        is_staying_unchanged,
+    };
+    match marks {
+        Marks::Unknown => unreachable!("steps the search's marks don't answer"),
+        Marks::All => steps.collect(&[], |_| 1),
+        Marks::Labels { actions, labels } => {
+            let last = labels.iter().max().map_or(0, |&last| last as usize);
+            let answers: Vec<u8> = (0..=last)
+                .map(|label| u8::from(actions.get(label) == Some(&true)))
+                .collect();
+            steps.collect(repeated(), |edge| answers[labels[edge] as usize])
+        }
+        Marks::Pieces { .. } => {
+            steps.collect(repeated(), |edge| u8::from(marks.is_edge_marked(edge)))
+        }
+    }
+}
+
+struct StepAnswers<'a> {
+    graph: &'a LiveGraph<'a>,
+    marks: Marks<'a>,
+    disabled: Option<&'a [u8]>,
+    is_staying_unchanged: bool,
+}
+
+impl StepAnswers<'_> {
+    fn collect(&self, repeated: &[bool], mark: impl Fn(usize) -> u8) -> Vec<u8> {
+        let graph = self.graph;
+        let mut answers = Vec::with_capacity(graph.edges.len() + graph.count);
+        let mut marked = Vec::new();
+        for index in 0..graph.expanded {
+            let start = graph.edge_offsets[index] as usize;
+            let end = graph.edge_offsets[index + 1] as usize;
+            if self.disabled.is_some_and(|disabled| disabled[index] == 0) {
+                answers.extend((start..end).map(|_| UNKNOWN));
+                continue;
+            }
+            let is_changed = |edge: usize| {
+                u8::from(!self.is_staying_unchanged || graph.edges[edge] as usize != index)
+            };
+            if repeated.get(index) == Some(&true) {
+                self.marks.successors(graph, index, &mut marked);
+                answers.extend((start..end).map(|edge| {
+                    u8::from(is_marked(&marked, graph.edges[edge])) & is_changed(edge)
+                }));
+            } else {
+                answers.extend((start..end).map(|edge| mark(edge) & is_changed(edge)));
+            }
+        }
+        answers
     }
 }
 
@@ -1299,18 +1363,11 @@ pub fn answer_atoms(
                     let subscript = subscript
                         .as_ref()
                         .map(|eval| (Subscript::of(graph, eval, slots.as_deref()), eval));
-                    let taken = (!is_collecting)
-                        .then(|| {
-                            Taken::of(
-                                graph,
-                                *is_next,
-                                split.as_ref(),
-                                *piece,
-                                helpers.len(),
-                                || &repeated()[..],
-                            )
-                        })
-                        .flatten();
+                    let marks = if is_collecting {
+                        Marks::Unknown
+                    } else {
+                        Marks::of(graph, *is_next, split.as_ref(), *piece)
+                    };
                     // The checker asks about no step from a state where the ENABLED of the action's
                     // fairness is false, and the interpreter answers any it does; where the atom
                     // prints, it evaluates the action on every step TLC does.
@@ -1321,28 +1378,33 @@ pub fn answer_atoms(
                         .map(|table| &table.answers);
                     let is_asked =
                         |index: usize| disabled.is_none_or(|answers| answers[index] != 0);
-                    let mut answers = Vec::with_capacity(graph.edges.len() + graph.count);
                     // Where the steps the search took answer the action and its subscript is the
                     // whole state, a step is unchanged just where it stays, evaluating nothing.
                     let is_state_subscript = matches!(subscript, Some((Subscript::State, _)));
-                    let from_steps = taken.as_ref().filter(|_| {
-                        !is_live_checked
-                            && (subscript.is_none() || is_state_subscript)
-                            && evaluator.machine.output.is_empty()
-                    });
-                    for index in 0..graph.expanded {
+                    let is_from_marks = !matches!(marks, Marks::Unknown)
+                        && !is_live_checked
+                        && (subscript.is_none() || is_state_subscript)
+                        && evaluator.machine.output.is_empty();
+                    let (taken, mut answers) = if is_from_marks {
+                        let answers = answers_from_marks(
+                            graph,
+                            marks,
+                            disabled.map(Vec::as_slice),
+                            is_state_subscript,
+                            || &repeated()[..],
+                        );
+                        (None, answers)
+                    } else {
+                        (
+                            Taken::of(graph, marks, helpers.len(), || &repeated()[..]),
+                            Vec::with_capacity(graph.edges.len() + graph.count),
+                        )
+                    };
+                    for index in (0..graph.expanded).filter(|_| !is_from_marks) {
                         let start = graph.edge_offsets[index] as usize;
                         let end = graph.edge_offsets[index + 1] as usize;
                         if !is_asked(index) {
                             answers.resize(answers.len() + end - start, UNKNOWN);
-                            continue;
-                        }
-                        if let Some(taken) = from_steps {
-                            answers.extend((start..end).map(|edge| {
-                                let is_unchanged =
-                                    is_state_subscript && graph.edges[edge] as usize == index;
-                                u8::from(!is_unchanged && taken.at(edge))
-                            }));
                             continue;
                         }
                         for edge in start..end {
@@ -1373,7 +1435,7 @@ pub fn answer_atoms(
                             keep_printed(evaluator.machine, &mut prints, edge);
                         }
                     }
-                    let is_stutter_unchanged = from_steps.is_some() && is_state_subscript;
+                    let is_stutter_unchanged = is_from_marks && is_state_subscript;
                     if is_stutter_unchanged {
                         answers.extend(
                             (0..graph.count).map(|index| if is_asked(index) { 0 } else { UNKNOWN }),
