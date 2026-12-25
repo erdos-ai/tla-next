@@ -7,7 +7,8 @@ pub mod server;
 pub mod wire;
 
 pub use debugger::{
-    Choice, Debugger, Evaluator, Filter, Frame, Location, Module, Options, Scope, Step, Variable,
+    Choice, Content, Debugger, Draft, Evaluator, Filter, Frame, Location, Module, Options,
+    Renderer, Scope, Step, Variable,
 };
 
 /// `-debugger`'s argument, as `TLC.handleParameters` reads it: the port, which may be past

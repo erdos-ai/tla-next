@@ -2642,9 +2642,7 @@ pub(super) fn except_warning(machine: &mut Machine<'_>, warning: Option<NodeId>)
         if machine.guarding_function_body_warnings {
             return Err(Bail(super::LAZY_FUNCTION_WARNING));
         }
-        if machine.guarding_atom_warnings {
-            return Err(Bail(super::ATOM_WARNING));
-        }
+        machine.guard_atom_warning()?;
         machine
             .output
             .push(Printed::Warning(RuntimeWarning::Except { node }));

@@ -395,6 +395,8 @@ impl Drop for Spool<'_> {
 /// can tell a print that goes on from one that waits.
 #[cfg(unix)]
 fn print_held(printed: &std::sync::atomic::AtomicU64) {
+    use crate::stream;
+
     struct Counted<'a, W: Write>(W, &'a std::sync::atomic::AtomicU64);
     impl<W: Write> Write for Counted<'_, W> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -416,14 +418,14 @@ fn print_held(printed: &std::sync::atomic::AtomicU64) {
                 continue;
             }
             let _ = if is_error {
-                held.drain(&mut Counted(io::stderr().lock(), printed))
+                held.drain(&mut Counted(stream::stderr(), printed))
             } else {
-                held.drain(&mut Counted(io::stdout().lock(), printed))
+                held.drain(&mut Counted(stream::stdout(), printed))
             };
         }
     }
-    let _ = io::stdout().flush();
-    let _ = io::stderr().flush();
+    let _ = stream::stdout().flush();
+    let _ = stream::stderr().flush();
     std::mem::forget(guard);
 }
 

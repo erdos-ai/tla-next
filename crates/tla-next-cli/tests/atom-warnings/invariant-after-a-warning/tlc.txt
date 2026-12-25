@@ -1,0 +1,37 @@
+TLC2 Version 2026.12.25.061855 (rev: ${git.shortRevision})
+Running breadth-first search Model-Checking with fp 0 and seed 4 with 1 worker on 4 cores with 3040MB heap and 64MB offheap memory [pid: 4890] (Linux 6.18.44-fc-v5705 amd64, Eclipse Adoptium 21.0.13 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /tmp/atom-warnings/inv/M.tla
+Parsing file /tmp/tlc-16809810544506392413/Naturals.tla (jar:file:/tmp/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Semantic processing of module Naturals
+Semantic processing of module M
+Linting of module M
+Starting... (2026-12-25 07:24:33)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-25 07:24:33.
+Warning: The EXCEPT was applied to non-existing fields of the value at
+line 6, col 32 to line 6, col 32 of module M
+(Use the -nowarning option to disable this warning.)
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ f = <<0, 0>>
+/\ x = 0
+
+State 2: <A line 6, col 6 to line 6, col 70 of module M>
+/\ f = <<0, 0>>
+/\ x = 1
+
+State 3: <A line 6, col 6 to line 6, col 70 of module M>
+/\ f = <<1, 0>>
+/\ x = 2
+
+Warning: The EXCEPT was applied to non-existing fields of the value at
+line 6, col 32 to line 6, col 32 of module M
+State 4: <A line 6, col 6 to line 6, col 70 of module M>
+/\ f = <<1, 0>>
+/\ x = 3
+
+6 states generated, 5 distinct states found, 1 states left on queue.
+The depth of the complete state graph search is 4.
+Finished in 01s at (2026-12-25 07:24:34)
