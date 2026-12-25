@@ -59,6 +59,8 @@ use crate::value::HostValue;
 
 const NOT_NATIVE: &str = "tla-next: not native yet: ";
 
+const ZONE_PATH: &str = "realpath:/etc/localtime";
+
 struct SourcesHost {
     sources: Sources,
     machine: Machine,
@@ -78,6 +80,26 @@ impl SourcesHost {
 
     fn get(&self, key: String) -> Option<String> {
         self.sources.get(key)
+    }
+
+    /// The zone's id from what JavaScript answered alone, as WebAssembly must take it. It can't
+    /// look for another zone's file than UTC's or GMT's.
+    fn get_answered_zone_id(&self) -> Option<String> {
+        let sources = &self.sources;
+        let variable = sources.get_answered("variable:TZ");
+        tla_next_check::zone::read_id(variable, sources.get_answered(ZONE_PATH)).or_else(|| {
+            if sources.is_answered_absent(ZONE_PATH) {
+                return Some("GMT".to_owned());
+            }
+            let local = sources.get_answered_bytes("bytes:/etc/localtime")?;
+            ["UTC", "GMT"]
+                .into_iter()
+                .find(|id| {
+                    let key = format!("bytes:/usr/share/zoneinfo/{id}");
+                    sources.get_answered_bytes(&key) == Some(local)
+                })
+                .map(str::to_owned)
+        })
     }
 }
 
@@ -257,17 +279,11 @@ impl Host for SourcesHost {
         if self.is_library {
             return self.zone.is_utc().then(|| "UTC".to_owned());
         }
-        const LINK: &str = "realpath:/etc/localtime";
-        let variable = self.sources.get_answered("variable:TZ");
-        let link = self.sources.get_answered(LINK);
-        // WebAssembly can't compare a copied zone file with the system's.
         if !cfg!(unix) && self.platform() == Platform::Unix {
-            return tla_next_check::zone::read_id(variable, link).or_else(|| {
-                self.sources
-                    .is_answered_absent(LINK)
-                    .then(|| "GMT".to_owned())
-            });
+            return self.get_answered_zone_id();
         }
+        let variable = self.sources.get_answered("variable:TZ");
+        let link = self.sources.get_answered(ZONE_PATH);
         tla_next_check::zone::get_id(variable, link, &self.zone)
     }
 
@@ -776,6 +792,37 @@ mod tests {
             assert_eq!(host.zone_id().as_deref(), id);
             assert!(!host.sources.has_needed());
         }
+    }
+
+    #[test]
+    fn webassembly_knows_a_copy_of_utcs_file_from_what_it_was_told() {
+        let bytes = |key: &str, bytes: &[u8]| {
+            HostValue::Array(vec![
+                HostValue::text(key),
+                HostValue::Uint8s(bytes.to_vec()),
+            ])
+        };
+        for (local, id) in [(b"utc", Some("UTC")), (b"gmt", Some("GMT")), (b"wet", None)] {
+            let mut host = host(&[], Vec::new(), false);
+            host.sources = Sources::new(&HostValue::Array(vec![
+                HostValue::Array(vec![
+                    HostValue::text(ZONE_PATH),
+                    HostValue::text("/etc/localtime"),
+                ]),
+                bytes("bytes:/etc/localtime", local),
+                bytes("bytes:/usr/share/zoneinfo/UTC", b"utc"),
+                bytes("bytes:/usr/share/zoneinfo/GMT", b"gmt"),
+            ]))
+            .expect("the sources");
+            assert_eq!(host.get_answered_zone_id().as_deref(), id);
+        }
+        let mut host = host(&[], Vec::new(), false);
+        host.sources = Sources::new(&HostValue::Array(vec![HostValue::Array(vec![
+            HostValue::text(ZONE_PATH),
+            HostValue::Undefined,
+        ])]))
+        .expect("the sources");
+        assert_eq!(host.get_answered_zone_id().as_deref(), Some("GMT"));
     }
 
     #[test]

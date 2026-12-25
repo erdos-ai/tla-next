@@ -585,7 +585,7 @@ pub(crate) fn run_session(args: &[String], output: &mut Output<'_>) -> Option<i3
     }
     if !is_dumb(host.get_variable("TERM").as_deref()) {
         let given = java.time_zone.as_deref().filter(|id| !id.is_empty());
-        let zone = given.and_then(Zone::named);
+        let zone = given.and_then(Zone::from_java_id);
         let _ = writeln!(
             output.err,
             "{} {DUMB_TERMINAL}",

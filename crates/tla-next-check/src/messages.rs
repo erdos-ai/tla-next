@@ -367,7 +367,7 @@ impl<'o> Printer<'o> {
             .time_zone
             .as_ref()
             .filter(|id| !id.is_empty())
-            .map(|id| (id.clone(), Zone::named(id)));
+            .map(|id| (id.clone(), Zone::from_java_id(id)));
     }
 
     pub fn zone(&self) -> &Zone {

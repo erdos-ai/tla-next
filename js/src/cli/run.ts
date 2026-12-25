@@ -35,6 +35,17 @@ const applyFileOperation = (operation: NativeFileOperation) => {
   }
 };
 
+// The check compares a copy of a zone's file with those of UTC and GMT.
+const getZoneKeys = () => [
+  "variable:TZ",
+  "realpath:/etc/localtime",
+  ...(fileReaders.realpath("/etc/localtime") === "/etc/localtime"
+    ? ["/etc/localtime", "/usr/share/zoneinfo/UTC", "/usr/share/zoneinfo/GMT"].map(
+        (path) => `bytes:${path}`,
+      )
+    : []),
+];
+
 const getSeededKeys = (args: string[]) => {
   const config = args.indexOf("-config");
   const files = [args.at(-1), config === -1 ? undefined : args[config + 1]].filter(
@@ -45,8 +56,7 @@ const getSeededKeys = (args: string[]) => {
     "cwd",
     "tmpdir",
     "platform",
-    "variable:TZ",
-    "realpath:/etc/localtime",
+    ...getZoneKeys(),
     `realpath:${tmpdir()}`,
   ];
 };

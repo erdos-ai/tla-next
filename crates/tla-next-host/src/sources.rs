@@ -26,7 +26,8 @@
 //! - `variable:<name>`, the CLI's environment variable, for those the JVM TLC's command line
 //!   starts reads (`JAVA_TOOL_OPTIONS` and its kin, and `CLASSPATH`), and `TZ`, which the check
 //!   reads after its search and so never asks for: the CLI answers it, and
-//!   `realpath:/etc/localtime`, before the first round.
+//!   `realpath:/etc/localtime`, before the first round, and where that file is a copy of a zone's,
+//!   its bytes and those of UTC's and GMT's.
 //!
 //! An export that reads something else names it by a key of a new kind, which this list gains.
 
@@ -142,6 +143,14 @@ impl Sources {
             .collect();
         answered.sort();
         answered
+    }
+
+    /// The bytes JavaScript answered for the key, without asking for them.
+    pub fn get_answered_bytes(&self, key: &str) -> Option<&[u8]> {
+        match self.known.get(key) {
+            Some(Some(Known::Bytes(bytes))) => Some(bytes),
+            _ => None,
+        }
     }
 
     /// Whether JavaScript answered that there is nothing for the key, without asking for it.
