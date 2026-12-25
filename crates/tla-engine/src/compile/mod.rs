@@ -6663,8 +6663,8 @@ impl<'a> Compiler<'a> {
             _ => false,
         };
         is_writing
-            || kind
-                .children()
+            || self
+                .evaluated_children(id)
                 .into_iter()
                 .any(|child| self.may_write_register(child, scope, seen))
     }

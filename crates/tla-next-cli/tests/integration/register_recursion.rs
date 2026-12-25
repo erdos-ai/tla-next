@@ -73,13 +73,18 @@ fn declines_a_function_of_a_let_that_reads_a_register_kept_from_its_first_use() 
         "f[i \\in 0..2] == IF i = 0 THEN TLCGet(1) ELSE f[i - 1]",
         "f[i \\in 0..2] == TLCGet(1)",
     ] {
-        let (output, directory) = check(function, "f = f /\\ TLCSet(1, 50) /\\ f[1] < 50");
-        assert_declined(
-            &output,
-            "the engine declined: unsupported: a definition or an argument that reads a register, evaluated more than once",
-            function,
-        );
-        std::fs::remove_dir_all(directory).expect("removed");
+        for write in [
+            "TLCSet(1, 50)",
+            "{a \\in {IF TLCSet(1, 50) THEN 0 ELSE 0} : TRUE} = {0}",
+        ] {
+            let (output, directory) = check(function, &format!("f = f /\\ {write} /\\ f[1] < 50"));
+            assert_declined(
+                &output,
+                "the engine declined: unsupported: a definition or an argument that reads a register, evaluated more than once",
+                &format!("{function}, {write}"),
+            );
+            std::fs::remove_dir_all(directory).expect("removed");
+        }
         let (output, directory) = check(function, "f[1] < 9 /\\ TLCSet(1, 50) /\\ f[1] = 50");
         assert_eq!(output.status.code(), Some(0), "{function}");
         std::fs::remove_dir_all(directory).expect("removed");
