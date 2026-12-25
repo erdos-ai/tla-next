@@ -968,6 +968,7 @@ impl<'p> Machine<'p> {
         fork.startup_values.clone_from(&self.startup_values);
         fork.debug_constants.clone_from(&self.debug_constants);
         fork.registers.clone_from(&self.registers);
+        fork.read_tables.iter_mut().for_each(ReadTable::forget_all);
         fork.simulation.clone_from(&self.simulation);
         fork.tlc_caches.clone_from(&self.tlc_caches);
         fork.trace_epoch = self.trace_epoch;
@@ -1076,9 +1077,7 @@ impl<'p> Machine<'p> {
         for table in &mut self.tables {
             table.forget_from(0);
         }
-        for table in &mut self.read_tables {
-            *table = ReadTable::default();
-        }
+        self.read_tables.iter_mut().for_each(ReadTable::forget_all);
         for cache in &mut self.epochs {
             *cache = EpochCache::default();
         }
@@ -1803,7 +1802,8 @@ impl<'p> Machine<'p> {
         let calls = &mut self.read_tables[*table];
         let kept_from = *calls.begun_at.get_or_insert(table_changes);
         // What the evaluation read may be forgotten, and what TLC may have kept from its start.
-        if calls.emptied_in.contains(&evaluation) && (reads.tells_run || changed > begun_at)
+        if calls.emptied_in.is_some_and(|begun| evaluation <= begun)
+            && (reads.tells_run || changed > begun_at)
             || reads.may_be_kept && calls.has_forgotten && (reads.tells_run || changed > kept_from)
         {
             return Err(Bail(REGISTER_CHANGED));
@@ -1853,7 +1853,7 @@ impl<'p> Machine<'p> {
                     read_in,
                     outdated_in,
                 },
-                [evaluation, outer],
+                self.evaluations,
             );
         }
         value

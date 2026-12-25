@@ -725,9 +725,9 @@ pub(crate) struct ReadTable {
     entries: HashMap<HeightKey, ReadEntry, BuildHasherDefault<IntegerHasher>>,
     largest: Id,
     maximum: usize,
-    /// The evaluations that ran as the table was last emptied to make room, whose reads it has
-    /// forgotten.
-    pub emptied_in: [u64; 2],
+    /// The last evaluation begun before the table was emptied to make room: the table has
+    /// forgotten what that one and those begun before it read.
+    pub emptied_in: Option<u64>,
     /// Whether it has forgotten any entry.
     pub has_forgotten: bool,
     /// How many times a register had changed as the first call was kept (`Registers::changes`).
@@ -740,7 +740,7 @@ impl Default for ReadTable {
             entries: HashMap::default(),
             largest: 0,
             maximum: READ_ENTRIES,
-            emptied_in: [u64::MAX; 2],
+            emptied_in: None,
             has_forgotten: false,
             begun_at: None,
         }
@@ -756,12 +756,22 @@ impl ReadTable {
         self.entries.get_mut(&height_key(keys))
     }
 
-    /// Keeps an entry, within the evaluations that run.
-    pub fn set(&mut self, keys: &[Id], entry: ReadEntry, running: [u64; 2]) {
+    /// Forgets every call, as a table that saw none of the run so far.
+    pub fn forget_all(&mut self) {
+        *self = ReadTable {
+            maximum: self.maximum,
+            has_forgotten: true,
+            begun_at: Some(0),
+            ..ReadTable::default()
+        };
+    }
+
+    /// Keeps an entry, where the last evaluation begun is `begun`.
+    pub fn set(&mut self, keys: &[Id], entry: ReadEntry, begun: u64) {
         if self.entries.len() >= self.maximum {
             self.entries.clear();
             self.largest = 0;
-            self.emptied_in = running;
+            self.emptied_in = Some(begun);
             self.has_forgotten = true;
         }
         let held = keys.iter().copied().filter(|&key| key < GONE).max();
