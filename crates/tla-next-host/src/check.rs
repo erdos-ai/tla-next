@@ -253,6 +253,16 @@ impl Host for SourcesHost {
         &self.zone
     }
 
+    fn zone_id(&self) -> Option<String> {
+        if self.is_library {
+            return None;
+        }
+        tla_next_check::zone::read_id(
+            self.sources.get_answered("variable:TZ"),
+            self.sources.get_answered("realpath:/etc/localtime"),
+        )
+    }
+
     fn machine(&self) -> &Machine {
         &self.machine
     }
@@ -740,6 +750,24 @@ mod tests {
                     }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_cli_knows_the_zone_it_was_told_and_asks_for_none() {
+        let localtime = (
+            "realpath:/etc/localtime",
+            "/usr/share/zoneinfo/America/New_York",
+        );
+        for (known, is_library, id) in [
+            (&[localtime][..], false, Some("America/New_York")),
+            (&[localtime, ("variable:TZ", "GMT")], false, Some("GMT")),
+            (&[localtime], true, None),
+            (&[], false, None),
+        ] {
+            let host = host(known, Vec::new(), is_library);
+            assert_eq!(host.zone_id().as_deref(), id);
+            assert!(!host.sources.has_needed());
         }
     }
 

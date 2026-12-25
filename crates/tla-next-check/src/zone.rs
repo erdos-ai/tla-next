@@ -40,20 +40,25 @@ pub(crate) fn get_variable() -> Option<String> {
     std::env::var("TZ").ok().filter(|name| !name.is_empty())
 }
 
-/// The zone's id, as the JVM finds it on Linux and macOS (`getPlatformTimeZoneID`): from `TZ`, or
-/// else from where `/etc/localtime` links to, GMT where there is none, and for a copy of a zone's
-/// file the id of a file like it, known here only of UTC and GMT.
+/// The zone's id, as the JVM reads it from `TZ`, unless that is empty, or else from where
+/// `/etc/localtime` links to (`getPlatformTimeZoneID`).
+pub fn read_id(variable: Option<&str>, link: Option<&str>) -> Option<String> {
+    let id = match variable.filter(|name| !name.is_empty()) {
+        Some(name) => name.strip_prefix(':').unwrap_or(name),
+        None => link?.rsplit_once("zoneinfo/")?.1,
+    };
+    Some(id.strip_prefix("posix/").unwrap_or(id).to_owned())
+}
+
+/// The zone's id on this system. It is GMT where there is no `/etc/localtime`, and for a copy of a
+/// zone's file the id of a file like it, known here only of UTC and GMT.
 #[cfg(unix)]
 pub(crate) fn get_id() -> Option<String> {
     const LOCAL: &str = "/etc/localtime";
-    let strip = |id: &str| id.strip_prefix("posix/").unwrap_or(id).to_owned();
-    if let Some(name) = get_variable() {
-        return Some(strip(name.strip_prefix(':').unwrap_or(&name)));
-    }
-    if let Ok(link) = std::fs::read_link(LOCAL)
-        && let Some((_, id)) = link.to_str()?.rsplit_once("zoneinfo/")
-    {
-        return Some(strip(id));
+    let link = std::fs::read_link(LOCAL).ok();
+    let link = link.as_ref().and_then(|link| link.to_str());
+    if let Some(id) = read_id(get_variable().as_deref(), link) {
+        return Some(id);
     }
     let Ok(bytes) = std::fs::read(LOCAL) else {
         return Some("GMT".to_owned());
@@ -66,7 +71,7 @@ pub(crate) fn get_id() -> Option<String> {
 
 #[cfg(not(unix))]
 pub(crate) fn get_id() -> Option<String> {
-    get_variable()
+    read_id(get_variable().as_deref(), None)
 }
 
 impl Zone {
@@ -358,6 +363,21 @@ mod tests {
 
     fn utc(year: i64, month: i64, day: i64, hour: i64) -> i64 {
         days_from_civil(year, month, day) * 86_400 + hour * 3600
+    }
+
+    // As java.util.TimeZone.getDefault().getID() printed with JDK 21.
+    #[test]
+    fn reads_the_id_as_the_jvm_does() {
+        let link = Some("/usr/share/zoneinfo/posix/America/New_York");
+        for (variable, id) in [
+            (None, "America/New_York"),
+            (Some(""), "America/New_York"),
+            (Some(":UTC"), "UTC"),
+            (Some("posix/UTC"), "UTC"),
+        ] {
+            assert_eq!(read_id(variable, link).as_deref(), Some(id), "{variable:?}");
+        }
+        assert_eq!(read_id(None, Some("/etc/zone")), None);
     }
 
     #[test]

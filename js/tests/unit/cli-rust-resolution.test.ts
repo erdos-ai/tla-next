@@ -1,6 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -170,3 +178,26 @@ it("names an absolute spec that ends in a separator by its last part", () =>
       "Error: TLC encountered the following error when trying to read the configuration file Nope.cfg:",
     );
   }));
+
+// java.util.Date names the zone in the date TLC ends a trace exploration spec with.
+it.each([
+  ["GMT", / GMT \d{4}$/],
+  ["Etc/GMT+5", / GMT-05:00 \d{4}$/],
+  ["UTC", / UTC \d{4}$/],
+])("dates the trace exploration spec in the zone %s", (zone, date) =>
+  useDirectory("tla-next-zone-", (directory) => {
+    writeFileSync(
+      join(directory, "Spec.tla"),
+      "---- MODULE Spec ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == x < 2\n====\n",
+    );
+    writeFileSync(join(directory, "Spec.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    const run = spawnSync("bun", [CLI, "Spec"], {
+      cwd: directory,
+      encoding: "utf8",
+      env: { ...process.env, TZ: zone },
+    });
+    expect({ status: run.status, stderr: run.stderr }).toEqual({ status: 12, stderr: "" });
+    const written = readdirSync(directory).find((name) => /_TTrace_.*\.tla$/.test(name)) ?? "";
+    expect(readFileSync(join(directory, written), "utf8")).toMatch(date);
+  }),
+);

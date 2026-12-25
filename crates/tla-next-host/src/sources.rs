@@ -24,7 +24,9 @@
 //!   and `class-origin:<path>`, `"absent"`, `"present"`, or `"unknown"` from a pure presence
 //!   witness (never inferred from a failed byte read);
 //! - `variable:<name>`, the CLI's environment variable, for those the JVM TLC's command line
-//!   starts reads (`JAVA_TOOL_OPTIONS` and its kin, and `CLASSPATH`).
+//!   starts reads (`JAVA_TOOL_OPTIONS` and its kin, and `CLASSPATH`), and `TZ`, which the check
+//!   reads after its search and so never asks for: the CLI answers it, and
+//!   `realpath:/etc/localtime`, before the first round.
 //!
 //! An export that reads something else names it by a key of a new kind, which this list gains.
 
@@ -140,6 +142,14 @@ impl Sources {
             .collect();
         answered.sort();
         answered
+    }
+
+    /// The text JavaScript answered for the key, without asking for it.
+    pub fn get_answered(&self, key: &str) -> Option<&str> {
+        match self.known.get(key) {
+            Some(Some(Known::Text(text))) => Some(text),
+            _ => None,
+        }
     }
 
     fn get_known(&self, key: String) -> Option<Known> {
