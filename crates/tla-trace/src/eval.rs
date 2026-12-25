@@ -2624,33 +2624,66 @@ const IS_FINITE_SET: &str =
     "public static tlc2.value.IBoolValue tlc2.module.FiniteSets.IsFiniteSet(tlc2.value.impl.Value)";
 const TEXT_SERIALIZE: &str = "public static synchronized tlc2.value.impl.Value tlc2.module.Json.textSerialize(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel)";
 
+/// Hashes an address, whose low bits its alignment leaves zero: the product's high bits, which
+/// depend on all of it, become the low ones a table picks a bucket by.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl std::hash::Hasher for AddressHasher {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("an address is a usize")
+    }
+
+    fn write_usize(&mut self, address: usize) {
+        self.0 = (address as u64)
+            .wrapping_mul(0x51_7c_c1_b7_27_22_0a_95)
+            .rotate_left(26);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type BuildAddressHasher = std::hash::BuildHasherDefault<AddressHasher>;
+
 struct CacheNode {
     strong: usize,
     incoming: usize,
+    is_held: bool,
+    is_reachable: bool,
     edges: Vec<usize>,
 }
 
 #[derive(Default)]
-struct CacheGraph(HashMap<usize, CacheNode>);
+struct CacheGraph {
+    nodes: Vec<CacheNode>,
+    positions: HashMap<usize, usize, BuildAddressHasher>,
+}
 
 impl CacheGraph {
+    /// The position of a value's node, and whether it is new.
     fn add<T>(&mut self, parent: Option<usize>, value: &Rc<T>) -> (usize, bool) {
-        let key = Rc::as_ptr(value) as usize;
-        if let Some(parent) = parent {
-            self.0
-                .get_mut(&parent)
-                .expect("a visited parent")
-                .edges
-                .push(key);
+        let next = self.nodes.len();
+        let position = *self
+            .positions
+            .entry(Rc::as_ptr(value) as *const () as usize)
+            .or_insert(next);
+        let is_new = position == next;
+        if is_new {
+            self.nodes.push(CacheNode {
+                strong: Rc::strong_count(value),
+                incoming: 0,
+                is_held: false,
+                is_reachable: false,
+                edges: Vec::new(),
+            });
         }
-        let is_new = !self.0.contains_key(&key);
-        let node = self.0.entry(key).or_insert_with(|| CacheNode {
-            strong: Rc::strong_count(value),
-            incoming: 0,
-            edges: Vec::new(),
-        });
-        node.incoming += usize::from(parent.is_some());
-        (key, is_new)
+        if let Some(parent) = parent {
+            self.nodes[parent].edges.push(position);
+            self.nodes[position].incoming += 1;
+        }
+        (position, is_new)
     }
 
     fn context(&mut self, parent: usize, context: &Context) {
@@ -2668,10 +2701,10 @@ impl CacheGraph {
         }
     }
 
-    fn frame(&mut self, parent: Option<usize>, frame: &Rc<Frame>) {
+    fn frame(&mut self, parent: Option<usize>, frame: &Rc<Frame>) -> usize {
         let (key, is_new) = self.add(parent, frame);
         if !is_new {
-            return;
+            return key;
         }
         if let Some(parent) = &frame.parent.0 {
             self.frame(Some(key), parent);
@@ -2693,6 +2726,7 @@ impl CacheGraph {
             self.state(key, &cached.current);
             self.state(key, &cached.next);
         }
+        key
     }
 
     fn lambda(&mut self, parent: usize, lambda: &Rc<Lambda>) {
@@ -2717,6 +2751,17 @@ impl CacheGraph {
         }
     }
 
+    fn values(&mut self, parent: usize, values: &[Value]) {
+        for value in values {
+            if !matches!(
+                value,
+                Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_)
+            ) {
+                self.value(parent, value);
+            }
+        }
+    }
+
     fn value(&mut self, parent: usize, value: &Value) {
         match value {
             Value::Null => {}
@@ -2725,18 +2770,15 @@ impl CacheGraph {
                 if is_new {
                     let (key, is_new) = self.add(Some(key), &set.elements);
                     if is_new {
-                        for value in set.elements.iter() {
-                            self.value(key, value);
-                        }
+                        self.values(key, &set.elements);
                     }
                 }
             }
             Value::Function(function) => {
                 let (key, is_new) = self.add(Some(parent), function);
                 if is_new {
-                    for value in function.domain.iter().chain(&function.range) {
-                        self.value(key, value);
-                    }
+                    self.values(key, &function.domain);
+                    self.values(key, &function.range);
                     if let Some(lambda) = function.lambda.borrow().as_ref() {
                         self.lambda(key, lambda);
                     }
@@ -2865,33 +2907,30 @@ impl crate::Rebuilder<'_> {
 
 impl<'ir> Evaluator<'ir> {
     fn collect_cached_frames(&mut self) {
-        let mut seen = HashSet::new();
-        let frames: Vec<_> = self
-            .cached_frames
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|frame| seen.insert(Rc::as_ptr(frame) as usize))
-            .collect();
         let mut graph = CacheGraph::default();
-        for frame in &frames {
-            graph.frame(None, frame);
-        }
-        let mut reachable = HashSet::new();
-        let mut pending: Vec<_> = graph
-            .0
-            .iter()
-            .filter_map(|(&key, node)| {
-                let held = usize::from(seen.contains(&key));
-                (node.strong > node.incoming + held).then_some(key)
-            })
-            .collect();
-        while let Some(key) = pending.pop() {
-            if reachable.insert(key) {
-                pending.extend(&graph.0[&key].edges);
+        let mut frames: Vec<(Rc<Frame>, usize)> = Vec::new();
+        for frame in self.cached_frames.iter().filter_map(Weak::upgrade) {
+            let position = graph.frame(None, &frame);
+            if !std::mem::replace(&mut graph.nodes[position].is_held, true) {
+                frames.push((frame, position));
             }
         }
-        for frame in &frames {
-            if !reachable.contains(&(Rc::as_ptr(frame) as usize)) {
+        // A frame's node may count the reference `frames` holds.
+        for (frame, position) in &frames {
+            graph.nodes[*position].strong = Rc::strong_count(frame) - 1;
+        }
+        let mut pending: Vec<usize> = (graph.nodes.iter().enumerate())
+            .filter(|(_, node)| node.strong > node.incoming)
+            .map(|(position, _)| position)
+            .collect();
+        while let Some(position) = pending.pop() {
+            let node = &mut graph.nodes[position];
+            if !std::mem::replace(&mut node.is_reachable, true) {
+                pending.extend(&node.edges);
+            }
+        }
+        for (frame, position) in &frames {
+            if !graph.nodes[*position].is_reachable {
                 let mut cached = frame.cached.borrow_mut();
                 if cached
                     .as_ref()
