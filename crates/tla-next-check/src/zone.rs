@@ -2,6 +2,9 @@
 //! `/etc/localtime`, read as a TZif file (RFC 8536) with the POSIX TZ rule in its footer for the
 //! times after its last transition.
 
+#[cfg(unix)]
+use std::path::Path;
+
 /// A POSIX TZ rule, such as `EST5EDT,M3.2.0,M11.1.0`: the standard offset east of UTC, and the
 /// daylight offset with when it starts and ends, in seconds.
 #[derive(Debug, PartialEq)]
@@ -35,6 +38,94 @@ pub struct Zone {
     rule: Option<Rule>,
 }
 
+/// `TZ`, which the JVM takes for unset where it is empty (`findJavaTZ_md`).
+pub(crate) fn get_variable() -> Option<String> {
+    std::env::var("TZ").ok().filter(|name| !name.is_empty())
+}
+
+/// The zone's id, as the JVM reads it from `TZ`, unless that is empty, or else from where
+/// `/etc/localtime` links to (`getPlatformTimeZoneID`).
+pub fn read_id(variable: Option<&str>, link: Option<&str>) -> Option<String> {
+    let id = match variable.filter(|name| !name.is_empty()) {
+        Some(name) => name.strip_prefix(':').unwrap_or(name),
+        None => link?.split_once("zoneinfo/")?.1,
+    };
+    Some(id.strip_prefix("posix/").unwrap_or(id).to_owned())
+}
+
+const DIRECTORY: &str = "/usr/share/zoneinfo";
+
+pub const LOCAL: &str = "/etc/localtime";
+
+/// The zone's id on this system, with the link at `LOCAL` or what it leads to. For a copy of a
+/// zone's file it is that of the file under `zoneinfo` with the same bytes, UTC and GMT before any
+/// other, which are the two known here, and where none has them, or there is no `/etc/localtime`,
+/// the JVM takes the offset from GMT.
+#[cfg(unix)]
+pub fn get_id(variable: Option<&str>, link: Option<&str>, _zone: &Zone) -> Option<String> {
+    read_id(variable, link).or_else(|| {
+        let link = std::fs::read_link(LOCAL).ok();
+        let link = link.as_ref().and_then(|link| link.to_str());
+        if let Some(id) = read_id(None, link).or_else(|| read_target_id(Path::new(LOCAL))) {
+            return Some(id);
+        }
+        let Ok(bytes) = std::fs::read(LOCAL) else {
+            return Some("GMT".to_owned());
+        };
+        get_copied_id(&bytes, Path::new(DIRECTORY)).map(str::to_owned)
+    })
+}
+
+/// As on Unix, but for a system whose own zone isn't read, only its offset is known.
+#[cfg(not(unix))]
+pub fn get_id(variable: Option<&str>, link: Option<&str>, zone: &Zone) -> Option<String> {
+    read_id(variable, link).or_else(|| zone.is_utc().then(|| "UTC".to_owned()))
+}
+
+/// The id of the zone's file the links at the path lead to, one after another. The JVM reads the
+/// first, and then looks for a file with the same bytes, which is that one or an alias of it.
+#[cfg(unix)]
+fn read_target_id(path: &Path) -> Option<String> {
+    read_id(None, std::fs::canonicalize(path).ok()?.to_str())
+}
+
+#[cfg(unix)]
+fn get_copied_id(bytes: &[u8], directory: &Path) -> Option<&'static str> {
+    let is_like = |file: &Path| std::fs::read(file).is_ok_and(|other| other == bytes);
+    if let Some(id) = ["UTC", "GMT"]
+        .into_iter()
+        .find(|id| is_like(&directory.join(id)))
+    {
+        return Some(id);
+    }
+    let is_gmt = read_tzif(bytes).is_none_or(|zone| zone.is_utc());
+    (is_gmt && !has_copy(bytes, directory)).then_some("GMT")
+}
+
+/// Whether the JVM finds a file with the bytes (`findZoneinfoFile`), which leaves out hidden files
+/// and three names, such as `localtime`, a link to the file it looks for.
+#[cfg(unix)]
+fn has_copy(bytes: &[u8], directory: &Path) -> bool {
+    std::fs::read_dir(directory).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || ["ROC", "posixrules", "localtime"].contains(&&*name) {
+                return false;
+            }
+            let path = entry.path();
+            match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => has_copy(bytes, &path),
+                Ok(metadata) => {
+                    metadata.len() == bytes.len() as u64
+                        && std::fs::read(&path).is_ok_and(|other| other == bytes)
+                }
+                Err(_) => false,
+            }
+        })
+    })
+}
+
 impl Zone {
     pub const UTC: Self = Self {
         transitions: Vec::new(),
@@ -43,12 +134,23 @@ impl Zone {
     };
 
     pub fn local() -> Self {
-        match std::env::var("TZ") {
-            Ok(name) => Self::named(name.strip_prefix(':').unwrap_or(&name)).unwrap_or(Self::UTC),
-            Err(_) => std::fs::read("/etc/localtime")
-                .ok()
-                .and_then(|bytes| read_tzif(&bytes))
+        match get_variable() {
+            Some(name) => read_id(Some(&name), None)
+                .and_then(|id| Self::named(&id))
                 .unwrap_or(Self::UTC),
+            None => Self::read(LOCAL).unwrap_or(Self::UTC),
+        }
+    }
+
+    /// The zone of the file at the path, or, where the path is a link that leads nowhere, such as to
+    /// `zoneinfo/posix` on a system without one, of the zone the link names, as the JVM has it.
+    fn read(path: &str) -> Option<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => read_tzif(&bytes),
+            Err(_) => {
+                let link = std::fs::read_link(path).ok()?;
+                Self::named(&read_id(None, link.to_str())?)
+            }
         }
     }
 
@@ -59,13 +161,31 @@ impl Zone {
         let path = if name.starts_with('/') {
             name.to_string()
         } else {
-            format!("/usr/share/zoneinfo/{name}")
+            format!("{DIRECTORY}/{name}")
         };
         let is_safe = !name.split('/').any(|part| part == "..");
         is_safe
             .then(|| std::fs::read(path).ok())
             .flatten()
             .and_then(|bytes| read_tzif(&bytes))
+    }
+
+    /// The zone Java has by the id, a name in the zone database or an offset such as `GMT+5:30`.
+    /// For another text it takes the offset of the system's zone.
+    pub fn from_java_id(id: &str) -> Option<Self> {
+        if let Some(offset) = id.strip_prefix("GMT").filter(|rest| !rest.is_empty())
+            && let Some(seconds) = parse_java_offset(offset)
+        {
+            return Some(Self {
+                initial: seconds,
+                ..Self::UTC
+            });
+        }
+        let is_file_only = id.starts_with(['/', '.'])
+            || id.starts_with("posix/")
+            || id.starts_with("right/")
+            || ["Factory", "ROC", "localtime", "posixrules"].contains(&id);
+        (!is_file_only).then(|| Self::named(id)).flatten()
     }
 
     pub fn from_rule(rule: Rule) -> Self {
@@ -94,6 +214,27 @@ impl Zone {
             (count, _) => self.transitions[count - 1].1,
         }
     }
+}
+
+/// The seconds of `+h`, `+hh`, `+hmm`, `+hhmm`, `+h:mm` or `+hh:mm`, or of the same with `-`
+/// (`TimeZone.parseCustomTimeZone`).
+fn parse_java_offset(text: &str) -> Option<i64> {
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(digits) => (-1, digits),
+        None => (1, text.strip_prefix('+')?),
+    };
+    let (hours, minutes) = match digits.split_once(':') {
+        Some((hours, minutes)) if minutes.len() == 2 => (hours, minutes),
+        Some(_) => return None,
+        None if matches!(digits.len(), 3 | 4) => digits.split_at_checked(digits.len() - 2)?,
+        None => (digits, "0"),
+    };
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if hours.len() > 2 || !is_number(hours) || !is_number(minutes) {
+        return None;
+    }
+    let (hours, minutes): (i64, i64) = (hours.parse().ok()?, minutes.parse().ok()?);
+    (hours < 24 && minutes < 60).then_some(sign * (hours * 3600 + minutes * 60))
 }
 
 fn be_u32(bytes: &[u8], at: usize) -> Option<usize> {
@@ -324,6 +465,117 @@ mod tests {
 
     fn utc(year: i64, month: i64, day: i64, hour: i64) -> i64 {
         days_from_civil(year, month, day) * 86_400 + hour * 3600
+    }
+
+    // As java.util.TimeZone.getDefault().getID() printed with JDK 21.
+    #[test]
+    fn reads_the_id_as_the_jvm_does() {
+        let link = Some("/usr/share/zoneinfo/posix/America/New_York");
+        for (variable, id) in [
+            (None, "America/New_York"),
+            (Some(""), "America/New_York"),
+            (Some(":UTC"), "UTC"),
+            (Some("posix/UTC"), "UTC"),
+        ] {
+            assert_eq!(read_id(variable, link).as_deref(), Some(id), "{variable:?}");
+        }
+        assert_eq!(read_id(None, Some("/etc/zone")), None);
+        assert_eq!(
+            read_id(None, Some("/zoneinfo/a/zoneinfo/UTC")).as_deref(),
+            Some("a/zoneinfo/UTC")
+        );
+    }
+
+    // As java.util.TimeZone.getDefault().getID() printed with JDK 21 for each file copied to
+    // /etc/localtime.
+    #[cfg(unix)]
+    #[test]
+    fn names_a_copied_zone_file_by_the_one_it_is_like() {
+        fn tzif(offset: i32, name: &str, rule: &str) -> Vec<u8> {
+            let block = |version: u8| {
+                let mut bytes = [b"TZif".as_slice(), &[version], &[0; 15]].concat();
+                for count in [0, 0, 0, 0, 1, name.len() as u32 + 1] {
+                    bytes.extend(count.to_be_bytes());
+                }
+                bytes.extend(offset.to_be_bytes());
+                bytes.extend([0, 0]);
+                bytes.extend(name.as_bytes());
+                bytes.push(0);
+                bytes
+            };
+            [&block(b'2'), &block(b'2'), format!("\n{rule}\n").as_bytes()].concat()
+        }
+        let directory =
+            std::env::temp_dir().join(format!("tla-next-zoneinfo-{}", std::process::id()));
+        let zones = directory.join("Etc");
+        std::fs::create_dir_all(&zones).expect("a directory");
+        let (utc, gmt) = (tzif(0, "UTC", "UTC0"), tzif(0, "GMT", "GMT0"));
+        let (wet, tokyo) = (tzif(0, "WET", "WET0"), tzif(32_400, "JST", "JST-9"));
+        assert_eq!(get_copied_id(&utc, &directory), Some("GMT"));
+        std::fs::write(directory.join("UTC"), &utc).expect("a file");
+        std::fs::write(directory.join("GMT"), &gmt).expect("a file");
+        assert_eq!(get_copied_id(&utc, &directory), Some("UTC"));
+        assert_eq!(get_copied_id(&gmt, &directory), Some("GMT"));
+        assert_eq!(get_copied_id(b"", &directory), Some("GMT"));
+        assert_eq!(get_copied_id(b"junk", &directory), Some("GMT"));
+        std::fs::write(directory.join("localtime"), &wet).expect("a file");
+        assert_eq!(get_copied_id(&wet, &directory), Some("GMT"));
+        std::fs::write(zones.join("WET"), &wet).expect("a file");
+        assert_eq!(get_copied_id(&wet, &directory), None);
+        assert_eq!(get_copied_id(&tokyo, &directory), None);
+        std::fs::remove_dir_all(directory).expect("a removed directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_a_chain_of_links_to_a_zone_file() {
+        use std::os::unix::fs::symlink;
+        let directory = std::env::temp_dir().join(format!("tla-next-links-{}", std::process::id()));
+        let zones = directory.join("zoneinfo/America");
+        std::fs::create_dir_all(&zones).expect("a directory");
+        std::fs::write(zones.join("New_York"), "").expect("a file");
+        symlink(zones.join("New_York"), directory.join("between")).expect("a link");
+        symlink("between", directory.join("localtime")).expect("a link");
+        assert_eq!(
+            read_target_id(&directory.join("localtime")).as_deref(),
+            Some("America/New_York")
+        );
+        assert_eq!(read_target_id(&directory.join("absent")), None);
+        std::fs::remove_dir_all(directory).expect("a removed directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_the_zone_a_dangling_link_names() {
+        if Zone::named("Asia/Tokyo").is_none() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("tla-next-dangling-{}", std::process::id()));
+        std::os::unix::fs::symlink("/nowhere/zoneinfo/posix/Asia/Tokyo", &path).expect("a link");
+        let zone = Zone::read(path.to_str().expect("a path"));
+        std::fs::remove_file(path).expect("a removed link");
+        assert_eq!(zone.map(|zone| zone.offset(1_794_371_200)), Some(32_400));
+    }
+
+    // As java.util.TimeZone.getDefault() gave for -Duser.timezone in UTC with JDK 21.
+    #[test]
+    fn reads_an_offset_as_java_does_and_no_path() {
+        for (id, seconds) in [
+            ("GMT+5", Some(18_000)),
+            ("GMT+05:30", Some(19_800)),
+            ("GMT-0530", Some(-19_800)),
+            ("GMT+530", Some(19_800)),
+            ("GMT+25", None),
+            ("GMT+5:3", None),
+            ("/usr/share/zoneinfo/UTC", None),
+            ("right/UTC", None),
+            ("localtime", None),
+            ("Factory", None),
+            ("ROC", None),
+        ] {
+            let zone = Zone::from_java_id(id);
+            assert_eq!(zone.map(|zone| zone.offset(0)), seconds, "{id}");
+        }
     }
 
     #[test]

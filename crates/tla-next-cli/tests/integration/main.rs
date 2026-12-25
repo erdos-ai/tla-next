@@ -27,6 +27,7 @@ mod fingerprint_exception;
 mod front_constants;
 mod function_comparison_print;
 mod held;
+mod host;
 mod instance_selections;
 mod interrupt;
 mod jar;

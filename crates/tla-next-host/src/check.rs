@@ -28,7 +28,7 @@
 //! `args` (`resolve_files`). `machine` gives what TLC's banner and dates describe, and what the
 //! check may use of it:
 //! `[system, release, arch, cores, memoryMegabytes, pid, now, zone, variables, isLibrary]`, with
-//! `now` in milliseconds since the epoch, `zone` a POSIX TZ rule, `variables` the environment's
+//! `now` in milliseconds since the epoch, `zone` a POSIX TZ rule or empty for the system's zone, `variables` the environment's
 //! `[name, value]` pairs the check reads, and `isLibrary` whether the library's check runs it: the
 //! library answers for files itself, so the Json module's operators don't touch the machine's, and
 //! it reads each printed state's plain data, which the CLI doesn't, so only it has the check write
@@ -58,6 +58,8 @@ use crate::value::HostValue;
 
 const NOT_NATIVE: &str = "tla-next: not native yet: ";
 
+const ZONE_PATH: &str = "realpath:/etc/localtime";
+
 struct SourcesHost {
     sources: Sources,
     machine: Machine,
@@ -84,6 +86,26 @@ impl SourcesHost {
 
     fn get(&self, key: String) -> Option<String> {
         self.sources.get(key)
+    }
+
+    /// The zone's id from what JavaScript answered alone, as WebAssembly must take it. It can't
+    /// look for another zone's file than UTC's or GMT's.
+    fn get_answered_zone_id(&self) -> Option<String> {
+        let sources = &self.sources;
+        let variable = sources.get_answered("variable:TZ");
+        tla_next_check::zone::read_id(variable, sources.get_answered(ZONE_PATH)).or_else(|| {
+            if sources.is_answered_absent(ZONE_PATH) && self.zone.is_utc() {
+                return Some("GMT".to_owned());
+            }
+            let local = sources.get_answered_bytes("bytes:/etc/localtime")?;
+            ["UTC", "GMT"]
+                .into_iter()
+                .find(|id| {
+                    let key = format!("bytes:/usr/share/zoneinfo/{id}");
+                    sources.get_answered_bytes(&key) == Some(local)
+                })
+                .map(str::to_owned)
+        })
     }
 }
 
@@ -150,7 +172,7 @@ impl Host for SourcesHost {
         if self.is_library {
             return self.get(format!("text:{}", path.display()));
         }
-        Some(String::from_utf8_lossy(&self.read_bytes(path)?).into_owned())
+        self.read_bytes(path).map(tla_next_check::decode_text)
     }
 
     fn read_bytes(&self, path: &Path) -> Option<Vec<u8>> {
@@ -258,6 +280,18 @@ impl Host for SourcesHost {
 
     fn zone(&self) -> &Zone {
         &self.zone
+    }
+
+    fn zone_id(&self) -> Option<String> {
+        if self.is_library {
+            return self.zone.is_utc().then(|| "UTC".to_owned());
+        }
+        if !cfg!(unix) && self.platform() == Platform::Unix {
+            return self.get_answered_zone_id();
+        }
+        let variable = self.sources.get_answered("variable:TZ");
+        let link = self.sources.get_answered(ZONE_PATH);
+        tla_next_check::zone::get_id(variable, link, &self.zone)
     }
 
     fn machine(&self) -> &Machine {
@@ -389,7 +423,10 @@ fn parse_check_input(arguments: &[HostValue]) -> Result<(Vec<String>, SourcesHos
         },
         now: UNIX_EPOCH + Duration::from_millis(get_number(now, "now")? as u64),
         started: Instant::now(),
-        zone: parse_rule(&get_text(zone, "the zone")?).map_or(Zone::UTC, Zone::from_rule),
+        zone: match &*get_text(zone, "the zone")? {
+            "" => Zone::local(),
+            rule => parse_rule(rule).map_or(Zone::UTC, Zone::from_rule),
+        },
         variables,
         is_library,
         files: RefCell::default(),
@@ -738,6 +775,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_cli_knows_the_zone_it_was_told_and_asks_for_none() {
+        let localtime = (
+            "realpath:/etc/localtime",
+            "/usr/share/zoneinfo/America/New_York",
+        );
+        for (known, is_library, id) in [
+            (&[localtime][..], false, Some("America/New_York")),
+            (&[localtime, ("variable:TZ", "GMT")], false, Some("GMT")),
+            (&[localtime], true, Some("UTC")),
+        ] {
+            let host = host(known, Vec::new(), is_library);
+            assert_eq!(host.zone_id().as_deref(), id);
+            assert!(!host.sources.has_needed());
+        }
+    }
+
+    #[test]
+    fn webassembly_knows_a_copy_of_utcs_file_from_what_it_was_told() {
+        let bytes = |key: &str, bytes: &[u8]| {
+            HostValue::Array(vec![
+                HostValue::text(key),
+                HostValue::Uint8s(bytes.to_vec()),
+            ])
+        };
+        for (local, id) in [(b"utc", Some("UTC")), (b"gmt", Some("GMT")), (b"wet", None)] {
+            let mut host = host(&[], Vec::new(), false);
+            host.sources = Sources::new(&HostValue::Array(vec![
+                HostValue::Array(vec![
+                    HostValue::text(ZONE_PATH),
+                    HostValue::text("/etc/localtime"),
+                ]),
+                bytes("bytes:/etc/localtime", local),
+                bytes("bytes:/usr/share/zoneinfo/UTC", b"utc"),
+                bytes("bytes:/usr/share/zoneinfo/GMT", b"gmt"),
+            ]))
+            .expect("the sources");
+            assert_eq!(host.get_answered_zone_id().as_deref(), id);
+        }
+        let mut host = host(&[], Vec::new(), false);
+        host.sources = Sources::new(&HostValue::Array(vec![HostValue::Array(vec![
+            HostValue::text(ZONE_PATH),
+            HostValue::Undefined,
+        ])]))
+        .expect("the sources");
+        assert_eq!(host.get_answered_zone_id().as_deref(), Some("GMT"));
     }
 
     #[test]

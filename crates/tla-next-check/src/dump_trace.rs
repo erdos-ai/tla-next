@@ -188,7 +188,7 @@ impl TraceDumps {
 pub fn write(host: &dyn Host, files: &[DumpedFile]) -> bool {
     files
         .iter()
-        .all(|file| host.write_file(Path::new(&file.path), &file.bytes, false))
+        .all(|file| crate::host::replace_file(host, Path::new(&file.path), &file.bytes))
 }
 
 pub fn is_drawing(ir: &Ir) -> bool {
