@@ -13,9 +13,10 @@ use super::bicompose::{norm_term_skip, rename_bvars, strip_apply, strip_assums2,
 use super::envir::{Envir, above, beta_norm, empty_envir, eta_contract, is_empty_envir, norm_term};
 use super::interrupt::without_limits;
 use super::logic::{
-    AssumProblems, Binder, all_const, assum_problems, count_prems, flatten_params, incr_indexes,
-    lift_abs, lift_all, list_all, list_implies, mk_equals, mk_implies, occs, strip_assums_concl,
-    strip_assums_hyp, strip_imp_concl, strip_imp_prems, strip_prems,
+    AssumProblems, Binder, all_const, assum_problems, count_prems, flatten_params, imp_prems,
+    incr_indexes, lift_abs, lift_all, list_all, list_implies, mk_equals, mk_implies, occs,
+    split_implies, strip_assums_concl, strip_assums_hyp, strip_imp_concl, strip_imp_prems,
+    strip_prems,
 };
 use super::seq::{
     Seq, Step, chop_seq, cons_seq, defer_seq, empty_seq, flat_seq, it_right_seq, make_seq, map_seq,
@@ -152,17 +153,20 @@ pub fn concl_of(thm: &Thm) -> &Term {
 }
 
 pub fn major_prem_of(thm: &Thm) -> Res<Term> {
-    let Some(premise) = prems_of(thm).into_iter().next() else {
+    let Some((premise, _)) = split_implies(&thm.prop) else {
         return Err(thm_exn("major_prem_of: rule with no premises"));
     };
-    Ok(strip_assums_concl(&premise).clone())
+    Ok(strip_assums_concl(premise).clone())
+}
+
+/// The position among the premises of the goal that Isabelle counts from 1.
+fn get_position(index: i32) -> Option<usize> {
+    usize::try_from(index.checked_sub(1)?).ok()
 }
 
 pub fn prem_of(thm: &Thm, index: i32) -> Res<Term> {
-    let premises = prems_of(thm);
-    usize::try_from(index - 1)
-        .ok()
-        .and_then(|position| premises.get(position))
+    get_position(index)
+        .and_then(|position| imp_prems(&thm.prop).nth(position))
         .cloned()
         .ok_or_else(|| thm_exn(format!("No subgoal {index}")))
 }
@@ -675,20 +679,23 @@ struct State {
 }
 
 fn dest_state(state: &Thm, index: i32) -> Res<State> {
-    let premises = strip_imp_prems(&state.prop);
-    if index < 1 || index as usize > premises.len() {
-        return Err(thm_exn(format!("dest_state {index}")));
+    let unfound = || thm_exn(format!("dest_state {index}"));
+    let position = get_position(index).ok_or_else(unfound)?;
+    let mut before = Vec::new();
+    let mut rest = &state.prop;
+    while let Some((premise, conclusion)) = split_implies(rest) {
+        if before.len() == position {
+            return Ok(State {
+                tpairs: state.tpairs.clone(),
+                before,
+                goal: premise.clone(),
+                conclusion: conclusion.clone(),
+            });
+        }
+        before.push(premise.clone());
+        rest = conclusion;
     }
-    let position = index as usize - 1;
-    Ok(State {
-        tpairs: state.tpairs.clone(),
-        before: premises[..position].to_vec(),
-        goal: premises[position].clone(),
-        conclusion: list_implies(
-            &premises[position + 1..],
-            strip_imp_concl(&state.prop).clone(),
-        ),
-    })
+    Err(unfound())
 }
 
 /// Thm.lift_rule: lifts a rule over the parameters and premises of a goal of a state.
@@ -862,19 +869,18 @@ pub fn rotate_rule(count: i32, index: i32, state: &Thm) -> Res<Thm> {
             list_implies(&[&asms[shift..], &asms[..shift]].concat(), concl.clone()),
         )
     };
-    let premises = strip_imp_prems(&state.prop);
     Ok(make_thm(
         state.maxidx,
         state.hyps.clone(),
         state.tpairs.clone(),
-        list_implies(
-            &[&parts.before[..], &[goal], &premises[index as usize..]].concat(),
-            strip_imp_concl(&state.prop).clone(),
-        ),
+        list_implies(&parts.before, mk_implies(goal, parts.conclusion)),
     ))
 }
 
 pub fn permute_prems(fixed: usize, count: i32, rule: &Thm) -> Res<Thm> {
+    if count == 0 && fixed <= nprems(rule) {
+        return Ok(rule.clone());
+    }
     let premises = strip_imp_prems(&rule.prop);
     let concl = strip_imp_concl(&rule.prop);
     if fixed > premises.len() {
@@ -1286,6 +1292,7 @@ pub(crate) mod tests {
     };
     use crate::pure::interrupt::with_limits;
     use crate::pure::table::{IndexKey, update_table};
+    use crate::pure::tactical::has_fewer_prems;
     use crate::pure::term::{add_vars, fold_atyps, fold_types, mk_bound, mk_type};
     use crate::pure::testing::{attempt, check_problems, parse_term, show};
     use crate::pure::types::empty_ty_env;
@@ -1640,6 +1647,70 @@ pub(crate) mod tests {
                 _ => panic!("unknown problem {kind}"),
             },
         );
+    }
+
+    #[test]
+    fn goal_access_agrees_with_the_list_of_premises() {
+        let goals: Vec<Term> = (0..5)
+            .map(|index| parse_term(&format!("?P.{index}:prop")))
+            .collect();
+        for count in 0..goals.len() {
+            let concl = goals[count].clone();
+            let state = axiom_thm(list_implies(&goals[..count], concl.clone()));
+            assert_eq!(nprems(&state), count);
+            for bound in -1..7 {
+                assert_eq!(
+                    has_fewer_prems(bound)(&state),
+                    (count as i32) < bound,
+                    "{count} premises, bound {bound}"
+                );
+            }
+            for index in (-1..7).chain([i32::MIN, i32::MAX]) {
+                let position = get_position(index).filter(|position| *position < count);
+                let (premise, parts) = (prem_of(&state, index), dest_state(&state, index));
+                let Some(position) = position else {
+                    let unfound = thm_exn(format!("No subgoal {index}"));
+                    assert_eq!(premise.err(), Some(unfound));
+                    let unfound = thm_exn(format!("dest_state {index}"));
+                    assert_eq!(parts.err(), Some(unfound));
+                    continue;
+                };
+                let parts = parts.unwrap();
+                assert_eq!(show(&premise.unwrap()), show(&goals[position]));
+                assert_eq!(show(&parts.goal), show(&goals[position]));
+                assert_eq!(
+                    parts.before.iter().map(show).collect::<Vec<_>>(),
+                    goals[..position].iter().map(show).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    show(&parts.conclusion),
+                    show(&list_implies(&goals[position + 1..count], concl.clone()))
+                );
+                let rotated = rotate_rule(0, index, &state).unwrap();
+                assert_eq!(show(&rotated.prop), show(&state.prop));
+            }
+            // Rotating the premises of a goal leaves the goals around it.
+            let rule = parse_term("?P.0:prop");
+            let goal = |first: &Term, second: &Term| {
+                list_implies(&[first.clone(), second.clone()], rule.clone())
+            };
+            let state_with = |goal: Term| {
+                let around = [&goals[..1], &[goal], &goals[1..count.max(1)]].concat();
+                axiom_thm(list_implies(&around, concl.clone()))
+            };
+            let rotated = rotate_rule(1, 2, &state_with(goal(&goals[1], &goals[2]))).unwrap();
+            let expected = state_with(goal(&goals[2], &goals[1]));
+            assert_eq!(show(&rotated.prop), show(&expected.prop));
+            for fixed in 0..7 {
+                let permuted = permute_prems(fixed, 0, &state);
+                if fixed <= count {
+                    assert!(Thm::ptr_eq(&permuted.unwrap(), &state));
+                } else {
+                    let past_end = thm_exn(format!("permute_prems: j {fixed}"));
+                    assert_eq!(permuted.err(), Some(past_end));
+                }
+            }
+        }
     }
 
     #[test]
