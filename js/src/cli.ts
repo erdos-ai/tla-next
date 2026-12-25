@@ -9,4 +9,4 @@ const javaTmpdir = process.argv
 
 enableCompileCache?.(javaTmpdir && join(javaTmpdir, "node-compile-cache"));
 
-void import("./cli/run").then((module) => module.runCli());
+void import("./cli/run.js").then((module) => module.runCli());
