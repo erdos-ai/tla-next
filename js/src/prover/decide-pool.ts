@@ -1,6 +1,6 @@
-import { TlaProverError } from "../errors";
-import { spawnWorker, type WorkerHandle } from "../worker";
-import type { DecideOptions, Decision } from "./deciders";
+import { TlaProverError } from "../errors.js";
+import { spawnWorker, type WorkerHandle } from "../worker.js";
+import type { DecideOptions, Decision } from "./deciders.js";
 
 // cancel is the worker's cell, which the pool sets when it stops: a native backend can't be
 // stopped by terminating its worker, but reads the cell as it runs.
