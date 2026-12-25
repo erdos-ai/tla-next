@@ -44,7 +44,6 @@ describe("checkAllSources", () => {
               out: "",
               err: "",
               files: [],
-              writes: [],
               outcome: undefined,
               thrown: undefined,
             }
@@ -293,15 +292,12 @@ describe("checkSources", () => {
       getLibraryReaders(directory),
     );
     if (result.kind !== "checked") throw new Error(JSON.stringify(result));
-    const written = result.writes.reduce(
-      (files, write) =>
-        files.set(
-          write.path,
-          (write.isAppended ? (files.get(write.path) ?? "") : "") +
-            new TextDecoder().decode(write.bytes),
-        ),
-      new Map<string, string>(),
-    );
+    const written = new Map<string, string>();
+    for (const [[kind, path, bytes]] of result.files) {
+      expect(["write", "append"]).toContain(kind);
+      const before = kind === "append" ? (written.get(path) ?? "") : "";
+      written.set(path, before + new TextDecoder().decode(bytes as Uint8Array));
+    }
     expect([...written.keys()]).toEqual([dumped]);
     spawnSync(BINARY, ["-noGenerateSpecTE", "-deadlock", "-dump", dumped, "Counter.tla"], {
       cwd: directory,
