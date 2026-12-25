@@ -112,78 +112,20 @@ pub fn add_actions(ir: &Ir) -> Result<Ir, Unsupported> {
     if !ir.model.actions.is_empty() || ir.model.is_labelled || ir.variables.is_empty() {
         return Ok(ir);
     }
-    let (actions, enabled, scopes, nodes, effects, is_overlapping) = {
-        let mut evaluator = Evaluator::new(&ir);
-        if let Err(error) = evaluator.compute_startup_drawing() {
-            return Err(Unsupported(format!(
-                "TLC's actions of a model whose startup fails: {}",
-                error.reason
-            )));
-        }
-        let random = evaluator
-            .random
-            .take()
-            .expect("the startup generator")
-            .state();
-        let mut splitter = Splitter {
-            effects: Some(tla_ir::SplitEffects {
-                printed: Vec::new(),
-                random_before: random,
-                random_after: random,
-            }),
-            evaluator: &mut evaluator,
-            has_effects: false,
-            drew_argument: false,
-            is_overlapping: false,
-            scopes: Vec::new(),
-            nodes: Vec::new(),
-        };
-        let actions = splitter.split_next();
-        if ir.model.startup.drawn_action_argument.is_some() && !splitter.drew_argument {
-            return Err(Unsupported(
-                "an action argument whose startup draw was not observed".into(),
-            ));
-        }
-        let effects = splitter.effects.take().filter(|_| splitter.has_effects);
-        let actions = actions.map_err(|error| split_error(error, effects.is_some()))?;
-        let is_overlapping = splitter.is_overlapping;
-        let enabled: Vec<EnabledActions> = ir
-            .model
-            .atoms
-            .iter()
-            .map(|atom| splitter.find_enabled_actions(atom, &actions))
-            .collect();
-        let actions: Vec<Labelled> = actions
-            .iter()
-            .map(|action| {
-                let name = action
-                    .name
-                    .map_or(UNNAMED_ACTION, |name| splitter.evaluator.name(name));
-                let location = match action.location {
-                    Located::Node(node) => {
-                        ir.nodes.arena[splitter.evaluator.resolved(node) as usize].range
-                    }
-                    Located::Instance(range) => range,
-                };
-                Labelled {
-                    expression: action.expression,
-                    scope: action.place.scope,
-                    label: splitter.label(action),
-                    name: name.to_owned(),
-                    location,
-                    definition: action.definition,
-                }
-            })
-            .collect();
-        (
-            actions,
-            enabled,
-            splitter.scopes,
-            splitter.nodes,
-            effects,
-            is_overlapping,
-        )
+    let (split, is_skipped_read) = split_actions(&ir, unread_startup(&ir));
+    let split = if is_skipped_read {
+        split_actions(&ir, HashSet::new()).0
+    } else {
+        split
     };
+    let Split {
+        actions,
+        enabled,
+        scopes,
+        nodes,
+        effects,
+        is_overlapping,
+    } = split?;
     let mut writer = Writer::new(&mut ir);
     let scopes: Vec<Scope> = scopes
         .into_iter()
@@ -233,6 +175,153 @@ pub fn add_actions(ir: &Ir) -> Result<Ir, Unsupported> {
         }
     }
     Ok(ir)
+}
+
+/// What the split of the next-state relation adds to the IR.
+struct Split {
+    actions: Vec<Labelled>,
+    enabled: Vec<EnabledActions>,
+    scopes: Vec<(Option<Index>, TextId, Added)>,
+    nodes: Vec<Node>,
+    effects: Option<tla_ir::SplitEffects<String>>,
+    is_overlapping: bool,
+}
+
+/// The startup definitions the split can leave uncomputed: those named neither by the next-state
+/// relation, the liveness checker's atoms and the scopes they are read in, nor by a definition
+/// these name. TLC computes each constant definition once, where computing them all for the split
+/// would do so a second time.
+///
+/// None where one may do more than warn, which the split has no use for. TLC evaluates one that
+/// fails again inside each that names it, where it draws again, so that leaving out another could
+/// move the generator the split starts from.
+fn unread_startup(ir: &Ir) -> HashSet<NodeId> {
+    let startup = &ir.model.startup;
+    let mut unread: HashSet<NodeId> = startup
+        .definitions
+        .iter()
+        .map(|&index| ir.definitions[index as usize])
+        .collect();
+    let may_only_warn = |&node: &NodeId| {
+        matches!(&ir.nodes.arena[node as usize].kind, NodeKind::Definition(definition)
+            if definition.flags & Definition::STARTUP_WARNING_ONLY != 0)
+    };
+    if unread.is_empty() || !startup.substitutes.is_empty() || !unread.iter().all(may_only_warn) {
+        return HashSet::new();
+    }
+    let mut pending: Vec<NodeId> = ir.model.next.into_iter().collect();
+    pending.extend(ir.model.atoms.iter().map(|atom| atom.expression));
+    for scope in &ir.scopes {
+        match scope.binding {
+            ScopeBinding::Thunk { expression, .. } => pending.push(expression),
+            ScopeBinding::Closure { body, .. } => pending.push(body),
+            ScopeBinding::Value(_) | ScopeBinding::Opaque => {}
+        }
+    }
+    let mut visited = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if !visited.insert(node) {
+            continue;
+        }
+        unread.remove(&node);
+        let kind = &ir.nodes.arena[node as usize].kind;
+        match kind {
+            NodeKind::Reference(target) => pending.push(*target),
+            NodeKind::Identifier(name)
+            | NodeKind::OperatorReference(name)
+            | NodeKind::Apply { name, .. } => {
+                if let Resolution::Definition(index) = name.resolution {
+                    pending.push(ir.definitions[index as usize]);
+                }
+            }
+            NodeKind::SetFilter { bound, .. } => pending.push(bound.set),
+            _ => {}
+        }
+        pending.extend(kind.children());
+    }
+    unread
+}
+
+/// The split of the next-state relation with the startup definitions but `skipped` computed, and
+/// whether it read one of those, in which case it isn't TLC's.
+fn split_actions(ir: &Ir, skipped: HashSet<NodeId>) -> (Result<Split, Unsupported>, bool) {
+    let mut evaluator = Evaluator::new(ir);
+    evaluator.skipped_startup = skipped;
+    let split = split_computed(&mut evaluator);
+    (split, evaluator.is_skipped_startup_read.get())
+}
+
+fn split_computed(evaluator: &mut Evaluator<'_>) -> Result<Split, Unsupported> {
+    let ir = evaluator.ir;
+    if let Err(error) = evaluator.compute_startup_drawing() {
+        return Err(Unsupported(format!(
+            "TLC's actions of a model whose startup fails: {}",
+            error.reason
+        )));
+    }
+    let random = evaluator
+        .random
+        .take()
+        .expect("the startup generator")
+        .state();
+    let mut splitter = Splitter {
+        effects: Some(tla_ir::SplitEffects {
+            printed: Vec::new(),
+            random_before: random,
+            random_after: random,
+        }),
+        evaluator,
+        has_effects: false,
+        drew_argument: false,
+        is_overlapping: false,
+        scopes: Vec::new(),
+        nodes: Vec::new(),
+    };
+    let actions = splitter.split_next();
+    if ir.model.startup.drawn_action_argument.is_some() && !splitter.drew_argument {
+        return Err(Unsupported(
+            "an action argument whose startup draw was not observed".into(),
+        ));
+    }
+    let effects = splitter.effects.take().filter(|_| splitter.has_effects);
+    let actions = actions.map_err(|error| split_error(error, effects.is_some()))?;
+    let is_overlapping = splitter.is_overlapping;
+    let enabled: Vec<EnabledActions> = ir
+        .model
+        .atoms
+        .iter()
+        .map(|atom| splitter.find_enabled_actions(atom, &actions))
+        .collect();
+    let actions: Vec<Labelled> = actions
+        .iter()
+        .map(|action| {
+            let name = action
+                .name
+                .map_or(UNNAMED_ACTION, |name| splitter.evaluator.name(name));
+            let location = match action.location {
+                Located::Node(node) => {
+                    ir.nodes.arena[splitter.evaluator.resolved(node) as usize].range
+                }
+                Located::Instance(range) => range,
+            };
+            Labelled {
+                expression: action.expression,
+                scope: action.place.scope,
+                label: splitter.label(action),
+                name: name.to_owned(),
+                location,
+                definition: action.definition,
+            }
+        })
+        .collect();
+    Ok(Split {
+        actions,
+        enabled,
+        scopes: splitter.scopes,
+        nodes: splitter.nodes,
+        effects,
+        is_overlapping,
+    })
 }
 
 /// A part of the specification as TLC processed it, which TLCGet("spec") records: its name and
@@ -1289,4 +1378,89 @@ fn is_let_instance_copy(name: &str) -> bool {
                 })
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn golden_irs(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(directory).expect("the golden IRs") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                golden_irs(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "ir") {
+                found.push(path);
+            }
+        }
+    }
+
+    fn describe(split: &Result<Split, Unsupported>) -> String {
+        let split = match split {
+            Ok(split) => split,
+            Err(error) => return error.0.clone(),
+        };
+        let actions: Vec<_> = split
+            .actions
+            .iter()
+            .map(|action| (action.expression, action.scope, &action.label, &action.name))
+            .collect();
+        format!(
+            "{actions:?} {:?} {:?} {} {}",
+            split.enabled,
+            split.effects,
+            split.scopes.len(),
+            split.is_overlapping
+        )
+    }
+
+    // Marks each startup definition as one that may only warn, as if its EXCEPTs were what the
+    // startup computes it for, wherever it has no other effect.
+    fn mark_startup(ir: &mut Ir) {
+        let evaluator = Evaluator::new(ir);
+        let constant: Vec<Index> = (0..ir.definitions.len() as Index)
+            .filter(|&index| {
+                let node = ir.definitions[index as usize];
+                let definition = evaluator.definition(node);
+                matches!(&definition.form, DefinitionForm::Operator(params) if params.is_empty())
+                    && !evaluator.can_read(node, &Context::default())
+                    && !may_have_effect(&evaluator, node, &mut HashSet::new())
+            })
+            .collect();
+        drop(evaluator);
+        for &index in &constant {
+            let node = ir.definitions[index as usize];
+            if let NodeKind::Definition(definition) = &mut ir.nodes.arena[node as usize].kind {
+                definition.flags |= Definition::STARTUP_WARNING_ONLY;
+            }
+        }
+        ir.model.startup.definitions = constant;
+    }
+
+    #[test]
+    fn splits_alike_without_the_startup_definitions_it_does_not_read() {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/ir");
+        let mut paths = Vec::new();
+        golden_irs(&directory, &mut paths);
+        let (mut skipped_some, mut read_some) = (0, 0);
+        for path in &paths {
+            let mut ir = tla_ir::decode(&std::fs::read(path).expect("a golden IR"))
+                .expect("an IR that decodes");
+            mark_startup(&mut ir);
+            tla_values::on_nesting_stack(|| {
+                let unread = unread_startup(&ir);
+                skipped_some += usize::from(!unread.is_empty());
+                read_some += usize::from(unread.len() < ir.model.startup.definitions.len());
+                let (split, is_skipped_read) = split_actions(&ir, unread);
+                assert!(!is_skipped_read, "{}", path.display());
+                let (whole, _) = split_actions(&ir, HashSet::new());
+                assert_eq!(describe(&split), describe(&whole), "{}", path.display());
+            });
+        }
+        assert!(
+            skipped_some > 10 && read_some > 10,
+            "{skipped_some} {read_some}"
+        );
+    }
 }

@@ -1,0 +1,27 @@
+TLC2 Version 2026.12.25.061855 (rev: ${git.shortRevision})
+Running breadth-first search Model-Checking with fp 0 and seed 4 with 1 worker on 4 cores with 3040MB heap and 64MB offheap memory [pid: 14405] (Linux 6.18.44-fc-v5705 amd64, Eclipse Adoptium 21.0.13 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /tmp/atom-warnings/next-warns/M.tla
+Parsing file /tmp/tlc-16092418528365241445/Naturals.tla (jar:file:/tmp/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Semantic processing of module Naturals
+Semantic processing of module M
+Linting of module M
+Starting... (2026-12-25 06:39:20)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-25 06:39:21.
+Warning: The EXCEPT was applied to non-existing fields of the value at
+line 6, col 35 to line 6, col 35 of module M
+(Use the -nowarning option to disable this warning.)
+Warning: The EXCEPT was applied to non-existing fields of the value at
+line 6, col 35 to line 6, col 35 of module M
+Progress(8) at 2026-12-25 06:39:21: 9 states generated, 8 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 8 total distinct states at (2026-12-25 06:39:21)
+Finished checking temporal properties in 00s at 2026-12-25 06:39:21
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 4.3E-19
+9 states generated, 8 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 8.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).
+Finished in 02s at (2026-12-25 06:39:21)

@@ -9,7 +9,7 @@ import { instantiateBrowserEngine, instantiateEngine } from "./wasm.js";
 
 export type NativeFileOperation =
   | [kind: "mkdir", path: string]
-  | [kind: "write", path: string, bytes: Uint8Array]
+  | [kind: "write" | "append", path: string, bytes: Uint8Array]
   | [kind: "remove", path: string]
   | [kind: "rename", from: string, to: string]
   | [kind: "copy", from: string, to: string];
@@ -22,7 +22,6 @@ export type NativeCheckSources =
       err: string;
       thrown: NativeThrown | undefined;
       outcome: NativeCheckOutcome | undefined;
-      writes: { path: string; bytes: Uint8Array; isAppended: boolean }[];
       files: [operation: NativeFileOperation, failure: string][];
     }
   | { kind: "needed"; keys: string[] }
@@ -248,7 +247,7 @@ export interface NativeAddon extends NativeStoreHooks {
   ) => NativeCheckSources;
 }
 
-const ABI_VERSION = 28;
+const ABI_VERSION = 29;
 
 export const ADDON_FILE = "tla-next-engine.node";
 export const WASM_FILE = "tla-next-engine.wasm";

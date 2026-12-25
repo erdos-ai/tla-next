@@ -278,6 +278,17 @@ pub fn lint_sany_module(graph: &Graph, module: NodeId) -> Result<Vec<SanyError>>
     let NodeKind::Module(node) = &graph.node(module).kind else {
         return Ok(Vec::new());
     };
+    let is_clashing = |pair| {
+        get_string(graph, get_field_name(graph, pair))
+            .is_some_and(|name| node.context.get_symbol(name).is_some())
+    };
+    let mut fields = node
+        .records
+        .iter()
+        .flat_map(|&record| get_field_pairs(graph, record));
+    if !fields.any(is_clashing) {
+        return Ok(Vec::new());
+    }
     let mut extended = Vec::new();
     get_extended_modules(graph, module, &mut extended);
     let mut exemptions = Exemptions {

@@ -107,9 +107,12 @@ mod disk {
     use std::hash::{BuildHasher, Hasher};
     use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
     use std::path::Path;
+    use std::sync::{Mutex, PoisonError};
 
     pub(super) const PAGE: usize = 4096;
     const WIDTH: usize = size_of::<Record>();
+    /// The records read at once, kept for a reader that goes on to their neighbors.
+    const BLOCK: usize = 64;
 
     pub(super) struct Pages {
         written: usize,
@@ -127,8 +130,15 @@ mod disk {
         }
     }
 
+    struct Block {
+        start: usize,
+        count: usize,
+        bytes: [u8; BLOCK * WIDTH],
+    }
+
     struct PageFile {
         file: File,
+        block: Mutex<Block>,
         #[cfg(not(any(unix, windows)))]
         cursor: std::sync::Mutex<()>,
     }
@@ -137,12 +147,21 @@ mod disk {
         fn new(file: File) -> Self {
             Self {
                 file,
+                block: Mutex::new(Block {
+                    start: 0,
+                    count: 0,
+                    bytes: [0; BLOCK * WIDTH],
+                }),
                 #[cfg(not(any(unix, windows)))]
                 cursor: std::sync::Mutex::new(()),
             }
         }
 
         fn write(&mut self, start: usize, records: &[Record]) -> io::Result<()> {
+            self.block
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .count = 0;
             self.file
                 .seek(SeekFrom::Start(start as u64 * WIDTH as u64))?;
             let mut bytes = Vec::with_capacity(records.len().min(PAGE) * WIDTH);
@@ -275,11 +294,41 @@ mod disk {
             if index >= self.written {
                 return Ok(self.tail[index - self.written]);
             }
+            let read = self.in_block(index..index + 1, |records| decode(&records[0]));
+            if let Some(record) = read? {
+                return Ok(record);
+            }
             let mut bytes = [0; WIDTH];
             self.file
                 .read(index, &mut bytes)
                 .map_err(|error| failure(&self.path.0, error))?;
             Ok(decode(&bytes))
+        }
+
+        /// What `take` gives of the written records of a range from the block that holds them all:
+        /// none where they lie in several, or another thread has the block.
+        fn in_block<T>(
+            &self,
+            range: Range<usize>,
+            take: impl FnOnce(&[[u8; WIDTH]]) -> T,
+        ) -> Result<Option<T>, Declined> {
+            let start = range.start / BLOCK * BLOCK;
+            if range.end > start + BLOCK {
+                return Ok(None);
+            }
+            let Ok(mut block) = self.file.block.try_lock() else {
+                return Ok(None);
+            };
+            if block.start != start || range.end > start + block.count {
+                let count = (self.written - start).min(BLOCK);
+                block.count = 0;
+                self.file
+                    .read(start, &mut block.bytes[..count * WIDTH])
+                    .map_err(|error| failure(&self.path.0, error))?;
+                (block.start, block.count) = (start, count);
+            }
+            let records = block.bytes.as_chunks::<WIDTH>().0;
+            Ok(Some(take(&records[range.start - start..range.end - start])))
         }
 
         pub(super) fn read(&self, range: Range<usize>) -> Result<Cow<'_, [Record]>, Declined> {
@@ -288,11 +337,17 @@ mod disk {
                     &self.tail[range.start - self.written..range.end - self.written],
                 ));
             }
+            if range.end <= self.written {
+                let decoded = |records: &[[u8; WIDTH]]| records.iter().map(decode).collect();
+                if let Some(values) = self.in_block(range.clone(), decoded)? {
+                    return Ok(Cow::Owned(values));
+                }
+            }
             let mut values = Vec::with_capacity(range.len());
             let end = range.end.min(self.written);
-            let mut bytes = [0; 64 * WIDTH];
-            for start in (range.start..end).step_by(64) {
-                let bytes = &mut bytes[..(end - start).min(64) * WIDTH];
+            let mut bytes = [0; BLOCK * WIDTH];
+            for start in (range.start..end).step_by(BLOCK) {
+                let bytes = &mut bytes[..(end - start).min(BLOCK) * WIDTH];
                 self.file
                     .read(start, bytes)
                     .map_err(|error| failure(&self.path.0, error))?;

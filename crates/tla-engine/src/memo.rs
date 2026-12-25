@@ -710,6 +710,107 @@ impl MemoTable {
     }
 }
 
+/// What a call of a recursive definition that reads TLC's registers gave.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadEntry {
+    pub value: Id,
+    pub height: u32,
+    /// When the registers it read last changed (`Registers::changes`), as it was evaluated.
+    pub changed: u64,
+    /// The evaluation it is of (`Machine::evaluation`).
+    pub evaluation: u64,
+    /// The evaluation that last read the value, after the one that was within, if it had too.
+    pub read_in: [u64; 2],
+    /// The evaluation, if any, that read an earlier value before one within it read this one.
+    pub outdated_in: u64,
+}
+
+impl ReadEntry {
+    /// Whether the evaluation that runs has read the value, and whether the one it is within
+    /// has, noting that the first does now.
+    pub fn note_read(&mut self, evaluation: u64, outer: u64) -> (bool, bool) {
+        let read = self.read_in;
+        let is_read_outside = read.contains(&outer);
+        self.read_in = [if is_read_outside { outer } else { evaluation }, evaluation];
+        (read.contains(&evaluation), is_read_outside)
+    }
+}
+
+const READ_ENTRIES: usize = 1 << 20;
+
+/// The calls of a recursive definition that reads TLC's registers, by the ids that key them.
+pub(crate) struct ReadTable {
+    entries: HashMap<HeightKey, ReadEntry, BuildHasherDefault<IntegerHasher>>,
+    largest: Id,
+    maximum: usize,
+    /// The last evaluation begun before the table was emptied to make room: the table has
+    /// forgotten what that one and those begun before it read.
+    pub emptied_in: Option<u64>,
+    /// Whether it has forgotten any entry.
+    pub has_forgotten: bool,
+    /// How many times a register had changed as the first call was kept (`Registers::changes`).
+    pub begun_at: Option<u64>,
+}
+
+impl Default for ReadTable {
+    fn default() -> ReadTable {
+        ReadTable {
+            entries: HashMap::default(),
+            largest: 0,
+            maximum: READ_ENTRIES,
+            emptied_in: None,
+            has_forgotten: false,
+            begun_at: None,
+        }
+    }
+}
+
+impl ReadTable {
+    pub fn limit(&mut self, maximum: usize) {
+        self.maximum = maximum.min(READ_ENTRIES);
+    }
+
+    pub fn get(&mut self, keys: &[Id]) -> Option<&mut ReadEntry> {
+        self.entries.get_mut(&height_key(keys))
+    }
+
+    /// Forgets every call, as a table that saw none of the run so far.
+    pub fn forget_all(&mut self) {
+        *self = ReadTable {
+            maximum: self.maximum,
+            has_forgotten: true,
+            begun_at: Some(0),
+            ..ReadTable::default()
+        };
+    }
+
+    /// Keeps an entry, where the last evaluation begun is `begun`.
+    pub fn set(&mut self, keys: &[Id], entry: ReadEntry, begun: u64) {
+        if self.entries.len() >= self.maximum {
+            self.entries.clear();
+            self.largest = 0;
+            self.emptied_in = Some(begun);
+            self.has_forgotten = true;
+        }
+        let held = keys.iter().copied().filter(|&key| key < GONE).max();
+        self.largest = self.largest.max(entry.value).max(held.unwrap_or(0));
+        self.entries.insert(height_key(keys), entry);
+    }
+
+    /// Forgets every entry that reads or holds an id from `bound` on, ids a store has let go of.
+    pub fn forget_from(&mut self, bound: Id) {
+        if self.largest < bound {
+            return;
+        }
+        let count = self.entries.len();
+        self.entries.retain(|keys, entry| {
+            entry.value < bound && keys.0.iter().all(|&key| key >= GONE || key < bound)
+        });
+        self.has_forgotten |= self.entries.len() < count;
+        self.largest = bound.saturating_sub(1);
+    }
+}
+
 const EPOCH_ENTRIES: usize = 64;
 const EPOCH_MINIMUM_HIT_RATE: f64 = 0.1;
 /// How many bound names an epoch cache keys its entries by.

@@ -42,6 +42,8 @@ pub struct Java {
     /// The names of the system properties the command line sets, which `TLCGet("-Dname")` reads.
     pub properties: Vec<String>,
     pub distributed_properties: Vec<(String, String)>,
+    /// `user.timezone`, which the JVM takes for unset where it is empty.
+    pub time_zone: Option<String>,
 }
 
 impl Java {
@@ -80,6 +82,37 @@ pub fn is_class_property(name: &str) -> bool {
             .any(|namespace| name.starts_with(namespace))
 }
 
+pub const TIME_ZONE_PROPERTY: &str = "user.timezone";
+
+/// The value of a `-D` option's `name=value`.
+pub fn get_value(property: &str) -> &str {
+    property.split_once('=').map_or("", |(_, value)| value)
+}
+
+/// The options in the value of a variable such as `JAVA_TOOL_OPTIONS`, parted at white space outside
+/// quotes, which the JVM takes away.
+pub fn split_java_options(text: &str) -> Vec<String> {
+    let mut options = Vec::new();
+    let mut option: Option<String> = None;
+    let mut quote = None;
+    for character in text.chars() {
+        if quote == Some(character) {
+            quote = None;
+        } else if quote.is_none() && character.is_ascii_whitespace() {
+            options.extend(option.take());
+        } else {
+            let option = option.get_or_insert_default();
+            if quote.is_none() && matches!(character, '"' | '\'') {
+                quote = Some(character);
+            } else {
+                option.push(character);
+            }
+        }
+    }
+    options.extend(option);
+    options
+}
+
 pub fn is_unmodelled_property(name: &str) -> bool {
     TLC_PROPERTY_NAMESPACES
         .iter()
@@ -107,6 +140,9 @@ pub fn get_java_launch(args: &[String], platform: Platform) -> Option<Launch> {
         if let Some(property) = arg.strip_prefix("-D") {
             let name = property.split_once('=').map_or(property, |(name, _)| name);
             java.properties.push(name.into());
+            if name == TIME_ZONE_PROPERTY {
+                java.time_zone = Some(get_value(property).into());
+            }
         }
         if arg == "-cp" || arg == "-classpath" || arg == "--class-path" {
             index += 1;
@@ -144,9 +180,8 @@ pub fn get_java_launch(args: &[String], platform: Platform) -> Option<Launch> {
         } else if let Some(property) = arg.strip_prefix("-D") {
             let name = property.split_once('=').map_or(property, |(name, _)| name);
             if crate::distributed::PROPERTIES.contains(&name) {
-                let value = property.split_once('=').map_or("", |(_, value)| value);
                 java.distributed_properties
-                    .push((name.into(), value.into()));
+                    .push((name.into(), get_value(property).into()));
             } else if is_unmodelled_property(name) {
                 java.unmodelled_property.get_or_insert_with(|| name.into());
             }
@@ -1445,6 +1480,20 @@ mod tests {
         assert_eq!(
             properties.java.unmodelled_property.as_deref(),
             Some("tlc2.tool.fp.FPSet.impl")
+        );
+        let zone = |options: &[&str]| {
+            let arguments = strings(&[options, &["tlc2.TLC", "Spec"]].concat());
+            let launch = get_java_launch(&arguments, Platform::Unix).expect("a java launch");
+            launch.java.time_zone
+        };
+        assert_eq!(
+            split_java_options(" -Dx=\"a b\"\t'-Dy=\"' -Dz=\"1\"2 \"\""),
+            ["-Dx=a b", "-Dy=\"", "-Dz=12", ""]
+        );
+        assert_eq!(zone(&["-Dx=1"]), None);
+        assert_eq!(
+            zone(&["-Duser.timezone=UTC", "-Duser.timezone=Asia/Tokyo"]).as_deref(),
+            Some("Asia/Tokyo")
         );
         let jar = get_java_launch(&strings(&["-jar", "tla2tools.jar", "Spec"]), Platform::Unix)
             .expect("a jar");

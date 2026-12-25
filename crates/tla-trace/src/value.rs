@@ -223,6 +223,35 @@ pub enum Class {
     Record,
 }
 
+/// The node of the coverage pass's cost model that a value counts its enumerations into (TLC's
+/// `Value.cm`). It is the allocation's own: a copy starts without one.
+#[derive(Debug)]
+pub(crate) struct CostTag(Cell<u32>);
+
+impl CostTag {
+    pub const NONE: u32 = u32::MAX;
+
+    pub fn get(&self) -> u32 {
+        self.0.get()
+    }
+
+    pub fn set(&self, node: u32) {
+        self.0.set(node);
+    }
+}
+
+impl Default for CostTag {
+    fn default() -> CostTag {
+        CostTag(Cell::new(CostTag::NONE))
+    }
+}
+
+impl Clone for CostTag {
+    fn clone(&self) -> CostTag {
+        CostTag::default()
+    }
+}
+
 /// A function: its domain in TLC's order, the value at each key, its class, and, until TLC sorts
 /// it, the positions of its keys in the order they were written.
 #[derive(Debug)]
@@ -250,6 +279,7 @@ pub struct Function {
     /// TLC hasn't built it (`toFcnRcd`, which keeps what it builds in `fcnRcd`) nor shared a value
     /// of it: its applications evaluate the body again, and it prints its values as built.
     pub lambda: RefCell<Option<Rc<crate::eval::Lambda>>>,
+    pub(crate) cost: CostTag,
 }
 
 impl Function {
@@ -346,6 +376,7 @@ pub struct Set {
     /// `isNorm` false), which `elements` holds sorted, with the replay that built it: see
     /// `mark_unnormalized`.
     written: RefCell<Option<Hold>>,
+    pub(crate) cost: CostTag,
 }
 
 impl std::ops::Deref for Set {
@@ -401,6 +432,7 @@ impl Lazy {
 pub struct LazySet {
     pub construction: Lazy,
     pub java_class: Option<SetClass>,
+    pub(crate) cost: CostTag,
 }
 
 impl std::ops::Deref for LazySet {
@@ -619,16 +651,18 @@ impl Value {
     pub fn lazy_with_class(construction: Lazy, java_class: Option<SetClass>) -> Value {
         if matches!(construction, Lazy::Any) && java_class == Some(SetClass::Overridden) {
             thread_local! {
-                static ANY: Rc<LazySet> = Rc::new(LazySet {
-                    construction: Lazy::Any,
-                    java_class: Some(SetClass::Overridden),
-                });
-            }
+                            static ANY: Rc<LazySet> = Rc::new(LazySet {
+                                construction: Lazy::Any,
+                                java_class: Some(SetClass::Overridden),
+             cost: CostTag::default(),
+            });
+                        }
             return Value::Lazy(ANY.with(Rc::clone));
         }
         Value::Lazy(Rc::new(LazySet {
             construction,
             java_class,
+            cost: CostTag::default(),
         }))
     }
 
@@ -637,6 +671,7 @@ impl Value {
             elements: Rc::new(elements),
             java_class: Some(SetClass::Enumeration),
             written: RefCell::new(None),
+            cost: CostTag::default(),
         }))
     }
 
@@ -658,6 +693,7 @@ impl Value {
                 elements: Rc::clone(&set.elements),
                 java_class: None,
                 written: RefCell::new(None),
+                cost: CostTag::default(),
             })),
             Value::Interval(low, high, _) => Value::Interval(low, high, None),
             Value::Lazy(lazy) if lazy.java_class.is_some() => {
@@ -688,6 +724,7 @@ impl Value {
             elements,
             java_class,
             written: RefCell::new(None),
+            cost: CostTag::default(),
         }))
     }
 
@@ -711,6 +748,7 @@ impl Value {
             interval: None,
             is_domain_interval: Cell::new(false),
             lambda: RefCell::new(None),
+            cost: CostTag::default(),
         }))
     }
 
@@ -736,6 +774,7 @@ impl Value {
             interval: Some((low, high)),
             is_domain_interval: Cell::new(false),
             lambda: RefCell::new(None),
+            cost: CostTag::default(),
         }))
     }
 
@@ -847,6 +886,7 @@ pub fn written_function(keys: Vec<Value>, values: Vec<Value>, class: Class) -> E
         interval: None,
         is_domain_interval: Cell::new(false),
         lambda: RefCell::new(None),
+        cost: CostTag::default(),
     })))
 }
 
@@ -3823,6 +3863,7 @@ pub fn permute(value: &Value, permutation: &[(Rc<Text>, Rc<Text>)]) -> Evaluated
                 interval: function.interval,
                 is_domain_interval: Cell::new(false),
                 lambda: RefCell::new(None),
+                cost: CostTag::default(),
             }))
         }
         Value::Function(function) => {
