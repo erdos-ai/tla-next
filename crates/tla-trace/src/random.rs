@@ -8,8 +8,8 @@ use tla_values::random::{JavaRandom, get_large_subset_indices, get_subset_indice
 
 use crate::print::format_pretty;
 use crate::value::{
-    Class, Evaluated, Lazy, SetClass, Value, elements, fail, fail_coded, fail_runtime,
-    is_enumerable, java_set_class, set_of, sorted_function,
+    Class, Evaluated, Lazy, MAXIMUM_INTERVAL, SetClass, Value, elements, fail, fail_coded,
+    fail_runtime, is_enumerable, java_set_class, set_of, sorted_function,
 };
 
 // A set's elements in its normalized order (`toSetEnum` and `normalize`).
@@ -17,6 +17,39 @@ fn normalized(set: &Value) -> Evaluated<Rc<Vec<Value>>> {
     match set_of(elements(set)?.to_vec())? {
         Value::Set(elements) => Ok(Rc::clone(&elements.elements)),
         _ => fail("a set that isn't one"),
+    }
+}
+
+/// A factor of a product `random_subset` draws from, by the index of its normalized elements.
+#[derive(Clone)]
+enum Factor {
+    Interval(i32, usize),
+    Elements(Rc<Vec<Value>>),
+}
+
+impl Factor {
+    fn of(set: &Value) -> Evaluated<Factor> {
+        if let Value::Interval(low, high, _) = set {
+            let size = (i64::from(*high) - i64::from(*low) + 1).max(0) as usize;
+            if size <= MAXIMUM_INTERVAL {
+                return Ok(Factor::Interval(*low, size));
+            }
+        }
+        Ok(Factor::Elements(normalized(set)?))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Factor::Interval(_, size) => *size,
+            Factor::Elements(elements) => elements.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Value {
+        match self {
+            Factor::Interval(low, _) => Value::Int(low + index as i32),
+            Factor::Elements(elements) => elements[index].clone(),
+        }
     }
 }
 
@@ -190,29 +223,29 @@ pub fn random_subset(random: &mut JavaRandom, count: u64, set: &Value) -> Evalua
         Value::Lazy(lazy) => match &***lazy {
             Lazy::FunctionSet(domain, range) => {
                 let keys = normalized(domain)?.to_vec();
-                let range = normalized(range)?;
+                let range = Factor::of(range)?;
                 Some((vec![range; keys.len()], Some((keys, Class::Plain))))
             }
             Lazy::RecordSet(fields, _) => {
-                let lists = fields
+                let factors = fields
                     .iter()
-                    .map(|(_, set)| normalized(set))
+                    .map(|(_, set)| Factor::of(set))
                     .collect::<Evaluated<_>>()?;
                 let keys = fields
                     .iter()
                     .map(|(name, _)| Value::Str(Rc::clone(name)))
                     .collect();
-                Some((lists, Some((keys, Class::Record))))
+                Some((factors, Some((keys, Class::Record))))
             }
             Lazy::Product(factors) => Some((
-                factors.iter().map(normalized).collect::<Evaluated<_>>()?,
+                factors.iter().map(Factor::of).collect::<Evaluated<_>>()?,
                 None,
             )),
             _ => None,
         },
         _ => None,
     };
-    let Some((lists, keys)) = product else {
+    let Some((factors, keys)) = product else {
         let elements = normalized(set)?;
         let drawn = get_subset_indices(count, elements.len() as u64, random, false)
             .into_iter()
@@ -220,9 +253,9 @@ pub fn random_subset(random: &mut JavaRandom, count: u64, set: &Value) -> Evalua
             .collect();
         return set_of(drawn);
     };
-    let Some(size) = lists
+    let Some(size) = factors
         .iter()
-        .try_fold(1u128, |size, list| size.checked_mul(list.len() as u128))
+        .try_fold(1u128, |size, factor| size.checked_mul(factor.len() as u128))
         .filter(|&size| size <= i128::MAX as u128)
     else {
         return fail("RandomSubset of a product too large to index");
@@ -237,12 +270,12 @@ pub fn random_subset(random: &mut JavaRandom, count: u64, set: &Value) -> Evalua
     };
     let mut drawn = Vec::with_capacity(indices.len());
     for index in indices {
-        // The last list varies fastest.
+        // The last factor varies fastest.
         let mut remaining = index;
-        let mut values = vec![Value::Bool(false); lists.len()];
-        for (value, list) in values.iter_mut().zip(&lists).rev() {
-            *value = list[(remaining % list.len() as u128) as usize].clone();
-            remaining /= list.len() as u128;
+        let mut values = vec![Value::Bool(false); factors.len()];
+        for (value, factor) in values.iter_mut().zip(&factors).rev() {
+            *value = factor.get((remaining % factor.len() as u128) as usize);
+            remaining /= factor.len() as u128;
         }
         drawn.push(match &keys {
             Some((keys, class)) => sorted_function(keys.clone(), values, *class)?,
@@ -303,5 +336,53 @@ pub fn subset_set_input_is_known(value: &Value) -> bool {
                 .all(subset_set_input_is_known)
         }
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draws_from_an_interval_what_it_draws_from_the_set_of_its_elements() {
+        let listed = |low: i32, high: i32| Value::set((low..=high).map(Value::Int).collect());
+        let bounds = [(1, 40), (-3, 5), (7, 7), (1, 300)];
+        for (count, seed) in [(1, 1), (5, 2), (30, 3)] {
+            for (low, high) in bounds {
+                let drawn = |set: &dyn Fn(i32, i32) -> Value| {
+                    let product =
+                        Value::lazy(Lazy::Product(vec![set(low, high), listed(4, 6), set(0, 9)]));
+                    let functions = Value::lazy(Lazy::FunctionSet(listed(1, 3), set(low, high)));
+                    [product, functions].map(|product| {
+                        let mut random = JavaRandom::seeded(seed);
+                        let drawn = random_subset(&mut random, count, &product);
+                        let drawn = drawn.unwrap_or_else(|_| panic!("a subset"));
+                        (crate::print::format_value(&drawn), random.state())
+                    })
+                };
+                assert_eq!(drawn(&Value::interval), drawn(&listed));
+            }
+        }
+    }
+
+    #[test]
+    fn declines_a_factor_too_large_to_build_and_draws_nothing_from_an_empty_one() {
+        let subset = |factor: Value| {
+            let product = Value::lazy(Lazy::Product(vec![Value::interval(1, 2), factor]));
+            random_subset(&mut JavaRandom::seeded(1), 2, &product)
+        };
+        assert!(subset(Value::interval(1, MAXIMUM_INTERVAL as i32)).is_ok());
+        assert!(subset(Value::interval(0, MAXIMUM_INTERVAL as i32)).is_err());
+        let printed = |subset: Evaluated<Value>| {
+            crate::print::format_value(&subset.unwrap_or_else(|_| panic!("a subset")))
+        };
+        assert_eq!(printed(subset(Value::interval(5, 1))), "{}");
+        // The functions of an empty domain are the empty one, whatever their range.
+        let functions = Value::lazy(Lazy::FunctionSet(
+            Value::set(Vec::new()),
+            Value::interval(5, 1),
+        ));
+        let drawn = random_subset(&mut JavaRandom::seeded(1), 1, &functions);
+        assert_eq!(printed(drawn), "{<<>>}");
     }
 }
