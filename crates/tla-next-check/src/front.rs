@@ -303,6 +303,13 @@ pub fn read_front(
         // Class-free linking proves only this early error, not the origins of a successful run.
         let missing_constant = model_sources.as_ref().and_then(|sources| {
             let config = tla_front::config::parse_config(config_text, TlcVersion::Master).ok()?;
+            if sany
+                .declared_constants
+                .as_ref()
+                .is_some_and(|names| names.iter().all(|name| is_given_value(&config, name)))
+            {
+                return None;
+            }
             let error = tla_front::environment::link_environment(
                 &tla_front::environment::EnvironmentOptions {
                     linked_extendees: &[],
@@ -570,6 +577,19 @@ pub(crate) fn java_profile(
     }
 }
 
+/// Whether a line of the configuration for no module in particular gives a constant its value or a
+/// substitute.
+fn is_given_value(config: &tla_front::config::ModelConfig, name: &str) -> bool {
+    config
+        .constants
+        .iter()
+        .any(|item| item.module.is_none() && item.args.is_none() && *item.name == *name)
+        || config
+            .substitutions
+            .iter()
+            .any(|item| item.module.is_none() && *item.name == *name)
+}
+
 fn has_default_strings_origin(origin: &ModelOrigin<'_>) -> bool {
     origin.java_profile == JavaProfile::Default
         && ["Strings", "tlc2.module.Strings", "tlc2/module/Strings"]
@@ -757,8 +777,9 @@ mod class_read_order_tests {
         fn read_bytes(&self, _: &Path) -> Option<Vec<u8>> {
             None
         }
-        fn load_module(&self, _: &[&Path], _: &str) -> Result<Option<String>, PathBuf> {
-            Ok(None)
+        fn load_module(&self, _: &[&Path], name: &str) -> Result<Option<String>, PathBuf> {
+            Ok((name == "Base")
+                .then(|| "---- MODULE Base ----\nCONSTANTS D, E(_)\n====".to_owned()))
         }
         fn load_class(&self, _: &[&Path], _: &str) -> Option<(PathBuf, Vec<u8>)> {
             self.reads.set(self.reads.get() + 1);
@@ -788,12 +809,7 @@ mod class_read_order_tests {
         }
     }
 
-    #[test]
-    fn missing_root_constant_precedes_every_class_byte_read() {
-        let host = ReadCounter {
-            source: "---- MODULE M ----\nEXTENDS TLC\nCONSTANT C\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
-            reads: Cell::new(0),
-        };
+    fn read_model(host: &ReadCounter, config: &str) -> Result<Read, String> {
         let files = Files {
             parent_runtime: tla_front::model::ParentRuntime::Unknown,
             java_profile: JavaProfile::Default,
@@ -810,16 +826,45 @@ mod class_read_order_tests {
             lint_codes: Default::default(),
             sany_callers: None,
         };
-        let result = read_front(
-            "M.tla",
-            "INIT Init\nNEXT Next\n",
-            true,
-            &files,
-            &host,
-            false,
-            4,
-        )
-        .expect("the front end completes");
+        read_front("M.tla", config, true, &files, host, false, 4)
+    }
+
+    #[test]
+    fn an_unconfigured_constant_of_an_extended_module_precedes_every_class_byte_read() {
+        let host = ReadCounter {
+            source: "---- MODULE M ----\nEXTENDS Base\nCONSTANT C\nVARIABLE x\nInit == x = 0\nNext == x' = x\nId(y) == y\n====\n",
+            reads: Cell::new(0),
+        };
+        let is_missing = |constants: &str| {
+            host.reads.set(0);
+            let read = read_model(
+                &host,
+                &format!("INIT Init\nNEXT Next\nCONSTANTS\n{constants}"),
+            );
+            let is_missing = matches!(
+                read,
+                Ok(Read::Failed(Failure {
+                    error: Some(CodedError { code: 2222, .. }),
+                    ..
+                }))
+            );
+            assert_eq!(host.reads.get() == 0, is_missing, "{constants}");
+            is_missing
+        };
+        assert!(is_missing("C = 1"));
+        assert!(is_missing("C = 1\nE <- Id"));
+        assert!(is_missing("C = 1\nD = [Base] 2\nE <- Id"));
+        assert!(!is_missing("C = 1\nD = 2\nE <- Id"));
+        assert!(!is_missing("C = 1\nD = 2\nE(1) = 1"));
+    }
+
+    #[test]
+    fn missing_root_constant_precedes_every_class_byte_read() {
+        let host = ReadCounter {
+            source: "---- MODULE M ----\nEXTENDS TLC\nCONSTANT C\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+            reads: Cell::new(0),
+        };
+        let result = read_model(&host, "INIT Init\nNEXT Next\n").expect("the front end completes");
         assert!(matches!(
             result,
             Read::Failed(Failure {
@@ -828,15 +873,7 @@ mod class_read_order_tests {
             })
         ));
         assert_eq!(host.reads.get(), 0);
-        let _ = read_front(
-            "M.tla",
-            "CONSTANT C = 1\nINIT Init\nNEXT Next\n",
-            true,
-            &files,
-            &host,
-            false,
-            4,
-        );
+        let _ = read_model(&host, "CONSTANT C = 1\nINIT Init\nNEXT Next\n");
         assert!(host.reads.get() > 0);
     }
 }
