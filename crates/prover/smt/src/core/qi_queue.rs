@@ -1,8 +1,9 @@
 //! Ported from Z3 (src/smt/qi_queue.cpp, src/smt/smt_checker.cpp), MIT license, see
 //! z3-license.txt.
 
-use std::collections::HashMap;
 use std::mem;
+
+use prove_decide::IntMap;
 
 use crate::core::ast::{
     AstManager, Expr, KIND_APP, KIND_VAR, OP_AND, OP_EQ, OP_FALSE, OP_ITE, OP_NOT, OP_OR, OP_TRUE,
@@ -288,7 +289,7 @@ pub struct QiQueue {
     scopes: Vec<usize>,
     checker: Checker,
     subst: VarSubst,
-    instances: HashMap<i32, usize>,
+    instances: IntMap<i32, usize>,
     instance_refs: Vec<Expr>,
     instance_starts: Vec<usize>,
     instance_next: Vec<Option<usize>>,
@@ -307,7 +308,7 @@ impl QiQueue {
             scopes: Vec::new(),
             checker: Checker::default(),
             subst: VarSubst::new(m, true),
-            instances: HashMap::new(),
+            instances: IntMap::default(),
             instance_refs: Vec::new(),
             instance_starts: Vec::new(),
             instance_next: Vec::new(),

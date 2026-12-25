@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/smt/mam.cpp), MIT license, see z3-license.txt.
 
-use std::collections::HashSet;
+use prove_decide::IntSet;
 
 use crate::core::ast::{Decl, OP_ITE};
 use crate::core::context::Context;
@@ -523,7 +523,7 @@ impl Interpreter {
         tree: TreeId,
     ) -> Result<bool, SmtError> {
         let code_tree = code.tree(tree);
-        let mut seen = code_tree.is_filtering_candidates.then(HashSet::new);
+        let mut seen = code_tree.is_filtering_candidates.then(IntSet::default);
         for node in &code_tree.candidates {
             if seen.as_ref().is_some_and(|seen| seen.contains(node))
                 || !context.enode_arena.is_cgr(*node)

@@ -3,7 +3,7 @@
 
 mod local_ctx;
 
-use std::collections::{HashMap, HashSet};
+use prove_decide::{IntMap, IntSet};
 
 use crate::core::arith_rewriter::{ArithRewriter, KERNEL_ARITH_OPTIONS, TACTIC_ARITH_OPTIONS};
 use crate::core::ast::{
@@ -334,7 +334,7 @@ impl ThRewriterCfg {
         if self.substitution.is_empty() {
             return Ok(patterns.to_vec());
         }
-        let mut cache: HashMap<Expr, Expr> = HashMap::new();
+        let mut cache: IntMap<Expr, Expr> = IntMap::default();
         let mut result = Vec::new();
         for pattern in patterns {
             if m.get_op(*pattern) != crate::core::ast::OP_PATTERN {
@@ -354,7 +354,7 @@ impl ThRewriterCfg {
     fn replace_in_pattern(
         &self,
         m: &mut AstManager,
-        cache: &mut HashMap<Expr, Expr>,
+        cache: &mut IntMap<Expr, Expr>,
         expr: Expr,
     ) -> Result<Expr, SmtError> {
         let mut todo = vec![(expr, 0)];
@@ -961,7 +961,7 @@ impl ThRewriterCfg {
     }
 
     fn is_disjoint_from(&self, m: &AstManager, ite: Expr, value: Expr) -> bool {
-        let mut visited: HashSet<Expr> = HashSet::new();
+        let mut visited: IntSet<Expr> = IntSet::default();
         let mut todo = vec![ite];
         while let Some(expr) = todo.pop() {
             if !visited.insert(expr) {

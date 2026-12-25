@@ -1,7 +1,7 @@
 //! Ported from Z3 (src/tactic/smtlogics/quant_tactics.cpp and qflia_tactic.cpp,
 //! src/tactic/core/simplify_tactic.cpp), MIT license.
 
-use std::collections::{HashMap, HashSet};
+use prove_decide::{IntMap, IntSet};
 
 use crate::core::arith_rewriter::TACTIC_ARITH_OPTIONS;
 use crate::core::ast::{
@@ -61,8 +61,8 @@ fn elim_uncnstr(m: &mut AstManager, goal: &Goal) -> Result<(), SmtError> {
 }
 
 fn pin_quantifier_bodies(m: &mut AstManager, goal: &Goal) -> Result<(), SmtError> {
-    let mut visited = HashSet::new();
-    let mut disabled = HashSet::new();
+    let mut visited = IntSet::default();
+    let mut disabled = IntSet::default();
     let mut todo = goal.forms.items.clone();
     while let Some(expr) = todo.pop() {
         if visited.contains(&expr) {
@@ -111,7 +111,7 @@ fn is_nonzero_divisor(m: &mut AstManager, divisor: Expr) -> Result<bool, SmtErro
 
 fn is_horn_theory_expr(m: &mut AstManager, root: Expr) -> Result<bool, SmtError> {
     let mut stack = vec![root];
-    let mut seen = HashSet::new();
+    let mut seen = IntSet::default();
     while let Some(expr) = stack.pop() {
         if !seen.insert(expr) {
             continue;
@@ -240,8 +240,8 @@ impl HornNode {
 fn horn_fragment_info(
     m: &mut AstManager,
     root: Expr,
-) -> Result<Option<HashMap<Expr, HornNode>>, SmtError> {
-    let mut info: HashMap<Expr, HornNode> = HashMap::new();
+) -> Result<Option<IntMap<Expr, HornNode>>, SmtError> {
+    let mut info: IntMap<Expr, HornNode> = IntMap::default();
     let mut stack = vec![(root, false)];
     while let Some((expr, ready)) = stack.pop() {
         if info.contains_key(&expr) {
@@ -440,11 +440,11 @@ fn horn_fragment_info(
 
 fn is_horn_clause(
     m: &AstManager,
-    info: &HashMap<Expr, HornNode>,
+    info: &IntMap<Expr, HornNode>,
     initial: Vec<(Expr, bool)>,
 ) -> bool {
     const MAX_CLAUSES: usize = 64;
-    let mut clauses = vec![(initial, HashSet::new(), HashSet::new())];
+    let mut clauses = vec![(initial, IntSet::default(), IntSet::default())];
     let mut expanded = 1usize;
     while let Some((mut lits, mut seen, mut positives)) = clauses.pop() {
         let mut satisfied = false;
@@ -623,7 +623,7 @@ fn horn_rule(m: &mut AstManager, root: Expr, positive: bool) -> Result<bool, Smt
     let mut todo = vec![(root, positive)];
     let mut body = Vec::new();
     let mut heads = 0;
-    let mut visits = HashMap::new();
+    let mut visits = IntMap::default();
     while let Some((expr, positive)) = todo.pop() {
         let count = visits.entry((expr, positive)).or_insert(0u8);
         if *count == 2 {
@@ -646,7 +646,7 @@ fn horn_rule(m: &mut AstManager, root: Expr, positive: bool) -> Result<bool, Smt
     if heads > 1 {
         return Ok(false);
     }
-    let mut seen = HashSet::new();
+    let mut seen = IntSet::default();
     while let Some((expr, positive)) = body.pop() {
         if !seen.insert((expr, positive)) {
             continue;
@@ -728,7 +728,7 @@ pub(super) fn apply_horn_tactic(
             continue;
         }
         let mut todo = vec![atom];
-        let mut seen = HashSet::new();
+        let mut seen = IntSet::default();
         let mut unregistered = false;
         let mut can_discard = false;
         while let Some(expr) = todo.pop() {
@@ -783,7 +783,7 @@ fn finite_domain_bounds(m: &AstManager, assertions: &[Expr]) -> Option<bool> {
 
     let mut bounds = OrderedMap::<Expr, (Option<Int>, Option<Int>)>::new();
     let mut todo = assertions.to_vec();
-    let mut seen = HashSet::new();
+    let mut seen = IntSet::default();
     while let Some(mut expr) = todo.pop() {
         if !seen.insert(expr) {
             continue;
@@ -870,7 +870,7 @@ pub(super) fn apply_qffd_tactic(
     }
     if !goal.is_decided() {
         let mut todo = goal.forms.items.clone();
-        let mut seen = HashSet::new();
+        let mut seen = IntSet::default();
         let mut interpreted = false;
         while let Some(expr) = todo.pop() {
             if !seen.insert(expr) {
@@ -944,7 +944,7 @@ struct GoalProbes {
 }
 
 fn quantifier_probes(m: &AstManager, goal: &Goal) -> Result<GoalProbes, SmtError> {
-    let mut seen = HashSet::new();
+    let mut seen = IntSet::default();
     let mut todo = goal.forms.items.clone();
     let mut has_patterns = false;
     let mut num_exprs = 0;
@@ -1013,7 +1013,7 @@ pub(super) fn apply_quantified_tactic(
 // branches that can match. The pure Boolean case is complete in the kernel too.
 fn needs_default_preamble(m: &AstManager, goal: &Goal) -> Result<bool, SmtError> {
     let mut todo = goal.forms.items.clone();
-    let mut seen = HashSet::new();
+    let mut seen = IntSet::default();
     let mut ground_bools = true;
     let mut qfauflia = true;
     let mut qfnia = true;

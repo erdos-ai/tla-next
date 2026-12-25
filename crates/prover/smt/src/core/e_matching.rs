@@ -1,8 +1,9 @@
 //! Ported from Z3 (src/smt/mam.cpp), MIT license, see z3-license.txt.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::mem;
+
+use prove_decide::{IntMap, IntSet};
 
 use crate::core::ast::{Decl, Expr, KIND_APP, KIND_VAR};
 use crate::core::context::{Context, TrailClosure};
@@ -160,13 +161,13 @@ struct MultiPattern {
 #[derive(Clone, Debug, Default)]
 pub struct Mam {
     trees: OrderedMap<Decl, TreeId>,
-    shared_enodes: HashSet<EnodeId>,
+    shared_enodes: IntSet<EnodeId>,
     to_match: Vec<TreeId>,
     new_patterns: Vec<MultiPattern>,
-    pc: HashMap<u32, PathTreeId>,
-    pp: HashMap<u32, [Option<PathTreeId>; 2]>,
-    plbls: HashSet<Decl>,
-    clbls: HashSet<Decl>,
+    pc: IntMap<u32, PathTreeId>,
+    pp: IntMap<u32, [Option<PathTreeId>; 2]>,
+    plbls: IntSet<Decl>,
+    clbls: IntSet<Decl>,
     r1: Option<EnodeId>,
     r2: Option<EnodeId>,
     visited_parents: Vec<EnodeId>,
@@ -823,7 +824,7 @@ impl Context {
         if code.candidates.len() < code.candidate_gc_threshold {
             return;
         }
-        let mut seen = HashSet::new();
+        let mut seen = IntSet::default();
         code.candidates.retain(|candidate| seen.insert(*candidate));
         if 2 * code.candidates.len() > code.candidate_gc_threshold {
             code.candidate_gc_threshold *= 2;
