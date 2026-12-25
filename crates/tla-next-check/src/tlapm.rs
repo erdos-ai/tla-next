@@ -1056,17 +1056,10 @@ fn generate_obligations(
             )?))
         }
         Err(LoadError::Unsupported(error)) => Err(error),
-        Err(LoadError::Obligation(error)) => Err(get_generation_error(&error)),
-    }
-}
-
-// tlapm ends with an error in generating or printing an obligation.
-fn get_generation_error(error: &ObligationError) -> Decline {
-    match error {
-        ObligationError::Proof { exception, .. } => Decline(format!(
+        Err(LoadError::Obligation(ObligationError::Proof { exception, .. })) => decline(format!(
             "the backtrace tlapm prints as it ends with {exception}"
         )),
-        error => get_obligation_error(error),
+        Err(LoadError::Obligation(error)) => Err(get_obligation_error(&error)),
     }
 }
 
@@ -1330,7 +1323,7 @@ fn check_modules(
                         "obl:{}",
                         obligation
                             .text()
-                            .map_err(|error| get_generation_error(&error))?
+                            .map_err(|error| get_obligation_error(&error))?
                     )]
                 } else {
                     Vec::new()
@@ -2760,7 +2753,7 @@ fn format_failed_obligation(
 ) -> Run<String> {
     let text = obligation
         .text()
-        .map_err(|error| get_generation_error(&error))?;
+        .map_err(|error| get_obligation_error(&error))?;
     Ok(Toolbox {
         print_all: true,
         fingerprint,
