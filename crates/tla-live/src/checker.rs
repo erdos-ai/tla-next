@@ -1093,7 +1093,7 @@ impl Checker {
         tableau_node.particle.is_empty() && tableau_node.successors == [node]
     }
 
-    fn may_accept(&self) -> bool {
+    pub(crate) fn may_accept(&self) -> bool {
         (0..self.behaviors.len()).any(|behavior| {
             self.has_empty_model(behavior)
                 && (0..self.tableau_size(behavior) as u32)
