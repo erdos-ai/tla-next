@@ -64,7 +64,7 @@ const fn is_small(layout: Layout) -> bool {
 
 const fn class_of(size: usize) -> usize {
     if size <= FINE_LIMIT {
-        return size.div_ceil(ALIGNMENT) - 1;
+        return (size - 1) / ALIGNMENT;
     }
     let doubling = (size - 1).ilog2();
     let quarter = ((size - 1) >> (doubling - 2)) & 3;
@@ -319,7 +319,8 @@ impl Pool {
 // back, its class holds its size at 16 bytes' alignment, and the layout alone says which side it
 // came from. Everything else is the system allocator's.
 unsafe impl GlobalAlloc for Allocator {
-    #[inline]
+    // Copied into every caller, these make the shipped binary a sixth larger.
+    #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if is_small(layout) {
             CACHE.with(|cache| cache.take(class_of(layout.size())))
@@ -328,7 +329,7 @@ unsafe impl GlobalAlloc for Allocator {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         if is_small(layout) {
             CACHE.with(|cache| unsafe { cache.give(class_of(layout.size()), block) });
@@ -337,7 +338,7 @@ unsafe impl GlobalAlloc for Allocator {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if !is_small(layout) {
             return unsafe { System.alloc_zeroed(layout) };
@@ -349,7 +350,7 @@ unsafe impl GlobalAlloc for Allocator {
         block
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         let moved = unsafe { Layout::from_size_align_unchecked(size, layout.align()) };
         match (is_small(layout), is_small(moved)) {
