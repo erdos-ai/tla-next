@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use tla_ir::{Bound, NodeId, NodeKind, PathStep, Pattern, TextId, Update};
+use tla_values::combinations::Combinations;
 use tla_values::store::{
     EMPTY_SET, EMPTY_TUPLE, FALSE, KIND_INT, KIND_LAZY_FUNCTION, KIND_SET, KIND_STRING, KIND_TUPLE,
     Outcome, Store, TRUE, is_function_kind,
@@ -2689,27 +2690,19 @@ fn choose_subset(
     tuple: bool,
     body: &Eval,
 ) -> Outcome<Id> {
-    let n = machine.store.size_of(base) as usize;
-    let mut indices = Vec::new();
+    let mut combinations = Combinations::new(machine.store.size_of(base) as usize);
     let mut elements = Vec::new();
-    for k in 0..=n {
-        indices.clear();
-        indices.extend(0..k);
-        loop {
-            elements.clear();
-            elements.extend(
-                indices
-                    .iter()
-                    .map(|&i| machine.store.element_at(base, i as u32)),
-            );
-            let subset = machine.store.set_of_sorted(&elements);
-            assign_converted(machine, slots, tuple, subset)?;
-            if body(machine)? == TRUE {
-                return Ok(subset);
-            }
-            if !super::lazy::advance_combination(&mut indices, n) {
-                break;
-            }
+    while let Some(positions) = combinations.advance() {
+        elements.clear();
+        elements.extend(
+            positions
+                .iter()
+                .map(|&position| machine.store.element_at(base, position as u32)),
+        );
+        let subset = machine.store.set_of_sorted(&elements);
+        assign_converted(machine, slots, tuple, subset)?;
+        if body(machine)? == TRUE {
+            return Ok(subset);
         }
     }
     Err(Bail("CHOOSE found no element"))

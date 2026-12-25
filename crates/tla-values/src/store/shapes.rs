@@ -311,6 +311,12 @@ impl Store {
         }
     }
 
+    /// Whether no comparison of two of a set's elements can fail, and so none of two of its subsets.
+    pub fn is_set_comparable(&mut self, set: Id) -> bool {
+        let shape = self.shape_of(set);
+        matches!(self.shapes.term(shape), Some(Term::Set(_)))
+    }
+
     pub(super) fn is_key_comparable(&mut self, block: Id, key: Id) -> bool {
         let block = self.shape_of(block);
         let keys = match self.shapes.term(block) {

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use tla_ir::{Bound, Builtin, EvaluatedDefinition, Index, NodeId, NodeKind, Pattern, Resolution};
+use tla_values::combinations::Combinations;
 use tla_values::json;
 use tla_values::print::{Construction, is_printable, write_constructed};
 use tla_values::store::{
@@ -258,6 +259,16 @@ pub(crate) fn power_set(machine: &mut Machine<'_>, set: Id) -> Outcome<Id> {
     }
     let elements = machine.store.set_elements(set).to_vec();
     let mut subsets = Vec::with_capacity(1 << size);
+    if machine.store.is_set_comparable(set) {
+        let mut chosen = Vec::with_capacity(elements.len());
+        let mut combinations = Combinations::new(elements.len());
+        while let Some(positions) = combinations.advance() {
+            chosen.clear();
+            chosen.extend(positions.iter().map(|&position| elements[position]));
+            subsets.push(machine.store.set_of_sorted(&chosen));
+        }
+        return Ok(machine.store.set_of_sorted(&subsets));
+    }
     for mask in 0..1u32 << size {
         let subset: Vec<Id> = (0..size)
             .filter(|index| mask & (1 << index) != 0)

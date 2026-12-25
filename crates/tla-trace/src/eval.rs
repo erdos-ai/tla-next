@@ -9,6 +9,7 @@ pub fn is_jvm_charset(name: &str) -> bool {
 }
 mod json;
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
@@ -5995,7 +5996,11 @@ impl<'ir> Evaluator<'ir> {
                 if let Value::Interval(low, high, _) = &set {
                     crate::value::interval_size(*low, *high)?;
                 }
-                let elements = elements(&set)?;
+                let power_set = crate::sets::plain_power_set_base(&set);
+                let elements = match &power_set {
+                    Some(_) => Rc::default(),
+                    None => elements(&set)?,
+                };
                 // `OPCODE_bc` stops where the enumeration gives null, an INSTANCE's fact literal
                 // TLC did not initialize, as where it gives no more.
                 let elements: &[Value] = if is_null_enumeration(&elements)? {
@@ -6003,7 +6008,13 @@ impl<'ir> Evaluator<'ir> {
                 } else {
                     &elements
                 };
-                for element in elements.iter() {
+                let subsets = power_set.into_iter().flat_map(crate::sets::Subsets::new);
+                for element in elements
+                    .iter()
+                    .map(Cow::Borrowed)
+                    .chain(subsets.map(Cow::Owned))
+                {
+                    let element = element.as_ref();
                     // `OPCODE_bc` takes each element of a tuple pattern's set as a tuple of as
                     // many elements as the pattern names (`toTuple`).
                     if let Pattern::Tuple(names) = pattern {

@@ -4,6 +4,7 @@
 mod common;
 
 use common::workload;
+use tla_values::combinations::Combinations;
 use tla_values::store::{
     Bail, EMPTY_SET, EMPTY_TUPLE, FALSE, INTERVAL_KEYS, Id, KIND_INT, KIND_SET, RECORD_KEYS, Store,
     TRUE,
@@ -666,6 +667,60 @@ fn builds_one_set_from_any_order_of_its_elements() {
             assert_eq!(store.is_member(element, set), Ok(true));
         }
     }
+}
+
+#[test]
+fn gives_the_subsets_of_a_comparable_set_in_the_order_of_its_power_set() {
+    let mut store = Store::new();
+    let texts = [
+        "a", "b", "zz", "c", "é", "\u{3b1}", "m1", "m2", "A_x", "A_y", "B_z",
+    ]
+    .map(utf16);
+    store.reset(texts.iter().map(Vec::as_slice));
+    let mut random = Random(0x51ab5e7);
+    let mut compared = 0;
+    for _ in 0..if cfg!(miri) { 30 } else { 2_000 } {
+        let length = random.next(8) as usize;
+        let depth = random.next(3) as u32;
+        let kind = random.next(6);
+        let elements: Vec<Id> = (0..length)
+            .map(|_| {
+                let numbers = ints(&mut store, &[random.next(9) as i64, random.next(3) as i64]);
+                match kind {
+                    0 => numbers[0],
+                    1 => store.tuple_of(&numbers),
+                    2 => store.set_of(&numbers).unwrap(),
+                    _ => generate(&mut store, &mut random, depth),
+                }
+            })
+            .collect();
+        let Ok(set) = store.set_of(&elements) else {
+            continue;
+        };
+        if !store.is_set_comparable(set) {
+            continue;
+        }
+        let elements = store.set_elements(set).to_vec();
+        let masked: Vec<Id> = (0..1usize << elements.len())
+            .map(|mask| {
+                let subset: Vec<Id> = (0..elements.len())
+                    .filter(|bit| mask & 1 << bit != 0)
+                    .map(|bit| elements[bit])
+                    .collect();
+                store.set_of(&subset).unwrap()
+            })
+            .collect();
+        let mut combinations = Combinations::new(elements.len());
+        let mut ordered = Vec::new();
+        while let Some(positions) = combinations.advance() {
+            let subset: Vec<Id> = positions.iter().map(|&at| elements[at]).collect();
+            ordered.push(store.set_of_sorted(&subset));
+        }
+        let power_set = store.set_of(&masked).unwrap();
+        assert_eq!(store.set_elements(power_set), ordered);
+        compared += usize::from(elements.len() > 1);
+    }
+    assert!(compared > if cfg!(miri) { 3 } else { 300 }, "{compared}");
 }
 
 // TLC's SetEnumValue.member of a set it has normalized: ValueVec.search, a binary search with the
