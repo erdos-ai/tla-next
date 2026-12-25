@@ -4,11 +4,14 @@
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use tla_dap::json::Json;
-use tla_dap::{Debugger, Frame, Location, Module, Options, Scope, Variable, server, wire};
+use tla_dap::{
+    Content, Debugger, Draft, Evaluator, Frame, Location, Module, Options, Renderer, Scope,
+    Variable, server, wire,
+};
 
 struct Client {
     reader: BufReader<TcpStream>,
@@ -59,6 +62,30 @@ impl Write for Lines {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Drafts each frame as the frame itself.
+struct Frames;
+
+impl Renderer for Frames {
+    fn frame(&self, draft: &Draft) -> (Frame, Evaluator) {
+        let frame: &Frame = draft.downcast_ref().expect("a frame");
+        (frame.clone(), self.evaluator(draft))
+    }
+
+    fn evaluator(&self, _draft: &Draft) -> Evaluator {
+        Arc::new(|_| None)
+    }
+
+    fn history(&self, _draft: &Draft) -> Vec<(Frame, Evaluator)> {
+        Vec::new()
+    }
+}
+
+fn enter(debugger: &Debugger, frame: Frame, level: Option<usize>) {
+    let location = Arc::new(frame.location.clone());
+    let content = Content::Drafted(Box::new(frame), None);
+    debugger.enter_frame(location, level, content, &Frames);
 }
 
 fn at(line: u32, begin: u32, end: u32) -> Location {
@@ -238,12 +265,12 @@ fn halts_at_a_breakpoint_and_shows_the_state() {
     let checker = debugger.clone();
     let (done, finished) = mpsc::channel();
     thread::spawn(move || {
-        checker.push_frame(frame("Init", at(4, 1, 12), "0"));
-        checker.pop_frame();
-        checker.push_frame(frame("Next", at(5, 1, 26), "1"));
-        checker.push_frame(frame("x' = x + 1", at(5, 16, 26), "1"));
-        checker.pop_frame();
-        checker.pop_frame();
+        enter(&checker, frame("Init", at(4, 1, 12), "0"), None);
+        checker.leave_frame(&Frames);
+        enter(&checker, frame("Next", at(5, 1, 26), "1"), None);
+        enter(&checker, frame("x' = x + 1", at(5, 16, 26), "1"), None);
+        checker.leave_frame(&Frames);
+        checker.leave_frame(&Frames);
         done.send(()).unwrap();
     });
     let stopped = client.event("stopped");
@@ -321,10 +348,10 @@ fn steps_into_each_frame_while_suspended() {
     let checker = debugger.clone();
     let (done, finished) = mpsc::channel();
     thread::spawn(move || {
-        checker.push_frame(frame("Init", at(4, 1, 12), "0"));
-        checker.push_frame(frame("x = 0", at(4, 9, 12), "0"));
-        checker.pop_frame();
-        checker.pop_frame();
+        enter(&checker, frame("Init", at(4, 1, 12), "0"), None);
+        enter(&checker, frame("x = 0", at(4, 9, 12), "0"), None);
+        checker.leave_frame(&Frames);
+        checker.leave_frame(&Frames);
         done.send(()).unwrap();
     });
 
@@ -384,8 +411,8 @@ fn pauses_at_the_next_frame_and_forgets_a_halt_once_resumed() {
     let (done, finished) = mpsc::channel();
     thread::spawn(move || {
         start.recv().unwrap();
-        checker.push_frame(frame("Init", at(4, 1, 12), "0"));
-        checker.pop_frame();
+        enter(&checker, frame("Init", at(4, 1, 12), "0"), None);
+        checker.leave_frame(&Frames);
         popped.send(()).unwrap();
         done.send(()).unwrap();
     });
@@ -466,19 +493,14 @@ fn hit_conditions_filter_by_trace_level_and_column() {
     );
     let worker = thread::spawn(move || {
         for level in 1..=3 {
-            let evaluator: tla_dap::Evaluator = std::sync::Arc::new(|_| None);
-            debugger.push_frame_with(
-                frame("parent", at(5, 1, 26), ""),
-                Some(level),
-                evaluator.clone(),
-            );
-            debugger.push_frame_with(
+            enter(&debugger, frame("parent", at(5, 1, 26), ""), Some(level));
+            enter(
+                &debugger,
                 frame("child", at(5, 10, 12), &level.to_string()),
                 Some(level),
-                evaluator,
             );
-            debugger.pop_frame();
-            debugger.pop_frame();
+            debugger.leave_frame(&Frames);
+            debugger.leave_frame(&Frames);
         }
     });
     client.event("stopped");
@@ -535,12 +557,12 @@ fn next_stops_on_recursive_reentry_before_the_original_frame_exits() {
     };
     client.request("threads", Json::Null);
     let worker = thread::spawn(move || {
-        debugger.push_frame(frame("F", at(6, 5, 33), "2"));
-        debugger.push_frame(frame("F(n - 1)", at(6, 26, 33), "2"));
-        debugger.push_frame(frame("F", at(6, 5, 33), "1"));
-        debugger.pop_frame();
-        debugger.pop_frame();
-        debugger.pop_frame();
+        enter(&debugger, frame("F", at(6, 5, 33), "2"), None);
+        enter(&debugger, frame("F(n - 1)", at(6, 26, 33), "2"), None);
+        enter(&debugger, frame("F", at(6, 5, 33), "1"), None);
+        debugger.leave_frame(&Frames);
+        debugger.leave_frame(&Frames);
+        debugger.leave_frame(&Frames);
     });
     client.event("stopped");
     client.request("next", Json::object([("threadId", Json::int(0))]));
@@ -563,8 +585,6 @@ fn next_stops_on_recursive_reentry_before_the_original_frame_exits() {
 
 #[test]
 fn first_inspection_from_history_includes_recorded_and_computed_constants() {
-    use std::sync::Arc;
-
     let debugger = Debugger::new(Options::default(), HashMap::new());
     let integer = |name: &str, value: &str| Variable {
         name: name.to_owned(),
@@ -593,8 +613,8 @@ fn first_inspection_from_history_includes_recorded_and_computed_constants() {
             presentation_hint: Some("registers".into()),
             variables: vec![integer("Limit", "5")],
         });
-        debugger.push_frame(active);
-        debugger.pop_frame();
+        enter(&debugger, active, None);
+        debugger.leave_frame(&Frames);
     });
     let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let mut client = Client {

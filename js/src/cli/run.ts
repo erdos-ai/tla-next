@@ -26,6 +26,8 @@ const applyFileOperation = (operation: NativeFileOperation) => {
       return void mkdirSync(operation[1], { recursive: true });
     case "write":
       return writeFileSync(operation[1], operation[2]);
+    case "append":
+      return appendFileSync(operation[1], operation[2]);
     case "remove":
       return rmSync(operation[1], { recursive: true, force: true });
     case "rename":
@@ -34,6 +36,17 @@ const applyFileOperation = (operation: NativeFileOperation) => {
       return cpSync(operation[1], operation[2], { preserveTimestamps: true });
   }
 };
+
+// The check compares a copy of a zone's file with those of UTC and GMT.
+const getZoneKeys = () => [
+  "variable:TZ",
+  "realpath:/etc/localtime",
+  ...(fileReaders.realpath("/etc/localtime") === "/etc/localtime"
+    ? ["/etc/localtime", "/usr/share/zoneinfo/UTC", "/usr/share/zoneinfo/GMT"].map(
+        (path) => `bytes:${path}`,
+      )
+    : []),
+];
 
 const getSeededKeys = (args: string[]) => {
   const config = args.indexOf("-config");
@@ -45,6 +58,7 @@ const getSeededKeys = (args: string[]) => {
     "cwd",
     "tmpdir",
     "platform",
+    ...getZoneKeys(),
     `realpath:${tmpdir()}`,
   ];
 };
@@ -107,14 +121,6 @@ const run = async (args: string[]) => {
     }
   }
   if (result.kind === "declined") return decline(result.reason);
-  for (const { path, bytes, isAppended } of result.writes) {
-    try {
-      if (isAppended) appendFileSync(path, bytes);
-      else writeFileSync(path, bytes);
-    } catch {
-      return decline(`a file it can't write: ${path}`);
-    }
-  }
   for (const [operation, failure] of result.files) {
     try {
       applyFileOperation(operation);

@@ -72,10 +72,11 @@ pub fn format_logged_date(time: SystemTime, zone: &Zone) -> String {
     )
 }
 
-pub fn worker_date(time: SystemTime, id: &str) -> Option<String> {
+pub fn zone_date(time: SystemTime, id: &str) -> Option<String> {
     let (offset, name) = match id {
-        "UTC" | "Etc/UTC" | "Etc/UCT" | "UCT" | "Universal" | "Zulu" => (0, "UTC"),
-        "GMT" | "Etc/GMT" | "GMT0" | "Greenwich" => (0, "GMT"),
+        "UTC" | "Etc/UTC" | "Etc/UCT" | "UCT" | "Universal" | "Zulu" | "Etc/Universal"
+        | "Etc/Zulu" => (0, "UTC"),
+        "GMT" | "Etc/GMT" | "GMT0" | "Greenwich" | "Etc/GMT0" | "Etc/Greenwich" => (0, "GMT"),
         id if id.starts_with("Etc/GMT") => {
             let hours: i32 = id.strip_prefix("Etc/GMT")?.parse().ok()?;
             if !(-14..=12).contains(&hours) || id != format!("Etc/GMT{hours:+}") {
@@ -179,9 +180,47 @@ mod tests {
     fn formats_java_dates_in_fixed_offset_zones() {
         let time = UNIX_EPOCH + Duration::from_secs(1_794_362_816);
         assert_eq!(
-            worker_date(time, "Etc/GMT+5").as_deref(),
+            zone_date(time, "Etc/GMT+5").as_deref(),
             Some("Tue Nov 10 21:06:56 GMT-05:00 2026")
         );
+    }
+
+    // As java.util.Date printed the time in each zone under JDK 21.
+    #[test]
+    fn uses_javas_names_for_utc_and_gmt() {
+        let time = UNIX_EPOCH + Duration::from_secs(1_794_362_816);
+        for (name, ids) in [
+            (
+                "UTC",
+                &[
+                    "UTC",
+                    "Etc/UTC",
+                    "Zulu",
+                    "Etc/Zulu",
+                    "Universal",
+                    "Etc/Universal",
+                ][..],
+            ),
+            (
+                "GMT",
+                &[
+                    "GMT",
+                    "Etc/GMT",
+                    "GMT0",
+                    "Etc/GMT0",
+                    "Greenwich",
+                    "Etc/Greenwich",
+                ][..],
+            ),
+        ] {
+            for id in ids {
+                assert_eq!(
+                    zone_date(time, id),
+                    Some(format!("Wed Nov 11 02:06:56 {name} 2026")),
+                    "{id}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -205,7 +244,7 @@ mod tests {
         ] {
             if Zone::named(id).is_some() {
                 assert_eq!(
-                    worker_date(UNIX_EPOCH + Duration::from_secs(seconds), id).as_deref(),
+                    zone_date(UNIX_EPOCH + Duration::from_secs(seconds), id).as_deref(),
                     Some(expected)
                 );
             }

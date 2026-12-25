@@ -1892,3 +1892,32 @@ describe("the CLI prints messages for a program to read like TLC", () => {
     expect(result.stdout).toContain("Invariant Small is violated.");
   });
 });
+
+describe("pcal.trans", () => {
+  const getModule = (step: string) => `---- MODULE P ----
+EXTENDS Naturals
+(* --algorithm P
+variables x = 0;
+begin
+  A: x := ${step};
+end algorithm; *)
+====
+`;
+
+  it("keeps the module it translates as P.old", () => {
+    const directory = mkdtempSync(join(tmpdir(), "tla-ts-pcal-"));
+    copies.push(directory);
+    const read = (name: string) => readFileSync(join(directory, name), "utf8");
+    for (const step of ["x + 1", "x + 2"]) {
+      writeFileSync(join(directory, "P.tla"), getModule(step));
+      const result = spawnSync("bun", [CLI, "pcal.trans", "P.tla"], {
+        cwd: directory,
+        encoding: "utf8",
+      });
+      expect(result.status).toBe(0);
+      expect(read("P.old")).toBe(getModule(step));
+      expect(read("P.tla")).toContain(`/\\ x' = ${step}`);
+      expect(read("P.cfg")).toContain("SPECIFICATION Spec");
+    }
+  });
+});

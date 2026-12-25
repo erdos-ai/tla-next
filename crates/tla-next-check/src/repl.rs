@@ -113,6 +113,9 @@ impl Host for ReplHost<'_> {
     fn zone(&self) -> &Zone {
         self.host.zone()
     }
+    fn zone_id(&self) -> Option<String> {
+        self.host.zone_id()
+    }
     fn machine(&self) -> &Machine {
         self.host.machine()
     }
@@ -581,10 +584,12 @@ pub(crate) fn run_session(args: &[String], output: &mut Output<'_>) -> Option<i3
         );
     }
     if !is_dumb(host.get_variable("TERM").as_deref()) {
+        let given = java.time_zone.as_deref().filter(|id| !id.is_empty());
+        let zone = given.and_then(Zone::from_java_id);
         let _ = writeln!(
             output.err,
             "{} {DUMB_TERMINAL}",
-            format_logged_date(host.now(), host.zone())
+            format_logged_date(host.now(), zone.as_ref().unwrap_or(host.zone()))
         );
     }
     let _ = writeln!(
