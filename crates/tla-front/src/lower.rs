@@ -444,7 +444,9 @@ fn may_name(expressions: &[&Expression], name: &Name) -> bool {
             }
             | ExpressionKind::OperatorReference {
                 operator: written, ..
-            } => written == name || written.ends_with(&format!("!{name}")),
+            } => written
+                .strip_suffix(&**name)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('!')),
             _ => false,
         };
         named
@@ -1220,7 +1222,34 @@ pub(crate) struct Reach<'a> {
     environment: &'a Environment,
     visit: Box<dyn Fn(&Expr) -> Visit + 'a>,
     excluded: Option<usize>,
+    /// Whether no definition's body writes what is looked for, so that only an expression from
+    /// elsewhere may reach it, and only by writing it itself.
+    is_unwritten: bool,
+    /// What is known of each definition, by its address.
     reaches: RefCell<FastMap<usize, bool>>,
+    /// The definitions asked about, whose addresses stay theirs while they are held.
+    asked: RefCell<Vec<Rc<Definition>>>,
+}
+
+/// The names the bodies of the definitions refer to outside themselves.
+fn get_names_in_definitions(environment: &Environment) -> FastSet<Name> {
+    let mut names = FastSet::default();
+    let mut seen = FastSet::default();
+    let mut pending: Vec<Expr> = environment
+        .definitions
+        .values()
+        .filter(|definition| seen.insert(Rc::as_ptr(definition) as usize))
+        .map(|definition| definition.body.clone())
+        .collect();
+    while let Some(expression) = pending.pop() {
+        if !expression.is_locally_resolved()
+            && let Some(name) = expression.reference()
+        {
+            names.insert(name);
+        }
+        pending.extend(expression.children());
+    }
+    names
 }
 
 impl<'a> Reach<'a> {
@@ -1313,12 +1342,36 @@ impl<'a> Reach<'a> {
             environment,
             visit: Box::new(visit),
             excluded,
+            is_unwritten: false,
             reaches: RefCell::default(),
+            asked: RefCell::default(),
         }
     }
 
+    /// Tells a search that finds only the names `sought` what `get_names_in_definitions` found.
+    fn knowing(mut self, names: &FastSet<Name>, sought: &[&str]) -> Self {
+        self.is_unwritten = !sought.iter().any(|name| names.contains(*name));
+        self
+    }
+
     pub(crate) fn definition(&self, definition: &Rc<Definition>) -> bool {
-        self.expression(&definition.body)
+        if self.is_unwritten
+            && let Some(known) = self.environment.definitions.get(&definition.name)
+            && Rc::ptr_eq(known, definition)
+        {
+            return false;
+        }
+        let address = Rc::as_ptr(definition) as usize;
+        if self.excluded == Some(address) {
+            return self.expression(&definition.body);
+        }
+        let known = self.reaches.borrow().get(&address).copied();
+        known.unwrap_or_else(|| {
+            let is_reached = self.expression(&definition.body);
+            self.reaches.borrow_mut().insert(address, is_reached);
+            self.asked.borrow_mut().push(definition.clone());
+            is_reached
+        })
     }
 
     fn expression(&self, expression: &Expr) -> bool {
@@ -1343,7 +1396,8 @@ impl<'a> Reach<'a> {
                 Visit::Skip => continue,
                 Visit::Follow(children) => children,
             };
-            if let Some(name) = expression.reference()
+            if !self.is_unwritten
+                && let Some(name) = expression.reference()
                 && !expression.is_locally_resolved()
             {
                 let target = self.environment.substitutions.get(&name).unwrap_or(&name);
@@ -5555,8 +5609,11 @@ impl<'a> Lowering<'a> {
                 || startup_posts.contains(&(Rc::as_ptr(definition) as usize)))
                 && startup_addresses.contains(&(Rc::as_ptr(definition) as usize))
         };
-        let reaches_non_constant = Reach::builtins(environment, &non_constant, None);
-        let reaches_value_effects = Reach::builtins(environment, &STARTUP_VALUE_EFFECTS, None);
+        let names = get_names_in_definitions(environment);
+        let reaches_non_constant =
+            Reach::builtins(environment, &non_constant, None).knowing(&names, &non_constant);
+        let reaches_value_effects = Reach::builtins(environment, &STARTUP_VALUE_EFFECTS, None)
+            .knowing(&names, &STARTUP_VALUE_EFFECTS);
         let reaches_registers = Reach::builtins(environment, &registers, self.evaluator);
         let referred = std::cell::OnceCell::new();
         let is_read_here = |name: &str| {
@@ -5658,8 +5715,12 @@ impl<'a> Lowering<'a> {
         // TLCGetAndSet sets the register through TLCExt's TLCSet.
         let register_writes = ["TLCSet", "TLCGetAndSet", "_Track"];
         let reaches_tlc_set = Reach::builtins(environment, &register_writes, self.evaluator);
-        let reaches_any_tlc_set = Reach::builtins(environment, &register_writes, None);
-        let reaches_startup_effects = Reach::builtins(environment, &startup_effects, None);
+        let reaches_any_tlc_set =
+            Reach::builtins(environment, &register_writes, None).knowing(&names, &register_writes);
+        let reaches_startup_effects =
+            Reach::builtins(environment, &startup_effects, None).knowing(&names, &startup_effects);
+        let reaches_unprobed = Reach::builtins(environment, &UNPROBED_EFFECTS, None)
+            .knowing(&names, &UNPROBED_EFFECTS);
         let reaches_taken_startup_effects =
             Reach::builtins(environment, &startup_effects, self.evaluator);
         let reaches_effect_past_failing_first = reaches_effect_past_failing_first(environment);
@@ -5696,7 +5757,7 @@ impl<'a> Lowering<'a> {
                 false,
             );
             probe.computes_tlc_set = true;
-            !reaches_in(&definition.body, environment, &startup_effects, None)
+            !reaches_startup_effects.definition(definition)
                 && environment
                     .definitions
                     .get(&definition.name)
@@ -5719,7 +5780,7 @@ impl<'a> Lowering<'a> {
                     .substitutions
                     .values()
                     .any(|name| *name == definition.name)
-                && !reaches_in(&definition.body, environment, &UNPROBED_EFFECTS, None)
+                && !reaches_unprobed.definition(definition)
                 && crate::startup::get_definition_level_bound(environment, definition) == 0
         };
         let mut seen = FastSet::default();
@@ -5816,12 +5877,13 @@ impl<'a> Lowering<'a> {
             .copied()
             .filter(|name| *name != "JavaTime")
             .collect();
-        let reaches_written_tlc_set = Reach::builtins(environment, &["TLCSet"], None);
+        let reaches_written_tlc_set =
+            Reach::builtins(environment, &["TLCSet"], None).knowing(&names, &["TLCSet"]);
         let reaches_taken_effects = Reach::builtins(environment, &taken_effects, self.evaluator);
         let assumed_once = get_assumed_once(config, environment);
         let is_assumed_once = |definition: &Rc<Definition>| {
             assumed_once.iter().any(|once| Rc::ptr_eq(once, definition))
-                && !reaches_in(&definition.body, environment, &UNPROBED_EFFECTS, None)
+                && !reaches_unprobed.definition(definition)
                 && !environment.startup_definitions.iter().any(|other| {
                     !assumed_once.iter().any(|once| Rc::ptr_eq(once, other))
                         && matches!(&other.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
@@ -5861,7 +5923,7 @@ impl<'a> Lowering<'a> {
             let Some(probe) = &probe else {
                 return false;
             };
-            !reaches_in(&definition.body, environment, &startup_effects, None)
+            !reaches_startup_effects.definition(definition)
                 && environment
                     .definitions
                     .get(&definition.name)
@@ -5874,7 +5936,8 @@ impl<'a> Lowering<'a> {
                     Err(_) => false,
                 }
         };
-        let reaches_written_tlc_set_anywhere = Reach::builtins(environment, &["TLCSet"], None);
+        let reaches_written_tlc_set_anywhere =
+            Reach::builtins(environment, &["TLCSet"], None).knowing(&names, &["TLCSet"]);
         let mut seen = FastSet::default();
         let startup_setters: Vec<Expr> = environment
             .startup_definitions
@@ -5927,7 +5990,8 @@ impl<'a> Lowering<'a> {
         // TLCExt's AssertError has no minimum level either, so TLC computes a constant definition
         // that reaches it once as it starts, with its effects, where the front end counts it
         // state-level and the engine computes it, with them, at each use.
-        let reaches_assert_error = Reach::builtins(environment, &["AssertError"], None);
+        let reaches_assert_error =
+            Reach::builtins(environment, &["AssertError"], None).knowing(&names, &["AssertError"]);
         let mut seen = FastSet::default();
         let asserts_at_startup = environment.startup_definitions.iter().any(|definition| {
             seen.insert(Rc::as_ptr(definition) as usize)
@@ -6171,8 +6235,10 @@ impl<'a> Lowering<'a> {
         // level above constant, which shows where the definition prints, draws or reaches TLC's
         // registers before.
         let reaches_eval_definition =
-            Reach::effects(environment, None, &["TLCEvalDefinition"], false);
-        let reaches_shown = Reach::effects(environment, None, &SHOWN_EFFECTS, false);
+            Reach::effects(environment, None, &["TLCEvalDefinition"], false)
+                .knowing(&names, &["TLCEvalDefinition"]);
+        let reaches_shown = Reach::effects(environment, None, &SHOWN_EFFECTS, false)
+            .knowing(&names, &SHOWN_EFFECTS);
         for definition in environment.startup_definitions.iter() {
             if matches!(&definition.kind, DefinitionKind::Operator { params, .. } if params.is_empty())
                 && reaches_eval_definition.definition(definition)
@@ -6250,9 +6316,11 @@ impl<'a> Lowering<'a> {
             .cloned()
             .collect();
         let reaches_earlier_impure =
-            Reach::effects(environment, None, &EARLIER_IMPURE_BUILTINS, false);
+            Reach::effects(environment, None, &EARLIER_IMPURE_BUILTINS, false)
+                .knowing(&names, &EARLIER_IMPURE_BUILTINS);
         let reaches_startup_declined =
-            Reach::effects(environment, None, &STARTUP_DECLINED_BUILTINS, false);
+            Reach::effects(environment, None, &STARTUP_DECLINED_BUILTINS, false)
+                .knowing(&names, &STARTUP_DECLINED_BUILTINS);
         let (startup_definitions, checked): (Vec<_>, Vec<_>) =
             startup_definitions.into_iter().partition(|definition| {
                 reaches_earlier_impure.definition(definition)
@@ -7228,6 +7296,83 @@ mod effect_precheck_tests {
             STARTUP_WALK_DEPTH,
             &walks
         ));
+    }
+
+    #[test]
+    fn a_search_that_knows_the_names_the_definitions_write_finds_what_another_does() {
+        use std::fmt::Write;
+
+        let mut state = 0x1234_5678_9abc_def1_u64;
+        let mut draw = |count: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 33).unwrap() % count
+        };
+        let (mut found, mut unwritten) = (0, 0);
+        for _ in 0..400 {
+            let effects = draw(4);
+            let mut source =
+                String::from("---- MODULE M ----\nEXTENDS TLC\nCONSTANT C\nD0(x) == x\n");
+            for index in 1..12 {
+                let callee = draw(index);
+                let body = match draw(6 + effects) {
+                    0 => format!("D{callee}({index})"),
+                    1 => format!("D{callee}(C)"),
+                    2 => format!("LET local(y) == D{callee}(y) IN local(x)"),
+                    3 => format!("IF x = 1 THEN D{callee}(2) ELSE x"),
+                    4 => format!("{{D{callee}(y) : y \\in {{x}}}}"),
+                    5 => String::from("x"),
+                    6 => format!("Print(x, D{callee}(1))"),
+                    7 => String::from("TLCSet(1, x)"),
+                    _ => format!("[y \\in {{x}} |-> TLCGet(y)][D{callee}(x)]"),
+                };
+                writeln!(source, "D{index}(x) == {body}").unwrap();
+            }
+            writeln!(source, "Sub == D{}(1)\n====", draw(12)).unwrap();
+            let config = parse_config("CONSTANT C <- Sub", TlcVersion::Master).unwrap();
+            // The link declines some of these.
+            let Ok(environment) = create_environment(&EnvironmentOptions {
+                linked_extendees: &[],
+                origin: None,
+                source: &source,
+                load_module: &|_| None,
+                config: &config,
+                is_unconfigured: false,
+                version: TlcVersion::Master,
+                is_level_checked: false,
+                load_class: None,
+            }) else {
+                continue;
+            };
+            let names = get_names_in_definitions(&environment);
+            for sought in [&["Print"][..], &["TLCSet", "TLCGet"], &["RandomElement"]] {
+                let searches = [
+                    Reach::builtins(&environment, sought, None).knowing(&names, sought),
+                    Reach::effects(&environment, None, sought, false).knowing(&names, sought),
+                ];
+                unwritten += usize::from(searches[0].is_unwritten);
+                for definition in environment.definitions.values() {
+                    let copy = Rc::new((**definition).clone());
+                    let expected = [
+                        reaches_in(&definition.body, &environment, sought, None),
+                        reaches_effect(definition, &environment, None, sought, false),
+                    ];
+                    found += usize::from(expected[0]);
+                    for (search, expected) in searches.iter().zip(expected) {
+                        for asked in [definition, &copy, definition] {
+                            assert_eq!(
+                                search.definition(asked),
+                                expected,
+                                "{sought:?} from {} in {source}",
+                                definition.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found > 200 && unwritten > 200, "{found} {unwritten}");
     }
 
     #[test]
