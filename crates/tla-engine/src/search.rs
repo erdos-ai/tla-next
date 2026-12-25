@@ -7528,6 +7528,21 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                 periodic_lasso = Some((tables, liveness, expanded));
                 Err(Bail(PERIODIC_LASSO))
             };
+        let mut check_acceptance =
+            |machine: &mut Machine<'_>, search: &Search<'_, States>| -> Outcome<()> {
+                let expanded = search.expanding;
+                if accepts_at.is_none_or(|states| expanded < states) {
+                    return Ok(());
+                }
+                accepts_at = Some(expanded.saturating_mul(ACCEPTANCE_CHECK_GROWTH));
+                let count = search.states.count();
+                let tables = graph_tables(machine, search, expanded, count, None, None, None)
+                    .map_err(Bail)?;
+                match accepted_at(model, &context, search, &tables, expanded, count) {
+                    Some(Some(Verdict::Accepted { .. })) => Err(Bail(ACCEPTED_EARLY)),
+                    _ => Ok(()),
+                }
+            };
         search.expanding = 0;
         if is_exit_initial {
             if search.graph.is_some() || online.is_some() {
@@ -7820,6 +7835,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                     if search.reporter.is_cancelled() {
                         return Err(Bail(CANCELLED));
                     }
+                    check_acceptance(&mut machine, &search)?;
                     if is_periodic {
                         check_periodically(&mut machine, &mut search)?;
                     }
@@ -7843,18 +7859,7 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
             if Some(expanding) == settings.stop_at {
                 return Err(Bail("stopped where TLA_NEXT_STOP_AT asked"));
             }
-            if accepts_at.is_some_and(|states| expanding >= states) {
-                accepts_at = Some(expanding.saturating_mul(ACCEPTANCE_CHECK_GROWTH));
-                let count = search.states.count();
-                let tables =
-                    graph_tables(&mut machine, &search, expanding, count, None, None, None)
-                        .map_err(Bail)?;
-                if let Some(Some(Verdict::Accepted { .. })) =
-                    accepted_at(model, &context, &search, &tables, expanding, count)
-                {
-                    return Err(Bail(ACCEPTED_EARLY));
-                }
-            }
+            check_acceptance(&mut machine, &search)?;
             if is_graph_bounded.get() && search.states.count() > MAXIMUM_GRAPH_STATES {
                 return Err(Bail(GRAPH_TOO_LARGE));
             }
@@ -10230,11 +10235,15 @@ fn to_accepted(
             .sum::<u64>()
     };
     let distinct = initial_states.1 + sum(&graph.new_counts);
+    let queued = distinct - state as u64 - 1;
     let counts = StopCounts {
         generated: initial_states.0 + sum(&graph.successor_counts),
         distinct,
-        queued: distinct - state as u64 - 1,
+        queued,
         depth: u64::from(graph.diameters[state]),
+        // TLC's worker enqueues a state's successors before it adds the state to the behavior
+        // graphs (`Worker.run`), so its other workers go on with them as it stops.
+        is_raced: machine.program.workers > 1 && (queued > 0 || search.is_trace_contested(state)),
         ..StopCounts::default()
     };
     Some(Box::new(Violation {
@@ -11672,6 +11681,42 @@ Inv == ~(x = 5 /\ y = 4)
         assert_eq!(small.0, None);
         assert_eq!(large, (Some(ACCEPTED_EARLY.to_string()), small.1.clone()));
         assert_eq!(endless, (Some(ACCEPTED_EARLY.to_string()), small.1));
+    }
+
+    #[test]
+    fn looks_for_an_accepting_node_between_shared_levels() {
+        let ir = lower_inline(
+            r"---- MODULE Wide ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 1 /\ y \in 0..99
+Next == x' = x + 1 /\ y' = y
+Spec == Init /\ [][Next]_<<x, y>>
+Stable == [](x > 1 => [](x > 2))
+====",
+            "SPECIFICATION Spec\nPROPERTY Stable\n",
+        );
+        let [one, four] = [1, 4].map(|threads| {
+            let settings = Settings {
+                threads,
+                minimum_shared_level: 1,
+                is_violation_reported: true,
+                handoff_on_stop: false,
+                ..Settings::default()
+            };
+            let outcome = crate::on_nesting_stack(|| search(&ir, &settings, &mut Quiet));
+            let SearchOutcome::Stopped {
+                reason,
+                violation: Some(violation),
+                ..
+            } = outcome
+            else {
+                panic!("{threads} threads: no violation");
+            };
+            assert_eq!(reason, ACCEPTED_EARLY);
+            (format_trace(&violation), violation.counts.distinct)
+        });
+        assert_eq!(four, one);
     }
 
     // An atom that reads the search answers a state otherwise once the search went on, so the

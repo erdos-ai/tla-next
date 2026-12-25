@@ -62,6 +62,50 @@ fn reports_an_accepting_node_under_lncheck_off_with_one_state_and_multiple_worke
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+// TLC's other workers expand the states the worker enqueued before it adds the state that
+// accepts every behavior, so its counts vary from run to run: 6 states in one, 45 in the next.
+#[test]
+fn declines_an_accepting_node_other_workers_race_past() {
+    for (name, limit) in [
+        ("small", "x < 9"),
+        ("large", "x < 9000"),
+        ("endless", "x < 6000"),
+    ] {
+        let step = if name == "endless" { "x + 1" } else { "x" };
+        let spec = format!(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 1\n\
+             Next == x' = IF {limit} THEN x + 1 ELSE {step}\nSpec == Init /\\ [][Next]_x\n\
+             P == [](x > 1 => [](x > 2))\n====\n"
+        );
+        for workers in ["1", "4"] {
+            let (output, directory) = run_named(
+                &format!("accepting-raced-{name}-{workers}"),
+                "M",
+                (&spec, "SPECIFICATION Spec\nPROPERTY P\n"),
+                &["-workers", workers, "-noTE", "M"],
+            );
+            let text = stdout(&output);
+            if workers == "1" {
+                assert_eq!(output.status.code(), Some(12), "{name}: {text}");
+                assert!(
+                    text.contains(
+                        "3 states generated, 3 distinct states found, 1 states left on queue."
+                    ),
+                    "{name}: {text}"
+                );
+            } else {
+                assert_eq!(output.status.code(), Some(1), "{name}: {text}");
+                assert!(
+                    stderr(&output).contains("a stop several workers race to"),
+                    "{name}: {}",
+                    stderr(&output)
+                );
+            }
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+}
+
 #[test]
 fn declines_competing_workers_whose_outdegrees_depend_on_their_schedule() {
     let spec = "---- MODULE M ----\nVARIABLE x\nInit == x \\in {0, 1}\nNext == IF x = 0 THEN x' \\in {2,3,4} ELSE IF x = 1 THEN x' = 2 ELSE x' = x\nLive == <>(x = 5)\n====\n";
