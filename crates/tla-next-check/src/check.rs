@@ -4356,6 +4356,9 @@ fn check_spec(
                     matches!(liveness.verdict, Verdict::Lasso { .. }) && !is_liveness_off;
                 let is_accepted = matches!(liveness.verdict, Verdict::Accepted { .. });
                 if let Some(violation) = violation.filter(|_| is_lasso || is_accepted) {
+                    if is_accepted && workers > 1 && violation.counts.is_raced {
+                        return report_not_native(printer, "a stop several workers race to");
+                    }
                     if rejected_postcondition.is_some() {
                         return report_not_native(
                             printer,
