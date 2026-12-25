@@ -13396,6 +13396,7 @@ impl<'ir> Evaluator<'ir> {
                     && function.java_class.get() == Some(Class::Plain),
             ),
             lambda: RefCell::new(None),
+            cost: Default::default(),
         })))
     }
 
@@ -14334,6 +14335,7 @@ impl<'ir> Evaluator<'ir> {
                         interval: function.interval,
                         is_domain_interval: function.is_domain_interval.clone(),
                         lambda: RefCell::new(None),
+                        cost: Default::default(),
                     }))
                 }))
             }
