@@ -467,7 +467,7 @@ pub fn shift_expr(amount: isize, expression: &Expr) -> Result<Expr> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::expression::{
         Bound, BoundDomain, Bullet, ExceptPoint, ExceptSpec, Fairness, HypNode, Level, Locus,
@@ -867,7 +867,8 @@ mod tests {
         }
     }
 
-    fn everything() -> Vec<Expr> {
+    /// An expression of each kind.
+    pub(crate) fn everything() -> Vec<Expr> {
         vec![
             ix(1),
             ix(2),

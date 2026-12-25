@@ -154,7 +154,7 @@ fn is_non_temporal(expression: &Expr) -> bool {
                 .all(|inner| is_non_temporal(&inner))
                 && is_non_temporal(&sequent.active)
         }
-        _ => get_children(expression).iter().all(is_non_temporal),
+        _ => get_children(expression).into_iter().all(is_non_temporal),
     }
 }
 
