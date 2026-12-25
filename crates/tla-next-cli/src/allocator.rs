@@ -40,7 +40,8 @@ struct Cache {
     chunk: Cell<*mut u8>,
     left: Cell<usize>,
     is_started: Cell<bool>,
-    /// Whether the thread still uses its first chunk, and so stays off the pools.
+    /// Whether the thread still uses a first chunk that no other had, and so stays off the pools.
+    /// One that took over a chunk doesn't: a run of short threads would use up chunk after chunk.
     is_new: Cell<bool>,
 }
 
@@ -177,6 +178,7 @@ impl Cache {
             let Some(estate) = Self::take_estate() else {
                 break;
             };
+            self.is_new.set(false);
             self.chunk.swap(&estate.chunk);
             self.left.swap(&estate.left);
             estate.share();
@@ -228,6 +230,7 @@ impl Cache {
     fn start(&self) {
         if !self.is_started.replace(true) {
             if let Some(estate) = Self::take_estate() {
+                self.is_new.set(false);
                 self.swap(&estate);
             }
             // While the thread ends there is nothing left to register, and what it still frees
@@ -407,7 +410,7 @@ unsafe impl GlobalAlloc for Allocator {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::sync::{Mutex, mpsc};
+    use std::sync::{Barrier, Mutex, mpsc};
 
     /// Tests share the pools, so those that look at which blocks they get take turns.
     static TURN: Mutex<()> = Mutex::new(());
@@ -521,13 +524,27 @@ mod tests {
         let freed: HashSet<usize> = blocks.iter().map(|held| held.block.addr()).collect();
         blocks.into_iter().for_each(Held::free);
         assert!(!POOLS[class_of(48)].is_empty());
-        let first = std::thread::spawn(|| {
-            let held = Held::new(48, 0, false);
-            let address = held.block.addr();
-            held.free();
-            address
+        while Cache::take_estate().is_some() {}
+        let all = Barrier::new(16);
+        let new = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let held = Held::new(48, 0, false);
+                        let is_new = !freed.contains(&held.block.addr());
+                        all.wait();
+                        held.free();
+                        is_new
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| usize::from(thread.join().unwrap()))
+                .sum::<usize>()
         });
-        assert!(!freed.contains(&first.join().unwrap()));
+        // The few threads of tests that end meanwhile leave theirs to some of these.
+        assert!(new >= 8, "{new} of 16 threads");
     }
 
     #[test]
@@ -548,6 +565,29 @@ mod tests {
         assert!(
             seen.len() < 1_000,
             "{} blocks for 100 at a time",
+            seen.len()
+        );
+    }
+
+    #[test]
+    fn threads_reuse_what_another_freed_for_earlier_ones() {
+        let _turn = TURN.lock();
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut kept = Vec::new();
+        for _ in 0..100 {
+            let made = std::thread::spawn(|| {
+                let blocks: Vec<Held> = (0..2_000).map(|_| Held::new(48, 0, false)).collect();
+                (Held::new(200, 0, false), blocks)
+            });
+            let (one, blocks) = made.join().unwrap();
+            kept.push(one);
+            seen.extend(blocks.iter().map(|held| held.block.addr()));
+            blocks.into_iter().for_each(Held::free);
+        }
+        kept.into_iter().for_each(Held::free);
+        assert!(
+            seen.len() < 10_000,
+            "{} blocks for 2,000 at a time",
             seen.len()
         );
     }
