@@ -157,6 +157,8 @@ const SEARCH_SLOTS: [u32; 10] = [
 const MAXIMUM_MEMO_WIDTH: usize = 6;
 const WEIGHTY_NODES: u32 = 5;
 const MAXIMUM_EXPANSION: u32 = 2000;
+const REGISTER_READ_AGAIN: &str =
+    "a definition or an argument that reads a register, evaluated more than once";
 const TEXT_BUILTINS: [&str; 7] = [
     "Print",
     "PrintT",
@@ -916,6 +918,8 @@ enum Binding {
     },
     Recursive {
         definition: NodeId,
+        /// As `Argument::is_each_use_alike`.
+        is_each_use_alike: bool,
     },
 }
 
@@ -975,6 +979,8 @@ struct LazyFunction {
     definition: NodeId,
     context: Context,
     primed: RefCell<Option<Compiled>>,
+    /// As `Argument::is_each_use_alike`.
+    is_each_use_alike: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2899,7 +2905,9 @@ impl<'a> Compiler<'a> {
             NodeKind::Identifier(name) if name.is_local => lookup(&context.scope, name.text)
                 .is_some_and(|found| match found.binding {
                     Binding::Slot(_) => true,
-                    Binding::Recursive { definition } => self.is_kept_lazy_at_startup(definition),
+                    Binding::Recursive { definition, .. } => {
+                        self.is_kept_lazy_at_startup(definition)
+                    }
                     _ => false,
                 }),
             NodeKind::Identifier(name) => match name.resolution {
@@ -5271,13 +5279,16 @@ impl<'a> Compiler<'a> {
                     return Self::read_once(slot, &compiled);
                 }
                 if !argument.is_each_use_alike && compiled.uses_registers() {
-                    return unsupported(
-                        "a definition or an argument that reads a register, evaluated more than once",
-                    );
+                    return unsupported(REGISTER_READ_AGAIN);
                 }
                 Ok(compiled)
             }
             Binding::Value { compiled, lazy } => {
+                if compiled.uses_registers()
+                    && lazy.as_ref().is_some_and(|lazy| !lazy.is_each_use_alike)
+                {
+                    return unsupported(REGISTER_READ_AGAIN);
+                }
                 let Some(lazy) = lazy
                     .as_ref()
                     .filter(|lazy| context.is_primed && !lazy.context.is_primed)
@@ -5298,10 +5309,17 @@ impl<'a> Compiler<'a> {
                 *lazy.primed.borrow_mut() = Some(primed.clone());
                 Ok(primed)
             }
-            Binding::Recursive { definition } => {
+            Binding::Recursive {
+                definition,
+                is_each_use_alike,
+            } => {
                 let recursive =
                     self.get_recursive_function(*definition, context, Some(Rc::clone(node)))?;
-                self.materialize_recursive(&recursive)
+                let compiled = self.materialize_recursive(&recursive)?;
+                if !is_each_use_alike && compiled.uses_registers() {
+                    return unsupported(REGISTER_READ_AGAIN);
+                }
+                Ok(compiled)
             }
             Binding::Operator(_) => unsupported("an operator used as a value"),
         }
@@ -6736,13 +6754,29 @@ impl<'a> Compiler<'a> {
             };
             match &definition.form {
                 DefinitionForm::Function(bounds) => {
+                    // TLC evaluates the function's body at each application, until a use of the
+                    // function as a value builds it, which its `LazyValue` keeps.
+                    let is_each_use_alike = uses.is_some_and(|count| count <= 1)
+                        || !definitions.iter().chain([&body]).any(|&root| {
+                            self.may_write_register(root, &scope, &mut HashSet::new())
+                        })
+                        || later
+                            .iter()
+                            .map(|&later| self.definition(later).body)
+                            .chain([body])
+                            .all(|root| {
+                                self.is_only_function_applied(root, definition.name, &mut 0)
+                            });
                     if definition.flags & (Definition::RECURSIVE | Definition::SELF_REFERENTIAL)
                         != 0
                     {
                         scope = bind(
                             &scope,
                             definition.name,
-                            Binding::Recursive { definition: node },
+                            Binding::Recursive {
+                                definition: node,
+                                is_each_use_alike,
+                            },
                         );
                         continue;
                     }
@@ -6761,6 +6795,7 @@ impl<'a> Compiler<'a> {
                                 definition: node,
                                 context: definition_context,
                                 primed: RefCell::new(None),
+                                is_each_use_alike,
                             })),
                         },
                     );
@@ -7694,11 +7729,13 @@ impl<'a> Compiler<'a> {
     ) {
         let width = key_slots.len() + footprint.vars.len() + footprint.primes.len();
         // A recursive definition without parameters that reads no variable keys no table, nor
-        // does one that may print or draw, which TLC evaluates again at each call.
+        // does one that may print, draw or read TLC's registers, which TLC evaluates again at
+        // each call and whose slots tell no two calls apart.
         let table = (width > 0
             && width <= MAXIMUM_MEMO_WIDTH
             && !self.options.is_memo_off
-            && !footprint.slots.contains(&PRINT_SLOT))
+            && !footprint.slots.contains(&PRINT_SLOT)
+            && !footprint.slots.contains(&REGISTER_SLOT))
         .then(|| self.allocate_table(width, true));
         let keys = footprint
             .vars
@@ -8042,7 +8079,7 @@ impl<'a> Compiler<'a> {
         };
         if let Some(found) = lookup(&context.scope, name.text) {
             return match &found.binding {
-                Binding::Recursive { definition } => {
+                Binding::Recursive { definition, .. } => {
                     let definition = *definition;
                     self.get_recursive_function(definition, context, Some(Rc::clone(&found)))
                         .map(Some)
@@ -8082,7 +8119,10 @@ impl<'a> Compiler<'a> {
         let name = self.definition(node).name;
         let scope = Rc::new(Scope {
             name,
-            binding: Binding::Recursive { definition: node },
+            binding: Binding::Recursive {
+                definition: node,
+                is_each_use_alike: true,
+            },
             parent: None,
         });
         self.global_function_scopes.insert(node, Rc::clone(&scope));

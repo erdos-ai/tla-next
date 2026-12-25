@@ -923,7 +923,7 @@ impl<'a> Compiler<'a> {
                     return Ok(None);
                 };
                 match &found.binding {
-                    Binding::Recursive { definition } => {
+                    Binding::Recursive { definition, .. } => {
                         let definition = self.definition(*definition);
                         let DefinitionForm::Function(bounds) = &definition.form else {
                             return Ok(None);

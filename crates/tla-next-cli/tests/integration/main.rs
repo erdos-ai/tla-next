@@ -44,6 +44,7 @@ mod passed;
 mod pcal_trans;
 mod periodic;
 mod printing_stop;
+mod register_recursion;
 mod repl;
 mod resolver_order;
 mod sany;
