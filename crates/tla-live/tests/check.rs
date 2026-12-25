@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 
 use tla_live::{
-    Answers, Declined, Event, Graph, Online, Slot, Source, SpillTo, Term, Unanswered, Verdict,
-    atom_order, check, check_with_spill, find_accepted, violated_on_lasso,
+    Answers, Declined, Event, Formula, Graph, Online, Slot, Source, SpillTo, Term, Unanswered,
+    Verdict, atom_order, check, check_with_spill, find_accepted, violated_on_lasso,
 };
 
 const PARENTS: [i32; 2] = [-1, 0];
@@ -30,7 +30,7 @@ const INFINITELY_OFTEN: [Term; 3] = [Term::Always, Term::Eventually, Term::State
 
 fn verdict(answers: Option<&[u8]>) -> Verdict {
     let (liveness, _) = check(
-        &NOT_INFINITELY_OFTEN,
+        &Formula::new(NOT_INFINITELY_OFTEN.to_vec()),
         &[&INFINITELY_OFTEN],
         &graph(),
         &[answers],
@@ -94,7 +94,7 @@ fn passes_by_the_states_a_check_part_way_hasnt_expanded() {
         ..graph()
     };
     let (liveness, _) = check(
-        &NOT_INFINITELY_OFTEN,
+        &Formula::new(NOT_INFINITELY_OFTEN.to_vec()),
         &[&INFINITELY_OFTEN],
         &graph,
         &[Some(&[1, 0])],
@@ -113,7 +113,12 @@ const ALWAYS: [Term; 2] = [Term::Always, Term::State(0)];
 #[test]
 fn finds_a_state_whose_tableau_node_accepts_every_behavior() {
     assert_eq!(
-        find_accepted(&NOT_ALWAYS, &[&ALWAYS], &graph(), &[Some(&[1, 0])]),
+        find_accepted(
+            &Formula::new(NOT_ALWAYS.to_vec()),
+            &[&ALWAYS],
+            &graph(),
+            &[Some(&[1, 0])]
+        ),
         Ok(Some(Verdict::Accepted {
             state: 1,
             path: vec![0, 1, 0],
@@ -121,7 +126,12 @@ fn finds_a_state_whose_tableau_node_accepts_every_behavior() {
         }))
     );
     assert_eq!(
-        find_accepted(&NOT_ALWAYS, &[&ALWAYS], &graph(), &[Some(&[1, 1])]),
+        find_accepted(
+            &Formula::new(NOT_ALWAYS.to_vec()),
+            &[&ALWAYS],
+            &graph(),
+            &[Some(&[1, 1])]
+        ),
         Ok(None)
     );
 }
@@ -132,7 +142,7 @@ fn asks_nothing_where_no_tableau_node_accepts_every_behavior() {
     // state reaches as TLC adds it.
     assert_eq!(
         find_accepted(
-            &NOT_INFINITELY_OFTEN,
+            &Formula::new(NOT_INFINITELY_OFTEN.to_vec()),
             &[&INFINITELY_OFTEN],
             &graph(),
             &[Some(&[1, 2])]
@@ -161,7 +171,7 @@ fn orders_the_atoms_as_the_checker_asks_about_them() {
         Term::Eventually,
         Term::State(0),
     ];
-    assert_eq!(atom_order(&formula), Ok(vec![1, 0, 2]));
+    assert_eq!(atom_order(&formula), Ok((vec![1, 0, 2], 1)));
     // A property that always holds, whose negation is false, is a tautology.
     assert_eq!(
         atom_order(&[Term::Boolean(false)]),
@@ -192,7 +202,7 @@ fn names_the_properties_a_lasso_violates() {
 fn names_the_first_atom_it_leaves_unanswered_as_it_adds_the_states() {
     let unanswered = |answers: &[u8]| {
         check(
-            &NOT_INFINITELY_OFTEN,
+            &Formula::new(NOT_INFINITELY_OFTEN.to_vec()),
             &[&INFINITELY_OFTEN],
             &graph(),
             &[Some(answers)],
@@ -246,8 +256,12 @@ fn asks_each_atom_as_the_search_adds_its_state() {
     // and no later state's: the checker asks the state's predicate then, each time TLC evaluates
     // it, which for this formula is twice, as a predicate that counts in a register shows of TLC.
     let check_online = |answers: &[bool], spill| {
-        let mut online = Online::new_with_spill(&NOT_INFINITELY_OFTEN, &[&INFINITELY_OFTEN], spill)
-            .expect("a checker");
+        let mut online = Online::new_with_spill(
+            &Formula::new(NOT_INFINITELY_OFTEN.to_vec()),
+            &[&INFINITELY_OFTEN],
+            spill,
+        )
+        .expect("a checker");
         assert!(!online.asks_initial_states());
         let asked = Asked {
             answers,
@@ -320,9 +334,12 @@ fn asks_each_atom_as_the_search_adds_its_state() {
 }
 
 fn online_unanswered() -> Option<Unanswered> {
-    Online::new(&NOT_INFINITELY_OFTEN, &[&INFINITELY_OFTEN])
-        .expect("a checker")
-        .unanswered()
+    Online::new(
+        &Formula::new(NOT_INFINITELY_OFTEN.to_vec()),
+        &[&INFINITELY_OFTEN],
+    )
+    .expect("a checker")
+    .unanswered()
 }
 
 #[test]
@@ -351,7 +368,7 @@ fn names_the_first_action_it_leaves_unanswered_step_by_step() {
         .collect();
     let unanswered = |first: &[u8], second: &[u8]| {
         check(
-            &formula,
+            &Formula::new(formula.to_vec()),
             &[&INFINITELY_OFTEN],
             &graph(),
             &[
@@ -399,7 +416,7 @@ fn finds_on_several_threads_what_it_finds_on_one() {
         {
             let on = |threads, spill| {
                 check_with_spill(
-                    &formula,
+                    &Formula::new(formula.to_vec()),
                     &[&INFINITELY_OFTEN, &always_q],
                     &graph(),
                     &[Some(&p), Some(&q)],

@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/smt/smt_model_finder.cpp), MIT license.
 
-use std::collections::HashMap;
+use prove_decide::IntMap;
 
 use crate::core::ast::{AstManager, Expr, OP_OR, SORT_BOOL};
 use crate::core::auf_solver::{AufSolver, InstantiationSet};
@@ -15,7 +15,7 @@ use crate::util::error::SmtError;
 use crate::util::lbool::LBool;
 
 pub struct ModelFinder {
-    q2info: HashMap<Expr, QuantifierInfo>,
+    q2info: IntMap<Expr, QuantifierInfo>,
     quantifiers: Vec<Expr>,
     scopes: Vec<usize>,
     macro_rewriter: Rewriter,
@@ -28,7 +28,7 @@ impl ModelFinder {
         let macro_rewriter = Rewriter::new(m, TACTIC_REWRITER_OPTIONS, false);
         let auf_solver = AufSolver::new(m, rewriter);
         ModelFinder {
-            q2info: HashMap::new(),
+            q2info: IntMap::default(),
             quantifiers: Vec::new(),
             scopes: Vec::new(),
             macro_rewriter,

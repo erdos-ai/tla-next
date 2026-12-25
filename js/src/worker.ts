@@ -1,4 +1,4 @@
-import { MissingBuildFileError } from "./errors";
+import { MissingBuildFileError } from "./errors.js";
 
 const WORKER_THREADS_MODULE = "node:worker_threads";
 

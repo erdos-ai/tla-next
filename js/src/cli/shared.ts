@@ -11,8 +11,8 @@ import {
 import { arch, availableParallelism, release, tmpdir, totalmem, type } from "node:os";
 import { dirname, join } from "node:path";
 
-import type { NativeMachine, SourceReaders } from "../engine/native";
-import { getEngineVariables } from "../engine/settings";
+import type { NativeMachine, SourceReaders } from "../engine/native.js";
+import { getEngineVariables } from "../engine/settings.js";
 
 const isFileWritable = (path: string) => {
   let target = path;

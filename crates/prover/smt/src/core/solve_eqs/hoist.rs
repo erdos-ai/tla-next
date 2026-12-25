@@ -1,6 +1,6 @@
 //! Ported from Z3 4.8.9 (src/ast/rewriter/hoist_rewriter.cpp), MIT license.
 
-use std::collections::{HashMap, HashSet};
+use prove_decide::{IntMap, IntSet};
 
 use crate::core::ast::pinned_hash::PinnedHashes;
 use crate::core::ast::{AstManager, Decl, Expr, OP_AND, OP_EQ, OP_OR, Sort};
@@ -66,13 +66,13 @@ fn intersect_equalities(
     pairs: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
     let current = classes(count, pairs);
-    let mut seen = HashSet::new();
+    let mut seen = IntSet::default();
     let mut common = Vec::new();
     for &(start, _) in pairs {
         if seen.contains(&start) {
             continue;
         }
-        let mut roots = HashMap::new();
+        let mut roots = IntMap::default();
         let mut term = start;
         loop {
             seen.insert(term);
@@ -91,7 +91,7 @@ fn intersect_equalities(
 
 fn hoist_common(m: &mut AstManager, args: &[Expr]) -> Result<Option<Expr>, SmtError> {
     let mut exprs = Vec::new();
-    let mut indices = HashMap::new();
+    let mut indices = IntMap::default();
     let mut index = |term| {
         *indices.entry(term).or_insert_with(|| {
             exprs.push(term);

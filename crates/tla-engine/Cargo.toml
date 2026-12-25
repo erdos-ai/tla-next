@@ -15,6 +15,7 @@ tla-values = { path = "../tla-values" }
 [dev-dependencies]
 # To lower a spec of a test's own to the IR.
 tla-front = { path = "../tla-front" }
+tla-trace = { path = "../tla-trace" }
 
 [[bench]]
 name = "invariant"

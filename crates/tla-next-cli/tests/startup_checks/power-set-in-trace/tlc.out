@@ -1,0 +1,40 @@
+exit 12
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module M
+Linting of module M
+Computing initial states...
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ s = {}
+/\ t = {}
+/\ n = {a, b}
+/\ w = {{}, {{}}, {{1}}, {{}, {1}}}
+/\ e = {}
+
+State 2: <Next line 6, col 9 to line 9, col 81 of module M>
+/\ s = {{}, {0}}
+/\ t = {"s"}
+/\ n = {a, b}
+/\ w = {{}, {{}}, {{1}}, {{}, {1}}}
+/\ e = {1}
+
+State 3: <Next line 6, col 9 to line 9, col 81 of module M>
+/\ s = {{}, {0}, {1}, {0, 1}}
+/\ t = {"s", "p"}
+/\ n = {a, b}
+/\ w = {{}, {{}}, {{1}}, {{}, {1}}}
+/\ e = {1}
+
+State 4: <Next line 6, col 9 to line 9, col 81 of module M>
+/\ s = {{}, {0}, {1}, {2}, {0, 1}, {0, 2}, {1, 2}, {0, 1, 2}}
+/\ t = {"s", "p", "q"}
+/\ n = {a, b}
+/\ w = {{}, {{}}, {{1}}, {{}, {1}}}
+/\ e = {1}
+
+4 states generated, 4 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 4.

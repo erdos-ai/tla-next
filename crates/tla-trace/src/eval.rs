@@ -9,7 +9,8 @@ pub fn is_jvm_charset(name: &str) -> bool {
 }
 mod json;
 
-use std::cell::{Cell, RefCell};
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
@@ -1012,6 +1013,35 @@ pub(crate) struct StartupFailureCounts {
     normalized_print_failure: Option<EvalError>,
 }
 
+/// The ranks of the texts the IR ranks below `below`, and of those the evaluator adds, indexed when
+/// first read.
+struct Ranks<'ir> {
+    ir: &'ir Ir,
+    below: usize,
+    index: OnceCell<HashMap<Box<[u16]>, i32>>,
+}
+
+impl std::ops::Deref for Ranks<'_> {
+    type Target = HashMap<Box<[u16]>, i32>;
+
+    fn deref(&self) -> &Self::Target {
+        self.index.get_or_init(|| {
+            let mut index: HashMap<Box<[u16]>, i32> = (0..self.ir.ranked_count)
+                .map(|rank| (self.ir.get_text_units(rank).into(), rank as i32))
+                .collect();
+            index.retain(|_, rank| (*rank as usize) < self.below);
+            index
+        })
+    }
+}
+
+impl std::ops::DerefMut for Ranks<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let _ = std::ops::Deref::deref(self);
+        self.index.get_mut().expect("an index just read")
+    }
+}
+
 pub struct Evaluator<'ir> {
     closed_java_context: bool,
     substituted_nodes: Option<HashSet<NodeId>>,
@@ -1031,7 +1061,7 @@ pub struct Evaluator<'ir> {
     dynamic_calls: Vec<DynamicCall>,
     texts: Vec<Option<Rc<Text>>>,
     literals: HashMap<NodeId, Rc<Text>>,
-    ranks: HashMap<Box<[u16]>, i32>,
+    ranks: Ranks<'ir>,
     /// The texts ranked past the IR's, in order, while the startup ranks what it makes as TLC
     /// interns it; none otherwise.
     startup_ranked: Option<Vec<Box<[u16]>>>,
@@ -2874,9 +2904,6 @@ impl<'ir> Evaluator<'ir> {
     }
 
     pub fn new(ir: &'ir Ir) -> Evaluator<'ir> {
-        let ranks = (0..ir.ranked_count)
-            .map(|rank| (ir.get_text_units(rank).into(), rank as i32))
-            .collect();
         let width = ir.variables.len();
         Evaluator {
             substituted_nodes: None,
@@ -2895,7 +2922,11 @@ impl<'ir> Evaluator<'ir> {
             ir,
             texts: vec![None; ir.texts.len()],
             literals: HashMap::new(),
-            ranks,
+            ranks: Ranks {
+                ir,
+                below: usize::MAX,
+                index: OnceCell::new(),
+            },
             startup_ranked: None,
             constants: vec![None; ir.values.list.len()],
             configured_values: HashMap::new(),
@@ -3012,7 +3043,8 @@ impl<'ir> Evaluator<'ir> {
         if let Some(ranked) = &mut self.startup_ranked
             && !self.ranks.contains_key(units)
         {
-            self.ranks.insert(units.into(), self.ranks.len() as i32);
+            let rank = self.ranks.len() as i32;
+            self.ranks.insert(units.into(), rank);
             ranked.push(units.into());
         }
     }
@@ -5995,7 +6027,11 @@ impl<'ir> Evaluator<'ir> {
                 if let Value::Interval(low, high, _) = &set {
                     crate::value::interval_size(*low, *high)?;
                 }
-                let elements = elements(&set)?;
+                let power_set = crate::sets::plain_power_set_base(&set);
+                let elements = match &power_set {
+                    Some(_) => Rc::default(),
+                    None => elements(&set)?,
+                };
                 // `OPCODE_bc` stops where the enumeration gives null, an INSTANCE's fact literal
                 // TLC did not initialize, as where it gives no more.
                 let elements: &[Value] = if is_null_enumeration(&elements)? {
@@ -6003,7 +6039,13 @@ impl<'ir> Evaluator<'ir> {
                 } else {
                     &elements
                 };
-                for element in elements.iter() {
+                let subsets = power_set.into_iter().flat_map(crate::sets::Subsets::new);
+                for element in elements
+                    .iter()
+                    .map(Cow::Borrowed)
+                    .chain(subsets.map(Cow::Owned))
+                {
+                    let element = element.as_ref();
                     // `OPCODE_bc` takes each element of a tuple pattern's set as a tuple of as
                     // many elements as the pattern names (`toTuple`).
                     if let Pattern::Tuple(names) = pattern {
@@ -7008,25 +7050,35 @@ impl<'ir> Evaluator<'ir> {
     /// The texts TLC interns as it computes the startup definitions, the substitutes and then
     /// `definitions` (`processConstantDefns`), past the first `interned` texts the IR ranks, in
     /// order: those Tail, SubSeq, `\o` and ToString make, as `rankString` ranks them, and
-    /// RecordValue's field names where it builds its first record.
+    /// RecordValue's field names where it builds its first record. They are those of the definitions
+    /// the front end keeps: TLC also interns what one that nothing reads makes.
     pub(crate) fn get_startup_texts(
         ir: &Ir,
         definitions: &[Index],
         interned: usize,
     ) -> Vec<Box<[u16]>> {
         let mut evaluator = Evaluator::new(ir);
-        evaluator
-            .ranks
-            .retain(|_, rank| (*rank as usize) < interned);
+        evaluator.ranks.below = interned;
         evaluator.start_ranking();
         evaluator.random = Some(JavaRandom::seeded(ir.model.random_seed));
         evaluator.is_processing_constants = true;
         let substitutes = ir.model.startup.substitutes.iter().map(|&(_, index)| index);
-        let mut known = HashMap::new();
-        for index in substitutes.chain(definitions.iter().copied()) {
-            let node = ir.definitions[index as usize];
-            if !evaluator.may_rank_texts(node, &mut known) {
-                continue;
+        let (mut known, mut known_past_records) = (HashMap::new(), HashMap::new());
+        let ranking: Vec<NodeId> = substitutes
+            .chain(definitions.iter().copied())
+            .map(|index| ir.definitions[index as usize])
+            .filter(|&node| evaluator.may_rank_texts(node, &mut known))
+            .collect();
+        // Past the last definition that may do more than build records, only a first record's
+        // field names are left to rank. One before it is computed whole, whose values a later one
+        // may read as it left them.
+        let records_from = ranking
+            .iter()
+            .rposition(|&node| evaluator.may_do_more_than_build(node, &mut known_past_records))
+            .map_or(0, |last| last + 1);
+        for (position, node) in ranking.into_iter().enumerate() {
+            if position >= records_from && evaluator.are_record_fields_ranked() {
+                break;
             }
             // TLC swallows what a constant definition throws, having interned what it made.
             evaluator
@@ -7034,7 +7086,32 @@ impl<'ir> Evaluator<'ir> {
                 .ok();
             evaluator.rank_record_fields();
         }
+        // What a definition failed to compare here says nothing of a failure the run reports.
+        crate::value::take_compared_filter();
+        crate::value::take_unplaced_component();
         evaluator.startup_ranked.take().unwrap_or_default()
+    }
+
+    fn are_record_fields_ranked(&self) -> bool {
+        RECORD_VALUE_FIELDS.iter().all(|field| {
+            self.ranks
+                .contains_key(field.encode_utf16().collect::<Vec<u16>>().as_slice())
+        })
+    }
+
+    /// The builtin a node applies or names.
+    fn named_builtin(&self, kind: &NodeKind) -> Option<&'ir str> {
+        match kind {
+            NodeKind::Identifier(name)
+            | NodeKind::OperatorReference(name)
+            | NodeKind::Apply { name, .. } => match name.resolution {
+                Resolution::Builtin(index) => {
+                    Some(self.name(self.ir.builtins[index as usize].name))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Whether evaluating a definition may make a text `made_text` ranks, build a record, or draw
@@ -7042,12 +7119,58 @@ impl<'ir> Evaluator<'ir> {
     /// reaches, as written or through the definitions it names, an operator that does. TLCGet
     /// builds a record for "config", "spec" and "stats". Tail, SubSeq and `\o`
     /// of a tuple written in place make a tuple.
-    ///
-    /// `known` keeps what each walk learns of the definitions it meets, which reach such an
-    /// operator wherever a walk meets them: those on the way to the one it found do, and every
-    /// one a walk met that ended without finding one doesn't. So the walks from each definition
-    /// of a long chain of them take the chain once in all, not once each.
     fn may_rank_texts(&self, definition: NodeId, known: &mut HashMap<NodeId, bool>) -> bool {
+        let is_tuple = |node: &NodeId| matches!(self.kind(*node), NodeKind::Tuple(_));
+        self.reaches(definition, known, &|kind| match kind {
+            // A subexpression names what the walk doesn't follow, and TLC interns
+            // RecordValue's names as it builds its first record.
+            NodeKind::Subexpression(_) | NodeKind::Record(_) | NodeKind::RecordSet(_) => true,
+            _ => match (self.named_builtin(kind), kind) {
+                (Some("\\o"), NodeKind::Apply { args, .. }) => !args.iter().any(is_tuple),
+                (Some("Tail" | "SubSeq"), NodeKind::Apply { args, .. }) => {
+                    !args.first().is_some_and(is_tuple)
+                }
+                (
+                    Some(
+                        "Tail" | "\\o" | "SubSeq" | "ToString" | "RandomElement" | "RandomSubset"
+                        | "TLCSet" | "TLCGet",
+                    ),
+                    _,
+                ) => true,
+                _ => false,
+            },
+        })
+    }
+
+    /// Whether evaluating a definition may rank a text besides the names of RecordValue's fields,
+    /// or have an effect: whether it reaches a caller of `made_text`, a subexpression, which the
+    /// walk doesn't follow, or an operator of `EFFECTS`.
+    fn may_do_more_than_build(
+        &self,
+        definition: NodeId,
+        known: &mut HashMap<NodeId, bool>,
+    ) -> bool {
+        self.reaches(definition, known, &|kind| {
+            matches!(kind, NodeKind::Subexpression(_))
+                || self
+                    .named_builtin(kind)
+                    .is_some_and(|name| TEXT_MAKERS.contains(&name) || EFFECTS.contains(&name))
+        })
+    }
+
+    /// Whether a definition reaches a node `is_met` takes, as written or through the definitions
+    /// it names.
+    ///
+    /// `known` keeps what each walk for the same `is_met` learns of the definitions it meets,
+    /// which reach such a node wherever a walk meets them: those on the way to the one it found
+    /// do, and every one a walk met that ended without finding one doesn't. So the walks from each
+    /// definition of a long chain of them take the chain once in all, not once each.
+    fn reaches(
+        &self,
+        definition: NodeId,
+        known: &mut HashMap<NodeId, bool>,
+        is_met: &dyn Fn(&NodeKind) -> bool,
+    ) -> bool {
         fn found(
             known: &mut HashMap<NodeId, bool>,
             met_in: &HashMap<NodeId, Option<NodeId>>,
@@ -7062,11 +7185,6 @@ impl<'ir> Evaluator<'ir> {
         if let Some(&reaches) = known.get(&definition) {
             return reaches;
         }
-        let get_operator = |name: &Name| match name.resolution {
-            Resolution::Builtin(index) => Some(self.name(self.ir.builtins[index as usize].name)),
-            _ => None,
-        };
-        let is_tuple = |node: &NodeId| matches!(self.kind(*node), NodeKind::Tuple(_));
         let mut visited = HashSet::new();
         let mut met_in: HashMap<NodeId, Option<NodeId>> = HashMap::from([(definition, None)]);
         let mut pending = vec![(definition, Some(definition))];
@@ -7075,43 +7193,24 @@ impl<'ir> Evaluator<'ir> {
             if !visited.insert(node) {
                 continue;
             }
-            let name = match kind {
-                NodeKind::Identifier(name) | NodeKind::OperatorReference(name) => Some(name),
-                NodeKind::Apply { name, args } => {
-                    let is_tuple_made = match (get_operator(name), args.as_slice()) {
-                        (Some("\\o"), operands) => operands.iter().any(is_tuple),
-                        (Some("Tail" | "SubSeq"), [sequence, ..]) => is_tuple(sequence),
-                        _ => false,
-                    };
-                    (!is_tuple_made).then_some(name)
-                }
-                // A subexpression names what the walk doesn't follow, and TLC interns
-                // RecordValue's names as it builds its first record.
-                NodeKind::Subexpression(_) | NodeKind::Record(_) | NodeKind::RecordSet(_) => {
-                    return found(known, &met_in, within);
-                }
-                _ => None,
-            };
-            if let Some(name) = name {
-                if let Some(
-                    "Tail" | "\\o" | "SubSeq" | "ToString" | "RandomElement" | "RandomSubset"
-                    | "TLCSet" | "TLCGet",
-                ) = get_operator(name)
-                {
-                    return found(known, &met_in, within);
-                }
-                if let Resolution::Definition(index) = name.resolution {
-                    let callee = self.ir.definitions[index as usize];
-                    match known.get(&callee) {
-                        Some(true) => return found(known, &met_in, within),
-                        Some(false) => {}
-                        None => {
-                            if let std::collections::hash_map::Entry::Vacant(entry) =
-                                met_in.entry(callee)
-                            {
-                                entry.insert(within);
-                                pending.push((callee, Some(callee)));
-                            }
+            if is_met(kind) {
+                return found(known, &met_in, within);
+            }
+            if let NodeKind::Identifier(name)
+            | NodeKind::OperatorReference(name)
+            | NodeKind::Apply { name, .. } = kind
+                && let Resolution::Definition(index) = name.resolution
+            {
+                let callee = self.ir.definitions[index as usize];
+                match known.get(&callee) {
+                    Some(true) => return found(known, &met_in, within),
+                    Some(false) => {}
+                    None => {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            met_in.entry(callee)
+                        {
+                            entry.insert(within);
+                            pending.push((callee, Some(callee)));
                         }
                     }
                 }
@@ -18881,6 +18980,17 @@ fn sub_bags(bounds: &[(Value, i32)]) -> Evaluated<Value> {
     set_of(values)
 }
 
+/// The builtins that make a text `made_text` ranks.
+const TEXT_MAKERS: &[&str] = &[
+    "Tail",
+    "\\o",
+    "SubSeq",
+    "ToString",
+    "ToJson",
+    "ToJsonArray",
+    "ToJsonObject",
+];
+
 /// The builtins whose evaluation has an effect besides its value, or reads what TLC's search
 /// sets: a constant definition that may reach one takes no value from the search's.
 const EFFECTS: &[&str] = &[
@@ -19395,6 +19505,133 @@ mod tests {
         assert!(!is_finite(&lazy(Lazy::Seq(one()))).expect("infinite"));
     }
 
+    // What `get_startup_texts` gives, by evaluating every definition that may rank a text.
+    fn startup_texts_of_every_definition(
+        ir: &Ir,
+        definitions: &[Index],
+        interned: usize,
+    ) -> Vec<Box<[u16]>> {
+        let mut evaluator = Evaluator::new(ir);
+        evaluator
+            .ranks
+            .retain(|_, rank| (*rank as usize) < interned);
+        evaluator.start_ranking();
+        evaluator.random = Some(JavaRandom::seeded(ir.model.random_seed));
+        evaluator.is_processing_constants = true;
+        let substitutes = ir.model.startup.substitutes.iter().map(|&(_, index)| index);
+        let mut known = HashMap::new();
+        for index in substitutes.chain(definitions.iter().copied()) {
+            let node = ir.definitions[index as usize];
+            if evaluator.may_rank_texts(node, &mut known) {
+                evaluator
+                    .evaluate(evaluator.definition(node).body, &Context::default())
+                    .ok();
+                evaluator.rank_record_fields();
+            }
+        }
+        evaluator.startup_ranked.take().unwrap_or_default()
+    }
+
+    // The texts a module of `definitions` interns as it starts, as both ways to find them give
+    // them. SANY interns the numerals a spec writes, which are never among them.
+    fn startup_texts(definitions: &str) -> Vec<String> {
+        let names: Vec<&str> = definitions
+            .lines()
+            .filter_map(|line| line.split_once(" == "))
+            .map(|(name, _)| if name == "R(n)" { "R(0)" } else { name })
+            .collect();
+        // The front end drops a definition the model doesn't read.
+        let source = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, Sequences, TLC\n\
+             VARIABLE x\n{definitions}\nInit == x = <<{}>>\nNext == x' = x\n====",
+            names.join(", ")
+        );
+        let found = Rc::new(RefCell::new(Vec::new()));
+        let (kept, shown) = (Rc::clone(&found), source.clone());
+        tla_front::model::lower_front_ranking_of(
+            &tla_front::model::ModelSources {
+                source: &source,
+                load_module: &|_| None,
+                load_class: &|_| None,
+            },
+            "INIT Init\nNEXT Next\n",
+            &tla_front::model::ModelOptions {
+                libraries: &[],
+                version: None,
+                is_warning_enabled: true,
+                is_spec_described: true,
+                random_seed: 0,
+                root_extendees: &[],
+            },
+            &move |ir, definitions, interned| {
+                let texts = Evaluator::get_startup_texts(ir, definitions, interned);
+                assert_eq!(
+                    texts,
+                    startup_texts_of_every_definition(ir, definitions, interned),
+                    "{shown}"
+                );
+                *kept.borrow_mut() = texts
+                    .iter()
+                    .map(|text| String::from_utf16(text).expect("a text"))
+                    .collect();
+                texts
+            },
+        )
+        .unwrap_or_else(|_| panic!("a model that lowers: {source}"));
+        found.take()
+    }
+
+    #[test]
+    fn ranks_the_texts_of_startup_definitions_among_record_builders() {
+        let fields = RECORD_VALUE_FIELDS.map(String::from).to_vec();
+        let with = |before: &[&str], after: &[&str]| -> Vec<String> {
+            let texts = |texts: &[&str]| texts.iter().map(|text| text.to_string()).collect();
+            [texts(before), fields.clone(), texts(after)].concat()
+        };
+        assert_eq!(startup_texts("A == 1"), Vec::<String>::new());
+        assert_eq!(startup_texts("A == [a |-> 1]\nB == [a |-> 2]"), fields);
+        // A definition that fails before it builds its record leaves the names to the next.
+        assert_eq!(
+            startup_texts("A == [a |-> 1 + TRUE]\nB == [a |-> 2]\nC == [a |-> 3]"),
+            fields
+        );
+        assert_eq!(
+            startup_texts("A == ToString(3 * 4)\nB == [a |-> 2]\nC == ToString(2 * 17)"),
+            with(&["12"], &["34"])
+        );
+        assert_eq!(
+            startup_texts(
+                "A == [a |-> 1]\nB == [a |-> \"q\" \\o \"r\"]\nC == [a |-> Tail(\"xyz\")]"
+            ),
+            with(&[], &["qr", "yz"])
+        );
+        // The names are ranked already where the spec has every one of them.
+        assert_eq!(
+            startup_texts(&format!(
+                "N == {{{}}}\nA == [a |-> 1]\nB == [a |-> ToString(7 * 8)]",
+                fields
+                    .iter()
+                    .map(|field| format!("\"{field}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            ["56"]
+        );
+    }
+
+    // A value a later definition writes shows what an earlier one that only builds records did to
+    // it.
+    #[test]
+    fn ranks_startup_texts_of_values_record_builders_read() {
+        for definitions in [
+            "F == [i \\in {3, 1, 2} |-> i]\nA == {[a |-> F], [a |-> [i \\in 1..3 |-> 4 - i]]}\nB == ToString(F)",
+            "S == {\"b\", \"a\", ToString(1)}\nA == [a |-> S]\nB == ToString(S)",
+            "R(n) == [a |-> n]\nA == {R(n) : n \\in 1..3}\nB == ToString(A)\nC == R(4)",
+        ] {
+            assert!(!startup_texts(definitions).is_empty(), "{definitions}");
+        }
+    }
+
     #[test]
     fn caches_lazy_bindings_only_in_compatible_evaluations() {
         let bytes = std::fs::read(concat!(
@@ -19481,6 +19718,29 @@ mod tests {
         other.current[0] = Some(Value::Int(4));
         assert!(matches!(other.binding(&frame, &context), Ok(Value::Int(4))));
         assert_eq!(other.printed.len(), 1);
+    }
+
+    #[test]
+    fn a_made_text_ranks_after_the_texts_of_the_ir_that_were_interned_before_it() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/conformance/ir/tlc/tlatools/org.lamport.tlatools/test-model/suite/etest14.ir"
+        ))
+        .unwrap();
+        let ir = tla_ir::decode(&bytes).unwrap();
+        let units = |rank| -> Box<[u16]> { ir.get_text_units(rank).into() };
+        let all = Evaluator::new(&ir);
+        assert_eq!(all.text_of(units(5)).rank, 5);
+
+        let mut evaluator = Evaluator::new(&ir);
+        evaluator.ranks.below = 3;
+        evaluator.start_ranking();
+        assert_eq!(evaluator.text_of(units(2)).rank, 2);
+        assert_eq!(evaluator.text_of(units(5)).rank, -1);
+        assert_eq!(evaluator.made_text(units(5)).rank, 3);
+        assert_eq!(evaluator.made_text(units(1)).rank, 1);
+        assert_eq!(evaluator.made_text(units(4)).rank, 4);
+        assert_eq!(evaluator.startup_ranked, Some(vec![units(5), units(4)]));
     }
 
     #[test]

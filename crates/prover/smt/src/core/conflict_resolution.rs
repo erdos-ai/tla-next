@@ -1,7 +1,8 @@
 //! Ported from Z3 (src/smt/smt_conflict_resolution.cpp), MIT license, see z3-license.txt.
 
-use std::collections::HashSet;
 use std::mem;
+
+use prove_decide::IntSet;
 
 use crate::core::ast::{AstManager, Expr};
 use crate::core::clause::BJustification;
@@ -18,7 +19,7 @@ pub struct ConflictResolution {
     todo_justifications: Vec<JustificationId>,
     todo_justifications_head: usize,
     todo_eqs: Vec<EnodeId>,
-    processed_eqs: HashSet<(Expr, Expr)>,
+    processed_eqs: IntSet<(Expr, Expr)>,
     pub lemma: Vec<Literal>,
     pub lemma_atoms: RefVector,
     conflict_level: u32,

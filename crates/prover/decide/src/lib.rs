@@ -1,6 +1,10 @@
+mod int_map;
+
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+
+pub use int_map::{IntMap, IntSet};
 
 /// A backend's answer. tlapm frames an obligation as unsat when the backend proves it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -17,7 +17,10 @@ const PAGE: usize = 256;
 type Entry = (u64, u32);
 
 #[derive(Default)]
-pub(crate) struct Runs(Vec<Option<Run>>);
+pub(crate) struct Runs {
+    levels: Vec<Option<Run>>,
+    flushes: u64,
+}
 
 struct Run {
     file: File,
@@ -27,6 +30,7 @@ struct Run {
     pages: Vec<u64>,
     len: u64,
     last: u64,
+    flush: u64,
 }
 
 impl Run {
@@ -130,12 +134,25 @@ fn merge(
 
 impl Runs {
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.levels.is_empty()
     }
 
     pub(crate) fn find(&self, fp: u64) -> io::Result<Option<u32>> {
-        for run in self.0.iter().flatten() {
-            if let Some(index) = run.find(fp)? {
+        self.find_since(fp, 0)
+    }
+
+    /// How many times entries went to disk, for `find_since`.
+    pub(crate) fn flushes(&self) -> u64 {
+        self.flushes
+    }
+
+    /// Finds a fingerprint in the runs written after the first `flushes`, which hold every entry
+    /// flushed since, and maybe older ones they were merged with.
+    pub(crate) fn find_since(&self, fp: u64, flushes: u64) -> io::Result<Option<u32>> {
+        for run in self.levels.iter().flatten() {
+            if run.flush > flushes
+                && let Some(index) = run.find(fp)?
+            {
                 return Ok(Some(index));
             }
         }
@@ -144,10 +161,10 @@ impl Runs {
 
     pub(crate) fn flush(&mut self, directory: &Path, entries: Vec<Entry>) -> io::Result<()> {
         let level = self
-            .0
+            .levels
             .iter()
             .position(Option::is_none)
-            .unwrap_or(self.0.len());
+            .unwrap_or(self.levels.len());
         let (file, path) = create(directory, "fps")?;
         let mut run = Run {
             file,
@@ -157,10 +174,11 @@ impl Runs {
             pages: Vec::new(),
             len: 0,
             last: 0,
+            flush: self.flushes + 1,
         };
         {
             let mut out = BufWriter::new(&run.file);
-            merge(&self.0[..level], entries, |(fp, index)| {
+            merge(&self.levels[..level], entries, |(fp, index)| {
                 if run.len.is_multiple_of(PAGE as u64) {
                     run.pages.push(fp);
                 }
@@ -172,11 +190,12 @@ impl Runs {
             })?;
             out.flush()?;
         }
-        if level == self.0.len() {
-            self.0.push(None);
+        if level == self.levels.len() {
+            self.levels.push(None);
         }
-        self.0[..level].fill_with(|| None);
-        self.0[level] = Some(run);
+        self.levels[..level].fill_with(|| None);
+        self.levels[level] = Some(run);
+        self.flushes += 1;
         Ok(())
     }
 
@@ -185,6 +204,6 @@ impl Runs {
         entries: Vec<Entry>,
         mut visit: impl FnMut(u64) -> io::Result<()>,
     ) -> io::Result<()> {
-        merge(&self.0, entries, |(fp, _)| visit(fp))
+        merge(&self.levels, entries, |(fp, _)| visit(fp))
     }
 }

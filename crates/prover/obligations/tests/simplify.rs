@@ -15,7 +15,10 @@ fn get_locations(name: &str, source: &str) -> Vec<(usize, String, String)> {
     .expect("the module has obligations")
     .into_iter()
     .flat_map(|result| result.obligations)
-    .map(|obligation| (obligation.id, obligation.location, obligation.text))
+    .map(|obligation| {
+        let text = obligation.text().expect("a printable obligation");
+        (obligation.id, obligation.location, text)
+    })
     .collect()
 }
 

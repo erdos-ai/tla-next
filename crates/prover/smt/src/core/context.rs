@@ -1,11 +1,14 @@
 //! Ported from Z3 (src/smt/smt_context.cpp), MIT license, see z3-license.txt.
 
-use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::rc::Rc;
 
+use prove_decide::{IntMap, IntSet};
+
 use crate::core::asserted_formulas::AssertedFormulas;
-use crate::core::ast::{AstManager, Decl, Expr, FAMILY_ARITH, KIND_APP, KIND_QUANTIFIER, KIND_VAR};
+use crate::core::ast::{
+    AstManager, Decl, Expr, FAMILY_ARITH, KIND_APP, KIND_QUANTIFIER, KIND_VAR, OP_EQ,
+};
 use crate::core::case_split_queue::{CaseSplitContext, CaseSplitQueue};
 use crate::core::cg_table::{CgTable, get_congruence_justification, is_congruent};
 use crate::core::clause::{
@@ -14,7 +17,9 @@ use crate::core::clause::{
 use crate::core::conflict_resolution::ConflictResolution;
 use crate::core::dyn_ack::DynAckManager;
 use crate::core::e_matching::MamClosure;
-use crate::core::enode::{Enode, EnodeId, Enodes, EqJustification, Justification, Justifications};
+use crate::core::enode::{
+    Enode, EnodeId, Enodes, EqJustification, Justification, Justifications, Parent,
+};
 use crate::core::internalizer::{
     BV_ENODE, BV_EQ, BV_PHASE, BV_PHASE_AVAILABLE, BV_QUANTIFIER, BV_THEORY, BV_TRUE_FIRST,
     UNDO_ADD_EQ, UNDO_TH_VAR,
@@ -182,12 +187,12 @@ pub struct Context {
     pub(crate) eq_propagation_queue: Vec<NewEq>,
     /// The context's live nodes, in the order they were made.
     pub enodes: Vec<EnodeId>,
-    pub(crate) decl2enodes: HashMap<Decl, Vec<EnodeId>>,
+    pub(crate) decl2enodes: IntMap<Decl, Vec<EnodeId>>,
     pub true_enode: EnodeId,
     pub(crate) is_diseq_tmp: Expr,
     pub false_enode: EnodeId,
     pub(crate) generation: u32,
-    pub(crate) cached_generation: HashMap<Expr, u32>,
+    pub(crate) cached_generation: IntMap<Expr, u32>,
     pub(crate) random_seed: u32,
     pub is_searching: bool,
     pub theory: Option<TheoryLra>,
@@ -212,8 +217,8 @@ pub struct Context {
     is_phase_cache_on: bool,
     phase_counter: u32,
     final_check_index: u32,
-    r1_parent_generations: HashMap<EnodeId, u32>,
-    erased_generations: HashMap<EnodeId, u32>,
+    r1_parent_generations: IntMap<EnodeId, u32>,
+    erased_generations: IntMap<EnodeId, u32>,
     last_search_failure: SearchFailure,
     model_state: ModelState,
 }
@@ -354,12 +359,12 @@ impl Context {
             conflict: None,
             eq_propagation_queue: Vec::new(),
             enodes: Vec::new(),
-            decl2enodes: HashMap::new(),
+            decl2enodes: IntMap::default(),
             true_enode: 0,
             is_diseq_tmp: -1,
             false_enode: 0,
             generation: 0,
-            cached_generation: HashMap::new(),
+            cached_generation: IntMap::default(),
             random_seed: 0,
             is_searching: false,
             theory: None,
@@ -384,8 +389,8 @@ impl Context {
             is_phase_cache_on: true,
             phase_counter: 0,
             final_check_index: 0,
-            r1_parent_generations: HashMap::new(),
-            erased_generations: HashMap::new(),
+            r1_parent_generations: IntMap::default(),
+            erased_generations: IntMap::default(),
             last_search_failure: SearchFailure::Ok,
             model_state: ModelState::None,
         };
@@ -834,9 +839,9 @@ impl Context {
     fn push_new_th_diseqs(&mut self, root: EnodeId, th_var: i32) -> Result<(), SmtError> {
         let mut index = 0;
         while index < self.node(root).parents.len() {
-            let parent = self.node(root).parents[index];
+            let Parent { node: parent, decl } = self.node(root).parents[index];
             index += 1;
-            if !self.node(parent).is_eq() {
+            if decl != OP_EQ {
                 continue;
             }
             let literal = mk_literal(self.get_bool_var(self.node(parent).owner)?, false);
@@ -981,7 +986,7 @@ impl Context {
     fn remove_parents_from_cg_table(&mut self, r1: EnodeId) {
         let mut index = 0;
         while index < self.node(r1).parents.len() {
-            let parent = self.node(r1).parents[index];
+            let parent = self.node(r1).parents[index].node;
             index += 1;
             if self.node(parent).is_marked()
                 || !self.enode_arena.is_cgr(parent)
@@ -1010,7 +1015,7 @@ impl Context {
     ) -> Result<(), SmtError> {
         let mut index = 0;
         while index < self.node(r1).parents.len() {
-            let parent = self.node(r1).parents[index];
+            let parent = self.node(r1).parents[index].node;
             index += 1;
             if !self.node(parent).is_marked() {
                 continue;
@@ -1039,7 +1044,7 @@ impl Context {
                 }
             }
             if !self.node(parent).is_cgc_enabled() {
-                self.node_mut(r2).add_parent(parent);
+                self.enode_arena.add_parent(r2, parent);
                 continue;
             }
             let parent_generation = if self.node(parent).is_eq() {
@@ -1053,7 +1058,7 @@ impl Context {
             let congruent = self.cg_table.insert(&self.enode_arena, parent);
             if congruent == parent {
                 self.node_mut(parent).generation = parent_generation;
-                self.node_mut(r2).add_parent(parent);
+                self.enode_arena.add_parent(r2, parent);
                 continue;
             }
             self.node_mut(parent).cg = congruent;
@@ -1077,7 +1082,7 @@ impl Context {
         self.node_mut(r2).next = saved_next;
         self.erased_generations.clear();
         for index in r2_num_parents..self.node(r2).parents.len() {
-            let parent = self.node(r2).parents[index];
+            let parent = self.node(r2).parents[index].node;
             if self.node(parent).is_cgc_enabled() {
                 if !self.node(parent).is_eq() {
                     self.erased_generations
@@ -1096,7 +1101,7 @@ impl Context {
         }
         self.node_mut(r2).parents.truncate(r2_num_parents);
         for index in 0..self.node(r1).parents.len() {
-            let parent = self.node(r1).parents[index];
+            let parent = self.node(r1).parents[index].node;
             if !self.node(parent).is_cgc_enabled() {
                 continue;
             }
@@ -1270,7 +1275,7 @@ impl Context {
         &mut self,
         expr: Expr,
         new_level: u32,
-        visited: &mut HashSet<Expr>,
+        visited: &mut IntSet<Expr>,
     ) -> Result<(), SmtError> {
         let mut todo = vec![expr];
         while let Some(current) = todo.pop() {
@@ -1305,7 +1310,7 @@ impl Context {
         &mut self,
         literals: &[Literal],
         new_level: u32,
-        visited: &mut HashSet<Expr>,
+        visited: &mut IntSet<Expr>,
     ) -> Result<(), SmtError> {
         for literal in literals {
             let bool_var = get_var(*literal);
@@ -1323,7 +1328,7 @@ impl Context {
     fn cache_generation(
         &mut self,
         new_level: u32,
-        visited: &mut HashSet<Expr>,
+        visited: &mut IntSet<Expr>,
     ) -> Result<(), SmtError> {
         let limit = i64::from(self.scope_level).min(self.clauses_to_reinit.len() as i64 - 1);
         let mut level = i64::from(new_level);
@@ -1354,7 +1359,7 @@ impl Context {
     fn pop_scope_core(
         &mut self,
         num_scopes: u32,
-        visited: &mut HashSet<Expr>,
+        visited: &mut IntSet<Expr>,
     ) -> Result<u32, SmtError> {
         let new_level = self.scope_level - num_scopes;
         self.cache_generation(new_level, visited)?;
@@ -1399,7 +1404,7 @@ impl Context {
     }
 
     fn pop_scope(&mut self, num_scopes: u32) -> Result<(), SmtError> {
-        self.pop_scope_core(num_scopes, &mut HashSet::new())?;
+        self.pop_scope_core(num_scopes, &mut IntSet::default())?;
         self.cached_generation.clear();
         Ok(())
     }
@@ -1582,7 +1587,7 @@ impl Context {
         let new_level = self.conflict_resolution.new_scope_level;
         let mut literals = mem::take(&mut self.conflict_resolution.lemma);
         let atoms = self.conflict_resolution.lemma_atoms.items.clone();
-        let mut visited = HashSet::new();
+        let mut visited = IntSet::default();
         if self.conflict_resolution.lemma_iscope_level > new_level {
             self.cache_generation_of_literals(&literals, new_level, &mut visited)?;
         }

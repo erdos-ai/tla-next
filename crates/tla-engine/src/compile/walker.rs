@@ -9,7 +9,7 @@ use tla_values::store::{FALSE, KIND_SET, Outcome, TRUE};
 use tla_values::{Bail, Id};
 
 use super::lazy::{Lazy, Reference};
-use super::nodes::assign_bound;
+use super::nodes::{Binds, assign_bound};
 use super::pieces::Pin;
 use super::predicate::{Leaf, Predicate, Reject, Test};
 use super::{
@@ -179,9 +179,9 @@ impl WalkPartition {
             while start < end {
                 let branch = start % width;
                 let length = (width - branch).min(end - start);
-                if let (Some((id, _)), Some((_, slots, tuple))) = (domain, &bound) {
+                if let (Some((id, _)), Some((_, slots, binds))) = (domain, &bound) {
                     let element = machine.store.element_at(id, (start / width) as u32);
-                    assign_bound(machine, slots, *tuple, element)?;
+                    assign_bound(machine, slots, *binds, element)?;
                 }
                 for action in &branches[branch as usize..(branch + length) as usize] {
                     run_rest(action, machine, on_complete)?;
@@ -2469,18 +2469,18 @@ impl<'a> Compiler<'a> {
         for (position, bound) in bounds.iter().enumerate() {
             let set = self.compile(bound.set, &inner)?;
             let unsorted = set.unsorted_first.clone();
-            let set = self
-                .order(set.clone(), bound.set, &inner, false)?
-                .checked(set);
+            let ordered = self.order(set.clone(), bound.set, &inner, false)?;
             let binder = self.bind_bound(&bound.pattern, &inner);
-            if let (Some(unsorted), false) = (unsorted, binder.tuple) {
+            let binds = binder.binds.over(&set);
+            let set = ordered.checked(set);
+            if let (Some(unsorted), false) = (unsorted, binder.binds.is_tuple()) {
                 self.unsorted_slots.insert(binder.slots[0], unsorted);
             }
-            if !binder.tuple {
+            if !binder.binds.is_tuple() {
                 self.binders.push((exists, position, binder.slots[0]));
             }
             inner = binder.context;
-            levels.push((set, binder.slots, binder.tuple));
+            levels.push((set, binder.slots, binds));
         }
         let mut then = |compiler: &mut Compiler<'a>, known: &Known| {
             let inside = compiler.binders.split_off(depth);
@@ -2491,7 +2491,7 @@ impl<'a> Compiler<'a> {
         let body = self.walk(body, walk.with_context(&inner), known, &mut then)?;
 
         let reject = match (&levels[..], &body) {
-            ([(_, slots, false)], Some(step)) => self
+            ([(_, slots, Binds::Name)], Some(step)) => self
                 .first_guards
                 .get(&step_address(step))
                 .and_then(|(_, predicate)| Reject::of(predicate, slots[0])),
@@ -3356,7 +3356,7 @@ impl<'a> Compiler<'a> {
     }
 }
 
-type Level = (Ordered, Vec<u32>, bool);
+type Level = (Ordered, Vec<u32>, Binds);
 
 fn exists_step(levels: Vec<Level>, body: Rest, reject: Option<Reject>, is_init: bool) -> Step {
     let enumerated = enumerated_exists_step(levels.clone(), body.clone(), reject.clone());
@@ -3474,10 +3474,10 @@ fn generated_exists(
     }
     let mut at = vec![0usize; levels.len()];
     loop {
-        for (level, (_, slots, tuple)) in levels.iter().enumerate() {
+        for (level, (_, slots, binds)) in levels.iter().enumerate() {
             let (id, positions) = &orders[level];
             let element = element_at(machine, *id, positions[at[level]]);
-            assign_bound(machine, slots, *tuple, element)?;
+            assign_bound(machine, slots, *binds, element)?;
         }
         run_rest(body, machine, on_complete)?;
         if has_generated(machine) {
@@ -3526,7 +3526,7 @@ fn split_exists_step(
             return enumerated(machine, on_complete);
         };
         crate::split::split_loop(machine, total, &mut |machine, mut at| {
-            for (level, (_, slots, tuple)) in levels.iter().enumerate() {
+            for (level, (_, slots, binds)) in levels.iter().enumerate() {
                 let element = machine.store.element_at(sets[level], at % sizes[level]);
                 at /= sizes[level];
                 if let Some(reject) = &reject
@@ -3534,7 +3534,7 @@ fn split_exists_step(
                 {
                     return Ok(());
                 }
-                assign_bound(machine, slots, *tuple, element)?;
+                assign_bound(machine, slots, *binds, element)?;
             }
             run_rest(&body, machine, on_complete)
         })
@@ -3542,8 +3542,8 @@ fn split_exists_step(
 }
 
 fn enumerated_exists_step(levels: Vec<Level>, body: Rest, reject: Option<Reject>) -> Step {
-    if let [(set, slots, tuple)] = &levels[..] {
-        let (set, slots, tuple) = (set.clone(), slots.clone(), *tuple);
+    if let [(set, slots, binds)] = &levels[..] {
+        let (set, slots, binds) = (set.clone(), slots.clone(), *binds);
         return step(move |machine, on_complete| {
             let id = (set.eval)(machine)?;
             let size = set.size(machine, id)?;
@@ -3553,7 +3553,7 @@ fn enumerated_exists_step(levels: Vec<Level>, body: Rest, reject: Option<Reject>
                 let end = machine.stack.len();
                 for index in at..end {
                     let element = machine.stack[index];
-                    let ran = assign_bound(machine, &slots, tuple, element)
+                    let ran = assign_bound(machine, &slots, binds, element)
                         .and_then(|()| run_rest(&body, machine, on_complete));
                     if let Err(bail) = ran {
                         machine.stack.truncate(at);
@@ -3570,7 +3570,7 @@ fn enumerated_exists_step(levels: Vec<Level>, body: Rest, reject: Option<Reject>
                 {
                     continue;
                 }
-                assign_bound(machine, &slots, tuple, element)?;
+                assign_bound(machine, &slots, binds, element)?;
                 run_rest(&body, machine, on_complete)?;
             }
             Ok(())
@@ -3592,9 +3592,9 @@ fn enumerated_exists_step(levels: Vec<Level>, body: Rest, reject: Option<Reject>
         }
         let mut positions = vec![0u32; levels.len()];
         loop {
-            for (level, (_, slots, tuple)) in levels.iter().enumerate() {
+            for (level, (_, slots, binds)) in levels.iter().enumerate() {
                 let element = machine.store.element_at(sets[level], positions[level]);
-                assign_bound(machine, slots, *tuple, element)?;
+                assign_bound(machine, slots, *binds, element)?;
             }
             run_rest(&body, machine, on_complete)?;
             let mut level = 0;
