@@ -319,7 +319,7 @@ jobs:
     permissions:
       # Required for npm Trusted Publishing (OIDC) and GitHub build provenance attestations.
       id-token: write
-      # Required to create/update the GitHub Release and upload release assets.
+      # Required to create the GitHub Release and upload release assets.
       contents: write
       # Required by actions/attest-build-provenance.
       attestations: write
@@ -347,6 +347,28 @@ jobs:
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "dry_run=${{ inputs.dry_run == true }}" >> "$GITHUB_OUTPUT"
           echo "Release $PACKAGE@$version (dry_run=${{ inputs.dry_run == true }}, npm $(npm --version))" | tee -a "$GITHUB_STEP_SUMMARY"
+      # A published release never changes. The release is made last, so a run that failed before it
+      # can be run again; a tag must name this commit, or its release would hold another's binaries.
+      - name: Refuse to replace a published release
+        if: steps.plan.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')
+          if grep -Fxq -- "$TAG" <<< "$released"; then
+            echo "$TAG is already released: bump version in js/package.json" >&2
+            exit 1
+          fi
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq -- "refs/tags/$TAG" <<< "$tags"; then
+            tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha)
+            if [[ "$tagged" != "$GITHUB_SHA" ]]; then
+              echo "$TAG is $tagged, not $GITHUB_SHA" >&2
+              exit 1
+            fi
+          fi
       - name: Download platform npm packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -443,7 +465,7 @@ jobs:
           subject-path: |
             ${{ runner.temp }}/binaries/tla-next-*
             ${{ runner.temp }}/binaries/SHA256SUMS.txt
-      - name: Create or update GitHub Release
+      - name: Create GitHub Release
         if: steps.plan.outputs.dry_run != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -451,13 +473,9 @@ jobs:
           VERSION: ${{ steps.plan.outputs.version }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$RUNNER_TEMP"/binaries/tla-next-* "$RUNNER_TEMP/binaries/SHA256SUMS.txt" --clobber
-          else
-            gh release create "$TAG" \
-              "$RUNNER_TEMP"/binaries/tla-next-* \
-              "$RUNNER_TEMP/binaries/SHA256SUMS.txt" \
-              --target "$GITHUB_SHA" \
-              --title "TLA Next $TAG" \
-              --generate-notes
-          fi
+          gh release create "$TAG" \
+            "$RUNNER_TEMP"/binaries/tla-next-* \
+            "$RUNNER_TEMP/binaries/SHA256SUMS.txt" \
+            --target "$GITHUB_SHA" \
+            --title "TLA Next $TAG" \
+            --generate-notes
