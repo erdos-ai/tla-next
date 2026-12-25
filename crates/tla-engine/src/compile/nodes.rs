@@ -20,24 +20,56 @@ use super::{
 use crate::footprint::Footprint;
 use crate::machine::{Eval, Machine, Printed, RuntimeWarning, UNASSIGNED};
 
+/// What a bound's names take an element as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Binds {
+    Name,
+    /// A tuple pattern.
+    Tuple,
+    /// A tuple pattern over a set whose elements are all `TupleValue`s
+    /// (`Compiled::are_elements_tuples`).
+    BuiltTuple,
+}
+
+impl Binds {
+    pub(crate) fn is_tuple(self) -> bool {
+        self != Binds::Name
+    }
+
+    /// The same names bound over `set`.
+    pub(crate) fn over(self, set: &Compiled) -> Binds {
+        if self.is_tuple() && set.are_elements_tuples {
+            Binds::BuiltTuple
+        } else {
+            self
+        }
+    }
+}
+
 pub(crate) struct Binder {
     pub context: Context,
     pub slots: Vec<u32>,
-    pub tuple: bool,
+    pub binds: Binds,
 }
 
 /// Binds a bound's names to an element as TLC's `ContextEnumerator` and set filter do: a tuple
-/// pattern only to a `TupleValue`, which a tuple TLC built as a function isn't.
+/// pattern only to a `TupleValue`, which a tuple TLC built as a function isn't. The two share an
+/// id, so the mark says nothing of an element of a set that holds only `TupleValue`s.
 pub(crate) fn assign_bound(
     machine: &mut Machine<'_>,
     slots: &[u32],
-    tuple: bool,
+    binds: Binds,
     element: Id,
 ) -> Outcome<()> {
-    if tuple && machine.store.is_built_as_function(element) {
+    let is_unsure = match binds {
+        Binds::Name => false,
+        Binds::Tuple => true,
+        Binds::BuiltTuple => machine.store.size_of(element) as usize != slots.len(),
+    };
+    if is_unsure && machine.store.is_built_as_function(element) {
         return Err(Bail("a tuple pattern with an ambiguous physical class"));
     }
-    assign_converted(machine, slots, tuple, element)
+    assign_converted(machine, slots, binds, element)
 }
 
 /// Binds a bound's names as `Tool`'s OPCODE_sso does filtering a Reducible set: a tuple
@@ -45,10 +77,10 @@ pub(crate) fn assign_bound(
 pub(crate) fn assign_reduced(
     machine: &mut Machine<'_>,
     slots: &[u32],
-    tuple: bool,
+    binds: Binds,
     element: Id,
 ) -> Outcome<()> {
-    if tuple
+    if binds.is_tuple()
         && machine.store.kind_of(element) == KIND_TUPLE
         && machine.store.size_of(element) as usize > slots.len()
         && !machine.store.is_built_as_function(element)
@@ -58,7 +90,7 @@ pub(crate) fn assign_reduced(
         }
         return Ok(());
     }
-    assign_bound(machine, slots, tuple, element)
+    assign_bound(machine, slots, binds, element)
 }
 
 /// Binds a bound's names to an element as TLC's CHOOSE, a set filter's membership and a
@@ -66,10 +98,10 @@ pub(crate) fn assign_reduced(
 pub(crate) fn assign_converted(
     machine: &mut Machine<'_>,
     slots: &[u32],
-    tuple: bool,
+    binds: Binds,
     element: Id,
 ) -> Outcome<()> {
-    if !tuple {
+    if !binds.is_tuple() {
         machine.locals[slots[0] as usize] = element;
         return Ok(());
     }
@@ -194,7 +226,7 @@ fn bound_names(bounds: &[Bound]) -> Vec<TextId> {
 struct Level {
     set: Compiled,
     slots: Vec<u32>,
-    tuple: bool,
+    binds: Binds,
     is_shared: bool,
 }
 
@@ -767,7 +799,7 @@ impl Compiler<'_> {
                 Binder {
                     context: context.with_scope(bind(&context.scope, *name, Binding::Slot(slot))),
                     slots: vec![slot],
-                    tuple: false,
+                    binds: Binds::Name,
                 }
             }
             Pattern::Tuple(names) => {
@@ -786,7 +818,7 @@ impl Compiler<'_> {
                 Binder {
                     context: context.with_scope(scope),
                     slots,
-                    tuple: true,
+                    binds: Binds::Tuple,
                 }
             }
         }
@@ -818,15 +850,16 @@ impl Compiler<'_> {
                 self.compile(item.set, &inner)?
             };
             let binder = self.bind_bound(&item.pattern, &inner);
-            if !binder.tuple && set.interval.is_some() {
+            if !binder.binds.is_tuple() && set.interval.is_some() {
                 self.int_slots.insert(binder.slots[0]);
             }
+            let binds = binder.binds.over(&set);
             inner = binder.context;
             bound.extend(&binder.slots);
             levels.push(Level {
                 set,
                 slots: binder.slots,
-                tuple: binder.tuple,
+                binds,
                 is_shared,
             });
         }
@@ -882,7 +915,7 @@ impl Compiler<'_> {
         {
             let ordered = self.order(level.set.clone(), bounds[0].set, context, false)?;
             let set = level.set.clone();
-            let (slots, tuple, body) = (level.slots.clone(), level.tuple, body.eval);
+            let (slots, binds, body) = (level.slots.clone(), level.binds, body.eval);
             return Ok(Compiled {
                 is_costly: true,
                 is_boolean: true,
@@ -893,7 +926,7 @@ impl Compiler<'_> {
                         set.check_enumerated(machine, id, size)?;
                         for position in 0..size {
                             let element = machine.store.element_at(id, position);
-                            assign_bound(machine, &slots, tuple, element)?;
+                            assign_bound(machine, &slots, binds, element)?;
                             let value = super::check_boolean(body(machine)?)?;
                             if (value == TRUE) != is_forall {
                                 return Ok(bool_id(!is_forall));
@@ -930,7 +963,7 @@ impl Compiler<'_> {
         let predicate = Predicate::of(&body);
         let evaluate = if levels
             .iter()
-            .all(|level| !level.tuple && level.set.interval.is_some())
+            .all(|level| !level.binds.is_tuple() && level.set.interval.is_some())
         {
             super::fused::quantify_intervals(
                 levels
@@ -948,11 +981,11 @@ impl Compiler<'_> {
             )
         } else {
             let reject = match &levels[..] {
-                [level] if !level.tuple => Reject::of(&predicate, level.slots[0]),
+                [level] if !level.binds.is_tuple() => Reject::of(&predicate, level.slots[0]),
                 _ => None,
             };
             let forall_reject = match &levels[..] {
-                [level] if is_forall && !level.tuple => {
+                [level] if is_forall && !level.binds.is_tuple() => {
                     Reject::of_forall(&predicate, level.slots[0])
                 }
                 _ => None,
@@ -999,11 +1032,11 @@ impl Compiler<'_> {
             .as_ref()
             .filter(|base| base.is_normalized && base.infinite.is_none() && !base.has_infinite_part)
             .map(|base| base.eval.clone());
-        let (body, slots, tuple) = (body.eval, binder.slots, binder.tuple);
+        let (body, slots, binds) = (body.eval, binder.slots, binder.binds);
         let evaluate = if let Some(base) = subset_base {
             eval(move |machine| {
                 let base = evaluate_set(machine, &base, "expected a set")?;
-                choose_subset(machine, base, &slots, tuple, &body)
+                choose_subset(machine, base, &slots, binds, &body)
             })
         } else {
             eval(move |machine| {
@@ -1012,7 +1045,7 @@ impl Compiler<'_> {
                 set.check_enumerated(machine, id, size)?;
                 for index in 0..size {
                     let element = machine.store.element_at(id, index);
-                    assign_converted(machine, &slots, tuple, element)?;
+                    assign_converted(machine, &slots, binds, element)?;
                     if body(machine)? == TRUE {
                         return Ok(element);
                     }
@@ -1039,7 +1072,7 @@ impl Compiler<'_> {
             .footprint
             .merge(&compiled.footprint.without_slots(&binder.slots));
         let predicate = Predicate::of(&compiled);
-        let reject = (!binder.tuple)
+        let reject = (!binder.binds.is_tuple())
             .then(|| Reject::of(&predicate, binder.slots[0]))
             .flatten();
         let filter = Arc::new(Filter {
@@ -1048,7 +1081,7 @@ impl Compiler<'_> {
                 .then(|| super::reference_of(&set))
                 .flatten(),
             slots: binder.slots,
-            tuple: binder.tuple,
+            binds: binder.binds.over(&set),
             predicate: predicate.build(),
             reject,
         });
@@ -1104,6 +1137,7 @@ impl Compiler<'_> {
             is_enumerated: set.is_enumerated,
             is_reducible: set.is_reducible || set.interval.is_some(),
             is_irreducible: set.is_irreducible,
+            are_elements_tuples: set.are_elements_tuples,
             are_elements_enumerated: set.are_elements_enumerated,
             is_in_order: set.is_in_order,
             are_elements_in_order: set.are_elements_in_order,
@@ -1133,7 +1167,7 @@ impl Compiler<'_> {
                                 let end = machine.stack.len();
                                 for index in at..end {
                                     let element = machine.stack[index];
-                                    let kept = assign(machine, &parts.slots, parts.tuple, element)
+                                    let kept = assign(machine, &parts.slots, parts.binds, element)
                                         .and_then(|()| (parts.predicate)(machine));
                                     match kept {
                                         Ok(true) => {
@@ -1170,7 +1204,7 @@ impl Compiler<'_> {
                             {
                                 continue;
                             }
-                            let kept = assign(machine, &parts.slots, parts.tuple, element)
+                            let kept = assign(machine, &parts.slots, parts.binds, element)
                                 .and_then(|()| (parts.predicate)(machine));
                             match kept {
                                 Ok(true) => {
@@ -1206,7 +1240,7 @@ impl Compiler<'_> {
                         {
                             continue;
                         }
-                        let kept = assign(machine, &parts.slots, parts.tuple, element)
+                        let kept = assign(machine, &parts.slots, parts.binds, element)
                             .and_then(|()| (parts.predicate)(machine));
                         match kept {
                             Ok(true) => {
@@ -1303,13 +1337,13 @@ impl Compiler<'_> {
         let body_for_lambda = body.eval.clone();
         let body_eval = body.eval;
         let body = eval(move |machine| machine.constructed_function_body(&body_eval));
-        let levels_for_lambda: Vec<(Compiled, Vec<u32>, bool)> = levels
+        let levels_for_lambda: Vec<(Compiled, Vec<u32>, Binds)> = levels
             .iter()
-            .map(|level| (level.set.clone(), level.slots.clone(), level.tuple))
+            .map(|level| (level.set.clone(), level.slots.clone(), level.binds))
             .collect();
         let levels = Arc::new(levels);
         let construct: Construct = if let [level] = &levels[..] {
-            let (slots, tuple) = (level.slots.clone(), level.tuple);
+            let (slots, binds) = (level.slots.clone(), level.binds);
             Arc::new(move |machine, sets| {
                 let set = sets[0];
                 let size = machine.store.size_of(set);
@@ -1317,7 +1351,7 @@ impl Compiler<'_> {
                 for index in 0..size {
                     let element = machine.store.element_at(set, index);
                     let bound =
-                        assign_bound(machine, &slots, tuple, element).and_then(|()| body(machine));
+                        assign_bound(machine, &slots, binds, element).and_then(|()| body(machine));
                     match bound {
                         Ok(value) => machine.stack.push(value),
                         Err(bail) => {
@@ -1409,7 +1443,7 @@ impl Compiler<'_> {
         let definition = Arc::new(LambdaDefinition {
             levels: levels_for_lambda
                 .iter()
-                .map(|(_, slots, tuple)| (slots.clone(), *tuple))
+                .map(|(_, slots, binds)| (slots.clone(), *binds))
                 .collect(),
             body: body_for_lambda,
             printed: (self.is_native && is_effect_kept_lazy && has_effect)
@@ -2264,7 +2298,7 @@ fn for_each_binding(
         .collect();
     loop {
         for (level, &element) in levels.iter().zip(&current) {
-            assign_bound(machine, &level.slots, level.tuple, element)?;
+            assign_bound(machine, &level.slots, level.binds, element)?;
         }
         if !visit(machine, &current)? {
             return Ok(false);
@@ -2355,7 +2389,7 @@ fn quantify(
                     let end = machine.stack.len();
                     for index in at..end {
                         let element = machine.stack[index];
-                        let matched = assign_bound(machine, &level.slots, level.tuple, element)
+                        let matched = assign_bound(machine, &level.slots, level.binds, element)
                             .and_then(|()| body(machine));
                         match matched {
                             Ok(true) => {
@@ -2380,7 +2414,7 @@ fn quantify(
                 let end = machine.stack.len();
                 for index in at..end {
                     let element = machine.stack[index];
-                    let matched = assign_bound(machine, &level.slots, level.tuple, element)
+                    let matched = assign_bound(machine, &level.slots, level.binds, element)
                         .and_then(|()| body(machine));
                     match matched {
                         Ok(false) => {
@@ -2413,7 +2447,7 @@ fn quantify(
                 }
                 continue;
             }
-            assign_bound(machine, &level.slots, level.tuple, element)?;
+            assign_bound(machine, &level.slots, level.binds, element)?;
             if body(machine)? != is_forall {
                 return Ok(!is_forall);
             }
@@ -2445,7 +2479,7 @@ fn test_element(machine: &mut Machine<'_>, filter: &Filter, element: Id) -> Outc
         .iter()
         .map(|&slot| machine.locals[slot as usize])
         .collect();
-    let kept = assign_converted(machine, &filter.slots, filter.tuple, element)
+    let kept = assign_converted(machine, &filter.slots, filter.binds, element)
         .and_then(|()| (filter.predicate)(machine));
     for (&slot, &value) in filter.slots.iter().zip(&saved) {
         machine.locals[slot as usize] = value;
@@ -2686,7 +2720,7 @@ fn choose_subset(
     machine: &mut Machine<'_>,
     base: Id,
     slots: &[u32],
-    tuple: bool,
+    binds: Binds,
     body: &Eval,
 ) -> Outcome<Id> {
     let n = machine.store.size_of(base) as usize;
@@ -2703,7 +2737,7 @@ fn choose_subset(
                     .map(|&i| machine.store.element_at(base, i as u32)),
             );
             let subset = machine.store.set_of_sorted(&elements);
-            assign_converted(machine, slots, tuple, subset)?;
+            assign_converted(machine, slots, binds, subset)?;
             if body(machine)? == TRUE {
                 return Ok(subset);
             }
