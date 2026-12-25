@@ -56,12 +56,13 @@ fn reads_a_register_again_at_each_call_of_a_recursion() {
 
 // As TLC ran them at d8fb231: it keeps a function a LET defines once a use of it as a value built
 // it, so f[1] is still 0 after the register is set, and evaluates one that is only applied again
-// at each application. The engine evaluates it again at each use, so it declines the first.
+// at each application. The engine evaluates it again at each use, so it declines the first, but
+// where nothing in the LET writes a register.
 #[test]
-fn declines_a_function_of_a_let_that_reads_a_register_kept_from_its_first_use() {
-    let check = |function: &str, invariant: &str| {
+fn declines_a_recursive_function_that_reads_a_register_kept_from_its_first_use() {
+    let check = |others: &str, invariant: &str| {
         let spec = format!(
-            "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0 /\\ TLCSet(1, 0)\nNext == x < 5 /\\ x' = x + 1 /\\ TLCSet(1, x + 1)\nInv == LET {function} IN {invariant}\n====\n"
+            "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0 /\\ TLCSet(1, 0)\nNext == x < 5 /\\ x' = x + 1 /\\ TLCSet(1, x + 1)\nInv == LET {others} f[i \\in 0..2] == IF i = 0 THEN TLCGet(1) ELSE f[i - 1] IN {invariant}\n====\n"
         );
         run_spec(
             "register-let",
@@ -69,40 +70,36 @@ fn declines_a_function_of_a_let_that_reads_a_register_kept_from_its_first_use() 
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         )
     };
-    for function in [
-        "f[i \\in 0..2] == IF i = 0 THEN TLCGet(1) ELSE f[i - 1]",
-        "f[i \\in 0..2] == TLCGet(1)",
+    for (others, invariant) in [
+        ("", "f = f /\\ TLCSet(1, 50) /\\ f[1] < 50"),
+        (
+            "",
+            "f = f /\\ {a \\in {IF TLCSet(1, 50) THEN 0 ELSE 0} : TRUE} = {0} /\\ f[1] < 50",
+        ),
+        (
+            "",
+            "LET g[j \\in IF f = f THEN {0} ELSE {}] == 0 IN g[0] = 0 /\\ TLCSet(1, 50) /\\ f[1] < 50",
+        ),
+        (
+            "RECURSIVE a(_), b(_) a(n) == IF n = 0 THEN b(n) ELSE a(n - 1) b(n) == IF n = 9 THEN a(n) ELSE TLCSet(1, 50)",
+            "f = f /\\ a(1) /\\ f[1] < 50",
+        ),
     ] {
-        for write in [
-            "TLCSet(1, 50)",
-            "{a \\in {IF TLCSet(1, 50) THEN 0 ELSE 0} : TRUE} = {0}",
-        ] {
-            let (output, directory) = check(function, &format!("f = f /\\ {write} /\\ f[1] < 50"));
-            assert_declined(
-                &output,
-                "the engine declined: unsupported: a definition or an argument that reads a register, evaluated more than once",
-                &format!("{function}, {write}"),
-            );
-            std::fs::remove_dir_all(directory).expect("removed");
-        }
-        let (output, directory) = check(
-            &format!("{function} g[j \\in IF f = f THEN {{0}} ELSE {{}}] == 0"),
-            "g[0] = 0 /\\ TLCSet(1, 50) /\\ f[1] < 50",
-        );
+        let (output, directory) = check(others, invariant);
         assert_declined(
             &output,
             "the engine declined: unsupported: a definition or an argument that reads a register, evaluated more than once",
-            &format!("{function}, read in a domain"),
+            &format!("{others} {invariant}"),
         );
         std::fs::remove_dir_all(directory).expect("removed");
-        for (others, invariant) in [
-            ("", "f[1] < 9 /\\ TLCSet(1, 50) /\\ f[1] = 50"),
-            ("g(a) == a", "f = f /\\ g(TRUE)"),
-            ("h[j \\in 0..1] == j", "f = f /\\ h[0] = 0"),
-        ] {
-            let (output, directory) = check(&format!("{others} {function}"), invariant);
-            assert_eq!(output.status.code(), Some(0), "{others} {function}");
-            std::fs::remove_dir_all(directory).expect("removed");
-        }
+    }
+    for (others, invariant) in [
+        ("", "f[1] < 9 /\\ TLCSet(1, 50) /\\ f[1] = 50"),
+        ("g(a) == a", "f = f /\\ g(TRUE)"),
+        ("h[j \\in 0..1] == j", "f = f /\\ h[0] = 0"),
+    ] {
+        let (output, directory) = check(others, invariant);
+        assert_eq!(output.status.code(), Some(0), "{others} {invariant}");
+        std::fs::remove_dir_all(directory).expect("removed");
     }
 }

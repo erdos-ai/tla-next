@@ -979,8 +979,6 @@ struct LazyFunction {
     definition: NodeId,
     context: Context,
     primed: RefCell<Option<Compiled>>,
-    /// As `Argument::is_each_use_alike`.
-    is_each_use_alike: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -5287,11 +5285,6 @@ impl<'a> Compiler<'a> {
                 Ok(compiled)
             }
             Binding::Value { compiled, lazy } => {
-                if compiled.uses_registers()
-                    && lazy.as_ref().is_some_and(|lazy| !lazy.is_each_use_alike)
-                {
-                    return unsupported(REGISTER_READ_AGAIN);
-                }
                 let Some(lazy) = lazy
                     .as_ref()
                     .filter(|lazy| context.is_primed && !lazy.context.is_primed)
@@ -6678,7 +6671,7 @@ impl<'a> Compiler<'a> {
             }
             Binding::Operator(operator) => match operator.body {
                 OperatorBody::Node(body) => {
-                    self.may_write_register(body, &operator.context.scope, seen)
+                    self.may_write_register(body, &operator_context(operator).scope, seen)
                 }
                 OperatorBody::Builtin(index) => is_writer(index),
             },
@@ -6776,18 +6769,18 @@ impl<'a> Compiler<'a> {
             };
             match &definition.form {
                 DefinitionForm::Function(bounds) => {
-                    // TLC evaluates the function's body at each application, until a use of the
-                    // function as a value builds it, which its `LazyValue` keeps.
-                    let is_each_use_alike = !self.is_named_again(later, body, definition.name)
-                        || !definitions.iter().chain([&body]).any(|&root| {
-                            self.may_write_register(root, &scope, &mut HashSet::new())
-                        })
-                        || later.iter().chain([&body]).all(|&root| {
-                            self.is_only_function_applied(root, definition.name, &mut 0)
-                        });
                     if definition.flags & (Definition::RECURSIVE | Definition::SELF_REFERENTIAL)
                         != 0
                     {
+                        // TLC evaluates the function's body at each application, until a use of the
+                        // function as a value builds it, which its `LazyValue` keeps.
+                        let is_each_use_alike = !self.is_named_again(later, body, definition.name)
+                            || !definitions.iter().chain([&body]).any(|&root| {
+                                self.may_write_register(root, &scope, &mut HashSet::new())
+                            })
+                            || later.iter().chain([&body]).all(|&root| {
+                                self.is_only_function_applied(root, definition.name, &mut 0)
+                            });
                         scope = bind(
                             &scope,
                             definition.name,
@@ -6813,7 +6806,6 @@ impl<'a> Compiler<'a> {
                                 definition: node,
                                 context: definition_context,
                                 primed: RefCell::new(None),
-                                is_each_use_alike,
                             })),
                         },
                     );
@@ -6850,7 +6842,6 @@ impl<'a> Compiler<'a> {
                         is_read_once: uses.is_some_and(|count| count <= 1),
                         reaches_startup: Cell::new(false),
                         is_each_use_alike: uses.is_some_and(|count| count <= 1)
-                            && !self.is_named_again(later, body, definition.name)
                             || !definitions.iter().chain([&body]).any(|&root| {
                                 self.may_write_register(root, &scope, &mut HashSet::new())
                             }),
