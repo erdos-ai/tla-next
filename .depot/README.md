@@ -27,8 +27,11 @@ Linux verification, parity, benchmarking, and corpus recording run on Depot CI (
   `@erdos-ai/tla-next-*` platform packages to npm via OIDC Trusted Publishing
   with automatic SLSA provenance, and attaches standalone native `tla-next`
   binaries + `SHA256SUMS.txt` + build provenance attestations to a GitHub
-  Release. It publishes only a commit on `main` whose `Verification / Gate`
-  passed, waiting for it when the tag lands first.
+  Release. It publishes only a commit on `main` that passed Verification, Parity
+  and Platforms (`scripts/ci/release-ready.sh`), waiting for them when the tag
+  lands first. A commit that changes only prose counts the Parity result of the
+  code it carries. Parity by hand with a `filter` also reports these checks, so
+  don't filter one on a commit you mean to release.
 
 Tools come from `scripts/ci/bootstrap.sh`, pinned by URL and sha256, not from
 setup actions. Only `actions/checkout`, `actions/upload-artifact`,

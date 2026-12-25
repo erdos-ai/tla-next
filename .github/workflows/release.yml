@@ -33,35 +33,27 @@ env:
   PLATFORM_SCOPE: "@erdos-ai"
 
 jobs:
-  # A pull request leaves some of Verification to main, so what is published must have passed there.
-  # Depot reports a push's Gate as a check on its commit; one just merged takes about ten minutes.
-  # Any of Depot's own apps may post it: Depot Checks, Depot Checks 2 to 7, or Depot Code Access.
+  # A pull request leaves Parity, Platforms and some of Verification to main, so what is published
+  # must have passed there. One just merged takes about 40 minutes.
   verified:
-    name: Require Verification on main
+    name: Require every suite on main
     if: ${{ inputs.dry_run != true }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
+      actions: read
       checks: read
       contents: read
     steps:
-      - name: Wait for this commit's Gate
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Wait for this commit's suites
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          main=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
-          [[ "$main" == identical || "$main" == behind ]] || { echo "$GITHUB_SHA isn't on main" >&2; exit 1; }
-          while true; do
-            result=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=Verification%20%2F%20Gate&filter=latest" \
-              --jq '[.check_runs[] | select(.app.slug | test("^depot-(code-access|checks(-[2-7])?)$"))] | max_by(.started_at) | if . == null then "missing" elif .status != "completed" then .status else .conclusion end')
-            echo "Verification / Gate: $result"
-            case "$result" in
-              success) break ;;
-              missing | queued | in_progress | waiting | pending) sleep 30 ;;
-              *) echo "Verification didn't pass on $GITHUB_SHA" >&2; exit 1 ;;
-            esac
-          done
+        run: scripts/ci/release-ready.sh
   linux-gnu:
     name: Build Linux ${{ matrix.arch }} (glibc)
     runs-on: ${{ matrix.runner }}
