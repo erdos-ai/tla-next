@@ -10,7 +10,7 @@ use crate::environment::{
 use crate::errors::{FrontError, SanyError, SanyReport};
 use crate::get_standard_module;
 use crate::hash::{FastMap, FastSet};
-use crate::lexer::{TokenKind, tokenize};
+use crate::lexer::{SharedTokens, TokenKind, tokenize};
 use crate::linter::Linter;
 use crate::parser::{extract_module, parse_sany_module};
 use crate::pcal::{PcalFatal, PcalSession, ValidationResult};
@@ -921,6 +921,7 @@ fn get_root_text(
     root_origin: ModuleOrigin,
     options: &ReportOptions,
 ) -> std::result::Result<SanyText, FrontError> {
+    let _tokens = SharedTokens::start();
     let root: Rc<str> = Rc::from(root);
     let (mut loader, mut written) = load_spec(&root, source, root_origin, options, false);
     // SANY binds a name to an inner module of a file its module extends, where the loader reads a
@@ -934,7 +935,12 @@ fn get_root_text(
     let is_missing = is_nested
         || matches!(&written, Err(Stop::Fatal { message, .. })
             if message.starts_with("Cannot find source file for module "));
-    if is_missing {
+    // Without an inner module there is nothing to bind, and the second load ends as the first.
+    let has_inner_modules = loader
+        .modules
+        .values()
+        .any(|loaded| !loaded.module.modules.is_empty());
+    if is_missing && has_inner_modules {
         let (bound, bound_written) = load_spec(&root, source, root_origin, options, true);
         if !matches!(bound_written, Err(Stop::Front(_)))
             && (bound.is_unambiguous() || is_nested && bound.inner_bindings.is_empty())
