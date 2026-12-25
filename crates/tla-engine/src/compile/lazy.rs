@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use tla_values::store::{
     EMPTY_SET, KIND_BOOL, KIND_INFINITE_SET, KIND_INT, KIND_LAZY_FUNCTION, KIND_MODEL, KIND_SET,
-    KIND_STRING, KIND_TUPLE, Outcome, is_function_kind,
+    KIND_STRING, KIND_TUPLE, MANY_SETS, Outcome, ShapeJoin, is_function_kind,
 };
 use tla_values::{Bail, Id, check_set_insertion};
 
@@ -397,22 +397,40 @@ impl Lazy {
                         .map(Lazy::Set)
                         .collect(),
                 };
-                let mut elements = Vec::new();
-                let mut union = EMPTY_SET;
-                for set in sets {
-                    let streamed = set.elements(machine, is_streamed)?;
-                    if is_streamed {
-                        elements.extend(streamed);
-                    } else {
-                        let set = machine.store.set_of(&streamed)?;
-                        union = machine.store.union(union, set)?;
+                if is_streamed {
+                    let mut elements = Vec::new();
+                    for set in sets {
+                        elements.extend(set.elements(machine, true)?);
                     }
+                    return Ok(elements);
                 }
-                Ok(if is_streamed {
-                    elements
-                } else {
-                    machine.store.set_elements(union).to_vec()
-                })
+                let mut union = EMPTY_SET;
+                // The sets whose union can wait, as no two of their elements fail to compare: from
+                // the first few's union to the set before the first that may.
+                let mut comparable = Vec::new();
+                let mut join = ShapeJoin::default();
+                for (index, set) in sets.into_iter().enumerate() {
+                    let elements = set.elements(machine, false)?;
+                    let set = machine.store.set_of(&elements)?;
+                    if index + 1 >= MANY_SETS && join.is_comparable() {
+                        if comparable.is_empty() {
+                            machine.store.join_shape(&mut join, union);
+                            comparable.push(union);
+                        }
+                        machine.store.join_shape(&mut join, set);
+                        if join.is_comparable() {
+                            comparable.push(set);
+                            continue;
+                        }
+                        union = machine.store.union_comparable(&comparable);
+                        comparable.clear();
+                    }
+                    union = machine.store.union(union, set)?;
+                }
+                if !comparable.is_empty() {
+                    union = machine.store.union_comparable(&comparable);
+                }
+                Ok(machine.store.set_elements(union).to_vec())
             }
             Lazy::Enumeration(elements) => {
                 let sorted = Self::sort_enumeration(machine, elements)?;
