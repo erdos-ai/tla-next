@@ -2664,6 +2664,15 @@ impl Store {
                 }
             }
         }
+        // An id among so few keys is its position, unless TLC compares the key, which fails.
+        if meta.kind == KIND_FUNCTION && meta.size as usize <= LINEAR_SIZE {
+            let (offset, size) = (meta.payload as usize, meta.size as usize);
+            if let Some(position) = position_of(self.words(offset, size), key)
+                && !self.comparison_can_fail(key)
+            {
+                return Ok(self.word(offset + size + position));
+            }
+        }
         if !is_function_kind(meta.kind) {
             return Err(Bail("applied a non-function"));
         }
