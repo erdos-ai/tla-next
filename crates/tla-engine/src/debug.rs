@@ -88,8 +88,13 @@ impl Live<'_, '_> {
         if store.mark_count() == marks {
             return show(store);
         }
-        let kept = self.snapshot.take().filter(|(count, _)| *count == marks);
-        let (_, snapshot) = kept.unwrap_or_else(|| (marks, store.snapshot_at(marks)));
+        let snapshot = match self.snapshot.take() {
+            Some((kept, mut snapshot)) => {
+                store.move_marks(&mut snapshot, kept, marks);
+                snapshot
+            }
+            None => store.snapshot_at(marks),
+        };
         let shown = show(&snapshot);
         self.snapshot.set(Some((marks, snapshot)));
         shown
@@ -180,8 +185,8 @@ pub(crate) enum Binding {
     Value(Id),
     Computed {
         eval: Eval,
-        /// Whether it may make a string, which it does by what texts the store holds by then.
-        makes_text: bool,
+        /// Whether its value may turn on the strings the store holds or ranks by then.
+        reads_texts: bool,
     },
 }
 
@@ -286,7 +291,7 @@ impl Machine<'_> {
                         matches!(
                             binding,
                             Binding::Computed {
-                                makes_text: true,
+                                reads_texts: true,
                                 ..
                             }
                         )

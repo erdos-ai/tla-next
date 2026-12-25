@@ -167,9 +167,12 @@ impl Compiler<'_> {
         context: &Context,
         inspection: Inspection,
     ) -> Option<Read> {
+        // It alone ranks a string the store holds already, which sorts otherwise from then on.
+        let ranks_texts =
+            (self.ir.builtins.iter()).any(|builtin| self.text(builtin.name) == "TLCModelValue");
         let computed = |eval| Read::Computed {
             eval,
-            makes_text: inspection.makes_text,
+            reads_texts: inspection.makes_text || ranks_texts,
         };
         if let Some(compiled) = argument.compiled.borrow()[usize::from(context.is_primed)].as_ref()
         {

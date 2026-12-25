@@ -137,22 +137,6 @@ pub trait Renderer {
     fn history(&self, draft: &Draft) -> Vec<(Frame, Evaluator)>;
 }
 
-struct Undrafted;
-
-impl Renderer for Undrafted {
-    fn frame(&self, _draft: &Draft) -> (Frame, Evaluator) {
-        unreachable!("a drafted frame without its renderer")
-    }
-
-    fn evaluator(&self, _draft: &Draft) -> Evaluator {
-        unreachable!("a drafted frame without its renderer")
-    }
-
-    fn history(&self, _draft: &Draft) -> Vec<(Frame, Evaluator)> {
-        unreachable!("a drafted history without its renderer")
-    }
-}
-
 impl StackEntry {
     fn rendered(frame: Frame, level: Option<usize>, evaluator: Option<Evaluator>) -> Self {
         StackEntry {
@@ -375,12 +359,6 @@ impl Debugger {
         }
     }
 
-    /// The checking thread enters `frame`, and halts there where a step or a breakpoint says to
-    /// (`TLCDebugger.pushFrame`, `haltExecution`).
-    pub fn push_frame(&self, frame: Frame) {
-        self.enter(StackEntry::rendered(frame, None, None), &Undrafted);
-    }
-
     pub fn anchor(&self, entering: bool) {
         let mut state = self.lock();
         if entering {
@@ -407,14 +385,10 @@ impl Debugger {
         self.lock().reset = None;
     }
 
+    /// The checking thread enters `frame`, and halts there where a step or a breakpoint says to
+    /// (`TLCDebugger.pushFrame`, `haltExecution`).
+    ///
     /// A state-level breakpoint's hit condition denotes the state's one-based trace level.
-    pub fn push_frame_with(&self, frame: Frame, level: Option<usize>, evaluator: Evaluator) {
-        let entry = StackEntry::rendered(frame, level, Some(evaluator));
-        self.enter(entry, &Undrafted);
-    }
-
-    /// [`Debugger::push_frame_with`] of a frame that may be rendered only where the thread halts
-    /// before it leaves the frame.
     pub fn enter_frame(
         &self,
         location: Arc<Location>,
@@ -552,12 +526,7 @@ impl Debugger {
     }
 
     /// The checking thread leaves the frame it entered last.
-    pub fn pop_frame(&self) {
-        self.pop_drafted(&Undrafted);
-    }
-
-    /// [`Debugger::pop_frame`] where frames or the history may still be drafts.
-    pub fn pop_drafted(&self, renderer: &dyn Renderer) {
+    pub fn leave_frame(&self, renderer: &dyn Renderer) {
         self.pop(self.lock(), renderer);
     }
 
@@ -575,25 +544,11 @@ impl Debugger {
     /// The checking thread found `frame` to be a violation of an invariant or an exception, and
     /// halts there where the front end asked it to (`pushExceptionFrame`,
     /// `markInvariantViolatedFrame`).
-    pub fn push_violation(&self, frame: Frame, is_invariant: bool) {
-        self.violation(frame, is_invariant, None, &Undrafted);
-    }
-
-    pub fn push_violation_with(
+    pub fn push_violation(
         &self,
         frame: Frame,
         is_invariant: bool,
         evaluator: Evaluator,
-        renderer: &dyn Renderer,
-    ) {
-        self.violation(frame, is_invariant, Some(evaluator), renderer);
-    }
-
-    fn violation(
-        &self,
-        frame: Frame,
-        is_invariant: bool,
-        evaluator: Option<Evaluator>,
         renderer: &dyn Renderer,
     ) {
         let mut state = self.lock();
@@ -603,7 +558,7 @@ impl Debugger {
         let level = state.stack.last().and_then(|entry| entry.level);
         state
             .stack
-            .push(StackEntry::rendered(frame, level, evaluator));
+            .push(StackEntry::rendered(frame, level, Some(evaluator)));
         if state.out.is_some() {
             send_event(
                 &mut state,

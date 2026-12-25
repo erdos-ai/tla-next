@@ -465,8 +465,8 @@ impl Session {
         frame.name = format!("({kind}) {}", frame.name);
         frame.exception = Some(message.to_owned());
         self.debugger
-            .push_violation_with(frame, is_invariant, evaluate, &rendering);
-        self.debugger.pop_drafted(&rendering);
+            .push_violation(frame, is_invariant, evaluate, &rendering);
+        self.debugger.leave_frame(&rendering);
     }
 
     fn at_level(&self, node: NodeId, level: Option<usize>) -> &Arc<Location> {
@@ -649,7 +649,7 @@ impl Observer for Session {
             .enter_frame(Arc::clone(at), level, self.content(live, draft), &rendering);
     }
     fn exit(&self, live: &Live<'_, '_>) {
-        self.debugger.pop_drafted(&Rendering {
+        self.debugger.leave_frame(&Rendering {
             session: self,
             live,
         });
@@ -739,7 +739,7 @@ impl Observer for Session {
         };
         self.debugger
             .enter_state(Arc::clone(at), level, self.content(live, draft), &rendering);
-        self.debugger.pop_drafted(&rendering);
+        self.debugger.leave_frame(&rendering);
     }
     fn anchor(&self, entering: bool) {
         self.debugger.anchor(entering);

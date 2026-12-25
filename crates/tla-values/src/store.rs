@@ -416,12 +416,20 @@ impl Store {
     /// ([`Store::mark_count`]), for a store that isn't an overlay.
     pub fn snapshot_at(&self, count: usize) -> Self {
         let mut snapshot = self.snapshot();
-        for &id in &self.marked[count.min(self.marked.len())..] {
-            if let Some(meta) = snapshot.meta.get_mut(id as usize) {
-                meta.flags &= !BUILT_AS_FUNCTION;
+        self.move_marks(&mut snapshot, self.mark_count(), count);
+        snapshot
+    }
+
+    /// Marks this store's snapshot, marked as at the count `from`, as at the count `to`.
+    pub fn move_marks(&self, snapshot: &mut Store, from: usize, to: usize) {
+        for &id in &self.marked[from.min(to)..from.max(to)] {
+            let flags = &mut snapshot.meta[id as usize].flags;
+            if from < to {
+                *flags |= BUILT_AS_FUNCTION;
+            } else {
+                *flags &= !BUILT_AS_FUNCTION;
             }
         }
-        snapshot
     }
 
     /// An overlay on a store, which interns what the store doesn't hold while the store doesn't
