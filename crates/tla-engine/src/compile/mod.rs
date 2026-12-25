@@ -7696,10 +7696,13 @@ impl<'a> Compiler<'a> {
         slot_end: u32,
         domain: Option<Member>,
     ) {
+        // Nothing sets the slot of warnings. Nor does anything set that of the registers, so a table
+        // of what reads one goes stale: this makes no definition gain such a table.
+        let reads_registers = key_slots.contains(&REGISTER_SLOT);
         let key_slots: Vec<u32> = key_slots
             .iter()
             .copied()
-            .filter(|&slot| slot != WARNING_SLOT)
+            .filter(|&slot| slot != WARNING_SLOT || reads_registers)
             .collect();
         let width = key_slots.len() + footprint.vars.len() + footprint.primes.len();
         // A recursive definition without parameters that reads no variable keys no table, nor
