@@ -1469,7 +1469,7 @@ impl<'p> Machine<'p> {
         inner: &Eval,
         plain: &Eval,
     ) -> Outcome<Id> {
-        if !self.tables[table].is_enabled() {
+        if !self.tables[table].is_enabled() || self.tables[table].is_resting() {
             return plain(self);
         }
         let mut read = [EMPTY; WIDTH];
@@ -1482,7 +1482,7 @@ impl<'p> Machine<'p> {
                 ThroughKey::Binding(index, is_computed) => {
                     match self.binding_key(index, is_computed) {
                         (UNKEYED, _) => {
-                            self.note_unkeyed(table, index);
+                            self.tables[table].note_idle();
                             return plain(self);
                         }
                         (EMPTY, _) => {
@@ -1501,13 +1501,20 @@ impl<'p> Machine<'p> {
         if unread != 0 {
             match self.read_in_order(table, keys, &mut read, &mut heights, unread) {
                 Some(0) => is_deep = heights.iter().any(|&height| height != 0),
-                Some(unread) => return self.evaluate_unread(table, keys, &mut read, unread, plain),
-                None => return plain(self),
+                Some(unread) => {
+                    self.tables[table].note_idle();
+                    return self.evaluate_unread(table, keys, &mut read, unread, plain);
+                }
+                None => {
+                    self.tables[table].note_idle();
+                    return plain(self);
+                }
             }
         }
         if is_deep {
             return self.lookup_deep(table, keys, &read, &heights, inner, plain);
         }
+        self.tables[table].note_keyed();
         let (known, height) = self.tables[table].find(&read);
         if known != EMPTY && height == 0 {
             if self.program.is_epoch_checked && inner(self)? != known {
@@ -1516,23 +1523,6 @@ impl<'p> Machine<'p> {
             return Ok(known);
         }
         self.lookup_further(table, &read, known, height, inner)
-    }
-
-    // One only this thread's store holds so far may key the table later.
-    fn note_unkeyed(&mut self, table: usize, index: u32) {
-        if self.bindings[index as usize].value == UNKEYED {
-            self.count_unkeyed(table);
-        }
-    }
-
-    fn count_unkeyed(&mut self, table: usize) {
-        let beside = match self.deep_tables.get(table) {
-            Some(&deep) if deep != 0 && self.tables[deep].is_enabled() => {
-                self.tables[deep].lookups()
-            }
-            _ => 0,
-        };
-        self.tables[table].note_unkeyed(beside);
     }
 
     #[inline(always)]
@@ -1569,12 +1559,12 @@ impl<'p> Machine<'p> {
     ) -> Outcome<Id> {
         let width = keys.len();
         if width == MAXIMUM_MEMO_WIDTH {
-            self.count_unkeyed(table);
+            self.tables[table].note_idle();
             return plain(self);
         }
         let deep = self.deep_table(table, width);
         if !self.tables[deep].is_enabled() {
-            self.count_unkeyed(table);
+            self.tables[table].note_idle();
             return plain(self);
         }
         let bound = keys
@@ -1583,9 +1573,10 @@ impl<'p> Machine<'p> {
             .filter(|(key, _)| matches!(key, ThroughKey::Binding(..)))
             .map(|(_, &height)| height);
         let Some(packed) = pack_heights(bound) else {
-            self.count_unkeyed(table);
+            self.tables[table].note_idle();
             return plain(self);
         };
+        self.tables[table].note_keyed();
         let mut whole = [EMPTY; MAXIMUM_MEMO_WIDTH];
         whole[..width].copy_from_slice(read);
         whole[width] = self.store.int(packed)?;
@@ -1644,10 +1635,7 @@ impl<'p> Machine<'p> {
                 unreachable!("only a name bound once is left unread");
             };
             (read[place], heights[place]) = match self.binding_key(index, true) {
-                (UNKEYED, _) => {
-                    self.note_unkeyed(table, index);
-                    return None;
-                }
+                (UNKEYED, _) => return None,
                 known => known,
             };
             unread &= !(1 << place);
