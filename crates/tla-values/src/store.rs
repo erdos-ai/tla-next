@@ -870,10 +870,6 @@ impl Store {
         self.meta(id).payload as u32
     }
 
-    pub fn hash_of(&self, id: Id) -> u32 {
-        self.meta(id).hash
-    }
-
     pub fn int_of(&self, id: Id) -> i32 {
         self.meta(id).payload
     }

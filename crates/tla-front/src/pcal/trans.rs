@@ -59,11 +59,6 @@ impl PcalSession {
         !self.params.no_old
     }
 
-    /// Whether the command line included -unixEOL.
-    pub fn uses_unix_eol(&self) -> bool {
-        self.params.unix_eol
-    }
-
     /// Whether trans writes the .cfg file.
     pub fn writes_config(&self) -> bool {
         !self.params.no_cfg

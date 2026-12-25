@@ -473,10 +473,6 @@ impl Debugger {
     /// The checking thread found `frame` to be a violation of an invariant or an exception, and
     /// halts there where the front end asked it to (`pushExceptionFrame`,
     /// `markInvariantViolatedFrame`).
-    pub fn push_violation(&self, frame: Frame, is_invariant: bool) {
-        self.violation(frame, is_invariant, None);
-    }
-
     pub fn push_violation_with(&self, frame: Frame, is_invariant: bool, evaluator: Evaluator) {
         self.violation(frame, is_invariant, Some(evaluator));
     }

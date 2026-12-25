@@ -644,14 +644,6 @@ impl PolynomialManager {
         &self.tables.get(monomial).degrees
     }
 
-    pub fn monomial_total_degree(&self, monomial: Monomial) -> u32 {
-        self.tables.get(monomial).total_degree
-    }
-
-    pub fn monomial_degree_of(&self, monomial: Monomial, variable: Var) -> u32 {
-        self.tables.get(monomial).degree_of(variable)
-    }
-
     pub fn mk_monomial(&mut self, vars: &[Var], degrees: &[u32]) -> Monomial {
         self.tables.mk_monomial(vars, degrees)
     }
@@ -830,31 +822,6 @@ impl PolynomialManager {
             key.push_str(&format!("{coeff}:{};", monomial.0));
         }
         key
-    }
-
-    pub fn polynomial_to_string(&self, polynomial: &Polynomial) -> String {
-        let terms = polynomial.terms();
-        if terms.ms.is_empty() {
-            return "0".to_string();
-        }
-        terms
-            .ms
-            .iter()
-            .enumerate()
-            .map(|(index, monomial)| {
-                let data = self.tables.get(*monomial);
-                let mut parts = vec![format!("{}", terms.as_[index])];
-                for (variable, degree) in data.vars.iter().zip(&data.degrees) {
-                    parts.push(if *degree == 1 {
-                        format!("x{variable}")
-                    } else {
-                        format!("x{variable}^{degree}")
-                    });
-                }
-                parts.join("*")
-            })
-            .collect::<Vec<_>>()
-            .join(" + ")
     }
 
     fn addmul(
