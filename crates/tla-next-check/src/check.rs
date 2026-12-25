@@ -39,9 +39,9 @@ use crate::summary::{
 use crate::te_spec::{self, TraceSpec};
 use crate::time::format_duration;
 use crate::trace::{
-    PostconditionRun, Postconditions, PrintedState, PrintedTrace, TraceChecks,
-    check_postconditions, format_texts, format_variables, get_diff_text, print_possible_counts,
-    rebuild_accepted, rebuild_continued, rebuild_trace,
+    PostconditionRun, Postconditions, PrintedState, PrintedTrace, TraceChecks, Writing,
+    check_postconditions, format_variables, get_diff_text, print_possible_counts, rebuild_accepted,
+    rebuild_continued, rebuild_trace,
 };
 use crate::xml_exporter::run_xml_exporter;
 use tla_front::TlcVersion;
@@ -749,7 +749,7 @@ pub(crate) struct Relay<'ir> {
     dotted: Option<Result<(String, bool), &'static str>>,
     ir: &'ir tla_ir::Ir,
     is_tool: bool,
-    is_plain: bool,
+    writing: Writing,
     workers: usize,
     properties: &'ir [String],
     startup_messages: Vec<StartupMessage>,
@@ -768,7 +768,7 @@ impl<'ir> Relay<'ir> {
         sender: mpsc::Sender<Event>,
         ir: &'ir tla_ir::Ir,
         is_tool: bool,
-        is_plain: bool,
+        writing: Writing,
         workers: usize,
         properties: &'ir [String],
         startup_messages: Vec<StartupMessage>,
@@ -797,7 +797,7 @@ impl<'ir> Relay<'ir> {
             dotted: None,
             ir,
             is_tool,
-            is_plain,
+            writing,
             workers,
             properties,
             startup_messages,
@@ -948,7 +948,11 @@ impl Reporter for Relay<'_> {
                             .map(|&id| tla_trace::from_store(continued.store, id))
                             .collect::<Result<Vec<_>, _>>()
                             .map(|values| {
-                                crate::trace::get_state_variables(ir, &values, self.is_plain)
+                                crate::trace::get_state_variables(
+                                    ir,
+                                    &values,
+                                    self.writing.is_plain,
+                                )
                             })
                     })
                     .collect::<Result<Vec<_>, _>>()
@@ -974,7 +978,7 @@ impl Reporter for Relay<'_> {
             return;
         }
         let report = headline.map_err(String::from).and_then(|headline| {
-            let trace = rebuild_continued(ir, &continued, &kind, self.is_tool, self.is_plain)?;
+            let trace = rebuild_continued(ir, &continued, &kind, self.writing)?;
             let labels = trace_labels(ir, &trace)?
                 .into_iter()
                 .map(String::from)
@@ -1477,7 +1481,7 @@ impl Reporter for Relay<'_> {
         let [tla_engine::search::DotWrite::Initial { state, .. }] = &log.writes[..] else {
             return Err("a snapshot before the first initial state");
         };
-        let state = format_dot_state(self.ir, store, state)?;
+        let state = DumpTexts::new(self.ir, store, 1).format_dot_state(state)?;
         let graph = crate::dot::format(log, &options, &[], &mut |_| Ok(state.clone()))?;
         let (written, reply) = mpsc::channel();
         let _ = self.sender.send(Event::InitialSnapshot {
@@ -1502,8 +1506,9 @@ impl Reporter for Relay<'_> {
             .iter()
             .map(|action| ir.texts[action.name as usize].to_string())
             .collect();
+        let mut texts = DumpTexts::new(ir, store, log.writes.len());
         let dotted = crate::dot::format(log, &options, &names, &mut |state| {
-            format_dot_state(ir, store, state)
+            texts.format_dot_state(state)
         });
         if let Ok(text) = &dotted {
             let _ = self.sender.send(Event::Dumped(text.clone()));
@@ -1523,21 +1528,15 @@ impl Reporter for Relay<'_> {
             return;
         }
         let mut text = String::new();
+        let mut texts = DumpTexts::new(ir, store, states.len() / width);
+        let eol = self.dump_line_end;
         let written = states
             .chunks(width)
             .enumerate()
             .try_for_each(|(index, state)| {
-                let texts = state
-                    .iter()
-                    .map(|&id| get_dumped_text(store, id))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or("dumping a value whose text depends on how TLC built it")?;
-                text.push_str(&format!(
-                    "State {}:{eol}{}{eol}",
-                    index + 1,
-                    format_texts(ir, &texts),
-                    eol = self.dump_line_end
-                ));
+                text.push_str(&format!("State {}:{eol}", index + 1));
+                texts.write_state(state, &mut text)?;
+                text.push_str(eol);
                 if text.len() >= DUMP_PART_BYTES {
                     let _ = self.sender.send(Event::Dumped(std::mem::take(&mut text)));
                 }
@@ -1550,24 +1549,106 @@ impl Reporter for Relay<'_> {
     }
 }
 
-fn format_dot_state(ir: &tla_ir::Ir, store: &Store, state: &[Id]) -> Result<String, &'static str> {
-    if state.len() != ir.variables.len() {
-        return Err("-dump dot of states other than the variables' values");
+/// The states of one dump as TLC prints them.
+struct DumpTexts<'a> {
+    names: Vec<(usize, String)>,
+    values: DumpedValues<'a>,
+}
+
+impl<'a> DumpTexts<'a> {
+    fn new(ir: &tla_ir::Ir, store: &'a Store, state_count: usize) -> DumpTexts<'a> {
+        let conjunct = if ir.tlc_order.len() > 1 { "/\\ " } else { "" };
+        let names = ir
+            .tlc_order
+            .iter()
+            .map(|&position| {
+                let name = &ir.texts[ir.variables[position as usize] as usize];
+                (position as usize, format!("{conjunct}{name} = "))
+            })
+            .collect();
+        DumpTexts {
+            values: DumpedValues::new(store, state_count * ir.variables.len(), 1 << 24),
+            names,
+        }
     }
-    let texts = state
-        .iter()
-        .map(|&id| get_dumped_text(store, id))
-        .collect::<Option<Vec<_>>>()
-        .ok_or("dumping a value whose text depends on how TLC built it")?;
-    Ok(format_texts(ir, &texts))
+
+    fn write_state(&mut self, state: &[Id], text: &mut String) -> Result<(), &'static str> {
+        for (position, name) in &self.names {
+            text.push_str(name);
+            self.values
+                .write(state[*position], text)
+                .ok_or("dumping a value whose text depends on how TLC built it")?;
+            text.push('\n');
+        }
+        Ok(())
+    }
+
+    fn format_dot_state(&mut self, state: &[Id]) -> Result<String, &'static str> {
+        if state.len() != self.names.len() {
+            return Err("-dump dot of states other than the variables' values");
+        }
+        let mut text = String::new();
+        self.write_state(state, &mut text)?;
+        Ok(text)
+    }
+}
+
+/// The texts of the ids written last, at most `most_bytes` of them: what an id of a store holds
+/// never changes, and few distinct values recur through many states.
+struct DumpedValues<'a> {
+    store: &'a Store,
+    kept: Vec<Option<(Id, String)>>,
+    kept_bytes: usize,
+    most_bytes: usize,
+}
+
+impl<'a> DumpedValues<'a> {
+    const MOST_SLOTS: usize = 1 << 16;
+
+    /// For writing `count` values.
+    fn new(store: &'a Store, count: usize, most_bytes: usize) -> DumpedValues<'a> {
+        let slots = count.min(store.value_count()).clamp(1, Self::MOST_SLOTS);
+        DumpedValues {
+            store,
+            kept: vec![None; slots],
+            kept_bytes: 0,
+            most_bytes,
+        }
+    }
+
+    fn write(&mut self, id: Id, text: &mut String) -> Option<()> {
+        let slot = id as usize % self.kept.len();
+        if let Some((kept, printed)) = &self.kept[slot]
+            && *kept == id
+        {
+            text.push_str(printed);
+            return Some(());
+        }
+        let printed = get_dumped_text(self.store, id)?;
+        text.push_str(&printed);
+        if printed.len() > self.most_bytes {
+            return Some(());
+        }
+        if self.kept_bytes + printed.len() > self.most_bytes {
+            self.kept.fill(None);
+            self.kept_bytes = 0;
+        }
+        self.kept_bytes += printed.len();
+        if let Some((_, replaced)) = self.kept[slot].replace((id, printed)) {
+            self.kept_bytes -= replaced.len();
+        }
+        Some(())
+    }
 }
 
 fn get_dumped_text(store: &Store, id: Id) -> Option<String> {
     let mut text = Vec::new();
     is_printable_normalized(store, id)
         .then(|| write_value(store, id, &mut text).ok())
-        .flatten()
-        .and_then(|()| String::from_utf16(&text).ok())
+        .flatten()?;
+    char::decode_utf16(text.iter().copied())
+        .all(|unit| unit.is_ok())
+        .then(|| pretty_print(&text))
 }
 
 fn decline_dot(ir: &tla_ir::Ir, dot: &DotOptions) -> Option<&'static str> {
@@ -2817,7 +2898,7 @@ fn check_spec(
             "-inv of an expression that fails to parse, with a configuration failure TLC may report after it",
         );
     }
-    let front = match read_result {
+    let mut front = match read_result {
         Ok(Read::Model(front)) => front,
         // Where the root module SANY accepted fails with the invariants' definitions, they fail
         // as TLC parses them in their own module, which the binary doesn't word.
@@ -2853,7 +2934,8 @@ fn check_spec(
     if let Some(is_drawn) = load_trace_drawn {
         dumps.set_drawn(is_drawn);
     }
-    let mut ir = match tla_ir::decode(&front.ir) {
+    let decoded = front.decoded.take();
+    let mut ir = match decoded.map_or_else(|| tla_ir::decode(&front.ir), |ir| Ok(*ir)) {
         Ok(ir) => ir,
         Err(error) => {
             return report_not_native(printer, &format!("the engine IR doesn't decode: {error}"));
@@ -3281,6 +3363,17 @@ fn check_spec(
     {
         return report_not_native(printer, "coverage of a repeated constraint");
     }
+    // The search ends in this decline however it goes, but for a debugger's, which steps through
+    // it first.
+    if args.has("-coverage")
+        && dfid.is_none()
+        && simulation.is_none()
+        && !args.distributed
+        && !args.has("-debugger")
+        && let Err(why) = tla_trace::decline_coverage(&ir)
+    {
+        return report_not_native(printer, &format!("coverage: {}", why.0));
+    }
     let ir = Arc::new(ir);
     let (_debug_server, session) = match args.get("-debugger") {
         None => (None, None),
@@ -3593,7 +3686,7 @@ fn check_spec(
         settings.distributed = Some(server);
     }
     let is_tool = printer.is_tool;
-    let is_plain = printer.host.is_plain();
+    let writing = Writing::new(printer);
     // How many initial states TLC generated, which TLCGet("stats") reports.
     let mut initial_generated = 0;
     let mut is_recovered = false;
@@ -3626,7 +3719,7 @@ fn check_spec(
                 sender,
                 ir,
                 is_tool,
-                is_plain,
+                writing,
                 workers,
                 properties,
                 front.startup_messages,
@@ -4191,6 +4284,13 @@ fn check_spec(
         );
     }
     if args.has("-coverage") {
+        let cut = printer
+            .host
+            .get_variable("TLA_NEXT_TEST_COVERAGE_CUT")
+            .and_then(|seconds| seconds.parse().ok())
+            .map_or(coverage::CUT, Duration::from_secs)
+            .min(coverage::get_first_report(args));
+        let is_late = || start.elapsed() > cut;
         let directories: Vec<&Path> = directories.iter().map(Path::new).collect();
         let report = if dfid.is_some() {
             coverage::compute_dfid(
@@ -4210,28 +4310,20 @@ fn check_spec(
                 &directories,
                 args.has("-fp").then_some(fingerprint_index),
                 invariants.len(),
+                &is_late,
             )
         };
         match report {
             Ok(messages) => printer.coverage = Some(messages),
             Err(why) => return report_not_native(printer, &why),
         }
-        let cut = printer
-            .host
-            .get_variable("TLA_NEXT_TEST_COVERAGE_CUT")
-            .and_then(|seconds| seconds.parse().ok())
-            .map_or(coverage::CUT, Duration::from_secs)
-            .min(coverage::get_first_report(args));
         if printer
             .coverage
             .as_ref()
             .is_some_and(|messages| !messages.is_empty())
-            && start.elapsed() > cut
+            && is_late()
         {
-            return report_not_native(
-                printer,
-                "coverage of a run TLC may report on part way or take more than 5 minutes over",
-            );
+            return report_not_native(printer, coverage::PAST_CUT);
         }
     }
     let (counts, mut fingerprints) = match outcome {
@@ -5800,13 +5892,7 @@ pub(crate) fn print_violation(
         run: checked,
         ..checks
     };
-    let trace = match rebuild_trace(
-        ir,
-        violation,
-        checks,
-        printer.is_tool,
-        printer.host.is_plain(),
-    ) {
+    let trace = match rebuild_trace(ir, violation, checks, Writing::new(printer)) {
         Ok(trace) => trace,
         Err(reason) => return Ok(report_not_native(printer, &reason)),
     };
@@ -5840,13 +5926,7 @@ pub(crate) fn print_violation(
             if checked.is_some() || !checks.dumps.is_empty() {
                 return Err("a postcondition after a stop that violates a temporal property");
             }
-            match rebuild_accepted(
-                ir,
-                violation,
-                accepted,
-                printer.is_tool,
-                printer.host.is_plain(),
-            ) {
+            match rebuild_accepted(ir, violation, accepted, Writing::new(printer)) {
                 Ok(trace) => Some((trace, properties_headline(ir, &accepted.violated))),
                 Err(reason) => return Ok(report_not_native(printer, &reason)),
             }
@@ -6683,11 +6763,11 @@ fn print_states(
                 ),
             )
             .ok_or(DIFF_UNKNOWN)?;
-            printer.state_text(position + 1, label, &text, state.variables.clone());
+            printer.state_text(position + 1, label, &text, &state.variables);
         } else if let Some(text) = &state.view {
-            printer.state_text(position + 1, label, text, state.variables.clone());
+            printer.state_text(position + 1, label, text, &state.variables);
         } else {
-            printer.state(position + 1, label, state.variables.clone());
+            printer.state(position + 1, label, &state.variables);
         }
         printer
             .recorded_trace
@@ -7200,6 +7280,59 @@ mod tests {
     #[test]
     fn knows_the_package_version() {
         assert!(package_version().split('.').count() == 3);
+    }
+
+    #[test]
+    fn dumps_a_repeated_value_as_it_dumps_it_alone() {
+        let mut store = Store::new();
+        let mut ids = Vec::new();
+        for value in 0..400i64 {
+            let elements: Vec<Id> = (0..value % 40)
+                .map(|index| store.int(value * 100 + index * 7).expect("an integer"))
+                .collect();
+            ids.extend(elements.first());
+            ids.push(store.set_of(&elements).expect("a set"));
+            // An interval or a set of its elements, which TLC prints differently.
+            let pair = [value, value + 1].map(|value| store.int(value).expect("an integer"));
+            ids.push(store.set_of(&pair).expect("a set"));
+        }
+        // The second value of a slot replaces the first.
+        while store.value_count() <= DumpedValues::MOST_SLOTS + 1000 {
+            let value = store.value_count() as i64 + 1_000_000;
+            ids.push(store.int(value).expect("an integer"));
+        }
+        let mut order: Vec<Id> = ids.iter().step_by(37).copied().collect();
+        order.extend(ids.iter().take(2000));
+        order.extend_from_within(..);
+        order.extend(ids.iter().rev().take(2000));
+        order.extend_from_within(..);
+        for (count, most_bytes) in [
+            (order.len(), 0),
+            (order.len(), 100),
+            (usize::MAX, 5000),
+            (usize::MAX, 1 << 24),
+            (1, 1 << 24),
+            (0, 1 << 24),
+        ] {
+            let mut values = DumpedValues::new(&store, count, most_bytes);
+            for &id in &order {
+                let mut text = String::from("x = ");
+                let is_written = values.write(id, &mut text).is_some();
+                let expected = get_dumped_text(&store, id);
+                assert_eq!(is_written, expected.is_some());
+                if let Some(expected) = expected {
+                    assert_eq!(text, format!("x = {expected}"));
+                }
+                let kept: usize = values
+                    .kept
+                    .iter()
+                    .flatten()
+                    .map(|(_, text)| text.len())
+                    .sum();
+                assert_eq!(kept, values.kept_bytes);
+                assert!(kept <= most_bytes);
+            }
+        }
     }
 
     struct Quiet;

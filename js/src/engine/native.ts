@@ -1,11 +1,11 @@
-import type { CheckProgress, CheckStatus } from "../check-result";
-import type { NativeParseConfig } from "../config";
-import { EngineUnavailableError, type SanyError } from "../errors";
-import type { NativeParseModule } from "../parser";
-import type { ProofObligation } from "../prover/prove";
-import type { TlapmResult } from "../prover/tlapm/tlapm";
-import { getEngineAddon, getEngineWasm } from "./settings";
-import { instantiateBrowserEngine, instantiateEngine } from "./wasm";
+import type { CheckProgress, CheckStatus } from "../check-result.js";
+import type { NativeParseConfig } from "../config.js";
+import { EngineUnavailableError, type SanyError } from "../errors.js";
+import type { NativeParseModule } from "../parser.js";
+import type { ProofObligation } from "../prover/prove.js";
+import type { TlapmResult } from "../prover/tlapm/tlapm.js";
+import { getEngineAddon, getEngineWasm } from "./settings.js";
+import { instantiateBrowserEngine, instantiateEngine } from "./wasm.js";
 
 export type NativeFileOperation =
   | [kind: "mkdir", path: string]

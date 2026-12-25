@@ -382,29 +382,23 @@ impl<'o> Printer<'o> {
         }
     }
 
-    pub fn state(&mut self, position: usize, label: &str, variables: Vec<Variable>) {
+    pub fn state(&mut self, position: usize, label: &str, variables: &[Variable]) {
         self.print(
             STATE_PRINT_2,
             Level::State,
-            &format!("{position}: <{label}>\n{}", format_variables(&variables)),
+            &format!("{position}: <{label}>\n{}", format_variables(variables)),
         );
         if let Some(reported) = self.outcome.violations.last_mut() {
             reported.states.push(ReportedState {
                 label: label.to_string(),
-                variables,
+                variables: variables.to_vec(),
             });
         }
     }
 
     /// A state of a trace as -difftrace prints it: `text` holds only the variables that changed
     /// (`TLCStateMut.toString(TLCState)`), while the outcome records every variable.
-    pub fn state_text(
-        &mut self,
-        position: usize,
-        label: &str,
-        text: &str,
-        variables: Vec<Variable>,
-    ) {
+    pub fn state_text(&mut self, position: usize, label: &str, text: &str, variables: &[Variable]) {
         self.print(
             STATE_PRINT_2,
             Level::State,
@@ -413,7 +407,7 @@ impl<'o> Printer<'o> {
         if let Some(reported) = self.outcome.violations.last_mut() {
             reported.states.push(ReportedState {
                 label: label.to_string(),
-                variables,
+                variables: variables.to_vec(),
             });
         }
     }

@@ -380,7 +380,8 @@ fn hashtable_order(sem: &Sem, defs: &[DefId]) -> Vec<DefId> {
     let mut table: Vec<Vec<(i32, DefId)>> = vec![Vec::new(); capacity];
     for (count, &def) in defs.iter().enumerate() {
         let hash = java_hash(sem.text(sem.def(def).name));
-        if count as f64 >= capacity as f64 * 0.75 {
+        // Hashtable truncates its threshold: 8 of 11 buckets.
+        if count >= capacity * 3 / 4 {
             let new_capacity = capacity * 2 + 1;
             let mut new_table: Vec<Vec<(i32, DefId)>> = vec![Vec::new(); new_capacity];
             for bucket in table.iter().rev() {

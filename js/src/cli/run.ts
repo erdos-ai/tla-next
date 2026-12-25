@@ -17,10 +17,10 @@ import {
   type NativeAddon,
   type NativeFileOperation,
   withReadyEngine,
-} from "../engine/native";
-import { getEngineAddon } from "../engine/settings";
-import { EngineUnavailableError } from "../errors";
-import { fileReaders, getMachine } from "./shared";
+} from "../engine/native.js";
+import { getEngineAddon } from "../engine/settings.js";
+import { EngineUnavailableError } from "../errors.js";
+import { fileReaders, getMachine } from "./shared.js";
 
 const applyFileOperation = (operation: NativeFileOperation) => {
   switch (operation[0]) {

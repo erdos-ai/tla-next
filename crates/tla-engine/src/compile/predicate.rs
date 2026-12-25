@@ -382,19 +382,27 @@ impl Reject {
     }
 
     pub(crate) fn of(predicate: &Predicate, bound: u32) -> Option<Reject> {
-        match predicate {
-            Predicate::And(operands) => {
-                Self::from_equality(operands.first()?, bound, operands.len() == 1)
-            }
-            predicate => Self::from_equality(predicate, bound, true),
-        }
+        let (first, is_alone) = Self::leading(predicate);
+        Self::from_equality(first, bound, is_alone)
     }
 
     pub(crate) fn of_forall(predicate: &Predicate, bound: u32) -> Option<Reject> {
         match predicate {
-            Predicate::Implies(left, _) => Self::from_equality(left, bound, false),
+            Predicate::Implies(left, _) => Self::from_equality(Self::leading(left).0, bound, false),
             _ => None,
         }
+    }
+
+    // The first test a predicate makes, before any other conjunct, and whether it is the only one.
+    fn leading(mut predicate: &Predicate) -> (&Predicate, bool) {
+        let mut is_alone = true;
+        while let Predicate::And(operands) = predicate
+            && let Some(first) = operands.first()
+        {
+            is_alone &= operands.len() == 1;
+            predicate = first;
+        }
+        (predicate, is_alone)
     }
 
     #[inline(always)]
@@ -511,6 +519,41 @@ mod tests {
         for (element, is_rejected) in elements {
             assert_eq!(reject.rejects(&machine, element), is_rejected, "{element}");
         }
+    }
+
+    #[test]
+    fn finds_the_leading_test_of_a_nested_conjunction() {
+        let mut store = Store::new();
+        store.reset(std::iter::empty::<&[u16]>());
+        let constant = store.str(&units("phase1a"));
+        let nested = |store: &mut Store| {
+            Predicate::And(vec![
+                type_test(store, constant),
+                Predicate::Eval {
+                    eval: eval(|_| Err(Bail("evaluated past the leading test"))),
+                    is_checked: true,
+                },
+            ])
+        };
+        let reject = Reject::of(&nested(&mut store), 0).expect("a leading field test");
+        assert!(!reject.is_exact());
+        let implied = |left: Predicate| {
+            Predicate::Implies(
+                Box::new(left),
+                Box::new(Predicate::Eval {
+                    eval: eval(|_| Ok(tla_values::store::TRUE)),
+                    is_checked: true,
+                }),
+            )
+        };
+        for left in [type_test(&mut store, constant), nested(&mut store)] {
+            let predicate = implied(left);
+            assert!(Reject::of(&predicate, 0).is_none());
+            let reject = Reject::of_forall(&predicate, 0).expect("a leading field test");
+            assert!(!reject.is_exact());
+            assert!(Reject::of_forall(&predicate, 1).is_none());
+        }
+        assert!(Reject::of_forall(&type_test(&mut store, constant), 0).is_none());
     }
 
     #[test]

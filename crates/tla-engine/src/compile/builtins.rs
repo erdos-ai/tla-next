@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use tla_ir::{Bound, Builtin, EvaluatedDefinition, Index, NodeId, NodeKind, Pattern, Resolution};
+use tla_values::combinations::Combinations;
 use tla_values::json;
 use tla_values::print::{Construction, is_printable, write_constructed};
 use tla_values::store::{
@@ -258,6 +259,16 @@ pub(crate) fn power_set(machine: &mut Machine<'_>, set: Id) -> Outcome<Id> {
     }
     let elements = machine.store.set_elements(set).to_vec();
     let mut subsets = Vec::with_capacity(1 << size);
+    if machine.store.is_set_comparable(set) {
+        let mut chosen = Vec::with_capacity(elements.len());
+        let mut combinations = Combinations::new(elements.len());
+        while let Some(positions) = combinations.advance() {
+            chosen.clear();
+            chosen.extend(positions.iter().map(|&position| elements[position]));
+            subsets.push(machine.store.set_of_sorted(&chosen));
+        }
+        return Ok(machine.store.set_of_sorted(&subsets));
+    }
     for mask in 0..1u32 << size {
         let subset: Vec<Id> = (0..size)
             .filter(|index| mask & (1 << index) != 0)
@@ -4885,7 +4896,7 @@ impl Compiler<'_> {
                         cached.with_eval(eval(move |machine| {
                             let value = element(machine)?;
                             let function = function(machine)?;
-                            match machine.store.find_in_domain(function, value) {
+                            match machine.store.search_domain(function, value) {
                                 Some(found) => Ok(bool_id(found == is_in)),
                                 None => through_table(machine),
                             }
@@ -5093,6 +5104,9 @@ impl Compiler<'_> {
                     &outer,
                     |machine, sets| {
                         let sets = expect_set(machine, sets, "expected a set")?;
+                        if let Some(union) = machine.store.union_of(sets) {
+                            return Ok(union);
+                        }
                         let mut result = EMPTY_SET;
                         for index in 0..machine.store.size_of(sets) {
                             let set = expect_set(
@@ -5256,6 +5270,9 @@ impl Compiler<'_> {
                         }
                         if !is_function_kind(machine.store.kind_of(function)) {
                             return Err(Bail("DOMAIN of a non-function"));
+                        }
+                        if let Some(found) = machine.store.search_domain(function, element) {
+                            return Ok(found);
                         }
                         let domain = machine.store.domain_of(function);
                         machine.store.is_member(element, domain)
@@ -6350,6 +6367,16 @@ impl Compiler<'_> {
             are_elements_in_order: left.are_elements_in_order && right.are_elements_in_order,
             are_elements_of_elements_in_order: left.are_elements_of_elements_in_order
                 && right.are_elements_of_elements_in_order,
+            // TLC takes a difference's elements from its left set, and an intersection's too
+            // unless only its right one is Reducible.
+            are_elements_tuples: match name {
+                "\\cup" => left.are_elements_tuples && right.are_elements_tuples,
+                "\\cap" => {
+                    left.are_elements_tuples
+                        && (right.are_elements_tuples || is_reducible(right) == Some(false))
+                }
+                _ => left.are_elements_tuples,
+            },
             is_reference_exact: reference.is_some()
                 && [left, right]
                     .iter()
@@ -6655,6 +6682,12 @@ fn combine_functions(machine: &mut Machine<'_>, left: Id, right: Id) -> Outcome<
         || !is_function_kind(machine.store.kind_of(right))
     {
         return Err(Bail("@@ of non-functions"));
+    }
+    if let Some(function) = machine
+        .store
+        .merge_functions(left, right, |_, kept, _| Ok(kept))?
+    {
+        return Ok(machine.store.mark_built_as_function(function));
     }
     let mut keys = Vec::new();
     let mut values = Vec::new();

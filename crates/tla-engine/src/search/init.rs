@@ -25,17 +25,17 @@ struct Found {
     runs: Vec<(Vec<Step>, usize)>,
 }
 
-/// Whether a state holds a function the engine keeps lazy, which no state may hold.
-fn holds_lazy(machine: &Machine<'_>, context: &EngineContext, is_lambda: bool) -> bool {
-    machine
-        .current()
-        .iter()
-        .any(|&value| machine.store.is_kept_lazy(value))
-        || (is_lambda || context.view.is_some())
-            && machine
-                .current()
-                .iter()
-                .any(|&value| machine.store.holds_lazy_function(value))
+/// Whether a state holds a function the engine keeps lazy, which no state may hold, or, where
+/// fingerprinting the state wouldn't refuse it, anything else TLC can't fingerprint.
+pub(super) fn holds_lazy(machine: &Machine<'_>, context: &EngineContext, is_lambda: bool) -> bool {
+    let is_any_refused = is_lambda || context.view.is_some();
+    machine.current().iter().any(|&value| {
+        if is_any_refused {
+            machine.store.holds_lazy_function(value)
+        } else {
+            machine.store.is_kept_lazy(value)
+        }
+    })
 }
 
 /// The fingerprint of the current state, or of its key: its least permutation under SYMMETRY, or

@@ -49,6 +49,7 @@ pub(crate) struct DebugSites {
 pub struct EngineContext {
     pub(crate) debug_sites: Option<DebugSites>,
     pub width: usize,
+    pub live: tla_live::Formula,
     /// Whether the search reads TLC's diameter, which the native checker doesn't follow: it
     /// stops once TLC has started, as an assumption may stop TLC first.
     pub is_diameter_searched: bool,
@@ -96,6 +97,9 @@ pub struct EngineContext {
     /// Whether an atom sets or reads TLC's registers, which the search then answers as TLC
     /// evaluates it.
     pub is_live_registered: bool,
+    /// Whether an atom reads what the search keeps, such as TLCGet("level") or
+    /// TLCGet("generated"), which is not the same at every check of a state.
+    pub is_live_search_read: bool,
     /// Whether each atom reads TLCGet("diameter").
     pub diameter_atoms: Vec<bool>,
     /// Whether each atom reads TLCGet("level").
@@ -1909,6 +1913,7 @@ impl EngineContext {
         };
         let is_live_printing = compiled.iter().any(|atom| atom.is_printing);
         let is_live_registered = compiled.iter().any(|atom| atom.uses_registers);
+        let is_live_search_read = compiled.iter().any(|atom| atom.reads_search);
         let diameter_atoms = compiled.iter().map(|atom| atom.reads_diameter).collect();
         let level_atoms = compiled
             .iter()
@@ -1965,8 +1970,10 @@ impl EngineContext {
             initial_predicates,
             view,
             atoms,
+            live: tla_live::Formula::new(crate::search::to_terms(&model.live_formula)),
             is_live_printing,
             is_live_registered,
+            is_live_search_read,
             diameter_atoms,
             level_atoms,
             repeatable_atoms,
@@ -2043,6 +2050,7 @@ struct CompiledAtom {
     is_printing: bool,
     reads_diameter: bool,
     uses_registers: bool,
+    reads_search: bool,
     is_repeatable: bool,
 }
 
@@ -2164,13 +2172,15 @@ fn compile_atom(
     let mut is_printing = false;
     let mut reads_diameter = false;
     let mut uses_registers = false;
+    let mut reads_search = false;
     let mut is_repeatable = false;
     let compiled = match &atom.kind {
         AtomKind::State => compile_live(compiler, atom.expression, scope).map(|compiled| {
             is_printing = compiled.is_printing();
             reads_diameter = compiled.reads_diameter();
             uses_registers = compiled.uses_registers();
-            is_repeatable = !compiled.reads_search();
+            reads_search = compiled.reads_search();
+            is_repeatable = !reads_search;
             if compiled.reads_level() {
                 Atom::LevelState(compiled.eval)
             } else {
@@ -2195,6 +2205,8 @@ fn compile_atom(
                 action.reads_diameter() || subscript.as_ref().is_some_and(Compiled::reads_diameter);
             uses_registers =
                 action.uses_registers() || subscript.as_ref().is_some_and(Compiled::uses_registers);
+            reads_search =
+                action.reads_search() || subscript.as_ref().is_some_and(Compiled::reads_search);
             if action.reads_level() {
                 return Ok(Atom::LevelAction {
                     action: action.eval,
@@ -2218,6 +2230,7 @@ fn compile_atom(
         AtomKind::Enabled { actions } => {
             let outer = std::mem::replace(&mut compiler.is_unchanged_warning, false);
             let compiled_run = compiler.compile_enabled_in_scope(atom.expression, scope);
+            reads_search = matches!(&compiled_run, Ok(Some(compiled)) if compiled.reads_search());
             // TLC's ENABLED warns of an UNCHANGED variable its action changed
             // (`enabledUnchangedImpl`), where the search's steps, whatever their answer, may not
             // have (`processUnchangedImplVar` meets the conjuncts otherwise), so an ENABLED whose
@@ -2270,6 +2283,7 @@ fn compile_atom(
         is_printing,
         reads_diameter,
         uses_registers,
+        reads_search,
         is_repeatable,
     }
 }

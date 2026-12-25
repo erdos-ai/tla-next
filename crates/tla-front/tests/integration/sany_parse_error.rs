@@ -1,4 +1,5 @@
 use tla_front::TlcVersion;
+use tla_front::parser::parse_sany_module;
 use tla_front::sany_parse_error::{get_sany_174_lexical_error, get_sany_parse_error};
 
 fn parse_error(source: &str) -> Option<String> {
@@ -636,4 +637,100 @@ fn reports_the_parse_error_before_a_lexical_error_in_a_token_the_parser_never_re
 fn reports_nothing_for_a_module_whose_error_sany_finds_after_parsing() {
     let source = "---- MODULE Infix ----\nVARIABLE x\nOp == x @@ x\n====\n";
     assert_eq!(parse_error(source), None);
+}
+
+#[test]
+fn the_parser_rejects_the_bracketed_forms_that_sany_rejects() {
+    let rejected = [
+        "{<<1, 2>> \\in S}",
+        "{<<1, 2>> \\in S : TRUE}",
+        "{<<a, <<b>> >> \\in S}",
+        "{<<a, b>>[1] \\in S : c \\in S}",
+        "{1 \\in S : c \\in S}",
+        "<<{<<a>>_v}, 1>> \\in S",
+        "{a, b \\in S}",
+        "{S, a \\in S, 1}",
+        "f[a \\in S]",
+        "f[a, b \\in S]",
+        "f[<<1, 2>> \\in S]",
+        "[<<1, 2>> \\in S]_a",
+        "1\nh[a \\in [b]_c] == 1",
+        "1\nh[a \\in {<<b>>, [b]_c}] == 1",
+        "1\nh[<<a>>, b \\in S] == 1",
+        "[a \\in S, <<b>>, c \\in S |-> 1]",
+        "{1 : a, <<b>> \\in S}",
+        "\\A a \\in S, <<b>>, c \\in S : TRUE",
+        "1\nTHEOREM TRUE BY DEF -.\nq == 1",
+        "1\nUSE DEF I!~\nq == 1",
+        "f +\n-. p == 1",
+        "1\nASSUME -.p == TRUE",
+        "/\\ r.\n k = 1\n     /\\ a",
+        "1\n\"LOCAL\" y == 42",
+        "1\n----\n MODULE In ----\n====",
+        "1\n---- MODULE In ----\n====\n====\n` \"x",
+    ];
+    for text in rejected {
+        let source = format!("---- MODULE M ----\nx == {text}\n====\n");
+        assert!(parse_error(&source).is_some(), "SANY accepts {text}");
+        assert!(
+            parse_sany_module(&source, None, TlcVersion::Master).is_err(),
+            "the parser accepts {text}"
+        );
+    }
+
+    let tokens: Vec<&str> = "<< << >> >> >>_v { { } } \\in \\in : , , a b S 1 [1] [b]_c f[ ] ' \
+        \\cup = /\\ \\o ( ) @ TRUE \"<<\" a.b \\A|c|\\in|S|: ~ |-> |"
+        .split_ascii_whitespace()
+        .collect();
+    let starts = [
+        "{ <<",
+        "{ <<a>>",
+        "{ << a, b >> \\in S",
+        "{ <<1>>",
+        "{ 1 \\in S",
+        "{ a, b",
+        "{ { a, b \\in S",
+        "f [ a",
+        "f [ <<1>>",
+        "[ <<1>>",
+        "[ a \\in S",
+        "1\nh [ a \\in",
+        "1\nh [ <<a>> \\in [b]",
+    ];
+    let ends = [
+        "}",
+        ">> }",
+        ": c \\in S }",
+        ">> \\in S }",
+        "]",
+        "|-> 1 ]",
+        "]_a",
+        "] == 1",
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut draw = |count: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state >> 33).unwrap() % count
+    };
+    let mut accepted = 0;
+    for _ in 0..100_000 {
+        let mut words = vec!["---- MODULE M ----\nx ==", starts[draw(starts.len())]];
+        for _ in 0..draw(7) {
+            words.push(match tokens[draw(tokens.len())] {
+                "\\A|c|\\in|S|:" => "\\A c \\in S :",
+                "|" => "\n",
+                token => token,
+            });
+        }
+        words.push(ends[draw(ends.len())]);
+        words.push("\n====\n");
+        let source = words.join(" ");
+        if parse_sany_module(&source, None, TlcVersion::Master).is_ok() {
+            accepted += 1;
+            assert_eq!(parse_error(&source), None, "{source}");
+        }
+    }
+    assert!(accepted > 1000, "{accepted}");
 }

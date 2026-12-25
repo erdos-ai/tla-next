@@ -18,6 +18,7 @@ pub mod ocaml;
 pub mod operators;
 pub mod pragma;
 pub mod prep;
+pub mod printable;
 pub mod printer;
 pub mod proof;
 pub mod ptl;
