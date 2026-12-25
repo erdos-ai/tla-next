@@ -1391,12 +1391,7 @@ pub fn answer_atoms(
                     // prints, it evaluates the action on every step TLC does.
                     let disabled = enabled
                         .filter(|_| {
-                            !is_printing
-                                && (!is_watching
-                                    || !matches!(
-                                        Marks::of(graph, *is_next, split.as_ref(), *piece),
-                                        Marks::Unknown
-                                    ))
+                            !is_printing && (!is_watching || !matches!(marks, Marks::Unknown))
                         })
                         .and_then(|position| tables.get(position))
                         .filter(|table: &&Table| table.answers.len() == graph.count)
