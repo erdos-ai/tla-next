@@ -64,6 +64,9 @@ pub const LOCAL: &str = "/etc/localtime";
 #[cfg(unix)]
 pub fn get_id(variable: Option<&str>, link: Option<&str>, _zone: &Zone) -> Option<String> {
     read_id(variable, link).or_else(|| {
+        if let Some(id) = read_target_id(Path::new(LOCAL)) {
+            return Some(id);
+        }
         let Ok(bytes) = std::fs::read(LOCAL) else {
             return Some("GMT".to_owned());
         };
@@ -75,6 +78,13 @@ pub fn get_id(variable: Option<&str>, link: Option<&str>, _zone: &Zone) -> Optio
 #[cfg(not(unix))]
 pub fn get_id(variable: Option<&str>, link: Option<&str>, zone: &Zone) -> Option<String> {
     read_id(variable, link).or_else(|| zone.is_utc().then(|| "UTC".to_owned()))
+}
+
+/// The id of the zone's file the links at the path lead to, one after another. The JVM reads the
+/// first, and then looks for a file with the same bytes, which is that one or an alias of it.
+#[cfg(unix)]
+fn read_target_id(path: &Path) -> Option<String> {
+    read_id(None, std::fs::canonicalize(path).ok()?.to_str())
 }
 
 #[cfg(unix)]
@@ -459,6 +469,24 @@ mod tests {
         std::fs::write(zones.join("WET"), &wet).expect("a file");
         assert_eq!(get_copied_id(&wet, &directory), None);
         assert_eq!(get_copied_id(&tokyo, &directory), None);
+        std::fs::remove_dir_all(directory).expect("a removed directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_a_chain_of_links_to_a_zone_file() {
+        use std::os::unix::fs::symlink;
+        let directory = std::env::temp_dir().join(format!("tla-next-links-{}", std::process::id()));
+        let zones = directory.join("zoneinfo/America");
+        std::fs::create_dir_all(&zones).expect("a directory");
+        std::fs::write(zones.join("New_York"), "").expect("a file");
+        symlink(zones.join("New_York"), directory.join("between")).expect("a link");
+        symlink("between", directory.join("localtime")).expect("a link");
+        assert_eq!(
+            read_target_id(&directory.join("localtime")).as_deref(),
+            Some("America/New_York")
+        );
+        assert_eq!(read_target_id(&directory.join("absent")), None);
         std::fs::remove_dir_all(directory).expect("a removed directory");
     }
 
