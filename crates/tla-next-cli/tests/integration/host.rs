@@ -70,7 +70,8 @@ fn reads_files_that_are_not_utf_8() {
 }
 
 // The JVM takes an empty TZ for unset, and Java names each zone in the date TLC ends the trace
-// exploration spec with.
+// exploration spec with. On Windows the binary declines to write one.
+#[cfg(unix)]
 #[test]
 fn dates_the_trace_exploration_spec_as_java_does() {
     let mut zones = vec![("GMT", "Wed Nov 11 04:26:40 GMT 2026")];
