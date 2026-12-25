@@ -35,6 +35,7 @@ env:
 jobs:
   # A pull request leaves some of Verification to main, so what is published must have passed there.
   # Depot reports a push's Gate as a check on its commit; one just merged takes about ten minutes.
+  # Any of Depot's own apps may post it: Depot Checks, Depot Checks 2 to 7, or Depot Code Access.
   verified:
     name: Require Verification on main
     if: ${{ inputs.dry_run != true }}
@@ -53,7 +54,7 @@ jobs:
           [[ "$main" == identical || "$main" == behind ]] || { echo "$GITHUB_SHA isn't on main" >&2; exit 1; }
           while true; do
             result=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=Verification%20%2F%20Gate&filter=latest" \
-              --jq '[.check_runs[] | select(.app.slug == "depot-checks")] | max_by(.started_at) | if . == null then "missing" elif .status != "completed" then .status else .conclusion end')
+              --jq '[.check_runs[] | select(.app.slug | test("^depot-(code-access|checks(-[2-7])?)$"))] | max_by(.started_at) | if . == null then "missing" elif .status != "completed" then .status else .conclusion end')
             echo "Verification / Gate: $result"
             case "$result" in
               success) break ;;
