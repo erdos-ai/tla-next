@@ -106,7 +106,7 @@ describe.if(ADDON !== undefined && process.platform !== "win32").each(["node", "
       "keeps the descriptors of its own event loop from the binary",
       () => {
         writeBinary();
-        writeFileSync(getBinary(), '#!/bin/sh\nreadlink /proc/$$/fd/*\n');
+        writeFileSync(getBinary(), "#!/bin/sh\nreadlink /proc/$$/fd/*\n");
         const targets = run(runtime, []).stdout.split("\n");
         expect(targets.length).toBeGreaterThan(3);
         expect(targets.filter((target) => target.startsWith("anon_inode:"))).toEqual([]);
@@ -118,8 +118,8 @@ describe.if(ADDON !== undefined && process.platform !== "win32").each(["node", "
       "gives the binary a variable that is set but empty",
       () => {
         writeBinary();
-        writeFileSync(getBinary(), '#!/bin/sh\nprintf "<%s>" "${TZ-unset}"\n');
-        expect(run(runtime, [], { TZ: "" }).stdout).toBe("<>");
+        writeFileSync(getBinary(), '#!/bin/sh\nenv | grep "^TZ="\n');
+        expect(run(runtime, [], { TZ: "" }).stdout).toBe("TZ=\n");
       },
       SPAWN_LIMIT_MS,
     );
