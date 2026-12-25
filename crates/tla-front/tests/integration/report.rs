@@ -322,6 +322,46 @@ fn warns_of_a_field_named_like_a_declaration_unless_a_field_is_built_from_one() 
 }
 
 #[test]
+fn reads_each_module_once_where_one_is_missing_and_none_holds_an_inner_module() {
+    let count_reads = |extended: &str| {
+        let reads = std::cell::RefCell::new(Vec::new());
+        let text = tla_front::report::get_sany_text_of(
+            "Main",
+            "---- MODULE Main ----\nEXTENDS A, Missing\n====",
+            &ReportOptions {
+                version: TlcVersion::Master,
+                file_name: None,
+                load_module: &|name| {
+                    reads.borrow_mut().push(name.to_owned());
+                    (name == "A").then(|| extended.to_owned())
+                },
+                describe_file: &|name, origin| Ok(format!("{name} {origin:?}")),
+                root_extendees: &[],
+                is_xml_export: false,
+                lint_codes: Default::default(),
+                phases: Default::default(),
+                sany_callers: None,
+            },
+        )
+        .expect("a text")
+        .text;
+        assert!(
+            text.contains("Cannot find source file for module Missing imported in module Main.")
+        );
+        reads.into_inner()
+    };
+    assert_eq!(
+        count_reads("---- MODULE A ----\n====").len(),
+        2,
+        "nothing to bind"
+    );
+    assert!(
+        count_reads("---- MODULE A ----\n---- MODULE Inner ----\n====\n====").len() > 2,
+        "SANY may bind a name to the inner module"
+    );
+}
+
+#[test]
 fn names_each_module_sany_parses_analyzes_and_lints() {
     assert_eq!(
         get_text(
@@ -866,4 +906,31 @@ fn reports_a_def_entry_with_arguments_after_two_or_three_prefix_elements() {
         "Parsing file Main File\nSemantic processing of module Main\nSemantic errors:\n\n*** Errors: 11\n\nline 6, col 21 to line 6, col 31 of module Main\n\nWas expecting a GeneralId.\n\n\nline 6, col 21 to line 6, col 25 of module Main\n\nUnexpected token found.\n\n\nline 6, col 21 to line 6, col 25 of module Main\n\nNeed name or step number here, not `N_IdPrefixElement'.\n\n\nline 6, col 21 to line 6, col 31 of module Main\n\nDEF clause entry should describe a defined operator.\n\n\nline 6, col 34 to line 6, col 43 of module Main\n\nWas expecting a GeneralId.\n\n\nline 6, col 34 to line 6, col 35 of module Main\n\nUnexpected token found.\n\n\nline 6, col 34 to line 6, col 35 of module Main\n\nSelector `N_IdPrefixElement' should not have argument(s).\n\n\nline 6, col 34 to line 6, col 43 of module Main\n\nDEF clause entry should describe a defined operator.\n\n\nline 6, col 46 to line 6, col 46 of module Main\n\nSelector `I' should not have argument(s).\n\n\nline 6, col 46 to line 6, col 51 of module Main\n\nDEF clause entry should describe a defined operator.\n\n\nline 6, col 14 to line 6, col 51 of module Main\n\nEmpty BY\n\n\n"
     );
     assert!(report.is_failed && !report.is_aborted);
+}
+
+#[test]
+fn lists_the_constants_the_root_module_declares_and_extends() {
+    let files = [
+        ("A", "---- MODULE A ----\nEXTENDS B\nCONSTANT a\n===="),
+        ("B", "---- MODULE B ----\nCONSTANT b(_)\n===="),
+        ("C", "---- MODULE C ----\nCONSTANT c\n===="),
+        (
+            "D",
+            "---- MODULE D ----\n---- MODULE Inner ----\nCONSTANT d\n====\n====",
+        ),
+    ];
+    let list = |body: &str| {
+        let source = format!("---- MODULE Main ----\n{body}\n====");
+        let report = get_report_with_files("declared-constants", &source, &files);
+        let mut names = report.expect("a text").declared_constants?;
+        names.sort();
+        Some(names.join(" "))
+    };
+    assert_eq!(
+        list("EXTENDS A\nCONSTANT m\nI == INSTANCE C WITH c <- 1").as_deref(),
+        Some("a b m")
+    );
+    assert_eq!(list("EXTENDS Naturals").as_deref(), Some(""));
+    assert_eq!(list("EXTENDS D"), None);
+    assert_eq!(list("x == 1 +"), None);
 }

@@ -39,6 +39,9 @@ pub struct CoverageReport {
 /// cost model their values carry.
 const QUEUE_BUFFER: usize = 8192;
 
+/// How many states the pass takes between two looks at the clock.
+const STATES_BETWEEN_CLOCKS: u64 = 1024;
+
 impl Rebuilder<'_> {
     /// TLC's coverage report for the model, as TLC's search at one worker counts it. `sources`
     /// reads a module's source by its name, which places the nodes SANY makes of parts of the
@@ -50,24 +53,27 @@ impl Rebuilder<'_> {
         sources: &dyn Fn(&str) -> Option<String>,
         polynomial: Option<usize>,
     ) -> Result<CoverageReport, Unsupported> {
-        self.coverage_with_invariants(sources, polynomial, 0)
+        self.coverage_with_invariants(sources, polynomial, 0, &|| false)
+            .map(|report| report.expect("a pass without a deadline"))
     }
 
     /// The last invariants came from the command line; TLC checks these internal actions
-    /// without creating or reporting cost models for them.
+    /// without creating or reporting cost models for them. `None` where `is_late` stops a pass
+    /// that would end in a report or a decline.
     pub fn coverage_with_invariants(
         &mut self,
         sources: &dyn Fn(&str) -> Option<String>,
         polynomial: Option<usize>,
         internal_invariants: usize,
-    ) -> Result<CoverageReport, Unsupported> {
+        is_late: &dyn Fn() -> bool,
+    ) -> Result<Option<CoverageReport>, Unsupported> {
         let ir = self.evaluator().ir;
         decline_unported(ir, false)?;
         let old = std::mem::replace(self.evaluator(), crate::eval::Evaluator::new(ir));
         let mut sem = Sem::new(ir, sources);
         let result = Plan::new(&mut sem, internal_invariants).and_then(|plan| {
             let mut tool = Tool::new(&sem, old, ir.model.is_warning_enabled);
-            run(&mut tool, &plan, polynomial)
+            run(&mut tool, &plan, polynomial, is_late)
         });
         result.map_err(to_unsupported)
     }
@@ -167,6 +173,11 @@ impl std::hash::Hasher for FastHasher {
 }
 
 pub(crate) type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+
+/// Whether the pass declines the model whatever its search finds.
+pub fn decline_coverage(ir: &tla_ir::Ir) -> Result<(), Unsupported> {
+    decline_unported(ir, false)
+}
 
 fn decline_unported(ir: &tla_ir::Ir, dfid: bool) -> Result<(), Unsupported> {
     let model = &ir.model;
@@ -498,7 +509,12 @@ fn label(sem: &Sem, def: DefId, pred: SId) -> Result<String, Halt> {
     ))
 }
 
-fn run(tool: &mut Tool, plan: &Plan, polynomial: Option<usize>) -> Result<CoverageReport, Halt> {
+fn run(
+    tool: &mut Tool,
+    plan: &Plan,
+    polynomial: Option<usize>,
+    is_late: &dyn Fn() -> bool,
+) -> Result<Option<CoverageReport>, Halt> {
     let sem = tool.sem;
     let roots = make_roots(tool, plan)?;
     let mut search = Search {
@@ -512,16 +528,19 @@ fn run(tool: &mut Tool, plan: &Plan, polynomial: Option<usize>) -> Result<Covera
         order: tlc_order(sem.ir),
         check_deadlock: sem.ir.model.check_deadlock,
     };
-    let ending = search.run(tool)?;
+    let ending = search.run(tool, is_late)?;
+    if matches!(ending, Ending::Late) {
+        return Ok(None);
+    }
     let generated = search.generated;
     let distinct = search.seen.len() as u64;
     // TLC omits coverage for initial invariant violations and models with no actions.
     if matches!(ending, Ending::InitialViolation) || roots.actions.is_empty() {
-        return Ok(CoverageReport {
+        return Ok(Some(CoverageReport {
             messages: Vec::new(),
             generated,
             distinct,
-        });
+        }));
     }
     tool.mismatch_check()?;
     let Some(counts) = search.distinct.counts() else {
@@ -530,11 +549,11 @@ fn run(tool: &mut Tool, plan: &Plan, polynomial: Option<usize>) -> Result<Covera
         ));
     };
     let messages = report(tool, plan, &roots, &search.order, &counts)?;
-    Ok(CoverageReport {
+    Ok(Some(CoverageReport {
         messages,
         generated,
         distinct,
-    })
+    }))
 }
 
 // TLC counts each successor as generated and each retained successor as distinct.
@@ -1156,6 +1175,7 @@ enum Ending {
     Done,
     InitialViolation,
     Stopped,
+    Late,
 }
 
 struct Search<'r> {
@@ -1196,7 +1216,7 @@ fn fingerprint_state(
 }
 
 impl Search<'_> {
-    fn run(&mut self, tool: &mut Tool) -> Result<Ending, Halt> {
+    fn run(&mut self, tool: &mut Tool, is_late: &dyn Fn() -> bool) -> Result<Ending, Halt> {
         let inits = self.roots.inits.clone();
         let mut violation = false;
         {
@@ -1248,7 +1268,16 @@ impl Search<'_> {
         if violation {
             return Ok(Ending::InitialViolation);
         }
+        let mut dequeued = 0u64;
         while let Some(current) = self.queue.dequeue() {
+            // A model without actions has no report, which its run prints without.
+            if dequeued.is_multiple_of(STATES_BETWEEN_CLOCKS)
+                && !self.roots.actions.is_empty()
+                && is_late()
+            {
+                return Ok(Ending::Late);
+            }
+            dequeued += 1;
             let before = self.generated;
             let actions = self.roots.actions.clone();
             let mut stop = None;

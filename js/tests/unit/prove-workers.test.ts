@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -40,6 +40,48 @@ describe("prove with workers matches one thread", () => {
       onObligation: () => controller.abort(),
     });
     await expect(proving).rejects.toThrow(controller.signal.reason);
+  });
+});
+
+describe("prove starts workers as decisions need them", () => {
+  const { Worker } = globalThis;
+  const started: { count: number } = { count: 0 };
+  beforeEach(() => {
+    started.count = 0;
+    globalThis.Worker = class extends Worker {
+      constructor(...args: ConstructorParameters<typeof Worker>) {
+        super(...args);
+        started.count++;
+      }
+    };
+  });
+  afterEach(() => {
+    globalThis.Worker = Worker;
+  });
+  const getSource = (theorems: string) => `---- MODULE M ----\nEXTENDS TLAPS\n${theorems}\n====\n`;
+
+  it("starts none without a decision, and no more than there are decisions or workers", async () => {
+    await tlaTs.prove({ source: getSource("THEOREM TRUE OMITTED"), workers: 8 });
+    const trivialCount = started.count;
+    const theorem = (index: number) => `THEOREM \\A x : x = x \\/ x = "${index}" BY Zenon`;
+    await tlaTs.prove({ source: getSource(theorem(1)), workers: 8 });
+    const oneCount = started.count - trivialCount;
+    const theorems = [1, 2, 3, 4, 5].map(theorem).join("\n");
+    await tlaTs.prove({ source: getSource(theorems), workers: 2 });
+    expect([trivialCount, oneCount, started.count - trivialCount - oneCount]).toEqual([0, 1, 2]);
+  });
+
+  it("rejects where a worker can't start", async () => {
+    globalThis.Worker = class {
+      constructor() {
+        throw new Error("no worker");
+      }
+    } as unknown as typeof Worker;
+    const proving = tlaTs.prove({
+      source: getSource("THEOREM \\A x : x = x BY Zenon"),
+      workers: 2,
+    });
+    await expect(proving).rejects.toThrow("no worker");
   });
 });
 

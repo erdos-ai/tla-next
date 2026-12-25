@@ -153,6 +153,13 @@ fn reports_coverage_of_a_violation_and_its_lazy_sets_as_tlc() {
 }
 
 #[test]
+fn reports_the_definitions_of_a_let_in_tlc_order() {
+    // LETs of 8, 9, 11, 13, 17, 18 and 19 definitions, around the 8th and the 17th, at which the
+    // Hashtable SANY holds them in grows.
+    assert_as_tlc("Lets");
+}
+
+#[test]
 fn reports_coverage_of_a_deadlock_as_tlc() {
     assert_as_tlc("Stuck");
 }
@@ -205,6 +212,33 @@ fn declines_coverage_of_a_run_past_the_cut() {
         ),
         "{}",
         String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn prints_a_run_without_a_report_past_the_cut() {
+    // TLC reports no coverage where an initial state violates an invariant.
+    let output = run_with(
+        "cut-initial",
+        "Stuck",
+        &["-inv", "x < 0"],
+        &[("TLA_NEXT_TEST_COVERAGE_CUT", "0")],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(12),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn declines_coverage_of_a_model_with_a_view_before_its_search() {
+    // The run would end at its false assumption, which the search finds.
+    let output = run("viewed", "Viewed", &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "tla-next: not native yet: coverage: coverage of a model with a VIEW\n"
     );
 }
 

@@ -6,6 +6,7 @@
 //! trace comes in a moment rather than as long as the evaluator's search of every function.
 //! Another's trace reads a CHOOSE whose predicate enumerates more permutations than the trace
 //! evaluator builds, which it would decline: it takes the element the search chose there too.
+//! The last fails in Java after a startup definition that compared sets that don't compare.
 //! Each cell must print what TLC printed, byte for byte, with TLC's exit code, at -workers 1
 //! and 4.
 //!
@@ -80,7 +81,7 @@ fn parse(recorded: &str) -> Vec<Cell<'_>> {
 #[test]
 fn startup_texts() {
     let cells = parse(RECORDED);
-    assert_eq!(cells.len(), 4, "the recorded cells");
+    assert_eq!(cells.len(), 5, "the recorded cells");
     for (index, cell) in cells.iter().enumerate() {
         let directory =
             std::env::temp_dir().join(format!("tla-next-startup-{}-{index}", std::process::id()));

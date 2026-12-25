@@ -525,6 +525,7 @@ impl Compiler<'_> {
             is_costly: true,
             is_normalized: false,
             is_in_order: factors.iter().all(|factor| factor.is_in_order),
+            are_elements_tuples: true,
             has_infinite_part: components.iter().any(|factor| factor.may_be_infinite()),
             is_irreducible: true,
             reference: combine_references(&components, |_, sets| Ok(Lazy::Product(sets))),

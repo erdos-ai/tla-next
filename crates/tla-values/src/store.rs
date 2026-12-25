@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::mem::take;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -93,6 +94,8 @@ pub(crate) const EMPTY_SLOT: Id = Id::MAX;
 const INSERTION_LENGTH: usize = 16;
 const LINEAR_SIZE: usize = 16;
 const SCANNED_SIZE: usize = 256;
+/// From how many sets on merging them at once repays telling whether their elements compare.
+pub const MANY_SETS: usize = 8;
 const SHORT_SCALAR_SET: usize = 16;
 const SCAN_LANES: usize = 8;
 
@@ -135,6 +138,22 @@ const BASE_WORDS: u8 = 16;
 // Whether a composite holds ANY, whose equality fails even against the identical object.
 const HOLDS_ANY: u8 = 32;
 const HOLDS_TABLE: u8 = 64;
+// Whether a composite holds Nat, Int or STRING, which compare but can't be fingerprinted.
+const HOLDS_INFINITE: u8 = 128;
+const CANT_COMPARE: u8 = HOLDS_LAZY | HOLDS_ANY | HOLDS_TABLE;
+
+/// What a composite holds by one of its parts: what the part is, and what it holds.
+#[inline(always)]
+fn held_flags(part: &Meta) -> u8 {
+    let own = match part.kind {
+        KIND_LAZY_FUNCTION => HOLDS_LAZY,
+        KIND_ANY => HOLDS_ANY,
+        KIND_TABLE => HOLDS_TABLE,
+        KIND_INFINITE_SET => HOLDS_INFINITE,
+        _ => 0,
+    };
+    own | part.flags & (CANT_COMPARE | HOLDS_INFINITE)
+}
 
 const KEY_STRIDE: usize = 64;
 const MISSING_FIELD: u8 = u8::MAX;
@@ -278,6 +297,25 @@ pub struct Store {
     is_function_order_ambiguous: bool,
 }
 
+/// How much a store held at some moment ([`Store::extent`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Extent {
+    values: usize,
+    words: usize,
+    texts: usize,
+    record_shapes: usize,
+}
+
+impl Extent {
+    pub fn values(&self) -> usize {
+        self.values
+    }
+
+    pub fn words(&self) -> usize {
+        self.words
+    }
+}
+
 impl Default for Store {
     fn default() -> Self {
         Self::new()
@@ -287,8 +325,13 @@ impl Default for Store {
 impl Store {
     /// A store reset with no strings ranked.
     pub fn new() -> Store {
+        Store::ranked(std::iter::empty())
+    }
+
+    /// A store reset with the given texts ranked, in order.
+    pub fn ranked<'a>(order: impl IntoIterator<Item = &'a [u16]>) -> Store {
         let mut store = Store::empty();
-        store.reset(std::iter::empty::<&[u16]>());
+        store.reset(order);
         store
     }
 
@@ -604,6 +647,50 @@ impl Store {
     #[inline(always)]
     pub fn is_own(&self, id: Id) -> bool {
         self.base.is_some() && id >= self.id_base
+    }
+
+    /// How much the store holds now, for [`Store::truncate`].
+    pub fn extent(&self) -> Extent {
+        Extent {
+            values: self.meta.len(),
+            words: self.heap.len(),
+            texts: self.texts.len(),
+            record_shapes: self.record_shapes.len(),
+        }
+    }
+
+    /// Whether a record shape the store named since holds a key it also interned since: compiled
+    /// expressions know the shapes by their numbers, so the store lets go of none, nor of its keys.
+    pub fn has_new_record_keys(&self, extent: &Extent) -> bool {
+        self.record_shapes[extent.record_shapes..]
+            .iter()
+            .any(|shape| shape.keys.iter().any(|&key| key as usize >= extent.values))
+    }
+
+    /// Lets go of the values interned since, whose ids name other values from now on. The ranks of
+    /// texts stay, as TLC's string table keeps them, and so does what the store notes of the
+    /// values it may have held.
+    pub fn truncate(&mut self, extent: &Extent) {
+        assert!(
+            extent.values >= self.id_base as usize && !self.has_new_record_keys(extent),
+            "truncating values the store keeps"
+        );
+        let bound = extent.values as Id;
+        self.meta.truncate(extent.values);
+        self.heap.truncate(extent.words);
+        self.texts.truncate(extent.texts);
+        self.string_ids.retain(|_, id| *id < bound);
+        self.model_ids.retain(|_, id| *id < bound);
+        self.marked.retain(|&id| id < bound);
+        self.shapes.forget_from(bound);
+        self.table.fill([0, EMPTY_SLOT]);
+        for (index, meta) in self.meta[self.id_base as usize..].iter().enumerate() {
+            let mut slot = meta.hash as usize & self.mask;
+            while self.table[slot][1] != EMPTY_SLOT {
+                slot = (slot + 1) & self.mask;
+            }
+            self.table[slot] = [meta.hash, self.id_base + index as Id];
+        }
     }
 
     /// Lets go of the store under an overlay, keeping the overlay's own values to import.
@@ -1029,13 +1116,7 @@ impl Store {
         for &word in self.words(offset + size, size) {
             let part = self.meta(word);
             largest = largest.max(word);
-            flags |= part.flags & (HOLDS_LAZY | HOLDS_ANY | HOLDS_TABLE);
-            flags |= match part.kind {
-                KIND_LAZY_FUNCTION => HOLDS_LAZY,
-                KIND_ANY => HOLDS_ANY,
-                KIND_TABLE => HOLDS_TABLE,
-                _ => 0,
-            };
+            flags |= held_flags(part);
         }
         flags
             | if largest < self.id_base {
@@ -1179,13 +1260,7 @@ impl Store {
         for &word in self.words(offset, length) {
             let part = self.meta(word);
             largest = largest.max(word);
-            flags |= part.flags & (HOLDS_LAZY | HOLDS_ANY | HOLDS_TABLE);
-            flags |= match part.kind {
-                KIND_LAZY_FUNCTION => HOLDS_LAZY,
-                KIND_ANY => HOLDS_ANY,
-                KIND_TABLE => HOLDS_TABLE,
-                _ => 0,
-            };
+            flags |= held_flags(part);
         }
         flags
             | if is_record { IS_RECORD } else { 0 }
@@ -1618,7 +1693,7 @@ impl Store {
     pub fn equals_asked(&mut self, left: Id, right: Id) -> Outcome<bool> {
         let (left_meta, right_meta) = (self.meta(left), self.meta(right));
         if left == right {
-            if left_meta.flags & (HOLDS_LAZY | HOLDS_ANY | HOLDS_TABLE) == 0
+            if left_meta.flags & CANT_COMPARE == 0
                 && left_meta.kind != KIND_LAZY_FUNCTION
                 && left_meta.kind != KIND_ANY
                 && left_meta.kind != KIND_TABLE
@@ -2154,6 +2229,89 @@ impl Store {
         Ok(self.finish_merge(merged, length, &[left, right]))
     }
 
+    /// `UNION sets`, where the elements of `sets` are sets and no comparison of two of their
+    /// elements can fail, so that the order it compares them in doesn't show. Elsewhere, and of
+    /// fewer than [`MANY_SETS`], `None`.
+    pub fn union_of(&mut self, sets: Id) -> Option<Id> {
+        if (self.size_of(sets) as usize) < MANY_SETS {
+            return None;
+        }
+        let elements = self.shape_in_sets(sets)?;
+        let sets = self.set_elements(sets).to_vec();
+        let union = self.union_comparable(&sets);
+        if self.size_of(union) > 0 {
+            self.note_set_shape(union, elements);
+        }
+        Some(union)
+    }
+
+    /// The union of sets no two of whose elements fail to compare. It merges each with those
+    /// before it only once they are at most twice as long, so an element is moved a logarithmic
+    /// number of times, and interns the union alone.
+    pub fn union_comparable(&mut self, sets: &[Id]) -> Id {
+        let sets: Vec<Id> = sets
+            .iter()
+            .copied()
+            .filter(|&set| self.size_of(set) > 0)
+            .collect();
+        match sets[..] {
+            [] => return EMPTY_SET,
+            [set] => return set,
+            [left, right] => {
+                return self
+                    .union(left, right)
+                    .expect("elements that compare without failing");
+            }
+            _ => {}
+        }
+        let mut words = take(&mut self.scratch);
+        let mut merged = take(&mut self.sort_scratch);
+        words.clear();
+        let mut starts: Vec<usize> = Vec::new();
+        for (index, &set) in sets.iter().enumerate() {
+            starts.push(words.len());
+            words.extend_from_slice(self.set_elements(set));
+            let is_last = index + 1 == sets.len();
+            while let [.., left, right] = starts[..]
+                && (is_last || right - left < 2 * (words.len() - right))
+            {
+                self.merge_last(&mut words, &mut merged, left, right);
+                starts.pop();
+            }
+        }
+        self.sort_scratch = merged;
+        let length = words.len();
+        self.finish_merge(words, length, &sets)
+    }
+
+    // Merges the sorted runs from `left` and from `right` on, the last two of `words`.
+    fn merge_last(
+        &mut self,
+        words: &mut Vec<u32>,
+        merged: &mut Vec<u32>,
+        left: usize,
+        right: usize,
+    ) {
+        merged.clear();
+        let (mut low, mut high) = (left, right);
+        while low < right && high < words.len() {
+            let (first, second) = (words[low], words[high]);
+            let is_same = first == second;
+            let is_first = is_same
+                || self
+                    .compare(first, second)
+                    .expect("elements that compare without failing")
+                    < 0;
+            merged.push(if is_first { first } else { second });
+            low += usize::from(is_first);
+            high += usize::from(is_same || !is_first);
+        }
+        merged.extend_from_slice(&words[low..right]);
+        merged.extend_from_slice(&words[high..]);
+        words.truncate(left);
+        words.extend_from_slice(merged);
+    }
+
     fn with_comparable_element(&mut self, set: Id, element: Id) -> Outcome<Option<Id>> {
         let Some(joined) = self.joined_element_shape(element, set) else {
             return Ok(None);
@@ -2475,6 +2633,138 @@ impl Store {
         Ok(self.function_of_sorted(&domain, &range))
     }
 
+    /// The function over the keys of both functions, with `combine`'s value of the two at a key of
+    /// both, asked in the order of the keys. `None`, with nothing asked, where comparing two of the
+    /// keys could fail, or a tuple's keys aren't all interned.
+    pub fn merge_functions(
+        &mut self,
+        left: Id,
+        right: Id,
+        mut combine: impl FnMut(&mut Store, Id, Id) -> Outcome<Id>,
+    ) -> Outcome<Option<Id>> {
+        let is_long_tuple =
+            |meta: &Meta| meta.kind == KIND_TUPLE && meta.size > SMALL_INT_MAX as u32;
+        if is_long_tuple(self.meta(left))
+            || is_long_tuple(self.meta(right))
+            || !self.are_keys_comparable(&[left, right])
+        {
+            return Ok(None);
+        }
+        let is_left_longer = self.size_of(left) >= self.size_of(right);
+        let (long, short) = if is_left_longer {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let (long, short) = (*self.meta(long), *self.meta(short));
+        let (long_size, short_size) = (long.size as usize, short.size as usize);
+        let most = long_size + short_size;
+        let is_searched = short_size * 2 * (long_size.max(1).ilog2() as usize + 1) <= long_size;
+        let mut words = self.take_pair_scratch(2 * most);
+        let (mut size, mut from) = (0, 0);
+        let mut merge = |store: &mut Store| {
+            for index in 0..short_size as u32 {
+                let key = store.key_of(&short, index);
+                let (at, is_found) = if is_searched {
+                    store.search_keys(&long, from, key)?
+                } else {
+                    store.scan_keys(&long, from, key)?
+                };
+                store.copy_pairs(&long, from..at, &mut words, size, most);
+                size += at - from;
+                let mut value = store.range_value_of(&short, index);
+                if is_found {
+                    let other = store.range_value_of(&long, at as u32);
+                    value = if is_left_longer {
+                        combine(store, other, value)?
+                    } else {
+                        combine(store, value, other)?
+                    };
+                }
+                words[size] = key;
+                words[most + size] = value;
+                size += 1;
+                from = at + usize::from(is_found);
+            }
+            store.copy_pairs(&long, from..long_size, &mut words, size, most);
+            size += long_size - from;
+            words.copy_within(most..most + size, size);
+            Ok(store.intern_pairs(&words, size))
+        };
+        let merged = merge(self);
+        self.pair_scratch = words;
+        merged.map(Some)
+    }
+
+    // Where a key is, or would be, among a function's keys from a position on.
+    fn search_keys(&mut self, function: &Meta, from: usize, key: Id) -> Outcome<(usize, bool)> {
+        let (mut low, mut high) = (from, function.size as usize);
+        while low < high {
+            let middle = low + ((high - low) >> 1);
+            let current = self.key_of(function, middle as u32);
+            if current == key {
+                return Ok((middle, true));
+            }
+            if self.compare(current, key)? < 0 {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        Ok((low, false))
+    }
+
+    fn scan_keys(&mut self, function: &Meta, from: usize, key: Id) -> Outcome<(usize, bool)> {
+        for index in from..function.size as usize {
+            let current = self.key_of(function, index as u32);
+            if current == key {
+                return Ok((index, true));
+            }
+            if self.compare(current, key)? > 0 {
+                return Ok((index, false));
+            }
+        }
+        Ok((function.size as usize, false))
+    }
+
+    // Copies a function's keys at the positions to `words[to..]` and its values `apart` on.
+    fn copy_pairs(
+        &mut self,
+        function: &Meta,
+        positions: Range<usize>,
+        words: &mut [u32],
+        to: usize,
+        apart: usize,
+    ) {
+        let (offset, length) = (function.payload as usize, positions.len());
+        let mut values = offset;
+        if function.kind == KIND_TUPLE {
+            for (word, position) in words[to..].iter_mut().zip(positions.clone()) {
+                *word = self.position_key(position as u32);
+            }
+        } else {
+            words[to..to + length].copy_from_slice(self.words(offset + positions.start, length));
+            values += function.size as usize;
+        }
+        words[to + apart..to + apart + length]
+            .copy_from_slice(self.words(values + positions.start, length));
+    }
+
+    /// The position of a key among a function's keys, as comparing them one by one finds it.
+    /// `None` where a comparison could fail.
+    pub fn find_comparable_key(&mut self, function: Id, key: Id) -> Outcome<Option<Option<u32>>> {
+        let is_comparable = if self.kind_of(function) == KIND_TUPLE {
+            self.kind_of(key) == KIND_INT
+        } else {
+            self.is_key_comparable(function, key)
+        };
+        if !is_comparable {
+            return Ok(None);
+        }
+        let position = self.find_key(function, key)?;
+        Ok(Some(u32::try_from(position).ok()))
+    }
+
     fn insert_pairs(&mut self, words: &mut [u32], keys: &[Id], values: &[Id]) -> Outcome<()> {
         let size = keys.len();
         for (index, &key) in keys.iter().enumerate() {
@@ -2662,6 +2952,15 @@ impl Store {
                 if pos != MISSING_FIELD {
                     return Ok(self.word(meta.payload as usize + meta.size as usize + pos as usize));
                 }
+            }
+        }
+        // An id among so few keys is its position, unless TLC compares the key, which fails.
+        if meta.kind == KIND_FUNCTION && meta.size as usize <= LINEAR_SIZE {
+            let (offset, size) = (meta.payload as usize, meta.size as usize);
+            if let Some(position) = position_of(self.words(offset, size), key)
+                && !self.comparison_can_fail(key)
+            {
+                return Ok(self.word(offset + size + position));
             }
         }
         if !is_function_kind(meta.kind) {
@@ -2991,6 +3290,24 @@ impl Store {
         is_of_kind.then_some(false)
     }
 
+    /// Whether a key is in a function's domain, as [`Self::find_in_domain`] or, where no
+    /// comparison of the key with the function's own can fail, by a search of them, which is the
+    /// one [`Self::is_member`] makes of [`Self::domain_of`]. Elsewhere, `None`.
+    pub fn search_domain(&mut self, function: Id, key: Id) -> Option<bool> {
+        if let Some(found) = self.find_in_domain(function, key) {
+            return Some(found);
+        }
+        if self.kind_of(function) != KIND_FUNCTION
+            || self.size_of(function) == 0
+            || !self.is_key_comparable(function, key)
+        {
+            return None;
+        }
+        self.find_in_block(function, key)
+            .ok()
+            .map(|position| position != -1)
+    }
+
     pub fn domain_of(&mut self, function: Id) -> Id {
         let size = self.size_of(function);
         let mut keys = self.take_scratch(size as usize);
@@ -3078,14 +3395,7 @@ impl Store {
     /// Whether a value holds a function TLC keeps lazy, or Nat, Int or STRING as a value, at any
     /// depth: what TLC can't fingerprint.
     pub fn holds_lazy_function(&self, id: Id) -> bool {
-        let meta = self.meta(id);
-        let length = match meta.kind {
-            KIND_LAZY_FUNCTION | KIND_INFINITE_SET | KIND_ANY | KIND_TABLE => return true,
-            KIND_SET | KIND_TUPLE => meta.size as usize,
-            KIND_FUNCTION => 2 * meta.size as usize,
-            _ => return false,
-        };
-        (0..length).any(|index| self.holds_lazy_function(self.word(meta.payload as usize + index)))
+        held_flags(self.meta(id)) != 0
     }
 
     /// Whether a value holds, below itself, a record of more than one field among its elements,
@@ -3432,6 +3742,83 @@ mod tests {
     }
 
     #[test]
+    fn knows_what_a_value_holds_as_a_walk_of_it_finds() {
+        fn walk(store: &Store, id: Id, is_found: &dyn Fn(u8) -> bool) -> bool {
+            let parts = match store.kind_of(id) {
+                KIND_SET | KIND_TUPLE | KIND_FUNCTION => store.block(id),
+                _ => &[],
+            };
+            is_found(store.kind_of(id)) || parts.iter().any(|&part| walk(store, part, is_found))
+        }
+        fn check(store: &Store, id: Id) -> bool {
+            let can_fail = |kind| matches!(kind, KIND_LAZY_FUNCTION | KIND_ANY | KIND_TABLE);
+            let holds = walk(store, id, &|kind| {
+                can_fail(kind) || kind == KIND_INFINITE_SET
+            });
+            assert_eq!(store.holds_lazy_function(id), holds);
+            assert_eq!(store.comparison_can_fail(id), walk(store, id, &can_fail));
+            holds
+        }
+
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % bound
+        };
+        let mut base = Store::new();
+        let mut values: Vec<Id> = (1..=20).map(|value| base.int(value).unwrap()).collect();
+        let keys = ["a", "b", "c"].map(|name| base.str(&name.encode_utf16().collect::<Vec<_>>()));
+        values.extend(keys);
+        values.push(base.model(&"m".encode_utf16().collect::<Vec<_>>()));
+        let odd = [base.infinite_set(NAT), base.lazy_function(3), base.any()];
+        let shape = base.create_record_shape(&keys);
+        let mut grow = |store: &mut Store, values: &mut Vec<Id>| {
+            let mut held = [0; 2];
+            for _ in 0..3000 {
+                let mut parts: [Id; 3] = std::array::from_fn(|_| values[next(values.len())]);
+                if next(5) == 0 {
+                    parts[next(3)] = odd[next(3)];
+                }
+                let id = match next(6) {
+                    0 => Ok(store.tuple_of(&parts)),
+                    1 => store.set_of(&parts),
+                    2 => store.function_of(&parts[..1], &parts[1..2]),
+                    3 => Ok(store.record_of(&shape, &parts)),
+                    4 => {
+                        let record = store.record_of(&shape, &parts);
+                        store.except(record, keys[next(3)], parts[0])
+                    }
+                    _ => {
+                        let record = store.record_of(&shape, &parts);
+                        Ok(store.record_with_values(record, &[parts[2], parts[0], parts[1]]))
+                    }
+                };
+                let Ok(id) = id else { continue };
+                let holds = check(store, id);
+                held[usize::from(holds)] += 1;
+                // Few that hold one stay, or soon every value would.
+                if !holds || next(20) == 0 {
+                    values.push(id);
+                }
+            }
+            assert!(held.iter().all(|&count| count > 100), "{held:?}");
+        };
+        grow(&mut base, &mut values);
+        let base = Arc::new(base);
+        let mut overlay = Store::overlay(base.clone());
+        grow(&mut overlay, &mut values);
+        overlay.detach();
+        let mut store = base.snapshot();
+        let mut imported = Vec::new();
+        for value in values {
+            let id = store.import(&overlay, value, &mut imported);
+            check(&store, id);
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "an overlay laid on an overlay")]
     fn rejects_detached_overlay_as_attach_base() {
         let mut base = Store::new();
@@ -3542,6 +3929,27 @@ mod tests {
         let mut hint = 0;
         assert!(overlay.apply_field(r_d, c, &mut hint).is_err());
         assert_eq!(overlay.apply_field(r_d, d, &mut hint), Ok(one));
+    }
+
+    #[test]
+    fn a_store_made_with_texts_ranked_holds_what_a_reset_one_does() {
+        let texts: Vec<Vec<u16>> = ["b", "a", "b", "c"]
+            .iter()
+            .map(|text| text.encode_utf16().collect())
+            .collect();
+        let order = || texts.iter().map(Vec::as_slice);
+        let mut reset = Store::new();
+        reset.reset(order());
+        let mut ranked = Store::ranked(order());
+        assert_eq!(ranked.meta.len(), reset.meta.len());
+        assert_eq!(ranked.small_ints, reset.small_ints);
+        for text in ["a", "b", "c", "d"] {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            assert_eq!(
+                ranked.get_string_rank(&units),
+                reset.get_string_rank(&units)
+            );
+        }
     }
 
     #[test]

@@ -5,12 +5,13 @@
 //! state it keeps, so every state but the last prints sorted. The last state of a violation is
 //! one the search didn't keep, and TLC fingerprinted it only if it satisfies the constraints.
 
-use tla_ir::{AtomKind, Definition, DefinitionForm, Ir, NodeId, NodeKind};
+use tla_ir::{AtomKind, Definition, DefinitionForm, Index, Ir, NodeId, NodeKind, ScopeBinding};
 use tla_values::fingerprint::{Fingerprints, Polynomial};
 use tla_values::random::JavaRandom;
 use tla_values::{Id, Store};
 
 use crate::eval::{CallStack, Context, Evaluator, Registers};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::value::{
@@ -49,6 +50,10 @@ pub struct Rebuilder<'ir> {
     pub(crate) fingerprints: Option<Rc<FingerprintLookup<'ir>>>,
     pub is_continued: bool,
     is_lost_successor_kept: bool,
+    /// Whether evaluating an atom of the liveness checker may show or read more than its states,
+    /// by its expression, its UNCHANGED and the scope they are in, none where that binds values
+    /// alone, which don't decide it.
+    atom_effects: HashMap<(NodeId, Option<NodeId>, Option<Index>), bool>,
     /// TLC's registers as its search left them where it stopped at a failure, with how many
     /// times it set one.
     pub(crate) search_registers: Option<(Registers, u64)>,
@@ -192,6 +197,7 @@ impl<'ir> Rebuilder<'ir> {
             fingerprints: None,
             is_continued: false,
             is_lost_successor_kept: false,
+            atom_effects: HashMap::new(),
             search_registers: None,
             is_unsourced: false,
             failure_writes: None,
@@ -313,18 +319,51 @@ impl<'ir> Rebuilder<'ir> {
     /// What a state of a rebuilt lasso, or its step to the next, answers of the liveness checker's
     /// atom at `atom` (`evaluateLive`), as TLC's `Liveness.findViolatedProperties` asks it: a
     /// state predicate or ENABLED of the state, an action of the step, false where the step leaves
-    /// the action's subscript unchanged.
+    /// the action's subscript unchanged. With the answer, whether evaluating it printed nothing
+    /// and read and set no register.
     pub fn answer_atom(
         &mut self,
         atom: u32,
         (state, level): (&[Value], i32),
         (next, next_level): (&[Value], i32),
-    ) -> Result<bool, Unsupported> {
+    ) -> Result<(bool, bool), Unsupported> {
+        let registers =
+            |evaluator: &Evaluator<'_>| (evaluator.register_reads, evaluator.register_writes);
+        let before = registers(&self.evaluator);
         self.evaluator.level = level;
         self.evaluator.next_level = Some(next_level);
         let answer = self.evaluate_atom(atom, state, next);
         self.evaluator.next_level = None;
-        answer
+        let answer = answer?;
+        let is_quiet = self.evaluator.printed.is_empty() && registers(&self.evaluator) == before;
+        Ok((answer, is_quiet))
+    }
+
+    /// Whether evaluating an atom `answer_atom` answered may show or read more than its states, so
+    /// that asking it again may answer otherwise.
+    pub fn has_atom_effect(&mut self, atom: u32) -> bool {
+        let evaluator = &mut self.evaluator;
+        let ir = evaluator.ir;
+        let atom = &ir.model.atoms[atom as usize];
+        let unchanged = match &atom.kind {
+            AtomKind::Action { unchanged, .. } => *unchanged,
+            _ => None,
+        };
+        let binds_values =
+            std::iter::successors(atom.scope, |&scope| ir.scopes[scope as usize].parent)
+                .all(|scope| matches!(ir.scopes[scope as usize].binding, ScopeBinding::Value(_)));
+        let scope = atom.scope.filter(|_| !binds_values);
+        *self
+            .atom_effects
+            .entry((atom.expression, unchanged, scope))
+            .or_insert_with(|| {
+                evaluator.scope_context(scope).map_or(true, |context| {
+                    [Some(atom.expression), unchanged]
+                        .into_iter()
+                        .flatten()
+                        .any(|node| evaluator.has_effect(node, &context))
+                })
+            })
     }
 
     fn evaluate_atom(
