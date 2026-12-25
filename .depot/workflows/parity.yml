@@ -61,7 +61,7 @@ jobs:
           path: js/npm/linux-x64-gnu/
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 14
   conformance:
     name: Conformance
     needs:
