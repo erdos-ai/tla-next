@@ -382,22 +382,25 @@ pub struct SystemHost {
 
 impl SystemHost {
     /// The environment variable in which the npm package's CLI describes the machine to the binary
-    /// it becomes: the release, cores, memory in megabytes, time zone as a POSIX TZ rule and
-    /// temporary directory, a line each. JavaScript knows a macOS release and time zones without
-    /// tzdata, and answers for cores and the temporary directory in its own way.
+    /// it becomes: the release, cores, memory in megabytes, time zone as a POSIX TZ rule, or empty
+    /// for the system's, and temporary directory, a line each. JavaScript knows a macOS release and
+    /// time zones without tzdata, and answers for cores and the temporary directory in its own way.
     pub const DESCRIPTION_VARIABLE: &str = "TLA_NEXT_MACHINE";
 
     /// The host as `DESCRIPTION_VARIABLE`'s value describes it, or as it was for another value.
     pub fn described(mut self, description: &str) -> Self {
         let lines: Vec<&str> = description.splitn(5, '\n').collect();
         if let [release, cores, memory, zone, temporary] = lines[..]
-            && let (Ok(cores), Ok(memory), Some(rule)) =
-                (cores.parse(), memory.parse(), parse_rule(zone))
+            && let (Ok(cores), Ok(memory)) = (cores.parse(), memory.parse())
+            && let rule = parse_rule(zone)
+            && (rule.is_some() || zone.is_empty())
         {
             self.machine.release = release.to_owned();
             self.machine.cores = usize::max(cores, 1);
             self.machine.memory_megabytes = memory;
-            self.zone = Zone::from_rule(rule);
+            if let Some(rule) = rule {
+                self.zone = Zone::from_rule(rule);
+            }
             self.temporary = Some(temporary.into());
         }
         self
@@ -803,6 +806,10 @@ mod description_tests {
             ("24.1", 3, 512, std::process::id())
         );
         assert_eq!(host.temp_dir(), Path::new("/tmp/a\nb"));
+        assert_eq!(host.zone().offset(0), -10_800);
+        let host = SystemHost::new(None).described("24.1\n3\n512\n\n/tmp");
+        assert_eq!(host.zone(), SystemHost::new(None).zone());
+        assert_eq!(host.temp_dir(), Path::new("/tmp"));
     }
 
     #[test]

@@ -133,6 +133,7 @@ describe.if(ADDON !== undefined && process.platform !== "win32").each(["node", "
         const [name, cores, memory, zone, temporary] = result.stdout.split("\n");
         expect([name, zone, temporary]).toEqual([release(), "<-0300>3:00", "/tmp/a b"]);
         expect([Number(cores), Number(memory)].every((count) => count > 0)).toBe(true);
+        expect(run(runtime, [], { TZ: "" }).stdout.split("\n")[3]).toBe("");
       },
       SPAWN_LIMIT_MS,
     );
