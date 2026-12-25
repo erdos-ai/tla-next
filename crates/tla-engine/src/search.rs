@@ -9235,8 +9235,14 @@ pub fn search(ir: &Ir, settings: &Settings, reporter: &mut dyn Reporter) -> Sear
                             || is_deadlock
                                 && !unanswered.is_initial
                                 && unanswered.state as usize == search.expanding;
+                        // TLC prints what the stopping expansion did before the atom that fails
+                        // there, and doesn't get so far where one fails at a state before.
+                        let output = std::mem::take(&mut machine.output);
                         let failure = atom_failure(&mut machine, &context, &search, unanswered);
                         machine.output.clear();
+                        if unanswered.state as usize == search.expanding {
+                            machine.output = output;
+                        }
                         match failure {
                             Some(Ok(_)) if !is_stopped => None,
                             Some(Err(bail)) if !is_engine_limit(bail.0) => Some(Some(unanswered)),
