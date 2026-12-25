@@ -675,6 +675,16 @@ fn the_parser_rejects_the_forms_that_sany_looks_ahead_in_another_way() {
         "1\nTHEOREM T == ASSUME $, TRUE PROVE TRUE",
         "1\nLEMMA ASSUME \\in PROVE TRUE",
         "1\nTHEOREM ASSUME SUBSET PROVE TRUE",
+        "1\nTHEOREM ASSUME = ! a PROVE b",
+        "1\nTHEOREM ASSUME = . a PROVE b",
+        "[]PROVED",
+        "TRUE /\\ []ASSUMED",
+        "a -|- b",
+        "a!\"<<\"",
+        "a!\">>\"",
+        "a!\":\"",
+        "a!\"@\"",
+        "/\\ a\n     \"/\\\\\" b",
     ];
     for text in rejected {
         let source = format!("---- MODULE M ----\nx == {text}\n====\n");
@@ -687,9 +697,13 @@ fn the_parser_rejects_the_forms_that_sany_looks_ahead_in_another_way() {
     let source = "---- MODULEA ----\n---- MODULE M ----\nx == 1\n====\n";
     assert!(parse_error(source).is_some());
     assert!(parse_sany_module(source, None, TlcVersion::Master).is_err());
+    // SANY takes the first of these for the root module.
+    let source = "---- MODULEA ----\nx == 1\n====\n---- MODULE M ----\ny == 2\n====\n";
+    assert_eq!(parse_error(source), None);
+    assert!(parse_sany_module(source, None, TlcVersion::Master).is_err());
 
     let tokens: Vec<&str> = "<< << >> >> >>_v { { } } \\in \\in : , , a b S 1 [1] [b]_c f[ ] ' \
-        \\cup = /\\ \\o ( ) @ TRUE \"<<\" a.b \\A|c|\\in|S|: ~ |-> |"
+        \\cup = /\\ \\o ( ) @ TRUE \"<<\" a.b \\A|c|\\in|S|: ~ |-> | [] [] ! . -|- PROVED ASSUMED \"/\\\\\""
         .split_ascii_whitespace()
         .collect();
     let starts = [
@@ -727,6 +741,7 @@ fn the_parser_rejects_the_forms_that_sany_looks_ahead_in_another_way() {
             "] == 1 IN f[1]",
         ),
         ("1\nTHEOREM ASSUME", "PROVE TRUE"),
+        ("1\nTHEOREM ASSUME =", "a PROVE TRUE"),
         ("1\nTHEOREM T == ASSUME", ", TRUE PROVE TRUE"),
         (
             "1\nTHEOREM TRUE\n<1> SUFFICES ASSUME TRUE ,",
