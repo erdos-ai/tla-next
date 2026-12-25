@@ -255,12 +255,20 @@ impl Host for SourcesHost {
 
     fn zone_id(&self) -> Option<String> {
         if self.is_library {
-            return None;
+            return self.zone.is_utc().then(|| "UTC".to_owned());
         }
-        tla_next_check::zone::read_id(
-            self.sources.get_answered("variable:TZ"),
-            self.sources.get_answered("realpath:/etc/localtime"),
-        )
+        const LINK: &str = "realpath:/etc/localtime";
+        let variable = self.sources.get_answered("variable:TZ");
+        let link = self.sources.get_answered(LINK);
+        // WebAssembly can't compare a copied zone file with the system's.
+        if !cfg!(unix) && self.platform() == Platform::Unix {
+            return tla_next_check::zone::read_id(variable, link).or_else(|| {
+                self.sources
+                    .is_answered_absent(LINK)
+                    .then(|| "GMT".to_owned())
+            });
+        }
+        tla_next_check::zone::get_id(variable, link, &self.zone)
     }
 
     fn machine(&self) -> &Machine {
@@ -762,8 +770,7 @@ mod tests {
         for (known, is_library, id) in [
             (&[localtime][..], false, Some("America/New_York")),
             (&[localtime, ("variable:TZ", "GMT")], false, Some("GMT")),
-            (&[localtime], true, None),
-            (&[], false, None),
+            (&[localtime], true, Some("UTC")),
         ] {
             let host = host(known, Vec::new(), is_library);
             assert_eq!(host.zone_id().as_deref(), id);

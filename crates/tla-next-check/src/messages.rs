@@ -4,12 +4,14 @@
 use std::collections::HashSet;
 use std::io::{BufWriter, Write};
 
+use crate::args::Java;
 use crate::host::Host;
 use crate::outcome::{Outcome, Progress, Reported, ReportedState, Thrown};
 use crate::plain::Variable;
 use crate::te_spec::{RecordedTrace, TraceSpec};
-use crate::time::{format_date, format_java_date, zone_date};
+use crate::time::{format_date, zone_date};
 use crate::trace::format_variables;
+use crate::zone::Zone;
 
 pub const GENERAL: u32 = 1000;
 pub const SYSTEM_STACK_OVERFLOW: u32 = 1005;
@@ -318,6 +320,8 @@ pub struct Printer<'o> {
     /// isn't there as the check starts: `_TLCTrace`'s postcondition fails to write it, which only
     /// the report of a safety violation's trace follows, and takes it.
     pub unplaced_trace_file: Option<String>,
+    /// The zone `user.timezone` names in place of the host's.
+    time_zone: Option<(String, Option<Zone>)>,
 }
 
 impl<'o> Printer<'o> {
@@ -354,6 +358,22 @@ impl<'o> Printer<'o> {
             user_file: None,
             user_file_is_dump: false,
             unplaced_trace_file: None,
+            time_zone: None,
+        }
+    }
+
+    pub fn set_time_zone(&mut self, java: &Java) {
+        self.time_zone = java
+            .time_zone
+            .as_ref()
+            .filter(|id| !id.is_empty())
+            .map(|id| (id.clone(), Zone::named(id)));
+    }
+
+    pub fn zone(&self) -> &Zone {
+        match &self.time_zone {
+            Some((_, Some(zone))) => zone,
+            _ => self.host.zone(),
         }
     }
 
@@ -489,20 +509,15 @@ impl<'o> Printer<'o> {
     }
 
     pub fn date(&self) -> String {
-        format_date(self.host.now(), self.host.zone())
+        format_date(self.host.now(), self.zone())
     }
 
     /// The date and time now as `java.util.Date.toString` writes it, where the binary knows the
     /// name Java gives the zone.
     pub fn java_date(&self) -> Option<String> {
-        match self.host.zone_id() {
-            Some(id) => zone_date(self.host.now(), &id),
-            None => self
-                .host
-                .zone()
-                .is_utc()
-                .then(|| format_java_date(self.host.now(), 0, "UTC")),
-        }
+        let given = self.time_zone.as_ref().map(|(id, _)| id.clone());
+        let id = given.or_else(|| self.host.zone_id())?;
+        zone_date(self.host.now(), &id)
     }
 
     /// `DebugPrinter.print(String)` on TLC's main thread.
