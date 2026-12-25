@@ -633,10 +633,15 @@ pub fn flatten(sequent: &Sequent) -> Result<Sequent> {
                 use_location: use_location.clone(),
             }));
         }
-        substitution = Rc::new(SubstitutionNode::Compose {
-            outer: shift(to_index(facts.len()) - 1),
-            inner: bump_by(1, &substitution),
-        });
+        let bumped = bump_by(1, &substitution);
+        substitution = if facts.len() == 1 {
+            bumped
+        } else {
+            Rc::new(SubstitutionNode::Compose {
+                outer: shift(to_index(facts.len()) - 1),
+                inner: bumped,
+            })
+        };
     }
     Ok(Sequent {
         context,
