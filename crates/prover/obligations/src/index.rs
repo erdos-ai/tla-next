@@ -21,6 +21,7 @@ use crate::generate::{LineRange, ModuleSummary, TheoremSummary, create_generator
 use crate::module::{Mule, compare_names, flatten, get_dependencies, get_standard_modules};
 use crate::normalize::{Pipeline, normalize};
 use crate::pragma::OldMethod;
+use crate::printable::is_surely_printable;
 use crate::printer::format_obligation;
 use crate::proof::{Counter, ObligationKind};
 use crate::simplify::create_simplifier;
@@ -592,6 +593,13 @@ pub fn load_obligations<
                 })
             {
                 continue;
+            }
+            // The port declines a module with an obligation it can't print, whether or not anything
+            // shows the text.
+            if !matches!(obligation.kind, ObligationKind::Error(_))
+                && !is_surely_printable(&obligation.sequent)
+            {
+                format_obligation(&obligation.sequent, false)?;
             }
             obligations.push(PrintedObligation {
                 id: index + 1,
