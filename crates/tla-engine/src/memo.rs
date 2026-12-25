@@ -11,6 +11,7 @@ const GONE: Id = EMPTY - 1;
 
 const PROBATION: u64 = 1 << 13;
 const MINIMUM_HIT_RATE: f64 = 0.2;
+const UNKEYED_PROBATION: u64 = 1 << 10;
 pub const MAXIMUM_ENTRIES: usize = 1 << 22;
 const FULL_WINDOW: u64 = 1 << 16;
 const FULL_MINIMUM_HITS: u64 = FULL_WINDOW / 2;
@@ -88,6 +89,7 @@ pub struct MemoTable {
     can_cluster: bool,
     largest: Id,
     maximum: usize,
+    unkeyed: u64,
     full_lookups: u64,
     full_hits: u64,
     // How many recursive calls nest below each entry of a table of three keys or more whose
@@ -154,6 +156,7 @@ impl MemoTable {
             can_cluster: width > 1,
             largest: 0,
             maximum: MAXIMUM_ENTRIES,
+            unkeyed: 0,
             full_lookups: 0,
             full_hits: 0,
             heights: HashMap::default(),
@@ -328,6 +331,17 @@ impl MemoTable {
             self.end_probation();
         }
         self.is_enabled
+    }
+
+    /// Counts a lookup not made because a value can't be a key, after others may have been computed
+    /// for it, and turns the table off where most are such. A table beside it took `beside` others.
+    pub(crate) fn note_unkeyed(&mut self, beside: u64) {
+        self.unkeyed += 1;
+        if self.unkeyed >= UNKEYED_PROBATION
+            && (self.lookups + beside) as f64 <= self.unkeyed as f64 * MINIMUM_HIT_RATE
+        {
+            self.turn_off();
+        }
     }
 
     #[cold]
@@ -916,6 +930,25 @@ mod tests {
             most = most.max(table.probes);
         }
         assert!(most < 30_000, "{most}");
+    }
+
+    #[test]
+    fn turns_off_a_table_that_most_lookups_have_no_key_for() {
+        let mut table = MemoTable::new(2);
+        for _ in 1..UNKEYED_PROBATION {
+            table.note_unkeyed(0);
+        }
+        assert!(table.is_enabled());
+        table.note_unkeyed(0);
+        assert!(!table.is_enabled());
+
+        let mut table = MemoTable::new(2);
+        for key in 0..UNKEYED_PROBATION as u32 {
+            assert_eq!(table.find(&[key, 1]).0, EMPTY);
+            table.note_unkeyed(0);
+        }
+        table.note_unkeyed(0);
+        assert!(table.is_enabled());
     }
 
     #[test]

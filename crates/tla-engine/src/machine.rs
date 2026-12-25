@@ -1367,7 +1367,10 @@ impl<'p> Machine<'p> {
                 ThroughKey::Read(key) => self.read_key(key),
                 ThroughKey::Binding(index, is_computed) => {
                     match self.binding_key(index, is_computed) {
-                        (UNKEYED, _) => return plain(self),
+                        (UNKEYED, _) => {
+                            self.note_unkeyed(table, index);
+                            return plain(self);
+                        }
                         (EMPTY, _) => {
                             unread |= 1 << place;
                             UNREAD
@@ -1399,6 +1402,23 @@ impl<'p> Machine<'p> {
             return Ok(known);
         }
         self.lookup_further(table, &read, known, height, inner)
+    }
+
+    // One only this thread's store holds so far may key the table later.
+    fn note_unkeyed(&mut self, table: usize, index: u32) {
+        if self.bindings[index as usize].value == UNKEYED {
+            self.count_unkeyed(table);
+        }
+    }
+
+    fn count_unkeyed(&mut self, table: usize) {
+        let beside = match self.deep_tables.get(table) {
+            Some(&deep) if deep != 0 && self.tables[deep].is_enabled() => {
+                self.tables[deep].lookups()
+            }
+            _ => 0,
+        };
+        self.tables[table].note_unkeyed(beside);
     }
 
     #[inline(always)]
@@ -1435,10 +1455,12 @@ impl<'p> Machine<'p> {
     ) -> Outcome<Id> {
         let width = keys.len();
         if width == MAXIMUM_MEMO_WIDTH {
+            self.count_unkeyed(table);
             return plain(self);
         }
         let deep = self.deep_table(table, width);
         if !self.tables[deep].is_enabled() {
+            self.count_unkeyed(table);
             return plain(self);
         }
         let bound = keys
@@ -1447,6 +1469,7 @@ impl<'p> Machine<'p> {
             .filter(|(key, _)| matches!(key, ThroughKey::Binding(..)))
             .map(|(_, &height)| height);
         let Some(packed) = pack_heights(bound) else {
+            self.count_unkeyed(table);
             return plain(self);
         };
         let mut whole = [EMPTY; MAXIMUM_MEMO_WIDTH];
@@ -1507,7 +1530,10 @@ impl<'p> Machine<'p> {
                 unreachable!("only a name bound once is left unread");
             };
             (read[place], heights[place]) = match self.binding_key(index, true) {
-                (UNKEYED, _) => return None,
+                (UNKEYED, _) => {
+                    self.note_unkeyed(table, index);
+                    return None;
+                }
                 known => known,
             };
             unread &= !(1 << place);
