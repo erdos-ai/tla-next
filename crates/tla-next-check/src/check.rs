@@ -2817,7 +2817,7 @@ fn check_spec(
             "-inv of an expression that fails to parse, with a configuration failure TLC may report after it",
         );
     }
-    let front = match read_result {
+    let mut front = match read_result {
         Ok(Read::Model(front)) => front,
         // Where the root module SANY accepted fails with the invariants' definitions, they fail
         // as TLC parses them in their own module, which the binary doesn't word.
@@ -2853,7 +2853,8 @@ fn check_spec(
     if let Some(is_drawn) = load_trace_drawn {
         dumps.set_drawn(is_drawn);
     }
-    let mut ir = match tla_ir::decode(&front.ir) {
+    let decoded = front.decoded.take();
+    let mut ir = match decoded.map_or_else(|| tla_ir::decode(&front.ir), |ir| Ok(*ir)) {
         Ok(ir) => ir,
         Err(error) => {
             return report_not_native(printer, &format!("the engine IR doesn't decode: {error}"));

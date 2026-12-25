@@ -9,7 +9,7 @@ pub fn is_jvm_charset(name: &str) -> bool {
 }
 mod json;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
@@ -1012,6 +1012,35 @@ pub(crate) struct StartupFailureCounts {
     normalized_print_failure: Option<EvalError>,
 }
 
+/// The ranks of the texts the IR ranks below `below`, and of those the evaluator adds, indexed when
+/// first read.
+struct Ranks<'ir> {
+    ir: &'ir Ir,
+    below: usize,
+    index: OnceCell<HashMap<Box<[u16]>, i32>>,
+}
+
+impl std::ops::Deref for Ranks<'_> {
+    type Target = HashMap<Box<[u16]>, i32>;
+
+    fn deref(&self) -> &Self::Target {
+        self.index.get_or_init(|| {
+            let mut index: HashMap<Box<[u16]>, i32> = (0..self.ir.ranked_count)
+                .map(|rank| (self.ir.get_text_units(rank).into(), rank as i32))
+                .collect();
+            index.retain(|_, rank| (*rank as usize) < self.below);
+            index
+        })
+    }
+}
+
+impl std::ops::DerefMut for Ranks<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let _ = std::ops::Deref::deref(self);
+        self.index.get_mut().expect("an index just read")
+    }
+}
+
 pub struct Evaluator<'ir> {
     closed_java_context: bool,
     substituted_nodes: Option<HashSet<NodeId>>,
@@ -1031,7 +1060,7 @@ pub struct Evaluator<'ir> {
     dynamic_calls: Vec<DynamicCall>,
     texts: Vec<Option<Rc<Text>>>,
     literals: HashMap<NodeId, Rc<Text>>,
-    ranks: HashMap<Box<[u16]>, i32>,
+    ranks: Ranks<'ir>,
     /// The texts ranked past the IR's, in order, while the startup ranks what it makes as TLC
     /// interns it; none otherwise.
     startup_ranked: Option<Vec<Box<[u16]>>>,
@@ -2874,9 +2903,6 @@ impl<'ir> Evaluator<'ir> {
     }
 
     pub fn new(ir: &'ir Ir) -> Evaluator<'ir> {
-        let ranks = (0..ir.ranked_count)
-            .map(|rank| (ir.get_text_units(rank).into(), rank as i32))
-            .collect();
         let width = ir.variables.len();
         Evaluator {
             substituted_nodes: None,
@@ -2895,7 +2921,11 @@ impl<'ir> Evaluator<'ir> {
             ir,
             texts: vec![None; ir.texts.len()],
             literals: HashMap::new(),
-            ranks,
+            ranks: Ranks {
+                ir,
+                below: usize::MAX,
+                index: OnceCell::new(),
+            },
             startup_ranked: None,
             constants: vec![None; ir.values.list.len()],
             configured_values: HashMap::new(),
@@ -3012,7 +3042,8 @@ impl<'ir> Evaluator<'ir> {
         if let Some(ranked) = &mut self.startup_ranked
             && !self.ranks.contains_key(units)
         {
-            self.ranks.insert(units.into(), self.ranks.len() as i32);
+            let rank = self.ranks.len() as i32;
+            self.ranks.insert(units.into(), rank);
             ranked.push(units.into());
         }
     }
@@ -7015,9 +7046,7 @@ impl<'ir> Evaluator<'ir> {
         interned: usize,
     ) -> Vec<Box<[u16]>> {
         let mut evaluator = Evaluator::new(ir);
-        evaluator
-            .ranks
-            .retain(|_, rank| (*rank as usize) < interned);
+        evaluator.ranks.below = interned;
         evaluator.start_ranking();
         evaluator.random = Some(JavaRandom::seeded(ir.model.random_seed));
         evaluator.is_processing_constants = true;
@@ -19481,6 +19510,29 @@ mod tests {
         other.current[0] = Some(Value::Int(4));
         assert!(matches!(other.binding(&frame, &context), Ok(Value::Int(4))));
         assert_eq!(other.printed.len(), 1);
+    }
+
+    #[test]
+    fn a_made_text_ranks_after_the_texts_of_the_ir_that_were_interned_before_it() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/conformance/ir/tlc/tlatools/org.lamport.tlatools/test-model/suite/etest14.ir"
+        ))
+        .unwrap();
+        let ir = tla_ir::decode(&bytes).unwrap();
+        let units = |rank| -> Box<[u16]> { ir.get_text_units(rank).into() };
+        let all = Evaluator::new(&ir);
+        assert_eq!(all.text_of(units(5)).rank, 5);
+
+        let mut evaluator = Evaluator::new(&ir);
+        evaluator.ranks.below = 3;
+        evaluator.start_ranking();
+        assert_eq!(evaluator.text_of(units(2)).rank, 2);
+        assert_eq!(evaluator.text_of(units(5)).rank, -1);
+        assert_eq!(evaluator.made_text(units(5)).rank, 3);
+        assert_eq!(evaluator.made_text(units(1)).rank, 1);
+        assert_eq!(evaluator.made_text(units(4)).rank, 4);
+        assert_eq!(evaluator.startup_ranked, Some(vec![units(5), units(4)]));
     }
 
     #[test]

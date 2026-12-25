@@ -32,6 +32,8 @@ pub struct Failure {
 
 pub struct Front {
     pub ir: Vec<u8>,
+    /// What `ir` decodes to, where the front end has decoded it.
+    pub decoded: Option<Box<tla_ir::Ir>>,
     pub defined_names: Vec<String>,
     pub has_standard_trace_modules: bool,
     pub sany: Option<String>,
@@ -227,6 +229,7 @@ pub fn read_front(
                 .map_err(|error| format!("the IR TLA_NEXT_TEST_IR names: {error}"))?;
             return Ok(Read::Model(Front {
                 ir,
+                decoded: None,
                 defined_names: Vec::new(),
                 has_standard_trace_modules: false,
                 sany: None,
@@ -437,6 +440,7 @@ pub fn read_front(
                 }
                 return Ok(Read::Model(Front {
                     ir: lowered.ir,
+                    decoded: lowered.decoded,
                     defined_names: lowered.defined_names,
                     has_standard_trace_modules: has_standard_classes
                         && module_source_reads
