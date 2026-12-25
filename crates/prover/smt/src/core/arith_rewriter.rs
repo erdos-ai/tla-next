@@ -1,7 +1,8 @@
 //! Ported from Z3 (src/ast/rewriter/arith_rewriter.cpp), MIT license.
 
-use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
+
+use prove_decide::IntSet;
 
 use prove_num::{Int, Rational, get_euclidean_div, get_euclidean_mod, get_gcd};
 
@@ -257,7 +258,7 @@ impl ArithRewriter {
         let mut divisor_value = Int::one();
         let mut dividend_numeral: Option<Expr> = None;
         let mut divisor_numeral: Option<Expr> = None;
-        let marked: HashSet<Expr> = dividend_args.iter().copied().collect();
+        let marked: IntSet<Expr> = dividend_args.iter().copied().collect();
         for arg in dividend_args.iter().copied() {
             let Some(value) = m.get_numeral(arg) else {
                 continue;
@@ -659,7 +660,7 @@ impl ArithRewriter {
             }));
         }
         let mut todo = vec![arg];
-        let mut visited: HashSet<Expr> = HashSet::new();
+        let mut visited: IntSet<Expr> = IntSet::default();
         let mut is_integral = true;
         while is_integral {
             let Some(current) = todo.pop() else {

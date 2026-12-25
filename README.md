@@ -15,7 +15,7 @@ Across 15 large models, `tla-next` is **20.0×** faster than Java TLC on one cor
 ## Highlights
 
 - **One binary for the whole toolchain.** TLC, TLAPS (`tlapm`), SANY, PlusCal, TLATeX, the REPL, the debugger, and distributed checking. Same flags, same exit codes, same output.
-- **Checked against TLC.** 777 of 777 conformance specs and 1,466 of 1,470 differential runs match pinned TLC (`d8fb231`) byte for byte. The other 4 depend on the JVM, and `tla-next` says so instead of guessing.
+- **Checked against TLC.** Against pinned TLC (`d8fb231`), 777 of 777 conformance specs reach the same verdict, state counts, depth, and trace length, and 1,466 of 1,470 differential runs print the same output byte for byte. The other 4 are [known differences](https://github.com/erdos-ai/tla-next/blob/main/tests/conformance/known-differences.json) in two specs, where TLC overflows the Java stack or prints its own install path.
 - **Provers built in.** Zenon, Isabelle/TLA+, SMT, and LS4 are compiled into the binary. Nothing else to install.
 - **A fraction of the memory.** Uses 93 MB–1.5 GB where Java TLC takes 5.5–6.5 GB on the same models.
 - **Zero dependencies.** Rust `std` only, no third-party crates, no runtime npm dependencies.

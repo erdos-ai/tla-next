@@ -105,9 +105,8 @@ mod disk {
     use std::collections::hash_map::RandomState;
     use std::fs::{File, OpenOptions};
     use std::hash::{BuildHasher, Hasher};
-    use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+    use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
     use std::path::Path;
-    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     pub(super) const PAGE: usize = 4096;
     const WIDTH: usize = size_of::<Record>();
@@ -115,7 +114,7 @@ mod disk {
     pub(super) struct Pages {
         written: usize,
         tail: Vec<Record>,
-        file: Mutex<PageFile>,
+        file: PageFile,
         path: Removed,
     }
 
@@ -130,36 +129,62 @@ mod disk {
 
     struct PageFile {
         file: File,
-        bytes: Vec<u8>,
-        page: Option<usize>,
+        #[cfg(not(any(unix, windows)))]
+        cursor: std::sync::Mutex<()>,
     }
 
     impl PageFile {
+        fn new(file: File) -> Self {
+            Self {
+                file,
+                #[cfg(not(any(unix, windows)))]
+                cursor: std::sync::Mutex::new(()),
+            }
+        }
+
         fn write(&mut self, start: usize, records: &[Record]) -> io::Result<()> {
-            self.page = None;
             self.file
                 .seek(SeekFrom::Start(start as u64 * WIDTH as u64))?;
+            let mut bytes = Vec::with_capacity(records.len().min(PAGE) * WIDTH);
             for chunk in records.chunks(PAGE) {
-                self.bytes.clear();
-                self.bytes
-                    .extend(chunk.iter().flatten().flat_map(|word| word.to_le_bytes()));
-                self.file.write_all(&self.bytes)?;
+                bytes.clear();
+                bytes.extend(chunk.iter().flatten().flat_map(|word| word.to_le_bytes()));
+                self.file.write_all(&bytes)?;
             }
             Ok(())
         }
 
-        fn load(&mut self, index: usize, written: usize) -> io::Result<&[[u8; WIDTH]]> {
-            let page = index / PAGE;
-            if self.page != Some(page) {
-                let start = page * PAGE;
-                self.page = None;
-                self.file
-                    .seek(SeekFrom::Start(start as u64 * WIDTH as u64))?;
-                self.bytes.resize((written - start).min(PAGE) * WIDTH, 0);
-                self.file.read_exact(&mut self.bytes)?;
-                self.page = Some(page);
+        fn read(&self, index: usize, bytes: &mut [u8]) -> io::Result<()> {
+            let start = index as u64 * WIDTH as u64;
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::FileExt::read_exact_at(&self.file, bytes, start)
             }
-            Ok(&self.bytes.as_chunks::<WIDTH>().0[index % PAGE..])
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileExt;
+                let mut done = 0;
+                while done < bytes.len() {
+                    match self.file.seek_read(&mut bytes[done..], start + done as u64) {
+                        Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                        Ok(count) => done += count,
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                use std::io::Read;
+                let _cursor = self
+                    .cursor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut file = &self.file;
+                file.seek(SeekFrom::Start(start))?;
+                file.read_exact(bytes)
+            }
         }
     }
 
@@ -211,17 +236,11 @@ mod disk {
             let mut pages = Self {
                 written: records.len(),
                 tail: Vec::new(),
-                file: Mutex::new(PageFile {
-                    file,
-                    page: None,
-                    bytes: Vec::new(),
-                }),
+                file: PageFile::new(file),
                 path,
             };
             pages
                 .file
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
                 .write(0, records)
                 .map_err(|error| failure(&pages.path.0, error))?;
             Ok(pages)
@@ -229,10 +248,6 @@ mod disk {
 
         pub(super) fn len(&self) -> usize {
             self.written + self.tail.len()
-        }
-
-        fn file(&self) -> MutexGuard<'_, PageFile> {
-            self.file.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
         pub(super) fn extend(
@@ -244,8 +259,7 @@ mod disk {
                 let room = PAGE - self.len() % PAGE;
                 self.tail.extend(records.by_ref().take(room));
                 if self.len().is_multiple_of(PAGE) {
-                    let file = self.file.get_mut().unwrap_or_else(PoisonError::into_inner);
-                    if let Err(error) = file.write(self.written, &self.tail) {
+                    if let Err(error) = self.file.write(self.written, &self.tail) {
                         self.tail.truncate(before.saturating_sub(self.written));
                         self.written = self.written.min(before);
                         return Err(failure(&self.path.0, error));
@@ -261,11 +275,11 @@ mod disk {
             if index >= self.written {
                 return Ok(self.tail[index - self.written]);
             }
-            let mut file = self.file();
-            let records = file
-                .load(index, self.written)
+            let mut bytes = [0; WIDTH];
+            self.file
+                .read(index, &mut bytes)
                 .map_err(|error| failure(&self.path.0, error))?;
-            Ok(decode(&records[0]))
+            Ok(decode(&bytes))
         }
 
         pub(super) fn read(&self, range: Range<usize>) -> Result<Cow<'_, [Record]>, Declined> {
@@ -275,16 +289,14 @@ mod disk {
                 ));
             }
             let mut values = Vec::with_capacity(range.len());
-            let mut index = range.start;
             let end = range.end.min(self.written);
-            let mut file = self.file();
-            while index < end {
-                let records = file
-                    .load(index, self.written)
+            let mut bytes = [0; 64 * WIDTH];
+            for start in (range.start..end).step_by(64) {
+                let bytes = &mut bytes[..(end - start).min(64) * WIDTH];
+                self.file
+                    .read(start, bytes)
                     .map_err(|error| failure(&self.path.0, error))?;
-                let count = records.len().min(end - index);
-                values.extend(records[..count].iter().map(decode));
-                index += count;
+                values.extend(bytes.as_chunks::<WIDTH>().0.iter().map(decode));
             }
             values.extend_from_slice(&self.tail[..range.end.saturating_sub(self.written)]);
             Ok(Cow::Owned(values))
@@ -329,6 +341,20 @@ mod tests {
                 range.map(record).collect::<Vec<_>>()
             );
         }
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let records = &records;
+                scope.spawn(move || {
+                    for index in (thread..count - 200).step_by(41) {
+                        assert_eq!(records.get(index).unwrap(), record(index));
+                        assert_eq!(
+                            &*records.read(index..index + 200).unwrap(),
+                            (index..index + 200).map(record).collect::<Vec<_>>()
+                        );
+                    }
+                });
+            }
+        });
         drop(records);
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
         fs::remove_dir(directory).unwrap();

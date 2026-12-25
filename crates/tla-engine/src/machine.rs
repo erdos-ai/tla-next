@@ -7,7 +7,7 @@ use tla_ir::NodeId;
 pub use tla_ir::RuntimeWarning;
 use tla_values::fingerprint::{Fingerprints, Polynomial};
 use tla_values::print::Construction;
-use tla_values::store::{EMPTY_SET, KIND_MODEL, Outcome, ShapeJoin};
+use tla_values::store::{EMPTY_SET, Extent, KIND_MODEL, Outcome, ShapeJoin};
 use tla_values::{Bail, Id, Store};
 
 use crate::compile::Lambda;
@@ -926,6 +926,43 @@ impl<'p> Machine<'p> {
                 }
             }
         }
+    }
+
+    /// Lets go of the values the store interned since `extent`, once nothing being evaluated holds
+    /// one, and forgets what the caches hold of them. Where the machine keeps one for good, such as
+    /// in a register or as a constant computed once, it keeps them all.
+    pub(crate) fn release_values(&mut self, extent: &Extent, lazy_function_count: usize) -> bool {
+        let bound = extent.values() as Id;
+        let is_new = |id: Id| id >= bound && id != EMPTY && id != RETRIED_ONCE;
+        let registers = &self.registers;
+        let is_held = self.onces.iter().any(|&once| is_new(once))
+            || self.deep_onces.iter().any(|once| is_new(once.0))
+            || registers.numbered.iter().flatten().any(|&id| is_new(id))
+            || registers
+                .named
+                .iter()
+                .any(|&(name, id)| is_new(name) || is_new(id))
+            || registers.kept.iter().any(|&(_, id)| is_new(id))
+            || registers.properties.iter().any(|&(_, id)| is_new(id))
+            || !registers.built.is_empty()
+            || self.tlc_caches.values().any(|&id| is_new(id))
+            || self.lazy_functions.len() != lazy_function_count
+            || self.kept_lazy_records.iter().any(|&id| is_new(id))
+            || self.store.has_new_record_keys(extent);
+        if is_held {
+            return false;
+        }
+        self.store.truncate(extent);
+        self.forget_from(bound);
+        self.held.fill(None);
+        if is_new(self.last_kept_lazy_record) {
+            self.last_kept_lazy_record = EMPTY;
+        }
+        if is_new(self.kept_lazy_function) {
+            self.kept_lazy_function = EMPTY;
+        }
+        self.trace_tuple = (UNASSIGNED, UNASSIGNED);
+        true
     }
 
     /// Clears caches populated during a diverted initial-state probe before replaying it.

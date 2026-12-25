@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/ast/rewriter/poly_rewriter.h, poly_rewriter_def.h), MIT license.
 
-use std::collections::{HashMap, HashSet};
+use prove_decide::{IntMap, IntSet};
 
 use prove_num::Rational;
 
@@ -271,7 +271,7 @@ impl PolyRewriter {
             }
         }
         if is_multiple {
-            let mut coeffs: HashMap<Expr, Rational> = HashMap::new();
+            let mut coeffs: IntMap<Expr, Rational> = IntMap::default();
             for arg in args.iter().copied() {
                 if m.is_numeral(arg) {
                     continue;
@@ -372,7 +372,7 @@ impl PolyRewriter {
     fn hoist_ite(&self, m: &mut AstManager, root: Expr) -> Result<Option<Expr>, SmtError> {
         let mut shared = ObjHashtable::new();
         let mut hashes = PinnedHashes::default();
-        let mut visited = HashSet::new();
+        let mut visited = IntSet::default();
         let mut todo = vec![root];
         let mut first = true;
         while let Some(term) = todo.pop() {
@@ -387,7 +387,7 @@ impl PolyRewriter {
             if m.is_numeral(term) {
                 return Ok(None);
             }
-            let mut leaf = HashSet::new();
+            let mut leaf = IntSet::default();
             for index in 0..self.get_num_monomials(m, term) {
                 let arg = self.get_monomial(m, term, index);
                 if !leaf.insert(arg) {
@@ -412,8 +412,8 @@ impl PolyRewriter {
             first = false;
         }
 
-        let shared_terms: HashSet<_> = shared.iter().collect();
-        let mut terms = HashMap::new();
+        let shared_terms: IntSet<_> = shared.iter().collect();
+        let mut terms = IntMap::default();
         let mut todo = vec![(root, false)];
         while let Some((term, rebuilding)) = todo.pop() {
             if terms.contains_key(&term) {
@@ -713,7 +713,7 @@ impl PolyRewriter {
             (product as usize) < this.multiple_stamps.len()
                 && this.multiple_stamps[product as usize] == stamp
         };
-        let mut coeffs: HashMap<Expr, Rational> = HashMap::new();
+        let mut coeffs: IntMap<Expr, Rational> = IntMap::default();
         if is_multiple {
             for index in 0..self.get_num_monomials(m, lhs) {
                 let arg = self.get_monomial(m, lhs, index);

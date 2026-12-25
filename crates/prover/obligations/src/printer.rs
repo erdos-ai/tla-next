@@ -197,7 +197,7 @@ fn is_with(expression: &ExprNode) -> bool {
     }
 }
 
-fn is_elided(hyp: &HypNode) -> bool {
+pub(crate) fn is_elided(hyp: &HypNode) -> bool {
     match &hyp.core {
         HypCore::Defn {
             definition,
@@ -1141,6 +1141,7 @@ mod tests {
         expr, hyp,
     };
     use crate::pragma::OldMethod;
+    use crate::printable::is_surely_printable;
 
     #[derive(Clone, Debug)]
     enum Json {
@@ -1792,9 +1793,20 @@ mod tests {
         let mut failures = 0;
         for case in &cases {
             let input = case.field("input");
+            let print = |sequent: &Sequent, result: Result<String>| {
+                assert!(result.is_ok() || !is_surely_printable(sequent), "{case:?}");
+                result
+            };
             let result = match case.text("mode").as_str() {
-                "obligation" => format_obligation(&to_sequent(input), false),
-                "sequent" => print_sequent(&to_sequent(input)).and_then(|doc| render_doc(&doc, 68)),
+                "obligation" => {
+                    let sequent = to_sequent(input);
+                    print(&sequent, format_obligation(&sequent, false))
+                }
+                "sequent" => {
+                    let sequent = to_sequent(input);
+                    let printed = print_sequent(&sequent).and_then(|doc| render_doc(&doc, 68));
+                    print(&sequent, printed)
+                }
                 _ => {
                     let hyps: Vec<Hyp> = match case.get("hyps") {
                         Some(Json::Array(items)) => items.iter().map(to_hyp).collect(),

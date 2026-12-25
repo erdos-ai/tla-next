@@ -1,8 +1,9 @@
 //! Ported from Z3 (src/smt/smt_context.h, src/smt/smt_internalizer.cpp), MIT license, see
 //! z3-license.txt.
 
-use std::collections::HashMap;
 use std::mem;
+
+use prove_decide::IntMap;
 
 use crate::core::ast::{
     Decl, Expr, FAMILY_ARITH, FAMILY_BASIC, FAMILY_USER, KIND_APP, KIND_QUANTIFIER, OP_AND, OP_EQ,
@@ -588,7 +589,7 @@ impl Context {
         );
         for index in 0..num_args as u32 {
             let root = self.enode_arena.get_arg_root(node, index);
-            self.node_mut(root).add_parent(node);
+            self.enode_arena.add_parent(root, node);
         }
         if self.m.is_unique_value(expr) {
             self.node_mut(node).set_is_interpreted(true);
@@ -748,7 +749,7 @@ impl Context {
         {
             return Ok(());
         }
-        let mut colors: HashMap<(Expr, bool), u8> = HashMap::new();
+        let mut colors: IntMap<(Expr, bool), u8> = IntMap::default();
         let mut todo = vec![(expr, true)];
         let mut sorted = Vec::new();
         while let Some(&top) = todo.last() {
@@ -775,7 +776,7 @@ impl Context {
         &mut self,
         current: Expr,
         todo: &mut Vec<(Expr, bool)>,
-        colors: &HashMap<(Expr, bool), u8>,
+        colors: &IntMap<(Expr, bool), u8>,
     ) {
         let mut visit_child = |child: Expr, is_gate: bool| {
             if colors.get(&(child, is_gate)).copied().unwrap_or(WHITE) == WHITE {

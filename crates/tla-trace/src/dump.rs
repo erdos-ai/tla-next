@@ -402,6 +402,9 @@ fn gzip(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The most fields of a JSON object to search for a repeated key one by one.
+const SCANNED_FIELDS: usize = 16;
+
 fn json_value(value: &Value, out: &mut String) -> Result<(), Unsupported> {
     match value {
         Value::Null => return Err(Unsupported("a null literal in a trace dump".into())),
@@ -440,6 +443,8 @@ fn json_value(value: &Value, out: &mut String) -> Result<(), Unsupported> {
             // Keys stay UTF-16, as Java's do, so an unpaired surrogate is neither merged with
             // another key nor written but as `json_string` writes it.
             let mut fields: Vec<(Vec<u16>, String)> = Vec::with_capacity(order.len());
+            let is_wide = order.len() > SCANNED_FIELDS;
+            let mut positions: HashMap<Vec<u16>, usize> = HashMap::new();
             for position in order {
                 let key = match &function.domain[position] {
                     Value::Str(text) => text.units.to_vec(),
@@ -447,9 +452,19 @@ fn json_value(value: &Value, out: &mut String) -> Result<(), Unsupported> {
                 };
                 let mut field = String::new();
                 json_value(&function.range[position], &mut field)?;
-                match fields.iter_mut().find(|(name, _)| *name == key) {
-                    Some(entry) => entry.1 = field,
-                    None => fields.push((key, field)),
+                let first = if is_wide {
+                    positions.get(&key).copied()
+                } else {
+                    fields.iter().position(|(name, _)| *name == key)
+                };
+                match first {
+                    Some(first) => fields[first].1 = field,
+                    None => {
+                        if is_wide {
+                            positions.insert(key.clone(), fields.len());
+                        }
+                        fields.push((key, field));
+                    }
                 }
             }
             out.push('{');
@@ -507,4 +522,40 @@ fn json_string(units: &[u16], out: &mut String) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(name: &str, rank: i32) -> Rc<Text> {
+        Rc::new(Text {
+            units: name.encode_utf16().collect(),
+            rank,
+        })
+    }
+
+    // Model values and strings of one name are different keys of a function and one of an object.
+    #[test]
+    fn keeps_the_first_place_and_the_last_value_of_a_repeated_key() {
+        for count in [4, SCANNED_FIELDS / 2, SCANNED_FIELDS / 2 + 1, 200] {
+            let names: Vec<String> = (0..count).map(|index| format!("k{index}")).collect();
+            let model = (0..count).map(|index| Value::Model(text(&names[index], index as i32)));
+            let strings = (0..count)
+                .rev()
+                .map(|index| Value::Str(text(&names[index], index as i32)));
+            // A string is written in quotes among other keys, but not as an object's key.
+            let keys: Vec<Value> = model.chain(strings).collect();
+            let values = (0..2 * count)
+                .map(|index| Value::Int(index as i32))
+                .collect();
+            let mut out = String::new();
+            json_value(&Value::function(keys, values, Class::Plain), &mut out)
+                .unwrap_or_else(|_| panic!("a function JSON holds"));
+            let fields: Vec<String> = (0..count)
+                .map(|index| format!("\"k{index}\":{}", 2 * count - 1 - index))
+                .collect();
+            assert_eq!(out, format!("{{{}}}", fields.join(",")));
+        }
+    }
 }
