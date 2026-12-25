@@ -7696,6 +7696,11 @@ impl<'a> Compiler<'a> {
         slot_end: u32,
         domain: Option<Member>,
     ) {
+        let key_slots: Vec<u32> = key_slots
+            .iter()
+            .copied()
+            .filter(|&slot| slot != WARNING_SLOT)
+            .collect();
         let width = key_slots.len() + footprint.vars.len() + footprint.primes.len();
         // A recursive definition without parameters that reads no variable keys no table, nor
         // does one that may print or draw, which TLC evaluates again at each call.
