@@ -12,6 +12,7 @@ unsafe extern "C" {
     fn fcntl(descriptor: c_int, command: c_int, ...) -> c_int;
 }
 
+const F_GETFD: c_int = 1;
 const F_SETFD: c_int = 2;
 const F_GETFL: c_int = 3;
 #[cfg(target_os = "macos")]
@@ -70,6 +71,23 @@ fn is_blocking(descriptor: c_int) -> bool {
     flags != -1 && flags & O_NONBLOCK == 0
 }
 
+/// Has the binary inherit what this process did, and returns each descriptor with its flags before.
+/// Node marks the descriptors it inherits to close as it starts another program, up to the first
+/// past 15 that isn't open (`uv_disable_stdio_inheritance`).
+fn keep_descriptors() -> Vec<(c_int, c_int)> {
+    let mut kept = Vec::new();
+    for descriptor in 0.. {
+        let flags = unsafe { fcntl(descriptor, F_GETFD) };
+        if flags != -1 {
+            unsafe { fcntl(descriptor, F_SETFD, 0) };
+            kept.push((descriptor, flags));
+        } else if descriptor > 15 {
+            break;
+        }
+    }
+    kept
+}
+
 pub fn exec(binary: &str, args: Vec<String>, environment: Vec<String>) {
     let to_c = |texts: Vec<String>| {
         texts
@@ -96,12 +114,11 @@ pub fn exec(binary: &str, args: Vec<String>, environment: Vec<String>) {
         .map(|text| text.as_ptr())
         .chain([null()])
         .collect();
+    let kept = keep_descriptors();
     // SAFETY: each array ends in a null pointer, and its strings outlive the call.
-    unsafe {
-        for descriptor in 0..3 {
-            fcntl(descriptor, F_SETFD, 0);
-        }
-        execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+    unsafe { execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+    for (descriptor, flags) in kept {
+        unsafe { fcntl(descriptor, F_SETFD, flags) };
     }
 }
 

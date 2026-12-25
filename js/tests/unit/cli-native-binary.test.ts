@@ -5,10 +5,13 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
   cpSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -38,8 +41,10 @@ const writeBinary = () => {
   chmodSync(getBinary(), 0o755);
 };
 
+const getCli = () => join(install.directory, "node_modules/tla-next/dist/cli.js");
+
 const run = (runtime: string, args: string[], env: Record<string, string | undefined> = {}) =>
-  spawnSync(runtime, [join(install.directory, "node_modules/tla-next/dist/cli.js"), ...args], {
+  spawnSync(runtime, [getCli(), ...args], {
     cwd: COMMIT,
     encoding: "utf8",
     env: { ...process.env, TLA_NEXT_ENGINE_ADDON: undefined, ...env },
@@ -74,6 +79,25 @@ describe.if(ADDON !== undefined && process.platform !== "win32").each(["node", "
         expect(result.stderr).toBe("");
         expect(result.stdout).toBe(`native ${result.pid} x=y\n<a b><><é>`);
         expect(result.status).toBe(7);
+      },
+      SPAWN_LIMIT_MS,
+    );
+
+    it(
+      "leaves the binary the other descriptors it was given",
+      () => {
+        writeBinary();
+        writeFileSync(getBinary(), "#!/bin/sh\necho given >&3\n");
+        const path = join(install.directory, "given");
+        const file = openSync(path, "w");
+        const result = spawnSync(runtime, [getCli()], {
+          encoding: "utf8",
+          stdio: ["pipe", "pipe", "pipe", file],
+          env: { ...process.env, TLA_NEXT_ENGINE_ADDON: undefined },
+        });
+        closeSync(file);
+        expect(result.stderr).toBe("");
+        expect(readFileSync(path, "utf8")).toBe("given\n");
       },
       SPAWN_LIMIT_MS,
     );
