@@ -144,7 +144,7 @@ impl Host for SourcesHost {
         if self.is_library {
             return self.get(format!("text:{}", path.display()));
         }
-        Some(String::from_utf8_lossy(&self.read_bytes(path)?).into_owned())
+        self.read_bytes(path).map(tla_next_check::decode_text)
     }
 
     fn read_bytes(&self, path: &Path) -> Option<Vec<u8>> {
@@ -251,6 +251,16 @@ impl Host for SourcesHost {
 
     fn zone(&self) -> &Zone {
         &self.zone
+    }
+
+    fn zone_id(&self) -> Option<String> {
+        if self.is_library {
+            return None;
+        }
+        tla_next_check::zone::read_id(
+            self.sources.get_answered("variable:TZ"),
+            self.sources.get_answered("realpath:/etc/localtime"),
+        )
     }
 
     fn machine(&self) -> &Machine {
@@ -740,6 +750,24 @@ mod tests {
                     }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_cli_knows_the_zone_it_was_told_and_asks_for_none() {
+        let localtime = (
+            "realpath:/etc/localtime",
+            "/usr/share/zoneinfo/America/New_York",
+        );
+        for (known, is_library, id) in [
+            (&[localtime][..], false, Some("America/New_York")),
+            (&[localtime, ("variable:TZ", "GMT")], false, Some("GMT")),
+            (&[localtime], true, None),
+            (&[], false, None),
+        ] {
+            let host = host(known, Vec::new(), is_library);
+            assert_eq!(host.zone_id().as_deref(), id);
+            assert!(!host.sources.has_needed());
         }
     }
 

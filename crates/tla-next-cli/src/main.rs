@@ -1,6 +1,8 @@
 mod pages;
 
-use tla_next_check::{Outcome, Output, RUN_STACK_BYTES, SystemHost};
+use tla_next_check::{Outcome, Output, RUN_STACK_BYTES, SystemHost, stream};
+
+use std::io::Write as _;
 
 fn main() {
     let args: Vec<String> = std::env::args_os()
@@ -17,7 +19,7 @@ fn main() {
     let status = std::thread::Builder::new()
         .stack_size(RUN_STACK_BYTES)
         .spawn(move || {
-            let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+            let (mut out, mut err) = (stream::stdout(), stream::stderr());
             let host = SystemHost::new(pages::LARGE_REGION_ADVICE);
             let host = match description {
                 Some(description) => host.described(&description),
@@ -34,7 +36,8 @@ fn main() {
             )
         })
         .expect("a thread for the run")
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    std::process::exit(status);
+        .join();
+    let _ = stream::stdout().flush();
+    let _ = stream::stderr().flush();
+    std::process::exit(status.unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
 }

@@ -47,6 +47,8 @@ const getSeededKeys = (args: string[]) => {
     "cwd",
     "tmpdir",
     "platform",
+    "variable:TZ",
+    "realpath:/etc/localtime",
     `realpath:${tmpdir()}`,
   ];
 };

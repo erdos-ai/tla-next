@@ -113,6 +113,9 @@ impl Host for ReplHost<'_> {
     fn zone(&self) -> &Zone {
         self.host.zone()
     }
+    fn zone_id(&self) -> Option<String> {
+        self.host.zone_id()
+    }
     fn machine(&self) -> &Machine {
         self.host.machine()
     }

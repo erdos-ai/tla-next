@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tla_front::config::ModelConfig;
 use tla_values::fingerprint::{MODEL_VALUE, Polynomial};
 
+use crate::host::replace_file;
 use crate::host_path::Platform;
 use crate::messages::{self as code, Level, Printer};
 
@@ -300,10 +301,7 @@ pub fn write_incomplete_trace(printer: &mut Printer) -> Result<(), String> {
     let file = Path::new(&path);
     // ioSerialize opens its gzip stream before fingerprinting the record and closes it in a
     // finally block, with no value written when a variable is null.
-    let error = if printer
-        .host
-        .write_file(file, &tla_trace::TraceDump::empty_tlc_file(), false)
-    {
+    let error = if replace_file(printer.host, file, &tla_trace::TraceDump::empty_tlc_file()) {
         r#"Cannot invoke "tlc2.value.impl.Value.fingerPrint(long)" because "this.values[i]" is null"#.into()
     } else {
         let reason = printer
@@ -336,7 +334,7 @@ pub fn write_after_finish(printer: &mut Printer) {
     }
     let Some(date) = printer.java_date() else {
         printer.trace_spec_decline =
-            Some("the date of the trace exploration spec outside UTC".into());
+            Some("the date of the trace exploration spec in this time zone".into());
         return;
     };
     let text = match get_text(&spec, &trace.states, &date) {
@@ -358,14 +356,11 @@ pub fn write_after_finish(printer: &mut Printer) {
     {
         printer
             .host
-            .apply(&crate::overlay::FileOperation::MakeDirectory(
+            .apply_staged(&crate::overlay::FileOperation::MakeDirectory(
                 directory.into(),
             ));
     }
-    if !printer
-        .host
-        .write_file(Path::new(&path), text.as_bytes(), false)
-    {
+    if !replace_file(printer.host, Path::new(&path), text.as_bytes()) {
         let Some(reason) = printer.host.open_failure(Path::new(&path), true) else {
             printer.trace_spec_decline = Some("a trace exploration spec it can't write".into());
             return;
