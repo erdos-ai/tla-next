@@ -99,7 +99,7 @@ fn run_in_place(args: &[String], output: &mut Output<'_>) -> i32 {
         let Some(options) = output.host.get_variable(variable) else {
             continue;
         };
-        for option in options.split_whitespace() {
+        for option in crate::args::split_java_options(&options) {
             let Some(property) = option.strip_prefix("-D") else {
                 continue;
             };

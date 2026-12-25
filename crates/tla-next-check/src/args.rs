@@ -89,6 +89,30 @@ pub fn get_value(property: &str) -> &str {
     property.split_once('=').map_or("", |(_, value)| value)
 }
 
+/// The options in the value of a variable such as `JAVA_TOOL_OPTIONS`, parted at white space outside
+/// quotes, which the JVM takes away.
+pub fn split_java_options(text: &str) -> Vec<String> {
+    let mut options = Vec::new();
+    let mut option: Option<String> = None;
+    let mut quote = None;
+    for character in text.chars() {
+        if quote == Some(character) {
+            quote = None;
+        } else if quote.is_none() && character.is_ascii_whitespace() {
+            options.extend(option.take());
+        } else {
+            let option = option.get_or_insert_default();
+            if quote.is_none() && matches!(character, '"' | '\'') {
+                quote = Some(character);
+            } else {
+                option.push(character);
+            }
+        }
+    }
+    options.extend(option);
+    options
+}
+
 pub fn is_unmodelled_property(name: &str) -> bool {
     TLC_PROPERTY_NAMESPACES
         .iter()
@@ -1462,6 +1486,10 @@ mod tests {
             let launch = get_java_launch(&arguments, Platform::Unix).expect("a java launch");
             launch.java.time_zone
         };
+        assert_eq!(
+            split_java_options(" -Dx=\"a b\"\t'-Dy=\"' -Dz=\"1\"2 \"\""),
+            ["-Dx=a b", "-Dy=\"", "-Dz=12", ""]
+        );
         assert_eq!(zone(&["-Dx=1"]), None);
         assert_eq!(
             zone(&["-Duser.timezone=UTC", "-Duser.timezone=Asia/Tokyo"]).as_deref(),

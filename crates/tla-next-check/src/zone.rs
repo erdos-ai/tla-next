@@ -64,6 +64,9 @@ pub const LOCAL: &str = "/etc/localtime";
 #[cfg(unix)]
 pub fn get_id(variable: Option<&str>, link: Option<&str>, _zone: &Zone) -> Option<String> {
     read_id(variable, link).or_else(|| {
+        if let Some(id) = read_target_id(Path::new(LOCAL)) {
+            return Some(id);
+        }
         let Ok(bytes) = std::fs::read(LOCAL) else {
             return Some("GMT".to_owned());
         };
@@ -75,6 +78,13 @@ pub fn get_id(variable: Option<&str>, link: Option<&str>, _zone: &Zone) -> Optio
 #[cfg(not(unix))]
 pub fn get_id(variable: Option<&str>, link: Option<&str>, zone: &Zone) -> Option<String> {
     read_id(variable, link).or_else(|| zone.is_utc().then(|| "UTC".to_owned()))
+}
+
+/// The id of the zone's file the links at the path lead to, one after another. The JVM reads the
+/// first, and then looks for a file with the same bytes, which is that one or an alias of it.
+#[cfg(unix)]
+fn read_target_id(path: &Path) -> Option<String> {
+    read_id(None, std::fs::canonicalize(path).ok()?.to_str())
 }
 
 #[cfg(unix)]
@@ -149,6 +159,24 @@ impl Zone {
             .and_then(|bytes| read_tzif(&bytes))
     }
 
+    /// The zone Java has by the id, a name in the zone database or an offset such as `GMT+5:30`.
+    /// For another text it takes the offset of the system's zone.
+    pub fn from_java_id(id: &str) -> Option<Self> {
+        if let Some(offset) = id.strip_prefix("GMT").filter(|rest| !rest.is_empty())
+            && let Some(seconds) = parse_java_offset(offset)
+        {
+            return Some(Self {
+                initial: seconds,
+                ..Self::UTC
+            });
+        }
+        let is_file_only = id.starts_with(['/', '.'])
+            || id.starts_with("posix/")
+            || id.starts_with("right/")
+            || ["localtime", "posixrules"].contains(&id);
+        (!is_file_only).then(|| Self::named(id)).flatten()
+    }
+
     pub fn from_rule(rule: Rule) -> Self {
         Self {
             transitions: Vec::new(),
@@ -175,6 +203,27 @@ impl Zone {
             (count, _) => self.transitions[count - 1].1,
         }
     }
+}
+
+/// The seconds of `+h`, `+hh`, `+hmm`, `+hhmm`, `+h:mm` or `+hh:mm`, or of the same with `-`
+/// (`TimeZone.parseCustomTimeZone`).
+fn parse_java_offset(text: &str) -> Option<i64> {
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(digits) => (-1, digits),
+        None => (1, text.strip_prefix('+')?),
+    };
+    let (hours, minutes) = match digits.split_once(':') {
+        Some((hours, minutes)) if minutes.len() == 2 => (hours, minutes),
+        Some(_) => return None,
+        None if matches!(digits.len(), 3 | 4) => digits.split_at_checked(digits.len() - 2)?,
+        None => (digits, "0"),
+    };
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if hours.len() > 2 || !is_number(hours) || !is_number(minutes) {
+        return None;
+    }
+    let (hours, minutes): (i64, i64) = (hours.parse().ok()?, minutes.parse().ok()?);
+    (hours < 24 && minutes < 60).then_some(sign * (hours * 3600 + minutes * 60))
 }
 
 fn be_u32(bytes: &[u8], at: usize) -> Option<usize> {
@@ -460,6 +509,43 @@ mod tests {
         assert_eq!(get_copied_id(&wet, &directory), None);
         assert_eq!(get_copied_id(&tokyo, &directory), None);
         std::fs::remove_dir_all(directory).expect("a removed directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_a_chain_of_links_to_a_zone_file() {
+        use std::os::unix::fs::symlink;
+        let directory = std::env::temp_dir().join(format!("tla-next-links-{}", std::process::id()));
+        let zones = directory.join("zoneinfo/America");
+        std::fs::create_dir_all(&zones).expect("a directory");
+        std::fs::write(zones.join("New_York"), "").expect("a file");
+        symlink(zones.join("New_York"), directory.join("between")).expect("a link");
+        symlink("between", directory.join("localtime")).expect("a link");
+        assert_eq!(
+            read_target_id(&directory.join("localtime")).as_deref(),
+            Some("America/New_York")
+        );
+        assert_eq!(read_target_id(&directory.join("absent")), None);
+        std::fs::remove_dir_all(directory).expect("a removed directory");
+    }
+
+    // As java.util.TimeZone.getDefault() gave for -Duser.timezone in UTC with JDK 21.
+    #[test]
+    fn reads_an_offset_as_java_does_and_no_path() {
+        for (id, seconds) in [
+            ("GMT+5", Some(18_000)),
+            ("GMT+05:30", Some(19_800)),
+            ("GMT-0530", Some(-19_800)),
+            ("GMT+530", Some(19_800)),
+            ("GMT+25", None),
+            ("GMT+5:3", None),
+            ("/usr/share/zoneinfo/UTC", None),
+            ("right/UTC", None),
+            ("localtime", None),
+        ] {
+            let zone = Zone::from_java_id(id);
+            assert_eq!(zone.map(|zone| zone.offset(0)), seconds, "{id}");
+        }
     }
 
     #[test]
