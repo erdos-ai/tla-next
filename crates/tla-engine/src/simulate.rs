@@ -767,6 +767,7 @@ impl Run<'_, '_> {
         let simulation = self.simulation;
         let mut kept = machine.store.extent();
         let mut lazy_function_count = machine.lazy_functions.len();
+        let mut keeps_recurring = false;
         let (released_values, released_words) = self.release_limits;
         // The simulation stops at the first violation: TLC's worker goes on as its main thread
         // prints the trace, up to a trace of its own choosing, so only a violation in the last
@@ -804,14 +805,16 @@ impl Run<'_, '_> {
             {
                 break;
             }
-            // No trace reads the values of another. Where the machine keeps one of them, the values
-            // so far stay and only later ones go.
+            // No trace reads the values of another. The first to fill the room stay all the same:
+            // what every trace comes to again is among them, with what the caches hold of it, which
+            // may cost much to compute. Later ones go, but where the machine keeps one of them.
             let held = machine.store.extent();
             if (held.values() - kept.values() >= released_values
                 || held.words() - kept.words() >= released_words)
                 && machine.program.debugger.is_none()
-                && !machine.release_values(&kept, lazy_function_count)
+                && !(keeps_recurring && machine.release_values(&kept, lazy_function_count))
             {
+                keeps_recurring = true;
                 kept = held;
                 lazy_function_count = machine.lazy_functions.len();
             }
@@ -1870,5 +1873,50 @@ Rare == ~(n > 60000 /\ Cardinality(sent) = 4 /\ Cardinality(seen) = 3)
         };
         let (kept, released) = (program_values(false), program_values(true));
         assert!(released * 2 < kept, "{released} of {kept} values");
+    }
+
+    // What every trace comes to again keeps its id past the first trace, and so what the memo
+    // tables hold of it, though each trace's other values go.
+    #[test]
+    fn keeps_the_values_that_recur_in_every_trace() {
+        let ir = lower(
+            "---- MODULE Recurring ----\nEXTENDS Integers, Sequences\nVARIABLES s, x\n\
+             Init == s = <<>> /\\ x \\in 1..50\n\
+             Next == s' = Append(s, Len(s) + 5000) /\\ \\E i \\in 1..(1 + (x % 9)) : x' = (x * 7919 + i) % 20011\n\
+             ====",
+            "INIT Init\nNEXT Next\n",
+        );
+        let kept = std::sync::Mutex::new(std::collections::HashMap::<(usize, usize), Id>::new());
+        let writer = |trace: FinishedTrace<'_>| {
+            let mut kept = kept.lock().unwrap();
+            for (step, (_, state)) in trace.states.iter().enumerate().skip(1) {
+                let s = (0..2)
+                    .find(|&at| trace.store.kind_of(state[at]) == tla_values::store::KIND_TUPLE)
+                    .expect("the sequence");
+                let first = *kept.entry((step, s)).or_insert(state[s]);
+                assert_eq!(state[s], first, "trace {}, step {step}", trace.number);
+            }
+            Ok(())
+        };
+        crate::on_nesting_stack(|| {
+            TEST_RELEASES_ALWAYS.with(|releases| releases.set(true));
+            let simulation = Simulation {
+                traces: Some(200),
+                depth: 20,
+                seed: 5,
+                aril: 0,
+                is_generated: false,
+                initial_action: None,
+                is_walked: false,
+            };
+            simulate_with_files(
+                &ir,
+                &Settings::default(),
+                &simulation,
+                &mut Quiet,
+                Some(&writer),
+            );
+        });
+        assert_eq!(kept.into_inner().unwrap().len(), 20);
     }
 }
