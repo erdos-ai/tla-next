@@ -156,6 +156,20 @@ pub(crate) const TOO_DEEP: &str = if cfg!(target_arch = "wasm32") {
 
 const NO_EVALUATION: u64 = u64::MAX;
 
+/// An evaluation, by its number, and how many times a register had changed as it began.
+#[derive(Clone, Copy, Default)]
+struct Evaluation {
+    number: u64,
+    begun_at: u64,
+}
+
+impl Evaluation {
+    const NONE: Evaluation = Evaluation {
+        number: NO_EVALUATION,
+        begun_at: 0,
+    };
+}
+
 const REGISTER_CHANGED: &str =
     "unsupported: a recursion that reads a register, evaluated again after the register changed";
 
@@ -337,7 +351,7 @@ pub struct Machine<'p> {
     read_tables: Vec<ReadTable>,
     /// The evaluation of a predicate, or of the actions from a state, that runs, and the one it
     /// is within, or `NO_EVALUATION`: TLC has kept no value from before it, but of a constant.
-    evaluation: (u64, u64),
+    evaluation: (Evaluation, Evaluation),
     evaluations: u64,
     pub(crate) epochs: Vec<EpochCache>,
     bindings: Vec<BoundValue>,
@@ -644,7 +658,7 @@ impl<'p> Machine<'p> {
             read_tables: (0..program.read_table_count)
                 .map(|_| ReadTable::default())
                 .collect(),
-            evaluation: (0, NO_EVALUATION),
+            evaluation: (Evaluation::default(), Evaluation::NONE),
             evaluations: 0,
             epochs: (0..program.epoch_count)
                 .map(|_| EpochCache::default())
@@ -1743,18 +1757,25 @@ impl<'p> Machine<'p> {
         result
     }
 
+    #[inline(always)]
+    fn next_evaluation(&mut self) -> Evaluation {
+        self.evaluations += 1;
+        Evaluation {
+            number: self.evaluations,
+            begun_at: self.registers.changes,
+        }
+    }
+
     /// Begins evaluating the actions from a state, or the initial predicate, as TLC does anew.
     pub(crate) fn begin_evaluation(&mut self) {
-        self.evaluations += 1;
-        self.evaluation = (self.evaluations, NO_EVALUATION);
+        self.evaluation = (self.next_evaluation(), Evaluation::NONE);
     }
 
     /// Evaluates a predicate as TLC does anew, within the evaluation that runs, if any does.
     #[inline(always)]
     pub(crate) fn evaluate_anew<T>(&mut self, evaluate: impl FnOnce(&mut Self) -> T) -> T {
-        self.evaluations += 1;
         let outer = self.evaluation;
-        self.evaluation = (self.evaluations, outer.0);
+        self.evaluation = (self.next_evaluation(), outer.0);
         let result = evaluate(self);
         self.evaluation = outer;
         result
@@ -1776,7 +1797,17 @@ impl<'p> Machine<'p> {
         }
         let keys = &read[..recursive.keys.len()];
         let changed = self.registers.last_change(reads);
-        let (evaluation, outer) = self.evaluation;
+        let (Evaluation { number, begun_at }, outer) = self.evaluation;
+        let (evaluation, outer) = (number, outer.number);
+        let table_changes = self.registers.changes;
+        let calls = &mut self.read_tables[*table];
+        let kept_from = *calls.begun_at.get_or_insert(table_changes);
+        // What the evaluation read may be forgotten, and what TLC may have kept from its start.
+        if calls.emptied_in.contains(&evaluation) && (reads.tells_run || changed > begun_at)
+            || reads.may_be_kept && calls.has_forgotten && (reads.tells_run || changed > kept_from)
+        {
+            return Err(Bail(REGISTER_CHANGED));
+        }
         let mut known = None;
         if let Some(entry) = self.read_tables[*table].get(keys) {
             let is_read = entry.note_read(evaluation, outer);
@@ -1796,19 +1827,6 @@ impl<'p> Machine<'p> {
         let height = self.reached_below(reached);
         let mut read_in = [evaluation; 2];
         let mut outdated_in = NO_EVALUATION;
-        if known.is_none() {
-            // The run's counts change without a register's change.
-            let since = if reads.tells_run { u64::MAX } else { changed };
-            let table = &self.read_tables[*table];
-            if table.may_have_read(evaluation, since)
-                || reads.may_be_kept && table.may_have_held(since)
-            {
-                return Err(Bail(REGISTER_CHANGED));
-            }
-            if table.may_have_read(outer, since) {
-                outdated_in = outer;
-            }
-        }
         if let Some((known, (is_read, is_read_outside))) = known {
             read_in = known.read_in;
             outdated_in = known.outdated_in;

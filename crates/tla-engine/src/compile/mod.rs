@@ -984,6 +984,7 @@ enum LiteralKey {
 struct FoundReads {
     keys: Vec<LiteralKey>,
     reads_any: bool,
+    tells_run: bool,
     is_level_seen: bool,
 }
 
@@ -7766,7 +7767,7 @@ impl<'a> Compiler<'a> {
             }
         }
         RegisterReads {
-            tells_run: found.reads_any && self.may_tell_run(),
+            tells_run: found.tells_run,
             keys: (!found.reads_any).then(|| keys.into()),
             may_be_kept: !found.is_level_seen,
         }
@@ -7860,6 +7861,8 @@ impl<'a> Compiler<'a> {
             },
             None => {
                 found.reads_any |= matches!(kind, NodeKind::Subexpression(_));
+                found.tells_run |= matches!(kind, NodeKind::Subexpression(_))
+                    || matches!(kind, NodeKind::String(text) if self.is_run_key(*text));
             }
         }
         for child in self.evaluated_children(id) {
@@ -7867,16 +7870,26 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // Whether the spec writes a key by which TLCGet tells of the run or of its settings, rather
-    // than reads a register.
-    fn may_tell_run(&self) -> bool {
-        self.ir.nodes.arena.iter().any(|node| {
-            matches!(node.kind, NodeKind::String(text) if matches!(
-                self.text(text),
-                "action" | "all" | "all:named" | "config" | "diameter" | "distinct" | "duration"
-                    | "generated" | "initial" | "level" | "queue" | "revision" | "spec" | "stats"
-            ))
-        })
+    // Whether a string is a key by which TLCGet tells of the run or of its settings, rather than
+    // of a register. It reads one only where the key is written, not where it is computed.
+    fn is_run_key(&self, text: TextId) -> bool {
+        matches!(
+            self.text(text),
+            "action"
+                | "all"
+                | "all:named"
+                | "config"
+                | "diameter"
+                | "distinct"
+                | "duration"
+                | "generated"
+                | "initial"
+                | "level"
+                | "queue"
+                | "revision"
+                | "spec"
+                | "stats"
+        )
     }
 
     fn compile_function_definition(

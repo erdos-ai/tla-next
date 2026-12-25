@@ -107,34 +107,45 @@ fn declines_a_recursion_whose_value_changes_within_an_evaluation() {
     }
 }
 
-// A table that fills up while an evaluation runs forgets what that evaluation read, and TLC keeps
-// it in h. Only the last invariant changes no register the forgotten calls read.
+// A table that fills up is emptied, and forgets what the evaluations that run have read of it,
+// which TLC may keep. As TLC ran them at d8fb231, which finds no error in any, with as many states
+// as each says. In the first two a register changes after such a read, and in the others none does.
 #[test]
-fn declines_a_changed_recursion_once_its_table_forgot_what_the_evaluation_read() {
-    for (invariant, declines) in [
+fn follows_or_declines_a_recursion_whatever_room_its_table_has() {
+    let single = "RECURSIVE S(_)\nS(n) == IF n >= 10 THEN 0 ELSE IF n = 0 THEN TLCGet(1) ELSE S(n - 1)\nFill == \\A k \\in 10..20 : S(k) = 0 /\\ S(k) = 0 /\\ S(k) = 0";
+    let keyed = |read: &str| {
+        format!(
+            "RECURSIVE S(_, _)\nS(n, r) == IF n % 10 = 0 THEN {read} ELSE S(n - 1, r)\nInv == TLCGet(\"distinct\") >= 0 /\\ \\A k \\in (x * 20)..((x + 1) * 20) : S(k, 1) >= 0\nNext == x < 3 /\\ x' = x + 1"
+        )
+    };
+    for (definitions, states, may_decline) in [
         (
-            "LET h[i \\in 0..2] == S(i) IN h = h /\\ TLCSet(1, 50) /\\ Big /\\ h[1] = 5 /\\ TLCSet(1, 5)",
+            format!(
+                "{single}\nInv == LET h[i \\in 0..2] == S(i) IN h = h /\\ TLCSet(1, 50) /\\ Fill /\\ h[1] = 5 /\\ TLCSet(1, 5)\nNext == x < 2 /\\ x' = x + 1"
+            ),
+            3,
             true,
         ),
         (
-            "S(1) = 5 /\\ TLCSet(1, 50) /\\ Big /\\ S(1) = 50 /\\ TLCSet(1, 5)",
+            format!(
+                "{single}\nStep(h) == h = h /\\ \\E i \\in 1..2 : h[1] = 5 /\\ x' = i\nNext == x = 0 /\\ Step([i \\in 0..2 |-> S(i)])\nInv == x = 0 \\/ (Fill /\\ S(1) >= 0 /\\ TLCSet(1, 50 + x))"
+            ),
+            3,
             true,
         ),
-        (
-            "LET h[i \\in 0..2] == S(i) IN h = h /\\ TLCSet(2, 50) /\\ Big /\\ h[1] = 5",
-            false,
-        ),
+        (keyed("TLCGet(r)"), 4, false),
+        (keyed("TLCGetOrDefault(r, 0)"), 4, false),
     ] {
         let directory = std::env::temp_dir().join(format!(
             "tla-next-register-room-{}-{}",
-            invariant.len(),
+            definitions.len(),
             std::process::id()
         ));
         std::fs::create_dir_all(&directory).expect("a directory");
         std::fs::write(
             directory.join("Room.tla"),
             format!(
-                "---- MODULE Room ----\nEXTENDS Naturals, TLC\nVARIABLE x\nRECURSIVE S(_)\nS(n) == IF n >= 10 THEN 0 ELSE IF n = 0 THEN TLCGet(1) ELSE S(n - 1)\nBig == \\A k \\in 10..40 : S(k) = 0\nInit == x = 0 /\\ TLCSet(1, 5)\nNext == x < 3 /\\ x' = x + 1\nInv == {invariant}\n====\n"
+                "---- MODULE Room ----\nEXTENDS Naturals, TLC, TLCExt\nVARIABLE x\n{definitions}\nInit == x = 0 /\\ TLCSet(1, 5)\n====\n"
             ),
         )
         .expect("a module");
@@ -143,21 +154,22 @@ fn declines_a_changed_recursion_once_its_table_forgot_what_the_evaluation_read()
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         )
         .expect("a configuration");
-        for entries in ["4", "16", "1000"] {
+        for entries in 1..=16 {
             let output = Command::new(env!("CARGO_BIN_EXE_tla-next"))
                 .args(["-workers", "1", "-fp", "0", "-noGenerateSpecTE", "Room"])
                 .current_dir(&directory)
-                .env("TLA_NEXT_TEST_MEMO_ENTRIES", entries)
+                .env("TLA_NEXT_TEST_MEMO_ENTRIES", entries.to_string())
                 .output()
                 .expect("the binary runs");
             let printed = [&output.stdout[..], &output.stderr[..]].concat();
             let printed = String::from_utf8_lossy(&printed);
-            assert_eq!(
-                printed.contains("evaluated again after the register changed"),
-                declines,
-                "{invariant} with {entries}: {printed}"
+            let is_declined = printed.contains("evaluated again after the register changed");
+            let is_followed = printed.contains("No error has been found")
+                && printed.contains(&format!("{states} distinct states found"));
+            assert!(
+                is_followed || may_decline && is_declined,
+                "{definitions} with room for {entries}: {printed}"
             );
-            assert!(!printed.contains("violated"), "{invariant}: {printed}");
         }
         std::fs::remove_dir_all(directory).expect("removed");
     }

@@ -725,14 +725,14 @@ pub(crate) struct ReadTable {
     entries: HashMap<HeightKey, ReadEntry, BuildHasherDefault<IntegerHasher>>,
     largest: Id,
     maximum: usize,
-    /// Of the entries forgotten to make room, for each evaluation that still ran and had read
-    /// one, the earliest change any was as of.
-    forgotten: [(u64, u64); 2],
-    /// The earliest change any forgotten entry was as of.
-    first_forgotten: u64,
+    /// The evaluations that ran as the table was last emptied to make room, whose reads it has
+    /// forgotten.
+    pub emptied_in: [u64; 2],
+    /// Whether it has forgotten any entry.
+    pub has_forgotten: bool,
+    /// How many times a register had changed as the first call was kept (`Registers::changes`).
+    pub begun_at: Option<u64>,
 }
-
-const NOTHING_FORGOTTEN: u64 = u64::MAX;
 
 impl Default for ReadTable {
     fn default() -> ReadTable {
@@ -740,8 +740,9 @@ impl Default for ReadTable {
             entries: HashMap::default(),
             largest: 0,
             maximum: READ_ENTRIES,
-            forgotten: [(0, NOTHING_FORGOTTEN); 2],
-            first_forgotten: NOTHING_FORGOTTEN,
+            emptied_in: [u64::MAX; 2],
+            has_forgotten: false,
+            begun_at: None,
         }
     }
 }
@@ -755,50 +756,17 @@ impl ReadTable {
         self.entries.get_mut(&height_key(keys))
     }
 
-    /// Whether an evaluation may have read a value of an entry since forgotten, from before the
-    /// registers last changed.
-    pub fn may_have_read(&self, evaluation: u64, changed: u64) -> bool {
-        self.forgotten
-            .iter()
-            .any(|&(read_in, earliest)| read_in == evaluation && earliest < changed)
-    }
-
-    /// Whether any entry since forgotten was from before the registers last changed.
-    pub fn may_have_held(&self, changed: u64) -> bool {
-        self.first_forgotten < changed
-    }
-
     /// Keeps an entry, within the evaluations that run.
     pub fn set(&mut self, keys: &[Id], entry: ReadEntry, running: [u64; 2]) {
         if self.entries.len() >= self.maximum {
-            self.forget_all(running);
+            self.entries.clear();
+            self.largest = 0;
+            self.emptied_in = running;
+            self.has_forgotten = true;
         }
         let held = keys.iter().copied().filter(|&key| key < GONE).max();
         self.largest = self.largest.max(entry.value).max(held.unwrap_or(0));
         self.entries.insert(height_key(keys), entry);
-    }
-
-    fn forget_all(&mut self, running: [u64; 2]) {
-        let known = self.forgotten;
-        self.forgotten = running.map(|evaluation| {
-            let earlier = known.iter().filter(|(read_in, _)| *read_in == evaluation);
-            let forgotten = self.entries.values().filter_map(|entry| {
-                if entry.outdated_in == evaluation {
-                    return Some(0);
-                }
-                entry.read_in.contains(&evaluation).then_some(entry.changed)
-            });
-            let earliest = earlier
-                .map(|&(_, earliest)| earliest)
-                .chain(forgotten)
-                .min();
-            (evaluation, earliest.unwrap_or(NOTHING_FORGOTTEN))
-        });
-        for entry in self.entries.values() {
-            self.first_forgotten = self.first_forgotten.min(entry.changed);
-        }
-        self.entries.clear();
-        self.largest = 0;
     }
 
     /// Forgets every entry that reads or holds an id from `bound` on, ids a store has let go of.
@@ -806,15 +774,11 @@ impl ReadTable {
         if self.largest < bound {
             return;
         }
-        let first_forgotten = &mut self.first_forgotten;
+        let count = self.entries.len();
         self.entries.retain(|keys, entry| {
-            let is_kept =
-                entry.value < bound && keys.0.iter().all(|&key| key >= GONE || key < bound);
-            if !is_kept {
-                *first_forgotten = (*first_forgotten).min(entry.changed);
-            }
-            is_kept
+            entry.value < bound && keys.0.iter().all(|&key| key >= GONE || key < bound)
         });
+        self.has_forgotten |= self.entries.len() < count;
         self.largest = bound.saturating_sub(1);
     }
 }
