@@ -209,6 +209,33 @@ fn declines_coverage_of_a_run_past_the_cut() {
 }
 
 #[test]
+fn prints_a_run_without_a_report_past_the_cut() {
+    // TLC reports no coverage where an initial state violates an invariant.
+    let output = run_with(
+        "cut-initial",
+        "Stuck",
+        &["-inv", "x < 0"],
+        &[("TLA_NEXT_TEST_COVERAGE_CUT", "0")],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(12),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn declines_coverage_of_a_model_with_a_view_before_its_search() {
+    // The run would end at its false assumption, which the search finds.
+    let output = run("viewed", "Viewed", &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "tla-next: not native yet: coverage: coverage of a model with a VIEW\n"
+    );
+}
+
+#[test]
 fn declines_coverage_of_a_run_continue_carries_past_a_violation() {
     // TLC counts Init and Next again as it rebuilds each violation's trace, and reports coverage
     // where an initial state is violated (TLC at d8fb231: `<Init ...>: 3:3`, `<Next ...>: 0:3`),
