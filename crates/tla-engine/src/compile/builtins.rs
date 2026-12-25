@@ -6689,8 +6689,9 @@ fn combine_functions(machine: &mut Machine<'_>, left: Id, right: Id) -> Outcome<
     {
         return Ok(machine.store.mark_built_as_function(function));
     }
-    let mut keys = Vec::new();
-    let mut values = Vec::new();
+    let most = (machine.store.size_of(left) + machine.store.size_of(right)) as usize;
+    let mut keys = Vec::with_capacity(most);
+    let mut values = Vec::with_capacity(most);
     for index in 0..machine.store.size_of(left) {
         keys.push(machine.store.get_key(left, index));
         values.push(machine.store.get_range_value(left, index));

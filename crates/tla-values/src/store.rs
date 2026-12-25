@@ -96,6 +96,9 @@ const LINEAR_SIZE: usize = 16;
 const SCANNED_SIZE: usize = 256;
 /// From how many sets on merging them at once repays telling whether their elements compare.
 pub const MANY_SETS: usize = 8;
+/// From how many keys on merging functions, or finding a key, repays telling whether they compare,
+/// which walks each key the store hasn't told of before.
+pub const MANY_KEYS: usize = 8;
 const SHORT_SCALAR_SET: usize = 16;
 const SCAN_LANES: usize = 8;
 
@@ -2635,7 +2638,7 @@ impl Store {
 
     /// The function over the keys of both functions, with `combine`'s value of the two at a key of
     /// both, asked in the order of the keys. `None`, with nothing asked, where comparing two of the
-    /// keys could fail, or a tuple's keys aren't all interned.
+    /// keys could fail, a tuple's keys aren't all interned, or there are fewer than [`MANY_KEYS`].
     pub fn merge_functions(
         &mut self,
         left: Id,
@@ -2644,7 +2647,8 @@ impl Store {
     ) -> Outcome<Option<Id>> {
         let is_long_tuple =
             |meta: &Meta| meta.kind == KIND_TUPLE && meta.size > SMALL_INT_MAX as u32;
-        if is_long_tuple(self.meta(left))
+        if ((self.size_of(left) + self.size_of(right)) as usize) < MANY_KEYS
+            || is_long_tuple(self.meta(left))
             || is_long_tuple(self.meta(right))
             || !self.are_keys_comparable(&[left, right])
         {
@@ -2751,12 +2755,13 @@ impl Store {
     }
 
     /// The position of a key among a function's keys, as comparing them one by one finds it.
-    /// `None` where a comparison could fail.
+    /// `None` where a comparison could fail, or a function that is no tuple has fewer than
+    /// [`MANY_KEYS`].
     pub fn find_comparable_key(&mut self, function: Id, key: Id) -> Outcome<Option<Option<u32>>> {
         let is_comparable = if self.kind_of(function) == KIND_TUPLE {
             self.kind_of(key) == KIND_INT
         } else {
-            self.is_key_comparable(function, key)
+            self.size_of(function) as usize >= MANY_KEYS && self.is_key_comparable(function, key)
         };
         if !is_comparable {
             return Ok(None);
