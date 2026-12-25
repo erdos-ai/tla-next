@@ -1,20 +1,55 @@
-//! The operations on the files tlapm's command line asks for, as the check's result hands them to
-//! JavaScript to apply in order (`["mkdir", path]` makes a directory and those above it,
-//! `["write", path, bytes]`, `["remove", path]` removes a file or a directory with what it holds,
+//! The changes a check makes to the files, as its result hands them to JavaScript to apply in order
+//! (`["mkdir", path]` makes a directory and those above it, `["write", path, bytes]`,
+//! `["append", path, bytes]`, `["remove", path]` removes a file or a directory with what it holds,
 //! `["rename", from, to]`, and `["copy", from, to]` copies a file with the time it was last
-//! modified), and the entries of a directory as JavaScript lists them.
+//! modified), each with why the run declines where it can't be made, and the entries of a directory
+//! as JavaScript lists them.
+
+use std::path::{Path, PathBuf};
 
 use tla_next_check::{Entry, FileOperation};
 
 use crate::value::HostValue;
 
-pub fn get_journal(operations: &[FileOperation]) -> HostValue {
-    let path = |path: &std::path::Path| HostValue::text(&path.to_string_lossy());
+/// A change to the files: what the check writes itself, or an operation it asks for. They are kept
+/// in one list, since one can depend on another: `pcal.trans` renames the module and then writes the
+/// translation in its place.
+pub enum Change {
+    Write {
+        path: PathBuf,
+        bytes: Vec<u8>,
+        is_appended: bool,
+    },
+    Operation(FileOperation),
+}
+
+pub fn get_changes(changes: Vec<Change>) -> HostValue {
+    let path = |path: &Path| HostValue::text(&path.to_string_lossy());
     HostValue::Array(
-        operations
-            .iter()
-            .map(|operation| {
-                let fields = match operation {
+        changes
+            .into_iter()
+            .map(|change| {
+                let operation = match change {
+                    Change::Write {
+                        path: target,
+                        bytes,
+                        is_appended,
+                    } => {
+                        let kind = if is_appended { "append" } else { "write" };
+                        let failure = format!("a file it can't write: {}", target.display());
+                        return HostValue::Array(vec![
+                            HostValue::Array(vec![
+                                HostValue::text(kind),
+                                path(&target),
+                                HostValue::Uint8s(bytes),
+                            ]),
+                            HostValue::text(&failure),
+                        ]);
+                    }
+                    Change::Operation(operation) => operation,
+                };
+                let failure = operation.get_failure();
+                let fields = match &operation {
                     FileOperation::MakeDirectory(target) => {
                         vec![HostValue::text("mkdir"), path(target)]
                     }
@@ -31,10 +66,7 @@ pub fn get_journal(operations: &[FileOperation]) -> HostValue {
                         vec![HostValue::text("copy"), path(from), path(to)]
                     }
                 };
-                HostValue::Array(vec![
-                    HostValue::Array(fields),
-                    HostValue::text(&operation.get_failure()),
-                ])
+                HostValue::Array(vec![HostValue::Array(fields), HostValue::text(&failure)])
             })
             .collect(),
     )
@@ -63,14 +95,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hands_javascript_the_operations_in_order() {
+    fn hands_javascript_the_changes_in_order() {
         assert_eq!(
-            get_journal(&[
-                FileOperation::MakeDirectory("cache/new".into()),
-                FileOperation::Write("cache/new/f".into(), b"x".to_vec()),
-                FileOperation::Rename("cache/new/f".into(), "cache/new/g".into()),
-                FileOperation::Remove("cache/old".into()),
-                FileOperation::Copy("Spec.tla".into(), "cache/new/Spec.tla".into()),
+            get_changes(vec![
+                Change::Operation(FileOperation::MakeDirectory("cache/new".into())),
+                Change::Operation(FileOperation::Write("cache/new/f".into(), b"x".to_vec())),
+                Change::Operation(FileOperation::Rename(
+                    "cache/new/f".into(),
+                    "cache/new/g".into()
+                )),
+                Change::Write {
+                    path: "cache/new/f".into(),
+                    bytes: b"y".to_vec(),
+                    is_appended: false,
+                },
+                Change::Write {
+                    path: "cache/new/f".into(),
+                    bytes: b"z".to_vec(),
+                    is_appended: true,
+                },
+                Change::Operation(FileOperation::Remove("cache/old".into())),
+                Change::Operation(FileOperation::Copy(
+                    "Spec.tla".into(),
+                    "cache/new/Spec.tla".into()
+                )),
             ]),
             HostValue::Array(
                 vec![
@@ -84,6 +132,16 @@ mod tests {
                         HostValue::text("rename"),
                         HostValue::text("cache/new/f"),
                         HostValue::text("cache/new/g")
+                    ]),
+                    HostValue::Array(vec![
+                        HostValue::text("write"),
+                        HostValue::text("cache/new/f"),
+                        HostValue::Uint8s(b"y".to_vec())
+                    ]),
+                    HostValue::Array(vec![
+                        HostValue::text("append"),
+                        HostValue::text("cache/new/f"),
+                        HostValue::Uint8s(b"z".to_vec())
                     ]),
                     HostValue::Array(vec![
                         HostValue::text("remove"),
@@ -100,6 +158,8 @@ mod tests {
                     "a directory tlapm can't make: cache/new",
                     "a file tlapm can't write: cache/new/f",
                     "a file tlapm can't write: cache/new/g",
+                    "a file it can't write: cache/new/f",
+                    "a file it can't write: cache/new/f",
                     "a file tlapm can't remove: cache/old",
                     "a file tlapm can't copy into its history: Spec.tla",
                 ])

@@ -26,6 +26,8 @@ const applyFileOperation = (operation: NativeFileOperation) => {
       return void mkdirSync(operation[1], { recursive: true });
     case "write":
       return writeFileSync(operation[1], operation[2]);
+    case "append":
+      return appendFileSync(operation[1], operation[2]);
     case "remove":
       return rmSync(operation[1], { recursive: true, force: true });
     case "rename":
@@ -107,14 +109,6 @@ const run = async (args: string[]) => {
     }
   }
   if (result.kind === "declined") return decline(result.reason);
-  for (const { path, bytes, isAppended } of result.writes) {
-    try {
-      if (isAppended) appendFileSync(path, bytes);
-      else writeFileSync(path, bytes);
-    } catch {
-      return decline(`a file it can't write: ${path}`);
-    }
-  }
   for (const [operation, failure] of result.files) {
     try {
       applyFileOperation(operation);
