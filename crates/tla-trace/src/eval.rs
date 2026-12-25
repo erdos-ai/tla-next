@@ -1073,6 +1073,10 @@ pub struct Evaluator<'ir> {
     /// used (`processConstantDefns` swallows what one throws).
     pub(crate) failed_startup: HashSet<NodeId>,
     pub(crate) uncomputed_warning_startup: HashSet<NodeId>,
+    /// The startup definitions left uncomputed, as what the evaluator is for reads none of them,
+    /// and whether it read one after all, so that what it found says nothing.
+    pub(crate) skipped_startup: HashSet<NodeId>,
+    pub(crate) is_skipped_startup_read: Cell<bool>,
     pub(crate) is_startup_known: bool,
     searched_failing: HashSet<NodeId>,
     searched_limited: HashSet<NodeId>,
@@ -2972,6 +2976,8 @@ impl<'ir> Evaluator<'ir> {
             cache: HashMap::new(),
             failed_startup: HashSet::new(),
             uncomputed_warning_startup: HashSet::new(),
+            skipped_startup: HashSet::new(),
+            is_skipped_startup_read: Cell::new(false),
             is_startup_known: false,
             searched_failing: HashSet::new(),
             searched_limited: HashSet::new(),
@@ -7349,6 +7355,9 @@ impl<'ir> Evaluator<'ir> {
         }
         for (index, dependent) in order {
             let node = ir.definitions[index as usize];
+            if self.skipped_startup.contains(&node) {
+                continue;
+            }
             if dependent {
                 if self.failed_startup.is_empty() || self.cache.contains_key(&(node, false)) {
                     continue;
@@ -8208,7 +8217,18 @@ impl<'ir> Evaluator<'ir> {
         Ok(kept)
     }
 
+    fn is_startup_skipped(&self, node: NodeId) -> bool {
+        let is_skipped = self.skipped_startup.contains(&node);
+        if is_skipped {
+            self.is_skipped_startup_read.set(true);
+        }
+        is_skipped
+    }
+
     pub(crate) fn definition_value(&mut self, node: NodeId, context: &Context) -> Evaluated<Value> {
+        if self.is_startup_skipped(node) {
+            return fail("a startup definition the evaluator was told it wouldn't read");
+        }
         let definition = self.definition(node);
         let key = (node, context.is_primed);
         if let Some(value) = self.cache.get(&key) {
@@ -11011,6 +11031,7 @@ impl<'ir> Evaluator<'ir> {
         };
         let definition = self.ir.definitions[index as usize];
         !name.is_local
+            && !self.is_startup_skipped(definition)
             && matches!(&self.definition(definition).form, DefinitionForm::Operator(params) if params.is_empty())
             && self.cache.contains_key(&(definition, false))
     }
