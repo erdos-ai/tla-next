@@ -1,4 +1,5 @@
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use crate::ast::{Declaration, Definition, Name};
 use crate::config::ConfigValue;
@@ -31,6 +32,22 @@ pub(crate) struct PackagedMethod {
     pub builtin: Builtin,
 }
 
+/// The module, the operator and the other columns of each row of `tlc_callable_classes.tsv`.
+fn callable_rows() -> &'static [[&'static str; 3]] {
+    static ROWS: OnceLock<Vec<[&str; 3]>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        include_str!("tlc_callable_classes.tsv")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| {
+                let (module, columns) = line.split_once('\t')?;
+                let (operator, columns) = columns.split_once('\t')?;
+                Some([module, operator, columns])
+            })
+            .collect()
+    })
+}
+
 impl PackagedMethod {
     pub fn nullary_mismatch(&self) -> Option<Builtin> {
         (self.class == CallableClass::Method
@@ -48,41 +65,47 @@ impl PackagedMethod {
     }
 
     pub fn operators(module: &str) -> impl Iterator<Item = &str> {
-        include_str!("tlc_callable_classes.tsv")
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(move |line| {
-                let mut fields = line.split('\t');
-                (fields.next()? == module).then(|| fields.next()).flatten()
-            })
+        callable_rows()
+            .iter()
+            .filter(move |[row_module, ..]| *row_module == module)
+            .map(|[_, operator, _]| *operator)
     }
 
     pub fn registered(module: &str, builtin: Builtin) -> Option<Self> {
-        let row = include_str!("tlc_callable_classes.tsv")
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .find_map(|line| {
-                let fields: Vec<_> = line.split('\t').collect();
-                (fields.len() == 9 && fields[0] == module && fields[1] == &*builtin.name)
-                    .then_some(fields)
-            })?;
-        let class = match row[2] {
+        let [_, _, columns] = callable_rows().iter().find(|[row_module, operator, _]| {
+            *row_module == module && *operator == &*builtin.name
+        })?;
+        let columns: Vec<&'static str> = columns.split('\t').collect();
+        let &[
+            class,
+            minimum_level,
+            provider,
+            method,
+            java_arity,
+            installation,
+            signature,
+        ] = columns.as_slice()
+        else {
+            return None;
+        };
+        let class = match class {
             "Method" => CallableClass::Method,
             "Evaluating" => CallableClass::Evaluating,
             _ => return None,
         };
-        if row[7] == "Annotated" && row[6].parse::<usize>().ok()? != builtin.arity {
+        let java_arity = java_arity.parse().ok()?;
+        if installation == "Annotated" && java_arity != builtin.arity {
             return None;
         }
         Some(Self {
             module: Rc::from(module),
             class,
-            minimum_level: row[3].parse().ok()?,
-            java_arity: row[6].parse().ok()?,
-            provider: Rc::from(row[4]),
-            method: Rc::from(row[5]),
-            installation: Rc::from(row[7]),
-            signature: row[8],
+            minimum_level: minimum_level.parse().ok()?,
+            java_arity,
+            provider: Rc::from(provider),
+            method: Rc::from(method),
+            installation: Rc::from(installation),
+            signature,
             builtin,
         })
     }
