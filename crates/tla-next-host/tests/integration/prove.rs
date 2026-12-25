@@ -99,6 +99,18 @@ fn proves_well_formed_text() {
 }
 
 #[test]
+fn asks_for_one_module_a_round() {
+    let result = prove(&[
+        HostValue::text("M.tla"),
+        HostValue::text("---- MODULE M ----\nEXTENDS First, Second\n====\n"),
+        HostValue::Array(Vec::new()),
+    ])
+    .expect("prove takes its arguments");
+    let keys: Vec<String> = items(&get(&result, "keys")).iter().map(text).collect();
+    assert_eq!(keys, ["module:First#1"]);
+}
+
+#[test]
 fn declines_a_lone_surrogate_in_the_source_before_reading_a_module() {
     for surrogate in [0xd800, 0xdbff, 0xdc00, 0xdfff] {
         assert_eq!(
