@@ -4,6 +4,7 @@
 //! The graphs are those adding the states one by one builds but for the numbers of their nodes,
 //! which no search for a cycle reads.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::{
@@ -892,7 +893,7 @@ impl Plan<'_> {
             firsts.push(first as u32);
             first + count
         });
-        let parts: Vec<(std::ops::Range<usize>, u32)> = ranges.into_iter().zip(firsts).collect();
+        let parts: Vec<(Range<usize>, u32)> = ranges.into_iter().zip(firsts).collect();
         let mut bases: Vec<u32> = parallel::each(parts, |(range, first)| {
             let mut base = first;
             range
@@ -1182,8 +1183,7 @@ fn build(
             edge_base += edge_count;
         }
     }
-    let parts: Vec<(std::ops::Range<usize>, Vec<Writer<'_>>)> =
-        ranges.into_iter().zip(writers).collect();
+    let parts: Vec<(Range<usize>, Vec<Writer<'_>>)> = ranges.into_iter().zip(writers).collect();
     let is_complete = parallel::each(parts, |(range, mut writers)| {
         let mut successors = Successors::new(graph, changes);
         let mut steps = Vec::new();
@@ -1234,11 +1234,41 @@ impl Behavior {
         self.size = built.size;
         self.state_results = results;
     }
+
+    fn release(&mut self) {
+        self.nodes = Records::default();
+        self.edge_starts = Vec::new();
+        self.edge_counts = Vec::new();
+        self.edges = Records::default();
+        self.initial = Vec::new();
+        self.state_results = Vec::new();
+    }
+}
+
+/// The behaviors in their order, as many together as `limit` records hold: none where one alone
+/// takes more.
+#[cfg(not(target_arch = "wasm32"))]
+fn groups(records: &[usize], limit: usize) -> Option<Vec<Range<usize>>> {
+    let mut groups = Vec::new();
+    let (mut start, mut total) = (0, 0usize);
+    for (position, &count) in records.iter().enumerate() {
+        if count > limit {
+            return None;
+        }
+        total = total.saturating_add(count);
+        if total > limit {
+            groups.push(start..position);
+            (start, total) = (position, count);
+        }
+    }
+    groups.push(start..records.len());
+    Some(groups)
 }
 
 /// The check of a complete search on up to `threads` threads, where every answer the checker
 /// reads is in the tables, the graph has no states told apart from those stored, no tableau node
-/// accepts every behavior and the graphs fit in memory: none where it isn't.
+/// accepts every behavior and each graph fits in memory: none where it isn't. Graphs that don't fit
+/// together are built and searched in turn.
 pub(super) fn check(
     checker: &mut Checker,
     source: &Source<'_>,
@@ -1281,7 +1311,7 @@ pub(super) fn check(
     if let Some(budget) = &checker.spill {
         let plain_edges = graph.edges.len().saturating_add(graph.expanded());
         let plain_records = plain.saturating_add(if budget.count_edges { plain_edges } else { 0 });
-        if plain_count.saturating_mul(plain_records) > budget.limit {
+        if plain_count > 0 && plain_records > budget.limit {
             return None;
         }
     }
@@ -1301,10 +1331,13 @@ pub(super) fn check(
         .into_iter()
         .flatten()
         .collect();
+    let whole = vec![0..of.len(); 1];
+    #[cfg(target_arch = "wasm32")]
+    let groups = whole;
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(budget) = &checker.spill {
+    let groups = if let Some(budget) = &checker.spill {
         let plain = (plain, graph.edges.len().saturating_add(graph.expanded()));
-        let records: usize = products
+        let records: Vec<usize> = products
             .iter()
             .map(|product| match product {
                 Some(product) => product
@@ -1315,11 +1348,11 @@ pub(super) fn check(
                     .0
                     .saturating_add(if budget.count_edges { plain.1 } else { 0 }),
             })
-            .fold(0usize, usize::saturating_add);
-        if records > budget.limit {
-            return None;
-        }
-    }
+            .collect();
+        groups(&records, budget.limit)?
+    } else {
+        whole
+    };
     let steps = step_rows(
         &checker.terms,
         &checker.action_terms,
@@ -1328,29 +1361,68 @@ pub(super) fn check(
         threads,
     )?;
     let changes = capacity_changes(graph);
+    let (rows, mut results): (Vec<Masks>, Vec<Vec<u8>>) = reads
+        .into_iter()
+        .map(|reads| (reads.rows, reads.results))
+        .unzip();
     let mut plans = Vec::with_capacity(of.len());
     for (&solution, product) in of.iter().zip(&products) {
         plans.push(match (&solutions[solution].tableau, product) {
             (Some(tableau), Some(product)) => {
-                Plan::tableau(&reads[solution].rows, tableau, product, threads)?
+                Plan::tableau(&rows[solution], tableau, product, threads)?
             }
             _ => Plan::Plain { nodes: plain },
         });
-    }
-    let built = build(graph, &plans, &changes, threads)?;
-    drop(plans);
-    drop(products);
-    let mut results: Vec<Option<Vec<u8>>> =
-        reads.into_iter().map(|reads| Some(reads.results)).collect();
-    for (behavior, built) in checker.behaviors.iter_mut().zip(built) {
-        let results = results[behavior.solution].take().unwrap_or_default();
-        behavior.adopt(built, results);
     }
     checker.shared = Some(Arc::new(Shared {
         steps,
         orders: Orders::default(),
     }));
-    let (_, found) = checker.first_violation_on(threads);
+    let (last, earlier) = groups.split_last().expect("a group of behaviors");
+    if !earlier.is_empty() {
+        for (behavior, plan) in checker.behaviors.iter_mut().zip(&plans) {
+            behavior.size = plan.finish(graph, &[]).1;
+        }
+    }
+    let mut adopt = |behaviors: &mut [Behavior], plans: &[Plan<'_>], group: &Range<usize>| {
+        let built = build(graph, &plans[group.clone()], &changes, threads)?;
+        for (behavior, built) in behaviors[group.clone()].iter_mut().zip(built) {
+            let results = std::mem::take(&mut results[behavior.solution]);
+            behavior.adopt(built, results);
+        }
+        Some(())
+    };
+    let abandon = |checker: &mut Checker| {
+        checker.shared = None;
+        for behavior in &mut checker.behaviors {
+            behavior.release();
+            behavior.size = 0;
+        }
+    };
+    let mut found = Ok(None);
+    for group in earlier {
+        if adopt(&mut checker.behaviors, &plans, group).is_none() {
+            abandon(checker);
+            return None;
+        }
+        found = checker.first_violation_on(group.clone(), threads).1;
+        if !matches!(found, Ok(None)) {
+            break;
+        }
+        for behavior in &mut checker.behaviors[group.clone()] {
+            behavior.release();
+        }
+    }
+    if matches!(found, Ok(None)) {
+        if adopt(&mut checker.behaviors, &plans, last).is_none() {
+            abandon(checker);
+            return None;
+        }
+        drop(plans);
+        drop(products);
+        drop(rows);
+        found = checker.first_violation_on(last.clone(), threads).1;
+    }
     Some(found.and_then(|found| {
         let Some((path, loop_start, is_cycle_constrained)) = found else {
             return Ok(Verdict::Holds);
@@ -1367,7 +1439,7 @@ pub(super) fn check(
 #[cfg(test)]
 mod tests {
     use super::{LANES, transpose, write_rows};
-    use crate::checker::{Checker, check};
+    use crate::checker::{Behavior, Checker, SpillBudget, check};
     use crate::tableau::Terms;
     use crate::{Graph, Source, Tables, Term, Verdict, read_formula};
 
@@ -1483,7 +1555,7 @@ mod tests {
     #[test]
     fn builds_at_once_the_graphs_adding_the_states_builds() {
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
-        let mut compared = 0;
+        let (mut compared, mut in_turn) = (0, 0);
         for round in 0..3000 {
             let count = 1 + random.below(if round % 16 == 0 { 300 } else { 24 });
             let expanded = if random.below(4) == 0 {
@@ -1559,12 +1631,23 @@ mod tests {
             };
             let properties: Vec<u32> = property.into_iter().collect();
             let expected = check(&mut checker, &source, &properties, &mut Vec::new());
-            for threads in [1, 3] {
+            // Under a budget the graphs exceed together, they are searched in turn.
+            let limits = [None, None, Some(8), Some(32), Some(128)];
+            for (threads, limit) in [1, 3, 1, 3, 1].into_iter().zip(limits) {
                 let (mut fast, _) = build().unwrap();
+                fast.spill = limit.map(|limit| SpillBudget {
+                    directory: std::path::PathBuf::new(),
+                    limit,
+                    count_edges: limit != 32,
+                });
                 let Some(found) = super::check(&mut fast, &source, &properties, threads) else {
                     continue;
                 };
                 compared += 1;
+                in_turn += usize::from(limit.is_some_and(|limit| {
+                    let records = |behavior: &Behavior| behavior.nodes.len() + behavior.edges.len();
+                    checker.behaviors.iter().map(records).sum::<usize>() > limit
+                }));
                 assert_eq!(
                     found, expected,
                     "round {round}, {threads} threads: {formula:?}"
@@ -1575,6 +1658,7 @@ mod tests {
             }
         }
         assert!(compared > 2000, "{compared} compared");
+        assert!(in_turn > 500, "{in_turn} in turn");
     }
 
     #[test]
