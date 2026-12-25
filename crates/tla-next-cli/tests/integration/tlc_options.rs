@@ -106,6 +106,73 @@ fn declines_an_accepting_node_other_workers_race_past() {
     }
 }
 
+// TLC takes the initial states, and levels of one state each, in one order whatever its workers do:
+// it printed these counts in each of 16 runs with 2 workers. A level of several states it enqueues
+// in any order, so the state that is last on one worker may not be: 3 states a level gave 12 and 10
+// states generated, 40 gave 160 and 159.
+#[test]
+fn reports_an_accepting_node_with_several_workers_only_where_none_can_race() {
+    let model = |init: &str, next: &str, last: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == {init}\n\
+             Next == {next}\nSpec == Init /\\ [][Next]_<<x, y>>\nLast == {last}\n\
+             P == [](Last => []~Last)\n====\n"
+        )
+    };
+    let wide = |count: u32| {
+        model(
+            &format!("x = 1 /\\ y \\in 1..{count}"),
+            "x' = (IF x < 3 THEN x + 1 ELSE 3) /\\ y' = y",
+            &format!("x = 3 /\\ y = {count}"),
+        )
+    };
+    let initial = model("x \\in 1..1000 /\\ y = 0", "UNCHANGED <<x, y>>", "x = 1000");
+    let chain = model(
+        "x = 1 /\\ y = 0",
+        "(x < 5 /\\ x' = x + 1 /\\ y' = y) \\/ UNCHANGED <<x, y>>",
+        "x = 5",
+    );
+    for (name, spec, counts) in [
+        (
+            "initial",
+            initial,
+            Some("2000 states generated, 1000 distinct states found, 0 "),
+        ),
+        (
+            "chain",
+            chain,
+            Some("10 states generated, 5 distinct states found, 0 "),
+        ),
+        ("three", wide(3), None),
+        ("forty", wide(40), None),
+    ] {
+        let (output, directory) = run_named(
+            &format!("accepting-order-{name}"),
+            "M",
+            (&spec, "SPECIFICATION Spec\nPROPERTY P\n"),
+            &["-workers", "2", "-noTE", "M"],
+        );
+        let text = stdout(&output);
+        match counts {
+            Some(counts) => {
+                assert_eq!(
+                    output.status.code(),
+                    Some(12),
+                    "{name}: {}",
+                    stderr(&output)
+                );
+                assert!(text.contains(counts), "{name}: {text}");
+            }
+            None => assert!(
+                stderr(&output).contains("a stop several workers race to"),
+                "{name}: {text}{}",
+                stderr(&output)
+            ),
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
 #[test]
 fn declines_competing_workers_whose_outdegrees_depend_on_their_schedule() {
     let spec = "---- MODULE M ----\nVARIABLE x\nInit == x \\in {0, 1}\nNext == IF x = 0 THEN x' \\in {2,3,4} ELSE IF x = 1 THEN x' = 2 ELSE x' = x\nLive == <>(x = 5)\n====\n";

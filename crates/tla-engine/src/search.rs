@@ -10243,8 +10243,14 @@ fn to_accepted(
         queued,
         depth: u64::from(graph.diameters[state]),
         // TLC's worker enqueues a state's successors before it adds the state to the behavior
-        // graphs (`Worker.run`), so its other workers go on with them as it stops.
-        is_raced: machine.program.workers > 1 && (queued > 0 || search.is_trace_contested(state)),
+        // graphs (`Worker.run`), so its other workers go on with them as it stops. They enqueue the
+        // states of a level in any order as well, so the last one here may not be the last there:
+        // only the initial states, and levels of one state each, come in one order.
+        is_raced: machine.program.workers > 1
+            && (queued > 0
+                || state as u64 >= initial_states.1
+                    && !(initial_states.1 == 1
+                        && (1..=state).all(|at| search.states.parent(at) == Some(at as i32 - 1)))),
         ..StopCounts::default()
     };
     Some(Box::new(Violation {
