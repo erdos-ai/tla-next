@@ -1,6 +1,6 @@
 //! Ported from Z3 (src/qe/lite/qe_lite_tactic.cpp), MIT license.
 
-use std::collections::{HashMap, HashSet};
+use prove_decide::{IntMap, IntSet};
 
 use prove_num::{Int, get_gcd};
 
@@ -44,15 +44,15 @@ pub struct Fm {
     constraints: Vec<ConstraintId>,
     bvar2expr: RefVector,
     bvar2sign: Vec<i32>,
-    expr2bvar: HashMap<Expr, i32>,
+    expr2bvar: IntMap<Expr, i32>,
     is_int: Vec<bool>,
     forbidden: Vec<bool>,
     var2expr: RefVector,
-    expr2var: HashMap<Expr, usize>,
+    expr2var: IntMap<Expr, usize>,
     var2pos: Vec<i64>,
     lowers: Vec<Vec<ConstraintId>>,
     uppers: Vec<Vec<ConstraintId>>,
-    forbidden_set: HashSet<i32>,
+    forbidden_set: IntSet<i32>,
     new_fmls: RefVector,
     counter: u64,
     is_inconsistent: bool,
@@ -160,7 +160,7 @@ impl Fm {
     fn is_linear_pol(&self, m: &AstManager, expr: Expr) -> bool {
         let is_sum = m.get_op(expr) == OP_ADD;
         let num_monomials = if is_sum { m.get_num_args(expr) } else { 1 };
-        let mut visited = HashSet::new();
+        let mut visited = IntSet::default();
         let mut is_all_forbidden = true;
         for index in 0..num_monomials {
             let monomial = if is_sum { m.get_arg(expr, index) } else { expr };
@@ -210,7 +210,7 @@ impl Fm {
 
     fn init_forbidden_set(&mut self, m: &AstManager, fmls: &[Expr]) -> Result<(), SmtError> {
         self.forbidden_set.clear();
-        let mut visited = HashSet::new();
+        let mut visited = IntSet::default();
         for fml in fmls {
             if self.is_occ(m, *fml) {
                 continue;

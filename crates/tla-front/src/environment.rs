@@ -4908,6 +4908,21 @@ fn link_environment_once(
             .into_iter()
             .collect()
     };
+    // The keys that a line of the configuration gives a value or a substitute.
+    let configured_keys = std::cell::LazyCell::new(|| -> FastSet<Name> {
+        config
+            .substitutions
+            .iter()
+            .map(|item| (&item.name, &item.module))
+            .chain(
+                config
+                    .constants
+                    .iter()
+                    .map(|item| (&item.name, &item.module)),
+            )
+            .flat_map(|(name, module)| get_scoped_keys(name, module.as_deref()))
+            .collect()
+    });
     let external_modules: Vec<Name> = linker
         .external_module_order
         .borrow()
@@ -5244,12 +5259,8 @@ fn link_environment_once(
                 ))
             };
             let is_plain = |name: &Name| {
-                !config.substitutions.iter().any(|substitution| {
-                    get_scoped_keys(&substitution.name, substitution.module.as_deref())
-                        .contains(name)
-                }) && !config.constants.iter().any(|assignment| {
-                    get_scoped_keys(&assignment.name, assignment.module.as_deref()).contains(name)
-                }) && !builtin_keys.contains(name)
+                !configured_keys.contains(name)
+                    && !builtin_keys.contains(name)
                     && !java_keys.contains(name)
                     && !closed_java_methods.contains(name)
             };
@@ -6459,11 +6470,8 @@ fn link_environment_once(
             return true;
         }
         let is_plain = |name: &Name| {
-            !config.substitutions.iter().any(|substitution| {
-                get_scoped_keys(&substitution.name, substitution.module.as_deref()).contains(name)
-            }) && !config.constants.iter().any(|assignment| {
-                get_scoped_keys(&assignment.name, assignment.module.as_deref()).contains(name)
-            }) && !builtin_keys.contains(name)
+            !configured_keys.contains(name)
+                && !builtin_keys.contains(name)
                 && !java_keys.contains(name)
                 && !closed_java_methods.contains(name)
         };
@@ -6578,9 +6586,11 @@ fn link_environment_once(
             .collect();
         references_shown(&roots, &keys, &definitions, &is_plain)
     };
+    // Only a copy of a definition in `scoped_table_keys` asks for these.
     let unshown_table_copies: Vec<*const crate::config::Substitution> = config
         .substitutions
         .iter()
+        .filter(|_| !scoped_table_keys.is_empty())
         .filter(|substitution| {
             let target = get_root_key(&substitution.target);
             let target = match substitution.module {

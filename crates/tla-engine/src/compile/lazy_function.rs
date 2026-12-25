@@ -6,11 +6,11 @@ use tla_values::store::{
 use tla_values::{Bail, Id};
 
 use super::lazy::Lazy;
-use super::nodes::assign_converted;
+use super::nodes::{Binds, assign_converted};
 use crate::machine::{Eval, Machine};
 
 pub(crate) struct LambdaDefinition {
-    pub(crate) levels: Vec<(Vec<u32>, bool)>,
+    pub(crate) levels: Vec<(Vec<u32>, Binds)>,
     pub(crate) body: Eval,
     pub(super) printed: Option<super::nodes::Construct>,
     pub(crate) captured: Vec<u32>,
@@ -209,8 +209,8 @@ fn apply_lazy(machine: &mut Machine<'_>, function: Id, key: Id) -> Outcome<Id> {
                 return Err(Bail("applied a function outside its domain"));
             }
         }
-        for ((slots, tuple), &element) in definition.levels.iter().zip(&elements) {
-            assign_converted(machine, slots, *tuple, element).map_err(|bail| {
+        for ((slots, binds), &element) in definition.levels.iter().zip(&elements) {
+            assign_converted(machine, slots, *binds, element).map_err(|bail| {
                 if definition.has_effect {
                     OUTSIDE_WITH_EFFECTS
                 } else {

@@ -2778,6 +2778,58 @@ fn declines_a_string_that_isnt_utf8() {
     }
 }
 
+// An operator the INSTANCE replaces with a number is applied to an argument, which the printer
+// refuses.
+#[test]
+fn declines_an_obligation_it_cant_print_in_every_mode() {
+    let directory = write_files(&[
+        (
+            "B.tla",
+            "---- MODULE B ----\nCONSTANT P(_)\nD == P(3)\nTHEOREM BT == P(3) OBVIOUS\n====\n",
+        ),
+        (
+            "A2.tla",
+            "---- MODULE A2 ----\nC(x, y) == x\nN == INSTANCE B WITH P <- 5\nTHEOREM T1 == N!D OBVIOUS\nTHEOREM T2 == N!D BY DEF N!D\nTHEOREM T3 == 1 = 1 BY N!BT\n====\n",
+        ),
+    ]);
+    for args in [
+        &["-N"][..],
+        &["--summary"],
+        &["--noproving"],
+        &["-N", "--toolbox", "0", "0", "--printallobs"],
+        &[],
+    ] {
+        let output = run_in(&directory, &[args, &["A2.tla"]].concat());
+        assert_eq!(
+            (output.status.code(), stdout(&output), stderr(&output)),
+            (
+                Some(1),
+                String::new(),
+                format!(
+                    "{NOT_NATIVE}the backtrace tlapm prints as it ends with Failure(\"Cannot print this operator\")\n"
+                )
+            ),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn names_the_module_whose_byte_an_obligation_shows() {
+    let directory = write_bytes(&[
+        (
+            "M.tla",
+            b"---- MODULE M ----\nEXTENDS Lib, TLAPS\nTHEOREM \"\xff\" = \"a\" OBVIOUS\n====\n",
+        ),
+        ("Lib.tla", b"---- MODULE Lib ----\nS == \"\xfe\"\n====\n"),
+    ]);
+    let output = run_in(&directory, &["-N", "M.tla"]);
+    assert_eq!(
+        (output.status.code(), stderr(&output)),
+        (Some(1), not_utf8("M.tla"))
+    );
+}
+
 fn run_bytes(text: &[u8], args: &[&str]) -> Output {
     let directory = write_bytes(&[("M.tla", text)]);
     run_in(&directory, &[args, &["M.tla"]].concat())

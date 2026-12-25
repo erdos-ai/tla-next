@@ -24,13 +24,14 @@ use tla_next_prover::Verdict;
 
 use prove_obligations::errors::ObligationError;
 use prove_obligations::index::{
-    ModuleObligations, ObligationSource, PrintedObligation, get_obligations,
+    MissingModules, ModuleObligations, ObligationSource, PrintedObligation, load_obligations,
 };
 use prove_obligations::reset_caches;
 use prove_obligations::tlaps_module::TLAPS_MODULE;
 use tla_next_prover::driver::{Answer, Cache, Report, Status, prove_obligations};
 
 use crate::hooks::HookResult;
+use crate::obligations::get_texts;
 use crate::sources::{Sources, get_text, is_well_formed};
 use crate::value::HostValue;
 
@@ -106,6 +107,7 @@ struct Run {
     key: String,
     modules: Vec<ModuleObligations>,
     obligations: Vec<PrintedObligation>,
+    texts: Vec<String>,
     cache: Cache,
 }
 
@@ -149,6 +151,23 @@ fn prove_here(file: String, source: String, sources: Sources) -> HookResult {
     }))
 }
 
+enum Stopped {
+    Needed,
+    Error(ObligationError),
+}
+
+impl From<ObligationError> for Stopped {
+    fn from(error: ObligationError) -> Self {
+        Stopped::Error(error)
+    }
+}
+
+impl From<MissingModules> for Stopped {
+    fn from(missing: MissingModules) -> Self {
+        Stopped::Error(missing.into())
+    }
+}
+
 fn load_run(
     key: String,
     file: String,
@@ -158,42 +177,49 @@ fn load_run(
     reset_caches();
     let mut reads: HashMap<String, usize> = HashMap::new();
     let mut ill_formed = None;
-    let modules = get_obligations(
-        &[ObligationSource { file, source }],
+    // JavaScript answers one module a round, so the first it doesn't know ends the round.
+    let modules = load_obligations(
+        [Ok(ObligationSource { file, source })],
         &mut |name| {
             let read = reads.entry(name.to_owned()).or_default();
             *read += 1;
             let key = format!("module:{name}#{read}");
             if sources.is_ill_formed(&key) {
                 ill_formed.get_or_insert_with(|| format!("the module {name}"));
-                return None;
+                return Ok(None);
             }
-            let source = sources
-                .get(key)
-                .or_else(|| (name == "TLAPS").then(|| TLAPS_MODULE.to_owned()))?;
-            Some(ObligationSource {
-                file: format!("{name}.tla"),
-                source,
-            })
+            let source = sources.get(key);
+            if sources.has_needed() {
+                return Err(Stopped::Needed);
+            }
+            Ok(source
+                .or_else(|| (name == "TLAPS").then(|| TLAPS_MODULE.to_owned()))
+                .map(|source| ObligationSource {
+                    file: format!("{name}.tla"),
+                    source,
+                }))
         },
+        false,
         None,
         &mut |_| {},
     );
     if let Some(what) = ill_formed {
         return Err(get_ill_formed(&what));
     }
-    if sources.has_needed() {
-        return Err(get_needed(sources));
-    }
-    let modules = modules.map_err(|error| get_error(&error))?;
-    let obligations = modules
+    let modules = modules.map_err(|stopped| match stopped {
+        Stopped::Needed => get_needed(sources),
+        Stopped::Error(error) => get_error(&error),
+    })?;
+    let obligations: Vec<PrintedObligation> = modules
         .iter()
         .flat_map(|module| module.obligations.iter().cloned())
         .collect();
+    let texts = get_texts(&obligations).map_err(|error| get_error(&error))?;
     Ok(Run {
         key,
         modules,
         obligations,
+        texts,
         cache: Cache::default(),
     })
 }
@@ -217,7 +243,15 @@ fn prove_round(run: &mut Run, answers: &HashMap<String, Answer>) -> HostValue {
         Ok(round) => round,
         Err(error) => return get_error(&error),
     };
-    let reports = HostValue::Array(round.reports.iter().map(get_report).collect());
+    let reports = HostValue::Array(
+        // A round reports the obligations from the first on.
+        round
+            .reports
+            .iter()
+            .zip(&run.texts)
+            .map(|(report, text)| get_report(report, text))
+            .collect(),
+    );
     if let Some(error) = round.error {
         let HostValue::Object(mut properties) = get_error(&error) else {
             return HostValue::Undefined;
@@ -287,11 +321,11 @@ fn get_answer(text: &str) -> Option<Answer> {
     })
 }
 
-fn get_report(report: &Report) -> HostValue {
+fn get_report(report: &Report, text: &str) -> HostValue {
     let mut properties = vec![
         ("id", HostValue::Number(report.id as f64)),
         ("location", HostValue::text(&report.location)),
-        ("text", HostValue::text(&report.text)),
+        ("text", HostValue::text(text)),
     ];
     let (status, detail) = match &report.status {
         Status::Proved { prover } => ("proved", Some(("prover", prover))),
