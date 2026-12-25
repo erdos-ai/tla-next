@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::mem::take;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2545,6 +2546,138 @@ impl Store {
         let domain: Vec<Id> = order.iter().map(|&index| keys[index]).collect();
         let range: Vec<Id> = order.iter().map(|&index| values[index]).collect();
         Ok(self.function_of_sorted(&domain, &range))
+    }
+
+    /// The function over the keys of both functions, with `combine`'s value of the two at a key of
+    /// both, asked in the order of the keys. `None`, with nothing asked, where comparing two of the
+    /// keys could fail, or a tuple's keys aren't all interned.
+    pub fn merge_functions(
+        &mut self,
+        left: Id,
+        right: Id,
+        mut combine: impl FnMut(&mut Store, Id, Id) -> Outcome<Id>,
+    ) -> Outcome<Option<Id>> {
+        let is_long_tuple =
+            |meta: &Meta| meta.kind == KIND_TUPLE && meta.size > SMALL_INT_MAX as u32;
+        if is_long_tuple(self.meta(left))
+            || is_long_tuple(self.meta(right))
+            || !self.are_keys_comparable(&[left, right])
+        {
+            return Ok(None);
+        }
+        let is_left_longer = self.size_of(left) >= self.size_of(right);
+        let (long, short) = if is_left_longer {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let (long, short) = (*self.meta(long), *self.meta(short));
+        let (long_size, short_size) = (long.size as usize, short.size as usize);
+        let most = long_size + short_size;
+        let is_searched = short_size * 2 * (long_size.max(1).ilog2() as usize + 1) <= long_size;
+        let mut words = self.take_pair_scratch(2 * most);
+        let (mut size, mut from) = (0, 0);
+        let mut merge = |store: &mut Store| {
+            for index in 0..short_size as u32 {
+                let key = store.key_of(&short, index);
+                let (at, is_found) = if is_searched {
+                    store.search_keys(&long, from, key)?
+                } else {
+                    store.scan_keys(&long, from, key)?
+                };
+                store.copy_pairs(&long, from..at, &mut words, size, most);
+                size += at - from;
+                let mut value = store.range_value_of(&short, index);
+                if is_found {
+                    let other = store.range_value_of(&long, at as u32);
+                    value = if is_left_longer {
+                        combine(store, other, value)?
+                    } else {
+                        combine(store, value, other)?
+                    };
+                }
+                words[size] = key;
+                words[most + size] = value;
+                size += 1;
+                from = at + usize::from(is_found);
+            }
+            store.copy_pairs(&long, from..long_size, &mut words, size, most);
+            size += long_size - from;
+            words.copy_within(most..most + size, size);
+            Ok(store.intern_pairs(&words, size))
+        };
+        let merged = merge(self);
+        self.pair_scratch = words;
+        merged.map(Some)
+    }
+
+    // Where a key is, or would be, among a function's keys from a position on.
+    fn search_keys(&mut self, function: &Meta, from: usize, key: Id) -> Outcome<(usize, bool)> {
+        let (mut low, mut high) = (from, function.size as usize);
+        while low < high {
+            let middle = low + ((high - low) >> 1);
+            let current = self.key_of(function, middle as u32);
+            if current == key {
+                return Ok((middle, true));
+            }
+            if self.compare(current, key)? < 0 {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        Ok((low, false))
+    }
+
+    fn scan_keys(&mut self, function: &Meta, from: usize, key: Id) -> Outcome<(usize, bool)> {
+        for index in from..function.size as usize {
+            let current = self.key_of(function, index as u32);
+            if current == key {
+                return Ok((index, true));
+            }
+            if self.compare(current, key)? > 0 {
+                return Ok((index, false));
+            }
+        }
+        Ok((function.size as usize, false))
+    }
+
+    // Copies a function's keys at the positions to `words[to..]` and its values `apart` on.
+    fn copy_pairs(
+        &mut self,
+        function: &Meta,
+        positions: Range<usize>,
+        words: &mut [u32],
+        to: usize,
+        apart: usize,
+    ) {
+        let (offset, length) = (function.payload as usize, positions.len());
+        let mut values = offset;
+        if function.kind == KIND_TUPLE {
+            for (word, position) in words[to..].iter_mut().zip(positions.clone()) {
+                *word = self.position_key(position as u32);
+            }
+        } else {
+            words[to..to + length].copy_from_slice(self.words(offset + positions.start, length));
+            values += function.size as usize;
+        }
+        words[to + apart..to + apart + length]
+            .copy_from_slice(self.words(values + positions.start, length));
+    }
+
+    /// The position of a key among a function's keys, as comparing them one by one finds it.
+    /// `None` where a comparison could fail.
+    pub fn find_comparable_key(&mut self, function: Id, key: Id) -> Outcome<Option<Option<u32>>> {
+        let is_comparable = if self.kind_of(function) == KIND_TUPLE {
+            self.kind_of(key) == KIND_INT
+        } else {
+            self.is_key_comparable(function, key)
+        };
+        if !is_comparable {
+            return Ok(None);
+        }
+        let position = self.find_key(function, key)?;
+        Ok(Some(u32::try_from(position).ok()))
     }
 
     fn insert_pairs(&mut self, words: &mut [u32], keys: &[Id], values: &[Id]) -> Outcome<()> {

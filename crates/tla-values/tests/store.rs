@@ -1100,6 +1100,120 @@ fn bails_on_ordering_a_string_ranked_after_the_order_is_frozen() {
     assert!(store.compare(a, twelve).is_ok());
 }
 
+// Two functions merged, against looking each key of the second up in the first and sorting them all.
+#[test]
+fn merges_functions_as_a_search_and_a_sort_do() {
+    let mut store = Store::new();
+    rank(&mut store, &["a", "b", "c"]);
+    let mut random = Random(0x7c3);
+    let numbers = ints(&mut store, &(1..=60).collect::<Vec<_>>());
+    let texts = ["a", "b", "c", "late"].map(|text| str(&mut store, text));
+    let models = ["m1", "m2", "A_x", "B_z"].map(|name| store.model(&utf16(name)));
+    let pairs: Vec<Id> = (0..60)
+        .map(|index| store.tuple_of(&[numbers[index % 7], numbers[index]]))
+        .collect();
+    let odd = [store.any(), store.lazy_function(1)];
+    let pools: [&[Id]; 6] = [&numbers, &numbers[..5], &texts, &models, &pairs, &odd];
+    let (mut merged, mut declined, mut shared) = (0, 0, 0);
+    for _ in 0..if cfg!(miri) { 30 } else { 10_000 } {
+        let kind = random.next(8);
+        let mut generate = || {
+            let length = [1, 3, 60][random.next(3) as usize];
+            let mut keys = Vec::new();
+            for _ in 0..random.next(length + 1) {
+                let pool = pools[match kind {
+                    0..5 => kind,
+                    _ => random.next(6),
+                } as usize];
+                let key = pool[random.next(pool.len() as u64) as usize];
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            if random.next(4) == 0 {
+                keys = numbers[..keys.len()].to_vec();
+            }
+            let values: Vec<Id> = keys
+                .iter()
+                .map(|_| numbers[random.next(60) as usize])
+                .collect();
+            store.function_of(&keys, &values)
+        };
+        let (Ok(left), Ok(right)) = (generate(), generate()) else {
+            continue;
+        };
+        let mut asked = Vec::new();
+        let found = store.merge_functions(left, right, |store, left, right| {
+            asked.push((left, right));
+            store.int(i64::from(store.int_of(left)) - i64::from(store.int_of(right)))
+        });
+        let Some(found) = found.unwrap() else {
+            declined += 1;
+            assert!(asked.is_empty());
+            continue;
+        };
+        merged += 1;
+        let (mut keys, mut values) = (Vec::new(), Vec::new());
+        for index in 0..store.size_of(left) {
+            keys.push(store.get_key(left, index));
+            values.push(store.get_range_value(left, index));
+        }
+        let mut both = Vec::new();
+        for index in 0..store.size_of(right) {
+            let key = store.get_key(right, index);
+            let value = store.get_range_value(right, index);
+            let position = store.find_key(left, key).unwrap();
+            if let Some(searched) = store.find_comparable_key(left, key).unwrap() {
+                assert_eq!(searched, u32::try_from(position).ok());
+            }
+            if position == -1 {
+                keys.push(key);
+                values.push(value);
+                continue;
+            }
+            let held = &mut values[position as usize];
+            both.push((*held, value));
+            let difference = i64::from(store.int_of(*held)) - i64::from(store.int_of(value));
+            *held = store.int(difference).unwrap();
+        }
+        assert_eq!(asked, both);
+        shared += both.len();
+        assert_eq!(store.function_of(&keys, &values), Ok(found));
+    }
+    assert!(
+        cfg!(miri) || merged > 1_000 && declined > 100 && shared > 1_000,
+        "{merged} merged, {declined} declined, {shared} keys of both"
+    );
+}
+
+// A string ranked after the order is frozen, as ToString ranks one in a search, compares only
+// with itself; a reset orders all strings again.
+#[test]
+fn bails_on_ordering_a_string_ranked_after_the_order_is_frozen() {
+    let mut store = Store::new();
+    store.reset([&utf16("a")[..]]);
+    let a = str(&mut store, "a");
+    let set = store.set_of(&[a]).unwrap();
+    assert_eq!(store.is_member(a, set), Ok(true));
+    store.freeze_string_order();
+    assert!(!store.has_unordered_strings());
+    store.get_string_rank(&utf16("12"));
+    let twelve = str(&mut store, "12");
+    assert!(store.has_unordered_strings());
+    assert_eq!(store.compare(twelve, twelve), Ok(0));
+    assert!(store.compare(a, twelve).is_err());
+    assert!(store.set_of(&[a, twelve]).is_err());
+    // A string misses in a set of strings in any order.
+    assert_eq!(store.is_member(twelve, set), Ok(false));
+    let pair = store.tuple_of(&[twelve]);
+    let pairs = store.tuple_of(&[a]);
+    let pairs = store.set_of(&[pairs]).unwrap();
+    assert!(store.is_member(pair, pairs).is_err());
+    store.reset([&utf16("a")[..]]);
+    let (a, twelve) = (str(&mut store, "a"), str(&mut store, "12"));
+    assert!(store.compare(a, twelve).is_ok());
+}
+
 // A string the store held unranked, ranked after the order is frozen, as TLCModelValue ranks one,
 // compares with no other string: a membership that compared it before is no longer answered by id.
 #[test]

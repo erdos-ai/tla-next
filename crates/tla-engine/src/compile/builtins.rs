@@ -6669,6 +6669,12 @@ fn combine_functions(machine: &mut Machine<'_>, left: Id, right: Id) -> Outcome<
     {
         return Err(Bail("@@ of non-functions"));
     }
+    if let Some(function) = machine
+        .store
+        .merge_functions(left, right, |_, kept, _| Ok(kept))?
+    {
+        return Ok(machine.store.mark_built_as_function(function));
+    }
     let mut keys = Vec::new();
     let mut values = Vec::new();
     for index in 0..machine.store.size_of(left) {

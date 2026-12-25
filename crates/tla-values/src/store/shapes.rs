@@ -325,6 +325,26 @@ impl Store {
         }
     }
 
+    /// Whether any two keys of the functions compare without failing.
+    pub(super) fn are_keys_comparable(&mut self, functions: &[Id]) -> bool {
+        let mut joined = BOTTOM;
+        for &function in functions {
+            let meta = *self.meta(function);
+            if meta.kind == KIND_TUPLE && meta.size > 0 {
+                joined = self.shapes.join(joined, INT);
+                continue;
+            }
+            for index in 0..meta.size as usize {
+                let key = self.shape_of(self.word(meta.payload as usize + index));
+                joined = self.shapes.join(joined, key);
+                if joined == NONE {
+                    return false;
+                }
+            }
+        }
+        joined != NONE
+    }
+
     pub(super) fn is_key_comparable(&mut self, block: Id, key: Id) -> bool {
         let block = self.shape_of(block);
         let keys = match self.shapes.term(block) {
