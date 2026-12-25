@@ -1477,7 +1477,7 @@ impl Reporter for Relay<'_> {
         let [tla_engine::search::DotWrite::Initial { state, .. }] = &log.writes[..] else {
             return Err("a snapshot before the first initial state");
         };
-        let state = DumpTexts::new(self.ir, store).format_dot_state(state)?;
+        let state = DumpTexts::new(self.ir, store, 1).format_dot_state(state)?;
         let graph = crate::dot::format(log, &options, &[], &mut |_| Ok(state.clone()))?;
         let (written, reply) = mpsc::channel();
         let _ = self.sender.send(Event::InitialSnapshot {
@@ -1502,7 +1502,7 @@ impl Reporter for Relay<'_> {
             .iter()
             .map(|action| ir.texts[action.name as usize].to_string())
             .collect();
-        let mut texts = DumpTexts::new(ir, store);
+        let mut texts = DumpTexts::new(ir, store, log.writes.len());
         let dotted = crate::dot::format(log, &options, &names, &mut |state| {
             texts.format_dot_state(state)
         });
@@ -1524,7 +1524,7 @@ impl Reporter for Relay<'_> {
             return;
         }
         let mut text = String::new();
-        let mut texts = DumpTexts::new(ir, store);
+        let mut texts = DumpTexts::new(ir, store, states.len() / width);
         let eol = self.dump_line_end;
         let written = states
             .chunks(width)
@@ -1552,7 +1552,7 @@ struct DumpTexts<'a> {
 }
 
 impl<'a> DumpTexts<'a> {
-    fn new(ir: &tla_ir::Ir, store: &'a Store) -> DumpTexts<'a> {
+    fn new(ir: &tla_ir::Ir, store: &'a Store, state_count: usize) -> DumpTexts<'a> {
         let conjunct = if ir.tlc_order.len() > 1 { "/\\ " } else { "" };
         let names = ir
             .tlc_order
@@ -1563,8 +1563,8 @@ impl<'a> DumpTexts<'a> {
             })
             .collect();
         DumpTexts {
+            values: DumpedValues::new(store, state_count * ir.variables.len(), 1 << 24),
             names,
-            values: DumpedValues::new(store, 1 << 24),
         }
     }
 
@@ -1599,19 +1599,21 @@ struct DumpedValues<'a> {
 }
 
 impl<'a> DumpedValues<'a> {
-    const SLOTS: usize = 1 << 16;
+    const MOST_SLOTS: usize = 1 << 16;
 
-    fn new(store: &'a Store, most_bytes: usize) -> DumpedValues<'a> {
+    /// For writing `count` values.
+    fn new(store: &'a Store, count: usize, most_bytes: usize) -> DumpedValues<'a> {
+        let slots = count.min(store.value_count()).clamp(1, Self::MOST_SLOTS);
         DumpedValues {
             store,
-            kept: vec![None; Self::SLOTS],
+            kept: vec![None; slots],
             kept_bytes: 0,
             most_bytes,
         }
     }
 
     fn write(&mut self, id: Id, text: &mut String) -> Option<()> {
-        let slot = id as usize % Self::SLOTS;
+        let slot = id as usize % self.kept.len();
         if let Some((kept, printed)) = &self.kept[slot]
             && *kept == id
         {
@@ -1640,8 +1642,9 @@ fn get_dumped_text(store: &Store, id: Id) -> Option<String> {
     is_printable_normalized(store, id)
         .then(|| write_value(store, id, &mut text).ok())
         .flatten()?;
-    String::from_utf16(&text).ok()?;
-    Some(pretty_print(&text))
+    char::decode_utf16(text.iter().copied())
+        .all(|unit| unit.is_ok())
+        .then(|| pretty_print(&text))
 }
 
 fn decline_dot(ir: &tla_ir::Ir, dot: &DotOptions) -> Option<&'static str> {
@@ -7291,7 +7294,7 @@ mod tests {
             ids.push(store.set_of(&pair).expect("a set"));
         }
         // The second value of a slot replaces the first.
-        while store.value_count() <= DumpedValues::SLOTS + 1000 {
+        while store.value_count() <= DumpedValues::MOST_SLOTS + 1000 {
             let value = store.value_count() as i64 + 1_000_000;
             ids.push(store.int(value).expect("an integer"));
         }
@@ -7300,8 +7303,15 @@ mod tests {
         order.extend_from_within(..);
         order.extend(ids.iter().rev().take(2000));
         order.extend_from_within(..);
-        for most_bytes in [0, 100, 5000, 1 << 24] {
-            let mut values = DumpedValues::new(&store, most_bytes);
+        for (count, most_bytes) in [
+            (order.len(), 0),
+            (order.len(), 100),
+            (usize::MAX, 5000),
+            (usize::MAX, 1 << 24),
+            (1, 1 << 24),
+            (0, 1 << 24),
+        ] {
+            let mut values = DumpedValues::new(&store, count, most_bytes);
             for &id in &order {
                 let mut text = String::from("x = ");
                 let is_written = values.write(id, &mut text).is_some();
