@@ -4340,7 +4340,11 @@ fn check_spec(
                 depth: counts.depth,
             };
             let unwitnessed = possible.iter().position(|&count| count <= 0);
+            let accepted = violation
+                .as_ref()
+                .filter(|stop| matches!(stop.kind, ViolationKind::Accepted { .. }));
             if rejected_postcondition.is_none()
+                && accepted.is_none()
                 && unwitnessed.is_some()
                 && (liveness.is_some() || dfid.is_some() || is_continued)
             {
@@ -4365,9 +4369,21 @@ fn check_spec(
                             "a POSTCONDITION TLC rejects on a temporal counterexample",
                         );
                     }
+                    let (possible, statistics) = if is_accepted {
+                        let counts = &violation.counts;
+                        let statistics = Statistics {
+                            generated: counts.generated,
+                            distinct: counts.distinct,
+                            queued: counts.queued,
+                            depth: counts.depth,
+                        };
+                        (&violation.possible, statistics)
+                    } else {
+                        (&possible, statistics)
+                    };
                     let run = postcondition_run(
                         &ir,
-                        Some(&possible),
+                        Some(possible),
                         &statistics,
                         postcondition_initial(&counts),
                         start,
