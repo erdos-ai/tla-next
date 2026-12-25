@@ -655,13 +655,15 @@ fn name_violated(
                 | tla_live::Term::Action { atom, .. } => atom,
                 _ => return Err(tla_live::Declined::from("a term that isn't an atom")),
             };
-            if let Some(&answer) = answered.get(&(atom, position)) {
+            if let Some(&answer) = answered.get(&(atom, position))
+                && !rebuilder.has_atom_effect(atom)
+            {
                 return Ok(answer);
             }
             let states = &trace.states;
             // TLC rebuilt each state as a successor of the one before, so at its position's
             // level, and the cycle's step back reaches the state at the cycle's start.
-            let (answer, is_repeatable) = rebuilder
+            let (answer, is_quiet) = rebuilder
                 .answer_atom(
                     atom,
                     (&states[position].values, position as i32 + 1),
@@ -671,7 +673,7 @@ fn name_violated(
                     failure = Some(reason);
                     tla_live::Declined::from("an atom the rebuilder can't answer")
                 })?;
-            if is_repeatable {
+            if is_quiet {
                 answered.insert((atom, position), answer);
             }
             Ok(answer)

@@ -5,7 +5,7 @@
 //! state it keeps, so every state but the last prints sorted. The last state of a violation is
 //! one the search didn't keep, and TLC fingerprinted it only if it satisfies the constraints.
 
-use tla_ir::{AtomKind, Definition, DefinitionForm, Ir, NodeId, NodeKind};
+use tla_ir::{AtomKind, Definition, DefinitionForm, Index, Ir, NodeId, NodeKind, ScopeBinding};
 use tla_values::fingerprint::{Fingerprints, Polynomial};
 use tla_values::random::JavaRandom;
 use tla_values::{Id, Store};
@@ -50,9 +50,10 @@ pub struct Rebuilder<'ir> {
     pub(crate) fingerprints: Option<Rc<FingerprintLookup<'ir>>>,
     pub is_continued: bool,
     is_lost_successor_kept: bool,
-    /// Whether evaluating each atom of the liveness checker asked so far may show or read more
-    /// than its states.
-    atom_effects: HashMap<u32, bool>,
+    /// Whether evaluating an atom of the liveness checker may show or read more than its states,
+    /// by its expression, its UNCHANGED and the scope they are in, none where that binds values
+    /// alone, which don't decide it.
+    atom_effects: HashMap<(NodeId, Option<NodeId>, Option<Index>), bool>,
     /// TLC's registers as its search left them where it stopped at a failure, with how many
     /// times it set one.
     pub(crate) search_registers: Option<(Registers, u64)>,
@@ -318,8 +319,8 @@ impl<'ir> Rebuilder<'ir> {
     /// What a state of a rebuilt lasso, or its step to the next, answers of the liveness checker's
     /// atom at `atom` (`evaluateLive`), as TLC's `Liveness.findViolatedProperties` asks it: a
     /// state predicate or ENABLED of the state, an action of the step, false where the step leaves
-    /// the action's subscript unchanged. With the answer, whether asking again gives it again and
-    /// shows nothing: the atom reads nothing but its states and has no effect.
+    /// the action's subscript unchanged. With the answer, whether evaluating it printed nothing
+    /// and read and set no register.
     pub fn answer_atom(
         &mut self,
         atom: u32,
@@ -334,30 +335,35 @@ impl<'ir> Rebuilder<'ir> {
         let answer = self.evaluate_atom(atom, state, next);
         self.evaluator.next_level = None;
         let answer = answer?;
-        let is_repeatable = self.evaluator.printed.is_empty()
-            && registers(&self.evaluator) == before
-            && !self.has_atom_effect(atom)?;
-        Ok((answer, is_repeatable))
+        let is_quiet = self.evaluator.printed.is_empty() && registers(&self.evaluator) == before;
+        Ok((answer, is_quiet))
     }
 
-    fn has_atom_effect(&mut self, atom: u32) -> Result<bool, Unsupported> {
-        if let Some(&has_effect) = self.atom_effects.get(&atom) {
-            return Ok(has_effect);
-        }
+    /// Whether evaluating an atom `answer_atom` answered may show or read more than its states, so
+    /// that asking it again may answer otherwise.
+    pub fn has_atom_effect(&mut self, atom: u32) -> bool {
         let evaluator = &mut self.evaluator;
-        let position = atom;
-        let atom = &evaluator.ir.model.atoms[atom as usize];
-        let context = run(evaluator.scope_context(atom.scope))?;
+        let ir = evaluator.ir;
+        let atom = &ir.model.atoms[atom as usize];
         let unchanged = match &atom.kind {
             AtomKind::Action { unchanged, .. } => *unchanged,
             _ => None,
         };
-        let has_effect = [Some(atom.expression), unchanged]
-            .into_iter()
-            .flatten()
-            .any(|node| evaluator.has_effect(node, &context));
-        self.atom_effects.insert(position, has_effect);
-        Ok(has_effect)
+        let binds_values =
+            std::iter::successors(atom.scope, |&scope| ir.scopes[scope as usize].parent)
+                .all(|scope| matches!(ir.scopes[scope as usize].binding, ScopeBinding::Value(_)));
+        let scope = atom.scope.filter(|_| !binds_values);
+        *self
+            .atom_effects
+            .entry((atom.expression, unchanged, scope))
+            .or_insert_with(|| {
+                evaluator.scope_context(scope).map_or(true, |context| {
+                    [Some(atom.expression), unchanged]
+                        .into_iter()
+                        .flatten()
+                        .any(|node| evaluator.has_effect(node, &context))
+                })
+            })
     }
 
     fn evaluate_atom(
