@@ -2345,6 +2345,9 @@ impl<'a> Compiler<'a> {
         let (mut once, mut each) = (Vec::new(), Vec::new());
         for &definition in definitions {
             let definition = self.definition(definition);
+            if let DefinitionForm::Function(bounds) = &definition.form {
+                once.extend(bounds.iter().map(|bound| bound.set));
+            }
             let is_value = definition.flags & Definition::RECURSIVE == 0
                 && matches!(&definition.form, DefinitionForm::Operator(params) if params.is_empty());
             if is_value {
@@ -6628,38 +6631,10 @@ impl<'a> Compiler<'a> {
         if !seen.insert(id) {
             return false;
         }
-        let resolution = match kind {
-            NodeKind::Apply { name, .. } | NodeKind::Identifier(name) if !name.is_local => {
-                Some(name.resolution)
-            }
-            NodeKind::Identifier(name) => {
-                return lookup(scope, name.text)
-                    .map(|found| match &found.binding {
-                        Binding::Slot(_) => false,
-                        Binding::Argument(argument) => self.may_write_register(
-                            argument.expression,
-                            &argument.context.scope,
-                            seen,
-                        ),
-                        _ => true,
-                    })
-                    .unwrap_or_default();
-            }
-            NodeKind::Apply { .. } | NodeKind::OperatorReference(_) => return true,
-            _ => None,
-        };
-        let is_writing = match resolution {
-            Some(Resolution::Builtin(index)) => {
-                matches!(
-                    self.builtin_name(index),
-                    "TLCSet" | "TLCGetAndSet" | "_Track"
-                )
-            }
-            Some(Resolution::Definition(index)) => self.may_write_register(
-                self.definition(self.ir.definitions[index as usize]).body,
-                &None,
-                seen,
-            ),
+        let is_writing = match kind {
+            NodeKind::Apply { name, .. }
+            | NodeKind::Identifier(name)
+            | NodeKind::OperatorReference(name) => self.may_name_write_register(name, scope, seen),
             _ => false,
         };
         is_writing
@@ -6667,6 +6642,53 @@ impl<'a> Compiler<'a> {
                 .evaluated_children(id)
                 .into_iter()
                 .any(|child| self.may_write_register(child, scope, seen))
+    }
+
+    fn may_name_write_register(
+        &self,
+        name: &Name,
+        scope: &Option<Rc<Scope>>,
+        seen: &mut HashSet<NodeId>,
+    ) -> bool {
+        let is_writer = |index| {
+            matches!(
+                self.builtin_name(index),
+                "TLCSet" | "TLCGetAndSet" | "_Track"
+            )
+        };
+        if !name.is_local {
+            return match name.resolution {
+                Resolution::Builtin(index) => is_writer(index),
+                Resolution::Definition(index) => self.may_write_register(
+                    self.definition(self.ir.definitions[index as usize]).body,
+                    &None,
+                    seen,
+                ),
+                _ => false,
+            };
+        }
+        // A name bound within what is searched is searched where it is bound.
+        let Some(found) = lookup(scope, name.text) else {
+            return false;
+        };
+        match &found.binding {
+            Binding::Slot(_) | Binding::Value { lazy: None, .. } => false,
+            Binding::Argument(argument) => {
+                self.may_write_register(argument.expression, &argument.context.scope, seen)
+            }
+            Binding::Operator(operator) => match operator.body {
+                OperatorBody::Node(body) => {
+                    self.may_write_register(body, &operator.context.scope, seen)
+                }
+                OperatorBody::Builtin(index) => is_writer(index),
+            },
+            Binding::Value {
+                lazy: Some(lazy), ..
+            } => self.may_write_register(lazy.definition, &lazy.context.scope, seen),
+            Binding::Recursive { definition, .. } => {
+                self.may_write_register(*definition, &found.parent, seen)
+            }
+        }
     }
 
     fn bind_let_definitions(
@@ -6756,17 +6778,13 @@ impl<'a> Compiler<'a> {
                 DefinitionForm::Function(bounds) => {
                     // TLC evaluates the function's body at each application, until a use of the
                     // function as a value builds it, which its `LazyValue` keeps.
-                    let is_each_use_alike = uses.is_some_and(|count| count <= 1)
+                    let is_each_use_alike = !self.is_named_again(later, body, definition.name)
                         || !definitions.iter().chain([&body]).any(|&root| {
                             self.may_write_register(root, &scope, &mut HashSet::new())
                         })
-                        || later
-                            .iter()
-                            .map(|&later| self.definition(later).body)
-                            .chain([body])
-                            .all(|root| {
-                                self.is_only_function_applied(root, definition.name, &mut 0)
-                            });
+                        || later.iter().chain([&body]).all(|&root| {
+                            self.is_only_function_applied(root, definition.name, &mut 0)
+                        });
                     if definition.flags & (Definition::RECURSIVE | Definition::SELF_REFERENTIAL)
                         != 0
                     {
@@ -6832,6 +6850,7 @@ impl<'a> Compiler<'a> {
                         is_read_once: uses.is_some_and(|count| count <= 1),
                         reaches_startup: Cell::new(false),
                         is_each_use_alike: uses.is_some_and(|count| count <= 1)
+                            && !self.is_named_again(later, body, definition.name)
                             || !definitions.iter().chain([&body]).any(|&root| {
                                 self.may_write_register(root, &scope, &mut HashSet::new())
                             }),
