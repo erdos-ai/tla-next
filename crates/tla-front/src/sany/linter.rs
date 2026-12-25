@@ -278,6 +278,9 @@ pub fn lint_sany_module(graph: &Graph, module: NodeId) -> Result<Vec<SanyError>>
     let NodeKind::Module(node) = &graph.node(module).kind else {
         return Ok(Vec::new());
     };
+    if node.records.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut extended = Vec::new();
     get_extended_modules(graph, module, &mut extended);
     let mut exemptions = Exemptions {
