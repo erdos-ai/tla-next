@@ -45,8 +45,8 @@ git config --global --add safe.directory /repo
 cd /repo
 bun install --frozen-lockfile --ignore-scripts
 rustup toolchain install
-# The crates' tests run when CRATE_TESTS is true: in every release, and in Verification on arm64
-# on pushes to main (Verification's Cargo Test runs them on x64). Optimized lightly without debug
+# The crates' tests run when CRATE_TESTS is true: in Verification on arm64 on pushes to main, which
+# every release waits for (Verification's Cargo Test runs them on x64). Optimized lightly without debug
 # symbols or incremental build files, and linked with lld, they build and run much faster.
 if [ "${CRATE_TESTS:-}" = true ]; then
   apk add --no-cache lld

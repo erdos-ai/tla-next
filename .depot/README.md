@@ -6,8 +6,12 @@ Linux verification, parity, benchmarking, and corpus recording run on Depot CI (
   history for credentials on every pull request and push to `main`. It holds no
   credential. Its Gate job reports `Verification / Gate`, the check a `main`
   ruleset should require. Depot CI doesn't run pull requests from forks yet.
+  Pushes to `main` also run what a pull request leaves out: recursion too deep
+  for the engine, Alpine x64 unless its packaging changed, and Alpine arm64's
+  crate tests.
 - `workflows/parity.yml` compares TLA Next against recorded TLC output across
-  the conformance corpora (`workflow_dispatch` and pushes to `main`).
+  the conformance corpora (`workflow_dispatch` and pushes to `main` that change
+  more than prose).
 - `workflows/compare.yml` benchmarks a branch against `main` on one machine
   (`workflow_dispatch`).
 - `workflows/benchmark.yml` times TLA Next against other TLA+ model checkers,
@@ -23,7 +27,8 @@ Linux verification, parity, benchmarking, and corpus recording run on Depot CI (
   `@erdos-ai/tla-next-*` platform packages to npm via OIDC Trusted Publishing
   with automatic SLSA provenance, and attaches standalone native `tla-next`
   binaries + `SHA256SUMS.txt` + build provenance attestations to a GitHub
-  Release.
+  Release. It publishes only a commit on `main` whose `Verification / Gate`
+  passed, waiting for it when the tag lands first.
 
 Tools come from `scripts/ci/bootstrap.sh`, pinned by URL and sha256, not from
 setup actions. Only `actions/checkout`, `actions/upload-artifact`,

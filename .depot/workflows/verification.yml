@@ -37,8 +37,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - task: Build
-            command: bun run build
           - task: Typecheck
             command: bun run typecheck
           - task: Lint
@@ -72,9 +70,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The recursion too deep for the engine takes seconds a case and no pull request has broken
+          # it, so those tests run on pushes to main, which every release waits for.
           - task: Cargo Test
             tools: rust
-            command: cargo test --locked
+            command: cargo test --locked ${{ github.event_name == 'pull_request' && '-- --skip recursion_too_deep' || '' }}
           - task: Cargo Clippy
             tools: rust rust-wasm32
             command: |
@@ -143,12 +143,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - task: Cargo Build
-            # The native tests load the addon in Bun from the sources and in Node from dist.
-            command: |
-              cd js
-              bun run build
-              TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/tla-next-engine.node" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts
           # The engine as WebAssembly: the native tests with it standing in for the addon, as where
           # there is no process.dlopen (DESIGN.md 7.4).
           - task: WebAssembly
@@ -159,7 +153,7 @@ jobs:
               TLA_NEXT_ENGINE_ADDON="$PWD/npm/linux-x64-gnu/tla-next-engine.node" TLA_NEXT_ENGINE_WASM="$PWD/dist/tla-next-engine.wasm" bun test tests/unit/native.test.ts tests/unit/native-check.test.ts tests/unit/deciders.test.ts tests/unit/cli-rust-resolution.test.ts tests/unit/prove-driver.test.ts
               bun test tests/unit/prove-workers.test.ts -t "without process.dlopen"
           # Every unit test, with the native engine built by linux-x64-build searching
-          # (tests/setup.ts).
+          # (tests/setup.ts), its addon loaded in Bun from the sources and in Node from dist.
           - task: Test
             command: |
               cd js
@@ -259,7 +253,8 @@ jobs:
           bash -euo pipefail -c "$COMMAND"
           test -z "$(git status --porcelain)"
   # The native engine's musl packages, built and tested on Alpine by scripts/ci/alpine-package.sh,
-  # which ends with the packed packages installed with npm and searching natively.
+  # which ends with the packed packages installed with npm and searching natively. Arm64 stands for
+  # both on a pull request, unless it changes what x64 is built or packed with.
   musl:
     name: ${{ matrix.task }}
     runs-on: ${{ matrix.runner }}
@@ -277,10 +272,29 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          # A pull request's merge commit and its parents, to see what it changes.
+          fetch-depth: 2
+      - name: Decide whether this machine's package is due
+        id: due
+        env:
+          DECIDE: ${{ matrix.task == 'Alpine x64' && github.event_name == 'pull_request' }}
+        run: |
+          set -euo pipefail
+          due=true
+          # Anything but a merge commit can't say what the pull request changes, so x64 runs.
+          if [[ "$DECIDE" == true ]] && git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+            due=false
+            changed=$(git diff --name-only 'HEAD^1' HEAD)
+            packaging='^(scripts/ci/|js/scripts/platform-packages\.ts$|js/src/engine/native\.ts$|js/package\.json$|crates/tla-next-napi/|([^/]+/)*Cargo\.(toml|lock)$|bun\.lock$|rust-toolchain\.toml$|\.depot/workflows/verification\.yml$)'
+            if grep -qE "$packaging" <<< "$changed"; then due=true; fi
+          fi
+          echo "due=$due" >> "$GITHUB_OUTPUT"
+          echo "${{ matrix.task }}: due=$due" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Build, test, install and pack on Alpine
+        if: steps.due.outputs.due == 'true'
         env:
           # x64's crate tests are Cargo Test's. A pull request waits on the slowest job, and arm64's
-          # take 9 minutes, so they run on pushes to main; every release runs both.
+          # take 9 minutes, so they run on pushes to main, which every release waits for.
           CRATE_TESTS: ${{ matrix.task == 'Alpine arm64' && github.event_name != 'pull_request' }}
         run: |
           set -euo pipefail

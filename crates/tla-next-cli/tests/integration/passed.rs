@@ -33,6 +33,22 @@ fn run(directory: &Path, name: &str, threads: Option<&str>) -> Output {
     command.output().expect("the binary runs")
 }
 
+fn run_copy(tests: &Path, name: &str, threads: Option<&str>, index: usize) -> Output {
+    let directory = std::env::temp_dir().join(format!(
+        "tla-next-cli-passed-{name}-{}-{index}-{}",
+        threads.unwrap_or("default"),
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).expect("a directory");
+    for extension in ["tla", "cfg"] {
+        let file = format!("{name}.{extension}");
+        std::fs::copy(tests.join(&file), directory.join(&file)).expect("a copy");
+    }
+    let output = run(&directory, name, threads);
+    std::fs::remove_dir_all(&directory).expect("removed");
+    output
+}
+
 fn get_untimed(text: &str) -> String {
     let start = text.find("Starting... (").expect("the start");
     let end = text.find("Finished in ").expect("the end");
@@ -67,46 +83,35 @@ fn tests_the_elements_a_set_that_passed_lacks_as_tlc() {
     names.sort();
     assert_eq!(names.len(), 10);
     let mut tasks: Vec<(&str, Option<&str>)> = Vec::new();
-    for name in &names {
-        if name == "PassedDepth" {
-            // The recursion is in the one state, which no thread shares.
-            tasks.push((name.as_str(), None));
-        } else {
-            for threads in [None, Some("2"), Some("4")] {
-                tasks.push((name.as_str(), threads));
-            }
+    for name in names.iter().filter(|name| *name != "PassedDepth") {
+        for threads in [None, Some("2"), Some("4")] {
+            tasks.push((name.as_str(), threads));
         }
     }
     crate::common::run_grid_parallel_indexed(&tasks, |index, &(name, threads)| {
-        let directory = std::env::temp_dir().join(format!(
-            "tla-next-cli-passed-{name}-{}-{index}-{}",
-            threads.unwrap_or("default"),
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&directory).expect("a directory");
-        for extension in ["tla", "cfg"] {
-            let file = format!("{name}.{extension}");
-            std::fs::copy(tests.join(&file), directory.join(&file)).expect("a copy");
-        }
-        let expected = std::fs::read_to_string(tests.join(format!("{name}.txt")));
-        let output = run(&directory, name, threads);
-        std::fs::remove_dir_all(&directory).expect("removed");
-        let Ok(expected) = &expected else {
-            assert_eq!(name, "PassedDepth");
-            assert!(
-                stderr(&output)
-                    .contains("tla-next: not native yet: the engine stopped: recursion too deep"),
-                "{name} on {threads:?} threads: {}{}",
-                stdout(&output),
-                stderr(&output)
-            );
-            return;
-        };
+        let expected =
+            std::fs::read_to_string(tests.join(format!("{name}.txt"))).expect("TLC's output");
+        let output = run_copy(&tests, name, threads, index);
         assert_eq!(
-            &get_untimed(&stdout(&output)),
+            get_untimed(&stdout(&output)),
             expected,
             "{name} on {threads:?} threads: {}",
             stderr(&output)
         );
     });
+}
+
+// The recursion is in the one state, which no thread shares.
+#[test]
+fn declines_a_test_of_an_element_with_recursion_too_deep() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/passed");
+    assert!(!tests.join("PassedDepth.txt").exists());
+    let output = run_copy(&tests, "PassedDepth", None, 0);
+    assert!(
+        stderr(&output)
+            .contains("tla-next: not native yet: the engine stopped: recursion too deep"),
+        "{}{}",
+        stdout(&output),
+        stderr(&output)
+    );
 }
