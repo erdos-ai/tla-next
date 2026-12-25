@@ -8,7 +8,7 @@ use crate::host::Host;
 use crate::outcome::{Outcome, Progress, Reported, ReportedState, Thrown};
 use crate::plain::Variable;
 use crate::te_spec::{RecordedTrace, TraceSpec};
-use crate::time::{format_date, format_java_date};
+use crate::time::{format_date, format_java_date, zone_date};
 use crate::trace::format_variables;
 
 pub const GENERAL: u32 = 1000;
@@ -499,28 +499,16 @@ impl<'o> Printer<'o> {
     }
 
     /// The date and time now as `java.util.Date.toString` writes it, where the binary knows the
-    /// zone's name Java gives it: UTC's.
+    /// name Java gives the zone.
     pub fn java_date(&self) -> Option<String> {
-        let is_named_utc = self
-            .host
-            .get_variable("TZ")
-            .is_none_or(|name| matches!(name.trim_start_matches(':'), "UTC" | "Etc/UTC"));
-        (is_named_utc && self.host.zone().is_utc())
-            .then(|| format_java_date(self.host.now(), 0, "UTC"))
-    }
-
-    pub fn worker_date(&self) -> Option<String> {
-        let zone_id = self.host.get_variable("TZ").or_else(|| {
-            let localtime = self
+        match self.host.zone_id() {
+            Some(id) => zone_date(self.host.now(), &id),
+            None => self
                 .host
-                .real_path(std::path::Path::new("/etc/localtime"))?;
-            let (_, id) = localtime.to_str()?.rsplit_once("/zoneinfo/")?;
-            Some(id.to_owned())
-        });
-        let Some(id) = zone_id else {
-            return self.java_date();
-        };
-        crate::time::worker_date(self.host.now(), id.strip_prefix(':').unwrap_or(&id))
+                .zone()
+                .is_utc()
+                .then(|| format_java_date(self.host.now(), 0, "UTC")),
+        }
     }
 
     /// `DebugPrinter.print(String)` on TLC's main thread.

@@ -176,7 +176,7 @@ pub fn run(role: &str, args: &[String], java: &Java, output: &mut Output<'_>) ->
     }
     let port = port as u16;
     // TLC workers with zero threads announce readiness immediately after registry lookup.
-    if threads == 0 && Printer::new(false, true, output).worker_date().is_none() {
+    if threads == 0 && Printer::new(false, true, output).java_date().is_none() {
         return not_native(output, "the date a distributed worker starts outside UTC");
     }
     crate::transaction::stream_now();
@@ -184,7 +184,7 @@ pub fn run(role: &str, args: &[String], java: &Java, output: &mut Output<'_>) ->
     let result = if threads == 0 {
         crate::distributed_worker::connect(host, port, output.out).and_then(|_| {
             let date = Printer::new(false, true, output)
-                .worker_date()
+                .java_date()
                 .ok_or_else(|| std::io::Error::other("unknown Java time zone abbreviation"))?;
             writeln!(output.out, "TLC worker with 0 threads ready at: {date}")
         })

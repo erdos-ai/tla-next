@@ -137,6 +137,41 @@ pub fn is_directory_there<H: Host + ?Sized>(host: &H, path: &Path) -> bool {
         .is_none_or(|end| host.is_file(Path::new(&text[..end.max(1)])))
 }
 
+/// Writes the file in place of what it holds, which a decline puts back where the host can keep it.
+pub fn replace_file(host: &dyn Host, path: &Path, bytes: &[u8]) -> bool {
+    host.keep_file(path);
+    host.write_file(path, bytes, false)
+}
+
+/// The text as Java's UTF-8 decoder reads it. Like Rust's, it replaces each malformed part with one
+/// U+FFFD, but it takes an encoded surrogate, whole or cut short, for one part.
+pub fn decode_text(bytes: Vec<u8>) -> String {
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) => return text,
+        Err(error) => error.into_bytes(),
+    };
+    let is_continuation = |byte: Option<&u8>| byte.is_some_and(|byte| byte & 0xc0 == 0x80);
+    let mut text = String::with_capacity(bytes.len());
+    let mut start = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == 0xed && matches!(bytes.get(at + 1), Some(0xa0..=0xbf)) {
+            text.push_str(&String::from_utf8_lossy(&bytes[start..at]));
+            text.push('\u{fffd}');
+            at += if is_continuation(bytes.get(at + 2)) {
+                3
+            } else {
+                2
+            };
+            start = at;
+        } else {
+            at += 1;
+        }
+    }
+    text.push_str(&String::from_utf8_lossy(&bytes[start..]));
+    text
+}
+
 struct HostWriter<'a, H: ?Sized> {
     host: &'a H,
     path: PathBuf,
@@ -195,6 +230,11 @@ pub trait Host {
     fn get_variable(&self, name: &str) -> Option<String>;
     fn now(&self) -> SystemTime;
     fn zone(&self) -> &Zone;
+    /// The zone's id, as the JVM takes it from `TZ` or else `/etc/localtime`'s link, where the host
+    /// knows it.
+    fn zone_id(&self) -> Option<String> {
+        None
+    }
     fn machine(&self) -> &Machine;
     fn online_processors(&self) -> usize {
         self.machine().cores
@@ -422,7 +462,7 @@ impl Host for SystemHost {
     }
 
     fn read_text(&self, path: &Path) -> Option<String> {
-        std::fs::read_to_string(path).ok()
+        std::fs::read(path).ok().map(decode_text)
     }
 
     fn write_file(&self, path: &Path, bytes: &[u8], is_appended: bool) -> bool {
@@ -609,6 +649,10 @@ impl Host for SystemHost {
             })
     }
 
+    fn zone_id(&self) -> Option<String> {
+        crate::zone::get_id()
+    }
+
     fn zone(&self) -> &Zone {
         &self.zone
     }
@@ -660,6 +704,27 @@ fn get_memory_megabytes() -> u64 {
             line.split_whitespace().nth(1)?.parse::<u64>().ok()
         })
         .map_or(0, |kilobytes| kilobytes / 1024)
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::decode_text;
+
+    // As InputStreamReader decoded each with JDK 21.
+    #[test]
+    fn replaces_what_is_not_utf_8_as_java_does() {
+        for (bytes, text) in [
+            (&b"caf\xe9 \xff\xfe"[..], "caf\u{fffd} \u{fffd}\u{fffd}"),
+            (b"a\xed\xa0\x80b", "a\u{fffd}b"),
+            (b"a\xed\xa0b", "a\u{fffd}b"),
+            (b"\xed\xbf", "\u{fffd}"),
+            (b"\xed\x9f\xbf\xed", "\u{d7ff}\u{fffd}"),
+            (b"\xe2\x82b\xf0\x9f\x98", "\u{fffd}b\u{fffd}"),
+            (b"\xc0\x80", "\u{fffd}\u{fffd}"),
+        ] {
+            assert_eq!(decode_text(bytes.to_vec()), text, "{bytes:x?}");
+        }
+    }
 }
 
 #[cfg(test)]

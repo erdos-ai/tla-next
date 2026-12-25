@@ -3308,8 +3308,11 @@ fn check_spec(
             crate::transaction::start_interactive_output();
             printer.flush();
             let debugger = debugging.session.debugger.clone();
-            let server =
-                tla_dap::server::serve(debugging.listener, debugger.clone(), std::io::stdout());
+            let server = tla_dap::server::serve(
+                debugging.listener,
+                debugger.clone(),
+                crate::stream::stdout(),
+            );
             printer.debugger = Some(debugger);
             (Some(server), Some(Arc::new(debugging.session)))
         }
@@ -6308,10 +6311,7 @@ pub(crate) fn print_violation(
     let mut unwritten = None;
     for file in &trace.dumped {
         if !is_unplaced(file) {
-            if !printer
-                .host
-                .write_file(Path::new(&file.path), &file.bytes, false)
-            {
+            if !crate::host::replace_file(printer.host, Path::new(&file.path), &file.bytes) {
                 return Ok(report_not_native(
                     printer,
                     "-dumpTrace into a file it can't write",
@@ -6331,7 +6331,7 @@ pub(crate) fn print_violation(
             return Err("-teSpecOutDir into a directory that isn't there");
         }
         let path = Path::new(&file.path);
-        if printer.host.write_file(path, &file.bytes, false) {
+        if crate::host::replace_file(printer.host, path, &file.bytes) {
             continue;
         }
         let Some(reason) = printer.host.open_failure(path, true) else {

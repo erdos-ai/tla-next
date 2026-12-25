@@ -144,7 +144,7 @@ impl Host for SourcesHost {
         if self.is_library {
             return self.get(format!("text:{}", path.display()));
         }
-        Some(String::from_utf8_lossy(&self.read_bytes(path)?).into_owned())
+        self.read_bytes(path).map(tla_next_check::decode_text)
     }
 
     fn read_bytes(&self, path: &Path) -> Option<Vec<u8>> {

@@ -35,6 +35,40 @@ pub struct Zone {
     rule: Option<Rule>,
 }
 
+/// `TZ`, which the JVM takes for unset where it is empty (`findJavaTZ_md`).
+pub(crate) fn get_variable() -> Option<String> {
+    std::env::var("TZ").ok().filter(|name| !name.is_empty())
+}
+
+/// The zone's id, as the JVM finds it on Linux and macOS (`getPlatformTimeZoneID`): from `TZ`, or
+/// else from where `/etc/localtime` links to, GMT where there is none, and for a copy of a zone's
+/// file the id of a file like it, known here only of UTC and GMT.
+#[cfg(unix)]
+pub(crate) fn get_id() -> Option<String> {
+    const LOCAL: &str = "/etc/localtime";
+    let strip = |id: &str| id.strip_prefix("posix/").unwrap_or(id).to_owned();
+    if let Some(name) = get_variable() {
+        return Some(strip(name.strip_prefix(':').unwrap_or(&name)));
+    }
+    if let Ok(link) = std::fs::read_link(LOCAL)
+        && let Some((_, id)) = link.to_str()?.rsplit_once("zoneinfo/")
+    {
+        return Some(strip(id));
+    }
+    let Ok(bytes) = std::fs::read(LOCAL) else {
+        return Some("GMT".to_owned());
+    };
+    [("\nUTC0\n", "UTC"), ("\nGMT0\n", "GMT")]
+        .into_iter()
+        .find(|(footer, _)| bytes.ends_with(footer.as_bytes()))
+        .map(|(_, id)| id.to_owned())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn get_id() -> Option<String> {
+    get_variable()
+}
+
 impl Zone {
     pub const UTC: Self = Self {
         transitions: Vec::new(),
@@ -43,9 +77,9 @@ impl Zone {
     };
 
     pub fn local() -> Self {
-        match std::env::var("TZ") {
-            Ok(name) => Self::named(name.strip_prefix(':').unwrap_or(&name)).unwrap_or(Self::UTC),
-            Err(_) => std::fs::read("/etc/localtime")
+        match get_variable() {
+            Some(name) => Self::named(name.strip_prefix(':').unwrap_or(&name)).unwrap_or(Self::UTC),
+            None => std::fs::read("/etc/localtime")
                 .ok()
                 .and_then(|bytes| read_tzif(&bytes))
                 .unwrap_or(Self::UTC),
