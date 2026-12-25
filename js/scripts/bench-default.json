@@ -1,0 +1,56 @@
+[
+  {
+    "id": "examples/specifications/SpanningTree/SpanTreeRandom.cfg",
+    "directory": "tests/conformance/.corpora/examples/specifications/SpanningTree",
+    "spec": "SpanTreeRandom.tla",
+    "config": "SpanTreeRandom.cfg",
+    "style": "spanning tree of a random graph with termination",
+    "isUsingLibrary": true,
+    "isWarningEnabled": true
+  },
+  {
+    "id": "examples/specifications/acp/ACP_NB_TLC.cfg",
+    "directory": "tests/conformance/.corpora/examples/specifications/acp",
+    "spec": "ACP_NB_TLC.tla",
+    "config": "ACP_NB_TLC.cfg",
+    "style": "non-blocking atomic commitment with liveness",
+    "isUsingLibrary": true,
+    "isWarningEnabled": true
+  },
+  {
+    "id": "tlc/tlatools/org.lamport.tlatools/test-model/pcal/StarkMutex.cfg",
+    "directory": "tests/conformance/.corpora/tlc/tlatools/org.lamport.tlatools/test-model/pcal",
+    "spec": "StarkMutex.tla",
+    "config": "StarkMutex.cfg",
+    "style": "mutual exclusion, starvation freedom under fairness",
+    "isUsingLibrary": true,
+    "isWarningEnabled": true
+  },
+  {
+    "id": "examples/specifications/ewd426/TokenRing.cfg",
+    "directory": "tests/conformance/.corpora/examples/specifications/ewd426",
+    "spec": "TokenRing.tla",
+    "config": "TokenRing.cfg",
+    "style": "Dijkstra token ring with liveness",
+    "isUsingLibrary": true,
+    "isWarningEnabled": true
+  },
+  {
+    "id": "mongodb-txns/SingleLog/MDBLinearizability.cfg",
+    "directory": "tests/conformance/.corpora/mongodb-txns/SingleLog",
+    "spec": "MDBLinearizability.tla",
+    "config": "MDBLinearizability.cfg",
+    "style": "recursive linearizability checker",
+    "isUsingLibrary": true,
+    "isWarningEnabled": true
+  },
+  {
+    "id": "examples/specifications/Bakery-Boulangerie/MCBakery.cfg",
+    "directory": "tests/conformance/.corpora/examples/specifications/Bakery-Boulangerie",
+    "spec": "MCBakery.tla",
+    "config": "MCBakery.cfg",
+    "style": "bakery mutual exclusion, large safety check",
+    "isUsingLibrary": true,
+    "isWarningEnabled": true
+  }
+]
