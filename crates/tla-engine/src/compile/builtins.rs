@@ -6350,6 +6350,16 @@ impl Compiler<'_> {
             are_elements_in_order: left.are_elements_in_order && right.are_elements_in_order,
             are_elements_of_elements_in_order: left.are_elements_of_elements_in_order
                 && right.are_elements_of_elements_in_order,
+            // TLC takes a difference's elements from its left set, and an intersection's too
+            // unless only its right one is Reducible.
+            are_elements_tuples: match name {
+                "\\cup" => left.are_elements_tuples && right.are_elements_tuples,
+                "\\cap" => {
+                    left.are_elements_tuples
+                        && (right.are_elements_tuples || is_reducible(right) == Some(false))
+                }
+                _ => left.are_elements_tuples,
+            },
             is_reference_exact: reference.is_some()
                 && [left, right]
                     .iter()
