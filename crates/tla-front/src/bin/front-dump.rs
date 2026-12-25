@@ -66,7 +66,7 @@ fn write_tokens(out: &mut String, source: &str) {
                 out.push('[');
                 write_js_string(out, token.kind.name());
                 out.push(',');
-                write_js_string(out, &token.text);
+                write_js_string(out, &token.value());
                 out.push(',');
                 match &token.spelling {
                     Some(spelling) => write_js_string(out, spelling),

@@ -49,7 +49,7 @@ pub fn create_source_file(name: Name, source: &str, tokens: &[Token]) -> SourceF
 pub fn is_token(file: &SourceFile, index: usize, text: &str) -> bool {
     file.tokens
         .get(index)
-        .is_some_and(|token| &*token.text == text && token.kind != TokenKind::String)
+        .is_some_and(|token| &*token.text == text)
 }
 
 /// `countTokensBefore`: the number of tokens, in source order, before a position, or at or before
