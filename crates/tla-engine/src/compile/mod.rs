@@ -2258,14 +2258,17 @@ impl<'a> Compiler<'a> {
         }
         let scope = argument_context(argument).scope;
         let is_key = !self.tells_its_reads(argument.expression, &scope, 0);
+        let is_cheap = self.is_cheap(argument.expression, &argument_context(argument));
         let is_read = compiled.is_hashed
-            || is_key && self.count_nodes(argument.expression, WEIGHTY_NODES) >= WEIGHTY_NODES;
+            || is_key
+                && (!is_cheap
+                    || self.count_nodes(argument.expression, WEIGHTY_NODES) >= WEIGHTY_NODES);
         if !is_key && !is_read {
             return compiled;
         }
         argument.is_bound.set(true);
         let index = self.program.bindings.len();
-        if self.is_cheap(argument.expression, &argument_context(argument)) {
+        if is_cheap {
             self.cheap_bindings.insert(index as u32);
         }
         let keys = footprint_keys(&key_footprint);
