@@ -652,6 +652,7 @@ impl Run<'_, '_> {
         // or not it assigns every variable; the simulator checks that only as it goes through
         // them below.
         let mut initial = Vec::new();
+        machine.begin_evaluation();
         let generation = machine.begin_generation(true);
         let walked = (context.init)(machine, &mut |machine: &mut Machine<'_>| {
             machine.deferred = None;
@@ -986,6 +987,7 @@ impl Run<'_, '_> {
             }
             let one = machine.store.int(1)?;
             {
+                machine.begin_evaluation();
                 let _generation = machine.begin_generation(true);
                 let context = self.context;
                 (context.init)(machine, &mut |machine: &mut Machine<'_>| {
@@ -1084,6 +1086,7 @@ impl Run<'_, '_> {
                 machine.set_slot(LEVEL_SLOT, level_id);
                 machine.next.fill(UNASSIGNED);
             }
+            machine.begin_evaluation();
             let generation = machine.begin_generation(false);
             let generators = (is_walked && self.simulation.is_generated)
                 .then(|| (random.state(), machine.random.state()));

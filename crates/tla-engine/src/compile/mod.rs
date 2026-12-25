@@ -54,8 +54,8 @@ use tla_values::{Bail, Id, Store};
 
 use crate::footprint::Footprint;
 use crate::machine::{
-    BINDING_KEYS, BoundName, Eval, Key, Machine, Member, Parts, Program, Recursive, Step,
-    ThroughKey,
+    BINDING_KEYS, BoundName, Eval, Key, Machine, Member, Parts, Program, Recursive, RegisterReads,
+    Step, ThroughKey,
 };
 use crate::memo::EPOCH_KEYS;
 
@@ -973,6 +973,19 @@ fn argument_context(argument: &Argument) -> Context {
         Some(scope) => argument.context.with_scope(Some(scope)),
         None => argument.context.clone(),
     }
+}
+
+enum LiteralKey {
+    Number(i32),
+    Text(TextId),
+}
+
+#[derive(Default)]
+struct FoundReads {
+    keys: Vec<LiteralKey>,
+    reads_any: bool,
+    tells_run: bool,
+    is_level_seen: bool,
 }
 
 struct LazyFunction {
@@ -7641,6 +7654,7 @@ impl<'a> Compiler<'a> {
             slot_start,
             slot_end,
             None,
+            (body, &body_context.scope),
         );
         Ok(created)
     }
@@ -7695,6 +7709,7 @@ impl<'a> Compiler<'a> {
         slot_start: u32,
         slot_end: u32,
         domain: Option<Member>,
+        (node, scope): (NodeId, &Option<Rc<Scope>>),
     ) {
         // Nothing sets the slot of warnings. Nor does anything set that of the registers, so a table
         // of what reads one goes stale: this makes no definition gain such a table.
@@ -7711,7 +7726,17 @@ impl<'a> Compiler<'a> {
             && width <= MAXIMUM_MEMO_WIDTH
             && !self.options.is_memo_off
             && !footprint.slots.contains(&PRINT_SLOT))
-        .then(|| self.allocate_table(width, true));
+        .then_some(());
+        let reads = table
+            .filter(|_| footprint.slots.contains(&REGISTER_SLOT))
+            .map(|()| {
+                self.program.read_table_count += 1;
+                let reads = self.register_reads(node, scope);
+                (self.program.read_table_count - 1, reads)
+            });
+        let table = table
+            .filter(|_| reads.is_none())
+            .map(|()| self.allocate_table(width, true));
         let keys = footprint
             .vars
             .iter()
@@ -7722,11 +7747,157 @@ impl<'a> Compiler<'a> {
         self.program.recursives[runtime] = Some(Recursive {
             body: body.eval,
             table,
+            reads,
             keys,
             slot_start,
             slot_end,
             domain,
         });
+    }
+
+    // What a recursive definition's body, compiled in a scope, reads of TLC's registers.
+    fn register_reads(&mut self, node: NodeId, scope: &Option<Rc<Scope>>) -> RegisterReads {
+        let mut found = FoundReads::default();
+        self.find_reads(node, scope, true, &mut HashSet::new(), &mut found);
+        let mut keys = Vec::new();
+        for key in &found.keys {
+            let key = match key {
+                LiteralKey::Number(number) => self.store.int(i64::from(*number)).ok(),
+                LiteralKey::Text(text) => {
+                    let units: Vec<u16> = self.text(*text).encode_utf16().collect();
+                    Some(self.store.str(&units))
+                }
+            };
+            match key.and_then(|key| builtins::get_register_key(self.store, key)) {
+                Some(key) if !keys.contains(&key) => keys.push(key),
+                Some(_) => {}
+                None => found.reads_any = true,
+            }
+        }
+        RegisterReads {
+            tells_run: found.tells_run,
+            keys: (!found.reads_any).then(|| keys.into()),
+            may_be_kept: !found.is_level_seen,
+        }
+    }
+
+    // `is_seen` is whether `getLevelBound` looks at the expression, which finds the level of a
+    // TLCGet it applies, and nothing in an operator's argument that is an operator.
+    fn find_reads(
+        &self,
+        node: NodeId,
+        scope: &Option<Rc<Scope>>,
+        is_seen: bool,
+        seen: &mut HashSet<(NodeId, bool)>,
+        found: &mut FoundReads,
+    ) {
+        let (id, kind) = self.node(node);
+        if !seen.insert((id, is_seen)) {
+            return;
+        }
+        let (name, args) = match kind {
+            NodeKind::Apply { name, args } => (Some(name), args.as_slice()),
+            NodeKind::Identifier(name) | NodeKind::OperatorReference(name) => (Some(name), &[][..]),
+            _ => (None, &[][..]),
+        };
+        // An operator's argument that is an operator: a reference, a LAMBDA or the bare name.
+        let is_operator = match kind {
+            NodeKind::OperatorReference(_) | NodeKind::Lambda { .. } => true,
+            NodeKind::Identifier(name) if !name.is_local => match name.resolution {
+                Resolution::Definition(index) => {
+                    let definition = self.definition(self.ir.definitions[index as usize]);
+                    matches!(&definition.form, DefinitionForm::Operator(params) if !params.is_empty())
+                }
+                Resolution::Builtin(index) => self.builtin_name(index).starts_with("TLCGet"),
+                _ => false,
+            },
+            _ => false,
+        };
+        let is_seen = is_seen && !is_operator;
+        match name {
+            // A name bound within what is searched is searched where it is bound.
+            Some(name) if name.is_local => {
+                let bound = lookup(scope, name.text);
+                match bound.as_ref().map(|bound| &bound.binding) {
+                    None | Some(Binding::Slot(_)) => {}
+                    Some(Binding::Argument(argument)) => {
+                        let scope = argument_context(argument).scope;
+                        self.find_reads(argument.expression, &scope, is_seen, seen, found);
+                    }
+                    Some(Binding::Operator(operator)) => match operator.body {
+                        OperatorBody::Node(body) => {
+                            let scope = operator_context(operator).scope;
+                            self.find_reads(body, &scope, is_seen, seen, found);
+                        }
+                        OperatorBody::Builtin(_) => found.reads_any = true,
+                    },
+                    Some(Binding::Value {
+                        lazy: Some(lazy), ..
+                    }) => {
+                        self.find_reads(lazy.definition, &lazy.context.scope, is_seen, seen, found)
+                    }
+                    Some(Binding::Value { lazy: None, .. }) => found.reads_any = true,
+                    Some(Binding::Recursive { definition }) => {
+                        self.find_reads(*definition, &bound, is_seen, seen, found)
+                    }
+                }
+            }
+            Some(name) => match name.resolution {
+                Resolution::Builtin(index)
+                    if matches!(
+                        self.builtin_name(index),
+                        "TLCGet" | "TLCGetOrDefault" | "TLCGetAndSet"
+                    ) =>
+                {
+                    found.is_level_seen |= is_seen && self.builtin_name(index) == "TLCGet";
+                    match args.first().map(|&key| self.node(key).1) {
+                        Some(NodeKind::Number(number)) => {
+                            found.keys.push(LiteralKey::Number(*number));
+                        }
+                        Some(NodeKind::String(text)) => found.keys.push(LiteralKey::Text(*text)),
+                        _ => found.reads_any = true,
+                    }
+                }
+                Resolution::Definition(index) => self.find_reads(
+                    self.definition(self.ir.definitions[index as usize]).body,
+                    &None,
+                    is_seen,
+                    seen,
+                    found,
+                ),
+                _ => {}
+            },
+            None => {
+                found.reads_any |= matches!(kind, NodeKind::Subexpression(_));
+                found.tells_run |= matches!(kind, NodeKind::Subexpression(_))
+                    || matches!(kind, NodeKind::String(text) if self.is_run_key(*text));
+            }
+        }
+        for child in self.evaluated_children(id) {
+            self.find_reads(child, scope, is_seen, seen, found);
+        }
+    }
+
+    // Whether a string is a key by which TLCGet tells of the run or of its settings, rather than
+    // of a register. It reads one only where the key is written, not where it is computed.
+    fn is_run_key(&self, text: TextId) -> bool {
+        matches!(
+            self.text(text),
+            "action"
+                | "all"
+                | "all:named"
+                | "config"
+                | "diameter"
+                | "distinct"
+                | "duration"
+                | "generated"
+                | "initial"
+                | "level"
+                | "queue"
+                | "revision"
+                | "spec"
+                | "stats"
+        )
     }
 
     fn compile_function_definition(
@@ -7986,6 +8157,7 @@ impl<'a> Compiler<'a> {
             slot_start,
             slot_end,
             Some(domain_member),
+            (definition.body, &body_context.scope),
         );
         if let (Some((runtime, element_slot)), Some((element, slot_start, slot_end, member))) =
             (record.element, element)
@@ -8002,6 +8174,7 @@ impl<'a> Compiler<'a> {
                 slot_start,
                 slot_end,
                 Some(member),
+                (definition.body, &body_context.scope),
             );
         }
         Ok(record)

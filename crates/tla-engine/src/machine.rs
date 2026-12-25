@@ -12,7 +12,7 @@ use tla_values::{Bail, Id, Store};
 
 use crate::compile::Lambda;
 use crate::compile::lazy::Lazy;
-use crate::memo::{EMPTY, EPOCH_KEYS, EpochCache, MemoTable};
+use crate::memo::{EMPTY, EPOCH_KEYS, EpochCache, MemoTable, ReadEntry, ReadTable};
 use tla_values::random::JavaRandom;
 
 /// A compiled expression: its value, or where TLC would fail, or the engine hands over.
@@ -154,6 +154,25 @@ pub(crate) const TOO_DEEP: &str = if cfg!(target_arch = "wasm32") {
     "recursion too deep"
 };
 
+const NO_EVALUATION: u64 = u64::MAX;
+
+/// An evaluation, by its number, and how many times a register had changed as it began.
+#[derive(Clone, Copy, Default)]
+struct Evaluation {
+    number: u64,
+    begun_at: u64,
+}
+
+impl Evaluation {
+    const NONE: Evaluation = Evaluation {
+        number: NO_EVALUATION,
+        begun_at: 0,
+    };
+}
+
+const REGISTER_CHANGED: &str =
+    "unsupported: a recursion that reads a register, evaluated again after the register changed";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Key {
     Current(u32),
@@ -193,9 +212,31 @@ impl Default for BoundValue {
     }
 }
 
+/// What a recursive definition reads of TLC's registers.
+pub(crate) struct RegisterReads {
+    /// The registers it reads, or none where it may read any.
+    pub keys: Option<Box<[RegisterKey]>>,
+    /// Whether it may read what TLCGet tells of the run, which changes as the search goes.
+    pub tells_run: bool,
+    /// Whether TLC may keep what evaluates it from its start on: it reads the registers only
+    /// through an operator passed to another, where `getLevelBound` doesn't look.
+    pub may_be_kept: bool,
+}
+
+/// Where TLC keeps a register's value: under a natural number, or under a name that starts with
+/// "s:".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegisterKey {
+    Numbered(usize),
+    Named(Id),
+}
+
 pub(crate) struct Recursive {
     pub body: Eval,
     pub table: Option<usize>,
+    /// The definition's position in `Machine::read_tables`, with what it reads, where it reads
+    /// a register: it then has no memo table.
+    pub reads: Option<(usize, RegisterReads)>,
     pub keys: Vec<Key>,
     /// The slots the body binds, which a call inside it would overwrite.
     pub slot_start: u32,
@@ -229,6 +270,7 @@ pub struct Program {
     pub(crate) trace_record: Option<TraceRecord>,
     pub(crate) slot_count: usize,
     pub(crate) memo_tables: Vec<(usize, bool)>,
+    pub(crate) read_table_count: usize,
     pub(crate) epoch_count: usize,
     pub(crate) once_count: usize,
     pub(crate) round_count: usize,
@@ -306,6 +348,11 @@ pub struct Machine<'p> {
     epoch_count: u64,
     pub(crate) program: &'p Program,
     pub(crate) tables: Vec<MemoTable>,
+    read_tables: Vec<ReadTable>,
+    /// The evaluation of a predicate, or of the actions from a state, that runs, and the one it
+    /// is within, or `NO_EVALUATION`: TLC has kept no value from before it, but of a constant.
+    evaluation: (Evaluation, Evaluation),
+    evaluations: u64,
     pub(crate) epochs: Vec<EpochCache>,
     bindings: Vec<BoundValue>,
     pub(crate) onces: Vec<Id>,
@@ -477,12 +524,55 @@ pub struct Registers {
     pub is_exit: bool,
     /// How many times TLCSet has set a register.
     pub writes: u64,
+    /// How many times TLCSet has given a register another value, and as of which each last had
+    /// one.
+    pub changes: u64,
+    pub numbered_changes: Vec<u64>,
+    pub named_changes: Vec<(Id, u64)>,
     /// The system properties TLCSet("-D<name>", v) set, by name, each the string of the value's
     /// text (`System.setProperty`), which every worker reads alike.
     pub properties: Vec<(Vec<u16>, Id)>,
 }
 
 impl Registers {
+    /// Notes that the register of a key, or with none any, has another value.
+    pub(crate) fn note_change(&mut self, key: Option<RegisterKey>) {
+        self.changes += 1;
+        match key {
+            Some(RegisterKey::Numbered(index)) => {
+                if self.numbered_changes.len() <= index {
+                    self.numbered_changes.resize(index + 1, 0);
+                }
+                self.numbered_changes[index] = self.changes;
+            }
+            Some(RegisterKey::Named(name)) => {
+                self.named_changes.retain(|&(named, _)| named != name);
+                self.named_changes.push((name, self.changes));
+            }
+            None => {}
+        }
+    }
+
+    /// The last change of a register a definition reads.
+    fn last_change(&self, reads: &RegisterReads) -> u64 {
+        let Some(keys) = &reads.keys else {
+            return self.changes;
+        };
+        keys.iter()
+            .map(|key| match key {
+                RegisterKey::Numbered(index) => {
+                    self.numbered_changes.get(*index).copied().unwrap_or(0)
+                }
+                RegisterKey::Named(name) => self
+                    .named_changes
+                    .iter()
+                    .find(|(named, _)| named == name)
+                    .map_or(0, |&(_, change)| change),
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.numbered.iter().all(Option::is_none)
             && self.named.is_empty()
@@ -516,6 +606,11 @@ impl Registers {
     /// Unsets the named registers, as a new run of DFID's worker starts.
     pub fn clear_named(&mut self) {
         let named = std::mem::take(&mut self.named);
+        self.changes += 1;
+        self.named_changes = named
+            .iter()
+            .map(|&(name, _)| (name, self.changes))
+            .collect();
         self.built
             .retain(|(key, _)| !named.iter().any(|&(name, _)| name == *key));
     }
@@ -560,6 +655,11 @@ impl<'p> Machine<'p> {
                     }
                 })
                 .collect(),
+            read_tables: (0..program.read_table_count)
+                .map(|_| ReadTable::default())
+                .collect(),
+            evaluation: (Evaluation::default(), Evaluation::NONE),
+            evaluations: 0,
             epochs: (0..program.epoch_count)
                 .map(|_| EpochCache::default())
                 .collect(),
@@ -850,6 +950,9 @@ impl<'p> Machine<'p> {
         for table in &mut self.tables {
             table.limit(entries);
         }
+        for table in &mut self.read_tables {
+            table.limit(entries);
+        }
     }
 
     pub(crate) fn fork(&self, store: Store) -> Option<Machine<'p>> {
@@ -865,6 +968,7 @@ impl<'p> Machine<'p> {
         fork.startup_values.clone_from(&self.startup_values);
         fork.debug_constants.clone_from(&self.debug_constants);
         fork.registers.clone_from(&self.registers);
+        fork.read_tables.iter_mut().for_each(ReadTable::forget_all);
         fork.simulation.clone_from(&self.simulation);
         fork.tlc_caches.clone_from(&self.tlc_caches);
         fork.trace_epoch = self.trace_epoch;
@@ -892,6 +996,9 @@ impl<'p> Machine<'p> {
             self.tlc_caches.retain(|_, value| *value < bound);
         }
         for table in &mut self.tables {
+            table.forget_from(bound);
+        }
+        for table in &mut self.read_tables {
             table.forget_from(bound);
         }
         for cache in &mut self.epochs {
@@ -970,6 +1077,7 @@ impl<'p> Machine<'p> {
         for table in &mut self.tables {
             table.forget_from(0);
         }
+        self.read_tables.iter_mut().for_each(ReadTable::forget_all);
         for cache in &mut self.epochs {
             *cache = EpochCache::default();
         }
@@ -1630,11 +1738,125 @@ impl<'p> Machine<'p> {
         self.depth += 1;
         self.reach = self.reach.max(self.depth);
         let result = match recursive.table {
+            _ if recursive.reads.is_some() => self.call_reading(recursive),
             Some(table) if self.tables[table].is_enabled() => self.call_kept(recursive, table),
             _ => self.evaluate_recursive(recursive),
         };
         self.depth -= 1;
         result
+    }
+
+    /// Runs with TLC's registers as before any is set, and gives them back.
+    pub(crate) fn without_registers<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let registers = std::mem::take(&mut self.registers);
+        self.read_tables.fill_with(ReadTable::default);
+        let result = run(self);
+        self.registers = registers;
+        self.read_tables.fill_with(ReadTable::default);
+        result
+    }
+
+    #[inline(always)]
+    fn next_evaluation(&mut self) -> Evaluation {
+        self.evaluations += 1;
+        Evaluation {
+            number: self.evaluations,
+            begun_at: self.registers.changes,
+        }
+    }
+
+    /// Begins evaluating the actions from a state, or the initial predicate, as TLC does anew.
+    pub(crate) fn begin_evaluation(&mut self) {
+        self.evaluation = (self.next_evaluation(), Evaluation::NONE);
+    }
+
+    /// Evaluates a predicate as TLC does anew, within the evaluation that runs, if any does.
+    #[inline(always)]
+    pub(crate) fn evaluate_anew<T>(&mut self, evaluate: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.evaluation;
+        self.evaluation = (self.next_evaluation(), outer.0);
+        let result = evaluate(self);
+        self.evaluation = outer;
+        result
+    }
+
+    /// Calls a definition that reads a register. What an earlier call gave stands while no
+    /// register it read has changed. Past a change the call is evaluated again. Where it gives
+    /// another value, TLC gives that one too, unless it may have kept the earlier one, as it does
+    /// for the rest of an evaluation that has read it (`LazyValue`, `FcnLambdaValue`). The engine
+    /// doesn't tell where TLC does, so it stops there.
+    #[inline(never)]
+    fn call_reading(&mut self, recursive: &Recursive) -> Outcome<Id> {
+        let Some((table, reads)) = &recursive.reads else {
+            unreachable!("a definition that reads no register");
+        };
+        let mut read = [0; 6];
+        for (index, &key) in recursive.keys.iter().enumerate() {
+            read[index] = self.read_key(key);
+        }
+        let keys = &read[..recursive.keys.len()];
+        let changed = self.registers.last_change(reads);
+        let (Evaluation { number, begun_at }, outer) = self.evaluation;
+        let (evaluation, outer) = (number, outer.number);
+        let table_changes = self.registers.changes;
+        let calls = &mut self.read_tables[*table];
+        let kept_from = *calls.begun_at.get_or_insert(table_changes);
+        // What the evaluation read may be forgotten, and what TLC may have kept from its start.
+        if calls.emptied_in.is_some_and(|begun| evaluation <= begun)
+            && (reads.tells_run || changed > begun_at)
+            || reads.may_be_kept && calls.has_forgotten && (reads.tells_run || changed > kept_from)
+        {
+            return Err(Bail(REGISTER_CHANGED));
+        }
+        let mut known = None;
+        if let Some(entry) = self.read_tables[*table].get(keys) {
+            let is_read = entry.note_read(evaluation, outer);
+            if entry.outdated_in == evaluation {
+                return Err(Bail(REGISTER_CHANGED));
+            }
+            if entry.changed == changed && (!reads.tells_run || entry.evaluation == evaluation) {
+                let (value, height) = (entry.value, entry.height);
+                // TLC calls the operator again, as deep as it went where it was kept.
+                return self.reach_cached(height).map(|()| value);
+            }
+            known = Some((*entry, is_read));
+        }
+        let output_at = self.output.len();
+        let reached = self.reach_from_here();
+        let value = self.evaluate_recursive(recursive);
+        let height = self.reached_below(reached);
+        let mut read_in = [evaluation; 2];
+        let mut outdated_in = NO_EVALUATION;
+        if let Some((known, (is_read, is_read_outside))) = known {
+            read_in = known.read_in;
+            outdated_in = known.outdated_in;
+            if value != Ok(known.value) {
+                if is_read || reads.may_be_kept {
+                    return Err(Bail(REGISTER_CHANGED));
+                }
+                if is_read_outside {
+                    outdated_in = outer;
+                }
+            }
+        }
+        if let Ok(value) = value
+            && self.output.len() == output_at
+            && value != self.kept_lazy_function
+        {
+            self.read_tables[*table].set(
+                keys,
+                ReadEntry {
+                    value,
+                    height,
+                    changed,
+                    evaluation,
+                    read_in,
+                    outdated_in,
+                },
+                self.evaluations,
+            );
+        }
+        value
     }
 
     #[inline(never)]
