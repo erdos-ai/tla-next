@@ -4,9 +4,9 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::mem;
 
-use crate::core::ast::{Decl, Expr, KIND_APP, KIND_VAR};
+use crate::core::ast::{Decl, Expr, KIND_APP, KIND_VAR, OP_EQ};
 use crate::core::context::{Context, TrailClosure};
-use crate::core::enode::EnodeId;
+use crate::core::enode::{EnodeId, Parent};
 use crate::core::mam_compiler::{
     CodeTrees, Compiler, InstrId, LabelHasher, TreeId, has_hash, set_at, set_hash,
 };
@@ -883,16 +883,22 @@ impl Context {
                     continue;
                 }
                 for parent_index in 0..self.node(child).parents.len() {
-                    let parent = self.node(child).parents[parent_index];
-                    if self.node(parent).is_eq() {
+                    let Parent {
+                        node: parent,
+                        decl: label,
+                    } = self.node(child).parents[parent_index];
+                    debug_assert_eq!(label, self.node(parent).decl);
+                    debug_assert_eq!(label == OP_EQ, self.node(parent).is_eq());
+                    if label == OP_EQ {
                         continue;
                     }
-                    let label = self.node(parent).decl;
+                    let label_hash = self.get_label_hash(mam, label) as i32;
+                    if !has_hash(filter, filter_high, label_hash) {
+                        continue;
+                    }
                     let parent_root = self.root(parent);
                     let parent_cg = self.node(parent).cg;
-                    let label_hash = self.get_label_hash(mam, label) as i32;
-                    if !has_hash(filter, filter_high, label_hash)
-                        || self.node(parent).is_marked()
+                    if self.node(parent).is_marked()
                         || (parent_cg != parent
                             && self.mam_is_eq_mod_merge(mam, parent_cg, parent_root))
                         || !self.is_relevant(self.node(parent).owner)

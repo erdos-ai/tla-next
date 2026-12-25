@@ -140,13 +140,11 @@ impl Interpreter {
     fn is_relevant_parent(
         context: &Context,
         parent: EnodeId,
-        decl: Decl,
         arg_index: u32,
         child: EnodeId,
     ) -> bool {
         let node = context.node(parent);
-        node.decl == decl
-            && arg_index < node.num_args()
+        arg_index < node.num_args()
             && context.is_relevant(node.owner)
             && context.enode_arena.is_cgr(parent)
             && context.enode_arena.get_arg_root(parent, arg_index) == child
@@ -162,13 +160,15 @@ impl Interpreter {
         let root = context.root(node);
         let mut result = Vec::new();
         for parent in &context.node(root).parents {
-            if !Interpreter::is_relevant_parent(context, *parent, decl, arg_index, root) {
+            if parent.decl != decl
+                || !Interpreter::is_relevant_parent(context, parent.node, arg_index, root)
+            {
                 continue;
             }
             if result.len() + 1 >= limit {
                 return None;
             }
-            result.push(*parent);
+            result.push(parent.node);
         }
         Some(result)
     }
@@ -188,24 +188,27 @@ impl Interpreter {
         }
         let mut result = Vec::new();
         for parent in &context.node(root).parents {
-            if !Interpreter::is_relevant_parent(context, *parent, joint.decl, joint.arg_pos, root) {
+            if parent.decl != joint.decl
+                || !Interpreter::is_relevant_parent(context, parent.node, joint.arg_pos, root)
+            {
                 continue;
             }
-            let parent_root = context.root(*parent);
+            let parent_root = context.root(parent.node);
             for grandparent in &context.node(parent_root).parents {
-                if !Interpreter::is_relevant_parent(
-                    context,
-                    *grandparent,
-                    decl,
-                    arg_index,
-                    parent_root,
-                ) {
+                if grandparent.decl != decl
+                    || !Interpreter::is_relevant_parent(
+                        context,
+                        grandparent.node,
+                        arg_index,
+                        parent_root,
+                    )
+                {
                     continue;
                 }
                 if result.len() + 1 >= limit {
                     return None;
                 }
-                result.push(*grandparent);
+                result.push(grandparent.node);
             }
         }
         Some(result)
