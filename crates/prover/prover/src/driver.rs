@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use prove_decide::Verdict;
 use prove_obligations::errors::{ObligationError, Result};
 use prove_obligations::expression::{
-    Builtin, Channel, Expr, ExprCore, Hyp, Hyps, ObligationWarning, Sequent, expr, get_children,
-    map_hyp,
+    Builtin, Channel, Expr, ExprCore, HypNode, IdentityCache, ObligationWarning, Sequent, expr,
+    get_children, get_hyp_expression,
 };
 use prove_obligations::index::PrintedObligation;
 use prove_obligations::prep::fingerprint::get_fingerprint;
@@ -141,32 +142,9 @@ pub const COOPER_WARNING: &str = "Cooper's method is not available any more.";
 // only in an obligation that has one after Prep.normalize_expand.
 fn has_incomplete_case(expression: &Expr) -> bool {
     matches!(expression.core, ExprCore::Case { other: None, .. })
-        || get_children(expression).iter().any(has_incomplete_case)
-}
-
-fn is_incomplete_case_hyp(hyp: &Hyp) -> Result<bool> {
-    let mut is_incomplete = false;
-    map_hyp(
-        hyp,
-        &mut |inner| {
-            is_incomplete |= has_incomplete_case(inner);
-            Ok(inner.clone())
-        },
-        Hyps::All,
-    )?;
-    Ok(is_incomplete)
-}
-
-fn is_case_numbered(prover: &str, sequent: &Sequent) -> Result<bool> {
-    if !is_smt_lib(prover) {
-        return Ok(false);
-    }
-    for hyp in &sequent.context {
-        if is_incomplete_case_hyp(hyp)? {
-            return Ok(true);
-        }
-    }
-    Ok(has_incomplete_case(&sequent.active))
+        || get_children(expression)
+            .into_iter()
+            .any(has_incomplete_case)
 }
 
 fn get_budget(method: &Method) -> f64 {
@@ -190,9 +168,12 @@ fn get_digest(text: &str) -> String {
 #[derive(Default)]
 pub struct Cache {
     heads: HashMap<usize, (FoundMethods, String)>,
-    sequents: HashMap<usize, (Sequent, bool)>,
+    sequents: HashMap<usize, Rc<Sequent>>,
     refusals: HashMap<usize, String>,
     notes: HashMap<usize, Vec<ObligationWarning>>,
+    numberings: HashMap<usize, bool>,
+    /// Whether a hypothesis, which the obligations of a module share, has a CASE without OTHER.
+    incomplete_hyps: IdentityCache<HypNode, bool>,
     texts: HashMap<(usize, usize, usize), (Result<String>, EncodingSession)>,
 }
 
@@ -292,7 +273,7 @@ impl Run<'_> {
         position: usize,
         methods: &FoundMethods,
         is_reached: bool,
-    ) -> Result<(Sequent, bool)> {
+    ) -> Result<Rc<Sequent>> {
         if is_reached && let Some(notes) = self.cache.notes.remove(&position) {
             self.warnings.extend(notes);
         }
@@ -324,9 +305,26 @@ impl Run<'_> {
             }
             sequent => sequent?,
         };
-        let prepared = (sequent.clone(), is_case_numbered("smt", &sequent)?);
+        let prepared = Rc::new(sequent);
         self.cache.sequents.insert(position, prepared.clone());
         Ok(prepared)
+    }
+
+    // Whether the SMT encoder numbers a CASE of the prepared obligation.
+    fn has_numbered_case(&mut self, position: usize, sequent: &Sequent) -> bool {
+        if let Some(is_numbering) = self.cache.numberings.get(&position) {
+            return *is_numbering;
+        }
+        let hyps = &mut self.cache.incomplete_hyps;
+        let is_numbering = sequent.context.iter().any(|hyp| {
+            hyps.get(hyp).unwrap_or_else(|| {
+                let is_incomplete = get_hyp_expression(hyp).is_some_and(has_incomplete_case);
+                hyps.insert(hyp, is_incomplete);
+                is_incomplete
+            })
+        }) || has_incomplete_case(&sequent.active);
+        self.cache.numberings.insert(position, is_numbering);
+        is_numbering
     }
 
     // Prep.normalize_expand's failure: the first frontend cited in its order is named, its refusal
@@ -555,7 +553,7 @@ impl Run<'_> {
                 return Ok(Step::Settled(self.settle_proved(task, &prover)));
             }
             let sequent = match self.get_prepared(position, &methods, true) {
-                Ok((sequent, _)) => sequent,
+                Ok(sequent) => sequent,
                 Err(ObligationError::Prover(message)) => {
                     return self.refuse(task, &methods, &fingerprint, message);
                 }
@@ -575,8 +573,7 @@ impl Run<'_> {
                 )));
             }
         }
-        let (sequent, is_numbering) = self.get_prepared(position, &methods, true)?;
-        let is_numbered_for = |prover: &str| is_numbering && is_smt_lib(prover);
+        let sequent = self.get_prepared(position, &methods, true)?;
         while task.next < methods.provers.len() {
             let index = task.next;
             let method = &methods.provers[index];
@@ -661,7 +658,8 @@ impl Run<'_> {
                 task.next += 1;
                 continue;
             }
-            let is_numbered = is_numbered_for(&method.prover);
+            let is_numbered =
+                is_smt_lib(&method.prover) && self.has_numbered_case(position, &sequent);
             if is_numbered
                 && self.is_count_open
                 && let Some(wait) = round_wait
@@ -892,12 +890,11 @@ impl Run<'_> {
                             self.requests.push(request);
                         }
                         let (methods, fingerprint) = self.get_head(position)?;
-                        let (_, is_numbering) = self.get_prepared(position, &methods, true)?;
-                        let index = task.next;
-                        self.is_count_open |= is_numbering
-                            && methods.provers[index..]
-                                .iter()
-                                .any(|later| is_smt_lib(&later.prover));
+                        let sequent = self.get_prepared(position, &methods, true)?;
+                        self.is_count_open |= methods.provers[task.next..]
+                            .iter()
+                            .any(|later| is_smt_lib(&later.prover))
+                            && self.has_numbered_case(position, &sequent);
                         self.waiting_fingerprints.push(fingerprint);
                         return Ok(Proving::Waiting);
                     }
@@ -1043,7 +1040,7 @@ impl<'a> Prover<'a> {
             .pending
             .and_then(|index| methods.provers.get(index))
             .ok_or_else(ObligationError::assert_failure)?;
-        let prepared = self.run.get_prepared(task.position, &methods, false)?.0;
+        let prepared = self.run.get_prepared(task.position, &methods, false)?;
         prove_obligations::ship::smt_logic_line(
             &prepared,
             method.rlimit.is_some(),
@@ -1079,7 +1076,8 @@ impl<'a> Prover<'a> {
             return Ok(false);
         }
         let (methods, _) = self.run.get_head(position)?;
-        Ok(self.run.get_prepared(position, &methods, false)?.1)
+        let sequent = self.run.get_prepared(position, &methods, false)?;
+        Ok(self.run.has_numbered_case(position, &sequent))
     }
 
     /// The thunks of the task not evaluated yet, by index into its methods.
