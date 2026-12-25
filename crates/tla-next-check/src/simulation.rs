@@ -25,7 +25,7 @@ use crate::failure::print_assumption_failure;
 use crate::messages::{self as code, Level, Printer};
 use crate::stack::{alongside, on_search_stack};
 use crate::trace::{
-    PostconditionRun, Postconditions, SimulatedStates, TraceChecks, check, format_texts,
+    PostconditionRun, Postconditions, SimulatedStates, TraceChecks, Writing, check, format_texts,
     format_variables, rebuild_simulated,
 };
 
@@ -242,7 +242,7 @@ pub fn check_simulation(
         .any(|builtin| &*ir.texts[builtin.name as usize] == "TLCGet");
     let (sender, receiver) = mpsc::channel();
     let is_tool = printer.is_tool;
-    let is_plain = printer.host.is_plain();
+    let writing = Writing::new(printer);
     let mut is_misprinted = false;
     let mut is_unnamed = false;
     let line_end = printer.host.platform().line_end();
@@ -254,7 +254,7 @@ pub fn check_simulation(
                 sender.clone(),
                 ir,
                 is_tool,
-                is_plain,
+                writing,
                 workers,
                 &config.properties,
                 startup_messages,
@@ -670,17 +670,22 @@ pub fn check_simulation(
             || printer.trace_spec.is_some() && violation.states.len() > 1);
     let mut files = Vec::new();
     let displayed = if record {
-        rebuild_simulated(ir, violation, dumps, printer.is_tool, SimulatedStates::Held).map(
-            |mut trace| {
-                files = trace.dumped;
-                for (position, state) in trace.states.iter_mut().enumerate() {
-                    printer
-                        .recorded_trace
-                        .record_state(position + 1, std::mem::take(&mut state.values));
-                }
-                displayed_states(trace.states)
-            },
+        rebuild_simulated(
+            ir,
+            violation,
+            dumps,
+            Writing::new(printer),
+            SimulatedStates::Held,
         )
+        .map(|mut trace| {
+            files = trace.dumped;
+            for (position, state) in trace.states.iter_mut().enumerate() {
+                printer
+                    .recorded_trace
+                    .record_state(position + 1, std::mem::take(&mut state.values));
+            }
+            displayed_states(trace.states)
+        })
     } else {
         get_state_texts(ir, config, dumps, violation, printer.is_tool)
     };
@@ -1719,7 +1724,13 @@ fn get_state_texts(
     {
         return Err("a record of several fields, which TLC may or may not have sorted".into());
     }
-    let trace = rebuild_simulated(ir, violation, dumps, is_tool, SimulatedStates::Rebuild)?;
+    let writing = Writing {
+        is_tool,
+        is_plain: false,
+        is_recorded: false,
+        is_diffed: false,
+    };
+    let trace = rebuild_simulated(ir, violation, dumps, writing, SimulatedStates::Rebuild)?;
     Ok(displayed_states(trace.states))
 }
 

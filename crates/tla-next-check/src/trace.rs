@@ -4,11 +4,12 @@ use tla_engine::symmetry::NamedGroup;
 use tla_ir::Ir;
 use tla_trace::{
     Alias, CounterExample, Ending, PostconditionInputs, Rebuilder, Registers, Stats, Unsupported,
-    Value, Verdict, format_units, format_value,
+    Value, Verdict, format_units,
 };
 use tla_values::{Id, Store};
 
 use crate::dump_trace::{DumpedFile, TraceDumps};
+use crate::messages::Printer;
 use crate::plain::{Variable, to_plain};
 use crate::stack::on_search_stack;
 pub(crate) use tla_trace::format_print;
@@ -61,7 +62,7 @@ pub struct PrintedState {
     /// Full state text when TLCStateMut.toString uses the VIEW.
     pub view: Option<String>,
     /// Each variable's text in TLC's order of the variables, as TLC records the state for its
-    /// trace exploration spec, whatever the ALIAS prints.
+    /// trace exploration spec, whatever the ALIAS prints. None where the run writes no such spec.
     pub values: Vec<Option<String>>,
     pub variables: Vec<Variable>,
     /// The position in the model's actions of the action that took the step to the state, as
@@ -69,6 +70,7 @@ pub struct PrintedState {
     pub action: Option<u32>,
     pub output: Vec<PrintedOutput>,
     pub alias_output: Vec<PrintedOutput>,
+    /// Whether each variable's text tells if it changed, under -difftrace alone.
     pub comparable: Vec<bool>,
     pub is_alias_record: bool,
 }
@@ -110,18 +112,53 @@ impl<'v> From<&'v Violation> for Recorded<'v> {
 }
 
 #[derive(Clone, Copy)]
-struct Writing {
-    is_tool: bool,
-    is_plain: bool,
-    workers: Option<usize>,
+pub(crate) struct Writing {
+    pub(crate) is_tool: bool,
+    pub(crate) is_plain: bool,
+    /// Whether a trace exploration spec will hold the states.
+    pub(crate) is_recorded: bool,
+    pub(crate) is_diffed: bool,
+}
+
+impl Writing {
+    pub(crate) fn new(printer: &Printer) -> Writing {
+        Writing {
+            is_tool: printer.is_tool,
+            is_plain: printer.host.is_plain(),
+            is_recorded: printer.trace_spec.is_some(),
+            is_diffed: printer.is_diff_trace,
+        }
+    }
+
+    /// The texts of a state whose variables or ALIAS were just formatted.
+    pub(crate) fn state_values(
+        &self,
+        ir: &Ir,
+        alias: Option<&Alias>,
+        values: &[Value],
+    ) -> Vec<Option<String>> {
+        // Formatting a value sorts what it compares, which later states may share and print. An
+        // ALIAS's record leaves the state's own values to format, whoever reads their texts.
+        if !self.is_recorded && !matches!(alias, Some(Alias::Record(_))) {
+            return Vec::new();
+        }
+        let texts = state_values(ir, &values.iter().map(Some).collect::<Vec<_>>());
+        if self.is_recorded { texts } else { Vec::new() }
+    }
+
+    pub(crate) fn comparable(&self, ir: &Ir, alias: Option<&Alias>, values: &[Value]) -> Vec<bool> {
+        if !self.is_diffed {
+            return Vec::new();
+        }
+        get_comparable(ir, alias, values)
+    }
 }
 
 pub fn rebuild_trace(
     ir: &Ir,
     violation: &Violation,
     checks: TraceChecks,
-    is_tool: bool,
-    is_plain: bool,
+    writing: Writing,
 ) -> Result<PrintedTrace, String> {
     rebuild(
         ir,
@@ -130,11 +167,7 @@ pub fn rebuild_trace(
         &violation.states,
         violation.labels.clone(),
         Some(checks),
-        Writing {
-            is_tool,
-            is_plain,
-            workers: checks.workers,
-        },
+        writing,
     )
 }
 
@@ -142,7 +175,7 @@ pub fn rebuild_simulated(
     ir: &Ir,
     violation: &Violation,
     dumps: &TraceDumps,
-    is_tool: bool,
+    writing: Writing,
     states: SimulatedStates,
 ) -> Result<PrintedTrace, String> {
     if matches!(states, SimulatedStates::Held)
@@ -172,9 +205,8 @@ pub fn rebuild_simulated(
             rejected: None,
         }),
         Writing {
-            is_tool,
             is_plain: false,
-            workers: None,
+            ..writing
         },
     )
 }
@@ -183,8 +215,7 @@ pub fn rebuild_accepted(
     ir: &Ir,
     violation: &Violation,
     accepted: &AcceptedTrace,
-    is_tool: bool,
-    is_plain: bool,
+    writing: Writing,
 ) -> Result<PrintedTrace, String> {
     rebuild(
         ir,
@@ -195,11 +226,7 @@ pub fn rebuild_accepted(
         &accepted.states,
         vec![None; accepted.states.len().saturating_sub(1)],
         None,
-        Writing {
-            is_tool,
-            is_plain,
-            workers: None,
-        },
+        writing,
     )
 }
 
@@ -207,8 +234,7 @@ pub fn rebuild_continued(
     ir: &Ir,
     trace: &ContinuedTrace<'_>,
     kind: &ViolationKind,
-    is_tool: bool,
-    is_plain: bool,
+    writing: Writing,
 ) -> Result<PrintedTrace, String> {
     let recorded = Recorded {
         store: trace.store,
@@ -222,19 +248,7 @@ pub fn rebuild_continued(
         is_continued: true,
     };
     let labels = vec![None; trace.states.len().saturating_sub(1)];
-    rebuild(
-        ir,
-        &recorded,
-        kind,
-        &trace.states,
-        labels,
-        None,
-        Writing {
-            is_tool,
-            is_plain,
-            workers: None,
-        },
-    )
+    rebuild(ir, &recorded, kind, &trace.states, labels, None, writing)
 }
 
 fn rebuild(
@@ -248,6 +262,7 @@ fn rebuild(
 ) -> Result<PrintedTrace, String> {
     let dumps = checks.map(|checks| checks.dumps);
     let postconditions = checks.and_then(|checks| checks.run);
+    let workers = checks.and_then(|checks| checks.workers);
     on_search_stack(|| {
         let mut states: Vec<&[Id]> = states.iter().map(Vec::as_slice).collect();
         // Under SYMMETRY or a VIEW the lasso's states are the stored ones: TLC rebuilds
@@ -327,7 +342,7 @@ fn rebuild(
                 &recorded.registers.built,
                 &recorded.registers.kept,
             )?);
-            if let Some(workers) = writing.workers {
+            if let Some(workers) = workers {
                 rebuilder.set_workers(workers);
             }
             let mut trace = if matches!(recorded.simulation, Some(SimulatedStates::Held)) {
@@ -490,7 +505,7 @@ fn rebuild(
             };
             let worker_trace = held.as_ref().unwrap_or(&trace);
             let worker_aliases = if has_worker_alias {
-                rebuilder.worker_alias(worker_trace, writing.workers, writing.is_tool)?
+                rebuilder.worker_alias(worker_trace, workers, writing.is_tool)?
             } else {
                 None
             };
@@ -569,7 +584,7 @@ fn rebuild(
                             .zip(views.into_iter().chain(std::iter::repeat(None)))
                             .map(|((position, state), view)| PrintedState {
                                 view,
-                                comparable: get_comparable(
+                                comparable: writing.comparable(
                                     ir,
                                     aliases.as_ref().map(|aliases| &aliases[position]),
                                     &state.values,
@@ -588,9 +603,10 @@ fn rebuild(
                                     ),
                                     _ => get_state_variables(ir, &state.values, writing.is_plain),
                                 },
-                                values: state_values(
+                                values: writing.state_values(
                                     ir,
-                                    &state.values.iter().map(Some).collect::<Vec<_>>(),
+                                    aliases.as_ref().map(|aliases| &aliases[position]),
+                                    &state.values,
                                 ),
                                 action: state.action,
                                 output: state.printed.iter().map(format_output).collect(),
@@ -936,7 +952,10 @@ pub(crate) fn get_field_variables<'v>(
     fields
         .map(|(name, value)| Variable {
             name: name.to_string(),
-            text: value.map_or_else(|| "null".to_string(), |value| pretty(&format_value(value))),
+            text: value.map_or_else(
+                || "null".to_string(),
+                |value| pretty_print(&format_units(value)),
+            ),
             data: value
                 .filter(|_| is_plain)
                 .map_or_else(|| "null".to_string(), to_plain),

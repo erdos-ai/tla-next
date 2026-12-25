@@ -39,7 +39,7 @@ use crate::summary::{
 use crate::te_spec::{self, TraceSpec};
 use crate::time::format_duration;
 use crate::trace::{
-    PostconditionRun, Postconditions, PrintedState, PrintedTrace, TraceChecks,
+    PostconditionRun, Postconditions, PrintedState, PrintedTrace, TraceChecks, Writing,
     check_postconditions, format_texts, format_variables, get_diff_text, print_possible_counts,
     rebuild_accepted, rebuild_continued, rebuild_trace,
 };
@@ -749,7 +749,7 @@ pub(crate) struct Relay<'ir> {
     dotted: Option<Result<(String, bool), &'static str>>,
     ir: &'ir tla_ir::Ir,
     is_tool: bool,
-    is_plain: bool,
+    writing: Writing,
     workers: usize,
     properties: &'ir [String],
     startup_messages: Vec<StartupMessage>,
@@ -768,7 +768,7 @@ impl<'ir> Relay<'ir> {
         sender: mpsc::Sender<Event>,
         ir: &'ir tla_ir::Ir,
         is_tool: bool,
-        is_plain: bool,
+        writing: Writing,
         workers: usize,
         properties: &'ir [String],
         startup_messages: Vec<StartupMessage>,
@@ -797,7 +797,7 @@ impl<'ir> Relay<'ir> {
             dotted: None,
             ir,
             is_tool,
-            is_plain,
+            writing,
             workers,
             properties,
             startup_messages,
@@ -948,7 +948,11 @@ impl Reporter for Relay<'_> {
                             .map(|&id| tla_trace::from_store(continued.store, id))
                             .collect::<Result<Vec<_>, _>>()
                             .map(|values| {
-                                crate::trace::get_state_variables(ir, &values, self.is_plain)
+                                crate::trace::get_state_variables(
+                                    ir,
+                                    &values,
+                                    self.writing.is_plain,
+                                )
                             })
                     })
                     .collect::<Result<Vec<_>, _>>()
@@ -974,7 +978,7 @@ impl Reporter for Relay<'_> {
             return;
         }
         let report = headline.map_err(String::from).and_then(|headline| {
-            let trace = rebuild_continued(ir, &continued, &kind, self.is_tool, self.is_plain)?;
+            let trace = rebuild_continued(ir, &continued, &kind, self.writing)?;
             let labels = trace_labels(ir, &trace)?
                 .into_iter()
                 .map(String::from)
@@ -3590,7 +3594,7 @@ fn check_spec(
         settings.distributed = Some(server);
     }
     let is_tool = printer.is_tool;
-    let is_plain = printer.host.is_plain();
+    let writing = Writing::new(printer);
     // How many initial states TLC generated, which TLCGet("stats") reports.
     let mut initial_generated = 0;
     let mut is_recovered = false;
@@ -3623,7 +3627,7 @@ fn check_spec(
                 sender,
                 ir,
                 is_tool,
-                is_plain,
+                writing,
                 workers,
                 properties,
                 front.startup_messages,
@@ -5797,13 +5801,7 @@ pub(crate) fn print_violation(
         run: checked,
         ..checks
     };
-    let trace = match rebuild_trace(
-        ir,
-        violation,
-        checks,
-        printer.is_tool,
-        printer.host.is_plain(),
-    ) {
+    let trace = match rebuild_trace(ir, violation, checks, Writing::new(printer)) {
         Ok(trace) => trace,
         Err(reason) => return Ok(report_not_native(printer, &reason)),
     };
@@ -5837,13 +5835,7 @@ pub(crate) fn print_violation(
             if checked.is_some() || !checks.dumps.is_empty() {
                 return Err("a postcondition after a stop that violates a temporal property");
             }
-            match rebuild_accepted(
-                ir,
-                violation,
-                accepted,
-                printer.is_tool,
-                printer.host.is_plain(),
-            ) {
+            match rebuild_accepted(ir, violation, accepted, Writing::new(printer)) {
                 Ok(trace) => Some((trace, properties_headline(ir, &accepted.violated))),
                 Err(reason) => return Ok(report_not_native(printer, &reason)),
             }
@@ -6683,11 +6675,11 @@ fn print_states(
                 ),
             )
             .ok_or(DIFF_UNKNOWN)?;
-            printer.state_text(position + 1, label, &text, state.variables.clone());
+            printer.state_text(position + 1, label, &text, &state.variables);
         } else if let Some(text) = &state.view {
-            printer.state_text(position + 1, label, text, state.variables.clone());
+            printer.state_text(position + 1, label, text, &state.variables);
         } else {
-            printer.state(position + 1, label, state.variables.clone());
+            printer.state(position + 1, label, &state.variables);
         }
         printer
             .recorded_trace

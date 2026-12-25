@@ -170,3 +170,31 @@ fn prints_a_view_that_only_reads_assigned_variables_of_an_incomplete_initial_sta
         );
     }
 }
+
+// A state's own values are formatted though the ALIAS's record is printed: expanding y sorts the
+// records x shares with the later states, which the VIEW leaves as written.
+#[test]
+fn sorts_what_a_state_behind_an_alias_shares_with_later_ones() {
+    let spec = r#"---- MODULE S ----
+EXTENDS Integers
+VARIABLES n, x, y
+Z == [a |-> 1, b |-> 1]
+Init == n = 0 /\ x = [i \in 1..2 |-> [b |-> i, a |-> 2]] /\ y = 0
+Next == n' = n + 1 /\ x' = x /\ y' = IF n = 1 THEN SUBSET {<<1, x>>, <<2, x>>, <<3, x>>} ELSE 0
+V == n
+A == [n |-> n, x |-> IF n < 3 THEN 0 ELSE x]
+Inv == n < 4
+====
+"#;
+    let config = "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\nALIAS A\n";
+    let args = ["tlc2.TLC", "-noTE", "S"];
+    let (output, dir) = common::run_named("view-shared", "S", (spec, config), &args);
+    std::fs::remove_dir_all(dir).unwrap();
+    let text = common::stdout(&output);
+    let printed: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("/\\ x = "))
+        .collect();
+    let sorted = "<<[a |-> 2, b |-> 1], [a |-> 2, b |-> 2]>>";
+    assert_eq!(printed, ["0", "0", "0", sorted, sorted], "{text}");
+}
