@@ -35,8 +35,11 @@ const HUGE_PAGE: usize = 1 << 21;
 const MAXIMUM_DEPTH: u32 = 20;
 const PAGE: usize = 4096;
 const FILL_PART: usize = 2048;
-const FILL_PREFETCH: usize = 8;
+pub(super) const FILL_PREFETCH: usize = 8;
 const MAXIMUM_GROUPS: usize = 1 << 12;
+// The directory at its deepest beside the one it replaces, and the smallest shards of every group.
+#[cfg(not(target_arch = "wasm32"))]
+const FILL_SLACK: usize = 8 << 20;
 const NO_GROUP: u16 = u16::MAX;
 
 #[derive(Clone, Copy)]
@@ -130,7 +133,7 @@ impl<T> Drop for Slab<T> {
 }
 
 #[inline(always)]
-fn prefetch<T>(value: &T) {
+pub(super) fn prefetch<T>(value: &T) {
     let address: *const T = value;
     #[cfg(target_arch = "x86_64")]
     // SAFETY: a prefetch is a hint to the cache. It reads nothing the program sees and never
@@ -259,6 +262,15 @@ impl Shard {
     #[inline(always)]
     fn home(&self, hash: u64) -> usize {
         ((hash << self.depth) >> self.shift) as usize
+    }
+
+    #[inline(always)]
+    fn touch(&self, hash: u64) {
+        let home = self.home(hash);
+        prefetch(&self.buckets[home]);
+        if let Some(indices) = &self.indices {
+            prefetch(&indices[home]);
+        }
     }
 
     #[inline(always)]
@@ -420,8 +432,7 @@ impl FingerprintSet {
     #[inline(always)]
     pub(super) fn touch(&self, fingerprint: u64) {
         let hash = hash(fingerprint);
-        let shard = &self.shards[self.shard_of(hash)];
-        prefetch(&shard.buckets[shard.home(hash)]);
+        self.shards[self.shard_of(hash)].touch(hash);
     }
 
     #[inline(always)]
@@ -495,6 +506,20 @@ impl FingerprintSet {
     pub(super) fn allocated_bytes(&self) -> usize {
         self.shards.iter().map(Shard::bytes).sum::<usize>()
             + self.directory.len() * size_of::<u32>()
+    }
+
+    // At least the bytes the table holds at any moment of a `fill` of this many fingerprints. A
+    // shard made for its fingerprints has under 16/7 slots for each, and one made by a split
+    // twice that, while the shard it replaces is still there: one of the first kind, or one of
+    // those the table holds now, or a half of one, which is no larger.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn fill_bytes(&self, count: usize) -> usize {
+        let width = size_of::<u64>() + if self.is_indexed { size_of::<u32>() } else { 0 };
+        (self.len.saturating_add(count))
+            .saturating_mul(3 * 16 * width)
+            .div_ceil(7)
+            .saturating_add(self.allocated_bytes())
+            .saturating_add(FILL_SLACK)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -828,8 +853,7 @@ impl FingerprintSet {
                         for (position, &fingerprint) in bucket.iter().enumerate() {
                             if let Some(&ahead) = bucket.get(position + FILL_PREFETCH) {
                                 let hash = hash(ahead);
-                                let shard = &shards[local(hash)].1;
-                                prefetch(&shard.buckets[shard.home(hash)]);
+                                shards[local(hash)].1.touch(hash);
                             }
                             let hash = hash(fingerprint);
                             let at = local(hash);

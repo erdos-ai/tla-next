@@ -4,7 +4,7 @@ use tla_values::Bail;
 use tla_values::store::Outcome;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::table::{FILL_NEW, FILL_SEEN};
+use super::table::{FILL_NEW, FILL_PREFETCH, FILL_SEEN};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::fpset::Runs;
 
@@ -171,25 +171,31 @@ impl Visited {
         {
             let count: usize = runs.iter().map(|run| run.len()).sum();
             if self.is_spilled()
-                || self.byte_budget != usize::MAX
                 || count > self.limit - self.resident_count()
+                || self.byte_budget != usize::MAX
+                    && self.memory.fill_bytes(count) > self.byte_budget
             {
                 let mut statuses = Vec::with_capacity(count);
                 let resolve = resolve && self.indexed();
                 let mut indices = Vec::with_capacity(if resolve { count } else { 0 });
                 let mut next = first_index;
-                for &fp in runs.iter().flat_map(|r| r.iter()) {
-                    let (status, index) = match self.find(fp)? {
-                        Ok(index) => (FILL_SEEN, index),
-                        Err(slot) => {
-                            self.insert(slot, fp, next)?;
-                            next += 1;
-                            (FILL_NEW, next - 1)
+                for &run in runs {
+                    for (position, &fp) in run.iter().enumerate() {
+                        if let Some(&ahead) = run.get(position + FILL_PREFETCH) {
+                            self.touch(ahead);
                         }
-                    };
-                    statuses.push(status);
-                    if resolve {
-                        indices.push(index);
+                        let (status, index) = match self.find(fp)? {
+                            Ok(index) => (FILL_SEEN, index),
+                            Err(slot) => {
+                                self.insert(slot, fp, next)?;
+                                next += 1;
+                                (FILL_NEW, next - 1)
+                            }
+                        };
+                        statuses.push(status);
+                        if resolve {
+                            indices.push(index);
+                        }
                     }
                 }
                 return Ok((statuses, indices));
@@ -355,6 +361,68 @@ mod tests {
         drop(set);
         fs::remove_dir(directory).unwrap();
     }
+    #[test]
+    fn budgeted_fill_on_threads_matches_inserting_in_order_and_stays_within_budget() {
+        let directory = directory("fill-budget");
+        let spill = SpillTo {
+            directory: directory.clone(),
+            states: None,
+        };
+        let mut random = 0x2545_f491_4f6c_dd1du64;
+        let mut level = |count: usize| -> Vec<u64> {
+            (0..count)
+                .map(|_| {
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    (random % 400_000).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                })
+                .collect()
+        };
+        let levels = [level(90_000), level(300_000), level(300_000)];
+        for indexed in [false, true] {
+            for budget in [1 << 20, 24 << 20, 1 << 30] {
+                let mut sets = [1, 4].map(|threads| {
+                    let set = Visited::new(indexed, None, Some(&spill), Some(budget));
+                    (set, Pool::new(threads, 1 << 20))
+                });
+                let mut next = 0;
+                let mut on_threads = Vec::new();
+                for level in &levels {
+                    let (first, rest) = level.split_at(level.len() / 3);
+                    let mut expected = (Vec::new(), Vec::new());
+                    let mut fresh = next;
+                    for &fp in level {
+                        let (status, index) = match sets[0].0.find(fp).unwrap() {
+                            Ok(index) => (FILL_SEEN, index),
+                            Err(slot) => {
+                                sets[0].0.insert(slot, fp, fresh).unwrap();
+                                fresh += 1;
+                                (FILL_NEW, fresh - 1)
+                            }
+                        };
+                        expected.0.push(status);
+                        if indexed {
+                            expected.1.push(index);
+                        }
+                    }
+                    let (set, pool) = &mut sets[1];
+                    let bound = set.memory.fill_bytes(level.len());
+                    on_threads.push(bound <= budget);
+                    let filled = set.fill(&[first, rest], pool, next, true).unwrap();
+                    assert!(filled == expected, "indexed {indexed}, budget {budget}");
+                    assert!(set.memory.allocated_bytes() <= budget.min(bound));
+                    next = fresh;
+                }
+                let expected = [budget > 1 << 20, budget == 1 << 30, budget == 1 << 30];
+                assert_eq!(on_threads, expected);
+                assert_eq!(sets[0].0.is_spilled(), sets[1].0.is_spilled());
+                assert_eq!(sets[1].0.is_spilled(), budget == 1 << 20);
+            }
+        }
+        fs::remove_dir(directory).unwrap();
+    }
+
     #[test]
     fn rejects_unwritable_runs_and_unreadable_pages() {
         let directory = directory("io");
