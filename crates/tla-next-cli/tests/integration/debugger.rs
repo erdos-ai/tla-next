@@ -403,11 +403,11 @@ fn inspects_a_conditional_breakpoint_and_steps_through_its_expression() {
             .unwrap()
             .starts_with("Exit: ")
     );
-    assert!(
-        client.output.contains("Computing initial states"),
-        "{}",
-        client.output
-    );
+    // The run prints on a thread of its own, which may come to it after the search has halted.
+    while !client.output.contains("Computing initial states") {
+        let message = client.read();
+        client.events.push(message);
+    }
     client.request("disconnect", Json::object([]));
     check.finish(0, "3 distinct states found");
 }
