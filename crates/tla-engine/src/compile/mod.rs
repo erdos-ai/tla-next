@@ -154,7 +154,7 @@ const SEARCH_SLOTS: [u32; 10] = [
     TRACE_SLOT,
 ];
 
-const MAXIMUM_MEMO_WIDTH: usize = 6;
+pub(crate) const MAXIMUM_MEMO_WIDTH: usize = 6;
 const WEIGHTY_NODES: u32 = 5;
 const MAXIMUM_EXPANSION: u32 = 2000;
 const TEXT_BUILTINS: [&str; 7] = [

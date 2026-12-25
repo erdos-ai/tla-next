@@ -172,6 +172,10 @@ impl MemoTable {
         self.maximum = maximum;
     }
 
+    pub(crate) fn maximum(&self) -> usize {
+        self.maximum
+    }
+
     #[inline]
     pub(crate) fn shorten(&mut self, maximum: usize) {
         self.maximum = self.maximum.min(maximum);

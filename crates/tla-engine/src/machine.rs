@@ -11,6 +11,7 @@ use tla_values::store::{EMPTY_SET, KIND_MODEL, Outcome, ShapeJoin};
 use tla_values::{Bail, Id, Store};
 
 use crate::compile::Lambda;
+use crate::compile::MAXIMUM_MEMO_WIDTH;
 use crate::compile::lazy::Lazy;
 use crate::memo::{EMPTY, EPOCH_KEYS, EpochCache, MemoTable};
 use tla_values::random::JavaRandom;
@@ -176,6 +177,22 @@ pub(crate) enum ThroughKey {
 
 const UNKEYED: Id = EMPTY - 1;
 
+/// The heights as one number, different for any others of as many names, or none where they are
+/// too high for one the store holds from its start.
+fn pack_heights(heights: impl Iterator<Item = u32> + Clone) -> Option<i64> {
+    let radix = match heights.clone().count() {
+        1 => 4096,
+        2 => 64,
+        3 => 16,
+        4 => 8,
+        _ => 5,
+    };
+    let mut heights = heights;
+    heights.try_fold(0, |packed, height| {
+        (height < radix).then(|| packed * i64::from(radix) + i64::from(height))
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct BoundValue {
     read: [Id; BINDING_KEYS],
@@ -306,6 +323,9 @@ pub struct Machine<'p> {
     epoch_count: u64,
     pub(crate) program: &'p Program,
     pub(crate) tables: Vec<MemoTable>,
+    /// The table beside a table keyed by names bound once that `lookup_deep` made, by the
+    /// position of each in `tables`.
+    deep_tables: HashMap<usize, usize>,
     pub(crate) epochs: Vec<EpochCache>,
     bindings: Vec<BoundValue>,
     pub(crate) onces: Vec<Id>,
@@ -560,6 +580,7 @@ impl<'p> Machine<'p> {
                     }
                 })
                 .collect(),
+            deep_tables: HashMap::new(),
             epochs: (0..program.epoch_count)
                 .map(|_| EpochCache::default())
                 .collect(),
@@ -1197,7 +1218,7 @@ impl<'p> Machine<'p> {
     }
 
     #[inline(always)]
-    fn binding_key(&mut self, index: u32) -> Option<Id> {
+    fn binding_key(&mut self, index: u32) -> Option<(Id, u32)> {
         let program = self.program;
         let bound = &program.bindings[index as usize];
         let known = &self.bindings[index as usize];
@@ -1207,13 +1228,13 @@ impl<'p> Machine<'p> {
         }
         if is_known {
             let (value, height) = (known.value, known.height);
-            return (value != UNKEYED && height == 0 && !self.store.is_own(value)).then_some(value);
+            return (value != UNKEYED && !self.store.is_own(value)).then_some((value, height));
         }
         self.bind_key(index)
     }
 
     #[inline(never)]
-    fn bind_key(&mut self, index: u32) -> Option<Id> {
+    fn bind_key(&mut self, index: u32) -> Option<(Id, u32)> {
         let program = self.program;
         let bound = &program.bindings[index as usize];
         let width = bound.keys.len();
@@ -1239,7 +1260,7 @@ impl<'p> Machine<'p> {
         match value {
             Ok(value) if self.output.len() == output_at && !is_kept_lazy => {
                 self.keep_binding(index as usize, &read[..width], value, height);
-                (height == 0 && !self.store.is_own(value)).then_some(value)
+                (!self.store.is_own(value)).then_some((value, height))
             }
             _ => {
                 self.output.truncate(output_at);
@@ -1261,14 +1282,23 @@ impl<'p> Machine<'p> {
             return plain(self);
         }
         let mut read = [EMPTY; WIDTH];
-        for (place, &key) in read.iter_mut().zip(keys) {
-            *place = match key {
+        let mut heights = [0; WIDTH];
+        let mut is_deep = false;
+        for (place, &key) in keys.iter().enumerate() {
+            read[place] = match key {
                 ThroughKey::Read(key) => self.read_key(key),
                 ThroughKey::Binding(index) => match self.binding_key(index) {
-                    Some(value) => value,
+                    Some((value, height)) => {
+                        heights[place] = height;
+                        is_deep |= height != 0;
+                        value
+                    }
                     None => return plain(self),
                 },
             };
+        }
+        if is_deep {
+            return self.lookup_deep(table, keys, &read, &heights, inner, plain);
         }
         let (known, height) = self.tables[table].find(&read);
         if known != EMPTY && height == 0 {
@@ -1278,6 +1308,51 @@ impl<'p> Machine<'p> {
             return Ok(known);
         }
         self.lookup_further(table, &read, known, height, inner)
+    }
+
+    /// Looks up an expression keyed by names some of whose evaluations made recursive calls. How
+    /// deep its own evaluation goes then follows from how deep theirs went too, so a table beside
+    /// its own, made where one is first read, keys it by those heights as well.
+    #[inline(never)]
+    fn lookup_deep(
+        &mut self,
+        table: usize,
+        keys: &[ThroughKey],
+        read: &[Id],
+        heights: &[u32],
+        inner: &Eval,
+        plain: &Eval,
+    ) -> Outcome<Id> {
+        let width = keys.len();
+        if width == MAXIMUM_MEMO_WIDTH {
+            return plain(self);
+        }
+        let bound = keys
+            .iter()
+            .zip(heights)
+            .filter(|(key, _)| matches!(key, ThroughKey::Binding(_)))
+            .map(|(_, &height)| height);
+        let Some(packed) = pack_heights(bound) else {
+            return plain(self);
+        };
+        let maximum = self.tables[table].maximum();
+        let deep = *self.deep_tables.entry(table).or_insert_with(|| {
+            self.tables.push(MemoTable::new(width + 1));
+            self.tables.len() - 1
+        });
+        self.tables[deep].limit(maximum);
+        if !self.tables[deep].is_enabled() {
+            return plain(self);
+        }
+        let mut whole = [EMPTY; MAXIMUM_MEMO_WIDTH];
+        whole[..width].copy_from_slice(read);
+        whole[width] = self.store.int(packed)?;
+        let whole = &whole[..=width];
+        let (known, height) = self.tables[deep].find(whole);
+        if known != EMPTY && self.program.is_epoch_checked && inner(self)? != known {
+            panic!("a memo table keyed by names bound once hit a stale value");
+        }
+        self.lookup_further(deep, whole, known, height, inner)
     }
 
     pub(crate) fn epoch_lookup(
@@ -1703,6 +1778,128 @@ mod tests {
             machine.tlc_caches.get(&(1, hash)),
             Some(&tla_values::store::TRUE)
         );
+    }
+
+    #[test]
+    fn packs_the_heights_of_names_apart() {
+        for (count, radix) in [(1, 4096), (2, 64), (3, 16), (4, 8), (5, 5)] {
+            let mut packed = std::collections::HashSet::new();
+            let total = u32::pow(radix, count);
+            for number in 0..total {
+                let heights = (0..count).map(|place| number / radix.pow(place) % radix);
+                let word = pack_heights(heights).expect("a number for heights this low");
+                assert!((0..=4096).contains(&word) && packed.insert(word));
+            }
+            let high = (0..count).map(|place| if place == 0 { radix } else { 0 });
+            assert_eq!(pack_heights(high), None);
+        }
+    }
+
+    // Two names, each the number the state's variable gives with as many nested calls as the
+    // other half of the state says, and an expression that reads the second only where the first
+    // is even, one call deeper than itself.
+    #[test]
+    fn tables_keyed_by_names_that_recursed_answer_as_an_evaluation_does() {
+        use std::sync::atomic::AtomicUsize;
+
+        fn nest(machine: &mut Machine<'_>, calls: u32, value: Id) -> Outcome<Id> {
+            if calls == 0 {
+                return Ok(value);
+            }
+            let mut result = Ok(value);
+            machine.nested(|machine| {
+                result = nest(machine, calls - 1, value);
+                result.map(|_| ())
+            })?;
+            result
+        }
+        fn number(machine: &Machine<'_>, variable: usize) -> i64 {
+            i64::from(machine.store.int_of(machine.cur[variable]))
+        }
+
+        let evaluations = Arc::new(AtomicUsize::new(0));
+        let name = |variable: usize| BoundName {
+            keys: [variable, variable + 1]
+                .map(|variable| Key::Current(variable as u32))
+                .into(),
+            inner: Arc::new(move |machine: &mut Machine<'_>| {
+                let calls = number(machine, variable + 1) as u32;
+                let value = machine.cur[variable];
+                nest(machine, calls, value)
+            }),
+        };
+        let read = |machine: &mut Machine<'_>, index: usize| {
+            let program = machine.program;
+            let bound = &program.bindings[index];
+            let keys: [Key; 2] = [bound.keys[0], bound.keys[1]];
+            machine.binding(index, &keys, &bound.inner)
+        };
+        let counted = Arc::clone(&evaluations);
+        let inner: Eval = Arc::new(move |machine: &mut Machine<'_>| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            let first = read(machine, 0)?;
+            let first = i64::from(machine.store.int_of(first));
+            if first % 2 != 0 {
+                return machine.store.int(first);
+            }
+            let mut second = Ok(EMPTY);
+            machine.nested(|machine| {
+                second = read(machine, 1);
+                second.map(|_| ())
+            })?;
+            let second = i64::from(machine.store.int_of(second?));
+            machine.store.int(first * 10 + second)
+        });
+        let program = Program {
+            width: 4,
+            memo_tables: vec![(2, false)],
+            bindings: vec![name(0), name(2)],
+            ..Program::default()
+        };
+        let mut machines = [0, 1].map(|_| {
+            let mut store = Store::new();
+            store.reset(std::iter::empty::<&[u16]>());
+            Machine::new(&program, store)
+        });
+        let keys = [ThroughKey::Binding(0), ThroughKey::Binding(1)];
+        let mut random = JavaRandom::seeded(7);
+        let mut below = |bound: i32| i64::from(random.next_int(bound));
+        let mut failures = 0;
+        let mut spent = [0; 2];
+        for _ in 0..4_000 {
+            let heights = [0, 1, 2, 5, 63, 64, 2_990, 2_999, 3_000];
+            let state = [
+                below(4),
+                heights[below(9) as usize],
+                below(3),
+                heights[below(9) as usize],
+            ];
+            let depth = [0, 0, 1, 9, 2_998][below(5) as usize];
+            let answers: Vec<_> = machines
+                .iter_mut()
+                .enumerate()
+                .map(|(index, machine)| {
+                    let state = state.map(|value| machine.store.int(value).expect("a number"));
+                    machine.set_current(&state, 1);
+                    machine.depth = depth;
+                    machine.reach = depth;
+                    let before = evaluations.load(Ordering::Relaxed);
+                    let result = if index == 0 {
+                        machine.lookup_through(0, &keys, &inner, &inner)
+                    } else {
+                        inner(machine)
+                    };
+                    spent[index] += evaluations.load(Ordering::Relaxed) - before;
+                    let reach = result.is_ok().then_some(machine.reach);
+                    let value = result.map(|value| machine.store.int_of(value));
+                    (value.map_err(|bail| bail.0), reach)
+                })
+                .collect();
+            assert_eq!(answers[0], answers[1], "{state:?} at {depth}");
+            failures += usize::from(answers[0].0.is_err());
+        }
+        assert!((100..3_900).contains(&failures), "{failures}");
+        assert!(spent[0] * 10 < spent[1] * 9, "{spent:?}");
     }
 
     #[test]
